@@ -113,7 +113,7 @@ func newTerminalMCPHarness(t *testing.T, ctx context.Context) terminalMCPHarness
 	if err != nil {
 		t.Fatal(err)
 	}
-	connector, err = connectors.SetEnabled(ctx, principal, connector.ID,
+	connector, err = connectors.SetEnabled(ctx, principal, connector.ID, true,
 		app.MCPConnectorRevisionCommand{ExpectedRevision: connector.Revision})
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +138,7 @@ func (h terminalMCPHarness) newTask(t *testing.T, ctx context.Context, tag strin
 	t.Helper()
 	submitted, err := h.tasks.Submit(ctx, h.principal, app.SubmitTaskCommand{
 		ModelID: "p1234567", Objective: "Look up the synthetic record using the selected connector.",
-		Budget: task.Budget{ActiveSeconds: 120, ToolCalls: 5, ModelTokens: 1000},
+		Budget:          task.Budget{ActiveSeconds: 120, ToolCalls: 5, ModelTokens: 1000},
 		MCPConnectorIDs: []string{h.connectorID}, IdempotencyKey: "terminal-mcp-" + tag,
 	})
 	if err != nil {
