@@ -3,6 +3,8 @@
 > 本文是 Harness 的精简总览：上半部分描述当前源码流程，下半部分列出 Muse 体验差距和实施入口。Muse 内部未被逆向材料证实的机制不作事实陈述。
 >
 > **源码基线：**本轮 PC 交互移植开工时 HEAD `8c87122f`；本地存在未提交候选改动。图中“代码接入”表示有对应源码路径，不代表已部署或端到端验收通过。逐项进度以[实施任务总大纲](实施任务TODO/00-总大纲.md)、分步 TODO 和[PC 交互移植 TODO](<design/Muse Desktop PC交互移植实施任务TODO（Morde审查修订版）.md>)为准。
+>
+> **对话计划增量（2026-11-29）：**本地 `release@db4d6a6b` 已接入路由短计划、首次 Task 启动时持久写入 `task_start_plan`、旧客户端兼容投影及 PC/iOS 类型识别；Go、PostgreSQL 和 Portal 有定向自动化通过。此增量尚未推送或部署，真实 PC/DSH/iOS 交互待验；详细范围与限制见[个人 Agent 对话实施清单](design/Morde_个人Agent对话_实施TODO_精简版.md)。
 
 ## Morde Harness 总览 · 收件到交付
 

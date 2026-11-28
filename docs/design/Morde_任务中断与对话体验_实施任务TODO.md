@@ -251,3 +251,8 @@
 - **服务器基线：** SSH 只读核实 `/opt/morde/.deployed-head=338cb3ff`，`morde-portal.service` active，公开 `/healthz=ok`、`/readyz=200`。源码 checkout 仍有 1 个既存未跟踪文件，本轮未清理；服务器目前没有本次未提交的网页研究限制。
 - **PC 实机门：** 当前实际 PC 窗口仍在登录表单，服务地址、账户和密码字段为空；CUA `getState` 连续超时。未提交新对话、未创建测试 Task、未重放旧请求。故本轮没有新的真实 Provider 搜索、同会话气泡或端到端延迟证据；普通短答旧样本不能代替本轮验收。
 - **状态：** 本轮代码已在本地 `release` 工作树，尚未提交、推送或部署；T07/T08 继续进行中。待 release 和部署后从已登录的原生 PC 以新旁聊验收快答、只读搜索、原会话失败说明及阶段时间。Taskless 持久增量/断线续读、未知用量与副作用恢复负例、全量 Worker 失败项、独立灰度 cohort 和指标仍未通过；生产自动恢复保持关闭。
+
+### 2026-11-29 子清单增量（接活计划与 PC 补读）
+
+- 本地 `release@db4d6a6b` 已包含[个人 Agent 对话精简实施清单](Morde_个人Agent对话_实施TODO_精简版.md)所述的 `acceptance_plan`、首次 Task 启动时的 `task_start_plan` 持久消息、旧客户端兼容读取投影，以及 PC 计划/终态区分和消息补读。Go App/API、PostgreSQL 首次启动幂等用例、Worker 路由上下文定向用例及 Portal 407 项测试通过；完整 Worker 包未记录为通过。
+- 本地 `make pc` 完成客户端构建并启动隔离 profile。由于桌面自动化绑定窗口无法可靠区分该实例与已有 Electron 窗口，未从 PC 发送测试消息；真实 PC/DSH、iOS、测试服务器部署均未验。本地提交未推送或部署，T07/T08 仍进行中，所有对应端到端验收继续按下方原标准执行。
