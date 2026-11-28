@@ -6,7 +6,7 @@ class FakeRecognition {
   static latest: FakeRecognition | null = null;
   static startThrows = false;
   static omitStartEvent = false;
-  static install: ((options: { langs: string[]; processLocally: true }) => Promise<boolean>) | undefined;
+  static install: ((options: { langs: string[]; processLocally: true; quality: 'dictation' }) => Promise<boolean>) | undefined;
 
   lang = '';
   continuous = false;
@@ -132,8 +132,19 @@ describe('AssistantVoiceInput', () => {
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
 
     await waitFor(() => expect(FakeRecognition.latest?.start).toHaveBeenCalledOnce());
-    expect(install).toHaveBeenCalledWith({ langs: ['zh-CN'], processLocally: true });
+    expect(install).toHaveBeenCalledWith({ langs: ['zh-CN'], processLocally: true, quality: 'dictation' });
     expect(FakeRecognition.latest?.processLocally).toBe(true);
+  });
+
+  it('falls back to browser recognition if the local dictation pack cannot be installed', async () => {
+    FakeRecognition.install = vi.fn(async () => false);
+    render(<AssistantVoiceInput onTranscript={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+
+    await waitFor(() => expect(FakeRecognition.latest?.start).toHaveBeenCalledOnce());
+    expect(FakeRecognition.install).toHaveBeenCalledWith({ langs: ['zh-CN'], processLocally: true, quality: 'dictation' });
+    expect(FakeRecognition.latest?.processLocally).toBe(false);
   });
 
   it('stops the active recognition session from the same control', () => {

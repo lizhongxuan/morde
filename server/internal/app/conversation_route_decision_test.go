@@ -40,7 +40,7 @@ func TestConversationRouteModelRequestCarriesStableLocalizedTime(t *testing.T) {
 		!strings.Contains(request.Instructions, "smallest exact question") {
 		t.Fatalf("direct chat and time rules missing from router instructions: %s", request.Instructions)
 	}
-	if !strings.Contains(request.Instructions, `{"action":"new","acknowledge":true,"file_delivery_intent":"none"}`) ||
+	if !strings.Contains(request.Instructions, `{"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":`) ||
 		!strings.Contains(request.Instructions, `"tool_name":"morde_web_search"`) ||
 		strings.Contains(request.Instructions, `choose action "new" so the DSH Task Agent`) ||
 		!strings.Contains(request.Instructions, "Include only fields relevant to the selected action") {

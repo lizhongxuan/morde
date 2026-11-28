@@ -21,10 +21,10 @@
 
 ## P0 · 接活和原会话交付
 
-- [ ] **01 接活说明｜未开始 · T08 · 路由、存储、PC。** 按上面的合同改 [路由决策](../../server/internal/app/conversation_route_decision.go)、[路由应用](../../server/internal/store/postgres/conversation_route_actions.go) 和 [Task 启动锚点](../../server/internal/store/postgres/task_revision_start.go)，将可选计划绑定实际首次接管；按需改消息 API 和 PC。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
+- [ ] **01 接活说明｜进行中 · T08 · 路由、存储、PC。** 按上面的合同改 [路由决策](../../server/internal/app/conversation_route_decision.go)、[路由应用](../../server/internal/store/postgres/conversation_route_actions.go) 和 [Task 启动锚点](../../server/internal/store/postgres/task_revision_start.go)，将可选计划绑定实际首次接管；按需改消息 API 和 PC。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
   **验收：**普通 `new` 和公开搜索 `tool → Task` 都能在真实接管后显示有效计划；排队时没有 👌🏻 和计划；无计划或非法计划不影响任务接管；重复消息、合并、重连和 Worker 重启不重复，已取消或过期修订不出现迟到计划。DNS 快答无任务、工具、👌🏻 或计划；有计划时它在最终结果之前。新旧服务端/客户端混用时旧端不会因计划隐藏终态或停掉补读。
 
-- [ ] **02 原聊天真实交付｜未开始 · T07/T08 · Worker、存储、PC。** 先分别定位工具派发、DSH 综合、原会话落库和当前窗口显示；复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。若回复已落库而不可见，修 PC 补读；处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。计划消息不得让终态补读提前停止或隐藏等待/失败状态。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
+- [ ] **02 原聊天真实交付｜进行中 · T07/T08 · Worker、存储、PC。** 先分别定位工具派发、DSH 综合、原会话落库和当前窗口显示；复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。若回复已落库而不可见，修 PC 补读；处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。计划消息不得让终态补读提前停止或隐藏等待/失败状态。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
   **验收：**① 新闻候选一新一旧，模型只交付有来源证据的一条并说明区别；② 隔离副本中对照两份在执行的文档和固定提交，仅修改指定精简版、保留原文。两例都在原会话自动显示一次最终交付，来源或文件可打开。另延迟终态写入至现有补读窗口之后，确认当前窗口仍能显示；关闭 PC 再重开后结果仍在，工具派发数不增加。
 
 - [ ] **03 失败也要解释｜未开始 · T07/T08 · Worker、PC。** 复用白名单事实、来源事件及原会话回告；只说明已确认做了什么、哪一步停住、是否需要用户行动。只有服务端返回当前有效且本用户可操作的批准、澄清或安全重试才展示入口；原因或操作结果未知时如实说明，不自动重派。

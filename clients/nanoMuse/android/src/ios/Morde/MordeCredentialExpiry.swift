@@ -1724,6 +1724,48 @@ struct MordeClientMessage: Decodable, Equatable, Identifiable {
     }
 }
 
+struct MordeProjectConversationMessage: Decodable, Identifiable {
+    let id: String
+    let conversation_id: String
+    let sequence: Int64?
+    let role: String
+    let content: String
+    let task_id: String?
+    let message_kind: String?
+    let delivery_status: String?
+    let created_at: String
+    let owner_id: String
+    let actor_id: String
+    let client_message_id: String?
+    let routing_status: String?
+    let routing_failure_reason: String?
+    let duplicate_of_message_id: String?
+    let related_task_id: String?
+    let attachment_ids: [String]?
+    let output_status: String?
+    let output_task_revision: Int64?
+    let output_result_event_sequence: Int64?
+    let local_send_status: String?
+    let sources: [MordeClientMessageSource]?
+    let variant_group_id: String?
+    let variant_version: Int64?
+    let variant_action: String?
+    let agent_acknowledged: Bool?
+
+    var clientMessage: MordeClientMessage {
+        MordeClientMessage(id: id, conversation_id: conversation_id, sequence: sequence, task_id: task_id,
+            message_kind: message_kind,
+            role: role, content: content, attachment_ids: attachment_ids, delivery_status: delivery_status,
+            created_at: created_at, client_message_id: client_message_id, routing_status: routing_status,
+            routing_failure_reason: routing_failure_reason, duplicate_of_message_id: duplicate_of_message_id,
+            related_task_id: related_task_id, local_send_status: local_send_status,
+            owner_id: owner_id, actor_id: actor_id, sources: sources, output_status: output_status,
+            output_task_revision: output_task_revision, output_result_event_sequence: output_result_event_sequence,
+            variant_group_id: variant_group_id, variant_version: variant_version, variant_action: variant_action,
+            agent_acknowledged: agent_acknowledged)
+    }
+}
+
 struct MordeAgentMessageProcessingTaskState: Equatable, Sendable {
     let taskID: String
     let status: String
@@ -2115,7 +2157,7 @@ enum MordeTaskSnapshotMessageMerge {
         if messages.contains(where: { message in
             message.sources?.contains(where: { sourceCoversSnapshot($0, snapshot: snapshot, taskID: taskID) }) == true
         }) {
-            return messages.filter { $0.id != snapshot.id || $0.sources?.isEmpty == false }
+            return messages.filter { $0.id != snapshot.id || $0.isTaskStartPlan || $0.sources?.isEmpty == false }
         }
 
         var merged = messages

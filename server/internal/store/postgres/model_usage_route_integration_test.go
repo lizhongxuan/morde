@@ -575,6 +575,89 @@ func (*routeModelClientTest) Check(context.Context, app.ModelEndpoint) (app.Mode
 	return app.ModelCapabilities{}, errors.New("unexpected capability check")
 }
 
+func TestTaskStartPlanAppearsOnlyAtInitialDurableTaskStart(t *testing.T) {
+	const plan = "先核对官方资料，再汇总结论并附来源。"
+	client := &routeModelClientTest{reply: `{"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"` + plan + `"}`}
+	store, gateway, _, claim, _ := routeModelFixture(t, false, client)
+	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes SET aggregation_state='settled',
+aggregation_started_at=aggregation_deadline WHERE message_id=$1`, claim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseConversationRoute(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	routeWorker, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
+		Queue: store, Actions: store, Models: gateway, WorkerID: "task-start-plan-route-test",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found, err := routeWorker.RunOnce(ctx); err != nil || !found {
+		t.Fatalf("route planned Task: found=%t err=%v", found, err)
+	}
+	var taskID, routeState, failureReason, routeAction string
+	if err := store.pool.QueryRow(ctx, `SELECT COALESCE(message.task_id,''),route.state,COALESCE(route.failure_reason,''),
+COALESCE(call.decision->>'Action','') FROM conversation_messages message
+JOIN conversation_message_routes route ON route.message_id=message.id
+LEFT JOIN conversation_route_model_calls call ON call.message_id=message.id AND call.phase='normal'
+WHERE message.id=$1 ORDER BY call.attempt DESC NULLS LAST LIMIT 1`, claim.Message.ID).
+		Scan(&taskID, &routeState, &failureReason, &routeAction); err != nil {
+		t.Fatal(err)
+	}
+	if taskID == "" {
+		t.Fatalf("route did not associate a Task: state=%s failure=%s action=%s calls=%d",
+			routeState, failureReason, routeAction, client.calls.Load())
+	}
+	page, err := store.ListMessages(ctx, claim.Message.OwnerID, claim.Message.ConversationID, app.PageRequest{Limit: 10})
+	if err != nil || len(page.Items) != 1 || page.Items[0].MessageKind != "" {
+		t.Fatalf("queued Task exposed a plan before it started: messages=%+v err=%v", page.Items, err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET status='running',lease_owner='task-start-plan-test',lease_version=1,
+lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	start := func() {
+		t.Helper()
+		tx, err := store.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start()
+	page, err = store.ListMessages(ctx, claim.Message.OwnerID, claim.Message.ConversationID, app.PageRequest{Limit: 10})
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("started Task messages = %+v err=%v", page.Items, err)
+	}
+	var planCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages
+WHERE task_id=$1 AND message_kind='task_start_plan' AND content=$2`, taskID, plan).Scan(&planCount); err != nil || planCount != 1 {
+		t.Fatalf("durable Task start plan count=%d err=%v", planCount, err)
+	}
+	var planMessage conversation.Message
+	for _, message := range page.Items {
+		if message.MessageKind == conversation.MessageKindTaskStartPlan {
+			planMessage = message
+		}
+	}
+	if planMessage.ID == "" || planMessage.Role != conversation.RoleAssistant || planMessage.TaskID != taskID || planMessage.Content != plan {
+		t.Fatalf("durable Task start plan projection = %+v", planMessage)
+	}
+	start()
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages
+WHERE task_id=$1 AND message_kind='task_start_plan'`, taskID).Scan(&planCount); err != nil || planCount != 1 {
+		t.Fatalf("replaying a started revision duplicated the plan: count=%d err=%v", planCount, err)
+	}
+}
+
 type routeRateTest struct{ modelID string }
 
 func (r routeRateTest) ProjectRateSnapshot(_ context.Context, id string) (project.RateSnapshot, error) {

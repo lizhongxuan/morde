@@ -398,7 +398,7 @@ SELECT COALESCE(bool_or(c.client_id=$5),false) OR COALESCE(bool_and(c.previous_i
 		return app.ConversationRouteSnapshot{}, err
 	}
 	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,COALESCE(m.task_id,''),COALESCE(m.output_task_revision,0),
-COALESCE(m.output_result_event_sequence,0),m.role,
+COALESCE(m.output_result_event_sequence,0),m.role,COALESCE(m.message_kind,''),
  CASE WHEN octet_length(m.content)<=4096 THEN m.content ELSE left(m.content,511)||E'\n…\n'||right(m.content,511) END,
  octet_length(m.content),sha256(convert_to(m.content,'UTF8')),octet_length(m.content)>4096 FROM conversation_messages m
 LEFT JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
@@ -442,13 +442,14 @@ ORDER BY m.sequence DESC LIMIT 8`, claim.Message.OwnerID, claim.Message.Conversa
 	}
 	for rows.Next() {
 		var item app.ConversationRouteHistory
-		var role string
+		var role, messageKind string
 		if err := rows.Scan(&item.MessageID, &item.Sequence, &item.TaskID, &item.TaskRevision, &item.EventSequence, &role,
-			&item.Content, &item.ContentBytes, &item.SourceSHA256, &item.Truncated); err != nil {
+			&messageKind, &item.Content, &item.ContentBytes, &item.SourceSHA256, &item.Truncated); err != nil {
 			rows.Close()
 			return app.ConversationRouteSnapshot{}, fmt.Errorf("scan route history: %w", err)
 		}
 		item.Role = conversation.Role(role)
+		item.MessageKind = messageKind
 		item.ContentSHA256 = hex.EncodeToString(item.SourceSHA256)
 		value.Context.History = append(value.Context.History, item)
 	}
@@ -873,6 +874,10 @@ func (s *Store) ApplyConversationRoute(ctx context.Context, claim app.Conversati
 	if !app.ValidConversationRouteFileDeliveryIntent(decision.Action, decision.FileDeliveryIntent) {
 		return domain.InvalidArgument("route_decision", "file delivery intent is invalid for this route action")
 	}
+	if decision.AcceptancePlan != "" && (decision.Action != app.ConversationRouteNew ||
+		!app.ValidConversationRouteAcceptancePlan(decision.AcceptancePlan)) {
+		return domain.InvalidArgument("route_decision", "acceptance plan is invalid for this route action")
+	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
 		if decision.Action == app.ConversationRouteNew {
 			if err := lockConversationRouteNewScope(ctx, tx, claim); err != nil {
@@ -924,7 +929,7 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if claim.Input.ResponseMode == app.ConversationResponseLongForm {
 			if decision.ModelOutput != "" || decision.InvalidOutput || decision.TaskID != "" || decision.TargetMessageID != "" ||
 				decision.Acknowledge || decision.ExplicitNew || decision.ExpectedRevision != 0 || len(decision.DependencyTaskIDs) != 0 ||
-				len(decision.AggregateMessageIDs) != 0 || decision.ToolName != "" || decision.ToolArguments != "" || decision.AgentToolProfile != "" {
+				len(decision.AggregateMessageIDs) != 0 || decision.ToolName != "" || decision.ToolArguments != "" || decision.AgentToolProfile != "" || decision.AcceptancePlan != "" {
 				return domain.InvalidArgument("route_decision", "long-form conversation decision contains unsupported fields")
 			}
 			switch decision.Action {

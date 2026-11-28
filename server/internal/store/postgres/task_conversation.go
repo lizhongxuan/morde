@@ -563,7 +563,7 @@ func (s *Store) ListMessages(ctx context.Context, ownerID, conversationID string
 			return app.MessagePage{}, domain.InvalidArgument("cursor", "message cursor is invalid")
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,m.content,
+	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
 m.created_at,m.model_id,m.source_kind,
 m.source_exchange_id,m.requested_conversation_id,m.sequence,
@@ -621,10 +621,11 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, before, limit+1)
 		var outputStatus string
 		var outputRevision, outputEvent pgtype.Int8
 		var variantGroupID, variantAction string
+		var messageKind string
 		var variantVersion int64
 		var internalToolName, internalTaskStatus, internalStepStatus string
 		var internalDispatched, internalUnknown bool
-		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &row.Content, &row.TaskID,
+		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &messageKind, &row.Content, &row.TaskID,
 			&row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
 			&row.Sequence, &deliveryStatus, &row.ActorID, &clientID, &duplicateID, &relatedTaskID, &routingStatus, &routingFailure, &responseMode,
 			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &variantGroupID, &variantVersion, &variantAction,
@@ -633,6 +634,7 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, before, limit+1)
 			return app.MessagePage{}, fmt.Errorf("scan conversation message: %w", err)
 		}
 		message := messageDomain(row)
+		message.MessageKind = conversation.MessageKind(messageKind)
 		message.DeliveryStatus = conversation.DeliveryStatus(deliveryStatus)
 		message.ClientMessageID = clientID
 		message.DuplicateOfMessageID = duplicateID
@@ -684,7 +686,7 @@ func (s *Store) ListProjectConversationMessages(ctx context.Context, actorID, pr
 			return app.MessagePage{}, domain.InvalidArgument("cursor", "message cursor is invalid")
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,m.content,
+	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
 m.created_at,m.model_id,m.source_kind,
 m.source_exchange_id,m.requested_conversation_id,m.sequence,
@@ -745,10 +747,11 @@ ORDER BY m.sequence DESC LIMIT $5`, projectID, actorID, conversationID, before, 
 		var outputStatus string
 		var outputRevision, outputEvent pgtype.Int8
 		var variantGroupID, variantAction string
+		var messageKind string
 		var variantVersion int64
 		var internalToolName, internalTaskStatus, internalStepStatus string
 		var internalDispatched, internalUnknown bool
-		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &row.Content, &row.TaskID,
+		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &messageKind, &row.Content, &row.TaskID,
 			&row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
 			&row.Sequence, &row.DeliveryStatus, &row.ActorID, &clientID, &duplicateID, &relatedTaskID, &routingStatus, &routingFailure, &responseMode,
 			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &variantGroupID, &variantVersion, &variantAction,
@@ -757,6 +760,7 @@ ORDER BY m.sequence DESC LIMIT $5`, projectID, actorID, conversationID, before, 
 			return app.MessagePage{}, fmt.Errorf("scan project conversation message: %w", err)
 		}
 		message := messageDomain(row)
+		message.MessageKind = conversation.MessageKind(messageKind)
 		message.DeliveryStatus = conversation.DeliveryStatus(row.DeliveryStatus)
 		message.ClientMessageID = clientID
 		message.DuplicateOfMessageID = duplicateID
@@ -1595,7 +1599,7 @@ func insertMessage(ctx context.Context, tx pgx.Tx, value conversation.Message) e
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO conversation_messages
 (id, conversation_id, owner_id, role, content, task_id, model_id, source_kind, source_exchange_id, requested_conversation_id,
- sequence, delivery_status, actor_id, variant_group_id, variant_version, variant_action, variant_operation_id)
+ sequence, delivery_status, actor_id, variant_group_id, variant_version, variant_action, variant_operation_id, message_kind)
 VALUES ($1,$2,$3,$4,$5,$6,COALESCE(NULLIF($7, ''), (SELECT model_id FROM tasks WHERE id=$6), ''),$8,$9,$10,$11,
 COALESCE(NULLIF($12,''),'applied'),COALESCE(NULLIF($13,''),(SELECT initiator_id FROM tasks WHERE id=$6),$3),
 COALESCE(NULLIF($14,''),
@@ -1611,10 +1615,10 @@ COALESCE(NULLIF($16,''),
  CASE WHEN $4='user' THEN 'original' ELSE NULL END,
  (SELECT COALESCE(input.variant_action,'original') FROM conversation_messages input WHERE input.task_id=$6 AND input.role='user' ORDER BY input.sequence LIMIT 1)),
 COALESCE(NULLIF($17,''),
- (SELECT operation_id FROM conversation_message_variants WHERE task_id=$6 AND state IN ('accepted','running','unknown') ORDER BY variant_version DESC LIMIT 1)))`,
+ (SELECT operation_id FROM conversation_message_variants WHERE task_id=$6 AND state IN ('accepted','running','unknown') ORDER BY variant_version DESC LIMIT 1)),NULLIF($18,''))`,
 		value.ID, value.ConversationID, value.OwnerID, string(value.Role), value.Content, nullableText(value.TaskID), value.ModelID,
 		stringOrDefault(value.SourceKind, "task"), value.SourceExchangeID, value.RequestedConversationID, sequence, string(value.DeliveryStatus), value.ActorID,
-		value.VariantGroupID, value.VariantVersion, value.VariantAction, value.VariantOperationID)
+		value.VariantGroupID, value.VariantVersion, value.VariantAction, value.VariantOperationID, string(value.MessageKind))
 	if err != nil {
 		return fmt.Errorf("insert conversation message: %w", err)
 	}

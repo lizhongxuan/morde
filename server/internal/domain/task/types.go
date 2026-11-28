@@ -307,6 +307,7 @@ type ConversationContextMessage struct {
 	ID            string
 	Sequence      int64
 	Role          string
+	MessageKind   string `json:"message_kind,omitempty"`
 	Content       string
 	Truncated     bool
 	TaskID        string                          `json:"-"`

@@ -266,8 +266,9 @@ export const portalApi = {
     if (clientMessageID && (!serviceInstanceID || !actorID)) throw new Error('服务或账号身份尚未确认。');
     return unwrapApiResponse(await api.GET('/api/conversations/{id}/messages', {
       params: { path: { id }, query: { limit: 100, ...(cursor ? { cursor } : {}), ...(clientMessageID ? { client_message_id: clientMessageID } : {}) },
-        ...(serviceInstanceID || actorID ? { header: { ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}),
-          ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}) } } : {}) },
+        header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan',
+          ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}),
+          ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}) } },
     }));
   },
   observeTaskReplyInPC: async (taskID: string, messageID: string, taskRevision: number) => {
@@ -284,7 +285,7 @@ export const portalApi = {
     }));
   },
   conversationPreview: async (id: string) => unwrapApiResponse(await api.GET('/api/conversations/{id}/messages', {
-    params: { path: { id }, query: { limit: 5 } },
+    params: { path: { id }, query: { limit: 5 }, header: { 'X-Morde-Conversation-Message-Kinds': 'task_start_plan' } },
   })),
   conversationTasks: async (id: string, options: { view?: 'active' | 'recent' } = {}): Promise<components['schemas']['ConversationActiveTaskPage']> => {
     const items: components['schemas']['ConversationActiveTask'][] = [];

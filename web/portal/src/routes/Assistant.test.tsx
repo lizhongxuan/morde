@@ -6358,6 +6358,58 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('status', { name: '任务状态：已中断' })).not.toBeInTheDocument();
   });
 
+  it('displays a task-start plan without hiding the task attention status', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const plan = { ...reply, id: 'm7654337', sequence: 2, content: '我先拆解一下任务步骤。', task_id: task.id,
+      delivery_status: 'applied' as const, message_kind: 'task_start_plan',
+      sources: [{ user_message_id: source.id, task_id: task.id, task_revision: 1, event_sequence: 9, content: '我先拆解一下任务步骤。' }] } as ConversationMessage;
+    const attentionTask = {
+      ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'dsh_recovery_unresolved',
+      finished_at: null, event_sequence: 9, result_message_published: true,
+      assistant_message: { ...reply, id: 'm7654338', task_id: task.id, task_revision: 1,
+        result_event_sequence: 9, status: 'completed' as const },
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 9 },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source, plan], tasks: [attentionTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(attentionTask);
+    renderPage();
+
+    expect(await screen.findByText('我先拆解一下任务步骤。')).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: '任务状态：结果待核对' })).toBeInTheDocument();
+    expect(screen.getByRole('article', { name: 'Morde 的回复' })).toHaveTextContent('我先拆解一下任务步骤。');
+  });
+
+  it('keeps refreshing past the old retry horizon until a terminal reply arrives', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const plan = { ...reply, id: 'm7654339', sequence: 2, content: '先整理执行计划。', task_id: task.id,
+      delivery_status: 'applied' as const, message_kind: 'task_start_plan' } as ConversationMessage;
+    const terminalTask = { ...task, status: 'failed' as const, result: null, waiting_reason: 'model_call_failed',
+      finished_at: timestamp, event_sequence: 9, assistant_message: null,
+      result_message_pending: false, result_message_published: false } as unknown as Task;
+    const terminalReply: ConversationMessage = { ...reply, id: 'm7654340', sequence: 3,
+      content: '任务失败原因已整理并送达。', task_id: task.id, delivery_status: 'applied' };
+    mockCommon({ conversations: [conversation], messages: [source, plan] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(terminalTask);
+    let messageFetches = 0;
+    vi.spyOn(portalApi, 'conversationMessages').mockImplementation(async () => {
+      messageFetches++;
+      return { items: messageFetches >= 10 ? [source, plan, terminalReply] : [source, plan], next_cursor: null };
+    });
+    const { client } = renderPage();
+
+    expect(await screen.findByText('先整理执行计划。')).toBeInTheDocument();
+    const originalSetTimeout = window.setTimeout.bind(window);
+    const refreshDelays = new Set([1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 60_000]);
+    vi.spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) =>
+      originalSetTimeout(handler, typeof delay === 'number' && refreshDelays.has(delay) ? 1 : delay, ...args) as unknown as ReturnType<typeof window.setTimeout>);
+    await act(async () => {
+      client.setQueryData(['task', task.id], { ...terminalTask, event_sequence: 10 });
+    });
+
+    await waitFor(() => expect(messageFetches).toBeGreaterThanOrEqual(10), { timeout: 3_000 });
+    expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 3_000 })).toBeInTheDocument();
+  });
+
   it('shows the acknowledgement only when the current user’s message is explicitly acknowledged by the server', async () => {
     const acknowledged = { ...message, actor_id: authUser.id, agent_acknowledged: true } as ConversationMessage;
     const fastAnswer = { ...reply, id: 'm7654322', sequence: 3, role: 'user' as const, content: '快答',

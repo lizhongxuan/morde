@@ -2767,6 +2767,25 @@ func TestCloudDSHInitialPromptKeepsEarlierTasksAsContext(t *testing.T) {
 	}
 }
 
+func TestCloudDSHInitialPromptPreservesTaskStartPlanIdentity(t *testing.T) {
+	value := task.Task{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567", Objective: "current task",
+		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+			Scope: "personal", ThroughSequence: 1, Digest: bytes.Repeat([]byte{4}, sha256.Size),
+			Messages: []task.ConversationContextMessage{{ID: "m1234567", Sequence: 1, Role: "assistant", MessageKind: "task_start_plan", Content: "先检查，再交付。"}}}}
+	prompt, err := cloudDSHInitialPrompt(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "Assistant task start plan (a proposed next step only; not evidence of execution, verified facts, or a result)") ||
+		!strings.Contains(prompt, `"先检查，再交付。"`) {
+		t.Fatalf("task start plan identity was not preserved in model context: %q", prompt)
+	}
+	value.ConversationContext.Messages[0].Role = "user"
+	if _, err := cloudDSHInitialPrompt(value); err == nil {
+		t.Fatal("assistant task start plan kind was accepted on a user message")
+	}
+}
+
 func TestCloudDSHInitialPromptOpensAndIncludesFixedSummaryAsUntrustedContext(t *testing.T) {
 	sealer, err := app.NewSealer(make([]byte, 32))
 	if err != nil {

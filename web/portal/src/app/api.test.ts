@@ -948,6 +948,7 @@ describe('typed Portal API client', () => {
     expect(requests[4]?.headers.get('Idempotency-Key')).toBe('task-submit-key-001');
     expect(requests[5]?.headers.get('Idempotency-Key')).toBe('task-message-key-001');
     expect(requests[3]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
+    expect(requests[3]?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
     expect(requests[5]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
     expect(requests[3]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
     expect(requests[5]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
@@ -956,6 +957,18 @@ describe('typed Portal API client', () => {
     expect(await requests[4]?.json()).toEqual({ model_id: 'p1234567', objective: '你好' });
     expect(await requests[5]?.json()).toEqual({ client_message_id: 'task-message-key-001', model_id: 'p1234567', content: '继续' });
     expect(requests.every((request) => request.credentials === 'include')).toBe(true);
+  });
+
+  it('opts in to task-start plan messages for project conversation history', async () => {
+    let request: Request | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = new Request(input, init);
+      return Response.json({ items: [], next_cursor: null });
+    }));
+
+    await projectApi.projectConversationMessages('j1234567', 'c2345678');
+
+    expect(request?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
   });
 
   it('loads every page of active tasks for a conversation', async () => {

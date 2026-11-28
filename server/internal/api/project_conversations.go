@@ -184,8 +184,9 @@ func RegisterProjectConversationRoutes(group *gin.RouterGroup, service projectCo
 			writeError(c, err)
 			return
 		}
-		items := make([]projectConversationMessageResponse, 0, len(result.Items))
-		for _, value := range result.Items {
+		visible := visibleConversationMessagesForClient(result.Items, supportsTaskStartPlanMessages(c))
+		items := make([]projectConversationMessageResponse, 0, len(visible))
+		for _, value := range visible {
 			item, err := toProjectConversationMessageResponse(value)
 			if err != nil {
 				writeError(c, err)

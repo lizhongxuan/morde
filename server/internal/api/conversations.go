@@ -71,6 +71,7 @@ type messageResponse struct {
 	ActorID                   string                            `json:"actor_id,omitempty"`
 	Sequence                  int64                             `json:"sequence"`
 	Role                      conversation.Role                 `json:"role"`
+	MessageKind               conversation.MessageKind          `json:"message_kind,omitempty"`
 	Content                   string                            `json:"content"`
 	TaskID                    string                            `json:"task_id,omitempty"`
 	DuplicateOfMessageID      string                            `json:"duplicate_of_message_id,omitempty"`
@@ -122,6 +123,32 @@ type conversationMessageResponseEnvelope struct {
 type acceptedConversationMessageResponse struct {
 	Message  messageResponse `json:"message"`
 	Replayed bool            `json:"replayed"`
+}
+
+const conversationMessageKindsHeader = "X-Morde-Conversation-Message-Kinds"
+
+func supportsTaskStartPlanMessages(c *gin.Context) bool {
+	for _, header := range c.Request.Header.Values(conversationMessageKindsHeader) {
+		for _, value := range strings.Split(header, ",") {
+			if strings.TrimSpace(value) == string(conversation.MessageKindTaskStartPlan) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func visibleConversationMessagesForClient(items []conversation.Message, supportsPlan bool) []conversation.Message {
+	if supportsPlan {
+		return items
+	}
+	visible := make([]conversation.Message, 0, len(items))
+	for _, item := range items {
+		if item.MessageKind != conversation.MessageKindTaskStartPlan {
+			visible = append(visible, item)
+		}
+	}
+	return visible
 }
 
 func requiredMessageServiceInstance(c *gin.Context) (string, bool) {
@@ -463,8 +490,9 @@ func (h *api) listConversationMessages(service ConversationService) gin.HandlerF
 			writeError(c, err)
 			return
 		}
-		response := messagePageResponse{Items: make([]messageResponse, 0, len(result.Items)), NextCursor: cursorPointer(result.NextCursor)}
-		for _, item := range result.Items {
+		items := visibleConversationMessagesForClient(result.Items, supportsTaskStartPlanMessages(c))
+		response := messagePageResponse{Items: make([]messageResponse, 0, len(items)), NextCursor: cursorPointer(result.NextCursor)}
+		for _, item := range items {
 			view, err := toMessageResponse(item)
 			if err != nil {
 				writeError(c, err)
@@ -705,7 +733,9 @@ func toScopedMessageResponse(value conversation.Message, projectScope bool) (mes
 		(value.DuplicateOfMessageID != "" && (!domain.ValidMessageID(value.DuplicateOfMessageID) || value.DuplicateOfMessageID == value.ID ||
 			value.Role != conversation.RoleUser || value.TaskID != "")) ||
 		(value.RelatedTaskID != "" && (value.DuplicateOfMessageID == "" || !domain.ValidTaskID(value.RelatedTaskID))) ||
-		(value.Role != conversation.RoleUser && value.Role != conversation.RoleAssistant) || value.Sequence < 1 || value.CreatedAt.IsZero() ||
+		(value.Role != conversation.RoleUser && value.Role != conversation.RoleAssistant) ||
+		(value.MessageKind != "" && (value.MessageKind != conversation.MessageKindTaskStartPlan || value.Role != conversation.RoleAssistant || value.TaskID == "")) ||
+		value.Sequence < 1 || value.CreatedAt.IsZero() ||
 		!deliveryStatus.Valid() || (value.RoutingStatus != "" && !value.RoutingStatus.Valid()) ||
 		(value.AgentAcknowledged && value.Role != conversation.RoleUser) ||
 		(value.RoutingFailureReason != "" && !value.RoutingFailureReason.Valid()) {
@@ -746,7 +776,7 @@ func toScopedMessageResponse(value conversation.Message, projectScope bool) (mes
 	}
 	return messageResponse{
 		ID: value.ID, ConversationID: value.ConversationID, ActorID: value.ActorID,
-		Sequence: value.Sequence, Role: value.Role, Content: value.Content,
+		Sequence: value.Sequence, Role: value.Role, MessageKind: value.MessageKind, Content: value.Content,
 		TaskID: value.TaskID, DuplicateOfMessageID: value.DuplicateOfMessageID, RelatedTaskID: value.RelatedTaskID,
 		AttachmentIDs:   append([]string(nil), value.AttachmentIDs...),
 		ClientMessageID: value.ClientMessageID, ResponseMode: value.ResponseMode,

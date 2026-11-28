@@ -9550,6 +9550,11 @@ export interface components {
             sequence: number;
             /** @enum {string} */
             role: "user" | "assistant";
+            /**
+             * @description Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. The plan is not a final result or evidence of execution.
+             * @enum {string}
+             */
+            message_kind?: "task_start_plan";
             content: string;
             task_id?: components["schemas"]["TaskId"];
             /** @description Authorized original user message for a repeated request; the current message remains a separate timeline entry. */
@@ -11919,6 +11924,8 @@ export interface components {
         MessageActor: components["schemas"]["UserId"];
         /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
         OptionalMessageActor: components["schemas"]["UserId"];
+        /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+        ConversationMessageKinds: string;
         PageLimit: number;
         /** @description Opaque cursor from the previous page. */
         PageCursor: string;
@@ -16644,6 +16651,8 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
+                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {
                 id: components["parameters"]["ProjectId"];
@@ -18231,6 +18240,8 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
+                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {
                 id: components["schemas"]["ConversationId"];

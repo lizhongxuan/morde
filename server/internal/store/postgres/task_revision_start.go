@@ -8,7 +8,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/task"
 )
 
@@ -65,7 +67,55 @@ VALUES ($1,$2,$3,'progress','succeeded',$4,$5)`, stepID, taskID, previous+1, tit
 		taskID, current, stepID, eventSequence, acknowledgementMessageID); err != nil {
 		return fmt.Errorf("record task revision start: %w", err)
 	}
+	if current == 0 {
+		if err := insertTaskStartPlanMessageInTx(ctx, tx, taskID, acknowledgementMessageID); err != nil {
+			return err
+		}
+	}
 	return acknowledgeStartedTaskMessagesInTx(ctx, tx, taskID, current)
+}
+
+func insertTaskStartPlanMessageInTx(ctx context.Context, tx pgx.Tx, taskID, sourceMessageID string) error {
+	if !domain.ValidTaskID(taskID) || !domain.ValidMessageID(sourceMessageID) {
+		return nil
+	}
+	var plan, conversationID, ownerID, actorID, clientMessageID string
+	err := tx.QueryRow(ctx, `SELECT call.decision->>'AcceptancePlan',source.conversation_id,source.owner_id,
+source.actor_id,route.client_message_id
+FROM conversation_route_model_calls call
+JOIN conversation_message_routes route ON route.message_id=call.message_id AND route.actor_id=call.actor_id
+JOIN conversation_messages source ON source.id=route.message_id AND source.owner_id=route.owner_id
+ AND source.conversation_id=route.conversation_id AND source.actor_id=route.actor_id AND source.role='user'
+JOIN tasks t ON t.id=$1 AND t.owner_id=source.owner_id AND t.conversation_id=source.conversation_id
+ AND t.initiator_id=source.actor_id AND source.task_id=t.id
+WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='normal' AND call.attempt=route.route_attempt
+ AND call.state='settled' AND call.decision->>'Action'='new' AND route.state='routed'
+ AND COALESCE(call.decision->>'AcceptancePlan','')<>''`, taskID, sourceMessageID).
+		Scan(&plan, &conversationID, &ownerID, &actorID, &clientMessageID)
+	if err == pgx.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read accepted Task start plan: %w", err)
+	}
+	if !app.ValidConversationRouteAcceptancePlan(plan) {
+		return nil
+	}
+	messageID, err := domain.NewMessageID()
+	if err != nil {
+		return fmt.Errorf("create Task start plan message identity: %w", err)
+	}
+	if err := insertMessage(ctx, tx, conversation.Message{ID: messageID, ConversationID: conversationID,
+		OwnerID: ownerID, ActorID: actorID, Role: conversation.RoleAssistant,
+		MessageKind: conversation.MessageKindTaskStartPlan, Content: plan, TaskID: taskID,
+		SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied}); err != nil {
+		return fmt.Errorf("insert Task start plan message: %w", err)
+	}
+	if err := recordAccountObjectChanges(ctx, tx, accountObjectChange{OwnerID: ownerID,
+		ObjectType: "message", ObjectID: messageID, Operation: "upsert", MutationID: clientMessageID}); err != nil {
+		return fmt.Errorf("record Task start plan message change: %w", err)
+	}
+	return nil
 }
 
 func taskAcknowledgementMessageInTx(ctx context.Context, tx pgx.Tx, taskID string) (string, error) {

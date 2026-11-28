@@ -37,6 +37,69 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertEqual(message.agent_acknowledged, true)
     }
 
+    func testTaskStartPlanDecodesAndSurvivesProjectProjection() throws {
+        let personalData = Data(#"{"id":"m1234567","conversation_id":"c1234567","sequence":4,"task_id":"q1234567","role":"assistant","content":"我会先检查项目结构。","message_kind":"task_start_plan","status":"completed"}"#.utf8)
+        let projectData = Data(#"{"id":"m1234568","conversation_id":"c1234567","sequence":5,"task_id":"q1234567","role":"assistant","content":"我会先检查项目结构。","message_kind":"task_start_plan","created_at":"2026-11-28T10:00:00Z","owner_id":"owner-1","actor_id":"agent-1","output_status":"completed"}"#.utf8)
+
+        let personal = try JSONDecoder().decode(MordeClientMessage.self, from: personalData)
+        let project = try JSONDecoder().decode(MordeProjectConversationMessage.self, from: projectData)
+        let projected = project.clientMessage
+
+        XCTAssertEqual(personal.message_kind, "task_start_plan")
+        XCTAssertTrue(personal.isTaskStartPlan)
+        XCTAssertFalse(personal.isTerminalAssistantAnswer)
+        XCTAssertEqual(projected.message_kind, "task_start_plan")
+        XCTAssertTrue(projected.isTaskStartPlan)
+        XCTAssertFalse(projected.isTerminalAssistantAnswer)
+        XCTAssertEqual(projected.content, "我会先检查项目结构。")
+        XCTAssertNil(try JSONDecoder().decode(MordeClientMessage.self,
+            from: Data(#"{"id":"m1234569","role":"assistant","content":"legacy"}"#.utf8)).message_kind)
+    }
+
+    func testTaskStartPlanStaysVisibleAndDoesNotCompleteOrHideTask() {
+        let plan = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", sequence: 4,
+            task_id: "q1234567", message_kind: "task_start_plan", role: "assistant",
+            content: "我会先检查项目结构。", status: "completed", task_revision: 2,
+            result_event_sequence: 7)
+        let matchingSource = MordeClientMessageSource(user_message_id: "m7654321", task_id: "q1234567",
+            task_revision: 2, event_sequence: 7, content: plan.content)
+        let publishedResult = MordeClientMessage(id: "m1234568", conversation_id: "c1234567",
+            task_id: "q1234567", role: "assistant", content: "最终结果", status: "completed",
+            sources: [matchingSource])
+        let streamingPlan = MordeClientMessage(id: "m1234569", conversation_id: "c1234567",
+            task_id: "q1234567", message_kind: "task_start_plan", role: "assistant",
+            content: "仍在生成的计划", status: "streaming")
+
+        XCTAssertFalse(MordeConversationVariantPresentation.allows(.regenerateText, for: plan))
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldIncludeSnapshot(
+            resultMessagePending: false, resultMessagePublished: false, status: plan.displayStatus,
+            messageKind: plan.message_kind))
+        XCTAssertTrue(MordeTaskSnapshotMessageMerge.shouldShowTaskResult(
+            resultMessagePending: false, resultMessagePublished: true, messageKind: plan.message_kind))
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.sourceCoversSnapshot(
+            matchingSource, snapshot: plan, taskID: "q1234567"))
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldDiscardPublishedSynthetic(plan,
+            taskID: "q1234567", currentRevision: 2, published: true))
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.deduplicatingPublished([plan, publishedResult]).map(\.id),
+                       [plan.id, publishedResult.id])
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([], snapshot: plan,
+            taskID: "q1234567", conversationID: "c1234567"), [])
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([plan], snapshot: publishedResult,
+            taskID: "q1234567", conversationID: "c1234567").map(\.id), [plan.id, publishedResult.id])
+        let sameIDSnapshot = MordeClientMessage(id: plan.id, conversation_id: "c1234567",
+            task_id: "q1234567", role: "assistant", content: "result snapshot", status: "completed")
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([plan], snapshot: sameIDSnapshot,
+            taskID: "q1234567", conversationID: "c1234567"), [plan])
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.reconcilingStreamingSnapshot(streamingPlan,
+            taskStatus: "completed"), streamingPlan)
+        XCTAssertEqual(MordeAgentMessageStatusPresentation.processingMessageIDs(messages: [plan,
+            MordeClientMessage(id: "m7654321", sequence: 3, task_id: "q1234567", role: "user",
+                content: "执行请求", routing_status: "routed")], tasks: [
+                    MordeAgentMessageProcessingTaskState(taskID: "q1234567", status: "running",
+                        currentRevision: 2, desiredRevision: 2, currentRevisionStarted: true)
+                ]), Set(["m7654321"]))
+    }
+
     func testMessageReceiptMustMatchOriginalIdentityAndContent() {
         let receipt = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", role: "user",
             content: "继续处理", client_message_id: "client-message-1")

@@ -21,7 +21,7 @@ interface SpeechRecognitionLike {
 }
 
 type SpeechRecognitionConstructor = (new () => SpeechRecognitionLike) & {
-  install?: (options: { langs: string[]; processLocally: true }) => Promise<boolean>;
+  install?: (options: { langs: string[]; processLocally: true; quality: 'dictation' }) => Promise<boolean>;
 };
 
 type VoiceWaveformBridge = {
@@ -71,7 +71,7 @@ function installLocalSpeechLanguagePack(Constructor: SpeechRecognitionConstructo
   try {
     // Call in the button's click stack because browsers require transient user
     // activation before they can download an on-device language pack.
-    return Constructor.install({ langs: [language], processLocally: true });
+    return Constructor.install({ langs: [language], processLocally: true, quality: 'dictation' });
   } catch {
     return null;
   }
@@ -107,7 +107,7 @@ function speechErrorMessage(error: string | undefined): string {
     case 'no-speech':
       return '没有听到语音，请重试。';
     case 'network':
-      return '浏览器语音识别暂不可用，请稍后重试。';
+      return '';
     case 'aborted':
       return '';
     default:
@@ -140,8 +140,8 @@ function disposeWaveformCapture(capture: WaveformCapture | null): void {
 /**
  * Browser-native speech-to-text control. Morde does not read or upload raw
  * samples for the visual meter; Web Audio derives only a live level. Speech
- * recognition is delegated to the browser implementation, whose processing
- * location depends on the browser and its settings.
+ * recognition prefers an installed local dictation model and falls back to
+ * the browser service only when local processing is unavailable.
  */
 export function AssistantVoiceInput({ onTranscript, disabled = false, language = 'zh-CN', compact = false }: AssistantVoiceInputProps) {
   const disclosureID = useId();

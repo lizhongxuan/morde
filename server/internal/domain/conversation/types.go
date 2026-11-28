@@ -13,6 +13,12 @@ const (
 	RoleAssistant Role = "assistant"
 )
 
+type MessageKind string
+
+const (
+	MessageKindTaskStartPlan MessageKind = "task_start_plan"
+)
+
 type DeliveryStatus string
 
 const (
@@ -102,6 +108,7 @@ type Message struct {
 	OwnerID                   string
 	ActorID                   string
 	Role                      Role
+	MessageKind               MessageKind
 	Content                   string
 	TaskID                    string
 	DuplicateOfMessageID      string

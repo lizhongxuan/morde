@@ -503,7 +503,7 @@ func taskConversationContextWithoutSummarySources(messages []task.ConversationCo
 }
 
 func readTaskConversationContextMessages(ctx context.Context, tx pgx.Tx, ownerID, conversationID string, through int64, messageIDs []string, completedOnly bool) ([]task.ConversationContextMessage, error) {
-	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,m.content,COALESCE(m.task_id,''),
+	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,COALESCE(m.message_kind,''),m.content,COALESCE(m.task_id,''),
 COALESCE(m.output_task_revision,0),COALESCE(m.output_result_event_sequence,0),
 COALESCE((SELECT jsonb_agg(jsonb_build_object('task_id',source.task_id,'task_revision',source.task_revision,
   'event_sequence',source.event_sequence) ORDER BY source.source_order)::text
@@ -561,14 +561,15 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConver
 	for rows.Next() {
 		var message task.ConversationContextMessage
 		var taskResultsJSON string
-		if err := rows.Scan(&message.ID, &message.Sequence, &message.Role, &message.Content, &message.TaskID,
+		if err := rows.Scan(&message.ID, &message.Sequence, &message.Role, &message.MessageKind, &message.Content, &message.TaskID,
 			&message.TaskRevision, &message.EventSequence, &taskResultsJSON); err != nil {
 			return nil, fmt.Errorf("scan authorized conversation history: %w", err)
 		}
 		if err := json.Unmarshal([]byte(taskResultsJSON), &message.TaskResults); err != nil {
 			return nil, taskContextSnapshotError("conversation history result provenance is invalid")
 		}
-		if message.ID == "" || message.Sequence < 1 || (message.Role != "user" && message.Role != "assistant") || !utf8.ValidString(message.Content) {
+		if message.ID == "" || message.Sequence < 1 || (message.Role != "user" && message.Role != "assistant") ||
+			(message.MessageKind != "" && (message.MessageKind != "task_start_plan" || message.Role != "assistant")) || !utf8.ValidString(message.Content) {
 			return nil, taskContextSnapshotError("conversation history contains an invalid message")
 		}
 		messages = append(messages, message)

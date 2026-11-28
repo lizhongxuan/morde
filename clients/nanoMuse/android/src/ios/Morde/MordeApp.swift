@@ -5065,47 +5065,6 @@ struct MordeProjectConversation: Decodable, Identifiable {
     let created_at: String
     let updated_at: String
 }
-private struct MordeProjectConversationMessage: Decodable, Identifiable {
-    let id: String
-    let conversation_id: String
-    let sequence: Int64?
-    let role: String
-    let content: String
-    let task_id: String?
-    let message_kind: String?
-    let delivery_status: String?
-    let created_at: String
-    let owner_id: String
-    let actor_id: String
-    let client_message_id: String?
-    let routing_status: String?
-    let routing_failure_reason: String?
-    let duplicate_of_message_id: String?
-    let related_task_id: String?
-    let attachment_ids: [String]?
-    let output_status: String?
-    let output_task_revision: Int64?
-    let output_result_event_sequence: Int64?
-    let local_send_status: String?
-    let sources: [MordeClientMessageSource]?
-    let variant_group_id: String?
-    let variant_version: Int64?
-    let variant_action: String?
-    let agent_acknowledged: Bool?
-
-    var clientMessage: MordeClientMessage {
-        MordeClientMessage(id: id, conversation_id: conversation_id, sequence: sequence, task_id: task_id,
-            message_kind: message_kind,
-            role: role, content: content, attachment_ids: attachment_ids, delivery_status: delivery_status,
-            created_at: created_at, client_message_id: client_message_id, routing_status: routing_status,
-            routing_failure_reason: routing_failure_reason, duplicate_of_message_id: duplicate_of_message_id,
-            related_task_id: related_task_id, local_send_status: local_send_status,
-            owner_id: owner_id, actor_id: actor_id, sources: sources, output_status: output_status,
-            output_task_revision: output_task_revision, output_result_event_sequence: output_result_event_sequence,
-            variant_group_id: variant_group_id, variant_version: variant_version, variant_action: variant_action,
-            agent_acknowledged: agent_acknowledged)
-    }
-}
 private struct MordeProjectConversationTask: Decodable {
     let task: MordeTask
     let project_id: String
@@ -7610,7 +7569,8 @@ private struct MordeIndependentSendTarget {
         }
         guard MordeTaskSnapshotMessageMerge.shouldIncludeSnapshot(resultMessagePending: task.result_message_pending,
                                                                   resultMessagePublished: task.result_message_published,
-                                                                  status: assistantSnapshot?.displayStatus) else {
+                                                                  status: assistantSnapshot?.displayStatus,
+                                                                  messageKind: assistantSnapshot?.message_kind) else {
             return retained
         }
         return MordeTaskSnapshotMessageMerge.merge(retained, snapshot: assistantSnapshot,
@@ -7971,6 +7931,7 @@ private struct MordeIndependentSendTarget {
             let original = originals[message.id]
             return MordeProjectConversationMessage(id: message.id, conversation_id: conversationID,
                 sequence: message.sequence, role: message.role, content: message.content, task_id: message.task_id,
+                message_kind: message.message_kind,
                 delivery_status: message.delivery_status, created_at: message.created_at ?? "",
                 owner_id: original?.owner_id ?? ownerID, actor_id: original?.actor_id ?? message.actor_id ?? "",
                 client_message_id: message.client_message_id, routing_status: message.routing_status,
@@ -7989,7 +7950,8 @@ private struct MordeIndependentSendTarget {
                 $0.conversationID == conversationID && !receivedIDs.contains($0.id)
         }.map {
             MordeProjectConversationMessage(id: $0.id, conversation_id: conversationID, sequence: nil,
-                role: "user", content: $0.content, task_id: nil, delivery_status: nil, created_at: $0.createdAt,
+                role: "user", content: $0.content, task_id: nil, message_kind: nil,
+                delivery_status: nil, created_at: $0.createdAt,
                 owner_id: ownerID, actor_id: scope.accountID, client_message_id: $0.id,
                 routing_status: nil, routing_failure_reason: nil,
                 duplicate_of_message_id: nil, related_task_id: nil,
@@ -9000,8 +8962,9 @@ private struct MordeIndependentSendTarget {
             if queued.serverMessageID == nil &&
                 (queued.state == .unknown || queued.state == .sending || queued.submissionUncertain == true) {
                 let page: MordePage<MordeClientMessage> = try await call("\(base)?client_message_id=\(id)",
-                    headers: ["X-Morde-Service-Instance-ID": scope.serviceInstanceID,
-                              "X-Morde-Actor-ID": scope.accountID])
+                    headers: conversationMessageKindCapabilityHeaders.merging([
+                              "X-Morde-Service-Instance-ID": scope.serviceInstanceID,
+                              "X-Morde-Actor-ID": scope.accountID]) { _, new in new })
                 guard page.items.count <= 1, page.next_cursor == nil else { throw URLError(.cannotParseResponse) }
                 received = page.items.first
             }
@@ -9064,7 +9027,8 @@ private struct MordeIndependentSendTarget {
                    let ownerID = received.owner_id, let actorID = received.actor_id {
                     let projectMessage = MordeProjectConversationMessage(id: received.id,
                         conversation_id: queued.conversationID, sequence: received.sequence, role: received.role,
-                        content: received.content, task_id: received.task_id, delivery_status: received.delivery_status,
+                        content: received.content, task_id: received.task_id, message_kind: received.message_kind,
+                        delivery_status: received.delivery_status,
                         created_at: received.created_at ?? queued.createdAt, owner_id: ownerID, actor_id: actorID,
                         client_message_id: received.client_message_id, routing_status: received.routing_status,
                         routing_failure_reason: received.routing_failure_reason,
@@ -9162,8 +9126,9 @@ private struct MordeIndependentSendTarget {
                 }
                 let page: MordePage<MordeClientMessage> = try await call(
                     "\(base)?client_message_id=\(id)",
-                    headers: ["X-Morde-Service-Instance-ID": scope.serviceInstanceID,
-                              "X-Morde-Actor-ID": scope.accountID])
+                    headers: conversationMessageKindCapabilityHeaders.merging([
+                              "X-Morde-Service-Instance-ID": scope.serviceInstanceID,
+                              "X-Morde-Actor-ID": scope.accountID]) { _, new in new })
                 guard page.items.count == 1, page.next_cursor == nil,
                       let confirmed = page.items.first,
                       MordeConversationMessageReceiptPolicy.matches(confirmed, clientMessageID: id,
@@ -10498,11 +10463,12 @@ private struct MordeIndependentSendTarget {
 
     private func portalCall<T: Decodable>(_ path: String, method: String = "GET",
                                           body: [String: Any]? = nil, key: String? = nil,
-                                          expectedScope: MordeClientDataScope? = nil) async throws -> T {
+                                          expectedScope: MordeClientDataScope? = nil,
+                                          headers: [String: String] = [:]) async throws -> T {
         let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
         let data = try await portalData(path, method: method, body: bytes,
                                         contentType: bytes == nil ? nil : "application/json", key: key,
-                                        expectedScope: expectedScope)
+                                        expectedScope: expectedScope, headers: headers)
         return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
@@ -10625,7 +10591,8 @@ private struct MordeIndependentSendTarget {
     }
 
     private func projectPages<Item: Decodable>(_ path: String, scope: MordeClientDataScope,
-                                               queryItems: [URLQueryItem] = []) async throws -> [Item] {
+                                               queryItems: [URLQueryItem] = [],
+                                               headers: [String: String] = [:]) async throws -> [Item] {
         var cursor: String?
         var seenCursors = Set<String>()
         var items: [Item] = []
@@ -10634,7 +10601,7 @@ private struct MordeIndependentSendTarget {
                   let pagePath = projectPagePath(path, cursor: cursor, queryItems: queryItems) else {
                 throw CancellationError()
             }
-            let page: MordePage<Item> = try await portalCall(pagePath, expectedScope: scope)
+            let page: MordePage<Item> = try await portalCall(pagePath, expectedScope: scope, headers: headers)
             guard scope == currentDataScope else { throw CancellationError() }
             items.append(contentsOf: page.items)
             guard let next = page.next_cursor else { return items }
@@ -11012,7 +10979,8 @@ private struct MordeIndependentSendTarget {
         if !projectConversationMessagesState.isLoaded { projectConversationMessagesState = .loading }
         do {
             let values: [MordeProjectConversationMessage] = try await projectPages(
-                "/api/projects/\(projectID)/conversations/\(conversationID)/messages", scope: scope)
+                "/api/projects/\(projectID)/conversations/\(conversationID)/messages", scope: scope,
+                headers: conversationMessageKindCapabilityHeaders)
             guard generation == projectConversationMessagesGeneration,
                   selectedProjectID == projectID, selectedProjectConversationID == conversationID,
                   scope == currentDataScope else { return }
@@ -11069,7 +11037,8 @@ private struct MordeIndependentSendTarget {
                     currentRevision: task.current_revision, published: task.result_message_published)
             }
             if MordeTaskSnapshotMessageMerge.shouldIncludeSnapshot(resultMessagePending: task.result_message_pending,
-                resultMessagePublished: task.result_message_published, status: assistantSnapshot?.displayStatus) {
+                resultMessagePublished: task.result_message_published, status: assistantSnapshot?.displayStatus,
+                messageKind: assistantSnapshot?.message_kind) {
                 snapshots = MordeTaskSnapshotMessageMerge.merge(snapshots, snapshot: assistantSnapshot,
                     taskID: task.id, conversationID: conversationID)
             }
@@ -13309,7 +13278,7 @@ private struct MordeIndependentSendTarget {
         var loadingResource: MordeResource = .messages
         do {
             guard let path = conversationMessagesPath(id: id) else { throw URLError(.badURL) }
-            let page: MordePage<MordeClientMessage> = try await call(path)
+            let page: MordePage<MordeClientMessage> = try await call(path, headers: conversationMessageKindCapabilityHeaders)
             guard scope == currentDataScope, generation == conversationLoadGeneration,
                   currentConversation == id else { return }
             guard MordeConversationMessagePagePolicy.matches(page.items, conversationID: id) else {
@@ -13327,7 +13296,7 @@ private struct MordeIndependentSendTarget {
             conversationTasksLoaded = true
             currentTask = active.first { $0.id == selectedTaskID }
             for task in active { taskPageDetails[task.id] = task }
-            let latestPage: MordePage<MordeClientMessage> = try await call(path)
+            let latestPage: MordePage<MordeClientMessage> = try await call(path, headers: conversationMessageKindCapabilityHeaders)
             guard scope == currentDataScope, generation == conversationLoadGeneration,
                   currentConversation == id else { return }
             if refreshGeneration == conversationMessagesRefreshGeneration {
@@ -13348,6 +13317,10 @@ private struct MordeIndependentSendTarget {
                 if loadingResource != .messages { self.error = error.localizedDescription }
             }
         }
+    }
+
+    private var conversationMessageKindCapabilityHeaders: [String: String] {
+        ["X-Morde-Conversation-Message-Kinds": "task_start_plan"]
     }
 
     private func conversationMessagesPath(id: String, cursor: String? = nil) -> String? {
@@ -13383,7 +13356,7 @@ private struct MordeIndependentSendTarget {
             if messageLoadMoreGeneration == generation { loadingEarlierMessages = false }
         }
         do {
-            let page: MordePage<MordeClientMessage> = try await call(path)
+            let page: MordePage<MordeClientMessage> = try await call(path, headers: conversationMessageKindCapabilityHeaders)
             guard scope == currentDataScope, conversationGeneration == conversationLoadGeneration,
                   generation == messageLoadMoreGeneration, currentConversation == id else { return }
             guard MordeConversationMessagePagePolicy.matches(page.items, conversationID: id),
@@ -13977,7 +13950,7 @@ private struct MordeIndependentSendTarget {
         let generation = UUID()
         conversationMessagesRefreshGeneration = generation
         guard let path = conversationMessagesPath(id: task.conversation_id) else { throw URLError(.badURL) }
-        let page: MordePage<MordeClientMessage> = try await call(path)
+        let page: MordePage<MordeClientMessage> = try await call(path, headers: conversationMessageKindCapabilityHeaders)
         guard currentDataScope == scope, currentConversation == task.conversation_id,
               generation == conversationMessagesRefreshGeneration else { return }
         guard MordeConversationMessagePagePolicy.matches(page.items, conversationID: task.conversation_id) else {
@@ -14016,7 +13989,7 @@ private struct MordeIndependentSendTarget {
             let generation = conversationMessagesRefreshGeneration
             do {
                 guard let path = conversationMessagesPath(id: conversationID) else { return }
-                let page: MordePage<MordeClientMessage> = try await call(path)
+                let page: MordePage<MordeClientMessage> = try await call(path, headers: conversationMessageKindCapabilityHeaders)
                 guard !Task.isCancelled, currentDataScope == scope, currentConversation == conversationID else { return }
                 if generation == conversationMessagesRefreshGeneration {
                     guard MordeConversationMessagePagePolicy.matches(page.items, conversationID: conversationID) else {
@@ -19210,7 +19183,8 @@ private struct MordeRoot: View {
 
     private func conversationResultAlreadyDisplayed(_ task: MordeTask) -> Bool {
         if !MordeTaskSnapshotMessageMerge.shouldShowTaskResult(resultMessagePending: task.result_message_pending,
-                                                               resultMessagePublished: task.result_message_published) { return true }
+            resultMessagePublished: task.result_message_published,
+            messageKind: task.assistant_message?.message_kind) { return true }
         guard let snapshot = task.assistant_message else { return false }
         return client.messages.contains { message in
             message.sources?.contains {
@@ -22416,7 +22390,8 @@ private struct MordeProjectsRoom: View {
 
     private func projectResultAlreadyDisplayed(_ task: MordeTask) -> Bool {
         if !MordeTaskSnapshotMessageMerge.shouldShowTaskResult(resultMessagePending: task.result_message_pending,
-                                                               resultMessagePublished: task.result_message_published) { return true }
+            resultMessagePublished: task.result_message_published,
+            messageKind: task.assistant_message?.message_kind) { return true }
         guard let snapshot = task.assistant_message else { return false }
         return client.projectConversationMessages.contains { message in
             message.sources?.contains {

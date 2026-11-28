@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
@@ -453,5 +455,27 @@ func TestConversationCreateRejectsUnknownFields(t *testing.T) {
 	engine.ServeHTTP(response, request)
 	if response.Code != http.StatusBadRequest || service.createCalls != 0 {
 		t.Fatalf("status=%d create calls=%d body=%s", response.Code, service.createCalls, response.Body.String())
+	}
+}
+
+func TestLegacyMessageClientsDoNotReceiveTaskStartPlans(t *testing.T) {
+	items := []conversation.Message{
+		{ID: "m1234567", Role: conversation.RoleAssistant, MessageKind: conversation.MessageKindTaskStartPlan},
+		{ID: "m2345678", Role: conversation.RoleAssistant},
+	}
+	if got := visibleConversationMessagesForClient(items, false); len(got) != 1 || got[0].ID != "m2345678" {
+		t.Fatalf("legacy message projection = %+v", got)
+	}
+	if got := visibleConversationMessagesForClient(items, true); len(got) != 2 || got[0].MessageKind != conversation.MessageKindTaskStartPlan {
+		t.Fatalf("opted-in message projection = %+v", got)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/conversations/c1234567/messages", nil)
+	if supportsTaskStartPlanMessages(c) {
+		t.Fatal("client without feature negotiation received task-start plan capability")
+	}
+	c.Request.Header.Set(conversationMessageKindsHeader, "task_start_plan")
+	if !supportsTaskStartPlanMessages(c) {
+		t.Fatal("client feature negotiation was not recognized")
 	}
 }

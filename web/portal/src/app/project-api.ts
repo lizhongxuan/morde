@@ -129,7 +129,20 @@ export const projectApi = {
   projectConversations: (id: string) => allPages(async (query: ProjectConversationPageQuery) => unwrapApiResponse(await api.GET('/api/projects/{id}/conversations', { params: { path: { id }, query } }))),
   projectConversationMessages: (id: string, conversationID: string, clientMessageID?: string, serviceInstanceID?: string, actorID?: string) => {
     if (clientMessageID && (!serviceInstanceID || !actorID)) throw new Error('服务或账号身份尚未确认。');
-    return allPages(async (query: ProjectConversationMessagesPageQuery) => unwrapApiResponse(await api.GET('/api/projects/{id}/conversations/{conversation_id}/messages', { params: { path: { id, conversation_id: conversationID }, query: { ...query, ...(clientMessageID ? { client_message_id: clientMessageID } : {}) }, ...(serviceInstanceID || actorID ? { header: { ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}), ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}) } } : {}) } })));
+    return allPages(async (query: ProjectConversationMessagesPageQuery) => {
+      const result = await api.GET('/api/projects/{id}/conversations/{conversation_id}/messages', {
+        params: {
+          path: { id, conversation_id: conversationID },
+          query: { ...query, ...(clientMessageID ? { client_message_id: clientMessageID } : {}) },
+          header: {
+            'X-Morde-Conversation-Message-Kinds': 'task_start_plan',
+            ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}),
+            ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}),
+          },
+        },
+      });
+      return unwrapApiResponse(result);
+    });
   },
   projectConversationMessageRetryEligibility: async (id: string, conversationID: string, messageID: string, serviceInstanceID: string, actorID: string) => {
     if (!serviceInstanceID || !actorID) throw new Error('服务或账号身份尚未确认。');

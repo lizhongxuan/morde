@@ -664,12 +664,21 @@ const terminalDeliveryWaitingReasons = new Set([
 ]);
 const conversationReplyRefreshDelaysMs = [1_000, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 60_000] as const;
 
-function isTaskStartPlanMessage(message: { message_kind?: string }): boolean {
+type TaskReplyCandidate = Pick<ConversationMessage, 'id' | 'role' | 'sequence'> & {
+  delivery_status?: ConversationMessage['delivery_status'];
+  message_kind?: string;
+  task_id?: ConversationMessage['task_id'];
+  sources?: ConversationMessage['sources'];
+  output_task_revision?: ConversationMessage['output_task_revision'];
+  output_result_event_sequence?: ConversationMessage['output_result_event_sequence'];
+};
+
+function isTaskStartPlanMessage(message: { role: string; message_kind?: string }): boolean {
   return message.message_kind === 'task_start_plan';
 }
 
 function isAppliedTaskReplyMessage(
-  message: ConversationMessage,
+  message: TaskReplyCandidate,
   taskID: string,
   afterSequence: number,
   assistantMessage?: Task['assistant_message'],
@@ -2637,19 +2646,29 @@ export function Assistant() {
       conversationReplyRefreshAttempts.current = { key: conversationReplyRefreshKey, count: 0 };
     }
     const attempts = conversationReplyRefreshAttempts.current;
-    if (!attempts || messages.isFetching) return;
+    if (!attempts) return;
     const queryKey = ['conversation-messages', conversationID] as const;
-    const delay = conversationReplyRefreshDelaysMs[Math.min(attempts.count, conversationReplyRefreshDelaysMs.length - 1)];
-    const timer = window.setTimeout(() => {
-      if (conversationReplyRefreshAttempts.current?.key !== conversationReplyRefreshKey ||
-        client.getQueryState(queryKey)?.fetchStatus === 'fetching') return;
-      conversationReplyRefreshAttempts.current.count = Math.min(
-        conversationReplyRefreshAttempts.current.count + 1, conversationReplyRefreshDelaysMs.length - 1,
-      );
-      void client.invalidateQueries({ queryKey, exact: true });
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [client, conversationID, conversationReplyRefreshKey, messages.isFetching]);
+    let active = true;
+    let timer: number | undefined;
+    const scheduleRefresh = () => {
+      if (!active || conversationReplyRefreshAttempts.current?.key !== conversationReplyRefreshKey) return;
+      const delay = conversationReplyRefreshDelaysMs[Math.min(attempts.count, conversationReplyRefreshDelaysMs.length - 1)];
+      timer = window.setTimeout(() => {
+        if (!active || conversationReplyRefreshAttempts.current?.key !== conversationReplyRefreshKey) return;
+        if (client.getQueryState(queryKey)?.fetchStatus === 'fetching') {
+          scheduleRefresh();
+          return;
+        }
+        attempts.count = Math.min(attempts.count + 1, conversationReplyRefreshDelaysMs.length - 1);
+        void client.invalidateQueries({ queryKey, exact: true }).finally(scheduleRefresh);
+      }, delay);
+    };
+    scheduleRefresh();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [client, conversationID, conversationReplyRefreshKey]);
   const tasksByID = new Map(tasks.map((task) => [task.id, task]));
   const activePanelTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status));
   const selectedActiveTask = activePanelTasks.find((task) => task.id === taskDetailTaskID);

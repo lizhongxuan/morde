@@ -4174,6 +4174,7 @@ paths:
         - { $ref: '#/components/parameters/PageCursor' }
         - { $ref: '#/components/parameters/OptionalServiceInstanceID' }
         - { $ref: '#/components/parameters/OptionalMessageActor' }
+        - { $ref: '#/components/parameters/ConversationMessageKinds' }
         - name: client_message_id
           in: query
           description: Reconcile a message submitted by the authenticated member in this conversation.
@@ -5370,6 +5371,7 @@ paths:
         - { $ref: '#/components/parameters/PageCursor' }
         - { $ref: '#/components/parameters/OptionalServiceInstanceID' }
         - { $ref: '#/components/parameters/OptionalMessageActor' }
+        - { $ref: '#/components/parameters/ConversationMessageKinds' }
         - name: client_message_id
           in: query
           description: Reconcile a message submitted by the authenticated account in this conversation.
@@ -9286,6 +9288,12 @@ components:
       required: false
       description: Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header.
       schema: { $ref: '#/components/schemas/UserId' }
+    ConversationMessageKinds:
+      name: X-Morde-Conversation-Message-Kinds
+      in: header
+      required: false
+      description: Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients.
+      schema: { type: string, example: task_start_plan }
     PageLimit:
       name: limit
       in: query
@@ -12877,6 +12885,7 @@ components:
         conversation_id: { $ref: '#/components/schemas/ConversationId' }
         sequence: { type: integer, format: int64, minimum: 1, description: Monotonic sequence within the conversation; clients sort messages in ascending order for display. }
         role: { type: string, enum: [user, assistant] }
+        message_kind: { type: string, enum: [task_start_plan], description: Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. The plan is not a final result or evidence of execution. }
         content: { type: string }
         task_id: { $ref: '#/components/schemas/TaskId' }
         duplicate_of_message_id: { $ref: '#/components/schemas/MessageId', description: Authorized original user message for a repeated request; the current message remains a separate timeline entry. }
