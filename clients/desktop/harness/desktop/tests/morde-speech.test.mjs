@@ -22,6 +22,7 @@ function fakeSpawn() {
   const spawn = (_command, args) => {
     const child = new FakeChild();
     child.commands = [];
+    child.stdin.on('end', () => child.kill());
     child.stdin.on('data', (chunk) => {
       const commands = String(chunk).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
       child.commands.push(...commands);
@@ -71,8 +72,10 @@ test('native speech transcriptions stay scoped to the trusted owner and stop pre
   assert.equal(messages[2][1].text, '你好，Morde。');
   assert.equal(messages[2][1].final, true);
   assert.equal(helper.commands.at(-1).command, 'stop');
-  helper.kill();
   await new Promise((resolve) => setImmediate(resolve));
+  const nextSessionID = await manager.start(owner, () => true);
+  assert.notEqual(nextSessionID, sessionID);
+  children.find((entry) => entry.args.length === 0 && entry.child !== helper).child.kill();
 });
 
 test('cancel suppresses late transcripts and stops only its own session', async () => {
@@ -91,4 +94,22 @@ test('cancel suppresses late transcripts and stops only its own session', async 
   assert.equal(helper.commands.at(-1).command, 'cancel');
   await manager.stopOwner(owner);
   assert.equal(helper.killed, true);
+});
+
+test('helper errors mark voice unavailable, release the session and allow a retry', async () => {
+  const { spawn, children } = fakeSpawn();
+  const manager = new MordeSpeechSessionManager('darwin', '/helper', spawn);
+  assert.equal(await manager.available(), true);
+  const messages = [];
+  const owner = { id: 9, isDestroyed: () => false, send: (...args) => messages.push(args) };
+  const sessionID = await manager.start(owner, () => true);
+  const helper = children.find((entry) => entry.args.length === 0).child;
+
+  helper.stdout.write('{"event":"error","reason":"microphone_permission_denied"}\n');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(messages.map(([, event]) => event.event), ['error']);
+  assert.equal(messages[0][1].reason, 'microphone_permission_denied');
+  const retrySessionID = await manager.start(owner, () => true);
+  assert.notEqual(retrySessionID, sessionID);
+  children.find((entry) => entry.args.length === 0 && entry.child !== helper).child.kill();
 });

@@ -71,6 +71,49 @@ func TestConversationRouteSearchIntentUsesDSHTaskAgent(t *testing.T) {
 	}
 }
 
+func TestConversationRouteNewCanSelectBoundedWebResearchProfile(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "读取 DeepSeek Harness README 并总结主要能力。"}
+	output := `{"action":"new","acknowledge":true,"agent_tool_profile":"web_research","acceptance_plan":"读取 README 并总结主要能力"}`
+	decision := ParseConversationRouteDecisionForContext(output, value)
+	if decision.InvalidOutput || decision.Action != ConversationRouteNew ||
+		decision.AgentToolProfile != task.AgentToolProfileWebResearch || !ValidConversationRouteAgentToolProfile(decision, value) {
+		t.Fatalf("valid web-only Task profile was not retained: %+v", decision)
+	}
+	request, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(request.Instructions, conversationRouteAgentToolProfileInstructions) ||
+		!strings.Contains(request.Instructions, `"agent_tool_profile":"web_research"`) {
+		t.Fatal("route model was not told when to select the bounded web-only profile")
+	}
+
+	for _, test := range []struct {
+		name   string
+		output string
+		mutate func(*ConversationRouteContext)
+	}{
+		{name: "unknown profile", output: `{"action":"new","acknowledge":true,"agent_tool_profile":"all_tools"}`},
+		{name: "not acknowledged", output: `{"action":"new","acknowledge":false,"agent_tool_profile":"web_research"}`},
+		{name: "profile on reply", output: `{"action":"reply","acknowledge":false,"agent_tool_profile":"web_research","reply":"answer"}`},
+		{name: "profile with dependency", output: `{"action":"new","acknowledge":true,"agent_tool_profile":"web_research","dependency_task_ids":["q1234567"]}`},
+		{name: "profile with aggregation", output: `{"action":"new","acknowledge":true,"agent_tool_profile":"web_research","aggregate_message_ids":["m1234567"]}`},
+		{name: "attachments", output: output, mutate: func(context *ConversationRouteContext) { context.CurrentMessageHasAttachments = true }},
+		{name: "truncated context", output: output, mutate: func(context *ConversationRouteContext) { context.ContentTruncated = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			context := value
+			if test.mutate != nil {
+				test.mutate(&context)
+			}
+			got := ParseConversationRouteDecisionForContext(test.output, context)
+			if !got.InvalidOutput || got.InvalidOutputCategory != "action_fields_invalid" {
+				t.Fatalf("unsafe web research profile was accepted: %+v", got)
+			}
+		})
+	}
+}
+
 func TestConversationRouteNewsPromptUsesValidatedResearchProfileMarker(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "搜索今天的科技新闻，给我三条，每条附来源链接。"}
 	request, err := ConversationRouteModelRequest(value)
@@ -264,7 +307,7 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "tool_name", "tool_arguments"`
+	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "agent_tool_profile", "tool_name", "tool_arguments"`
 	for _, prompt := range []struct {
 		name         string
 		instructions string
@@ -288,6 +331,8 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 				`Empty string means no explicit override`,
 				conversationRouteExplicitNewInstructions,
 				`For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments`,
+				conversationRouteAgentToolProfileInstructions,
+				conversationRouteWebResearchJSONModeExample,
 				`tool_arguments is an object, not quoted JSON`,
 				`A complete search request is not a clarification`,
 				`Actions:`,

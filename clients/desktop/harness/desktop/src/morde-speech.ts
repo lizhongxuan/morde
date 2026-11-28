@@ -137,17 +137,36 @@ export class MordeSpeechSessionManager {
     lines.on("line", (line) => {
       if (this.active !== session) return;
       const event = parseEvent(line, session.id);
-      if (!event || (session.cancelled && event.event === "transcript")) return;
-      if (event.event === "stopped") session.stoppedSent = true;
-      if (!session.owner.isDestroyed() && session.isTrusted()) session.owner.send(channel, event);
-      else void this.stopOwner(session.owner);
+      if (!event) return;
+      if (event.event === "stopped") {
+        session.stoppedSent = true;
+        if (!session.cancelled && !session.owner.isDestroyed() && session.isTrusted()) session.owner.send(channel, event);
+        session.child.stdin.end();
+        stop();
+        session.stopTimer = setTimeout(() => session.child.kill(), 1000);
+        session.stopTimer.unref?.();
+        return;
+      }
+      if (session.cancelled) return;
+      if (session.owner.isDestroyed() || !session.isTrusted()) {
+        void this.stopOwner(session.owner);
+        return;
+      }
+      session.owner.send(channel, event);
+      if (event.event === "error") void this.stopOwner(session.owner);
     });
     child.once("error", () => {
       if (this.active !== session) return;
       this.send(session, { event: "error", reason: "helper_start_failed" });
       stop();
     });
-    child.once("exit", () => stop());
+    child.once("exit", () => {
+      if (session.stopTimer) clearTimeout(session.stopTimer);
+      session.stopTimer = null;
+      if (this.active !== session) { session.resolveExit(); return; }
+      if (!session.cancelled && !session.stoppedSent) this.send(session, { event: "error", reason: "helper_exited" });
+      stop();
+    });
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;

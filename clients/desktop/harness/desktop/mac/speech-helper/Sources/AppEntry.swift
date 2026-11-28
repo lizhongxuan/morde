@@ -28,6 +28,8 @@ struct MordeSpeechMain {
             for await command in commands.stream {
                 await controller.handle(command)
             }
+            await controller.handle(.cancel)
+            app.terminate(nil)
         }
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -39,7 +41,6 @@ struct MordeSpeechMain {
                 }
                 commands.continuation.yield(command)
             }
-            commands.continuation.yield(.cancel)
             commands.continuation.finish()
         }
 

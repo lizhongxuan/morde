@@ -226,18 +226,24 @@ final class SpeechSessionController {
                             self.output.write(.transcript(text, final: result.isFinal))
                         }
                     }
+                    guard let self, let session, self.active === session, !session.finishing else { return }
+                    // Do not let `finish` await this result task; queue cleanup after this task returns.
+                    Task { @MainActor [weak self] in
+                        await self?.recognitionFailed(generation: runGeneration)
+                    }
                 } catch {
                     guard let self, let session, self.active === session else { return }
-                    await self.audioInputFailed(generation: runGeneration)
+                    // Cleanup awaits `resultsTask`, so schedule it after this catch returns.
+                    Task { @MainActor [weak self] in
+                        await self?.recognitionFailed(generation: runGeneration)
+                    }
                 }
             }
             engine.prepare()
             do {
                 try engine.start()
             } catch {
-                output.write(.error(SpeechRuntimeFailure.microphoneUnavailable.reason))
-                await finish(session, cancel: true, emitStopped: false)
-                throw error
+                throw SpeechRuntimeFailure.microphoneUnavailable
             }
             output.write(.listening())
         } catch {
@@ -257,6 +263,12 @@ final class SpeechSessionController {
         guard let active, active.generation == runGeneration, !active.finishing else { return }
         await finish(active, cancel: true, emitStopped: false)
         output.write(.error(SpeechRuntimeFailure.audioConversionFailed.reason))
+    }
+
+    private func recognitionFailed(generation runGeneration: Int) async {
+        guard let active, active.generation == runGeneration, !active.finishing else { return }
+        await finish(active, cancel: true, emitStopped: false)
+        output.write(.error(SpeechRuntimeFailure.recognitionFailed.reason))
     }
 
     private func stop(cancel: Bool) async {

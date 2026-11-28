@@ -45,7 +45,14 @@ final class AudioBufferFeeder: @unchecked Sendable {
         guard mayConsume else { return }
 
         if waveformEnabled {
-            emitWaveform(rmsLevel(buffer))
+            let level = rmsLevel(buffer)
+            lock.lock()
+            if !closed && !failed {
+                // `emitWaveform` queues the JSON event while close is excluded by this lock,
+                // so the final level cannot overtake the later `stopped` event.
+                emitWaveform(level)
+            }
+            lock.unlock()
         }
 
         if Self.sameFormat(buffer.format, targetFormat) {

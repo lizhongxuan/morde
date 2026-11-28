@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Speech
 
@@ -92,6 +93,14 @@ enum SpeechCapability {
 
     @available(macOS 26.0, *)
     private static func probeCurrentSystem() async -> SpeechEvent {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized, .notDetermined:
+            break
+        case .denied, .restricted:
+            return .ready(supported: false, reason: "microphone_permission_denied")
+        @unknown default:
+            return .ready(supported: false, reason: "microphone_permission_unavailable")
+        }
         guard SpeechTranscriber.isAvailable else {
             return .ready(supported: false, reason: "speech_unavailable")
         }

@@ -48,8 +48,8 @@ test('Portal preload exposes project and restricted local recovery operations', 
     'beginVoiceRecording', 'cancelVoiceRecognition', 'closeHostWorkbenchEmbed', 'codexAddProfile', 'codexAuthorizeProfile', 'codexAuthorizeThread', 'codexListThreads', 'codexRevoke', 'codexRevokeProfile', 'codexSelectProfile', 'codexState', 'codexUpdateScopes',
     'deletePreserved', 'desktopNotificationSettings', 'endVoiceRecording',
     'legacyDiscardSync', 'legacyPauseSync', 'legacyResumeSync', 'legacyStopLiveSync', 'legacyStopSync', 'legacySyncState',
-    'onCodexState', 'onHostWorkbenchMessage', 'onState', 'onSync', 'openHostWorkbenchEmbed', 'preserved', 'projectLocalStatus', 'projectUploadTargets',
-    'onVoiceRecognitionEvent', 'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'startVoiceRecognition', 'state', 'stopProjectSync', 'stopVoiceRecognition', 'uploadProject', 'voiceRecognitionAvailable', 'voiceWaveformEnabled',
+    'onCodexState', 'onHostWorkbenchMessage', 'onState', 'onSync', 'onVoiceRecognitionEvent', 'openHostWorkbenchEmbed', 'preserved', 'projectLocalStatus', 'projectUploadTargets',
+    'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'startVoiceRecognition', 'state', 'stopProjectSync', 'stopVoiceRecognition', 'uploadProject', 'voiceRecognitionAvailable', 'voiceWaveformEnabled',
   ]);
   await bridge.exposed.value.beginVoiceRecording();
   await bridge.exposed.value.endVoiceRecording('voice-token');

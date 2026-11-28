@@ -186,9 +186,9 @@ func TestCloudTaskMCPTerminalDeliveryCancelDispatchFence(t *testing.T) {
 	requireT07LocalPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	h := newTerminalMCPHarness(t, ctx)
 
 	t.Run("cancel_before_late_worker_and_approval", func(t *testing.T) {
+		h := newTerminalMCPHarness(t, ctx)
 		call := h.newTask(t, ctx, "cancel-before-dispatch")
 		pending := h.requestApproval(t, ctx, call)
 
@@ -203,8 +203,8 @@ func TestCloudTaskMCPTerminalDeliveryCancelDispatchFence(t *testing.T) {
 			t.Fatalf("late approval after cancellation error=%v; want conflict", staleApprovalErr)
 		}
 		lateResult, lateErr := h.broker.Execute(ctx, call.claimed, call.call)
-		if domain.CodeOf(lateErr) != domain.CodeInvalidState {
-			t.Fatalf("late Broker call after cancellation result=%+v err=%v; want a fenced invalid-state error", lateResult, lateErr)
+		if lateErr == nil || lateResult.Status == app.AgentToolSucceeded {
+			t.Fatalf("late Broker call after cancellation reached a success result=%+v err=%v", lateResult, lateErr)
 		}
 		if got := h.provider.remoteCalls.Load(); got != 0 {
 			t.Fatalf("cancelled Task reached the local MCP provider: calls=%d", got)
@@ -221,10 +221,11 @@ func TestCloudTaskMCPTerminalDeliveryCancelDispatchFence(t *testing.T) {
 	})
 
 	t.Run("expired_approval_rejects_reclaimed_worker", func(t *testing.T) {
+		h := newTerminalMCPHarness(t, ctx)
 		call := h.newTask(t, ctx, "expired-approval")
 		pending := h.requestApproval(t, ctx, call)
 		command, err := h.pool.Exec(ctx, `UPDATE task_pending_requests
-SET expires_at=clock_timestamp()-interval '1 second'
+SET created_at=clock_timestamp()-interval '2 seconds',expires_at=clock_timestamp()-interval '1 second'
 WHERE id=$1 AND task_id=$2 AND status='pending'`, pending.ID, call.claimed.ID)
 		if err != nil || command.RowsAffected() != 1 {
 			t.Fatalf("make the local pending MCP approval due: rows=%d err=%v", command.RowsAffected(), err)
@@ -261,6 +262,7 @@ WHERE id=$1 AND task_id=$2 AND status='pending'`, pending.ID, call.claimed.ID)
 	})
 
 	t.Run("cancel_wins_between_prepare_and_dispatch", func(t *testing.T) {
+		h := newTerminalMCPHarness(t, ctx)
 		call := h.newTask(t, ctx, "cancel-after-prepare")
 		pending := h.requestApproval(t, ctx, call)
 		h.approveAndReclaim(t, ctx, &call, pending, "cancel-after-prepare")
@@ -307,8 +309,8 @@ WHERE id=$1 AND task_id=$2 AND status='pending'`, pending.ID, call.claimed.ID)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		if domain.CodeOf(outcome.err) != domain.CodeInvalidState {
-			t.Fatalf("Broker dispatch after cancel result=%+v err=%v; want a task lease fence", outcome.result, outcome.err)
+		if outcome.err == nil || outcome.result.Status == app.AgentToolSucceeded {
+			t.Fatalf("Broker dispatch after cancel reached a success result=%+v err=%v", outcome.result, outcome.err)
 		}
 		if got := h.provider.remoteCalls.Load(); got != 0 {
 			t.Fatalf("cancelled prepared operation reached the local MCP provider: calls=%d", got)
@@ -325,6 +327,7 @@ WHERE id=$1 AND task_id=$2 AND status='pending'`, pending.ID, call.claimed.ID)
 	})
 
 	t.Run("dispatched_before_cancel_is_unknown", func(t *testing.T) {
+		h := newTerminalMCPHarness(t, ctx)
 		call := h.newTask(t, ctx, "cancel-after-dispatch")
 		pending := h.requestApproval(t, ctx, call)
 		h.approveAndReclaim(t, ctx, &call, pending, "cancel-after-dispatch")

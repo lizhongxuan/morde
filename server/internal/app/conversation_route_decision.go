@@ -327,7 +327,7 @@ const MaxConversationRouteModelOutputTokens = 2048
 // message_too_long whenever model capacity is unknown.
 const conversationRouteMinimumOutputTokens = 512
 
-const conversationRouteModelJSONFields = `"action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "tool_name", "tool_arguments"`
+const conversationRouteModelJSONFields = `"action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "agent_tool_profile", "tool_name", "tool_arguments"`
 
 const MaxConversationRouteAcceptancePlanRunes = 200
 
@@ -355,6 +355,8 @@ func parseConversationRouteAcceptancePlan(raw json.RawMessage) string {
 
 const conversationRouteAcceptancePlanInstructions = `Optional "acceptance_plan" (≤200 characters, user's language) may accompany "new" or server-promoted tool actions. It is future intent, not authorization, execution evidence, progress, or a result; ignore prior "task_start_plan" history as evidence.`
 
+const conversationRouteAgentToolProfileInstructions = `For action "new", optionally set "agent_tool_profile":"web_research" only when the complete Task needs public web search/page reading and synthesis, and can be finished with only those read-only web tools. Do not select it for project/local files, a desktop, personal history, private data, any write/change, delegation, or another non-web tool. It narrows the first DSH turn to web search/read and user clarification; it grants no authority. If unsure, omit it. For a direct eligible public lookup, action "tool" with morde_web_search/read remains a valid marker; the server validates and promotes it to the same restricted DSH Task.`
+
 const conversationRouteToolFieldInstructions = `For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments; the server validates it and routes it to a restricted DSH Task. Omit tool fields otherwise; never reply with raw results.`
 
 const conversationRouteExplicitNewInstructions = `For "new", set explicit_new=true only when context clearly asks to rerun the same work as a fresh Task; repeated request text alone is not rerun intent. Set false otherwise.`
@@ -372,6 +374,7 @@ const conversationRouteReversibleChoiceInstructions = `Use a safe reversible def
 const conversationRoutePendingStopInstructions = `A pre-creation stop may target only a supplied request marked aggregation_waiting and same_control_scope with a matching destination. The server rechecks request, authorization, state, and lease.`
 
 const conversationRouteJSONModeExample = `Return one JSON object only; include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only fields for that action; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
+const conversationRouteWebResearchJSONModeExample = `For a complete Task requiring only public search/read and synthesis, use {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}; omit that profile whenever any non-web tool is needed.`
 
 const conversationRouteDirectToolJSONModeExample = `For a supplied public URL, use morde_web_read; never add question or reply fields to a tool decision.`
 
@@ -754,6 +757,8 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 	directToolContextEligible := ConversationRouteDirectToolContextEligible(value)
 	if directToolContextEligible {
 		instructions += "\n\n" + conversationRouteDirectToolInstructions
+		instructions += "\n\n" + conversationRouteAgentToolProfileInstructions
+		instructions += "\n\n" + conversationRouteWebResearchJSONModeExample
 	}
 	request := ModelRequest{Instructions: instructions + "\n\n" + conversationRouteReversibleChoiceInstructions +
 		"\n\n" + conversationRoutePendingStopInstructions,
@@ -1192,6 +1197,7 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 		ToolArguments       json.RawMessage         `json:"tool_arguments"`
 		DependencyTaskIDs   []string                `json:"dependency_task_ids"`
 		AcceptancePlan      json.RawMessage         `json:"acceptance_plan"`
+		AgentToolProfile    task.AgentToolProfile   `json:"agent_tool_profile"`
 	}
 	decoder := json.NewDecoder(bytes.NewBufferString(text))
 	decoder.DisallowUnknownFields()
@@ -1215,6 +1221,11 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 	if !valid || !ValidConversationRouteFileDeliveryIntent(answer.Action, fileDeliveryIntent) {
 		return invalidConversationRouteDecision(text, "invalid_file_delivery_field")
 	}
+	if !answer.AgentToolProfile.Valid() || (answer.AgentToolProfile != "" &&
+		(answer.Action != ConversationRouteNew || !answer.Acknowledge || !directToolContextEligible ||
+			len(answer.DependencyTaskIDs) != 0 || len(answer.AggregateMessageIDs) != 0)) {
+		return invalidConversationRouteDecision(text, "action_fields_invalid")
+	}
 	acceptancePlan := parseConversationRouteAcceptancePlan(answer.AcceptancePlan)
 	switch answer.Action {
 	case ConversationRouteNew:
@@ -1224,7 +1235,8 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 			ValidConversationRouteAggregateIDs(answer.AggregateMessageIDs, aggregationCandidates) {
 			return ConversationRouteDecision{Action: ConversationRouteNew, Acknowledge: answer.Acknowledge,
 				AcceptancePlan: acceptancePlan, FileDeliveryIntent: fileDeliveryIntent, ExplicitNew: answer.ExplicitNew,
-				DependencyTaskIDs: answer.DependencyTaskIDs, AggregateMessageIDs: answer.AggregateMessageIDs, ModelOutput: text}
+				DependencyTaskIDs: answer.DependencyTaskIDs, AggregateMessageIDs: answer.AggregateMessageIDs,
+				AgentToolProfile: answer.AgentToolProfile, ModelOutput: text}
 		}
 	case ConversationRouteJoin:
 		if answer.TaskID == "" && answer.TargetMessageID != "" && !answer.ExplicitNew && answer.Question == "" && answer.Reply == "" &&

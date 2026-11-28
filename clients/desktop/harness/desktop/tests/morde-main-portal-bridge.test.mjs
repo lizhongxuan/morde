@@ -317,6 +317,31 @@ test('speech microphone permission requires an explicit recording and keeps the 
   }
 });
 
+test('native speech capability is read-only and voice controls stay on the trusted Assistant frame', async () => {
+  const originalFetch = globalThis.fetch;
+  mockFetch([]);
+  const h = harness();
+  try {
+    await h.ready();
+    const portal = h.views[0].webContents;
+    const available = await h.invoke('morde:voice-recognition-available', portal);
+    assert.equal(typeof available, 'boolean');
+    assert.deepEqual(await h.invoke('morde:voice-recognition-stop', portal, ['missing-session']), { stopped: false });
+    assert.deepEqual(await h.invoke('morde:voice-recognition-cancel', portal, ['missing-session']), { stopped: false });
+    const partition = h.partitions.find((item) => item.name.startsWith('persist:morde-user-'));
+    const origin = new URL(portal.url).origin;
+    assert.equal(partition.permissionCheck(portal, 'media', origin, { requestingUrl: portal.url, isMainFrame: true, mediaType: 'audio' }), false);
+
+    await assert.rejects(h.invoke('morde:voice-recognition-available', h.windows[0].webContents), /Invalid Morde Assistant voice recognition context/);
+    await assert.rejects(h.invoke('morde:voice-recognition-start', h.windows[0].webContents, ['zh-CN']), /Invalid Morde Assistant voice recognition context/);
+    portal.url = `${origin}/projects`;
+    await assert.rejects(h.invoke('morde:voice-recognition-start', portal, ['zh-CN']), /Invalid Morde Assistant voice recognition context/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
 test('voice waveform grants one audio-only request to the trusted Assistant main frame', async () => {
   const originalFetch = globalThis.fetch;
   mockFetch([]);

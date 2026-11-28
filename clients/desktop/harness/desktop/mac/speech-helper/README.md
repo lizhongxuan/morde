@@ -28,7 +28,9 @@ recognition only after a `start` command. `stop` ends capture and finalizes pend
 ```
 
 On supported systems it emits a `ready` event first, then `listening`, `transcript` events,
-and `stopped`. `transcript.final` distinguishes stable text from a live revision. `error`
+and `stopped`. If `MORDE_ENABLE_VOICE_WAVEFORM=1`, it also emits `waveform` events containing
+only an instantaneous RMS level from 0 to 1. `transcript.final` distinguishes stable text
+from a live revision. `error`
 events use stable reason codes and do not include audio or raw system error messages. The
 microphone permission is requested only in response to `start`.
 

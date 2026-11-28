@@ -873,6 +873,7 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		Question: "我还不能安全确认这项操作的目标或范围，因此尚未执行。请补充具体目标，或说明要处理哪项任务。"}
 	clarify.ModelOutput = decision.ModelOutput
 	if !app.ValidConversationRouteModelOutput(decision.ModelOutput) ||
+		!app.ValidConversationRouteAgentToolProfile(decision, value) ||
 		!app.ValidConversationRouteFileDeliveryIntent(decision.Action, decision.FileDeliveryIntent) ||
 		decision.Action != app.ConversationRouteReply && decision.Reply != "" ||
 		decision.Action != app.ConversationRouteTool && (decision.ToolName != "" || decision.ToolArguments != "") {

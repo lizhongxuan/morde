@@ -957,6 +957,14 @@ func TestSafeConversationRouteDecisionRequiresWebLookupToBecomeDSHTask(t *testin
 		}
 	}
 
+	profileContext := app.ConversationRouteContext{ActorID: "u1234567", Content: "读取 DeepSeek Harness README 并总结主要能力。"}
+	profileOutput := `{"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}`
+	profileDecision := app.ParseConversationRouteDecisionForContext(profileOutput, profileContext)
+	if got := safeConversationRouteDecision(profileContext, profileDecision); got.Action != app.ConversationRouteNew ||
+		got.AgentToolProfile != task.AgentToolProfileWebResearch || !app.ValidConversationRouteAgentToolProfile(got, profileContext) {
+		t.Fatalf("explicit bounded web-only profile did not survive route validation: %+v", got)
+	}
+
 	decision := app.ConversationRouteDecision{Action: app.ConversationRouteTool, ToolName: "morde_web_search",
 		ToolArguments: `{"query":"日本央行利率政策"}`}
 

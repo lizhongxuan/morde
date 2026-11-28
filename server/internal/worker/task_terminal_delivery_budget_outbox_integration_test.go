@@ -62,6 +62,29 @@ type terminalBudgetOutboxModelClient struct {
 	lastFacts  terminalBudgetOutboxPromptFacts
 }
 
+type terminalBudgetOutboxGateway struct {
+	TaskTerminalDeliveryModelGateway
+	mu          sync.Mutex
+	disposition app.TaskTerminalDeliveryModelCallDisposition
+	callErr     error
+}
+
+func (g *terminalBudgetOutboxGateway) CompleteTaskTerminalDeliveryDSHModel(ctx context.Context,
+	fence app.TaskTerminalDeliveryModelFence, modelID string, raw json.RawMessage) (app.ModelResponse,
+	app.TaskTerminalDeliveryModelCallDisposition, error) {
+	response, disposition, err := g.TaskTerminalDeliveryModelGateway.CompleteTaskTerminalDeliveryDSHModel(ctx, fence, modelID, raw)
+	g.mu.Lock()
+	g.disposition, g.callErr = disposition, err
+	g.mu.Unlock()
+	return response, disposition, err
+}
+
+func (g *terminalBudgetOutboxGateway) outcome() (app.TaskTerminalDeliveryModelCallDisposition, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.disposition, g.callErr
+}
+
 func (c *terminalBudgetOutboxModelClient) Complete(ctx context.Context, request app.ModelRequest) (app.ModelResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return app.ModelResponse{}, err
@@ -208,20 +231,34 @@ WHERE task_id=$1 AND task_revision=$2 AND kind='tool' AND status='succeeded' AND
 		t.Fatalf("current revision successful search records=%d, want 1; err=%v", matchingSearchCalls, err)
 	}
 
-	if _, err := pool.Exec(ctx, `INSERT INTO model_account_budgets(owner_id,token_limit,max_concurrent)
-VALUES ($1,100000,4) ON CONFLICT (owner_id) DO UPDATE SET token_limit=EXCLUDED.token_limit,max_concurrent=EXCLUDED.max_concurrent`, owner.ID); err != nil {
-		t.Fatalf("configure isolated explanation model budget: %v", err)
-	}
 	sealer, err := app.NewSealer([]byte(strings.Repeat("a", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	const providerModel = "terminal-budget-fixture-v1"
+	modelKey, err := sealer.Seal([]byte("synthetic-local-only"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelConnection, err := store.CreateModelConnection(ctx, app.ModelConnectionRecord{
+		ID: terminalBudgetOutboxTaskModelID, OwnerID: owner.ID, Name: "Synthetic terminal explanation",
+		BaseURL: "https://models.example.invalid/v1", ModelName: providerModel, APIKeyCipher: modelKey,
+	})
+	if err != nil {
+		t.Fatalf("create local synthetic explanation model: %v", err)
+	}
+	checkedAt := time.Now().UTC()
+	modelConnection.Capabilities = app.ModelCapabilities{Text: true, ModelID: providerModel}
+	modelConnection.CheckedAt = &checkedAt
+	modelConnection, err = store.UpdateModelConnection(ctx, modelConnection)
+	if err != nil {
+		t.Fatalf("enable local synthetic explanation model: %v", err)
+	}
 	client := &terminalBudgetOutboxModelClient{}
 	resolver := terminalBudgetOutboxModelResolver{ownerID: owner.ID, modelID: terminalBudgetOutboxTaskModelID,
 		endpoint: app.ModelGatewayEndpoint{Endpoint: app.ModelEndpoint{
 			BaseURL: "https://models.example.invalid/v1", APIKey: "synthetic-local-only", ModelID: providerModel,
-		}, Version: time.Now().UTC()}}
+		}, Version: modelConnection.UpdatedAt, Personal: true}}
 	gateway, err := app.NewModelGatewayService(store, resolver, client)
 	if err != nil {
 		t.Fatal(err)
@@ -229,8 +266,9 @@ VALUES ($1,100000,4) ON CONFLICT (owner_id) DO UPDATE SET token_limit=EXCLUDED.t
 	if err := gateway.SetModelResponseSealer(sealer); err != nil {
 		t.Fatal(err)
 	}
+	observedGateway := &terminalBudgetOutboxGateway{TaskTerminalDeliveryModelGateway: gateway}
 	worker, err := NewTaskTerminalDeliveryWorker(TaskTerminalDeliveryWorkerOptions{
-		Store: store, Models: gateway, ReplySealer: sealer, WorkerID: "terminal-budget-outbox-delivery-worker",
+		Store: store, Models: observedGateway, ReplySealer: sealer, WorkerID: "terminal-budget-outbox-delivery-worker",
 		LeaseDuration: 30 * time.Second, PollInterval: time.Second, Logger: zap.NewNop(),
 	})
 	if err != nil {
@@ -242,9 +280,11 @@ VALUES ($1,100000,4) ON CONFLICT (owner_id) DO UPDATE SET token_limit=EXCLUDED.t
 		t.Fatalf("run terminal delivery Worker: worked=%t err=%v", worked, err)
 	}
 	calls, promptFacts, requestErr := client.snapshot()
-	if calls != 1 || requestErr != nil || promptFacts.SafeNextStep != "" ||
+	disposition, callErr := observedGateway.outcome()
+	if calls != 1 || requestErr != nil || disposition != app.TaskTerminalDeliveryModelReplyReady || callErr != nil || promptFacts.SafeNextStep != "" ||
 		promptFacts.ReadOnlyToolExecution.SuccessfulWebSearchCalls != 1 || promptFacts.ReadOnlyToolExecution.SuccessfulWebReadCalls != 0 {
-		t.Fatalf("terminal explanation model calls=%d facts=%+v request_err=%v", calls, promptFacts, requestErr)
+		t.Fatalf("terminal explanation model calls=%d facts=%+v request_err=%v disposition=%q call_error_code=%q",
+			calls, promptFacts, requestErr, disposition, domain.CodeOf(callErr))
 	}
 
 	var assistantMessageID, ownerID, actorID, conversationID, role, sourceKind, deliveryStatus, content, taskID string
@@ -261,7 +301,7 @@ FROM conversation_messages WHERE task_id=$1 AND role='assistant' AND delivery_st
 			ownerID == owner.ID, actorID == owner.ID, conversationID == submitted.Conversation.ID, role, sourceKind,
 			deliveryStatus, taskID == claimed.ID)
 	}
-	for _, required := range []string{"没有形成可核实的新闻摘要", "一次网页搜索已完成", "派发前", "没有待批准或待补充", "无需你操作", "不会自动重跑搜索", "不会自动重试"} {
+	for _, required := range []string{"没有形成可核实的新闻摘要", "一次网页搜索已完成", "派发前", "没有待批准或待补充", "无需你操作", "不会自动重跑搜索或重试"} {
 		if !strings.Contains(content, required) {
 			t.Fatalf("terminal reply omitted required fact/action status %q: %q", required, content)
 		}

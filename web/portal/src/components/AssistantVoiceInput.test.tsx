@@ -62,6 +62,11 @@ type SpeechRecognitionWindow = Window & {
     voiceWaveformEnabled?: boolean;
     beginVoiceRecording?: () => Promise<unknown>;
     endVoiceRecording?: (token: string) => Promise<unknown>;
+    voiceRecognitionAvailable?: () => Promise<boolean>;
+    startVoiceRecognition?: (locale: string) => Promise<{ sessionID?: string }>;
+    stopVoiceRecognition?: (sessionID: string) => Promise<{ stopped: boolean }>;
+    cancelVoiceRecognition?: (sessionID: string) => Promise<{ stopped: boolean }>;
+    onVoiceRecognitionEvent?: (listener: (event: unknown) => void) => () => void;
   };
 };
 
@@ -168,6 +173,51 @@ describe('AssistantVoiceInput', () => {
     expect(beginVoiceRecording).not.toHaveBeenCalled();
     expect(FakeRecognition.latest?.start).not.toHaveBeenCalled();
     expect(screen.getByLabelText('语音输入状态').textContent?.trim()).toBe('');
+  });
+
+  it('shows the native voice control in red with no reminder text when local recognition is unavailable', async () => {
+    const bridge = {
+      voiceRecognitionAvailable: vi.fn(async () => false),
+      startVoiceRecognition: vi.fn(async () => ({ sessionID: 'native-session' })),
+      stopVoiceRecognition: vi.fn(async () => ({ stopped: true })),
+      cancelVoiceRecognition: vi.fn(async () => ({ stopped: true })),
+      onVoiceRecognitionEvent: vi.fn(() => () => undefined),
+    };
+    supportedWindow.morde = bridge;
+    render(<AssistantVoiceInput onTranscript={vi.fn()} compact />);
+
+    const button = await screen.findByRole('button', { name: '语音输入不可用' });
+    expect(button).toHaveClass('is-unavailable');
+    expect(screen.getByLabelText('语音输入状态').textContent?.trim()).toBe('');
+    expect(FakeRecognition.latest).toBeNull();
+    expect(bridge.startVoiceRecognition).not.toHaveBeenCalled();
+  });
+
+  it('routes supported PC dictation through the native helper and ignores transcripts after cancel', async () => {
+    let emit: ((event: unknown) => void) | undefined;
+    const onTranscript = vi.fn();
+    const bridge = {
+      voiceRecognitionAvailable: vi.fn(async () => true),
+      startVoiceRecognition: vi.fn(async () => ({ sessionID: 'native-session' })),
+      stopVoiceRecognition: vi.fn(async () => ({ stopped: true })),
+      cancelVoiceRecognition: vi.fn(async () => ({ stopped: true })),
+      onVoiceRecognitionEvent: vi.fn((listener: (event: unknown) => void) => { emit = listener; return () => { emit = undefined; }; }),
+    };
+    supportedWindow.morde = bridge;
+    render(<AssistantVoiceInput onTranscript={onTranscript} compact />);
+
+    await waitFor(() => expect(bridge.voiceRecognitionAvailable).toHaveBeenCalledOnce());
+    fireEvent.click(await screen.findByRole('button', { name: '开始语音输入' }));
+    await waitFor(() => expect(bridge.startVoiceRecognition).toHaveBeenCalledWith('zh-CN'));
+    act(() => emit?.({ sessionID: 'native-session', event: 'listening' }));
+    act(() => emit?.({ sessionID: 'native-session', event: 'transcript', text: '本机识别成功', final: true }));
+    expect(onTranscript).toHaveBeenCalledWith('本机识别成功');
+
+    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+    expect(bridge.cancelVoiceRecognition).toHaveBeenCalledWith('native-session');
+    act(() => emit?.({ sessionID: 'native-session', event: 'transcript', text: '迟到文本', final: true }));
+    expect(onTranscript).toHaveBeenCalledTimes(1);
+    expect(FakeRecognition.latest).toBeNull();
   });
 
   it('does not open the desktop microphone if cancelled while the local pack is installing', async () => {

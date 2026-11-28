@@ -4,6 +4,8 @@
 
 **核对基线：**2026-11-28 初始检查时本地 `release` HEAD 为 `efb05629`，路由、PC 等相关文件有未提交改动；旧清单中的 `a706cf3` 本地不可解析。对话计划功能代码基线为 `release@db4d6a6b`；文档复核时 HEAD 为 `84f1d4b0`，工作树还含未提交改动。以上提交和静态记录都不是部署或实机验收证据。先读现存[总流程](<../Morde 复刻 Muse 最终流程与开发设计.md>)，其中部分旧相对路径已失效，以当前代码位置为准。
 
+**最新续验基线（2026-11-29）：**工作分支为 `release@93a09731`，服务端已部署该提交并完成 migration `00283`。本清单下方记录了部署、PC 和 iOS 的实际验证范围；未勾选项仍表示验收未完成。当前工作树另有未提交的语音功能改动及本轮 Worker 测试夹具改动，均不等同于 `release@93a09731` 的提交内容。
+
 项目约定中的步骤总大纲已由提交 `936389c2` 删除，历史版可用 `git show '936389c2^:docs/muse_docs/muse_steps/实施任务TODO/00-总大纲.md'` 只读查阅；它是历史状态，不代表本轮已验收，开始修改对应 Harness 流程前须确认步骤 TODO 的现行维护位置。UI 规范原路径也已删除，本机[备份](../../../morde-docs-bak/ice-cream-blue/morde-icecream-blue-ui-spec.html)与删除提交 `e11fa6e8` 之前的版本 SHA-256 一致，可按此查阅；涉及界面改动前仍应确认规范的项目内维护位置。
 
 **边界：**复用 DSH、授权 Broker、现有路由、任务修订、终态 outbox 和 PC 消息读取；不另建 Agent Runtime 或队列，不改硬预算，不打开生产自动恢复。`project/` 仅供本地参考，生产代码不能引用其路径；可按设计方案列出的候选局部移植，检查许可证并保留相应声明。首轮验收从 `make pc` 构建的实际 `morde-pc` 入口操作；同账号 iOS 接续属于第一里程碑独立验收，不因 PC 通过而默认完成。
@@ -19,25 +21,26 @@
 
 > **语义和事实约束：**验收使用真实 DSH 基于上下文作出决策；示例文案不能作为关键词、正则、整句匹配或场景模板。权限、审批、预算、状态、去重和按钮由程序保证。真实的确定性系统状态兜底可由已确认的结构化事实生成，但不能冒充 Agent 已执行或编造原因。
 
-## 需要改动的合同
+## 现有合同与剩余验收
 
-- **拟新增的路由字段：**`acceptance_plan` 是本轮路由模型可选的用户可见短计划，表达将要做什么及交付什么，只供首次需要后台接管的 `new` 使用；公开网页研究允许在 `tool` 标记被服务端验证并提升为 DSH Task 后携带该计划。当前解析器使用 `DisallowUnknownFields`，且 `tool` 输入的 `acknowledge` 必须为 `false`、提升后服务端才置为 `true`，因此提示、解析、校验、提升及持久传递都要一起改。[现有决策和解析](../../server/internal/app/conversation_route_decision.go)
-- **短计划约束：**只接受非空、合法 UTF-8、无 NUL 且不超过 200 个 Unicode 字符的文本；计划仅描述未来打算，不能作为授权或执行证据。回传模型上下文时须保持其计划身份，不能将它当作工具结果、已核实事实或最终答复。字段缺失、空值、类型或内容无效时丢弃计划，保留原本有效的路由和真实确认；无效 JSON 或无效路由仍按现有规则处理。快答、状态、澄清、取消及未被提升的工具动作不显示计划；不为计划单独调用模型。
-- **拟新增的消息区分：**在现有会话消息返回中为短计划提供可持久、可跨端识别的结构化类型或等价标记；如果复用现有字段无法表达，则新增可选 `message_kind: task_start_plan`，同步领域类型、存储、[消息 API](../../server/internal/api/conversations.go)、[OpenAPI](../../server/openapi/portal.yaml) 和 PC 生成类型。个人会话 `GET /api/conversations/{id}/messages` 与项目会话 `GET /api/projects/{id}/conversations/{conversation_id}/messages` 共用消息基类，都需核对；没有该标记的既有消息保持原语义。计划不能当成最终回复或终态解释：当前 PC 的 [Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 既用关联 Task 的助手消息判断终态补读是否结束，也用它抑制状态展示，两处都须区分计划与终态。iOS 的 [消息解码和合并](../../clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift)及[项目会话投影](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift)也要核对并按需要保留此标记，不能把计划当成最终结果。
-- **接管与投递：**路由阶段保存候选计划及原消息身份；实际接管时按既有 `task_revision_starts` 和 `agent_acknowledged` 锚点，校验账号、会话、任务、原请求、当前修订与授权，将确认和有效计划以原子方式落库，保证相同来源重复应用只产生一次计划。合并请求沿用已有唯一锚点，不给每条合并消息重复发计划；取消、授权失效、修订过期或任务已结束后不补发旧计划。计划先于最终消息进入会话顺序；无计划时不阻塞执行和交付。所需持久化字段或唯一约束若现有结构无法表达，新增迁移，不改已发布迁移。
-- **现有消息/任务读取：**优先复用已实现的消息 API、终态 outbox 和更新通知；若现有通知不能可靠覆盖晚到回告，补上持久来源驱动的消息刷新或补读。读取失败、事件丢失、重连和会话切换后可重新查询；展示去重按消息 ID 和任务/修订/来源事件，不按文本去重。不得通过刷新来重派模型或工具。
-- **跨版本发布：**先让服务端读取合同和新客户端识别计划，再启用计划写入。旧 PC 可能把任意 Task 助手消息误当终态；若无法保证旧客户端已更新，须为未识别该类型的客户端提供安全的读取投影，或保持计划写入关闭，不能仅因为新增字段是可选就认定兼容。项目会话分别按实际 owner、消息 actor 和成员授权处理，不能把会话 owner 当成操作发起人。
+- **现有路由字段（`release@93a09731` 已实现）：**`acceptance_plan` 是本轮路由模型可选的用户可见短计划，表达将要做什么及交付什么，只供首次需要后台接管的 `new` 使用；公开网页研究允许在 `tool` 标记被服务端验证并提升为 DSH Task 后携带该计划。当前解析器使用 `DisallowUnknownFields`，且 `tool` 输入的 `acknowledge` 必须为 `false`、提升后服务端才置为 `true`；后续若改合同，须同步提示、解析、校验、提升和持久传递。[现有决策和解析](../../server/internal/app/conversation_route_decision.go)
+- **受限网页研究 profile（本轮代码待提交和实机验收）：**路由模型可在 `new` 决策中结构化选择 `agent_tool_profile:"web_research"`，仅用于完整工作只需公开网页搜索/读取和综合的请求；模型也可继续用经过服务端校验的 `tool` 标记触发同一受限 Task。服务端拒绝未知 profile、非接管、带附件/截断上下文、依赖或合并请求中的 profile，并将有效值写入 Task 上下文；首轮仅开放网页搜索、读取和澄清，跳过个人初始上下文。此 profile 不扩权，也不解决需要个人上下文或其他工具的普通 Task 预算超限；不能按关键词、URL 或固定示例自动选它。
+- **短计划约束（已实现，仍需覆盖验收）：**只接受非空、合法 UTF-8、无 NUL 且不超过 200 个 Unicode 字符的文本；计划仅描述未来打算，不能作为授权或执行证据。回传模型上下文时须保持其计划身份，不能将它当成工具结果、已核实事实或最终答复。字段缺失、空值、类型或内容无效时丢弃计划，保留原本有效的路由和真实确认；无效 JSON 或无效路由仍按现有规则处理。快答、状态、澄清、取消及未被提升的工具动作不显示计划；不为计划单独调用模型。
+- **消息区分（`task_start_plan` 已实现）：**短计划通过可持久、可跨端识别的结构化类型返回；领域类型、存储、[消息 API](../../server/internal/api/conversations.go)、[OpenAPI](../../server/openapi/portal.yaml) 和 PC 生成类型已同步。个人会话 `GET /api/conversations/{id}/messages` 与项目会话 `GET /api/projects/{id}/conversations/{conversation_id}/messages` 共用消息基类；没有该标记的既有消息保持原语义。计划不能当成最终回复或终态解释：[Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 对终态补读和状态展示已区分计划与终态；iOS 的[消息解码和合并](../../clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift)及[项目会话投影](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift)保留该标记。剩余工作是用真实 PC/iOS 验证显示与消息顺序，不重复新增类型。
+- **接管与投递（服务端持久路径已实现）：**路由阶段保存候选计划及原消息身份；实际接管时按既有 `task_revision_starts` 和 `agent_acknowledged` 锚点，校验账号、会话、任务、原请求、当前修订与授权，将确认和有效计划以原子方式落库，保证相同来源重复应用只产生一次计划。合并请求沿用已有唯一锚点，不给每条合并消息重复发计划；取消、授权失效、修订过期或任务已结束后不补发旧计划。计划先于最终消息进入会话顺序；无计划时不阻塞执行和交付。后续改动不得改写已发布迁移；剩余工作按下方真实 DSH 和客户端场景验收。
+- **现有消息/任务读取（补读路径已实现）：**复用现有消息 API、终态 outbox 和更新通知；PC 在当前消息读取完成后安排补读。仍需验收晚到回告、读取失败、事件丢失、重连和会话切换后重新查询；展示去重按消息 ID 和任务/修订/来源事件，不按文本去重。不得通过刷新来重派模型或工具。
+- **跨版本发布（兼容投影已实现，混合版本待验）：**消息 API 默认不向未选择加入的客户端返回计划，新 PC/iOS 可通过类型支持请求读取；需实测旧客户端不会把计划误当终态或停掉补读。项目会话分别按实际 owner、消息 actor 和成员授权处理，不能把会话 owner 当成操作发起人。
 
 ## P0 · 接活和原会话交付
 
-- [ ] **01 接活说明｜进行中：代码和自动化验证已通过，源码构建的隔离 PC 已登录测试服务；真实 DSH 计划与任务闭环待验 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
+- [ ] **01 接活说明｜进行中：隔离 PC 已显示真实接管、计划和 Task 失败回告；普通 `new` 与搜索 `tool → Task` 的成功闭环待验 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；隔离 PC 的实际 Task 在首个模型派发前被预算预留拦截，不能据此认定搜索或 Task 工具已运行。仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
   **验收：**普通 `new` 和公开搜索 `tool → Task` 都能在真实接管后显示有效计划；排队时没有 👌🏻 和计划；无计划或非法计划不影响任务接管；重复消息、合并、重连和 Worker 重启不重复，已取消或过期修订不出现迟到计划。DNS 快答无任务、工具、👌🏻 或计划；有计划时它在最终结果之前。新旧服务端/客户端混用时旧端不会因计划隐藏终态或停掉补读。
 
-- [ ] **02 原聊天真实交付｜进行中：源码构建的隔离 PC 已登录并打开会话；真实交付、晚到消息、重连和切换会话待验 · T07/T08。** 已修正计划消息不得充当最终回复，并在当前消息读取结束后安排补读；仍须分别定位并验收工具派发、DSH 综合、原会话落库和当前窗口显示。复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
+- [ ] **02 原聊天真实交付｜进行中：隔离 PC 已在原聊天显示一次真实快答和一次 Task 失败终态；成功工具结果、晚到消息、断网重连和切换会话待验 · T07/T08。** 已修正计划消息不得充当最终回复，并在当前消息读取结束后安排补读；仍须分别定位并验收工具派发、DSH 综合、原会话落库和当前窗口显示。复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
   **验收：**① 新闻候选一新一旧，模型只交付有来源证据的一条并说明区别；② 隔离副本中对照两份在执行的文档和固定提交，仅修改指定精简版、保留原文。两例都在原会话自动显示一次最终交付，来源或文件可打开。另延迟终态写入至现有补读窗口之后，确认当前窗口仍能显示；关闭 PC 再重开后结果仍在，工具派发数不增加。
 
-- [ ] **03 失败也要解释｜进行中：预算未派发兜底及定向测试已通过，联合回告/PC 验收待做 · T07/T08 · Worker、PC。** 复用白名单事实、来源事件及原会话回告；只说明已确认做了什么、哪一步停住、是否需要用户行动。只有服务端返回当前有效且本用户可操作的批准、澄清或安全重试才展示入口；原因或操作结果未知时如实说明，不自动重派。
-  **验收：**隔离环境让搜索已结算、整理请求在派发前被预算拦下，断开 PC 再重连；搜索不重跑，同一来源只出现一条说明，表明没有摘要且无需用户操作。另测真实澄清可继续、过期或撤权入口不可用；计划气泡不能使失败说明消失。
+- [ ] **03 失败也要解释｜进行中：首个 Task 模型请求在派发前因预算预留被拒绝，PC 原聊天已收到一次真实解释；“搜索成功后最终整理失败”联合验收待做 · T07/T08 · Worker、PC。** 复用白名单事实、来源事件及原会话回告；只说明已确认做了什么、哪一步停住、是否需要用户行动。只有服务端返回当前有效且本用户可操作的批准、澄清或安全重试才展示入口；原因或操作结果未知时如实说明，不自动重派。
+  **验收：**分别覆盖“首个 Task 模型请求在 provider/工具派发前被预算拒绝”和“搜索已结算、最终整理请求在派发前被预算拒绝”两种位置，断开 PC 再重连；记录各阶段的 provider/工具调用数，第一种不得伪称搜过，第二种不得重跑已完成搜索，同一来源只出现一条说明。若事件没有细分输入预留与输出上限的数据，不据错误类别推断具体预算分量。另测真实澄清可继续、过期或撤权入口不可用；计划气泡不能使失败说明消失。
 
 ## P1 · 对话能改、能停
 
@@ -68,3 +71,13 @@
 - **04 修订：**既有安全补充、新修订、顺序和版本围栏用例通过：`go test ./internal/store/postgres -run '^(TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent|TestConversationRouteSteersOnlySafeRunningTaskSupplement|TestConversationRouteNeverAppliesRevisionsOutOfMessageOrder|TestConversationRouteUpdateOnlyAdjustsReferencedRunningTask|TestConversationTaskRevisionFenceBlocksProgressAndStreaming)$' -count=1`；Worker 恢复用例 `go test ./internal/worker -run '^TestCloudDSHCompletionRaceRecoversPendingSteerOnSameSession$' -count=1` 通过。它们未覆盖本清单指定的真实 DSH 语义和 PC 产物展示。
 - **05 取消/派发竞争：**新增 `TestTaskCancellationSerializesWithMCPConnectorDispatch`，用本地 PostgreSQL 验证取消先提交时派发被拒绝、派发先提交时任务记录 `cancel_requested`；`go test ./internal/store/postgres -run '^TestTaskCancellationSerializesWithMCPConnectorDispatch$' -count=1` 通过。该用例验证存储竞争边界，使用模拟连接器，不代表真实远端部署或外部调用已验。
 - 以上新增验证基于当前未提交工作树，不是 `release@84f1d4b0` 提交内容，也不构成 PC/真实 DSH 验收；03–05 继续保留未勾选。
+
+### 2026-11-29 续验记录（`release@93a09731`）
+
+- **分支与部署：**本地分支和测试服务器均为 `release@93a09731`。服务器数据库从 migration 280 升到 283；部署后服务、`/healthz`、`/readyz` 均正常。部署脚本 P0 smoke 为 5 pass、0 fail、5 exception；5 项 exception 是缺少测试数据库 DSN 或必须用真实 PC/DSH 才能运行，不是通过项。脚本不部署 `web/portal`；PC 应用仍须按本清单单独验收。
+- **本地后端验证：**`go test ./internal/app ./internal/api -count=1` 通过；PostgreSQL 定向用例 `go test ./internal/store/postgres -run '^TestTaskCancellationSerializesWithMCPConnectorDispatch$' -count=1` 通过。Worker 两个真实 PG 集成用例 `go test ./internal/worker -run '^TestTaskTerminalDeliveryBudgetOutboxPublishesOneWhitelistReply$' -count=1` 与 `go test ./internal/worker -run '^TestCloudTaskMCPTerminalDeliveryCancelDispatchFence$' -count=1` 均通过；完整 `internal/worker` 包未作为整体通过记录。
+- **iOS：**`MordeConversationMessageTests` 26/26 通过，iOS Simulator Debug 构建成功。未登录真实账号发送消息，也未从 iOS 打开 PC 所用的同一会话，因此不能算跨端接续验收。
+- **PC 实机：**使用隔离 profile 的实际 `morde-pc` 连接测试服务器。简短 DNS 问答收到真实 DeepSeek 回复，符合无 Task 快答。随后只读查询 DeepSeek Harness README：PC 原聊天显示接管确认与计划，并收到一次终态失败解释。Task ID `qixl7cnq`、会话 ID `cx3uix02`；服务端事件显示 `model_call_reservation / task_budget_exhausted`，Task provider 调用和工具调用均为 0，终态消息投递已应用。故障发生在首个 Task 模型调用预算预留阶段，不是“已搜索、最终整理失败”；没有取得 README 链接或要点。用于本次操作的隔离 PC 构建来自此前 `db4d6a6b` 时代的本地构建，未针对 `93a09731` 重新运行 `make pc`，所以不能据此验收最新 PC 源码。
+- **Worker 测试夹具：**当前工作树对预算/outbox 和取消/派发 Worker 集成测试作了隔离数据库及模型连接夹具修正；两条定向测试均通过。相应 Worker 测试文件仍未提交，不能记作 `release@93a09731` 已包含。
+- **参考项目：**复核采用 Muse Desktop `874f98e49853`、t3code `445d32c2c3ab`、DeepSeek Harness `fcc0ad462172`；OpenClaw 快照包含在根仓库，不含独立 upstream Git 元数据，见[对话体验设计方案](Morde_对话体验设计方案_精简版.md)。
+- **仍未验收：**真实公开搜索与成功交付、搜索后摘要预算失败、关窗/断网后重连、晚到消息、切换会话、滚动位置、Worker 重启、旧新客户端混用、真实澄清/取消入口、跨 iOS 同会话接续及两个 Task 并行修订场景。01–05 保持未勾选，T07/T08 不可标完成。

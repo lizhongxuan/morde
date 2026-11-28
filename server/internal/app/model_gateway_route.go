@@ -404,6 +404,8 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 	directToolContextEligible := ConversationRouteDirectToolContextEligible(value)
 	if directToolContextEligible {
 		request.Instructions += "\n\n" + conversationRouteDirectToolInstructions
+		request.Instructions += "\n\n" + conversationRouteAgentToolProfileInstructions
+		request.Instructions += "\n\n" + conversationRouteWebResearchJSONModeExample
 	}
 	request.Instructions += "\n\n" + conversationRouteJSONModeExample
 	if value.PreviousUnresolved {
