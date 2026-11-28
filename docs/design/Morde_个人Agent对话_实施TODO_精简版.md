@@ -2,11 +2,20 @@
 
 **依据：**[对话体验设计方案](Morde_对话体验设计方案_精简版.md) 和[任务中断与对话体验实施 TODO](Morde_任务中断与对话体验_实施任务TODO.md) 的 T07/T08。本文件是它们的执行子清单，不替代原清单；本轮各项保持未完成，只有实现并通过对应验收才勾选。
 
-**初始核对基线：**2026-11-28 本地 `release` HEAD 为 `efb05629`，路由、PC 等相关文件已有其他未提交改动；旧清单中的 `a706cf3` 本地不可解析。2026-11-29 本轮实现位于本地 `release@db4d6a6b`，未推送或部署；该提交不是实机验收证据。先读现存[总流程](<../Morde 复刻 Muse 最终流程与开发设计.md>)，其中部分旧相对路径已失效，以当前代码位置为准。
+**核对基线：**2026-11-28 初始检查时本地 `release` HEAD 为 `efb05629`，路由、PC 等相关文件有未提交改动；旧清单中的 `a706cf3` 本地不可解析。对话计划功能代码基线为 `release@db4d6a6b`；文档复核时 HEAD 为 `84f1d4b0`，工作树还含未提交改动。以上提交和静态记录都不是部署或实机验收证据。先读现存[总流程](<../Morde 复刻 Muse 最终流程与开发设计.md>)，其中部分旧相对路径已失效，以当前代码位置为准。
 
 项目约定中的步骤总大纲已由提交 `936389c2` 删除，历史版可用 `git show '936389c2^:docs/muse_docs/muse_steps/实施任务TODO/00-总大纲.md'` 只读查阅；它是历史状态，不代表本轮已验收，开始修改对应 Harness 流程前须确认步骤 TODO 的现行维护位置。UI 规范原路径也已删除，本机[备份](../../../morde-docs-bak/ice-cream-blue/morde-icecream-blue-ui-spec.html)与删除提交 `e11fa6e8` 之前的版本 SHA-256 一致，可按此查阅；涉及界面改动前仍应确认规范的项目内维护位置。
 
 **边界：**复用 DSH、授权 Broker、现有路由、任务修订、终态 outbox 和 PC 消息读取；不另建 Agent Runtime 或队列，不改硬预算，不打开生产自动恢复。`project/` 仅供本地参考，生产代码不能引用其路径；可按设计方案列出的候选局部移植，检查许可证并保留相应声明。首轮验收从 `make pc` 构建的实际 `morde-pc` 入口操作；同账号 iOS 接续属于第一里程碑独立验收，不因 PC 通过而默认完成。
+
+## `project/` 参考与任务对应
+
+候选函数、许可证和移植边界详见[对话体验设计方案「本地项目怎么参考和移植」](Morde_对话体验设计方案_精简版.md)。实施顺序是先读 Morde 当前路径，再看参考项目的函数和相邻测试，确认缺口后才移植最小代码；新代码归入 Morde 模块，不能从生产构建引用 `project/`。
+
+- **01、04、05 接管/修订/取消：**对照 OpenClaw `Agent.steer`、`followUp`、`cancelSteeringMessage` 及 ingress adoption 生命周期；复用其语义区分和测试思路。任务身份、授权、幂等与取消/派发竞争仍由 Morde PostgreSQL 路由和持久围栏实现。
+- **02、03 进度/失败回告：**对照 `readChannelToolProgress`、`recordGatewaySessionRunFailure` 和失败回告测试；只移植安全过滤、裁剪或文案测试，不替换 Morde 终态 outbox，也不能信任工具自行声明的公开标记。
+- **02 PC 消息可见性：**先验 Morde `Assistant.tsx` 的补读和滚动保持；只有实机复现位置跳动时，再考虑移植 t3code 的 `isTimelineScrollTarget`、`createUpwardScrollDetector` 及测试。
+- **会话持久化/恢复：**复用 `runtime/morde-cloud-runtime` 已锁定的 DSH `0.2.2-rc.1` 插件及当前 Morde 持久化合同；不复制参考仓库源码或引入第二套 Runtime。
 
 > **语义和事实约束：**验收使用真实 DSH 基于上下文作出决策；示例文案不能作为关键词、正则、整句匹配或场景模板。权限、审批、预算、状态、去重和按钮由程序保证。真实的确定性系统状态兜底可由已确认的结构化事实生成，但不能冒充 Agent 已执行或编造原因。
 
@@ -21,21 +30,21 @@
 
 ## P0 · 接活和原会话交付
 
-- [ ] **01 接活说明｜代码已落地 · 自动化验证通过，真实 PC/DSH 验收未完成 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
+- [ ] **01 接活说明｜进行中：代码和自动化验证已通过，源码构建的隔离 PC 已登录测试服务；真实 DSH 计划与任务闭环待验 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
   **验收：**普通 `new` 和公开搜索 `tool → Task` 都能在真实接管后显示有效计划；排队时没有 👌🏻 和计划；无计划或非法计划不影响任务接管；重复消息、合并、重连和 Worker 重启不重复，已取消或过期修订不出现迟到计划。DNS 快答无任务、工具、👌🏻 或计划；有计划时它在最终结果之前。新旧服务端/客户端混用时旧端不会因计划隐藏终态或停掉补读。
 
-- [ ] **02 原聊天真实交付｜PC 补读代码已落地 · 延迟/重连/切换会话实机验收未完成 · T07/T08。** 已修正计划消息不得充当最终回复，并在当前消息读取结束后安排补读；仍须分别定位并验收工具派发、DSH 综合、原会话落库和当前窗口显示。复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
+- [ ] **02 原聊天真实交付｜进行中：源码构建的隔离 PC 已登录并打开会话；真实交付、晚到消息、重连和切换会话待验 · T07/T08。** 已修正计划消息不得充当最终回复，并在当前消息读取结束后安排补读；仍须分别定位并验收工具派发、DSH 综合、原会话落库和当前窗口显示。复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
   **验收：**① 新闻候选一新一旧，模型只交付有来源证据的一条并说明区别；② 隔离副本中对照两份在执行的文档和固定提交，仅修改指定精简版、保留原文。两例都在原会话自动显示一次最终交付，来源或文件可打开。另延迟终态写入至现有补读窗口之后，确认当前窗口仍能显示；关闭 PC 再重开后结果仍在，工具派发数不增加。
 
-- [ ] **03 失败也要解释｜未开始 · T07/T08 · Worker、PC。** 复用白名单事实、来源事件及原会话回告；只说明已确认做了什么、哪一步停住、是否需要用户行动。只有服务端返回当前有效且本用户可操作的批准、澄清或安全重试才展示入口；原因或操作结果未知时如实说明，不自动重派。
+- [ ] **03 失败也要解释｜进行中：预算未派发兜底及定向测试已通过，联合回告/PC 验收待做 · T07/T08 · Worker、PC。** 复用白名单事实、来源事件及原会话回告；只说明已确认做了什么、哪一步停住、是否需要用户行动。只有服务端返回当前有效且本用户可操作的批准、澄清或安全重试才展示入口；原因或操作结果未知时如实说明，不自动重派。
   **验收：**隔离环境让搜索已结算、整理请求在派发前被预算拦下，断开 PC 再重连；搜索不重跑，同一来源只出现一条说明，表明没有摘要且无需用户操作。另测真实澄清可继续、过期或撤权入口不可用；计划气泡不能使失败说明消失。
 
 ## P1 · 对话能改、能停
 
-- [ ] **04 中途纠正｜未开始 · T08 · 路由、Worker。** 复用 [补充与修订](../../server/internal/store/postgres/conversation_route_actions.go)：安全补充送入原任务；改变目标、交付物或范围使用同一任务的新修订。只有新要求被受理才确认，复用仍适用的已验证事实；在执行和交付前重验任务、修订和授权。用户未明确指代时先澄清，不影响其他任务。
+- [ ] **04 中途纠正｜进行中：现有路由/修订围栏的 PG 与 Worker 定向测试已通过，指定语义及实机验收待做 · T08 · 路由、Worker。** 复用 [补充与修订](../../server/internal/store/postgres/conversation_route_actions.go)：安全补充送入原任务；改变目标、交付物或范围使用同一任务的新修订。只有新要求被受理才确认，复用仍适用的已验证事实；在执行和交付前重验任务、修订和授权。用户未明确指代时先澄清，不影响其他任务。
   **验收：**执行中由「检查项目」改为「只看 Harness、跳过模型预算、再给一张图」，记录原 Task ID、新 revision 和实际输入；最终只交付新范围的审查与可打开的图。注入旧修订迟到结果，不能覆盖或作为新终态；另一独立任务继续运行，已发生的旧操作按事实说明。
 
-- [ ] **05 询问和取消｜未开始 · T07 · 路由、Worker、PC。** 仅在缺必要决定或目标不明确时提出具体问题，使用现有澄清、审批与停止入口；关联任务及版本，在批准后和每次新派发前重验状态和授权。取消/修订与派发资格的状态检查和操作账本登记应有同一事务或等价的持久围栏，避免检查后才收到取消仍按旧状态发出新操作。取消阻止后续派发；已取得派发资格或已发出的操作按账本核对成功、失败或结果未知，不承诺撤销。
+- [ ] **05 询问和取消｜进行中：PG 取消/派发竞争用例已通过，部署语义及实机验收待做 · T07 · 路由、Worker、PC。** 仅在缺必要决定或目标不明确时提出具体问题，使用现有澄清、审批与停止入口；关联任务及版本，在批准后和每次新派发前重验状态和授权。取消/修订与派发资格的状态检查和操作账本登记应有同一事务或等价的持久围栏，避免检查后才收到取消仍按旧状态发出新操作。取消阻止后续派发；已取得派发资格或已发出的操作按账本核对成功、失败或结果未知，不承诺撤销。
   **验收：**隔离环境下「部署 release」缺目标时允许只读准备，远端派发为 0；取消后过期确认和迟到 Worker 结果不能启动部署。再测取消与派发竞争、两个活动任务只停止指定任务，以及讨论「不搞了」这句文案时不触发取消。
 
 ## 联合验收和收口
@@ -51,4 +60,11 @@
 - **已实现：**路由可选 `acceptance_plan` 及长度/内容校验；普通 `new` 与符合条件的公开工具提升路径保留计划；计划在首次 Task revision 启动事务中按 owner、会话、发起人及原用户消息关联校验并只落一次。新增 `task_start_plan` 消息类型和 migration `00283`；消息 API 对旧客户端默认隐藏计划，新客户端通过类型支持请求头选择加入。PC 不再把计划当终态助手回复，并在消息刷新完成后安排补读；iOS 解码、合并和项目会话投影保留计划标记。
 - **自动化通过：**`go test ./internal/app -count=1`、`go test ./internal/api -count=1`；本地 PostgreSQL 定向用例 `TestTaskStartPlanAppearsOnlyAtInitialDurableTaskStart`；Worker 路由 4K 最小上下文及相关上下文收缩定向用例；Portal `npm run typecheck`、`npx vitest run src/app/api.test.ts src/routes/Assistant.test.tsx`（407/407）；`npm run generate:api`；`git diff --check`。完整 Worker 包未记录为通过，不能据定向用例推定整包通过。
 - **PC 构建与实机：**在本地工作树运行 `make pc`，Portal、Workbench、Electron 构建完成并启动了隔离 profile 的 `morde-pc`。桌面自动化无法区分该实例与已有同 bundle 窗口，因此未发送测试消息或操作已有会话；清理隔离实例时对已启动 Electron 发送 SIGINT，顶层 `make pc` 因此返回 130。PC 真实交互验收未通过也未完成。
-- **未覆盖：**未用真实 DSH Provider 验证路由、搜索或最终回复；未在测试服务器登录或部署；未运行 iOS 原生客户端；未验真实回复晚到、断网重连、切换会话、滚动保持、Worker 重启、旧端与新端混用。01/02 的验收框保持未勾选；03–05 本轮未实现或验收，T07/T08 继续进行中。
+- **未覆盖：**未用真实 DSH Provider 验证路由、搜索或最终回复；未在测试服务器登录或部署；未运行 iOS 原生客户端；未验真实回复晚到、断网重连、切换会话、滚动保持、Worker 重启、旧端与新端混用。01/02 的验收框保持未勾选；03–05 的联合语义场景和真实 PC/DSH 验收仍未完成，T07/T08 继续进行中。
+
+### 2026-11-29 补充定向验证记录
+
+- **03 失败回告：**当前工作树加入预算预留在模型派发前失败时的结构化事实识别及确定性回告，说明没有可核验结论、无需用户补充或批准、不会自动重试。`go test ./internal/app -run '^TestTaskTerminalDelivery(BudgetRefusalWasNotDispatchedRequiresVerifiedReservationFailure|ExplainsTaskBudgetReservationFailure)$' -count=1` 与 `go test ./internal/worker -run '^TestTerminalDeliveryBudgetFallbackStatesNoUserInputOrApprovalNeeded$' -count=1` 均通过。尚无“搜索已成功、最终整理预算拒绝、Worker 投递原会话、断网后 PC 重连”的联合 PG/Worker/客户端验收。
+- **04 修订：**既有安全补充、新修订、顺序和版本围栏用例通过：`go test ./internal/store/postgres -run '^(TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent|TestConversationRouteSteersOnlySafeRunningTaskSupplement|TestConversationRouteNeverAppliesRevisionsOutOfMessageOrder|TestConversationRouteUpdateOnlyAdjustsReferencedRunningTask|TestConversationTaskRevisionFenceBlocksProgressAndStreaming)$' -count=1`；Worker 恢复用例 `go test ./internal/worker -run '^TestCloudDSHCompletionRaceRecoversPendingSteerOnSameSession$' -count=1` 通过。它们未覆盖本清单指定的真实 DSH 语义和 PC 产物展示。
+- **05 取消/派发竞争：**新增 `TestTaskCancellationSerializesWithMCPConnectorDispatch`，用本地 PostgreSQL 验证取消先提交时派发被拒绝、派发先提交时任务记录 `cancel_requested`；`go test ./internal/store/postgres -run '^TestTaskCancellationSerializesWithMCPConnectorDispatch$' -count=1` 通过。该用例验证存储竞争边界，使用模拟连接器，不代表真实远端部署或外部调用已验。
+- 以上新增验证基于当前未提交工作树，不是 `release@84f1d4b0` 提交内容，也不构成 PC/真实 DSH 验收；03–05 继续保留未勾选。

@@ -318,6 +318,27 @@ func TestTerminalDeliverySystemStateReplyDoesNotInventNewsResultsOrRetryActions(
 	}
 }
 
+func TestTerminalDeliveryBudgetFallbackStatesNoUserInputOrApprovalNeeded(t *testing.T) {
+	const diagnosis = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
+	facts := app.TaskTerminalDeliverySourceFacts{
+		Identity:          app.TaskTerminalDeliveryIdentity{SourceKind: app.TaskTerminalDeliverySourceWaiting},
+		TaskStatus:        "waiting_user",
+		WaitingReason:     "external_dependency",
+		RecoveryDiagnosis: diagnosis,
+	}
+	fallback := terminalDeliverySystemStateReply(facts)
+	if !strings.Contains(fallback, "没有形成可核实的答复") || !strings.Contains(fallback, "无需你补充信息或批准操作") ||
+		!strings.Contains(fallback, "系统不会自动重试") {
+		t.Fatalf("pre-dispatch budget fallback omitted the verified wait state: %q", fallback)
+	}
+
+	facts.RecoveryDiagnosis = "任务的模型预算不足，模型请求未能发送。"
+	fallback = terminalDeliverySystemStateReply(facts)
+	if strings.Contains(fallback, "无需你补充信息或批准操作") {
+		t.Fatalf("generic budget diagnosis claimed no user action was needed: %q", fallback)
+	}
+}
+
 func TestTaskTerminalDeliveryFailureReasonReturnsToConversationInPlainLanguage(t *testing.T) {
 	for _, test := range []struct {
 		code        string

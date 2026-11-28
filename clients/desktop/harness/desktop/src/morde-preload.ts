@@ -30,6 +30,11 @@ if (mode === "codex") {
 } else if (mode === "portal") {
   contextBridge.exposeInMainWorld("morde", {
     voiceWaveformEnabled: process.env.MORDE_ENABLE_VOICE_WAVEFORM === "1",
+    voiceRecognitionAvailable: () => call("morde:voice-recognition-available"),
+    startVoiceRecognition: (locale = "zh-CN") => call("morde:voice-recognition-start", locale),
+    stopVoiceRecognition: (sessionID: string) => call("morde:voice-recognition-stop", sessionID),
+    cancelVoiceRecognition: (sessionID: string) => call("morde:voice-recognition-cancel", sessionID),
+    onVoiceRecognitionEvent: (listener: (value: unknown) => void) => listen("morde:voice-recognition-event", listener),
     beginVoiceRecording: () => call("morde:voice-recording-begin"),
     endVoiceRecording: (token: string) => call("morde:voice-recording-end", token),
     projectUploadTargets: () => call("morde:portal-project-upload-targets"),

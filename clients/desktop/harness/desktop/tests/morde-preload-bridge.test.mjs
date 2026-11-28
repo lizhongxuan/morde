@@ -45,14 +45,18 @@ test('Portal preload exposes project and restricted local recovery operations', 
   assert.equal(bridge.exposed.name, 'morde');
   assert.equal(bridge.exposed.value.voiceWaveformEnabled, false);
   assert.deepEqual(Object.keys(bridge.exposed.value).sort(), [
-    'beginVoiceRecording', 'closeHostWorkbenchEmbed', 'codexAddProfile', 'codexAuthorizeProfile', 'codexAuthorizeThread', 'codexListThreads', 'codexRevoke', 'codexRevokeProfile', 'codexSelectProfile', 'codexState', 'codexUpdateScopes',
+    'beginVoiceRecording', 'cancelVoiceRecognition', 'closeHostWorkbenchEmbed', 'codexAddProfile', 'codexAuthorizeProfile', 'codexAuthorizeThread', 'codexListThreads', 'codexRevoke', 'codexRevokeProfile', 'codexSelectProfile', 'codexState', 'codexUpdateScopes',
     'deletePreserved', 'desktopNotificationSettings', 'endVoiceRecording',
     'legacyDiscardSync', 'legacyPauseSync', 'legacyResumeSync', 'legacyStopLiveSync', 'legacyStopSync', 'legacySyncState',
     'onCodexState', 'onHostWorkbenchMessage', 'onState', 'onSync', 'openHostWorkbenchEmbed', 'preserved', 'projectLocalStatus', 'projectUploadTargets',
-    'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'state', 'stopProjectSync', 'uploadProject', 'voiceWaveformEnabled',
+    'onVoiceRecognitionEvent', 'restorePreserved', 'selectProjectDirectory', 'sendHostWorkbenchCommand', 'setDesktopNotificationsEnabled', 'setHostWorkbenchBounds', 'startVoiceRecognition', 'state', 'stopProjectSync', 'stopVoiceRecognition', 'uploadProject', 'voiceRecognitionAvailable', 'voiceWaveformEnabled',
   ]);
   await bridge.exposed.value.beginVoiceRecording();
   await bridge.exposed.value.endVoiceRecording('voice-token');
+  await bridge.exposed.value.voiceRecognitionAvailable();
+  await bridge.exposed.value.startVoiceRecognition();
+  await bridge.exposed.value.stopVoiceRecognition('speech-session');
+  await bridge.exposed.value.cancelVoiceRecognition('speech-session');
   await bridge.exposed.value.projectUploadTargets();
   await bridge.exposed.value.selectProjectDirectory('h1234567', 'w1234567');
   await bridge.exposed.value.uploadProject('selection', 'project');
@@ -79,6 +83,10 @@ test('Portal preload exposes project and restricted local recovery operations', 
   assert.deepEqual(bridge.calls, [
     ['morde:voice-recording-begin'],
     ['morde:voice-recording-end', 'voice-token'],
+    ['morde:voice-recognition-available'],
+    ['morde:voice-recognition-start', 'zh-CN'],
+    ['morde:voice-recognition-stop', 'speech-session'],
+    ['morde:voice-recognition-cancel', 'speech-session'],
     ['morde:portal-project-upload-targets'],
     ['morde:portal-project-select-directory', 'h1234567', 'w1234567'],
     ['morde:portal-project-upload', 'selection', 'project'],
@@ -109,6 +117,13 @@ test('Portal preload exposes project and restricted local recovery operations', 
   }
   unsubscribe();
   assert.equal(bridge.removed[0][0], 'morde:portal-state');
+  const voiceEvents = [];
+  const unsubscribeVoice = bridge.exposed.value.onVoiceRecognitionEvent((value) => voiceEvents.push(value));
+  const voiceEvent = { sessionID: 'speech-session', event: 'transcript', text: '你好', final: true };
+  bridge.listeners.get('morde:voice-recognition-event')({}, voiceEvent);
+  assert.deepEqual(voiceEvents, [voiceEvent]);
+  unsubscribeVoice();
+  assert.equal(bridge.removed.at(-1)[0], 'morde:voice-recognition-event');
 
   const workbenchMessages = [];
   const unsubscribeWorkbench = bridge.exposed.value.onHostWorkbenchMessage((value) => workbenchMessages.push(value));

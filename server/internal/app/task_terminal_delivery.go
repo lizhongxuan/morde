@@ -508,6 +508,24 @@ func taskTerminalDeliveryRecoveryDiagnosisWithExecution(diagnosis string,
 	return prefix + diagnosis
 }
 
+// TaskTerminalDeliveryBudgetRefusalWasNotDispatched identifies the one
+// verified budget failure that happens before a model request is dispatched.
+// The diagnosis is generated from a bounded event allowlist and is included
+// here only to decide whether a deterministic fallback can say that no user
+// input or approval is currently needed.
+func TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts TaskTerminalDeliverySourceFacts) bool {
+	if facts.Identity.SourceKind != TaskTerminalDeliverySourceWaiting || facts.TaskStatus != "waiting_user" ||
+		facts.WaitingReason != "external_dependency" {
+		return false
+	}
+	const budgetRefusal = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
+	if terminalDeliveryReadOnlyToolExecutionIsEmpty(facts.ReadOnlyToolExecution) {
+		return facts.RecoveryDiagnosis == budgetRefusal
+	}
+	prefix := terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution)
+	return prefix != "" && facts.RecoveryDiagnosis == prefix+"后续"+budgetRefusal
+}
+
 func terminalDeliveryReadOnlyToolExecutionPrefix(execution TaskTerminalDeliveryReadOnlyToolExecution) string {
 	searches, reads := execution.SuccessfulWebSearchCalls, execution.SuccessfulWebReadCalls
 	if searches < 0 || reads < 0 || searches == 0 && reads == 0 {

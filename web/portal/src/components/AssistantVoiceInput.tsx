@@ -80,16 +80,18 @@ function installLocalSpeechLanguagePack(Constructor: SpeechRecognitionConstructo
 async function configureLocalSpeechRecognition(
   recognition: SpeechRecognitionLike,
   installation: Promise<boolean> | null,
-): Promise<void> {
+): Promise<boolean> {
   if (!installation) {
     recognition.processLocally = false;
-    return;
+    return false;
   }
   try {
-    recognition.processLocally = await installation;
+    const available = await installation;
+    recognition.processLocally = available;
+    return available;
   } catch {
-    // Keep the existing browser recognition path as a compatibility fallback.
     recognition.processLocally = false;
+    return false;
   }
 }
 
@@ -145,6 +147,7 @@ function disposeWaveformCapture(capture: WaveformCapture | null): void {
  */
 export function AssistantVoiceInput({ onTranscript, disabled = false, language = 'zh-CN', compact = false }: AssistantVoiceInputProps) {
   const disclosureID = useId();
+  const desktopVoice = Boolean(localVoiceWaveformBridge());
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const waveformCaptureRef = useRef<WaveformCapture | null>(null);
   const waveformGenerationRef = useRef(0);
@@ -273,10 +276,15 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
     setStatus('正在准备麦克风…');
     void (async () => {
       try {
-        const [token] = await Promise.all([
-          bridge.beginVoiceRecording!(),
-          configureLocalSpeechRecognition(recognition, localSpeechInstallation),
-        ]);
+        const localRecognitionAvailable = await configureLocalSpeechRecognition(recognition, localSpeechInstallation);
+        if (!localRecognitionAvailable) throw new Error('On-device dictation is unavailable');
+        // The user can cancel while the local language pack is being prepared.
+        // Check again before asking the desktop bridge to open the microphone.
+        if (!isCurrent()) {
+          disposeWaveformCapture(capture);
+          return;
+        }
+        const token = await bridge.beginVoiceRecording!();
         if (typeof token !== 'string' || token.length < 1) throw new Error('Invalid voice recording lease');
         capture.token = token;
         if (!isCurrent()) {
@@ -371,7 +379,14 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       };
       recognitionRef.current = recognition;
       const bridge = localVoiceWaveformBridge();
-      if (bridge && prepareVoiceRecording(recognition, bridge, localSpeechInstallation)) return;
+      if (bridge) {
+        if (prepareVoiceRecording(recognition, bridge, localSpeechInstallation)) return;
+        recognitionRef.current = null;
+        setListening(false);
+        setUnavailable(true);
+        setStatus('');
+        return;
+      }
       const startBrowserRecognition = () => {
         if (recognitionRef.current !== recognition) return;
         try {
@@ -426,7 +441,7 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
         aria-label={unavailable ? '语音输入不可用' : listening ? '停止语音输入' : '开始语音输入'}
         aria-describedby={disclosureID}
         aria-pressed={listening}
-        title={unavailable ? undefined : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
+        title={unavailable ? undefined : desktopVoice ? 'Morde PC 语音只在本机处理。' : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
         disabled={disabled && !listening}
         onClick={toggleRecognition}
         style={compact ? undefined : { minWidth: 76, justifyContent: 'center' }}
@@ -453,7 +468,9 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       >
         {status || '\u00a0'}
       </span>
-      <span id={disclosureID} className="sr-only">语音识别优先使用浏览器本机处理；本机语言包不可用时可能回退到在线服务。仅在点击按钮后开始。波形功能仅在本机启用时读取实时音量，不保存或上传麦克风采样。</span>
+      <span id={disclosureID} className="sr-only">{desktopVoice
+        ? 'Morde PC 语音仅在本机处理；本机中文语言包不可用时不启动麦克风。仅在点击按钮后开始。波形功能仅在本机启用时读取实时音量，不保存或上传麦克风采样。'
+        : '语音识别优先使用浏览器本机处理；本机语言包不可用时可能回退到在线服务。仅在点击按钮后开始。波形功能仅在本机启用时读取实时音量，不保存或上传麦克风采样。'}</span>
     </div>
   );
 }

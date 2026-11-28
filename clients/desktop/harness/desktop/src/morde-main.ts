@@ -8,6 +8,7 @@ import { MordeAPI, NotificationCursorExpiredError, checkedId, credentialExpired,
 import { checkedDirectory, MordeSync, pathsOverlap, SyncRunError, validateSyncScope, type HandoffRecord, type HandoffTarget, type Mapping, type PreservedFile, type ProjectHostApplicationStatus, type SyncCheckpoint } from "./morde-sync";
 import { MordeSyncthingNode, type ManagedWorkspaceFolder } from "./morde-node";
 import { MordeCodexRuntime, type CodexPersistentState } from "./morde-codex";
+import { MordeSpeechSessionManager } from "./morde-speech";
 import { startLocalPortalServer, type LocalPortalServer } from "./morde-local-portal";
 import { exchangeHostEmbedTicket } from "./morde-embed-auth";
 
@@ -251,6 +252,13 @@ let desktopNotificationLoop: DesktopNotificationLoop | null = null;
 let desktopNotificationGeneration = 0;
 let webView: WebContentsView | null = null;
 let webPartition: Session | null = null;
+const speechHelperBundlePath = process.env.MORDE_SPEECH_HELPER_APP ?? (app.isPackaged
+  ? join(dirname(process.execPath), "..", "Helpers", "Morde Speech.app")
+  : join(__dirname, "../mac/speech-helper/build/Morde Speech.app"));
+const voiceRecognition = new MordeSpeechSessionManager(
+  process.platform,
+  join(speechHelperBundlePath, "Contents", "MacOS", "Morde Speech"),
+);
 // Local opt-in: launch with MORDE_ENABLE_VOICE_WAVEFORM=1 make pc. Default stays off.
 const voiceWaveformEnabled = process.env.MORDE_ENABLE_VOICE_WAVEFORM === "1";
 const voiceWaveformPermissionWindowMs = 5_000;
@@ -2409,6 +2417,7 @@ async function performProjectUpload(selectionIDInput: unknown, projectNameInput:
 }
 
 function detachWeb(): void {
+  void voiceRecognition.stopOwner(webView?.webContents);
   voiceWaveformLease = null;
   closeHostWindows();
   if (webView) {
@@ -3219,7 +3228,10 @@ async function openWeb(initial: WebSession | undefined, owner: BrowserWindow): P
       }
     };
     content.webContents.on("did-start-navigation", (_event, _value, _isInPlace, isMainFrame) => {
-      if (isMainFrame) voiceWaveformLease = null;
+      if (isMainFrame) {
+        voiceWaveformLease = null;
+        void voiceRecognition.stopOwner(content.webContents);
+      }
     });
     content.webContents.on("will-navigate", guardNavigation);
     content.webContents.on("will-redirect", guardNavigation);
@@ -3540,6 +3552,35 @@ function register(): void {
     }
     voiceWaveformLease = null;
     return { released: true };
+  });
+  ipcMain.handle("morde:voice-recognition-available", async (event) => {
+    const auth = credentials;
+    if (!auth || !trustedAssistantVoiceEvent(event, auth) || logoutInProgress) throw new Error("Invalid Morde Assistant voice recognition context");
+    if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
+    return voiceRecognition.available();
+  });
+  ipcMain.handle("morde:voice-recognition-start", async (event, locale) => {
+    const auth = credentials;
+    if (!auth || !trustedAssistantVoiceEvent(event, auth) || logoutInProgress) throw new Error("Invalid Morde Assistant voice recognition context");
+    if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
+    if (typeof locale !== "string" || locale !== "zh-CN") throw new Error("Unsupported speech recognition locale");
+    const owner = event.sender;
+    const isTrusted = () => Boolean(credentials === auth && !logoutInProgress && !owner.isDestroyed() && owner === webView?.webContents &&
+      isTrustedAssistantPage(owner.getURL(), portalOriginFor(auth)));
+    const sessionID = await voiceRecognition.start(owner, isTrusted, locale);
+    return { sessionID };
+  });
+  ipcMain.handle("morde:voice-recognition-stop", async (event, sessionID) => {
+    const auth = credentials;
+    if (!auth || !trustedAssistantVoiceEvent(event, auth) || logoutInProgress) throw new Error("Invalid Morde Assistant voice recognition context");
+    if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
+    return { stopped: await voiceRecognition.stop(event.sender, sessionID, false) };
+  });
+  ipcMain.handle("morde:voice-recognition-cancel", async (event, sessionID) => {
+    const auth = credentials;
+    if (!auth || !trustedAssistantVoiceEvent(event, auth) || logoutInProgress) throw new Error("Invalid Morde Assistant voice recognition context");
+    if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
+    return { stopped: await voiceRecognition.stop(event.sender, sessionID, true) };
   });
   handler("morde:state", () => publicState());
   handler("morde:open-assistant", async () => {
@@ -4240,6 +4281,7 @@ else {
     stopDesktopNotificationPolling();
     void (async () => {
       try {
+        await voiceRecognition.stopAll();
         await codex.stop();
         if (!await stopAllLiveSyncs()) throw new Error("Live sync process shutdown was not confirmed");
         const stopped = !priorSyncChildMayStillRun() && await sync.stop();

@@ -280,6 +280,31 @@ func TestTaskTerminalDeliveryExplainsTaskBudgetReservationFailure(t *testing.T) 
 	}
 }
 
+func TestTaskTerminalDeliveryBudgetRefusalWasNotDispatchedRequiresVerifiedReservationFailure(t *testing.T) {
+	const diagnosis = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
+	facts := TaskTerminalDeliverySourceFacts{
+		Identity:   TaskTerminalDeliveryIdentity{SourceKind: TaskTerminalDeliverySourceWaiting},
+		TaskStatus: "waiting_user", WaitingReason: "external_dependency", RecoveryDiagnosis: diagnosis,
+	}
+	if !TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("verified pre-dispatch budget refusal was not recognized")
+	}
+	facts.ReadOnlyToolExecution = TaskTerminalDeliveryReadOnlyToolExecution{SuccessfulWebSearchCalls: 1, SuccessfulWebReadCalls: 2}
+	facts.RecoveryDiagnosis = terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution) + "后续" + diagnosis
+	if !TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("budget refusal with verified read-only execution counts was not recognized")
+	}
+	facts.RecoveryDiagnosis = "任务的模型预算不足，模型请求未能发送。"
+	if TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("generic budget failure was treated as a verified reservation refusal")
+	}
+	facts.RecoveryDiagnosis = terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution) + "后续" + diagnosis
+	facts.WaitingReason = "reconciliation_required"
+	if TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("non-budget waiting reason was treated as not requiring user action")
+	}
+}
+
 func TestTaskTerminalDeliveryBudgetDiagnosisIncludesSafeExecutionCounts(t *testing.T) {
 	event := []byte(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":"model_call_reservation","failure_category":"task_budget_exhausted","failure_reason":"task_budget_reservation_exceeded","query":"private query","url":"https://private.example/news","result":"private result","tool_call_id":"call_private"}}`)
 	execution := TaskTerminalDeliveryReadOnlyToolExecution{SuccessfulWebSearchCalls: 10, SuccessfulWebReadCalls: 3}

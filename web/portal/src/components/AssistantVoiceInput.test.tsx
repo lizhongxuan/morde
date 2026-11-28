@@ -80,6 +80,10 @@ function setMediaDevices(getUserMedia: (constraints: MediaStreamConstraints) => 
   Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
 }
 
+function enableLocalSpeechPack() {
+  FakeRecognition.install = vi.fn(async () => true);
+}
+
 describe('AssistantVoiceInput', () => {
   beforeEach(() => {
     FakeRecognition.latest = null;
@@ -145,6 +149,47 @@ describe('AssistantVoiceInput', () => {
     await waitFor(() => expect(FakeRecognition.latest?.start).toHaveBeenCalledOnce());
     expect(FakeRecognition.install).toHaveBeenCalledWith({ langs: ['zh-CN'], processLocally: true, quality: 'dictation' });
     expect(FakeRecognition.latest?.processLocally).toBe(false);
+  });
+
+  it('does not open the desktop microphone when local dictation is unavailable', async () => {
+    FakeRecognition.install = vi.fn(async () => false);
+    const beginVoiceRecording = vi.fn(async () => 'should-not-open-token');
+    supportedWindow.morde = {
+      voiceWaveformEnabled: false,
+      beginVoiceRecording,
+      endVoiceRecording: vi.fn(async () => ({ released: true })),
+    };
+    render(<AssistantVoiceInput onTranscript={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+
+    const button = await screen.findByRole('button', { name: '语音输入不可用' });
+    expect(button).toHaveClass('is-unavailable');
+    expect(beginVoiceRecording).not.toHaveBeenCalled();
+    expect(FakeRecognition.latest?.start).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('语音输入状态').textContent?.trim()).toBe('');
+  });
+
+  it('does not open the desktop microphone if cancelled while the local pack is installing', async () => {
+    let resolveInstall: ((available: boolean) => void) | undefined;
+    FakeRecognition.install = vi.fn(() => new Promise<boolean>((resolve) => { resolveInstall = resolve; }));
+    const beginVoiceRecording = vi.fn(async () => 'should-not-open-token');
+    supportedWindow.morde = {
+      voiceWaveformEnabled: false,
+      beginVoiceRecording,
+      endVoiceRecording: vi.fn(async () => ({ released: true })),
+    };
+    render(<AssistantVoiceInput onTranscript={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    expect(screen.getByRole('button', { name: '取消语音输入' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+
+    await act(async () => { resolveInstall?.(true); });
+
+    expect(beginVoiceRecording).not.toHaveBeenCalled();
+    expect(FakeRecognition.latest?.start).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('语音输入已取消');
   });
 
   it('stops the active recognition session from the same control', () => {
@@ -282,6 +327,7 @@ describe('AssistantVoiceInput', () => {
   it('keeps the real microphone meter off when the local setting is absent', async () => {
     const getUserMedia = vi.fn(async () => fakeStream().stream);
     const beginVoiceRecording = vi.fn(async () => 'recognition-token');
+    enableLocalSpeechPack();
     setMediaDevices(getUserMedia);
     audioContextWindow.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
     supportedWindow.morde = { voiceWaveformEnabled: false, beginVoiceRecording, endVoiceRecording: vi.fn(async () => ({})) };
@@ -318,6 +364,7 @@ describe('AssistantVoiceInput', () => {
     const getUserMedia = vi.fn(async () => stream);
     const beginVoiceRecording = vi.fn(async () => 'audio-token');
     const endVoiceRecording = vi.fn(async () => ({ released: true }));
+    enableLocalSpeechPack();
     setMediaDevices(getUserMedia);
     audioContextWindow.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
     supportedWindow.morde = { voiceWaveformEnabled: true, beginVoiceRecording, endVoiceRecording };
@@ -351,6 +398,7 @@ describe('AssistantVoiceInput', () => {
     const { stream, track } = fakeStream();
     const getUserMedia = vi.fn(async () => stream);
     const endVoiceRecording = vi.fn(async () => ({ released: true }));
+    enableLocalSpeechPack();
     setMediaDevices(getUserMedia);
     audioContextWindow.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
     supportedWindow.morde = {
@@ -377,6 +425,7 @@ describe('AssistantVoiceInput', () => {
   it('keeps speech recognition running and hides the meter when microphone capture fails', async () => {
     const getUserMedia = vi.fn(async () => { throw new Error('microphone busy'); });
     const endVoiceRecording = vi.fn(async () => ({ released: true }));
+    enableLocalSpeechPack();
     setMediaDevices(getUserMedia);
     audioContextWindow.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
     supportedWindow.morde = {
@@ -397,6 +446,7 @@ describe('AssistantVoiceInput', () => {
   it('releases the waveform lease when local audio metering is unavailable', async () => {
     const endVoiceRecording = vi.fn(async () => ({ released: true }));
     const getUserMedia = vi.fn(async () => fakeStream().stream);
+    enableLocalSpeechPack();
     setMediaDevices(getUserMedia);
     supportedWindow.morde = {
       voiceWaveformEnabled: true,
@@ -421,6 +471,7 @@ describe('AssistantVoiceInput', () => {
     const endVoiceRecording = vi.fn(async () => ({ released: true }));
     setMediaDevices(getUserMedia);
     audioContextWindow.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    enableLocalSpeechPack();
     supportedWindow.morde = {
       voiceWaveformEnabled: true,
       beginVoiceRecording: vi.fn(async () => 'late-token'),
@@ -444,6 +495,7 @@ describe('AssistantVoiceInput', () => {
       let resolveLease: ((token: string) => void) | undefined;
       const beginVoiceRecording = vi.fn(() => new Promise<string>((resolve) => { resolveLease = resolve; }));
       const endVoiceRecording = vi.fn(async () => ({ released: true }));
+      enableLocalSpeechPack();
       supportedWindow.morde = { voiceWaveformEnabled: false, beginVoiceRecording, endVoiceRecording };
       const onTranscript = vi.fn();
       const view = render(<AssistantVoiceInput onTranscript={onTranscript} />);
@@ -451,7 +503,7 @@ describe('AssistantVoiceInput', () => {
       fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
       const recognition = FakeRecognition.latest;
       expect(recognition?.start).not.toHaveBeenCalled();
-      expect(beginVoiceRecording).toHaveBeenCalledOnce();
+      await waitFor(() => expect(beginVoiceRecording).toHaveBeenCalledOnce());
 
       if (interruption === 'cancel') fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
       else view.unmount();

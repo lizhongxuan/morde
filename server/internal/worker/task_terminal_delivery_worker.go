@@ -386,6 +386,9 @@ func terminalDeliverySystemStateReply(facts app.TaskTerminalDeliverySourceFacts)
 		if diagnosis == "" {
 			diagnosis = app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason)
 		}
+		if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+			return "这次任务没有形成可核实的答复。" + diagnosis + "本次无需你补充信息或批准操作；系统不会自动重试。"
+		}
 		return "这次任务没有形成可核实的答复。" + diagnosis +
 			"执行进度保留在任务详情中。"
 	case app.TaskTerminalDeliverySourceValidation:

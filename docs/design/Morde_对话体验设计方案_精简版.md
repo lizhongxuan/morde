@@ -2,7 +2,9 @@
 
 这份定义 **Personal Agent 怎么接活、做事和交付**，作为[任务中断与对话体验实施 TODO](Morde_任务中断与对话体验_实施任务TODO.md) 中 T07/T08 的补充；具体执行见[精简实施清单](Morde_个人Agent对话_实施TODO_精简版.md)。
 
-**核对基线（2026-11-28）：**本地 `release` 的 HEAD 为 `efb05629`，相关服务端和 PC 文件同时有未提交改动；本次结论是该工作树的静态核对，不代表这些改动已提交、部署或通过实机验收。旧版引用的 `a706cf3` 在本地不可解析；`c021248` 是可查的历史提交，不再用它代表当前代码。开发和验收前记录实际服务端提交、PC 构建来源及相关未提交差异，先协调已有进行中的改动。
+**历史初核基线（2026-11-28）：**本地 `release` 的 HEAD 为 `efb05629`，相关服务端和 PC 文件同时有未提交改动；该结论是当时工作树的静态核对，不代表那些改动已提交、部署或通过实机验收。旧版引用的 `a706cf3` 在本地不可解析；`c021248` 是可查的历史提交，不再用它代表当前代码。
+
+**文档复核基线（2026-11-29）：**本地 `release` HEAD 为 `84f1d4b0`，个人 Agent 对话代码基线为 `db4d6a6b`，当前工作树还含未提交改动。后续开发记录实际服务端提交、PC 构建来源及相关未提交差异；不要将本段或本地自动化结果视为部署或 PC/DSH/iOS 实机验收。
 
 > **硬性约束：示例是验收目标，不是生产模板或已通过的记录。** 验收时由真实 DSH 根据用户意图、会话上下文和当前任务产生决策与模型回复；Harness 校验对象和权限，执行并记录任务、工具与交付结果。接活、改范围、取消、进展和终态说明都必须有相应的状态或证据支撑。禁止用关键词、正则、整句匹配或场景专用模板来选路由、触发工具或拼装 Agent 回复。
 >
@@ -63,17 +65,19 @@
 
 ## 本地项目怎么参考和移植
 
-`project/` 只作本地参考，Morde 生产代码不能引用该目录；需要的代码可在检查许可证和依赖后移植到 Morde。先找 Morde 现有功能，确有缺口再适配外部实现；不引入第二套 Agent Runtime 或绕过 Broker。
+`project/` 只作本地参考，Morde 生产代码不能引用该目录；需要的代码可在检查许可证和依赖后移植到 Morde。先找 Morde 现有功能，确有缺口再适配外部实现；不引入第二套 Agent Runtime 或绕过 Broker。可直接移植的优先是边界清楚的纯函数及其测试；带有外部项目队列、会话存储、授权或运行时假设的代码只参考机制，改接 Morde 已有合同。
 
-| 要解决的问题 | 可核查的本地参考 | Morde 落点及使用方式 |
+| 要解决的问题 | 可核查的函数或测试 | Morde 落点及使用方式 |
 |---|---|---|
-| 接管、变更和取消 | OpenClaw 的 [ingress-drain.ts](../../project/openclaw/src/channels/message/ingress-drain.ts) 区分领取与接管；[agent.ts](../../project/openclaw/packages/agent-core/src/agent.ts) 分开 steer、follow-up 和取消。 | **参考机制与测试，不整段移植。** Morde 已有 [路由应用](../../server/internal/store/postgres/conversation_route_actions.go) 和 [接管锚点](../../server/internal/store/postgres/task_revision_start.go)，继续使用自身的事务、授权和修订围栏。 |
-| 有用进度 | OpenClaw 的 [readChannelToolProgress](../../project/openclaw/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts) 仅挑选指定可见且公开的结构化进度。 | **局部移植候选：**确需补进度过滤时，可适配其中的字段检查和长度限制；必须改接 Morde 的可信事件、账号/任务授权及事实白名单，不能仅凭外部工具自称 `public` 就展示，也不把工具原始输出当作聊天。 |
-| 原会话失败回告 | OpenClaw 的 [session-run-error.ts](../../project/openclaw/src/sessions/session-run-error.ts) 和[测试](../../project/openclaw/src/sessions/session-run-error.test.ts)展示失败记录与重复报告处理。 | **参考场景，不照搬存储。** Morde 的 [终态 outbox](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) 已将消息与发布状态事务化，继续使用任务、修订、授权与来源事件做去重。 |
-| 当前对话保持可读 | Muse Desktop 的 [Transcript.tsx](../../project/muse-desktop/src/renderer/src/components/Transcript.tsx) 跟随底部并提供跳转；t3code 的 [timelineScrollTarget.ts](../../project/t3code/apps/web/src/components/chat/timelineScrollTarget.ts) 和[测试](../../project/t3code/apps/web/src/components/chat/timelineScrollTarget.test.ts)区分用户上滑与程序滚动。 | **局部移植候选：**先核对 Morde [Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 已有跟随与历史位置逻辑；若实测存在滚动误判，可移植 t3code 的独立滚动判定函数及相关测试，适配现有 DOM 和 PC 状态，不重做整套聊天界面。 |
-| DSH 会话与恢复 | 本地上游 DSH 的 [session-persistence](../../project/deepseek-harness/packages/session/session-persistence/README.zh.md) 和 [session-projection](../../project/deepseek-harness/packages/session/session-projection/src/index.ts)。 | **优先复用已接入插件。** 当前 [package.json](../../runtime/morde-cloud-runtime/package.json) 与锁文件固定 `0.2.2-rc.1`；参考副本的 API 不等于当前服务端已接通，接入前须核对版本和 Morde 持久化、取消及恢复语义。 |
+| 接管、变更和取消 | OpenClaw [ingress-drain.ts](../../project/openclaw/src/channels/message/ingress-drain.ts) 的领取/接管生命周期；[agent.ts](../../project/openclaw/packages/agent-core/src/agent.ts) 的 `steer`、`followUp`、`cancelSteeringMessage`、`clearAllQueues`。 | **参考机制与测试，不整段移植。** 这些队列属于 OpenClaw 运行时。Morde 已有 [路由应用](../../server/internal/store/postgres/conversation_route_actions.go) 和 [接管锚点](../../server/internal/store/postgres/task_revision_start.go)，继续使用自身事务、授权和修订围栏。 |
+| 有用进度 | OpenClaw [embedded-agent-subscribe.handlers.tools.progress.ts](../../project/openclaw/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts) 的私有 `readChannelToolProgress` 与 `handleToolExecutionUpdate`。 | **小段适配候选。** 可借鉴结构化字段读取、长度限制及重复原始输出抑制；必须接入 Morde 可信事件、账号/任务授权和事实白名单，不能仅凭工具自报 `privacy: public` 展示，也不把工具原始输出当聊天。 |
+| 原会话失败回告 | OpenClaw [session-run-error.ts](../../project/openclaw/src/sessions/session-run-error.ts) 的 `recordGatewaySessionRunFailure` 及[测试](../../project/openclaw/src/sessions/session-run-error.test.ts)；实现按 `runId` 选择是否追加记录，测试覆盖用户可读失败文案和诊断字段边界。 | **参考呈现和测试，不照搬存储。** Morde 的 [终态 outbox](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) 将消息与发布状态事务化，继续使用任务、修订、授权与来源事件做去重。 |
+| 当前对话保持可读 | Muse Desktop [Transcript.tsx](../../project/muse-desktop/src/renderer/src/components/Transcript.tsx) 的跟随底部、约 110px 近底判断和“跳到最新”按钮；t3code [timelineScrollTarget.ts](../../project/t3code/apps/web/src/components/chat/timelineScrollTarget.ts) 的 `isTimelineScrollTarget`、`createUpwardScrollDetector` 及[测试](../../project/t3code/apps/web/src/components/chat/timelineScrollTarget.test.ts)。 | **最适合局部移植的候选。** 先核对 Morde [Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 并在实际 PC 复现滚动误判；若确有缺口，可移植 t3code 纯函数和相邻测试，适配现有 DOM/状态。不要重做聊天界面。 |
+| DSH 会话与恢复 | DSH [session-persistence](../../project/deepseek-harness/packages/session/session-persistence/README.zh.md) 和 [session-projection](../../project/deepseek-harness/packages/session/session-projection/src/index.ts)。 | **直接复用当前锁定依赖，不复制一份插件源码。** [runtime package.json](../../runtime/morde-cloud-runtime/package.json) 和 `package-lock.json` 固定 `0.2.2-rc.1`；以锁定依赖 API 和 Morde 现有持久化、取消及恢复语义为准。参考副本版本相同不等于所有功能都已在服务端接通。 |
 
-本地 OpenClaw 副本没有独立 Git 元数据，不能确认它就是旧文档所写的 `239a05ed`；开发时记录实际参考文件和版本。当前检查到 OpenClaw、Muse Desktop、t3code 与 DSH 顶层许可证为 MIT，`project/nanoMuse` 顶层为 GPL-3.0；实际移植前仍需核对所复制文件及依赖的许可证和项目兼容性，保留所需版权和许可声明。Muse Desktop 的商标和图片另有 [NOTICE](../../project/muse-desktop/NOTICE.md)，不随源码许可自动获得使用权。
+开发时按“先 Morde 现状、再项目测试、最后最小移植”执行：把采用的函数/测试、改接的 Morde 接口和实际来源版本写入任务记录；不新增对 `project/` 路径的构建或运行时依赖。复制代码前检查具体文件和依赖的许可证并保留声明。当前 OpenClaw、Muse Desktop、t3code 与 DSH 顶层许可证为 MIT；Muse Desktop 的商标和图片另受 [NOTICE](../../project/muse-desktop/NOTICE.md) 约束；`project/nanoMuse` 顶层为 GPL-3.0，本表没有把它列为移植候选。
+
+本地 OpenClaw 副本没有独立 Git 元数据，不能确认它就是旧文档所写的 `239a05ed`；开发时记录实际参考文件和版本。表中许可证只是顶层核对结果，实际移植前仍须核对具体文件、子依赖及项目兼容性，并保留所需版权和许可声明。
 
 **先验证两个动作：**「我表达错了，只看 Harness」能改对正在执行的任务；「后台已写回结果」能在原对话自己显现。这两项比搬入新的队列、换运行时或先做流式更能解决我们遇到的问题。
 
