@@ -45,7 +45,7 @@ func TestValidStoredRouteDecisionKeepsLongReplyFieldsBehindExplicitLongMode(t *t
 	}
 }
 
-func TestValidStoredRouteDecisionAcceptsBoundedDirectReadOnlyTools(t *testing.T) {
+func TestValidStoredRouteDecisionRequiresTasksForDirectReadOnlyTools(t *testing.T) {
 	context := app.ConversationRouteContext{Content: "查找这个主题的公开资料"}
 	for _, test := range []struct {
 		name      string
@@ -60,8 +60,8 @@ func TestValidStoredRouteDecisionAcceptsBoundedDirectReadOnlyTools(t *testing.T)
 				Action: app.ConversationRouteTool, ToolName: test.toolName, ToolArguments: test.arguments,
 				ModelOutput: `{"action":"tool","tool_name":"` + test.toolName + `","tool_arguments":` + test.arguments + `}`,
 			}
-			if !validStoredRouteDecision(decision, context) {
-				t.Fatalf("valid bounded direct tool decision was rejected: %+v", decision)
+			if validStoredRouteDecision(decision, context) {
+				t.Fatalf("direct web tool decision bypassed Task verification: %+v", decision)
 			}
 		})
 	}

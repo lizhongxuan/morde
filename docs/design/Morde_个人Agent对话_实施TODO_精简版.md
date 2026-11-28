@@ -4,7 +4,7 @@
 
 **核对基线：**2026-11-28 初始检查时本地 `release` HEAD 为 `efb05629`，路由、PC 等相关文件有未提交改动；旧清单中的 `a706cf3` 本地不可解析。对话计划功能代码基线为 `release@db4d6a6b`；文档复核时 HEAD 为 `84f1d4b0`，工作树还含未提交改动。以上提交和静态记录都不是部署或实机验收证据。先读现存[总流程](<../Morde 复刻 Muse 最终流程与开发设计.md>)，其中部分旧相对路径已失效，以当前代码位置为准。
 
-**最新续验基线（2026-11-29）：**工作分支为 `release@93a09731`，服务端已部署该提交并完成 migration `00283`。本清单下方记录了部署、PC 和 iOS 的实际验证范围；未勾选项仍表示验收未完成。当前工作树另有未提交的语音功能改动及本轮 Worker 测试夹具改动，均不等同于 `release@93a09731` 的提交内容。
+**最新续验基线（2026-11-29）：**本地 `release` 与 `origin/release` 均为 `16e9643e`；测试服务仍运行 `9c0ec23a` 并已完成 migration `00283`，所以代码源和部署版本需分别记录。本清单下方记录了部署、PC 和 iOS 的实际验证范围；未勾选项仍表示验收未完成。
 
 项目约定中的步骤总大纲已由提交 `936389c2` 删除，历史版可用 `git show '936389c2^:docs/muse_docs/muse_steps/实施任务TODO/00-总大纲.md'` 只读查阅；它是历史状态，不代表本轮已验收，开始修改对应 Harness 流程前须确认步骤 TODO 的现行维护位置。UI 规范原路径也已删除，本机[备份](../../../morde-docs-bak/ice-cream-blue/morde-icecream-blue-ui-spec.html)与删除提交 `e11fa6e8` 之前的版本 SHA-256 一致，可按此查阅；涉及界面改动前仍应确认规范的项目内维护位置。
 
@@ -23,8 +23,8 @@
 
 ## 现有合同与剩余验收
 
-- **现有路由字段（`release@93a09731` 已实现）：**`acceptance_plan` 是本轮路由模型可选的用户可见短计划，表达将要做什么及交付什么，只供首次需要后台接管的 `new` 使用；公开网页研究允许在 `tool` 标记被服务端验证并提升为 DSH Task 后携带该计划。当前解析器使用 `DisallowUnknownFields`，且 `tool` 输入的 `acknowledge` 必须为 `false`、提升后服务端才置为 `true`；后续若改合同，须同步提示、解析、校验、提升和持久传递。[现有决策和解析](../../server/internal/app/conversation_route_decision.go)
-- **受限网页研究 profile（路由、持久化与测试已在 `release@441cde63`；最小上下文提示调整待提交、实机待验）：**路由模型可在 `new` 决策中结构化选择 `agent_tool_profile:"web_research"`，仅用于完整工作只需公开网页搜索/读取和综合的请求；模型也可继续用经过服务端校验的 `tool` 标记触发同一受限 Task。服务端拒绝未知 profile、非接管、带附件/截断上下文、依赖或合并请求中的 profile，并将有效值写入 Task 上下文；首轮仅开放网页搜索、读取和澄清，跳过个人初始上下文。此 profile 不扩权，也不解决需要个人上下文或其他工具的普通 Task 预算超限；不能按关键词、URL 或固定示例自动选它。
+- **现有路由字段（`release@16e9643e`）：**`acceptance_plan` 是本轮路由模型可选的用户可见短计划，表达将要做什么及交付什么，只供首次需要后台接管的 `new` 使用；公开网页研究允许在 `tool` 标记被服务端验证并提升为 DSH Task 后携带该计划。当前解析器使用 `DisallowUnknownFields`，且 `tool` 输入的 `acknowledge` 必须为 `false`、提升后服务端才置为 `true`；后续若改合同，须同步提示、解析、校验、提升和持久传递。[现有决策和解析](../../server/internal/app/conversation_route_decision.go)
+- **受限网页研究 profile（路由、持久化、最小上下文提示和自动化测试已在 `release@9c0ec23a`）：**路由模型可在 `new` 决策中结构化选择 `agent_tool_profile:"web_research"`，仅用于完整工作只需公开网页搜索/读取和综合的请求；模型也可用经服务端校验的 `tool` 标记触发同一受限 Task，不能绕过 Task 结果核验直接交付网页结论。服务端拒绝未知 profile、非接管、带附件/截断上下文、依赖或合并请求中的 profile，并将有效值写入 Task 上下文；首轮仅开放网页搜索、读取和澄清，跳过个人初始上下文。此 profile 不扩权，也不解决需要个人上下文或其他工具的普通 Task 预算超限；不能按关键词、URL 或固定示例自动选它。
 - **短计划约束（已实现，仍需覆盖验收）：**只接受非空、合法 UTF-8、无 NUL 且不超过 200 个 Unicode 字符的文本；计划仅描述未来打算，不能作为授权或执行证据。回传模型上下文时须保持其计划身份，不能将它当成工具结果、已核实事实或最终答复。字段缺失、空值、类型或内容无效时丢弃计划，保留原本有效的路由和真实确认；无效 JSON 或无效路由仍按现有规则处理。快答、状态、澄清、取消及未被提升的工具动作不显示计划；不为计划单独调用模型。
 - **消息区分（`task_start_plan` 已实现）：**短计划通过可持久、可跨端识别的结构化类型返回；领域类型、存储、[消息 API](../../server/internal/api/conversations.go)、[OpenAPI](../../server/openapi/portal.yaml) 和 PC 生成类型已同步。个人会话 `GET /api/conversations/{id}/messages` 与项目会话 `GET /api/projects/{id}/conversations/{conversation_id}/messages` 共用消息基类；没有该标记的既有消息保持原语义。计划不能当成最终回复或终态解释：[Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 对终态补读和状态展示已区分计划与终态；iOS 的[消息解码和合并](../../clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift)及[项目会话投影](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift)保留该标记。剩余工作是用真实 PC/iOS 验证显示与消息顺序，不重复新增类型。
 - **接管与投递（服务端持久路径已实现）：**路由阶段保存候选计划及原消息身份；实际接管时按既有 `task_revision_starts` 和 `agent_acknowledged` 锚点，校验账号、会话、任务、原请求、当前修订与授权，将确认和有效计划以原子方式落库，保证相同来源重复应用只产生一次计划。合并请求沿用已有唯一锚点，不给每条合并消息重复发计划；取消、授权失效、修订过期或任务已结束后不补发旧计划。计划先于最终消息进入会话顺序；无计划时不阻塞执行和交付。后续改动不得改写已发布迁移；剩余工作按下方真实 DSH 和客户端场景验收。
@@ -86,5 +86,13 @@
 
 - **故障证据：**测试服务上的隔离 PC Task `qixl7cnq` / 会话 `cx3uix02` 在模型派发前停止。结构化日志记录 Task 预算 50,000、输入预留 50,930、输出上限 2,048、总预留 52,978；provider 与工具调用数均为 0。只读 Task 上下文中没有 `web_research` profile。该计数只说明整份首轮请求估算超限，未拆分 prompt、消息与工具定义，不能断言哪一部分占主因。
 - **代码补强：**在完整、无附件、无依赖和非聚合的路由上下文中，路由模型可明确选择 `new` + `agent_tool_profile:"web_research"`；服务端只接受已知 profile 和真实接管，Store 保留其 Task 上下文，Worker 继续应用网页工具 allowlist 和原授权。兼容原有经过校验的 `tool → Task` 路径；没有新增关键词/URL 路由。4K 最小上下文请求不全局携带 profile 字段，profile 指引仅在允许的上下文出现。没有改 50k 硬预算；该机制只适合纯网页研究，不能修复需个人上下文、桌面、文件、写入或委派的普通 Task 超限。DSH 目前不接受 `deferLoading`，本轮未改其固定工具定义/恢复合同。
-- **本地自动化：**`go test ./internal/app -count=1` 通过；`go test ./internal/worker -count=1` 首跑暴露 4K 路由上下文余量问题，修正后重跑通过（95.433s）；`TestConversationRouteActiveTaskControlEvidenceFitsMinimumWindow` 通过；PostgreSQL `TestConversationRoutePersistsValidatedWebResearchToolProfile` 与 `TestConversationRoutePersistsExplicitWebResearchProfile` 通过；新增 Worker profile 路由定向用例通过；`git diff --check` 通过。工作树后续提示调整仍待提交、部署，并在测试服务器的真实 PC 重验。
-- **验收状态：**profile 成功路由、网页搜索与原会话结果交付仍未由真实 PC 证明；本记录不把先前预算失败改写成“已搜索”。01–05 继续保持未勾选。
+- **本地自动化：**`go test ./internal/app -count=1` 通过；`go test ./internal/worker -count=1` 首跑暴露 4K 路由上下文余量问题，修正后重跑通过（95.433s）；`TestConversationRouteActiveTaskControlEvidenceFitsMinimumWindow` 通过；PostgreSQL profile 定向用例通过；新增 Worker profile 路由定向用例通过；`git diff --check` 通过。后续提示调整已进入 `release@9c0ec23a` 并部署到测试服务，真实客户端续验见下方记录。
+- **验收状态：**该记录时 profile 路由、网页搜索与原会话结果交付仍未由真实 PC 证明；不把先前预算失败改写成“已搜索”。后续续验只确认 profile 路由，网页读取仍失败。01–05 继续保持未勾选。
+
+### 2026-11-29 release PC 构建与网页研究续验
+
+- **源码与测试服务：**本地 `release@16e9643e` 上执行 `MORDE_TEST_USER_DATA=/tmp/morde-pc-personal-agent-release-16e9643e make pc`，Portal、Workbench、语音 helper 静态探测及 TypeScript 构建成功。测试服务实际仍运行 `release@9c0ec23a`，不是当前 `16e9643e`。
+- **PC 验收限制：**系统里同时运行着此前的打包 `morde-pc`、旧 Electron 窗口和此次 `make pc` Electron 进程。桌面自动化按应用名绑定到旧窗口，无法安全地选中此次 `make pc` 进程；因此没有通过该开发实例发送消息，不能把其他窗口里的操作记成当前源码的 PC 验收。
+- **独立服务端路由探测（不计入 PC 验收）：**此前打包客户端里的新旁聊请求读取公开 GitHub README；数据库记录路由选择 `action=new`、`agent_tool_profile=web_research`。Task `qtklfnlo` 完成了终态投递，但 `morde_web_read` 两次均以 `tool_execution_failed` 结束，未成功读取任何来源；回复如实说明未读到内容，且没有编造 HTTP 状态或重定向原因。此结果只证明该次请求确实选择了受限 profile 并交付了失败说明，不证明网页读取、公开搜索或 PC 源码验收通过。
+- **后端自动化：**`go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过。完整 PostgreSQL 包首次发现旧语义用例仍期待网页工具直接执行；已把断言更新为网页工具必须经 Task 核验，随后 `go test ./internal/store/postgres -count=1` 通过。测试和本记录将一并提交到 `release`。
+- **剩余状态：**网页搜索与读取成功、同一会话成功结果交付、断网/关窗重连、真实 `make pc` 路径、iOS 接续和并发场景均未验收；01–05 继续保持未勾选，T07/T08 仍未完成。
