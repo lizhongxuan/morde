@@ -6941,6 +6941,9 @@ private struct MordeIndependentSendTarget {
     @Published var selectedProjectConversationID: String?
     @Published var projectConversationMessages: [MordeProjectConversationMessage] = []
     @Published var projectConversationMessagesState: MordeResourceLoadState = .loading
+    @Published private(set) var projectMessageHistory = MordeProjectMessageHistory()
+    @Published private(set) var loadingEarlierProjectMessages = false
+    @Published private(set) var earlierProjectMessagesError: String?
     @Published var projectConversationTask: MordeTask?
     @Published var projectConversationTasks: [MordeTask] = []
     @Published private(set) var projectAssistantSnapshots: [MordeClientMessage] = []
@@ -6960,6 +6963,7 @@ private struct MordeIndependentSendTarget {
     private var projectWorkItemsLoadGeneration = UUID()
     private var projectConversationLoadGeneration = UUID()
     private var projectConversationMessagesGeneration = UUID()
+    private var earlierProjectMessagesRequest = UUID()
     private var devicesLoadGeneration = UUID()
     @Published var currentConversation: String?
     @Published var currentTask: MordeTask?
@@ -9051,6 +9055,7 @@ private struct MordeIndependentSendTarget {
                         local_send_status: nil, sources: received.sources,
                         variant_group_id: received.variant_group_id, variant_version: received.variant_version,
                         variant_action: received.variant_action, agent_acknowledged: received.agent_acknowledged)
+                    projectConversationMessagesGeneration = UUID()
                     projectConversationMessages.removeAll { $0.id == received.id || $0.client_message_id == id }
                     projectConversationMessages.append(projectMessage)
                     projectConversationMessages = orderedProjectConversationMessages(projectConversationMessages)
@@ -9402,7 +9407,7 @@ private struct MordeIndependentSendTarget {
         projectWorkItems = []; projectBudget = nil; projectBudgetLedger = []
         projectWorkItemsState = .failed("Not signed in to Morde.")
         projectBudgetState = .failed("Not signed in to Morde.")
-        projectConversations = []; selectedProjectConversationID = nil; projectConversationMessages = []
+        projectConversations = []; selectedProjectConversationID = nil; resetProjectConversationMessageHistory()
         projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []; projectConversationError = nil
         projectConversationsState = .failed("Not signed in to Morde.")
         projectConversationMessagesState = .failed("Not signed in to Morde.")
@@ -10767,7 +10772,7 @@ private struct MordeIndependentSendTarget {
                 self.selectedProjectID = nil
                 projectMembers = []; projectResources = []; recentProjectInvitations = [:]
                 projectWorkItems = []; projectBudget = nil; projectBudgetLedger = []
-                projectConversations = []; selectedProjectConversationID = nil; projectConversationMessages = []
+                projectConversations = []; selectedProjectConversationID = nil; resetProjectConversationMessageHistory()
                 projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []
                 projectDetailState = .loaded
                 projectWorkItemsState = .loaded; projectBudgetState = .loaded
@@ -10777,7 +10782,7 @@ private struct MordeIndependentSendTarget {
             guard generation == projectLoadGeneration, scope == currentDataScope else { return }
             projects = []; selectedProjectID = nil; projectMembers = []; projectResources = []
             projectWorkItems = []; projectBudget = nil; projectBudgetLedger = []
-            projectConversations = []; selectedProjectConversationID = nil; projectConversationMessages = []
+            projectConversations = []; selectedProjectConversationID = nil; resetProjectConversationMessageHistory()
             projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []
             projectsState = .failed(error.localizedDescription)
             projectDetailState = .failed(error.localizedDescription)
@@ -10813,7 +10818,7 @@ private struct MordeIndependentSendTarget {
     func prepareProjectSelection(_ id: String) -> Bool {
         guard MordeProjectPolicy.hasValidID(id), projects.contains(where: { $0.id == id }) else { return false }
         if selectedProjectID != id {
-            selectedProjectConversationID = nil; projectConversationMessages = []; projectConversationTask = nil
+            selectedProjectConversationID = nil; resetProjectConversationMessageHistory(); projectConversationTask = nil
             projectConversationTasks = []; projectAssistantSnapshots = []
             projectConversations = []; projectConversationMessagesState = .loading
         }
@@ -10956,7 +10961,7 @@ private struct MordeIndependentSendTarget {
             projectConversations = values
             projectConversationsState = .loaded
             if let selectedProjectConversationID, !values.contains(where: { $0.id == selectedProjectConversationID }) {
-                self.selectedProjectConversationID = nil; projectConversationMessages = []; projectConversationTask = nil
+                self.selectedProjectConversationID = nil; resetProjectConversationMessageHistory(); projectConversationTask = nil
                 projectConversationTasks = []; projectAssistantSnapshots = []
                 projectConversationMessagesState = .loaded
             }
@@ -10964,7 +10969,7 @@ private struct MordeIndependentSendTarget {
             guard generation == projectConversationLoadGeneration, selectedProjectID == projectID, scope == currentDataScope else { return }
             let failure = error as NSError
             if failure.domain == "Morde" && [403, 404].contains(failure.code) {
-                projectConversations = []; selectedProjectConversationID = nil; projectConversationMessages = []
+                projectConversations = []; selectedProjectConversationID = nil; resetProjectConversationMessageHistory()
                 projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []
             }
             projectConversationsState = .failed(error.localizedDescription)
@@ -10977,47 +10982,118 @@ private struct MordeIndependentSendTarget {
         guard MordeProjectPolicy.hasValidConversationID(conversationID),
               projectConversations.contains(where: { $0.id == conversationID && $0.project_id == selectedProjectID }) else { return }
         selectedProjectConversationID = conversationID
-        projectConversationMessages = []; projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []
+        resetProjectConversationMessageHistory(); projectConversationTask = nil; projectConversationTasks = []; projectAssistantSnapshots = []
+        projectConversationMessagesState = .loading
         projectConversationError = nil
         await loadProjectConversationMessages(projectID: selectedProjectID ?? "", conversationID: conversationID)
     }
 
+    private func resetProjectConversationMessageHistory() {
+        projectConversationMessagesGeneration = UUID()
+        earlierProjectMessagesRequest = UUID()
+        projectMessageHistory.reset()
+        loadingEarlierProjectMessages = false
+        earlierProjectMessagesError = nil
+        projectConversationMessages = []
+    }
+
+    private func clearProjectConversationMessageAccess(_ error: Error) {
+        resetProjectConversationMessageHistory()
+        projectConversationTasks = []; projectConversationTask = nil; projectAssistantSnapshots = []
+        projectConversationMessagesState = .failed(error.localizedDescription)
+    }
+
+    private func projectConversationMessagePage(
+        projectID: String, conversationID: String, cursor: String?, scope: MordeClientDataScope
+    ) async throws -> MordePage<MordeProjectConversationMessage> {
+        guard MordeProjectMessageHistory.validCursor(cursor),
+              let path = projectPagePath("/api/projects/\(projectID)/conversations/\(conversationID)/messages",
+                                         cursor: cursor) else { throw URLError(.badURL) }
+        let page: MordePage<MordeProjectConversationMessage> = try await portalCall(
+            path, expectedScope: scope, headers: conversationMessageKindCapabilityHeaders)
+        guard MordeProjectMessageHistory.validCursor(page.next_cursor),
+              page.items.allSatisfy({ isValidProjectConversationMessage($0, conversationID: conversationID) }),
+              Set(page.items.map(\.id)).count == page.items.count else { throw URLError(.cannotParseResponse) }
+        return page
+    }
+
+    func loadEarlierProjectMessages(projectID: String, conversationID: String) async {
+        guard let scope = currentDataScope, selectedProjectID == projectID,
+              selectedProjectConversationID == conversationID,
+              let cursor = projectMessageHistory.nextCursor, !loadingEarlierProjectMessages else { return }
+        let request = UUID()
+        earlierProjectMessagesRequest = request
+        let generation = projectMessageHistory.generation
+        loadingEarlierProjectMessages = true
+        earlierProjectMessagesError = nil
+        defer {
+            if earlierProjectMessagesRequest == request { loadingEarlierProjectMessages = false }
+        }
+        do {
+            let page = try await projectConversationMessagePage(
+                projectID: projectID, conversationID: conversationID, cursor: cursor, scope: scope)
+            guard !Task.isCancelled, scope == currentDataScope, selectedProjectID == projectID,
+                  selectedProjectConversationID == conversationID, earlierProjectMessagesRequest == request,
+                  projectMessageHistory.generation == generation else { return }
+            guard projectMessageHistory.acceptOlder(requestCursor: cursor, next: page.next_cursor) else {
+                throw URLError(.cannotParseResponse)
+            }
+            var existing = Set(projectConversationMessages.map(\.id))
+            let older = page.items.filter { existing.insert($0.id).inserted }
+            projectConversationMessages = orderedProjectConversationMessages(older + projectConversationMessages)
+        } catch {
+            guard !Task.isCancelled, scope == currentDataScope, selectedProjectID == projectID,
+                  selectedProjectConversationID == conversationID, earlierProjectMessagesRequest == request else { return }
+            let failure = error as NSError
+            if failure.domain == "Morde" && [403, 404].contains(failure.code) {
+                clearProjectConversationMessageAccess(error)
+            } else if projectMessageHistory.generation == generation {
+                earlierProjectMessagesError = error.localizedDescription
+            }
+        }
+    }
+
     func loadProjectConversationMessages(projectID: String, conversationID: String) async {
-        guard projectBudgetExecutionAvailable == true, let scope = currentDataScope,
+        guard !Task.isCancelled, projectBudgetExecutionAvailable == true, let scope = currentDataScope,
+              selectedProjectID == projectID, selectedProjectConversationID == conversationID,
               MordeProjectPolicy.hasValidID(projectID), MordeProjectPolicy.hasValidConversationID(conversationID),
               projectConversations.contains(where: { $0.id == conversationID && $0.project_id == projectID }) else { return }
         let generation = UUID()
         projectConversationMessagesGeneration = generation
         if !projectConversationMessagesState.isLoaded { projectConversationMessagesState = .loading }
         do {
-            let values: [MordeProjectConversationMessage] = try await projectPages(
-                "/api/projects/\(projectID)/conversations/\(conversationID)/messages", scope: scope,
-                headers: conversationMessageKindCapabilityHeaders)
-            guard generation == projectConversationMessagesGeneration,
+            let page = try await projectConversationMessagePage(
+                projectID: projectID, conversationID: conversationID, cursor: nil, scope: scope)
+            guard !Task.isCancelled, generation == projectConversationMessagesGeneration,
                   selectedProjectID == projectID, selectedProjectConversationID == conversationID,
                   scope == currentDataScope else { return }
-            guard values.allSatisfy({ isValidProjectConversationMessage($0, conversationID: conversationID) }),
-                  Set(values.map(\.id)).count == values.count else { throw URLError(.cannotParseResponse) }
+            let priorHistoryGeneration = projectMessageHistory.generation
+            let values = projectMessageHistory.refresh(
+                current: projectConversationMessages, head: page.items, next: page.next_cursor)
+            if projectMessageHistory.generation != priorHistoryGeneration {
+                earlierProjectMessagesRequest = UUID()
+                loadingEarlierProjectMessages = false
+                earlierProjectMessagesError = nil
+            }
             projectConversationMessages = orderedProjectConversationMessages(values)
             projectConversationMessagesState = .loaded
         } catch {
-            guard generation == projectConversationMessagesGeneration,
+            guard !Task.isCancelled, generation == projectConversationMessagesGeneration,
                   selectedProjectID == projectID, selectedProjectConversationID == conversationID,
                   scope == currentDataScope else { return }
             let failure = error as NSError
             if failure.domain == "Morde" && [403, 404].contains(failure.code) {
-                projectConversationMessages = []; projectConversationTasks = []; projectConversationTask = nil
-                projectAssistantSnapshots = []
+                clearProjectConversationMessageAccess(error)
+                return
             }
             projectConversationMessagesState = .failed(error.localizedDescription)
-            if failure.domain == "Morde" && [403, 404].contains(failure.code) { return }
         }
         do {
             let taskAccessToken = taskAccessFence.token
             let fetched = try await conversationActiveTasks(conversationID, projectID: projectID, scope: scope)
             let active = await includePendingResultSnapshots(fetched, previous: projectConversationTasks,
                                                              conversationID: conversationID, scope: scope)
-            guard generation == projectConversationMessagesGeneration,
+            guard !Task.isCancelled, generation == projectConversationMessagesGeneration,
                   selectedProjectID == projectID, selectedProjectConversationID == conversationID,
                   scope == currentDataScope, taskAccessFence.token == taskAccessToken else { return }
             projectConversationTasks = active
@@ -11028,7 +11104,8 @@ private struct MordeIndependentSendTarget {
             for task in active { taskPageDetails[task.id] = task }
         } catch {
             let failure = error as NSError
-            if scope == currentDataScope, selectedProjectID == projectID, selectedProjectConversationID == conversationID,
+            if !Task.isCancelled, generation == projectConversationMessagesGeneration, scope == currentDataScope,
+               selectedProjectID == projectID, selectedProjectConversationID == conversationID,
                failure.domain == "Morde", [403, 404].contains(failure.code) {
                 projectConversationTasks = []; projectConversationTask = nil; projectAssistantSnapshots = []
             }
@@ -11150,9 +11227,10 @@ private struct MordeIndependentSendTarget {
                   conversation.owner_id == user?.id else { throw URLError(.cannotParseResponse) }
             await loadProjectConversations(projectID)
             guard scope == currentDataScope else { return false }
-            selectedProjectConversationID = conversation.id
-            await loadProjectConversationMessages(projectID: projectID, conversationID: conversation.id)
-            projectNotice = "项目共享会话已创建。"
+            if selectedProjectID == projectID {
+                await selectProjectConversation(conversation.id)
+                if selectedProjectID == projectID { projectNotice = "项目共享会话已创建。" }
+            }
             return true
         } catch {
             projectConversationError = error.localizedDescription
@@ -22152,6 +22230,22 @@ private struct MordeProjectsRoom: View {
                 ProgressView("正在读取消息…")
             } else if client.displayedProjectConversationMessages.isEmpty {
                 Text("这条共享会话还没有消息。").font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            if client.projectMessageHistory.nextCursor != nil {
+                Button {
+                    Task { await client.loadEarlierProjectMessages(projectID: project.id, conversationID: conversation.id) }
+                } label: {
+                    HStack(spacing: 8) {
+                        if client.loadingEarlierProjectMessages { ProgressView().controlSize(.small) }
+                        if client.earlierProjectMessagesError == nil {
+                            Text("Load earlier messages")
+                        } else {
+                            Text("重试读取")
+                        }
+                    }
+                }
+                .disabled(client.loadingEarlierProjectMessages)
+                .accessibilityIdentifier("morde.projectConversation.messages.loadEarlier")
             }
             ForEach(conversationMessages) {
                 projectConversationMessageRow($0, showsProcessingBubble: processingMessageIDs.contains($0.id))

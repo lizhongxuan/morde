@@ -491,6 +491,74 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertFalse(MordeConversationMessagePagePolicy.matches([missing], conversationID: "c1234567"))
     }
 
+    private func projectHistoryMessage(_ sequence: Int64, content: String = "") throws -> MordeProjectConversationMessage {
+        let payload: [String: Any] = [
+            "id": String(format: "m%07lld", sequence), "sequence": sequence, "conversation_id": "c1234567",
+            "role": "assistant", "content": content, "created_at": "2026-11-04T00:00:00Z",
+            "owner_id": "u1234567", "actor_id": "u1234567",
+        ]
+        return try JSONDecoder().decode(MordeProjectConversationMessage.self,
+            from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    func testProjectHistoryUpdatesHeadWithoutLosingLoadedOlderRowsOrCursor() throws {
+        var history = MordeProjectMessageHistory()
+        let formerHead = try projectHistoryMessage(408, content: "partial")
+        let oldHeadFloor = try projectHistoryMessage(400)
+        var messages = history.refresh(current: [], head: [formerHead, oldHeadFloor], next: "before-400")
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertTrue(history.acceptOlder(requestCursor: "before-400", next: "before-320"))
+        messages.append(try projectHistoryMessage(320))
+        let generation = history.generation
+
+        let newest = try projectHistoryMessage(430, content: "delivered")
+        let finalized = try projectHistoryMessage(408, content: "finalized")
+        let refreshed = history.refresh(current: messages, head: [newest, finalized], next: "before-408")
+
+        XCTAssertEqual(Set(refreshed.map(\.id)), Set([newest.id, finalized.id, oldHeadFloor.id, "m0000320"]))
+        XCTAssertEqual(refreshed.first(where: { $0.id == finalized.id })?.content, "finalized")
+        XCTAssertEqual(refreshed.filter { $0.id == finalized.id }.count, 1)
+        XCTAssertEqual(history.nextCursor, "before-320")
+        XCTAssertEqual(history.generation, generation)
+        XCTAssertTrue(history.acceptOlder(requestCursor: "before-320", next: nil))
+    }
+
+    func testProjectHistoryRestartsContinuationAfterDisjointHeadOrScopeReset() throws {
+        var history = MordeProjectMessageHistory()
+        let former = try projectHistoryMessage(200)
+        let current = history.refresh(current: [], head: [former], next: "before-200")
+        let beforeBurst = history.generation
+        let recent = try projectHistoryMessage(800)
+        let refreshed = history.refresh(current: current, head: [recent], next: "before-800")
+        XCTAssertEqual(refreshed.map(\.id), [recent.id])
+        XCTAssertEqual(history.nextCursor, "before-800")
+        XCTAssertNotEqual(history.generation, beforeBurst)
+        XCTAssertFalse(history.acceptOlder(requestCursor: "before-200", next: "wrong-window"))
+        XCTAssertFalse(history.acceptOlder(requestCursor: "before-800", next: "before-800"))
+        XCTAssertTrue(history.acceptOlder(requestCursor: "before-800", next: "real-older-window"))
+
+        let beforeReset = history.generation
+        history.reset()
+        XCTAssertNotEqual(history.generation, beforeReset)
+        XCTAssertNil(history.nextCursor)
+        XCTAssertFalse(history.acceptOlder(requestCursor: "real-older-window", next: nil))
+    }
+
+    func testProjectHistoryCanRetainHeadWithoutEnumerating101PotentialPages() throws {
+        var history = MordeProjectMessageHistory()
+        // A pending history cursor does not gate publishing the current page.
+        let recent = try projectHistoryMessage(10101, content: "terminal reply on first page")
+        let displayed = history.refresh(current: [], head: [recent], next: "older-1")
+        XCTAssertEqual(displayed.first?.content, "terminal reply on first page")
+        for page in 1...101 {
+            XCTAssertTrue(history.acceptOlder(requestCursor: "older-\(page)",
+                                              next: page < 101 ? "older-\(page + 1)" : nil))
+        }
+        XCTAssertNil(history.nextCursor)
+        XCTAssertEqual(displayed.first?.content, "terminal reply on first page")
+        XCTAssertFalse(MordeProjectMessageHistory.validCursor(String(repeating: "a", count: 1025)))
+    }
+
     func testConversationHistoryCursorStateRejectsCyclesAndAllowsRetryAfterInvalidPage() {
         var cursors = MordeConversationHistoryCursorState()
         XCTAssertTrue(cursors.acceptPage(requestCursor: "page-1", nextCursor: "page-2"))

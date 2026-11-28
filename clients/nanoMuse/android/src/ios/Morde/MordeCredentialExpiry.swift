@@ -2013,6 +2013,60 @@ struct MordeConversationHistoryCursorState {
     }
 }
 
+// Project history uses the server's newest-first sequence window. A cursor
+// covers the oldest contiguous window we have displayed, not the last poll.
+struct MordeProjectMessageHistory {
+    private(set) var nextCursor: String?
+    private(set) var generation = UUID()
+    private var headMaximum: Int64?
+    private var cursorState = MordeConversationHistoryCursorState()
+
+    static func validCursor(_ cursor: String?) -> Bool {
+        cursor.map { !$0.isEmpty && $0.utf8.count <= 1024 } ?? true
+    }
+
+    mutating func refresh(
+        current: [MordeProjectConversationMessage], head: [MordeProjectConversationMessage], next: String?
+    ) -> [MordeProjectConversationMessage] {
+        let sequences = head.compactMap(\.sequence)
+        let newMaximum = sequences.max()
+        defer { headMaximum = newMaximum }
+        let headIDs = Set(head.map(\.id))
+        guard let floor = sequences.min(), let previousMaximum = headMaximum, floor <= previousMaximum,
+              next != nil else {
+            // A burst larger than the newest page leaves a gap. Start the
+            // history cursor at this page rather than skipping the gap.
+            resetCursor(next)
+            return head
+        }
+
+        let older = current.filter { message in
+            !headIDs.contains(message.id) && message.sequence.map { $0 < floor } == true
+        }
+        if older.isEmpty { resetCursor(next) }
+        return older + head
+    }
+
+    mutating func acceptOlder(requestCursor: String, next: String?) -> Bool {
+        guard requestCursor == nextCursor, Self.validCursor(next),
+              cursorState.acceptPage(requestCursor: requestCursor, nextCursor: next) else { return false }
+        nextCursor = next
+        return true
+    }
+
+    mutating func reset() { self = Self() }
+
+    private mutating func resetCursor(_ cursor: String?) {
+        // A concurrent history request can only commit if its cursor is
+        // still the one selected by the visible window.
+        if cursor != nextCursor || !cursorState.requestedCursors.isEmpty {
+            generation = UUID()
+            cursorState.reset()
+        }
+        nextCursor = cursor
+    }
+}
+
 enum MordeConversationMessageOrder {
     static func ascending<Message>(
         _ messages: [Message],
