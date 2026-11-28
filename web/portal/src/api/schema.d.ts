@@ -9954,6 +9954,8 @@ export interface components {
             conversation_id: components["schemas"]["ConversationId"];
             model_id: string;
             objective: string;
+            /** @description Optional model-authored display label. Never used as the execution objective. */
+            display_title?: string;
             status: components["schemas"]["TaskStatus"];
             /** @description Safe Task wait/pause reason used for status presentation; clients should not infer a user action from the reason alone. */
             waiting_reason?: string | null;

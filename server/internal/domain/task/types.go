@@ -193,6 +193,7 @@ type Task struct {
 	CurrentRevision             *int64
 	DesiredRevision             *int64
 	Objective                   string
+	DisplayTitle                string
 	QueuePriority               QueuePriority
 	// QueueEnteredAt is the task's durable updated_at captured immediately
 	// before a worker claim. It is internal queue-wait telemetry only.

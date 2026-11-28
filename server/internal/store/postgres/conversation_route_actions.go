@@ -878,6 +878,10 @@ func (s *Store) ApplyConversationRoute(ctx context.Context, claim app.Conversati
 		!app.ValidConversationRouteAcceptancePlan(decision.AcceptancePlan)) {
 		return domain.InvalidArgument("route_decision", "acceptance plan is invalid for this route action")
 	}
+	if decision.TaskTitle != "" && (decision.Action != app.ConversationRouteNew ||
+		!app.ValidConversationRouteTaskTitle(decision.TaskTitle)) {
+		return domain.InvalidArgument("route_decision", "task title is invalid for this route action")
+	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
 		if decision.Action == app.ConversationRouteNew {
 			if err := lockConversationRouteNewScope(ctx, tx, claim); err != nil {
@@ -1073,10 +1077,10 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 				}
 			}
 			return createConversationRouteTask(ctx, tx, claim, routedContent, modelID, decision.DependencyTaskIDs,
-				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, nil)
+				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, nil)
 		case app.ConversationRouteTool:
 			return createConversationRouteTask(ctx, tx, claim, current.Context.Content, modelID, nil,
-				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", &decision)
+				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", &decision)
 		case app.ConversationRouteReply:
 			if current.Context.ResultReview != nil {
 				return publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
@@ -2115,7 +2119,7 @@ WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='use
 func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, routedContent string, modelID string,
 	dependencyTaskIDs []string, fileDeliveryIntent task.FileDeliveryIntent,
 	candidates []app.ConversationRouteCandidate, storedSummary *app.StoredConversationSummary,
-	agentToolProfile task.AgentToolProfile, internalTool *app.ConversationRouteDecision) error {
+	agentToolProfile task.AgentToolProfile, taskTitle string, internalTool *app.ConversationRouteDecision) error {
 	if err := validateInitialRouteAttachments(ctx, tx, claim); err != nil {
 		return err
 	}
@@ -2199,12 +2203,15 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		workspaceCheckpointRevision = &checkpointRevision
 		contextDigest = append([]byte(nil), claim.Input.WorkspaceContextDigest...)
 	}
+	if taskTitle == "" && internalTool == nil {
+		taskTitle = "后台任务"
+	}
 	value := task.Task{ID: taskID, OwnerID: claim.Message.OwnerID, InitiatorID: claim.Message.ActorID,
 		ProjectID: claim.Input.ProjectID, ConversationID: claim.Message.ConversationID, ModelID: modelID,
 		WorkspaceID: workspaceID, WorkspaceOwnerID: workspaceOwnerID, InputRevision: inputRevision,
 		WorkspaceProjectResourceVersion: workspaceProjectResourceVersion,
 		WorkspaceCheckpointRevision:     workspaceCheckpointRevision, ContextDigest: contextDigest,
-		Objective: objective, Status: initialStatus, WaitingReason: initialWaitingReason, CurrentStep: initialCurrentStep,
+		Objective: objective, DisplayTitle: taskTitle, Status: initialStatus, WaitingReason: initialWaitingReason, CurrentStep: initialCurrentStep,
 		Authorization: claim.Authorization, Budget: claim.Input.Budget,
 		ExecutionLocation: "server", FileDeliveryIntent: fileIntent, CheckpointThroughSequence: -1}
 	value = normalizeNewTask(value)

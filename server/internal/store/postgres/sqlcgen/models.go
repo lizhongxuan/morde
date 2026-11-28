@@ -406,6 +406,7 @@ type ConversationMessage struct {
 	VariantAction             pgtype.Text        `json:"variant_action"`
 	VariantOperationID        pgtype.Text        `json:"variant_operation_id"`
 	DeliveryMode              string             `json:"delivery_mode"`
+	MessageKind               pgtype.Text        `json:"message_kind"`
 }
 
 type ConversationMessageAttachment struct {
@@ -447,6 +448,7 @@ type ConversationMessageRoute struct {
 	AggregationState         string             `json:"aggregation_state"`
 	AcknowledgementRequested bool               `json:"acknowledgement_requested"`
 	AgentAcknowledged        bool               `json:"agent_acknowledged"`
+	CancelRequestedAt        pgtype.Timestamptz `json:"cancel_requested_at"`
 }
 
 type ConversationMessageUpload struct {
@@ -565,25 +567,40 @@ type ConversationRouteInternalToolCall struct {
 }
 
 type ConversationRouteModelCall struct {
-	MessageID            string             `json:"message_id"`
-	ServiceInstanceID    pgtype.UUID        `json:"service_instance_id"`
-	OwnerID              string             `json:"owner_id"`
-	ActorID              string             `json:"actor_id"`
-	ConversationID       string             `json:"conversation_id"`
-	ProjectID            pgtype.Text        `json:"project_id"`
-	Source               string             `json:"source"`
-	CallID               string             `json:"call_id"`
-	RequestDigest        []byte             `json:"request_digest"`
-	ModelID              string             `json:"model_id"`
-	ModelVersion         pgtype.Timestamptz `json:"model_version"`
-	State                string             `json:"state"`
-	DispatchLeaseOwner   string             `json:"dispatch_lease_owner"`
-	DispatchLeaseVersion int64              `json:"dispatch_lease_version"`
-	Decision             []byte             `json:"decision"`
-	CreatedAt            pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
-	Phase                string             `json:"phase"`
-	Attempt              int64              `json:"attempt"`
+	MessageID                    string             `json:"message_id"`
+	ServiceInstanceID            pgtype.UUID        `json:"service_instance_id"`
+	OwnerID                      string             `json:"owner_id"`
+	ActorID                      string             `json:"actor_id"`
+	ConversationID               string             `json:"conversation_id"`
+	ProjectID                    pgtype.Text        `json:"project_id"`
+	Source                       string             `json:"source"`
+	CallID                       string             `json:"call_id"`
+	RequestDigest                []byte             `json:"request_digest"`
+	ModelID                      string             `json:"model_id"`
+	ModelVersion                 pgtype.Timestamptz `json:"model_version"`
+	State                        string             `json:"state"`
+	DispatchLeaseOwner           string             `json:"dispatch_lease_owner"`
+	DispatchLeaseVersion         int64              `json:"dispatch_lease_version"`
+	Decision                     []byte             `json:"decision"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+	Phase                        string             `json:"phase"`
+	Attempt                      int64              `json:"attempt"`
+	BudgetStage                  pgtype.Text        `json:"budget_stage"`
+	BudgetStrategyVersion        pgtype.Text        `json:"budget_strategy_version"`
+	BudgetCapabilityVersion      pgtype.Text        `json:"budget_capability_version"`
+	ModelMaxOutputTokens         pgtype.Int8        `json:"model_max_output_tokens"`
+	ContextWindowTokens          pgtype.Int8        `json:"context_window_tokens"`
+	ContextInputUpperBoundTokens pgtype.Int8        `json:"context_input_upper_bound_tokens"`
+	ContextSafetyMarginTokens    pgtype.Int8        `json:"context_safety_margin_tokens"`
+	ContextSafeTokens            pgtype.Int8        `json:"context_safe_tokens"`
+	AccountSafeTokens            pgtype.Int8        `json:"account_safe_tokens"`
+	ProjectSafeTokens            pgtype.Int8        `json:"project_safe_tokens"`
+	GoalTokens                   pgtype.Int8        `json:"goal_tokens"`
+	MinimumTokens                pgtype.Int8        `json:"minimum_tokens"`
+	SafeTokens                   pgtype.Int8        `json:"safe_tokens"`
+	SendTokens                   pgtype.Int8        `json:"send_tokens"`
+	InputReservedTokens          pgtype.Int8        `json:"input_reserved_tokens"`
 }
 
 type ConversationSummaryHead struct {
@@ -975,6 +992,141 @@ type ModelAccountBudget struct {
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
+type ModelBudgetCapacityCallDeadline struct {
+	OwnerID              string             `json:"owner_id"`
+	TaskID               string             `json:"task_id"`
+	TaskOwnerID          string             `json:"task_owner_id"`
+	TaskRevision         int64              `json:"task_revision"`
+	AuthorizationVersion int64              `json:"authorization_version"`
+	LeaseOwner           string             `json:"lease_owner"`
+	LeaseVersion         int64              `json:"lease_version"`
+	AgentInstanceID      string             `json:"agent_instance_id"`
+	AgentGeneration      int64              `json:"agent_generation"`
+	AgentSessionID       string             `json:"agent_session_id"`
+	AgentRootSessionID   string             `json:"agent_root_session_id"`
+	EngineVersion        string             `json:"engine_version"`
+	ProfileVersion       string             `json:"profile_version"`
+	ThroughSequence      int64              `json:"through_sequence"`
+	RecoveryCallID       string             `json:"recovery_call_id"`
+	RecoveryDshCallID    string             `json:"recovery_dsh_call_id"`
+	ModelID              string             `json:"model_id"`
+	ProjectID            string             `json:"project_id"`
+	DshCallID            string             `json:"dsh_call_id"`
+	LedgerCallID         string             `json:"ledger_call_id"`
+	BudgetCallID         string             `json:"budget_call_id"`
+	RequestDigest        []byte             `json:"request_digest"`
+	CheckpointDigest     []byte             `json:"checkpoint_digest"`
+	FirstWaitAt          pgtype.Timestamptz `json:"first_wait_at"`
+	DeadlineAt           pgtype.Timestamptz `json:"deadline_at"`
+	SlotReservedAt       pgtype.Timestamptz `json:"slot_reserved_at"`
+}
+
+type ModelBudgetCapacityWait struct {
+	OwnerID               string             `json:"owner_id"`
+	TaskID                string             `json:"task_id"`
+	TaskOwnerID           string             `json:"task_owner_id"`
+	TaskRevision          int64              `json:"task_revision"`
+	AuthorizationVersion  int64              `json:"authorization_version"`
+	LeaseOwner            string             `json:"lease_owner"`
+	LeaseVersion          int64              `json:"lease_version"`
+	AgentInstanceID       string             `json:"agent_instance_id"`
+	AgentGeneration       int64              `json:"agent_generation"`
+	AgentSessionID        string             `json:"agent_session_id"`
+	AgentRootSessionID    string             `json:"agent_root_session_id"`
+	EngineVersion         string             `json:"engine_version"`
+	ProfileVersion        string             `json:"profile_version"`
+	ThroughSequence       int64              `json:"through_sequence"`
+	RecoveryCallID        string             `json:"recovery_call_id"`
+	RecoveryDshCallID     string             `json:"recovery_dsh_call_id"`
+	ModelID               string             `json:"model_id"`
+	ProjectID             pgtype.Text        `json:"project_id"`
+	DshCallID             string             `json:"dsh_call_id"`
+	LedgerCallID          string             `json:"ledger_call_id"`
+	BudgetCallID          string             `json:"budget_call_id"`
+	RequestDigest         []byte             `json:"request_digest"`
+	CheckpointDigest      []byte             `json:"checkpoint_digest"`
+	InputTokenReservation int64              `json:"input_token_reservation"`
+	MinimumOutputTokens   int64              `json:"minimum_output_tokens"`
+	MinimumProjectMicros  int64              `json:"minimum_project_micros"`
+	ProjectBudgetCurrency string             `json:"project_budget_currency"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	LastReconciledAt      pgtype.Timestamptz `json:"last_reconciled_at"`
+	ExpiresAt             pgtype.Timestamptz `json:"expires_at"`
+}
+
+type ModelBudgetOverageReconciliation struct {
+	OwnerID              string             `json:"owner_id"`
+	Source               string             `json:"source"`
+	CallID               string             `json:"call_id"`
+	PlanID               string             `json:"plan_id"`
+	BudgetCallID         string             `json:"budget_call_id"`
+	TaskID               string             `json:"task_id"`
+	ReasonCode           string             `json:"reason_code"`
+	ReservedInputTokens  int64              `json:"reserved_input_tokens"`
+	ReservedOutputTokens int64              `json:"reserved_output_tokens"`
+	ActualInputTokens    int64              `json:"actual_input_tokens"`
+	ActualOutputTokens   int64              `json:"actual_output_tokens"`
+	InputOverageTokens   pgtype.Int8        `json:"input_overage_tokens"`
+	OutputOverageTokens  pgtype.Int8        `json:"output_overage_tokens"`
+	ProjectID            pgtype.Text        `json:"project_id"`
+	Currency             pgtype.Text        `json:"currency"`
+	ReservedMicros       pgtype.Int8        `json:"reserved_micros"`
+	ActualMicros         pgtype.Int8        `json:"actual_micros"`
+	MoneyOverageMicros   pgtype.Int8        `json:"money_overage_micros"`
+	ReconciliationStatus string             `json:"reconciliation_status"`
+	RecordedAt           pgtype.Timestamptz `json:"recorded_at"`
+	ResolvedAt           pgtype.Timestamptz `json:"resolved_at"`
+	ResolvedBy           pgtype.Text        `json:"resolved_by"`
+	ResolutionEvidence   pgtype.Text        `json:"resolution_evidence"`
+	VerifiedInputTokens  pgtype.Int8        `json:"verified_input_tokens"`
+	VerifiedOutputTokens pgtype.Int8        `json:"verified_output_tokens"`
+	VerifiedMicros       pgtype.Int8        `json:"verified_micros"`
+}
+
+type ModelBudgetPreparation struct {
+	OwnerID                      string             `json:"owner_id"`
+	Source                       string             `json:"source"`
+	CallID                       string             `json:"call_id"`
+	TaskID                       string             `json:"task_id"`
+	TaskRevision                 int64              `json:"task_revision"`
+	LeaseOwner                   string             `json:"lease_owner"`
+	LeaseVersion                 int64              `json:"lease_version"`
+	AgentInstanceID              string             `json:"agent_instance_id"`
+	AgentGeneration              int64              `json:"agent_generation"`
+	AgentSessionID               string             `json:"agent_session_id"`
+	AgentRootSessionID           string             `json:"agent_root_session_id"`
+	AuthorizationVersion         int64              `json:"authorization_version"`
+	EngineVersion                string             `json:"engine_version"`
+	ProfileVersion               string             `json:"profile_version"`
+	ThroughSequence              int64              `json:"through_sequence"`
+	Turn                         int64              `json:"turn"`
+	Step                         int64              `json:"step"`
+	PlanID                       string             `json:"plan_id"`
+	BudgetCallID                 string             `json:"budget_call_id"`
+	RequestDigest                []byte             `json:"request_digest"`
+	ModelID                      string             `json:"model_id"`
+	Provider                     string             `json:"provider"`
+	ProviderModel                string             `json:"provider_model"`
+	Endpoint                     string             `json:"endpoint"`
+	ConnectionVersion            pgtype.Timestamptz `json:"connection_version"`
+	CapabilityVersion            string             `json:"capability_version"`
+	Stage                        string             `json:"stage"`
+	StrategyVersion              string             `json:"strategy_version"`
+	ModelMaxOutputTokens         int64              `json:"model_max_output_tokens"`
+	ContextWindowTokens          int64              `json:"context_window_tokens"`
+	ContextInputUpperBoundTokens int64              `json:"context_input_upper_bound_tokens"`
+	ContextSafetyMarginTokens    int64              `json:"context_safety_margin_tokens"`
+	GoalTokens                   int64              `json:"goal_tokens"`
+	MinimumTokens                int64              `json:"minimum_tokens"`
+	SafeTokens                   int64              `json:"safe_tokens"`
+	SendTokens                   int64              `json:"send_tokens"`
+	InputReservedTokens          int64              `json:"input_reserved_tokens"`
+	PreparedAt                   pgtype.Timestamptz `json:"prepared_at"`
+	ExpiresAt                    pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt                   pgtype.Timestamptz `json:"consumed_at"`
+	DshCallID                    string             `json:"dsh_call_id"`
+}
+
 type ModelCallLedger struct {
 	OwnerID                         string             `json:"owner_id"`
 	Source                          string             `json:"source"`
@@ -1062,23 +1214,30 @@ type ModelTextStreamingDispatch struct {
 }
 
 type Notification struct {
-	ID             string             `json:"id"`
-	OwnerID        string             `json:"owner_id"`
-	TaskID         pgtype.Text        `json:"task_id"`
-	EventSequence  pgtype.Int8        `json:"event_sequence"`
-	Kind           string             `json:"kind"`
-	Summary        string             `json:"summary"`
-	RequestID      string             `json:"request_id"`
-	RequestVersion int64              `json:"request_version"`
-	Actionable     bool               `json:"actionable"`
-	ReadAt         pgtype.Timestamptz `json:"read_at"`
-	HandledAt      pgtype.Timestamptz `json:"handled_at"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	SourceEventID  pgtype.Int8        `json:"source_event_id"`
-	SourceKind     pgtype.Text        `json:"source_kind"`
-	SourceID       pgtype.Text        `json:"source_id"`
-	SourceVersion  pgtype.Int8        `json:"source_version"`
-	ProjectID      pgtype.Text        `json:"project_id"`
+	ID               string             `json:"id"`
+	OwnerID          string             `json:"owner_id"`
+	TaskID           pgtype.Text        `json:"task_id"`
+	EventSequence    pgtype.Int8        `json:"event_sequence"`
+	Kind             string             `json:"kind"`
+	Summary          string             `json:"summary"`
+	RequestID        string             `json:"request_id"`
+	RequestVersion   int64              `json:"request_version"`
+	Actionable       bool               `json:"actionable"`
+	ReadAt           pgtype.Timestamptz `json:"read_at"`
+	HandledAt        pgtype.Timestamptz `json:"handled_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	SourceEventID    pgtype.Int8        `json:"source_event_id"`
+	SourceKind       pgtype.Text        `json:"source_kind"`
+	SourceID         pgtype.Text        `json:"source_id"`
+	SourceVersion    pgtype.Int8        `json:"source_version"`
+	ProjectID        pgtype.Text        `json:"project_id"`
+	DeliverySequence pgtype.Int8        `json:"delivery_sequence"`
+}
+
+type NotificationAccountSequence struct {
+	OwnerID      string `json:"owner_id"`
+	LastSequence int64  `json:"last_sequence"`
+	CursorSecret []byte `json:"cursor_secret"`
 }
 
 type NotificationEventReceipt struct {
@@ -1801,6 +1960,7 @@ type Task struct {
 	WorkspaceOwnerID                pgtype.Text        `json:"workspace_owner_id"`
 	WorkspaceProjectResourceVersion pgtype.Int8        `json:"workspace_project_resource_version"`
 	QueuePriority                   string             `json:"queue_priority"`
+	DisplayTitle                    string             `json:"display_title"`
 }
 
 type TaskAgentCheckpoint struct {
@@ -2043,6 +2203,8 @@ type TaskClarificationRequest struct {
 	RespondedAt  pgtype.Timestamptz `json:"responded_at"`
 	BatchItemID  pgtype.Text        `json:"batch_item_id"`
 	BatchAttempt pgtype.Int4        `json:"batch_attempt"`
+	Questions    []byte             `json:"questions"`
+	AnswerFormat string             `json:"answer_format"`
 }
 
 type TaskDependency struct {
@@ -2287,7 +2449,6 @@ type TaskModelRecoverySchedule struct {
 	CheckpointThroughSeq int64              `json:"checkpoint_through_seq"`
 	CheckpointDigest     []byte             `json:"checkpoint_digest"`
 	ToolsetDigest        []byte             `json:"toolset_digest"`
-	RecoveryDSHCallID    string             `json:"recovery_dsh_call_id"`
 	RecoveryCallID       string             `json:"recovery_call_id"`
 	State                string             `json:"state"`
 	Automatic            bool               `json:"automatic"`
@@ -2295,6 +2456,7 @@ type TaskModelRecoverySchedule struct {
 	AttemptStartedAt     pgtype.Timestamptz `json:"attempt_started_at"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	RecoveryDshCallID    string             `json:"recovery_dsh_call_id"`
 }
 
 type TaskOperation struct {
@@ -2533,6 +2695,63 @@ type TaskStepDetail struct {
 	ContentEvidenceSha256 []byte             `json:"content_evidence_sha256"`
 }
 
+type TaskStepOutputCapture struct {
+	TaskID                        string             `json:"task_id"`
+	OwnerID                       string             `json:"owner_id"`
+	StepID                        string             `json:"step_id"`
+	OperationID                   string             `json:"operation_id"`
+	CallID                        string             `json:"call_id"`
+	TaskRevision                  int64              `json:"task_revision"`
+	AuthorizationVersion          int64              `json:"authorization_version"`
+	WorkspaceID                   string             `json:"workspace_id"`
+	WorkspaceAuthorizationVersion int64              `json:"workspace_authorization_version"`
+	WorkspaceBindingVersion       int64              `json:"workspace_binding_version"`
+	WorkspaceViewID               string             `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision   int64              `json:"workspace_checkpoint_revision"`
+	StdoutSourceBytes             int32              `json:"stdout_source_bytes"`
+	StdoutTotalBytes              int32              `json:"stdout_total_bytes"`
+	StdoutSha256                  []byte             `json:"stdout_sha256"`
+	StderrSourceBytes             int32              `json:"stderr_source_bytes"`
+	StderrTotalBytes              int32              `json:"stderr_total_bytes"`
+	StderrSha256                  []byte             `json:"stderr_sha256"`
+	StoredBytes                   int32              `json:"stored_bytes"`
+	StorageBytes                  int32              `json:"storage_bytes"`
+	PageCount                     int32              `json:"page_count"`
+	State                         string             `json:"state"`
+	CreatedAt                     pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt                     pgtype.Timestamptz `json:"expires_at"`
+}
+
+type TaskStepOutputCapturePage struct {
+	TaskID            string             `json:"task_id"`
+	StepID            string             `json:"step_id"`
+	Stream            string             `json:"stream"`
+	PageIndex         int32              `json:"page_index"`
+	PageOffset        int32              `json:"page_offset"`
+	PlaintextBytes    int32              `json:"plaintext_bytes"`
+	PageSha256        []byte             `json:"page_sha256"`
+	PayloadCiphertext []byte             `json:"payload_ciphertext"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskStepOutputCaptureStatus struct {
+	TaskID                        string             `json:"task_id"`
+	OwnerID                       string             `json:"owner_id"`
+	StepID                        string             `json:"step_id"`
+	OperationID                   string             `json:"operation_id"`
+	CallID                        string             `json:"call_id"`
+	TaskRevision                  int64              `json:"task_revision"`
+	AuthorizationVersion          int64              `json:"authorization_version"`
+	WorkspaceID                   string             `json:"workspace_id"`
+	WorkspaceAuthorizationVersion int64              `json:"workspace_authorization_version"`
+	WorkspaceBindingVersion       int64              `json:"workspace_binding_version"`
+	WorkspaceViewID               string             `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision   int64              `json:"workspace_checkpoint_revision"`
+	State                         string             `json:"state"`
+	CreatedAt                     pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt                     pgtype.Timestamptz `json:"expires_at"`
+}
+
 type TaskStepRetryIntent struct {
 	AttemptStepID               string             `json:"attempt_step_id"`
 	TaskID                      string             `json:"task_id"`
@@ -2603,6 +2822,7 @@ type TaskTerminalDeliveryOutbox struct {
 	PublishedMessageID        pgtype.Text        `json:"published_message_id"`
 	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
+	ResponseKind              pgtype.Text        `json:"response_kind"`
 }
 
 type TaskValidationReview struct {

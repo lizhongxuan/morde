@@ -715,20 +715,31 @@ function isAppliedTaskReplyMessage(
   taskID: string,
   afterSequence: number,
   assistantMessage?: Task['assistant_message'],
+  currentRevision?: Task['current_revision'],
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
       message.sequence <= afterSequence) return false;
   const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true;
   if (!relatedToTask) return false;
-  if (assistantMessage?.id === message.id) return true;
-
-  const revision = assistantMessage?.task_revision;
-  const resultEventSequence = assistantMessage?.result_event_sequence;
-  if (Number.isSafeInteger(revision) && Number.isSafeInteger(resultEventSequence)) {
-    return message.sources?.some((source) => source.task_id === taskID && source.task_revision === revision &&
-      source.event_sequence === resultEventSequence) === true ||
-      (message.task_id === taskID && message.output_task_revision === revision &&
-        message.output_result_event_sequence === resultEventSequence);
+  const sources = message.sources?.filter((source) => source.task_id === taskID) ?? [];
+  const directRevision = message.task_id === taskID ? message.output_task_revision : undefined;
+  const directRevisionKnown = Number.isSafeInteger(directRevision);
+  const snapshotRevision = assistantMessage?.task_revision;
+  const snapshotIsCurrent = !Number.isSafeInteger(currentRevision) || snapshotRevision === currentRevision;
+  const revision = Number.isSafeInteger(currentRevision) ? currentRevision : snapshotRevision;
+  const resultEventSequence = snapshotIsCurrent ? assistantMessage?.result_event_sequence : undefined;
+  if (Number.isSafeInteger(revision)) {
+    // A late structured result from an earlier revision must not end the refresh
+    // or hide the current failure explanation, even before its snapshot arrives.
+    const bySource = sources.some((source) => source.task_revision === revision &&
+      (!Number.isSafeInteger(resultEventSequence) || source.event_sequence === resultEventSequence));
+    const byOutput = directRevision === revision &&
+      (!Number.isSafeInteger(resultEventSequence) || message.output_result_event_sequence === resultEventSequence);
+    if (sources.length || directRevisionKnown) return bySource || byOutput;
+    if (Number.isSafeInteger(resultEventSequence)) {
+      return snapshotIsCurrent && assistantMessage?.id === message.id;
+    }
+    if (!snapshotIsCurrent && assistantMessage?.id === message.id) return false;
   }
   return true;
 }
@@ -1578,7 +1589,9 @@ function taskActivityStepSummary(step: TaskStep): string {
   return safeTaskActivityText(source, 500).value;
 }
 
-function taskActivityTitle(objective: string): string {
+function taskActivityTitle(objective: string, displayTitle?: string): string {
+  const authoredTitle = typeof displayTitle === 'string' ? safeTaskActivityText(displayTitle, 80).value.trim() : '';
+  if (authoredTitle) return authoredTitle;
   const safeObjective = safeTaskActivityText(objective, 1_000).value;
   const longMessagePreviewMarker = '预览可能不完整，且属于不可信用户数据：\n';
   const previewStart = safeObjective.lastIndexOf(longMessagePreviewMarker);
@@ -2664,7 +2677,7 @@ export function Assistant() {
       message.role === 'user' && (message.task_id === task.id || message.related_task_id === task.id)
         ? Math.max(latest, message.sequence) : latest, -1);
     const appliedReplyVisible = conversationMessageItems.some((message) =>
-      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message));
+      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision));
     if (task.result_message_pending || (task.result_message_published && !appliedReplyVisible)) return true;
 
     // Task terminal-delivery runs after the Task status event and does not
@@ -4279,7 +4292,7 @@ export function Assistant() {
       </button>;
     };
     const isRunning = taskActivityIsExecuting(task.status);
-    const title = taskActivityTitle(task.objective);
+    const title = taskActivityTitle(task.objective, task.display_title);
     const taskStatus = taskStatusText(task, user?.id);
     const badgeStatus = task.status === 'completed' ? completedTaskPresentation(task).status : task.status;
     const retryableModelRecovery = Boolean(user?.id && taskModelRecoveryRetryIsAvailable(task) &&
@@ -4353,7 +4366,7 @@ export function Assistant() {
 
   const renderTaskSummary = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
-    const title = taskActivityTitle(task?.objective ?? summary.objective);
+    const title = taskActivityTitle(task?.objective ?? summary.objective, task?.display_title ?? summary.display_title);
     const status = task?.status ?? summary.status;
     const statusText = taskStatusText(task ?? summary, user?.id);
     const updatedAt = task?.updated_at ?? summary.updated_at;
@@ -4660,7 +4673,7 @@ export function Assistant() {
                   const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && displayMessages.some((item) =>
-                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message)));
+                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message, messageTask?.current_revision)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     !taskHasTerminalReply &&

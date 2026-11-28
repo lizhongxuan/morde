@@ -5612,6 +5612,18 @@ describe('Assistant durable tasks', () => {
     }
   });
 
+  it('uses the persisted model title on the card and in Task detail', async () => {
+    const namedTask: Task = { ...task, display_title: '查看 Morde 的 release 分支',
+      objective: '你看看github lizhongxuan/morde 项目' };
+    mockCommon({ conversations: [conversation], messages: [message], tasks: [namedTask] });
+    vi.mocked(portalApi.task).mockResolvedValue(namedTask);
+    renderPage();
+    await openTaskDynamics();
+    expect(await screen.findByRole('button', { name: /^查看任务：查看 Morde 的 release 分支/u })).toBeInTheDocument();
+    const detail = await findTaskActivity(task.id, false);
+    expect(within(detail).getByText(namedTask.display_title!)).toBeInTheDocument();
+  });
+
   it('keeps task cards to a short objective and hides internal model errors from the latest-work line', async () => {
     const objective = '合成并行任务 H05-CHAT-ASSOC-2711：请协调两个子 Agent 分析三个模拟案例，完整上下文与校验信息不应进入列表。';
     const summary = { ...task, objective, status: 'failed' as const, current_step: 'The model request could not be verified (category: provider_error).' };
@@ -6180,6 +6192,33 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('article', { name: '你的消息' })).toBeInTheDocument();
     expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 5_000 })).toBeInTheDocument();
     expect(messageFetches).toBe(3);
+  });
+
+  it('keeps refreshing after a start plan and a late reply from an older revision', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const startPlan: ConversationMessage = { ...reply, id: 'm7654337', sequence: 2,
+      content: '我先核对资料。', task_id: task.id, message_kind: 'task_start_plan', delivery_status: 'applied' };
+    const staleReply: ConversationMessage = { ...reply, id: 'm7654338', sequence: 3,
+      content: '上一轮的迟到答复。', task_id: task.id, output_task_revision: 1, output_result_event_sequence: 8,
+      delivery_status: 'applied' };
+    const currentReply: ConversationMessage = { ...reply, id: 'm7654339', sequence: 4,
+      content: '这一轮的实际结果。', delivery_status: 'applied',
+      sources: [{ user_message_id: source.id, task_id: task.id, task_revision: 2, event_sequence: 9,
+        content: '这一轮的实际结果。' }] };
+    const terminalTask: Task = { ...task, status: 'failed', current_revision: 2, desired_revision: 2,
+      event_sequence: 9, result_message_pending: false, result_message_published: true, assistant_message: null };
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [terminalTask] });
+    vi.mocked(portalApi.task).mockResolvedValue(terminalTask);
+    const read = vi.spyOn(portalApi, 'conversationMessages')
+      .mockResolvedValueOnce({ items: [source, startPlan, staleReply], next_cursor: null })
+      .mockResolvedValue({ items: [source, startPlan, staleReply, currentReply], next_cursor: null });
+    const dispatch = vi.spyOn(portalApi, 'acceptConversationMessage');
+    renderPage();
+    expect(await screen.findByText(currentReply.content, {}, { timeout: 5_000 })).toBeInTheDocument();
+    expect(screen.getAllByText(currentReply.content)).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it('refreshes a terminal-delivery reply for another public unresolved waiting reason', async () => {

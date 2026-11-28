@@ -13265,6 +13265,7 @@ components:
         conversation_id: { $ref: '#/components/schemas/ConversationId' }
         model_id: { type: string }
         objective: { type: string }
+        display_title: { type: string, maxLength: 80, description: Optional model-authored display label. Never used as the execution objective. }
         status: { $ref: '#/components/schemas/TaskStatus' }
         waiting_reason: { type: [string, 'null'], description: Safe Task wait/pause reason used for status presentation; clients should not infer a user action from the reason alone. }
         queue_priority: { $ref: '#/components/schemas/TaskQueuePriority', description: User priority for queued work; tasks waiting for 15 minutes or longer are promoted into an age-ordered fairness band. }

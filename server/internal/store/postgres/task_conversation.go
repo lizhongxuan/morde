@@ -1567,9 +1567,9 @@ INSERT INTO tasks (
   budget_active_seconds, budget_tool_calls, budget_model_tokens, usage_active_seconds, usage_tool_calls,
   usage_model_tokens, lease_owner, lease_version, lease_expires_at, event_seq, current_step, result, waiting_reason, finished_at, execution_epoch, application_id,
   auth_client_installation_id, execution_location, workspace_id, input_revision, workspace_checkpoint_revision, context_digest, auth_version, auth_expires_at,
-  file_delivery_intent, project_id, initiator_id, workspace_owner_id, workspace_project_resource_version
+  file_delivery_intent, project_id, initiator_id, workspace_owner_id, workspace_project_resource_version, display_title
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::text[], '{}'::text[]),$11,$12,$13,$14,$15,$16,'',0,NULL,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36
+  $1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::text[], '{}'::text[]),$11,$12,$13,$14,$15,$16,'',0,NULL,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37
 )`, value.ID, value.OwnerID, value.ConversationID, nullableText(value.HostID), value.ModelID, value.Objective,
 		string(value.Status), value.Authorization.Kind, value.Authorization.TokenID, value.Authorization.Scopes,
 		value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens,
@@ -1578,7 +1578,7 @@ INSERT INTO tasks (
 		nullableText(value.Authorization.ClientInstallationID), value.ExecutionLocation, nullableText(value.WorkspaceID),
 		value.InputRevision, value.WorkspaceCheckpointRevision, value.ContextDigest, value.Authorization.Version, value.Authorization.ExpiresAt,
 		string(value.FileDeliveryIntent), nullableText(value.ProjectID), value.InitiatorID,
-		nullableText(value.WorkspaceOwnerID), value.WorkspaceProjectResourceVersion)
+		nullableText(value.WorkspaceOwnerID), value.WorkspaceProjectResourceVersion, value.DisplayTitle)
 	if err != nil {
 		return fmt.Errorf("insert task: %w", err)
 	}

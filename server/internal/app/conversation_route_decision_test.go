@@ -317,7 +317,7 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "tool_name", "tool_arguments"`
+	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "task_title", "tool_name", "tool_arguments"`
 	for _, prompt := range []struct {
 		name         string
 		instructions string
@@ -1631,5 +1631,22 @@ func TestUnavailableRouteReferenceIsHiddenAndControlsAreRejected(t *testing.T) {
 	value.ReferenceTaskID = ""
 	if _, err := ConversationRouteModelRequest(value); domain.CodeOf(err) != domain.CodeInvalidArgument {
 		t.Fatalf("unavailable flag without a reference was accepted: %v", err)
+	}
+}
+
+func TestConversationRouteTaskTitleIsOptionalPresentationOnly(t *testing.T) {
+	context := ConversationRouteContext{ActorID: "u1234567", Content: "你看看github team/example 项目"}
+	for _, check := range []struct{ name, raw, expected string }{
+		{"new", `{"action":"new","acknowledge":true,"task_title":"查看 Example 仓库"}`, "查看 Example 仓库"},
+		{"promoted", `{"action":"tool","acknowledge":false,"tool_name":"morde_web_read","tool_arguments":{"url":"https://github.com/team/example"},"task_title":"查看 Example 仓库"}`, "查看 Example 仓库"},
+		{"invalid", `{"action":"new","acknowledge":true,"task_title":"两行\n文本"}`, ""},
+		{"non-string", `{"action":"new","acknowledge":true,"task_title":9}`, ""},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			got := ParseConversationRouteDecisionForContext(check.raw, context)
+			if got.InvalidOutput || got.Action != ConversationRouteNew || got.TaskTitle != check.expected {
+				t.Fatalf("title=%q action=%q invalid=%t", got.TaskTitle, got.Action, got.InvalidOutput)
+			}
+		})
 	}
 }

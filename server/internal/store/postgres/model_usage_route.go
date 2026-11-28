@@ -1080,6 +1080,7 @@ func validStoredRouteDecision(value app.ConversationRouteDecision, context app.C
 	if !app.ValidConversationRouteModelOutput(value.ModelOutput) ||
 		!app.ValidConversationRouteFileDeliveryIntent(value.Action, value.FileDeliveryIntent) ||
 		(value.AcceptancePlan != "" && (value.Action != app.ConversationRouteNew || !app.ValidConversationRouteAcceptancePlan(value.AcceptancePlan))) ||
+		(value.TaskTitle != "" && (value.Action != app.ConversationRouteNew || !app.ValidConversationRouteTaskTitle(value.TaskTitle))) ||
 		!app.ValidConversationRouteAgentToolProfile(value, context) ||
 		!app.ValidConversationRouteInvalidOutputCategory(value.InvalidOutputCategory) ||
 		(!value.InvalidOutput && value.InvalidOutputCategory != "") {

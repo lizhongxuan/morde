@@ -2,6 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { recoveryToolCalls, validStart, webResearchToolGuardReason, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
 
+test('public research starts from a known source and only searches for discovery', () => {
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Read a known public source directly first/u)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /commit-pinned file link/u)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Search only when discovery is needed/u)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /stop using tools and answer/u)
+})
+
 const searchTool = {
   name: 'morde_web_search',
   description: 'Search public web pages.',

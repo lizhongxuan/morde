@@ -363,7 +363,7 @@ func TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent(t *test
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			results <- f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew})
+			results <- f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew, TaskTitle: "回答当前问题"})
 		}()
 	}
 	group.Wait()
@@ -393,6 +393,11 @@ FROM conversation_messages m JOIN tasks t ON t.id=m.task_id JOIN conversation_me
 	claimed, found, err := f.store.ClaimNextTask(ctx, "route-task-worker", time.Minute)
 	if err != nil || !found || claimed.ID != taskID || claimed.ConversationContext == nil || len(claimed.ConversationContext.Messages) != 0 {
 		t.Fatalf("claim routed Task: task=%s found=%t err=%v", claimed.ID, found, err)
+	}
+	details, err := f.store.GetTask(ctx, taskID, claimed.OwnerID)
+	if err != nil || details.Task.DisplayTitle != "回答当前问题" || details.Task.Objective != "Answer my question" {
+		t.Fatalf("Task title must be stored separately from its objective: title=%q objective=%q err=%v",
+			details.Task.DisplayTitle, details.Task.Objective, err)
 	}
 	second := f.receive(t, "route-actions-002", "Only look at revenue", app.ConversationRoutingInput{ReferenceTaskID: taskID})
 	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, second)
