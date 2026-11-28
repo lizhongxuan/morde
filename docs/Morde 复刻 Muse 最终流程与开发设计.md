@@ -6,6 +6,8 @@
 >
 > **对话计划增量（2026-11-29）：**本地 `release@db4d6a6b` 已接入路由短计划、首次 Task 启动时持久写入 `task_start_plan`、旧客户端兼容投影及 PC/iOS 类型识别；Go、PostgreSQL 和 Portal 有定向自动化通过。此增量尚未推送或部署，真实 PC/DSH/iOS 交互待验；详细范围与限制见[个人 Agent 对话实施清单](design/Morde_个人Agent对话_实施TODO_精简版.md)。
 
+**跨端名称增量：** PC 和 iOS 从同一 Task 投影读取可选名称，原始目标及任务 ID 独立；名称不参与任务执行、修订或停止决策。Swift 数据模型定向回归通过，PC / iOS 同会话续接待实机验收。
+
 **对话交付增量：** 执行结束、回告发布、独立核验分别呈现；直接读取已知且授权的公开来源，核验缺失时不把首页内容或执行终态标成完成。聊天只保留结论以及必要、易懂的状态提醒，内部账本留在任务记录。实施与 PC 待验项见[对话交付与证据核验 TODO](design/Morde_对话交付与证据核验_实施TODO.md)。
 
 ## Morde Harness 总览 · 收件到交付
@@ -13,7 +15,7 @@
 ```mermaid
 flowchart TD
   subgraph client[用户端]
-    P["PC / iOS<br/>发送消息、查看进度与结果<br/>完整实机闭环待验"]
+    P["PC / iOS<br/>读取同一 Task 标识与可选名称<br/>发送消息、查看进度与结果；实机待验"]
   end
 
   subgraph intake[Harness 收件与路由]

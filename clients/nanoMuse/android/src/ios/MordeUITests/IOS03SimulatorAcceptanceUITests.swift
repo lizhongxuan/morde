@@ -3199,6 +3199,20 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-03-task-summary-step-counts")
     }
 
+    func testMordeTaskListUsesSharedTitleAndKeepsLegacyLabels() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskPagesDesignRowsFixture", "-morde.localNamedTaskFixture",
+        ])
+        app.buttons["morde.nav.tab.tasks"].tap()
+
+        XCTAssertTrue(app.buttons["morde.tasks.row.q0000002"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["修复回调：支付超时"].exists)
+        XCTAssertFalse(app.staticTexts["修复支付回调超时"].exists)
+        XCTAssertTrue(app.buttons["morde.tasks.row.q0000003"].exists)
+        XCTAssertTrue(app.staticTexts["机型兼容测试"].exists)
+    }
+
     func testMordeTaskListRendersFiveDesignRowsWithoutExtraActions() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesDesignRowsFixture"])

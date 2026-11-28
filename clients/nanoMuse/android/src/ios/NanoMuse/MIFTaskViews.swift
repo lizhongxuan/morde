@@ -90,6 +90,10 @@ enum MIFTaskDynamicsPresentation {
         return MIFTaskDynamicsSafeText.make(title.isEmpty ? AppLocalized("Task") : title, maximumCharacters: 42).value
     }
 
+    static func title(_ task: MordeTask) -> String {
+        task.authoredTitle ?? title(task.objective)
+    }
+
     static func latestWorkSummary(_ task: MordeTask) -> String {
         let step = MIFTaskPresentation.visibleSteps(task.steps,
             waitingForRevisionStart: task.isWaitingForRevisionStart)
@@ -670,7 +674,7 @@ struct MIFTaskEventChainRoom: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let task {
-                        Text(task.objective)
+                        Text(task.displayTitle)
                             .font(.system(size: 14.5))
                             .foregroundStyle(NanoMuseTones.secondaryText)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1895,7 +1899,8 @@ struct MIFTaskDetailView: View {
                     dismiss()
                 }
                 .accessibilityIdentifier("morde.task.back")
-                Text(taskDynamicsMode ? MIFTaskDynamicsPresentation.title(task?.objective ?? AppLocalized("Task")) : (task?.objective ?? AppLocalized("Task")))
+                Text(task.map { taskDynamicsMode ? MIFTaskDynamicsPresentation.title($0) : $0.displayTitle }
+                     ?? AppLocalized("Task"))
                     .font(.headline.weight(.semibold))
                     .tracking(-0.17)
                     .lineLimit(1)
@@ -2027,6 +2032,13 @@ struct MIFTaskDetailView: View {
                     .foregroundStyle(NanoMuseTones.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("morde.task.approval.result")
+            }
+            if let title = task.authoredTitle, title != task.objective, !task.objective.isEmpty {
+                Text(MIFTaskDynamicsSafeText.make(task.objective, maximumCharacters: 1_000).value)
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("morde.task.originalObjective")
             }
             if taskDynamicsMode {
                 taskDynamicsContent(task)
@@ -3078,7 +3090,7 @@ private struct MIFTaskListRow: View {
         HStack(alignment: .top, spacing: 13) {
             statusIcon
             VStack(alignment: .leading, spacing: 0) {
-                Text(MIFTaskDynamicsPresentation.title(task.objective))
+                Text(MIFTaskDynamicsPresentation.title(task))
                     .font(.system(size: 16, weight: .semibold))
                     .tracking(-0.16)
                     .lineSpacing(1.5)

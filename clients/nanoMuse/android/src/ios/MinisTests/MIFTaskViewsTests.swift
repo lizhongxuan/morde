@@ -2,6 +2,33 @@ import XCTest
 @testable import Minis
 
 final class MIFTaskViewsTests: XCTestCase {
+    func testSharedTaskTitleIsOptionalAndDoesNotChangeTaskIdentityOrObjective() throws {
+        func decode(_ title: Any? = nil) throws -> MordeTask {
+            var payload: [String: Any] = [
+                "id": "q1234567", "conversation_id": "c1234567", "status": "running",
+                "objective": "请帮我修复支付回调超时，并保留现有重试策略。",
+                "step_count": 0, "completed_step_count": 0, "updated_at": "2026-11-04T00:00:00Z",
+                "current_revision": 2,
+            ]
+            if let title { payload["display_title"] = title }
+            return try JSONDecoder().decode(MordeTask.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+
+        let named = try decode("修复回调：支付超时")
+        let legacy = try decode()
+        XCTAssertEqual(named.displayTitle, "修复回调：支付超时")
+        XCTAssertEqual(MIFTaskDynamicsPresentation.title(named), named.displayTitle)
+        XCTAssertEqual(named.id, legacy.id)
+        XCTAssertEqual(named.current_revision, legacy.current_revision)
+        XCTAssertEqual(named.objective, legacy.objective)
+        XCTAssertNil(legacy.authoredTitle)
+        XCTAssertEqual(legacy.displayTitle, legacy.objective)
+        XCTAssertEqual(MIFTaskDynamicsPresentation.title(legacy), MIFTaskDynamicsPresentation.title(legacy.objective))
+        XCTAssertEqual(try decode(NSNull()).displayTitle, legacy.objective)
+        XCTAssertEqual(try decode("  ").displayTitle, legacy.objective)
+        XCTAssertEqual(try decode("token=synthetic-fixture").displayTitle, "token=[REDACTED]")
+    }
+
     func testRecordedOutputDisclosureBoundsAndRedactsBeforePreviewing() {
         let raw = "token=synthetic-secret " + String(repeating: "界", count: 3_000)
         let disclosure = MIFTaskExecutionOutputDisclosure.make(raw)
@@ -652,7 +679,7 @@ final class MIFTaskViewsTests: XCTestCase {
         MordeTask(owner_id: nil, initiator_id: nil, id: id, conversation_id: "c1234567", host_id: nil,
                   execution_location: "server", model_id: nil, queue_priority: nil,
                   workspace_id: nil, input_revision: nil,
-                  objective: objective, status: status, event_sequence: 1,
+                  objective: objective, display_title: nil, status: status, event_sequence: 1,
                   current_revision: nil, desired_revision: nil, current_revision_started: nil,
                   result: result, result_message_pending: nil,
                   result_message_published: nil,

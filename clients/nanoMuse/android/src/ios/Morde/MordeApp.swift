@@ -4302,6 +4302,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
             let items = samples.enumerated().map { offset, sample in
                 var item = Self.taskPagesSummary(
                     id: String(format: "q%07d", offset + 1), status: sample.1, objective: sample.0)
+                if offset == 1 && ProcessInfo.processInfo.arguments.contains("-morde.localNamedTaskFixture") {
+                    item["display_title"] = "修复回调：支付超时"
+                }
                 item["step_count"] = sample.2
                 item["completed_step_count"] = sample.3
                 if sample.1 == "completed" {
@@ -5319,7 +5322,7 @@ struct MordeTask: Decodable, Identifiable {
     let id: String; let conversation_id: String; let host_id: String?; let execution_location: String?
     let model_id: String?; let queue_priority: String?
     let workspace_id: String?; let input_revision: Int64?
-    let objective: String; let status: String
+    let objective: String; let display_title: String?; let status: String
     let event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
@@ -5333,6 +5336,15 @@ struct MordeTask: Decodable, Identifiable {
     let plan: Plan?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
+
+    var authoredTitle: String? {
+        guard let title = display_title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        return MIFTaskDynamicsSafeText.make(title, maximumCharacters: 80).value
+    }
+
+    var displayTitle: String { authoredTitle ?? objective }
 
     var isWaitingForRevisionStart: Bool {
         MordeTaskStartPresentation.isWaiting(status: status, currentRevision: current_revision,
@@ -19105,8 +19117,8 @@ private struct MordeRoot: View {
                 .padding(.vertical, 5)
                 .background(MIFTaskValidationPresentation.backgroundColor(for: validationState), in: Capsule())
                 .accessibilityIdentifier("morde.chat.task.validation.\(task.id)")
-            Text((task.isWaitingForRevisionStart ? task.objective : task.displayedCurrentStep) ??
-                 (conversationResultAlreadyDisplayed(task) ? nil : task.result) ?? task.objective)
+            Text((task.isWaitingForRevisionStart ? task.displayTitle : task.displayedCurrentStep) ??
+                 (conversationResultAlreadyDisplayed(task) ? nil : task.result) ?? task.displayTitle)
                 .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             NavigationLink {
@@ -19200,7 +19212,7 @@ private struct MordeRoot: View {
                     Button(AppLocalized("Automatic")) { chatAppendTaskID = nil }
                         .accessibilityIdentifier("morde.chat.taskTarget.option.new")
                     ForEach(client.conversationTasks.filter { ["queued", "running"].contains($0.status) }) { task in
-                        Button("\(task.objective) · \(task.id)") {
+                        Button("\(task.displayTitle) · \(task.id)") {
                             chatAppendTaskID = task.id
                         }
                         .accessibilityIdentifier("morde.chat.taskTarget.option.\(task.id)")
@@ -19277,7 +19289,7 @@ private struct MordeRoot: View {
     private var chatTaskTargetLabel: String {
         guard chatAppendTaskID != nil else { return AppLocalized("Automatic") }
         guard let task = currentConversationTask else { return "所选 Task 已不可用" }
-        return "\(task.objective) · \(task.id)"
+        return "\(task.displayTitle) · \(task.id)"
     }
     private func notificationRow(_ item: MordeNotification) -> some View {
         Button { openNotification(item) } label: {
@@ -19590,7 +19602,7 @@ private struct MordeRoot: View {
                                 $0.conversation_id == client.currentConversation &&
                                     ["queued", "running", "paused", "waiting_user"].contains($0.status)
                             }) { task in
-                                Button(String(format: AppLocalized("Stop %@ · %@"), task.objective, task.id), role: .destructive) {
+                                Button(String(format: AppLocalized("Stop %@ · %@"), task.displayTitle, task.id), role: .destructive) {
                                     Task { await client.stopConversationTask(task) }
                                 }
                                 .accessibilityIdentifier("morde.chat.action.stopTask.\(task.id)")
@@ -22361,7 +22373,7 @@ private struct MordeProjectsRoom: View {
 
     private func projectConversationTaskStatus(_ task: MordeTask) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(task.objective).font(.footnote.weight(.semibold))
+            Text(task.displayTitle).font(.footnote.weight(.semibold))
             Text("Task：\(task.statusLabel)").font(.footnote)
             if let step = task.displayedCurrentStep, !step.isEmpty, step != task.statusLabel {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
@@ -22563,7 +22575,7 @@ private struct MordeProjectsRoom: View {
                 ForEach(client.projectConversationTasks.filter {
                     MordeProjectExecutionCapability.canContinueTask(status: $0.status, waitingReason: $0.waiting_reason)
                 }) { task in
-                    Text("\(task.objective) · \(task.id)").tag(task.id)
+                    Text("\(task.displayTitle) · \(task.id)").tag(task.id)
                 }
             }
             Picker("模型", selection: $projectConversationModelID) {
@@ -22614,7 +22626,7 @@ private struct MordeProjectsRoom: View {
                 .accessibilityIdentifier("morde.projectConversation.attachments")
                 Menu(AppLocalized("Stop task")) {
                     ForEach(client.projectConversationTasks.filter { ["queued", "running", "paused", "waiting_user"].contains($0.status) }) { task in
-                        Button("\(task.objective) · \(task.id)", role: .destructive) {
+                        Button("\(task.displayTitle) · \(task.id)", role: .destructive) {
                             Task { await client.stopProjectConversationTask(task) }
                         }
                     }
@@ -22855,7 +22867,7 @@ private struct MordeComputerDesignRoom: View {
         } else if activeHostTasks.count > 1 {
             Menu {
                 ForEach(activeHostTasks) { task in
-                    Button(task.objective, role: .destructive) {
+                    Button(task.displayTitle, role: .destructive) {
                         Task { await client.stopConversationTask(task) }
                     }
                 }

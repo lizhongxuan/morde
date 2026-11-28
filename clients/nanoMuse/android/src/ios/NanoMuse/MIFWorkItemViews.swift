@@ -516,13 +516,13 @@ struct MIFWorkItemRoom: View {
                             Button {
                                 Task { await store.selectTask(task.id) }
                             } label: {
-                                Text("\(task.objective) · \(task.id)")
+                                Text("\(task.displayTitle) · \(task.id)")
                             }
                             .accessibilityIdentifier("morde.workItems.task.\(task.id)")
                         }
                     } label: {
                         HStack {
-                            Text(store.currentTask?.objective ?? AppLocalized("Task in this project"))
+                            Text(store.currentTask?.displayTitle ?? AppLocalized("Task in this project"))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Image(systemName: "chevron.down")
                         }
@@ -540,7 +540,7 @@ struct MIFWorkItemRoom: View {
                         .accessibilityIdentifier("morde.workItems.conversation.error")
                 } else if let task = store.currentTask {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(task.objective.isEmpty ? AppLocalized("Task in current conversation") : task.objective)
+                        Text(task.displayTitle.isEmpty ? AppLocalized("Task in current conversation") : task.displayTitle)
                             .font(.subheadline.weight(.medium))
                             .fixedSize(horizontal: false, vertical: true)
                         Text(String(format: AppLocalized("Task %1$@ · %2$@"), task.id, task.statusLabel))
