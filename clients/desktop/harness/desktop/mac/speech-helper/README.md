@@ -18,21 +18,32 @@ line and exits. Use `ARCHS="arm64 x86_64"` for a universal build.
 
 ## Runtime JSON protocol
 
-The helper expects UTF-8 JSON Lines on stdin and emits UTF-8 JSON Lines on stdout. Start
-recognition only after a `start` command. `stop` ends capture and finalizes pending results;
-`cancel` ends capture and discards pending results. EOF is treated as cancellation. Sample:
+For runtime use, launch the helper app through LaunchServices with
+`--socket-path <absolute-path>`. The parent creates and listens on a private AF_UNIX stream
+socket before launching the helper. The helper connects to that socket and exchanges UTF-8
+JSON Lines in both directions. The parent should put the socket in a mode-0700 user-data
+directory and restrict the socket itself to the current user. `--probe` remains a standalone
+stdout-only command and does not require a socket.
+
+The parent sends commands on the socket. Start recognition only after a `start` command;
+`stop` ends capture and finalizes pending results while keeping the helper available; `cancel`
+ends capture, discards pending results, and exits the helper. Socket EOF also cancels startup or
+capture, waits for cleanup, and exits. Sample commands:
 
 ```json
 {"command":"start","locale":"zh-CN"}
 {"command":"stop"}
 ```
 
-On supported systems it emits a `ready` event first, then `listening`, `transcript` events,
-and `stopped`. If `MORDE_ENABLE_VOICE_WAVEFORM=1`, it also emits `waveform` events containing
-only an instantaneous RMS level from 0 to 1. `transcript.final` distinguishes stable text
-from a live revision. `error`
-events use stable reason codes and do not include audio or raw system error messages. The
-microphone permission is requested only in response to `start`.
+On supported systems it emits `ready`, then `stage` events for `microphone_permission`, `asset_status`,
+`asset_download` when needed, `analyzer_prepare`, `analyzer_start`, and `audio_capture`. Asset
+download and analyzer preparation stages may include a `progress` value from 0 to 1. These
+events expose stage names and bounded progress only; they contain no captured audio or raw OS
+errors. After initialization the helper emits `listening`, `transcript` events, and `stopped`.
+If `MORDE_ENABLE_VOICE_WAVEFORM=1`, it also emits `waveform` events containing only an
+instantaneous RMS level from 0 to 1. `transcript.final` distinguishes stable text from a live
+revision. `error` events use stable reason codes. The microphone permission is requested only
+in response to `start`.
 
 macOS 26+ and a device-supported `zh-CN` SpeechTranscriber model are required. Unsupported
 systems and locales fail closed. The first start may download Apple's system-managed

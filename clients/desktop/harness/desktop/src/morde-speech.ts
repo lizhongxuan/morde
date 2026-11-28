@@ -1,13 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createServer, type Server, type Socket } from "node:net";
 
 export type MordeSpeechEvent = {
   sessionID: string;
-  event: "ready" | "listening" | "transcript" | "waveform" | "stopped" | "error";
+  event: "ready" | "listening" | "transcript" | "waveform" | "stopped" | "error" | "stage";
   text?: string;
   final?: boolean;
   level?: number;
   reason?: string;
+  stage?: SpeechStartupStage;
 };
 
 type SpeechOwner = {
@@ -18,13 +24,25 @@ type SpeechOwner = {
 
 type SpeechChild = ChildProcessWithoutNullStreams;
 type SpawnSpeechProcess = (command: string, args: string[], options: SpawnOptions) => SpeechChild;
+type SpeechStartupStage = "microphone_permission" | "asset_status" | "asset_download" | "analyzer_prepare" | "analyzer_start" | "audio_capture";
+type LaunchSpeechHelper = (appBundlePath: string, args: string[]) => Promise<void>;
+
+export type MordeSpeechSessionManagerOptions = {
+  /** Start only: `open -n -g -a <bundle> --args …` gives the permission-owning helper a LaunchServices identity. */
+  launch?: LaunchSpeechHelper;
+  socketStartTimeoutMs?: number;
+  startupTimeoutMs?: number;
+  stageTimeoutsMs?: Partial<Record<SpeechStartupStage, number>>;
+};
 
 type SpeechSession = {
   id: string;
   owner: SpeechOwner;
   isTrusted: () => boolean;
-  child: SpeechChild;
+  socket: Socket;
+  socketDirectory: string;
   stopTimer: NodeJS.Timeout | null;
+  startupTimer: NodeJS.Timeout | null;
   cancelled: boolean;
   stoppedSent: boolean;
   resolveExit: () => void;
@@ -32,8 +50,22 @@ type SpeechSession = {
 };
 
 const channel = "morde:voice-recognition-event";
-const speechEvents = new Set<MordeSpeechEvent["event"]>(["ready", "listening", "transcript", "waveform", "stopped", "error"]);
+const speechEvents = new Set<MordeSpeechEvent["event"]>(["ready", "listening", "transcript", "waveform", "stopped", "error", "stage"]);
+const speechStages = new Set<SpeechStartupStage>([
+  "microphone_permission", "asset_status", "asset_download", "analyzer_prepare", "analyzer_start", "audio_capture",
+]);
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(reason)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
 
 function parseEvent(line: string, sessionID: string): MordeSpeechEvent | null {
   if (line.length > 16_384) return null;
@@ -48,6 +80,10 @@ function parseEvent(line: string, sessionID: string): MordeSpeechEvent | null {
       if (typeof value.level !== "number" || !Number.isFinite(value.level)) return null;
       return { sessionID, event: "waveform", level: Math.max(0, Math.min(1, value.level)) };
     }
+    if (value.event === "stage") {
+      if (typeof value.stage !== "string" || !speechStages.has(value.stage as SpeechStartupStage)) return null;
+      return { sessionID, event: "stage", stage: value.stage as SpeechStartupStage };
+    }
     // Helper diagnostics are restricted to a short stable code; never forward raw OS errors.
     if (value.event === "error") {
       const reason = typeof value.reason === "string" && /^[a-z0-9_:-]{1,64}$/.test(value.reason) ? value.reason : "recognition_failed";
@@ -59,8 +95,25 @@ function parseEvent(line: string, sessionID: string): MordeSpeechEvent | null {
   }
 }
 
+function launchWithLaunchServices(appBundlePath: string, args: string[], run: SpawnSpeechProcess = spawn as SpawnSpeechProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = run("open", ["-n", "-g", "-a", appBundlePath, "--args", ...args], { stdio: ["ignore", "ignore", "ignore"] });
+    child.once("error", reject);
+    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error("speech_helper_launch_failed")));
+  });
+}
+
+function bundlePathForExecutable(executablePath: string): string {
+  return resolve(dirname(executablePath), "..", "..");
+}
+
+function closeServer(server: Server): void {
+  try { server.close(); } catch { /* The listener may already be closed. */ }
+}
+
 export class MordeSpeechSessionManager {
   private readonly spawnProcess: SpawnSpeechProcess;
+  private readonly launchHelper: LaunchSpeechHelper;
   private active: SpeechSession | null = null;
   private probeResult: { supported: boolean; expiresAt: number } | null = null;
   private probing: Promise<boolean> | null = null;
@@ -69,8 +122,10 @@ export class MordeSpeechSessionManager {
     private readonly platform: string,
     private readonly helperExecutablePath: string,
     spawnProcess: SpawnSpeechProcess = spawn as SpawnSpeechProcess,
+    private readonly options: MordeSpeechSessionManagerOptions = {},
   ) {
     this.spawnProcess = spawnProcess;
+    this.launchHelper = options.launch ?? ((appPath, args) => launchWithLaunchServices(appPath, args, this.spawnProcess));
   }
 
   async available(): Promise<boolean> {
@@ -91,6 +146,8 @@ export class MordeSpeechSessionManager {
     return new Promise((resolve) => {
       let child: SpeechChild;
       try {
+        // A capability probe does not use the microphone, so it can remain a short-lived
+        // subprocess. Only the permission-owning recording app needs LaunchServices.
         child = this.spawnProcess(this.helperExecutablePath, ["--probe"], { stdio: ["ignore", "pipe", "ignore"] });
       } catch {
         resolve(false);
@@ -121,29 +178,86 @@ export class MordeSpeechSessionManager {
     });
   }
 
+  private async connectHelper(): Promise<{ socket: Socket; directory: string }> {
+    const directory = mkdtempSync(join(tmpdir(), "mvs-"));
+    chmodSync(directory, 0o700);
+    const socketPath = join(directory, "voice.sock");
+    const server = createServer();
+    let connected: Promise<Socket>;
+    connected = new Promise<Socket>((resolve, reject) => {
+      server.once("connection", (socket) => {
+        closeServer(server);
+        try { chmodSync(socketPath, 0o600); } catch { /* The connected socket can still be used if chmod is unsupported. */ }
+        resolve(socket);
+      });
+      server.once("error", reject);
+    });
+    // Keep a rejection handled while the LaunchServices request is in flight.
+    void connected.catch(() => undefined);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.listen(socketPath, () => resolve());
+        server.once("error", reject);
+      });
+      const helperBundlePath = bundlePathForExecutable(this.helperExecutablePath);
+      const launchTimeout = this.options.socketStartTimeoutMs ?? 5000;
+      await withTimeout(this.launchHelper(helperBundlePath, ["--socket-path", socketPath]), launchTimeout, "speech_helper_launch_timeout");
+      const socket = await withTimeout(connected, launchTimeout, "speech_helper_connect_timeout");
+      return { socket, directory };
+    } catch (error) {
+      closeServer(server);
+      rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   async start(owner: SpeechOwner, isTrusted: () => boolean, locale = "zh-CN"): Promise<string> {
     if (this.platform !== "darwin" || locale !== "zh-CN" || !await this.available()) throw new Error("本机语音识别不可用");
     if (this.active) throw new Error("语音识别会话已在运行");
 
-    const child = this.spawnProcess(this.helperExecutablePath, [], { stdio: ["pipe", "pipe", "ignore"] });
+    let transport: { socket: Socket; directory: string };
+    try {
+      transport = await this.connectHelper();
+    } catch {
+      throw new Error("本机语音识别启动失败");
+    }
+    const { socket, directory } = transport;
     let resolveExit: () => void = () => {};
     const exited = new Promise<void>((resolve) => { resolveExit = resolve; });
     const session: SpeechSession = {
-      id: crypto.randomUUID(), owner, isTrusted, child, stopTimer: null, cancelled: false, stoppedSent: false, resolveExit, exited,
+      id: randomUUID(), owner, isTrusted, socket, socketDirectory: directory,
+      stopTimer: null, startupTimer: null, cancelled: false, stoppedSent: false, resolveExit, exited,
     };
     this.active = session;
     const stop = () => this.finish(session);
-    const lines = createInterface({ input: child.stdout });
+    const lines = createInterface({ input: socket });
     lines.on("line", (line) => {
       if (this.active !== session) return;
       const event = parseEvent(line, session.id);
       if (!event) return;
+      if (event.event === "stage") {
+        const stage = event.stage ?? "microphone_permission";
+        const defaultTimeouts: Record<SpeechStartupStage, number> = {
+          microphone_permission: 90_000,
+          asset_status: 30_000,
+          asset_download: 240_000,
+          analyzer_prepare: 60_000,
+          analyzer_start: 60_000,
+          audio_capture: 15_000,
+        };
+        const timeout = this.options.stageTimeoutsMs?.[stage] ?? defaultTimeouts[stage];
+        this.setStartupWatchdog(session, timeout, `startup_${stage}_timeout`);
+        return;
+      }
+      if (event.event === "listening") {
+        this.clearStartupWatchdog(session);
+      }
       if (event.event === "stopped") {
         session.stoppedSent = true;
         if (!session.cancelled && !session.owner.isDestroyed() && session.isTrusted()) session.owner.send(channel, event);
-        session.child.stdin.end();
+        session.socket.end();
         stop();
-        session.stopTimer = setTimeout(() => session.child.kill(), 1000);
+        session.stopTimer = setTimeout(() => session.socket.destroy(), 1000);
         session.stopTimer.unref?.();
         return;
       }
@@ -153,48 +267,42 @@ export class MordeSpeechSessionManager {
         return;
       }
       session.owner.send(channel, event);
-      if (event.event === "error") void this.stopOwner(session.owner);
+      if (event.event === "error") {
+        this.clearStartupWatchdog(session);
+        void this.stopOwner(session.owner);
+      }
     });
-    child.once("error", () => {
+    socket.once("error", () => {
       if (this.active !== session) return;
-      this.send(session, { event: "error", reason: "helper_start_failed" });
+      this.clearStartupWatchdog(session);
+      this.send(session, { event: "error", reason: "helper_connection_failed" });
+      session.cancelled = true;
       stop();
+      socket.destroy();
     });
-    child.once("exit", () => {
+    socket.once("close", () => {
+      this.clearStartupWatchdog(session);
       if (session.stopTimer) clearTimeout(session.stopTimer);
       session.stopTimer = null;
-      if (this.active !== session) { session.resolveExit(); return; }
-      if (!session.cancelled && !session.stoppedSent) this.send(session, { event: "error", reason: "helper_exited" });
-      stop();
+      if (this.active === session) {
+        if (!session.cancelled && !session.stoppedSent) this.send(session, { event: "error", reason: "helper_exited" });
+        session.cancelled = true;
+        stop();
+      }
+      rmSync(session.socketDirectory, { recursive: true, force: true });
+      session.resolveExit();
     });
 
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => finish(new Error("helper_start_timeout")), 3000);
-      const finish = (error?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        child.off("spawn", onSpawn);
-        child.off("error", onError);
-        if (error) reject(error);
-        else resolve();
-      };
-      const onSpawn = () => {
-        try {
-          child.stdin.write(`${JSON.stringify({ command: "start", locale })}\n`);
-          finish();
-        } catch {
-          finish(new Error("helper_start_failed"));
-        }
-      };
-      const onError = () => finish(new Error("helper_start_failed"));
-      child.once("spawn", onSpawn);
-      child.once("error", onError);
-    }).catch((error: unknown) => {
-      void this.stopOwner(owner);
-      throw error;
-    });
+    this.setStartupWatchdog(session, this.options.startupTimeoutMs ?? 15_000, "startup_timeout");
+    try {
+      socket.write(`${JSON.stringify({ command: "start", locale })}\n`);
+    } catch {
+      this.send(session, { event: "error", reason: "helper_start_failed" });
+      session.cancelled = true;
+      stop();
+      socket.destroy();
+      throw new Error("speech_helper_start_failed");
+    }
     return session.id;
   }
 
@@ -203,12 +311,12 @@ export class MordeSpeechSessionManager {
     if (!session || session.owner !== owner || session.id !== sessionID || session.owner.isDestroyed() || !session.isTrusted()) return false;
     if (cancel) session.cancelled = true;
     try {
-      session.child.stdin.write(`${JSON.stringify({ command: cancel ? "cancel" : "stop" })}\n`);
+      session.socket.write(`${JSON.stringify({ command: cancel ? "cancel" : "stop" })}\n`);
     } catch {
-      session.child.kill();
+      session.socket.destroy();
     }
     if (!session.stopTimer) {
-      session.stopTimer = setTimeout(() => session.child.kill(), 2500);
+      session.stopTimer = setTimeout(() => session.socket.destroy(), 2500);
       session.stopTimer.unref?.();
     }
     return true;
@@ -218,16 +326,31 @@ export class MordeSpeechSessionManager {
     const session = this.active;
     if (!session || (owner && session.owner !== owner)) return;
     session.cancelled = true;
-    try { session.child.stdin.write('{"command":"cancel"}\n'); } catch { /* The process may already be exiting. */ }
+    try { session.socket.write('{"command":"cancel"}\n'); } catch { /* The socket may already be closed. */ }
     if (!session.stopTimer) {
-      session.stopTimer = setTimeout(() => session.child.kill(), 1000);
+      session.stopTimer = setTimeout(() => session.socket.destroy(), 1000);
       session.stopTimer.unref?.();
     }
     await Promise.race([session.exited, sleep(1500)]);
-    if (this.active === session) session.child.kill();
+    if (this.active === session) session.socket.destroy();
   }
 
   async stopAll(): Promise<void> { await this.stopOwner(null); }
+
+  private setStartupWatchdog(session: SpeechSession, timeoutMs: number, reason: string): void {
+    this.clearStartupWatchdog(session);
+    session.startupTimer = setTimeout(() => {
+      if (this.active !== session || session.cancelled) return;
+      this.send(session, { event: "error", reason });
+      void this.stopOwner(session.owner);
+    }, timeoutMs);
+    session.startupTimer.unref?.();
+  }
+
+  private clearStartupWatchdog(session: SpeechSession): void {
+    if (session.startupTimer) clearTimeout(session.startupTimer);
+    session.startupTimer = null;
+  }
 
   private send(session: SpeechSession, event: Omit<MordeSpeechEvent, "sessionID">): void {
     if (this.active !== session || session.cancelled || session.owner.isDestroyed() || !session.isTrusted()) return;
@@ -237,9 +360,9 @@ export class MordeSpeechSessionManager {
   private finish(session: SpeechSession): void {
     if (this.active !== session) return;
     if (!session.stoppedSent && !session.cancelled) this.send(session, { event: "stopped" });
+    this.clearStartupWatchdog(session);
     if (session.stopTimer) clearTimeout(session.stopTimer);
     session.stopTimer = null;
     this.active = null;
-    session.resolveExit();
   }
 }

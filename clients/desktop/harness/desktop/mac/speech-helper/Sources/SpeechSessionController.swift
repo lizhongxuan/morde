@@ -78,13 +78,10 @@ final class SpeechSessionController {
             }
         }
         do {
-            let capability = await SpeechCapability.probe()
-            guard capability.supported == true else {
-                throw SpeechRuntimeFailure.unsupportedSystem
-            }
             try Task.checkCancellation()
             guard generation == runGeneration else { return }
 
+            output.write(.stage("microphone_permission"))
             guard await requestMicrophone() else {
                 throw SpeechRuntimeFailure.microphoneDenied
             }
@@ -118,10 +115,16 @@ final class SpeechSessionController {
             return true
         case .notDetermined:
             NSApp.activate(ignoringOtherApps: true)
-            return await withCheckedContinuation { continuation in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
+            let request = MicrophonePermissionRequest()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    guard request.install(continuation) else { return }
+                    AVCaptureDevice.requestAccess(for: .audio) { granted in
+                        request.resolve(granted)
+                    }
                 }
+            } onCancel: {
+                request.resolve(false)
             }
         case .denied, .restricted:
             return false
@@ -131,13 +134,21 @@ final class SpeechSessionController {
     }
 
     private func ensureModel(for transcriber: SpeechTranscriber) async throws {
+        output.write(.stage("asset_status"))
         switch await AssetInventory.status(forModules: [transcriber]) {
         case .installed:
             return
         case .unsupported:
             throw SpeechRuntimeFailure.modelUnsupported
         case .supported, .downloading:
+            output.write(.stage("asset_download"))
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                let progress = request.progress
+                output.write(.stage("asset_download", progress: progress.fractionCompleted))
+                let observation = progress.observe(\.fractionCompleted, options: [.initial, .new]) { [output] progress, _ in
+                    output.writeAsync(.stage("asset_download", progress: progress.fractionCompleted))
+                }
+                defer { observation.invalidate() }
                 do {
                     try await request.downloadAndInstall()
                     return
@@ -180,7 +191,13 @@ final class SpeechSessionController {
         let pair = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(24))
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         do {
-            try await analyzer.prepareToAnalyze(in: targetFormat)
+            let output = self.output
+            output.write(.stage("analyzer_prepare"))
+            try await analyzer.prepareToAnalyze(in: targetFormat, withProgressReadyHandler: { progress in
+                output.writeAsync(.stage("analyzer_prepare", progress: progress.fractionCompleted))
+            })
+            try Task.checkCancellation()
+            output.write(.stage("analyzer_start"))
             try await analyzer.start(inputSequence: pair.stream)
             try Task.checkCancellation()
             guard generation == runGeneration else {
@@ -188,7 +205,6 @@ final class SpeechSessionController {
                 return
             }
 
-            let output = self.output
             let feeder = AudioBufferFeeder(
                 converter: converter,
                 targetFormat: targetFormat,
@@ -241,6 +257,7 @@ final class SpeechSessionController {
             }
             engine.prepare()
             do {
+                output.write(.stage("audio_capture"))
                 try engine.start()
             } catch {
                 throw SpeechRuntimeFailure.microphoneUnavailable
@@ -272,14 +289,24 @@ final class SpeechSessionController {
     }
 
     private func stop(cancel: Bool) async {
-        startupTask?.cancel()
+        let pendingStartup = startupTask
+        pendingStartup?.cancel()
         startupTask = nil
         if let active {
             await finish(active, cancel: cancel, emitStopped: true)
-        } else {
-            generation += 1
-            output.write(.stopped())
+            if let pendingStartup {
+                await pendingStartup.value
+            }
+            return
         }
+
+        generation += 1
+        // Do not let EOF terminate NSApplication while preparation still owns an analyzer
+        // or audio engine. Cancellation cleanup runs in `begin` before the task completes.
+        if let pendingStartup {
+            await pendingStartup.value
+        }
+        output.write(.stopped())
     }
 
     private func finish(_ session: ActiveSpeechSession, cancel: Bool, emitStopped: Bool) async {
@@ -312,6 +339,42 @@ final class SpeechSessionController {
         if emitStopped {
             output.write(.stopped())
         }
+    }
+}
+
+/// Makes an outstanding TCC permission prompt cancellable from the helper's socket EOF path.
+private final class MicrophonePermissionRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var resolved = false
+    private var result = false
+
+    /// Returns false when cancellation won before the OS prompt could be requested.
+    func install(_ continuation: CheckedContinuation<Bool, Never>) -> Bool {
+        lock.lock()
+        if resolved {
+            let result = self.result
+            lock.unlock()
+            continuation.resume(returning: result)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func resolve(_ result: Bool) {
+        lock.lock()
+        guard !resolved else {
+            lock.unlock()
+            return
+        }
+        resolved = true
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: result)
     }
 }
 
