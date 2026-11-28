@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { MordeIcon } from './MordeIcon';
 
 type SpeechAlternativeLike = { transcript?: string };
@@ -43,6 +43,25 @@ type LocalSpeechEvent = {
   level?: number;
   reason?: string;
 };
+
+type NativeSpeechAttempt = {
+  sessionID: string | null;
+  stopRequested: boolean;
+  stopSent: boolean;
+  stopAccepted: boolean;
+  terminalSeen: boolean;
+  early: Array<{ event: LocalSpeechEvent; arrivedAt: number }>;
+  finalSegments: string[];
+};
+
+type VoicePhase = 'idle' | 'preparing' | 'recording' | 'finalizing';
+
+const maxPendingNativeEvents = 64;
+const finalizeTimeoutMs = 8000;
+
+function elapsedLabel(seconds: number): string {
+  return [Math.floor(seconds / 60), seconds % 60].map((part) => String(part).padStart(2, '0')).join(':');
+}
 
 type SpeechRecognitionWindow = Window & {
   SpeechRecognition?: SpeechRecognitionConstructor;
@@ -168,20 +187,105 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
   const desktopBridge = localVoiceWaveformBridge();
   const speechBridge = localSpeechRecognitionBridge(desktopBridge);
   const desktopVoice = Boolean(desktopBridge);
+  const desktopWaveformEnabled = desktopBridge?.voiceWaveformEnabled === true;
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const nativeSessionRef = useRef<string | 'pending' | null>(null);
-  const nativeStopPendingRef = useRef<'stop' | 'cancel' | null>(null);
+  const nativeAttemptRef = useRef<NativeSpeechAttempt | null>(null);
+  const browserFinalSegments = useRef(new Map<number, string>());
+  const browserStopping = useRef(false);
+  const recordingStartedAt = useRef<number | null>(null);
+  const finalizeTimer = useRef<number | null>(null);
   const onTranscriptRef = useRef(onTranscript);
   const waveformCaptureRef = useRef<WaveformCapture | null>(null);
   const waveformGenerationRef = useRef(0);
   const recognitionStartedRef = useRef(false);
-  const [listening, setListening] = useState(false);
+  const [phase, setPhase] = useState<VoicePhase>('idle');
+  const [elapsed, setElapsed] = useState(0);
   const [unavailable, setUnavailable] = useState(false);
   const [waveformLevel, setWaveformLevel] = useState(0);
   const [waveformVisible, setWaveformVisible] = useState(false);
   const [status, setStatus] = useState('');
 
   useEffect(() => { onTranscriptRef.current = onTranscript; }, [onTranscript]);
+
+  const clearFinalizeTimer = useCallback(() => {
+    if (finalizeTimer.current !== null) window.clearTimeout(finalizeTimer.current);
+    finalizeTimer.current = null;
+  }, []);
+
+  const startClock = useCallback((startedAt = performance.now()) => {
+    if (recordingStartedAt.current !== null) return;
+    recordingStartedAt.current = startedAt;
+    setElapsed(Math.floor((performance.now() - startedAt) / 1000));
+    setPhase('recording');
+    setStatus('正在聆听…');
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'recording') return;
+    const timer = window.setInterval(() => {
+      if (recordingStartedAt.current !== null) {
+        setElapsed(Math.floor((performance.now() - recordingStartedAt.current) / 1000));
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  const dismissNativeAttempt = useCallback((attempt: NativeSpeechAttempt) => {
+    if (nativeAttemptRef.current !== attempt) return false;
+    nativeAttemptRef.current = null;
+    clearFinalizeTimer();
+    recordingStartedAt.current = null;
+    setPhase('idle');
+    setWaveformVisible(false);
+    setWaveformLevel(0);
+    return true;
+  }, [clearFinalizeTimer]);
+
+  const commitNativeTranscript = useCallback((attempt: NativeSpeechAttempt) => {
+    if (!attempt.stopAccepted || !attempt.terminalSeen || !dismissNativeAttempt(attempt)) return;
+    const transcript = attempt.finalSegments.join(' ');
+    setStatus(transcript ? '' : '没有可写入的语音。');
+    if (transcript) onTranscriptRef.current(transcript);
+  }, [dismissNativeAttempt]);
+
+  const receiveNativeEvent = useCallback((attempt: NativeSpeechAttempt, event: LocalSpeechEvent, arrivedAt = performance.now()) => {
+    if (nativeAttemptRef.current !== attempt || attempt.sessionID !== event.sessionID) return;
+    switch (event.event) {
+      case 'ready':
+        setUnavailable(false);
+        if (!attempt.stopRequested) setStatus('正在准备语音识别…');
+        break;
+      case 'listening':
+        setUnavailable(false);
+        if (!attempt.stopRequested) startClock(arrivedAt);
+        break;
+      case 'transcript': {
+        const transcript = typeof event.text === 'string' ? event.text.trim() : '';
+        if (event.final && transcript && !attempt.terminalSeen) attempt.finalSegments.push(transcript);
+        break;
+      }
+      case 'waveform':
+        if (!attempt.stopRequested && desktopWaveformEnabled &&
+            typeof event.level === 'number' && Number.isFinite(event.level)) {
+          setWaveformVisible(true);
+          setWaveformLevel(Math.max(0, Math.min(1, event.level)));
+        }
+        break;
+      case 'stopped':
+        if (attempt.stopSent) {
+          attempt.terminalSeen = true;
+          commitNativeTranscript(attempt);
+        } else if (dismissNativeAttempt(attempt)) {
+          setStatus('没有可写入的语音。');
+        }
+        break;
+      case 'error':
+        if (!dismissNativeAttempt(attempt)) return;
+        setUnavailable(true);
+        setStatus('');
+        break;
+    }
+  }, [commitNativeTranscript, desktopWaveformEnabled, dismissNativeAttempt, startClock]);
 
   useEffect(() => {
     if (!speechBridge) return;
@@ -190,98 +294,55 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       if (!mounted || !input || typeof input !== 'object') return;
       const event = input as LocalSpeechEvent;
       if (typeof event.sessionID !== 'string' || !event.sessionID) return;
-      if (nativeSessionRef.current === 'pending') nativeSessionRef.current = event.sessionID;
-      if (nativeSessionRef.current !== event.sessionID) return;
-      switch (event.event) {
-        case 'ready':
-          setUnavailable(false);
-          setStatus('正在准备语音识别…');
-          break;
-        case 'listening':
-          setUnavailable(false);
-          setListening(true);
-          setStatus('正在聆听…');
-          break;
-        case 'transcript': {
-          const transcript = event.text?.trim();
-          if (event.final && transcript) onTranscriptRef.current(transcript);
-          break;
-        }
-        case 'waveform':
-          if (desktopBridge?.voiceWaveformEnabled && typeof event.level === 'number' && Number.isFinite(event.level)) {
-            setWaveformVisible(true);
-            setWaveformLevel(Math.max(0, Math.min(1, event.level)));
-          }
-          break;
-        case 'stopped':
-          nativeSessionRef.current = null;
-          nativeStopPendingRef.current = null;
-          setListening(false);
-          setWaveformVisible(false);
-          setWaveformLevel(0);
-          setStatus('');
-          break;
-        case 'error':
-          nativeSessionRef.current = null;
-          nativeStopPendingRef.current = null;
-          setListening(false);
-          setWaveformVisible(false);
-          setWaveformLevel(0);
-          setUnavailable(true);
-          setStatus('');
-          break;
+      const attempt = nativeAttemptRef.current;
+      if (!attempt) return;
+      if (attempt.sessionID === null) {
+        // Some native events precede the start response. Never let an old
+        // event claim this attempt; buffer and match only the returned id.
+        if (attempt.early.length < maxPendingNativeEvents) attempt.early.push({ event, arrivedAt: performance.now() });
+        return;
       }
+      receiveNativeEvent(attempt, event);
     });
     void speechBridge.voiceRecognitionAvailable?.().then((available) => {
-      if (!mounted) return;
+      if (!mounted || nativeAttemptRef.current) return;
       setUnavailable(!available);
-      setStatus('');
     }).catch(() => {
-      if (mounted) { setUnavailable(true); setStatus(''); }
+      if (mounted && !nativeAttemptRef.current) setUnavailable(true);
     });
-    return () => {
-      mounted = false;
-      unsubscribe?.();
-      const sessionID = nativeSessionRef.current;
-      nativeSessionRef.current = null;
-      nativeStopPendingRef.current = 'cancel';
-      if (sessionID && sessionID !== 'pending') void speechBridge.cancelVoiceRecognition?.(sessionID).catch(() => undefined);
-    };
-  }, []);
+    return () => { mounted = false; unsubscribe?.(); };
+  }, [receiveNativeEvent, speechBridge]);
 
-  useEffect(() => () => {
+  const disposeActiveRecording = useCallback(() => {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
+    browserFinalSegments.current.clear();
+    browserStopping.current = false;
     try { recognition?.abort(); } catch { /* The recognizer may still be preparing to start. */ }
     recognitionStartedRef.current = false;
-    const nativeSessionID = nativeSessionRef.current;
-    nativeSessionRef.current = null;
-    nativeStopPendingRef.current = 'cancel';
-    if (nativeSessionID && nativeSessionID !== 'pending') void speechBridge?.cancelVoiceRecognition?.(nativeSessionID).catch(() => undefined);
+    const attempt = nativeAttemptRef.current;
+    nativeAttemptRef.current = null;
+    if (attempt?.sessionID) void speechBridge?.cancelVoiceRecognition?.(attempt.sessionID).catch(() => undefined);
+    recordingStartedAt.current = null;
+    clearFinalizeTimer();
     waveformGenerationRef.current += 1;
     const capture = waveformCaptureRef.current;
     waveformCaptureRef.current = null;
     disposeWaveformCapture(capture);
-  }, []);
+  }, [clearFinalizeTimer, speechBridge]);
+
+  useEffect(() => disposeActiveRecording, [disposeActiveRecording]);
 
   useEffect(() => {
     if (!disabled) return;
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    try { recognition?.abort(); } catch { /* The recognizer may still be preparing to start. */ }
-    recognitionStartedRef.current = false;
-    const nativeSessionID = nativeSessionRef.current;
-    nativeSessionRef.current = null;
-    nativeStopPendingRef.current = 'cancel';
-    if (nativeSessionID && nativeSessionID !== 'pending') void speechBridge?.cancelVoiceRecognition?.(nativeSessionID).catch(() => undefined);
-    waveformGenerationRef.current += 1;
-    const capture = waveformCaptureRef.current;
-    waveformCaptureRef.current = null;
-    disposeWaveformCapture(capture);
-    setListening(false);
+    disposeActiveRecording();
+    // Reset the UI together with closing the external microphone session.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setPhase('idle');
+    setStatus('');
     setWaveformVisible(false);
     setWaveformLevel(0);
-  }, [disabled]);
+  }, [disabled, disposeActiveRecording]);
 
   const stopWaveform = (expected?: WaveformCapture) => {
     if (expected && waveformCaptureRef.current !== expected) {
@@ -371,13 +432,13 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       } catch { /* Speech recognition can still run without a visual meter. */ }
     }
 
-    setListening(true);
+    setPhase('preparing');
     setStatus('正在准备麦克风…');
     void (async () => {
       try {
         const localRecognitionAvailable = await configureLocalSpeechRecognition(recognition, localSpeechInstallation);
         if (!localRecognitionAvailable) throw new Error('On-device dictation is unavailable');
-        // The user can cancel while the local language pack is being prepared.
+        // The user can stop while the local language pack is being prepared.
         // Check again before asking the desktop bridge to open the microphone.
         if (!isCurrent()) {
           disposeWaveformCapture(capture);
@@ -397,7 +458,6 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
         // The browser may never emit SpeechRecognition's onstart event even
         // though start() returned. Start the opt-in local meter independently.
         if (bridge.voiceWaveformEnabled) startWaveform(recognition, capture);
-        setStatus('正在聆听…');
       } catch {
         if (!isCurrent()) {
           releaseVoiceRecordingLease(capture);
@@ -407,7 +467,7 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
         recognitionRef.current = null;
         recognitionStartedRef.current = false;
         stopWaveform(capture);
-        setListening(false);
+        setPhase('idle');
         setUnavailable(true);
         setStatus('');
       }
@@ -415,87 +475,93 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
     return true;
   };
 
+  const requestNativeStop = (attempt: NativeSpeechAttempt) => {
+    if (nativeAttemptRef.current !== attempt || attempt.stopSent || !attempt.sessionID) return;
+    attempt.stopSent = true;
+    const sessionID = attempt.sessionID;
+    void speechBridge?.stopVoiceRecognition?.(sessionID).then((result) => {
+      if (nativeAttemptRef.current !== attempt) return;
+      if (result.stopped) {
+        attempt.stopAccepted = true;
+        commitNativeTranscript(attempt);
+      } else if (dismissNativeAttempt(attempt)) {
+        setUnavailable(true);
+        setStatus('');
+      }
+    }).catch(() => {
+      if (dismissNativeAttempt(attempt)) {
+        setUnavailable(true);
+        setStatus('');
+      }
+    });
+  };
+
+  const waitForFinalTranscript = () => {
+    clearFinalizeTimer();
+    setPhase('finalizing');
+    setStatus('正在转写…');
+    stopWaveform();
+    finalizeTimer.current = window.setTimeout(() => {
+      disposeActiveRecording();
+      setPhase('idle');
+      setStatus('转写未完成，请重试。');
+    }, finalizeTimeoutMs);
+  };
+
   const toggleRecognition = () => {
-    if (listening) {
+    if (phase === 'finalizing' || disabled) return;
+    if (phase !== 'idle') {
       if (speechBridge) {
-        const nativeSessionID = nativeSessionRef.current;
-        if (nativeSessionID === 'pending') {
-          nativeStopPendingRef.current = 'stop';
-          setStatus('正在完成语音识别…');
-        } else if (nativeSessionID) {
-          setStatus('正在完成语音识别…');
-          void speechBridge.stopVoiceRecognition?.(nativeSessionID).then((result) => {
-            if (!result.stopped && nativeSessionRef.current === nativeSessionID) {
-              nativeSessionRef.current = null;
-              setListening(false);
-              setUnavailable(true);
-              setStatus('');
-            }
-          }).catch(() => {
-            if (nativeSessionRef.current !== nativeSessionID) return;
-            nativeSessionRef.current = null;
-            setListening(false);
-            setUnavailable(true);
-            setStatus('');
-          });
-        }
+        const attempt = nativeAttemptRef.current;
+        if (!attempt) return;
+        attempt.stopRequested = true;
+        waitForFinalTranscript();
+        requestNativeStop(attempt);
         return;
       }
       const recognition = recognitionRef.current;
-      const recognitionStarted = recognitionStartedRef.current;
-      stopWaveform();
-      if (recognitionStarted) recognition?.stop();
-      else {
-        recognitionRef.current = null;
-        try { recognition?.abort(); } catch { /* The recognizer may still be preparing to start. */ }
+      if (!recognition) return;
+      if (!recognitionStartedRef.current) {
+        // No audio session was started while the language pack or microphone
+        // lease was pending, so stopping here must not open the microphone.
+        disposeActiveRecording();
+        setPhase('idle');
+        setStatus('');
+        return;
       }
-      recognitionStartedRef.current = false;
-      setListening(false);
-      setStatus('');
+      browserStopping.current = true;
+      waitForFinalTranscript();
+      try { recognition.stop(); } catch {
+        disposeActiveRecording();
+        setPhase('idle');
+        setStatus('转写未完成，请重试。');
+      }
       return;
     }
 
     if (speechBridge) {
+      const attempt: NativeSpeechAttempt = {
+        sessionID: null, stopRequested: false, stopSent: false, stopAccepted: false, terminalSeen: false, early: [], finalSegments: [],
+      };
+      nativeAttemptRef.current = attempt;
       setUnavailable(false);
-      setListening(true);
+      setPhase('preparing');
       setWaveformVisible(false);
       setWaveformLevel(0);
       setStatus('正在准备语音识别…');
-      nativeSessionRef.current = 'pending';
-      nativeStopPendingRef.current = null;
       void speechBridge.startVoiceRecognition?.(language).then(({ sessionID }) => {
         if (typeof sessionID !== 'string' || !sessionID) throw new Error('Invalid local speech session');
-        const current = nativeSessionRef.current;
-        if (current !== 'pending' && current !== sessionID) {
+        if (nativeAttemptRef.current !== attempt) {
           void speechBridge.cancelVoiceRecognition?.(sessionID).catch(() => undefined);
           return;
         }
-        nativeSessionRef.current = sessionID;
-        const pendingCommand = nativeStopPendingRef.current;
-        nativeStopPendingRef.current = null;
-        if (pendingCommand === 'cancel') {
-          nativeSessionRef.current = null;
-          void speechBridge.cancelVoiceRecognition?.(sessionID).catch(() => undefined);
-          setListening(false);
-          setStatus('语音输入已取消。');
-        } else if (pendingCommand === 'stop') {
-          void speechBridge.stopVoiceRecognition?.(sessionID).catch(() => {
-            if (nativeSessionRef.current === sessionID) {
-              nativeSessionRef.current = null;
-              setListening(false);
-              setUnavailable(true);
-              setStatus('');
-            }
-          });
-        }
+        attempt.sessionID = sessionID;
+        for (const { event, arrivedAt } of attempt.early) receiveNativeEvent(attempt, event, arrivedAt);
+        attempt.early = [];
+        if (attempt.stopRequested) requestNativeStop(attempt);
       }).catch(() => {
-        if (nativeSessionRef.current !== 'pending') return;
-        nativeSessionRef.current = null;
-        nativeStopPendingRef.current = null;
-        setListening(false);
+        if (!dismissNativeAttempt(attempt)) return;
         setUnavailable(true);
-        setWaveformVisible(false);
-        setWaveformLevel(0);
         setStatus('');
       });
       return;
@@ -518,40 +584,52 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       recognition.lang = language;
       recognition.continuous = true;
       recognition.interimResults = false;
+      browserFinalSegments.current.clear();
+      browserStopping.current = false;
+      recognition.onstart = () => {
+        if (recognitionRef.current === recognition && !browserStopping.current) startClock();
+      };
       recognition.onresult = (event) => {
         if (recognitionRef.current !== recognition) return;
         const firstResult = Math.max(0, event.resultIndex ?? 0);
         for (let index = firstResult; index < event.results.length; index += 1) {
           const result = event.results[index];
           const transcript = result?.[0]?.transcript?.trim();
-          if (result?.isFinal && transcript) onTranscript(transcript);
+          if (result?.isFinal && transcript) browserFinalSegments.current.set(index, transcript);
         }
       };
       recognition.onerror = (event) => {
         if (recognitionRef.current !== recognition) return;
+        disposeActiveRecording();
+        setPhase('idle');
         const message = speechErrorMessage(event.error);
         if (isSpeechRecognitionUnavailable(event.error)) {
           setUnavailable(true);
           setStatus('');
-        } else if (message) setStatus(message);
-        stopWaveform();
-        setListening(false);
-        recognitionRef.current = null;
-        recognitionStartedRef.current = false;
+        } else setStatus(message);
       };
       recognition.onend = () => {
         if (recognitionRef.current !== recognition) return;
-        stopWaveform();
-        setListening(false);
+        const transcript = browserStopping.current
+          ? [...browserFinalSegments.current].sort(([left], [right]) => left - right).map(([, text]) => text).join(' ')
+          : '';
         recognitionRef.current = null;
+        browserFinalSegments.current.clear();
+        browserStopping.current = false;
         recognitionStartedRef.current = false;
+        recordingStartedAt.current = null;
+        clearFinalizeTimer();
+        stopWaveform();
+        setPhase('idle');
+        setStatus(transcript ? '' : '没有可写入的语音。');
+        if (transcript) onTranscriptRef.current(transcript);
       };
       recognitionRef.current = recognition;
       const bridge = localVoiceWaveformBridge();
       if (bridge) {
         if (prepareVoiceRecording(recognition, bridge, localSpeechInstallation)) return;
         recognitionRef.current = null;
-        setListening(false);
+        setPhase('idle');
         setUnavailable(true);
         setStatus('');
         return;
@@ -559,21 +637,21 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       const startBrowserRecognition = () => {
         if (recognitionRef.current !== recognition) return;
         try {
+          setPhase('preparing');
+          setStatus('正在准备语音识别…');
           recognition.start();
           recognitionStartedRef.current = true;
           setUnavailable(false);
-          setListening(true);
-          setStatus('正在聆听…');
         } catch {
           recognitionRef.current = null;
           recognitionStartedRef.current = false;
-          setListening(false);
+          setPhase('idle');
           setUnavailable(true);
           setStatus('');
         }
       };
       if (localSpeechInstallation) {
-        setListening(true);
+        setPhase('preparing');
         setStatus('正在准备语音识别…');
         void configureLocalSpeechRecognition(recognition, localSpeechInstallation).then(startBrowserRecognition);
       } else {
@@ -584,32 +662,10 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       if (activeRecognition && recognitionRef.current === activeRecognition) recognitionRef.current = null;
       recognitionStartedRef.current = false;
       stopWaveform();
-      setListening(false);
+      setPhase('idle');
       setUnavailable(true);
       setStatus('');
     }
-  };
-
-  const cancelRecognition = () => {
-    if (speechBridge) {
-      const nativeSessionID = nativeSessionRef.current;
-      nativeSessionRef.current = null;
-      nativeStopPendingRef.current = 'cancel';
-      if (nativeSessionID && nativeSessionID !== 'pending') void speechBridge.cancelVoiceRecognition?.(nativeSessionID).catch(() => undefined);
-      stopWaveform();
-      setListening(false);
-      setStatus('语音输入已取消。');
-      return;
-    }
-    const recognition = recognitionRef.current;
-    // Invalidate the active generation before abort can synchronously emit
-    // result/error/end callbacks. Results already delivered stay in the draft.
-    recognitionRef.current = null;
-    try { recognition?.abort(); } catch { /* The recognizer may still be preparing to start. */ }
-    recognitionStartedRef.current = false;
-    stopWaveform();
-    setListening(false);
-    setStatus('语音输入已取消。');
   };
 
   return (
@@ -617,27 +673,22 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
       <button
         type="button"
         className={`button button-secondary button-small${compact ? ' assistant-voice-button-compact' : ''}${unavailable ? ' is-unavailable' : ''}`}
-        aria-label={unavailable ? '语音输入不可用' : listening ? '停止语音输入' : '开始语音输入'}
+        aria-label={phase === 'finalizing' ? '正在转写语音' : phase !== 'idle' ? '停止语音输入' : unavailable ? '语音输入不可用' : '开始语音输入'}
         aria-describedby={disclosureID}
-        aria-pressed={listening}
-        title={unavailable ? undefined : desktopVoice ? 'Morde PC 语音只在本机处理。' : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
-        disabled={disabled && !listening}
+        aria-pressed={phase === 'preparing' || phase === 'recording'}
+        title={phase === 'preparing' || phase === 'recording' ? '停止录音并转写。' : unavailable ? undefined : desktopVoice ? 'Morde PC 语音只在本机处理。' : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
+        disabled={disabled || phase === 'finalizing'}
         onClick={toggleRecognition}
         style={compact ? undefined : { minWidth: 76, justifyContent: 'center' }}
       >
-        {compact ? <MordeIcon name="microphone" /> : listening ? '停止语音' : '语音输入'}
+        {compact ? <MordeIcon name={phase === 'idle' ? 'microphone' : 'stop'} /> : phase === 'finalizing' ? '正在转写' : phase !== 'idle' ? '停止语音' : '语音输入'}
       </button>
-      {listening && <button
-        type="button"
-        className="button button-secondary button-small assistant-voice-cancel"
-        aria-label="取消语音输入"
-        onClick={cancelRecognition}
-      >取消</button>}
+      {phase === 'recording' && <span className="assistant-voice-elapsed" role="timer" aria-label="录音时长">{elapsedLabel(elapsed)}</span>}
       {waveformVisible && <span className="assistant-voice-waveform" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', gap: 2, height: 18 }}>
         {[0.38, 0.64, 0.9, 0.64, 0.38].map((weight, index) => <span key={index} style={{ display: 'block', width: 2, height: `${Math.max(2, waveformLevel * 16 * weight)}px`, borderRadius: 2, background: 'currentColor' }} />)}
       </span>}
       <span
-        className={`assistant-voice-status${(unavailable || (compact && !status)) ? ' assistant-voice-status-idle' : ''}`}
+        className={`assistant-voice-status${(unavailable || (compact && (!status || phase === 'recording'))) ? ' assistant-voice-status-idle' : ''}`}
         aria-label="语音输入状态"
         aria-live="polite"
         aria-atomic="true"

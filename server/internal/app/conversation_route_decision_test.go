@@ -343,6 +343,9 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 				`For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments`,
 				`tool_arguments is an object, not quoted JSON`,
 				`A complete search request is not a clarification`,
+				`reply at the requested depth`,
+				`substantial deliverables can use new`,
+				`Never ask for a reply mode`,
 				`Actions:`,
 			} {
 				if !strings.Contains(prompt.instructions, required) {

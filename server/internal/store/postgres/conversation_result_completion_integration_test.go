@@ -73,7 +73,7 @@ func TestRoutedTaskCompletionPublishesOneCombinedConversationMessage(t *testing.
 			replies = append(replies, message)
 		}
 	}
-	expectedReceipt := resultReviewTestReply + "\n\n这份回复尚未通过独立核验。"
+	expectedReceipt := resultReviewTestReply
 	if len(replies) != 1 || replies[0].Content != expectedReceipt || len(replies[0].Sources) != 2 ||
 		replies[0].Sources[0].UserMessageID != taskMessageIDs[claimed[0].ID] || replies[0].Sources[1].UserMessageID != taskMessageIDs[claimed[1].ID] ||
 		replies[0].Sources[0].TaskID != claimed[0].ID || replies[0].Sources[1].TaskID != claimed[1].ID ||

@@ -409,7 +409,8 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 		}
 		if definition.Name == cloudDSHWebReadToolName &&
 			(!strings.Contains(definition.Description, "publication date") || !strings.Contains(definition.Description, "date could not be confirmed") ||
-				!strings.Contains(definition.Description, "requested branch") ||
+				!strings.Contains(definition.Description, "/tree/<ref>") ||
+				!strings.Contains(definition.Description, "commit-pinned README") ||
 				!strings.Contains(definition.Description, "Do not fall back around a network-policy or authorization denial") ||
 				!strings.Contains(definition.Description, "bounded character window") || !strings.Contains(definition.Description, "max_chars 1200") ||
 				!strings.Contains(string(definition.Parameters), `"start_char"`) ||

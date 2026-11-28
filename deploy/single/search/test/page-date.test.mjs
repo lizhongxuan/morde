@@ -10,7 +10,7 @@ import test from "node:test";
 import { createUrlReaderLookup } from "../node_modules/mcp-searxng/dist/proxy.js";
 import { assertUrlAllowed, URL_SECURITY_POLICY_DNS_ERROR } from "../node_modules/mcp-searxng/dist/url-security.js";
 import { extractPageDateMetadata } from "../patches/page-date.mjs";
-import { applyPatch, HTTPS_REDIRECT_MARKER, PATCH_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
+import { applyPatch, GITHUB_CODE_VIEW_MARKER, HTTPS_REDIRECT_MARKER, PATCH_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
 
 test("extracts and normalizes article publication metadata", () => {
   const result = extractPageDateMetadata(`
@@ -153,6 +153,8 @@ test("patches only the pinned upstream conversion and is idempotent", () => {
   assert.match(patched, new RegExp(PATCH_MARKER));
   assert.match(patched, /extractPageDateMetadata\(read\.text\)/u);
   assert.match(patched, new RegExp(HTTPS_REDIRECT_MARKER));
+  assert.match(patched, new RegExp(GITHUB_CODE_VIEW_MARKER));
+  assert.match(patched, /extractGitHubCodeView\(read\.text, response\.url\)/u);
   assert.match(patched, /next\.protocol !== "https:"/u);
   assert.equal(patchUrlReader(patched), patched);
   const previousPatch = source.replace('import { NodeHtmlMarkdown } from "node-html-markdown";',
@@ -174,6 +176,7 @@ test("patcher verifies the exact package version and updates the installed URL r
   const packageRoot = path.join(tempRoot, "node_modules", "mcp-searxng");
   await mkdir(path.join(tempRoot, "patches"), { recursive: true });
   await writeFile(path.join(tempRoot, "patches", "page-date.mjs"), "export function extractPageDateMetadata() {}\n");
+  await writeFile(path.join(tempRoot, "patches", "github-code-view.mjs"), "export function extractGitHubCodeView() {}\n");
   const dist = path.join(packageRoot, "dist");
   await mkdir(dist, { recursive: true });
   await writeFile(path.join(packageRoot, "package.json"), JSON.stringify({ name: "mcp-searxng", version: "2.10.0" }));

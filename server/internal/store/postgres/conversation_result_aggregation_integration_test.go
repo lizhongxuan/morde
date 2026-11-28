@@ -210,7 +210,7 @@ func TestConversationTaskResultReceiptLabelsValidationAndBoundsSummary(t *testin
 	receipt := conversationTaskResultReceipt("主助手整理的结果摘要。", sources,
 		[]app.TaskValidationState{app.TaskValidationPending, app.TaskValidationPass, app.TaskValidationFail})
 	if !strings.HasPrefix(receipt, "主助手整理的结果摘要。\n\n") ||
-		!strings.Contains(receipt, "有结果未通过核验，也有结果尚未核对。") {
+		!strings.Contains(receipt, "有结果未通过核验，请查看任务详情。") {
 		t.Fatalf("receipt lost the reviewed answer or the mixed verification state: %q", receipt)
 	}
 	for _, internal := range []string{"task1234", "task5678", "task9012", "completed", "PASS", "pending"} {
@@ -224,8 +224,8 @@ func TestConversationTaskResultReceiptLabelsValidationAndBoundsSummary(t *testin
 
 	large := conversationTaskResultReceipt(strings.Repeat("长", app.MaxConversationRouteReplyRunes+100), sources,
 		[]app.TaskValidationState{app.TaskValidationPending, app.TaskValidationPending, app.TaskValidationPending})
-	if !app.ValidConversationRouteReply(large) || !strings.HasSuffix(large, "这份回复尚未通过独立核验。") {
-		t.Fatalf("bounded summary lost its authoritative validation footer: runes=%d receipt=%q",
+	if !app.ValidConversationRouteReply(large) || !strings.HasSuffix(large, "…") {
+		t.Fatalf("bounded summary was not truncated safely: runes=%d receipt=%q",
 			len([]rune(large)), large)
 	}
 }
@@ -358,7 +358,7 @@ VALUES ($1,$2,$3,$3,$4,$5,0,'applied')`, oldRevisionMessageID, oldRevision.ID, f
 	if err := f.store.pool.QueryRow(ctx, `SELECT content FROM conversation_messages WHERE id=$1 AND role='assistant'`, messageID).Scan(&content); err != nil {
 		t.Fatal(err)
 	}
-	if content != resultReviewTestReply+"\n\n这份回复尚未通过独立核验。" {
+	if content != resultReviewTestReply {
 		t.Fatalf("receipt must distinguish a result from verification without exposing bookkeeping: %q", content)
 	}
 	for _, source := range []resultAggregationTask{noEvidence, staleDigest, oldRevision, passed, failed} {
@@ -384,7 +384,7 @@ JOIN conversation_result_sources source ON source.batch_message_id=batch.message
 WHERE source.task_id=$1 AND batch.state='published'`, failed.ID).Scan(&failedContent); err != nil {
 		t.Fatalf("failed validation was not delivered: %v", err)
 	}
-	if failedContent != resultReviewTestReply+"\n\n这份回复尚未通过独立核验。" {
+	if failedContent != resultReviewTestReply {
 		t.Fatalf("unbound failed validation should remain pending: %q", failedContent)
 	}
 }
@@ -412,7 +412,7 @@ JOIN conversation_messages message ON message.id=batch.published_message_id
 WHERE batch.state='published'`).Scan(&content); err != nil {
 		t.Fatalf("mixed result batch was not delivered: %v", err)
 	}
-	if content != resultReviewTestReply+"\n\n这份回复尚未通过独立核验。" {
+	if content != resultReviewTestReply {
 		t.Fatalf("result receipt exposed an unbound validation verdict or omitted pending status: %q", content)
 	}
 }

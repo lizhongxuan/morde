@@ -331,12 +331,12 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
           }
           return { kind: attention.kind, label: '已中断', detail: '这次没有拿到已核实的结果。', action: attention.action ?? null };
         case 'result_unverified':
-          return { kind: attention.kind, label: '结果待核对', detail: '执行结果尚未确认，暂不能安全地重复操作。', action: attention.action ?? null };
+          return { kind: attention.kind, label: '未能确认结果', detail: '我还不能确认这次操作是否生效，先不重复执行。', action: attention.action ?? null };
       }
     }
     if (task.status === 'waiting_user') {
       return ['tool_result_unknown', 'usage_unknown', 'result_unknown', 'model_call_unknown', 'dsh_recovery_unresolved'].includes(task.waiting_reason ?? '')
-        ? { kind: 'result_unverified', label: '结果待核对', detail: '执行结果尚未确认，暂不能安全地重复操作。', action: null }
+        ? { kind: 'result_unverified', label: '未能确认结果', detail: '我还不能确认这次操作是否生效，先不重复执行。', action: null }
         : { kind: 'interrupted', label: '已中断', detail: '这次任务已暂停，当前没有可用的继续操作。', action: null };
     }
     return null;
@@ -362,7 +362,7 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
     return { kind: 'needs_user_action', label: '需要你操作', detail: '请在这条对话中补充所需信息。', action: 'clarify' };
   }
   if (['tool_result_unknown', 'usage_unknown', 'result_unknown', 'model_call_unknown', 'dsh_recovery_unresolved'].includes(task.waiting_reason ?? '')) {
-    return { kind: 'result_unverified', label: '结果待核对', detail: '执行结果尚未确认，暂不能安全地重复操作。', action: null };
+    return { kind: 'result_unverified', label: '未能确认结果', detail: '我还不能确认这次操作是否生效，先不重复执行。', action: null };
   }
   return { kind: 'interrupted', label: '已中断', detail: '这次任务已暂停，当前没有可用的继续操作。', action: null };
 }
@@ -655,8 +655,38 @@ export function mergeTaskAssistantMessage(items: AssistantDisplayMessage[], task
   return sortAssistantMessages(messages);
 }
 
+// Older publishers serialized the receipt into a linked assistant message.
+// Only project that known envelope; never rewrite ordinary/user/stream text.
+function publicConversationMessage(message: ConversationMessage): ConversationMessage {
+  const prefix = '结果摘要（主助手整理，不代表独立验收）：\n';
+  const receipt = '\n\nTask 执行状态：completed\n服务端验收状态（当前修订）：\n- ';
+  if (message.role !== 'assistant' || message.delivery_status !== 'applied' ||
+      !message.sources?.length || !message.content.startsWith(prefix)) return message;
+  const marker = message.content.lastIndexOf(receipt);
+  if (marker <= prefix.length) return message;
+  const tail = message.content.slice(marker + receipt.length);
+  // A batch starts with the exact revision of one of its published sources.
+  if (!message.sources.some((source) => {
+    const key = `${source.task_id} r${source.task_revision}：`;
+    return ['pending', 'PASS', 'PASS+NOTES', 'FAIL'].some((status) => tail.startsWith(key + status) &&
+      ['', '\n', '（'].includes(tail.charAt(key.length + status.length)));
+  })) return message;
+  const warnings: string[] = [];
+  const rows = tail.split('\n').map((row) => row.replace(/^- /u, ''));
+  if (message.sources.some((source) => rows.some((row) =>
+    row.startsWith(`${source.task_id} r${source.task_revision}：FAIL（`)))) {
+    warnings.push('有检查未通过，可在任务详情查看。');
+  }
+  // Preserve safety-critical warnings when projecting a saved legacy receipt.
+  if (rows.some((row) => /^q[a-z0-9]+ r\d+ 其他操作账本：(?:[1-9]\d* 条待处理|\d+ 条待处理、[1-9]\d* 条未知待对账)/u.test(row) ||
+      /^q[a-z0-9]+ r\d+ 审批#\d+ .+；操作回执：(?:未知|已派发，结果待确认|待处理|无执行回执；批准不代表执行成功)/u.test(row))) {
+    warnings.push('有操作的结果尚未确认，不要视为已经生效。');
+  }
+  return { ...message, content: [message.content.slice(prefix.length, marker).trim(), ...warnings].join('\n\n') };
+}
+
 function mergeTaskAssistantMessages(items: ConversationMessage[], tasks: Task[]): AssistantDisplayMessage[] {
-  const initial: AssistantDisplayMessage[] = items.map((message) => message.output_status
+  const initial: AssistantDisplayMessage[] = items.map(publicConversationMessage).map((message) => message.output_status
     ? { ...message, snapshotStatus: message.output_status } : message);
   return tasks.reduce<AssistantDisplayMessage[]>((current, task) => mergeTaskAssistantMessage(current, task), initial);
 }
@@ -1301,10 +1331,7 @@ function taskValidationSourceLocationStateText(state: TaskValidationClaim['sourc
 function TaskResultSources({ task }: { task: Task }) {
   const evidence = task.validation_detail;
   if (!task.result) return null;
-  if (!evidence?.claims.length) return <section className="task-activity-k2 task-result-sources" aria-label="结论与来源位置">
-    <h3>结论与来源位置</h3>
-    <p role="status">逐条结论与来源位置的映射未记录。</p>
-  </section>;
+  if (!evidence?.claims.length) return null;
   const locationsByID = new Map((evidence.source_locations ?? []).map((source) => [source.id, source]));
   return <section className="task-activity-k2 task-result-sources" aria-label="结论与来源位置">
     <h3>结论与来源位置</h3>
@@ -1433,18 +1460,18 @@ function taskActivityIsExecuting(status: string): boolean {
 }
 
 function completedTaskPresentation(task: AssistantTaskStatusInput): { label: string; status: string } {
-  if (task.result_review?.state === 'failed') return { label: '结果整理未完成', status: 'waiting_user' };
   if (task.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision) {
-    return { label: '结果待核对', status: 'waiting_user' };
+    return { label: '正在处理更新', status: 'queued' };
   }
-  if (task.validation?.state === 'FAIL') return { label: '核验未通过', status: 'failed' };
+  if (task.result_review?.state === 'failed') return { label: '未能回复', status: 'failed' };
   if (task.result_message_pending || task.result_review?.state === 'pending' || task.result_review?.state === 'processing') {
-    return { label: '正在整理结果', status: 'queued' };
+    return { label: '正在整理回复', status: 'queued' };
   }
-  if (task.validation?.state === 'PASS' || task.validation?.state === 'PASS+NOTES') {
-    return { label: task.validation.state === 'PASS' ? '已完成' : '已核验，有注意事项', status: 'completed' };
+  if (task.result_message_published || task.result_review?.state === 'published') {
+    return { label: '已回复', status: 'unknown' };
   }
-  return { label: '结果待核对', status: 'waiting_user' };
+  // Older peers can report a terminal run without a delivery or review projection.
+  return { label: '已结束', status: 'unknown' };
 }
 
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
@@ -1475,10 +1502,10 @@ function taskStatusClass(status: string): string {
 
 function resultReviewStatusText(review: K2ResultReview, replyVisible: boolean): string {
   switch (review.state) {
-    case 'pending': return '原始结果已保存，等待主助手整理。';
-    case 'processing': return '主助手正在整理原始结果。';
-    case 'published': return replyVisible ? '最终回复已同步到会话。' : '最终回复已发布，正在从会话历史补取。';
-    case 'failed': return '结果整理失败；原始任务结果仍保留，尚未发布最终回复。';
+    case 'pending': return '正在准备回复。';
+    case 'processing': return '正在整理回复。';
+    case 'published': return replyVisible ? '已在原对话回复。' : '已回复，正在加载。';
+    case 'failed': return '我没能把结果整理成回复。工作记录仍保留。';
   }
 }
 
@@ -1563,7 +1590,7 @@ function taskActivityTitle(objective: string): string {
 
 function taskActivityLatestWorkText(summary: TaskSummary, task?: Task): string {
   const latest = task?.steps.filter((step) => !['model', 'plan', 'budget'].includes(step.kind) &&
-    step.title !== '开始处理')
+    step.title !== '开始处理' && !(step.kind === 'result' && step.title === 'Complete cloud task'))
     .sort((left, right) => right.sequence - left.sequence)[0];
   const text = latest?.status === 'failed' ? null : taskActivitySnippet(latest?.summary.trim() ?? '', 56);
   if (text) return text;
@@ -1857,7 +1884,6 @@ export function Assistant() {
   const [modelID, setModelID] = useState('');
   const [mcpConnectorIDs, setMcpConnectorIDs] = useState<string[]>([]);
   const [content, setContent] = useState(() => hasNavigationIdea ? ideaPrompt : '');
-  const [responseMode, setResponseMode] = useState<ConversationResponseMode>('short');
   const [taskModelTokenBudget, setTaskModelTokenBudget] = useState(String(50000));
   const [savingMessage, setSavingMessage] = useState(false);
   const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
@@ -2514,7 +2540,7 @@ export function Assistant() {
         !['pending', 'processing'].includes(routingStatus ?? '') || !actorID || conversationMessageActorID(target) !== actorID ||
         !serviceInstanceID || !capabilities.isSuccess || capabilities.isError || capabilities.isFetching ||
         currentRetryIdentity.current.actorID !== actorID || currentRetryIdentity.current.serviceInstanceID !== serviceInstanceID) {
-        throw new Error('长回复、账号或服务状态尚未通过取消检查。');
+        throw new Error('现在无法取消这条回复。');
       }
       const result = await portalApi.cancelConversationMessage(target.conversation_id, target.id, serviceInstanceID, actorID);
       return { ...result, conversationID: target.conversation_id, messageID: target.id };
@@ -2530,13 +2556,13 @@ export function Assistant() {
       }));
       await client.invalidateQueries({ queryKey });
       const routingStatus = String(result.message.routing_status);
-      notify(routingStatus === 'cancelled' ? '长回复已取消。'
-        : routingStatus === 'partial' ? '长回复已停止，已保存的部分内容仍保留。'
-          : '取消请求已受理，正在核对长回复状态。', 'success');
+      notify(routingStatus === 'cancelled' ? '回复已取消。'
+        : routingStatus === 'partial' ? '回复已停止，已保存的部分内容仍保留。'
+          : '取消请求已受理，正在核对回复状态。', 'success');
     },
     onError: (error, target) => {
       void client.invalidateQueries({ queryKey: ['conversation-messages', target.conversationID] });
-      notify(`无法确认长回复是否已取消：${errorDetails(error).message}`, 'error');
+      notify(`无法确认回复是否已取消：${errorDetails(error).message}`, 'error');
     },
   });
   const conversationTasks = useQuery({
@@ -3714,9 +3740,8 @@ export function Assistant() {
     const text = content;
     if (!text.trim() && !composerAttachments.length) return;
     const effectiveText = text.trim() ? text : '请阅读并处理我附加的文件。';
-    const selectedResponseMode = responseMode;
     const selectedTaskModelTokens = Number(taskModelTokenBudget);
-    if (selectedResponseMode === 'short' && (!Number.isSafeInteger(selectedTaskModelTokens) || selectedTaskModelTokens < 1 || selectedTaskModelTokens > 2147483647)) {
+    if (!Number.isSafeInteger(selectedTaskModelTokens) || selectedTaskModelTokens < 1 || selectedTaskModelTokens > 2147483647) {
       notify('Task 累计 Token 上限必须是 1–2,147,483,647 之间的整数。', 'error');
       return;
     }
@@ -3743,11 +3768,10 @@ export function Assistant() {
         client_message_id: id, content: effectiveText,
         ...(timeZone ? { time_zone: timeZone } : {}),
         ...(submissionModelID ? { model_id: submissionModelID } : {}),
-        ...(preferredHostID && selectedResponseMode === 'short' ? { host_id: preferredHostID } : {}),
-        ...(mcpConnectorIDs.length && selectedResponseMode === 'short' ? { mcp_connector_ids: [...mcpConnectorIDs] } : {}),
+        ...(preferredHostID ? { host_id: preferredHostID } : {}),
+        ...(mcpConnectorIDs.length ? { mcp_connector_ids: [...mcpConnectorIDs] } : {}),
         ...(attachments.length ? { client_attachment_ids: attachments.map((item) => item.id) } : {}),
-        ...(selectedResponseMode === 'long_form' ? { response_mode: 'long_form' } : {}),
-        ...(selectedResponseMode === 'short' && selectedTaskModelTokens !== 50000 ? {
+        ...(selectedTaskModelTokens !== 50000 ? {
           budget: { active_seconds: 1800, tool_calls: 100, model_tokens: selectedTaskModelTokens },
         } : {}),
       };
@@ -4304,6 +4328,8 @@ export function Assistant() {
         <p role={review.state === 'failed' ? 'alert' : 'status'}>{resultReviewStatusText(review, publishedReplyVisible)}</p>
         {publishedReplyVisible && review.reply_message_id && <a href={`#conversation-message-${encodeURIComponent(review.reply_message_id)}`}>查看最终回复</a>}
       </section>}
+      {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
+        task.current_revision === task.desired_revision) && <p role="status">有检查未通过，详见工作记录。</p>}
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
         <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
           <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
@@ -4313,14 +4339,15 @@ export function Assistant() {
         {hasUnverifiedArtifacts && <p role="status">有成果尚未通过完整核验，当前不提供下载。可查看相关工作项。</p>}
       </section>}
       <TaskResultSources task={task} />
-      <section className="task-detail-work" aria-label="任务工作项">
+      <details className="task-detail-work" aria-label="任务工作项" open={isRunning}>
+        <summary>工作记录</summary>
         {groups.length ? groups.map((group) => <section className="task-agent-group" key={group.id}>
           <h4><strong>{group.title}</strong><span aria-hidden="true" /></h4>
           {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
           {taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderActivityStep(item.step) :
             <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderActivityStep} />)}
         </section>) : <p className="muted task-work-empty">暂无已记录的工作项。</p>}
-      </section>
+      </details>
     </section>;
   };
 
@@ -4331,7 +4358,8 @@ export function Assistant() {
     const statusText = taskStatusText(task ?? summary, user?.id);
     const updatedAt = task?.updated_at ?? summary.updated_at;
     const isRunning = taskActivityIsExecuting(status);
-    const subtitle = taskActivityLatestWorkText(summary, task);
+    const subtitle = status === 'completed' || status === 'cancelled' || status === 'failed'
+      ? statusText : taskActivityLatestWorkText(summary, task);
     return <article className="task-activity-card" data-task-id={summary.id} key={summary.id}>
       <button ref={(button) => { if (button) taskCardButtons.current.set(summary.id, button); else taskCardButtons.current.delete(summary.id); }}
         type="button" className="task-activity-card-button"
@@ -4716,7 +4744,6 @@ export function Assistant() {
                     <div className="chat-message-meta">
                       <time className="chat-message-time" dateTime={message.created_at}
                         aria-label={`${message.role === 'assistant' ? '回复' : '消息'}时间：${formatDate(message.created_at)}`}>{formatDate(message.created_at)}</time>
-                      {messageResponseMode === 'long_form' && message.role === 'user' && <span className="chat-message-status" aria-label="长回复模式">长回复</span>}
                       <button type="button" className="chat-message-copy"
                         aria-label={message.role === 'assistant' ? '复制 Morde 回复' : '复制你的消息'}
                         title={message.role === 'assistant' ? '复制回复' : '复制消息'}
@@ -4744,20 +4771,20 @@ export function Assistant() {
                     </div>
                     {(longReplyIsPending || longReplyIsProcessing || longReplyIsCancelRequested || longReplyIsPartial || longReplyIsCancelled) && <div
                       className="chat-message-row chat-message-row-assistant" role="group"
-                      aria-label={`长回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>
+                      aria-label={`回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
                       <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
-                          <strong className="chat-message-processing-title">{longReplyIsPartial ? '长回复未完整生成' : longReplyIsCancelled ? '长回复已取消' : longReplyIsCancelRequested ? '正在取消长回复' : longReplyIsPending ? '长回复等待处理' : '正在生成长回复'}</strong>
+                          <strong className="chat-message-processing-title">{longReplyIsPartial ? '回复未完整生成' : longReplyIsCancelled ? '回复已取消' : longReplyIsCancelRequested ? '正在取消回复' : longReplyIsPending ? '回复等待处理' : '正在回复'}</strong>
                           {longReplyIsPartial && <p>已保存的部分内容仍保留在对话中。</p>}
-                          {longReplyIsCancelled && <p>这条长回复已停止。</p>}
+                          {longReplyIsCancelled && <p>这条回复已停止。</p>}
                           {longReplyIsCancelRequested && <p>取消请求已受理，正在停止本次生成。</p>}
                           {longReplyIsPending && <p>消息已保存，等待开始生成。</p>}
-                          {longReplyIsProcessing && <p>长回复仍在生成；你可以取消本次生成。</p>}
+                          {longReplyIsProcessing && <p>回复仍在生成；你可以取消本次生成。</p>}
                           {(longReplyIsPending || longReplyIsProcessing) && <button type="button" className="button button-secondary chat-message-processing-retry"
-                            aria-label="取消长回复" disabled={cancellingThisLongReply}
+                            aria-label="取消回复" disabled={cancellingThisLongReply}
                             onClick={() => cancelLongReply.mutate({ conversationID: message.conversation_id, messageID: message.id })}>
-                            {cancellingThisLongReply ? '正在取消…' : '取消长回复'}
+                            {cancellingThisLongReply ? '正在取消…' : '取消回复'}
                           </button>}
                         </div>
                       </div>
@@ -5016,7 +5043,7 @@ export function Assistant() {
                 {enabledMCPConnectors.length > 0 && <details className="assistant-tool-menu"><summary><MordeIcon name="sliders" />工具</summary>
                   <fieldset className="assistant-tool-connectors"><legend>工具连接</legend>
                     <div>{enabledMCPConnectors.map((connector) => <label key={connector.id}>
-                  <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady || responseMode === 'long_form'}
+                  <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady}
                         onChange={(event) => {
                           composerEditRevision.current += 1;
                           const snapshot = latestComposerDraft.current;
@@ -5030,7 +5057,7 @@ export function Assistant() {
                   </fieldset>
                 </details>}
                 {mcpConnectors.isError && <FloatingError className="error-inline assistant-connector-error" role="alert">工具连接暂不可用<button type="button" className="button button-small button-secondary" onClick={() => void mcpConnectors.refetch()}>重试</button></FloatingError>}
-                {responseMode === 'short' && <details className="assistant-tool-menu assistant-budget-menu">
+                <details className="assistant-tool-menu assistant-budget-menu">
                   <summary><MordeIcon name="sliders" />Task 预算</summary>
                   <fieldset className="assistant-tool-connectors">
                     <legend>累计模型 Token 上限</legend>
@@ -5041,7 +5068,7 @@ export function Assistant() {
                     </label>
                     <small>默认 50,000。仅在消息创建后台 Task 时生效；较高额度可能增加耗时或费用，账户、项目、执行时长和工具次数限制仍生效。</small>
                   </fieldset>
-                </details>}
+                </details>
               </div>
               <div className="assistant-task-actions" role="group" aria-label="发送操作">
                 <AssistantVoiceInput key={composerDraftIdentity ?? 'composer'} compact onTranscript={(transcript) => {
@@ -5053,23 +5080,15 @@ export function Assistant() {
                   updateComposerDraftSnapshot({ content: value });
                   setContent(value);
                 }} />
-                <button type="button" className="button button-small button-secondary" aria-label="回复长度"
-                  aria-pressed={responseMode === 'long_form'} title="默认短答；打开后按长回复处理消息，关闭后恢复短答。"
-                  disabled={!composerDraftReady || savingMessage || (responseMode === 'short' && (composerAttachments.length > 0 || mcpConnectorIDs.length > 0))}
-                  onClick={() => setResponseMode((current) => current === 'long_form' ? 'short' : 'long_form')}>
-                  {responseMode === 'long_form' ? '长回复' : '短答'}
-                </button>
                 {preparingAttachmentCount > 0 && <button type="button" className="button button-secondary" onClick={cancelComposerAttachmentPreparation}>取消读取</button>}
-                <button className="button button-primary assistant-send" type="submit" disabled={!composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length) || (responseMode === 'long_form' && (composerAttachments.length > 0 || mcpConnectorIDs.length > 0))}>
+                <button className="button button-primary assistant-send" type="submit" disabled={!composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length)}>
                   {preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) ? '读取附件…' : savingMessage ? '保存中…' : '发送'}
                   <svg className="assistant-send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-5 5 5-5 5 5" /></svg>
                 </button>
               </div>
             </div>
           </form>
-          <p className="assistant-composer-hint">Enter 发送 · Shift + Enter 换行 · 当前：{responseMode === 'long_form' ? '长回复' : '短答'}{responseMode === 'short' ? ` · Task Token 上限：${Number(taskModelTokenBudget).toLocaleString('zh-CN')}` : ''}</p>
-          {responseMode === 'long_form' && (composerAttachments.length > 0 || mcpConnectorIDs.length > 0) &&
-            <p className="assistant-composer-hint" role="status">长回复仅支持纯文本；移除附件和工具连接，或切回短答后发送。</p>}
+          <p className="assistant-composer-hint">Enter 发送 · Shift + Enter 换行</p>
         </section>
       </div>
       {taskPanelOpen && <aside id="assistant-task-panel" className="assistant-task-panel" aria-label="用户任务与文件侧边栏">

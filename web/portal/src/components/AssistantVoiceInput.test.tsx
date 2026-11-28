@@ -110,11 +110,12 @@ describe('AssistantVoiceInput', () => {
     window.history.replaceState({}, '', '/');
     if (previousMediaDevices) Object.defineProperty(navigator, 'mediaDevices', previousMediaDevices);
     else delete navigatorWithOptionalMediaDevices.mediaDevices;
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it('starts only after an explicit click and sends final text to the caller', () => {
+  it('starts only after an explicit click and writes once after stop completes', () => {
     const onTranscript = vi.fn();
     render(<AssistantVoiceInput onTranscript={onTranscript} />);
 
@@ -130,7 +131,12 @@ describe('AssistantVoiceInput', () => {
     expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('正在聆听');
 
     act(() => recognition?.emitFinal('帮我总结这份文件'));
-    expect(onTranscript).toHaveBeenCalledWith('帮我总结这份文件');
+    expect(onTranscript).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    expect(onTranscript).not.toHaveBeenCalled();
+    act(() => recognition?.onend?.());
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('帮我总结这份文件');
   });
 
   it('installs the local language pack and uses on-device recognition when supported', async () => {
@@ -193,34 +199,131 @@ describe('AssistantVoiceInput', () => {
     expect(bridge.startVoiceRecognition).not.toHaveBeenCalled();
   });
 
-  it('routes supported PC dictation through the native helper and ignores transcripts after cancel', async () => {
-    let emit: ((event: unknown) => void) | undefined;
-    const onTranscript = vi.fn();
+  function fakeNativeBridge() {
+    let receive: ((event: unknown) => void) | undefined;
     const bridge = {
       voiceRecognitionAvailable: vi.fn(async () => true),
-      startVoiceRecognition: vi.fn(async () => ({ sessionID: 'native-session' })),
-      stopVoiceRecognition: vi.fn(async () => ({ stopped: true })),
-      cancelVoiceRecognition: vi.fn(async () => ({ stopped: true })),
-      onVoiceRecognitionEvent: vi.fn((listener: (event: unknown) => void) => { emit = listener; return () => { emit = undefined; }; }),
+      startVoiceRecognition: vi.fn<(locale: string) => Promise<{ sessionID: string }>>(async () => ({ sessionID: 'native-session' })),
+      stopVoiceRecognition: vi.fn<(sessionID: string) => Promise<{ stopped: boolean }>>(async () => ({ stopped: true })),
+      cancelVoiceRecognition: vi.fn<(sessionID: string) => Promise<{ stopped: boolean }>>(async () => ({ stopped: true })),
+      onVoiceRecognitionEvent: vi.fn((listener: (event: unknown) => void) => { receive = listener; return () => { receive = undefined; }; }),
     };
     supportedWindow.morde = bridge;
+    return { bridge, emit: (event: unknown) => receive?.(event) };
+  }
+
+  it('native records on listening, waits for a confirmed stop, and delivers one combined transcript', async () => {
+    const { bridge, emit } = fakeNativeBridge();
+    let approveStop: ((value: { stopped: boolean }) => void) | undefined;
+    bridge.stopVoiceRecognition.mockImplementation(() => new Promise((resolve) => { approveStop = resolve; }));
+    const onTranscript = vi.fn();
+    vi.useFakeTimers();
     render(<AssistantVoiceInput onTranscript={onTranscript} compact />);
+    await act(async () => {});
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '开始语音输入' })));
+    expect(bridge.startVoiceRecognition).toHaveBeenCalledExactlyOnceWith('zh-CN');
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    act(() => vi.advanceTimersByTime(5000));
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    act(() => emit({ sessionID: 'native-session', event: 'listening' }));
+    expect(screen.getByRole('timer')).toHaveTextContent('00:00');
+    act(() => vi.advanceTimersByTime(2300));
+    expect(screen.getByRole('timer')).toHaveTextContent('00:02');
+    act(() => {
+      emit({ sessionID: 'native-session', event: 'transcript', text: '临时片段', final: false });
+      emit({ sessionID: 'native-session', event: 'transcript', text: '第一段', final: true });
+      emit({ sessionID: 'native-session', event: 'transcript', text: '第二段', final: true });
+    });
+    expect(onTranscript).not.toHaveBeenCalled();
 
-    await waitFor(() => expect(bridge.voiceRecognitionAvailable).toHaveBeenCalledOnce());
-    fireEvent.click(await screen.findByRole('button', { name: '开始语音输入' }));
-    await waitFor(() => expect(bridge.startVoiceRecognition).toHaveBeenCalledWith('zh-CN'));
-    act(() => emit?.({ sessionID: 'native-session', event: 'listening' }));
-    act(() => emit?.({ sessionID: 'native-session', event: 'transcript', text: '本机识别成功', final: true }));
-    expect(onTranscript).toHaveBeenCalledWith('本机识别成功');
-
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
-    expect(bridge.cancelVoiceRecognition).toHaveBeenCalledWith('native-session');
-    act(() => emit?.({ sessionID: 'native-session', event: 'transcript', text: '迟到文本', final: true }));
-    expect(onTranscript).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    expect(bridge.stopVoiceRecognition).toHaveBeenCalledExactlyOnceWith('native-session');
+    expect(bridge.cancelVoiceRecognition).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '正在转写语音' })).toBeDisabled();
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    act(() => {
+      emit({ sessionID: 'native-session', event: 'transcript', text: '第三段', final: true });
+      emit({ sessionID: 'native-session', event: 'stopped' });
+    });
+    expect(onTranscript).not.toHaveBeenCalled();
+    await act(async () => approveStop?.({ stopped: true }));
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('第一段 第二段 第三段');
+    act(() => emit({ sessionID: 'native-session', event: 'transcript', text: '迟到文本', final: true }));
+    expect(onTranscript).toHaveBeenCalledOnce();
     expect(FakeRecognition.latest).toBeNull();
   });
 
-  it('does not open the desktop microphone if cancelled while the local pack is installing', async () => {
+  it('ignores stale native events while a new attempt is pending; stops the matching attempt only', async () => {
+    const { bridge, emit } = fakeNativeBridge();
+    let acknowledge: ((value: { sessionID: string }) => void) | undefined;
+    bridge.startVoiceRecognition.mockImplementation(() => new Promise((resolve) => { acknowledge = resolve; }));
+    const onTranscript = vi.fn();
+    render(<AssistantVoiceInput onTranscript={onTranscript} compact />);
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    act(() => {
+      emit({ sessionID: 'old', event: 'transcript', text: '错误草稿', final: true });
+      emit({ sessionID: 'old', event: 'stopped' });
+      emit({ sessionID: 'new', event: 'listening' });
+    });
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    expect(bridge.stopVoiceRecognition).not.toHaveBeenCalled();
+    await act(async () => acknowledge?.({ sessionID: 'new' }));
+    expect(bridge.stopVoiceRecognition).toHaveBeenCalledExactlyOnceWith('new');
+    act(() => {
+      emit({ sessionID: 'new', event: 'transcript', text: '新草稿', final: true });
+      emit({ sessionID: 'new', event: 'stopped' });
+    });
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('新草稿');
+  });
+
+  it('uses the receipt time of an early matching listening event', async () => {
+    const { bridge, emit } = fakeNativeBridge();
+    let acknowledge: ((value: { sessionID: string }) => void) | undefined;
+    bridge.startVoiceRecognition.mockImplementation(() => new Promise((resolve) => { acknowledge = resolve; }));
+    vi.useFakeTimers();
+    render(<AssistantVoiceInput onTranscript={vi.fn()} compact />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    act(() => vi.advanceTimersByTime(5000));
+    act(() => emit({ sessionID: 'exact', event: 'listening' }));
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    await act(async () => acknowledge?.({ sessionID: 'exact' }));
+    expect(screen.getByRole('timer')).toHaveTextContent('00:02');
+  });
+
+  it('cancels a native attempt that acknowledges after switching drafts', async () => {
+    const { bridge, emit } = fakeNativeBridge();
+    let acknowledge: ((value: { sessionID: string }) => void) | undefined;
+    bridge.startVoiceRecognition.mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve; }));
+    const firstDraft = vi.fn();
+    const secondDraft = vi.fn();
+    const view = render(<AssistantVoiceInput key="first" onTranscript={firstDraft} compact />);
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    view.rerender(<AssistantVoiceInput key="second" onTranscript={secondDraft} compact />);
+    await act(async () => acknowledge?.({ sessionID: 'old' }));
+    expect(bridge.cancelVoiceRecognition).toHaveBeenCalledExactlyOnceWith('old');
+    act(() => emit({ sessionID: 'old', event: 'transcript', text: '不能泄漏', final: true }));
+    expect(firstDraft).not.toHaveBeenCalled();
+    expect(secondDraft).not.toHaveBeenCalled();
+  });
+
+  it('does not commit buffered native speech if finalization fails', async () => {
+    const { bridge, emit } = fakeNativeBridge();
+    bridge.stopVoiceRecognition.mockResolvedValue({ stopped: false });
+    const onTranscript = vi.fn();
+    render(<AssistantVoiceInput onTranscript={onTranscript} compact />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '开始语音输入' })));
+    act(() => emit({ sessionID: 'native-session', event: 'transcript', text: '未确认文字', final: true }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '停止语音输入' })));
+    act(() => emit({ sessionID: 'native-session', event: 'stopped' }));
+    expect(onTranscript).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '语音输入不可用' })).toBeEnabled();
+  });
+
+  it('does not open the desktop microphone if stopped while the local pack is installing', async () => {
     let resolveInstall: ((available: boolean) => void) | undefined;
     FakeRecognition.install = vi.fn(() => new Promise<boolean>((resolve) => { resolveInstall = resolve; }));
     const beginVoiceRecording = vi.fn(async () => 'should-not-open-token');
@@ -232,128 +335,106 @@ describe('AssistantVoiceInput', () => {
     render(<AssistantVoiceInput onTranscript={vi.fn()} />);
 
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    expect(screen.getByRole('button', { name: '取消语音输入' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
 
     await act(async () => { resolveInstall?.(true); });
 
     expect(beginVoiceRecording).not.toHaveBeenCalled();
     expect(FakeRecognition.latest?.start).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('语音输入已取消');
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
   });
 
-  it('stops the active recognition session from the same control', () => {
+  it('browser starts its timer on onstart, not while awaiting microphone permission', () => {
+    FakeRecognition.omitStartEvent = true;
+    vi.useFakeTimers();
     render(<AssistantVoiceInput onTranscript={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    const recognition = FakeRecognition.latest;
+    act(() => vi.advanceTimersByTime(7000));
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    act(() => FakeRecognition.latest?.onstart?.());
+    expect(screen.getByRole('timer')).toHaveTextContent('00:00');
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.getByRole('timer')).toHaveTextContent('00:02');
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+  it('keeps the same browser microphone control through stop and finalization', () => {
+    const onTranscript = vi.fn();
+    render(<AssistantVoiceInput onTranscript={onTranscript} />);
+    const button = screen.getByRole('button', { name: '开始语音输入' });
+    fireEvent.click(button);
+    const recognition = FakeRecognition.latest;
+    expect(screen.getByRole('button', { name: '停止语音输入' })).toBe(button);
+    fireEvent.click(button);
 
     expect(recognition?.stop).toHaveBeenCalledOnce();
-    expect(screen.getByRole('button', { name: '开始语音输入' })).toHaveAttribute('aria-pressed', 'false');
-  });
-
-  it('keeps final recognition results after stopping normally', () => {
-    const onTranscript = vi.fn();
-    render(<AssistantVoiceInput onTranscript={onTranscript} />);
-    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    const recognition = FakeRecognition.latest;
-
-    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
-    act(() => recognition?.emitFinal('停止前的收尾文字'));
-
-    expect(onTranscript).toHaveBeenCalledOnce();
-    expect(onTranscript).toHaveBeenCalledWith('停止前的收尾文字');
-  });
-
-  it('invalidates the active generation before cancelling and preserves text already delivered', () => {
-    const onTranscript = vi.fn();
-    render(<AssistantVoiceInput onTranscript={onTranscript} />);
-    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    const recognition = FakeRecognition.latest;
-    act(() => recognition?.emitFinal('已写入草稿的文字'));
-
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
-    expect(recognition?.abort).toHaveBeenCalledOnce();
-    expect(screen.queryByRole('button', { name: '取消语音输入' })).not.toBeInTheDocument();
-    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('语音输入已取消');
-
+    expect(recognition?.abort).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '正在转写语音' })).toBeDisabled();
+    expect(onTranscript).not.toHaveBeenCalled();
     act(() => {
-      recognition?.emitFinal('取消后的迟到文字');
-      recognition?.onerror?.({ error: 'aborted' });
+      recognition?.emitFinal('停止前的收尾文字');
+      recognition?.onend?.();
       recognition?.onend?.();
     });
-
-    expect(onTranscript).toHaveBeenCalledOnce();
-    expect(onTranscript).toHaveBeenCalledWith('已写入草稿的文字');
-    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('语音输入已取消');
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('停止前的收尾文字');
+    expect(screen.getByRole('button', { name: '开始语音输入' })).toBe(button);
   });
 
-  it('ignores late events from a stopped session after a new one starts', () => {
+  it('browser deduplicates indexed final segments and ignores interim text', () => {
+    const onTranscript = vi.fn();
+    render(<AssistantVoiceInput onTranscript={onTranscript} />);
+    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
+    const recognition = FakeRecognition.latest;
+    act(() => recognition?.emitResults([
+      { isFinal: true, transcript: '第一段' }, { isFinal: false, transcript: '未定稿' },
+    ]));
+    act(() => recognition?.emitResults([
+      { isFinal: true, transcript: '第一段' }, { isFinal: true, transcript: '第二段' },
+    ]));
+    expect(onTranscript).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    act(() => recognition?.onend?.());
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('第一段 第二段');
+  });
+
+  it('ignores old browser events after a new attempt and drops final text on error', () => {
     const onTranscript = vi.fn();
     render(<AssistantVoiceInput onTranscript={onTranscript} />);
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
     const first = FakeRecognition.latest;
-
-    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    act(() => first?.onend?.());
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
     const second = FakeRecognition.latest;
     expect(second).not.toBe(first);
 
     act(() => {
-      first?.emitFinal('旧会话文字');
+      first?.emitFinal('旧录音文字');
       first?.onend?.();
+      second?.emitFinal('新录音文字');
     });
-    expect(onTranscript).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: '停止语音输入' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('正在聆听');
-
-    act(() => second?.emitFinal('新会话文字'));
-    expect(onTranscript).toHaveBeenCalledOnce();
-    expect(onTranscript).toHaveBeenCalledWith('新会话文字');
-  });
-
-  it('ignores callbacks from a cancelled session after recognition is reopened', () => {
-    const onTranscript = vi.fn();
-    render(<AssistantVoiceInput onTranscript={onTranscript} />);
-    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    const cancelled = FakeRecognition.latest;
-
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
-    fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
-    const reopened = FakeRecognition.latest;
-    expect(reopened).not.toBe(cancelled);
-
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
     act(() => {
-      cancelled?.emitFinal('取消后迟到的文字');
-      cancelled?.onerror?.({ error: 'aborted' });
-      cancelled?.onend?.();
+      second?.onerror?.({ error: 'network' });
+      second?.onend?.();
     });
-
     expect(onTranscript).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: '停止语音输入' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByLabelText('语音输入状态')).toHaveTextContent('正在聆听');
-
-    act(() => reopened?.emitFinal('重新打开后的文字'));
-    expect(onTranscript).toHaveBeenCalledOnce();
-    expect(onTranscript).toHaveBeenCalledWith('重新打开后的文字');
+    expect(screen.getByRole('button', { name: '语音输入不可用' })).toBeEnabled();
   });
 
-  it('emits only non-empty final results beginning at resultIndex', () => {
+  it('times out a browser stop that never finishes without writing buffered text', () => {
+    vi.useFakeTimers();
     const onTranscript = vi.fn();
     render(<AssistantVoiceInput onTranscript={onTranscript} />);
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
     const recognition = FakeRecognition.latest;
-
-    act(() => recognition?.emitResults([
-      { isFinal: true, transcript: '先前的结果' },
-      { isFinal: false, transcript: '未定稿' },
-      { isFinal: true, transcript: '  ' },
-      { isFinal: true, transcript: '  最终文字  ' },
-    ], 1));
-
-    expect(onTranscript).toHaveBeenCalledOnce();
-    expect(onTranscript).toHaveBeenCalledWith('最终文字');
+    act(() => recognition?.emitFinal('不应写入'));
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
+    act(() => vi.advanceTimersByTime(8000));
+    expect(recognition?.abort).toHaveBeenCalledOnce();
+    act(() => recognition?.onend?.());
+    expect(onTranscript).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '开始语音输入' })).toBeEnabled();
   });
 
   it('uses the WebKit-prefixed API and configured language', () => {
@@ -467,7 +548,7 @@ describe('AssistantVoiceInput', () => {
 
     expect(getUserMedia).toHaveBeenCalledWith({ audio: true, video: false });
     expect(waveform.firstElementChild).toHaveStyle({ height: '3.8px' });
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
     expect(track.stop).toHaveBeenCalledOnce();
     expect(endVoiceRecording).toHaveBeenCalledWith('no-start-event-token');
   });
@@ -514,7 +595,7 @@ describe('AssistantVoiceInput', () => {
     expect(document.querySelector('.assistant-voice-waveform')).toBeNull();
   });
 
-  it('stops a getUserMedia stream that resolves after voice input was cancelled', async () => {
+  it('stops a getUserMedia stream that resolves after voice input was stopped', async () => {
     const { stream, track } = fakeStream();
     let resolveMedia: ((value: MediaStream) => void) | undefined;
     const getUserMedia = vi.fn(() => new Promise<MediaStream>((resolve) => { resolveMedia = resolve; }));
@@ -531,7 +612,7 @@ describe('AssistantVoiceInput', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
     await waitFor(() => expect(getUserMedia).toHaveBeenCalledOnce());
-    fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+    fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
     resolveMedia?.(stream);
     await waitFor(() => expect(track.stop).toHaveBeenCalledOnce());
 
@@ -539,7 +620,7 @@ describe('AssistantVoiceInput', () => {
     expect(document.querySelector('.assistant-voice-waveform')).toBeNull();
   });
 
-  it.each(['cancel', 'unmount'] as const)(
+  it.each(['stop', 'unmount'] as const)(
     'does not start recognition and releases a pending voice recording lease after %s',
     async (interruption) => {
       let resolveLease: ((token: string) => void) | undefined;
@@ -555,7 +636,7 @@ describe('AssistantVoiceInput', () => {
       expect(recognition?.start).not.toHaveBeenCalled();
       await waitFor(() => expect(beginVoiceRecording).toHaveBeenCalledOnce());
 
-      if (interruption === 'cancel') fireEvent.click(screen.getByRole('button', { name: '取消语音输入' }));
+      if (interruption === 'stop') fireEvent.click(screen.getByRole('button', { name: '停止语音输入' }));
       else view.unmount();
 
       await act(async () => {

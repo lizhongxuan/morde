@@ -597,14 +597,12 @@ AND strpos(content,$2)>0`, submitted.Conversation.ID, "STALE COMPLETION RESULT")
 	if submitted.Task.CurrentRevision == nil {
 		t.Fatal("completion-race Task has no current revision")
 	}
-	expectedReceiptStatus := "这份回复尚未通过独立核验。"
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant'
 AND strpos(content,$2)>0
 AND strpos(content,'Task 执行状态：completed')=0
-AND strpos(content,'服务端验收状态（当前修订）：')=0
-AND strpos(content,$3)>0`, submitted.Conversation.ID, "The revised answer includes BLUE.", expectedReceiptStatus).
+AND strpos(content,'服务端验收状态（当前修订）：')=0`, submitted.Conversation.ID, "The revised answer includes BLUE.").
 		Scan(&revisedReceipts); err != nil || revisedReceipts != 1 {
-		t.Fatalf("revised assistant result receipt count=%d err=%v; want exactly one concise reply with unverified status", revisedReceipts, err)
+		t.Fatalf("revised assistant result receipt count=%d err=%v; want exactly one concise reply without bookkeeping", revisedReceipts, err)
 	}
 	var publishedSources int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM conversation_result_sources WHERE task_id=$1 AND state='published'`,

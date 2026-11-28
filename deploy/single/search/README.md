@@ -1,6 +1,6 @@
 # 本机内置搜索
 
-`scripts/setup-builtin-search.sh` 在本机安装锁定的 `mcp-searxng` 2.10.0 npm 依赖，幂等应用本地网页日期补丁，并启动固定 digest 的 SearXNG 容器；需要 Node.js 22+、npm、Docker Compose、OpenSSL 与网络。补丁只在已限长读取的 HTML 页面中提取格式严格的 `Published` / `Modified` 日期候选，不修改搜索和 URL/重定向/SSRF 校验。日期来自网页自报的机器可读元数据，模型仍须打开来源并核实；缺少可靠日期时不得声称新闻“最近”。脚本在 `.local/builtin-search/searxng.secret` 生成本机密钥，不打印密钥。SearXNG 只监听 `127.0.0.1:8189`，JSON 搜索由 `settings.yml` 开启。
+`scripts/setup-builtin-search.sh` 在本机安装锁定的 `mcp-searxng` 2.10.0 npm 依赖，幂等应用本地网页读取补丁，并启动固定 digest 的 SearXNG 容器；需要 Node.js 22+、npm、Docker Compose、OpenSSL 与网络。补丁在已限长读取的 HTML 页面中提取严格的日期候选。GitHub 公开仓库的代码页如果带有真实匹配的结构化正文，则优先提供分支、提交哈希、README 链接、目录列表或源码；不发送额外网络请求，不读取登录态，不把其他 JSON 字段交给模型。数据与最终响应 URL 不匹配、第三方网页或页面结构变化时，继续使用普通网页读取。URL/重定向/SSRF 校验不变。日期来自网页自报的机器可读元数据，模型仍须打开来源并核实；缺少可靠日期时不得声称新闻“最近”。脚本在 `.local/builtin-search/searxng.secret` 生成本机密钥，不打印密钥。SearXNG 只监听 `127.0.0.1:8189`，JSON 搜索由 `settings.yml` 开启。
 
 在运行 Portal 的同一台机器上配置 `cloud_dsh.builtin_search.enabled: true`、`node_path` 为该机器上的 Node 绝对路径、`script_path` 为 `deploy/single/search/node_modules/mcp-searxng/dist/cli.js` 的绝对路径、`searxng_url: http://127.0.0.1:8189`、`max_concurrent: 4`。SearXNG 与 Portal 必须能在各自的网络命名空间访问同一个回环地址；macOS 虚拟机中的 Portal 需要在虚拟机内启动搜索服务或提供本机回环转发。然后重启 Portal 并在对话中使用最新消息搜索，无需给用户增加 MCP 配置或搜索 API Key。
 
@@ -10,7 +10,7 @@
 
 ## 当前本地 Lima 虚拟机
 
-当前 `morde-f01-u2604` 是 arm64 Ubuntu 26.04，软件源提供 Node.js 22.22.1；实际版本需在安装时再次确认。Portal 使用 `mordeportal` 账号，不能遍历 macOS 用户的 Desktop，因此其脚本应安装在 `mordeportal` 可读、由管理员管理的目录，如 `/opt/morde-search/node_modules/mcp-searxng/dist/cli.js`。在虚拟机安装 Node.js 22+ 和 npm 后，应将本目录的 `package.json`、`package-lock.json`、`apply-mcp-searxng-patch.mjs` 与 `patches/page-date.mjs` 放在 `/opt/morde-search`，执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` 和 `node /opt/morde-search/apply-mcp-searxng-patch.mjs`，并检查 Portal 账号对安装目录有读取和遍历权限；不要以 Portal 服务账号写入依赖。Morde patcher 会核对上游包名、版本和源码锚点，版本不匹配时拒绝修改。
+当前 `morde-f01-u2604` 是 arm64 Ubuntu 26.04，软件源提供 Node.js 22.22.1；实际版本需在安装时再次确认。Portal 使用 `mordeportal` 账号，不能遍历 macOS 用户的 Desktop，因此其脚本应安装在 `mordeportal` 可读、由管理员管理的目录，如 `/opt/morde-search/node_modules/mcp-searxng/dist/cli.js`。在虚拟机安装 Node.js 22+ 和 npm 后，应将本目录的 `package.json`、`package-lock.json`、`apply-mcp-searxng-patch.mjs` 与 `patches/` 目录（含 `page-date.mjs` 和 `github-code-view.mjs`） 放在 `/opt/morde-search`，执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` 和 `node /opt/morde-search/apply-mcp-searxng-patch.mjs`，并检查 Portal 账号对安装目录有读取和遍历权限；不要以 Portal 服务账号写入依赖。Morde patcher 会核对上游包名、版本和源码锚点，版本不匹配时拒绝修改。
 
 本地补丁回归：在本目录运行 `npm run test:morde-patches`，仅使用离线 HTML fixture；它不访问网页或发送文件。
 

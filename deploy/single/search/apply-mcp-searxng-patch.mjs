@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const PATCH_MARKER = "MORDE_PAGE_DATE_METADATA_PATCH_V1";
+export const GITHUB_CODE_VIEW_MARKER = "MORDE_GITHUB_CODE_VIEW_V1";
+const GITHUB_IMPORT = 'import { extractGitHubCodeView } from "../../../patches/github-code-view.mjs";';
 export const HTTPS_REDIRECT_MARKER = "MORDE_HTTPS_REDIRECT_POLICY_V1";
 
 const UPSTREAM_IMPORT = 'import { NodeHtmlMarkdown } from "node-html-markdown";';
@@ -18,6 +20,14 @@ const PATCHED_CONVERSION = [
   '    const markdown = convertText(read.text, type, attempt.url);',
   '    return { kind: "markdown", text: pageDateMetadata ? `${pageDateMetadata}\\n\\n${markdown}` : markdown };',
 ].join("\n");
+const GITHUB_CONVERSION = [
+  '    const githubCodeView = type.kind === "html" ? extractGitHubCodeView(read.text, response.url) : "";',
+  '    if (githubCodeView) {',
+  '        assertSafeOutput(read.text);',
+  '        return { kind: "markdown", text: githubCodeView };',
+  '    }',
+  PATCHED_CONVERSION,
+].join("\n");
 const PATCHED_REDIRECT = [
   "    const next = new URL(location, current);",
   "    assertUrlAllowed(next);",
@@ -26,28 +36,33 @@ const PATCHED_REDIRECT = [
 ].join("\n");
 
 export function patchUrlReader(source) {
-  if (source.includes(PATCH_MARKER)) {
-    if (!source.includes(PATCH_IMPORT) || !source.includes("extractPageDateMetadata(read.text)")) {
-      throw new Error("The existing Morde page-date patch is incomplete; refusing to continue.");
+  if (!source.includes(PATCH_MARKER)) {
+    if (!source.includes(UPSTREAM_IMPORT) || !source.includes(UPSTREAM_CONVERSION) || !source.includes(UPSTREAM_REDIRECT)) {
+      throw new Error("The pinned mcp-searxng URL reader differs from the expected 2.10.0 source; refusing to patch.");
     }
-    if (source.includes(HTTPS_REDIRECT_MARKER)) {
-      if (!source.includes('next.protocol !== "https:"')) {
-        throw new Error("The existing Morde HTTPS redirect patch is incomplete; refusing to continue.");
-      }
-      return source;
-    }
-    if (!source.includes(UPSTREAM_REDIRECT)) {
-      throw new Error("The existing Morde page-date patch cannot be upgraded safely.");
-    }
-    return source.replace(UPSTREAM_REDIRECT, PATCHED_REDIRECT);
+    source = source
+      .replace(UPSTREAM_IMPORT, `${UPSTREAM_IMPORT}\n${PATCH_IMPORT} // ${PATCH_MARKER}`)
+      .replace(UPSTREAM_CONVERSION, PATCHED_CONVERSION);
+  } else if (!source.includes(PATCH_IMPORT) || !source.includes("extractPageDateMetadata(read.text)")) {
+    throw new Error("The existing Morde page-date patch is incomplete; refusing to continue.");
   }
-  if (!source.includes(UPSTREAM_IMPORT) || !source.includes(UPSTREAM_CONVERSION) || !source.includes(UPSTREAM_REDIRECT)) {
-    throw new Error("The pinned mcp-searxng URL reader differs from the expected 2.10.0 source; refusing to patch.");
+
+  if (!source.includes(HTTPS_REDIRECT_MARKER)) {
+    if (!source.includes(UPSTREAM_REDIRECT)) throw new Error("The existing Morde page-date patch cannot be upgraded safely.");
+    source = source.replace(UPSTREAM_REDIRECT, PATCHED_REDIRECT);
+  } else if (!source.includes('next.protocol !== "https:"')) {
+    throw new Error("The existing Morde HTTPS redirect patch is incomplete; refusing to continue.");
   }
-  return source
-    .replace(UPSTREAM_IMPORT, `${UPSTREAM_IMPORT}\n${PATCH_IMPORT} // ${PATCH_MARKER}`)
-    .replace(UPSTREAM_CONVERSION, PATCHED_CONVERSION)
-    .replace(UPSTREAM_REDIRECT, PATCHED_REDIRECT);
+
+  if (!source.includes(GITHUB_CODE_VIEW_MARKER)) {
+    if (!source.includes(PATCHED_CONVERSION)) throw new Error("The Morde code view patch cannot find the installed conversion.");
+    source = source
+      .replace(PATCH_IMPORT, `${GITHUB_IMPORT} // ${GITHUB_CODE_VIEW_MARKER}\n${PATCH_IMPORT}`)
+      .replace(PATCHED_CONVERSION, GITHUB_CONVERSION);
+  } else if (!source.includes(GITHUB_IMPORT) || !source.includes(GITHUB_CONVERSION)) {
+    throw new Error("The existing Morde code view patch is incomplete; refusing to continue.");
+  }
+  return source;
 }
 
 export async function applyPatch(packageDir) {
@@ -56,6 +71,11 @@ export async function applyPatch(packageDir) {
   const helper = await readFile(helperPath, "utf8");
   if (!helper.includes("export function extractPageDateMetadata")) {
     throw new Error("The Morde page-date helper is missing or invalid.");
+  }
+  const githubHelperPath = path.join(path.dirname(helperPath), "github-code-view.mjs");
+  const githubHelper = await readFile(githubHelperPath, "utf8");
+  if (!githubHelper.includes("export function extractGitHubCodeView")) {
+    throw new Error("The Morde GitHub code view helper is missing or invalid.");
   }
   const packagePath = path.join(packageRoot, "package.json");
   const metadata = JSON.parse(await readFile(packagePath, "utf8"));

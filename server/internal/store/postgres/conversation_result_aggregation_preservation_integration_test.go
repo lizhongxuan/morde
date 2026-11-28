@@ -88,7 +88,7 @@ FROM conversation_result_sources s JOIN conversation_messages m ON m.id=s.batch_
 JOIN task_assistant_message_snapshots snapshot ON snapshot.task_id=s.task_id
 WHERE s.task_id=$1 AND s.state='published'`, value.ID).
 		Scan(&newMessageID, &content, &replyContent, &revision, &snapshotID, &snapshotText, &snapshotStatus, &snapshotRevision)
-	expectedReceipt := resultReviewTestReply + "\n\n这份回复尚未通过独立核验。"
+	expectedReceipt := resultReviewTestReply
 	if err != nil || newMessageID == oldMessageID || content != "new revision result" || replyContent != expectedReceipt || revision != 1 ||
 		snapshotID != oldMessageID || snapshotText != "visible older fragment" || snapshotStatus != "interrupted" || snapshotRevision != 0 {
 		t.Fatalf("new result or previous snapshot was lost: new=%s revision=%d reply=%q snapshot=%s snapshot_revision=%d status=%s err=%v",

@@ -1127,6 +1127,7 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .assistant-attach-control:hover, .assistant-page .assistant-voice-button-compact:hover { background: #f5f7fb; color: #0969e6; }
 .assistant-page .assistant-voice-button-compact[aria-pressed="true"] { background: #edf5ff; color: #0969e6; }
 .assistant-page .assistant-attach-control .morde-icon, .assistant-page .assistant-voice-button-compact .morde-icon { width: 16px; height: 16px; }
+.assistant-page .assistant-voice-elapsed { flex: none; color: #375d8a; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .assistant-page .assistant-voice-status-idle { position: absolute; width: 1px !important; height: 1px !important; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 .assistant-page .assistant-selectors { flex: 1 1 220px; min-width: 0; align-items: center; gap: 4px 8px; }
 .assistant-page .assistant-selector, .assistant-page .assistant-target-row label { flex: 0 1 auto; min-width: 0; gap: 4px; color: #8190a5; }

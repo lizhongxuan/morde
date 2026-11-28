@@ -333,25 +333,20 @@ func conversationTaskResultReceipt(reply string, sources []app.ConversationTaskR
 // their existing Task detail and audit stores, not in the assistant message.
 func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.ConversationTaskResultSource,
 	states []app.TaskValidationState, deliveryFacts []conversationResultDeliveryFacts) string {
-	var pending, failed, hasNotes bool
+	var failed, hasNotes bool
 	for index := range sources {
 		state := app.TaskValidationPending
 		if index < len(states) && app.ValidTaskValidationState(states[index]) {
 			state = states[index]
 		}
-		pending = pending || state == app.TaskValidationPending
 		failed = failed || state == app.TaskValidationFail
 		hasNotes = hasNotes || state == app.TaskValidationPassNotes
 	}
 
 	var notices []string
 	switch {
-	case failed && pending:
-		notices = append(notices, "有结果未通过核验，也有结果尚未核对。")
 	case failed:
 		notices = append(notices, "有结果未通过核验，请查看任务详情。")
-	case pending:
-		notices = append(notices, "这份回复尚未通过独立核验。")
 	case hasNotes:
 		notices = append(notices, "结果已核验，有注意事项，请查看任务详情。")
 	}
@@ -405,10 +400,10 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 	}
 
 	summary := strings.TrimSpace(reply)
-	if len(notices) == 0 {
-		return summary
+	suffix := ""
+	if len(notices) != 0 {
+		suffix = "\n\n" + strings.Join(notices, " ")
 	}
-	suffix := "\n\n" + strings.Join(notices, " ")
 	available := app.MaxConversationRouteReplyRunes - utf8.RuneCountInString(suffix)
 	runes := []rune(summary)
 	if len(runes) > available {
