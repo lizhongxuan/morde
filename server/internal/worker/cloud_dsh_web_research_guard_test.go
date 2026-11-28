@@ -71,6 +71,19 @@ func TestCloudDSHWebResearchToolDenialBoundsPersistedCalls(t *testing.T) {
 		}
 	})
 
+	t.Run("permits a known direct read independently of failed discovery", func(t *testing.T) {
+		history := newCloudDSHCheckpointHistory("session_1")
+		history.calls["search_failed"] = webResearchSearchCheckpoint(1, "find the repository")
+		history.calls["search_failed"].status = app.AgentToolFailed
+		history.calls["search_failed"].resultSeen = true
+		args := `{"url":"https://example.com/repo/blob/release/README.md"}`
+		history.calls["direct_read"] = webResearchReadCheckpoint(2, args)
+		if denial := cloudDSHWebResearchToolDenial(history, "direct_read", cloudDSHWebResearchReadToolName,
+			[]byte(args), false); denial != "" {
+			t.Fatalf("known public file read was denied after a failed search: %s", denial)
+		}
+	})
+
 	t.Run("limits read windows per URL", func(t *testing.T) {
 		history := newCloudDSHCheckpointHistory("session_1")
 		history.calls["read_1"] = webResearchReadCheckpoint(1, `{"url":"https://news.example.test/a","max_chars":1200}`)

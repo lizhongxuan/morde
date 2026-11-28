@@ -85,8 +85,7 @@ VALUES ('p1234567',NULL,'synthetic','http://127.0.0.1','test',decode(repeat('01'
 		t.Fatal("owner's Task result was not queued for review")
 	}
 	aggregation.runNextReview(t)
-	receiptContent := fmt.Sprintf("结果摘要（主助手整理，不代表独立验收）：\n%s\n\nTask 执行状态：completed\n服务端验收状态（当前修订）：\n- %s r%d：pending",
-		resultReviewTestReply, ownerTask.Task.ID, completed.TaskRevision)
+	receiptContent := resultReviewTestReply + "\n\n这份回复尚未通过独立核验。"
 	memberTask := append(member.ID, "project-conversation-member-message", "from member")
 	for _, actorID := range []string{owner.ID, member.ID} {
 		page, err := service.ListTasks(ctx, principal(actorID), projectValue.ID, created.ID, app.PageRequest{Limit: 20})

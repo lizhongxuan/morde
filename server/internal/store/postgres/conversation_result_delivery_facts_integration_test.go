@@ -203,8 +203,8 @@ func TestConversationResultDeliveryFactsSeparateApprovalFromExactOperation(t *te
 	insertConversationResultTestApproval(t, f, approvedWithoutReceipt.ID, approvedWithoutReceipt.TaskRevision,
 		"approved", "call-approved-without-receipt", "fs.write")
 	noReceipt := conversationResultTestReceipt(approvedWithoutReceipt, conversationResultTestFacts(t, f, approvedWithoutReceipt))
-	if !strings.Contains(noReceipt, "审批#1 fs.write：批准；操作回执：无执行回执；批准不代表执行成功") ||
-		strings.Contains(noReceipt, "成功回执（精确绑定）") {
+	if !strings.Contains(noReceipt, "有已批准的操作缺少执行回执") ||
+		strings.Contains(noReceipt, "已确认执行成功") {
 		t.Fatalf("approval without an operation receipt was presented as execution success: %q", noReceipt)
 	}
 
@@ -218,10 +218,10 @@ func TestConversationResultDeliveryFactsSeparateApprovalFromExactOperation(t *te
 				status, "call-"+status, "fs.write")
 			insertConversationResultTestOperation(t, f, value.ID, "succeeded", value.TaskRevision,
 				approval.callID, approval.tool, &approval)
-			receipt := conversationResultTestReceipt(value, conversationResultTestFacts(t, f, value))
-			if !strings.Contains(receipt, "审批#1 fs.write："+map[string]string{"rejected": "拒绝", "expired": "过期"}[status]) ||
-				strings.Contains(receipt, "成功回执（精确绑定）") ||
-				!strings.Contains(receipt, "未知（审批未批准却存在成功回执）") {
+			facts := conversationResultTestFacts(t, f, value)
+			receipt := conversationResultTestReceipt(value, facts)
+			if len(facts.approvals) != 1 || facts.approvals[0].operation != resultOperationApprovalUnknown ||
+				!strings.Contains(receipt, "有操作的结果尚未确认") || strings.Contains(receipt, "已确认执行成功") {
 				t.Fatalf("%s approval was treated as execution success: %q", status, receipt)
 			}
 		})
@@ -237,13 +237,15 @@ func TestConversationResultDeliveryFactsSeparateApprovalFromExactOperation(t *te
 				"approved", "call-"+operationStatus, "fs.write")
 			insertConversationResultTestOperation(t, f, value.ID, operationStatus, value.TaskRevision,
 				approval.callID, approval.tool, &approval)
-			receipt := conversationResultTestReceipt(value, conversationResultTestFacts(t, f, value))
+			facts := conversationResultTestFacts(t, f, value)
+			receipt := conversationResultTestReceipt(value, facts)
 			want := map[string]string{
-				"prepared":   "待处理（未执行完成）",
-				"dispatched": "已派发，结果待确认",
-				"unknown":    "未知，待对账",
+				"prepared":   resultOperationPending,
+				"dispatched": resultOperationDispatched,
+				"unknown":    resultOperationUnknown,
 			}[operationStatus]
-			if !strings.Contains(receipt, want) || strings.Contains(receipt, "成功回执（精确绑定）") {
+			if len(facts.approvals) != 1 || facts.approvals[0].operation != want ||
+				!strings.Contains(receipt, "有操作的结果尚未确认") || strings.Contains(receipt, "已确认执行成功") {
 				t.Fatalf("%s operation was not kept unresolved: %q", operationStatus, receipt)
 			}
 		})
@@ -258,7 +260,7 @@ func TestConversationResultDeliveryFactsSeparateApprovalFromExactOperation(t *te
 	insertConversationResultTestOperation(t, f, exact.ID, "succeeded", exact.TaskRevision,
 		exactApproval.callID, exactApproval.tool, &exactApproval)
 	exactReceipt := conversationResultTestReceipt(exact, conversationResultTestFacts(t, f, exact))
-	if !strings.Contains(exactReceipt, "审批#1 fs.write：批准；操作回执：成功回执（精确绑定）") {
+	if !strings.Contains(exactReceipt, "有已批准的操作已确认执行成功") {
 		t.Fatalf("exactly bound successful operation was not identified: %q", exactReceipt)
 	}
 }
@@ -279,8 +281,8 @@ func TestConversationResultDeliveryFactsKeepCrossLedgerConflictUnknown(t *testin
 	receipt := conversationResultTestReceipt(value, facts)
 	if len(facts.approvals) != 1 ||
 		facts.approvals[0].operation != "未知（回执绑定不精确或存在冲突）" ||
-		!strings.Contains(receipt, "未知（回执绑定不精确或存在冲突）") ||
-		strings.Contains(receipt, "成功回执（精确绑定）") {
+		!strings.Contains(receipt, "有操作的结果尚未确认") ||
+		strings.Contains(receipt, "已确认执行成功") {
 		t.Fatalf("conflicting cross-ledger receipts were not kept unknown: facts=%+v receipt=%q", facts, receipt)
 	}
 }
@@ -313,8 +315,9 @@ func TestConversationResultDeliveryFactsCaptureAuxiliaryLedgers(t *testing.T) {
 				pending, unknown, nonSuccess, unversioned)
 		}
 		receipt := conversationResultTestReceipt(value, facts)
-		if pending+unknown+nonSuccess > 0 && !strings.Contains(receipt, "其他操作账本：") {
-			t.Fatalf("%s result receipt omitted operation ledger facts: %q", name, receipt)
+		if (pending+unknown > 0 && !strings.Contains(receipt, "有操作的结果尚未确认")) ||
+			(nonSuccess > 0 && !strings.Contains(receipt, "有操作未成功")) {
+			t.Fatalf("%s result receipt omitted operation warnings: %q", name, receipt)
 		}
 	}
 
@@ -442,7 +445,7 @@ func TestConversationResultDeliveryFactsAcceptExactHostAndWorkspaceReceipts(t *t
 				"approved", "call-exact-"+strings.ReplaceAll(strings.ToLower(ledger.name), " ", "-"), "fs.write")
 			ledger.insert(t, f, value.ID, value.TaskRevision, approval)
 			receipt := conversationResultTestReceipt(value, conversationResultTestFacts(t, f, value))
-			if !strings.Contains(receipt, "审批#1 fs.write：批准；操作回执：成功回执（精确绑定）") {
+			if !strings.Contains(receipt, "有已批准的操作已确认执行成功") {
 				t.Fatalf("exact %s success was not identified: %q", ledger.name, receipt)
 			}
 		})
@@ -461,8 +464,8 @@ func TestConversationResultDeliveryFactsRejectWrongRevisionAndBinding(t *testing
 	insertConversationResultTestOperation(t, f, wrongBinding.ID, "succeeded", wrongBinding.TaskRevision+1,
 		"call-other", "fs.delete", &approval)
 	wrongReceipt := conversationResultTestReceipt(wrongBinding, conversationResultTestFacts(t, f, wrongBinding))
-	if !strings.Contains(wrongReceipt, "未知（回执绑定不精确或存在冲突）") ||
-		strings.Contains(wrongReceipt, "成功回执（精确绑定）") {
+	if !strings.Contains(wrongReceipt, "有操作的结果尚未确认") ||
+		strings.Contains(wrongReceipt, "已确认执行成功") {
 		t.Fatalf("wrongly bound operation was treated as current success: %q", wrongReceipt)
 	}
 
@@ -477,8 +480,8 @@ func TestConversationResultDeliveryFactsRejectWrongRevisionAndBinding(t *testing
 		oldApproval.callID, oldApproval.tool, &oldApproval)
 	oldFacts := conversationResultTestFacts(t, f, oldRevision)
 	oldReceipt := conversationResultTestReceipt(oldRevision, oldFacts)
-	if len(oldFacts.approvals) != 0 || strings.Contains(oldReceipt, "成功回执（精确绑定）") ||
-		!strings.Contains(oldReceipt, "其他操作账本：0 条待处理、1 条未知待对账") {
+	if len(oldFacts.approvals) != 0 || strings.Contains(oldReceipt, "已确认执行成功") ||
+		!strings.Contains(oldReceipt, "有操作的结果尚未确认") {
 		t.Fatalf("old-revision approval was used as current evidence: facts=%+v receipt=%q", oldFacts, oldReceipt)
 	}
 
@@ -487,9 +490,9 @@ func TestConversationResultDeliveryFactsRejectWrongRevisionAndBinding(t *testing
 		t.Fatal("generic-unknown Task result was not queued")
 	}
 	insertConversationResultTestOperation(t, f, unknown.ID, "unknown", -1, "", "", nil)
-	unknownReceipt := conversationResultTestReceipt(unknown, conversationResultTestFacts(t, f, unknown))
-	if !strings.Contains(unknownReceipt, "其他操作账本：0 条待处理、1 条未知待对账") ||
-		!strings.Contains(unknownReceipt, "修订归属不明") {
+	unknownFacts := conversationResultTestFacts(t, f, unknown)
+	unknownReceipt := conversationResultTestReceipt(unknown, unknownFacts)
+	if !strings.Contains(unknownReceipt, "有操作的结果尚未确认") || unknownFacts.unversionedOperations != 1 {
 		t.Fatalf("unbound generic unknown operation was not reported: %q", unknownReceipt)
 	}
 }
@@ -511,7 +514,7 @@ VALUES ($1,$2,$3,'artifact',$4,'text/plain')`, mustID(t, domain.NewArtifactID), 
 		t.Fatalf("insert legacy Task artifact reference: %v", err)
 	}
 	receipt := conversationResultTestReceipt(value, conversationResultTestFacts(t, f, value))
-	if !strings.Contains(receipt, "产物请在 Task 详情打开；授权下载接口会重新校验权限和内容可用性") || strings.Contains(receipt, path) {
+	if !strings.Contains(receipt, "可在任务详情查看成果") || strings.Contains(receipt, path) {
 		t.Fatalf("artifact receipt leaked a path or overstated current readability: %q", receipt)
 	}
 }
@@ -534,8 +537,9 @@ FROM conversation_result_batches batch JOIN conversation_messages message ON mes
 WHERE batch.owner_id=$1 AND batch.state='published' AND message.role='assistant'`, f.ownerID).Scan(&messageID, &receipt); err != nil {
 		t.Fatalf("read published result receipt %s: %v", messageID, err)
 	}
-	if !strings.Contains(receipt, "审批#1 fs.write：批准；操作回执：成功回执（精确绑定）") {
-		t.Fatalf("published receipt omitted authoritative approval and operation facts: %q", receipt)
+	if !strings.Contains(receipt, "有已批准的操作已确认执行成功") ||
+		strings.Contains(receipt, "fs.write") || strings.Contains(receipt, value.ID) {
+		t.Fatalf("published receipt omitted confirmation or leaked internal bookkeeping: %q", receipt)
 	}
 }
 
@@ -543,13 +547,13 @@ func TestConversationResultReceiptBoundsDeliveryFactFooter(t *testing.T) {
 	facts := conversationResultDeliveryFacts{approvals: make([]conversationResultApprovalFact, 100)}
 	for index := range facts.approvals {
 		facts.approvals[index] = conversationResultApprovalFact{
-			toolName: strings.Repeat("long-tool-name-", 8), decision: "批准", operation: "未知，待对账",
+			toolName: strings.Repeat("long-tool-name-", 8), decision: "批准", operation: resultOperationUnknown,
 		}
 	}
 	receipt := conversationTaskResultReceiptWithDeliveryFacts(strings.Repeat("摘要", app.MaxConversationRouteReplyRunes),
 		[]app.ConversationTaskResultSource{{TaskID: "task1234", TaskRevision: 3}},
 		[]app.TaskValidationState{app.TaskValidationPending}, []conversationResultDeliveryFacts{facts})
-	if utf8.RuneCountInString(receipt) > app.MaxConversationRouteReplyRunes || !strings.Contains(receipt, "部分验证或操作事实未展开") {
+	if utf8.RuneCountInString(receipt) > app.MaxConversationRouteReplyRunes || !strings.Contains(receipt, "有操作的结果尚未确认") {
 		t.Fatalf("delivery facts exceeded the durable reply limit or hid truncation: runes=%d receipt=%q",
 			utf8.RuneCountInString(receipt), receipt)
 	}

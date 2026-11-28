@@ -59,6 +59,9 @@ type AssistantTaskStatusInput = {
   current_revision?: number | null;
   desired_revision?: number | null;
   result_message_published?: boolean;
+  result_message_pending?: boolean;
+  result_review?: TaskSummary['result_review'];
+  validation?: TaskSummary['validation'];
   waiting_reason?: string | null;
   initiator_id?: string;
   pending_request?: Task['pending_request'] | null;
@@ -1429,6 +1432,21 @@ function taskActivityIsExecuting(status: string): boolean {
   return status === 'running' || status === 'cancelling';
 }
 
+function completedTaskPresentation(task: AssistantTaskStatusInput): { label: string; status: string } {
+  if (task.result_review?.state === 'failed') return { label: '结果整理未完成', status: 'waiting_user' };
+  if (task.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision) {
+    return { label: '结果待核对', status: 'waiting_user' };
+  }
+  if (task.validation?.state === 'FAIL') return { label: '核验未通过', status: 'failed' };
+  if (task.result_message_pending || task.result_review?.state === 'pending' || task.result_review?.state === 'processing') {
+    return { label: '正在整理结果', status: 'queued' };
+  }
+  if (task.validation?.state === 'PASS' || task.validation?.state === 'PASS+NOTES') {
+    return { label: task.validation.state === 'PASS' ? '已完成' : '已核验，有注意事项', status: 'completed' };
+  }
+  return { label: '结果待核对', status: 'waiting_user' };
+}
+
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
   const attention = taskAttentionPresentation(task, actorID);
   if (attention) return attention.label;
@@ -1439,7 +1457,7 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
     case 'pausing': return '正在暂停';
     case 'paused': return '已暂停';
     case 'cancelling': return '正在停止';
-    case 'completed': return '已完成';
+    case 'completed': return completedTaskPresentation(task).label;
     case 'failed': return '失败';
     case 'cancelled': return '已取消';
     default: return '状态待确认';
@@ -1482,6 +1500,7 @@ function taskActivitySnippet(value: string, maximumCharacters: number): string |
 
 function taskActivityStepTitle(step: TaskStep): string {
   const title = stepTitle(step);
+  if (title === 'Complete cloud task') return '执行已结束';
   if (title === 'Review cloud task recovery') return '核对任务恢复状态';
   if (title === 'Review connector result') return '核对连接器结果';
   if (/^the model request could not be verified\b/iu.test(title)) return '模型请求未能确认';
@@ -4238,6 +4257,7 @@ export function Assistant() {
     const isRunning = taskActivityIsExecuting(task.status);
     const title = taskActivityTitle(task.objective);
     const taskStatus = taskStatusText(task, user?.id);
+    const badgeStatus = task.status === 'completed' ? completedTaskPresentation(task).status : task.status;
     const retryableModelRecovery = Boolean(user?.id && taskModelRecoveryRetryIsAvailable(task) &&
       taskAttentionPresentation(task, user.id)?.action === 'retry');
     const retryingModelRecovery = modelRecoveryRetryingTaskIDs.has(task.id);
@@ -4255,7 +4275,7 @@ export function Assistant() {
     return <section className="task-activity" data-task-id={task.id} aria-label={`任务详情：${title}`}>
       <header className="task-activity-heading">
         <div><strong>{title}</strong><small>更新于 {formatDate(task.updated_at)}</small></div>
-        <span className={`task-activity-status task-dynamics-status ${taskStatusClass(task.status)} ${isRunning ? 'is-running' : 'is-stopped'}`}>
+        <span className={`task-activity-status task-dynamics-status ${taskStatusClass(badgeStatus)} ${isRunning ? 'is-running' : 'is-stopped'}`}>
           {taskStatus}
         </span>
       </header>

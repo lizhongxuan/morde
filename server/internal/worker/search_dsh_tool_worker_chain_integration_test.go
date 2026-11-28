@@ -255,9 +255,43 @@ func TestDSHSearchReadThroughBrokerPersistsSourceDateAndWorkChain(t *testing.T) 
 	}
 }
 
+func TestDSHKnownSourceReadAfterFailedSearchThroughBroker(t *testing.T) {
+	const objective = "If discovery fails, read the given original source directly: " + searchDSHNewsURL
+	adapter := &searchDSHNewsAdapter{failSearch: true}
+	var model *searchDSHNewsModel
+	run := runSearchDSHWorkerTask(t, objective, "morde-failed-search-known-source",
+		"morde-failed-search-known-source-worker", adapter, nil, nil, func(taskID string) CloudDSHModels {
+			model = &searchDSHNewsModel{taskID: taskID, expectSearchFailure: true}
+			return model
+		})
+	if run.details.Task.Status != task.StatusCompleted || run.details.Task.Result != searchDSHNewsAnswer {
+		t.Fatalf("direct read did not produce a source-backed answer: status=%q reason=%q result=%q calls=%v",
+			run.details.Task.Status, run.details.Task.WaitingReason, run.details.Task.Result, adapter.callNames())
+	}
+	if calls := adapter.callNames(); len(calls) != 2 || calls[0] != "searxng_web_search" || calls[1] != "web_url_read" {
+		t.Fatalf("want one failed search and one direct source read, got %v", calls)
+	}
+	if calls, sawFailure, sawPage := model.observation(); calls != 3 || !sawFailure || !sawPage {
+		t.Fatalf("tool results not observed by model: calls=%d failure=%t page=%t", calls, sawFailure, sawPage)
+	}
+	search, err := run.store.GetMCPConnectorOperation(context.Background(), run.ownerID, run.taskID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(searchDSHNewsSearchCallID))
+	if err != nil || search.Status != task.OperationFailed {
+		t.Fatalf("confirmed search failure not persisted: status=%q err=%v", search.Status, err)
+	}
+	read, err := run.store.GetMCPConnectorOperation(context.Background(), run.ownerID, run.taskID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(searchDSHNewsReadCallID))
+	if err != nil || read.Status != task.OperationSucceeded {
+		t.Fatalf("direct read success not persisted: status=%q err=%v", read.Status, err)
+	}
+}
+
+const searchDSHConfirmedSearchFailure = "Synthetic search provider is temporarily unavailable."
+
 type searchDSHNewsAdapter struct {
-	mu    sync.Mutex
-	calls []string
+	mu         sync.Mutex
+	calls      []string
+	failSearch bool
 }
 
 func (*searchDSHNewsAdapter) ListTools(context.Context, string, http.Header) ([]app.MCPConnectorToolDefinition, error) {
@@ -281,6 +315,9 @@ func (adapter *searchDSHNewsAdapter) CallTool(_ context.Context, endpoint string
 		if json.Unmarshal(arguments, &request) != nil || request.Query != "synthetic recent AI research news" || request.TimeRange != "week" {
 			return app.MCPConnectorToolResult{}, fmt.Errorf("unexpected synthetic search request: %s", arguments)
 		}
+		if adapter.failSearch {
+			return app.MCPConnectorToolResult{IsError: true, Text: []string{searchDSHConfirmedSearchFailure}}, nil
+		}
 		return app.MCPConnectorToolResult{Text: []string{searchDSHNewsSearchResult}}, nil
 	case "web_url_read":
 		var request struct {
@@ -302,11 +339,12 @@ func (adapter *searchDSHNewsAdapter) callNames() []string {
 }
 
 type searchDSHNewsModel struct {
-	mu           sync.Mutex
-	taskID       string
-	calls        int
-	searchSeen   bool
-	pageDateSeen bool
+	mu                  sync.Mutex
+	taskID              string
+	calls               int
+	searchSeen          bool
+	pageDateSeen        bool
+	expectSearchFailure bool
 }
 
 func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -350,9 +388,15 @@ func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall)
 	case 2:
 		for _, message := range request.Messages {
 			for _, content := range message.Content {
-				if message.Role == "tool" && message.ToolCallID == searchDSHNewsSearchCallID &&
-					strings.Contains(content.Text, searchDSHNewsURL) && strings.Contains(content.Text, "2026-11-07") {
-					model.searchSeen = true
+				if message.Role != "tool" || message.ToolCallID != searchDSHNewsSearchCallID {
+					continue
+				}
+				if model.expectSearchFailure {
+					model.searchSeen = model.searchSeen || (strings.Contains(content.Text, "upstream_tool_error") &&
+						!strings.Contains(content.Text, searchDSHConfirmedSearchFailure))
+				} else {
+					model.searchSeen = model.searchSeen ||
+						(strings.Contains(content.Text, searchDSHNewsURL) && strings.Contains(content.Text, "2026-11-07"))
 				}
 			}
 		}

@@ -38,25 +38,22 @@ func TestConversationResultValidationFactsBindRequirementsAndChecksWithoutOverst
 				CoveragePaths: []string{"server"}, Selectors: []string{"TestFocused"}},
 		}, PlanStepsWithoutChecks: []string{"unresolved-step"}}
 	facts := conversationResultDeliveryFacts{validationPlan: plan, validationReplay: replay}
-	lines := conversationResultValidationFactLines(app.ConversationTaskResultSource{TaskID: "q1234567", TaskRevision: 4}, facts)
-	receipt := strings.Join(lines, "\n")
-	for _, want := range []string{
-		"q1234567 r4 修复验证 Plan r7：H07 pending",
-		"要求集完整性 待验证",
-		"已列检查不能代表所有用户/项目要求均已覆盖",
-		"命令退出码 0；实际覆盖范围 待验证",
-		"要求 req-test → Workspace r12:AGENTS.md（来源已核验）",
-		"执行记录 op1234567（步骤序号 9）",
-		"风险选择（非用户/项目明确要求）",
-		"无可绑定的执行回执",
-		"未绑定检查的计划步骤：unresolved-step",
-	} {
-		if !strings.Contains(receipt, want) {
-			t.Errorf("validation receipt omits %q: %q", want, receipt)
+	sources := []app.ConversationTaskResultSource{{TaskID: "q1234567", TaskRevision: 4}}
+	receipt := conversationTaskResultReceiptWithDeliveryFacts("已运行针对性检查。", sources,
+		[]app.TaskValidationState{app.TaskValidationPending}, []conversationResultDeliveryFacts{facts})
+	if !strings.Contains(receipt, "检查是否覆盖全部要求尚未核实") {
+		t.Fatalf("partial check must not be overstated as complete: %q", receipt)
+	}
+	for _, internal := range []string{"q1234567", "op1234567", "req-test", "AGENTS.md", "H07", "pending"} {
+		if strings.Contains(receipt, internal) {
+			t.Errorf("summary exposed internal verification detail %q: %q", internal, receipt)
 		}
 	}
-	if strings.Contains(receipt, "全量验证通过") || strings.Contains(receipt, "实际覆盖范围 已验证") {
-		t.Fatalf("partial check evidence was overstated as complete: %q", receipt)
+	replay.State = app.TaskValidationReplayFail
+	failure := conversationTaskResultReceiptWithDeliveryFacts("已运行针对性检查。", sources,
+		[]app.TaskValidationState{app.TaskValidationPending}, []conversationResultDeliveryFacts{facts})
+	if !strings.Contains(failure, "有检查未通过") {
+		t.Fatalf("known check failure was hidden: %q", failure)
 	}
 }
 
@@ -114,14 +111,11 @@ WHERE batch.owner_id=$1 AND batch.state='published' AND source.task_id=$2 AND me
 		fixture.ownerID, value.ID).Scan(&receipt); err != nil {
 		t.Fatalf("read published fix result receipt: %v", err)
 	}
-	for _, want := range []string{
-		value.ID + " r0 修复验证 Plan r1：H07 pending",
-		"检查 focused-check（test/风险选择（非用户/项目明确要求），targeted）：无可绑定的执行回执",
-		"范围：路径 server；选择器 TestFocused",
-		"该计划没有可信的要求集完整性证明",
-	} {
-		if !strings.Contains(receipt, want) {
-			t.Errorf("published result receipt omits %q: %q", want, receipt)
-		}
+	if !strings.Contains(receipt, "检查是否覆盖全部要求尚未核实") {
+		t.Fatalf("the published reply omitted the unverified plan scope: %q", receipt)
+	}
+	if strings.Contains(receipt, value.ID) || strings.Contains(receipt, "focused-check") ||
+		strings.Contains(receipt, "TestFocused") {
+		t.Fatalf("the published reply exposed internal plan details: %q", receipt)
 	}
 }

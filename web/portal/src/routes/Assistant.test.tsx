@@ -3985,7 +3985,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     const firstPanel = await findTaskActivity(firstTask.id);
-    expect(firstPanel).toHaveTextContent('已完成');
+    expect(firstPanel.querySelector('.task-activity-status')).toHaveTextContent('结果整理未完成');
     expect(within(firstPanel).getByRole('region', { name: '结果整理' }))
       .toHaveTextContent('结果整理失败；原始任务结果仍保留，尚未发布最终回复。');
     expect(within(firstPanel).queryByRole('button', { name: '重试结果整理' })).not.toBeInTheDocument();
@@ -5520,7 +5520,7 @@ describe('Assistant durable tasks', () => {
     await user.click(within(panel).getByRole('button', { name: /更多任务/ }));
     await waitFor(() => expect(panel.querySelectorAll('.task-activity-card')).toHaveLength(12));
     expect(within(panel).queryByRole('button', { name: /更多任务/ })).not.toBeInTheDocument();
-    const labels = { waiting_user: '已中断', completed: '已完成', running: '执行中', paused: '已暂停',
+    const labels = { waiting_user: '已中断', completed: '结果待核对', running: '执行中', paused: '已暂停',
       failed: '失败', cancelling: '正在停止', queued: '排队中' } as const;
     for (const item of items) {
       const row = panel.querySelector<HTMLElement>(`.task-activity-card[data-task-id="${item.id}"]`);
@@ -5529,10 +5529,41 @@ describe('Assistant durable tasks', () => {
     }
   });
 
+  it.each([
+    ['pending', '结果待核对', 'status-waiting_user'],
+    ['FAIL', '核验未通过', 'status-failed'],
+    ['PASS', '已完成', 'status-completed'],
+    ['PASS+NOTES', '已核验，有注意事项', 'status-completed'],
+  ] as const)('renders completion from validation %s independently of result prose', async (state, label, status) => {
+    const finished: Task = { ...task, status: 'completed', validation: { state },
+      result: '只打开了仓库首页。' };
+    const reviewed: ConversationMessage = { ...reply, content: '只打开了仓库首页，代码没能读到。', task_id: task.id };
+    mockCommon({ conversations: [conversation], messages: [message, reviewed], tasks: [finished] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    const detail = await findTaskActivity(task.id);
+    const badge = detail.querySelector('.task-activity-status');
+    expect(badge).toHaveTextContent(label);
+    expect(badge).toHaveClass(status);
+    expect(await screen.findByText(reviewed.content)).toBeInTheDocument();
+  });
+
+  it('does not display a verified completion for an older task revision', async () => {
+    const finished: Task = { ...task, status: 'completed', current_revision: 1, desired_revision: 2,
+      validation: { state: 'PASS' } };
+    mockCommon({ conversations: [conversation], messages: [message], tasks: [finished] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    const detail = await findTaskActivity(task.id);
+    expect(detail.querySelector('.task-activity-status')).toHaveTextContent('结果待核对');
+  });
+
   it('shows each server Task state distinctly in the task list', async () => {
     const labels = {
       queued: '排队中', running: '执行中', waiting_user: '已中断', pausing: '正在暂停', paused: '已暂停',
-      cancelling: '正在停止', completed: '已完成', failed: '失败', cancelled: '已取消',
+      cancelling: '正在停止', completed: '结果待核对', failed: '失败', cancelled: '已取消',
     } as const;
     const items = Object.entries(labels).map(([status], index) => ({ ...task,
       id: `q${String(index + 1).padStart(7, '0')}`, objective: `状态 ${status}`, status: status as Task['status'],

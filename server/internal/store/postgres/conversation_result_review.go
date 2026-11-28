@@ -328,68 +328,93 @@ func conversationTaskResultReceipt(reply string, sources []app.ConversationTaskR
 	return conversationTaskResultReceiptWithDeliveryFacts(reply, sources, states, nil)
 }
 
+// Chat gets the reviewed answer and short notices from authoritative facts.
+// The source mapping, precise revisions and operation/check records remain in
+// their existing Task detail and audit stores, not in the assistant message.
 func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.ConversationTaskResultSource,
 	states []app.TaskValidationState, deliveryFacts []conversationResultDeliveryFacts) string {
-	const header = "结果摘要（主助手整理，不代表独立验收）：\n"
-	var footer strings.Builder
-	footer.WriteString("\n\nTask 执行状态：completed\n服务端验收状态（当前修订）：")
-	for index, source := range sources {
+	var pending, failed, hasNotes bool
+	for index := range sources {
 		state := app.TaskValidationPending
 		if index < len(states) && app.ValidTaskValidationState(states[index]) {
 			state = states[index]
 		}
-		fmt.Fprintf(&footer, "\n- %s r%d：%s", source.TaskID, source.TaskRevision, state)
-		if state == app.TaskValidationFail {
-			footer.WriteString("（验证未通过，请核对失败原因后再继续）")
-		}
+		pending = pending || state == app.TaskValidationPending
+		failed = failed || state == app.TaskValidationFail
+		hasNotes = hasNotes || state == app.TaskValidationPassNotes
 	}
-	var deliveryLines []string
-	for index, source := range sources {
-		if index >= len(deliveryFacts) {
-			break
-		}
-		deliveryLines = append(deliveryLines, conversationResultDeliveryFactLines(source, deliveryFacts[index])...)
+
+	var notices []string
+	switch {
+	case failed && pending:
+		notices = append(notices, "有结果未通过核验，也有结果尚未核对。")
+	case failed:
+		notices = append(notices, "有结果未通过核验，请查看任务详情。")
+	case pending:
+		notices = append(notices, "这份回复尚未通过独立核验。")
+	case hasNotes:
+		notices = append(notices, "结果已核验，有注意事项，请查看任务详情。")
 	}
-	remaining := app.MaxConversationRouteReplyRunes - utf8.RuneCountInString(header+footer.String())
-	if len(deliveryLines) > 0 && remaining > 0 {
-		const omittedFactsLine = "部分验证或操作事实未展开，请在 Task 详情核对"
-		noteRunes := utf8.RuneCountInString("\n- " + omittedFactsLine)
-		budget := remaining
-		if noteRunes <= budget {
-			budget -= noteRunes
-		}
-		omitted := false
-		for _, line := range deliveryLines {
-			lineRunes := utf8.RuneCountInString("\n- " + line)
-			if lineRunes > budget {
-				omitted = true
-				continue
+
+	var unresolved, unsuccessful, approvedWithoutReceipt, approvedSuccess, deniedApproval, artifacts, coverageGap, checksFailed bool
+	for _, facts := range deliveryFacts {
+		unresolved = unresolved || facts.pendingOperations > 0 || facts.unknownOperations > 0
+		unsuccessful = unsuccessful || facts.nonSuccessOperations > 0
+		artifacts = artifacts || facts.hasArtifacts
+		replay := facts.validationReplay
+		coverageGap = coverageGap || (facts.validationPlan != nil && (replay == nil ||
+			replay.State == app.TaskValidationReplayPending || !replay.RequirementSetVerified || !replay.FinalWorkspaceSnapshotVerified))
+		checksFailed = checksFailed || (replay != nil && replay.State == app.TaskValidationReplayFail)
+		for _, approval := range facts.approvals {
+			deniedApproval = deniedApproval || approval.decision == "拒绝" || approval.decision == "过期"
+			switch approval.operation {
+			case resultOperationApprovedMissing:
+				approvedWithoutReceipt = true
+			case resultOperationExactSuccess:
+				approvedSuccess = true
+			case resultOperationPending, resultOperationDispatched, resultOperationUnknown, resultOperationBindingUnknown, resultOperationApprovalUnknown:
+				unresolved = true
+			case "失败回执", "已取消", "冲突", "配额拒绝", "已取代":
+				unsuccessful = true
 			}
-			footer.WriteString("\n- ")
-			footer.WriteString(line)
-			budget -= lineRunes
-		}
-		if omitted && noteRunes <= remaining {
-			footer.WriteString("\n- ")
-			footer.WriteString(omittedFactsLine)
 		}
 	}
-	suffix := footer.String()
-	available := app.MaxConversationRouteReplyRunes - utf8.RuneCountInString(header+suffix)
-	if available < 1 {
-		return strings.TrimSpace(suffix)
+	if checksFailed {
+		notices = append(notices, "有检查未通过，可在任务详情查看。")
 	}
+	if coverageGap {
+		notices = append(notices, "检查是否覆盖全部要求尚未核实。")
+	}
+	if deniedApproval {
+		notices = append(notices, "有操作未获批准。")
+	}
+	if approvedWithoutReceipt {
+		notices = append(notices, "有已批准的操作缺少执行回执，不能确认执行成功。")
+	}
+	if unresolved {
+		notices = append(notices, "有操作的结果尚未确认，不要视为已经生效。")
+	}
+	if unsuccessful {
+		notices = append(notices, "有操作未成功，详情可在任务记录中查看。")
+	}
+	if approvedSuccess && !unresolved && !unsuccessful && !approvedWithoutReceipt {
+		notices = append(notices, "有已批准的操作已确认执行成功。")
+	}
+	if artifacts {
+		notices = append(notices, "可在任务详情查看成果。")
+	}
+
 	summary := strings.TrimSpace(reply)
+	if len(notices) == 0 {
+		return summary
+	}
+	suffix := "\n\n" + strings.Join(notices, " ")
+	available := app.MaxConversationRouteReplyRunes - utf8.RuneCountInString(suffix)
 	runes := []rune(summary)
 	if len(runes) > available {
-		if available > 1 {
-			runes = append(runes[:available-1], '…')
-		} else {
-			runes = runes[:available]
-		}
-		summary = string(runes)
+		summary = string(runes[:available-1]) + "…"
 	}
-	return header + summary + suffix
+	return summary + suffix
 }
 
 func publishConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, reply string) error {

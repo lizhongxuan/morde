@@ -123,7 +123,7 @@ WHERE task_id=$1 AND source_kind='late_validation'`, current.Task.ID).Scan(&outb
 			t.Fatalf("first result validation state=%q err=%v; want persisted FAIL", validationState, err)
 		}
 		receipt := publishTaskResultReview(t, f.store, current.Task.ID)
-		if !bytes.Contains([]byte(receipt), []byte("FAIL")) || !bytes.Contains([]byte(receipt), []byte("验证未通过")) {
+		if bytes.Contains([]byte(receipt), []byte("FAIL")) || !bytes.Contains([]byte(receipt), []byte("未通过核验")) {
 			t.Fatalf("first result receipt did not include the persisted FAIL state: %q", receipt)
 		}
 		return

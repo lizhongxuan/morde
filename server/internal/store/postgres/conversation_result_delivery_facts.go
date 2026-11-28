@@ -6,12 +6,21 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain/task"
+)
+
+const (
+	resultOperationApprovedMissing = "无执行回执；批准不代表执行成功"
+	resultOperationExactSuccess    = "成功回执（精确绑定）"
+	resultOperationPending         = "待处理（未执行完成）"
+	resultOperationDispatched      = "已派发，结果待确认"
+	resultOperationUnknown         = "未知，待对账"
+	resultOperationBindingUnknown  = "未知（回执绑定不精确或存在冲突）"
+	resultOperationApprovalUnknown = "未知（审批未批准却存在成功回执）"
 )
 
 type conversationResultDeliveryFacts struct {
@@ -183,14 +192,14 @@ FROM task_workspace_publish_receipts WHERE task_id=$1 AND owner_id=$2 ORDER BY c
 		}
 		if len(candidates) == 0 {
 			if approval.decision == "批准" {
-				approval.operation = "无执行回执；批准不代表执行成功"
+				approval.operation = resultOperationApprovedMissing
 			} else {
 				approval.operation = "无执行回执"
 			}
 			continue
 		}
 		if len(candidates) != 1 || !conversationResultOperationExactlyBindsApproval(candidates[0], *approval, source.TaskRevision) {
-			approval.operation = "未知（回执绑定不精确或存在冲突）"
+			approval.operation = resultOperationBindingUnknown
 			continue
 		}
 		approval.operation = conversationResultOperationStatus(candidates[0].status, approval.decision)
@@ -298,16 +307,16 @@ func conversationResultOperationExactlyBindsApproval(operation conversationResul
 func conversationResultOperationStatus(status, decision string) string {
 	switch status {
 	case "prepared", "pending":
-		return "待处理（未执行完成）"
+		return resultOperationPending
 	case "dispatched":
-		return "已派发，结果待确认"
+		return resultOperationDispatched
 	case "unknown":
-		return "未知，待对账"
+		return resultOperationUnknown
 	case "succeeded":
 		if decision == "批准" {
-			return "成功回执（精确绑定）"
+			return resultOperationExactSuccess
 		}
-		return "未知（审批未批准却存在成功回执）"
+		return resultOperationApprovalUnknown
 	case "failed":
 		return "失败回执"
 	case "cancelled":
@@ -319,7 +328,7 @@ func conversationResultOperationStatus(status, decision string) string {
 	case "superseded":
 		return "已取代"
 	default:
-		return "未知，待对账"
+		return resultOperationUnknown
 	}
 }
 
@@ -489,184 +498,4 @@ WHERE task_id=$1 AND status IN ('queued','running','waiting_user','unknown') ORD
 	}
 	rows.Close()
 	return nil
-}
-
-func conversationResultDeliveryFactLines(source app.ConversationTaskResultSource, facts conversationResultDeliveryFacts) []string {
-	lines := make([]string, 0, len(facts.approvals)+len(facts.validationReplayChecks())+3)
-	lines = append(lines, conversationResultValidationFactLines(source, facts)...)
-	for index, approval := range facts.approvals {
-		toolName := strings.Join(strings.Fields(approval.toolName), " ")
-		if toolName == "" {
-			toolName = "未知工具"
-		}
-		toolRunes := []rune(toolName)
-		if len(toolRunes) > 32 {
-			toolName = string(toolRunes[:31]) + "…"
-		}
-		decision := approval.decision
-		if !approval.revisionSet {
-			decision = "修订未知，" + decision
-		}
-		lines = append(lines, fmt.Sprintf("%s r%d 审批#%d %s：%s；操作回执：%s",
-			source.TaskID, source.TaskRevision, index+1, toolName, decision, approval.operation))
-	}
-	if facts.pendingOperations+facts.unknownOperations+facts.nonSuccessOperations > 0 {
-		lines = append(lines, fmt.Sprintf("%s r%d 其他操作账本：%d 条待处理、%d 条未知待对账、%d 条已结束非成功操作%s",
-			source.TaskID, source.TaskRevision, facts.pendingOperations, facts.unknownOperations, facts.nonSuccessOperations,
-			conversationResultUnversionedSuffix(facts.unversionedOperations)))
-	}
-	if facts.hasArtifacts {
-		lines = append(lines, "产物请在 Task 详情打开；授权下载接口会重新校验权限和内容可用性")
-	}
-	return lines
-}
-
-func (facts conversationResultDeliveryFacts) validationReplayChecks() []app.TaskValidationReplayCheckEvidence {
-	if facts.validationReplay == nil {
-		return nil
-	}
-	return facts.validationReplay.Checks
-}
-
-func conversationResultValidationFactLines(source app.ConversationTaskResultSource, facts conversationResultDeliveryFacts) []string {
-	plan, replay := facts.validationPlan, facts.validationReplay
-	if plan == nil || plan.FixPlan == nil {
-		return nil
-	}
-	state := app.TaskValidationReplayPending
-	if replay != nil && replay.State != "" {
-		state = replay.State
-	}
-	lines := []string{fmt.Sprintf("%s r%d 修复验证 Plan r%d：H07 %s；要求集完整性 %s；最终 Workspace 快照 %s",
-		source.TaskID, source.TaskRevision, plan.Revision, state,
-		conversationResultValidationFactState(replay != nil && replay.RequirementSetVerified),
-		conversationResultValidationFactState(replay != nil && replay.FinalWorkspaceSnapshotVerified))}
-	if replay == nil || !replay.RequirementSetVerified {
-		lines = append(lines, "该计划没有可信的要求集完整性证明；已列检查不能代表所有用户/项目要求均已覆盖")
-	}
-	checksByID := make(map[string]app.TaskValidationReplayCheckEvidence)
-	if replay != nil {
-		for _, check := range replay.Checks {
-			checksByID[check.CheckID] = check
-		}
-	}
-	for _, step := range plan.Steps {
-		check := step.VerificationCheck
-		if check == nil {
-			continue
-		}
-		fact, found := checksByID[step.ID]
-		status := "无可绑定的执行回执"
-		if found {
-			switch {
-			case fact.OperationID == "":
-				status = "无可绑定的执行回执"
-			case fact.Status == app.TaskValidationReplayFail:
-				status = fmt.Sprintf("执行失败（退出码 %d，超时 %t）", fact.ExitCode, fact.TimedOut)
-			case fact.Status == app.TaskValidationReplayPass:
-				status = "命令退出码 0；实际覆盖范围 " + conversationResultValidationFactState(fact.ActualCoverageVerified)
-			default:
-				status = "存在操作记录，但执行结果或身份尚未完整核验"
-			}
-		}
-		basis := "风险选择（非用户/项目明确要求）"
-		sourceRef := ""
-		if check.Basis == task.PlanVerificationCheckRequired {
-			basis = "计划声明为必需"
-			requirementIDs := make([]string, 0, len(check.RequirementIDs))
-			for _, id := range check.RequirementIDs {
-				requirementIDs = append(requirementIDs, string(id))
-			}
-			sourceRef = "要求 " + strings.Join(requirementIDs, ", ") + " → " +
-				conversationResultRequirementSourceSummary(plan, *check, found && fact.RequirementSourceVerified)
-		}
-		scope := string(check.ScopeMode)
-		if scope == "" {
-			scope = "范围未记录"
-		}
-		line := fmt.Sprintf("%s r%d Plan r%d 检查 %s（%s/%s，%s）：%s；范围：%s",
-			source.TaskID, source.TaskRevision, plan.Revision, step.ID, check.Kind, basis, scope, status,
-			conversationResultValidationScope(check.CoveragePaths, check.Selectors))
-		if sourceRef != "" {
-			line += "；来源 " + sourceRef
-		}
-		if found && fact.OperationID != "" {
-			line += fmt.Sprintf("；执行记录 %s（步骤序号 %d）", fact.OperationID, fact.RunSequence)
-		}
-		lines = append(lines, line)
-	}
-	if replay != nil && len(replay.PlanStepsWithoutChecks) > 0 {
-		lines = append(lines, "未绑定检查的计划步骤："+strings.Join(replay.PlanStepsWithoutChecks, ", "))
-	}
-	return lines
-}
-
-func conversationResultRequirementSourceSummary(plan *task.Plan, check task.PlanVerificationCheck, verified bool) string {
-	verification := "来源未核验"
-	if verified {
-		verification = "来源已核验"
-	}
-	sources := make([]string, 0, len(check.RequirementIDs))
-	if plan.RequirementManifest != nil {
-		obligations := make(map[task.PlanVerificationRequirementID]task.PlanVerificationObligation,
-			len(plan.RequirementManifest.Obligations))
-		for _, obligation := range plan.RequirementManifest.Obligations {
-			obligations[obligation.ID] = obligation
-		}
-		for _, id := range check.RequirementIDs {
-			if obligation, ok := obligations[id]; ok {
-				sources = append(sources, conversationResultRequirementSourceLocation(obligation.Source))
-			} else {
-				sources = append(sources, string(id)+"（来源缺失）")
-			}
-		}
-	} else if check.RequirementSource != nil {
-		sources = append(sources, conversationResultRequirementSourceLocation(*check.RequirementSource))
-	}
-	if len(sources) == 0 {
-		return "用户/项目来源缺失（" + verification + "）"
-	}
-	return strings.Join(sources, ", ") + "（" + verification + "）"
-}
-
-func conversationResultRequirementSourceLocation(source task.PlanVerificationRequirementSource) string {
-	switch source.Kind {
-	case task.PlanVerificationRequirementUserMessage:
-		return "用户消息 " + source.MessageID
-	case task.PlanVerificationRequirementProjectFile:
-		if source.WorkspaceRevision == nil {
-			return "项目文件 " + source.WorkspacePath + "（版本缺失）"
-		}
-		return fmt.Sprintf("Workspace r%d:%s", *source.WorkspaceRevision, source.WorkspacePath)
-	default:
-		return "未知来源"
-	}
-}
-
-func conversationResultValidationScope(paths, selectors []string) string {
-	parts := make([]string, 0, 2)
-	if len(paths) > 0 {
-		parts = append(parts, "路径 "+strings.Join(paths, ", "))
-	}
-	if len(selectors) > 0 {
-		parts = append(parts, "选择器 "+strings.Join(selectors, ", "))
-	}
-	if len(parts) == 0 {
-		return "未记录"
-	}
-	return strings.Join(parts, "；")
-}
-
-func conversationResultValidationFactState(verified bool) string {
-	if verified {
-		return "已验证"
-	}
-	return "待验证"
-}
-
-func conversationResultUnversionedSuffix(count int) string {
-	if count == 0 {
-		return ""
-	}
-	return fmt.Sprintf("（%d 条修订归属不明）", count)
 }

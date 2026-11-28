@@ -210,6 +210,8 @@ func TestConversationRouteModelRequestKeepsMinimumWindowOutputBudget(t *testing.
 	}
 	for _, required := range []string{
 		"source positions explicitly present",
+		"could only complete part of the request",
+		"not ask them to choose between routine steps",
 		"Never invent a source position",
 		"not read or could not be located",
 		"never expose message IDs, source hashes, checkpoint markers, internal tool names, or internal status/error codes",

@@ -390,6 +390,8 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 		if definition.Name == cloudDSHWebSearchToolName &&
 			(!strings.Contains(definition.Description, "recent, latest, current") ||
 				!strings.Contains(definition.Description, "For news requests, set category to news") ||
+				!strings.Contains(definition.Description, "exact public source is already known") ||
+				!strings.Contains(definition.Description, "If search fails") ||
 				!strings.Contains(definition.Description, "lookup_purpose=publisher_verification") ||
 				!strings.Contains(definition.Description, "time_range") ||
 				!strings.Contains(definition.Description, cloudDSHWebReadToolName) ||
@@ -407,6 +409,8 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 		}
 		if definition.Name == cloudDSHWebReadToolName &&
 			(!strings.Contains(definition.Description, "publication date") || !strings.Contains(definition.Description, "date could not be confirmed") ||
+				!strings.Contains(definition.Description, "requested branch") ||
+				!strings.Contains(definition.Description, "Do not fall back around a network-policy or authorization denial") ||
 				!strings.Contains(definition.Description, "bounded character window") || !strings.Contains(definition.Description, "max_chars 1200") ||
 				!strings.Contains(string(definition.Parameters), `"start_char"`) ||
 				!strings.Contains(string(definition.Parameters), `"max_chars":{"type":"integer","minimum":1,"maximum":1200}`) ||
