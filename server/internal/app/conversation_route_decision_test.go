@@ -87,6 +87,14 @@ func TestConversationRouteNewCanSelectBoundedWebResearchProfile(t *testing.T) {
 		!strings.Contains(request.Instructions, `"agent_tool_profile":"web_research"`) {
 		t.Fatal("route model was not told when to select the bounded web-only profile")
 	}
+	legacyRequest, err := legacyConversationRouteModelRequest(value, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacyRequest.Instructions, conversationRouteAgentToolProfileInstructions) ||
+		!strings.Contains(legacyRequest.Instructions, `"agent_tool_profile":"web_research"`) {
+		t.Fatal("legacy route model was not told when to select the bounded web-only profile")
+	}
 
 	for _, test := range []struct {
 		name   string
@@ -307,7 +315,7 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "agent_tool_profile", "tool_name", "tool_arguments"`
+	fieldList := `keys "action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "tool_name", "tool_arguments"`
 	for _, prompt := range []struct {
 		name         string
 		instructions string
@@ -331,8 +339,6 @@ func TestConversationRouteModelRequestsUseConsistentJSONFieldContract(t *testing
 				`Empty string means no explicit override`,
 				conversationRouteExplicitNewInstructions,
 				`For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments`,
-				conversationRouteAgentToolProfileInstructions,
-				conversationRouteWebResearchJSONModeExample,
 				`tool_arguments is an object, not quoted JSON`,
 				`A complete search request is not a clarification`,
 				`Actions:`,

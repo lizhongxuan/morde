@@ -24,7 +24,7 @@
 ## 现有合同与剩余验收
 
 - **现有路由字段（`release@93a09731` 已实现）：**`acceptance_plan` 是本轮路由模型可选的用户可见短计划，表达将要做什么及交付什么，只供首次需要后台接管的 `new` 使用；公开网页研究允许在 `tool` 标记被服务端验证并提升为 DSH Task 后携带该计划。当前解析器使用 `DisallowUnknownFields`，且 `tool` 输入的 `acknowledge` 必须为 `false`、提升后服务端才置为 `true`；后续若改合同，须同步提示、解析、校验、提升和持久传递。[现有决策和解析](../../server/internal/app/conversation_route_decision.go)
-- **受限网页研究 profile（本轮代码待提交和实机验收）：**路由模型可在 `new` 决策中结构化选择 `agent_tool_profile:"web_research"`，仅用于完整工作只需公开网页搜索/读取和综合的请求；模型也可继续用经过服务端校验的 `tool` 标记触发同一受限 Task。服务端拒绝未知 profile、非接管、带附件/截断上下文、依赖或合并请求中的 profile，并将有效值写入 Task 上下文；首轮仅开放网页搜索、读取和澄清，跳过个人初始上下文。此 profile 不扩权，也不解决需要个人上下文或其他工具的普通 Task 预算超限；不能按关键词、URL 或固定示例自动选它。
+- **受限网页研究 profile（路由、持久化与测试已在 `release@441cde63`；最小上下文提示调整待提交、实机待验）：**路由模型可在 `new` 决策中结构化选择 `agent_tool_profile:"web_research"`，仅用于完整工作只需公开网页搜索/读取和综合的请求；模型也可继续用经过服务端校验的 `tool` 标记触发同一受限 Task。服务端拒绝未知 profile、非接管、带附件/截断上下文、依赖或合并请求中的 profile，并将有效值写入 Task 上下文；首轮仅开放网页搜索、读取和澄清，跳过个人初始上下文。此 profile 不扩权，也不解决需要个人上下文或其他工具的普通 Task 预算超限；不能按关键词、URL 或固定示例自动选它。
 - **短计划约束（已实现，仍需覆盖验收）：**只接受非空、合法 UTF-8、无 NUL 且不超过 200 个 Unicode 字符的文本；计划仅描述未来打算，不能作为授权或执行证据。回传模型上下文时须保持其计划身份，不能将它当成工具结果、已核实事实或最终答复。字段缺失、空值、类型或内容无效时丢弃计划，保留原本有效的路由和真实确认；无效 JSON 或无效路由仍按现有规则处理。快答、状态、澄清、取消及未被提升的工具动作不显示计划；不为计划单独调用模型。
 - **消息区分（`task_start_plan` 已实现）：**短计划通过可持久、可跨端识别的结构化类型返回；领域类型、存储、[消息 API](../../server/internal/api/conversations.go)、[OpenAPI](../../server/openapi/portal.yaml) 和 PC 生成类型已同步。个人会话 `GET /api/conversations/{id}/messages` 与项目会话 `GET /api/projects/{id}/conversations/{conversation_id}/messages` 共用消息基类；没有该标记的既有消息保持原语义。计划不能当成最终回复或终态解释：[Assistant.tsx](../../web/portal/src/routes/Assistant.tsx) 对终态补读和状态展示已区分计划与终态；iOS 的[消息解码和合并](../../clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift)及[项目会话投影](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift)保留该标记。剩余工作是用真实 PC/iOS 验证显示与消息顺序，不重复新增类型。
 - **接管与投递（服务端持久路径已实现）：**路由阶段保存候选计划及原消息身份；实际接管时按既有 `task_revision_starts` 和 `agent_acknowledged` 锚点，校验账号、会话、任务、原请求、当前修订与授权，将确认和有效计划以原子方式落库，保证相同来源重复应用只产生一次计划。合并请求沿用已有唯一锚点，不给每条合并消息重复发计划；取消、授权失效、修订过期或任务已结束后不补发旧计划。计划先于最终消息进入会话顺序；无计划时不阻塞执行和交付。后续改动不得改写已发布迁移；剩余工作按下方真实 DSH 和客户端场景验收。
@@ -33,8 +33,8 @@
 
 ## P0 · 接活和原会话交付
 
-- [ ] **01 接活说明｜进行中：隔离 PC 已显示真实接管、计划和 Task 失败回告；普通 `new` 与搜索 `tool → Task` 的成功闭环待验 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；隔离 PC 的实际 Task 在首个模型派发前被预算预留拦截，不能据此认定搜索或 Task 工具已运行。仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
-  **验收：**普通 `new` 和公开搜索 `tool → Task` 都能在真实接管后显示有效计划；排队时没有 👌🏻 和计划；无计划或非法计划不影响任务接管；重复消息、合并、重连和 Worker 重启不重复，已取消或过期修订不出现迟到计划。DNS 快答无任务、工具、👌🏻 或计划；有计划时它在最终结果之前。新旧服务端/客户端混用时旧端不会因计划隐藏终态或停掉补读。
+- [ ] **01 接活说明｜进行中：隔离 PC 已显示真实接管、计划和 Task 失败回告；普通 `new`、公开搜索 `tool → Task` 与结构化网页研究 profile 的成功闭环待验 · T08。** 路由解析、首次 Task 启动持久化、消息 API 兼容投影和 PC/iOS 计划识别已实现；隔离 PC 的实际 Task 在首个模型派发前被预算预留拦截，不能据此认定搜索或 Task 工具已运行。当前工作树补上了受上下文约束的 `web_research` 结构化选择，但须在测试服务器与真实 PC 复验。仍须按下方验收覆盖普通 `new`、公开搜索 `tool → Task`、profile 路径、真实确认时序、取消/过期修订及真实客户端展示。计划是模型的打算，不表示工具已派发；如果没有有效计划，只展示服务端真实的 👌🏻 确认。
+  **验收：**普通 `new`、公开搜索 `tool → Task` 和纯网页研究 `new` + `agent_tool_profile:"web_research"` 都能在真实接管后显示有效计划；排队时没有 👌🏻 和计划；无计划或非法计划不影响任务接管；重复消息、合并、重连和 Worker 重启不重复，已取消或过期修订不出现迟到计划。DNS 快答无任务、工具、👌🏻 或计划；有计划时它在最终结果之前。新旧服务端/客户端混用时旧端不会因计划隐藏终态或停掉补读。
 
 - [ ] **02 原聊天真实交付｜进行中：隔离 PC 已在原聊天显示一次真实快答和一次 Task 失败终态；成功工具结果、晚到消息、断网重连和切换会话待验 · T07/T08。** 已修正计划消息不得充当最终回复，并在当前消息读取结束后安排补读；仍须分别定位并验收工具派发、DSH 综合、原会话落库和当前窗口显示。复用 [终态 Worker](../../server/internal/worker/task_terminal_delivery_worker.go) 及 [outbox 发布事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)。处理终态事件早于回复、超过现有有限补读时间才发布、重复/乱序事件、网络恢复和切换会话。用户停在底部时自动看到新消息，翻看历史时保持位置并可跳到最新。
   **验收：**① 新闻候选一新一旧，模型只交付有来源证据的一条并说明区别；② 隔离副本中对照两份在执行的文档和固定提交，仅修改指定精简版、保留原文。两例都在原会话自动显示一次最终交付，来源或文件可打开。另延迟终态写入至现有补读窗口之后，确认当前窗口仍能显示；关闭 PC 再重开后结果仍在，工具派发数不增加。
@@ -81,3 +81,10 @@
 - **Worker 测试夹具：**当前工作树对预算/outbox 和取消/派发 Worker 集成测试作了隔离数据库及模型连接夹具修正；两条定向测试均通过。相应 Worker 测试文件仍未提交，不能记作 `release@93a09731` 已包含。
 - **参考项目：**复核采用 Muse Desktop `874f98e49853`、t3code `445d32c2c3ab`、DeepSeek Harness `fcc0ad462172`；OpenClaw 快照包含在根仓库，不含独立 upstream Git 元数据，见[对话体验设计方案](Morde_对话体验设计方案_精简版.md)。
 - **仍未验收：**真实公开搜索与成功交付、搜索后摘要预算失败、关窗/断网后重连、晚到消息、切换会话、滚动位置、Worker 重启、旧新客户端混用、真实澄清/取消入口、跨 iOS 同会话接续及两个 Task 并行修订场景。01–05 保持未勾选，T07/T08 不可标完成。
+
+### 2026-11-29 预算拒绝定位与网页路由补强（`release@441cde63` 基线上）
+
+- **故障证据：**测试服务上的隔离 PC Task `qixl7cnq` / 会话 `cx3uix02` 在模型派发前停止。结构化日志记录 Task 预算 50,000、输入预留 50,930、输出上限 2,048、总预留 52,978；provider 与工具调用数均为 0。只读 Task 上下文中没有 `web_research` profile。该计数只说明整份首轮请求估算超限，未拆分 prompt、消息与工具定义，不能断言哪一部分占主因。
+- **代码补强：**在完整、无附件、无依赖和非聚合的路由上下文中，路由模型可明确选择 `new` + `agent_tool_profile:"web_research"`；服务端只接受已知 profile 和真实接管，Store 保留其 Task 上下文，Worker 继续应用网页工具 allowlist 和原授权。兼容原有经过校验的 `tool → Task` 路径；没有新增关键词/URL 路由。4K 最小上下文请求不全局携带 profile 字段，profile 指引仅在允许的上下文出现。没有改 50k 硬预算；该机制只适合纯网页研究，不能修复需个人上下文、桌面、文件、写入或委派的普通 Task 超限。DSH 目前不接受 `deferLoading`，本轮未改其固定工具定义/恢复合同。
+- **本地自动化：**`go test ./internal/app -count=1` 通过；`go test ./internal/worker -count=1` 首跑暴露 4K 路由上下文余量问题，修正后重跑通过（95.433s）；`TestConversationRouteActiveTaskControlEvidenceFitsMinimumWindow` 通过；PostgreSQL `TestConversationRoutePersistsValidatedWebResearchToolProfile` 与 `TestConversationRoutePersistsExplicitWebResearchProfile` 通过；新增 Worker profile 路由定向用例通过；`git diff --check` 通过。工作树后续提示调整仍待提交、部署，并在测试服务器的真实 PC 重验。
+- **验收状态：**profile 成功路由、网页搜索与原会话结果交付仍未由真实 PC 证明；本记录不把先前预算失败改写成“已搜索”。01–05 继续保持未勾选。

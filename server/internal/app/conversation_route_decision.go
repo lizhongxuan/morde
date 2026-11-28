@@ -327,7 +327,7 @@ const MaxConversationRouteModelOutputTokens = 2048
 // message_too_long whenever model capacity is unknown.
 const conversationRouteMinimumOutputTokens = 512
 
-const conversationRouteModelJSONFields = `"action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "agent_tool_profile", "tool_name", "tool_arguments"`
+const conversationRouteModelJSONFields = `"action", "task_id", "target_message_id", "aggregate_message_ids", "explicit_new", "question", "reply", "dependency_task_ids", "acknowledge", "file_delivery_intent", "acceptance_plan", "tool_name", "tool_arguments"`
 
 const MaxConversationRouteAcceptancePlanRunes = 200
 
@@ -373,7 +373,7 @@ const conversationRouteReversibleChoiceInstructions = `Use a safe reversible def
 
 const conversationRoutePendingStopInstructions = `A pre-creation stop may target only a supplied request marked aggregation_waiting and same_control_scope with a matching destination. The server rechecks request, authorization, state, and lease.`
 
-const conversationRouteJSONModeExample = `Return one JSON object only; include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only fields for that action; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
+const conversationRouteJSONModeExample = `Return JSON only and include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only relevant fields; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
 const conversationRouteWebResearchJSONModeExample = `For a complete Task requiring only public search/read and synthesis, use {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}; omit that profile whenever any non-web tool is needed.`
 
 const conversationRouteDirectToolJSONModeExample = `For a supplied public URL, use morde_web_read; never add question or reply fields to a tool decision.`
