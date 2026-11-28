@@ -702,6 +702,7 @@ type TaskReplyCandidate = Pick<ConversationMessage, 'id' | 'role' | 'sequence'> 
   message_kind?: string;
   task_id?: ConversationMessage['task_id'];
   sources?: ConversationMessage['sources'];
+  output_status?: ConversationMessage['output_status'];
   output_task_revision?: ConversationMessage['output_task_revision'];
   output_result_event_sequence?: ConversationMessage['output_result_event_sequence'];
 };
@@ -719,6 +720,9 @@ function isAppliedTaskReplyMessage(
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
       message.sequence <= afterSequence) return false;
+  // The server also marks persisted stream fragments as applied. They are
+  // history, not the terminal delivery, even when the revision matches.
+  if (message.output_status === 'streaming' || message.output_status === 'interrupted') return false;
   const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true;
   if (!relatedToTask) return false;
   const sources = message.sources?.filter((source) => source.task_id === taskID) ?? [];

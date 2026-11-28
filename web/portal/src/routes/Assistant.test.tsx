@@ -6221,6 +6221,41 @@ describe('Assistant durable tasks', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it.each(['streaming', 'interrupted'] as const)(
+    'does not count an applied %s fragment from the active revision as the final Task reply',
+    async (outputStatus) => {
+      const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+      const fragment: ConversationMessage = { ...reply, id: 'm7654301', sequence: 2,
+        content: '我已经找到第一份资料，接下来……', task_id: task.id, delivery_status: 'applied',
+        output_status: outputStatus, output_task_revision: 2 };
+      const terminalReply: ConversationMessage = { ...reply, id: 'm7654302', sequence: 3,
+        content: '已读到第一份资料；第二份未能核实。', task_id: task.id, delivery_status: 'applied',
+        sources: [{ user_message_id: source.id, task_id: task.id, task_revision: 2, event_sequence: 9,
+          content: '已读到第一份资料；第二份未能核实。' }] };
+      const terminalTask: Task = { ...task, status: 'failed', current_revision: 2, desired_revision: 2,
+        event_sequence: 9, result_message_pending: false, result_message_published: true, assistant_message: null };
+      mockCommon({ conversations: [conversation], messages: [source, fragment], tasks: [terminalTask] });
+      vi.mocked(portalApi.task).mockResolvedValue(terminalTask);
+      const partialPage = { items: [source, fragment], next_cursor: null };
+      const read = vi.spyOn(portalApi, 'conversationMessages')
+        .mockResolvedValueOnce(partialPage)
+        // The immediate Task-finished invalidation can race the outbox.
+        .mockResolvedValueOnce(partialPage)
+        .mockResolvedValue({ items: [source, fragment, terminalReply], next_cursor: null });
+      const dispatch = vi.spyOn(portalApi, 'acceptConversationMessage');
+
+      renderPage();
+
+      expect(await screen.findByText(fragment.content)).toBeInTheDocument();
+      expect(await screen.findByText(terminalReply.content, {}, { timeout: 3_000 })).toBeInTheDocument();
+      expect(screen.getAllByText(terminalReply.content)).toHaveLength(1);
+      expect(screen.getByText(fragment.content)).toBeInTheDocument();
+      await new Promise((resolve) => setTimeout(resolve, 1_050));
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(dispatch).not.toHaveBeenCalled();
+    },
+  );
+
   it('refreshes a terminal-delivery reply for another public unresolved waiting reason', async () => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
     const waitingTask = { ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'tool_result_unknown',
