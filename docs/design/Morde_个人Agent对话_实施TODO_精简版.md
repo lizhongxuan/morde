@@ -4,7 +4,7 @@
 
 **核对基线：**2026-11-28 初始检查时本地 `release` HEAD 为 `efb05629`，路由、PC 等相关文件有未提交改动；旧清单中的 `a706cf3` 本地不可解析。对话计划功能代码基线为 `release@db4d6a6b`；文档复核时 HEAD 为 `84f1d4b0`，工作树还含未提交改动。以上提交和静态记录都不是部署或实机验收证据。先读现存[总流程](<../Morde 复刻 Muse 最终流程与开发设计.md>)，其中部分旧相对路径已失效，以当前代码位置为准。
 
-**最新续验基线（2026-11-29）：**本地 `release` 与 `origin/release` 均为 `16e9643e`；测试服务仍运行 `9c0ec23a` 并已完成 migration `00283`，所以代码源和部署版本需分别记录。本清单下方记录了部署、PC 和 iOS 的实际验证范围；未勾选项仍表示验收未完成。
+**最新续验基线（2026-11-29）：**本次 PC 构建使用源码 `release@16e9643e`；过期 PostgreSQL 语义断言已在 `release@793d7e31` 修正。测试服务仍运行 `release@9c0ec23a` 并已完成 migration `00283`，所以源码验证与部署版本需分别记录。本清单下方记录了部署、PC 和 iOS 的实际验证范围；未勾选项仍表示验收未完成。
 
 项目约定中的步骤总大纲已由提交 `936389c2` 删除，历史版可用 `git show '936389c2^:docs/muse_docs/muse_steps/实施任务TODO/00-总大纲.md'` 只读查阅；它是历史状态，不代表本轮已验收，开始修改对应 Harness 流程前须确认步骤 TODO 的现行维护位置。UI 规范原路径也已删除，本机[备份](../../../morde-docs-bak/ice-cream-blue/morde-icecream-blue-ui-spec.html)与删除提交 `e11fa6e8` 之前的版本 SHA-256 一致，可按此查阅；涉及界面改动前仍应确认规范的项目内维护位置。
 
@@ -94,5 +94,5 @@
 - **源码与测试服务：**本地 `release@16e9643e` 上执行 `MORDE_TEST_USER_DATA=/tmp/morde-pc-personal-agent-release-16e9643e make pc`，Portal、Workbench、语音 helper 静态探测及 TypeScript 构建成功。测试服务实际仍运行 `release@9c0ec23a`，不是当前 `16e9643e`。
 - **PC 验收限制：**系统里同时运行着此前的打包 `morde-pc`、旧 Electron 窗口和此次 `make pc` Electron 进程。桌面自动化按应用名绑定到旧窗口，无法安全地选中此次 `make pc` 进程；因此没有通过该开发实例发送消息，不能把其他窗口里的操作记成当前源码的 PC 验收。
 - **独立服务端路由探测（不计入 PC 验收）：**此前打包客户端里的新旁聊请求读取公开 GitHub README；数据库记录路由选择 `action=new`、`agent_tool_profile=web_research`。Task `qtklfnlo` 完成了终态投递，但 `morde_web_read` 两次均以 `tool_execution_failed` 结束，未成功读取任何来源；回复如实说明未读到内容，且没有编造 HTTP 状态或重定向原因。此结果只证明该次请求确实选择了受限 profile 并交付了失败说明，不证明网页读取、公开搜索或 PC 源码验收通过。
-- **后端自动化：**`go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过。完整 PostgreSQL 包首次发现旧语义用例仍期待网页工具直接执行；已把断言更新为网页工具必须经 Task 核验，随后 `go test ./internal/store/postgres -count=1` 通过。测试和本记录将一并提交到 `release`。
+- **后端自动化：**`go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过。完整 PostgreSQL 包首次发现旧语义用例仍期待网页工具直接执行；已把断言更新为网页工具必须经 Task 核验，随后 `go test ./internal/store/postgres -count=1` 通过。测试断言修正已提交于 `release@793d7e31`；本次客户端与服务端结果记在本条续验记录。
 - **剩余状态：**网页搜索与读取成功、同一会话成功结果交付、断网/关窗重连、真实 `make pc` 路径、iOS 接续和并发场景均未验收；01–05 继续保持未勾选，T07/T08 仍未完成。
