@@ -457,10 +457,11 @@ JOIN LATERAL (
     AND (step.task_revision=task.current_revision OR (task.current_revision=0 AND step.task_revision IS NULL))
 ) step_counts ON TRUE
 WHERE task.id=$1 AND task.owner_id=$2 AND task.conversation_id=$4 AND task.initiator_id=$5
-  AND task.current_revision=$6 AND task.desired_revision=$6 AND task.auth_version=$7
+  AND task.current_revision=$6 AND task.auth_version=$7
+  AND (task.desired_revision=$6 OR ($10='terminal_cancellation' AND task.status='cancelled' AND task.desired_revision>$6))
   AND event.event_type=$8 AND sha256(convert_to(event.payload::text,'UTF8'))=$9
 FOR SHARE OF task,event`, claim.TaskID, claim.OwnerID, claim.SourceEventSequence, claim.ConversationID,
-		claim.InitiatorID, claim.TaskRevision, claim.AuthorizationVersion, claim.SourceEventType, claim.SourceSHA256).
+		claim.InitiatorID, claim.TaskRevision, claim.AuthorizationVersion, claim.SourceEventType, claim.SourceSHA256, claim.SourceKind).
 		Scan(&objective, &result, &status, &waitingReason, &modelID, &eventPayload,
 			&facts.StepCounts.Total, &facts.StepCounts.Succeeded, &facts.StepCounts.Failed,
 			&facts.StepCounts.Cancelled, &facts.StepCounts.Unconfirmed,

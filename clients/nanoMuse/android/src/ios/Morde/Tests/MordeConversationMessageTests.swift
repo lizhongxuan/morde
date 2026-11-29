@@ -29,6 +29,17 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertNil(receipt(row(nil, revision: nil), useSnapshot: false, terminal: false))
     }
 
+    func testFinalDeliveryReceiptDoesNotSettleTransientFailureOrExpiredSession() {
+        XCTAssertTrue(MordeConversationFinalReceipt.isRetryable(URLError(.notConnectedToInternet) as NSError))
+        for code in [401, 408, 429, 503] {
+            XCTAssertFalse(MordeConversationFinalReceipt.isDefinitivelyRejected(NSError(domain: "Morde", code: code)))
+        }
+        for code in [400, 403, 404, 409, 422] {
+            XCTAssertTrue(MordeConversationFinalReceipt.isDefinitivelyRejected(NSError(domain: "Morde", code: code)))
+            XCTAssertFalse(MordeConversationFinalReceipt.isRetryable(NSError(domain: "Morde", code: code)))
+        }
+    }
+
     func testSelectedModelPreferenceWinsOnlyWhenItIsAvailable() {
         let available = Set(["personal", "admin-default"])
 

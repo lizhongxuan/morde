@@ -7117,7 +7117,8 @@ private struct MordeIndependentSendTarget {
         let scopeKey: String
         let receipt: MordeConversationFinalReceipt
     }
-    private var attemptedDeliveryReceipts: [ScopedDeliveryReceipt] = []
+    @Published private(set) var conversationReceiptReconnectGeneration = 0
+    private var settledDeliveryReceipts: [ScopedDeliveryReceipt] = []
     private var activeDeliveryReceipts = Set<ScopedDeliveryReceipt>()
 
     @Published private(set) var expiredConversationAvailable = false
@@ -7858,6 +7859,7 @@ private struct MordeIndependentSendTarget {
             guard path.status == .satisfied else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.signedIn else { return }
+                self.conversationReceiptReconnectGeneration &+= 1
                 await self.load()
             }
         }
@@ -8083,8 +8085,13 @@ private struct MordeIndependentSendTarget {
                                      expectedScopeKey: String?) async {
         guard let scope = currentDataScope, scope.storageKey == expectedScopeKey else { return }
         let key = ScopedDeliveryReceipt(scopeKey: scope.storageKey, receipt: receipt)
-        guard !attemptedDeliveryReceipts.contains(key), activeDeliveryReceipts.count < 4,
-              activeDeliveryReceipts.insert(key).inserted else { return }
+        for _ in 0..<8 {
+            if Task.isCancelled || scope != currentDataScope || settledDeliveryReceipts.contains(key) { return }
+            if activeDeliveryReceipts.count < 4, !activeDeliveryReceipts.contains(key) { break }
+            do { try await Task.sleep(nanoseconds: 125_000_000) } catch { return }
+        }
+        guard !Task.isCancelled, scope == currentDataScope, !settledDeliveryReceipts.contains(key),
+              activeDeliveryReceipts.count < 4, activeDeliveryReceipts.insert(key).inserted else { return }
         defer { activeDeliveryReceipts.remove(key) }
         for delay: UInt64 in [0, 350_000_000, 1_000_000_000] {
             if delay > 0 {
@@ -8099,15 +8106,25 @@ private struct MordeIndependentSendTarget {
                 let (_, response) = try await responseData("/api/conversation-delivery-receipts", method: "POST",
                     body: receipt.payload, key: nil, authorized: true, handleUnauthorized: false, scheduleAuthorized: false)
                 guard !Task.isCancelled, scope == currentDataScope else { return }
-                if response.statusCode == 204 { break }
+                if response.statusCode == 204 { settleDisplayedFinalReceipt(key) }
                 return
             } catch {
                 if Task.isCancelled || scope != currentDataScope { return }
-                if !MordeConversationFinalReceipt.isRetryable(error as NSError) { break }
+                let receiptError = error as NSError
+                if MordeConversationFinalReceipt.isDefinitivelyRejected(receiptError) {
+                    settleDisplayedFinalReceipt(key)
+                    return
+                }
+                if !MordeConversationFinalReceipt.isRetryable(receiptError) { return }
             }
         }
-        attemptedDeliveryReceipts.append(key)
-        if attemptedDeliveryReceipts.count > 200 { attemptedDeliveryReceipts.removeFirst() }
+        // Transient failures remain eligible after a reconnect or reopening
+        // this chat. Reporting never changes the actual message or task.
+    }
+
+    private func settleDisplayedFinalReceipt(_ key: ScopedDeliveryReceipt) {
+        settledDeliveryReceipts.append(key)
+        if settledDeliveryReceipts.count > 200 { settledDeliveryReceipts.removeFirst() }
     }
 
     var displayedConversationMessages: [MordeClientMessage] {
@@ -19277,7 +19294,8 @@ private struct MordeRoot: View {
                                 },
                                 onAttachmentPreview: previewChatAttachment)
                                 .id(message.id)
-                                .task(id: receipts.map { [receiptScope ?? "", $0.taskID, String($0.revision), $0.messageID] }) {
+                                .task(id: receipts.map { [receiptScope ?? "", String(client.conversationReceiptReconnectGeneration),
+                                               $0.taskID, String($0.revision), $0.messageID] }) {
                                     for receipt in receipts {
                                         await client.recordDisplayedFinalReceipt(receipt, projectID: nil, expectedScopeKey: receiptScope)
                                     }
@@ -22771,7 +22789,8 @@ private struct MordeProjectsRoom: View {
                     ? client.displayedFinalReceipts(message.clientMessage, projectID: project.id) : []
                 let receiptScope = client.taskPageScopeKey
                 projectConversationMessageRow(message, showsProcessingBubble: processingMessageIDs.contains(message.id))
-                    .task(id: receipts.map { [receiptScope ?? "", $0.taskID, String($0.revision), $0.messageID] }) {
+                    .task(id: receipts.map { [receiptScope ?? "", String(client.conversationReceiptReconnectGeneration),
+                                               $0.taskID, String($0.revision), $0.messageID] }) {
                         for receipt in receipts {
                             await client.recordDisplayedFinalReceipt(receipt, projectID: project.id, expectedScopeKey: receiptScope)
                         }

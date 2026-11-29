@@ -122,6 +122,106 @@ FROM conversation_messages WHERE role='assistant' AND content=$4`, originID, cla
 	}
 }
 
+func TestPostgresWeeklyObservationOriginOnlyDeliversVerifiedChanges(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTemporaryStore(t)
+	owner := createPreRetirementTestUser(t, store, 8, 20_000, 40_000)
+	host := createRunningControlHost(t, ctx, store, owner.ID, "ai", 0)
+	originID := makeScheduleDeliveryChat(t, store, owner.ID)
+	value, record := scheduleOriginDeliveryValues(t, owner.ID, originID, "weekly-observation")
+	value.HostID = host.ID
+	value.Observation = &schedule.ObservationSpec{
+		URL: "https://example.test/weekly", Selector: "#release-date", Field: schedule.ObservationText,
+	}
+	value.ObservationConfigHash = value.Observation.ConfigHash()
+	firstDate := time.Now().UTC().AddDate(0, 0, -56)
+	value.Timing = schedule.Timing{Kind: schedule.TimingWeekly, TimeZone: "UTC",
+		StartsOn: firstDate.Format("2006-01-02"), LocalTime: "08:00", Weekdays: []int{(int(firstDate.Weekday())+6)%7 + 1}}
+	first, err := schedule.FirstOccurrence(value.Timing, firstDate.AddDate(0, 0, -1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value.NextOccurrenceKey, value.NextRunAt, value.NextCheckAt = first.Key, first.ScheduledAt, &first.CheckAt
+	value, _, err = store.CreateSchedule(ctx, value, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstFingerprint := strings.Repeat("a", 64)
+	newFingerprint := strings.Repeat("b", 64)
+	for _, test := range []struct {
+		name, fingerprint, content, wantReply string
+		outcome                               schedule.ObservationOutcome
+		disableBeforeDelivery                 bool
+	}{
+		{"baseline", firstFingerprint, "initial read", "", schedule.ObservationBaseline, false},
+		{"unchanged", firstFingerprint, "second read", "", schedule.ObservationNoChange, false},
+		{"unknown", "", "Unverified claim: dates changed", "这次定时检查未能核实所跟踪的字段，暂时无法判断是否有变化。上次核实的基线没有更新。", schedule.ObservationUnknown, false},
+		{"repeated unknown", "", "Second unverified model statement", "", schedule.ObservationUnknown, false},
+		{"changed", newFingerprint, "Fixture: weekly release changed from 6 June to 13 June.", "定时检查确认所跟踪的字段有变化。可在定时任务的执行记录中查看这次检查。", schedule.ObservationChanged, false},
+		{"unknown after recovery", "", "URL temporarily unavailable", "这次定时检查未能核实所跟踪的字段，暂时无法判断是否有变化。上次核实的基线没有更新。", schedule.ObservationUnknown, false},
+		{"disabled", firstFingerprint, "do not deliver after stop", "", schedule.ObservationChanged, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run, claimed := startScheduleDeliveryRun(t, store, value)
+			if claimed.ConversationID == originID {
+				t.Fatal("weekly observation used the delivery chat as execution context")
+			}
+			finishScheduleDeliveryRunWithObservation(t, store, claimed, test.content, task.StatusCompleted, test.fingerprint)
+			var outcome string
+			if err := store.pool.QueryRow(ctx, `SELECT observation_outcome FROM schedule_runs WHERE id=$1`, run.ID).Scan(&outcome); err != nil || outcome != string(test.outcome) {
+				t.Fatalf("outcome = %q want=%q err=%v", outcome, test.outcome, err)
+			}
+			if test.disableBeforeDelivery {
+				if _, err := store.pool.Exec(ctx, `UPDATE schedules SET status='disabled',version=version+1,
+next_occurrence_key='',next_run_at=NULL,next_check_at=NULL WHERE id=$1`, value.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := store.DeliverScheduleOriginResults(ctx, 10); err != nil {
+					t.Fatal(err)
+				}
+			}
+			events, err := store.ListUnprocessedNotificationEvents(ctx, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundEvent := false
+			for _, event := range events {
+				if event.TaskID != claimed.ID || event.Type != "task.result" {
+					continue
+				}
+				foundEvent = true
+				if event.NotificationEnabled {
+					t.Fatal("origin-bound watch also emitted a legacy task notification")
+				}
+			}
+			if !foundEvent {
+				t.Fatal("expected completed run to retain its notification evidence even when silent")
+			}
+			var count int
+			var reply string
+			if err := store.pool.QueryRow(ctx, `SELECT count(*),COALESCE(max(m.content),'')
+FROM schedule_origin_delivery_receipts d LEFT JOIN conversation_messages m
+  ON m.id=d.origin_message_id AND m.conversation_id=$2 WHERE d.run_id=$1 AND m.id IS NOT NULL`,
+				run.ID, originID).Scan(&count, &reply); err != nil {
+				t.Fatal(err)
+			}
+			wantCount := 0
+			if test.wantReply != "" {
+				wantCount = 1
+			}
+			if count != wantCount || reply != test.wantReply {
+				t.Fatalf("original chat count=%d reply=%q, want %d %q", count, reply, wantCount, test.wantReply)
+			}
+			value, err = store.GetSchedule(ctx, owner.ID, value.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPostgresScheduleOriginFailureWaitsForPublishedExplanation(t *testing.T) {
 	ctx := context.Background()
 	store, _ := newTemporaryStore(t)
@@ -210,10 +310,18 @@ func scheduleOriginDeliveryValues(t *testing.T, ownerID, address, name string) (
 func startScheduleDeliveryRun(t *testing.T, store *Store, value schedule.Schedule) (schedule.Run, task.Task) {
 	t.Helper()
 	ctx := context.Background()
+	var nextOccurrence *schedule.Occurrence
+	if value.Timing.Kind != schedule.TimingOnce {
+		next, err := schedule.NextOccurrence(value.Timing, value.NextOccurrenceKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextOccurrence = &next
+	}
 	run, committed, err := store.CommitScheduleOccurrence(ctx, app.ScheduleOccurrenceCommit{
 		ScheduleID: value.ID, OwnerID: value.OwnerID, ExpectedVersion: value.Version, ExpectedEpoch: value.ExecutionEpoch,
 		Occurrence:         schedule.Occurrence{Key: value.NextOccurrenceKey, ScheduledAt: value.NextRunAt, CheckAt: *value.NextCheckAt, Status: schedule.RunQueued},
-		NotificationEvents: value.NotificationEvents,
+		NotificationEvents: value.NotificationEvents, NextOccurrence: nextOccurrence,
 	})
 	if err != nil || !committed || run.TaskID == nil {
 		t.Fatalf("create run: %#v committed=%t err=%v", run, committed, err)
@@ -226,6 +334,11 @@ func startScheduleDeliveryRun(t *testing.T, store *Store, value schedule.Schedul
 }
 
 func finishScheduleDeliveryRun(t *testing.T, store *Store, claimed task.Task, result string, status task.Status) {
+	t.Helper()
+	finishScheduleDeliveryRunWithObservation(t, store, claimed, result, status, "")
+}
+
+func finishScheduleDeliveryRunWithObservation(t *testing.T, store *Store, claimed task.Task, result string, status task.Status, fingerprint string) {
 	t.Helper()
 	var body []byte
 	var err error
@@ -242,7 +355,7 @@ func finishScheduleDeliveryRun(t *testing.T, store *Store, claimed task.Task, re
 	stepID := mustID(t, domain.NewStepID)
 	_, err = store.CommitTaskProgress(context.Background(), app.TaskProgress{
 		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version, CurrentStep: stepID,
-		Status: status, Result: result, PublishResultMessage: status == task.StatusCompleted,
+		Status: status, Result: result, PublishResultMessage: status == task.StatusCompleted, ObservationFingerprint: fingerprint,
 		Usage: task.Usage{ActiveSeconds: 1, ToolCalls: 1},
 		Steps: []task.Step{{ID: stepID, TaskID: claimed.ID, Sequence: 1, Kind: "verification", Status: stepStatus, Title: "Check schedule", Summary: "Verified fixture"}},
 		Event: task.Event{Type: "task.result", Payload: body},

@@ -590,3 +590,44 @@ func TestCloudDSHScheduleOriginDeliveryRequiresExplicitCurrentChat(t *testing.T)
 		})
 	}
 }
+
+func TestCloudDSHScheduleWeeklyObservationRequiresExplicitOriginAndHost(t *testing.T) {
+	for _, test := range []struct {
+		name, delivery, kind string
+		host, valid          bool
+	}{
+		{"explicit weekly watch", "current_chat", "weekly", true, true},
+		{"origin is not inferred", "", "weekly", true, false},
+		{"isolated is not an origin", "isolated", "weekly", true, false},
+		{"no implicit host", "current_chat", "weekly", false, false},
+		{"bounded to recurring weekly", "current_chat", "daily", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker, taskStore, claimed, _, store := cloudDSHGoalScheduleTaskFixture(t)
+			if !test.host {
+				claimed.HostID = ""
+				taskStore.details.Task.HostID = ""
+			}
+			create := ModelToolCall{CallID: "call_schedule_weekly_watch", Name: cloudDSHScheduleCreateToolName,
+				Arguments: fmt.Sprintf(`{"title":"weekly release watch","objective":"Check weekly","result_delivery":%q,"observation":{"url":"https://example.test/weekly","selector":"#release","field":"text"},"timing":{"kind":%q,"run_at":"","starts_on":%q,"local_time":"09:00","time_zone":"UTC","weekdays":[1],"interval_hours":0,"anchor_at":""}}`,
+					test.delivery, test.kind, time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02"))}
+			_, _, err := broker.executeScheduleServiceTool(context.Background(), claimed, create.Name, json.RawMessage(create.Arguments),
+				identity.Principal{UserID: claimed.OwnerID, Kind: identity.KindSession, TokenID: claimed.Authorization.TokenID}, "weekly-watch-idempotency")
+			if !test.valid {
+				if domain.CodeOf(err) != domain.CodeInvalidArgument || store.createCalls != 0 {
+					t.Fatalf("invalid watch reached store: calls=%d err=%v", store.createCalls, err)
+				}
+				return
+			}
+			if err != nil || len(store.values) != 1 {
+				t.Fatalf("create watch: %v, err=%v", store.values, err)
+			}
+			for _, value := range store.values {
+				if value.OriginConversationID != claimed.ConversationID || value.Observation == nil ||
+					value.Observation.Selector != "#release" || value.ObservationConfigHash != value.Observation.ConfigHash() {
+					t.Fatalf("watch binding was not persisted: %#v", value)
+				}
+			}
+		})
+	}
+}

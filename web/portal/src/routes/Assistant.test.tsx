@@ -6715,7 +6715,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
     await openTaskDynamics();
     const activity = await findTaskActivity(task.id);
-    expect(activity.querySelector('.task-activity-status')).toHaveTextContent('需要你操作');
+    expect(activity.querySelector('.task-activity-status')).toHaveTextContent('请确认操作');
     expect(activity.querySelector('.task-activity-status')).not.toHaveTextContent('已完成');
     expect(within(activity).queryByRole('region', { name: '需要批准的操作' })).not.toBeInTheDocument();
     const approvalCard = await screen.findByRole('region', { name: '需要批准的操作' });

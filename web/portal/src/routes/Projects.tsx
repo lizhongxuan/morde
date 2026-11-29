@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError } from '../api/client';
 import { isTransientNetworkError } from '../api/errors';
@@ -17,7 +17,7 @@ import { clearProcessingRetryKey, processingRetryKey } from '../app/message-proc
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import type { PendingConversationMessage } from '../app/message-outbox';
 import { outboxReceiptRequest } from '../app/message-outbox';
-import { reportNativePCFinalDelivery } from '../app/conversation-delivery-observation';
+import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -310,33 +310,7 @@ function UserProjects() {
       }, undefined);
       return message ? [{ conversationID: selectedProjectConversation.id, taskID: task.id, revision, messageID: message.id }] : [];
     }) : [];
-  const projectReceiptJSON = JSON.stringify(finalProjectDeliveries);
-  const reportedProjectReceipts = useRef({ scope: '', keys: new Set<string>() });
-  useEffect(() => {
-    if (reportedProjectReceipts.current.scope !== deliveryScope) {
-      reportedProjectReceipts.current = { scope: deliveryScope, keys: new Set() };
-    }
-    if (!deliveryScope) return;
-    const lifetime = new AbortController();
-    const visible = () => document.visibilityState === 'visible';
-    const report = () => {
-      if (!visible()) return;
-      const seen = reportedProjectReceipts.current.keys;
-      for (const receipt of JSON.parse(projectReceiptJSON) as FinalConversationDelivery[]) {
-        const key = JSON.stringify(receipt);
-        if (seen.has(key) || seen.size >= 200) continue;
-        seen.add(key);
-        void reportNativePCFinalDelivery(receipt, lifetime.signal, visible);
-      }
-    };
-    const timer = window.setTimeout(report, 0);
-    document.addEventListener('visibilitychange', report);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', report);
-      lifetime.abort();
-    };
-  }, [deliveryScope, projectReceiptJSON]);
+  useNativePCFinalDelivery(deliveryScope, finalProjectDeliveries);
 
 
   const canOperateProjectConversation = members.some((member) => member.user_id === user?.id && member.role !== 'viewer');

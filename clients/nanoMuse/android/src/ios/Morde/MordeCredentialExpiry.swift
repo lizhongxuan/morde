@@ -1838,6 +1838,10 @@ struct MordeConversationFinalReceipt: Hashable {
         return Self(conversationID: conversationID, taskID: taskID, revision: revision, messageID: message.id)
     }
 
+    static func isDefinitivelyRejected(_ error: NSError) -> Bool {
+        error.domain == "Morde" && [400, 403, 404, 409, 422].contains(error.code)
+    }
+
     static func isRetryable(_ error: NSError) -> Bool {
         if error.domain == "Morde" {
             return [408, 425, 429, 500, 502, 503, 504].contains(error.code)

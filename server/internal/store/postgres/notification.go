@@ -29,6 +29,10 @@ func (s *Store) ListUnprocessedNotificationEvents(ctx context.Context, limit int
 	rows, err := s.pool.Query(ctx, `
 SELECT t.owner_id, e.task_id, e.sequence, e.event_type, e.payload, t.status,
 CASE
+  WHEN EXISTS (
+    SELECT 1 FROM schedule_runs sr JOIN schedules s ON s.id=sr.schedule_id AND s.owner_id=sr.owner_id
+      WHERE sr.task_id=e.task_id AND sr.observation_spec IS NOT NULL AND s.origin_conversation_id<>''
+  ) THEN false
   WHEN NOT EXISTS (SELECT 1 FROM schedule_runs sr WHERE sr.task_id=e.task_id) THEN true
   WHEN e.event_type='task.waiting_user' THEN EXISTS (
     SELECT 1 FROM schedule_runs sr WHERE sr.task_id=e.task_id AND 'waiting_user'=ANY(sr.notification_events)

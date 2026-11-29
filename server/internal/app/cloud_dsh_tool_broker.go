@@ -1071,6 +1071,9 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 			return b.pauseForUnverifiedFileClaim(ctx, current, details)
 		}
 		if fileIntent != task.FileDeliveryRequired {
+			if details.ScheduleObservation != nil && identity.Kind(current.Authorization.Kind) == identity.KindScheduleTask {
+				return b.completeScheduledFieldObservation(ctx, details, completion, completionFence)
+			}
 			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
 				"Complete cloud task", "The cloud dsh session completed without producing a Workspace file.")
 			if err != nil {
@@ -1158,6 +1161,59 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	step.Summary = safeStepSummary(verification.Summary, "Host and committed Workspace verified the task output.")
 	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
 		map[string]any{"source": "cloud_dsh", "verification": verification.Summary}, "", artifacts, completionFence)
+}
+
+// Reuse the verifier's operation journal on retry. The observation is bound to
+// the persisted run, not to model-supplied evidence or a new tool invocation.
+func (b *CloudDSHToolBroker) completeScheduledFieldObservation(ctx context.Context, details TaskDetails, completion CloudDSHTaskCompletion,
+	completionFence *TaskAgentCompletionFence) error {
+	const title = "Verify scheduled field observation"
+	current := details.Task
+	var step task.Step
+	for _, candidate := range details.Steps {
+		if candidate.Kind == "verification" && candidate.Status == task.StepRunning &&
+			candidate.Title == title && candidate.Sequence > step.Sequence {
+			step = candidate
+		}
+	}
+	if step.ID == "" {
+		var err error
+		step, err = newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepRunning,
+			title, "Checking the scheduled field using the authorized Host.")
+		if err != nil {
+			return err
+		}
+		if err := b.commitProgress(ctx, current, step, current.Usage, task.StatusRunning, "", "task.step", map[string]any{
+			"phase": "verify", "source": "cloud_dsh",
+		}); err != nil {
+			return err
+		}
+	}
+	if paused, err := b.pauseForTestGate(ctx, current, step, details); err != nil || paused {
+		return err
+	}
+	fingerprint := ""
+	step.Status = task.StepUnknown
+	step.Summary = "The scheduled field could not be independently verified."
+	fence, err := b.runtime.readFence(ctx, current, nil)
+	if err == nil {
+		verification, verifyErr := b.runtime.Verify(ctx, AgentVerificationRequest{
+			Task: current, StepID: step.ID, ScheduleObservation: details.ScheduleObservation, Fence: fence,
+		})
+		if verifyErr == nil {
+			step.Summary = safeStepSummary(verification.Summary, step.Summary)
+		}
+		if verifyErr == nil && verification.Status == AgentVerified && validAgentObservationFingerprint(verification.ObservationFingerprint) {
+			fingerprint = verification.ObservationFingerprint
+			step.Status = task.StepSucceeded
+			step.Summary = "The scheduled field was independently verified."
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
+		map[string]any{"source": "cloud_dsh"}, fingerprint, nil, completionFence)
 }
 
 func (b *CloudDSHToolBroker) pauseForUnverifiedFileClaim(ctx context.Context, current task.Task, details TaskDetails) error {

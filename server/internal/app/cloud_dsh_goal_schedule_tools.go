@@ -99,11 +99,12 @@ type cloudDSHScheduleListArguments struct {
 }
 
 type cloudDSHScheduleCreateArguments struct {
-	Title              string          `json:"title"`
-	Objective          string          `json:"objective"`
-	FileDeliveryIntent json.RawMessage `json:"file_delivery_intent"`
-	Timing             schedule.Timing `json:"timing"`
-	ResultDelivery     string          `json:"result_delivery"`
+	Title              string                    `json:"title"`
+	Objective          string                    `json:"objective"`
+	FileDeliveryIntent json.RawMessage           `json:"file_delivery_intent"`
+	Timing             schedule.Timing           `json:"timing"`
+	ResultDelivery     string                    `json:"result_delivery"`
+	Observation        *schedule.ObservationSpec `json:"observation"`
 }
 
 type cloudDSHScheduleUpdateArguments struct {
@@ -151,8 +152,8 @@ func cloudDSHScheduleToolDefinitions() []AgentToolDefinition {
 			"List this user's schedules. Use status all to include enabled, disabled, and completed schedules.",
 			`{"type":"object","properties":{"status":{"type":"string","enum":["all","enabled","disabled","completed"]},"limit":{"type":"integer","minimum":1,"maximum":20},"cursor":{"type":"string","maxLength":1024}},"required":["status","limit","cursor"],"additionalProperties":false}`, identity.ScopeScheduleRead),
 		cloudDSHScheduleTool(cloudDSHScheduleCreateToolName,
-			"Create a recurring or one-time personal schedule. It runs using this conversation task's selected model and Host (if any), with the same budget. Always include an IANA time_zone; ask the user if the intended timezone is unclear. Set file_delivery_intent from the user's explicit request, never by classifying objective text; omission defaults to none. This intent does not grant computer or Workspace capability; the service enforces those requirements. Set result_delivery=current_chat only if the user explicitly asks for future results in this private conversation. Otherwise omit it or set isolated. A result destination never shares this conversation history with the run.",
-			`{"type":"object","properties":{"title":{"type":"string","maxLength":32768},"objective":{"type":"string","minLength":1,"maxLength":32768},"file_delivery_intent":{"type":"string","enum":["none","required","unclear"]},"result_delivery":{"type":"string","enum":["isolated","current_chat"]},"timing":{"type":"object","properties":{"kind":{"type":"string","enum":["once","daily","weekly","every_n_hours"]},"run_at":{"type":"string"},"starts_on":{"type":"string"},"local_time":{"type":"string"},"time_zone":{"type":"string","minLength":1,"maxLength":64},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_hours":{"type":"integer"},"anchor_at":{"type":"string"}},"required":["kind","run_at","starts_on","local_time","time_zone","weekdays","interval_hours","anchor_at"],"additionalProperties":false}},"required":["title","objective","timing"],"additionalProperties":false}`, identity.ScopeScheduleManage),
+			"Create a recurring or one-time personal schedule. It runs using this conversation task's selected model and Host (if any), with the same budget. Always include an IANA time_zone; ask the user if the intended timezone is unclear. Set file_delivery_intent from the user's explicit request, never by classifying objective text; omission defaults to none. This intent does not grant computer or Workspace capability; the service enforces those requirements. Set result_delivery=current_chat only if the user explicitly asks for future results in this private conversation. Otherwise omit it or set isolated. A result destination never shares this conversation history with the run. For an explicitly requested weekly change-only update in this chat, include observation (verified source URL, unique CSS selector and text or value). Ask when the source or field is unclear; do not invent a selector. Observation requires this task's authorized Host.",
+			`{"type":"object","properties":{"title":{"type":"string","maxLength":32768},"objective":{"type":"string","minLength":1,"maxLength":32768},"file_delivery_intent":{"type":"string","enum":["none","required","unclear"]},"result_delivery":{"type":"string","enum":["isolated","current_chat"]},"observation":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":2048},"selector":{"type":"string","minLength":1,"maxLength":1024},"field":{"type":"string","enum":["text","value"]}},"required":["url","selector","field"],"additionalProperties":false},"timing":{"type":"object","properties":{"kind":{"type":"string","enum":["once","daily","weekly","every_n_hours"]},"run_at":{"type":"string"},"starts_on":{"type":"string"},"local_time":{"type":"string"},"time_zone":{"type":"string","minLength":1,"maxLength":64},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_hours":{"type":"integer"},"anchor_at":{"type":"string"}},"required":["kind","run_at","starts_on","local_time","time_zone","weekdays","interval_hours","anchor_at"],"additionalProperties":false}},"required":["title","objective","timing"],"additionalProperties":false}`, identity.ScopeScheduleManage),
 		cloudDSHScheduleTool(cloudDSHScheduleUpdateToolName,
 			"Update a schedule with its current version. Set title, objective, or timing to null to leave it unchanged. Set file_delivery_intent explicitly to none, required, or unclear to change it; omission preserves its current value. Base the value on the user's explicit request, never objective text. This intent does not grant computer or Workspace capability; the service enforces those requirements. The owner, model, and Host binding cannot be changed here.",
 			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"expected_version":{"type":"integer","minimum":1},"title":{"type":["string","null"],"maxLength":32768},"objective":{"type":["string","null"],"maxLength":32768},"file_delivery_intent":{"type":"string","enum":["none","required","unclear"]},"timing":{"type":["object","null"],"properties":{"kind":{"type":"string","enum":["once","daily","weekly","every_n_hours"]},"run_at":{"type":"string"},"starts_on":{"type":"string"},"local_time":{"type":"string"},"time_zone":{"type":"string","minLength":1,"maxLength":64},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_hours":{"type":"integer"},"anchor_at":{"type":"string"}},"required":["kind","run_at","starts_on","local_time","time_zone","weekdays","interval_hours","anchor_at"],"additionalProperties":false}},"required":["schedule_id","expected_version","title","objective","timing"],"additionalProperties":false}`, identity.ScopeScheduleManage),
@@ -517,6 +518,9 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 		default:
 			return nil, "", domain.InvalidArgument("schedule.result_delivery", "schedule result delivery must be isolated or current_chat")
 		}
+		if args.Observation != nil && (originConversationID == "" || args.Timing.Kind != schedule.TimingWeekly || current.HostID == "") {
+			return nil, "", domain.InvalidArgument("schedule.observation", "a weekly change-only update requires the current private chat and an authorized host")
+		}
 		budget := task.Budget{
 			ActiveSeconds: current.Budget.ActiveSeconds,
 			ToolCalls:     current.Budget.ToolCalls,
@@ -532,7 +536,7 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 		value, err := b.schedules.Create(ctx, principal, CreateScheduleCommand{
 			HostID: current.HostID, ModelID: current.ModelID, Title: title, Objective: args.Objective,
 			FileDeliveryIntent: fileDeliveryIntent, Timing: args.Timing, Budget: budget, MisfirePolicy: schedule.MisfireSkip,
-			OriginConversationID: originConversationID,
+			OriginConversationID: originConversationID, Observation: args.Observation,
 		}, idempotencyKey)
 		if err != nil {
 			return nil, "", err
@@ -595,8 +599,9 @@ func cloudDSHScheduleSummary(value schedule.Schedule) map[string]any {
 		"host_id":   value.HostID, "model_id": value.ModelID, "timing": value.Timing,
 		"file_delivery_intent": value.FileDeliveryIntent,
 		"next_run_at":          value.NextRunAt, "last_run": cloudDSHRunSummary(value.LastRun),
-		"current_run":            cloudDSHRunSummary(value.CurrentRun),
-		"origin_result_delivery": value.OriginConversationID != "",
+		"current_run":                 cloudDSHRunSummary(value.CurrentRun),
+		"origin_result_delivery":      value.OriginConversationID != "",
+		"change_only_origin_delivery": value.OriginConversationID != "" && value.Observation != nil,
 	}
 }
 

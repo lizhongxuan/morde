@@ -3,7 +3,8 @@ import type { CSSProperties, DragEvent as ReactDragEvent, FormEvent, KeyboardEve
 import { Link, useLocation, useNavigate, useOutletContext } from 'react-router';
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
-import { conversationFinalAppliedEvent, newConversationDeliveryObserver, reportNativePCFinalDelivery } from '../app/conversation-delivery-observation';
+import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '../app/conversation-delivery-observation';
+import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
@@ -310,7 +311,8 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
       switch (attention.kind) {
         case 'needs_user_action':
           if (attention.action && taskAttentionActionIsAvailableForCurrentUser(task, attention.action, actorID)) {
-            return { kind: attention.kind, label: '需要你操作', detail: '请在这条对话中完成所需操作。', action: attention.action };
+            return { kind: attention.kind, label: attention.action === 'approve' ? '请确认操作' : '请补充信息', detail: attention.action === 'approve'
+              ? '你确认后，我再继续这项操作。' : '回答对话里的问题后，我会继续。', action: attention.action };
           }
           break;
         case 'recovering':
@@ -360,10 +362,10 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
     return { kind: 'recovering', label: '等待模型容量', detail: '模型并发容量暂时占满，系统会在等待期限内自动重试。', action: null };
   }
   if (taskAttentionActionIsAvailableForCurrentUser(task, 'approve', actorID)) {
-    return { kind: 'needs_user_action', label: '需要你操作', detail: '请在这条对话中审核待处理的操作。', action: 'approve' };
+    return { kind: 'needs_user_action', label: '请确认操作', detail: '你确认后，我再继续这项操作。', action: 'approve' };
   }
   if (taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', actorID)) {
-    return { kind: 'needs_user_action', label: '需要你操作', detail: '请在这条对话中补充所需信息。', action: 'clarify' };
+    return { kind: 'needs_user_action', label: '请补充信息', detail: '回答对话里的问题后，我会继续。', action: 'clarify' };
   }
   if (['tool_result_unknown', 'usage_unknown', 'result_unknown', 'model_call_unknown', 'dsh_recovery_unresolved'].includes(task.waiting_reason ?? '')) {
     return { kind: 'result_unverified', label: '未能确认结果', detail: '我还不能确认这次操作是否生效，先不重复执行。', action: null };
@@ -3045,20 +3047,10 @@ export function Assistant() {
     ? JSON.stringify([capabilities.data.service_instance_id, user.id, conversationID]) : '';
   const remoteReceiptReady = Boolean(nativeWorkbenchBridge() &&
     capabilities.data?.supported_features.includes('conversation_delivery_receipts_v1'));
-  useEffect(() => {
-    if (!remoteReceiptReady || !localDeliveryScope || !conversationID) return;
-    const lifetime = new AbortController();
-    const capture = (event: Event) => {
-      const receipt = (event as CustomEvent<FinalConversationDelivery>).detail;
-      if (!receipt || receipt.conversationID !== conversationID) return;
-      void reportNativePCFinalDelivery(receipt, lifetime.signal, () => document.visibilityState === 'visible');
-    };
-    window.addEventListener(conversationFinalAppliedEvent, capture);
-    return () => {
-      lifetime.abort();
-      window.removeEventListener(conversationFinalAppliedEvent, capture);
-    };
-  }, [remoteReceiptReady, localDeliveryScope, conversationID]);
+  const appliedDeliveryMessageIDs = new Set(displayMessages
+    .filter((message) => !message.snapshotStatus || message.snapshotStatus === 'completed').map((message) => message.id));
+  useNativePCFinalDelivery(remoteReceiptReady ? localDeliveryScope : '', localFinalDeliveries
+    .filter((item) => appliedDeliveryMessageIDs.has(item.messageID)));
   useEffect(() => {
     const appliedIDs = new Set(displayMessages.filter((message) => !message.snapshotStatus || message.snapshotStatus === 'completed').map((message) => message.id));
     const observeVisibleConversation = () => {
@@ -3248,7 +3240,7 @@ export function Assistant() {
       if (result.state === 'unknown') {
         await variantOutbox.change(entry.scope, key, (operation) => ({ ...operation, status: 'unknown', error: '服务端尚未确认操作结果；重试会复用原操作编号。' }));
         void client.invalidateQueries({ queryKey: ['conversation-messages', entry.operation.input.conversationID] });
-        notify('操作结果待核对；可以使用同一请求编号安全重试。', 'error');
+        notify('还没确认消息是否更新。可在原消息下点「核对并重试」，不会重复提交。', 'error');
         return false;
       }
       await variantOutbox.remove(entry.scope, key);
@@ -3273,7 +3265,7 @@ export function Assistant() {
       if (staleVersion) {
         await client.invalidateQueries({ queryKey: ['conversation-messages', entry.operation.input.conversationID] });
         notify('消息版本已变化，已刷新对话；请核对后再操作。', 'error');
-      } else if (uncertain) notify('操作结果待核对；可以用同一请求编号安全重试。', 'error');
+      } else if (uncertain) notify('还没确认这次更改。可在原消息下点「核对并重试」，不会重复提交。', 'error');
       else notify(details.message, 'error');
       return false;
     } finally {
@@ -5064,7 +5056,7 @@ export function Assistant() {
                     onClick={() => void startVariantOperation(group.id, interruptedMessage.id)}>继续生成</button>)}
                   {operations.map((entry) => <div className="message-variant-operation" role="status" key={entry.operation.input.idempotencyKey}>
                     <span>{entry.operation.status === 'sending' ? '正在创建消息版本…' : entry.operation.status === 'unknown'
-                      ? '操作结果待核对' : '消息版本操作待发送。'}</span>
+                      ? '还没确认这次更改。核对后再继续。' : '这次更改还没发送。'}</span>
                     {(entry.operation.status === 'unknown' || entry.operation.status === 'pending') && <button type="button" className="button button-small button-secondary"
                       disabled={operationIsSending} onClick={() => void sendVariantOperation(entry)}>核对并重试</button>}
                   </div>)}

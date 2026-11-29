@@ -1,0 +1,209 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/project"
+	"morde/server/internal/domain/task"
+)
+
+const taskExperienceMaxAge = 30 * 24 * time.Hour
+const taskExperienceMaxMethodBytes = 1200
+
+// This is a shadow-stage candidate, not a preference or a chat memory.
+// The existing Task and its checked result remain the source of truth. Store
+// only the reference: neither the method nor the result is duplicated here.
+// No runtime tool, prompt injection, or automatic capture is enabled.
+type taskExperienceCandidate struct {
+	Scope      taskExperienceScope
+	Evidence   taskExperienceEvidence
+	Version    int64
+	ExpiresAt  time.Time
+	Revoked    bool
+	Superseded bool
+}
+
+type taskExperienceScope struct {
+	AccountID      string
+	ProjectID      string
+	ConversationID string
+}
+
+type taskExperienceEvidence struct {
+	TaskID         string
+	TaskRevision   int64
+	ResultSequence int64
+	ResultSHA256   string
+	MessageID      string
+	ClaimID        string
+}
+
+// The caller supplies an explicit semantic selection of one previously
+// verified method, not a search keyword or a routing trigger. Candidate
+// objects must be built from the authorized Task read, never a model payload.
+func newTaskExperienceCandidate(details TaskDetails, scope taskExperienceScope, claimID string, now time.Time) (taskExperienceCandidate, bool) {
+	source, _, ok := taskExperienceSource(details, scope, claimID, now)
+	if !ok {
+		return taskExperienceCandidate{}, false
+	}
+	return taskExperienceCandidate{
+		Scope: scope, Evidence: source, Version: 1,
+		ExpiresAt: details.Task.FinishedAt.Add(taskExperienceMaxAge),
+	}, true
+}
+
+type taskExperienceTaskReader interface {
+	readTaskExperienceDetails(context.Context, identity.Principal, string, taskExperienceScope) (TaskDetails, error)
+}
+
+var _ taskExperienceTaskReader = (*TaskService)(nil)
+
+// Task's assistant snapshot is not proof that a chat message was published.
+// Resolve the exact message via the existing permission-aware chat store.
+func (s *TaskService) readTaskExperienceDetails(ctx context.Context, principal identity.Principal,
+	taskID string, scope taskExperienceScope) (TaskDetails, error) {
+	details, err := s.Get(ctx, principal, taskID)
+	if err != nil {
+		return TaskDetails{}, err
+	}
+	return resolveTaskExperiencePublishedMessage(ctx, s.store, principal, scope, details)
+}
+
+func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskStore, principal identity.Principal,
+	scope taskExperienceScope, details TaskDetails) (TaskDetails, error) {
+	value, snapshot := details.Task, details.AssistantMessage
+	if details.ReadRestricted || snapshot == nil || !domain.ValidMessageID(snapshot.Message.ID) ||
+		scope.AccountID != principal.UserID || value.OwnerID != scope.AccountID || value.InitiatorID != scope.AccountID ||
+		value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID {
+		return TaskDetails{}, nil
+	}
+	cursor := ""
+	for i := 0; i < 4; i++ {
+		var messages MessagePage
+		var err error
+		request := PageRequest{Limit: 25, Cursor: cursor}
+		if scope.ProjectID == "" {
+			messages, err = store.ListMessages(ctx, scope.AccountID, scope.ConversationID, request)
+		} else {
+			messages, err = store.ListProjectConversationMessages(ctx, scope.AccountID, scope.ProjectID, scope.ConversationID, request)
+		}
+		if err != nil {
+			return TaskDetails{}, err
+		}
+		for _, message := range messages.Items {
+			if message.ID == snapshot.Message.ID {
+				resolved := *snapshot
+				resolved.Message = message
+				details.AssistantMessage = &resolved
+				return details, nil
+			}
+		}
+		if messages.NextCursor == "" || messages.NextCursor == cursor {
+			break
+		}
+		cursor = messages.NextCursor
+	}
+	return TaskDetails{}, nil
+}
+
+// readTaskExperienceCandidate verifies the current catalogue version and then
+// reads the original task again through the existing authorization boundary.
+// Any missing/removed/unavailable source, stale version, or conflict abstains.
+func readTaskExperienceCandidate(ctx context.Context, reader taskExperienceTaskReader, principal identity.Principal,
+	candidates []taskExperienceCandidate, scope taskExperienceScope, candidateVersion int64, now time.Time) (string, bool) {
+	if ctx == nil || reader == nil || len(candidates) != 1 || now.IsZero() || principal.UserID != scope.AccountID ||
+		!domain.ValidTokenID(principal.TokenID) || (principal.Kind != identity.KindClient && principal.Kind != identity.KindSession) {
+		return "", false
+	}
+	entry := candidates[0]
+	if entry.Scope != scope || candidateVersion < 1 || entry.Version != candidateVersion ||
+		entry.Revoked || entry.Superseded || !now.Before(entry.ExpiresAt) || !domain.ValidTaskID(entry.Evidence.TaskID) {
+		return "", false
+	}
+	details, err := reader.readTaskExperienceDetails(ctx, principal, entry.Evidence.TaskID, scope)
+	if err != nil || ctx.Err() != nil {
+		return "", false
+	}
+	actual, method, ok := taskExperienceSource(details, scope, entry.Evidence.ClaimID, now)
+	if !ok || actual != entry.Evidence || entry.ExpiresAt.After(details.Task.FinishedAt.Add(taskExperienceMaxAge)) {
+		return "", false
+	}
+	return method, true
+}
+
+func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimID string, now time.Time) (taskExperienceEvidence, string, bool) {
+	value, evidence, snapshot := details.Task, details.ValidationEvidence, details.AssistantMessage
+	if details.ReadRestricted || value.InternalTool || value.Status != task.StatusCompleted ||
+		value.OwnerID != scope.AccountID || value.InitiatorID != scope.AccountID ||
+		value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID ||
+		!domain.ValidUserID(scope.AccountID) || !domain.ValidConversationID(scope.ConversationID) ||
+		(scope.ProjectID != "" && !project.ValidID(scope.ProjectID)) || !domain.ValidTaskID(value.ID) ||
+		value.FinishedAt == nil || value.FinishedAt.IsZero() || now.IsZero() || value.FinishedAt.After(now) ||
+		!now.Before(value.FinishedAt.Add(taskExperienceMaxAge)) || len(claimID) == 0 || len(claimID) > 120 ||
+		details.Validation.State != TaskValidationPass ||
+		value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*value.CurrentRevision < 0 || *value.CurrentRevision != *value.DesiredRevision ||
+		evidence == nil || evidence.TaskRevision != *value.CurrentRevision || evidence.EventSequence < 1 ||
+		snapshot == nil || snapshot.Status != AssistantMessageCompleted || snapshot.TaskRevision == nil ||
+		*snapshot.TaskRevision != evidence.TaskRevision || snapshot.ResultEventSequence == nil ||
+		*snapshot.ResultEventSequence != evidence.EventSequence {
+		return taskExperienceEvidence{}, "", false
+	}
+	msg := snapshot.Message
+	digest := sha256.Sum256([]byte(value.Result))
+	if msg.Role != conversation.RoleAssistant || msg.OwnerID != scope.AccountID || msg.ActorID != scope.AccountID || msg.TaskID != value.ID ||
+		msg.ConversationID != scope.ConversationID || !domain.ValidMessageID(msg.ID) || msg.Content != value.Result ||
+		msg.DeliveryStatus != conversation.DeliveryApplied || !taskExperienceOutputMatches(msg, evidence) ||
+		hex.EncodeToString(digest[:]) != evidence.ResultSHA256 {
+		return taskExperienceEvidence{}, "", false
+	}
+	var method string
+	for _, claim := range evidence.Claims {
+		if claim.ID != claimID {
+			continue
+		}
+		// The method must be a bounded passage of the already verified source,
+		// not a paraphrase by the proposing model, and must have non-restricted provenance.
+		if method != "" || claim.SourceLocationState != TaskValidationSourceLocationsMapped || len(claim.SourceLocationIDs) == 0 ||
+			len(claim.EvidenceRefs) == 0 || claim.StartByte < 0 || claim.EndByte <= claim.StartByte ||
+			int(claim.EndByte) > len(value.Result) || claim.EndByte-claim.StartByte > taskExperienceMaxMethodBytes {
+			return taskExperienceEvidence{}, "", false
+		}
+		for _, ref := range claim.EvidenceRefs {
+			if ref.TaskRevision != evidence.TaskRevision || ref.Sequence < 1 || ref.ID == "" {
+				return taskExperienceEvidence{}, "", false
+			}
+		}
+		method = strings.TrimSpace(value.Result[claim.StartByte:claim.EndByte])
+		if method == "" || !utf8.ValidString(method) || cloudDSHHistoryCredentialPattern.MatchString(method) {
+			return taskExperienceEvidence{}, "", false
+		}
+	}
+	if method == "" {
+		return taskExperienceEvidence{}, "", false
+	}
+	return taskExperienceEvidence{
+		TaskID: value.ID, TaskRevision: evidence.TaskRevision, ResultSequence: evidence.EventSequence,
+		ResultSHA256: evidence.ResultSHA256, MessageID: msg.ID, ClaimID: claimID,
+	}, method, true
+}
+
+// Older non-streaming final rows have no output fields. Only an exact
+// completed snapshot can bind those rows; partially populated or interrupted
+// rows never qualify.
+func taskExperienceOutputMatches(message conversation.Message, evidence *TaskValidationEvidenceRecord) bool {
+	if message.OutputStatus == "" && message.OutputTaskRevision == nil && message.OutputResultEventSequence == nil {
+		return true
+	}
+	return message.OutputStatus == conversation.OutputCompleted &&
+		message.OutputTaskRevision != nil && *message.OutputTaskRevision == evidence.TaskRevision &&
+		message.OutputResultEventSequence != nil && *message.OutputResultEventSequence == evidence.EventSequence
+}

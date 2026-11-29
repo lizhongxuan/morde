@@ -74,7 +74,8 @@ const taskTerminalDeliverySourceCurrentPredicate = `EXISTS (
     AND task.initiator_id=delivery.initiator_id
     AND task.execution_location='server'
     AND task.current_revision=delivery.task_revision
-    AND task.desired_revision=delivery.task_revision
+    AND (task.desired_revision=delivery.task_revision OR (delivery.source_kind='terminal_cancellation'
+         AND task.status='cancelled' AND task.desired_revision>delivery.task_revision))
     AND task.event_seq=delivery.source_event_sequence
     AND task.auth_version=delivery.authorization_version
     AND (event.task_revision IS NULL OR event.task_revision=delivery.task_revision)
@@ -422,9 +423,15 @@ FROM tasks WHERE id=$1 FOR UPDATE`, delivery.TaskID).Scan(
 	if err != nil {
 		return false, fmt.Errorf("lock Task for terminal delivery fence: %w", err)
 	}
+	// A confirmed cancellation stops the entire task even if a requested
+	// adjustment never ran. Preserve the executed revision and pending revision
+	// watermark; never relax the fence for a result, failure, or waiting reply.
+	cancelledBeforeAdjustment := delivery.SourceKind == TaskTerminalDeliverySourceCancellation &&
+		status == "cancelled" && desiredRevision.Int64 > delivery.TaskRevision
 	if ownerID != delivery.OwnerID || conversationID != delivery.ConversationID || initiatorID != delivery.InitiatorID ||
 		executionLocation != "server" || !currentRevision.Valid || !desiredRevision.Valid ||
-		currentRevision.Int64 != delivery.TaskRevision || desiredRevision.Int64 != delivery.TaskRevision ||
+		currentRevision.Int64 != delivery.TaskRevision ||
+		(desiredRevision.Int64 != delivery.TaskRevision && !cancelledBeforeAdjustment) ||
 		authorizationVersion != delivery.AuthorizationVersion || eventSequence != delivery.SourceEventSequence {
 		return false, nil
 	}
