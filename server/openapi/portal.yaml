@@ -11654,7 +11654,7 @@ components:
       properties:
         url: { type: string, format: uri, maxLength: 2048 }
         selector: { type: string, minLength: 1, maxLength: 1024 }
-        field: { type: string, enum: [text, value] }
+        field: { type: string, enum: [text, value, iso_date], description: "iso_date explicitly records only a verified YYYY-MM-DD value from the same HTTPS origin; URL queries are not allowed for this mode." }
     ScheduleOnceTiming:
       type: object
       additionalProperties: false

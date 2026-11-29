@@ -2893,12 +2893,16 @@ func commitScheduleObservation(ctx context.Context, tx pgx.Tx, progress app.Task
 	if progress.Status != task.StatusCompleted || progress.Event.Type != "task.result" {
 		return "", false, nil
 	}
-	var runID, scheduleID, runConfigHash, currentConfigHash, baseline string
+	var runID, scheduleID, ownerID, runConfigHash, currentConfigHash, baseline string
 	var observationJSON []byte
-	err := tx.QueryRow(ctx, `SELECT r.id,r.schedule_id,r.observation_spec,r.observation_config_hash,s.observation_config_hash,s.baseline_fingerprint
+	var currentTypedRun bool
+	err := tx.QueryRow(ctx, `SELECT r.id,r.schedule_id,r.owner_id,r.observation_spec,r.observation_config_hash,s.observation_config_hash,s.baseline_fingerprint,
+ (s.status<>'disabled' AND t.host_id IS NOT DISTINCT FROM s.host_id
+    AND (r.schedule_version=s.version OR (s.status='completed' AND s.timing->>'kind'='once' AND r.schedule_version=s.version-1)))
 FROM schedule_runs r JOIN schedules s ON s.id=r.schedule_id AND s.owner_id=r.owner_id
+JOIN tasks t ON t.id=r.task_id AND t.owner_id=r.owner_id
 WHERE r.task_id=$1 FOR UPDATE OF r,s`, progress.TaskID).
-		Scan(&runID, &scheduleID, &observationJSON, &runConfigHash, &currentConfigHash, &baseline)
+		Scan(&runID, &scheduleID, &ownerID, &observationJSON, &runConfigHash, &currentConfigHash, &baseline, &currentTypedRun)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
@@ -2913,10 +2917,49 @@ WHERE r.task_id=$1 FOR UPDATE OF r,s`, progress.TaskID).
 		return "", false, domain.NewError(domain.CodeInvalidState, "scheduled task observation is invalid")
 	}
 	outcome := schedule.ObservationUnknown
-	fingerprint := ""
-	if validScheduleObservationFingerprint(progress.ObservationFingerprint) {
+	fingerprint, isoDate, previousISODate := "", "", ""
+	validFingerprint := validScheduleObservationFingerprint(progress.ObservationFingerprint)
+	if observation.Field == schedule.ObservationISODate {
+		if currentTypedRun {
+			definition, err := scanSchedule(tx.QueryRow(ctx, `SELECT `+scheduleColumns+` FROM schedules WHERE id=$1 AND owner_id=$2`,
+				scheduleID, ownerID))
+			if err != nil {
+				return "", false, fmt.Errorf("load scheduled date authorization: %w", err)
+			}
+			currentTypedRun, err = validateScheduleAuthorizationInTx(ctx, tx, ownerID, definition.Authorization)
+			if err != nil {
+				return "", false, err
+			}
+		}
+		digest := sha256.Sum256([]byte(progress.ObservationISODate))
+		validFingerprint = currentTypedRun && schedule.ValidObservationISODate(progress.ObservationISODate) &&
+			progress.ObservationFingerprint == hex.EncodeToString(digest[:])
+	}
+	if validFingerprint {
 		fingerprint = progress.ObservationFingerprint
 		if runConfigHash != "" && runConfigHash == currentConfigHash && runConfigHash == observation.ConfigHash() {
+			if observation.Field == schedule.ObservationISODate {
+				isoDate = progress.ObservationISODate
+				if baseline != "" {
+					err := tx.QueryRow(ctx, `SELECT previous.observation_iso_date
+FROM schedule_runs previous
+JOIN schedule_runs present ON present.id=$3
+JOIN schedules s ON s.id=present.schedule_id AND s.owner_id=present.owner_id
+JOIN tasks old_task ON old_task.id=previous.task_id AND old_task.owner_id=previous.owner_id
+WHERE previous.schedule_id=$1 AND previous.owner_id=$2 AND previous.scheduled_at<present.scheduled_at
+  AND previous.schedule_version=present.schedule_version AND previous.observation_config_hash=$4 AND previous.observation_fingerprint=$5
+  AND previous.observation_iso_date<>'' AND old_task.host_id IS NOT DISTINCT FROM s.host_id
+ORDER BY previous.scheduled_at DESC, previous.id DESC LIMIT 1`, scheduleID, ownerID, runID, runConfigHash, baseline).Scan(&previousISODate)
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+						return "", false, fmt.Errorf("read prior verified scheduled date: %w", err)
+					}
+					digest := sha256.Sum256([]byte(previousISODate))
+					if !schedule.ValidObservationISODate(previousISODate) || baseline != hex.EncodeToString(digest[:]) {
+						// Fingerprint-only baselines must never invent a readable prior date.
+						previousISODate, baseline = "", ""
+					}
+				}
+			}
 			switch baseline {
 			case "":
 				outcome = schedule.ObservationBaseline
@@ -2930,8 +2973,9 @@ WHERE r.task_id=$1 FOR UPDATE OF r,s`, progress.TaskID).
 			}
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE schedule_runs SET observation_outcome=$2,observation_fingerprint=$3,updated_at=clock_timestamp() WHERE id=$1`,
-		runID, string(outcome), fingerprint); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE schedule_runs SET observation_outcome=$2,observation_fingerprint=$3,
+observation_iso_date=$4,observation_previous_iso_date=$5,updated_at=clock_timestamp() WHERE id=$1`,
+		runID, string(outcome), fingerprint, isoDate, previousISODate); err != nil {
 		return "", false, fmt.Errorf("record scheduled observation outcome: %w", err)
 	}
 	return outcome, true, nil

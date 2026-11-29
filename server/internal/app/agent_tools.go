@@ -340,6 +340,7 @@ type AgentVerificationResult struct {
 	Summary                string
 	Observation            string
 	ObservationFingerprint string
+	ObservationISODate     string
 	Artifacts              []AgentVerifiedArtifact
 }
 

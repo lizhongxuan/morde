@@ -314,6 +314,34 @@ func TestObservationSpecValidationAndConfigFingerprint(t *testing.T) {
 	}
 }
 
+func TestISODateObservationRequiresExplicitSameOriginHTTPSShape(t *testing.T) {
+	spec := ObservationSpec{URL: "https://EXAMPLE.test:443/a/private-marker", Selector: "#release", Field: ObservationISODate}
+	if err := spec.Validate(); err != nil || ObservationHTTPSOrigin(spec.URL) != "https://example.test" {
+		t.Fatalf("invalid ISO spec: origin=%q err=%v", ObservationHTTPSOrigin(spec.URL), err)
+	}
+	legacy := spec
+	legacy.Field = ObservationText
+	if legacy.ConfigHash() == spec.ConfigHash() {
+		t.Fatal("ISO date and legacy text observations must not share a baseline")
+	}
+	for _, raw := range []string{"http://example.test/weekly", "https://u:p@example.test/weekly",
+		"https://example.test/weekly?secret=x", "https://example.test/weekly?", "https://example.test/weekly#fragment"} {
+		bad := spec
+		bad.URL = raw
+		if err := bad.Validate(); err == nil {
+			t.Errorf("accepted unsuitable ISO date URL %q", raw)
+		}
+	}
+	for _, date := range []string{"2027-02-29", "2027-2-09", "0000-01-01", "2028-02-29T12:34:55Z", " 2028-02-29", "2028-13-01"} {
+		if ValidObservationISODate(date) {
+			t.Errorf("accepted unsuitable ISO date %q", date)
+		}
+	}
+	if !ValidObservationISODate("2028-02-29") {
+		t.Fatal("rejected canonical leap day")
+	}
+}
+
 func mustTime(t *testing.T, value string) time.Time {
 	t.Helper()
 	parsed, err := time.Parse(time.RFC3339, value)

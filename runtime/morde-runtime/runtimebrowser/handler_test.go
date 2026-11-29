@@ -573,6 +573,53 @@ func TestFieldObservationReturnsOnlyBoundedFingerprint(t *testing.T) {
 	}
 }
 
+func TestISODateObservationReturnsOneVerifiedDateAndRejectsUntrustedSource(t *testing.T) {
+	controller, state := newTestController(t)
+	defer controller.Close()
+	for index, check := range []struct {
+		name, url, origin, value, want string
+	}{
+		{"exact date", "https://example.test:443/weekly", "https://example.test", " 2028-02-29\n", "2028-02-29"},
+		{"plain prose", "https://example.test/weekly", "https://example.test", "Next date: 2028-02-29", ""},
+		{"invalid date", "https://example.test/weekly", "https://example.test", "2027-02-29", ""},
+		{"foreign redirect", "https://example.test/weekly", "https://another.example.test", "2028-02-29", ""},
+		{"query", "https://example.test/weekly?token=private", "https://example.test", "2028-02-29", ""},
+		{"credentials", "https://someone:private@example.test/weekly", "https://example.test", "2028-02-29", ""},
+		{"http", "http://example.test/weekly", "http://example.test", "2028-02-29", ""},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			state.mu.Lock()
+			state.observeText, state.observeOrigin = check.value, check.origin
+			state.mu.Unlock()
+			args, err := json.Marshal(fieldArguments{URL: check.url, Selector: "#release", Field: "iso_date"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := executeBrowser(t, controller, "q0000001", "o000013"+itoa(index+1), "field", string(args))
+			if check.want == "" {
+				if err == nil || result != nil || strings.Contains(err.Error(), "private") {
+					t.Fatalf("unsafe observation returned result=%s err=%v", result, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var observed struct {
+				ISODate     string `json:"iso_date"`
+				Fingerprint string `json:"fingerprint"`
+				Origin      string `json:"origin"`
+				MatchCount  int    `json:"match_count"`
+			}
+			digest := sha256.Sum256([]byte(check.want))
+			if json.Unmarshal(result, &observed) != nil || observed.ISODate != check.want ||
+				observed.Fingerprint != hex.EncodeToString(digest[:]) || observed.MatchCount != 1 || observed.Origin != check.origin {
+				t.Fatalf("invalid Host evidence: %s", result)
+			}
+		})
+	}
+}
+
 func TestFieldObservationFailsClosedForInvalidURLOrMatchCount(t *testing.T) {
 	controller, state := newTestController(t)
 	defer controller.Close()

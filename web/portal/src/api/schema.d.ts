@@ -8532,8 +8532,11 @@ export interface components {
             /** Format: uri */
             url: string;
             selector: string;
-            /** @enum {string} */
-            field: "text" | "value";
+            /**
+             * @description iso_date explicitly records only a verified YYYY-MM-DD value from the same HTTPS origin; URL queries are not allowed for this mode.
+             * @enum {string}
+             */
+            field: "text" | "value" | "iso_date";
         };
         ScheduleOnceTiming: {
             /** @enum {string} */

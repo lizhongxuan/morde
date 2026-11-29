@@ -25,6 +25,7 @@ import (
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/schedule"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/domain/workspace"
 	"morde/server/internal/runtimeclient"
@@ -132,7 +133,7 @@ var runtimeToolMappings = []runtimeToolMapping{
 	},
 	{
 		name: runtimeToolBrowserObserveField, capability: "browser.observe", action: "field", scope: identity.ScopeComputerObserve,
-		parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":2048},"selector":{"type":"string","minLength":1,"maxLength":1024},"field":{"type":"string","enum":["text","value"]}},"required":["url","selector","field"],"additionalProperties":false}`),
+		parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":2048},"selector":{"type":"string","minLength":1,"maxLength":1024},"field":{"type":"string","enum":["text","value","iso_date"]}},"required":["url","selector","field"],"additionalProperties":false}`),
 		internal:   true,
 	},
 	{
@@ -1425,6 +1426,7 @@ func (e *RuntimeToolExecutor) withScheduledObservation(ctx context.Context, curr
 	observed := e.observeScheduledField(ctx, current, verification)
 	if observed.Status == AgentVerified {
 		result.ObservationFingerprint = observed.ObservationFingerprint
+		result.ObservationISODate = observed.ObservationISODate
 	}
 	return result
 }
@@ -1488,7 +1490,7 @@ func (e *RuntimeToolExecutor) observeScheduledField(ctx context.Context, current
 				operation.ControlVersion != preparation.Fence.ControlVersion {
 				return unknownAgentVerification("The scheduled observation belongs to a different Host fence.")
 			}
-			return scheduledObservationResult(operation.Result)
+			return scheduledObservationResult(operation.Result, *spec)
 		case task.OperationFailed:
 			return unknownAgentVerification("The scheduled field observation failed.")
 		case task.OperationDispatched:
@@ -1517,7 +1519,7 @@ func (e *RuntimeToolExecutor) observeScheduledField(ctx context.Context, current
 				}); err != nil {
 					return unknownAgentVerification("The reconciled scheduled observation could not be persisted.")
 				}
-				return scheduledObservationResult(result.Output)
+				return scheduledObservationResult(result.Output, *spec)
 			case AgentToolFailed:
 				_, _ = e.store.UpdateOperation(ctx, OperationUpdate{
 					TaskID: current.ID, OperationKey: key, LeaseOwner: current.Lease.Owner,
@@ -1581,22 +1583,40 @@ func (e *RuntimeToolExecutor) observeScheduledField(ctx context.Context, current
 	}); err != nil || status != task.OperationSucceeded {
 		return unknownAgentVerification("The scheduled field observation could not be saved safely.")
 	}
-	return scheduledObservationResult(result.Output)
+	return scheduledObservationResult(result.Output, *spec)
 }
 
-func scheduledObservationResult(raw string) AgentVerificationResult {
-	var result struct {
-		Fingerprint string `json:"fingerprint"`
-		Origin      string `json:"origin"`
-		MatchCount  int    `json:"match_count"`
+type runtimeBrowserObservationResult struct {
+	Fingerprint string `json:"fingerprint"`
+	Origin      string `json:"origin"`
+	MatchCount  int    `json:"match_count"`
+	ISODate     string `json:"iso_date,omitempty"`
+}
+
+func validRuntimeBrowserObservation(value runtimeBrowserObservationResult, spec schedule.ObservationSpec) bool {
+	if !validAgentObservationFingerprint(value.Fingerprint) || !validBrowserOrigin(value.Origin) || value.MatchCount != 1 {
+		return false
 	}
-	if decodeStrictRuntimeResult([]byte(raw), &result) != nil || !validAgentObservationFingerprint(result.Fingerprint) ||
-		!validBrowserOrigin(result.Origin) || result.MatchCount != 1 {
-		return unknownAgentVerification("The scheduled field observation returned an invalid fingerprint.")
+	if spec.Field != schedule.ObservationISODate {
+		return value.ISODate == ""
+	}
+	source := schedule.ObservationHTTPSOrigin(spec.URL)
+	actual := schedule.ObservationHTTPSOrigin(value.Origin)
+	if !schedule.ValidObservationISODate(value.ISODate) || source == "" || actual != source {
+		return false
+	}
+	digest := sha256.Sum256([]byte(value.ISODate))
+	return value.Fingerprint == hex.EncodeToString(digest[:])
+}
+
+func scheduledObservationResult(raw string, spec schedule.ObservationSpec) AgentVerificationResult {
+	var result runtimeBrowserObservationResult
+	if decodeStrictRuntimeResult([]byte(raw), &result) != nil || !validRuntimeBrowserObservation(result, spec) {
+		return unknownAgentVerification("The scheduled field observation returned invalid evidence.")
 	}
 	return AgentVerificationResult{
 		Status: AgentVerified, Summary: "The scheduled web field was observed independently.",
-		ObservationFingerprint: result.Fingerprint,
+		ObservationFingerprint: result.Fingerprint, ObservationISODate: result.ISODate,
 	}
 }
 
@@ -2575,13 +2595,10 @@ func mapBrowserToolResult(mapping runtimeToolMapping, operation runtimeclient.Op
 		}
 		result.Output = boundedToolOutput(string(encoded))
 	case runtimeToolBrowserObserveField:
-		var value struct {
-			Fingerprint string `json:"fingerprint"`
-			Origin      string `json:"origin"`
-			MatchCount  int    `json:"match_count"`
-		}
-		if decodeStrictRuntimeResult(operation.Result, &value) != nil || !validAgentObservationFingerprint(value.Fingerprint) ||
-			!validBrowserOrigin(value.Origin) || value.MatchCount != 1 {
+		var value runtimeBrowserObservationResult
+		var spec schedule.ObservationSpec
+		if decodeStrictRuntimeResult(operation.Result, &value) != nil || decodeStrictRuntimeResult(arguments, &spec) != nil ||
+			!validRuntimeBrowserObservation(value, spec) {
 			return invalid("invalid_browser_observation")
 		}
 		encoded, err := json.Marshal(value)
@@ -3087,13 +3104,9 @@ func validRuntimeToolArguments(mapping runtimeToolMapping, raw json.RawMessage) 
 			return false
 		}
 	case runtimeToolBrowserObserveField:
-		var observe struct {
-			URL      string `json:"url"`
-			Selector string `json:"selector"`
-			Field    string `json:"field"`
-		}
-		if decodeStrictRuntimeResult(raw, &observe) != nil || !validBrowserURL(observe.URL) || len(observe.Selector) == 0 ||
-			len(observe.Selector) > 1024 || !utf8.ValidString(observe.Selector) || observe.Field != "text" && observe.Field != "value" {
+		var observe schedule.ObservationSpec
+		if decodeStrictRuntimeResult(raw, &observe) != nil || observe.Validate() != nil || !validBrowserURL(observe.URL) ||
+			!utf8.ValidString(observe.Selector) {
 			return false
 		}
 	case runtimeToolBrowserSnapshot, runtimeToolBrowserScreenshot, runtimeToolBrowserUserHandoff:

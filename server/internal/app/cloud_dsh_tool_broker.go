@@ -1059,7 +1059,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 			return err
 		}
 		return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-			map[string]any{"source": "cloud_dsh"}, "", artifacts, completionFence)
+			map[string]any{"source": "cloud_dsh"}, "", "", artifacts, completionFence)
 	}
 
 	evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs)
@@ -1088,7 +1088,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 				return nil
 			}
 			return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-				map[string]any{"source": "cloud_dsh"}, "", nil, completionFence)
+				map[string]any{"source": "cloud_dsh"}, "", "", nil, completionFence)
 		}
 	}
 	step, err := cloudDSHCompletionVerificationStep(current, details.Steps)
@@ -1160,7 +1160,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	step.Status = task.StepSucceeded
 	step.Summary = safeStepSummary(verification.Summary, "Host and committed Workspace verified the task output.")
 	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-		map[string]any{"source": "cloud_dsh", "verification": verification.Summary}, "", artifacts, completionFence)
+		map[string]any{"source": "cloud_dsh", "verification": verification.Summary}, "", "", artifacts, completionFence)
 }
 
 // Reuse the verifier's operation journal on retry. The observation is bound to
@@ -1192,7 +1192,7 @@ func (b *CloudDSHToolBroker) completeScheduledFieldObservation(ctx context.Conte
 	if paused, err := b.pauseForTestGate(ctx, current, step, details); err != nil || paused {
 		return err
 	}
-	fingerprint := ""
+	fingerprint, isoDate := "", ""
 	step.Status = task.StepUnknown
 	step.Summary = "The scheduled field could not be independently verified."
 	fence, err := b.runtime.readFence(ctx, current, nil)
@@ -1204,7 +1204,7 @@ func (b *CloudDSHToolBroker) completeScheduledFieldObservation(ctx context.Conte
 			step.Summary = safeStepSummary(verification.Summary, step.Summary)
 		}
 		if verifyErr == nil && verification.Status == AgentVerified && validAgentObservationFingerprint(verification.ObservationFingerprint) {
-			fingerprint = verification.ObservationFingerprint
+			fingerprint, isoDate = verification.ObservationFingerprint, verification.ObservationISODate
 			step.Status = task.StepSucceeded
 			step.Summary = "The scheduled field was independently verified."
 		}
@@ -1213,7 +1213,7 @@ func (b *CloudDSHToolBroker) completeScheduledFieldObservation(ctx context.Conte
 		return err
 	}
 	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-		map[string]any{"source": "cloud_dsh"}, fingerprint, nil, completionFence)
+		map[string]any{"source": "cloud_dsh"}, fingerprint, isoDate, nil, completionFence)
 }
 
 func (b *CloudDSHToolBroker) pauseForUnverifiedFileClaim(ctx context.Context, current task.Task, details TaskDetails) error {
@@ -1286,7 +1286,7 @@ func prepareCloudDSHVerifiedArtifacts(details TaskDetails, step task.Step, verif
 }
 
 func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, current task.Task, step task.Step,
-	usage task.Usage, result string, validationClaims []TaskResultClaim, detail any, observationFingerprint string,
+	usage task.Usage, result string, validationClaims []TaskResultClaim, detail any, observationFingerprint, observationISODate string,
 	artifacts []task.Artifact, completionFence *TaskAgentCompletionFence) error {
 	if len(result) > agentUserVisibleResultBytes || !validUTF8(result) {
 		step.Status = task.StepFailed
@@ -1313,7 +1313,7 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
 		Status: task.StatusCompleted, CurrentStep: step.ID, Result: result, Usage: usage,
 		PublishResultMessage:   strings.TrimSpace(result) != "",
-		ObservationFingerprint: observationFingerprint, Steps: []task.Step{step}, Artifacts: artifacts,
+		ObservationFingerprint: observationFingerprint, ObservationISODate: observationISODate, Steps: []task.Step{step}, Artifacts: artifacts,
 		ValidationClaims:     validationClaims,
 		AgentCompletionFence: completionFence,
 		Event:                task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},

@@ -516,6 +516,7 @@ type TaskProgress struct {
 	WaitingReason               string
 	Usage                       task.Usage
 	ObservationFingerprint      string
+	ObservationISODate          string
 	Steps                       []task.Step
 	ToolCall                    *TaskToolCallProgress
 	AgentCompletionFence        *TaskAgentCompletionFence

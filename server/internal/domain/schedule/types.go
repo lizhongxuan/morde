@@ -94,8 +94,9 @@ func (p ExecutionPolicy) Valid() bool {
 type ObservationField string
 
 const (
-	ObservationText  ObservationField = "text"
-	ObservationValue ObservationField = "value"
+	ObservationText    ObservationField = "text"
+	ObservationValue   ObservationField = "value"
+	ObservationISODate ObservationField = "iso_date"
 )
 
 type ObservationOutcome string
@@ -130,10 +131,36 @@ func (o ObservationSpec) Validate() error {
 	if len(o.Selector) == 0 || len(o.Selector) > 1024 || strings.TrimSpace(o.Selector) != o.Selector || strings.ContainsRune(o.Selector, '\x00') {
 		return errors.New("observation selector is required and must be at most 1024 bytes")
 	}
-	if o.Field != ObservationText && o.Field != ObservationValue {
-		return errors.New("observation field must be text or value")
+	switch o.Field {
+	case ObservationText, ObservationValue:
+	case ObservationISODate:
+		if ObservationHTTPSOrigin(o.URL) == "" || parsed.RawQuery != "" || parsed.ForceQuery {
+			return errors.New("ISO date observation requires HTTPS without a query")
+		}
+	default:
+		return errors.New("observation field must be text, value, or iso_date")
 	}
 	return nil
+}
+
+// ObservationHTTPSOrigin returns only the HTTPS origin, dropping path, query,
+// and any fragment. The trusted Host verifies it acted on this same origin.
+func ObservationHTTPSOrigin(raw string) string {
+	value, err := url.Parse(raw)
+	if err != nil || value.Scheme != "https" || value.Hostname() == "" || value.User != nil || value.Opaque != "" {
+		return ""
+	}
+	return (&url.URL{Scheme: "https", Host: strings.ToLower(strings.TrimSuffix(value.Host, ":443"))}).String()
+}
+
+// ValidObservationISODate accepts one exact, bounded calendar date and no
+// surrounding prose. Keep arbitrary browser text out of the schedule ledger.
+func ValidObservationISODate(value string) bool {
+	if len(value) != len("2006-01-02") || value[:4] == "0000" {
+		return false
+	}
+	date, err := time.Parse("2006-01-02", value)
+	return err == nil && date.Format("2006-01-02") == value
 }
 
 func (o ObservationSpec) ConfigHash() string {

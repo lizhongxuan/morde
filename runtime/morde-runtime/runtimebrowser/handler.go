@@ -335,11 +335,11 @@ func decodeArguments(body []byte, action string) (any, error) {
 		return args, nil
 	case "field":
 		var args fieldArguments
-		if err := decode(&args); err != nil || !validCSSSelector(args.Selector) || args.Field != "text" && args.Field != "value" {
+		if err := decode(&args); err != nil || !validCSSSelector(args.Selector) || !validObservationField(args.Field) {
 			return nil, errors.New("browser field arguments are invalid")
 		}
-		if _, err := cleanURL(args.URL); err != nil {
-			return nil, err
+		if _, err := cleanURL(args.URL); err != nil || args.Field == "iso_date" && observationHTTPSOrigin(args.URL) == "" {
+			return nil, errors.New("browser field URL is invalid")
 		}
 		return args, nil
 	case "click":
@@ -367,7 +367,8 @@ func decodeArguments(body []byte, action string) (any, error) {
 
 func (c *Controller) observeField(ctx context.Context, request contract.ExecuteRequest, args fieldArguments) (result json.RawMessage, returnedErr error) {
 	pageURL, err := cleanURL(args.URL)
-	if err != nil || !validCSSSelector(args.Selector) || args.Field != "text" && args.Field != "value" {
+	if err != nil || !validCSSSelector(args.Selector) || !validObservationField(args.Field) ||
+		args.Field == "iso_date" && observationHTTPSOrigin(pageURL) == "" {
 		return nil, runtimecore.ErrInvalidRequest
 	}
 	marker, err := markerURL()
@@ -462,12 +463,44 @@ func (c *Controller) observeField(ctx context.Context, request contract.ExecuteR
 	if err != nil || originURL == nil || (originURL.Scheme != "http" && originURL.Scheme != "https") || originURL.Host == "" || originURL.User != nil || originURL.Path != "" || originURL.RawQuery != "" || originURL.Fragment != "" {
 		return nil, errors.New("browser field observation failed")
 	}
-	digest := sha256.Sum256([]byte(*observation.Value))
+	value, isoDate := *observation.Value, ""
+	if args.Field == "iso_date" {
+		// Date mode is an explicit opt-in and never forwards arbitrary DOM
+		// values. Redirects to a different origin cannot produce evidence.
+		origin := observationHTTPSOrigin(pageURL)
+		if origin == "" || origin != observationHTTPSOrigin(observation.Origin) {
+			return nil, errors.New("browser date observation source changed")
+		}
+		value = strings.TrimSpace(value)
+		if len(value) != len("2006-01-02") || value[:4] == "0000" {
+			return nil, errors.New("browser date observation did not match one ISO date")
+		}
+		date, err := time.Parse("2006-01-02", value)
+		if err != nil || date.Format("2006-01-02") != value {
+			return nil, errors.New("browser date observation did not match one ISO date")
+		}
+		isoDate = value
+	}
+	digest := sha256.Sum256([]byte(value))
 	return marshalResult(struct {
 		Fingerprint string `json:"fingerprint"`
 		Origin      string `json:"origin"`
 		MatchCount  int    `json:"match_count"`
-	}{Fingerprint: hex.EncodeToString(digest[:]), Origin: observation.Origin, MatchCount: observation.Count})
+		ISODate     string `json:"iso_date,omitempty"`
+	}{Fingerprint: hex.EncodeToString(digest[:]), Origin: observation.Origin, MatchCount: observation.Count, ISODate: isoDate})
+}
+
+func validObservationField(field string) bool {
+	return field == "text" || field == "value" || field == "iso_date"
+}
+
+func observationHTTPSOrigin(raw string) string {
+	value, err := url.Parse(raw)
+	if err != nil || value.Scheme != "https" || value.Hostname() == "" || value.User != nil || value.Opaque != "" ||
+		value.RawQuery != "" || value.ForceQuery || value.Fragment != "" || value.RawFragment != "" {
+		return ""
+	}
+	return (&url.URL{Scheme: "https", Host: strings.ToLower(strings.TrimSuffix(value.Host, ":443"))}).String()
 }
 
 func validAccessibleName(value string) bool {

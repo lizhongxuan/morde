@@ -3,6 +3,8 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -222,6 +224,107 @@ FROM schedule_origin_delivery_receipts d LEFT JOIN conversation_messages m
 	}
 }
 
+func TestPostgresWeeklyISODateObservationDeliversOnlyVerifiedDates(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newTemporaryStore(t)
+	owner := createPreRetirementTestUser(t, store, 8, 20_000, 40_000)
+	host := createRunningControlHost(t, ctx, store, owner.ID, "ai", 0)
+	originID := makeScheduleDeliveryChat(t, store, owner.ID)
+	value, record := scheduleOriginDeliveryValues(t, owner.ID, originID, "weekly-iso-observation")
+	value.HostID = host.ID
+	value.Observation = &schedule.ObservationSpec{
+		URL: "https://example.test:443/weekly/private-route-marker", Selector: "#release-date", Field: schedule.ObservationISODate,
+	}
+	value.ObservationConfigHash = value.Observation.ConfigHash()
+	firstDate := time.Now().UTC().AddDate(0, 0, -84)
+	value.Timing = schedule.Timing{Kind: schedule.TimingWeekly, TimeZone: "UTC",
+		StartsOn: firstDate.Format("2006-01-02"), LocalTime: "08:00", Weekdays: []int{(int(firstDate.Weekday())+6)%7 + 1}}
+	first, err := schedule.FirstOccurrence(value.Timing, firstDate.AddDate(0, 0, -1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value.NextOccurrenceKey, value.NextRunAt, value.NextCheckAt = first.Key, first.ScheduledAt, &first.CheckAt
+	value, _, err = store.CreateSchedule(ctx, value, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dateFingerprint := func(date string) string {
+		digest := sha256.Sum256([]byte(date))
+		return hex.EncodeToString(digest[:])
+	}
+	// A hash alone can never turn into an old date in the notice.
+	if _, err := store.pool.Exec(ctx, `UPDATE schedules SET baseline_fingerprint=$2 WHERE id=$1`,
+		value.ID, dateFingerprint("2027-01-01")); err != nil {
+		t.Fatal(err)
+	}
+	const unavailable = "这次定时检查未能核实所跟踪的字段，暂时无法判断是否有变化。上次核实的基线没有更新。"
+	for _, check := range []struct {
+		name, isoDate, fingerprint, previous, storedDate, reply string
+		outcome                                                 schedule.ObservationOutcome
+		revoked, bumpVersion                                    bool
+	}{
+		{"first typed baseline", "2027-01-02", dateFingerprint("2027-01-02"), "", "2027-01-02", "", schedule.ObservationBaseline, false, false},
+		{"typed unchanged", "2027-01-02", dateFingerprint("2027-01-02"), "2027-01-02", "2027-01-02", "", schedule.ObservationNoChange, false, false},
+		{"legacy Host supplies only hash", "", dateFingerprint("2027-01-15"), "", "", unavailable, schedule.ObservationUnknown, false, false},
+		{"forged typed value", "2028-03-02", dateFingerprint("2027-01-15"), "", "", "", schedule.ObservationUnknown, false, false},
+		{"typed change", "2027-01-15", dateFingerprint("2027-01-15"), "2027-01-02", "2027-01-15",
+			"定时检查确认日期从 2027-01-02 改为 2027-01-15。核实来源：https://example.test", schedule.ObservationChanged, false, false},
+		{"version change requires new baseline", "2027-01-16", dateFingerprint("2027-01-16"), "", "2027-01-16", "", schedule.ObservationBaseline, false, true},
+		{"fresh authorization required", "2027-01-22", dateFingerprint("2027-01-22"), "2027-01-16", "2027-01-22", "", schedule.ObservationChanged, true, false},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			if check.bumpVersion {
+				if _, err := store.pool.Exec(ctx, `UPDATE schedules SET version=version+1 WHERE id=$1`, value.ID); err != nil {
+					t.Fatal(err)
+				}
+				value, err = store.GetSchedule(ctx, owner.ID, value.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			run, claimed := startScheduleDeliveryRun(t, store, value)
+			finishScheduleDeliveryRunWithISODate(t, store, claimed, "MODEL CLAIM: date changed from 2099-01-01 to 2099-02-02.",
+				task.StatusCompleted, check.fingerprint, check.isoDate)
+			var outcome, previous, current string
+			if err := store.pool.QueryRow(ctx, `SELECT observation_outcome,observation_previous_iso_date,observation_iso_date
+FROM schedule_runs WHERE id=$1`, run.ID).Scan(&outcome, &previous, &current); err != nil ||
+				outcome != string(check.outcome) || previous != check.previous || current != check.storedDate {
+				t.Fatalf("stored: %q %q %q want %q %q %q err=%v", outcome, previous, current, check.outcome, check.previous, check.storedDate, err)
+			}
+			if check.revoked {
+				if _, err := store.pool.Exec(ctx, `UPDATE tokens SET revoked_at=clock_timestamp() WHERE id=$1`,
+					value.Authorization.TokenID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := store.DeliverScheduleOriginResults(ctx, 10); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var count int
+			var reply string
+			if err := store.pool.QueryRow(ctx, `SELECT count(*),COALESCE(max(m.content),'')
+FROM schedule_origin_delivery_receipts d JOIN conversation_messages m
+  ON m.id=d.origin_message_id AND m.conversation_id=$2 WHERE d.run_id=$1`,
+				run.ID, originID).Scan(&count, &reply); err != nil {
+				t.Fatal(err)
+			}
+			wantCount := 0
+			if check.reply != "" {
+				wantCount = 1
+			}
+			if count != wantCount || reply != check.reply || strings.Contains(reply, "private-route-marker") || strings.Contains(reply, "2099") {
+				t.Fatalf("origin count=%d reply=%q, want %d %q", count, reply, wantCount, check.reply)
+			}
+			value, err = store.GetSchedule(ctx, owner.ID, value.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPostgresScheduleOriginFailureWaitsForPublishedExplanation(t *testing.T) {
 	ctx := context.Background()
 	store, _ := newTemporaryStore(t)
@@ -340,6 +443,11 @@ func finishScheduleDeliveryRun(t *testing.T, store *Store, claimed task.Task, re
 
 func finishScheduleDeliveryRunWithObservation(t *testing.T, store *Store, claimed task.Task, result string, status task.Status, fingerprint string) {
 	t.Helper()
+	finishScheduleDeliveryRunWithISODate(t, store, claimed, result, status, fingerprint, "")
+}
+
+func finishScheduleDeliveryRunWithISODate(t *testing.T, store *Store, claimed task.Task, result string, status task.Status, fingerprint, isoDate string) {
+	t.Helper()
 	var body []byte
 	var err error
 	var stepStatus = task.StepSucceeded
@@ -355,7 +463,7 @@ func finishScheduleDeliveryRunWithObservation(t *testing.T, store *Store, claime
 	stepID := mustID(t, domain.NewStepID)
 	_, err = store.CommitTaskProgress(context.Background(), app.TaskProgress{
 		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version, CurrentStep: stepID,
-		Status: status, Result: result, PublishResultMessage: status == task.StatusCompleted, ObservationFingerprint: fingerprint,
+		Status: status, Result: result, PublishResultMessage: status == task.StatusCompleted, ObservationFingerprint: fingerprint, ObservationISODate: isoDate,
 		Usage: task.Usage{ActiveSeconds: 1, ToolCalls: 1},
 		Steps: []task.Step{{ID: stepID, TaskID: claimed.ID, Sequence: 1, Kind: "verification", Status: stepStatus, Title: "Check schedule", Summary: "Verified fixture"}},
 		Event: task.Event{Type: "task.result", Payload: body},

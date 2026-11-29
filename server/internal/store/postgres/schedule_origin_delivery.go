@@ -144,13 +144,13 @@ func (s *Store) deliverScheduleOriginResult(ctx context.Context, candidate sched
 		}
 		// Re-read after taking the locks. A replay, missing terminal
 		// message, or current revision change must not publish anything.
-		var sourceMessageID, content string
+		var sourceMessageID, content, previousISODate, isoDate string
 		var changedObservation, unverifiedObservation bool
 		err = tx.QueryRow(ctx, `SELECT m.id,m.content,
  (r.observation_spec IS NOT NULL AND r.observation_outcome='changed' AND t.status='completed'),
- (r.observation_spec IS NOT NULL AND r.observation_outcome='unknown') `+scheduleOriginResultSources+
+ (r.observation_spec IS NOT NULL AND r.observation_outcome='unknown'), r.observation_previous_iso_date,r.observation_iso_date `+scheduleOriginResultSources+
 			` AND r.id=$1 AND r.owner_id=$2 AND r.schedule_id=$3 ORDER BY m.sequence DESC LIMIT 1 FOR SHARE OF t,m`,
-			candidate.runID, candidate.ownerID, candidate.scheduleID).Scan(&sourceMessageID, &content, &changedObservation, &unverifiedObservation)
+			candidate.runID, candidate.ownerID, candidate.scheduleID).Scan(&sourceMessageID, &content, &changedObservation, &unverifiedObservation, &previousISODate, &isoDate)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -165,9 +165,15 @@ VALUES ($1) ON CONFLICT (run_id) DO NOTHING`, candidate.runID)
 		}
 
 		if changedObservation {
-			// The independent check proves a fingerprint change, not the
-			// model's claimed before/after values. Keep run prose isolated.
+			// Only the typed, independently verified observation can supply
+			// previous/current dates. Isolated model prose is never copied.
 			content = "定时检查确认所跟踪的字段有变化。可在定时任务的执行记录中查看这次检查。"
+			if value.Observation != nil && value.Observation.Field == schedule.ObservationISODate &&
+				schedule.ValidObservationISODate(previousISODate) && schedule.ValidObservationISODate(isoDate) && previousISODate != isoDate {
+				if origin := schedule.ObservationHTTPSOrigin(value.Observation.URL); origin != "" {
+					content = fmt.Sprintf("定时检查确认日期从 %s 改为 %s。核实来源：%s", previousISODate, isoDate, origin)
+				}
+			}
 		} else if unverifiedObservation {
 			// A task may have produced prose even though its independent
 			// observation failed. Do not repeat an unverified change claim.
