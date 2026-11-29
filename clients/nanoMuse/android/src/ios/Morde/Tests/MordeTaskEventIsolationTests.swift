@@ -321,6 +321,16 @@ final class MordeTaskEventIsolationTests: XCTestCase {
         let oversizedContent = MordeTaskActivityContentPage(id: "record:1", source: "checkpoint",
             completeness: "partial", content: String(repeating: "x", count: 32 * 1_024 + 1), next_cursor: nil)
         XCTAssertFalse(oversizedContent.isValid(recordID: "record:1", requestCursor: nil))
+
+        for state in ["restricted", "expired", "not_recorded", "unavailable", "future_state"] {
+            let denied = MordeTaskActivityContentPage(id: "record:1", source: "checkpoint",
+                completeness: state, content: "must not display", next_cursor: nil)
+            XCTAssertFalse(denied.isValid(recordID: "record:1", requestCursor: nil),
+                           "An unavailable or unknown content state must not expose returned bytes.")
+            let withoutContent = MordeTaskActivityContentPage(id: "record:1", source: "checkpoint",
+                completeness: state, content: nil, next_cursor: nil)
+            XCTAssertTrue(withoutContent.isValid(recordID: "record:1", requestCursor: nil))
+        }
     }
 
     func testTaskActivityRoutesSeparateLatestHistoryAndIncrementalReads() throws {

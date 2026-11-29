@@ -1731,9 +1731,11 @@ struct MordeTaskActivityContentPage: Decodable, Equatable, Sendable {
     let next_cursor: String?
 
     func isValid(recordID: String, requestCursor: String?) -> Bool {
-        MordeTaskActivityPolicy.hasValidRecordID(id) && id == recordID &&
+        let mayShowContent = ["complete", "partial", "truncated"].contains(completeness)
+        return MordeTaskActivityPolicy.hasValidRecordID(id) && id == recordID &&
             !source.isEmpty && source.utf8.count <= 64 && !source.contains(where: \.isNewline) &&
             !completeness.isEmpty && completeness.utf8.count <= 64 && !completeness.contains(where: \.isNewline) &&
+            (mayShowContent || (content == nil && next_cursor == nil)) &&
             (content.map { $0.utf8.count <= MordeTaskActivityPolicy.maximumContentPageBytes && !$0.contains("\0") } ?? true) &&
             (next_cursor.map {
                 !$0.isEmpty && $0.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && $0 != requestCursor

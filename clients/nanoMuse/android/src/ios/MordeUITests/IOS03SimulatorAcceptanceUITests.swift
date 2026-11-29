@@ -2565,6 +2565,139 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                       "Returning from activity detail should restore the existing task timeline position.")
     }
 
+    func testTaskActivityResumesInterruptedIncrementalPageWithoutLosingHistory() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesFixture",
+            "-morde.localTaskAgentActivityFixture", "-morde.localTaskActivityReconnectFixture"],
+            resetExistingAccount: true)
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let task = app.buttons["morde.tasks.row.q7654321"]
+        XCTAssertTrue(task.waitForExistence(timeout: 15))
+        task.tap()
+
+        let group = app.descendants(matching: .any)["morde.taskDynamics.agentGroup.main-session"]
+        let original = group.descendants(matching: .any)["morde.task.activityItem.r7654321"]
+        let firstUpdate = group.descendants(matching: .any)["morde.task.activityItem.r7654326"]
+        let secondUpdate = group.descendants(matching: .any)["morde.task.activityItem.r7654327"]
+        XCTAssertTrue(original.waitForExistence(timeout: 15))
+        XCTAssertTrue(firstUpdate.waitForExistence(timeout: 20), "The first incremental page must be visible.")
+        let disconnected = app.staticTexts["morde.task.activity.feedError.main-session"]
+        XCTAssertTrue(disconnected.waitForExistence(timeout: 10), "The interrupted page must surface an error.")
+        XCTAssertTrue(original.exists, "The old record must remain visible while the connection is unavailable.")
+        XCTAssertTrue(firstUpdate.exists, "The already received page must survive the failed continuation.")
+        XCTAssertTrue(secondUpdate.waitForExistence(timeout: 20),
+                      "The fixture permits recovery only from the exact interrupted cursor.")
+        XCTAssertTrue(original.exists)
+        XCTAssertTrue(firstUpdate.exists)
+        XCTAssertEqual(group.descendants(matching: .any).matching(identifier: "morde.task.activityItem.r7654326").count, 1)
+        XCTAssertEqual(group.descendants(matching: .any).matching(identifier: "morde.task.activityItem.r7654327").count, 1)
+
+        let more = app.buttons["morde.task.activity.more.main-session"]
+        let scroll = app.scrollViews["morde.task.detailScroll"]
+        for _ in 0..<5 where !more.isHittable { scroll.swipeUp() }
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+        let older = group.descendants(matching: .any)["morde.task.activityItem.r7654330"]
+        XCTAssertTrue(older.waitForExistence(timeout: 10), "Older records remain loadable after reconnection.")
+        XCTAssertTrue(original.exists)
+        XCTAssertTrue(firstUpdate.exists)
+        XCTAssertTrue(secondUpdate.exists)
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(original.waitForExistence(timeout: 10), "Foregrounding must preserve the original record.")
+        XCTAssertTrue(firstUpdate.exists)
+        XCTAssertTrue(secondUpdate.exists)
+        XCTAssertTrue(older.exists)
+    }
+
+    func testTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata() {
+        assertTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata(
+            fixture: "-morde.localTaskActivityRevocationFixture")
+    }
+
+    func testTaskActivityRestrictedContentRemovesPreviouslyVisibleContentAndMetadata() {
+        assertTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata(
+            fixture: "-morde.localTaskActivityRestrictedContentFixture")
+    }
+
+    private func assertTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata(fixture: String) {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesFixture",
+            "-morde.localTaskAgentActivityFixture", fixture],
+            resetExistingAccount: true)
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let task = app.buttons["morde.tasks.row.q7654321"]
+        XCTAssertTrue(task.waitForExistence(timeout: 15))
+        task.tap()
+
+        let activity = app.descendants(matching: .any)["morde.task.activityItem.r7654321"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 15))
+        activity.tap()
+        let content = app.descendants(matching: .any)["morde.task.activityDetail.content"]
+        let privateTitle = app.staticTexts["Local synthetic activity summary"]
+        XCTAssertTrue(content.waitForExistence(timeout: 15))
+        XCTAssertTrue(content.label.contains("Synthetic detail page one."))
+        XCTAssertTrue(privateTitle.exists)
+        let more = app.buttons["morde.task.activityDetail.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+
+        let restricted = app.staticTexts["morde.task.activityDetail.revoked"]
+        XCTAssertTrue(restricted.waitForExistence(timeout: 15), "A denied content page must close the visible record.")
+        XCTAssertFalse(content.exists, "Previously loaded content must be cleared after revocation.")
+        XCTAssertFalse(privateTitle.exists, "Previously authorized record metadata must also be hidden.")
+        XCTAssertFalse(more.exists)
+    }
+
+    func testTaskActivityDoesNotSurviveAccountSwitchForSameTaskAndRecordIDs() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: ["-morde.localAccountIsolationFixture",
+            "-morde.localEventChainAccountIsolationFixture", "-morde.localTaskActivityAccountIsolationFixture"],
+            loginName: "account-a", resetExistingAccount: true)
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let accountATask = app.buttons["morde.tasks.row.q0000001"]
+        XCTAssertTrue(accountATask.waitForExistence(timeout: 15))
+        accountATask.tap()
+        let activity = app.descendants(matching: .any)["morde.task.activityItem.r0000001"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 15))
+        XCTAssertTrue(activity.label.contains("account-a-private-activity"))
+        activity.tap()
+        let content = app.descendants(matching: .any)["morde.task.activityDetail.content"]
+        XCTAssertTrue(content.waitForExistence(timeout: 10))
+        XCTAssertTrue(content.label.contains("account-a-private-content"))
+        let more = app.buttons["morde.task.activityDetail.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+        let pageInFlight = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: more)
+        XCTAssertEqual(XCTWaiter.wait(for: [pageInFlight], timeout: 5), .completed,
+                       "Account A's second content page must still be in flight when switching accounts.")
+        app.buttons["morde.task.activityDetail.back"].tap()
+        app.buttons["morde.task.back"].tap()
+        signOutCurrentMordeAccount(app)
+
+        signInLocalFixtureAccount(app, name: "account-b")
+        let tasksTab = app.buttons["morde.nav.tab.tasks"]
+        XCTAssertTrue(tasksTab.waitForExistence(timeout: 20))
+        tasksTab.tap()
+        let accountBTask = app.buttons["morde.tasks.row.q0000001"]
+        XCTAssertTrue(accountBTask.waitForExistence(timeout: 15))
+        accountBTask.tap()
+        XCTAssertTrue(activity.waitForExistence(timeout: 15))
+        XCTAssertTrue(activity.label.contains("account-b-private-activity"))
+        XCTAssertFalse(app.staticTexts["account-a-private-activity"].exists)
+        activity.tap()
+        XCTAssertTrue(content.waitForExistence(timeout: 10))
+        XCTAssertTrue(content.label.contains("account-b-private-content"))
+        XCTAssertFalse(content.label.contains("account-a-private-content"))
+        let lateResponseReleased = expectation(description: "Account A's delayed activity page was released after B loaded")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { lateResponseReleased.fulfill() }
+        wait(for: [lateResponseReleased], timeout: 8)
+        XCTAssertTrue(content.label.contains("account-b-private-content"))
+        XCTAssertFalse(content.label.contains("account-a-late-private-content"),
+                       "A late page from Account A must never appear in Account B's detail.")
+    }
+
     func testMordeTaskTerminalDetailsKeepStatusStepsAndApprovedActions() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesStatusFixture"])

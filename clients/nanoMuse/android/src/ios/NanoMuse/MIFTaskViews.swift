@@ -2005,81 +2005,83 @@ private struct MIFTaskActivityDetailView: View {
                     .background(NanoMuseTones.canvas)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text(MIFTaskDynamicsSafeText.make(item.title, maximumCharacters: 240).value)
-                                .font(.title3.weight(.semibold))
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 8) {
-                                Text(verbatim: MIFTaskPresentation.activityTypeLabel(item.type))
-                                Text("·")
-                                Text(verbatim: MIFTaskPresentation.activityStatusLabel(item.status))
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(NanoMuseTones.secondaryText)
-                            if let displayName = item.display_name {
-                                Text(MIFTaskDynamicsSafeText.make(displayName, maximumCharacters: 160).value)
-                                    .font(.caption)
-                                    .foregroundStyle(NanoMuseTones.secondaryText)
-                            }
-                            if let version = item.task_version {
-                                Text(String(format: AppLocalized("Task version %lld"), version))
-                                    .font(.caption)
-                                    .foregroundStyle(NanoMuseTones.muted)
-                            }
-                        if item.content_state != "available" && item.content_state != "complete" {
-                            Text(MIFTaskPresentation.activityContentStateMessage(item.content_state) ??
-                                 AppLocalized("Status unknown"))
-                                .font(.subheadline)
-                                .foregroundStyle(NanoMuseTones.secondaryText)
-                                .accessibilityIdentifier("morde.task.activityDetail.contentState")
-                        }
-                            if accessRevoked {
+                            if accessRevoked || store.inaccessibleTaskIDs.contains(taskID) {
                                 Text(AppLocalized("This detail is restricted"))
                                     .font(.subheadline)
                                     .foregroundStyle(NanoMuseTones.secondaryText)
                                     .accessibilityIdentifier("morde.task.activityDetail.revoked")
-                            } else if let completeness,
-                                      let message = MIFTaskPresentation.activityContentStateMessage(completeness) {
-                                Text(message)
-                                    .font(.subheadline)
-                                    .foregroundStyle(NanoMuseTones.secondaryText)
-                                    .accessibilityIdentifier("morde.task.activityDetail.completeness")
-                            }
-                            if let source = currentSource {
-                                Text(String(format: AppLocalized("Source: %@"),
-                                    MIFTaskDynamicsSafeText.make(source, maximumCharacters: 80).value))
-                                    .font(.caption)
-                                    .foregroundStyle(NanoMuseTones.muted)
-                            }
-                            if !accumulatedContent.isEmpty && !accessRevoked {
-                                Text(MIFTaskDynamicsSafeText.make(accumulatedContent, maximumCharacters: 1_000_000).value)
-                                    .font(.footnote.monospaced())
-                                    .textSelection(.enabled)
+                            } else {
+                                Text(MIFTaskDynamicsSafeText.make(item.title, maximumCharacters: 240).value)
+                                    .font(.title3.weight(.semibold))
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
-                                    .background(NanoMuseTones.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .accessibilityIdentifier("morde.task.activityDetail.content")
-                            } else if item.content_state == "available" || item.content_state == "complete" {
-                                Text(AppLocalized("Content unavailable"))
-                                    .font(.footnote)
-                                    .foregroundStyle(NanoMuseTones.secondaryText)
-                            }
-                            if let loadError, !accessRevoked {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(loadError)
+                                HStack(spacing: 8) {
+                                    Text(verbatim: MIFTaskPresentation.activityTypeLabel(item.type))
+                                    Text("·")
+                                    Text(verbatim: MIFTaskPresentation.activityStatusLabel(item.status))
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(NanoMuseTones.secondaryText)
+                                if let displayName = item.display_name {
+                                    Text(MIFTaskDynamicsSafeText.make(displayName, maximumCharacters: 160).value)
+                                        .font(.caption)
+                                        .foregroundStyle(NanoMuseTones.secondaryText)
+                                }
+                                if let version = item.task_version {
+                                    Text(String(format: AppLocalized("Task version %lld"), version))
+                                        .font(.caption)
+                                        .foregroundStyle(NanoMuseTones.muted)
+                                }
+                                if item.content_state != "available" && item.content_state != "complete" {
+                                    Text(MIFTaskPresentation.activityContentStateMessage(item.content_state) ??
+                                         AppLocalized("Status unknown"))
+                                        .font(.subheadline)
+                                        .foregroundStyle(NanoMuseTones.secondaryText)
+                                        .accessibilityIdentifier("morde.task.activityDetail.contentState")
+                                }
+                                if let completeness,
+                                   let message = MIFTaskPresentation.activityContentStateMessage(completeness) {
+                                    Text(message)
+                                        .font(.subheadline)
+                                        .foregroundStyle(NanoMuseTones.secondaryText)
+                                        .accessibilityIdentifier("morde.task.activityDetail.completeness")
+                                }
+                                if let source = currentSource {
+                                    Text(String(format: AppLocalized("Source: %@"),
+                                        MIFTaskDynamicsSafeText.make(source, maximumCharacters: 80).value))
+                                        .font(.caption)
+                                        .foregroundStyle(NanoMuseTones.muted)
+                                }
+                                if !accumulatedContent.isEmpty {
+                                    Text(MIFTaskDynamicsSafeText.make(accumulatedContent, maximumCharacters: 1_000_000).value)
+                                        .font(.footnote.monospaced())
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(12)
+                                        .background(NanoMuseTones.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .accessibilityIdentifier("morde.task.activityDetail.content")
+                                } else if item.content_state == "available" || item.content_state == "complete" {
+                                    Text(AppLocalized("Content unavailable"))
                                         .font(.footnote)
                                         .foregroundStyle(NanoMuseTones.secondaryText)
-                                    Button(AppLocalized("Retry")) { Task { await loadContent(cursor: nil, reset: true) } }
                                 }
-                            }
-                            if isLoading || isLoadingMore {
-                                ProgressView(AppLocalized("Loading details…"))
-                                    .font(.footnote)
-                            }
-                            if nextCursor != nil && !accessRevoked {
-                                Button(AppLocalized("More")) { Task { await loadContent(cursor: nextCursor, reset: false) } }
-                                    .disabled(isLoading || isLoadingMore)
-                                    .accessibilityIdentifier("morde.task.activityDetail.more")
+                                if let loadError {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(loadError)
+                                            .font(.footnote)
+                                            .foregroundStyle(NanoMuseTones.secondaryText)
+                                        Button(AppLocalized("Retry")) { Task { await loadContent(cursor: nil, reset: true) } }
+                                    }
+                                }
+                                if isLoading || isLoadingMore {
+                                    ProgressView(AppLocalized("Loading details…"))
+                                        .font(.footnote)
+                                }
+                                if nextCursor != nil {
+                                    Button(AppLocalized("More")) { Task { await loadContent(cursor: nextCursor, reset: false) } }
+                                        .disabled(isLoading || isLoadingMore)
+                                        .accessibilityIdentifier("morde.task.activityDetail.more")
+                                }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2098,8 +2100,11 @@ private struct MIFTaskActivityDetailView: View {
             completeness = nil
             nextCursor = nil
             loadError = nil
-            accessRevoked = nextScope != scopeKey
-            if nextScope == scopeKey { Task { await loadContent(cursor: nil, reset: true, scopeKey: scopeKey) } }
+            accessRevoked = nextScope != scopeKey || store.inaccessibleTaskIDs.contains(taskID)
+            if !accessRevoked { Task { await loadContent(cursor: nil, reset: true, scopeKey: scopeKey) } }
+        }
+        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
+            if inaccessible.contains(taskID) { revokeAccess() }
         }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)-\(item.id)-\(minimumEventSequence)") {
             guard store.scopeKey == scopeKey else { return }
@@ -2109,7 +2114,8 @@ private struct MIFTaskActivityDetailView: View {
 
     @MainActor
     private func loadContent(cursor: String?, reset: Bool, scopeKey requestedScope: String? = nil) async {
-        guard !accessRevoked, let activeScope = requestedScope ?? store.scopeKey,
+        guard !accessRevoked, !store.inaccessibleTaskIDs.contains(taskID),
+              let activeScope = requestedScope ?? store.scopeKey,
               activeScope == store.scopeKey else { return }
         if reset {
             accumulatedContent = ""
@@ -2128,7 +2134,12 @@ private struct MIFTaskActivityDetailView: View {
         do {
             let page = try await store.taskActivityContent(taskID: taskID, recordID: item.id,
                 cursor: cursor, expectedScopeKey: activeScope)
-            guard !Task.isCancelled, activeScope == store.scopeKey else { return }
+            guard !Task.isCancelled, !accessRevoked, !store.inaccessibleTaskIDs.contains(taskID),
+                  activeScope == store.scopeKey else { return }
+            if page.completeness == "restricted" {
+                revokeAccess()
+                return
+            }
             if page.content != nil {
                 let combined = reset ? page.content ?? "" : accumulatedContent + (page.content ?? "")
                 guard combined.utf8.count <= MordeTaskActivityPolicy.maximumRecordBytes else {
@@ -2143,17 +2154,25 @@ private struct MIFTaskActivityDetailView: View {
             loadError = nil
             loadedScopeKey = activeScope
         } catch {
-            guard !Task.isCancelled, activeScope == store.scopeKey else { return }
+            guard !Task.isCancelled, !accessRevoked, !store.inaccessibleTaskIDs.contains(taskID),
+                  activeScope == store.scopeKey else { return }
             let failure = error as NSError
             if failure.domain == "Morde", [401, 403, 404].contains(failure.code) {
-                accumulatedContent = ""
-                currentSource = nil
-                nextCursor = nil
-                accessRevoked = true
+                revokeAccess()
             } else {
                 loadError = AppLocalized("Task details are unavailable")
             }
         }
+    }
+
+    private func revokeAccess() {
+        loadedScopeKey = nil
+        accumulatedContent = ""
+        currentSource = nil
+        completeness = nil
+        nextCursor = nil
+        loadError = nil
+        accessRevoked = true
     }
 }
 
@@ -3080,6 +3099,7 @@ struct MIFTaskDetailView: View {
             if let error = feed.error {
                 HStack(spacing: 10) {
                     Text(error).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                        .accessibilityIdentifier("morde.task.activity.feedError.\(group.id)")
                     Button(AppLocalized("Retry")) {
                         guard store.details[taskID] != nil, let scopeKey = store.scopeKey else { return }
                         Task { await refreshTaskActivity(scope, taskID: taskID, scopeKey: scopeKey, incremental: false) }

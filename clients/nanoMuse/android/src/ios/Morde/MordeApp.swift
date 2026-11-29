@@ -58,6 +58,10 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskPagesFixtureLaunchArgument = "-morde.localTaskPagesFixture"
     static let taskPagesUnresolvedRecoveryFixtureLaunchArgument = "-morde.localTaskPagesUnresolvedRecoveryFixture"
     static let taskAgentActivityFixtureLaunchArgument = "-morde.localTaskAgentActivityFixture"
+    static let taskActivityReconnectFixtureLaunchArgument = "-morde.localTaskActivityReconnectFixture"
+    static let taskActivityRevocationFixtureLaunchArgument = "-morde.localTaskActivityRevocationFixture"
+    static let taskActivityRestrictedContentFixtureLaunchArgument = "-morde.localTaskActivityRestrictedContentFixture"
+    static let taskActivityAccountFixtureLaunchArgument = "-morde.localTaskActivityAccountIsolationFixture"
     static let taskK2FixtureLaunchArgument = "-morde.localTaskK2Fixture"
     static let approvalPollingFixtureLaunchArgument = "-morde.localApprovalPollingFixture"
     static let taskPagesStepCountsFixtureLaunchArgument = "-morde.localTaskPagesStepCountsFixture"
@@ -192,6 +196,8 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private let delayedResponseLock = NSLock()
     private var delayedResponseWorkItem: DispatchWorkItem?
     private static var taskFixtureEventCount = 0
+    private static var taskActivityReconnectStage = 0
+    private static var lateTaskActivityAccountAWorkItem: DispatchWorkItem?
     private static var taskNoContentRecoveryDelivered = false
     private static var taskApprovalConflictActionCount = 0
     private static var taskSequentialSendContents: [String] = []
@@ -450,6 +456,39 @@ private final class MordeAuthURLProtocol: URLProtocol {
         taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
         taskPagesApprovalLoadFailureRequestCount += 1
         return taskPagesApprovalLoadFailureRequestCount
+    }
+
+    // The first interruption occurs after page one; a retry must resume its exact cursor.
+    private static func taskActivityReconnectAction(agentID: String?, afterCursor: String?) -> Int {
+        guard ProcessInfo.processInfo.arguments.contains(taskActivityReconnectFixtureLaunchArgument),
+              agentID == "main-session", let afterCursor else { return 0 }
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        if taskActivityReconnectStage == 0, afterCursor == "after-main-session-2" {
+            taskActivityReconnectStage = 1
+            return 1
+        }
+        if taskActivityReconnectStage == 1 {
+            guard afterCursor == "after-main-session-2" else { return 2 }
+            taskActivityReconnectStage = 2
+        } else if taskActivityReconnectStage == 2, afterCursor == "watermark-main-session" {
+            return 2
+        }
+        return 0
+    }
+
+    private static func holdTaskActivityAccountAResponse(_ workItem: DispatchWorkItem) {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        lateTaskActivityAccountAWorkItem = workItem
+    }
+
+    private static func releaseTaskActivityAccountAResponse() {
+        taskFixtureLock.lock()
+        let workItem = lateTaskActivityAccountAWorkItem
+        lateTaskActivityAccountAWorkItem = nil
+        taskFixtureLock.unlock()
+        if let workItem {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: workItem)
+        }
     }
 
     private static func nextApprovalPollingListRequest() -> Int {
@@ -2917,6 +2956,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
         let isFixtureOrigin = request.url?.host == "127.0.0.1"
         let requestCursor = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
             .queryItems?.first(where: { $0.name == "cursor" })?.value
+        let shouldDelayTaskActivityAccountAResponse = isFixtureOrigin && request.httpMethod == "GET" &&
+            request.url?.path == "/api/tasks/q0000001/activity/r0000001" && requestCursor == "account-a-late" &&
+            Self.isAccountA(request) && ProcessInfo.processInfo.arguments.contains(Self.taskActivityAccountFixtureLaunchArgument)
         let workspaceManifestQuery = request.url.flatMap {
             URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems
         } ?? []
@@ -3675,8 +3717,17 @@ private final class MordeAuthURLProtocol: URLProtocol {
             let unassigned = query.first(where: { $0.name == "scope" })?.value == "unassigned"
             let scopeID = unassigned ? "unassigned" : (agentID ?? "unknown")
             let displayName: Any = unassigned ? NSNull() : (agentID == "main-session" ? "MAIN" : "SUBAGENT 01")
+            let reconnectAction = path == "/api/tasks/q7654321/activity"
+                ? Self.taskActivityReconnectAction(agentID: agentID, afterCursor: afterCursor) : 0
+            if reconnectAction == 1 {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
 
-            if path == "/api/tasks/q7654321/activity" {
+            if reconnectAction == 2 {
+                statusCode = 409
+                body = Data(#"{"error":{"code":"conflict","message":"Activity cursor regressed after interruption"}}"#.utf8)
+            } else if path == "/api/tasks/q7654321/activity" {
                 let expectedAgentID: Any = unassigned ? NSNull() : (agentID ?? "unknown")
                 let items: [[String: Any]]
                 let nextCursor: Any
@@ -3686,7 +3737,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
 
                 if let afterCursor {
                     if afterCursor == "watermark-\(scopeID)" {
-                        items = [["id": "r7654326", "agent_id": expectedAgentID,
+                        items = [["id": scopeID == "main-session" ? "r7654326" : "r-\(scopeID)-incremental-1", "agent_id": expectedAgentID,
                             "display_name": displayName,
                             "task_version": 1, "type": "assistant_message", "title": "Synthetic incremental update",
                             "preview": "A later local activity record.", "status": "recorded", "content_state": "available",
@@ -3696,7 +3747,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
                         nextAfterCursor = "after-\(scopeID)-2"
                         hasMoreAfter = true
                     } else if afterCursor == "after-\(scopeID)-2" {
-                        items = [["id": "r7654327", "agent_id": expectedAgentID,
+                        items = [["id": scopeID == "main-session" ? "r7654327" : "r-\(scopeID)-incremental-2", "agent_id": expectedAgentID,
                             "display_name": displayName,
                             "task_version": 1, "type": "future_event", "title": "Unknown synthetic activity state",
                             "preview": NSNull(), "status": "future_status", "content_state": "future_state",
@@ -3714,7 +3765,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
                     nextCursor = NSNull()
                 } else if let cursor {
                     if cursor == "history-\(scopeID)" {
-                        items = [["id": "r7654330", "agent_id": expectedAgentID,
+                        items = [["id": scopeID == "main-session" ? "r7654330" : "r-\(scopeID)-history-1", "agent_id": expectedAgentID,
                             "display_name": displayName,
                             "task_version": 1, "type": "reasoning_summary", "title": "Older synthetic activity",
                             "preview": "An earlier local record.", "status": "recorded", "content_state": "available",
@@ -3779,18 +3830,63 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
             } else if path == "/api/tasks/q7654321/activity/r7654321" {
                 let pageCursor = cursor
-                let nextContentCursor: Any = pageCursor == nil ? "content-2" : NSNull()
-                let response: [String: Any] = [
-                    "id": "r7654321", "source": "local_fixture",
-                    "completeness": pageCursor == nil ? "partial" : "complete",
-                    "content": pageCursor == nil ? "Synthetic detail page one.\n" : "Synthetic detail page two.",
-                    "next_cursor": nextContentCursor,
-                ]
-                statusCode = 200
-                body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+                if pageCursor != nil && ProcessInfo.processInfo.arguments.contains(Self.taskActivityRevocationFixtureLaunchArgument) {
+                    statusCode = 403
+                    body = Data(#"{"error":{"code":"forbidden","message":"Synthetic task access revoked"}}"#.utf8)
+                } else if pageCursor != nil && ProcessInfo.processInfo.arguments.contains(Self.taskActivityRestrictedContentFixtureLaunchArgument) {
+                    statusCode = 200
+                    body = Self.fixtureJSON(["id": "r7654321", "source": "local_fixture",
+                        "completeness": "restricted", "content": NSNull(), "next_cursor": NSNull()])
+                } else {
+                    let nextContentCursor: Any = pageCursor == nil ? "content-2" : NSNull()
+                    let response: [String: Any] = [
+                        "id": "r7654321", "source": "local_fixture",
+                        "completeness": pageCursor == nil ? "partial" : "complete",
+                        "content": pageCursor == nil ? "Synthetic detail page one.\n" : "Synthetic detail page two.",
+                        "next_cursor": nextContentCursor,
+                    ]
+                    statusCode = 200
+                    body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+                }
             } else {
                 statusCode = 404
                 body = Data(#"{"error":{"code":"not_found","message":"Local activity record not found"}}"#.utf8)
+            }
+        } else if isFixtureOrigin, request.httpMethod == "GET",
+                  request.url?.path.hasPrefix("/api/tasks/q0000001/activity") == true,
+                  ProcessInfo.processInfo.arguments.contains(Self.taskActivityAccountFixtureLaunchArgument) {
+            let account = Self.isAccountA(request) ? "account-a" : "account-b"
+            if request.url?.path == "/api/tasks/q0000001/activity" {
+                let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems ?? []
+                if query.first(where: { $0.name == "scope" })?.value != "unassigned" {
+                    statusCode = 400
+                    body = Data(#"{"error":{"code":"bad_request","message":"Unexpected synthetic scope"}}"#.utf8)
+                } else {
+                    let item: [String: Any] = ["id": "r0000001", "agent_id": NSNull(), "display_name": NSNull(),
+                        "task_version": NSNull(), "type": "assistant_message", "title": "\(account)-private-activity",
+                        "preview": "\(account)-private-preview", "status": "recorded", "content_state": "available",
+                        "created_at": NSNull(), "step_id": NSNull(), "call_id": NSNull(),
+                        "event_sequence": NSNull(), "event_index": NSNull()]
+                    let response: [String: Any] = ["task_id": "q0000001", "agent_id": NSNull(),
+                        "scope": "unassigned", "items": [item], "watermarks": [[String: Any]](),
+                        "next_cursor": NSNull(), "watermark_cursor": "\(account)-cursor",
+                        "next_after_cursor": NSNull(), "has_more_after": false]
+                    statusCode = 200
+                    body = Self.fixtureJSON(response)
+                }
+            } else if request.url?.path == "/api/tasks/q0000001/activity/r0000001" {
+                statusCode = 200
+                let hasLatePage = Self.isAccountA(request) && requestCursor == nil
+                if !Self.isAccountA(request) && requestCursor == nil {
+                    Self.releaseTaskActivityAccountAResponse()
+                }
+                let nextCursor: Any = hasLatePage ? "account-a-late" : NSNull()
+                body = Self.fixtureJSON(["id": "r0000001", "source": "local_fixture", "completeness": hasLatePage ? "partial" : "complete",
+                    "content": requestCursor == nil ? "\(account)-private-content" : "\(account)-late-private-content",
+                    "next_cursor": nextCursor])
+            } else {
+                statusCode = 404
+                body = Data(#"{"error":{"code":"not_found","message":"Synthetic activity record not found"}}"#.utf8)
             }
         } else if isFixtureOrigin, request.httpMethod == "GET",
                   let path = request.url?.path, path.split(separator: "/").count == 4,
@@ -4750,7 +4846,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         let shouldDelayHostEntryTicketResponse = isFixtureOrigin && request.httpMethod == "POST" &&
             request.url?.path == "/api/hosts/h0000001/enter" &&
             ProcessInfo.processInfo.arguments.contains(Self.resourceHostTicketDelayFixtureLaunchArgument)
-        if shouldDelayHostEntryTicketResponse || shouldDelayAttachmentDownloadResponse || shouldDelayResponse || shouldDelayChatResponse ||
+        if shouldDelayTaskActivityAccountAResponse || shouldDelayHostEntryTicketResponse || shouldDelayAttachmentDownloadResponse || shouldDelayResponse || shouldDelayChatResponse ||
             shouldDelayEventChainAccountAResponse || shouldDelayExecutionStopResponse ||
             shouldDelayTaskPagesApprovalResponse || shouldDelayTaskPagesActionResponse || shouldDelayTaskTabLifecycleEvent ||
             shouldDelayTaskPagesClarificationResponse ||
@@ -4758,7 +4854,8 @@ private final class MordeAuthURLProtocol: URLProtocol {
             shouldDelayWorkspaceManifestResponse ||
             shouldDelayFirstMessageResponse || shouldDelayConversationHistoryResponse || shouldDelayIdentityResponse {
             let delay: TimeInterval
-            if shouldDelayHostEntryTicketResponse { delay = 3 }
+            if shouldDelayTaskActivityAccountAResponse { delay = 0 }
+            else if shouldDelayHostEntryTicketResponse { delay = 3 }
             else if shouldDelayIdentityResponse { delay = 45 }
             else if shouldDeliverTaskDetailResponseAfterCancellation { delay = 35 }
             else if shouldDelayEventChainAccountAResponse {
@@ -4773,7 +4870,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
             else if shouldDelayChatResponse { delay = 25 }
             else { delay = 12 }
             let workItem: DispatchWorkItem
-            if shouldDeliverEventChainResponseAfterCancellation || shouldDeliverTaskDetailResponseAfterCancellation ||
+            if shouldDelayTaskActivityAccountAResponse || shouldDeliverEventChainResponseAfterCancellation || shouldDeliverTaskDetailResponseAfterCancellation ||
                 shouldDeliverWorkspaceManifestResponseAfterCancellation {
                 workItem = DispatchWorkItem { [self] in
                     self.deliver(statusCode: statusCode, body: body, headers: responseHeaders)
@@ -4786,7 +4883,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 }
             }
             delayedResponseLock.lock(); delayedResponseWorkItem = workItem; delayedResponseLock.unlock()
-            DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: workItem)
+            if shouldDelayTaskActivityAccountAResponse {
+                // Release only after account B requests its matching record, even if A was cancelled.
+                Self.holdTaskActivityAccountAResponse(workItem)
+            } else {
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: workItem)
+            }
             return
         }
         deliver(statusCode: statusCode, body: body, headers: responseHeaders)
@@ -4817,7 +4919,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
             request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?
                 .contains(where: { $0.name == "cursor" && $0.value == "late-page-2" }) == true &&
             ProcessInfo.processInfo.arguments.contains(Self.workspaceLateManifestPageFixtureLaunchArgument)
-        if !keepLateEventResponse && !keepLateTaskDetailResponse && !keepLateWorkspaceManifestResponse {
+        let keepLateTaskActivityResponse = request.url?.path == "/api/tasks/q0000001/activity/r0000001" &&
+            Self.isAccountA(request) &&
+            request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?
+                .contains(where: { $0.name == "cursor" && $0.value == "account-a-late" }) == true &&
+            ProcessInfo.processInfo.arguments.contains(Self.taskActivityAccountFixtureLaunchArgument)
+        if !keepLateEventResponse && !keepLateTaskDetailResponse && !keepLateWorkspaceManifestResponse && !keepLateTaskActivityResponse {
             delayedResponseWorkItem?.cancel()
         }
         delayedResponseWorkItem = nil
