@@ -507,6 +507,18 @@ func parseResponseWithReasoningSummary(result responseBodyJSON, captureReasoning
 	if result.Usage != nil && result.Usage.InputTokens != nil && result.Usage.OutputTokens != nil && *result.Usage.InputTokens >= 0 && *result.Usage.OutputTokens >= 0 {
 		response.Usage = app.ModelUsage{InputTokens: *result.Usage.InputTokens, OutputTokens: *result.Usage.OutputTokens, Known: true}
 	}
+	// A length-limited turn can contain a malformed partial function call
+	// alongside valid siblings. Neither may be replayed or treated as a
+	// pure-text continuation; keep only billing facts from this response.
+	if result.Status == "incomplete" && result.IncompleteDetails != nil && result.IncompleteDetails.Reason == "max_output_tokens" {
+		for _, item := range result.Output {
+			if item.Type == "function_call" {
+				response.StopReason = "length"
+				response.TruncatedToolCall = true
+				return response, nil
+			}
+		}
+	}
 	for _, item := range result.Output {
 		switch item.Type {
 		case "reasoning":

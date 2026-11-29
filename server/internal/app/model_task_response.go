@@ -79,7 +79,7 @@ type taskModelResponseEnvelope struct {
 // provider result terminated by the output-token limit. It is persisted for
 // recovery/display as partial content, never as a successful DSH response.
 func validTaskModelTruncatedTextResponse(response ModelResponse) bool {
-	return response.StopReason == "length" && len(response.ToolCalls) == 0 &&
+	return !response.TruncatedToolCall && response.StopReason == "length" && len(response.ToolCalls) == 0 &&
 		response.Reasoning == "" && validTaskModelReasoningSummary(response.ReasoningSummary) && strings.TrimSpace(response.Text) != "" &&
 		utf8.ValidString(response.Text) && len(response.Text) <= MaxDSHModelResponseTextBytes &&
 		!strings.ContainsRune(response.Text, 0) && response.Usage.Known &&
@@ -95,7 +95,7 @@ func ValidTaskModelTextTruncation(response ModelResponse) bool {
 }
 
 func validTaskModelTruncatedTextProviderResponse(response ModelResponse) bool {
-	return response.StopReason == "length" && len(response.ToolCalls) == 0 &&
+	return !response.TruncatedToolCall && response.StopReason == "length" && len(response.ToolCalls) == 0 &&
 		utf8.ValidString(response.Reasoning) && len(response.Reasoning) <= MaxDSHModelResponseTextBytes &&
 		!strings.ContainsRune(response.Reasoning, 0) && validTaskModelReasoningSummary(response.ReasoningSummary) && strings.TrimSpace(response.Text) != "" &&
 		utf8.ValidString(response.Text) && len(response.Text) <= MaxDSHModelResponseTextBytes &&
@@ -308,6 +308,12 @@ func validateTaskModelResponse(request ModelRequest, response ModelResponse) err
 func invalidTaskModelResponseError(response ModelResponse, message string) *domain.Error {
 	reason := ModelErrorInvalidResponse
 	switch {
+	case response.TruncatedToolCall && response.StopReason == "length" &&
+		response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&
+		response.Usage.Known && response.Usage.InputTokens > 0 && response.Usage.InputTokens <= maxDSHModelResponseTokenCount &&
+		response.Usage.OutputTokens > 0 && response.Usage.OutputTokens <= maxDSHModelResponseTokenCount &&
+		response.Text == "" && response.Reasoning == "" && response.ReasoningSummary == "" && len(response.ToolCalls) == 0:
+		reason = ModelErrorTruncatedResponse
 	case validTaskModelTruncatedTextProviderResponse(response):
 		reason = ModelErrorTruncatedResponse
 	case response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&

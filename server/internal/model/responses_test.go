@@ -1309,3 +1309,30 @@ func TestEndpointHostMatchingIsCaseInsensitiveButExact(t *testing.T) {
 		t.Fatal("link-local metadata IP unexpectedly passed public address check")
 	}
 }
+
+func TestCompleteNeverReturnsToolsFromTokenTruncatedResponse(t *testing.T) {
+	const body = `{"status":"incomplete","model":"deepseek-flash","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":127,"output_tokens":2048},"output":[{"type":"message","content":[{"type":"output_text","text":"Not a final answer"}]},{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"query\":\"complete\"}"},{"type":"function_call","call_id":"c2","name":"write","arguments":"{\"content\":\"unterminated"}]}`
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprint("stream=", stream), func(t *testing.T) {
+			client := newTestClient(t, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				if !stream {
+					return jsonResponse(http.StatusOK, body), nil
+				}
+				response := jsonResponse(http.StatusOK, "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":"+body+"}\n\n")
+				response.Header.Set("Content-Type", "text/event-stream")
+				return response, nil
+			}))
+			request := app.ModelRequest{Endpoint: testEndpoint(), MaxOutputTokens: 2048,
+				Input: []app.ModelInput{{Type: "message", Role: "user", Text: "Read the fixture"}}}
+			if stream {
+				request.OnTextDelta = func(string) error { return nil }
+			}
+			r, err := client.Complete(context.Background(), request)
+			if err != nil || r.StopReason != "length" || !r.TruncatedToolCall || !r.Usage.Known ||
+				r.Usage.InputTokens != 127 || r.Usage.OutputTokens != 2048 || r.ProviderReportedModel != "deepseek-flash" ||
+				len(r.ToolCalls) != 0 || r.Text != "" || r.Reasoning != "" || r.ReasoningSummary != "" {
+				t.Fatalf("truncated tool turn should preserve usage but no executable calls or result: got %#v err=%v", r, err)
+			}
+		})
+	}
+}

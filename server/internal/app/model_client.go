@@ -107,6 +107,9 @@ type ModelResponse struct {
 	ToolCalls        []ModelToolCall
 	Usage            ModelUsage
 	StopReason       string
+	// TruncatedToolCall is provider evidence that the output limit cut a
+	// tool-bearing turn. Tool arguments and partial text are discarded.
+	TruncatedToolCall bool `json:"-"`
 	// KnownTextTruncation is set only by ModelGateway after validating a signed
 	// Task call and a known-usage, pure-text provider truncation. Worker may map
 	// that result to DSH's max-tokens finish; provider adapters cannot assert it.

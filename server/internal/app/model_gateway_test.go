@@ -720,6 +720,9 @@ func TestTaskModelGatewayDoesNotPersistTruncationWithToolsOrContentFilter(t *tes
 		{name: "tools present", raw: []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"run a tool"}]}],"tools":[{"name":"lookup","parameters":{"type":"object"}}]}`),
 			response:   ModelResponse{Text: "partial", StopReason: "length", ProviderReportedModel: "provider-snapshot-3", Usage: ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}},
 			wantReason: ModelErrorTruncatedResponse},
+		{name: "provider-confirmed truncated tool turn without executable result", raw: []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"run a tool"}]}],"tools":[{"name":"lookup","parameters":{"type":"object"}}]}`),
+			response: ModelResponse{StopReason: "length", TruncatedToolCall: true, ProviderReportedModel: "provider-snapshot-3",
+				Usage: ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}}, wantReason: ModelErrorTruncatedResponse},
 		{name: "content filter", raw: []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"write a report"}]}],"tools":[]}`),
 			response:   ModelResponse{Text: "filtered", StopReason: "content_filter", ProviderReportedModel: "provider-snapshot-3", Usage: ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}},
 			wantReason: ModelErrorContentFiltered},
@@ -729,7 +732,8 @@ func TestTaskModelGatewayDoesNotPersistTruncationWithToolsOrContentFilter(t *tes
 			_, err := service.Complete(context.Background(), call)
 			var upstream *domain.Error
 			if !errors.As(err, &upstream) || upstream.Details["reason"] != string(test.wantReason) ||
-				store.settleN != 1 || store.settlement.Unknown || !store.settlement.ResponseInvalid || store.settlement.TaskCall != nil || client.calls != 1 {
+				store.settleN != 1 || store.settlement.Unknown || !store.settlement.ResponseInvalid || store.settlement.TaskCall != nil ||
+				store.settlement.Usage != test.response.Usage || len(store.settlement.ResponseCiphertext) != 0 || client.calls != 1 {
 				t.Fatalf("unsafe partial response was persisted or misclassified: settlement=%+v calls=%d err=%v", store.settlement, client.calls, err)
 			}
 		})

@@ -515,3 +515,7 @@ P0 协议子门禁通过后可开始 P1 的 B02、B04；B03 影子计算可与 B
 - **实际 PC UI：** 绑定到正在运行的 `morde-pc` Electron 窗口，在一个新旁聊中验证“回复长度”开关从短答切到长回复（AX `Value: 0 → 1`，页脚显示“长回复”），再恢复短答（`Value: 1 → 0`，页脚显示“短答”）。未发送消息、未创建 Task、未调用模型。新旁聊为空；这仅验证客户端控件，不能证明后端长文生成、超过 2,048 token 的 PC 可见正文或刷新/重连交付。
 - **本地策略回归：** `server`: `GOPROXY=off GOSUMDB=off go test ./internal/app -run '^(TestGenerateConversationLongReplyUsesVersionedStageGoalAndSettlesOneTextOnlyCall|TestGenerateConversationLongReplyShrinksToAvailableAccountBudget|TestGenerateConversationLongReplyStopsWhenBudgetCannotMeetMinimum|TestGenerateConversationLongReplyRequiresExactLongFormStrategyBeforePrepare|TestGenerateConversationLongReplyFailsClosedWhenContextCannotMeetMinimum|TestGenerateConversationLongReplyRequiresVerifiedCapacityBeforeReservation)$' -count=1` —— **通过**。覆盖精确 `long_form` 策略准入、`O_send` 预留/结算、账户额度收缩、最低额度/上下文/能力不足时 fail closed；这是本地 app 测试，不代表远端策略配置或真实 PC 生成通过。
 - **安全与状态：** 没有直接修改远端配置或数据库、上传文件、部署或重启远端服务；本轮唯一可能的远端业务写入是通过 PC 新建了一个空旁聊，未发送消息。v4 完整离线备份、独立 Workspace 与 WAL/备份存储、恢复演练仍不满足。B01–B09 的生产/PC 验收继续未勾选，B10 仍等待 B09 试点数据。预算代码和本记录留在本地 `release`；当前工作区其他任务的未提交改动未纳入。
+
+## 续验 · Responses 工具输出在上限处被截断
+
+- [x] **B07 子项：在 Responses 适配器识别被输出上限截断的工具回合。** 实际 DeepSeek G04 捕捉到 2,048 输出上限与半截函数参数。JSON/SSE 对照在旧版误报一般无效响应，候选保留可用用量、底层清空整个工具批和不完整文本；Task Gateway 结算已知用量并拒绝持久化模型结果，沿用 `truncated_response`。不改变纯文本有限续写、预算 cap 或重试合同。
