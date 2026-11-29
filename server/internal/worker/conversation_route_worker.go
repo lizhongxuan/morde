@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"morde/server/internal/app"
@@ -21,18 +22,20 @@ import (
 )
 
 type ConversationRouteWorkerOptions struct {
-	Queue         app.ConversationRouteQueue
-	Actions       app.ConversationRouteActions
-	Models        app.ConversationRouteClassifier
-	SummaryStore  app.ConversationSummaryStore
-	SummaryInputs app.ConversationSummaryInputPageStore
-	SummarySealer *app.Sealer
-	WorkerID      string
-	LeaseDuration time.Duration
-	PollInterval  time.Duration
-	MaxConcurrent int
-	Logger        *zap.Logger
-	Metrics       prometheus.Registerer
+	Queue                app.ConversationRouteQueue
+	Actions              app.ConversationRouteActions
+	Models               app.ConversationRouteClassifier
+	SummaryStore         app.ConversationSummaryStore
+	SummaryInputs        app.ConversationSummaryInputPageStore
+	SummarySealer        *app.Sealer
+	WorkerID             string
+	LeaseDuration        time.Duration
+	PollInterval         time.Duration
+	MaxConcurrent        int
+	Logger               *zap.Logger
+	Metrics              prometheus.Registerer
+	ObservabilityContext app.ConversationRouteObservabilityContextReader
+	TracerProvider       trace.TracerProvider
 }
 
 type ConversationRouteWorker struct {
@@ -91,7 +94,7 @@ func (w *ConversationRouteWorker) Run(ctx context.Context) error {
 
 // RunOnce processes at most one leased message. Model failures and stale
 // context conflicts are durable; routing cannot rely on an absent predecessor.
-func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
+func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr error) {
 	if ctx == nil {
 		return false, errors.New("conversation routing context is required")
 	}
@@ -102,6 +105,8 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return found, err
 	}
+	ctx, endTrace := w.startConversationRouteTrace(ctx, claim)
+	defer func() { endTrace(runErr) }()
 	if w.metrics != nil && !claim.Message.CreatedAt.IsZero() {
 		claimedAt := time.Now().UTC()
 		if claim.Message.CreatedAt.Before(claimedAt) {
@@ -121,7 +126,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 		return true, w.options.Actions.DeferConversationRoute(routeCtx, claim, time.Second)
 	}
 	if snapshot.AggregationNeedsClarification {
-		return true, w.options.Actions.ApplyConversationRoute(routeCtx, claim, snapshot, app.ConversationRouteDecision{
+		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, app.ConversationRouteDecision{
 			Action: app.ConversationRouteClarify, Question: "短时间内收到的消息关系尚不明确，请先处理澄清；若属于同一项工作，请重新发送完整要求。",
 		})
 	}
@@ -140,7 +145,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 		return true, w.failRoute(ctx, claim, "message_too_long", err)
 	}
 	if snapshot.PreviousCycle {
-		return true, w.options.Actions.ApplyConversationRoute(routeCtx, claim, snapshot, app.ConversationRouteDecision{
+		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, app.ConversationRouteDecision{
 			Action: app.ConversationRouteClarify, Question: "消息顺序存在循环，请重新发送。",
 		})
 	}
@@ -240,7 +245,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 		if err != nil {
 			return true, w.failRoute(ctx, claim, "model_unavailable", err)
 		}
-		return true, w.options.Actions.ApplyConversationRoute(routeCtx, claim, snapshot, decision)
+		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, decision)
 	}
 	decision := app.ConversationRouteDecision{Action: app.ConversationRouteNew}
 	if classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
@@ -296,6 +301,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 							return true, errors.Join(err, recoveryErr)
 						}
 						if handled {
+							w.conversationRouteTraceEvent(ctx, "route_model_retry", "queued", "provider_rate_limited")
 							return true, nil
 						}
 					}
@@ -319,6 +325,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 					return true, recoveryErr
 				}
 				if requeued {
+					w.conversationRouteTraceEvent(ctx, "route_model_retry", "queued", "invalid_model_output")
 					return true, nil
 				}
 			}
@@ -342,7 +349,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 					}
 					if explainErr == nil && !explanation.InvalidOutput && explanation.Action == app.ConversationRouteReply &&
 						app.ValidConversationRouteReply(explanation.Reply) {
-						if err := w.options.Actions.ApplyConversationRoute(routeCtx, claim, snapshot, explanation); err != nil {
+						if err := w.applyObservedConversationRoute(routeCtx, claim, snapshot, explanation); err != nil {
 							return true, err
 						}
 						w.observeRouteDecision(claim, explanation, "applied")
@@ -386,7 +393,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	if err := w.options.Actions.ApplyConversationRoute(routeCtx, claim, snapshot, decision); err != nil {
+	if err := w.applyObservedConversationRoute(routeCtx, claim, snapshot, decision); err != nil {
 		w.observeRouteDecision(claim, decision, "failed")
 		if domain.CodeOf(err) == domain.CodeConflict && (claim.Input.ResultReviewID != "" || routeCtx.Err() == nil) {
 			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
@@ -631,10 +638,7 @@ func blankConversationRouteHistory(value *app.ConversationRouteContext) bool {
 	return false
 }
 
-func (w *ConversationRouteWorker) observeRouteDecision(claim app.ConversationRouteClaim, decision app.ConversationRouteDecision, result string) {
-	if w.metrics == nil {
-		return
-	}
+func conversationRouteActionLabel(decision app.ConversationRouteDecision) string {
 	action := "other"
 	switch decision.Action {
 	case app.ConversationRouteNew:
@@ -659,6 +663,14 @@ func (w *ConversationRouteWorker) observeRouteDecision(claim app.ConversationRou
 	case app.ConversationRouteTool:
 		action = "tool"
 	}
+	return action
+}
+
+func (w *ConversationRouteWorker) observeRouteDecision(claim app.ConversationRouteClaim, decision app.ConversationRouteDecision, result string) {
+	if w.metrics == nil {
+		return
+	}
+	action := conversationRouteActionLabel(decision)
 	w.metrics.actions.WithLabelValues(action, result).Inc()
 	if claim.AggregationStartedAt.IsZero() || result != "applied" || claim.AggregationStartedAt.After(time.Now()) {
 		return
@@ -832,6 +844,7 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 		}
 	}
 	w.options.Logger.Warn("conversation route failed", fields...)
+	w.conversationRouteTraceEvent(ctx, "route_failed", "failed", reason)
 	if err := w.options.Actions.FailConversationRoute(ctx, claim, reason); err != nil {
 		return errors.Join(cause, err)
 	}

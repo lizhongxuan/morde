@@ -2047,6 +2047,34 @@ struct MordeConversationFinalReceipt: Hashable {
         return Self(conversationID: conversationID, taskID: taskID, revision: revision, messageID: message.id)
     }
 
+    // The active-task view omits completed tasks on cold reconnect. The
+    // message page still carries exact persisted stream/batch source metadata.
+    // Use it only to request a receipt: the server independently checks the
+    // actor, source publication and current/desired revision before recording.
+    static func reconnectCandidates(message: MordeClientMessage, conversationID: String,
+                                    actorID: String, knownTaskIDs: Set<String>) -> [Self] {
+        guard MordeProjectPolicy.hasValidConversationID(conversationID),
+              message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              message.conversation_id == conversationID, message.actor_id == actorID,
+              (message.sequence ?? 0) > 0, message.role == "assistant", !message.isTaskStartPlan,
+              message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
+              message.output_status == nil || message.output_status == "completed" else { return [] }
+
+        var revisions: [String: Int64] = [:]
+        for source in (message.sources ?? []).prefix(32) where source.event_sequence > 0 && source.task_revision >= 0 {
+            if MordeTaskResponsePolicy.hasValidTaskID(source.task_id), !knownTaskIDs.contains(source.task_id) {
+                revisions[source.task_id] = max(revisions[source.task_id] ?? 0, source.task_revision)
+            }
+        }
+        if let taskID = message.task_id, let revision = message.output_task_revision,
+           message.output_status == "completed", (message.output_result_event_sequence ?? 0) > 0,
+           revision >= 0, MordeTaskResponsePolicy.hasValidTaskID(taskID), !knownTaskIDs.contains(taskID) {
+            revisions[taskID] = revision
+        }
+        return revisions.map { Self(conversationID: conversationID, taskID: $0.key, revision: $0.value, messageID: message.id) }
+            .sorted { $0.taskID < $1.taskID }
+    }
+
     static func isDefinitivelyRejected(_ error: NSError) -> Bool {
         error.domain == "Morde" && [400, 403, 404, 409, 422].contains(error.code)
     }

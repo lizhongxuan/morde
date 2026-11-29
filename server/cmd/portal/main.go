@@ -865,6 +865,7 @@ func serve(ctx context.Context, configPath string) error {
 			SummaryStore: store, SummaryInputs: store, SummarySealer: sealer,
 			LeaseDuration: 2 * time.Minute, PollInterval: 500 * time.Millisecond,
 			MaxConcurrent: cfg.CloudDSH.MaxConcurrentRoutes, Logger: logger, Metrics: registry,
+			ObservabilityContext: store, TracerProvider: tracerProvider,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize conversation routing worker: %w", err)
@@ -957,6 +958,7 @@ func serve(ctx context.Context, configPath string) error {
 		Onboarding: onboardingService, Admin: admin, AdminConsole: adminConsole, AdminQualityActivity: adminQualityActivity, AdminControls: adminControls,
 		AdminOperations:              adminOperations,
 		ConversationDeliveryReceipts: store,
+		DeliveryReceiptTraceOrigin:   store,
 		Observability: api.AdminObservabilityDeps{Reader: store, LinkWriter: store,
 			Logs: store, LogHealth: portalCorrelatedLogHealth{store: correlatedLogs},
 			ExportHealth: portalSpanExportHealth{exporter: spanExporter}, AgentCheckpoints: checkpoints},

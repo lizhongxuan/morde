@@ -8295,7 +8295,7 @@ private struct MordeIndependentSendTarget {
             tasks = conversationTasks
         }
         let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
-        return tasks.compactMap { task in
+        let confirmed: [MordeConversationFinalReceipt] = tasks.compactMap { task in
             guard taskIDs.contains(task.id), task.conversation_id == conversationID, task.initiator_id == actorID,
                   projectID != nil || task.owner_id == actorID else { return nil }
             return MordeConversationFinalReceipt.candidate(
@@ -8303,7 +8303,11 @@ private struct MordeIndependentSendTarget {
                 currentRevision: task.current_revision, desiredRevision: task.desired_revision,
                 pending: task.result_message_pending, published: task.result_message_published,
                 terminal: ["completed", "failed", "cancelled"].contains(task.status))
-        }.sorted { $0.taskID < $1.taskID }
+        }
+        let reconnect = MordeConversationFinalReceipt.reconnectCandidates(
+            message: message, conversationID: conversationID, actorID: actorID,
+            knownTaskIDs: Set(tasks.map(\.id)))
+        return (confirmed + reconnect).sorted { $0.taskID < $1.taskID }
     }
 
     func recordDisplayedFinalReceipt(_ receipt: MordeConversationFinalReceipt, projectID: String?,

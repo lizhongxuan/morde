@@ -27,6 +27,18 @@ VALUES ($1,$2,$3,$3,'user','synthetic direct conversation',NULL,1)`, messageID, 
 		t.Fatalf("link synthetic direct conversation trace: %v", err)
 	}
 
+	origin, found, err := store.GetConversationRouteObservabilityContext(ctx, owner.ID, conversation.ID, messageID)
+	if err != nil || !found || origin.OriginTraceID != traceID || origin.OriginSpanID != spanID ||
+		origin.RequestID != "observability-taskless-request" || origin.MessageID != messageID {
+		t.Fatalf("Task-less route origin = %+v, found=%t err=%v", origin, found, err)
+	}
+	another := createTestUser(t, store, 2, 1000, 2048)
+	for _, scope := range [][2]string{{another.ID, conversation.ID}, {owner.ID, mustID(t, domain.NewConversationID)}} {
+		if origin, found, err := store.GetConversationRouteObservabilityContext(ctx, scope[0], scope[1], messageID); err != nil || found || origin.MessageID != "" {
+			t.Fatalf("out-of-scope trace origin = %+v, found=%t err=%v", origin, found, err)
+		}
+	}
+
 	sessions, err := store.GetAdminObservabilityTraceSessions(ctx, traceID)
 	if err != nil || sessions.TaskID != nil || len(sessions.Sessions) != 0 || sessions.Source.Status != "partial" ||
 		sessions.Source.Reason == nil || *sessions.Source.Reason != "trace is linked to a conversation message, but no DSH checkpoint Task is available" {

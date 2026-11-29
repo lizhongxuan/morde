@@ -29,6 +29,40 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertNil(receipt(row(nil, revision: nil), useSnapshot: false, terminal: false))
     }
 
+    func testColdReconnectCanReportPersistedFinalWithoutActiveTaskSnapshot() throws {
+        let payload = #"{"id":"m1234567","conversation_id":"c1234567","actor_id":"u1234567","sequence":42,"task_id":"q1234567","role":"assistant","content":"Only the dates were compared","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":17}"#
+        func decode(_ value: String) throws -> MordeClientMessage {
+            try JSONDecoder().decode(MordeClientMessage.self, from: Data(value.utf8))
+        }
+        func candidates(_ message: MordeClientMessage, chat: String = "c1234567",
+                        actor: String = "u1234567", known: Set<String> = []) -> [MordeConversationFinalReceipt] {
+            MordeConversationFinalReceipt.reconnectCandidates(message: message, conversationID: chat,
+                                                               actorID: actor, knownTaskIDs: known)
+        }
+        let current = try decode(payload)
+        XCTAssertEqual(candidates(current), [
+            MordeConversationFinalReceipt(conversationID: "c1234567", taskID: "q1234567", revision: 2, messageID: "m1234567"),
+        ])
+        XCTAssertTrue(candidates(current, known: ["q1234567"]).isEmpty, "do not bypass an available revision fence")
+        XCTAssertTrue(candidates(current, chat: "c7654321").isEmpty)
+        XCTAssertTrue(candidates(current, actor: "u7654321").isEmpty)
+        XCTAssertTrue(candidates(try decode(payload.replacingOccurrences(of: #""completed""#, with: #""streaming""#))).isEmpty)
+        XCTAssertTrue(candidates(try decode(payload.replacingOccurrences(of: #""applied""#, with: #""pending""#))).isEmpty)
+        XCTAssertTrue(candidates(try decode(payload.replacingOccurrences(of: #""output_result_event_sequence":17"#,
+                                                                          with: #""output_result_event_sequence":0"#))).isEmpty)
+        XCTAssertTrue(candidates(try decode(payload.replacingOccurrences(of: #""task_id":"#,
+                                                                          with: #""message_kind":"task_start_plan","task_id":"#))).isEmpty)
+    }
+
+    func testColdReconnectUsesExactGroupedSourceOnlyWhenTaskIsAbsent() throws {
+        let payload = #"{"id":"m1234567","conversation_id":"c1234567","actor_id":"u1234567","sequence":42,"role":"assistant","content":"Combined result","delivery_status":"applied","sources":[{"user_message_id":"m1234566","task_id":"q1234567","task_revision":2,"event_sequence":17,"content":"First result"},{"user_message_id":"m1234565","task_id":"q1234568","task_revision":3,"event_sequence":0,"content":"Not confirmed"},{"user_message_id":"m1234564","task_id":"q1234567","task_revision":1,"event_sequence":9,"content":"Previous result"}]}"#
+        let message = try JSONDecoder().decode(MordeClientMessage.self, from: Data(payload.utf8))
+        XCTAssertEqual(MordeConversationFinalReceipt.reconnectCandidates(message: message,
+            conversationID: "c1234567", actorID: "u1234567", knownTaskIDs: []), [
+            MordeConversationFinalReceipt(conversationID: "c1234567", taskID: "q1234567", revision: 2, messageID: "m1234567"),
+        ])
+    }
+
     func testFinalDeliveryReceiptDoesNotSettleTransientFailureOrExpiredSession() {
         XCTAssertTrue(MordeConversationFinalReceipt.isRetryable(URLError(.notConnectedToInternet) as NSError))
         for code in [401, 408, 429, 503] {

@@ -6,6 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"morde/server/internal/app"
 )
 
@@ -22,11 +27,31 @@ func (s *deliveryReceiptRecorderStub) RecordConversationDeliveryReceipt(_ contex
 	return s.matched, s.calls == 1, nil
 }
 
+type deliveryReceiptOriginStub struct {
+	calls  int
+	taskID string
+}
+
+func (s *deliveryReceiptOriginStub) GetTaskObservabilityContext(_ context.Context, taskID string) (app.TaskObservabilityContext, bool, error) {
+	s.calls++
+	s.taskID = taskID
+	return app.TaskObservabilityContext{OriginTraceID: "1234567890abcdef1234567890abcdef", OriginSpanID: "1234567890abcdef",
+		RequestID: "task-input-request", MessageID: "m1234568"}, true, nil
+}
+
 func TestConversationDeliveryReceiptRoute(t *testing.T) {
 	store := &deliveryReceiptRecorderStub{matched: true}
 	deps := newServices().deps()
 	deps.ConversationDeliveryReceipts = store
-	router, err := New(deps, validOptions())
+	origin := &deliveryReceiptOriginStub{}
+	deps.DeliveryReceiptTraceOrigin = origin
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exporter))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	core, logs := observer.New(zap.InfoLevel)
+	options := validOptions()
+	options.TracerProvider, options.Logger = tp, zap.New(core)
+	router, err := New(deps, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,5 +85,25 @@ func TestConversationDeliveryReceiptRoute(t *testing.T) {
 	store.matched = false
 	if got := send(body); got != 404 {
 		t.Fatalf("unverified target status = %d", got)
+	}
+
+	entries := logs.FilterMessage("conversation client display receipt recorded").All()
+	if origin.calls != 1 || origin.taskID != "q1234567" || len(entries) != 1 {
+		t.Fatalf("receipt telemetry unexpectedly collected replays or denied targets: lookups=%d logs=%d", origin.calls, len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["request_id"] != "task-input-request" || fields["trace_id"] != "1234567890abcdef1234567890abcdef" ||
+		fields["status"] != "display_reported" || fields["source"] != "ios" {
+		t.Fatalf("receipt telemetry isn't correlated to the original request: %+v", fields)
+	}
+	var correlated int
+	for _, span := range exporter.GetSpans() {
+		if span.Name == "morde.conversation.receipt" && span.SpanContext.TraceID().String() == fields["trace_id"] &&
+			span.Parent.SpanID().String() == "1234567890abcdef" {
+			correlated++
+		}
+	}
+	if correlated != 1 {
+		t.Fatalf("correlated receipt spans = %d, want one", correlated)
 	}
 }

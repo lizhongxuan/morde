@@ -104,6 +104,7 @@ type Deps struct {
 	AdminOperations              AdminOperationsService
 	Observability                AdminObservabilityDeps
 	ConversationDeliveryReceipts conversationDeliveryReceiptRecorder
+	DeliveryReceiptTraceOrigin   app.TaskObservabilityContextReader
 	AdminModelBudgetDefaults     AdminModelBudgetDefaultService
 	AdminModelDefaults           AdminModelDefaultService
 	RecordConsents               RecordConsentService

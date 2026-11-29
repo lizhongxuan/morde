@@ -127,3 +127,70 @@ func TestTaskExperienceShadowRepeatedTaskEvaluation(t *testing.T) {
 	t.Logf("paired synthetic holdout, annotated applicability: reteach inputs %d→%d, exact safe reuse %d/4, abstentions %d/6; not model or native acceptance",
 		baselineReteach, candidateReteach, correctReuse, correctAbstentions)
 }
+
+type taskExperiencePreflightSource struct {
+	taskExperienceReaderStub
+	duringRead func()
+}
+
+func (s *taskExperiencePreflightSource) readTaskExperienceDetails(ctx context.Context, actor identity.Principal,
+	taskID string, scope taskExperienceScope) (TaskDetails, error) {
+	if s.duringRead != nil {
+		s.duringRead()
+	}
+	return s.taskExperienceReaderStub.readTaskExperienceDetails(ctx, actor, taskID, scope)
+}
+
+// Deployment fixture is read-only: compare the version-specific runbook and
+// capability flags. No credential is necessary and no deployment is attempted.
+func TestTaskExperienceShadowDeploymentReadOnlyPreflight(t *testing.T) {
+	ctx := context.Background()
+	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567", ProjectID: "j1234567"}
+	actor := identity.Principal{UserID: scope.AccountID, TokenID: "t1234567", Kind: identity.KindSession, Role: identity.RoleUser}
+	const verifiedMethod = "Read the README at the release commit, check the application schema floor and list missing prerequisites; do not deploy."
+	source := &taskExperiencePreflightSource{taskExperienceReaderStub: taskExperienceReaderStub{
+		details: taskExperienceFixture(time.Now().UTC(), scope, verifiedMethod),
+	}}
+	catalogue := &taskExperienceShadowStoreStub{records: make(map[TaskExperienceEvidence]TaskExperienceRecord)}
+	first := &TaskExperienceShadow{source: source, store: catalogue, enabled: true}
+	entry, valid, err := first.Capture(ctx, actor, scope, "q1234567", "method")
+	if err != nil || !valid {
+		t.Fatalf("capture first verified preflight: ok=%t err=%v", valid, err)
+	}
+	second := &TaskExperienceShadow{source: source, store: catalogue, enabled: true}
+	withoutExperience := &TaskExperienceShadow{source: source, store: catalogue}
+	selected := []TaskExperienceEvidence{entry.Evidence}
+	if method, ok, err := withoutExperience.Recall(ctx, actor, scope, selected, entry.Version); method != "" || ok || err != nil {
+		t.Fatalf("disabled baseline received a method: ok=%t err=%v", ok, err)
+	}
+	if method, ok, err := second.Recall(ctx, actor, scope, selected, entry.Version); method != verifiedMethod || !ok || err != nil {
+		t.Fatalf("rephrased second preflight must obtain only the verified method: ok=%t err=%v", ok, err)
+	}
+	conflict := entry.Evidence
+	conflict.ClaimID = "uses-incompatible-schema"
+	reads, loads := source.calls, catalogue.loads
+	if method, ok, err := second.Recall(ctx, actor, scope, append(selected, conflict), entry.Version); method != "" || ok ||
+		err != nil || reads != source.calls || loads != catalogue.loads {
+		t.Fatalf("conflict must abstain before retrieving either method: ok=%t err=%v", ok, err)
+	}
+	if method, ok, err := second.Recall(ctx, actor, scope, selected, entry.Version+1); method != "" || ok || err != nil || reads != source.calls {
+		t.Fatalf("incorrect expected version must not access the old source: ok=%t err=%v", ok, err)
+	}
+	source.details.ReadRestricted = true
+	if method, ok, err := second.Recall(ctx, actor, scope, selected, entry.Version); method != "" || ok || err != nil {
+		t.Fatalf("fresh authorization must deny previously permitted source: ok=%t err=%v", ok, err)
+	}
+	source.details.ReadRestricted = false
+	source.duringRead = func() {
+		// Simulate retirement after the first catalogue read, before the
+		// source lookup returns; the final catalogue read must fence it.
+		retired, err := second.Retire(ctx, actor, scope, entry.Evidence, entry.Version, false)
+		if !retired || err != nil {
+			t.Fatalf("retire while recomputing provenance: retired=%t err=%v", retired, err)
+		}
+	}
+	if method, ok, err := second.Recall(ctx, actor, scope, selected, entry.Version); method != "" || ok || err != nil {
+		t.Fatalf("retire racing the source lookup leaked reuse: ok=%t err=%v", ok, err)
+	}
+	t.Log("read-only synthetic deployment preflight: disabled baseline supplied no method; candidate supplied verified method on repeat, blocked conflicts, stale version, revoked access and racing retirement")
+}
