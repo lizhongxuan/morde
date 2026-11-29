@@ -108,7 +108,7 @@ Host 入口会在 Morde Runtime 进程意外退出后采用 1–30 秒有界退�
 
 发布时按常规单机升级顺序先完成本地 PostgreSQL 备份，再构建目标 Linux 架构的 Portal，运行 `portal migrate up` 应用 `00258_observability_spans.sql`、`00259_observability_trace_links.sql`、`00260_observability_logs.sql` 和 `00261_observability_task_attempt_links.sql`，然后安装并重启 Portal。迁移为追加表和索引；迁移不创建其他进程。新服务就绪后以管理员检查 `/admin/observability` 的来源状态、span 树与跨 attempt link、关联日志和 DSH checkpoint 详情。4 核 / 8 GiB 单机继续受现有 PostgreSQL 内存限制；发布后观察 Portal 延迟、PostgreSQL 内存和磁盘增长，确认所有 7 天观测保留清理持续运行。
 
-回滚时停止 Portal、恢复上一版 Portal 二进制并重启；保留四张观测表及迁移版本。旧版会忽略这些追加表，保留历史诊断数据。不要为应用回滚执行 Goose Down：它会删除 Span、消息/attempt 关联和日志数据；DSH checkpoint 不属于这些迁移，也不得清理或重建。若数据库恢复需要回退，使用同一时点的数据库与既有密文备份流程并遵循下方恢复步骤。
+部署前以当前线上数据库 schema 实测准备好的回滚版本。Portal 启动要求数据库 schema 等于二进制内嵌的最新迁移版本；仅更换二进制的回滚只适用于两版期望的 schema 一致。DSH 故障关联日志补丁本身不新增迁移；从更旧的 release 整体升级时仍须检查中间迁移，并先验证同一时点的数据库与密文备份及恢复路径。不要为应用回滚执行 Goose Down：它会删除 Span、消息/attempt 关联和日志数据；DSH checkpoint 不属于这些迁移，也不得清理或重建。若数据库恢复需要回退，遵循下方恢复步骤。
 
 ## 离线备份与恢复
 

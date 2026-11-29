@@ -2882,3 +2882,7 @@ Tokenizer 与 token 统计来源：
 - **根因：**基线 `eacc147` 的设置通知页面是占位页，闲置列表的点击逻辑会对所有 Task 调个人会话 loader；个人 API 明确拒绝项目会话。Task 详情现按当前读取权限提供可选 `conversation_target`，状态受限/404 响应不提供目标。项目聊天按精确项目及会话访问再核对权限，不改变通知流、批准或失败语义。
 - **隔离验证：**Go API HTTP 路由核对个人、项目、状态受限和权限失效；Swift 编译真实通知处理逻辑，用隔离传输分别断言项目与个人 loader、原始 Task 身份、成功后标为已读，旧服务不猜项目，撤权或切换账号不走 loader，消息读取失败不标为已读。已同步 OpenAPI/Portal 类型。真实 iPhone 的项目页跳转、消息显示、缓慢网络与桌面系统通知仍未验收。
 - Go API 全量通过；Go app 定向通过。Go app 全量仅有 `TestConversationRouteGatewayJoinsFollowupToSameDeliverable` 失败，在未改动基线独立重跑也同样失败，不把全量记作通过。Portal 类型检查通过。
+
+### P1-2 经验对照评分器（离线）
+
+执行 `python3 scripts/task-experience-holdout.test.py`：9 项合成测试通过。覆盖评分命令与退出码、聚合脱敏、样本不足、总正确率掩盖逐任务退化、错误范围复用、失败不当收益、正向均值但配对证据不足、附加成本增加和无效输入。真实模型留出的实际收益和原生端到端仍未验收；不改变默认关闭的运行链路。

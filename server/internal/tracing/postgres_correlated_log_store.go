@@ -184,27 +184,19 @@ func makeCorrelatedLogRecord(entry zapcore.Entry, fields []zapcore.Field) (corre
 	requestID := safeCorrelatedLogID(values["request_id"])
 	taskID := safeCorrelatedLogID(values["task_id"])
 	attributes := make(map[string]any)
-	for _, key := range []string{"response_id", "user_id", "conversation_id", "message_id", "agent_session_id", "parent_agent_session_id", "model_call_id", "tool_call_id", "attempt", "delivery_id", "claim_generation", "error_code", "error_type", "failure_code", "stage", "status", "duration_ms", "route", "method", "host_id", "operation", "source", "source_kind"} {
-		value, exists := values[key]
-		if !exists {
-			continue
-		}
-		var safe any
-		var ok bool
-		if key == "response_id" {
+	for key, value := range values {
+		switch key {
+		case "trace_id", "span_id", "request_id", "task_id", "service":
+			// Stored in dedicated columns, not repeated in the JSON payload.
+		case "response_id":
 			if candidate := safeCorrelatedLogID(value); candidate != "" {
-				safe, ok = candidate, true
+				attributes[key] = candidate
 			}
-		} else {
-			safe, ok = safeCorrelatedLogValue(key, value)
-		}
-		if ok {
-			attributes[key] = safe
-		}
-	}
-	if value, exists := values["error"]; exists {
-		if safe, ok := safeCorrelatedLogValue("error", value); ok {
-			attributes["error"] = safe
+		default:
+			// Only fields accepted by correlatedLogFieldAllowed reach the encoder.
+			if safe, ok := safeCorrelatedLogValue(key, value); ok {
+				attributes[key] = safe
+			}
 		}
 	}
 	encoded, err := json.Marshal(attributes)
@@ -228,7 +220,8 @@ func correlatedLogFieldAllowed(key string) bool {
 	case "trace_id", "span_id", "request_id", "response_id", "task_id", "service", "error",
 		"user_id", "conversation_id", "message_id", "agent_session_id", "parent_agent_session_id",
 		"model_call_id", "tool_call_id", "attempt", "delivery_id", "claim_generation", "error_code", "error_type", "failure_code", "stage",
-		"status", "duration_ms", "route", "method", "host_id", "operation", "source", "source_kind":
+		"status", "duration_ms", "route", "method", "host_id", "operation", "source", "source_kind",
+		"failure_stage", "failure_reason", "tool_name", "tool_status", "tool_dispatch_status", "retry_after_seconds":
 		return true
 	default:
 		return false
@@ -252,6 +245,20 @@ func safeCorrelatedLogService(value any) string {
 }
 
 func safeCorrelatedLogValue(key string, value any) (any, bool) {
+	switch key {
+	case "failure_stage", "failure_reason", "tool_name", "tool_status", "tool_dispatch_status":
+		text, ok := value.(string)
+		if !ok || len(text) > 64 || safeCorrelatedLogID(text) == "" || redactCorrelatedLogText(text) != text {
+			return nil, false
+		}
+		return text, true
+	case "retry_after_seconds":
+		seconds, ok := value.(int64)
+		if !ok || seconds < 0 || seconds > 86400 {
+			return nil, false
+		}
+		return seconds, true
+	}
 	switch typed := value.(type) {
 	case string:
 		if len(typed) > 1024 || !utf8.ValidString(typed) {
