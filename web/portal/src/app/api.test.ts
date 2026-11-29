@@ -92,6 +92,52 @@ describe('typed Portal API client', () => {
     expect(received[0]).toMatchObject({ request_id: request!.headers.get('x-request-id'), trace_id: 'c'.repeat(32), status: 200 });
   });
 
+  it('reads scoped task activity with no-store and distinct history versus watermark cursors', async () => {
+    let request: Request | undefined;
+    let cache: RequestCache | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), window.location.origin), init);
+      cache = init?.cache;
+      return Response.json({
+        task_id: 'q1234567', agent_id: 'session-1', scope: 'agent',
+        items: [{ id: 'activity-1', agent_id: 'session-1', display_name: 'SUBAGENT 01', task_version: 2,
+          type: 'reasoning_summary', title: '核对页面', preview: '已记录一项。', status: 'recorded', content_state: 'available',
+          created_at: '2026-11-29T00:00:00Z', step_id: null, call_id: 'call-1', event_sequence: 4, event_index: 0 }],
+        watermarks: [{ source: 'checkpoint', sequence: 4 }], watermark_cursor: 'watermark-4',
+        next_after_cursor: null, has_more_after: false, next_cursor: 'history-next',
+      }, { headers: { 'Cache-Control': 'no-store' } });
+    }));
+
+    const page = await portalApi.taskActivityPage('q1234567', { agentID: 'session-1' }, { afterCursor: 'after-3' });
+
+    expect(request!.url).toContain('/api/tasks/q1234567/activity?agent_id=session-1&after_cursor=after-3');
+    expect(new URL(request!.url).searchParams.has('cursor')).toBe(false);
+    expect(cache).toBe('no-store');
+    expect(page).toMatchObject({ task_id: 'q1234567', agent_id: 'session-1', scope: 'agent',
+      watermark_cursor: 'watermark-4', next_after_cursor: null, has_more_after: false, next_cursor: 'history-next' });
+    expect(page.items[0]).toMatchObject({ id: 'activity-1', display_name: 'SUBAGENT 01', event_sequence: 4 });
+  });
+
+  it('reads a single activity content page without shared caching and enforces its size limit', async () => {
+    let request: Request | undefined;
+    let cache: RequestCache | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      request = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), window.location.origin), init);
+      cache = init?.cache;
+      return Response.json({ id: 'activity-1', source: 'dsh_checkpoint', completeness: 'complete', content: '已保存文本', next_cursor: null });
+    }));
+
+    const page = await portalApi.taskActivityContentPage('q1234567', 'activity-1', 'content-next');
+
+    expect(request!.url).toContain('/api/tasks/q1234567/activity/activity-1?cursor=content-next');
+    expect(cache).toBe('no-store');
+    expect(page).toEqual({ id: 'activity-1', source: 'dsh_checkpoint', completeness: 'complete', content: '已保存文本', next_cursor: null });
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'activity-1', source: 'dsh_checkpoint', completeness: 'complete',
+      content: 'x'.repeat(32 * 1024 + 1), next_cursor: null })));
+    await expect(portalApi.taskActivityContentPage('q1234567', 'activity-1')).rejects.toThrow('任务活动详情分页超过大小上限。');
+  });
+
   it('cancels a pending streamed response when the owning request is cancelled', async () => {
     let streamCancelled = false;
     const stream = new ReadableStream<Uint8Array>({ cancel: () => { streamCancelled = true; } });

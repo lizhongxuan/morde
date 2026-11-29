@@ -1726,9 +1726,11 @@ private final class MordeAuthURLProtocol: URLProtocol {
             task["batch_items"] = []
             task["agents"] = [
                 ["id": "main-session", "parent_id": NSNull(), "step_id": NSNull(),
+                 "display_name": "MAIN",
                  "task_revision": 1, "role": "main", "status": "running", "observed_at": NSNull(),
                  "activity_phase": "model", "activity_state": "started"],
                 ["id": "subagent-session", "parent_id": "main-session", "step_id": "s7654322",
+                 "display_name": "SUBAGENT 01",
                  "task_revision": 1, "role": "subagent", "status": "idle", "observed_at": NSNull(),
                  "activity_phase": "tool", "activity_state": "waiting"],
             ]
@@ -3659,6 +3661,151 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 statusCode = 409
                 body = Data(#"{"error":{"code":"conflict","message":"Incorrect scoped structured reply"}}"#.utf8)
             }
+        } else if isFixtureOrigin, request.url?.path.hasPrefix("/api/tasks/q7654321/activity") == true,
+                  request.httpMethod == "GET",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskAgentActivityFixtureLaunchArgument) {
+            let path = request.url?.path ?? ""
+            let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems ?? []
+            let cursor = query.first(where: { $0.name == "cursor" })?.value
+            let afterCursor = query.first(where: { $0.name == "after_cursor" })?.value
+            let agentID = query.first(where: { $0.name == "agent_id" })?.value
+            let unassigned = query.first(where: { $0.name == "scope" })?.value == "unassigned"
+            let scopeID = unassigned ? "unassigned" : (agentID ?? "unknown")
+            let displayName: Any = unassigned ? NSNull() : (agentID == "main-session" ? "MAIN" : "SUBAGENT 01")
+
+            if path == "/api/tasks/q7654321/activity" {
+                let expectedAgentID: Any = unassigned ? NSNull() : (agentID ?? "unknown")
+                let items: [[String: Any]]
+                let nextCursor: Any
+                let nextAfterCursor: Any
+                let hasMoreAfter: Bool
+                let watermarkCursor: String
+
+                if let afterCursor {
+                    if afterCursor == "watermark-\(scopeID)" {
+                        items = [["id": "r7654326", "agent_id": expectedAgentID,
+                            "display_name": displayName,
+                            "task_version": 1, "type": "assistant_message", "title": "Synthetic incremental update",
+                            "preview": "A later local activity record.", "status": "recorded", "content_state": "available",
+                            "created_at": "2026-11-28T10:00:03Z", "step_id": NSNull(), "call_id": "call-2",
+                            "event_sequence": 7, "event_index": 0]]
+                        watermarkCursor = "watermark-\(scopeID)-2"
+                        nextAfterCursor = "after-\(scopeID)-2"
+                        hasMoreAfter = true
+                    } else if afterCursor == "after-\(scopeID)-2" {
+                        items = [["id": "r7654327", "agent_id": expectedAgentID,
+                            "display_name": displayName,
+                            "task_version": 1, "type": "future_event", "title": "Unknown synthetic activity state",
+                            "preview": NSNull(), "status": "future_status", "content_state": "future_state",
+                            "created_at": NSNull(), "step_id": NSNull(), "call_id": NSNull(),
+                            "event_sequence": 8, "event_index": 0]]
+                        watermarkCursor = "watermark-\(scopeID)-2"
+                        nextAfterCursor = NSNull()
+                        hasMoreAfter = false
+                    } else {
+                        items = []
+                        watermarkCursor = afterCursor
+                        nextAfterCursor = NSNull()
+                        hasMoreAfter = false
+                    }
+                    nextCursor = NSNull()
+                } else if let cursor {
+                    if cursor == "history-\(scopeID)" {
+                        items = [["id": "r7654330", "agent_id": expectedAgentID,
+                            "display_name": displayName,
+                            "task_version": 1, "type": "reasoning_summary", "title": "Older synthetic activity",
+                            "preview": "An earlier local record.", "status": "recorded", "content_state": "available",
+                            "created_at": "2026-11-28T09:59:00Z", "step_id": NSNull(), "call_id": NSNull(),
+                            "event_sequence": 1, "event_index": 0]]
+                        nextCursor = NSNull()
+                    } else {
+                        items = []
+                        nextCursor = NSNull()
+                    }
+                    watermarkCursor = "watermark-\(scopeID)"
+                    nextAfterCursor = NSNull()
+                    hasMoreAfter = false
+                } else {
+                    if unassigned {
+                        items = [["id": "r7654325", "agent_id": NSNull(), "display_name": NSNull(),
+                            "task_version": 1, "type": "future_event", "title": "Unattributed synthetic activity",
+                            "preview": "Local fixture with an unknown state.", "status": "future_status",
+                            "content_state": "future_state", "created_at": NSNull(), "step_id": NSNull(),
+                            "call_id": NSNull(), "event_sequence": NSNull(), "event_index": NSNull()]]
+                    } else if agentID == "main-session" {
+                        items = [
+                            ["id": "r7654321", "agent_id": agentID ?? "unknown", "display_name": "MAIN", "task_version": 1,
+                             "type": "reasoning_summary", "title": "Local synthetic activity summary",
+                             "preview": "A short local activity preview.", "status": "recorded", "content_state": "available",
+                             "created_at": "2026-11-28T10:00:01Z", "step_id": NSNull(), "call_id": "call-1",
+                             "event_sequence": 5, "event_index": 0],
+                            ["id": "r7654323", "agent_id": agentID ?? "unknown", "display_name": "MAIN", "task_version": 1,
+                             "type": "delegation", "title": "Delegated synthetic subtask",
+                             "preview": "The local subagent is working.", "status": "delegated", "content_state": "available",
+                             "created_at": "2026-11-28T10:00:02Z", "step_id": NSNull(), "call_id": "call-1",
+                             "event_sequence": 6, "event_index": 0],
+                        ]
+                    } else if agentID == "subagent-session" {
+                        items = [
+                            ["id": "r7654322", "agent_id": agentID ?? "unknown", "display_name": "SUBAGENT 01", "task_version": 1,
+                             "type": "tool_result", "title": "Synthetic tool result", "preview": "Already represented by its stable task step.",
+                             "status": "recorded", "content_state": "available", "created_at": "2026-11-28T10:00:02Z",
+                             "step_id": "s7654322", "call_id": "call-2", "event_sequence": 5, "event_index": 1],
+                            ["id": "r7654324", "agent_id": agentID ?? "unknown", "display_name": "SUBAGENT 01", "task_version": 1,
+                             "type": "reasoning_summary", "title": "Subagent synthetic summary",
+                             "preview": "A local subagent summary.", "status": "recorded", "content_state": "available",
+                             "created_at": "2026-11-28T10:00:03Z", "step_id": NSNull(), "call_id": NSNull(),
+                             "event_sequence": 6, "event_index": 0],
+                        ]
+                    } else {
+                        items = []
+                    }
+                    nextCursor = "history-\(scopeID)"
+                    watermarkCursor = "watermark-\(scopeID)"
+                    nextAfterCursor = NSNull()
+                    hasMoreAfter = false
+                }
+                let response: [String: Any] = [
+                    "task_id": "q7654321", "agent_id": expectedAgentID,
+                    "scope": unassigned ? "unassigned" : "agent", "items": items,
+                    "watermarks": [["source": unassigned ? "local-unassigned" : "dsh-\(scopeID)", "sequence": 8]],
+                    "next_cursor": nextCursor, "watermark_cursor": watermarkCursor,
+                    "next_after_cursor": nextAfterCursor, "has_more_after": hasMoreAfter,
+                ]
+                statusCode = 200
+                body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+            } else if path == "/api/tasks/q7654321/activity/r7654321" {
+                let pageCursor = cursor
+                let nextContentCursor: Any = pageCursor == nil ? "content-2" : NSNull()
+                let response: [String: Any] = [
+                    "id": "r7654321", "source": "local_fixture",
+                    "completeness": pageCursor == nil ? "partial" : "complete",
+                    "content": pageCursor == nil ? "Synthetic detail page one.\n" : "Synthetic detail page two.",
+                    "next_cursor": nextContentCursor,
+                ]
+                statusCode = 200
+                body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+            } else {
+                statusCode = 404
+                body = Data(#"{"error":{"code":"not_found","message":"Local activity record not found"}}"#.utf8)
+            }
+        } else if isFixtureOrigin, request.httpMethod == "GET",
+                  let path = request.url?.path, path.split(separator: "/").count == 4,
+                  path.hasPrefix("/api/tasks/"), path.hasSuffix("/activity"),
+                  ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("-morde.localTask") }) {
+            let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems ?? []
+            let agentID = query.first(where: { $0.name == "agent_id" })?.value
+            let unassigned = query.first(where: { $0.name == "scope" })?.value == "unassigned"
+            let taskID = String(path.split(separator: "/")[2])
+            let pageAgentID: Any = unassigned ? NSNull() : (agentID.map { $0 as Any } ?? NSNull())
+            let response: [String: Any] = [
+                "task_id": taskID, "agent_id": pageAgentID,
+                "scope": unassigned ? "unassigned" : "agent", "items": [[String: Any]](),
+                "watermarks": [[String: Any]](), "next_cursor": NSNull(), "watermark_cursor": "local-empty",
+                "next_after_cursor": NSNull(), "has_more_after": false,
+            ]
+            statusCode = 200
+            body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000102/inputs", request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) {
             // nanoMuse: Validate the local clarification fixture exactly like the task input contract.
@@ -7191,6 +7338,8 @@ private struct MordeIndependentSendTarget {
     private var messageHistoryCursorState = MordeConversationHistoryCursorState()
     private var taskDetailLoadGenerations: [String: UUID] = [:]
     private var taskStepDetailLoadGenerations: [String: UUID] = [:]
+    private var taskActivityLoadGenerations: [String: UUID] = [:]
+    private var taskActivityContentLoadGenerations: [String: UUID] = [:]
     private var taskFileFetchLoadGenerations: [String: UUID] = [:]
     private var clientInstallationsLoadGeneration = UUID()
     private var revocationReconciliationInProgress = false
@@ -7491,6 +7640,82 @@ private struct MordeIndependentSendTarget {
             throw CancellationError()
         }
         return value
+    }
+
+    func taskActivityPage(taskID: String, agentID: String?, unassigned: Bool,
+                          cursor: String? = nil, afterCursor: String? = nil,
+                          expectedScopeKey: String) async throws -> MordeTaskActivityPage {
+        guard let path = MordeTaskResponsePolicy.taskActivityPath(taskID: taskID, agentID: agentID,
+            unassigned: unassigned, cursor: cursor, afterCursor: afterCursor),
+              let scope = currentDataScope, scope.storageKey == expectedScopeKey,
+              let snapshot = taskPageDetails[taskID], snapshot.id == taskID else {
+            throw CancellationError()
+        }
+        let requestKind = cursor == nil ? (afterCursor == nil ? "latest" : "after") : "history"
+        let requestKey = "\(taskID):\(unassigned ? "unassigned" : agentID ?? ""):activity:\(requestKind)"
+        let generation = UUID()
+        taskActivityLoadGenerations[requestKey] = generation
+        defer {
+            if taskActivityLoadGenerations[requestKey] == generation {
+                taskActivityLoadGenerations.removeValue(forKey: requestKey)
+            }
+        }
+        let page: MordeTaskActivityPage
+        do {
+            page = try await call(path)
+        } catch {
+            let failure = error as NSError
+            if scope == currentDataScope, taskActivityLoadGenerations[requestKey] == generation,
+               failure.domain == "Morde", [403, 404].contains(failure.code) {
+                discardTaskProjection(taskID: taskID)
+                taskTimelineErrors[taskID] = AppLocalized("Current account can no longer read this task")
+            }
+            throw error
+        }
+        guard scope == currentDataScope, taskActivityLoadGenerations[requestKey] == generation,
+              taskPageDetails[taskID]?.id == taskID,
+              page.isValid(taskID: taskID, agentID: agentID, unassigned: unassigned,
+                           requestCursor: cursor, requestAfterCursor: afterCursor) else {
+            throw CancellationError()
+        }
+        return page
+    }
+
+    func taskActivityContent(taskID: String, recordID: String, cursor: String? = nil,
+                             expectedScopeKey: String) async throws -> MordeTaskActivityContentPage {
+        guard let path = MordeTaskResponsePolicy.taskActivityDetailPath(taskID: taskID,
+            recordID: recordID, cursor: cursor),
+              let scope = currentDataScope, scope.storageKey == expectedScopeKey,
+              let snapshot = taskPageDetails[taskID], snapshot.id == taskID else {
+            throw CancellationError()
+        }
+        let pageToken = cursor ?? "first"
+        let requestKey = "\(taskID):\(recordID):\(pageToken)"
+        let generation = UUID()
+        taskActivityContentLoadGenerations[requestKey] = generation
+        defer {
+            if taskActivityContentLoadGenerations[requestKey] == generation {
+                taskActivityContentLoadGenerations.removeValue(forKey: requestKey)
+            }
+        }
+        let page: MordeTaskActivityContentPage
+        do {
+            page = try await call(path)
+        } catch {
+            let failure = error as NSError
+            if scope == currentDataScope, taskActivityContentLoadGenerations[requestKey] == generation,
+               failure.domain == "Morde", [403, 404].contains(failure.code) {
+                discardTaskProjection(taskID: taskID)
+                taskTimelineErrors[taskID] = AppLocalized("Current account can no longer read this task")
+            }
+            throw error
+        }
+        guard scope == currentDataScope, taskActivityContentLoadGenerations[requestKey] == generation,
+              taskPageDetails[taskID]?.id == taskID,
+              page.isValid(recordID: recordID, requestCursor: cursor) else {
+            throw CancellationError()
+        }
+        return page
     }
 
     @discardableResult
@@ -9591,6 +9816,8 @@ private struct MordeIndependentSendTarget {
         messageHistoryCursorState.reset()
         taskDetailLoadGenerations = [:]
         taskStepDetailLoadGenerations = [:]
+        taskActivityLoadGenerations = [:]
+        taskActivityContentLoadGenerations = [:]
         taskFileFetchLoadGenerations = [:]
         clientInstallationsLoadGeneration = UUID()
         devicesLoadGeneration = UUID()
@@ -14463,6 +14690,8 @@ private struct MordeIndependentSendTarget {
         taskAccessFence.deny(taskID)
         taskDetailLoadGenerations.removeValue(forKey: taskID)
         taskStepDetailLoadGenerations = taskStepDetailLoadGenerations.filter { !$0.key.hasPrefix("\(taskID):") }
+        taskActivityLoadGenerations = taskActivityLoadGenerations.filter { !$0.key.hasPrefix("\(taskID):") }
+        taskActivityContentLoadGenerations = taskActivityContentLoadGenerations.filter { !$0.key.hasPrefix("\(taskID):") }
         taskFileFetchLoadGenerations.removeValue(forKey: taskID)
         taskPageDetails.removeValue(forKey: taskID)
         taskPageActionErrors.removeValue(forKey: taskID)
@@ -14960,6 +15189,17 @@ private struct MordeIndependentSendTarget {
                         expectedScopeKey: String) async throws -> MordeTaskStepDetail {
         try await client.taskStepDetail(taskID: taskID, stepID: stepID,
             minimumEventSequence: minimumEventSequence, expectedScopeKey: expectedScopeKey)
+    }
+    func taskActivityPage(taskID: String, agentID: String?, unassigned: Bool,
+                          cursor: String? = nil, afterCursor: String? = nil,
+                          expectedScopeKey: String) async throws -> MordeTaskActivityPage {
+        try await client.taskActivityPage(taskID: taskID, agentID: agentID, unassigned: unassigned,
+            cursor: cursor, afterCursor: afterCursor, expectedScopeKey: expectedScopeKey)
+    }
+    func taskActivityContent(taskID: String, recordID: String, cursor: String? = nil,
+                             expectedScopeKey: String) async throws -> MordeTaskActivityContentPage {
+        try await client.taskActivityContent(taskID: taskID, recordID: recordID,
+            cursor: cursor, expectedScopeKey: expectedScopeKey)
     }
     func retryTaskStep(taskID: String, stepID: String) async -> Bool {
         await client.retryTaskStep(taskID: taskID, stepID: stepID)

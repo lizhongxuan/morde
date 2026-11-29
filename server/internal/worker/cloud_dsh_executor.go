@@ -753,8 +753,9 @@ func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefi
 func cloudDSHJobTools() []app.AgentToolDefinition {
 	list, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{}, "required": []string{}, "additionalProperties": false})
 	output, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
-		"job_id":    map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
-		"after_seq": map[string]any{"type": "integer", "minimum": -1},
+		"job_id":       map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+		"after_seq":    map[string]any{"type": "integer", "minimum": -1},
+		"after_offset": map[string]any{"type": "integer", "minimum": 0, "maximum": cloudDSHJobOutputMaxBytes},
 	}, "required": []string{"job_id", "after_seq"}, "additionalProperties": false})
 	job, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
 		"job_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
@@ -763,7 +764,7 @@ func cloudDSHJobTools() []app.AgentToolDefinition {
 	return []app.AgentToolDefinition{
 		{ModelTool: app.ModelTool{Name: cloudDSHJobListToolName, Description: "List this task's delegated background jobs and their status.", Parameters: list}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get the status of one delegated background job.", Parameters: job}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "Read new delegated job output after a durable event cursor.", Parameters: output}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "Read committed delegated Agent output after after_seq and optional after_offset. This works for foreground and background children; when a result is truncated, continue until next_cursor reaches the checkpoint and next_offset is zero.", Parameters: output}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobCancelToolName, Description: "Cancel one delegated background job and wait for safe stop confirmation.", Parameters: cancel}},
 	}
 }
@@ -1242,6 +1243,7 @@ type cloudDSHFrame struct {
 	Code                     string          `json:"code,omitempty"`
 	Reason                   string          `json:"reason,omitempty"`
 	Summary                  string          `json:"summary,omitempty"`
+	SummaryTruncated         bool            `json:"summary_truncated,omitempty"`
 	JobID                    string          `json:"job_id,omitempty"`
 }
 

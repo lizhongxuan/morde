@@ -782,7 +782,7 @@ func TestTaskModelRecoveryRetryReturnsUpdatedTaskAndUsesRevisionFence(t *testing
 
 func TestTaskResponseProjectsOnlyValidAgentActivityPair(t *testing.T) {
 	value := app.TaskDetails{Task: apiTestTask(), Agents: []app.TaskAgentExecution{{
-		ID: "session01", TaskRevision: 1, Role: "main", Status: "running", ActivityPhase: "tool", ActivityState: "waiting",
+		ID: "session01", DisplayName: "MAIN", TaskRevision: 1, Role: "main", Status: "running", ActivityPhase: "tool", ActivityState: "waiting",
 	}}}
 	view, err := toTaskResponse(value)
 	if err != nil || len(view.Agents) != 1 || view.Agents[0].ActivityPhase == nil || *view.Agents[0].ActivityPhase != "tool" ||

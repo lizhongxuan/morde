@@ -225,10 +225,10 @@ final class MordeTaskEventIsolationTests: XCTestCase {
         let json = #"[{"id":"main-session","parent_id":null,"step_id":null,"task_revision":3,"role":"main","status":"running","observed_at":null,"activity_phase":"model","activity_state":"started"},{"id":"subagent-b","parent_id":"main-session","step_id":"s0000002","task_revision":3,"role":"subagent","status":"idle","observed_at":null,"activity_phase":"tool","activity_state":"waiting"},{"id":"subagent-a","parent_id":"main-session","step_id":"s0000001","task_revision":3,"role":"subagent","status":"new_status","observed_at":null,"activity_phase":"future_phase","activity_state":"future_state"},{"id":"nested-agent","parent_id":"subagent-a","step_id":"s0000003","task_revision":3,"role":"subagent","status":"running","observed_at":null}]"#
         let agents = try JSONDecoder().decode([MordeTaskAgentExecution].self, from: Data(json.utf8))
         let steps = [
-            MordeTaskAgentActivityStep(id: "s0000004", sequence: 4, agentID: "unresolved-session"),
-            MordeTaskAgentActivityStep(id: "s0000002", sequence: 2, agentID: "subagent-b"),
-            MordeTaskAgentActivityStep(id: "s0000001", sequence: 1, agentID: "main-session"),
-            MordeTaskAgentActivityStep(id: "s0000003", sequence: 3, agentID: "nested-agent"),
+            MordeTaskAgentActivityStep(id: "s0000004", sequence: 4, agentID: "unresolved-session", kind: "tool"),
+            MordeTaskAgentActivityStep(id: "s0000002", sequence: 2, agentID: "subagent-b", kind: "tool"),
+            MordeTaskAgentActivityStep(id: "s0000001", sequence: 1, agentID: "main-session", kind: "agent"),
+            MordeTaskAgentActivityStep(id: "s0000003", sequence: 3, agentID: "nested-agent", kind: "tool"),
         ]
 
         let groups = MordeTaskAgentActivityPolicy.groups(agents: agents, steps: steps)
@@ -247,15 +247,138 @@ final class MordeTaskEventIsolationTests: XCTestCase {
         XCTAssertEqual(agents[2].status, "new_status", "Unknown agent status values remain available for the UI fallback.")
     }
 
+    func testTaskActivityWireContractBindsScopeCursorAndContentPage() throws {
+        let listJSON = #"{"task_id":"q1234567","agent_id":"main-session","scope":"agent","items":[{"id":"record:1","agent_id":"main-session","display_name":"MAIN","task_version":2,"type":"reasoning_summary","title":"Thinking summary","preview":"Recorded summary","status":"recorded","content_state":"available","created_at":"2026-11-28T10:00:00Z","step_id":null,"call_id":"call-1","event_sequence":7,"event_index":1}],"watermarks":[{"source":"main-session","sequence":7}],"next_cursor":"older-7","watermark_cursor":"watermark-7","next_after_cursor":null,"has_more_after":false}"#
+        let page = try JSONDecoder().decode(MordeTaskActivityPage.self, from: Data(listJSON.utf8))
+        XCTAssertTrue(page.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                   requestCursor: nil, requestAfterCursor: nil))
+        XCTAssertFalse(page.isValid(taskID: "q2345678", agentID: "main-session", unassigned: false,
+                                    requestCursor: nil, requestAfterCursor: nil))
+        XCTAssertFalse(page.isValid(taskID: "q1234567", agentID: "other-session", unassigned: false,
+                                    requestCursor: nil, requestAfterCursor: nil))
+        XCTAssertEqual(page.items.first?.event_sequence, 7)
+        XCTAssertEqual(page.items.first?.event_index, 1)
+        XCTAssertEqual(page.items.first?.type, "reasoning_summary")
+        XCTAssertEqual(page.items.first?.display_name, "MAIN")
+
+        let afterJSON = listJSON.replacingOccurrences(of: #""next_after_cursor":null,"has_more_after":false"#,
+            with: #""next_after_cursor":"after-8","has_more_after":true"#)
+        let afterPage = try JSONDecoder().decode(MordeTaskActivityPage.self, from: Data(afterJSON.utf8))
+        XCTAssertTrue(afterPage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                        requestCursor: nil, requestAfterCursor: "after-7"))
+        XCTAssertFalse(afterPage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                         requestCursor: nil, requestAfterCursor: "after-8"))
+
+        let contentJSON = #"{"id":"record:1","source":"checkpoint","completeness":"partial","content":"saved prefix","next_cursor":"content-2"}"#
+        let contentPage = try JSONDecoder().decode(MordeTaskActivityContentPage.self, from: Data(contentJSON.utf8))
+        XCTAssertTrue(contentPage.isValid(recordID: "record:1", requestCursor: nil))
+        XCTAssertFalse(contentPage.isValid(recordID: "record:2", requestCursor: nil))
+        XCTAssertFalse(contentPage.isValid(recordID: "record:1", requestCursor: "content-2"))
+
+        let unknownStateJSON = #"{"id":"record:2","agent_id":null,"display_name":null,"task_version":null,"type":"future_event","title":"Future event","preview":null,"status":"future_status","content_state":"future_content_state","created_at":null,"step_id":null,"call_id":null,"event_sequence":null,"event_index":null}"#
+        let unknownState = try JSONDecoder().decode(MordeTaskActivityItem.self, from: Data(unknownStateJSON.utf8))
+        XCTAssertTrue(unknownState.isValid)
+        XCTAssertEqual(unknownState.type, "future_event")
+        XCTAssertEqual(unknownState.status, "future_status")
+        XCTAssertEqual(unknownState.content_state, "future_content_state")
+
+        let oversizedContent = MordeTaskActivityContentPage(id: "record:1", source: "checkpoint",
+            completeness: "partial", content: String(repeating: "x", count: 32 * 1_024 + 1), next_cursor: nil)
+        XCTAssertFalse(oversizedContent.isValid(recordID: "record:1", requestCursor: nil))
+    }
+
+    func testTaskActivityRoutesSeparateLatestHistoryAndIncrementalReads() throws {
+        let latest = try XCTUnwrap(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567",
+            agentID: "main-session", unassigned: false))
+        let latestComponents = try XCTUnwrap(URLComponents(string: latest))
+        XCTAssertEqual(latestComponents.path, "/api/tasks/q1234567/activity")
+        XCTAssertEqual(latestComponents.queryItems, [URLQueryItem(name: "agent_id", value: "main-session")])
+
+        let history = try XCTUnwrap(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567",
+            agentID: nil, unassigned: true, cursor: "history-1"))
+        let historyComponents = try XCTUnwrap(URLComponents(string: history))
+        XCTAssertEqual(historyComponents.queryItems, [URLQueryItem(name: "scope", value: "unassigned"),
+                                                       URLQueryItem(name: "cursor", value: "history-1")])
+        let after = try XCTUnwrap(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567",
+            agentID: "main-session", unassigned: false, afterCursor: "watermark-1"))
+        XCTAssertTrue(after.contains("after_cursor=watermark-1"))
+
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: nil, unassigned: false))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: "main-session", unassigned: true))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "../task", agentID: nil, unassigned: true))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: "../session", unassigned: false))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: nil, unassigned: true,
+                                                              cursor: "history-1", afterCursor: "watermark-1"))
+        XCTAssertEqual(MordeTaskResponsePolicy.taskActivityDetailPath(taskID: "q1234567", recordID: "record:1"),
+                       "/api/tasks/q1234567/activity/record:1")
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityDetailPath(taskID: "q1234567", recordID: "../secret"))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityDetailPath(taskID: "q1234567", recordID: ".."))
+    }
+
+    func testTaskActivityMergeDeduplicatesAndSortsOnlyWithinKnownAgentSequence() {
+        let later = activity(id: "later", agentID: "main-session", sequence: 4, index: 0)
+        let first = activity(id: "first", agentID: "main-session", sequence: 3, index: 1)
+        let second = activity(id: "second", agentID: "main-session", sequence: 3, index: 0)
+        let merged = MordeTaskActivityPolicy.merge(current: [later, second], incoming: [first, later], olderPage: true)
+        XCTAssertEqual(merged.map(\.id), ["second", "first", "later"])
+
+        let unknownA = activity(id: "unknown-a", agentID: nil, sequence: 1, index: 0)
+        let knownB = activity(id: "known-b", agentID: "other-session", sequence: 0, index: 0)
+        XCTAssertEqual(MordeTaskActivityPolicy.ordered([unknownA, knownB]).map(\.id), ["unknown-a", "known-b"],
+                       "Unassigned or mixed-session events keep source order; their sequence numbers cannot be compared.")
+    }
+
+    func testAgentActivityGroupsPreferStableNamesDeduplicateToolsAndKeepUnknownsUnassigned() throws {
+        let agentJSON = #"[{"id":"main-session","parent_id":null,"step_id":null,"display_name":"MAIN","task_revision":2,"role":"main","status":"running","observed_at":null},{"id":"sub-session","parent_id":"main-session","step_id":"s1234567","display_name":"SUBAGENT 03","task_revision":2,"role":"subagent","status":"idle","observed_at":null}]"#
+        let agents = try JSONDecoder().decode([MordeTaskAgentExecution].self, from: Data(agentJSON.utf8))
+        let steps = [MordeTaskAgentActivityStep(id: "s1234567", sequence: 1, agentID: "sub-session", kind: "tool")]
+        let activities = [
+            activity(id: "tool-record", agentID: "sub-session", sequence: 3, index: 0,
+                     type: "tool_call", stepID: "s1234567"),
+            activity(id: "thought", agentID: "sub-session", sequence: 4, index: 0),
+            activity(id: "old-unknown", agentID: "missing-session", sequence: 99, index: 0),
+        ]
+
+        let groups = MordeTaskAgentActivityPolicy.groups(agents: agents, steps: steps, activities: activities)
+        XCTAssertEqual(groups.map(\.title), ["MAIN", "SUBAGENT 03", "Attribution unconfirmed"])
+        XCTAssertEqual(groups[0].activityIDs, [])
+        XCTAssertEqual(groups[1].stepIDs, ["s1234567"])
+        XCTAssertEqual(groups[1].activityIDs, ["thought"], "A tool event linked by stable step ID must not duplicate the existing work item.")
+        XCTAssertEqual(groups[2].activityIDs, ["old-unknown"])
+    }
+
+    func testUnorderedLegacySubagentNameRemainsUnconfirmed() throws {
+        let json = #"[{"id":"main-session","parent_id":null,"step_id":null,"task_revision":1,"role":"main","status":"running","observed_at":null},{"id":"sub-session","parent_id":"main-session","step_id":null,"task_revision":1,"role":"subagent","status":"idle","observed_at":null}]"#
+        let agents = try JSONDecoder().decode([MordeTaskAgentExecution].self, from: Data(json.utf8))
+        let groups = MordeTaskAgentActivityPolicy.groups(agents: agents, steps: [])
+        XCTAssertEqual(groups.map(\.title), ["MAIN", "Attribution unconfirmed"])
+    }
+
+    func testTaskActivityRefreshStopsOutsideActiveExecutionStatuses() {
+        XCTAssertTrue(MordeTaskActivityPolicy.shouldPoll(status: "queued"))
+        XCTAssertTrue(MordeTaskActivityPolicy.shouldPoll(status: "running"))
+        XCTAssertTrue(MordeTaskActivityPolicy.shouldPoll(status: "cancelling"))
+        for status in ["paused", "waiting_user", "completed", "failed", "cancelled", "unknown"] {
+            XCTAssertFalse(MordeTaskActivityPolicy.shouldPoll(status: status))
+        }
+    }
+
+    private func activity(id: String, agentID: String?, sequence: Int64?, index: Int64?,
+                          type: String = "reasoning", stepID: String? = nil) -> MordeTaskActivityItem {
+        MordeTaskActivityItem(id: id, agent_id: agentID, display_name: nil, task_version: 2,
+            type: type, title: "Activity", preview: nil, status: "recorded", content_state: "available",
+            created_at: nil, step_id: stepID, call_id: nil, event_sequence: sequence, event_index: index)
+    }
+
     func testInvalidAgentCycleLeavesStepsUnassigned() throws {
         let json = #"[{"id":"main-session","parent_id":null,"step_id":null,"task_revision":0,"role":"main","status":"running","observed_at":null},{"id":"cycle-a","parent_id":"cycle-b","step_id":null,"task_revision":0,"role":"subagent","status":"idle","observed_at":null},{"id":"cycle-b","parent_id":"cycle-a","step_id":null,"task_revision":0,"role":"subagent","status":"idle","observed_at":null}]"#
         let agents = try JSONDecoder().decode([MordeTaskAgentExecution].self, from: Data(json.utf8))
-        let steps = [MordeTaskAgentActivityStep(id: "s1234567", sequence: 1, agentID: "main-session")]
+        let steps = [MordeTaskAgentActivityStep(id: "s1234567", sequence: 1, agentID: "main-session", kind: "tool")]
 
         XCTAssertEqual(MordeTaskAgentActivityPolicy.groups(agents: agents, steps: steps), [
             MordeTaskAgentActivityGroup(id: "unassigned", title: "Attribution unconfirmed", status: nil,
                                         activityPhase: nil, activityState: nil,
-                                        taskRevision: nil, depth: 0, stepIDs: ["s1234567"]),
+                                        taskRevision: nil, depth: 0, stepIDs: ["s1234567"], activityIDs: []),
         ])
     }
 

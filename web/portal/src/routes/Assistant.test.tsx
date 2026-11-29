@@ -19,7 +19,7 @@ import { messageVariantOutbox } from '../app/message-variant-outbox';
 import type { PendingMessageVariantOperation } from '../app/message-variant-outbox';
 import { submitTaskApprovalMcpAppDecision, taskApprovalMcpAppDriver } from '../components/TaskApprovalMcpApp.test-utils';
 import * as messageVariantAPI from '../app/message-variants';
-import type { MainConversation } from '../app/api';
+import type { MainConversation, TaskActivityRecord } from '../app/api';
 import { ToastNoticeCenter, ToastProvider } from '../app/toast';
 import { Assistant, assistantMainConversationCacheKey, assistantRecentConversationKey, mergeTaskAssistantMessage, resolveTaskObservationURL } from './Assistant';
 import { assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
@@ -172,7 +172,7 @@ async function openTaskDynamics() {
   }
 }
 
-async function findTaskActivity(taskID: string, openWorkLog = true) {
+async function findTaskActivity(taskID: string) {
   await openTaskDynamics();
   const user = userEvent.setup();
   let card = document.querySelector<HTMLElement>(`#assistant-task-panel .task-panel-list:not([hidden]) .task-activity-card[data-task-id="${taskID}"]`);
@@ -187,10 +187,7 @@ async function findTaskActivity(taskID: string, openWorkLog = true) {
   if (!card) throw new Error(`Task ${taskID} is not visible in Task Dynamics.`);
   await user.click(within(card).getByRole('button', { name: /查看任务：/ }));
   await waitFor(() => expect(document.querySelector('#assistant-task-panel .task-panel-detail')).not.toBeNull());
-  const detail = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
-  const log = detail.querySelector<HTMLDetailsElement>('details.task-detail-work');
-  if (openWorkLog && log && !log.open) await user.click(within(log).getByText('工作记录'));
-  return detail;
+  return document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
 }
 
 function taskWithStepEvidence(value: Task): Task {
@@ -207,6 +204,12 @@ function taskToolStep(id: string, sequence: number, overrides: Partial<Task['ste
     title: 'Run cloud dsh MCP tool: morde_web_search',
     summary: 'The cloud dsh MCP tool completed and its result was saved.', created_at: timestamp,
     agent_id: 'main-agent', task_revision: 1, ...overrides };
+}
+
+function taskActivityRecord(id: string, overrides: Partial<TaskActivityRecord> = {}): TaskActivityRecord {
+  return { id, agent_id: 'main-agent', display_name: 'MAIN', task_version: 1, type: 'reasoning',
+    title: '模型判断', preview: '先核对任务要求。', status: 'recorded', content_state: 'available', created_at: timestamp,
+    event_sequence: 1, event_index: 0, ...overrides };
 }
 
 function fileDragDataTransfer(files: File[], types = files.length ? ['Files'] : [], items: DataTransferItem[] = []): DataTransfer {
@@ -260,6 +263,14 @@ function mockCommon(options: { conversations?: Conversation[]; messages?: Conver
   vi.spyOn(portalApi, 'taskApprovals').mockResolvedValue({ items: [], next_cursor: null, pending_count: 0 });
   vi.spyOn(portalApi, 'tasks').mockResolvedValue({ items: options.tasks ?? [], next_cursor: null });
   vi.spyOn(portalApi, 'task').mockImplementation(async (id) => ({ ...task, id }));
+  vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (id, scope) => ({
+    task_id: id, agent_id: 'agentID' in scope ? scope.agentID : null, scope: 'agentID' in scope ? 'agent' : 'unassigned',
+    items: [], watermarks: [], watermark_cursor: 'synthetic-watermark', next_after_cursor: null,
+    has_more_after: false, next_cursor: null,
+  }));
+  vi.spyOn(portalApi, 'taskActivityContentPage').mockRejectedValue(new ApiError({
+    message: 'Activity content is unavailable', code: 'not_found', status: 404,
+  }));
   vi.spyOn(portalApi, 'taskStepOutputPage').mockRejectedValue(new ApiError({
     message: 'Output is unavailable', code: 'not_found', status: 404,
   }));
@@ -1020,6 +1031,79 @@ describe('Assistant durable tasks', () => {
     expect(activity).toHaveTextContent('工具：等待结果');
     expect(activity).not.toHaveTextContent(/dsh-(?:main|subagent)-session-private/);
     expect(activity).not.toHaveTextContent('暂无已记录的工作项。');
+  });
+
+  it('shows saved Agent records in existing groups, pages their contents, and returns to the same work list position', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const subagentID = 'dsh-subagent-session-private';
+    const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp,
+      steps: [taskToolStep('s0000001', 1, { agent_id: mainAgentID, title: '读取项目文件' })],
+      agents: [
+        { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+          display_name: 'MAIN' } as NonNullable<Task['agents']>[number],
+        { id: subagentID, parent_id: mainAgentID, step_id: null, task_revision: 1, role: 'subagent', status: 'idle', observed_at: timestamp,
+          display_name: 'SUBAGENT 01' } as NonNullable<Task['agents']>[number],
+      ] };
+    const thought = taskActivityRecord('activity-thought', { title: '核对用户目标', preview: '先确认目标和限制。' });
+    const delegation = taskActivityRecord('activity-delegation', { type: 'delegation', title: '委派页面核对', status: 'delegated',
+      event_sequence: 2 });
+    const linkedTool = taskActivityRecord('activity-linked-tool', { type: 'tool_call', title: '读取文件', step_id: 's0000001',
+      event_sequence: 3 });
+    const childWork = taskActivityRecord('activity-child', { agent_id: subagentID, display_name: 'SUBAGENT 01',
+      type: 'assistant_message', title: '核对页面入口', event_sequence: 1 });
+    const unassignedWork = taskActivityRecord('activity-unassigned', { agent_id: null, display_name: null, task_version: null,
+      type: 'reasoning_summary', title: '历史归属待确认', content_state: 'partial', event_sequence: null });
+    mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    const pageRead = vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope, options = {}) => {
+      if ('agentID' in scope && scope.agentID === mainAgentID) {
+        if (options.afterCursor) return { task_id: taskID, agent_id: mainAgentID, scope: 'agent', items: [], watermarks: [],
+          watermark_cursor: 'main-watermark-2', next_after_cursor: null, has_more_after: false, next_cursor: null };
+        if (options.cursor === 'main-older') return { task_id: taskID, agent_id: mainAgentID, scope: 'agent',
+          items: [taskActivityRecord('activity-older', { title: '较早记录', event_sequence: 0 })], watermarks: [],
+          watermark_cursor: 'main-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null };
+        return { task_id: taskID, agent_id: mainAgentID, scope: 'agent', items: [thought, delegation, linkedTool], watermarks: [],
+          watermark_cursor: 'main-watermark', next_after_cursor: null, has_more_after: false, next_cursor: 'main-older' };
+      }
+      if ('agentID' in scope && scope.agentID === subagentID) return { task_id: taskID, agent_id: subagentID, scope: 'agent',
+        items: [childWork], watermarks: [], watermark_cursor: 'child-watermark', next_after_cursor: null,
+        has_more_after: false, next_cursor: null };
+      return { task_id: taskID, agent_id: null, scope: 'unassigned', items: [unassignedWork], watermarks: [],
+        watermark_cursor: 'unassigned-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null };
+    });
+    vi.spyOn(portalApi, 'taskActivityContentPage').mockImplementation(async (_taskID, recordID, cursor) => cursor
+      ? { id: recordID, source: 'dsh_checkpoint', completeness: 'complete', content: '服务端记录可见。', next_cursor: null }
+      : { id: recordID, source: 'dsh_checkpoint', completeness: 'partial', content: '先确认目标。', next_cursor: 'content-2' });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    expect(await within(activity).findByRole('button', { name: '查看思考工作项：核对用户目标' })).toBeInTheDocument();
+    expect(within(activity).getByRole('button', { name: '查看对话工作项：委派页面核对' })).toBeInTheDocument();
+    expect(within(activity).getByRole('button', { name: '查看对话工作项：核对页面入口' })).toBeInTheDocument();
+    expect(within(activity).getByRole('button', { name: '查看思考工作项：历史归属待确认' })).toBeInTheDocument();
+    expect(activity.querySelector('[data-task-activity-id="activity-linked-tool"]')).toBeNull();
+    expect(activity.querySelector('summary')?.textContent).not.toBe('工作记录');
+    expect(activity).not.toHaveTextContent(mainAgentID);
+    expect(activity).not.toHaveTextContent(subagentID);
+    expect(pageRead).toHaveBeenCalledWith(task.id, { agentID: mainAgentID }, {}, expect.anything());
+    await user.click(within(activity).getByRole('button', { name: '读取更早记录' }));
+    expect(await within(activity).findByRole('button', { name: '查看思考工作项：较早记录' })).toBeInTheDocument();
+
+    const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
+    panel.scrollTop = 123;
+    await user.click(within(activity).getByRole('button', { name: '查看思考工作项：核对用户目标' }));
+    const recordDetail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    await screen.findByText('先确认目标。');
+    await user.click(within(recordDetail).getByRole('button', { name: '读取更多内容' }));
+    expect(await within(recordDetail).findByText('先确认目标。服务端记录可见。')).toBeInTheDocument();
+    expect(within(recordDetail).getByText('已保存部分内容')).toBeInTheDocument();
+    expect(portalApi.taskActivityContentPage).toHaveBeenNthCalledWith(2, task.id, thought.id, 'content-2', expect.anything());
+
+    await user.click(within(panel).getByRole('button', { name: /返回任务详情/ }));
+    expect(await within(activity).findByRole('button', { name: '查看思考工作项：核对用户目标' })).toBeInTheDocument();
+    expect(within(activity).getByRole('button', { name: '查看思考工作项：较早记录' })).toBeInTheDocument();
+    expect(panel.scrollTop).toBe(123);
   });
 
   it('keeps a waiting tool activity separate from the task approval state', async () => {
@@ -5571,8 +5655,9 @@ describe('Assistant durable tasks', () => {
     vi.mocked(portalApi.task).mockResolvedValue(finished);
     renderPage();
 
-    const detail = await findTaskActivity(task.id, false);
-    expect(detail.querySelector('details.task-detail-work')).not.toHaveAttribute('open');
+    const detail = await findTaskActivity(task.id);
+    expect(detail.querySelector('details.task-detail-work')).toBeNull();
+    expect(detail.querySelector('[aria-label="任务工作项"]')).toBeInTheDocument();
     const badge = detail.querySelector('.task-activity-status');
     expect(badge).toHaveTextContent('已回复');
     expect(badge).toHaveClass('status-unknown');
@@ -5626,7 +5711,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
     await openTaskDynamics();
     expect(await screen.findByRole('button', { name: /^查看任务：查看 Morde 的 release 分支/u })).toBeInTheDocument();
-    const detail = await findTaskActivity(task.id, false);
+    const detail = await findTaskActivity(task.id);
     expect(within(detail).getByText(namedTask.display_title!)).toBeInTheDocument();
   });
 

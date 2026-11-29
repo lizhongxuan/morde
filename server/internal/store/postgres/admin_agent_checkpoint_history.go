@@ -40,6 +40,30 @@ func (s *Store) ReadAdminAgentCheckpointPage(ctx context.Context, taskID, ownerI
 	return page, nil
 }
 
+func (s *Store) ReadTaskAgentCheckpointPage(ctx context.Context, actorID, taskID, sessionID string,
+	from int64) (app.StoredAgentCheckpointAdminPage, error) {
+	if !domain.ValidUserID(actorID) || !domain.ValidTaskID(taskID) || !adminCheckpointSessionID.MatchString(sessionID) || from < 0 {
+		return app.StoredAgentCheckpointAdminPage{}, domain.InvalidArgument("checkpoint_history", "task checkpoint history request is invalid")
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return app.StoredAgentCheckpointAdminPage{}, fmt.Errorf("begin task checkpoint history snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	ownerID, err := taskOwnerIDForActor(ctx, tx, taskID, actorID, false, false)
+	if err != nil {
+		return app.StoredAgentCheckpointAdminPage{}, err
+	}
+	page, err := loadAdminAgentCheckpointPage(ctx, tx, taskID, ownerID, sessionID, from)
+	if err != nil {
+		return app.StoredAgentCheckpointAdminPage{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return app.StoredAgentCheckpointAdminPage{}, fmt.Errorf("commit task checkpoint history snapshot: %w", err)
+	}
+	return page, nil
+}
+
 func loadAdminAgentCheckpointPage(ctx context.Context, tx pgx.Tx, taskID, ownerID, sessionID string,
 	from int64) (app.StoredAgentCheckpointAdminPage, error) {
 	var page app.StoredAgentCheckpointAdminPage

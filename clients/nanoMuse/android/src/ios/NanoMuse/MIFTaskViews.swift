@@ -383,10 +383,46 @@ enum MIFTaskPresentation {
         }
     }
 
-    static func agentGroups(_ task: MordeTask, steps: [MordeTask.Step]) -> [MordeTaskAgentActivityGroup] {
+    static func agentGroups(_ task: MordeTask, steps: [MordeTask.Step],
+                            activities: [MordeTaskActivityItem] = []) -> [MordeTaskAgentActivityGroup] {
         MordeTaskAgentActivityPolicy.groups(agents: task.agents ?? [], steps: steps.map {
-            MordeTaskAgentActivityStep(id: $0.id, sequence: Int64($0.sequence), agentID: $0.agent_id)
-        })
+            MordeTaskAgentActivityStep(id: $0.id, sequence: Int64($0.sequence),
+                                       agentID: $0.agent_id, kind: $0.kind)
+        }, activities: activities)
+    }
+
+    static func activityTypeLabel(_ type: String) -> String {
+        switch type {
+        case "plan", "plan_update": AppLocalized("Plan")
+        case "reasoning", "thinking", "reasoning_summary": AppLocalized("Thinking")
+        case "assistant_message", "agent_message", "delegation", "delegate", "result", "return": AppLocalized("Conversation")
+        case "tool", "tool_call", "tool_result", "tool_output": AppLocalized("Tool")
+        default: AppLocalized("Task activity")
+        }
+    }
+
+    static func activityStatusLabel(_ status: String) -> String {
+        switch status {
+        case "recorded", "succeeded", "complete", "completed": AppLocalized("Recorded")
+        case "delegated": AppLocalized("Delegated")
+        case "running", "processing", "started": AppLocalized("Processing your request.")
+        case "waiting", "pending", "waiting_user": AppLocalized("Waiting for response")
+        case "failed": AppLocalized("Failed")
+        case "cancelled": AppLocalized("Cancelled")
+        default: AppLocalized("Status unknown")
+        }
+    }
+
+    static func activityContentStateMessage(_ state: String) -> String? {
+        switch state {
+        case "available", "complete": nil
+        case "not_recorded", "unrecorded": AppLocalized("Details were not recorded")
+        case "expired": AppLocalized("Details have expired")
+        case "restricted": AppLocalized("This detail is restricted")
+        case "truncated", "partial": AppLocalized("Details are truncated")
+        case "unavailable", "read_failed": AppLocalized("Content unavailable")
+        default: AppLocalized("Status unknown")
+        }
     }
 
     static func agentStatusLabel(_ status: String?) -> String {
@@ -1852,6 +1888,275 @@ private struct MIFTaskDynamicsStepDetailView: View {
     }
 }
 
+private struct MIFTaskActivityFeedState {
+    var items: [MordeTaskActivityItem] = []
+    var watermarks: [MordeTaskActivityWatermark] = []
+    var olderCursor: String?
+    var watermarkCursor: String?
+    var pendingAfterCursor: String?
+    var isLoading = false
+    var isLoadingMore = false
+    var didLoad = false
+    var error: String?
+}
+
+private struct MIFTaskActivityScope: Identifiable {
+    let id: String
+    let agentID: String?
+    let unassigned: Bool
+
+    static func agent(_ id: String) -> MIFTaskActivityScope {
+        MIFTaskActivityScope(id: "agent:\(id)", agentID: id, unassigned: false)
+    }
+
+    static let unassigned = MIFTaskActivityScope(id: "unassigned", agentID: nil, unassigned: true)
+}
+
+private struct MIFTaskActivityWorkItemRow: View {
+    let taskID: String
+    let scopeKey: String
+    let eventSequence: Int64
+    let item: MordeTaskActivityItem
+
+    var body: some View {
+        NavigationLink {
+            MIFTaskActivityDetailView(taskID: taskID, scopeKey: scopeKey, item: item,
+                                      minimumEventSequence: eventSequence)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 7) {
+                    Text(verbatim: MIFTaskPresentation.activityTypeLabel(item.type))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NanoMuseTones.actionText)
+                    Text(verbatim: MIFTaskPresentation.activityStatusLabel(item.status))
+                        .font(.caption)
+                        .foregroundStyle(NanoMuseTones.secondaryText)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(NanoMuseTones.muted)
+                }
+                Text(MIFTaskDynamicsSafeText.make(item.title, maximumCharacters: 160).value)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let preview = item.preview, !preview.isEmpty {
+                    Text(MIFTaskDynamicsSafeText.make(preview, maximumCharacters: 240).value)
+                        .font(.system(size: 14))
+                        .lineSpacing(3)
+                        .foregroundStyle(NanoMuseTones.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if item.content_state != "available" && item.content_state != "complete" {
+                    Text(MIFTaskPresentation.activityContentStateMessage(item.content_state) ??
+                         AppLocalized("Status unknown"))
+                        .font(.footnote)
+                        .foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                if let time = MordeTaskResponsePolicy.stepTimeLabel(item.created_at ?? "") {
+                    Text(verbatim: time)
+                        .font(.caption)
+                        .foregroundStyle(NanoMuseTones.muted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 22)
+        .padding(.bottom, 16)
+        .accessibilityIdentifier("morde.task.activityItem.\(item.id)")
+    }
+}
+
+private struct MIFTaskActivityDetailView: View {
+    @StateObject private var store = MIFTaskPageStore.shared
+    @Environment(\.dismiss) private var dismiss
+    let taskID: String
+    let scopeKey: String
+    let item: MordeTaskActivityItem
+    let minimumEventSequence: Int64
+    @State private var loadedScopeKey: String?
+    @State private var accumulatedContent = ""
+    @State private var currentSource: String?
+    @State private var completeness: String?
+    @State private var nextCursor: String?
+    @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var accessRevoked = false
+    @State private var loadError: String?
+
+    var body: some View {
+        Group {
+            if store.scopeKey == scopeKey {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        NanoMuseRoundButton(symbol: "chevron.left", label: AppLocalized("Back"), size: 38) {
+                            dismiss()
+                        }
+                        .accessibilityIdentifier("morde.task.activityDetail.back")
+                        Text(AppLocalized("Details"))
+                            .font(.headline.weight(.semibold))
+                            .accessibilityIdentifier("morde.task.activityDetail.title")
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 22)
+                    .frame(minHeight: 52)
+                    .background(NanoMuseTones.canvas)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(MIFTaskDynamicsSafeText.make(item.title, maximumCharacters: 240).value)
+                                .font(.title3.weight(.semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Text(verbatim: MIFTaskPresentation.activityTypeLabel(item.type))
+                                Text("·")
+                                Text(verbatim: MIFTaskPresentation.activityStatusLabel(item.status))
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NanoMuseTones.secondaryText)
+                            if let displayName = item.display_name {
+                                Text(MIFTaskDynamicsSafeText.make(displayName, maximumCharacters: 160).value)
+                                    .font(.caption)
+                                    .foregroundStyle(NanoMuseTones.secondaryText)
+                            }
+                            if let version = item.task_version {
+                                Text(String(format: AppLocalized("Task version %lld"), version))
+                                    .font(.caption)
+                                    .foregroundStyle(NanoMuseTones.muted)
+                            }
+                        if item.content_state != "available" && item.content_state != "complete" {
+                            Text(MIFTaskPresentation.activityContentStateMessage(item.content_state) ??
+                                 AppLocalized("Status unknown"))
+                                .font(.subheadline)
+                                .foregroundStyle(NanoMuseTones.secondaryText)
+                                .accessibilityIdentifier("morde.task.activityDetail.contentState")
+                        }
+                            if accessRevoked {
+                                Text(AppLocalized("This detail is restricted"))
+                                    .font(.subheadline)
+                                    .foregroundStyle(NanoMuseTones.secondaryText)
+                                    .accessibilityIdentifier("morde.task.activityDetail.revoked")
+                            } else if let completeness,
+                                      let message = MIFTaskPresentation.activityContentStateMessage(completeness) {
+                                Text(message)
+                                    .font(.subheadline)
+                                    .foregroundStyle(NanoMuseTones.secondaryText)
+                                    .accessibilityIdentifier("morde.task.activityDetail.completeness")
+                            }
+                            if let source = currentSource {
+                                Text(String(format: AppLocalized("Source: %@"),
+                                    MIFTaskDynamicsSafeText.make(source, maximumCharacters: 80).value))
+                                    .font(.caption)
+                                    .foregroundStyle(NanoMuseTones.muted)
+                            }
+                            if !accumulatedContent.isEmpty && !accessRevoked {
+                                Text(MIFTaskDynamicsSafeText.make(accumulatedContent, maximumCharacters: 1_000_000).value)
+                                    .font(.footnote.monospaced())
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                                    .background(NanoMuseTones.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .accessibilityIdentifier("morde.task.activityDetail.content")
+                            } else if item.content_state == "available" || item.content_state == "complete" {
+                                Text(AppLocalized("Content unavailable"))
+                                    .font(.footnote)
+                                    .foregroundStyle(NanoMuseTones.secondaryText)
+                            }
+                            if let loadError, !accessRevoked {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(loadError)
+                                        .font(.footnote)
+                                        .foregroundStyle(NanoMuseTones.secondaryText)
+                                    Button(AppLocalized("Retry")) { Task { await loadContent(cursor: nil, reset: true) } }
+                                }
+                            }
+                            if isLoading || isLoadingMore {
+                                ProgressView(AppLocalized("Loading details…"))
+                                    .font(.footnote)
+                            }
+                            if nextCursor != nil && !accessRevoked {
+                                Button(AppLocalized("More")) { Task { await loadContent(cursor: nextCursor, reset: false) } }
+                                    .disabled(isLoading || isLoadingMore)
+                                    .accessibilityIdentifier("morde.task.activityDetail.more")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(22)
+                    }
+                    .background(NanoMuseTones.canvas)
+                }
+            }
+        }
+        .background(NanoMuseTones.canvas)
+        .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: store.scopeKey) { nextScope in
+            loadedScopeKey = nil
+            accumulatedContent = ""
+            currentSource = nil
+            completeness = nil
+            nextCursor = nil
+            loadError = nil
+            accessRevoked = nextScope != scopeKey
+            if nextScope == scopeKey { Task { await loadContent(cursor: nil, reset: true, scopeKey: scopeKey) } }
+        }
+        .task(id: "\(store.scopeKey ?? "")-\(taskID)-\(item.id)-\(minimumEventSequence)") {
+            guard store.scopeKey == scopeKey else { return }
+            await loadContent(cursor: nil, reset: true)
+        }
+    }
+
+    @MainActor
+    private func loadContent(cursor: String?, reset: Bool, scopeKey requestedScope: String? = nil) async {
+        guard !accessRevoked, let activeScope = requestedScope ?? store.scopeKey,
+              activeScope == store.scopeKey else { return }
+        if reset {
+            accumulatedContent = ""
+            currentSource = nil
+            completeness = nil
+            nextCursor = nil
+            loadError = nil
+        }
+        if cursor == nil { isLoading = true } else { isLoadingMore = true }
+        defer {
+            if loadedScopeKey == activeScope || store.scopeKey == activeScope {
+                isLoading = false
+                isLoadingMore = false
+            }
+        }
+        do {
+            let page = try await store.taskActivityContent(taskID: taskID, recordID: item.id,
+                cursor: cursor, expectedScopeKey: activeScope)
+            guard !Task.isCancelled, activeScope == store.scopeKey else { return }
+            if page.content != nil {
+                let combined = reset ? page.content ?? "" : accumulatedContent + (page.content ?? "")
+                guard combined.utf8.count <= MordeTaskActivityPolicy.maximumRecordBytes else {
+                    loadError = AppLocalized("This record exceeds the 1 MiB display limit")
+                    return
+                }
+                accumulatedContent = combined
+            }
+            currentSource = page.source
+            completeness = page.completeness
+            nextCursor = page.next_cursor
+            loadError = nil
+            loadedScopeKey = activeScope
+        } catch {
+            guard !Task.isCancelled, activeScope == store.scopeKey else { return }
+            let failure = error as NSError
+            if failure.domain == "Morde", [401, 403, 404].contains(failure.code) {
+                accumulatedContent = ""
+                currentSource = nil
+                nextCursor = nil
+                accessRevoked = true
+            } else {
+                loadError = AppLocalized("Task details are unavailable")
+            }
+        }
+    }
+}
+
 @MainActor
 struct MIFTaskDetailView: View {
     let taskID: String
@@ -1859,6 +2164,7 @@ struct MIFTaskDetailView: View {
     var taskDynamicsMode = false
     @StateObject private var store = MIFTaskPageStore.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var loadedScopeKey: String?
     @State private var requestedScopeKey: String?
     @State private var requestedTaskID: String?
@@ -1877,6 +2183,7 @@ struct MIFTaskDetailView: View {
     @State private var isPerformingFileFetchAction = false
     @State private var approvalActionID: String?
     @State private var approvalActionMessage: String?
+    @State private var activityFeeds: [String: MIFTaskActivityFeedState] = [:]
     @FocusState private var isClarificationFocused: Bool
 
     private var taskSecondaryText: Color {
@@ -1890,6 +2197,11 @@ struct MIFTaskDetailView: View {
     private var task: MordeTask? {
         guard loadedScopeKey == store.scopeKey else { return nil }
         return store.details[taskID]
+    }
+
+    private var taskActivityItems: [MordeTaskActivityItem] {
+        guard loadedScopeKey == store.scopeKey else { return [] }
+        return activityFeeds.values.flatMap(\.items)
     }
 
     var body: some View {
@@ -1994,9 +2306,33 @@ struct MIFTaskDetailView: View {
             fileFetchActionError = nil
             approvalActionID = nil
             approvalActionMessage = nil
+            activityFeeds = [:]
+        }
+        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
+            if inaccessible.contains(taskID) { activityFeeds = [:] }
         }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)") {
             await loadDetail(scope: store.scopeKey, taskID: taskID)
+        }
+        .task(id: "\(store.scopeKey ?? "")-\(taskID)-activity-\(scenePhase)-\(store.details[taskID]?.status ?? "")") {
+            guard scenePhase == .active, store.isSignedIn, let scopeKey = store.scopeKey else { return }
+            for _ in 0..<50 where store.details[taskID] == nil {
+                if Task.isCancelled || store.scopeKey != scopeKey { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard !Task.isCancelled, scopeKey == store.scopeKey,
+                  let initialTask = store.details[taskID] else { return }
+            let hasLoadedActivity = activityFeeds.values.contains(where: \.didLoad)
+            await refreshTaskActivities(task: initialTask, scopeKey: scopeKey, incremental: hasLoadedActivity)
+            while !Task.isCancelled, scenePhase == .active, scopeKey == store.scopeKey {
+                guard let current = store.details[taskID], MordeTaskActivityPolicy.shouldPoll(status: current.status) else {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, scenePhase == .active, scopeKey == store.scopeKey,
+                      let refreshed = store.details[taskID] else { return }
+                await refreshTaskActivities(task: refreshed, scopeKey: scopeKey, incremental: true)
+            }
         }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)-file-fetches") {
             guard !taskDynamicsMode, store.isSignedIn, let scope = store.scopeKey else { return }
@@ -2072,8 +2408,10 @@ struct MIFTaskDetailView: View {
     private func taskDynamicsContent(_ task: MordeTask) -> some View {
         let steps = MIFTaskPresentation.visibleSteps(task.steps,
             waitingForRevisionStart: task.isWaitingForRevisionStart)
-        let groups = MIFTaskPresentation.agentGroups(task, steps: steps)
+        let activities = taskActivityItems
+        let groups = MIFTaskPresentation.agentGroups(task, steps: steps, activities: activities)
         let stepsByID = Dictionary(grouping: steps, by: \.id)
+        let activitiesByID = Dictionary(grouping: activities, by: \.id)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(MIFTaskDynamicsPresentation.statusLabel(task.status, waitingReason: task.waiting_reason,
@@ -2092,21 +2430,14 @@ struct MIFTaskDetailView: View {
             }
             .padding(.bottom, 12)
 
-            Text(AppLocalized("Agent work process"))
-                .font(.headline.weight(.semibold))
-                .padding(.bottom, 4)
-
-            if steps.isEmpty && groups.isEmpty {
-                Text(task.steps == nil ? AppLocalized("Step details unavailable") : AppLocalized("No recorded steps"))
-                    .font(.subheadline)
-                    .foregroundStyle(NanoMuseTones.secondaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
+            if steps.isEmpty && groups.isEmpty && activities.isEmpty {
+                taskActivityEmptyState(task: task,
+                    fallback: task.steps == nil ? AppLocalized("Step details unavailable") : AppLocalized("No recorded steps"))
             } else {
                 ForEach(groups) { group in
                     VStack(alignment: .leading, spacing: 0) {
                         MIFTaskDynamicsAgentHeader(group: group)
-                        if group.stepIDs.isEmpty {
+                        if group.stepIDs.isEmpty && group.activityIDs.isEmpty {
                             Text(AppLocalized("No recorded steps"))
                                 .font(.footnote)
                                 .foregroundStyle(NanoMuseTones.secondaryText)
@@ -2123,6 +2454,20 @@ struct MIFTaskDetailView: View {
                                 }
                             }
                         }
+                        if !group.stepIDs.isEmpty && !group.activityIDs.isEmpty {
+                            Text(AppLocalized("Order across sources is unconfirmed"))
+                                .font(.caption2)
+                                .foregroundStyle(NanoMuseTones.muted)
+                                .padding(.leading, 34)
+                                .padding(.bottom, 6)
+                        }
+                        ForEach(group.activityIDs, id: \.self) { activityID in
+                            if let item = activitiesByID[activityID]?.first, let scopeKey = store.scopeKey {
+                                MIFTaskActivityWorkItemRow(taskID: task.id, scopeKey: scopeKey,
+                                    eventSequence: task.event_sequence ?? 0, item: item)
+                            }
+                        }
+                        taskActivityFeedFooter(group)
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("morde.taskDynamics.agentGroup.\(group.id)")
@@ -2550,19 +2895,17 @@ struct MIFTaskDetailView: View {
     @ViewBuilder
     private func taskSteps(_ task: MordeTask) -> some View {
         let steps = MIFTaskPresentation.visibleSteps(task.steps, waitingForRevisionStart: task.isWaitingForRevisionStart)
-        let groups = MIFTaskPresentation.agentGroups(task, steps: steps)
+        let activities = taskActivityItems
+        let groups = MIFTaskPresentation.agentGroups(task, steps: steps, activities: activities)
         let stepsByID = Dictionary(grouping: steps, by: \.id)
-        if steps.isEmpty && groups.isEmpty {
-            Text(task.steps == nil ? AppLocalized("Step details unavailable") : AppLocalized("No recorded steps"))
-                .font(.subheadline)
-                .foregroundStyle(NanoMuseTones.secondaryText)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 8)
+        let activitiesByID = Dictionary(grouping: activities, by: \.id)
+        if steps.isEmpty && groups.isEmpty && activities.isEmpty {
+            taskActivityEmptyState(task: task,
+                fallback: task.steps == nil ? AppLocalized("Step details unavailable") : AppLocalized("No recorded steps"))
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(groups) { group in
-                    taskAgentGroup(group, task: task, stepsByID: stepsByID)
+                    taskAgentGroup(group, task: task, stepsByID: stepsByID, activitiesByID: activitiesByID)
                 }
             }
         }
@@ -2570,10 +2913,11 @@ struct MIFTaskDetailView: View {
 
     @ViewBuilder
     private func taskAgentGroup(_ group: MordeTaskAgentActivityGroup, task: MordeTask,
-                                stepsByID: [String: [MordeTask.Step]]) -> some View {
+                                stepsByID: [String: [MordeTask.Step]],
+                                activitiesByID: [String: [MordeTaskActivityItem]]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             MIFTaskAgentGroupHeader(group: group)
-            if group.stepIDs.isEmpty {
+            if group.stepIDs.isEmpty && group.activityIDs.isEmpty {
                 Text(AppLocalized("No recorded steps"))
                     .font(.footnote)
                     .foregroundStyle(NanoMuseTones.secondaryText)
@@ -2591,9 +2935,206 @@ struct MIFTaskDetailView: View {
                     }
                 }
             }
+            if !group.stepIDs.isEmpty && !group.activityIDs.isEmpty {
+                Text(AppLocalized("Order across sources is unconfirmed"))
+                    .font(.caption2)
+                    .foregroundStyle(NanoMuseTones.muted)
+                    .padding(.leading, CGFloat(group.depth) * 18 + 22)
+                    .padding(.bottom, 6)
+            }
+            ForEach(group.activityIDs, id: \.self) { activityID in
+                if let item = activitiesByID[activityID]?.first, let scopeKey = store.scopeKey {
+                    MIFTaskActivityWorkItemRow(taskID: task.id, scopeKey: scopeKey,
+                        eventSequence: task.event_sequence ?? 0, item: item)
+                }
+            }
+            taskActivityFeedFooter(group)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("morde.task.agentGroup.\(group.id)")
+    }
+
+    private func activityScopes(for task: MordeTask) -> [MIFTaskActivityScope] {
+        var seen = Set<String>()
+        let agentScopes = (task.agents ?? []).compactMap { agent -> MIFTaskActivityScope? in
+            guard MordeTaskActivityPolicy.hasValidAgentID(agent.id), seen.insert(agent.id).inserted else { return nil }
+            return .agent(agent.id)
+        }
+        return agentScopes + [.unassigned]
+    }
+
+    @MainActor
+    private func refreshTaskActivities(task: MordeTask, scopeKey: String, incremental: Bool) async {
+        for scope in activityScopes(for: task) {
+            guard !Task.isCancelled, scenePhase == .active, scopeKey == store.scopeKey else { return }
+            await refreshTaskActivity(scope, taskID: taskID, scopeKey: scopeKey, incremental: incremental)
+        }
+    }
+
+    @MainActor
+    private func refreshTaskActivity(_ scope: MIFTaskActivityScope, taskID: String,
+                                     scopeKey: String, incremental: Bool) async {
+        guard scopeKey == store.scopeKey, store.details[taskID]?.id == taskID else { return }
+        var state = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+        state.error = nil
+        state.isLoading = true
+        activityFeeds[scope.id] = state
+        do {
+            if incremental && state.didLoad, let initialCursor = state.pendingAfterCursor ?? state.watermarkCursor {
+                var afterCursor: String? = initialCursor
+                for _ in 0..<4 {
+                    guard let requestCursor = afterCursor else { break }
+                    let page = try await store.taskActivityPage(taskID: taskID, agentID: scope.agentID,
+                        unassigned: scope.unassigned, afterCursor: requestCursor, expectedScopeKey: scopeKey)
+                    guard !Task.isCancelled, scopeKey == store.scopeKey else { return }
+                    var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+                    latest.items = MordeTaskActivityPolicy.merge(current: latest.items, incoming: page.items, olderPage: false)
+                    latest.watermarks = page.watermarks
+                    latest.error = nil
+                    latest.didLoad = true
+                    if page.has_more_after, let next = page.next_after_cursor {
+                        latest.pendingAfterCursor = next
+                        afterCursor = next
+                    } else {
+                        latest.pendingAfterCursor = nil
+                        latest.watermarkCursor = page.watermark_cursor ?? requestCursor
+                        afterCursor = nil
+                    }
+                    activityFeeds[scope.id] = latest
+                    if afterCursor == nil { break }
+                }
+                var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+                latest.isLoading = false
+                activityFeeds[scope.id] = latest
+                return
+            }
+
+            let page = try await store.taskActivityPage(taskID: taskID, agentID: scope.agentID,
+                unassigned: scope.unassigned, expectedScopeKey: scopeKey)
+            guard !Task.isCancelled, scopeKey == store.scopeKey else { return }
+            var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+            latest.items = MordeTaskActivityPolicy.merge(current: latest.items, incoming: page.items, olderPage: false)
+            latest.watermarks = page.watermarks
+            latest.olderCursor = page.next_cursor
+            latest.watermarkCursor = page.watermark_cursor
+            latest.pendingAfterCursor = nil
+            latest.isLoading = false
+            latest.didLoad = true
+            latest.error = nil
+            activityFeeds[scope.id] = latest
+        } catch {
+            guard !Task.isCancelled, scopeKey == store.scopeKey else { return }
+            if store.inaccessibleTaskIDs.contains(taskID) {
+                activityFeeds[scope.id] = nil
+                return
+            }
+            var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+            latest.isLoading = false
+            latest.error = AppLocalized("Task details are unavailable")
+            activityFeeds[scope.id] = latest
+        }
+    }
+
+    @MainActor
+    private func loadOlderActivity(_ scope: MIFTaskActivityScope, taskID: String, scopeKey: String) async {
+        guard scopeKey == store.scopeKey, var state = activityFeeds[scope.id],
+              let cursor = state.olderCursor, !state.isLoadingMore else { return }
+        state.isLoadingMore = true
+        state.error = nil
+        activityFeeds[scope.id] = state
+        do {
+            let page = try await store.taskActivityPage(taskID: taskID, agentID: scope.agentID,
+                unassigned: scope.unassigned, cursor: cursor, expectedScopeKey: scopeKey)
+            guard !Task.isCancelled, scopeKey == store.scopeKey else { return }
+            var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+            latest.items = MordeTaskActivityPolicy.merge(current: latest.items, incoming: page.items, olderPage: true)
+            latest.watermarks = page.watermarks
+            latest.olderCursor = page.next_cursor
+            latest.isLoadingMore = false
+            latest.didLoad = true
+            latest.error = nil
+            activityFeeds[scope.id] = latest
+        } catch {
+            guard !Task.isCancelled, scopeKey == store.scopeKey else { return }
+            if store.inaccessibleTaskIDs.contains(taskID) {
+                activityFeeds[scope.id] = nil
+                return
+            }
+            var latest = activityFeeds[scope.id] ?? MIFTaskActivityFeedState()
+            latest.isLoadingMore = false
+            latest.error = AppLocalized("Task details are unavailable")
+            activityFeeds[scope.id] = latest
+        }
+    }
+
+    @ViewBuilder
+    private func taskActivityFeedFooter(_ group: MordeTaskAgentActivityGroup) -> some View {
+        let scope = group.id == "unassigned" ? MIFTaskActivityScope.unassigned : .agent(group.id)
+        if let feed = activityFeeds[scope.id] {
+            if feed.isLoading && !feed.didLoad {
+                ProgressView(AppLocalized("Loading details…"))
+                    .font(.footnote)
+                    .padding(.leading, CGFloat(group.depth) * 18 + 22)
+                    .padding(.bottom, 10)
+            }
+            if let error = feed.error {
+                HStack(spacing: 10) {
+                    Text(error).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    Button(AppLocalized("Retry")) {
+                        guard store.details[taskID] != nil, let scopeKey = store.scopeKey else { return }
+                        Task { await refreshTaskActivity(scope, taskID: taskID, scopeKey: scopeKey, incremental: false) }
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
+                .padding(.leading, CGFloat(group.depth) * 18 + 22)
+                .padding(.bottom, 10)
+            }
+            if feed.olderCursor != nil {
+                Button(AppLocalized("More")) {
+                    guard let scopeKey = store.scopeKey else { return }
+                    Task { await loadOlderActivity(scope, taskID: taskID, scopeKey: scopeKey) }
+                }
+                .font(.footnote.weight(.semibold))
+                .disabled(feed.isLoadingMore)
+                .padding(.leading, CGFloat(group.depth) * 18 + 22)
+                .padding(.bottom, 12)
+                .accessibilityIdentifier("morde.task.activity.more.\(group.id)")
+            }
+            if feed.isLoadingMore {
+                ProgressView(AppLocalized("Loading details…"))
+                    .font(.footnote)
+                    .padding(.leading, CGFloat(group.depth) * 18 + 22)
+                    .padding(.bottom, 10)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func taskActivityEmptyState(task: MordeTask, fallback: String) -> some View {
+        let feed = activityFeeds[MIFTaskActivityScope.unassigned.id]
+        if feed?.isLoading == true && feed?.didLoad == false {
+            ProgressView(AppLocalized("Loading details…"))
+                .font(.footnote)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+        } else if let error = feed?.error {
+            HStack(spacing: 10) {
+                Text(error).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                Button(AppLocalized("Retry")) {
+                    guard let scopeKey = store.scopeKey else { return }
+                    Task { await refreshTaskActivities(task: task, scopeKey: scopeKey, incremental: false) }
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+        } else {
+            Text(fallback)
+                .font(.subheadline)
+                .foregroundStyle(NanoMuseTones.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+        }
     }
 
     @ViewBuilder

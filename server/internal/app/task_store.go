@@ -181,6 +181,8 @@ type TaskAgentExecution struct {
 	ID            string
 	ParentID      string
 	StepID        string
+	SpawnKey      string
+	DisplayName   string
 	TaskRevision  int64
 	Role          string
 	Status        string

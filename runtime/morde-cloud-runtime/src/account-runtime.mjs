@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
-  ENGINE_VERSION, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validDelegateSelection, validLateChildTools, validMessageDelivery, validStart,
+  ENGINE_VERSION, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery, validStart,
 } from './engine.mjs'
 import { decodeToolImages, MAX_FRAME_BYTES } from './ipc.mjs'
 
@@ -236,7 +236,7 @@ function matchesLateTaskResponse(frame, pending, runtime) {
       (frame.checkpoint_through_seq === -1 ? frame.checkpoint_sha256 === '' :
         typeof frame.checkpoint_sha256 === 'string' && /^[a-f0-9]{64}$/.test(frame.checkpoint_sha256)) &&
       ['running', 'succeeded', 'failed', 'unknown'].includes(frame.step_status) &&
-      typeof frame.summary === 'string' && Buffer.byteLength(frame.summary) <= MAX_TOOL_OUTPUT_BYTES &&
+      validChildSummary(frame.summary) &&
       (!hasSettledOutput || pending.runInBackground !== true && ['succeeded', 'failed'].includes(frame.step_status) && typeof frame.settled_output === 'string' &&
         Buffer.byteLength(frame.settled_output) <= MAX_TOOL_OUTPUT_BYTES)
   }
@@ -246,7 +246,7 @@ function matchesLateTaskResponse(frame, pending, runtime) {
     return exactKeys(frame, hasOutput ? keys : keys.filter(key => key !== 'output')) &&
       frame.call_id === pending.correlationID && frame.session_id === pending.identity.session_id &&
       frame.ok === true && ['succeeded', 'failed'].includes(frame.status) && frame.status === pending.status &&
-      typeof frame.summary === 'string' && Buffer.byteLength(frame.summary) <= 2048 &&
+      validChildSummary(frame.summary) &&
       (!hasOutput || typeof frame.output === 'string' && Buffer.byteLength(frame.output) <= MAX_TOOL_OUTPUT_BYTES)
   }
   return false

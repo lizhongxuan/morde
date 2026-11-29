@@ -149,6 +149,7 @@ func TestEncodeRequestDisablesReasoningOnlyForVerifiedGPT6Luna(t *testing.T) {
 		endpoint        app.ModelEndpoint
 		disableThinking bool
 		wantEffort      string
+		wantSummary     string
 	}{
 		{
 			name:            "GPT-6 Luna capability probe",
@@ -157,13 +158,18 @@ func TestEncodeRequestDisablesReasoningOnlyForVerifiedGPT6Luna(t *testing.T) {
 			wantEffort:      "none",
 		},
 		{
-			name:     "ordinary GPT-6 Luna request",
-			endpoint: app.ModelEndpoint{BaseURL: "https://api.openai.com/v1", ModelID: "gpt-6-luna"},
+			name:        "ordinary GPT-6 Luna request",
+			endpoint:    app.ModelEndpoint{BaseURL: "https://api.openai.com/v1", ModelID: "gpt-6-luna"},
+			wantSummary: "auto",
 		},
 		{
 			name:            "compatible endpoint",
 			endpoint:        app.ModelEndpoint{BaseURL: "https://api.example.test/v1", ModelID: "gpt-6-luna"},
 			disableThinking: true,
+		},
+		{
+			name:     "compatible endpoint default",
+			endpoint: app.ModelEndpoint{BaseURL: "https://api.example.test/v1", ModelID: "gpt-6-luna"},
 		},
 		{
 			name:            "older OpenAI model",
@@ -185,17 +191,18 @@ func TestEncodeRequestDisablesReasoningOnlyForVerifiedGPT6Luna(t *testing.T) {
 				t.Fatal(err)
 			}
 			var reasoning struct {
-				Effort string `json:"effort"`
+				Effort  string `json:"effort"`
+				Summary string `json:"summary"`
 			}
 			raw, present := got["reasoning"]
-			if test.wantEffort == "" {
+			if test.wantEffort == "" && test.wantSummary == "" {
 				if present {
 					t.Fatalf("unexpected reasoning field: %s", raw)
 				}
 				return
 			}
-			if !present || json.Unmarshal(raw, &reasoning) != nil || reasoning.Effort != test.wantEffort {
-				t.Fatalf("reasoning = %s, want effort %q", raw, test.wantEffort)
+			if !present || json.Unmarshal(raw, &reasoning) != nil || reasoning.Effort != test.wantEffort || reasoning.Summary != test.wantSummary {
+				t.Fatalf("reasoning = %s, want effort %q and summary %q", raw, test.wantEffort, test.wantSummary)
 			}
 		})
 	}
@@ -220,7 +227,7 @@ func TestEncodeRequestDisablesDeepSeekThinkingForNamedToolProbe(t *testing.T) {
 	if err := json.Unmarshal(payload, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Reasoning.Effort != "none" || got.ToolChoice.Type != "function" || got.ToolChoice.Name != "probe" {
+	if got.Reasoning.Effort != "none" || got.Reasoning.Summary != "" || got.ToolChoice.Type != "function" || got.ToolChoice.Name != "probe" {
 		t.Fatalf("probe request = %s", payload)
 	}
 }
@@ -273,6 +280,9 @@ func TestEncodeRequestUsesMaxReasoningOnlyForFirstPartyGPT6Luna(t *testing.T) {
 	}
 	if err := json.Unmarshal(payload, &got); err != nil || got.Reasoning.Effort != "max" {
 		t.Fatalf("reasoning payload = %s, error = %v", payload, err)
+	}
+	if got.Reasoning.Summary != "auto" {
+		t.Fatalf("reasoning summary = %q, want auto", got.Reasoning.Summary)
 	}
 	if _, err := encodeRequest(app.ModelRequest{
 		Endpoint: app.ModelEndpoint{BaseURL: "https://api.example.test/v1", ModelID: "gpt-6-luna"},
@@ -486,6 +496,48 @@ func TestParseResponseMapsRefusalAndRejectsInvalidProviderResults(t *testing.T) 
 	unknown, err := parseResponse(responseBodyJSON{Status: "incomplete", IncompleteDetails: &incompleteDetails{Reason: "provider-secret"}, Usage: &responseUsage{InputTokens: int64Pointer(-1), OutputTokens: int64Pointer(0)}})
 	if err != nil || unknown.StopReason != "incomplete" || unknown.Usage.Known || unknown.ProviderReportedModel != "" {
 		t.Fatalf("unknown incomplete response = %#v, %v", unknown, err)
+	}
+}
+
+func TestParseResponseKeepsSupportedReasoningSummaryDistinct(t *testing.T) {
+	var result responseBodyJSON
+	if err := json.Unmarshal([]byte(`{"status":"completed","model":"gpt-6-luna","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"First summary."},{"type":"unsupported","text":"ignored"},{"type":"summary_text","text":"Second summary."}]},{"type":"message","content":[{"type":"output_text","text":"Visible answer."}]}]}`), &result); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := parseResponseWithReasoningSummary(result, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ReasoningSummary != "First summary.\nSecond summary." || got.Reasoning != "" || got.Text != "Visible answer." {
+		t.Fatalf("parsed response = %#v", got)
+	}
+
+	unchanged, err := parseResponseWithReasoningSummary(result, false)
+	if err != nil || unchanged.ReasoningSummary != "" || unchanged.Reasoning != "" || unchanged.Text != "Visible answer." {
+		t.Fatalf("non-enabled response = %#v, %v", unchanged, err)
+	}
+}
+
+func TestStreamingResponsePreservesSupportedReasoningSummary(t *testing.T) {
+	body := strings.Join([]string{
+		"event: response.output_text.delta",
+		`data: {"type":"response.output_text.delta","delta":"Answer."}`,
+		"",
+		"event: response.completed",
+		`data: {"type":"response.completed","response":{"status":"completed","model":"gpt-6-luna","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Synthetic summary."}]},{"type":"message","content":[{"type":"output_text","text":"Answer."}]}]}}`,
+		"",
+	}, "\n")
+	var deltas []string
+	got, err := readStreamingResponse(strings.NewReader(body), func(delta string) error {
+		deltas = append(deltas, delta)
+		return nil
+	}, true)
+	if err != nil || got.ReasoningSummary != "Synthetic summary." || got.Reasoning != "" || got.Text != "Answer." {
+		t.Fatalf("stream response = %#v, %v", got, err)
+	}
+	if strings.Join(deltas, "") != "Answer." {
+		t.Fatalf("visible deltas = %#v", deltas)
 	}
 }
 

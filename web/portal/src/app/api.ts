@@ -50,6 +50,131 @@ export type TaskStepOutputReadResult = TaskStepOutputPage | {
   complete: false;
 };
 
+export type TaskActivityRecord = {
+  id: string;
+  agent_id: string | null;
+  display_name: string | null;
+  task_version: number | null;
+  type: string;
+  title: string;
+  preview: string | null;
+  status: string;
+  content_state: string;
+  created_at: string | null;
+  step_id?: string | null;
+  call_id?: string | null;
+  event_sequence?: number | null;
+  event_index?: number | null;
+};
+
+export type TaskActivityWatermark = { source: string; sequence: number };
+export type TaskActivityScope = { agentID: string } | { scope: 'unassigned' };
+export type TaskActivityPage = {
+  task_id: string;
+  agent_id: string | null;
+  scope: 'agent' | 'unassigned';
+  items: TaskActivityRecord[];
+  watermarks: TaskActivityWatermark[];
+  watermark_cursor: string | null;
+  next_after_cursor: string | null;
+  has_more_after: boolean;
+  next_cursor: string | null;
+};
+export type TaskActivityContentPage = {
+  id: string;
+  source: string;
+  completeness: string;
+  content: string | null;
+  next_cursor: string | null;
+};
+
+const taskActivityMaxPageBytes = 32 * 1024;
+const taskActivityMaxItems = 500;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNullableBoundedString(value: unknown, maximumLength: number): value is string | null {
+  return value === null || (typeof value === 'string' && value.length <= maximumLength);
+}
+
+function isActivitySequence(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
+async function readTaskActivityPage(response: Response, taskID: string, requestedScope: TaskActivityScope): Promise<TaskActivityPage> {
+  if (!response.ok) await throwResponseError(response);
+  const value: unknown = await response.json();
+  const expectedScope = 'agentID' in requestedScope ? 'agent' : 'unassigned';
+  const expectedAgentID = 'agentID' in requestedScope ? requestedScope.agentID : null;
+  if (!isRecord(value) || value.task_id !== taskID || value.scope !== expectedScope ||
+    value.agent_id !== expectedAgentID || !Array.isArray(value.items) || value.items.length > taskActivityMaxItems ||
+    !Array.isArray(value.watermarks) || value.watermarks.length > 32 ||
+    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 4096)) ||
+    !(value.watermark_cursor === null || (typeof value.watermark_cursor === 'string' && value.watermark_cursor.length > 0 && value.watermark_cursor.length <= 4096)) ||
+    !(value.next_after_cursor === null || (typeof value.next_after_cursor === 'string' && value.next_after_cursor.length > 0 && value.next_after_cursor.length <= 4096)) ||
+    typeof value.has_more_after !== 'boolean' || (value.has_more_after && value.next_after_cursor === null)) {
+    throw new Error('任务活动分页响应格式无效。');
+  }
+  const items = value.items.map((raw): TaskActivityRecord => {
+    if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id || raw.id.length > 256 ||
+      !isNullableBoundedString(raw.agent_id, 256) || !isNullableBoundedString(raw.display_name, 120) ||
+      !isActivitySequence(raw.task_version) || typeof raw.type !== 'string' || !raw.type || raw.type.length > 80 ||
+      typeof raw.title !== 'string' || raw.title.length > 500 || !isNullableBoundedString(raw.preview, 8192) ||
+      typeof raw.status !== 'string' || !raw.status || raw.status.length > 80 ||
+      typeof raw.content_state !== 'string' || !raw.content_state || raw.content_state.length > 80 ||
+      !isNullableBoundedString(raw.created_at, 80) ||
+      (raw.step_id !== undefined && !isNullableBoundedString(raw.step_id, 256)) ||
+      (raw.call_id !== undefined && !isNullableBoundedString(raw.call_id, 256)) ||
+      (raw.event_sequence !== undefined && !isActivitySequence(raw.event_sequence)) ||
+      (raw.event_index !== undefined && !isActivitySequence(raw.event_index))) {
+      throw new Error('任务活动记录格式无效。');
+    }
+    return {
+      id: raw.id,
+      agent_id: raw.agent_id,
+      display_name: raw.display_name,
+      task_version: raw.task_version,
+      type: raw.type,
+      title: raw.title,
+      preview: raw.preview,
+      status: raw.status,
+      content_state: raw.content_state,
+      created_at: raw.created_at,
+      ...(raw.step_id !== undefined ? { step_id: raw.step_id } : {}),
+      ...(raw.call_id !== undefined ? { call_id: raw.call_id } : {}),
+      ...(raw.event_sequence !== undefined ? { event_sequence: raw.event_sequence } : {}),
+      ...(raw.event_index !== undefined ? { event_index: raw.event_index } : {}),
+    };
+  });
+  const watermarks = value.watermarks.map((raw): TaskActivityWatermark => {
+    if (!isRecord(raw) || typeof raw.source !== 'string' || !raw.source || raw.source.length > 80 ||
+      typeof raw.sequence !== 'number' || !Number.isSafeInteger(raw.sequence) || raw.sequence < 0) {
+      throw new Error('任务活动水位格式无效。');
+    }
+    return { source: raw.source, sequence: raw.sequence };
+  });
+  return { task_id: taskID, agent_id: expectedAgentID, scope: expectedScope, items, watermarks,
+    watermark_cursor: value.watermark_cursor, next_after_cursor: value.next_after_cursor,
+    has_more_after: value.has_more_after, next_cursor: value.next_cursor };
+}
+
+async function readTaskActivityContentPage(response: Response, recordID: string): Promise<TaskActivityContentPage> {
+  if (!response.ok) await throwResponseError(response);
+  const value: unknown = await response.json();
+  if (!isRecord(value) || value.id !== recordID || typeof value.source !== 'string' || !value.source || value.source.length > 80 ||
+    typeof value.completeness !== 'string' || !value.completeness || value.completeness.length > 80 ||
+    !(value.content === null || typeof value.content === 'string') ||
+    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 4096))) {
+    throw new Error('任务活动详情响应格式无效。');
+  }
+  if (typeof value.content === 'string' && new TextEncoder().encode(value.content).byteLength > taskActivityMaxPageBytes) {
+    throw new Error('任务活动详情分页超过大小上限。');
+  }
+  return { id: recordID, source: value.source, completeness: value.completeness, content: value.content, next_cursor: value.next_cursor };
+}
+
 const taskStepOutputPageBytes = 16 * 1024;
 const taskStepOutputMaxBytes = 2 * 1024 * 1024;
 
@@ -320,6 +445,23 @@ export const portalApi = {
     throw new Error('任务页数超过读取上限');
   },
   task: async (id: string) => unwrapApiResponse(await api.GET('/api/tasks/{id}', { params: { path: { id } } })),
+  taskActivityPage: async (id: string, scope: TaskActivityScope, options: { cursor?: string; afterCursor?: string } = {}, signal?: AbortSignal) => {
+    if (Boolean(options.cursor) && Boolean(options.afterCursor)) throw new Error('任务活动分页游标不能同时使用。');
+    const query = new URLSearchParams('agentID' in scope ? { agent_id: scope.agentID } : { scope: 'unassigned' });
+    if (options.cursor) query.set('cursor', options.cursor);
+    if (options.afterCursor) query.set('after_cursor', options.afterCursor);
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/activity?${query}`, {
+      cache: 'no-store', signal, headers: { accept: 'application/json' },
+    });
+    return readTaskActivityPage(response, id, scope);
+  },
+  taskActivityContentPage: async (id: string, recordID: string, cursor?: string, signal?: AbortSignal) => {
+    const query = cursor ? `?${new URLSearchParams({ cursor })}` : '';
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/activity/${encodeURIComponent(recordID)}${query}`, {
+      cache: 'no-store', signal, headers: { accept: 'application/json' },
+    });
+    return readTaskActivityContentPage(response, recordID);
+  },
   confirmTaskRequirementManifest: async (id: string,
     body: components['schemas']['TaskRequirementManifestConfirmationRequest'], manifestDigest: string, idempotencyKey: string) => {
     const confirmation = unwrapApiResponse(await api.POST('/api/tasks/{id}/requirement-manifest/confirm', {

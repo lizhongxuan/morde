@@ -335,7 +335,7 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 }
 
 func listTaskStepsWithActivity(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Step, error) {
-	rows, err := tx.Query(ctx, `SELECT s.id,s.task_id,s.sequence,s.attempt_no,COALESCE(s.retry_of_step_id,''),s.kind,s.status,s.title,s.summary,
+	rows, err := tx.Query(ctx, `SELECT s.id,s.task_id,s.sequence,s.attempt_no,COALESCE(s.retry_of_step_id,''),s.kind,s.status,s.title,s.summary,s.summary_truncated,
 COALESCE(s.failure_reason,''),s.retryable,s.created_at,COALESCE(s.agent_session_id,''),s.task_revision,COALESCE(s.tool_call_key,''),
 COALESCE(s.tool_name,''),s.request_digest,COALESCE(s.phase,''),s.detail_state,
 COALESCE(mcp.status,''),COALESCE(mcp.call_id,''),COALESCE(mcp.connector_id,''),COALESCE(mcp.tool_name,''),mcp.request_hash,mcp.task_revision,mcp.result,mcp.updated_at,mcp.evidence_count,
@@ -365,7 +365,7 @@ WHERE s.task_id=$1 ORDER BY s.sequence`, taskID)
 		var mcpUpdatedAt pgtype.Timestamptz
 		var agentStopConfirmed bool
 		if err := rows.Scan(&step.ID, &step.TaskID, &step.Sequence, &step.Attempt, &step.RetryOfStepID, &step.Kind, &step.Status,
-			&step.Title, &step.Summary, &step.FailureReason, &step.Retryable, &step.CreatedAt, &step.AgentSessionID, &revision,
+			&step.Title, &step.Summary, &step.SummaryTruncated, &step.FailureReason, &step.Retryable, &step.CreatedAt, &step.AgentSessionID, &revision,
 			&step.ToolCallKey, &step.ToolName, &step.RequestDigest, &step.Phase, &step.DetailState,
 			&mcpStatus, &mcpCallID, &mcpConnectorID, &mcpToolName, &mcpRequestHash, &mcpTaskRevision, &mcpResult, &mcpUpdatedAt, &mcpEvidenceCount,
 			&agentStopConfirmed); err != nil {
@@ -396,7 +396,7 @@ WHERE s.task_id=$1 ORDER BY s.sequence`, taskID)
 }
 
 func listTaskAgentExecutions(ctx context.Context, tx pgx.Tx, taskID, ownerID string) ([]app.TaskAgentExecution, error) {
-	rows, err := tx.Query(ctx, `SELECT s.session_id,COALESCE(s.parent_session_id,''),COALESCE(s.step_id,''),
+	rows, err := tx.Query(ctx, `SELECT s.session_id,COALESCE(s.parent_session_id,''),COALESCE(s.step_id,''),COALESCE(s.spawn_key,''),s.display_name,
 CASE WHEN s.parent_session_id IS NULL THEN t.current_revision ELSE s.task_revision END,
 CASE WHEN s.parent_session_id IS NULL THEN 'main' ELSE 'subagent' END,
 CASE WHEN live.valid AND s.activity_generation=t.agent_generation AND s.activity_revision=t.current_revision AND s.activity_sequence IS NOT NULL
@@ -428,7 +428,7 @@ ORDER BY (s.parent_session_id IS NULL) DESC,s.created_at,s.session_id`, taskID, 
 		var status string
 		var observedAt pgtype.Timestamptz
 		var activityPhase, activityState pgtype.Text
-		if err := rows.Scan(&agent.ID, &agent.ParentID, &agent.StepID, &agent.TaskRevision, &agent.Role, &status, &observedAt, &activityPhase, &activityState); err != nil {
+		if err := rows.Scan(&agent.ID, &agent.ParentID, &agent.StepID, &agent.SpawnKey, &agent.DisplayName, &agent.TaskRevision, &agent.Role, &status, &observedAt, &activityPhase, &activityState); err != nil {
 			return nil, err
 		}
 		agent.Status = status

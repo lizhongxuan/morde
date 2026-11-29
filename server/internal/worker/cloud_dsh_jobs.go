@@ -3,10 +3,12 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -165,18 +167,20 @@ func (e *CloudDSHExecutor) executeCloudDSHJobRead(ctx context.Context, _ task.Ta
 		return app.AgentToolResult{}, errors.New("unsupported background job read tool")
 	}
 	var arguments struct {
-		JobID    string `json:"job_id"`
-		AfterSeq int64  `json:"after_seq"`
+		JobID       string `json:"job_id"`
+		AfterSeq    int64  `json:"after_seq"`
+		AfterOffset int64  `json:"after_offset,omitempty"`
 	}
-	if err := decodeCloudDSHJobArguments(frame.Arguments, &arguments); err != nil || !cloudDSHID.MatchString(arguments.JobID) || arguments.AfterSeq < -1 {
+	if err := decodeCloudDSHJobArguments(frame.Arguments, &arguments); err != nil || !cloudDSHID.MatchString(arguments.JobID) ||
+		arguments.AfterSeq < -1 || arguments.AfterOffset < 0 || arguments.AfterOffset > cloudDSHJobOutputMaxBytes {
 		return app.AgentToolResult{}, errors.New("background job output cursor is invalid")
 	}
 	child, err := e.options.Children.Get(ctx, fence, frame.SessionID, arguments.JobID)
-	if err != nil || !child.Background || arguments.AfterSeq > child.CheckpointThrough {
+	if err != nil || (!child.Background && child.Step.Status == task.StepRunning) || arguments.AfterSeq > child.CheckpointThrough {
 		return app.AgentToolResult{}, errors.New("background job is unavailable")
 	}
 	state := states[child.SessionID]
-	output, cursor, err := e.cloudDSHJobOutput(ctx, fence, child, state, arguments.AfterSeq)
+	output, cursor, nextOffset, err := e.cloudDSHJobOutput(ctx, fence, child, state, arguments.AfterSeq, int(arguments.AfterOffset))
 	if err != nil {
 		return app.AgentToolResult{}, err
 	}
@@ -184,8 +188,9 @@ func (e *CloudDSHExecutor) executeCloudDSHJobRead(ctx context.Context, _ task.Ta
 		JobID      string `json:"job_id"`
 		Status     string `json:"status"`
 		NextCursor int64  `json:"next_cursor"`
+		NextOffset int    `json:"next_offset"`
 		Output     string `json:"output"`
-	}{JobID: child.SessionID, Status: cloudDSHJobStatus(child), NextCursor: cursor, Output: output})
+	}{JobID: child.SessionID, Status: cloudDSHJobStatus(child), NextCursor: cursor, NextOffset: nextOffset, Output: output})
 	if err != nil || len(result) > cloudDSHMaxText {
 		return app.AgentToolResult{}, errors.New("background job output exceeds the result limit")
 	}
@@ -193,12 +198,16 @@ func (e *CloudDSHExecutor) executeCloudDSHJobRead(ctx context.Context, _ task.Ta
 }
 
 func (e *CloudDSHExecutor) cloudDSHJobOutput(ctx context.Context, fence app.AgentInstanceFence, child app.AgentChildSession,
-	state *cloudDSHSessionState, after int64) (string, int64, error) {
-	if state != nil && state.history != nil && !state.history.restoring && state.history.nextSeq == child.CheckpointThrough+1 && state.through == child.CheckpointThrough {
-		return state.history.outputAfter(after, cloudDSHJobOutputMaxBytes)
+	state *cloudDSHSessionState, after int64, offset int) (string, int64, int, error) {
+	if state != nil && state.history != nil && !state.history.restoring && state.history.nextSeq == child.CheckpointThrough+1 &&
+		state.through == child.CheckpointThrough && bytes.Equal(state.checkpointDigest, child.CheckpointDigest) {
+		return cloudDSHVerifiedChildOutputPage(state.history, child, after, offset)
 	}
 	if after >= child.CheckpointThrough {
-		return "", after, nil
+		if offset != 0 {
+			return "", after, 0, errors.New("background job output byte offset is invalid")
+		}
+		return "", after, 0, nil
 	}
 	history := newCloudDSHCheckpointHistory(child.SessionID)
 	history.beginRestore()
@@ -209,21 +218,43 @@ func (e *CloudDSHExecutor) cloudDSHJobOutput(ctx context.Context, fence app.Agen
 			SessionID: child.SessionID, From: from, Through: child.CheckpointThrough, ThroughDigest: append([]byte(nil), child.CheckpointDigest...)})
 		if err != nil || page.From != from || page.Through < from || page.Through > child.CheckpointThrough ||
 			len(page.Payload) == 0 || len(page.Payload) > 1<<20 || !cloudDSHDigest(page.Payload, hex.EncodeToString(page.Digest)) {
-			return "", after, errors.New("background job checkpoint is unavailable")
+			return "", after, 0, errors.New("background job checkpoint is unavailable")
 		}
 		totalBytes += len(page.Payload)
 		if totalBytes > 8<<20 {
-			return "", after, errors.New("background job history exceeds the output limit")
+			return "", after, 0, errors.New("background job history exceeds the output limit")
 		}
 		if err := history.append(page.Payload, page.From, page.Through); err != nil {
-			return "", after, err
+			return "", after, 0, err
 		}
-		if page.Through >= after+1 {
+		if page.Through == child.CheckpointThrough {
 			break
 		}
 		from = page.Through + 1
 	}
-	return history.outputAfter(after, cloudDSHJobOutputMaxBytes)
+	return cloudDSHVerifiedChildOutputPage(history, child, after, offset)
+}
+
+func cloudDSHVerifiedChildOutputPage(history *cloudDSHCheckpointHistory, child app.AgentChildSession, after int64, offset int) (string, int64, int, error) {
+	completeOutput, err := history.completeAssistantOutput()
+	if err != nil {
+		return "", after, 0, err
+	}
+	if child.Step.Status == task.StepSucceeded {
+		if child.ResultBytes > 0 {
+			resultDigest := sha256.Sum256([]byte(completeOutput))
+			if int64(len(completeOutput)) != child.ResultBytes || len(child.ResultSHA256) != sha256.Size ||
+				!bytes.Equal(resultDigest[:], child.ResultSHA256) {
+				return "", after, 0, errors.New("background job result reference does not match its committed checkpoint")
+			}
+		} else if !cloudDSHChildSummaryMatchesResult(completeOutput, child.Step.Summary, child.Step.SummaryTruncated) {
+			return "", after, 0, errors.New("background job result reference is unavailable")
+		}
+	}
+	if !utf8.ValidString(completeOutput) {
+		return "", after, 0, errors.New("background job output is invalid UTF-8")
+	}
+	return history.outputAfter(after, offset, cloudDSHJobOutputMaxBytes)
 }
 
 func (e *CloudDSHExecutor) cancelCloudDSHJob(ctx context.Context, fence app.AgentInstanceFence, actorSessionID, callID string,

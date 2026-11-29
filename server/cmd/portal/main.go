@@ -709,6 +709,9 @@ func serve(ctx context.Context, configPath string) error {
 	if err := tasks.SetTaskStepDetailSealer(sealer); err != nil {
 		return fmt.Errorf("configure task step detail encryption: %w", err)
 	}
+	if err := tasks.SetTaskAgentActivitySealer(sealer); err != nil {
+		return fmt.Errorf("configure task Agent activity checkpoint encryption: %w", err)
+	}
 	if err := tasks.SetTaskArtifactReader(workspaceSync); err != nil {
 		return fmt.Errorf("configure task artifact downloads: %w", err)
 	}

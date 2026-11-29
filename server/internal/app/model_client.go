@@ -101,11 +101,12 @@ func ValidProviderReportedModel(value string) bool {
 }
 
 type ModelResponse struct {
-	Reasoning  string `json:"-"`
-	Text       string
-	ToolCalls  []ModelToolCall
-	Usage      ModelUsage
-	StopReason string
+	Reasoning        string `json:"-"`
+	ReasoningSummary string `json:"-"`
+	Text             string
+	ToolCalls        []ModelToolCall
+	Usage            ModelUsage
+	StopReason       string
 	// KnownTextTruncation is set only by ModelGateway after validating a signed
 	// Task call and a known-usage, pure-text provider truncation. Worker may map
 	// that result to DSH's max-tokens finish; provider adapters cannot assert it.

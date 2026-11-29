@@ -79,6 +79,7 @@ type TaskService struct {
 	viewDeletions       TaskWorkspaceViewDeletionStore
 	projectAccess       ProjectAccessChecker
 	stepDetailSealer    *Sealer
+	agentActivityHistory *AgentCheckpointService
 }
 
 func (s *TaskService) SetTaskStepDetailSealer(sealer *Sealer) error {
@@ -89,6 +90,25 @@ func (s *TaskService) SetTaskStepDetailSealer(sealer *Sealer) error {
 		return domain.NewError(domain.CodeInvalidState, "task step detail sealer cannot be replaced")
 	}
 	s.stepDetailSealer = sealer
+	return nil
+}
+
+func (s *TaskService) SetTaskAgentActivitySealer(sealer *Sealer) error {
+	if s == nil || sealer == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "task Agent activity sealer is required")
+	}
+	if s.agentActivityHistory != nil {
+		return domain.NewError(domain.CodeInvalidState, "task Agent activity sealer cannot be replaced")
+	}
+	store, ok := s.store.(AgentCheckpointStore)
+	if !ok {
+		return domain.NewError(domain.CodeUnsupported, "task Agent activity checkpoint storage is unavailable")
+	}
+	reader, err := NewAgentCheckpointService(store, sealer)
+	if err != nil {
+		return err
+	}
+	s.agentActivityHistory = reader
 	return nil
 }
 

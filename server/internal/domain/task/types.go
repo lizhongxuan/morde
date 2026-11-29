@@ -324,26 +324,27 @@ type ConversationContextTaskResult struct {
 }
 
 type Step struct {
-	ID             string
-	TaskID         string
-	Sequence       int64
-	Attempt        int64
-	RetryOfStepID  string
-	Kind           string
-	Status         StepStatus
-	Title          string
-	Summary        string
-	FailureReason  string
-	Retryable      bool
-	RetryAfterAt   *time.Time
-	AgentSessionID string
-	TaskRevision   *int64
-	ToolCallKey    string
-	ToolName       string
-	RequestDigest  []byte
-	Phase          string
-	DetailState    string
-	CreatedAt      time.Time
+	ID               string
+	TaskID           string
+	Sequence         int64
+	Attempt          int64
+	RetryOfStepID    string
+	Kind             string
+	Status           StepStatus
+	Title            string
+	Summary          string
+	SummaryTruncated bool
+	FailureReason    string
+	Retryable        bool
+	RetryAfterAt     *time.Time
+	AgentSessionID   string
+	TaskRevision     *int64
+	ToolCallKey      string
+	ToolName         string
+	RequestDigest    []byte
+	Phase            string
+	DetailState      string
+	CreatedAt        time.Time
 }
 
 // StepRetryIntent is a single-use server-issued replay fence. The model never

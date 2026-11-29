@@ -6,7 +6,8 @@ import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
 import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '../app/conversation-delivery-observation';
 import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
-import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission, TaskStepOutputStream } from '../app/api';
+import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission,
+  TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
 import type { K2ResultReview } from '../app/k2-task-projection';
@@ -1078,8 +1079,314 @@ function stepDetailObject(step: TaskStep, object: string | null): string | null 
 }
 
 type TaskAgent = NonNullable<Task['agents']>[number];
-type TaskAgentActivityGroup = { id: string; title: string; currentActivity: string | null; steps: TaskStep[] };
+type TaskAgentActivityGroup = { id: string; title: string; agentID: string | null; currentActivity: string | null; steps: TaskStep[] };
 type TaskAgentActivityItem = { kind: 'step'; step: TaskStep } | { kind: 'tool_group'; id: string; steps: TaskStep[] };
+
+const taskActivityHistoryPageLimit = 32;
+const taskActivityAfterPageLimit = 16;
+const taskActivityPollIntervalMs = 2_500;
+
+function activityPageWatermarkDoesNotRegress(previous: TaskActivityPage, next: TaskActivityPage): boolean {
+  const previousWatermarks = new Map(previous.watermarks.map((item) => [item.source, item.sequence]));
+  return next.watermarks.every((item) => previousWatermarks.has(item.source) &&
+    (previousWatermarks.get(item.source) ?? -1) >= item.sequence);
+}
+
+function taskActivityTypeLabel(type: string): string {
+  switch (type) {
+    case 'plan': return '计划';
+    case 'reasoning': case 'reasoning_text': case 'reasoning_summary': case 'thinking': return '思考';
+    case 'assistant': case 'assistant_message': case 'conversation': case 'delegation': case 'delegated': case 'result': case 'return':
+      return '对话';
+    case 'tool': case 'tool_call': return '工具';
+    default: return '工作项';
+  }
+}
+
+function taskActivityStatusPresentation(record: TaskActivityRecord): { label: string; style: 'running' | 'succeeded' | 'failed' | 'unknown' } {
+  switch (record.content_state) {
+    case 'not_recorded': case 'unrecorded': return { label: '未记录', style: 'unknown' };
+    case 'truncated': case 'partial': return { label: '已记录部分', style: 'unknown' };
+    case 'expired': return { label: '已过期', style: 'unknown' };
+    case 'restricted': return { label: '受限', style: 'unknown' };
+    case 'unavailable': case 'failed': return { label: '读取失败', style: 'failed' };
+  }
+  switch (record.status) {
+    case 'running': case 'started': case 'processing': return { label: '进行中', style: 'running' };
+    case 'delegated': return { label: '已委派', style: 'succeeded' };
+    case 'succeeded': case 'completed': case 'complete': case 'recorded': return { label: '已记录', style: 'succeeded' };
+    case 'failed': return { label: '失败', style: 'failed' };
+    case 'pending': case 'unknown': case 'unconfirmed': return { label: '结果待核对', style: 'unknown' };
+    default: return { label: '状态待确认', style: 'unknown' };
+  }
+}
+
+function taskActivityContentStateText(state: string): string {
+  switch (state) {
+    case 'available': case 'complete': return '已记录';
+    case 'partial': case 'truncated': return '只保存了部分内容';
+    case 'not_recorded': case 'unrecorded': return '内容未记录';
+    case 'expired': return '记录已过期';
+    case 'restricted': return '当前权限不允许查看';
+    case 'unavailable': case 'failed': return '记录暂时无法读取';
+    default: return '记录状态待确认';
+  }
+}
+
+function taskActivityCompletenessText(value: string): string {
+  switch (value) {
+    case 'complete': return '内容完整';
+    case 'partial': return '已保存部分内容';
+    case 'truncated': return '内容已截断';
+    case 'not_recorded': return '内容未记录';
+    case 'expired': return '记录已过期';
+    case 'restricted': return '内容受权限限制';
+    case 'failed': case 'unavailable': return '读取失败';
+    default: return '完整性待确认';
+  }
+}
+
+function taskActivitySourceText(value: string): string {
+  switch (value) {
+    case 'checkpoint': case 'dsh_checkpoint': return '已提交的 Agent 检查点';
+    case 'task_plan': case 'plan': return '任务计划记录';
+    case 'tool_step': case 'task_step': return '任务工具记录';
+    case 'agent_message': case 'session_event': return 'Agent 会话记录';
+    default: return '记录来源待确认';
+  }
+}
+
+type TaskActivityIncrement = { items: TaskActivityRecord[]; hasMore: boolean };
+const emptyTaskActivityPages: TaskActivityPage[] = [];
+
+function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conversationID, onOpenRecord, renderStep }: {
+  task: Task;
+  group: TaskAgentActivityGroup;
+  actorID: string;
+  serviceInstanceID: string;
+  conversationID: string;
+  onOpenRecord: (taskID: string, record: TaskActivityRecord) => void;
+  renderStep: (step: TaskStep) => ReactNode;
+}) {
+  const queryClient = useQueryClient();
+  const canQuery = Boolean(actorID && serviceInstanceID && conversationID);
+  const queryScope: TaskActivityScope = group.agentID ? { agentID: group.agentID } : { scope: 'unassigned' };
+  const scopeKey = group.agentID ? `agent:${group.agentID}` : 'unassigned';
+  const hasActivityScope = Boolean(group.agentID) || group.id === 'unassigned';
+  const historyKey = useMemo(() => ['task-activity', actorID, serviceInstanceID, conversationID, task.id, scopeKey] as const,
+    [actorID, conversationID, scopeKey, serviceInstanceID, task.id]);
+  const updatesKey = useMemo(() => ['task-activity-after', actorID, serviceInstanceID, conversationID, task.id, scopeKey] as const,
+    [actorID, conversationID, scopeKey, serviceInstanceID, task.id]);
+  const watermarkCursor = useRef<string | null>(null);
+  const history = useInfiniteQuery({
+    queryKey: historyKey,
+    queryFn: ({ pageParam, signal }) => portalApi.taskActivityPage(task.id, queryScope,
+      typeof pageParam === 'string' ? { cursor: pageParam } : {}, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage, allPages, _lastPageParam, allPageParams) => {
+      const next = lastPage.next_cursor;
+      return next && allPages.length < taskActivityHistoryPageLimit && !allPageParams.includes(next) ? next : undefined;
+    },
+    enabled: canQuery && hasActivityScope,
+    staleTime: 0,
+    gcTime: 5 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+    structuralSharing: (previous: unknown, incoming: unknown) => {
+      const previousData = previous as { pages: TaskActivityPage[] } | undefined;
+      const nextData = incoming as { pages: TaskActivityPage[] };
+      if (!previousData || nextData.pages.length !== previousData.pages.length || !previousData.pages[0] || !nextData.pages[0]) return nextData;
+      return activityPageWatermarkDoesNotRegress(previousData.pages[0], nextData.pages[0]) ? previousData : nextData;
+    },
+  });
+  const firstWatermarkCursor = history.data?.pages[0]?.watermark_cursor ?? null;
+
+  const updates = useQuery({
+    queryKey: updatesKey,
+    queryFn: async ({ signal }): Promise<TaskActivityIncrement> => {
+      const pages: TaskActivityPage[] = [];
+      let cursor = watermarkCursor.current ?? firstWatermarkCursor;
+      if (!cursor) {
+        const latest = await portalApi.taskActivityPage(task.id, queryScope, {}, signal);
+        pages.push(latest);
+        cursor = latest.watermark_cursor;
+        watermarkCursor.current = cursor;
+        return { items: latest.items, hasMore: latest.has_more_after };
+      }
+
+      for (let pageNumber = 0; pageNumber < taskActivityAfterPageLimit; pageNumber += 1) {
+        const page = await portalApi.taskActivityPage(task.id, queryScope, { afterCursor: cursor }, signal);
+        pages.push(page);
+        if (!page.has_more_after) {
+          watermarkCursor.current = page.watermark_cursor ?? cursor;
+          return { items: pages.flatMap((item) => item.items), hasMore: false };
+        }
+        const nextCursor = page.next_after_cursor;
+        if (!nextCursor || nextCursor === cursor) throw new Error('任务活动增量游标无效。');
+        cursor = nextCursor;
+      }
+      watermarkCursor.current = cursor;
+      return { items: pages.flatMap((item) => item.items), hasMore: true };
+    },
+    enabled: canQuery && hasActivityScope && Boolean(history.data),
+    staleTime: 0,
+    gcTime: 5 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: true,
+    refetchInterval: taskActivityIsExecuting(task.status) ? taskActivityPollIntervalMs : false,
+    refetchIntervalInBackground: false,
+    structuralSharing: (previous: unknown, incoming: unknown) => {
+      const previousData = previous as TaskActivityIncrement | undefined;
+      const nextData = incoming as TaskActivityIncrement;
+      if (!previousData) return nextData;
+      const merged = new Map(previousData.items.map((item) => [item.id, item]));
+      nextData.items.forEach((item) => merged.set(item.id, item));
+      return { items: Array.from(merged.values()).slice(-500), hasMore: nextData.hasMore };
+    },
+  });
+
+  const wasExecuting = useRef(taskActivityIsExecuting(task.status));
+  const refetchHistory = history.refetch;
+  const refetchUpdates = updates.refetch;
+  useEffect(() => {
+    const isExecuting = taskActivityIsExecuting(task.status);
+    if (wasExecuting.current && !isExecuting && canQuery && hasActivityScope) {
+      void refetchHistory();
+      void refetchUpdates();
+    }
+    wasExecuting.current = isExecuting;
+  }, [canQuery, hasActivityScope, refetchHistory, refetchUpdates, task.status]);
+
+  const historyPages = history.data?.pages ?? emptyTaskActivityPages;
+  const allRecords = useMemo(() => {
+    const records = new Map<string, TaskActivityRecord>();
+    historyPages.forEach((page) => page.items.forEach((item) => {
+      if (!records.has(item.id)) records.set(item.id, item);
+    }));
+    updates.data?.items.forEach((item) => records.set(item.id, item));
+    const linkedToolStepIDs = new Set(task.steps.map((step) => step.id));
+    return Array.from(records.values()).filter((item) =>
+      !(item.step_id && linkedToolStepIDs.has(item.step_id) && ['tool', 'tool_call'].includes(item.type)));
+  }, [historyPages, task.steps, updates.data?.items]);
+  const revoked = isResourceNoLongerAccessible(history.error) || isResourceNoLongerAccessible(updates.error);
+  const visibleRecords = revoked ? [] : allRecords;
+  const stableRecordName = group.agentID
+    ? visibleRecords.find((item) => item.display_name && item.agent_id === group.agentID)?.display_name : null;
+  const groupTitle = stableRecordName ? safeTaskActivityText(stableRecordName, 80).value : group.title;
+  const transientFailure = (history.isError && isTransientNetworkError(history.error)) ||
+    (updates.isError && isTransientNetworkError(updates.error));
+  useEffect(() => {
+    if (!revoked) return;
+    void queryClient.cancelQueries({ queryKey: historyKey });
+    void queryClient.cancelQueries({ queryKey: updatesKey });
+    queryClient.removeQueries({ queryKey: historyKey });
+    queryClient.removeQueries({ queryKey: updatesKey });
+  }, [historyKey, queryClient, revoked, updatesKey]);
+
+  const hasVisibleData = group.steps.length > 0 || group.currentActivity !== null || visibleRecords.length > 0;
+  if (!hasVisibleData && (!hasActivityScope || (!history.isPending && !history.isError))) return null;
+  return <section className="task-agent-group" key={group.id}>
+    <h4><strong>{groupTitle}</strong><span aria-hidden="true" /></h4>
+    {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
+    {group.steps.length > 0 && taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderStep(item.step) :
+      <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />)}
+    {visibleRecords.map((record) => {
+      const title = safeTaskActivityText(record.title || taskActivityTypeLabel(record.type), 120).value;
+      const preview = record.preview ? taskActivitySnippet(record.preview, 120) : null;
+      const state = taskActivityStatusPresentation(record);
+      const statusID = `task-activity-record-status-${task.id}-${record.id}`;
+      return <button key={record.id} data-task-activity-id={record.id} type="button"
+        className="task-activity-step-button task-work-item"
+        aria-label={`查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
+        aria-describedby={statusID} onClick={() => onOpenRecord(task.id, record)}>
+        <span className={`task-step-icon status-${state.style}`} aria-hidden="true" />
+        <span className="task-work-copy"><strong>{taskActivityTypeLabel(record.type)} · {title}</strong>
+          {preview && <small>{preview}</small>}
+        </span>
+        <span className="task-work-status" id={statusID}>{state.label}</span>
+        <span className="task-work-arrow" aria-hidden="true">›</span>
+      </button>;
+    })}
+    {group.steps.length > 0 && visibleRecords.length > 0 &&
+      <p className="muted task-agent-current-activity" role="note">Agent 会话记录按其事件顺序显示；与任务步骤之间的先后关系未确认。</p>}
+    {history.isPending && hasActivityScope && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
+    {revoked && <p className="task-step-detail-message" role="status">当前账号已不能读取此 Agent 的过程记录。</p>}
+    {!revoked && history.isError && <p className="task-step-detail-message" role={transientFailure ? 'status' : 'alert'}>
+      Agent 过程记录暂不可用。{!transientFailure && <button type="button" className="button button-small button-secondary"
+        onClick={() => void history.refetch()}>重试</button>}
+    </p>}
+    {!revoked && updates.isError && <p className="task-step-detail-message" role="status">新增过程记录暂不可用，显示最近一次已确认内容。</p>}
+    {!revoked && history.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
+      disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>
+      {history.isFetchingNextPage ? '正在读取…' : '读取更早记录'}
+    </button>}
+    {!revoked && historyPages.length >= taskActivityHistoryPageLimit && historyPages.at(-1)?.next_cursor &&
+      <p className="muted" role="status">已达到本次过程记录读取页数上限。</p>}
+    {!revoked && updates.data?.hasMore && <p className="muted" role="status">正在补读已提交的过程记录…</p>}
+  </section>;
+}
+
+function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID, conversationID }: {
+  taskID: string;
+  record: TaskActivityRecord;
+  actorID: string;
+  serviceInstanceID: string;
+  conversationID: string;
+}) {
+  const queryClient = useQueryClient();
+  const queryKey = useMemo(() => ['task-activity-content', actorID, serviceInstanceID, conversationID, taskID, record.id] as const,
+    [actorID, conversationID, record.id, serviceInstanceID, taskID]);
+  const detail = useInfiniteQuery({
+    queryKey,
+    queryFn: ({ pageParam, signal }) => portalApi.taskActivityContentPage(taskID, record.id,
+      typeof pageParam === 'string' ? pageParam : undefined, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage, allPages, _lastPageParam, allPageParams) => {
+      const next = lastPage.next_cursor;
+      return next && allPages.length < taskActivityHistoryPageLimit && !allPageParams.includes(next) ? next : undefined;
+    },
+    enabled: Boolean(actorID && serviceInstanceID && conversationID),
+    retry: false,
+    gcTime: 0,
+  });
+  const inaccessible = isResourceNoLongerAccessible(detail.error);
+  useEffect(() => {
+    if (!inaccessible) return;
+    void queryClient.cancelQueries({ queryKey, exact: true });
+    queryClient.removeQueries({ queryKey, exact: true });
+  }, [detail.error, inaccessible, queryClient, queryKey]);
+  const pages = detail.data?.pages ?? [];
+  const content = pages.flatMap((page) => typeof page.content === 'string' ? [page.content] : []).join('');
+  const hasContent = pages.some((page) => typeof page.content === 'string');
+  const completeness = pages[0]?.completeness ?? record.content_state;
+  const source = pages[0]?.source;
+  const detailUnavailable = inaccessible;
+  return <section className="task-step-detail" aria-label="Agent 记录详情">
+    <p><strong>类型</strong> {taskActivityTypeLabel(record.type)}</p>
+    <p><strong>状态</strong> {taskActivityStatusPresentation(record).label}</p>
+    <p><strong>内容状态</strong> {taskActivityCompletenessText(completeness)}</p>
+    {source && <p><strong>来源</strong> {taskActivitySourceText(source)}</p>}
+    {record.display_name && <p><strong>Agent</strong> {safeTaskActivityText(record.display_name, 80).value}</p>}
+    {record.task_version === null ? <p><strong>任务版本</strong> 未确认</p>
+      : <p><strong>任务版本</strong> {record.task_version}</p>}
+    {detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
+      : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
+        : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
+          <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
+          : <>
+            {hasContent ? <pre>{safeTaskActivityText(content, 1_048_576).value}</pre>
+              : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
+            {detail.isError && <p className="task-step-detail-message" role="status">后续内容暂不可用，已保留当前已读取部分。
+              <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
+          </>}
+    {!detailUnavailable && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
+      disabled={detail.isFetchingNextPage} onClick={() => void detail.fetchNextPage()}>
+      {detail.isFetchingNextPage ? '正在读取…' : '读取更多内容'}
+    </button>}
+    {!detailUnavailable && pages.length >= taskActivityHistoryPageLimit && pages.at(-1)?.next_cursor &&
+      <p className="muted" role="status">已达到本次记录详情读取页数上限。</p>}
+  </section>;
+}
 
 function taskAgentCurrentActivity(agent: TaskAgent): string | null {
   if (!agent.activity_phase || !agent.activity_state) return null;
@@ -1643,10 +1950,11 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
   const steps = task.steps.filter((step) => !['model', 'plan', 'budget'].includes(step.kind) &&
     step.title !== '开始处理')
     .sort((left, right) => left.sequence - right.sequence);
-  const unassigned = (items: TaskStep[]): TaskAgentActivityGroup[] => items.length
-    ? [{ id: 'unassigned', title: '归属未确认', currentActivity: null, steps: items }] : [];
+  const unassigned = (items: TaskStep[] = []): TaskAgentActivityGroup[] => [
+    { id: 'unassigned', title: '归属未确认', agentID: null, currentActivity: null, steps: items },
+  ];
   const main = (items: TaskStep[]): TaskAgentActivityGroup[] => items.length
-    ? [{ id: 'main', title: 'MAIN', currentActivity: null, steps: items }] : [];
+    ? [{ id: 'main', title: 'MAIN', agentID: null, currentActivity: null, steps: items }] : [];
   const fallback = (items: TaskStep[]): TaskAgentActivityGroup[] => [
     ...main(items.filter((step) => !step.agent_id)),
     ...unassigned(items.filter((step) => Boolean(step.agent_id))),
@@ -1674,9 +1982,11 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
     visited.add(agent.id);
     const ownSteps = steps.filter((step) => step.agent_id === agent.id || (agent.role === 'main' && !step.agent_id));
     const currentActivity = taskAgentCurrentActivity(agent);
-    if (ownSteps.length || currentActivity) groups.push({ id: agent.id,
-      title: path.length ? `SUBAGENT ${path.map((part) => String(part).padStart(2, '0')).join('.')}` : 'MAIN',
-      currentActivity, steps: ownSteps });
+    const fallbackTitle = path.length ? `SUBAGENT ${path.map((part) => String(part).padStart(2, '0')).join('.')}` : 'MAIN';
+    const displayName = (agent as TaskAgent & { display_name?: unknown }).display_name;
+    const stableTitle = typeof displayName === 'string' && displayName.trim() && displayName.length <= 120 && displayName !== agent.id
+      ? safeTaskActivityText(displayName, 80).value : fallbackTitle;
+    groups.push({ id: agent.id, title: stableTitle, agentID: agent.id, currentActivity, steps: ownSteps });
     children.filter((item) => item.parent_id === agent.id).forEach((child, index) => append(child, [...path, index + 1]));
   };
   append(roots[0]!, []);
@@ -1921,6 +2231,10 @@ export function Assistant() {
   const [preparingAttachmentIDsForRender, setPreparingAttachmentIDsForRender] = useState<ReadonlySet<string>>(() => new Set());
   const [taskDetailTaskID, setTaskDetailTaskID] = useState<string | null>(null);
   const [taskDetailStepID, setTaskDetailStepID] = useState<string | null>(null);
+  const [taskDetailActivityRecord, setTaskDetailActivityRecord] = useState<{
+    taskID: string; record: TaskActivityRecord; actorID: string; serviceInstanceID: string;
+  } | null>(null);
+  const taskDetailActivityScrollTop = useRef<number | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
@@ -2067,6 +2381,33 @@ export function Assistant() {
   }, []);
   const [visibleSideConversationCount, setVisibleSideConversationCount] = useState(5);
   const capabilities = useQuery({ queryKey: ['service-capabilities'], queryFn: portalApi.capabilities });
+  const taskActivityIdentity = useRef<{ actorID: string; serviceInstanceID: string } | null>(null);
+  useEffect(() => {
+    const currentIdentity = { actorID: user?.id ?? '', serviceInstanceID: capabilities.data?.service_instance_id ?? '' };
+    const previousIdentity = taskActivityIdentity.current;
+    if (previousIdentity && (previousIdentity.actorID !== currentIdentity.actorID ||
+      previousIdentity.serviceInstanceID !== currentIdentity.serviceInstanceID)) {
+      const belongsToPreviousIdentity = (query: { queryKey: readonly unknown[] }) =>
+        ['task-activity', 'task-activity-after', 'task-activity-content'].includes(String(query.queryKey[0])) &&
+        query.queryKey[1] === previousIdentity.actorID && query.queryKey[2] === previousIdentity.serviceInstanceID;
+      void client.cancelQueries({ predicate: belongsToPreviousIdentity });
+      client.removeQueries({ predicate: belongsToPreviousIdentity });
+    }
+    taskActivityIdentity.current = currentIdentity;
+  }, [capabilities.data?.service_instance_id, client, user?.id]);
+  const selectedTaskActivityRecord = taskDetailActivityRecord?.taskID === taskDetailTaskID &&
+    taskDetailActivityRecord.actorID === (user?.id ?? '') &&
+    taskDetailActivityRecord.serviceInstanceID === (capabilities.data?.service_instance_id ?? '')
+    ? taskDetailActivityRecord : null;
+  useEffect(() => {
+    let mounted = true;
+    queueMicrotask(() => {
+      if (!mounted) return;
+      setTaskDetailActivityRecord(null);
+      setTaskDetailStepID(null);
+    });
+    return () => { mounted = false; };
+  }, [user?.id, capabilities.data?.service_instance_id]);
   useLayoutEffect(() => {
     currentRetryIdentity.current = { actorID: user?.id, serviceInstanceID: capabilities.data?.service_instance_id };
   }, [capabilities.data?.service_instance_id, user?.id]);
@@ -3221,6 +3562,9 @@ export function Assistant() {
         return next;
       });
     }
+  };
+  const createTaskModelRecoveryRetryHandler = (task: Task) => () => {
+    void retryTaskModelRecovery(task);
   };
   const sendVariantOperation = async (entry: MessageVariantOutboxEntry): Promise<boolean> => {
     const key = entry.operation.input.idempotencyKey;
@@ -4479,6 +4823,11 @@ export function Assistant() {
       </div>;
     }
 
+    if (selectedTaskActivityRecord?.taskID === task.id) return <TaskActivityRecordDetails
+      key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id, task.id, selectedTaskActivityRecord.record.id])}
+      taskID={task.id} record={selectedTaskActivityRecord.record} actorID={user?.id ?? ''}
+      serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id} />;
+
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {
       const stepTitleText = safeTaskActivityText(conversationTitleFromText(taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
@@ -4493,6 +4842,13 @@ export function Assistant() {
         <span className="task-work-status" id={statusID}>{taskStepStatusText(step.status)}</span>
         <span className="task-work-arrow" aria-hidden="true">›</span>
       </button>;
+    };
+    const openActivityRecord = (taskID: string, record: TaskActivityRecord) => {
+      const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
+      taskDetailActivityScrollTop.current = panel?.scrollTop ?? null;
+      setTaskDetailStepID(null);
+      setTaskDetailActivityRecord({ taskID, record, actorID: user?.id ?? '',
+        serviceInstanceID: capabilities.data?.service_instance_id ?? '' });
     };
     const isRunning = taskActivityIsExecuting(task.status);
     const title = taskActivityTitle(task.objective, task.display_title);
@@ -4520,7 +4876,7 @@ export function Assistant() {
         </span>
       </header>
       {retryableModelRecovery && <button type="button" className="button button-small button-secondary task-model-recovery-retry"
-        aria-label="重试任务" disabled={retryingModelRecovery} onClick={() => void retryTaskModelRecovery(task)}>
+        aria-label="重试任务" disabled={retryingModelRecovery} onClick={createTaskModelRecoveryRetryHandler(task)}>
         <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
       </button>}
       <TaskRequirementManifestReview task={task} />
@@ -4545,7 +4901,7 @@ export function Assistant() {
         {publishedReplyVisible && review.reply_message_id && <a href={`#conversation-message-${encodeURIComponent(review.reply_message_id)}`}>查看最终回复</a>}
       </section>}
       {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
-        task.current_revision === task.desired_revision) && <p role="status">有检查未通过，详见工作记录。</p>}
+        task.current_revision === task.desired_revision) && <p role="status">有检查未通过，可查看相关工作项。</p>}
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
         <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
           <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
@@ -4555,15 +4911,12 @@ export function Assistant() {
         {hasUnverifiedArtifacts && <p role="status">有成果尚未通过完整核验，当前不提供下载。可查看相关工作项。</p>}
       </section>}
       <TaskResultSources task={task} />
-      <details className="task-detail-work" aria-label="任务工作项" open={isRunning}>
-        <summary>工作记录</summary>
-        {groups.length ? groups.map((group) => <section className="task-agent-group" key={group.id}>
-          <h4><strong>{group.title}</strong><span aria-hidden="true" /></h4>
-          {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
-          {taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderActivityStep(item.step) :
-            <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderActivityStep} />)}
-        </section>) : <p className="muted task-work-empty">暂无已记录的工作项。</p>}
-      </details>
+      <section className="task-detail-work" aria-label="任务工作项">
+        {groups.map((group) => <TaskAgentActivityScope key={`${group.id}:${user?.id ?? ''}:${capabilities.data?.service_instance_id ?? ''}`}
+          task={task} group={group} actorID={user?.id ?? ''}
+          serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+          onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />)}
+      </section>
     </section>;
   };
 
@@ -4941,7 +5294,7 @@ export function Assistant() {
                             setTaskDetailTaskID(messageTaskAttentionSource.id);
                           }}>查看任务详情</button>}
                       {canRetryModelRecovery && messageTask && <button type="button" className="button button-small button-secondary task-model-recovery-retry"
-                        aria-label="重试任务" disabled={retryingModelRecovery} onClick={() => void retryTaskModelRecovery(messageTask)}>
+                        aria-label="重试任务" disabled={retryingModelRecovery} onClick={createTaskModelRecoveryRetryHandler(messageTask)}>
                         <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
                       </button>}
                     </section>}
@@ -5213,6 +5566,7 @@ export function Assistant() {
               setComputerControlExpanded(false);
               setTaskPanelOpen(false);
               setTaskDetailStepID(null);
+              setTaskDetailActivityRecord(null);
               setTaskDetailTaskID(null);
               setTaskPanelTab('tasks');
               window.requestAnimationFrame(() => {
@@ -5228,12 +5582,20 @@ export function Assistant() {
         {taskPanelTab === 'tasks' && taskDetailTaskID && <div className="task-panel-detail task-panel-list">
           <div className="task-panel-detail-nav"><button type="button" className="button button-small button-secondary"
             onClick={() => {
-              if (taskDetailStepID) setTaskDetailStepID(null);
+              if (selectedTaskActivityRecord) {
+                const scrollTop = taskDetailActivityScrollTop.current;
+                setTaskDetailActivityRecord(null);
+                window.requestAnimationFrame(() => {
+                  const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
+                  if (panel && scrollTop !== null) panel.scrollTop = scrollTop;
+                });
+              } else if (taskDetailStepID) setTaskDetailStepID(null);
               else {
+                setTaskDetailActivityRecord(null);
                 setTaskDetailTaskID(null);
                 window.requestAnimationFrame(() => taskCardButtons.current.get(taskDetailTaskID)?.focus());
               }
-            }}>‹ {taskDetailStepID ? '返回任务详情' : '返回任务列表'}</button></div>
+            }}>‹ {selectedTaskActivityRecord || taskDetailStepID ? '返回任务详情' : '返回任务列表'}</button></div>
           {isResourceNoLongerAccessible(selectedTaskQuery?.error) ? <p className="muted" role="status">任务详情不可访问或已删除。</p>
             : selectedTaskQuery?.isError && !isTransientNetworkError(selectedTaskQuery.error) ? <FloatingError className="error-inline task-detail-load-error" role="alert">任务详情暂不可用，当前状态未确认。
               <button type="button" className="button button-small button-secondary" onClick={() => void selectedTaskQuery.refetch()}>重试</button></FloatingError>

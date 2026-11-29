@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
@@ -18,15 +19,31 @@ import (
 // Depth counts delegation hops from the root, which has depth zero.
 const DefaultMaxSubagentDepth = 2
 
+// Agent child summaries follow OpenClaw's 16,000 UTF-16 code-unit persisted
+// summary default. The byte ceiling is a transport/storage guard, not a token
+// budget; the complete child result is persisted separately.
+const (
+	AgentChildSummaryMaxUTF16Units = 16_000
+	AgentChildSummaryMaxBytes      = 64 << 10
+)
+
+func ValidAgentChildSummary(summary string) bool {
+	return utf8.ValidString(summary) && len(summary) <= AgentChildSummaryMaxBytes &&
+		len(utf16.Encode([]rune(summary))) <= AgentChildSummaryMaxUTF16Units
+}
+
 type AgentChildSession struct {
 	TaskID                        string
 	SessionID                     string
 	ParentSessionID               string
 	SpawnKey                      string
+	DisplayName                   string
 	Step                          task.Step
 	CheckpointThrough             int64
 	RootCheckpointThroughSequence int64
 	CheckpointDigest              []byte
+	ResultBytes                   int64
+	ResultSHA256                  []byte
 	AllowedTools                  []string
 	Background                    bool
 	CancelRequested               bool
@@ -53,7 +70,7 @@ type AgentChildSessionStore interface {
 	GetAgentChildSession(context.Context, AgentInstanceFence, string, string) (AgentChildSession, error)
 	ListAgentChildSessions(context.Context, AgentInstanceFence, string) ([]AgentChildSession, error)
 	RequestAgentChildSessionCancel(context.Context, AgentInstanceFence, string, string, string) (AgentChildSession, bool, error)
-	SettleAgentChildSession(context.Context, AgentInstanceFence, string, string, task.StepStatus, int64, []byte, string) (AgentChildSession, bool, error)
+	SettleAgentChildSession(context.Context, AgentInstanceFence, string, string, task.StepStatus, int64, []byte, string, bool, int64, []byte) (AgentChildSession, bool, error)
 }
 
 type AgentChildSessionCommand struct {
@@ -85,6 +102,9 @@ type AgentChildSessionSettleCommand struct {
 	CheckpointThrough int64
 	CheckpointDigest  []byte
 	Summary           string
+	SummaryTruncated  bool
+	ResultBytes       int64
+	ResultSHA256      []byte
 }
 
 type AgentChildSessionService struct {
@@ -108,7 +128,7 @@ func (s *AgentChildSessionService) Create(ctx context.Context, command AgentChil
 		!validAgentChildPlanStepSelection(command.PlanStepID, command.PlanRevision) ||
 		command.RootCheckpointThroughSequence < -1 ||
 		len(command.Arguments) == 0 || len(command.Arguments) > 64*1024 || !argumentsValid ||
-		invalidCheckpointLabel(strings.TrimSpace(command.Title), 120) || len(command.Summary) > 2048 || !utf8.ValidString(command.Summary) ||
+		invalidCheckpointLabel(strings.TrimSpace(command.Title), 120) || !ValidAgentChildSummary(command.Summary) ||
 		!validAgentChildToolNames(command.AllowedTools) {
 		return AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session fields are invalid")
 	}
@@ -220,9 +240,13 @@ func (s *AgentChildSessionService) Settle(ctx context.Context, command AgentChil
 		(command.CheckpointThrough >= 0 && len(command.CheckpointDigest) != sha256.Size) ||
 		(command.Status == task.StepSucceeded && command.CheckpointThrough < 0) ||
 		(command.Status != task.StepSucceeded && command.Status != task.StepFailed && command.Status != task.StepUnknown) ||
-		len(command.Summary) > 2048 || !utf8.ValidString(command.Summary) {
+		!ValidAgentChildSummary(command.Summary) || command.ResultBytes < 0 ||
+		command.ResultBytes > 1<<20 || (command.ResultBytes == 0) != (len(command.ResultSHA256) == 0) ||
+		(command.ResultBytes > 0 && len(command.ResultSHA256) != sha256.Size) ||
+		(command.Status == task.StepSucceeded && command.ResultBytes == 0) {
 		return AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session settlement is invalid")
 	}
 	return s.store.SettleAgentChildSession(ctx, command.Fence, command.ActorSessionID, command.SessionID,
-		command.Status, command.CheckpointThrough, command.CheckpointDigest, strings.TrimSpace(command.Summary))
+		command.Status, command.CheckpointThrough, command.CheckpointDigest, strings.TrimSpace(command.Summary),
+		command.SummaryTruncated, command.ResultBytes, command.ResultSHA256)
 }

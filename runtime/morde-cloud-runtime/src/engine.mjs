@@ -83,7 +83,9 @@ function isClarificationToolName(name) {
 }
 const MAX_DELEGATE_TITLE_BYTES = 256
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
-const MAX_CHILD_SUMMARY_BYTES = 1024 * 1024
+export const MAX_CHILD_SUMMARY_UTF16_UNITS = 16_000
+export const MAX_CHILD_SUMMARY_BYTES = 64 * 1024
+const CHILD_SUMMARY_TRUNCATED_MARKER = '\n\n[摘要已截断；完整结果可在任务详情中查看]'
 const MAX_USER_MESSAGE_BYTES = 128 * 1024
 const MAX_COMPACTION_INPUT_BYTES = 128 * 1024
 const MAX_COMPACTION_SUMMARY_BYTES = 256 * 1024
@@ -904,8 +906,28 @@ function validJobTool(tool) {
   if (tool.name === JOB_LIST_TOOL) return keys === '' && required === ''
   if (tool.name === JOB_GET_TOOL) return keys === 'job_id' && required === 'job_id' && properties.job_id.type === 'string'
   if (tool.name === JOB_CANCEL_TOOL) return keys === 'job_id' && required === 'job_id' && properties.job_id.type === 'string'
-  return keys === 'after_seq,job_id' && required === 'after_seq,job_id' &&
-    properties.job_id.type === 'string' && properties.after_seq.type === 'integer' && properties.after_seq.minimum === -1
+  return keys === 'after_offset,after_seq,job_id' && required === 'after_seq,job_id' &&
+    properties.job_id.type === 'string' && properties.after_seq.type === 'integer' && properties.after_seq.minimum === -1 &&
+    properties.after_offset.type === 'integer' && properties.after_offset.minimum === 0
+}
+
+export function validChildSummary(value) {
+  return typeof value === 'string' && value.length <= MAX_CHILD_SUMMARY_UTF16_UNITS &&
+    Buffer.byteLength(value, 'utf8') <= MAX_CHILD_SUMMARY_BYTES
+}
+
+function truncateUTF16Safe(value, maxUnits) {
+  let result = value.slice(0, maxUnits)
+  const last = result.charCodeAt(result.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) result = result.slice(0, -1)
+  return result
+}
+
+export function shortChildSummary(value) {
+  const normalized = value.trim()
+  if (normalized.length <= MAX_CHILD_SUMMARY_UTF16_UNITS) return { summary: normalized, truncated: false }
+  const prefix = truncateUTF16Safe(normalized, MAX_CHILD_SUMMARY_UTF16_UNITS - CHILD_SUMMARY_TRUNCATED_MARKER.length)
+  return { summary: `${prefix.trimEnd()}${CHILD_SUMMARY_TRUNCATED_MARKER}`, truncated: true }
 }
 
 function childIdentity(frame, parent) {
@@ -957,7 +979,7 @@ function validateChildSession(response, parentIdentity, callID, argumentsValue, 
   if (response.type !== 'child_session' || response.call_id !== callID ||
       response.parent_session_id !== parentIdentity.session_id || response.objective !== argumentsValue.objective ||
       !['running', 'succeeded', 'failed', 'unknown'].includes(response.step_status) ||
-      typeof response.summary !== 'string' || Buffer.byteLength(response.summary) > MAX_CHILD_SUMMARY_BYTES) {
+      !validChildSummary(response.summary)) {
     throw new Error('child session response is invalid')
   }
   const hasSettledOutput = Object.hasOwn(response, 'settled_output')
@@ -2533,10 +2555,11 @@ export async function runAgent(ipc, frame) {
         await agent.whenIdle()
         if (!await ctx.sessions.flush(agent.session)) throw new Error('child terminal checkpoint listener unavailable')
         const reason = durableChild.terminalFailureReason ?? durableChild.supersedeReason
+        const childSummary = shortChildSummary(reason)
         const output = await durableChild.runActivity('subagent', callID, signal, (onWaiting, onTimeout) =>
           ipc.settleChild(durableChild.identity, callID, 'failed', durableChild.through, durableChild.digest,
-            reason, signal, { onWaiting, onTimeout }))
-        return { status: 'failed', output: output ?? reason, images: [] }
+            childSummary.summary, signal, { onWaiting, onTimeout, summaryTruncated: childSummary.truncated }))
+        return { status: 'failed', output: output ?? childSummary.summary, images: [] }
       }
       if (childStart.resume === true) {
         const recovery = durableChild.recoveryHistory
@@ -2587,12 +2610,12 @@ export async function runAgent(ipc, frame) {
       }
       else if (status === 'failed' && !terminalFailureReason) summary = 'Child agent did not complete successfully.'
       else if (!summary) summary = status === 'succeeded' ? 'Child agent completed without a text summary.' : 'Child agent did not complete successfully.'
-      if (Buffer.byteLength(summary) > MAX_CHILD_SUMMARY_BYTES) throw new Error('child summary exceeds limit')
+      const childSummary = shortChildSummary(summary)
       const output = await durableChild.runActivity('subagent', callID, signal, (onWaiting, onTimeout) =>
         ipc.settleChild(durableChild.identity, callID, status, durableChild.through, durableChild.digest,
-          summary, signal, { onWaiting, onTimeout }))
-      if (job) job.summary = summary
-      return { status, output: output ?? summary, images: [] }
+          childSummary.summary, signal, { onWaiting, onTimeout, summaryTruncated: childSummary.truncated }))
+      if (job) job.summary = childSummary.summary
+      return { status, output: output ?? childSummary.summary, images: [] }
     } finally {
       if (abortChild) signal.removeEventListener('abort', abortChild)
       if (handle) {

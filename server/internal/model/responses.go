@@ -189,7 +189,7 @@ func (c *ResponsesClient) complete(ctx context.Context, request app.ModelRequest
 		if zai {
 			response, err = readZAIStream(resp.Body, onTextDelta)
 		} else {
-			response, err = readStreamingResponse(resp.Body, onTextDelta)
+			response, err = readStreamingResponse(resp.Body, onTextDelta, isOpenAIGPT6Luna(request.Endpoint))
 		}
 		if err != nil {
 			if contextErr := modelRequestContextFailure(ctx, requestCtx, idleBody); contextErr != nil {
@@ -228,7 +228,7 @@ func (c *ResponsesClient) complete(ctx context.Context, request app.ModelRequest
 		if err := json.Unmarshal(responseBody, &result); err != nil {
 			return app.ModelResponse{}, modelClientError(app.ModelErrorInvalidResponse)
 		}
-		response, err = parseResponse(result)
+		response, err = parseResponseWithReasoningSummary(result, isOpenAIGPT6Luna(request.Endpoint))
 	}
 	if err != nil {
 		return app.ModelResponse{}, modelClientError(app.ModelErrorInvalidResponse)
@@ -392,9 +392,11 @@ func encodeRequest(request app.ModelRequest, choice *toolChoice) ([]byte, error)
 		if request.ReasoningEffort != "max" || !isOpenAIGPT6Luna(request.Endpoint) {
 			return nil, errors.New("model reasoning effort is invalid")
 		}
-		payload.Reasoning = &responseReasoning{Effort: request.ReasoningEffort}
+		payload.Reasoning = &responseReasoning{Effort: request.ReasoningEffort, Summary: "auto"}
 	} else if request.DisableThinking && (isOpenAIGPT6Luna(request.Endpoint) || isDeepSeek(request.Endpoint)) {
 		payload.Reasoning = &responseReasoning{Effort: "none"}
+	} else if isOpenAIGPT6Luna(request.Endpoint) {
+		payload.Reasoning = &responseReasoning{Summary: "auto"}
 	}
 	if len(tools) == 0 {
 		payload.Tools = nil
@@ -491,6 +493,10 @@ func encodeInput(item app.ModelInput) (any, int, error) {
 }
 
 func parseResponse(result responseBodyJSON) (app.ModelResponse, error) {
+	return parseResponseWithReasoningSummary(result, false)
+}
+
+func parseResponseWithReasoningSummary(result responseBodyJSON, captureReasoningSummary bool) (app.ModelResponse, error) {
 	if result.Status == "failed" {
 		return app.ModelResponse{}, errors.New("model provider returned a failed response")
 	}
@@ -503,6 +509,19 @@ func parseResponse(result responseBodyJSON) (app.ModelResponse, error) {
 	}
 	for _, item := range result.Output {
 		switch item.Type {
+		case "reasoning":
+			if !captureReasoningSummary {
+				continue
+			}
+			for _, summary := range item.Summary {
+				if summary.Type != "summary_text" || summary.Text == "" {
+					continue
+				}
+				if response.ReasoningSummary != "" {
+					response.ReasoningSummary += "\n"
+				}
+				response.ReasoningSummary += summary.Text
+			}
 		case "message":
 			for _, content := range item.Content {
 				switch content.Type {
@@ -676,7 +695,7 @@ type responseStreamEvent struct {
 	Response json.RawMessage `json:"response"`
 }
 
-func readStreamingResponse(body io.Reader, onTextDelta func(string) error) (app.ModelResponse, error) {
+func readStreamingResponse(body io.Reader, onTextDelta func(string) error, captureReasoningSummary bool) (app.ModelResponse, error) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 32*1024), maxStreamLine)
 	var total int64
@@ -712,7 +731,7 @@ func readStreamingResponse(body io.Reader, onTextDelta func(string) error) (app.
 				(event.Type == "response.incomplete" && responseBody.Status != "incomplete") {
 				return errors.New("model provider stream terminal status is invalid")
 			}
-			response, err := parseResponse(responseBody)
+			response, err := parseResponseWithReasoningSummary(responseBody, captureReasoningSummary)
 			if err != nil {
 				return errors.New("model provider returned an invalid terminal response")
 			}
@@ -1357,7 +1376,8 @@ type responseTextFormat struct {
 }
 
 type responseReasoning struct {
-	Effort string `json:"effort"`
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
 }
 
 func isOpenAIGPT6Luna(endpoint app.ModelEndpoint) bool {
@@ -1424,7 +1444,13 @@ type responseOutputItem struct {
 	CallID    string            `json:"call_id"`
 	Name      string            `json:"name"`
 	Arguments string            `json:"arguments"`
+	Summary   []responseSummary `json:"summary"`
 	Content   []responseContent `json:"content"`
+}
+
+type responseSummary struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
 }
 
 type responseContent struct {

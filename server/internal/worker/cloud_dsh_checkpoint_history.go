@@ -830,38 +830,97 @@ func cloudDSHParsePerformanceMeasurement(call *cloudDSHToolCall) (cloudDSHMeasur
 		measurement.Value != nil && measurement.Environment != "" && strings.TrimSpace(measurement.Environment) == measurement.Environment
 }
 
-func (h *cloudDSHCheckpointHistory) outputAfter(after int64, maxBytes int) (string, int64, error) {
-	if after < -1 || after >= h.nextSeq || maxBytes < 1 {
-		return "", after, errors.New("dsh output cursor is invalid")
+func (h *cloudDSHCheckpointHistory) completeAssistantOutput() (string, error) {
+	if h == nil {
+		return "", errors.New("dsh output history is unavailable")
 	}
 	var output strings.Builder
-	cursor := after
-	overflow := false
+	var previousSequence int64 = -1
 	for _, item := range h.assistantOutputs {
-		if item.sequence <= after {
-			continue
+		if item.sequence <= previousSequence || item.sequence < 0 || !utf8.ValidString(item.text) {
+			return "", errors.New("dsh assistant output history is invalid")
 		}
 		separator := 0
 		if output.Len() > 0 {
 			separator = 1
 		}
-		if output.Len()+separator+len(item.text) > maxBytes {
-			if output.Len() == 0 && len(item.text) > maxBytes {
-				return "", after, errors.New("dsh output message exceeds the cursor page limit")
-			}
-			overflow = true
-			break
+		if output.Len()+separator+len(item.text) > 1<<20 {
+			return "", errors.New("dsh committed child result exceeds its limit")
 		}
 		if separator != 0 {
 			output.WriteByte('\n')
 		}
 		output.WriteString(item.text)
-		cursor = item.sequence
+		previousSequence = item.sequence
+	}
+	return output.String(), nil
+}
+
+func cloudDSHUTF8PrefixBytes(value string, maxBytes int) int {
+	end := min(len(value), maxBytes)
+	for end > 0 && end < len(value) && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return end
+}
+
+func (h *cloudDSHCheckpointHistory) outputAfter(after int64, offset, maxBytes int) (string, int64, int, error) {
+	if h == nil || after < -1 || after >= h.nextSeq || offset < 0 || maxBytes < 1 {
+		return "", after, 0, errors.New("dsh output cursor is invalid")
+	}
+	firstOutput := -1
+	for index, item := range h.assistantOutputs {
+		if item.sequence > after {
+			firstOutput = index
+			break
+		}
+	}
+	if offset > 0 && (firstOutput < 0 || offset >= len(h.assistantOutputs[firstOutput].text) ||
+		!utf8.RuneStart(h.assistantOutputs[firstOutput].text[offset])) {
+		return "", after, 0, errors.New("dsh output byte offset is invalid")
+	}
+	var output strings.Builder
+	cursor := after
+	nextOffset := offset
+	overflow := false
+	firstPageItem := true
+	for _, item := range h.assistantOutputs {
+		if item.sequence <= after {
+			continue
+		}
+		itemOffset := 0
+		isFirstPageItem := firstPageItem
+		if isFirstPageItem {
+			itemOffset = offset
+			firstPageItem = false
+		}
+		previousOutputConsumed := firstOutput > 0 && h.assistantOutputs[firstOutput-1].sequence <= after
+		separator := output.Len() > 0 || isFirstPageItem && itemOffset == 0 && previousOutputConsumed
+		if separator {
+			if output.Len() == maxBytes {
+				overflow = true
+				break
+			}
+			output.WriteByte('\n')
+		}
+		remaining := item.text[itemOffset:]
+		consumed := cloudDSHUTF8PrefixBytes(remaining, maxBytes-output.Len())
+		if consumed == 0 && len(remaining) > 0 {
+			return "", after, 0, errors.New("dsh output page limit is smaller than one UTF-8 character")
+		}
+		output.WriteString(remaining[:consumed])
+		if consumed < len(remaining) {
+			nextOffset = itemOffset + consumed
+			overflow = true
+			break
+		}
+		cursor, nextOffset = item.sequence, 0
 	}
 	if !overflow {
 		cursor = h.nextSeq - 1
+		nextOffset = 0
 	}
-	return output.String(), cursor, nil
+	return output.String(), cursor, nextOffset, nil
 }
 
 func (h *cloudDSHCheckpointHistory) appendToolCall(sequence int64, data json.RawMessage) error {

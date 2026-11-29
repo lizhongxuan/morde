@@ -2912,11 +2912,11 @@ func TestCloudDSHChildSuccessRequiresReconciledHistory(t *testing.T) {
 	history.result, history.resultTurn, history.completedTurn, history.lastTurnCompleted = "Finished", 1, 1, true
 	call := &cloudDSHToolCall{callSeen: true, resultSeen: true, historical: true}
 	history.calls["call_1"] = call
-	if validCloudDSHChildSuccess(history, 7, "Finished") {
+	if validCloudDSHChildSuccess(history, 7, "Finished", false) {
 		t.Fatal("child success bypassed reconciliation of a historical tool result")
 	}
 	call.reconciled = true
-	if !validCloudDSHChildSuccess(history, 7, "Finished") {
+	if !validCloudDSHChildSuccess(history, 7, "Finished", false) {
 		t.Fatal("fully reconciled child history was rejected")
 	}
 }
@@ -3257,7 +3257,7 @@ func TestCloudDSHExecutorKeepsTextWhenModelAlsoCallsTool(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	visible, _, err := history.outputAfter(-1, cloudDSHMaxText)
+	visible, _, _, err := history.outputAfter(-1, 0, cloudDSHMaxText)
 	if err != nil || !strings.Contains(visible, "I will read the file.") || strings.Contains(visible, "private model reasoning") {
 		t.Fatalf("private reasoning reached the visible task output: %q, %v", visible, err)
 	}

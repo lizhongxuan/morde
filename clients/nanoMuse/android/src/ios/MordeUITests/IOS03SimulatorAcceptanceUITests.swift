@@ -2470,11 +2470,35 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(subagentGroup.descendants(matching: .any)["morde.taskDynamics.workItem.s7654322"].exists,
                       "The waiting tool step should remain grouped under SUBAGENT 01.")
 
+        let mainActivity = mainGroup.descendants(matching: .any)["morde.task.activityItem.r7654321"]
+        XCTAssertTrue(mainActivity.waitForExistence(timeout: 15),
+                      "The latest activity record should appear in the existing MAIN group.")
+        let subagentSummary = subagentGroup.descendants(matching: .any)["morde.task.activityItem.r7654324"]
+        XCTAssertTrue(subagentSummary.waitForExistence(timeout: 15))
+        XCTAssertFalse(subagentGroup.descendants(matching: .any)["morde.task.activityItem.r7654322"].exists,
+                       "A tool activity with the same stable step ID should not duplicate the existing tool work item.")
+        XCTAssertTrue(app.descendants(matching: .any)["morde.task.agentGroup.unassigned"].waitForExistence(timeout: 15),
+                      "An unknown state with no agent attribution stays in the unassigned group.")
+
         XCTAssertFalse(app.staticTexts["morde.task.approval.object"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "审批")).firstMatch.exists,
                         "A tool waiting state must not create an approval card or label.")
+
+        mainActivity.tap()
+        let activityContent = app.descendants(matching: .any)["morde.task.activityDetail.content"]
+        XCTAssertTrue(activityContent.waitForExistence(timeout: 15))
+        XCTAssertTrue(activityContent.label.contains("Synthetic detail page one."))
+        let more = app.buttons["morde.task.activityDetail.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
+        XCTAssertTrue(activityContent.waitForExistence(timeout: 10))
+        XCTAssertTrue(activityContent.label.contains("Synthetic detail page two."),
+                      "The native activity detail should append its cursor page.")
+        app.buttons["morde.task.activityDetail.back"].tap()
+        XCTAssertTrue(mainActivity.waitForExistence(timeout: 10),
+                      "Returning from activity detail should restore the existing task timeline position.")
     }
 
     func testMordeTaskTerminalDetailsKeepStatusStepsAndApprovedActions() {

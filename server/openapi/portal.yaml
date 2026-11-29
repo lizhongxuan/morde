@@ -13309,7 +13309,7 @@ components:
         updated_at: { type: string, format: date-time }
     TaskStep:
       type: object
-      required: [id, sequence, attempt, kind, status, title, summary, retryable, created_at]
+      required: [id, sequence, attempt, kind, status, title, summary, summary_truncated, retryable, created_at]
       properties:
         id: { $ref: '#/components/schemas/StepId' }
         sequence: { type: integer, minimum: 1 }
@@ -13319,6 +13319,7 @@ components:
         status: { $ref: '#/components/schemas/TaskStepStatus' }
         title: { type: string }
         summary: { type: string }
+        summary_truncated: { type: boolean, description: The summary is a UTF-8 safe prefix of a longer persisted result. }
         failure_reason: { type: [string, 'null'], enum: [not_dispatched, tool_failed_after_dispatch, tool_execution_failed, side_effect_unknown, authorization_changed, resource_changed, connector_rate_limited, null] }
         retryable: { type: boolean, description: True only when persisted evidence confirms this exact failed operation is safe to retry and any connector retry-after window has elapsed. }
         retry_after_at: { type: string, format: date-time, description: Earliest user-triggered retry time derived from a verified connector rate-limit result. }
@@ -13465,9 +13466,10 @@ components:
         replayed: { type: boolean }
     TaskAgentExecution:
       type: object
-      required: [id, parent_id, step_id, task_revision, role, status, observed_at]
+      required: [id, display_name, parent_id, step_id, task_revision, role, status, observed_at]
       properties:
         id: { type: string, minLength: 1, maxLength: 128, description: Opaque DSH Agent session identifier. }
+        display_name: { type: string, enum: [MAIN, 'SUBAGENT 01', 'SUBAGENT 02', 'SUBAGENT 03', 'SUBAGENT 04', 'SUBAGENT 05', 'SUBAGENT 06', 'SUBAGENT 07', 'SUBAGENT 08', 'SUBAGENT 09', 'SUBAGENT 10', 'SUBAGENT 11', 'SUBAGENT 12', 'SUBAGENT 13', 'SUBAGENT 14', 'SUBAGENT 15', 'SUBAGENT 16'], description: Stable server-assigned display name. }
         parent_id: { type: [string, 'null'], maxLength: 128 }
         step_id: { oneOf: [{ $ref: '#/components/schemas/StepId' }, { type: 'null' }] }
         task_revision: { type: integer, format: int64, minimum: 0 }

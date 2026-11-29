@@ -192866,20 +192866,6 @@
         "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "歸屬尚未確認" } }
       }
     },
-    "Agent work process" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : { "stringUnit" : { "state" : "translated", "value" : "Arbeitsprozess des Agenten" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Agent work process" } },
-        "es" : { "stringUnit" : { "state" : "translated", "value" : "Proceso de trabajo del agente" } },
-        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Processus de travail de l’agent" } },
-        "ja" : { "stringUnit" : { "state" : "translated", "value" : "Agentの作業プロセス" } },
-        "ko" : { "stringUnit" : { "state" : "translated", "value" : "Agent 작업 과정" } },
-        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Рабочий процесс агента" } },
-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Agent 工作过程" } },
-        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "Agent 工作流程" } }
-      }
-    },
     "Details are truncated" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -193523,6 +193509,90 @@
             "value": "你已拒絕此操作；目前任務狀態：%@，最終結果尚未確認。"
           }
         }
+      }
+    },
+    "Recorded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Aufgezeichnet" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Recorded" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Registrado" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Enregistré" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "記録済み" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "기록됨" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Записано" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已记录" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已記錄" } }
+      }
+    },
+    "Delegated" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Übertragen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Delegated" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Delegado" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Délégué" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "委譲済み" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "위임됨" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Передано" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已委派" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "已委派" } }
+      }
+    },
+    "Order across sources is unconfirmed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Die Reihenfolge zwischen Quellen ist nicht bestätigt" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Order across sources is unconfirmed" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "El orden entre fuentes no está confirmado" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "L’ordre entre les sources n’est pas confirmé" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "ソース間の順序は未確認です" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "소스 간 순서는 확인되지 않았습니다" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Порядок между источниками не подтверждён" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "不同来源之间的顺序尚未确认" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "不同來源之間的順序尚未確認" } }
+      }
+    },
+    "Source: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Quelle: %@" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Source: %@" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Fuente: %@" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Source : %@" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "出典：%@" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "출처: %@" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Источник: %@" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "来源：%@" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "來源：%@" } }
+      }
+    },
+    "Task version %lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Aufgabenversion %lld" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Task version %lld" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Versión de tarea %lld" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Version de la tâche %lld" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "タスクのバージョン %lld" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "작업 버전 %lld" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Версия задачи %lld" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "任务版本 %lld" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "任務版本 %lld" } }
+      }
+    },
+    "This record exceeds the 1 MiB display limit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Dieser Datensatz überschreitet die Anzeigebegrenzung von 1 MiB" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "This record exceeds the 1 MiB display limit" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Este registro supera el límite de visualización de 1 MiB" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet enregistrement dépasse la limite d’affichage de 1 Mio" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "この記録は表示上限の 1 MiB を超えています" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "이 기록이 1MiB 표시 한도를 초과합니다" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Эта запись превышает лимит отображения 1 МиБ" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "此记录超过 1 MiB 显示上限" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "此記錄超過 1 MiB 顯示上限" } }
       }
     }
   },

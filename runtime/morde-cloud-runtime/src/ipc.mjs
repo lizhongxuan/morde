@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { LlmError, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import {
   coordinatorCompactionModelCallID, coordinatorModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
-  MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, validDelegateSelection, validLateChildTools, validMessageDelivery,
+  MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
 } from './engine.mjs'
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024
@@ -189,7 +189,7 @@ function validAbandonedChildSession(frame, callID, pending) {
     (frame.checkpoint_through_seq === -1 ? frame.checkpoint_sha256 === '' :
       typeof frame.checkpoint_sha256 === 'string' && /^[a-f0-9]{64}$/.test(frame.checkpoint_sha256)) &&
     ['running', 'succeeded', 'failed', 'unknown'].includes(frame.step_status) &&
-    typeof frame.summary === 'string' && Buffer.byteLength(frame.summary) <= MAX_TOOL_OUTPUT_BYTES &&
+    validChildSummary(frame.summary) &&
     (!hasSettledOutput || pending.runInBackground !== true &&
       ['succeeded', 'failed'].includes(frame.step_status) && typeof frame.settled_output === 'string' &&
       Buffer.byteLength(frame.settled_output) <= MAX_TOOL_OUTPUT_BYTES)
@@ -200,7 +200,7 @@ function validAbandonedChildSettleAck(frame, callID, pending) {
   const hasOutput = Object.hasOwn(frame, 'output')
   return exactKeys(frame, hasOutput ? [...keys, 'output'] : keys) && frame.call_id === callID && frame.ok === true &&
     ['succeeded', 'failed'].includes(frame.status) && frame.status === pending.status &&
-    typeof frame.summary === 'string' && Buffer.byteLength(frame.summary) <= 2048 &&
+    validChildSummary(frame.summary) &&
     (!hasOutput || typeof frame.output === 'string' && Buffer.byteLength(frame.output) <= MAX_TOOL_OUTPUT_BYTES) &&
     matchesIdentity(frame, pending.identity)
 }
@@ -910,13 +910,14 @@ export class WorkerIPC {
     }
   }
 
-  async settleChild(identity, callID, status, through, digest, summary, signal, { onWaiting, onTimeout } = {}) {
+  async settleChild(identity, callID, status, through, digest, summary, signal,
+    { onWaiting, onTimeout, summaryTruncated = false } = {}) {
     if (this.cancelled) throw abortError()
     const key = childPendingKey('child_settle_ack', identity?.session_id, callID)
     if (typeof callID !== 'string' || !callID || Buffer.byteLength(callID) > 256 ||
         !['succeeded', 'failed'].includes(status) || !Number.isSafeInteger(through) || through < -1 ||
         (through === -1 ? digest !== '' : typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) ||
-        typeof summary !== 'string' || Buffer.byteLength(summary) > MAX_TOOL_OUTPUT_BYTES || this.childPending.has(key)) {
+        !validChildSummary(summary) || typeof summaryTruncated !== 'boolean' || this.childPending.has(key)) {
       throw new Error('invalid child settlement')
     }
     signal?.throwIfAborted()
@@ -926,7 +927,7 @@ export class WorkerIPC {
     const timer = setTimeout(() => {
       this.abandonPending(this.childPending, key, pending)
       const summaryDigest = sha256(trimGoSpace(summary))
-      notifyIPCTimeout(onTimeout, 'child_settle', sha256(`child_settle\n${status}\n${through}\n${digest}\n${summaryDigest}`))
+      notifyIPCTimeout(onTimeout, 'child_settle', sha256(`child_settle\n${status}\n${through}\n${digest}\n${summaryDigest}\n${summaryTruncated}`))
       result.reject(new Error('child settlement response timed out'))
     }, CHILD_RESULT_TIMEOUT_MS)
     const abort = () => {
@@ -940,7 +941,7 @@ export class WorkerIPC {
     try {
       await this.send({
         type: 'child_settle', ...identity, call_id: callID, status,
-        through_seq: through, sha256: digest, summary,
+        through_seq: through, sha256: digest, summary, summary_truncated: summaryTruncated,
       })
       if (this.childPending.get(key) === pending) notifyIPCWaiting(onWaiting)
       return await result.promise

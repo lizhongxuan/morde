@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -526,6 +527,17 @@ func validTaskAgentID(value string) bool {
 	return validTaskText(value, 128) && !strings.ContainsRune(value, '\x00')
 }
 
+func validTaskDisplayName(value string) bool {
+	if value == "MAIN" {
+		return true
+	}
+	if !strings.HasPrefix(value, "SUBAGENT ") || len(value) != len("SUBAGENT 00") {
+		return false
+	}
+	order, err := strconv.Atoi(value[len("SUBAGENT "):])
+	return err == nil && order >= 1 && order <= 16 && value == fmt.Sprintf("SUBAGENT %02d", order)
+}
+
 func validTaskActionExpectedStatus(action task.Action, status task.Status) bool {
 	switch action {
 	case task.ActionPause:
@@ -566,27 +578,29 @@ type taskCostSummaryResponse struct {
 }
 
 type taskStepResponse struct {
-	ID            string          `json:"id"`
-	Sequence      int64           `json:"sequence"`
-	Attempt       int64           `json:"attempt"`
-	RetryOfStepID *string         `json:"retry_of_step_id,omitempty"`
-	Kind          string          `json:"kind"`
-	Status        task.StepStatus `json:"status"`
-	Title         string          `json:"title"`
-	Summary       string          `json:"summary"`
-	FailureReason *string         `json:"failure_reason,omitempty"`
-	Retryable     bool            `json:"retryable"`
-	RetryAfterAt  *time.Time      `json:"retry_after_at,omitempty"`
-	AgentID       *string         `json:"agent_id,omitempty"`
-	TaskRevision  *int64          `json:"task_revision,omitempty"`
-	ToolName      *string         `json:"tool_name,omitempty"`
-	Phase         *string         `json:"phase,omitempty"`
-	DetailState   string          `json:"detail_state"`
-	CreatedAt     time.Time       `json:"created_at"`
+	ID               string          `json:"id"`
+	Sequence         int64           `json:"sequence"`
+	Attempt          int64           `json:"attempt"`
+	RetryOfStepID    *string         `json:"retry_of_step_id,omitempty"`
+	Kind             string          `json:"kind"`
+	Status           task.StepStatus `json:"status"`
+	Title            string          `json:"title"`
+	Summary          string          `json:"summary"`
+	SummaryTruncated bool            `json:"summary_truncated"`
+	FailureReason    *string         `json:"failure_reason,omitempty"`
+	Retryable        bool            `json:"retryable"`
+	RetryAfterAt     *time.Time      `json:"retry_after_at,omitempty"`
+	AgentID          *string         `json:"agent_id,omitempty"`
+	TaskRevision     *int64          `json:"task_revision,omitempty"`
+	ToolName         *string         `json:"tool_name,omitempty"`
+	Phase            *string         `json:"phase,omitempty"`
+	DetailState      string          `json:"detail_state"`
+	CreatedAt        time.Time       `json:"created_at"`
 }
 
 type taskAgentResponse struct {
 	ID            string     `json:"id"`
+	DisplayName   string     `json:"display_name"`
 	ParentID      *string    `json:"parent_id"`
 	StepID        *string    `json:"step_id"`
 	TaskRevision  int64      `json:"task_revision"`
@@ -1993,7 +2007,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			ID: step.ID, Sequence: step.Sequence, Attempt: attempt, RetryOfStepID: optionalTaskText(step.RetryOfStepID),
 			Kind: step.Kind, Status: step.Status, Title: step.Title, FailureReason: optionalTaskText(step.FailureReason), Retryable: retryable,
 			RetryAfterAt: step.RetryAfterAt,
-			Summary:      step.Summary, CreatedAt: step.CreatedAt, AgentID: optionalTaskText(step.AgentSessionID), TaskRevision: step.TaskRevision,
+			Summary:      step.Summary, SummaryTruncated: step.SummaryTruncated, CreatedAt: step.CreatedAt, AgentID: optionalTaskText(step.AgentSessionID), TaskRevision: step.TaskRevision,
 			ToolName: optionalTaskText(step.ToolName), Phase: optionalTaskText(step.Phase), DetailState: detailState,
 		})
 	}
@@ -2014,7 +2028,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 				activityPhase, activityState = stringPointer(agent.ActivityPhase), stringPointer(agent.ActivityState)
 			}
 		}
-		if !validTaskAgentID(agent.ID) || (agent.ParentID != "" && !validTaskAgentID(agent.ParentID)) ||
+		if !validTaskAgentID(agent.ID) || !validTaskDisplayName(agent.DisplayName) || (agent.ParentID != "" && !validTaskAgentID(agent.ParentID)) ||
 			(agent.StepID != "" && !domain.ValidStepID(agent.StepID)) || agent.TaskRevision < 0 ||
 			(agent.Role != "main" && agent.Role != "subagent") ||
 			(agent.Status != "running" && agent.Status != "idle" && agent.Status != "unknown") ||
@@ -2022,7 +2036,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			(agent.Role == "subagent" && (agent.ParentID == "" || agent.StepID == "")) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 		}
-		response.Agents = append(response.Agents, taskAgentResponse{ID: agent.ID, ParentID: optionalTaskText(agent.ParentID),
+		response.Agents = append(response.Agents, taskAgentResponse{ID: agent.ID, DisplayName: agent.DisplayName, ParentID: optionalTaskText(agent.ParentID),
 			StepID: optionalTaskText(agent.StepID), TaskRevision: agent.TaskRevision, Role: agent.Role, Status: agent.Status, ObservedAt: agent.ObservedAt,
 			ActivityPhase: activityPhase, ActivityState: activityState})
 	}

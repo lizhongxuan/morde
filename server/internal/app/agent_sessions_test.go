@@ -10,19 +10,22 @@ import (
 )
 
 type agentChildSessionStoreStub struct {
-	request       AgentChildSessionCreate
-	settleStatus  task.StepStatus
-	settleText    string
-	settleThrough int64
-	settleDigest  []byte
-	listActor     string
-	cancelActor   string
-	cancelKey     string
-	cancelCalls   int
-	listCalls     int
-	calls         int
-	getCalls      int
-	settleCalls   int
+	request            AgentChildSessionCreate
+	settleStatus       task.StepStatus
+	settleText         string
+	settleThrough      int64
+	settleDigest       []byte
+	settleTruncated    bool
+	settleResultBytes  int64
+	settleResultSHA256 []byte
+	listActor          string
+	cancelActor        string
+	cancelKey          string
+	cancelCalls        int
+	listCalls          int
+	calls              int
+	getCalls           int
+	settleCalls        int
 }
 
 func (s *agentChildSessionStoreStub) CreateAgentChildSession(_ context.Context, request AgentChildSessionCreate) (AgentChildSession, bool, error) {
@@ -56,13 +59,15 @@ func (s *agentChildSessionStoreStub) RequestAgentChildSessionCancel(_ context.Co
 }
 
 func (s *agentChildSessionStoreStub) SettleAgentChildSession(_ context.Context, fence AgentInstanceFence, actorSessionID, sessionID string,
-	status task.StepStatus, through int64, digest []byte, summary string) (AgentChildSession, bool, error) {
+	status task.StepStatus, through int64, digest []byte, summary string, truncated bool, resultBytes int64, resultSHA256 []byte) (AgentChildSession, bool, error) {
 	s.settleCalls++
 	s.settleStatus, s.settleText = status, summary
 	s.settleThrough, s.settleDigest = through, append([]byte(nil), digest...)
+	s.settleTruncated, s.settleResultBytes, s.settleResultSHA256 = truncated, resultBytes, append([]byte(nil), resultSHA256...)
 	return AgentChildSession{TaskID: fence.TaskID, SessionID: sessionID, SpawnKey: "call_1",
 		ParentSessionID: actorSessionID, CheckpointThrough: through, CheckpointDigest: append([]byte(nil), digest...),
-		Step: task.Step{ID: "step_1", TaskID: fence.TaskID, Status: status, Summary: summary}}, false, nil
+		ResultBytes: resultBytes, ResultSHA256: append([]byte(nil), resultSHA256...),
+		Step: task.Step{ID: "step_1", TaskID: fence.TaskID, Status: status, Summary: summary, SummaryTruncated: truncated}}, false, nil
 }
 
 func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T) {
@@ -93,13 +98,16 @@ func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T
 		t.Fatalf("get child session = %#v calls=%d err=%v", child, store.getCalls, err)
 	}
 	digest = sha256.Sum256([]byte("checkpoint"))
+	resultDigest := sha256.Sum256([]byte("complete result"))
 	settled, replayed, err := service.Settle(context.Background(), AgentChildSessionSettleCommand{
 		Fence: command.Fence, ActorSessionID: command.Fence.AgentSessionID, SessionID: "child_1",
 		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: digest[:], Summary: " done ",
+		ResultBytes: int64(len("complete result")), ResultSHA256: resultDigest[:],
 	})
 	if err != nil || replayed || settled.Step.Status != task.StepSucceeded || settled.Step.Summary != "done" ||
 		store.settleCalls != 1 || store.settleStatus != task.StepSucceeded || store.settleText != "done" ||
-		store.settleThrough != 0 || !bytes.Equal(store.settleDigest, digest[:]) {
+		store.settleThrough != 0 || !bytes.Equal(store.settleDigest, digest[:]) || store.settleResultBytes != int64(len("complete result")) ||
+		!bytes.Equal(store.settleResultSHA256, resultDigest[:]) {
 		t.Fatalf("settle child session = %#v replayed=%t calls=%d err=%v", settled, replayed, store.settleCalls, err)
 	}
 	if _, _, err := service.Settle(context.Background(), AgentChildSessionSettleCommand{

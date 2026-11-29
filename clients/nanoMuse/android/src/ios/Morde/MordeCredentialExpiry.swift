@@ -650,6 +650,36 @@ enum MordeTaskResponsePolicy {
         return "/api/tasks/\(taskID)/steps/\(stepID)"
     }
 
+    static func taskActivityPath(taskID: String, agentID: String?, unassigned: Bool,
+                                 cursor: String? = nil, afterCursor: String? = nil) -> String? {
+        guard hasValidTaskID(taskID), (agentID != nil) != unassigned,
+              agentID.map(MordeTaskActivityPolicy.hasValidAgentID) ?? true,
+              cursor.map({ $0.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && !$0.isEmpty }) ?? true,
+              afterCursor.map({ $0.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && !$0.isEmpty }) ?? true,
+              cursor == nil || afterCursor == nil else { return nil }
+        var components = URLComponents()
+        components.path = "/api/tasks/\(taskID)/activity"
+        if let agentID {
+            components.queryItems = [URLQueryItem(name: "agent_id", value: agentID)]
+        } else {
+            components.queryItems = [URLQueryItem(name: "scope", value: "unassigned")]
+        }
+        if let cursor { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
+        if let afterCursor { components.queryItems?.append(URLQueryItem(name: "after_cursor", value: afterCursor)) }
+        return components.string
+    }
+
+    static func taskActivityDetailPath(taskID: String, recordID: String, cursor: String? = nil) -> String? {
+        guard hasValidTaskID(taskID), MordeTaskActivityPolicy.hasValidRecordID(recordID),
+              cursor.map({ $0.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && !$0.isEmpty }) ?? true else {
+            return nil
+        }
+        var components = URLComponents()
+        components.path = "/api/tasks/\(taskID)/activity/\(recordID)"
+        if let cursor { components.queryItems = [URLQueryItem(name: "cursor", value: cursor)] }
+        return components.string
+    }
+
     static func stepRetryPath(taskID: String, stepID: String) -> String? {
         guard hasValidTaskID(taskID), hasValidStepID(stepID) else { return nil }
         return "/api/tasks/\(taskID)/steps/\(stepID)/retries"
@@ -1483,6 +1513,7 @@ struct MordeTaskAgentExecution: Decodable, Equatable, Identifiable, Sendable {
     let id: String
     let parent_id: String?
     let step_id: String?
+    let display_name: String?
     let task_revision: Int64
     let role: String
     let status: String
@@ -1545,6 +1576,7 @@ struct MordeTaskAgentActivityStep: Equatable, Sendable {
     let id: String
     let sequence: Int64
     let agentID: String?
+    let kind: String?
 }
 
 struct MordeTaskAgentActivityGroup: Equatable, Identifiable, Sendable {
@@ -1556,19 +1588,173 @@ struct MordeTaskAgentActivityGroup: Equatable, Identifiable, Sendable {
     let taskRevision: Int64?
     let depth: Int
     let stepIDs: [String]
+    let activityIDs: [String]
+}
+
+struct MordeTaskActivityWatermark: Decodable, Equatable, Sendable {
+    let source: String
+    let sequence: Int64
+
+    var isValid: Bool {
+        !source.isEmpty && source.utf8.count <= 64 && !source.contains(where: \.isNewline) && sequence >= 0
+    }
+}
+
+struct MordeTaskActivityItem: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let agent_id: String?
+    let display_name: String?
+    let task_version: Int64?
+    let type: String
+    let title: String
+    let preview: String?
+    let status: String
+    let content_state: String
+    let created_at: String?
+    let step_id: String?
+    let call_id: String?
+    let event_sequence: Int64?
+    let event_index: Int64?
+
+    var isValid: Bool {
+        MordeTaskActivityPolicy.hasValidRecordID(id) &&
+            (agent_id.map(MordeTaskActivityPolicy.hasValidAgentID) ?? true) &&
+            (display_name.map(MordeTaskActivityPolicy.isValidDisplayName) ?? true) &&
+            (task_version.map { $0 >= 0 } ?? true) &&
+            !type.isEmpty && type.utf8.count <= 64 && !type.contains(where: \.isNewline) &&
+            !title.isEmpty && title.utf8.count <= 1_024 && !title.contains("\0") &&
+            (preview.map { $0.utf8.count <= MordeTaskActivityPolicy.maximumPreviewBytes && !$0.contains("\0") } ?? true) &&
+            !status.isEmpty && status.utf8.count <= 64 && !status.contains(where: \.isNewline) &&
+            !content_state.isEmpty && content_state.utf8.count <= 64 && !content_state.contains(where: \.isNewline) &&
+            (created_at.map { $0.utf8.count <= 64 && !$0.contains("\0") } ?? true) &&
+            (step_id.map(MordeTaskResponsePolicy.hasValidStepID) ?? true) &&
+            (call_id.map(MordeTaskActivityPolicy.hasValidOpaqueID) ?? true) &&
+            (event_sequence.map { $0 >= 0 } ?? true) && (event_index.map { $0 >= 0 } ?? true)
+    }
+}
+
+struct MordeTaskActivityPage: Decodable, Equatable, Sendable {
+    let task_id: String
+    let agent_id: String?
+    let scope: String
+    let items: [MordeTaskActivityItem]
+    let watermarks: [MordeTaskActivityWatermark]
+    let next_cursor: String?
+    let watermark_cursor: String?
+    let next_after_cursor: String?
+    let has_more_after: Bool
+
+    func isValid(taskID: String, agentID: String?, unassigned: Bool,
+                 requestCursor: String?, requestAfterCursor: String?) -> Bool {
+        let expectedScope = unassigned ? "unassigned" : "agent"
+        let expectedAgentID = unassigned ? nil : agentID
+        return task_id == taskID && scope == expectedScope && agent_id == expectedAgentID &&
+            items.count <= MordeTaskActivityPolicy.maximumPageItems &&
+            Set(items.map(\.id)).count == items.count && items.allSatisfy { item in
+                item.isValid && item.agent_id == expectedAgentID
+            } && watermarks.count <= MordeTaskActivityPolicy.maximumWatermarks &&
+            watermarks.allSatisfy(\.isValid) &&
+            cursorIsValid(next_cursor, differsFrom: requestCursor) &&
+            cursorIsValid(watermark_cursor, differsFrom: nil) &&
+            cursorIsValid(next_after_cursor, differsFrom: requestAfterCursor) &&
+            (!has_more_after || next_after_cursor != nil)
+    }
+
+    private func cursorIsValid(_ value: String?, differsFrom previous: String?) -> Bool {
+        guard let value else { return true }
+        return !value.isEmpty && value.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && value != previous
+    }
+}
+
+struct MordeTaskActivityContentPage: Decodable, Equatable, Sendable {
+    let id: String
+    let source: String
+    let completeness: String
+    let content: String?
+    let next_cursor: String?
+
+    func isValid(recordID: String, requestCursor: String?) -> Bool {
+        MordeTaskActivityPolicy.hasValidRecordID(id) && id == recordID &&
+            !source.isEmpty && source.utf8.count <= 64 && !source.contains(where: \.isNewline) &&
+            !completeness.isEmpty && completeness.utf8.count <= 64 && !completeness.contains(where: \.isNewline) &&
+            (content.map { $0.utf8.count <= MordeTaskActivityPolicy.maximumContentPageBytes && !$0.contains("\0") } ?? true) &&
+            (next_cursor.map {
+                !$0.isEmpty && $0.utf8.count <= MordeTaskActivityPolicy.maximumCursorBytes && $0 != requestCursor
+            } ?? true)
+    }
+}
+
+enum MordeTaskActivityPolicy {
+    static let maximumPageItems = 100
+    static let maximumWatermarks = 32
+    static let maximumCursorBytes = 2_048
+    static let maximumPreviewBytes = 4_096
+    static let maximumContentPageBytes = 32 * 1_024
+    static let maximumRecordBytes = 1_048_576
+
+    static func shouldPoll(status: String) -> Bool {
+        ["queued", "running", "pausing", "cancelling"].contains(status)
+    }
+
+    static func hasValidAgentID(_ value: String) -> Bool { hasValidOpaqueID(value) }
+    static func hasValidRecordID(_ value: String) -> Bool { hasValidOpaqueID(value) }
+
+    static func hasValidOpaqueID(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".." && value.utf8.count <= 512 &&
+            !value.contains("/") && !value.contains("\\") &&
+            !value.contains("\0") && !value.contains(where: \.isNewline)
+    }
+
+    static func isValidDisplayName(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            value.utf8.count <= 160 && !value.contains("\0") && !value.contains(where: \.isNewline)
+    }
+
+    static func merge(current: [MordeTaskActivityItem], incoming: [MordeTaskActivityItem], olderPage: Bool) -> [MordeTaskActivityItem] {
+        var seen = Set<String>()
+        let combined = (olderPage ? incoming + current : current + incoming).filter { seen.insert($0.id).inserted }
+        return ordered(combined)
+    }
+
+    static func ordered(_ items: [MordeTaskActivityItem]) -> [MordeTaskActivityItem] {
+        guard let agentID = items.first?.agent_id, items.allSatisfy({
+            $0.agent_id == agentID && $0.event_sequence != nil
+        }) else { return items }
+        return items.enumerated().sorted { left, right in
+            let leftItem = left.element
+            let rightItem = right.element
+            if let leftSequence = leftItem.event_sequence, let rightSequence = rightItem.event_sequence,
+               leftSequence != rightSequence { return leftSequence < rightSequence }
+            if leftItem.event_sequence != nil, rightItem.event_sequence == nil { return true }
+            if leftItem.event_sequence == nil, rightItem.event_sequence != nil { return false }
+            if let leftIndex = leftItem.event_index, let rightIndex = rightItem.event_index,
+               leftIndex != rightIndex { return leftIndex < rightIndex }
+            return left.offset < right.offset
+        }.map(\.element)
+    }
 }
 
 enum MordeTaskAgentActivityPolicy {
-    static func groups(agents: [MordeTaskAgentExecution], steps: [MordeTaskAgentActivityStep]) -> [MordeTaskAgentActivityGroup] {
-        guard !steps.isEmpty || !agents.isEmpty else { return [] }
+    static func groups(agents: [MordeTaskAgentExecution], steps: [MordeTaskAgentActivityStep],
+                       activities: [MordeTaskActivityItem] = []) -> [MordeTaskAgentActivityGroup] {
+        guard !steps.isEmpty || !agents.isEmpty || !activities.isEmpty else { return [] }
         let orderedSteps = steps.sorted { $0.sequence < $1.sequence }
-        func unassigned(_ values: [MordeTaskAgentActivityStep]) -> [MordeTaskAgentActivityGroup] {
-            values.isEmpty ? [] : [MordeTaskAgentActivityGroup(
+        let stepByID = Dictionary(uniqueKeysWithValues: orderedSteps.map { ($0.id, $0) })
+        let deduplicatedActivities = activities.filter { item in
+            guard let stepID = item.step_id, let step = stepByID[stepID] else { return true }
+            return step.kind != "tool"
+        }
+        let orderedActivities = deduplicatedActivities
+
+        func unassigned(_ values: [MordeTaskAgentActivityStep],
+                        _ activityValues: [MordeTaskActivityItem]) -> [MordeTaskAgentActivityGroup] {
+            values.isEmpty && activityValues.isEmpty ? [] : [MordeTaskAgentActivityGroup(
                 id: "unassigned", title: "Attribution unconfirmed", status: nil,
                 activityPhase: nil, activityState: nil,
-                taskRevision: nil, depth: 0, stepIDs: values.map(\.id))]
+                taskRevision: nil, depth: 0, stepIDs: values.map(\.id), activityIDs: activityValues.map(\.id))]
         }
-        guard !agents.isEmpty else { return unassigned(orderedSteps) }
+
+        guard !agents.isEmpty else { return unassigned(orderedSteps, orderedActivities) }
         let byID = Dictionary(grouping: agents, by: \.id)
         let roots = agents.filter { $0.parent_id == nil }
         guard byID.count == agents.count, roots.count == 1,
@@ -1579,16 +1765,15 @@ enum MordeTaskAgentActivityPolicy {
                   (agent.parent_id.map { parentID in parentID != agent.id && byID[parentID] != nil } ?? true)
               }),
               Set(orderedSteps.map(\.id)).count == orderedSteps.count else {
-            return unassigned(orderedSteps)
+            return unassigned(orderedSteps, orderedActivities)
         }
-        let stepByID = Dictionary(uniqueKeysWithValues: orderedSteps.map { ($0.id, $0) })
         let children = Dictionary(grouping: agents.filter { $0.parent_id != nil }, by: { $0.parent_id! })
         var groups: [MordeTaskAgentActivityGroup] = []
         var visiting = Set<String>()
         var visited = Set<String>()
         var invalidTree = false
 
-        func append(_ agent: MordeTaskAgentExecution, depth: Int, path: [Int]) {
+        func append(_ agent: MordeTaskAgentExecution, depth: Int, path: [Int]?) {
             guard !invalidTree else { return }
             guard visiting.insert(agent.id).inserted else {
                 invalidTree = true
@@ -1601,27 +1786,51 @@ enum MordeTaskAgentActivityPolicy {
             }
             visited.insert(agent.id)
             let ownSteps = orderedSteps.filter { $0.agentID == agent.id }
+            let ownActivities = MordeTaskActivityPolicy.ordered(orderedActivities.filter { $0.agent_id == agent.id })
+            let activityNames = Set(ownActivities.compactMap(\.display_name)
+                .filter(MordeTaskActivityPolicy.isValidDisplayName))
+            let stableName = agent.display_name.flatMap {
+                MordeTaskActivityPolicy.isValidDisplayName($0) ? $0 : nil
+            } ?? (activityNames.count == 1 ? activityNames.first : nil)
+            let fallbackName: String? = if depth == 0 {
+                "MAIN"
+            } else if let path {
+                "SUBAGENT " + path.map { String(format: "%02d", $0) }.joined(separator: ".")
+            } else {
+                nil
+            }
             groups.append(MordeTaskAgentActivityGroup(id: agent.id,
-                title: depth == 0 ? "MAIN" : "SUBAGENT " + path.map { String(format: "%02d", $0) }.joined(separator: "."),
+                title: stableName ?? fallbackName ?? "Attribution unconfirmed",
                 status: agent.status,
                 activityPhase: agent.activity_phase,
                 activityState: agent.activity_state,
                 taskRevision: agent.task_revision,
-                depth: depth, stepIDs: ownSteps.map(\.id)))
-            let orderedChildren = (children[agent.id] ?? []).sorted { left, right in
+                depth: depth, stepIDs: ownSteps.map(\.id), activityIDs: ownActivities.map(\.id)))
+
+            let siblings = children[agent.id] ?? []
+            let siblingSequences = siblings.compactMap { child in
+                child.step_id.flatMap { stepByID[$0]?.sequence }
+            }
+            let hasReliableSiblingOrder = siblingSequences.count == siblings.count &&
+                Set(siblingSequences).count == siblingSequences.count
+            let orderedChildren = siblings.sorted { left, right in
                 let leftSequence = left.step_id.flatMap { stepByID[$0]?.sequence } ?? Int64.max
                 let rightSequence = right.step_id.flatMap { stepByID[$0]?.sequence } ?? Int64.max
                 return leftSequence == rightSequence ? left.id < right.id : leftSequence < rightSequence
             }
             for (index, child) in orderedChildren.enumerated() {
-                append(child, depth: depth + 1, path: path + [index + 1])
+                append(child, depth: depth + 1,
+                       path: hasReliableSiblingOrder ? path.map { $0 + [index + 1] } : nil)
             }
             visiting.remove(agent.id)
         }
+
         append(roots[0], depth: 0, path: [])
-        guard !invalidTree, visited.count == agents.count else { return unassigned(orderedSteps) }
+        guard !invalidTree, visited.count == agents.count else { return unassigned(orderedSteps, orderedActivities) }
         let assigned = Set(groups.flatMap(\.stepIDs))
-        groups += unassigned(orderedSteps.filter { !assigned.contains($0.id) })
+        let assignedActivities = Set(groups.flatMap(\.activityIDs))
+        groups += unassigned(orderedSteps.filter { !assigned.contains($0.id) },
+                             orderedActivities.filter { !assignedActivities.contains($0.id) })
         return groups
     }
 }

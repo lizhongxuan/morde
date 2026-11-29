@@ -71,6 +71,10 @@ type AdminAgentCheckpointHistoryStore interface {
 	ListAdminAgentCheckpointSessions(context.Context, string, string) ([]AgentCheckpointAdminSession, error)
 }
 
+type TaskAgentCheckpointHistoryStore interface {
+	ReadTaskAgentCheckpointPage(context.Context, string, string, string, int64) (StoredAgentCheckpointAdminPage, error)
+}
+
 // ReadAdminPage is for an admin-authorized observability handler. It returns
 // one bounded, committed checkpoint segment and never mutates checkpoint data.
 func (s *AgentCheckpointService) ReadAdminPage(ctx context.Context, taskID, ownerID, sessionID string,
@@ -86,6 +90,34 @@ func (s *AgentCheckpointService) ReadAdminPage(ctx context.Context, taskID, owne
 	if err != nil {
 		return AgentCheckpointAdminPage{}, err
 	}
+	return s.agentCheckpointHistoryPage(taskID, ownerID, sessionID, from, stored)
+}
+
+// ReadTaskPage reads a committed checkpoint through a current task-reader grant.
+// The Store rechecks task ownership or project membership in the same snapshot
+// used to select the encrypted segment.
+func (s *AgentCheckpointService) ReadTaskPage(ctx context.Context, actorID, taskID, ownerID, sessionID string,
+	from int64) (AgentCheckpointAdminPage, error) {
+	if !domain.ValidUserID(actorID) || !domain.ValidTaskID(taskID) || !domain.ValidUserID(ownerID) ||
+		!adminAgentCheckpointSessionID.MatchString(sessionID) || from < 0 {
+		return AgentCheckpointAdminPage{}, domain.InvalidArgument("checkpoint_history", "checkpoint history request is invalid")
+	}
+	reader, ok := s.store.(TaskAgentCheckpointHistoryStore)
+	if !ok {
+		return AgentCheckpointAdminPage{}, domain.NewError(domain.CodeUnsupported, "task checkpoint history is unavailable")
+	}
+	stored, err := reader.ReadTaskAgentCheckpointPage(ctx, actorID, taskID, sessionID, from)
+	if err != nil {
+		return AgentCheckpointAdminPage{}, err
+	}
+	if stored.OwnerID != ownerID {
+		return AgentCheckpointAdminPage{}, domain.NewError(domain.CodeUnauthenticated, "task checkpoint owner changed")
+	}
+	return s.agentCheckpointHistoryPage(taskID, ownerID, sessionID, from, stored)
+}
+
+func (s *AgentCheckpointService) agentCheckpointHistoryPage(taskID, ownerID, sessionID string, from int64,
+	stored StoredAgentCheckpointAdminPage) (AgentCheckpointAdminPage, error) {
 	page := AgentCheckpointAdminPage{
 		TaskID: taskID, OwnerID: ownerID, SessionID: sessionID, RootSessionID: stored.RootSessionID,
 		From: from, Through: from - 1, NextFrom: from, Watermark: stored.Watermark,

@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Morde 任务动态设计稿</title>
+  <style>
+    :root {
+      --brand: #60a5fa;
+      --brand-ink: #2563eb;
+      --brand-deep: #1d4ed8;
+      --brand-soft: #dbeafe;
+      --bg: #f8faff;
+      --side: #eff6ff;
+      --surface: #fff;
+      --ink: #334155;
+      --muted: #94a3b8;
+      --muted-strong: #64748b;
+      --line: #dbeafe;
+      --success: #047857;
+      --success-bg: #d1fae5;
+      --shadow: 0 14px 30px rgba(96, 165, 250, .18);
+      font-family: "Yuanti SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; min-height: 100vh; }
+    button, textarea { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+    [hidden] { display: none !important; }
+    svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .page { max-width: 1500px; margin: 0 auto; padding: 18px 24px 24px; }
+    .preview-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 26px; margin: 0 0 12px; color: var(--muted-strong); font-size: 12px; }
+    .preview-note strong { color: var(--ink); font-size: 13px; }
+    .preview-note span { color: var(--muted); }
+    .app { height: min(900px, calc(100vh - 80px)); min-height: 650px; display: grid; grid-template-columns: 194px minmax(290px, 1fr) minmax(410px, 460px); overflow: hidden; border: 1px solid var(--line); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow); }
+    .sidebar { display: flex; flex-direction: column; min-width: 0; padding: 22px 14px 16px; background: var(--side); border-right: 1px solid var(--line); }
+    .brand { display: flex; align-items: center; gap: 10px; margin: 0 5px 31px; }
+    .brand img { width: 36px; height: 36px; object-fit: contain; border-radius: 12px; background: white; box-shadow: 0 3px 10px rgba(96, 165, 250, .12); }
+    .brand strong { font-size: 18px; letter-spacing: -.04em; }
+    .side-caption { margin: 0 10px 9px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+    .side-link { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 10px 11px; border-radius: 12px; color: var(--muted-strong); font-size: 13px; }
+    .side-link.active { color: var(--brand-ink); background: #fff; font-weight: 650; }
+    .side-link svg { width: 16px; height: 16px; }
+    .side-separator { height: 1px; margin: 18px 7px; background: var(--line); }
+    .side-bottom { display: flex; align-items: center; gap: 9px; margin: auto 4px 0; padding: 12px 4px 0; color: var(--muted-strong); font-size: 12px; }
+    .avatar { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 50%; background: #dbeafe; color: var(--brand-ink); font-size: 12px; font-weight: 700; }
+    .conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #fff; }
+    .conversation-header { display: flex; align-items: center; gap: 10px; min-height: 66px; padding: 0 28px; border-bottom: 1px solid #edf4ff; }
+    .conversation-header strong { font-size: 14px; }
+    .conversation-header span { margin-left: auto; color: var(--muted); font-size: 12px; }
+    .chat { flex: 1; padding: 48px clamp(22px, 5vw, 72px) 24px; overflow: auto; }
+    .chat-inner { max-width: 570px; margin: 0 auto; }
+    .date { margin-bottom: 30px; color: var(--muted); text-align: center; font-size: 11px; }
+    .message { display: flex; gap: 10px; margin: 0 0 23px; }
+    .message.user { justify-content: flex-end; }
+    .user-bubble { max-width: 85%; padding: 13px 16px; border-radius: 20px 20px 6px 20px; background: var(--side); color: var(--ink); font-size: 14px; line-height: 1.8; }
+    .message-logo { width: 30px; height: 30px; flex: none; padding: 3px; border: 1px solid var(--line); border-radius: 10px; object-fit: contain; background: white; }
+    .message-content { padding: 2px 0; font-size: 14px; line-height: 1.9; }
+    .message-content strong { display: block; margin-bottom: 4px; font-size: 12px; }
+    .message-content p { margin: 0; }
+    .typing { display: flex; align-items: center; gap: 5px; margin: 4px 0 0 40px; color: var(--muted-strong); font-size: 12px; }
+    .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--brand); }
+    .composer-wrap { padding: 0 clamp(22px, 5vw, 72px) 24px; }
+    .composer { display: flex; align-items: end; gap: 8px; max-width: 570px; margin: auto; padding: 13px 14px; border: 1px solid var(--line); border-radius: 22px; background: white; box-shadow: 0 8px 20px rgba(96, 165, 250, .08); }
+    .composer textarea { flex: 1; min-width: 0; height: 43px; padding: 2px; resize: none; border: 0; outline: 0; color: var(--muted-strong); background: transparent; font-size: 13px; line-height: 1.5; }
+    .composer-action { display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 50%; color: white; background: #bfdbfe; cursor: default; }
+    .composer-hint { margin: 8px 0 0; color: var(--muted); text-align: center; font-size: 10px; }
+    .panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--line); background: #fff; }
+    .panel-header { display: flex; align-items: center; gap: 4px; min-height: 66px; padding: 0 20px; border-bottom: 1px solid #edf4ff; }
+    .panel-tab { padding: 7px 11px; border-radius: 10px; color: var(--muted-strong); font-size: 12px; }
+    .panel-tab.active { color: var(--brand-ink); background: var(--side); font-weight: 700; }
+    .panel-header svg { margin-left: auto; color: var(--muted); }
+    .panel-scroll { flex: 1; min-height: 0; padding: 22px 22px 32px; overflow: auto; overscroll-behavior: contain; }
+    .back { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 0; border: 0; color: var(--muted-strong); background: transparent; font-size: 12px; }
+    .back:hover { color: var(--brand-ink); }
+    .back svg { width: 15px; height: 15px; }
+    .task-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 18px 0 21px; }
+    .task-heading h1 { margin: 0 0 7px; font-size: 18px; line-height: 1.4; letter-spacing: -.03em; }
+    .task-heading p { margin: 0; color: var(--muted); font-size: 11px; }
+    .status { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 5px 10px; border-radius: 999px; color: var(--brand-ink); background: var(--side); font-size: 11px; font-weight: 650; white-space: nowrap; }
+    .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+    .work { border-top: 1px solid #eef4ff; }
+    .agent-group { padding: 3px 0 15px; }
+    .agent-heading { display: flex; align-items: center; gap: 8px; margin: 9px 0 10px; }
+    .agent-heading .agent-mark { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 8px; background: var(--brand-soft); color: var(--brand-ink); }
+    .agent-heading .agent-mark svg { width: 13px; height: 13px; }
+    .agent-heading strong { color: var(--muted-strong); font-size: 11px; letter-spacing: .06em; }
+    .agent-items { display: grid; gap: 3px; }
+    .work-item { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto 14px; align-items: start; gap: 9px; width: 100%; min-height: 58px; padding: 10px 7px; border: 0; border-radius: 12px; background: transparent; text-align: left; }
+    .work-item:hover { background: var(--bg); }
+    .work-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 10px; color: var(--brand-ink); background: var(--side); }
+    .work-icon svg { width: 15px; height: 15px; }
+    .work-copy { min-width: 0; padding-top: 1px; }
+    .work-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .work-kind { flex: none; color: var(--brand-ink); font-size: 10px; font-weight: 700; }
+    .work-title { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 650; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
+    .work-description { display: block; overflow: hidden; margin-top: 4px; color: var(--muted-strong); font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+    .work-state { padding-top: 3px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+    .work-state.running { color: var(--brand-ink); }
+    .work-state.done { color: var(--success); }
+    .work-arrow { width: 14px; height: 14px; margin-top: 3px; color: #b5c5dc; }
+    .agent-divider { height: 1px; margin: 1px 0 10px; background: #f0f5fc; }
+    .list-note { margin: 10px 0 0; color: var(--muted); font-size: 10px; }
+    .detail-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; margin: 20px 0; }
+    .detail-top > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 5px 8px; min-width: 0; }
+    .detail-kind { display: inline-flex; padding: 4px 9px; border-radius: 999px; color: var(--brand-ink); background: var(--side); font-size: 10px; font-weight: 700; }
+    .detail-top h2 { min-width: 0; margin: 0; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+    .detail-top p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 11px; }
+    .detail-state { padding-top: 5px; color: var(--muted-strong); font-size: 11px; white-space: nowrap; }
+    .detail-state.done { color: var(--success); }
+    .detail-state.running { color: var(--brand-ink); }
+    .detail-section { margin: 0 0 22px; }
+    .detail-section h3 { margin: 0 0 10px; color: var(--muted-strong); font-size: 11px; font-weight: 700; }
+    .detail-surface { padding: 15px 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg); }
+    .detail-surface p { margin: 0; font-size: 13px; line-height: 1.8; overflow-wrap: anywhere; }
+    .detail-surface p + p { margin-top: 9px; }
+    .thought-card { padding: 14px 16px 16px; border: 1px solid var(--line); border-radius: 18px; background: linear-gradient(145deg, #f8faff, #eff6ff); }
+    .thought-card-head { display: flex; align-items: center; gap: 9px; margin-bottom: 13px; }
+    .thought-card-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 10px; color: var(--brand-ink); background: var(--brand-soft); }
+    .thought-card-icon svg { width: 15px; height: 15px; }
+    .thought-card-head h3 { min-width: 0; margin: 0; color: var(--ink); font-size: 12px; line-height: 1.4; }
+    .thought-card-status { margin-left: auto; color: var(--muted-strong); font-size: 10px; white-space: nowrap; }
+    .thought-card p { margin: 0; padding: 12px 14px; border-left: 3px solid var(--brand); border-radius: 0 12px 12px 0; background: rgba(255, 255, 255, .78); color: var(--ink); font-size: 13px; line-height: 1.85; overflow-wrap: anywhere; }
+    .tool-panel { padding: 16px; border: 1px solid var(--line); border-radius: 18px; background: linear-gradient(145deg, #f8faff, #eff6ff); }
+    .tool-panel-heading { display: flex; align-items: center; gap: 9px; }
+    .tool-panel-heading h3 { margin: 0; color: var(--ink); font-size: 12px; line-height: 1.4; }
+    .tool-panel-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 10px; color: var(--brand-ink); background: var(--brand-soft); }
+    .tool-panel-icon.result { color: var(--success); background: var(--success-bg); }
+    .tool-panel-icon svg { width: 15px; height: 15px; }
+    .tool-fields { display: grid; gap: 10px; margin: 14px 0 0; font-size: 12px; }
+    .tool-fields div { display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 8px; }
+    .tool-fields dt { color: var(--muted-strong); }
+    .tool-fields dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+    .tool-divider { height: 1px; margin: 17px 0; background: var(--line); }
+    .tool-result { margin-top: 13px; padding: 12px 14px; border-left: 3px solid var(--brand); border-radius: 0 12px 12px 0; background: rgba(255, 255, 255, .78); }
+    .tool-result span { color: var(--muted-strong); font-size: 11px; }
+    .tool-result p { margin: 5px 0 0; color: var(--ink); font-size: 13px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .detail-metadata { display: grid; gap: 10px; margin: 0; font-size: 12px; }
+    .detail-metadata div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; }
+    .detail-metadata dt { color: var(--muted); }
+    .detail-metadata dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+    .detail-plan { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; counter-reset: step; }
+    .detail-plan li { display: flex; align-items: center; gap: 10px; min-height: 42px; border-bottom: 1px solid #edf4ff; font-size: 13px; counter-increment: step; }
+    .detail-plan li:last-child { border: 0; }
+    .detail-plan li::before { content: counter(step); display: grid; place-items: center; width: 22px; height: 22px; border-radius: 8px; color: var(--brand-ink); background: var(--side); font-size: 11px; font-weight: 700; }
+    .detail-button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 10px; color: var(--brand-ink); background: white; font-size: 12px; }
+    .detail-button:hover { background: var(--side); }
+    .detail-button svg { width: 14px; height: 14px; }
+    .sample-card { display: grid; grid-template-columns: 34px minmax(0, 1fr) 14px; align-items: center; gap: 10px; width: 100%; padding: 13px 10px; border: 0; border-radius: 12px; background: transparent; text-align: left; }
+    .sample-card:hover { background: var(--bg); }
+    .sample-card strong, .sample-card small { display: block; }
+    .sample-card strong { font-size: 12px; }
+    .sample-card small { margin-top: 5px; color: var(--muted-strong); font-size: 11px; line-height: 1.5; }
+    @media (max-width: 1100px) {
+      .app { grid-template-columns: 68px minmax(250px, 1fr) minmax(380px, 430px); }
+      .sidebar { align-items: center; padding-left: 8px; padding-right: 8px; }
+      .brand { margin: 0 0 31px; }
+      .brand strong, .side-caption, .side-link span, .side-bottom span { display: none; }
+      .side-link { justify-content: center; width: 42px; }
+      .side-separator { width: 36px; }
+      .side-bottom { margin: auto 0 0; }
+    }
+    @media (max-width: 760px) {
+      .page { padding: 12px; }
+      .preview-note { margin-bottom: 9px; }
+      .app { display: block; height: calc(100vh - 57px); min-height: 500px; border-radius: 20px; }
+      .sidebar, .conversation { display: none; }
+      .panel { height: 100%; border-left: 0; }
+      .panel-header { min-height: 58px; }
+      .panel-scroll { padding: 18px 18px 30px; }
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 18.5 3 21v-5a8.5 8.5 0 1 1 3 2.5Z"/><path d="M8 10h8M8 13h5"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5-9 5-9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-plan" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h4"/></symbol>
+    <symbol id="i-thought" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8.5 15.5a7 7 0 1 1 7 0c-.6.4-.7.9-.7 1.5H9.2c0-.6-.1-1.1-.7-1.5Z"/></symbol>
+    <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14 6a4 4 0 0 0-5 5L4 16a2 2 0 1 0 3 3l5-5a4 4 0 0 0 5-5l-3 3-3-3 3-3Z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L19 7"/></symbol>
+    <symbol id="i-agent" viewBox="0 0 24 24"><rect x="5" y="7" width="14" height="11" rx="4"/><path d="M12 7V4M9 12h.01M15 12h.01M9 15h6"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M7 10l5-5 5 5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  </svg>
+
+  <div class="page">
+    <div class="preview-note"><strong>任务动态 · 设计预览</strong><span>示例数据，可点击工作项查看详情</span></div>
+    <div class="app">
+      <aside class="sidebar" aria-label="会话侧栏示意">
+        <div class="brand"><img src="../../images/morde-logo-reference.png" alt=""><strong>Morde</strong></div>
+        <p class="side-caption">会话</p>
+        <div class="side-link active"><svg><use href="#i-chat"/></svg><span>主会话</span></div>
+        <div class="side-link"><svg><use href="#i-layers"/></svg><span>任务与项目</span></div>
+        <div class="side-separator"></div>
+        <p class="side-caption">旁聊</p>
+        <div class="side-link"><svg><use href="#i-chat"/></svg><span>项目需求整理</span></div>
+        <div class="side-bottom"><div class="avatar">我</div><span>个人空间</span></div>
+      </aside>
+
+      <main class="conversation" aria-label="当前对话示意">
+        <div class="conversation-header"><strong>主会话</strong><span>与 Morde 对话</span></div>
+        <div class="chat"><div class="chat-inner">
+          <div class="date">今天 10:20</div>
+          <div class="message user"><div class="user-bubble">帮我分析项目需求文档，对照现有页面，整理一下交互建议。</div></div>
+          <div class="message"><img class="message-logo" src="../../images/morde-logo-reference.png" alt=""><div class="message-content"><strong>Morde</strong><p>我会先阅读需求文档，再对照已有页面，整理需要调整的地方。</p></div></div>
+          <div class="typing"><i></i><i></i><i></i><span>正在处理</span></div>
+        </div></div>
+        <div class="composer-wrap"><div class="composer"><textarea readonly aria-label="对话输入框示意" placeholder="有什么想法，尽管告诉我…"></textarea><button class="composer-action" type="button" disabled aria-label="发送消息"><svg><use href="#i-send"/></svg></button></div><p class="composer-hint">Enter 发送 · Shift + Enter 换行</p></div>
+      </main>
+
+      <aside class="panel" aria-label="任务详情">
+        <div class="panel-header"><span class="panel-tab active">任务</span><span class="panel-tab">文件</span><span class="panel-tab">云端电脑</span><svg aria-hidden="true"><use href="#i-more"/></svg></div>
+        <div class="panel-scroll" id="panelScroll">
+          <section id="taskView" aria-label="任务详情">
+            <button class="back" type="button" id="showList"><svg aria-hidden="true"><use href="#i-arrow-left"/></svg>返回任务列表</button>
+            <div class="task-heading"><div><h1>分析项目需求文档</h1><p>更新于 10:28</p></div><span class="status"><span class="status-dot"></span>执行中</span></div>
+            <div class="work">
+              <section class="agent-group" aria-label="主 Agent 工作记录">
+                <div class="agent-heading"><span class="agent-mark"><svg aria-hidden="true"><use href="#i-agent"/></svg></span><strong>MAIN</strong></div>
+                <div class="agent-items">
+                  <button class="work-item" type="button" data-detail="plan"><span class="work-icon"><svg><use href="#i-plan"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">计划</span><span class="work-title">制定执行计划</span></span><span class="work-description">先读取需求文档，再对照页面并整理建议</span></span><span class="work-state">已记录</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="thought"><span class="work-icon"><svg><use href="#i-thought"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">思考</span><span class="work-title">确认需要检查的内容</span></span><span class="work-description">先确认需求目标和现有页面是否一致</span></span><span class="work-state">已记录</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="read"><span class="work-icon"><svg><use href="#i-tool"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">工具</span><span class="work-title">读取项目需求文档</span></span><span class="work-description">需求文档.md</span></span><span class="work-state done">已完成</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="delegate"><span class="work-icon"><svg><use href="#i-chat"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">对话</span><span class="work-title">委派 SUBAGENT 01 对照页面</span></span><span class="work-description">请找出页面与需求不一致的地方</span></span><span class="work-state">已委派</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="reply"><span class="work-icon"><svg><use href="#i-chat"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">对话</span><span class="work-title">收到 SUBAGENT 01 回传</span></span><span class="work-description">已对照两个页面，发现一处不一致</span></span><span class="work-state">已记录</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="working"><span class="work-icon"><svg><use href="#i-thought"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">思考</span><span class="work-title">整理交互建议</span></span><span class="work-description">结合已读取内容和子任务结果</span></span><span class="work-state running">进行中</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                </div>
+              </section>
+              <div class="agent-divider"></div>
+              <section class="agent-group" id="subagent" aria-label="子 Agent 工作记录">
+                <div class="agent-heading"><span class="agent-mark"><svg aria-hidden="true"><use href="#i-agent"/></svg></span><strong>SUBAGENT 01</strong></div>
+                <div class="agent-items">
+                  <button class="work-item" type="button" data-detail="subthought"><span class="work-icon"><svg><use href="#i-thought"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">思考</span><span class="work-title">确认对照范围</span></span><span class="work-description">检查任务状态与现有页面的关系</span></span><span class="work-state">已记录</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="inspect"><span class="work-icon"><svg><use href="#i-tool"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">工具</span><span class="work-title">查看已有页面</span></span><span class="work-description">任务列表与任务详情</span></span><span class="work-state done">已完成</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                  <button class="work-item" type="button" data-detail="compare"><span class="work-icon"><svg><use href="#i-tool"/></svg></span><span class="work-copy"><span class="work-top"><span class="work-kind">工具</span><span class="work-title">对照页面状态</span></span><span class="work-description">记录任务状态的展示差异</span></span><span class="work-state done">已完成</span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+                </div>
+              </section>
+              <p class="list-note">以上为设计示例，内容仅用于展示页面效果。</p>
+            </div>
+          </section>
+
+          <section id="itemView" aria-label="工作项详情" hidden>
+            <button class="back" type="button" id="backToTask"><svg aria-hidden="true"><use href="#i-arrow-left"/></svg>返回任务详情</button>
+            <div id="itemContent"></div>
+          </section>
+
+          <section id="listView" aria-label="任务列表示意" hidden>
+            <button class="sample-card" type="button" id="openTask"><span class="work-icon"><svg><use href="#i-layers"/></svg></span><span><strong>分析项目需求文档</strong><small>正在整理交互建议<br>更新于 10:28</small></span><svg class="work-arrow"><use href="#i-arrow-right"/></svg></button>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <template id="detail-plan">
+    <div class="detail-top"><div><span class="detail-kind">计划</span><h2>制定执行计划</h2><p>主 Agent · 10:21</p></div><span class="detail-state">已记录</span></div>
+    <section class="detail-section"><h3>计划内容</h3><ol class="detail-plan"><li>读取项目需求文档</li><li>对照已有页面</li><li>整理交互建议</li></ol></section>
+  </template>
+  <template id="detail-thought">
+    <div class="detail-top"><div><span class="detail-kind">思考</span><h2>确认需要检查的内容</h2><p>主 Agent · 10:22</p></div><span class="detail-state">已记录</span></div>
+    <section class="detail-section"><div class="thought-card"><div class="thought-card-head"><span class="thought-card-icon"><svg aria-hidden="true"><use href="#i-thought"/></svg></span><h3>模型返回的思考</h3></div><p>先确认需求文档中的目标，再对照现有页面。如果状态展示不一致，需要指出具体位置。</p></div></section>
+  </template>
+  <template id="detail-read">
+    <div class="detail-top"><div><span class="detail-kind">工具</span><h2>读取项目需求文档</h2><p>主 Agent · 10:23</p></div><span class="detail-state done">已完成</span></div>
+    <section class="tool-panel" aria-label="工具调用详情">
+      <div class="tool-panel-heading"><span class="tool-panel-icon"><svg aria-hidden="true"><use href="#i-tool"/></svg></span><h3>调用内容</h3></div>
+      <dl class="tool-fields"><div><dt>操作</dt><dd>读取文件</dd></div><div><dt>文件</dt><dd>需求文档.md</dd></div></dl>
+      <div class="tool-divider"></div>
+      <div class="tool-panel-heading"><span class="tool-panel-icon result"><svg aria-hidden="true"><use href="#i-check"/></svg></span><h3>执行结果</h3></div>
+      <div class="tool-result"><span>已记录的返回内容</span><p>任务详情应保留已有工作项，并使用户能够查看 Agent 的处理过程。</p></div>
+    </section>
+  </template>
+  <template id="detail-delegate">
+    <div class="detail-top"><div><span class="detail-kind">对话</span><h2>委派 SUBAGENT 01 对照页面</h2><p>主 Agent · 10:24</p></div><span class="detail-state">已委派</span></div>
+    <section class="detail-section"><h3>消息方向</h3><dl class="detail-metadata"><div><dt>发送方</dt><dd>主 Agent</dd></div><div><dt>接收方</dt><dd>SUBAGENT 01</dd></div></dl></section>
+    <section class="detail-section"><h3>消息内容</h3><div class="detail-surface"><p>请对照已有页面，找出与需求不一致的地方，并将结果发给我。</p></div></section>
+    <button class="detail-button" type="button" data-show-subagent>查看 SUBAGENT 01 工作记录 <svg aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
+  </template>
+  <template id="detail-reply">
+    <div class="detail-top"><div><span class="detail-kind">对话</span><h2>收到 SUBAGENT 01 回传</h2><p>主 Agent · 10:26</p></div><span class="detail-state">已记录</span></div>
+    <section class="detail-section"><h3>消息内容</h3><div class="detail-surface"><p>已对照两个页面，发现任务状态的展示存在一处不一致，需要在交互建议中说明。</p></div></section>
+  </template>
+  <template id="detail-working">
+    <div class="detail-top"><div><span class="detail-kind">思考</span><h2>整理交互建议</h2><p>主 Agent · 10:28</p></div><span class="detail-state running">进行中</span></div>
+    <section class="detail-section"><div class="thought-card"><div class="thought-card-head"><span class="thought-card-icon"><svg aria-hidden="true"><use href="#i-thought"/></svg></span><h3>模型返回的思考</h3><span class="thought-card-status">已记录部分</span></div><p>子任务的对照结果已返回，接下来结合需求文档整理交互建议。</p></div></section>
+  </template>
+  <template id="detail-subthought">
+    <div class="detail-top"><div><span class="detail-kind">思考</span><h2>确认对照范围</h2><p>SUBAGENT 01 · 10:24</p></div><span class="detail-state">已记录</span></div>
+    <section class="detail-section"><div class="thought-card"><div class="thought-card-head"><span class="thought-card-icon"><svg aria-hidden="true"><use href="#i-thought"/></svg></span><h3>模型返回的思考</h3></div><p>重点检查任务列表和任务详情中，用户如何看到任务当前状态。</p></div></section>
+  </template>
+  <template id="detail-inspect">
+    <div class="detail-top"><div><span class="detail-kind">工具</span><h2>查看已有页面</h2><p>SUBAGENT 01 · 10:25</p></div><span class="detail-state done">已完成</span></div>
+    <section class="tool-panel" aria-label="工具调用详情">
+      <div class="tool-panel-heading"><span class="tool-panel-icon"><svg aria-hidden="true"><use href="#i-tool"/></svg></span><h3>调用内容</h3></div>
+      <dl class="tool-fields"><div><dt>操作</dt><dd>读取页面资料</dd></div><div><dt>对象</dt><dd>任务列表与任务详情</dd></div></dl>
+      <div class="tool-divider"></div>
+      <div class="tool-panel-heading"><span class="tool-panel-icon result"><svg aria-hidden="true"><use href="#i-check"/></svg></span><h3>执行结果</h3></div>
+      <div class="tool-result"><span>结果摘要</span><p>已读取两个页面的相关记录。</p></div>
+    </section>
+  </template>
+  <template id="detail-compare">
+    <div class="detail-top"><div><span class="detail-kind">工具</span><h2>对照页面状态</h2><p>SUBAGENT 01 · 10:26</p></div><span class="detail-state done">已完成</span></div>
+    <section class="tool-panel" aria-label="工具调用详情">
+      <div class="tool-panel-heading"><span class="tool-panel-icon"><svg aria-hidden="true"><use href="#i-tool"/></svg></span><h3>调用内容</h3></div>
+      <dl class="tool-fields"><div><dt>操作</dt><dd>检查记录</dd></div><div><dt>对象</dt><dd>任务状态的展示方式</dd></div></dl>
+      <div class="tool-divider"></div>
+      <div class="tool-panel-heading"><span class="tool-panel-icon result"><svg aria-hidden="true"><use href="#i-check"/></svg></span><h3>执行结果</h3></div>
+      <div class="tool-result"><span>结果摘要</span><p>对照完成，记录了一处展示差异。</p></div>
+    </section>
+  </template>
+
+  <script>
+    const panelScroll = document.getElementById('panelScroll');
+    const taskView = document.getElementById('taskView');
+    const itemView = document.getElementById('itemView');
+    const listView = document.getElementById('listView');
+    const itemContent = document.getElementById('itemContent');
+    let previousScrollTop = 0;
+    let previousItem = null;
+
+    function showTask(restorePosition = true) {
+      itemView.hidden = true;
+      listView.hidden = true;
+      taskView.hidden = false;
+      panelScroll.scrollTop = restorePosition ? previousScrollTop : 0;
+      if (restorePosition && previousItem) previousItem.focus({ preventScroll: true });
+    }
+
+    document.querySelectorAll('[data-detail]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const template = document.getElementById(`detail-${button.dataset.detail}`);
+        if (!template) return;
+        previousScrollTop = panelScroll.scrollTop;
+        previousItem = button;
+        itemContent.replaceChildren(template.content.cloneNode(true));
+        taskView.hidden = true;
+        itemView.hidden = false;
+        panelScroll.scrollTop = 0;
+        document.getElementById('backToTask').focus({ preventScroll: true });
+      });
+    });
+    document.getElementById('backToTask').addEventListener('click', () => showTask());
+    document.getElementById('showList').addEventListener('click', () => {
+      previousScrollTop = panelScroll.scrollTop;
+      previousItem = document.getElementById('showList');
+      taskView.hidden = true;
+      listView.hidden = false;
+      panelScroll.scrollTop = 0;
+      document.getElementById('openTask').focus({ preventScroll: true });
+    });
+    document.getElementById('openTask').addEventListener('click', () => {
+      showTask(false);
+      document.getElementById('showList').focus({ preventScroll: true });
+    });
+    itemContent.addEventListener('click', (event) => {
+      if (!event.target.closest('[data-show-subagent]')) return;
+      showTask(false);
+      const group = document.getElementById('subagent');
+      group.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      group.querySelector('button').focus({ preventScroll: true });
+    });
+  </script>
+</body>
+</html>

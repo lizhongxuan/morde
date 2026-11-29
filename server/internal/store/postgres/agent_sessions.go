@@ -105,16 +105,16 @@ WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR UPDATE`, fence.TaskID, fe
 		}
 		var existingStepID string
 		var existingRequestHash, existingAllowedTools []byte
-		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.step_id,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
+		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.display_name,s.step_id,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
 s.is_background,s.cancel_requested_at IS NOT NULL,
-st.sequence,st.kind,st.status,st.title,st.summary,st.created_at
+st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,st.summary_truncated,COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.parent_session_id=$3 AND s.spawn_key=$4
 			FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, request.ParentSessionID, request.SpawnKey).Scan(
-			&result.TaskID, &result.SessionID, &result.ParentSessionID, &result.SpawnKey, &existingStepID, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &existingAllowedTools,
+			&result.TaskID, &result.SessionID, &result.ParentSessionID, &result.SpawnKey, &result.DisplayName, &existingStepID, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &existingAllowedTools,
 			&result.Background, &result.CancelRequested,
 			&result.Step.Sequence, &result.Step.Kind, &result.Step.Status, &result.Step.Title, &result.Step.Summary,
-			&result.Step.CreatedAt); err == nil {
+			&result.Step.CreatedAt, &result.Step.SummaryTruncated, &result.ResultBytes, &result.ResultSHA256); err == nil {
 			if err := tx.QueryRow(ctx, `SELECT request_hash FROM task_agent_sessions WHERE task_id=$1 AND session_id=$2`,
 				fence.TaskID, result.SessionID).Scan(&existingRequestHash); err != nil {
 				return fmt.Errorf("read existing child request hash: %w", err)
@@ -214,15 +214,17 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.parent_session_id=$3 AND s.spawn_key=
 			return domain.NewError(domain.CodeInvalidState, "TaskStep sequence is exhausted")
 		}
 		sequence := lastSequence + 1
+		displayName := fmt.Sprintf("SUBAGENT %02d", childCount+1)
 		if err := tx.QueryRow(ctx, `INSERT INTO task_steps(id,task_id,sequence,kind,status,title,summary)
 VALUES ($1,$2,$3,'subagent','running',$4,$5) RETURNING created_at`, request.StepID, fence.TaskID, sequence, request.Title, request.Summary).Scan(&result.Step.CreatedAt); err != nil {
 			return fmt.Errorf("create child TaskStep: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO task_agent_sessions(task_id,owner_id,session_id,parent_session_id,step_id,spawn_key,request_hash,allowed_tools,is_background,task_revision,root_checkpoint_through_seq,root_checkpoint_baseline_known)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,(SELECT current_revision FROM tasks WHERE id=$1),$10,true)`, fence.TaskID, fence.OwnerID, request.SessionID, request.ParentSessionID,
-			request.StepID, request.SpawnKey, request.RequestHash, string(allowedTools), request.Background, request.RootCheckpointThroughSequence); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO task_agent_sessions(task_id,owner_id,session_id,parent_session_id,step_id,spawn_key,request_hash,allowed_tools,is_background,task_revision,root_checkpoint_through_seq,root_checkpoint_baseline_known,display_name)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,(SELECT current_revision FROM tasks WHERE id=$1),$10,true,$11)`, fence.TaskID, fence.OwnerID, request.SessionID, request.ParentSessionID,
+			request.StepID, request.SpawnKey, request.RequestHash, string(allowedTools), request.Background, request.RootCheckpointThroughSequence, displayName); err != nil {
 			return fmt.Errorf("create child Agent Session: %w", err)
 		}
+		result.DisplayName = displayName
 		if planFence != nil {
 			binding := taskPlanStepExecutionBinding{kind: planStepExecutionChild, executionID: request.SessionID,
 				agentSessionID: request.ParentSessionID, callID: request.SpawnKey, childStepID: request.StepID,
@@ -247,7 +249,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,(SELECT current_revision FROM tasks WH
 			Type: "task.step", Payload: payload}); err != nil {
 			return err
 		}
-		result = app.AgentChildSession{TaskID: fence.TaskID, SessionID: request.SessionID, ParentSessionID: request.ParentSessionID, SpawnKey: request.SpawnKey,
+		result = app.AgentChildSession{TaskID: fence.TaskID, SessionID: request.SessionID, ParentSessionID: request.ParentSessionID, SpawnKey: request.SpawnKey, DisplayName: displayName,
 			Step: task.Step{ID: request.StepID, TaskID: fence.TaskID, Sequence: sequence, Kind: "subagent", Status: task.StepRunning,
 				Title: request.Title, Summary: request.Summary, CreatedAt: result.Step.CreatedAt},
 			CheckpointThrough: -1, RootCheckpointThroughSequence: request.RootCheckpointThroughSequence,
@@ -301,16 +303,16 @@ func (s *Store) GetAgentChildSession(ctx context.Context, fence app.AgentInstanc
 		var parentSessionID string
 		var stepStatus string
 		var allowedTools []byte
-		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
+		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.display_name,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
 s.is_background,s.cancel_requested_at IS NOT NULL,
-st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at
+st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,st.summary_truncated,COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3
 FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID).Scan(
-			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
+			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.DisplayName, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
 			&result.Background, &result.CancelRequested,
 			&result.Step.ID, &result.Step.Sequence, &result.Step.Kind, &stepStatus, &result.Step.Title, &result.Step.Summary,
-			&result.Step.CreatedAt); errors.Is(err, pgx.ErrNoRows) {
+			&result.Step.CreatedAt, &result.Step.SummaryTruncated, &result.ResultBytes, &result.ResultSHA256); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeUnauthenticated, "child Agent Session is unavailable")
 		} else if err != nil {
 			return fmt.Errorf("read child Agent Session: %w", err)
@@ -344,9 +346,9 @@ func (s *Store) ListAgentChildSessions(ctx context.Context, fence app.AgentInsta
 		if err := lockAgentChildSessionActor(ctx, tx, fence, actorSessionID); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
+		rows, err := tx.Query(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.display_name,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
 s.is_background,s.cancel_requested_at IS NOT NULL,
-st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at
+st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,st.summary_truncated,COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.parent_session_id=$3
 ORDER BY st.sequence FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, actorSessionID)
@@ -358,9 +360,9 @@ ORDER BY st.sequence FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, actorSess
 			var child app.AgentChildSession
 			var status string
 			var allowedTools []byte
-			if err := rows.Scan(&child.TaskID, &child.SessionID, &child.ParentSessionID, &child.SpawnKey, &child.CheckpointThrough, &child.RootCheckpointThroughSequence, &child.CheckpointDigest,
+			if err := rows.Scan(&child.TaskID, &child.SessionID, &child.ParentSessionID, &child.SpawnKey, &child.DisplayName, &child.CheckpointThrough, &child.RootCheckpointThroughSequence, &child.CheckpointDigest,
 				&allowedTools, &child.Background, &child.CancelRequested, &child.Step.ID, &child.Step.Sequence, &child.Step.Kind,
-				&status, &child.Step.Title, &child.Step.Summary, &child.Step.CreatedAt); err != nil {
+				&status, &child.Step.Title, &child.Step.Summary, &child.Step.CreatedAt, &child.Step.SummaryTruncated, &child.ResultBytes, &child.ResultSHA256); err != nil {
 				return fmt.Errorf("scan child Agent Session: %w", err)
 			}
 			child.Step.TaskID, child.Step.Status = child.TaskID, task.StepStatus(status)
@@ -395,15 +397,15 @@ func (s *Store) RequestAgentChildSessionCancel(ctx context.Context, fence app.Ag
 		}
 		var parentSessionID, stepStatus string
 		var allowedTools []byte
-		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
+		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.display_name,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
 s.is_background,s.cancel_requested_at IS NOT NULL,
-st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at
+st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,st.summary_truncated,COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3
 FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID).Scan(
-			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
+			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.DisplayName, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
 			&result.Background, &result.CancelRequested, &result.Step.ID, &result.Step.Sequence, &result.Step.Kind, &stepStatus,
-			&result.Step.Title, &result.Step.Summary, &result.Step.CreatedAt); errors.Is(err, pgx.ErrNoRows) {
+			&result.Step.Title, &result.Step.Summary, &result.Step.CreatedAt, &result.Step.SummaryTruncated, &result.ResultBytes, &result.ResultSHA256); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeUnauthenticated, "background Agent Session is unavailable")
 		} else if err != nil {
 			return fmt.Errorf("lock background Agent Session for cancellation: %w", err)
@@ -638,14 +640,17 @@ func sameAgentToolNames(left, right []string) bool {
 }
 
 func (s *Store) SettleAgentChildSession(ctx context.Context, fence app.AgentInstanceFence, actorSessionID, sessionID string,
-	status task.StepStatus, checkpointThrough int64, checkpointDigest []byte, summary string) (app.AgentChildSession, bool, error) {
+	status task.StepStatus, checkpointThrough int64, checkpointDigest []byte, summary string, summaryTruncated bool,
+	resultBytes int64, resultSHA256 []byte) (app.AgentChildSession, bool, error) {
 	if err := fence.Validate(); err != nil || sessionID == "" || sessionID == fence.AgentSessionID ||
-		(status != task.StepSucceeded && status != task.StepFailed && status != task.StepUnknown) || len(summary) > 2048 {
+		(status != task.StepSucceeded && status != task.StepFailed && status != task.StepUnknown) || !app.ValidAgentChildSummary(summary) {
 		return app.AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session settlement is invalid")
 	}
 	if actorSessionID == "" || actorSessionID == sessionID || checkpointThrough < -1 || checkpointThrough > 1<<53-1 ||
 		(checkpointThrough == -1 && len(checkpointDigest) != 0) || (checkpointThrough >= 0 && len(checkpointDigest) != sha256.Size) ||
-		(status == task.StepSucceeded && checkpointThrough < 0) || !utf8.ValidString(summary) {
+		(status == task.StepSucceeded && checkpointThrough < 0) || !utf8.ValidString(summary) || resultBytes < 0 ||
+		resultBytes > 1<<20 || (resultBytes == 0) != (len(resultSHA256) == 0) ||
+		(resultBytes > 0 && len(resultSHA256) != sha256.Size) || (status == task.StepSucceeded && resultBytes == 0) {
 		return app.AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session settlement is invalid")
 	}
 	var result app.AgentChildSession
@@ -659,16 +664,16 @@ func (s *Store) SettleAgentChildSession(ctx context.Context, fence app.AgentInst
 		}
 		var parentSessionID, stepStatus string
 		var allowedTools []byte
-		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
+		if err := tx.QueryRow(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.spawn_key,s.display_name,s.checkpoint_through_seq,s.root_checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
 s.is_background,s.cancel_requested_at IS NOT NULL,
-st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at
+st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,st.summary_truncated,COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3 AND s.parent_session_id=$4
 FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Scan(
-			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
+			&result.TaskID, &result.SessionID, &parentSessionID, &result.SpawnKey, &result.DisplayName, &result.CheckpointThrough, &result.RootCheckpointThroughSequence, &result.CheckpointDigest, &allowedTools,
 			&result.Background, &result.CancelRequested,
 			&result.Step.ID, &result.Step.Sequence, &result.Step.Kind, &stepStatus, &result.Step.Title, &result.Step.Summary,
-			&result.Step.CreatedAt); errors.Is(err, pgx.ErrNoRows) {
+			&result.Step.CreatedAt, &result.Step.SummaryTruncated, &result.ResultBytes, &result.ResultSHA256); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeUnauthenticated, "child Agent Session is unavailable")
 		} else if err != nil {
 			return fmt.Errorf("lock child Agent Session for settlement: %w", err)
@@ -689,7 +694,8 @@ FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Sca
 			return domain.NewError(domain.CodeInvalidState, "child Agent Session checkpoint head changed before settlement")
 		}
 		if result.Step.Status == status {
-			if result.Step.Summary != summary {
+			if result.Step.Summary != summary || result.Step.SummaryTruncated != summaryTruncated ||
+				result.ResultBytes != resultBytes || !bytes.Equal(result.ResultSHA256, resultSHA256) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "child Agent Session settlement changed")
 			}
 			replayed = true
@@ -707,15 +713,20 @@ FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Sca
 				return domain.NewError(domain.CodeInvalidState, "cancelled Agent Session or descendant cannot settle as succeeded")
 			}
 		}
-		updated, err := tx.Exec(ctx, `UPDATE task_steps SET status=$3,summary=$4 WHERE task_id=$1 AND id=$2 AND status='running'`,
-			fence.TaskID, result.Step.ID, string(status), summary)
+		updated, err := tx.Exec(ctx, `UPDATE task_steps SET status=$3,summary=$4,summary_truncated=$5 WHERE task_id=$1 AND id=$2 AND status='running'`,
+			fence.TaskID, result.Step.ID, string(status), summary, summaryTruncated)
 		if err != nil {
 			return fmt.Errorf("settle child Agent TaskStep: %w", err)
 		}
 		if updated.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeInvalidState, "child Agent TaskStep changed before settlement")
 		}
-		result.Step.Status, result.Step.Summary = status, summary
+		if _, err := tx.Exec(ctx, `UPDATE task_agent_sessions SET result_bytes=$4,result_sha256=$5
+WHERE task_id=$1 AND owner_id=$2 AND session_id=$3`, fence.TaskID, fence.OwnerID, sessionID, nullableAgentResultBytes(resultBytes), nullableAgentResultDigest(resultSHA256)); err != nil {
+			return fmt.Errorf("persist child Agent result reference: %w", err)
+		}
+		result.Step.Status, result.Step.Summary, result.Step.SummaryTruncated = status, summary, summaryTruncated
+		result.ResultBytes, result.ResultSHA256 = resultBytes, append([]byte(nil), resultSHA256...)
 		sequenceNumber, err := incrementTaskEventSequence(ctx, tx, fence.TaskID)
 		if err != nil {
 			return err
@@ -732,6 +743,20 @@ FOR UPDATE OF s,st`, fence.TaskID, fence.OwnerID, sessionID, actorSessionID).Sca
 		return nil
 	})
 	return result, replayed, err
+}
+
+func nullableAgentResultBytes(value int64) any {
+	if value == 0 {
+		return nil
+	}
+	return value
+}
+
+func nullableAgentResultDigest(value []byte) any {
+	if len(value) == 0 {
+		return nil
+	}
+	return value
 }
 
 func agentSessionStrictlyDescendsFrom(ctx context.Context, tx pgx.Tx, taskID, ownerID, sessionID, ancestorSessionID string) (bool, error) {

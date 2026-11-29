@@ -10,7 +10,8 @@ import test from 'node:test'
 import { AccountRuntime, workspaceWorkingDirectory } from '../src/account-runtime.mjs'
 import {
   coordinatorCompactionModelCallID, coordinatorModelCallID, DurableSession, ENGINE_VERSION, modelCallID, modelRecoveryCallIDs,
-  TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, runAgent, taskValidationReviewModelCallID, validDelegateSelection, validLateChildTools,
+  MAX_CHILD_SUMMARY_UTF16_UNITS, shortChildSummary, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, runAgent,
+  taskValidationReviewModelCallID, validChildSummary, validDelegateSelection, validLateChildTools,
   validMessageDelivery, validStart,
 } from '../src/engine.mjs'
 import { WorkerIPC } from '../src/ipc.mjs'
@@ -20,6 +21,20 @@ const start = {
   agent_id: 'agent_123', generation: 1, authorization_version: 1,
   session_id: 'session_456', task_revision: 1, model: 'test-model', prompt: 'Hello from a local test',
 }
+
+test('child summaries follow OpenClaw persisted summary character limits', () => {
+  const atLimit = shortChildSummary('界'.repeat(MAX_CHILD_SUMMARY_UTF16_UNITS))
+  assert.equal(atLimit.truncated, false)
+  assert.equal(validChildSummary(atLimit.summary), true)
+
+  const overLimit = shortChildSummary('😀'.repeat(9_000))
+  assert.equal(overLimit.truncated, true)
+  assert.equal(overLimit.summary.length <= MAX_CHILD_SUMMARY_UTF16_UNITS, true)
+  assert.equal(Buffer.byteLength(overLimit.summary, 'utf8') <= 64 * 1024, true)
+  assert.equal(overLimit.summary.includes('[摘要已截断'), true)
+  assert.equal(validChildSummary(overLimit.summary), true)
+  assert.equal(validChildSummary('a'.repeat(MAX_CHILD_SUMMARY_UTF16_UNITS + 1)), false)
+})
 
 function pendingRequestKey(request) {
   if (request.type === 'child_create') return JSON.stringify(['child_session', request.session_id, request.call_id])
