@@ -24,7 +24,7 @@ import (
 const scheduleColumns = `id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
 budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes, auth_client_installation_id,
 misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy`
+personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy, origin_conversation_id`
 
 func storedScheduleExecutionPolicy(value schedule.ExecutionPolicy) schedule.ExecutionPolicy {
 	if value == "" {
@@ -72,6 +72,21 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 		if !valid {
 			return domain.NewError(domain.CodeUnauthenticated, "schedule authorization is unavailable")
 		}
+		if value.OriginConversationID != "" {
+			if !domain.ValidConversationID(value.OriginConversationID) {
+				return domain.InvalidArgument("result_delivery", "schedule origin conversation is invalid")
+			}
+			var privateOrigin bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM conversations WHERE id=$1 AND owner_id=$2 AND project_id IS NULL
+)`, value.OriginConversationID, value.OwnerID).Scan(&privateOrigin)
+			if err != nil {
+				return fmt.Errorf("check schedule result conversation: %w", err)
+			}
+			if !privateOrigin {
+				return domain.NewError(domain.CodeForbidden, "schedule result conversation is unavailable")
+			}
+		}
 		value.PersonalRule, err = resolveSchedulePersonalRuleBindingInTx(ctx, tx, value.OwnerID, value.PersonalRule)
 		if err != nil {
 			return err
@@ -100,15 +115,15 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
 budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes,
 auth_client_installation_id, misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`,
+personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy, origin_conversation_id
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)`,
 			value.ID, value.OwnerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID, value.Title, value.Objective,
 			string(value.FileDeliveryIntent), timing,
 			value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens, value.Authorization.Kind,
 			value.Authorization.TokenID, nonNilStrings(value.Authorization.Scopes), nullableText(value.Authorization.ClientInstallationID), string(value.MisfirePolicy),
 			notificationEventStrings(value.NotificationEvents), value.NextOccurrenceKey,
 			nullableTimestamp(value.NextRunAt), nullableTimestamp(value.NextCheckAt), observation,
-			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy))
+			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy), value.OriginConversationID)
 		if err != nil {
 			return fmt.Errorf("create schedule: %w", err)
 		}
@@ -845,7 +860,7 @@ func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	err := row.Scan(&value.ID, &value.OwnerID, &value.Version, &status, &value.ExecutionEpoch, &hostID, &value.ModelID,
 		&value.Title, &value.Objective, &value.FileDeliveryIntent, &timingJSON, &value.Budget.ActiveSeconds, &value.Budget.ToolCalls, &value.Budget.ModelTokens,
 		&authKind, &value.Authorization.TokenID, &authScopes, &authClientInstallationID, &misfirePolicy, &notificationEvents, &value.NextOccurrenceKey,
-		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy)
+		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy, &value.OriginConversationID)
 	if err != nil {
 		return schedule.Schedule{}, err
 	}

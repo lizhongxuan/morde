@@ -24,6 +24,7 @@ type cloudDSHTaskAttachmentStore struct {
 	TaskStore
 	details  TaskDetails
 	messages []conversation.Message
+	progress []TaskProgress
 }
 
 func (s *cloudDSHTaskAttachmentStore) GetTask(ctx context.Context, id, ownerID string) (TaskDetails, error) {
@@ -52,6 +53,7 @@ func (s *cloudDSHTaskAttachmentStore) CommitTaskProgress(_ context.Context, prog
 		return task.Event{}, domain.NewError(domain.CodeInvalidState, "stale task progress")
 	}
 	s.details.Task.Usage = progress.Usage
+	s.progress = append(s.progress, progress)
 	return task.Event{}, nil
 }
 
@@ -148,7 +150,7 @@ func TestCloudDSHAttachmentReaderScopesFilesToCurrentTask(t *testing.T) {
 			ExpiresAt: &expires, Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}},
 		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567",
 			ConversationID: "c1234567", Scope: "personal"},
-		Budget: task.Budget{ToolCalls: 10}, Lease: task.Lease{Owner: "worker-1", Version: 1, ExpiresAt: &expires},
+		Budget: task.Budget{ToolCalls: 20}, Lease: task.Lease{Owner: "worker-1", Version: 1, ExpiresAt: &expires},
 	}
 	store := &cloudDSHTaskAttachmentStore{
 		details: TaskDetails{Task: current},
@@ -283,6 +285,48 @@ func TestCloudDSHAttachmentReaderScopesFilesToCurrentTask(t *testing.T) {
 		strings.Contains(pdfResult.Output, string(rawPDF)) || len(pdfResult.Images) != 0 {
 		t.Fatalf("reading metadata alone must not count as page evidence: %#v, %v", pdfResult, err)
 	}
+	indexedID := "pa_8123456789abcdef0123456789abcdef"
+	document := []byte(cloudDSHPDFPagesArtifactHeader + `{"source_sha256":"` + strings.Repeat("a", 64) + `","total_pages":8,"pages":[` +
+		`{"page":1,"source":"text","complete":true,"text":"Digital cover"},` +
+		`{"page":6,"source":"ocr","complete":false,"text":"Truncated excerpt"},` +
+		`{"page":7,"source":"ocr","complete":true,"text":"Budget 350 CNY"}]}`)
+	fileStore.metadata[indexedID] = personal.AttachmentMetadata{AttachmentID: indexedID, ObjectType: personal.ObjectTypeLibraryItem,
+		ObjectID: "li_pdf_indexed", MediaType: "text/plain", SizeBytes: int64(len(document)), SHA256: strings.Repeat("b", 64)}
+	fileStore.content[indexedID] = document
+	body, err := json.Marshal(map[string]any{"name": "indexed.pdf.txt", "kind": "artifact",
+		"mime": "text/plain", "size_bytes": len(document), "attachment_id": indexedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects["li_pdf_indexed"] = personal.Object{ObjectType: personal.ObjectTypeLibraryItem, ObjectID: "li_pdf_indexed", Revision: 1, Body: body}
+	store.messages[0].AttachmentIDs = append(store.messages[0].AttachmentIDs, indexedID)
+	for _, test := range []struct {
+		id, arguments, present, absent string
+		status                         AgentToolResultStatus
+		step                           task.StepStatus
+	}{
+		{indexedID, `,"page":7`, "PDF page 7 of 8; OCR text", "Digital cover", AgentToolSucceeded, task.StepSucceeded},
+		{indexedID, `,"page":8`, "no page content", "Budget 350", AgentToolFailed, task.StepFailed},
+		{indexedID, `,"page":6`, "truncated excerpt", "Truncated excerpt", AgentToolFailed, task.StepFailed},
+		{rawPDFID, `,"page":7`, "no matching page content", "Only metadata", AgentToolFailed, task.StepFailed},
+		{textID, `,"page":7`, "no validated page-indexed derivative", "Read this PDF text", AgentToolFailed, task.StepFailed},
+		{imageID, `,"page":7`, "not an authorized derivative", "Inspect the attached image", AgentToolFailed, task.StepFailed},
+		{indexedID, `,"page":null`, "pages: 2, 3, 4, 5, 6, 8", cloudDSHPDFPagesArtifactHeader, AgentToolSucceeded, task.StepSucceeded},
+	} {
+		read, readErr := broker.Execute(context.Background(), current, ModelToolCall{
+			CallID: "read-indexed-" + test.id, Name: cloudDSHTaskAttachmentReadToolName,
+			Arguments: `{"attachment_id":"` + test.id + `"` + test.arguments + `}`,
+		})
+		if readErr != nil || read.Status != test.status || !strings.Contains(read.Output, test.present) ||
+			strings.Contains(read.Output, test.absent) || len(read.Images) != 0 {
+			t.Fatalf("read %s%s = %#v, %v; expected %s and %q without %q", test.id, test.arguments, read, readErr, test.status, test.present, test.absent)
+		}
+		progress := store.progress[len(store.progress)-1]
+		if len(progress.Steps) != 1 || progress.Steps[0].Status != test.step {
+			t.Fatalf("read %s%s progress = %#v; want %s", test.id, test.arguments, progress, test.step)
+		}
+	}
+
 	if !validCloudDSHToolImages(cloudDSHTaskAttachmentReadToolName, result) ||
 		!validCloudDSHToolImages(cloudDSHTaskAttachmentReadToolName, pngResult) ||
 		!validCloudDSHTaskAttachmentMediaType("text/plain") ||

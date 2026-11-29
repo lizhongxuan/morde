@@ -3110,8 +3110,14 @@ describe('Assistant durable tasks', () => {
       name: 'brief.pdf.txt', mime: 'text/plain',
     }));
     expect(upload.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ media_type: 'text/plain' }));
-    expect(new TextDecoder().decode(chunk.mock.calls[0]?.[2] as ArrayBuffer)).toContain('仅派生文本进入任务附件');
-    expect(new TextDecoder().decode(chunk.mock.calls[0]?.[2] as ArrayBuffer)).not.toContain('synthetic PDF original');
+    const uploaded = new TextDecoder().decode(chunk.mock.calls[0]?.[2] as ArrayBuffer);
+    expect(uploaded).toMatch(/^MORDE_PDF_PAGES_V1\n/);
+    expect(JSON.parse(uploaded.slice(uploaded.indexOf('\n') + 1))).toEqual({
+      source_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      total_pages: 1,
+      pages: [{ page: 1, source: 'text', complete: true, text: '仅派生文本进入任务附件' }],
+    });
+    expect(uploaded).not.toContain('synthetic PDF original');
   });
 
   it('cancels local PDF OCR explicitly while keeping its preparation attached to the original conversation', async () => {
@@ -6133,6 +6139,44 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('status', { name: '任务状态：未能确认结果' })).not.toBeInTheDocument();
     expect(screen.queryByRole('group', { name: 'Morde 的任务结果说明' })).not.toBeInTheDocument();
     expect(screen.getAllByRole('article', { name: 'Morde 的回复' })).toHaveLength(1);
+  });
+
+  it('observes the confirmed final message only when the original conversation is visible', async () => {
+    const userMessage = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const finalMessage: ConversationMessage = {
+      ...reply, id: 'm7654321', sequence: 3, task_id: task.id, output_status: 'completed',
+      output_task_revision: 2, output_result_event_sequence: 9, delivery_status: 'applied', content: '待追踪的最终回复',
+    };
+    const partialMessage: ConversationMessage = {
+      ...finalMessage, id: 'm7654320', sequence: 2, output_status: 'streaming', content: '不能当最终的片段',
+    };
+    const completedTask = {
+      ...task, status: 'completed', current_revision: 2, finished_at: timestamp,
+      result_message_pending: false, result_message_published: true, event_sequence: 9,
+      assistant_message: { ...finalMessage, task_revision: 2, result_event_sequence: 9, status: 'completed' },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [userMessage, partialMessage, finalMessage], tasks: [completedTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(completedTask);
+    let visibility: DocumentVisibilityState = 'hidden';
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    const listener = vi.fn();
+    window.addEventListener('morde:conversation-final-applied', listener);
+    try {
+      renderPage();
+      expect(await screen.findByText('待追踪的最终回复')).toBeInTheDocument();
+      expect(listener).not.toHaveBeenCalled();
+      visibility = 'visible';
+      fireEvent(document, new Event('visibilitychange'));
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      expect(listener).toHaveBeenCalledWith(expect.objectContaining({ detail: {
+        conversationID: conversation.id, taskID: task.id, revision: 2, messageID: finalMessage.id,
+      } }));
+      fireEvent(document, new Event('visibilitychange'));
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('morde:conversation-final-applied', listener);
+      spy.mockRestore();
+    }
   });
 
   it('waits for an in-flight message reload before polling a published task reply again', async () => {

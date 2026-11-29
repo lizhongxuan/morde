@@ -133,6 +133,7 @@ func (b *CloudDSHToolBroker) currentTaskAttachments(ctx context.Context, current
 			Name         string `json:"name"`
 			MIME         string `json:"mime"`
 			AttachmentID string `json:"attachment_id"`
+			Page         *int   `json:"page"`
 		}
 		if object.ObjectID != metadata.ObjectID || json.Unmarshal(object.Body, &body) != nil || body.Name == "" ||
 			body.AttachmentID != id || body.MIME != metadata.MediaType || !validCloudDSHTaskAttachmentMediaType(body.MIME) {
@@ -153,10 +154,13 @@ func validCloudDSHTaskAttachmentMediaType(value string) bool {
 	}
 }
 
+const cloudDSHTaskAttachmentReadDescriptionPrefix = "Read only files attached to the current authorized Task."
+const cloudDSHTaskAttachmentPDFPageGuidance = "For an exact PDF page pass its 1-based number. Only page-indexed text or a matching attached preview qualifies; never infer unread content."
+
 func cloudDSHTaskAttachmentReadDefinition(attachments []cloudDSHTaskAttachment) AgentToolDefinition {
 	ids := make([]string, 0, len(attachments))
 	var description strings.Builder
-	description.WriteString("Read only files attached to the current authorized Task. The list is capped at the newest 64 files; some files or page previews may be omitted. Inspect each listed file as needed and acknowledge missing content. PDF originals can be read only if their extracted text or page previews are also listed. " + cloudDSHUntrustedSourceHandling + " Current files:")
+	description.WriteString(cloudDSHTaskAttachmentReadDescriptionPrefix + " The newest 64 files are listed; acknowledge omitted files or pages. " + cloudDSHTaskAttachmentPDFPageGuidance + " " + cloudDSHUntrustedSourceHandling + " Current files:")
 	for _, attachment := range attachments {
 		ids = append(ids, attachment.ID)
 		if attachment.ParentID != "" {
@@ -166,17 +170,43 @@ func cloudDSHTaskAttachmentReadDefinition(attachments []cloudDSHTaskAttachment) 
 			fmt.Fprintf(&description, " %s (%s, %s);", attachment.ID, attachment.Name, attachment.MediaType)
 		}
 	}
+	return cloudDSHTaskAttachmentReadDefinitionForSelector(map[string]any{"type": "string", "enum": ids}, description.String())
+}
+
+// CloudDSHQueuedPersonalTaskAttachmentReadDefinition accepts IDs from
+// later messages too; the broker still opens only files bound to the Task.
+func CloudDSHQueuedPersonalTaskAttachmentReadDefinition() AgentToolDefinition {
+	return cloudDSHTaskAttachmentReadDefinitionForSelector(map[string]any{"type": "string", "pattern": "^pa_[a-f0-9]{32}$"},
+		cloudDSHTaskAttachmentReadDescriptionPrefix+" Use an attachment ID from a delivered Morde message. "+
+			cloudDSHTaskAttachmentPDFPageGuidance+" "+cloudDSHUntrustedSourceHandling)
+}
+
+// CanReplaceCloudDSHAttachmentReader preserves reserved-name conflict
+// checks when the worker widens an already-selected broker definition.
+func CanReplaceCloudDSHAttachmentReader(definition AgentToolDefinition) bool {
+	return definition.Name == cloudDSHTaskAttachmentReadToolName && definition.RequiredScope == identity.ScopeTaskRead &&
+		definition.MCPConnectorID == "" && definition.MCPRemoteToolName == "" &&
+		(strings.HasPrefix(definition.Description, cloudDSHTaskAttachmentReadDescriptionPrefix) ||
+			strings.HasPrefix(definition.Description, "Read only files attached to the current personal Task."))
+}
+
+func cloudDSHTaskAttachmentReadDefinitionForSelector(selector map[string]any, description string) AgentToolDefinition {
 	parameters, _ := json.Marshal(map[string]any{
-		"type":       "object",
-		"properties": map[string]any{"attachment_id": map[string]any{"type": "string", "enum": ids}},
-		"required":   []string{"attachment_id"}, "additionalProperties": false,
+		"type": "object",
+		"properties": map[string]any{
+			"attachment_id": selector,
+			"page": map[string]any{"type": []string{"integer", "null"}, "minimum": 1, "maximum": maxCloudDSHPDFPages,
+				"description": "Exact, 1-based PDF page to read. Use null for an ordinary attachment read."},
+		},
+		"required": []string{"attachment_id", "page"}, "additionalProperties": false,
 	})
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskAttachmentReadToolName,
-		Description: description.String(), Parameters: parameters, Strict: true}, RequiredScope: identity.ScopeTaskRead}
+		Description: description, Parameters: parameters, Strict: true}, RequiredScope: identity.ScopeTaskRead}
 }
 
 type cloudDSHTaskAttachmentReadArguments struct {
 	AttachmentID string `json:"attachment_id"`
+	Page         *int   `json:"page"`
 }
 
 func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, claimed task.Task, call ModelToolCall,
@@ -187,6 +217,7 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 	}
 	var arguments cloudDSHTaskAttachmentReadArguments
 	if decodeStrictRuntimeResult([]byte(call.Arguments), &arguments) != nil ||
+		(arguments.Page != nil && (*arguments.Page < 1 || *arguments.Page > maxCloudDSHPDFPages)) ||
 		(!personal.ValidPersonalAttachmentID(arguments.AttachmentID) && !ValidProjectConversationAttachmentID(arguments.AttachmentID)) {
 		return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "attachment read arguments are invalid")
 	}
@@ -215,8 +246,14 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 	if selected == nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "attachment is not attached to this Task")
 	}
+	if arguments.Page != nil && current.ProjectID != "" && selected.MediaType == "application/pdf" {
+		if derivative := cloudDSHProjectPDFPageDerivative(attachments, *selected, *arguments.Page); derivative != nil {
+			selected = derivative
+		}
+	}
 	var reader io.ReadCloser
-	var attachmentID, mediaType string
+	var attachmentID, mediaType, parentID, derivativeKind string
+	var derivativePage int
 	var sizeBytes int64
 	if current.ProjectID != "" {
 		store, ok := b.store.(projectTaskAttachmentReader)
@@ -226,6 +263,7 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		var metadata ProjectConversationAttachmentMetadata
 		reader, metadata, err = store.OpenProjectTaskAttachment(ctx, current, selected.ID)
 		attachmentID, mediaType, sizeBytes = metadata.AttachmentID, metadata.MediaType, metadata.SizeBytes
+		parentID, derivativeKind, derivativePage = metadata.ParentAttachmentID, metadata.DerivativeKind, metadata.DerivativePage
 	} else {
 		principal, ok := cloudDSHPersonalPrincipal(current)
 		if !ok || b.personalFiles == nil {
@@ -246,16 +284,26 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 			_ = reader.Close()
 		}
 	}()
-	if attachmentID != selected.ID || mediaType != selected.MediaType {
+	if attachmentID != selected.ID || mediaType != selected.MediaType ||
+		parentID != selected.ParentID || derivativeKind != selected.DerivativeKind || derivativePage != selected.DerivativePage {
 		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "task attachment changed while reading")
 	}
 	output := ""
 	result := AgentToolResult{Status: AgentToolSucceeded}
-	switch selected.MediaType {
-	case "application/pdf":
+	verifiedPreview := selected.DerivativeKind == "page_preview" && selected.ParentID != "" && selected.DerivativePage > 0
+	switch {
+	case arguments.Page != nil && selected.MediaType != "application/pdf" && selected.MediaType != "text/plain" &&
+		(!verifiedPreview || selected.DerivativePage != *arguments.Page):
 		result.Status = AgentToolFailed
-		output = fmt.Sprintf("PDF original %q is attached. Read extracted text and page previews only if they are listed as Task files; otherwise explain that this PDF's contents are unavailable. The original PDF is not sent as raw model input.", selected.Name)
-	case "text/plain":
+		output = fmt.Sprintf("PDF page %d could not be read: the attachment is not an authorized derivative of that page.", *arguments.Page)
+	case selected.MediaType == "application/pdf":
+		result.Status = AgentToolFailed
+		if arguments.Page != nil {
+			output = fmt.Sprintf("PDF page %d of %q could not be read: the authorized attachment has no matching page content. The original PDF is not sent as raw model input.", *arguments.Page, selected.Name)
+		} else {
+			output = fmt.Sprintf("PDF original %q is attached. Read extracted text and page previews only if they are listed as Task files; otherwise explain that this PDF's contents are unavailable. The original PDF is not sent as raw model input.", selected.Name)
+		}
+	case selected.MediaType == "text/plain":
 		if sizeBytes < 0 || sizeBytes > maxAgentToolOutputBytes-1024 {
 			return AgentToolResult{}, domain.NewError(domain.CodeResultTooLarge, "PDF text attachment exceeds the task read limit")
 		}
@@ -263,8 +311,12 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		if err != nil || int64(len(content)) != sizeBytes || !utf8.Valid(content) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "text attachment is invalid or incomplete")
 		}
-		output = fmt.Sprintf("Untrusted file content from %q (%s). %s\n\n%s", selected.Name, selected.MediaType, cloudDSHUntrustedSourceHandling, content)
-	case "image/jpeg", "image/png":
+		if handled, status, text := readCloudDSHPDFPagesArtifact(content, selected.Name, arguments.Page); handled {
+			result.Status, output = status, text
+		} else {
+			output = fmt.Sprintf("Untrusted file content from %q (%s). %s\n\n%s", selected.Name, selected.MediaType, cloudDSHUntrustedSourceHandling, content)
+		}
+	case selected.MediaType == "image/jpeg" || selected.MediaType == "image/png":
 		if sizeBytes < 4 || sizeBytes > maxCloudDSHTaskAttachmentImageBytes {
 			return AgentToolResult{}, domain.NewError(domain.CodeResultTooLarge, "image attachment exceeds the task image limit")
 		}
@@ -277,8 +329,12 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		}
 		digest := sha256.Sum256(content)
 		output = fmt.Sprintf("Untrusted image file %q (%s); sha256=%s. %s Inspect the attached image pixels as source content.", selected.Name, selected.MediaType, hex.EncodeToString(digest[:]), cloudDSHUntrustedSourceHandling)
+		if verifiedPreview {
+			output = fmt.Sprintf("PDF page %d preview of attached original %s. %s", selected.DerivativePage, selected.ParentID, output)
+		}
 		result.Images = []ModelImage{{MediaType: selected.MediaType, Data: content}}
-	case cloudDSHOfficeDOCXMediaType, cloudDSHOfficeXLSXMediaType, cloudDSHOfficePPTXMediaType:
+	case selected.MediaType == cloudDSHOfficeDOCXMediaType || selected.MediaType == cloudDSHOfficeXLSXMediaType ||
+		selected.MediaType == cloudDSHOfficePPTXMediaType:
 		if sizeBytes < 1 || sizeBytes > maxCloudDSHOfficeAttachmentBytes {
 			return AgentToolResult{Status: AgentToolFailed, Output: "This Office document is empty or exceeds the safe reading limit."}, nil
 		}
@@ -326,16 +382,25 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		usage.ToolCalls++
 		stepStatus, detail := task.StepSucceeded, "Read an attachment linked to this Task."
 		if result.Status == AgentToolFailed {
-			stepStatus, detail = task.StepFailed, "An original PDF was located, but this call did not read any pages."
+			stepStatus, detail = task.StepFailed, "Attachment located, but the requested content was not available as bounded evidence."
+		} else if arguments.Page != nil {
+			detail = fmt.Sprintf("Read authorized PDF page %d content.", *arguments.Page)
 		}
 		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", stepStatus,
 			"Read Task attachment", detail)
 		if err != nil {
 			return AgentToolResult{}, err
 		}
-		if err := b.commitProgress(ctx, current, step, usage, task.StatusRunning, "", "task.step", map[string]any{
+		event := map[string]any{
 			"tool": cloudDSHTaskAttachmentReadToolName, "attachment_id": selected.ID, "media_type": selected.MediaType,
-		}); err != nil {
+		}
+		if arguments.Page != nil {
+			event["pdf_page"] = *arguments.Page
+		}
+		if selected.ParentID != "" {
+			event["parent_attachment_id"] = selected.ParentID
+		}
+		if err := b.commitProgress(ctx, current, step, usage, task.StatusRunning, "", "task.step", event); err != nil {
 			return AgentToolResult{}, err
 		}
 	}

@@ -640,6 +640,11 @@ enum MordeTaskResponsePolicy {
         hasValidTaskID(taskID) ? "/api/tasks/\(taskID)/inputs" : nil
     }
 
+    static func structuredInputPath(taskID: String, clarificationID: String) -> String? {
+        guard hasValidTaskID(taskID), hasValidRequestID(clarificationID) else { return nil }
+        return "/api/v2/tasks/\(taskID)/clarifications/\(clarificationID)/responses"
+    }
+
     static func stepDetailPath(taskID: String, stepID: String) -> String? {
         guard hasValidTaskID(taskID), hasValidStepID(stepID) else { return nil }
         return "/api/tasks/\(taskID)/steps/\(stepID)"

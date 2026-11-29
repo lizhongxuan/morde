@@ -94,6 +94,9 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		command.Objective == "" || len(command.Objective) > 32768 || title == "" || len(title) > 32768 {
 		return schedule.Schedule{}, domain.InvalidArgument("schedule", "schedule fields are invalid")
 	}
+	if command.OriginConversationID != "" && !domain.ValidConversationID(command.OriginConversationID) {
+		return schedule.Schedule{}, domain.InvalidArgument("result_delivery", "schedule origin conversation is invalid")
+	}
 	if command.MisfirePolicy == "" {
 		command.MisfirePolicy = schedule.MisfireSkip
 	}
@@ -126,7 +129,7 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		Timing:             command.Timing, Budget: command.Budget, Authorization: scheduleAuthorization(principal),
 		MisfirePolicy: command.MisfirePolicy, NotificationEvents: command.NotificationEvents,
 		Observation: command.Observation, ExecutionPolicy: command.executionPolicy, NextOccurrenceKey: first.Key, NextRunAt: first.ScheduledAt,
-		NextCheckAt: &first.CheckAt,
+		NextCheckAt: &first.CheckAt, OriginConversationID: command.OriginConversationID,
 	}
 	if command.PersonalRule != nil {
 		value.PersonalRule = &schedule.PersonalRuleBinding{
@@ -140,20 +143,21 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		return schedule.Schedule{}, domain.InvalidArgument("schedule", err.Error())
 	}
 	requestHash, err := hashIdempotencyRequest(struct {
-		HostID             string
-		ModelID            string
-		Title              string
-		Objective          string
-		FileDeliveryIntent task.FileDeliveryIntent
-		Timing             schedule.Timing
-		Budget             task.Budget
-		Observation        *schedule.ObservationSpec
-		MisfirePolicy      schedule.MisfirePolicy
-		NotificationEvents []schedule.NotificationEvent
-		PersonalRule       *schedule.PersonalRuleSelection
-		ExecutionPolicy    schedule.ExecutionPolicy
+		HostID               string
+		ModelID              string
+		Title                string
+		Objective            string
+		FileDeliveryIntent   task.FileDeliveryIntent
+		Timing               schedule.Timing
+		Budget               task.Budget
+		Observation          *schedule.ObservationSpec
+		MisfirePolicy        schedule.MisfirePolicy
+		NotificationEvents   []schedule.NotificationEvent
+		PersonalRule         *schedule.PersonalRuleSelection
+		ExecutionPolicy      schedule.ExecutionPolicy
+		OriginConversationID string `json:",omitempty"`
 	}{command.HostID, command.ModelID, value.Title, command.Objective, command.FileDeliveryIntent, command.Timing, command.Budget,
-		command.Observation, command.MisfirePolicy, command.NotificationEvents, command.PersonalRule, command.executionPolicy})
+		command.Observation, command.MisfirePolicy, command.NotificationEvents, command.PersonalRule, command.executionPolicy, command.OriginConversationID})
 	if err != nil {
 		return schedule.Schedule{}, err
 	}
@@ -407,6 +411,11 @@ func (s *ScheduleService) ProcessDue(ctx context.Context, now time.Time, limit i
 			value.NextOccurrenceKey, value.NextRunAt = next.Key, next.ScheduledAt
 			nextCheckAt := next.CheckAt
 			value.NextCheckAt = &nextCheckAt
+		}
+	}
+	if deliveries, ok := s.store.(ScheduleOriginDeliveryStore); ok {
+		if err := deliveries.DeliverScheduleOriginResults(ctx, limit); err != nil {
+			return processed, fmt.Errorf("deliver authorized schedule results: %w", err)
 		}
 	}
 	return processed, nil

@@ -76,6 +76,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskPagesApprovalLoadFailureFixtureLaunchArgument = "-morde.localTaskPagesApprovalLoadFailureFixture"
     static let taskPagesTaskDetailRequestsFixtureLaunchArgument = "-morde.localTaskPagesTaskDetailRequestsFixture"
     static let taskPagesRouteClarificationFixtureLaunchArgument = "-morde.localTaskPagesRouteClarificationFixture"
+    static let personalChatStructuredClarificationFixtureArgument = "-morde.localChatStructuredClarificationFixture"
     static let taskPagesPermissionRecoveryFixtureLaunchArgument = "-morde.localTaskPagesPermissionRecoveryFixture"
     static let conversationFailureFixtureLaunchArgument = "-morde.localConversationFailureFixture"
     static let conversationDrawerRetryFixtureLaunchArgument = "-morde.localConversationDrawerRetryFixture"
@@ -2054,6 +2055,21 @@ private final class MordeAuthURLProtocol: URLProtocol {
             task["clarification_request"] = answered ? NSNull() : ["id": "r0000002", "version": 1,
                                                                     "call_id": "local-clarification",
                                                                     "question": "A synthetic clarification, not an approval."]
+            if ProcessInfo.processInfo.arguments.contains(Self.personalChatStructuredClarificationFixtureArgument) {
+                task["initiator_id"] = "u0000001"
+                task["clarification_request"] = answered ? NSNull() : [
+                    "id": "r0000002", "version": 2, "call_id": "local-structured-clarification",
+                    "question": "Which report should I prepare?",
+                    "question_group": ["id": "r0000002", "version": 2, "questions": [
+                        ["id": "format", "prompt": "Choose report format", "type": "single_choice",
+                         "required": true, "allow_skip": false, "options": [
+                            ["id": "pdf", "label": "PDF"], ["id": "markdown", "label": "Markdown"],
+                         ]] as [String: Any],
+                        ["id": "note", "prompt": "Add an optional note", "type": "free_text",
+                         "required": false, "allow_skip": true, "options": []] as [String: Any],
+                    ]] as [String: Any],
+                ] as [String: Any]
+            }
             task["batch_items"] = []
             task["steps"] = []
             task["artifacts"] = []
@@ -3624,6 +3640,25 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 body = Self.fixtureJSON(["task_id": taskID, "action": "answer_input", "status": "completed",
                                          "unsettled_operation_ids": []])
             }
+        } else if isFixtureOrigin, request.url?.path == "/api/v2/tasks/q0000102/clarifications/r0000002/responses",
+                  request.httpMethod == "POST",
+                  ProcessInfo.processInfo.arguments.contains(Self.personalChatStructuredClarificationFixtureArgument) {
+            let payload = Self.jsonPayload(request)
+            let answers = payload?["answers"] as? [[String: Any]] ?? []
+            if request.value(forHTTPHeaderField: "Idempotency-Key")?.isEmpty == false, payload?["version"] as? Int == 2,
+               answers.count == 2, answers[0]["question_id"] as? String == "format",
+               answers[0]["option_ids"] as? [String] == ["pdf"], answers[0]["text"] as? String == "",
+               answers[0]["skipped"] as? Bool == false, answers[1]["question_id"] as? String == "note",
+               answers[1]["option_ids"] as? [String] == [], answers[1]["text"] as? String == "",
+               answers[1]["skipped"] as? Bool == true {
+                Self.setTaskPagesClarificationAnswered()
+                statusCode = 202
+                body = Self.fixtureJSON(["task_id": "q0000102", "action": "clarification_response",
+                                         "status": "completed", "unsettled_operation_ids": []])
+            } else {
+                statusCode = 409
+                body = Data(#"{"error":{"code":"conflict","message":"Incorrect scoped structured reply"}}"#.utf8)
+            }
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000102/inputs", request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) {
             // nanoMuse: Validate the local clarification fixture exactly like the task input contract.
@@ -3774,6 +3809,10 @@ private final class MordeAuthURLProtocol: URLProtocol {
                   request.url?.path.hasSuffix("/tasks") == true {
             var items: [[String: Any]] = []
             if request.url?.path == "/api/conversations/c1234567/tasks",
+               ProcessInfo.processInfo.arguments.contains(Self.personalChatStructuredClarificationFixtureArgument),
+               let task = Self.taskPagesDetail(id: "q0000102") {
+                items = [task]
+            } else if request.url?.path == "/api/conversations/c1234567/tasks",
                (ProcessInfo.processInfo.arguments.contains(Self.taskSSEFixtureLaunchArgument) ||
                 ProcessInfo.processInfo.arguments.contains(Self.taskPagesHostStopTaskFixtureLaunchArgument) ||
                 ProcessInfo.processInfo.arguments.contains(Self.taskK2FixtureLaunchArgument) ||
@@ -5262,7 +5301,95 @@ struct MordeTask: Decodable, Identifiable {
         static let fileDeliveryIntentCallIDs: Set<String> = [
             fileDeliveryIntentCallID, routeFileDeliveryIntentCallID,
         ]
+        struct Option: Decodable, Identifiable {
+            let id: String
+            let label: String
+        }
+        struct Question: Decodable, Identifiable {
+            enum Kind: String, Decodable {
+                case single_choice, multi_choice, free_text
+            }
+            let id: String
+            let prompt: String
+            let type: Kind
+            let required: Bool
+            let allow_skip: Bool
+            let options: [Option]
+        }
+        struct QuestionGroup: Decodable {
+            let id: String
+            let version: Int
+            let questions: [Question]
+        }
+        struct AnswerDraft {
+            var optionIDs: Set<String> = []
+            var text = ""
+            var skipped = false
+        }
+        struct StructuredAnswer: Equatable {
+            let questionID: String
+            let optionIDs: [String]
+            let text: String
+            let skipped: Bool
+
+            var payload: [String: Any] {
+                ["question_id": questionID, "option_ids": optionIDs, "text": text, "skipped": skipped]
+            }
+        }
+
         let id: String; let version: Int; let question: String; let call_id: String?
+        let question_group: QuestionGroup?
+
+        var validQuestionGroup: QuestionGroup? {
+            guard let group = question_group, group.id == id, group.version == version, version > 0,
+                  (1...8).contains(group.questions.count),
+                  Set(group.questions.map(\.id)).count == group.questions.count else { return nil }
+            for question in group.questions {
+                guard Self.validItemID(question.id), Self.validText(question.prompt, limit: 1_024),
+                      !question.required || !question.allow_skip,
+                      Set(question.options.map(\.id)).count == question.options.count else { return nil }
+                if question.type == .free_text {
+                    guard question.options.isEmpty else { return nil }
+                } else {
+                    guard (2...12).contains(question.options.count),
+                          question.options.allSatisfy({ Self.validItemID($0.id) && Self.validText($0.label, limit: 256) }) else { return nil }
+                }
+            }
+            return group
+        }
+
+        func structuredAnswers(_ draft: [String: AnswerDraft]) -> [StructuredAnswer]? {
+            guard let group = validQuestionGroup, draft.count == group.questions.count else { return nil }
+            var answers: [StructuredAnswer] = []
+            for question in group.questions {
+                guard let answer = draft[question.id] else { return nil }
+                let text = answer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if answer.skipped {
+                    guard question.allow_skip, !question.required, answer.optionIDs.isEmpty, text.isEmpty else { return nil }
+                } else if question.type == .free_text {
+                    guard answer.optionIDs.isEmpty, Self.validText(text, limit: 4_096) else { return nil }
+                } else {
+                    guard text.isEmpty, !answer.optionIDs.isEmpty,
+                          question.type != .single_choice || answer.optionIDs.count == 1,
+                          answer.optionIDs.isSubset(of: Set(question.options.map(\.id))) else { return nil }
+                }
+                // Preserve server option order so exact retries use the same payload.
+                let optionIDs = question.options.map(\.id).filter(answer.optionIDs.contains)
+                answers.append(StructuredAnswer(questionID: question.id, optionIDs: optionIDs,
+                                                text: text, skipped: answer.skipped))
+            }
+            return answers
+        }
+
+        private static func validItemID(_ text: String) -> Bool {
+            text.range(of: #"^[a-z][a-z0-9_-]{0,63}$"#, options: .regularExpression) != nil
+        }
+
+        private static func validText(_ text: String, limit: Int) -> Bool {
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                !text.contains("\0") && text.unicodeScalars.count <= limit
+        }
+
         var isFileDeliveryIntent: Bool { call_id.map(Self.fileDeliveryIntentCallIDs.contains) ?? false }
         var isRouteFileDeliveryIntent: Bool { call_id == Self.routeFileDeliveryIntentCallID }
     }
@@ -5337,6 +5464,15 @@ struct MordeTask: Decodable, Identifiable {
     let plan: Plan?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
+
+    func actionablePersonalClarification(actorID: String?, conversationID: String?) -> Clarification? {
+        guard let actorID, let conversationID, initiator_id == actorID, conversation_id == conversationID,
+              let request = clarification_request, request.version > 0,
+              MordeTaskResponsePolicy.hasValidRequestID(request.id) else { return nil }
+        if status == "waiting_user", waiting_reason == "clarification_required" { return request }
+        if request.isRouteFileDeliveryIntent, ["running", "pausing", "paused"].contains(status) { return request }
+        return nil
+    }
 
     var authoredTitle: String? {
         guard let title = display_title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
@@ -13854,6 +13990,40 @@ private struct MordeIndependentSendTarget {
                                       body: body)
     }
 
+    @discardableResult
+    func answerPersonalChatClarification(taskID: String, conversationID: String, clarificationID: String,
+                                        version: Int, answer: String,
+                                        structuredDraft: [String: MordeTask.Clarification.AnswerDraft],
+                                        fileDeliveryIntent: String? = nil) async -> Bool {
+        guard let actorID = user?.id, currentConversation == conversationID,
+              let task = conversationTasks.first(where: { $0.id == taskID && $0.conversation_id == conversationID }),
+              let request = task.actionablePersonalClarification(actorID: actorID, conversationID: currentConversation),
+              request.id == clarificationID, request.version == version else { return false }
+
+        let path: String
+        var body: [String: Any]
+        if request.question_group != nil {
+            guard fileDeliveryIntent == nil,
+                  let endpoint = MordeTaskResponsePolicy.structuredInputPath(taskID: taskID, clarificationID: request.id),
+                  let answers = request.structuredAnswers(structuredDraft) else { return false }
+            path = endpoint
+            body = ["version": version, "answers": answers.map(\.payload)]
+        } else {
+            let text = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let endpoint = MordeTaskResponsePolicy.inputPath(taskID: taskID),
+                  MordeTaskResponsePolicy.hasValidAnswer(text),
+                  Self.validClarificationFileDeliveryIntent(task: task, clarification: request,
+                                                            value: fileDeliveryIntent) else { return false }
+            path = endpoint
+            body = ["clarification_id": request.id, "clarification_version": request.version, "answer": text]
+            if let fileDeliveryIntent { body["file_delivery_intent"] = fileDeliveryIntent }
+        }
+
+        return await submitTaskAction(taskID: taskID, path: path, body: body,
+                                      updateCurrentTask: currentTask?.id == taskID,
+                                      personalClarification: (conversationID, clarificationID))
+    }
+
     private func reportTaskPageActionError(_ message: String, taskID: String, updateCurrentTask: Bool) {
         if updateCurrentTask { error = message }
         else { taskPageActionErrors[taskID] = message }
@@ -13866,24 +14036,38 @@ private struct MordeIndependentSendTarget {
     @discardableResult private func submitTaskAction(taskID: String, path: String,
                                                       body: [String: Any],
                                                       updateCurrentTask: Bool = true,
-                                                      expectedStepRetry: (sourceStepID: String, sourceAttempt: Int)? = nil) async -> Bool {
+                                                      expectedStepRetry: (sourceStepID: String, sourceAttempt: Int)? = nil,
+                                                      personalClarification: (conversationID: String, id: String)? = nil) async -> Bool {
         let selectedConversationID = updateCurrentTask ? currentConversation : nil
         func selectedTaskIsCurrent() -> Bool {
             guard updateCurrentTask, let selectedConversationID else { return false }
             return currentConversation == selectedConversationID && currentTask?.id == taskID
         }
         func report(_ message: String) {
-            if let expectedStepRetry {
+            if let personalClarification {
+                if currentConversation == personalClarification.conversationID {
+                    taskPageActionErrors[taskID] = message
+                }
+            } else if let expectedStepRetry {
                 reportTaskStepRetryError(message, taskID: taskID, stepID: expectedStepRetry.sourceStepID)
             } else {
                 reportTaskPageActionError(message, taskID: taskID,
                                           updateCurrentTask: selectedTaskIsCurrent())
             }
         }
-        let isLoadedTarget = updateCurrentTask ? currentTask?.id == taskID : taskPageDetails[taskID] != nil
-        guard canStartMordeAction(busy: busy), isLoadedTarget,
-              let actionScope = currentDataScope,
-              MordeTaskResponsePolicy.hasValidTaskID(taskID), path.hasPrefix("/api/tasks/\(taskID)/") else { return false }
+        let isLoadedTarget: Bool
+        let allowedPath: Bool
+        if let personalClarification {
+            isLoadedTarget = currentConversation == personalClarification.conversationID &&
+                conversationTasks.contains { $0.id == taskID && $0.conversation_id == personalClarification.conversationID }
+            allowedPath = path == MordeTaskResponsePolicy.inputPath(taskID: taskID) ||
+                path == MordeTaskResponsePolicy.structuredInputPath(taskID: taskID, clarificationID: personalClarification.id)
+        } else {
+            isLoadedTarget = updateCurrentTask ? currentTask?.id == taskID : taskPageDetails[taskID] != nil
+            allowedPath = path.hasPrefix("/api/tasks/\(taskID)/")
+        }
+        guard canStartMordeAction(busy: busy), isLoadedTarget, allowedPath,
+              let actionScope = currentDataScope, MordeTaskResponsePolicy.hasValidTaskID(taskID) else { return false }
         if retryActionScopeKey != actionScope.storageKey {
             retryAction = nil
             retryActionScopeKey = nil
@@ -13922,9 +14106,20 @@ private struct MordeIndependentSendTarget {
                     attempt: response.attempt, status: response.status, replayed: response.replayed) {
                 throw URLError(.cannotParseResponse)
             }
+            if personalClarification != nil {
+                // The versioned answer receipt is conclusive even when its fresh snapshot is delayed.
+                retryAction = nil
+                retryActionScopeKey = nil
+                taskPageActionErrors.removeValue(forKey: taskID)
+            }
             do {
                 let refreshed = try await task(id: taskID)
                 guard actionScope == currentDataScope else { return false }
+                if let personalClarification, currentConversation == personalClarification.conversationID,
+                   refreshed.conversation_id == personalClarification.conversationID {
+                    _ = upsertConversationTask(refreshed)
+                    applyCurrentTaskAssistantSnapshot(refreshed)
+                }
                 if selectedTaskIsCurrent() {
                     currentTask = refreshed
                     setResourceState(.loaded, for: .taskDetail)
@@ -13953,6 +14148,10 @@ private struct MordeIndependentSendTarget {
                 do {
                     let refreshed = try await task(id: taskID)
                     guard actionScope == currentDataScope else { return false }
+                    if let personalClarification, currentConversation == personalClarification.conversationID,
+                       refreshed.conversation_id == personalClarification.conversationID {
+                        _ = upsertConversationTask(refreshed)
+                    }
                     if selectedTaskIsCurrent() {
                         currentTask = refreshed
                         setResourceState(.loaded, for: .taskDetail)
@@ -13967,7 +14166,11 @@ private struct MordeIndependentSendTarget {
             } else {
                 let failure = error as NSError
                 let isApprovalResponse = path.contains("/approvals/") && path.hasSuffix("/responses")
-                if isApprovalResponse, failure.domain == "Morde", [401, 403, 404].contains(failure.code) {
+                if personalClarification != nil, failure.domain == "Morde", [401, 403, 404].contains(failure.code) {
+                    retryAction = nil
+                    retryActionScopeKey = nil
+                    discardTaskProjection(taskID: taskID)
+                } else if isApprovalResponse, failure.domain == "Morde", [401, 403, 404].contains(failure.code) {
                     retryAction = nil
                     retryActionScopeKey = nil
                     let wasCurrent = selectedTaskIsCurrent()
@@ -19018,7 +19221,21 @@ private struct MordeRoot: View {
                                 })
                         }
                         ForEach(client.conversationTasks.filter { $0.conversation_id == client.currentConversation }) { task in
-                            conversationTaskCard(task)
+                            if let scopeKey = client.taskPageScopeKey,
+                               let request = task.actionablePersonalClarification(
+                                actorID: client.user?.id, conversationID: client.currentConversation) {
+                                MordeChatClarificationCard(task: task, request: request, busy: client.busy,
+                                                          error: client.taskPageActionErrors[task.id]) { answer, draft, fileIntent in
+                                    guard client.taskPageScopeKey == scopeKey else { return false }
+                                    return await client.answerPersonalChatClarification(
+                                        taskID: task.id, conversationID: task.conversation_id,
+                                        clarificationID: request.id, version: request.version, answer: answer,
+                                        structuredDraft: draft, fileDeliveryIntent: fileIntent)
+                                }
+                                .id([scopeKey, task.conversation_id, task.id, request.id, String(request.version)])
+                            } else {
+                                conversationTaskCard(task)
+                            }
                         }
                     }
                     if !client.offlineProjectMessages.isEmpty {
@@ -20917,6 +21134,139 @@ private struct MIFConversationMessageSourceList: View {
 
 private enum MordeConversationBubblePalette {
     static let userMessage = NanoMuseTones.userMessage
+}
+
+private struct MordeChatClarificationCard: View {
+    let task: MordeTask
+    let request: MordeTask.Clarification
+    let busy: Bool
+    let error: String?
+    let onSubmit: @MainActor (String, [String: MordeTask.Clarification.AnswerDraft], String?) async -> Bool
+
+    @State private var answer = ""
+    @State private var structuredDraft: [String: MordeTask.Clarification.AnswerDraft] = [:]
+    @State private var fileIntent = ""
+    @State private var sending = false
+    @State private var submitted = false
+
+    private var controlsDisabled: Bool { busy || sending || submitted }
+    private var hasWorkspace: Bool { task.workspace_id.map { !$0.isEmpty } == true }
+    private var canSubmit: Bool {
+        if request.question_group != nil { return request.structuredAnswers(structuredDraft) != nil }
+        guard MordeTaskResponsePolicy.hasValidAnswer(answer) else { return false }
+        return !request.isFileDeliveryIntent || fileIntent == "none" || (fileIntent == "required" && hasWorkspace)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(AppLocalized("Morde")).font(.caption.weight(.semibold))
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            Text(verbatim: request.question)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("morde.chat.clarification.question")
+            if submitted {
+                Text("已提交。")
+                    .font(.footnote)
+                    .accessibilityIdentifier("morde.chat.clarification.submitted")
+            } else if let group = request.validQuestionGroup {
+                ForEach(group.questions) { question in
+                    questionField(question)
+                }
+            } else if request.question_group != nil {
+                Text("暂时无法读取这组问题，请刷新对话。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+            } else {
+                TextField(AppLocalized("回复"), text: $answer, axis: .vertical)
+                    .lineLimit(2...5)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(controlsDisabled)
+                    .accessibilityIdentifier("morde.chat.clarification.answer")
+                if request.isFileDeliveryIntent {
+                    Picker(AppLocalized("File delivery"), selection: $fileIntent) {
+                        Text(AppLocalized("Choose one")).tag("")
+                        Text(AppLocalized("Chat answer only")).tag("none")
+                        if hasWorkspace { Text(AppLocalized("Deliver a file")).tag("required") }
+                    }
+                    .disabled(controlsDisabled)
+                    .accessibilityIdentifier("morde.chat.clarification.fileDeliveryIntent")
+                }
+            }
+            if !submitted && (request.question_group == nil || request.validQuestionGroup != nil) {
+                Button(sending ? "正在提交…" : "提交并继续") {
+                    guard !controlsDisabled, canSubmit else { return }
+                    sending = true
+                    Task { @MainActor in
+                        submitted = await onSubmit(answer, structuredDraft, request.isFileDeliveryIntent ? fileIntent : nil)
+                        sending = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(controlsDisabled || !canSubmit)
+                .accessibilityIdentifier("morde.chat.clarification.submit")
+            }
+            if let error {
+                Text(verbatim: error)
+                    .font(.footnote).foregroundStyle(NanoMuseTones.warning)
+                    .accessibilityIdentifier("morde.chat.clarification.error")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.chat.clarification.\(task.id)")
+    }
+
+    @ViewBuilder
+    private func questionField(_ question: MordeTask.Clarification.Question) -> some View {
+        let draft = structuredDraft[question.id] ?? MordeTask.Clarification.AnswerDraft()
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: question.prompt).font(.subheadline.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if question.type == .free_text {
+                TextField(AppLocalized("回复"), text: Binding(
+                    get: { structuredDraft[question.id]?.text ?? "" },
+                    set: { structuredDraft[question.id] = .init(text: $0) }
+                ), axis: .vertical)
+                .lineLimit(2...5)
+                .textFieldStyle(.roundedBorder)
+                .disabled(controlsDisabled || draft.skipped)
+                .accessibilityIdentifier("morde.chat.clarification.answer.\(question.id)")
+            } else {
+                ForEach(question.options) { option in
+                    let selected = draft.optionIDs.contains(option.id)
+                    Button {
+                        var selection = draft.optionIDs
+                        if question.type == .single_choice { selection = [option.id] }
+                        else if selected { selection.remove(option.id) }
+                        else { selection.insert(option.id) }
+                        structuredDraft[question.id] = .init(optionIDs: selection)
+                    } label: {
+                        Label(option.label, systemImage: optionIcon(question.type, selected: selected))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controlsDisabled || draft.skipped)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                    .accessibilityIdentifier("morde.chat.clarification.option.\(question.id).\(option.id)")
+                }
+            }
+            if question.allow_skip && !question.required {
+                Toggle("跳过此问题", isOn: Binding(
+                    get: { structuredDraft[question.id]?.skipped == true },
+                    set: { structuredDraft[question.id] = .init(skipped: $0) }
+                ))
+                .disabled(controlsDisabled)
+                .accessibilityIdentifier("morde.chat.clarification.skip.\(question.id)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func optionIcon(_ type: MordeTask.Clarification.Question.Kind, selected: Bool) -> String {
+        if type == .single_choice { return selected ? "largecircle.fill.circle" : "circle" }
+        return selected ? "checkmark.square" : "square"
+    }
 }
 
 private struct MIFMordeMessageBubble: View {

@@ -244,6 +244,8 @@ type Schedule struct {
 	ObservationConfigHash string
 	BaselineFingerprint   string
 	PersonalRule          *PersonalRuleBinding
+	// OriginConversationID is an internal, explicit opt-in for result delivery only.
+	OriginConversationID string `json:"-"`
 	// ExecutionPolicy is an internal control-plane policy and is omitted from
 	// public JSON responses. Blank values from legacy callers mean standard.
 	ExecutionPolicy   ExecutionPolicy `json:"-"`

@@ -1278,3 +1278,25 @@ func TestScheduleServiceStoreErrorsPropagate(t *testing.T) {
 		t.Fatalf("List() store error = %v", err)
 	}
 }
+
+type scheduleOriginPollStore struct {
+	*scheduleServiceStoreFake
+	originLimit int32
+}
+
+func (s *scheduleOriginPollStore) DeliverScheduleOriginResults(_ context.Context, limit int32) error {
+	s.originLimit = limit
+	return nil
+}
+
+func TestScheduleProcessDuePollsReadyOriginResultsWithNoDueRuns(t *testing.T) {
+	store := &scheduleOriginPollStore{scheduleServiceStoreFake: newScheduleServiceStoreFake()}
+	service, err := NewScheduleService(store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processed, err := service.ProcessDue(context.Background(), time.Now().UTC(), 3)
+	if err != nil || processed != 0 || store.originLimit != 3 {
+		t.Fatalf("scheduled result polling depends on starting a run: processed=%d limit=%d err=%v", processed, store.originLimit, err)
+	}
+}

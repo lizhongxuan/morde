@@ -35,7 +35,9 @@ type CreateScheduleCommand struct {
 	MisfirePolicy      schedule.MisfirePolicy
 	NotificationEvents []schedule.NotificationEvent
 	PersonalRule       *schedule.PersonalRuleSelection
-	executionPolicy    schedule.ExecutionPolicy
+	// Only trusted callers with an explicit private-chat delivery request set this.
+	OriginConversationID string
+	executionPolicy      schedule.ExecutionPolicy
 }
 
 type UpdateScheduleCommand struct {
@@ -78,6 +80,11 @@ type ScheduleOccurrenceCommit struct {
 
 // ScheduleStore owns schedule persistence and atomic creation of the ordinary
 // Task graph for one scheduled occurrence.
+// ScheduleOriginDeliveryStore optionally drains verified terminal responses into opt-in private origins.
+type ScheduleOriginDeliveryStore interface {
+	DeliverScheduleOriginResults(ctx context.Context, limit int32) error
+}
+
 type ScheduleStore interface {
 	CreateSchedule(context.Context, schedule.Schedule, IdempotencyRecord) (schedule.Schedule, bool, error)
 	ListSchedules(context.Context, string, []string, schedule.Status, PageRequest) (SchedulePage, error)

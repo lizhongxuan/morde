@@ -545,3 +545,48 @@ func TestCloudDSHScheduleToolsPassExplicitFileDeliveryIntentWithoutTextClassific
 		t.Fatalf("file_delivery_intent-only update err=%v update calls=%d", err, store.updateCalls)
 	}
 }
+
+func TestCloudDSHScheduleOriginDeliveryRequiresExplicitCurrentChat(t *testing.T) {
+	for _, test := range []struct {
+		name, option, objective string
+		wantOrigin, invalid     bool
+	}{
+		{"default-isolated", "", "回到这个对话的文案测试", false, false},
+		{"explicit-isolated", `"result_delivery":"isolated",`, "Keep the results in the run", false, false},
+		{"explicit-origin", `"result_delivery":"current_chat",`, "Return updates in this chat", true, false},
+		{"no-arbitrary-chat", `"result_delivery":"c7654321",`, "Return to guessed chat", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker, _, claimed, _, store := cloudDSHGoalScheduleTaskFixture(t)
+			runAt := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+			create := ModelToolCall{CallID: "call_schedule_origin", Name: cloudDSHScheduleCreateToolName,
+				Arguments: fmt.Sprintf(`{%s"title":"schedule","objective":%q,"timing":{"kind":"once","run_at":%q,"starts_on":"","local_time":"","time_zone":"UTC","weekdays":[],"interval_hours":0,"anchor_at":""}}`,
+					test.option, test.objective, runAt)}
+			result, err := broker.execute(context.Background(), claimed, create, false, nil)
+			if test.invalid {
+				if domain.CodeOf(err) != domain.CodeInvalidArgument || store.createCalls != 0 {
+					t.Fatalf("arbitrary address reached store: calls=%d err=%v", store.createCalls, err)
+				}
+				return
+			}
+			if err != nil || len(store.values) != 1 {
+				t.Fatalf("schedule create: values=%d err=%v", len(store.values), err)
+			}
+			wantOrigin := ""
+			if test.wantOrigin {
+				wantOrigin = claimed.ConversationID
+			}
+			for _, value := range store.values {
+				if value.OriginConversationID != wantOrigin {
+					t.Fatalf("origin=%q want=%q", value.OriginConversationID, wantOrigin)
+				}
+			}
+			var reply struct {
+				OriginDelivery bool `json:"origin_result_delivery"`
+			}
+			if err := json.Unmarshal([]byte(result.Output), &reply); err != nil || reply.OriginDelivery != test.wantOrigin {
+				t.Fatalf("origin delivery result=%s err=%v", result.Output, err)
+			}
+		})
+	}
+}

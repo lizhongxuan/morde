@@ -2101,7 +2101,12 @@ func TestCloudDSHGoalFollowupTaskRunsWithoutTools(t *testing.T) {
 
 func TestCloudDSHExecutorStartsInitialAttachmentAsOneMessage(t *testing.T) {
 	executor, _, _, checkpoints, models, value := cloudDSHFixture(t)
-	executor.options.Tools = cloudDSHAttachmentTestTools()
+	expires := time.Now().Add(time.Minute)
+	value.Authorization = task.Authorization{Kind: "session", TokenID: "t1234567", Version: 1, ExpiresAt: &expires,
+		Scopes: []string{"task:read", "task:submit"}}
+	original := app.CloudDSHQueuedPersonalTaskAttachmentReadDefinition()
+	original.Parameters = json.RawMessage(`{"type":"object","properties":{"attachment_id":{"type":"string","enum":["pa_0123456789abcdef0123456789abcdef"]}},"required":["attachment_id"],"additionalProperties":false}`)
+	executor.options.Tools = &cloudDSHTestTools{definitions: []app.AgentToolDefinition{original}}
 	attachment := "pa_0123456789abcdef0123456789abcdef"
 	value.Objective = "Inspect the attached report: " + strings.Repeat("a", 40<<10)
 	value.ConversationContext = &task.ConversationContext{OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
@@ -2114,6 +2119,10 @@ func TestCloudDSHExecutorStartsInitialAttachmentAsOneMessage(t *testing.T) {
 	}
 	if len(models.calls) != 1 {
 		t.Fatalf("initial attachment caused %d model calls", len(models.calls))
+	}
+	if !bytes.Contains(models.calls[0].RawRequest, []byte(`"required":["attachment_id","page"]`)) ||
+		!bytes.Contains(models.calls[0].RawRequest, []byte(`"type":["integer","null"]`)) {
+		t.Fatal("the actual model request did not advertise exact PDF page selection")
 	}
 	var request struct {
 		Messages []struct {
@@ -2528,6 +2537,18 @@ func TestCloudDSHAttachmentQueueOffersDynamicReaderOnlyForPersonalTask(t *testin
 		definitions[0].RequiredScope != "task:read" || !validCloudDSHToolDefinitions(definitions) ||
 		!bytes.Contains(definitions[0].Parameters, []byte(`"pattern":"^pa_[a-f0-9]{32}$"`)) || bytes.Contains(definitions[0].Parameters, []byte(`"enum"`)) {
 		t.Fatalf("personal Task did not get a dynamic attachment reader: definitions=%#v err=%v", definitions, err)
+	}
+	brokerDefinition := definitions[0]
+	brokerDefinition.Parameters = json.RawMessage(`{"type":"object","properties":{"attachment_id":{"type":"string","enum":["pa_0123456789abcdef0123456789abcdef"]}},"required":["attachment_id"],"additionalProperties":false}`)
+	delivered, err := cloudDSHEnableTaskAttachmentQueue(value, []app.AgentToolDefinition{brokerDefinition}, false)
+	if err != nil || len(delivered) != 1 ||
+		!bytes.Contains(delivered[0].Parameters, []byte(`"required":["attachment_id","page"]`)) ||
+		!cloudDSHAttachmentReaderAccepts(delivered, "pa_2123456789abcdef0123456789abcdef") {
+		t.Fatalf("queued selector rejected the native authorized definition: reader=%#v err=%v", delivered, err)
+	}
+	brokerDefinition.MCPConnectorID = "external-collision"
+	if _, err := cloudDSHEnableTaskAttachmentQueue(value, []app.AgentToolDefinition{brokerDefinition}, false); err == nil {
+		t.Fatal("queued personal reader accepted an external collision")
 	}
 	value.ConversationContext.Scope = "project"
 	projectDefinitions, err := cloudDSHEnableTaskAttachmentQueue(value, nil, false)

@@ -5,6 +5,8 @@ import { createWorker, OEM } from 'tesseract.js';
 const maxAssistantPDFBytes = 16 * 1024 * 1024;
 const maxAssistantPDFPages = 100;
 const maxAssistantPDFTextBytes = 48 * 1024;
+const maxAssistantPDFArtifactBytes = 63 * 1024;
+const assistantPDFArtifactHeader = 'MORDE_PDF_PAGES_V1\n';
 const maxAssistantPDFOCRPages = 5;
 const maxAssistantPDFOCRPixels = 2_000_000;
 // PDF.js treats zero as "skip every embedded image". Scans need their
@@ -45,6 +47,8 @@ function createBoundedText() {
       }
       return true;
     },
+    position: () => parts.length,
+    contentSince: (position: number) => parts.slice(position).join('').trim(),
     finish(): string {
       const text = parts.join('').trim();
       if (!truncated) return text;
@@ -105,6 +109,8 @@ async function createLocalOCRWorker(signal?: AbortSignal) {
 }
 
 export type AssistantPDFExtractOptions = { pages?: readonly number[] };
+type AssistantPDFPageRecord = { page: number; source: 'text' | 'ocr'; complete: boolean; text: string };
+type AssistantPDFExtraction = { text: string; totalPages: number; pages: AssistantPDFPageRecord[]; digest?: string };
 
 function selectedPDFPages(total: number, options?: AssistantPDFExtractOptions): number[] {
   if (options?.pages === undefined) return Array.from({ length: total }, (_, index) => index + 1);
@@ -129,6 +135,42 @@ function pageRanges(pages: readonly number[]): string {
 export async function extractAssistantPDFText(
   file: File, signal?: AbortSignal, options?: AssistantPDFExtractOptions,
 ): Promise<string> {
+  return (await extractAssistantPDF(file, signal, options, false)).text;
+}
+
+export async function extractAssistantPDFArtifact(
+  file: File, signal?: AbortSignal, options?: AssistantPDFExtractOptions,
+): Promise<string> {
+  const { totalPages, pages, digest } = await extractAssistantPDF(file, signal, options, true);
+  const records: AssistantPDFPageRecord[] = [];
+  const encode = () => assistantPDFArtifactHeader + JSON.stringify({ source_sha256: digest, total_pages: totalPages, pages: records });
+  const textEncoder = new TextEncoder();
+  for (const record of pages) {
+    records.push(record);
+    if (textEncoder.encode(encode()).length <= maxAssistantPDFArtifactBytes) continue;
+    // JSON escaping may expand the already-bounded PDF text. Keep a
+    // smaller explicitly incomplete prefix rather than rejecting it all.
+    const characters = Array.from(record.text);
+    let low = 0;
+    let high = characters.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      records[records.length - 1] = { ...record, complete: false, text: characters.slice(0, middle).join('') };
+      if (textEncoder.encode(encode()).length <= maxAssistantPDFArtifactBytes) low = middle;
+      else high = middle - 1;
+    }
+    const prefix = characters.slice(0, low).join('').trim();
+    if (prefix) records[records.length - 1] = { ...record, complete: false, text: prefix };
+    else records.pop();
+    break;
+  }
+  if (!records.length) throw new Error('PDF 中没有可提取或可识别的文字。');
+  return encode();
+}
+
+async function extractAssistantPDF(
+  file: File, signal: AbortSignal | undefined, options: AssistantPDFExtractOptions | undefined, createArtifact: boolean,
+): Promise<AssistantPDFExtraction> {
   if (file.size < 1) throw new Error('PDF 文件为空。');
   if (file.size > maxAssistantPDFBytes) throw new Error('PDF 文件不能超过 16 MiB。');
   throwIfAborted(signal);
@@ -136,6 +178,10 @@ export async function extractAssistantPDFText(
   const pdfjs = await import('pdfjs-dist');
   throwIfAborted(signal);
   const bytes = await waitForAbortable(file.arrayBuffer(), signal);
+  const digest = createArtifact
+    ? Array.from(new Uint8Array(await waitForAbortable(globalThis.crypto.subtle.digest('SHA-256', bytes), signal)),
+      (byte) => byte.toString(16).padStart(2, '0')).join('')
+    : undefined;
   throwIfAborted(signal);
   pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerURL;
   const loadingTask = pdfjs.getDocument({
@@ -168,6 +214,7 @@ export async function extractAssistantPDFText(
 
     const selected = selectedPDFPages(document.numPages, options);
     const extracted = createBoundedText();
+    const pages: AssistantPDFPageRecord[] = [];
     const fullTextPages: number[] = [];
     const ocrTextPages: number[] = [];
     const incompletePages: number[] = [];
@@ -188,6 +235,7 @@ export async function extractAssistantPDFText(
           typeof value === 'object' && value !== null && 'str' in value && typeof value.str === 'string');
         if (items.some((item) => item.str.trim() !== '')) {
           outputFull = !extracted.append(`\n[第 ${pageNumber} 页]\n`);
+          const pageStart = extracted.position();
           for (const item of items) {
             if (outputFull || !extracted.append(item.str) || (item.hasEOL && !extracted.append('\n'))) {
               outputFull = true;
@@ -195,7 +243,9 @@ export async function extractAssistantPDFText(
             }
           }
           outputFull = outputFull || !extracted.append('\n');
-          (outputFull ? incompletePages : fullTextPages).push(pageNumber);
+          const text = extracted.contentSince(pageStart);
+          if (createArtifact && text) pages.push({ page: pageNumber, source: 'text', complete: !outputFull, text });
+          (outputFull || !text ? incompletePages : fullTextPages).push(pageNumber);
           continue;
         }
 
@@ -235,9 +285,12 @@ export async function extractAssistantPDFText(
           renderTask = undefined;
           const result = await waitForAbortable(worker.recognize(canvas), signal);
           if (result.data.text.trim()) {
-            outputFull = !extracted.append(`\n[第 ${pageNumber} 页]\n`) ||
-              !extracted.append(result.data.text) || !extracted.append('\n');
-            (outputFull ? incompletePages : ocrTextPages).push(pageNumber);
+            outputFull = !extracted.append(`\n[第 ${pageNumber} 页]\n`);
+            const pageStart = extracted.position();
+            outputFull = outputFull || !extracted.append(result.data.text) || !extracted.append('\n');
+            const text = extracted.contentSince(pageStart);
+            if (createArtifact && text) pages.push({ page: pageNumber, source: 'ocr', complete: !outputFull, text });
+            (outputFull || !text ? incompletePages : ocrTextPages).push(pageNumber);
           } else {
             incompletePages.push(pageNumber);
           }
@@ -267,9 +320,9 @@ export async function extractAssistantPDFText(
         ocrTextPages.length ? `OCR：${pageRanges(ocrTextPages)}` : '',
         incompletePages.length ? `未完整读取：${pageRanges(incompletePages)}` : '',
       ].filter(Boolean).join('；');
-      return `${text}\n[PDF 读取范围：${coverage}。]`;
+      return { text: `${text}\n[PDF 读取范围：${coverage}。]`, totalPages: document.numPages, pages, digest };
     }
-    return text;
+    return { text, totalPages: document.numPages, pages, digest };
   } finally {
     signal?.removeEventListener('abort', cancelWork);
     renderTask?.cancel();

@@ -29,6 +29,72 @@ final class MIFTaskViewsTests: XCTestCase {
         XCTAssertEqual(try decode("token=synthetic-fixture").displayTitle, "token=[REDACTED]")
     }
 
+    func testPersonalChatStructuredClarificationBindsActorConversationAndVersion() throws {
+        let request = try decodeChatClarificationTask().actionablePersonalClarification(
+            actorID: "u1234567", conversationID: "c1234567")
+        let valid = try XCTUnwrap(request)
+        XCTAssertEqual(valid.validQuestionGroup?.version, 2)
+        XCTAssertNil(try decodeChatClarificationTask().actionablePersonalClarification(
+            actorID: "u7654321", conversationID: "c1234567"))
+        XCTAssertNil(try decodeChatClarificationTask().actionablePersonalClarification(
+            actorID: "u1234567", conversationID: "c7654321"))
+        XCTAssertNil(try decodeChatClarificationTask(status: "completed").actionablePersonalClarification(
+            actorID: "u1234567", conversationID: "c1234567"))
+        XCTAssertNil(try decodeChatClarificationTask(groupVersion: 3).clarification_request?.validQuestionGroup)
+        XCTAssertNil(try decodeChatClarificationTask(groupID: "r7654321").clarification_request?.validQuestionGroup)
+        XCTAssertNil(try decodeChatClarificationTask(structured: false).clarification_request?.question_group)
+        XCTAssertEqual(MordeTaskResponsePolicy.structuredInputPath(taskID: "q1234567", clarificationID: valid.id),
+                       "/api/v2/tasks/q1234567/clarifications/r1234567/responses")
+        XCTAssertNil(MordeTaskResponsePolicy.structuredInputPath(taskID: "q1234567", clarificationID: "../response"))
+    }
+
+    func testPersonalChatStructuredClarificationUsesExactlyOfferedChoicesAndExplicitSkip() throws {
+        let request = try XCTUnwrap(try decodeChatClarificationTask().clarification_request)
+        var draft: [String: MordeTask.Clarification.AnswerDraft] = [
+            "format": .init(optionIDs: ["pdf"]),
+            "details": .init(optionIDs: ["sources", "summary"]),
+            "note": .init(skipped: true),
+        ]
+        let answers = try XCTUnwrap(request.structuredAnswers(draft))
+        XCTAssertEqual(answers.map(\.questionID), ["format", "details", "note"])
+        XCTAssertEqual(answers[1].optionIDs, ["summary", "sources"])
+        XCTAssertTrue(answers[2].skipped)
+        draft["note"] = .init(text: "  Keep citations. ")
+        XCTAssertEqual(request.structuredAnswers(draft)?.last?.text, "Keep citations.")
+        draft["note"] = nil
+        XCTAssertNil(request.structuredAnswers(draft))
+        draft["note"] = .init(skipped: true)
+        draft["format"] = .init(optionIDs: ["not_offered"])
+        XCTAssertNil(request.structuredAnswers(draft))
+        draft["format"] = .init(skipped: true)
+        XCTAssertNil(request.structuredAnswers(draft))
+        draft["format"] = .init(optionIDs: ["pdf", "markdown"])
+        XCTAssertNil(request.structuredAnswers(draft))
+    }
+
+    private func decodeChatClarificationTask(status: String = "waiting_user", groupVersion: Int = 2,
+                                             groupID: String = "r1234567", structured: Bool = true) throws -> MordeTask {
+        var request: [String: Any] = ["id": "r1234567", "version": 2, "question": "Which report?",
+                                      "call_id": "call-fixture"]
+        if structured {
+            request["question_group"] = ["id": groupID, "version": groupVersion, "questions": [
+                ["id": "format", "prompt": "Choose format", "type": "single_choice", "required": true,
+                 "allow_skip": false, "options": [["id": "pdf", "label": "PDF"], ["id": "markdown", "label": "Markdown"]]],
+                ["id": "details", "prompt": "Choose details", "type": "multi_choice", "required": true,
+                 "allow_skip": false, "options": [["id": "summary", "label": "Summary"], ["id": "sources", "label": "Sources"]]],
+                ["id": "note", "prompt": "Add note", "type": "free_text", "required": false,
+                 "allow_skip": true, "options": []],
+            ]] as [String: Any]
+        }
+        let payload: [String: Any] = [
+            "id": "q1234567", "conversation_id": "c1234567", "status": status,
+            "initiator_id": "u1234567", "objective": "Write a report", "step_count": 0,
+            "completed_step_count": 0, "updated_at": "2026-11-04T00:00:00Z",
+            "waiting_reason": "clarification_required", "clarification_request": request,
+        ]
+        return try JSONDecoder().decode(MordeTask.self, from: JSONSerialization.data(withJSONObject: payload))
+    }
+
     func testRecordedOutputDisclosureBoundsAndRedactsBeforePreviewing() {
         let raw = "token=synthetic-secret " + String(repeating: "界", count: 3_000)
         let disclosure = MIFTaskExecutionOutputDisclosure.make(raw)

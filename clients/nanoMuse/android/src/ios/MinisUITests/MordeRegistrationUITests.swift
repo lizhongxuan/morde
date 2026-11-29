@@ -444,6 +444,35 @@ final class MordeRegistrationUITests: XCTestCase {
         app.terminate()
     }
 
+    func testAnswersStructuredQuestionInOriginalPersonalChat() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",
+                              "-morde.localRegistrationApproved", "-morde.localTaskPagesFixture",
+                              "-morde.localTaskPagesTaskDetailRequestsFixture", "-morde.localChatStructuredClarificationFixture",
+                              "-morde.localFixtureAccountID", "u0000001",
+                              "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        try signInToFixtureAccountIfNeeded("personal-chat-structured-user", in: app)
+
+        let question = app.staticTexts["morde.chat.clarification.question"]
+        XCTAssertTrue(question.waitForExistence(timeout: 15))
+        XCTAssertTrue(question.label.contains("Which report"))
+        let submit = app.buttons["morde.chat.clarification.submit"]
+        XCTAssertFalse(submit.isEnabled)
+        app.buttons["morde.chat.clarification.option.format.pdf"].tap()
+        XCTAssertFalse(submit.isEnabled)
+        let skip = app.switches["morde.chat.clarification.skip.note"]
+        XCTAssertTrue(skip.waitForExistence(timeout: 10))
+        skip.tap()
+        XCTAssertTrue(submit.isEnabled)
+        submit.tap()
+        let resolved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: question)
+        XCTAssertEqual(XCTWaiter.wait(for: [resolved], timeout: 15), .completed)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Local clarification response received"))
+            .firstMatch.waitForExistence(timeout: 10))
+        app.terminate()
+    }
+
     func testApprovalUnknownResultRefreshesCommittedDecision() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",

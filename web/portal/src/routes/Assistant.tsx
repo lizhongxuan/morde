@@ -3,6 +3,8 @@ import type { CSSProperties, DragEvent as ReactDragEvent, FormEvent, KeyboardEve
 import { Link, useLocation, useNavigate, useOutletContext } from 'react-router';
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
+import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '../app/conversation-delivery-observation';
+import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
@@ -32,7 +34,7 @@ import { MordeIcon } from '../components/MordeIcon';
 import { ScreenPagination } from '../components/ScreenPagination';
 import { TaskApprovalCard } from '../components/TaskApprovalCard';
 import { sha256Hex } from './personal-data-store';
-import { extractAssistantPDFText } from './assistant-pdf';
+import { extractAssistantPDFArtifact } from './assistant-pdf';
 import { assistantComposerDraftIdentity, AssistantDraftPreviewURLRegistry, assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
 import type { AssistantComposerDraft } from './assistant-drafts';
 import './AssistantSidebar.css';
@@ -2679,12 +2681,22 @@ export function Assistant() {
     ...tasks.flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
       key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务', artifact }))),
   ];
+  const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
     const sourceSequence = conversationMessageItems.reduce((latest, message) =>
       message.role === 'user' && (message.task_id === task.id || message.related_task_id === task.id)
         ? Math.max(latest, message.sequence) : latest, -1);
     const appliedReplyVisible = conversationMessageItems.some((message) =>
       isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision));
+    const revision = task.current_revision;
+    const confirmed = task.assistant_message;
+    if (appliedReplyVisible && conversationID && !task.result_message_pending && task.result_message_published &&
+        typeof revision === 'number' && confirmed?.task_revision === revision) {
+      const appliedFinal = conversationMessageItems.find((message) =>
+        message.id === confirmed.id && message.conversation_id === conversationID &&
+        isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision));
+      if (appliedFinal) localFinalDeliveries.push({ conversationID, taskID: task.id, revision, messageID: appliedFinal.id });
+    }
     if (task.result_message_pending || (task.result_message_published && !appliedReplyVisible)) return true;
 
     // Task terminal-delivery runs after the Task status event and does not
@@ -2696,6 +2708,19 @@ export function Assistant() {
     if (!terminalDeliveryCanReply) return false;
     return !appliedReplyVisible;
   });
+  const localDeliveryObserver = useMemo(() => newConversationDeliveryObserver((detail) => {
+    window.dispatchEvent(new CustomEvent(conversationFinalAppliedEvent, { detail }));
+  }), []);
+  const localDeliveryScope = user?.id && capabilities.data?.service_instance_id && conversationID
+    ? JSON.stringify([capabilities.data.service_instance_id, user.id, conversationID]) : '';
+  useEffect(() => {
+    const observeVisibleConversation = () => {
+      if (document.visibilityState === 'visible') localDeliveryObserver(localDeliveryScope, localFinalDeliveries);
+    };
+    observeVisibleConversation();
+    document.addEventListener('visibilitychange', observeVisibleConversation);
+    return () => document.removeEventListener('visibilitychange', observeVisibleConversation);
+  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveries]);
   const conversationReplyRefreshKey = tasksAwaitingConversationReply.map((task) =>
     `${task.id}:${task.status}:${task.current_revision ?? ''}:${task.event_sequence ?? ''}:${task.waiting_reason ?? ''}:` +
     `${task.result_message_pending ? 'pending' : ''}:` +
@@ -3610,7 +3635,7 @@ export function Assistant() {
         let displayName = item.displayName;
         if (mediaType === 'application/pdf') {
           try {
-            const extractedText = await extractAssistantPDFText(file, controller.signal);
+            const extractedText = await extractAssistantPDFArtifact(file, controller.signal);
             if (controller.signal.aborted || generation !== (attachmentPreparationGenerations.current.get(preparationKey) ?? 0)) break;
             const safeDerivedName = `${Array.from(file.name).slice(0, 250).join('')}.txt`;
             preparedFile = new File([extractedText], safeDerivedName, { type: 'text/plain', lastModified: file.lastModified });

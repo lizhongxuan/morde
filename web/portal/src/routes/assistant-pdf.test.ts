@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { deflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { extractAssistantPDFText } from './assistant-pdf';
+import { extractAssistantPDFArtifact, extractAssistantPDFText } from './assistant-pdf';
 
 const pdfMock = vi.hoisted(() => ({
   globalWorkerOptions: { workerSrc: '' },
@@ -202,6 +202,20 @@ describe('extractAssistantPDFText', () => {
     expect(getPage.mock.calls).toEqual([[7]]);
   });
 
+  it('serializes only available exact pages and does not let escaped text exceed the upload cap', async () => {
+    configurePDF(Array.from({ length: 8 }, (_, index) => index === 6 ? [{ str: '"'.repeat(40_000) }] : []));
+    const file = new File(['private original bytes'], 'quoted.pdf');
+    const encoded = await extractAssistantPDFArtifact(file, undefined, { pages: [7] });
+    expect(encoded).toMatch(/^MORDE_PDF_PAGES_V1\n/);
+    expect(new TextEncoder().encode(encoded).length).toBeLessThanOrEqual(63 * 1024);
+    expect(encoded).not.toContain('private original bytes');
+    expect(JSON.parse(encoded.slice(encoded.indexOf('\n') + 1))).toEqual({
+      source_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      total_pages: 8,
+      pages: [{ page: 7, source: 'text', complete: false, text: expect.stringMatching(/^"+$/) }],
+    });
+  });
+
   it('preserves digital text when a scan cannot be read, without implying full coverage', async () => {
     const { pageProxies } = configurePDF([[{ str: '数字封面' }], [], [{ str: '末页' }]]);
     const { worker } = configureOCR();
@@ -293,10 +307,13 @@ describe('extractAssistantPDFText', () => {
       expect(all).toMatch(/\[第 7 页\]\s*MORDE/i);
       expect(all).toContain('提取文字：1–6、8；OCR：7');
 
-      const selected = await extractAssistantPDFText(file, undefined, { pages: [7] });
-      expect(selected).toMatch(/\[第 7 页\]\s*MORDE/i);
+      const selected = await extractAssistantPDFArtifact(file, undefined, { pages: [7] });
       expect(selected).not.toContain('Digital page');
-      expect(selected).toContain('本次选择第 7 页；OCR：7');
+      expect(JSON.parse(selected.slice(selected.indexOf('\n') + 1))).toEqual({
+        source_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        total_pages: 8,
+        pages: [{ page: 7, source: 'ocr', complete: true, text: expect.stringMatching(/MORDE/i) }],
+      });
     } finally {
       await worker.terminate();
     }
