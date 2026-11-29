@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -444,19 +445,37 @@ func (c *Controller) observeField(ctx context.Context, request contract.ExecuteR
 	if args.Field == "value" {
 		readValue = "node.value"
 	}
-	expression := fmt.Sprintf(`(async()=>{if(document.readyState!=="complete")await new Promise(resolve=>{window.addEventListener("load",resolve,{once:true});setTimeout(resolve,10000)});const nodes=document.querySelectorAll(%s);if(nodes.length!==1)return {origin:location.origin,count:nodes.length};const node=nodes[0];const value=%s;if(typeof value!=="string")return {origin:location.origin,count:1,valid:false};if(new TextEncoder().encode(value).length>%d)return {origin:location.origin,count:1,too_large:true};return {origin:location.origin,count:1,valid:true,value};})()`, selectorJSON, readValue, maxBrowserObservedValueBytes)
-	encoded, err := evaluate(ctx, target, expression, true, true)
+	// Navigation can succeed at the protocol layer even when the server
+	// returned an HTTP error page containing a plausible date. For date
+	// evidence read the document's actual status in an isolated world, not
+	// from globals the source page can replace.
+	contextIDForEvaluation := 0
+	dateResponseCheck, dateResponseField := "", ""
+	if args.Field == "iso_date" {
+		contextIDForEvaluation, err = createObservationWorld(ctx, target, navigation.FrameID)
+		if err != nil {
+			return nil, errors.New("browser date observation could not verify the document")
+		}
+		dateResponseCheck = `const response_status=performance.getEntriesByType("navigation")[0]?.responseStatus;if(response_status!==200)return {response_status};`
+		dateResponseField = ",response_status"
+	}
+	expression := fmt.Sprintf(`(async()=>{if(document.readyState!=="complete")await new Promise(resolve=>{window.addEventListener("load",resolve,{once:true});setTimeout(resolve,10000)});%sconst nodes=document.querySelectorAll(%s);if(nodes.length!==1)return {origin:location.origin,count:nodes.length};const node=nodes[0];const value=%s;if(typeof value!=="string")return {origin:location.origin,count:1,valid:false};if(new TextEncoder().encode(value).length>%d)return {origin:location.origin,count:1,too_large:true};return {origin:location.origin,count:1,valid:true,value%s};})()`,
+		dateResponseCheck, selectorJSON, readValue, maxBrowserObservedValueBytes, dateResponseField)
+	encoded, err := evaluateInContext(ctx, target, expression, true, true, contextIDForEvaluation)
 	if err != nil {
 		return nil, errors.New("browser field observation failed")
 	}
 	var observation struct {
-		Origin   string  `json:"origin"`
-		Count    int     `json:"count"`
-		Value    *string `json:"value"`
-		Valid    bool    `json:"valid"`
-		TooLarge bool    `json:"too_large"`
+		Origin         string  `json:"origin"`
+		Count          int     `json:"count"`
+		Value          *string `json:"value"`
+		Valid          bool    `json:"valid"`
+		TooLarge       bool    `json:"too_large"`
+		ResponseStatus int     `json:"response_status"`
 	}
-	if err := json.Unmarshal(encoded, &observation); err != nil || observation.Count != 1 || observation.Value == nil || !observation.Valid || observation.TooLarge {
+	if err := json.Unmarshal(encoded, &observation); err != nil ||
+		(args.Field == "iso_date" && observation.ResponseStatus != http.StatusOK) ||
+		observation.Count != 1 || observation.Value == nil || !observation.Valid || observation.TooLarge {
 		return nil, errors.New("browser field observation failed")
 	}
 	originURL, err := url.Parse(observation.Origin)
@@ -1119,6 +1138,7 @@ func enablePage(ctx context.Context, target targetConnection) error {
 }
 
 type navigateResult struct {
+	FrameID   string `json:"frameId"`
 	ErrorText string `json:"errorText"`
 }
 
@@ -1126,6 +1146,21 @@ func navigatePage(ctx context.Context, target targetConnection, pageURL string) 
 	var result navigateResult
 	err := target.Call(ctx, "Page.navigate", map[string]any{"url": pageURL}, &result)
 	return result, err
+}
+
+func createObservationWorld(ctx context.Context, target targetConnection, frameID string) (int, error) {
+	if frameID == "" {
+		return 0, errors.New("browser navigation did not identify the document frame")
+	}
+	var response struct {
+		ExecutionContextID int `json:"executionContextId"`
+	}
+	if err := target.Call(ctx, "Page.createIsolatedWorld", map[string]any{
+		"frameId": frameID, "worldName": "morde_date_observation",
+	}, &response); err != nil || response.ExecutionContextID <= 0 {
+		return 0, errors.New("browser isolated observation world is unavailable")
+	}
+	return response.ExecutionContextID, nil
 }
 
 func pageTitle(ctx context.Context, target targetConnection) string {
@@ -1141,6 +1176,10 @@ func pageTitle(ctx context.Context, target targetConnection) string {
 }
 
 func evaluate(ctx context.Context, target targetConnection, expression string, returnByValue, awaitPromise bool) (json.RawMessage, error) {
+	return evaluateInContext(ctx, target, expression, returnByValue, awaitPromise, 0)
+}
+
+func evaluateInContext(ctx context.Context, target targetConnection, expression string, returnByValue, awaitPromise bool, contextID int) (json.RawMessage, error) {
 	var response struct {
 		Result struct {
 			Value     json.RawMessage `json:"value"`
@@ -1149,9 +1188,13 @@ func evaluate(ctx context.Context, target targetConnection, expression string, r
 		} `json:"result"`
 		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
 	}
-	if err := target.Call(ctx, "Runtime.evaluate", map[string]any{
+	params := map[string]any{
 		"expression": expression, "returnByValue": returnByValue, "awaitPromise": awaitPromise, "userGesture": false,
-	}, &response); err != nil {
+	}
+	if contextID != 0 {
+		params["contextId"] = contextID
+	}
+	if err := target.Call(ctx, "Runtime.evaluate", params, &response); err != nil {
 		return nil, err
 	}
 	if len(response.ExceptionDetails) > 0 && string(response.ExceptionDetails) != "null" || len(response.Result.Exception) > 0 && string(response.Result.Exception) != "null" {

@@ -49,3 +49,11 @@ Release 收尾：从独立检出重跑 Connections、GoalsAndSchedules、Persona
 - 两份校验夹具复用真实 DSH、原任务附件读取工具和隔离 PostgreSQL；验证第一份绑定时不可开始，第二份齐备才路由，并给替身模型提供两个正确页号的材料。前端 PDF 提取 12 项通过；隔离模型网关以同一中文提示调真实 DeepSeek Flash，确认选择新建附件任务而非直答。真实服务端部署与原生 + DeepSeek 的完整链路单列，不以分层测试替代。
 
 关联：[功能补齐 TODO](../design/Morde_Muse功能差距_实施任务TODO.md) · [iOS 推送验收](../design/Morde_iOS系统推送部署与验收.md) · [GitHub 连接验收](../design/Morde_GitHub只读连接器_实施与验收.md)
+
+## 2026-11-29 · D03 / D08：定时日期跟踪不采信错误页
+
+- 基线：`release@87b13b6`。用 Chrome for Testing Headless Shell 133.0.6943.98、隔离本机 HTTPS 站点和真实 Host 浏览器控制器/CDP。保持浏览器沙箱开启，TLS 只信任合成站点的测试公钥。
+- 旧版复现：404、503 正文仍包含有效日期与同一选择器，旧 Host 两次都返回了日期及指纹，不应形成证据。新 Host 在隔离执行上下文要求最终 HTTP 200；404 和 503（包含覆盖页面 JavaScript 状态读取的脚本）安全失败。真实浏览器还覆盖首次日期、相同日期、变更、同源重定向、重复选择器、故障恢复共 8 案。单元测试补 206 和状态不可用，原本的跨源拒绝和日期格式约束继续有效。
+- 定向命令：`cd runtime/morde-runtime && go test ./runtimebrowser -count=1`；设置 `MORDE_TEST_CHROME_HEADLESS_SHELL` 后执行 `go test ./runtimebrowser -run '^TestISODateObservationWithRealHTTPSPage$' -count=1 -v`。浏览器状态读取依据 [Resource Timing responseStatus](https://w3c.github.io/resource-timing/#dom-performanceresourcetiming-responsestatus)，隔离执行使用 [Chrome DevTools Page.createIsolatedWorld](https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld)。
+- 隔离 Portal/PG 测试从失败、恢复、去重、原会话送达、停用和撤权等边界补查已有链路，不等同于部署后运行整条 Host → Portal → 原生 PC 链路。因此只勾 D08 代码和隔离验收；D03 整链待验。未部署、未改数据库配置、未改 PC 界面。
+- 隔离 PG 与 app 定向 8 组通过：观察完成与工具分发、原会话结果权限、文本/日期观察状态和去重、失败回告、HTTP 停用及撤权。Runtime 全包另有三组基线同样失败：WeChat/Xauthority 路径校验（`TestValidXAuthorityAcceptsGemOwned0664FileAndRejectsUnsafePath`）及两组 Workspace 同步超时（`TestLiveSyncConflictPausesOneWorkspaceAndResetResumesIt`、`TestLiveSyncAppliedReceiptRetriesAndSurvivesRestart`）。不计作全包通过；未改变上述模块。

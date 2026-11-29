@@ -118,6 +118,10 @@ B03 另实现默认关闭的 Task-only 影子路径：用只读 repeatable-read 
 3. 补齐 H07 的实际 runner、测试清单与覆盖范围证据；没有这些证据时不把任务标为验证通过。
 4. 完成真实 DSH 下的追问/任务关联、审批恢复、未知结果对账、长上下文理解、并发委派及默认 Workspace 同步验收。
 
+## 定时日期证据（2026-11-29）
+
+长任务完成后，定时日期观察复用现有 Host 只读浏览器核验、调度基线、权限栅栏和原聊天回告。Host 将同源 HTTPS 页面之实际 HTTP 200 状态与唯一、格式合法的日期同时核对；错误页或未知响应不给日期证据，Portal 不更新已核实基线。原聊天发送已有的核实失败说明，不把错误页日期当变更；连续失败沿用去重。隔离 HTTPS 真浏览器与原聊天 PostgreSQL 回归分别验证；部署后的 Host → Portal → 原生 PC 整链仍待验。见 [D03/D08 实施 TODO](design/Morde_Muse功能差距_实施任务TODO.md) 和 [执行记录](验证记录/Morde_Muse必要功能_执行记录.md)。
+
 ## 任务详情活动记录实施状态（2026-11-29）
 
 任务详情从已校验的 Task 计划事件和授权 DSH checkpoint 生成 Agent 活动记录，服务端 app/API 路由已接入，详情正文按 32 KiB 分页；投影明确区分 `reasoning`、`reasoning_summary` 与 Agent 发言，不直接暴露 checkpoint 中的工具调用 / 返回 block。稳定 Agent 显示名为 `MAIN` / `SUBAGENT NN`。子 Agent 摘要上限为 16,000 个 UTF-16 code units，另有 64 KiB 字节防线；不是 token 限制，完整结果由独立结果引用保留，旧 2,048 字节规则仅用于兼容检查。

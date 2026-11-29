@@ -620,6 +620,36 @@ func TestISODateObservationReturnsOneVerifiedDateAndRejectsUntrustedSource(t *te
 	}
 }
 
+func TestISODateObservationRequiresSuccessfulDocumentResponse(t *testing.T) {
+	controller, state := newTestController(t)
+	for index, check := range []struct {
+		name     string
+		status   int
+		wantDate bool
+	}{
+		{"success", 200, true},
+		{"not found with valid-looking date", 404, false},
+		{"unavailable with valid-looking date", 503, false},
+		{"partial response", 206, false},
+		{"unknown response", 0, false},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			state.mu.Lock()
+			state.observeText, state.observeStatus = "2027-01-15", check.status
+			state.mu.Unlock()
+			result, err := executeBrowser(t, controller, "q0000001", "o000014"+itoa(index+1), "field",
+				`{"url":"https://example.test/weekly","selector":"#release","field":"iso_date"}`)
+			if check.wantDate {
+				if err != nil || !strings.Contains(string(result), `"iso_date":"2027-01-15"`) {
+					t.Fatalf("successful source: result=%s err=%v", result, err)
+				}
+			} else if err == nil || result != nil {
+				t.Fatalf("unverified source produced date evidence: result=%s err=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestFieldObservationFailsClosedForInvalidURLOrMatchCount(t *testing.T) {
 	controller, state := newTestController(t)
 	defer controller.Close()
@@ -656,7 +686,7 @@ func newTestControllerWithStore(t *testing.T) (*Controller, *fakeBrowserState, s
 	state := &fakeBrowserState{
 		contexts: make(map[string]uint64), targets: map[string]targetInfo{
 			"user-tab-1": {TargetID: "user-tab-1", Type: "page", URL: "https://user.example", Title: "User tab"},
-		}, available: true, observeCount: 1, observeOrigin: "https://example.test",
+		}, available: true, observeCount: 1, observeStatus: 200, observeOrigin: "https://example.test",
 		screenshotData: encodeTestJPEG(t, 16, 16, 70, false),
 	}
 	controller, err := NewHandlers(Options{StoreDir: storeDir, ExpectedOwnerUID: uint32(os.Geteuid()), connector: &fakeConnector{state: state}})
@@ -758,6 +788,7 @@ type fakeBrowserState struct {
 	observeText           string
 	observeValue          string
 	observeCount          int
+	observeStatus         int
 	observeOrigin         string
 	screenshotData        []byte
 	activeTarget          string
@@ -969,7 +1000,13 @@ func (t *fakeTargetConnection) Call(ctx context.Context, method string, params a
 		target.Title = "Example page"
 		t.connection.state.targets[t.targetID] = target
 		t.connection.state.mu.Unlock()
-		return nil
+		return assignFakeResult(result, map[string]any{"frameId": "observed-frame"})
+	case "Page.createIsolatedWorld":
+		t.connection.state.mu.Unlock()
+		if args := params.(map[string]any); args["frameId"] != "observed-frame" || args["worldName"] == "" || args["grantUniveralAccess"] != nil {
+			return errors.New("unexpected isolated world scope")
+		}
+		return assignFakeResult(result, map[string]any{"executionContextId": 7})
 	case "Runtime.evaluate":
 		args := params.(map[string]any)
 		expression := args["expression"].(string)
@@ -986,6 +1023,13 @@ func (t *fakeTargetConnection) Call(ctx context.Context, method string, params a
 				observed = t.connection.state.observeValue
 			}
 			observation := map[string]any{"origin": t.connection.state.observeOrigin, "count": t.connection.state.observeCount}
+			if strings.Contains(expression, "responseStatus") {
+				if args["contextId"] != 7 {
+					t.connection.state.mu.Unlock()
+					return errors.New("date status was evaluated in the page world")
+				}
+				observation["response_status"] = t.connection.state.observeStatus
+			}
 			if t.connection.state.observeCount == 1 {
 				observation["valid"] = true
 				observation["value"] = observed
