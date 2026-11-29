@@ -1,0 +1,1954 @@
+{
+ "tables": {
+  "activity.activity_monitor_agent_threads": {
+   "duplicates_removed": 0,
+   "expected_rows": 4,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 21,
+   "rows_written": 21,
+   "status": "partial"
+  },
+  "activity.activity_monitor_carrier_user_messages": {
+   "duplicates_removed": 0,
+   "expected_rows": 1032,
+   "omitted_markers": 0,
+   "pages": 6,
+   "patched_rows": 0,
+   "rows_raw": 1046,
+   "rows_written": 1046,
+   "status": "partial"
+  },
+  "activity.activity_monitor_message_threads": {
+   "duplicates_removed": 0,
+   "expected_rows": 1090,
+   "omitted_markers": 0,
+   "pages": 35,
+   "patched_rows": 0,
+   "rows_raw": 6997,
+   "rows_written": 6997,
+   "status": "partial"
+  },
+  "activity.activity_monitor_runtime_work_threads": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "activity.activity_monitor_thread_actions": {
+   "duplicates_removed": 0,
+   "expected_rows": 19941,
+   "omitted_markers": 0,
+   "pages": 120,
+   "patched_rows": 0,
+   "rows_raw": 23730,
+   "rows_written": 23730,
+   "status": "partial"
+  },
+  "activity.activity_monitor_thread_sections": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "activity.activity_monitor_threads": {
+   "duplicates_removed": 0,
+   "expected_rows": 529,
+   "omitted_markers": 0,
+   "pages": 3,
+   "patched_rows": 0,
+   "rows_raw": 529,
+   "rows_written": 529,
+   "status": "complete"
+  },
+  "activity.feed_entries": {
+   "duplicates_removed": 0,
+   "expected_rows": 826,
+   "omitted_markers": 0,
+   "pages": 5,
+   "patched_rows": 0,
+   "rows_raw": 826,
+   "rows_written": 826,
+   "status": "complete"
+  },
+  "agent.agent_ancestors": {
+   "duplicates_removed": 2,
+   "expected_rows": 1783,
+   "omitted_markers": 0,
+   "pages": 10,
+   "patched_rows": 0,
+   "rows_raw": 1824,
+   "rows_written": 1822,
+   "status": "partial"
+  },
+  "agent.agent_compactions": {
+   "duplicates_removed": 0,
+   "expected_rows": 291,
+   "omitted_markers": 99,
+   "pages": 56,
+   "patched_rows": 0,
+   "rows_raw": 330,
+   "rows_written": 330,
+   "status": "partial"
+  },
+  "agent.agent_message_token_usage": {
+   "duplicates_removed": 0,
+   "expected_rows": 2219,
+   "omitted_markers": 0,
+   "pages": 12,
+   "patched_rows": 0,
+   "rows_raw": 2275,
+   "rows_written": 2275,
+   "status": "partial"
+  },
+  "agent.agents": {
+   "duplicates_removed": 0,
+   "expected_rows": 1400,
+   "omitted_markers": 14,
+   "pages": 28,
+   "patched_rows": 0,
+   "rows_raw": 1386,
+   "rows_written": 1386,
+   "status": "partial"
+  },
+  "agent.chat_preferences": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "agent.compactions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.context_item_derived_write_backlog": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.context_item_fields": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.context_item_resume_projection": {
+   "duplicates_removed": 0,
+   "expected_rows": 34743,
+   "omitted_markers": 0,
+   "pages": 180,
+   "patched_rows": 0,
+   "rows_raw": 35558,
+   "rows_written": 35558,
+   "status": "partial"
+  },
+  "agent.context_items": {
+   "duplicates_removed": 0,
+   "expected_rows": 33710,
+   "omitted_markers": 1330,
+   "pages": 820,
+   "patched_rows": 0,
+   "rows_raw": 32709,
+   "rows_written": 32709,
+   "status": "partial"
+  },
+  "agent.context_text_segments": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.message_mailbox": {
+   "duplicates_removed": 0,
+   "expected_rows": 1428,
+   "omitted_markers": 24,
+   "pages": 73,
+   "patched_rows": 0,
+   "rows_raw": 1425,
+   "rows_written": 1425,
+   "status": "partial"
+  },
+  "agent.recovery_owner_terminal_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.recovery_owners": {
+   "duplicates_removed": 0,
+   "expected_rows": 9,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 9,
+   "rows_written": 9,
+   "status": "complete"
+  },
+  "agent.runtime_restart_checkpoints": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 8,
+   "rows_written": 8,
+   "status": "partial"
+  },
+  "agent.runtime_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.session_memory_capture_deadlines": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.sessions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.subagent_monitor_decisions": {
+   "duplicates_removed": 0,
+   "expected_rows": 26159,
+   "omitted_markers": 0,
+   "pages": 266,
+   "patched_rows": 0,
+   "rows_raw": 52505,
+   "rows_written": 52505,
+   "status": "partial"
+  },
+  "agent.subagent_progress": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.subagent_progress_message_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 276,
+   "omitted_markers": 3,
+   "pages": 7,
+   "patched_rows": 0,
+   "rows_raw": 315,
+   "rows_written": 315,
+   "status": "partial"
+  },
+  "agent.subagent_progress_tool_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 31678,
+   "omitted_markers": 8,
+   "pages": 1489,
+   "patched_rows": 0,
+   "rows_raw": 60200,
+   "rows_written": 60200,
+   "status": "partial"
+  },
+  "agent.subagent_spawns": {
+   "duplicates_removed": 0,
+   "expected_rows": 280,
+   "omitted_markers": 55,
+   "pages": 16,
+   "patched_rows": 0,
+   "rows_raw": 249,
+   "rows_written": 249,
+   "status": "partial"
+  },
+  "agent.token_usage": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "agent.volatile_context_pins": {
+   "duplicates_removed": 0,
+   "expected_rows": 1377,
+   "omitted_markers": 0,
+   "pages": 7,
+   "patched_rows": 0,
+   "rows_raw": 1375,
+   "rows_written": 1375,
+   "status": "partial"
+  },
+  "chat.chats": {
+   "duplicates_removed": 0,
+   "expected_rows": 6,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 6,
+   "rows_written": 6,
+   "status": "complete"
+  },
+  "chat.event_transports": {
+   "duplicates_removed": 0,
+   "expected_rows": 6724,
+   "omitted_markers": 0,
+   "pages": 34,
+   "patched_rows": 0,
+   "rows_raw": 6754,
+   "rows_written": 6754,
+   "status": "partial"
+  },
+  "chat.message_bindings": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.calendar_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 2,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 2,
+   "rows_written": 2,
+   "status": "complete"
+  },
+  "device.call_log": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.client_contexts": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.contact_addresses": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.contact_emails": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.contact_phones": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.contacts": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.data_sync_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "device.media_upload_batches": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.media_upload_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.nodes": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "device.upload_chunks": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "device.upload_sessions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.fleet_engagement_contributions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.fleet_engagement_outbox": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.fleet_fetch_receipts": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.fleet_publish_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.fleet_reaction_outbox": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.interactions": {
+   "duplicates_removed": 0,
+   "expected_rows": 40,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 40,
+   "rows_written": 40,
+   "status": "complete"
+  },
+  "feed.null_state_seed": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "feed.preferences_projection": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.prompt_scope_verdict": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "feed.prompt_seed": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "feed.promptless_unit_orders": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.prompts": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "feed.run_steps": {
+   "duplicates_removed": 0,
+   "expected_rows": 573,
+   "omitted_markers": 0,
+   "pages": 3,
+   "patched_rows": 0,
+   "rows_raw": 574,
+   "rows_written": 574,
+   "status": "partial"
+  },
+  "feed.runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 289,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 291,
+   "rows_written": 291,
+   "status": "partial"
+  },
+  "feed.surface_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "feed.units": {
+   "duplicates_removed": 0,
+   "expected_rows": 295,
+   "omitted_markers": 0,
+   "pages": 15,
+   "patched_rows": 0,
+   "rows_raw": 296,
+   "rows_written": 296,
+   "status": "partial"
+  },
+  "goals.actions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.associations": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.briefings": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.engagement_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 28,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 28,
+   "rows_written": 28,
+   "status": "complete"
+  },
+  "goals.goals": {
+   "duplicates_removed": 0,
+   "expected_rows": 15,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 15,
+   "rows_written": 15,
+   "status": "complete"
+  },
+  "goals.learning_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.momentum_history": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.sessions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.suggestions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.thread_actions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.threads": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "goals.updates": {
+   "duplicates_removed": 0,
+   "expected_rows": 242,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 252,
+   "rows_written": 252,
+   "status": "partial"
+  },
+  "health.aggregates": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.events": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.record_values": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.sample_values": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.samples": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.sleep_sessions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.synced_ranges": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "health.workouts": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "ideas.bandit_arm_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 14,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 16,
+   "rows_written": 16,
+   "status": "partial"
+  },
+  "ideas.bandit_fold_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "ideas.bandit_folded_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 1356,
+   "omitted_markers": 0,
+   "pages": 8,
+   "patched_rows": 0,
+   "rows_raw": 1519,
+   "rows_written": 1519,
+   "status": "partial"
+  },
+  "ideas.discovery_pool_history": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "ideas.discovery_pool_meta": {
+   "duplicates_removed": 0,
+   "expected_rows": 6,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 6,
+   "rows_written": 6,
+   "status": "complete"
+  },
+  "ideas.explore_policy": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "ideas.feed_snapshot_cards": {
+   "duplicates_removed": 0,
+   "expected_rows": 1936,
+   "omitted_markers": 0,
+   "pages": 10,
+   "patched_rows": 0,
+   "rows_raw": 1936,
+   "rows_written": 1936,
+   "status": "complete"
+  },
+  "ideas.feed_snapshot_sections": {
+   "duplicates_removed": 0,
+   "expected_rows": 274,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 280,
+   "rows_written": 280,
+   "status": "partial"
+  },
+  "ideas.feed_snapshots": {
+   "duplicates_removed": 0,
+   "expected_rows": 40,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 41,
+   "rows_written": 41,
+   "status": "partial"
+  },
+  "ideas.icon_embeddings": {
+   "duplicates_removed": 0,
+   "expected_rows": 949,
+   "omitted_markers": 0,
+   "pages": 19,
+   "patched_rows": 0,
+   "rows_raw": 949,
+   "rows_written": 949,
+   "status": "complete"
+  },
+  "ideas.idea_anchors": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 2,
+   "rows_written": 2,
+   "status": "partial"
+  },
+  "ideas.idea_build_status": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "ideas.idea_card_feeds": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "ideas.idea_dedup": {
+   "duplicates_removed": 0,
+   "expected_rows": 116,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 116,
+   "rows_written": 116,
+   "status": "complete"
+  },
+  "ideas.idea_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 7356,
+   "omitted_markers": 0,
+   "pages": 37,
+   "patched_rows": 0,
+   "rows_raw": 7356,
+   "rows_written": 7356,
+   "status": "complete"
+  },
+  "ideas.idea_feedback_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "ideas.idea_install_assets": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "ideas.idea_items": {
+   "duplicates_removed": 0,
+   "expected_rows": 161,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 161,
+   "rows_written": 161,
+   "status": "complete"
+  },
+  "ideas.idea_quality": {
+   "duplicates_removed": 0,
+   "expected_rows": 17,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 20,
+   "rows_written": 20,
+   "status": "partial"
+  },
+  "ideas.idea_sources": {
+   "duplicates_removed": 0,
+   "expected_rows": 74,
+   "omitted_markers": 0,
+   "pages": 8,
+   "patched_rows": 0,
+   "rows_raw": 74,
+   "rows_written": 74,
+   "status": "complete"
+  },
+  "ideas.idea_tags": {
+   "duplicates_removed": 0,
+   "expected_rows": 641,
+   "omitted_markers": 0,
+   "pages": 4,
+   "patched_rows": 0,
+   "rows_raw": 647,
+   "rows_written": 647,
+   "status": "partial"
+  },
+  "ideas.ideas": {
+   "duplicates_removed": 0,
+   "expected_rows": 116,
+   "omitted_markers": 0,
+   "pages": 12,
+   "patched_rows": 0,
+   "rows_raw": 116,
+   "rows_written": 116,
+   "status": "complete"
+  },
+  "ingest.data_source_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 439,
+   "omitted_markers": 0,
+   "pages": 3,
+   "patched_rows": 0,
+   "rows_raw": 439,
+   "rows_written": 439,
+   "status": "complete"
+  },
+  "media.descriptions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "media.exif_values": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "media.items": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "media.locations": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "memory.claims": {
+   "duplicates_removed": 0,
+   "expected_rows": 334,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 341,
+   "rows_written": 341,
+   "status": "partial"
+  },
+  "memory.embedding_models": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "memory.embeddings": {
+   "duplicates_removed": 0,
+   "expected_rows": 2036,
+   "omitted_markers": 0,
+   "pages": 11,
+   "patched_rows": 0,
+   "rows_raw": 2063,
+   "rows_written": 2063,
+   "status": "partial"
+  },
+  "memory.entries": {
+   "duplicates_removed": 0,
+   "expected_rows": 2036,
+   "omitted_markers": 0,
+   "pages": 11,
+   "patched_rows": 0,
+   "rows_raw": 2063,
+   "rows_written": 2063,
+   "status": "partial"
+  },
+  "memory.entry_attributes": {
+   "duplicates_removed": 0,
+   "expected_rows": 4046,
+   "omitted_markers": 0,
+   "pages": 21,
+   "patched_rows": 0,
+   "rows_raw": 4115,
+   "rows_written": 4115,
+   "status": "partial"
+  },
+  "memory.metadata": {
+   "duplicates_removed": 0,
+   "expected_rows": 3,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 3,
+   "rows_written": 3,
+   "status": "complete"
+  },
+  "podcasts.episodes": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "podcasts.feed": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "podcasts.feeds": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.agent_todo_snapshots": {
+   "duplicates_removed": 0,
+   "expected_rows": 4,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 4,
+   "rows_written": 4,
+   "status": "complete"
+  },
+  "runtime.avatar_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.browser_tasks": {
+   "duplicates_removed": 0,
+   "expected_rows": 16,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 16,
+   "rows_written": 16,
+   "status": "complete"
+  },
+  "runtime.chat_event_derived_write_backlog": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.checkout_spend_checkpoints": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.checkout_spend_operations": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.client_rendering_capabilities": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.context_snapshots": {
+   "duplicates_removed": 0,
+   "expected_rows": 39,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 39,
+   "rows_written": 39,
+   "status": "complete"
+  },
+  "runtime.dev_notice_watermark": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.event_hook_space_owners": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.event_payload_fields": {
+   "duplicates_removed": 54,
+   "expected_rows": 112152,
+   "omitted_markers": 238,
+   "pages": 561,
+   "patched_rows": 54,
+   "rows_raw": 111968,
+   "rows_written": 111914,
+   "status": "partial"
+  },
+  "runtime.events": {
+   "duplicates_removed": 0,
+   "expected_rows": 6724,
+   "omitted_markers": 305,
+   "pages": 139,
+   "patched_rows": 0,
+   "rows_raw": 6612,
+   "rows_written": 6612,
+   "status": "partial"
+  },
+  "runtime.execute_resolve_runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.idea_execution_pending": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.invite_badge_seen_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.maintenance_markers": {
+   "duplicates_removed": 0,
+   "expected_rows": 280,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 280,
+   "rows_written": 280,
+   "status": "complete"
+  },
+  "runtime.message_attachments": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.message_reactions": {
+   "duplicates_removed": 0,
+   "expected_rows": 240,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 240,
+   "rows_written": 240,
+   "status": "complete"
+  },
+  "runtime.messages": {
+   "duplicates_removed": 0,
+   "expected_rows": 6682,
+   "omitted_markers": 233,
+   "pages": 137,
+   "patched_rows": 0,
+   "rows_raw": 6593,
+   "rows_written": 6593,
+   "status": "partial"
+  },
+  "runtime.product_improvements_preference": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "runtime.raw_signal_collections": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.raw_signal_entries": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.requests": {
+   "duplicates_removed": 24,
+   "expected_rows": 69517,
+   "omitted_markers": 0,
+   "pages": 348,
+   "patched_rows": 0,
+   "rows_raw": 69567,
+   "rows_written": 69543,
+   "status": "partial"
+  },
+  "runtime.resources": {
+   "duplicates_removed": 0,
+   "expected_rows": 694,
+   "omitted_markers": 0,
+   "pages": 4,
+   "patched_rows": 0,
+   "rows_raw": 694,
+   "rows_written": 694,
+   "status": "complete"
+  },
+  "runtime.search_documents": {
+   "duplicates_removed": 0,
+   "expected_rows": 3473,
+   "omitted_markers": 1,
+   "pages": 18,
+   "patched_rows": 0,
+   "rows_raw": 3499,
+   "rows_written": 3499,
+   "status": "partial"
+  },
+  "runtime.skill_invalidation_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 14,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 14,
+   "rows_written": 14,
+   "status": "complete"
+  },
+  "runtime.stripe_link_spend_requests": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.summaries": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.tool_calls": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.tool_outputs": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.widgets": {
+   "duplicates_removed": 0,
+   "expected_rows": 279,
+   "omitted_markers": 0,
+   "pages": 2,
+   "patched_rows": 0,
+   "rows_raw": 279,
+   "rows_written": 279,
+   "status": "complete"
+  },
+  "runtime.work_items": {
+   "duplicates_removed": 3,
+   "expected_rows": 20132,
+   "omitted_markers": 0,
+   "pages": 177,
+   "patched_rows": 0,
+   "rows_raw": 20355,
+   "rows_written": 20352,
+   "status": "partial"
+  },
+  "runtime.workflow_agent_calls": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.workflow_launch_occurrence_aliases": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.workflow_legacy_launch_occurrence_blocks": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.workflow_phase_runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.workflow_runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "runtime.writer_epoch": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "scheduler.cron_mutations": {
+   "duplicates_removed": 0,
+   "expected_rows": 10,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 10,
+   "rows_written": 10,
+   "status": "complete"
+  },
+  "scheduler.delivery_outbox": {
+   "duplicates_removed": 0,
+   "expected_rows": 14,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 14,
+   "rows_written": 14,
+   "status": "complete"
+  },
+  "scheduler.doctor_run_plans": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "scheduler.doctor_task_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "scheduler.events": {
+   "duplicates_removed": 0,
+   "expected_rows": 1616,
+   "omitted_markers": 0,
+   "pages": 9,
+   "patched_rows": 0,
+   "rows_raw": 1616,
+   "rows_written": 1616,
+   "status": "complete"
+  },
+  "scheduler.job_definitions": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "scheduler.job_idea_scope": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "scheduler.job_runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 547,
+   "omitted_markers": 0,
+   "pages": 3,
+   "patched_rows": 0,
+   "rows_raw": 547,
+   "rows_written": 547,
+   "status": "complete"
+  },
+  "scheduler.jobs": {
+   "duplicates_removed": 0,
+   "expected_rows": 34,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 34,
+   "rows_written": 34,
+   "status": "complete"
+  },
+  "scheduler.scheduled_resume_registrations": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 2,
+   "rows_written": 2,
+   "status": "partial"
+  },
+  "scheduler.scheduled_resume_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "scheduler.terminal_signals": {
+   "duplicates_removed": 0,
+   "expected_rows": 21,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 21,
+   "rows_written": 21,
+   "status": "complete"
+  },
+  "self_improvement.backfill_day_runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "self_improvement.calculation_records": {
+   "duplicates_removed": 0,
+   "expected_rows": 518,
+   "omitted_markers": 8,
+   "pages": 11,
+   "patched_rows": 0,
+   "rows_raw": 519,
+   "rows_written": 519,
+   "status": "partial"
+  },
+  "self_improvement.calibration_records": {
+   "duplicates_removed": 0,
+   "expected_rows": 518,
+   "omitted_markers": 0,
+   "pages": 53,
+   "patched_rows": 0,
+   "rows_raw": 527,
+   "rows_written": 527,
+   "status": "partial"
+  },
+  "self_improvement.connector_read_audit": {
+   "duplicates_removed": 0,
+   "expected_rows": 47,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 47,
+   "rows_written": 47,
+   "status": "complete"
+  },
+  "self_improvement.conversation_follow_up_attempts": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "self_improvement.handoff_dedupe": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "self_improvement.learning_adoption_events": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "self_improvement.leases": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "partial"
+  },
+  "self_improvement.objective_markers": {
+   "duplicates_removed": 0,
+   "expected_rows": 4,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 4,
+   "rows_written": 4,
+   "status": "complete"
+  },
+  "self_improvement.objective_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 9,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 9,
+   "rows_written": 9,
+   "status": "complete"
+  },
+  "self_improvement.proactivity_changes": {
+   "duplicates_removed": 0,
+   "expected_rows": 30,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 30,
+   "rows_written": 30,
+   "status": "complete"
+  },
+  "self_improvement.relationship_briefs": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "self_improvement.runs": {
+   "duplicates_removed": 0,
+   "expected_rows": 874,
+   "omitted_markers": 0,
+   "pages": 18,
+   "patched_rows": 0,
+   "rows_raw": 877,
+   "rows_written": 877,
+   "status": "partial"
+  },
+  "shell.user_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 105,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 105,
+   "rows_written": 105,
+   "status": "complete"
+  },
+  "spaces.action_arguments": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "spaces.action_invocations": {
+   "duplicates_removed": 0,
+   "expected_rows": 271,
+   "omitted_markers": 0,
+   "pages": 6,
+   "patched_rows": 0,
+   "rows_raw": 271,
+   "rows_written": 271,
+   "status": "complete"
+  },
+  "spaces.action_results": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "spaces.backfill_markers": {
+   "duplicates_removed": 0,
+   "expected_rows": 1,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 1,
+   "rows_written": 1,
+   "status": "complete"
+  },
+  "spaces.file_artifact_identities": {
+   "duplicates_removed": 0,
+   "expected_rows": 16,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 16,
+   "rows_written": 16,
+   "status": "complete"
+  },
+  "spaces.proposals": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "spaces.shares": {
+   "duplicates_removed": 0,
+   "expected_rows": 0,
+   "omitted_markers": 0,
+   "pages": 0,
+   "patched_rows": 0,
+   "rows_raw": 0,
+   "rows_written": 0,
+   "status": "complete"
+  },
+  "spaces.spaces": {
+   "duplicates_removed": 0,
+   "expected_rows": 23,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 23,
+   "rows_written": 23,
+   "status": "complete"
+  },
+  "spaces.user_state": {
+   "duplicates_removed": 0,
+   "expected_rows": 25,
+   "omitted_markers": 0,
+   "pages": 1,
+   "patched_rows": 0,
+   "rows_raw": 25,
+   "rows_written": 25,
+   "status": "complete"
+  }
+ },
+ "totals": {
+  "complete": 150,
+  "duplicates_removed": 83,
+  "expected_rows": 413892,
+  "missing": 0,
+  "omitted_markers": 2318,
+  "partial": 44,
+  "rows_written": 478633,
+  "tables": 194
+ }
+}

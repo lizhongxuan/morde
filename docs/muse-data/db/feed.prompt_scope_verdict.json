@@ -1,0 +1,1 @@
+[{"classified_at_ms": 1792513518445, "classifier_version": 1, "needs_interpretation": true, "prompt_sha256": "cec32aeb67dbfc5bed3008ec7fa5ad54e0bee9a6c4df9f46477f8b7316ac8401", "reason": "Subject is 'my interests', a pointer to the reader, not a named topic.", "singleton": true}]

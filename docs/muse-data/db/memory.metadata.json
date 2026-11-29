@@ -1,0 +1,1 @@
+[{"key": "embedding_dim", "updated_at": "2026-11-25T04:53:02.4539+00:00", "value": "384"}, {"key": "embedding_model_id", "updated_at": "2026-11-25T04:53:02.403031+00:00", "value": "Qdrant/all-MiniLM-L6-v2-onnx"}, {"key": "reranker_model_id", "updated_at": "2026-11-25T04:53:02.434144+00:00", "value": "jinaai/jina-reranker-v1-turbo-en"}]
