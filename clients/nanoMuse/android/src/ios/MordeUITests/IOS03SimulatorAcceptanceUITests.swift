@@ -576,15 +576,15 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(existingStep.waitForExistence(timeout: 20),
                       "The persisted Task step should be visible before the SSE disconnect.")
 
-        let liveEventQuery = app.descendants(matching: .any).matching(NSPredicate(
+        let liveWorkItemQuery = app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
-            "morde.task.event.", fixture.progressTitle
+            "morde.taskDynamics.workItem.", fixture.progressTitle
         ))
         let liveStepQuery = app.staticTexts.matching(NSPredicate(
             format: "label == %@", fixture.progressTitle
         ))
-        XCTAssertFalse(liveEventQuery.firstMatch.exists,
-                       "The progress event must be new so it can be checked after reconnection.")
+        XCTAssertFalse(liveWorkItemQuery.firstMatch.exists,
+                       "The progress work item must be new so it can be checked after reconnection.")
 
         let sessionConfiguration = URLSessionConfiguration.ephemeral
         sessionConfiguration.httpCookieStorage = nil
@@ -599,8 +599,8 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                                              session: fixtureSession)
         try await advanceTaskActivityFixture(configuration: configuration, fixture: fixture,
                                              session: fixtureSession)
-        XCTAssertTrue(liveEventQuery.firstMatch.waitForExistence(timeout: 30),
-                      "The real Portal SSE event should appear before the fixture disconnects both clients.")
+        XCTAssertTrue(liveWorkItemQuery.firstMatch.waitForExistence(timeout: 30),
+                      "The progress work item should appear before the fixture disconnects both clients.")
         XCTAssertTrue(liveStepQuery.firstMatch.waitForExistence(timeout: 30),
                       "The persisted progress step should be visible before the fixture disconnects both clients.")
 
@@ -613,8 +613,8 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         try await waitForTaskActivityWatchers(configuration: configuration, fixture: fixture,
                                               session: fixtureSession, expectedClients: ["browser", "ios"])
 
-        XCTAssertTrue(liveEventQuery.firstMatch.waitForExistence(timeout: 5),
-                      "The Task event record must remain visible after both clients reconnect.")
+        XCTAssertTrue(liveWorkItemQuery.firstMatch.waitForExistence(timeout: 5),
+                      "The progress work item must remain visible after both clients reconnect.")
         XCTAssertTrue(liveStepQuery.firstMatch.waitForExistence(timeout: 5),
                       "The Task step snapshot must retain the record after both clients reconnect.")
         XCTAssertTrue(existingStep.waitForExistence(timeout: 5),
@@ -6197,9 +6197,16 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     private func localRecoveryUnknownTaskActivity() async throws ->
         (TaskActivityConfiguration, TaskActivityFixtureConfiguration, URLSession) {
-        guard let origin = URL(string: "http://127.0.0.1:49379") else {
+        let configuredOrigin = ProcessInfo.processInfo.environment["MORDE_TASK_ACTIVITY_PORTAL_ORIGIN"] ??
+            "http://127.0.0.1:49379"
+        guard configuredOrigin == configuredOrigin.trimmingCharacters(in: .whitespacesAndNewlines),
+              let origin = URL(string: Self.repairLoopbackSchemeSeparator(configuredOrigin)),
+              origin.scheme?.lowercased() == "http",
+              origin.host == "127.0.0.1", let port = origin.port, (1...65_535).contains(port),
+              origin.user == nil, origin.password == nil, (origin.path.isEmpty || origin.path == "/"),
+              origin.query == nil, origin.fragment == nil else {
             throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 10,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not construct the loopback Portal origin."])
+                          userInfo: [NSLocalizedDescriptionKey: "The recovery fixture must use an explicit loopback HTTP origin."])
         }
         let sessionConfiguration = URLSessionConfiguration.ephemeral
         sessionConfiguration.httpCookieStorage = nil

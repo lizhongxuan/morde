@@ -43,24 +43,36 @@
   - 验收：检查跨用户、跨任务、撤权、游标越权及脱敏；分页中新增事件、缺失历史和关联不明均如实返回，读取过程不执行工具。
   - 验证（2026-11-29）：app 活动记录权限 / 游标 / UTF-8 内容分页定向测试、API 全套测试通过；覆盖跨范围游标、只读 no-store 路由及撤权后拒绝读取。
 
-- [ ] **T05 · 接入 PC 任务详情**（代码与 DTO 已接入；隔离客户端基础验收通过，实际客户端的完整交互覆盖待完成）
+- [ ] **T05 · 接入 PC 任务详情**（代码与 DTO 已接入；实际隔离客户端已覆盖基础任务和流式独立任务；完整交互验收待完成）
   - 修改：`web/portal/src/routes/Assistant.tsx` 及对应 API / 测试。现有 `MAIN / SUBAGENT` 分组展示真实计划、思考、委派、回传和工具工作项；详情支持分页、缺失状态、返回位置和模型处理中提示。
   - 实现：复用任务 SSE，页面可见且任务运行时有界补读各 Agent 水位，结束后补读；刷新、重连按记录 ID 去重，旧版本不覆盖新状态。
   - 验收：在实际 `morde-pc` 中操作任务详情，验证列表、详情、子 Agent、无内容、刷新重连和返回位置；对话页与任务列表保持原样。
   - 验证（2026-11-29）：在独立 bundle ID 和临时用户数据目录运行的本地 `morde-pc` 中，用合成账号从对话发起任务、打开任务列表和详情，并查看 MAIN 工作项及恢复状态；同一任务 `q2bcb038` 显示已确认工作和“待核对”步骤，活动记录正常加载。`Assistant.test.tsx` 组件回归覆盖 MAIN / SUBAGENT 分组、计划版本、Agent 回传、活动及正文分页、返回位置、显式未记录状态、增量刷新按 ID 去重和拒绝旧 `task_version`；新增计划版本、子 Agent 回传、增量去重 3 个回归用例。整份 Assistant 路由测试 357/357 通过，Portal `npm run typecheck` 通过。组件测试不能替代实际客户端的多 Agent、分页、断线重连和返回位置验收，故 T05 保持未完成。
   - 补充复验（2026-11-29）：按用户选择重新绑定隔离 PC 窗口；`make pc` 的 Portal 与 Workbench 构建通过，但目标 bundle 的 CUA 无障碍绑定返回 `AXError.cannotComplete`，未能在该窗口继续执行交互验收。未查看或操作常规 Electron 用户会话，也未输入账号凭据；此次失败不改变此前 `q2bcb038` 基础场景通过的记录，T05 仍未完成。
+  - 补充验证（2026-11-30）：本地 `release` 快进至 `1e70f77e` 后，以独立 `MORDE_TEST_USER_DATA` 运行 `make pc` 并从实际 PC 客户端登录本地合成夹具。任务 `qyfedn0h` 的详情显示 MAIN 工作项；流式首段可见，随后独立任务 `qt17f9a1` 的回复单独显示，未与前一任务合并；夹具 `/verify/stream` 返回 200。夹具自动停服后 PC 显示网络不可用，最终流式尾段未能在 UI 中刷新确认，因此 T05 仍未完成。
 
 - [x] **T06 · 接入 iOS 任务详情**（同一活动 / 内容接口已接入；实际 PC 与 iOS 共享任务对照通过）
   - 修改：`clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift`、`clients/nanoMuse/android/src/ios/Morde/MordeApp.swift`、`MordeCredentialExpiry.swift` 及相关测试。接入同一活动 / 内容接口和稳定名称；前台补读、后台停止轮询，切换账号或撤权清除旧内容。
   - 验收：在 iOS 原生客户端查看同一测试任务，工作项、名称、状态和缺失提示与 PC 一致；详情分页、返回位置及账号切换正常。
   - 验证（2026-11-29）：MordeTaskEventIsolationTests 21 项通过；本地合成数据模拟器 UI 用例 `testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval` 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置；`testMordeTaskDetailDropsLateResponseAfterAccountSwitch` 1/1 通过，确认账号切换后晚到的旧账号任务详情不会覆盖新账号页面。在独立数据目录的本地 `morde-pc` 中实际打开 Task `q2bcb038` 后，iOS 原生 UI 用例 `testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS` 登录同一合成账号查看同一 Task；两端显示一致的原始目标、已确认工作项及 `waiting_user` / 结果待核对状态，夹具跨端断言通过。
+  - 补充验证（2026-11-30）：本地模拟器 XCTest `testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor` 1/1 通过；与 PC 同一合成任务断线重连，`/verify/reconnect` 返回 200，确认游标未回退且旧、新工作项仍可见。
 
 - [ ] **T07 · 综合验收并同步文档**（文档已同步；恢复未知场景的实际 PC / iOS 共享任务验收通过，完整综合场景待完成）
   - 修改：[需求文档](Morde_任务详情运行过程展示需求文档.md)、[可观测设计](Morde-Harness可观测系统设计方案.md)、[Harness 总流程](../Morde%20复刻%20Muse%20最终流程与开发设计.md)和实际验证记录；同步已删除标题等最新设计，记录用户侧投影权限与实现状态。
   - 验收：用本地隔离环境与合成数据，执行并发子 Agent、计划变更、工具失败 / 未知、权限失效、断网恢复及无重复执行；使用 `make pc` 启动实际 `morde-pc`，并在 iOS 原生客户端验证同一任务。环境或客户端不可用时记录未覆盖项，不能将单元测试或设计稿视为实机验收通过。
   - 验证（2026-11-29）：新增 stream 场景 iOS XCTest `testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor`，要求 Portal fixture 中 browser / iOS 两端同时订阅同一 Task，断开后由 fixture 校验双端续连及游标不回退，再确认旧记录仍在 iOS 详情中；Swift 语法解析通过。Xcode `test` 与 `build-for-testing` 均在 app / test runner 编译阶段以 exit 75 中断，没有测试结果；此用例仍待本地 Postgres、实际 PC watcher 和 XCTest fixture 参数齐备后运行。新增 `TestBrowserActivitySelectionSupportsRecoveryFailureComposite` 并通过，仅验证失败、恢复未知、stream、MCP 重试与完成竞争可编排及 reconnect 校验要求，不代表这些场景已运行或跨端验收通过。子 Agent 结算、checkpoint 恢复、取消栅栏和工具失败的 PostgreSQL 分层测试通过，但不等于并发 Agent 的跨端综合验收。
+  - 补充验证（2026-11-30）：本地 PostgreSQL 合成 fixture 的 `TestConversationBrowserAcceptance` 通过（719.36 秒）；stream 与 stream-other 两个 Task 分别完成，`/verify/reconnect` 与 `/verify/stream` 均返回 200。iOS 重连 XCTest 1/1 通过；更新后的 `make pc` 实际 UI 可见流式首段与独立任务回复。该轮只覆盖流式/重连及任务隔离，不代表并发子 Agent、计划变更、权限撤销、失败/未知工具和副作用去重的完整矩阵已通过。
 
 执行顺序：T01 → T02 → T03 → T04 → T05 / T06 → T07。实施时优先复用当前 DSH 会话、checkpoint 与工具机制；若需新增或升级插件，先核对兼容性和许可证。
+
+## 综合验证记录（2026-11-30）
+
+- 通过：`go test ./internal/worker -count=1`（79.525 秒）；`go test ./internal/app -run 'TestTaskActivity|TestTaskTerminalDelivery' -count=1`（0.664 秒）。
+- 通过：`web/portal` 中 `npm test -- src/routes/Assistant.test.tsx`，366/366；`make pc` 在最新本地 `release@1e70f77e` 上构建 Portal、Workbench、语音辅助和桌面端并启动实际 PC 客户端。
+- 通过：本地 PostgreSQL 合成活动夹具 `TestConversationBrowserAcceptance`（719.36 秒）；`/verify/reconnect` 和 `/verify/stream` 均返回 200。此夹具进程在分支快进前启动；PC UI 则在快进后的 release 代码构建上验收。
+- 通过：模拟器 `testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor` 1/1；同一任务中双端断线重连后，旧记录和新进度仍可见，游标不回退。
+- PC UI 观察：隔离账号从对话打开 Task 详情，看到 MAIN 工作项；收到流式首段后发起另一个独立任务，两条消息分别显示，独立任务返回实际合成结果。夹具自动停服后 PC 出现网络错误提示，最终流式尾段未能在 UI 刷新确认；不将这项记为通过。
+- 尚未覆盖：T05 的真实 PC 多 Agent、长内容分页、空内容、刷新/重连去重和返回位置组合；T07 的并发子 Agent、计划更新、失败/未知工具、权限撤销、完整 UI 断网恢复以及已完成副作用不重复执行。两项继续保持未完成。
 
 ## 综合验证记录（2026-11-29）
 
