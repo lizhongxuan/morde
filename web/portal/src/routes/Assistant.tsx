@@ -1158,6 +1158,16 @@ function taskActivitySourceText(value: string): string {
 }
 
 type TaskActivityIncrement = { items: TaskActivityRecord[]; hasMore: boolean };
+
+function taskActivityRecordIsOlder(candidate: TaskActivityRecord, current: TaskActivityRecord): boolean {
+  if (current.task_version === null) return false;
+  return candidate.task_version === null || candidate.task_version < current.task_version;
+}
+
+function mergeTaskActivityRecord(records: Map<string, TaskActivityRecord>, incoming: TaskActivityRecord): void {
+  const current = records.get(incoming.id);
+  if (!current || !taskActivityRecordIsOlder(incoming, current)) records.set(incoming.id, incoming);
+}
 const emptyTaskActivityPages: TaskActivityPage[] = [];
 
 function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conversationID, onOpenRecord, renderStep }: {
@@ -1241,7 +1251,7 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
       const nextData = incoming as TaskActivityIncrement;
       if (!previousData) return nextData;
       const merged = new Map(previousData.items.map((item) => [item.id, item]));
-      nextData.items.forEach((item) => merged.set(item.id, item));
+      nextData.items.forEach((item) => mergeTaskActivityRecord(merged, item));
       return { items: Array.from(merged.values()).slice(-500), hasMore: nextData.hasMore };
     },
   });
@@ -1261,10 +1271,8 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   const historyPages = history.data?.pages ?? emptyTaskActivityPages;
   const allRecords = useMemo(() => {
     const records = new Map<string, TaskActivityRecord>();
-    historyPages.forEach((page) => page.items.forEach((item) => {
-      if (!records.has(item.id)) records.set(item.id, item);
-    }));
-    updates.data?.items.forEach((item) => records.set(item.id, item));
+    historyPages.forEach((page) => page.items.forEach((item) => mergeTaskActivityRecord(records, item)));
+    updates.data?.items.forEach((item) => mergeTaskActivityRecord(records, item));
     const linkedToolStepIDs = new Set(task.steps.map((step) => step.id));
     return Array.from(records.values()).filter((item) =>
       !(item.step_id && linkedToolStepIDs.has(item.step_id) && ['tool', 'tool_call'].includes(item.type)));

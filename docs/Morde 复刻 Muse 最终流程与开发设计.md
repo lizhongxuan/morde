@@ -116,7 +116,7 @@ B03 另实现默认关闭的 Task-only 影子路径：用只读 repeatable-read 
 
 任务详情从已校验的 Task 计划事件和授权 DSH checkpoint 生成 Agent 活动记录，服务端 app/API 路由已接入，详情正文按 32 KiB 分页；投影明确区分 `reasoning`、`reasoning_summary` 与 Agent 发言，不直接暴露 checkpoint 中的工具调用 / 返回 block。稳定 Agent 显示名为 `MAIN` / `SUBAGENT NN`。子 Agent 摘要上限为 16,000 个 UTF-16 code units，另有 64 KiB 字节防线；不是 token 限制，完整结果由独立结果引用保留，旧 2,048 字节规则仅用于兼容检查。
 
-水位 `-1` 表示对应来源尚无已提交事件，`0` 是合法 DSH 事件序号；游标上限为 8,192 字节。PC 任务详情 UI 尚未实测：`make pc` 启动后自动化入口绑定到另一份既有登录窗口，因此没有操作该会话。iOS 本地合成任务的原生模拟器 UI 用例 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置；这不代表 PC 与 iOS 共用真实服务任务的端到端验收完成。现状与缺口详见[任务详情工作记录需求](design/Morde_任务详情运行过程展示需求文档.md)及[Harness 可观测方案](design/Morde-Harness可观测系统设计方案.md)。
+水位 `-1` 表示对应来源尚无已提交事件，`0` 是合法 DSH 事件序号；游标上限为 8,192 字节。2026-11-29 在隔离 profile 的本地 `morde-pc` 中实际发起合成任务并查看任务列表、详情、MAIN 工作项和恢复未知状态；iOS 原生模拟器随后查看同账号的同一 Task，跨端夹具确认状态一致。PC 的子 Agent、多页历史、无内容提示、刷新 / 重连和返回位置尚未全部在实际客户端验收，T07 的并发子 Agent、计划变更、权限失效、断网恢复及无重复执行综合场景也未完成。现状与缺口详见[任务详情工作记录需求](design/Morde_任务详情运行过程展示需求文档.md)及[Harness 可观测方案](design/Morde-Harness可观测系统设计方案.md)。
 
 ## 本轮结构化追问移植状态（2026-11-28）
 

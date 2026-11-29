@@ -1106,6 +1106,84 @@ describe('Assistant durable tasks', () => {
     expect(panel.scrollTop).toBe(123);
   });
 
+  it('does not let an older Task version replace a newer activity record during incremental refresh', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const currentTask: Task = { ...task, status: 'running', result: null, finished_at: null, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 3, role: 'main', status: 'running', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    const historical = taskActivityRecord('stable-activity-record', { agent_id: mainAgentID, display_name: 'MAIN', task_version: 1,
+      title: '历史工作状态', status: 'recorded' });
+    const newest = taskActivityRecord('stable-activity-record', { agent_id: mainAgentID, display_name: 'MAIN', task_version: 3,
+      title: '新版工作状态', status: 'recorded' });
+    const stale = taskActivityRecord('stable-activity-record', { agent_id: mainAgentID, display_name: 'MAIN', task_version: 2,
+      title: '旧版工作状态', status: 'failed',
+      content_state: 'unavailable' });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    let incrementReads = 0;
+    const pageRead = vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope, options = {}) => {
+      const isMainAgent = 'agentID' in scope && scope.agentID === mainAgentID;
+      if (isMainAgent && options.afterCursor) incrementReads += 1;
+      let items: TaskActivityRecord[] = [];
+      if (isMainAgent) {
+        if (!options.afterCursor) items = [historical];
+        else items = incrementReads === 1 ? [newest] : [stale];
+      }
+      return {
+        task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+        scope: 'agentID' in scope ? 'agent' : 'unassigned',
+        items, watermarks: [],
+        watermark_cursor: options.afterCursor ? `watermark-${incrementReads + 1}` : 'watermark-1', next_after_cursor: null,
+        has_more_after: false, next_cursor: null,
+      };
+    });
+    const view = renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const latestRecord = await within(activity).findByRole('button', { name: '查看思考工作项：新版工作状态' });
+    await waitFor(() => expect(pageRead).toHaveBeenCalledWith(task.id, { agentID: mainAgentID },
+      { afterCursor: 'watermark-1' }, expect.anything()));
+    await act(async () => {
+      await view.client.invalidateQueries({ queryKey: ['task-activity-after'] });
+    });
+    await waitFor(() => expect(incrementReads).toBeGreaterThanOrEqual(2));
+    expect(latestRecord).toHaveTextContent('已记录');
+    expect(within(activity).queryByRole('button', { name: '查看思考工作项：旧版工作状态' })).not.toBeInTheDocument();
+    expect(within(activity).queryByText('读取失败')).not.toBeInTheDocument();
+  });
+
+  it('shows an explicit status when an activity record has no saved content', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const currentTask: Task = { ...task, status: 'completed', steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    const unrecorded = taskActivityRecord('unrecorded-activity-record', { agent_id: mainAgentID, display_name: 'MAIN',
+      title: '未保存的工作项', content_state: 'not_recorded', preview: null });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope) => ({
+      task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+      scope: 'agentID' in scope ? 'agent' : 'unassigned',
+      items: 'agentID' in scope && scope.agentID === mainAgentID ? [unrecorded] : [], watermarks: [],
+      watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null,
+    }));
+    vi.spyOn(portalApi, 'taskActivityContentPage').mockResolvedValue({
+      id: unrecorded.id, source: 'dsh_checkpoint', completeness: 'not_recorded', content: null, next_cursor: null,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    await user.click(await within(activity).findByRole('button', { name: '查看思考工作项：未保存的工作项' }));
+    const recordDetail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    await waitFor(() => expect(portalApi.taskActivityContentPage).toHaveBeenCalledOnce());
+    expect(recordDetail).toHaveTextContent('内容未记录');
+    expect(within(recordDetail).queryByRole('button', { name: '读取更多内容' })).not.toBeInTheDocument();
+    expect(recordDetail.querySelector('pre')).toBeNull();
+  });
+
   it('keeps a waiting tool activity separate from the task approval state', async () => {
     const approval = { id: 'k1234567', version: 1, kind: 'approval' as const, status: 'pending' as const,
       title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件',

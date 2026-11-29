@@ -42,11 +42,11 @@
   - 验收：检查跨用户、跨任务、撤权、游标越权及脱敏；分页中新增事件、缺失历史和关联不明均如实返回，读取过程不执行工具。
   - 验证（2026-11-29）：app 活动记录权限 / 游标 / UTF-8 内容分页定向测试、API 全套测试通过；覆盖跨范围游标、只读 no-store 路由及撤权后拒绝读取。
 
-- [ ] **T05 · 接入 PC 任务详情**（代码与 DTO 已接入；实际客户端基础验收通过，完整交互覆盖待完成）
+- [ ] **T05 · 接入 PC 任务详情**（代码与 DTO 已接入；隔离客户端基础验收通过，实际客户端的完整交互覆盖待完成）
   - 修改：`web/portal/src/routes/Assistant.tsx` 及对应 API / 测试。现有 `MAIN / SUBAGENT` 分组展示真实计划、思考、委派、回传和工具工作项；详情支持分页、缺失状态、返回位置和模型处理中提示。
   - 实现：复用任务 SSE，页面可见且任务运行时有界补读各 Agent 水位，结束后补读；刷新、重连按记录 ID 去重，旧版本不覆盖新状态。
   - 验收：在实际 `morde-pc` 中操作任务详情，验证列表、详情、子 Agent、无内容、刷新重连和返回位置；对话页与任务列表保持原样。
-  - 验证（2026-11-29）：在独立 bundle ID 和临时用户数据目录运行的本地 `morde-pc` 中，用合成账号从对话发起任务、打开任务列表和详情，并查看 MAIN 工作项及恢复状态；同一任务 `q2bcb038` 显示已确认工作和“待核对”步骤，活动记录正常加载。未覆盖 PC 子 Agent、多页历史、无内容提示、刷新 / 重连和返回位置，因此本项保持未完成。
+  - 验证（2026-11-29）：在独立 bundle ID 和临时用户数据目录运行的本地 `morde-pc` 中，用合成账号从对话发起任务、打开任务列表和详情，并查看 MAIN 工作项及恢复状态；同一任务 `q2bcb038` 显示已确认工作和“待核对”步骤，活动记录正常加载。`Assistant.test.tsx` 组件回归覆盖 MAIN / SUBAGENT 分组、活动及正文分页、返回位置、显式未记录状态和增量刷新时拒绝旧 `task_version`；本轮新增旧版本 / 空内容 2 个回归用例。组件测试不能替代实际客户端的多 Agent、分页、断线重连和返回位置验收，故 T05 保持未完成。
 
 - [x] **T06 · 接入 iOS 任务详情**（同一活动 / 内容接口已接入；实际 PC 与 iOS 共享任务对照通过）
   - 修改：`clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift`、`clients/nanoMuse/android/src/ios/Morde/MordeApp.swift`、`MordeCredentialExpiry.swift` 及相关测试。接入同一活动 / 内容接口和稳定名称；前台补读、后台停止轮询，切换账号或撤权清除旧内容。
@@ -62,8 +62,9 @@
 ## 综合验证记录（2026-11-29）
 
 - 通过：`go test ./internal/app -run 'TestTaskActivity|TestAgentChildSession|TestTaskModelResponse|TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation' -count=1`；`go test ./internal/api -count=1`；完整 `go test ./internal/worker -count=1`；Node 子 Agent 摘要边界测试。
-- 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、425 项）；OpenAPI 类型生成和 `git diff --check`。
+- 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、427 项）；Assistant 路由单文件 354/354；新增“旧 task_version 增量不得覆盖新记录”和“空内容明确显示未记录”回归用例 2/2；OpenAPI 类型生成和 `git diff --check`。
+- Lint：新增的 `Assistant.test.tsx` 定向 ESLint 检查通过。对 `Assistant.tsx` 与测试文件执行严格 ESLint 时报告一项已有警告：`Assistant.tsx:3063` 的 `localFinalDeliveries` 令 `useEffect` 依赖变化；该代码不在本次差异中，未在本任务内调整。
 - 通过：iOS `MordeTaskEventIsolationTests` 21 项；`IOS03SimulatorAcceptanceUITests.testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval`、`testMordeTaskDetailDropsLateResponseAfterAccountSwitch`、`testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS`（本地合成数据，分别 1/1、1/1、1/1）。`go test ./internal/store/postgres -run '^TestConversationBrowserAcceptance$' -count=1` 使用本机 PostgreSQL 临时测试库通过（432.509 秒）；实际隔离 `morde-pc` UI 与 iOS 原生客户端都读取并展示同一 Task。为使夹具活动接口与生产配置一致，本次为其 `TaskService` 接上步骤详情和 Agent 活动记录密封器。
 - PC UI 验证使用独立 bundle ID 和临时用户数据目录，没有操作含个人会话的 Electron 窗口；本机 PostgreSQL 测试库由 helper 创建并清理，没有访问测试服务器或修改已有业务数据。
-- 未覆盖：T05 的 PC 子 Agent、无内容、活动分页、刷新 / 重连和返回位置；T07 的并发子 Agent、计划变更、工具失败与权限失效、断网恢复及不重复执行等综合场景。因此 T05、T07 保持未完成，不能将本轮单场景实机验收视为完整综合验收。
+- 未覆盖：T05 尚未在实际 PC 客户端操作多 Agent 活动、多页历史、空内容、刷新 / 重连和返回位置的完整组合；组件测试覆盖不等于实机验收。T07 尚未执行一个综合跨端套件验证同一任务内并发子 Agent、计划修改、失败 / 未知工具、任务读取权限撤销、PC+iOS UI 断网恢复及已确认副作用不重复执行。现有 `recovery-unknown` 只证明单场景跨端读取；其他服务端 / 组件测试是分层证据，不能替代综合闭环。因此 T05、T07 保持未完成。
 - 额外回归结果：完整 `go test ./internal/app -count=1` 有一项已有路由测试 `TestConversationRouteGatewayJoinsFollowupToSameDeliverable` 失败，断言的路由决策缺少 Task ID；本次活动记录、模型摘要定向测试通过。此项不属于任务详情改动范围，保留为待单独排查项。
