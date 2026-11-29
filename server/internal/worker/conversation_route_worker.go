@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -318,16 +320,18 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 	}
 	if decision.InvalidOutput {
-		if claim.Input.ResultReviewID != "" && decision.InvalidOutputCategory == "model_completion_shape" &&
+		if claim.Input.ResultReviewID != "" &&
+			(decision.InvalidOutputCategory == "model_completion_shape" || decision.InvalidOutputCategory == "invalid_json" ||
+				decision.InvalidOutputCategory == "trailing_json_data") &&
 			snapshot.Context.ResultReview != nil && len(snapshot.Context.ResultReview.Sources) == 1 {
 			// The provider's rewriting turn was incomplete. Do not discard a
 			// single already-completed result or publish the partial rewrite.
 			// Apply rechecks authorization, the source/revision and result
 			// validation in the same transaction as original-chat delivery.
 			source := snapshot.Context.ResultReview.Sources[0]
-			if app.ValidConversationRouteReply(source.Content) {
+			if app.ValidConversationResultReviewReply(source.Content) {
 				fallback := app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: source.Content}
-				w.conversationRouteTraceEvent(ctx, "result_review_original_fallback", "selected", "model_completion_shape")
+				w.conversationRouteTraceEvent(ctx, "result_review_original_fallback", "selected", decision.InvalidOutputCategory)
 				return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, fallback)
 			}
 		}
@@ -388,6 +392,15 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	}
 	if snapshot.Context.ResultReview != nil && decision.Action != app.ConversationRouteReply {
 		return true, w.failRoute(ctx, claim, "routing_action_unavailable", errors.New("task result review did not produce a reply"))
+	}
+	if candidate := snapshot.Context.ResultReview; candidate != nil && len(candidate.Sources) == 1 {
+		original := candidate.Sources[0].Content
+		if app.ValidConversationResultReviewReply(original) && resultReviewOmitsSourceLink(original, decision.Reply) {
+			// The rewrite is structurally valid but cannot replace the only
+			// source's findings while silently dropping their citations.
+			decision = app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: original}
+			w.conversationRouteTraceEvent(ctx, "result_review_original_fallback", "selected", "source_links_missing")
+		}
 	}
 	if decision.Action == app.ConversationRouteNew && !classifyContext.ContentTruncated {
 		if aggregation, ok := w.options.Actions.(app.ConversationRouteAggregation); ok {
@@ -894,6 +907,32 @@ func conversationRouteContextSizeDetails(value app.ConversationRouteContext) (in
 	return len(value.Content), historyBytes
 }
 
+var resultReviewHTTPLink = regexp.MustCompile(`https?://[^\p{Z}\s<>()\[\]{}"'` + "`" + `]+`)
+
+// resultReviewOmitsSourceLink only compares citations already present in a
+// completed result. It neither opens links nor treats them as independently
+// verified. It uses exact links, not substring matches on a different host.
+func resultReviewOmitsSourceLink(original, reviewed string) bool {
+	links := func(text string) map[string]struct{} {
+		set := make(map[string]struct{})
+		for _, match := range resultReviewHTTPLink.FindAllString(text, -1) {
+			match = strings.TrimRight(match, ".,;:!?，。；：！？、”’")
+			parsed, err := url.Parse(match)
+			if err == nil && parsed.Hostname() != "" && parsed.User == nil && len(match) <= 4096 {
+				set[match] = struct{}{}
+			}
+		}
+		return set
+	}
+	preserved := links(reviewed)
+	for candidate := range links(original) {
+		if _, ok := preserved[candidate]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 func safeConversationRouteDecision(value app.ConversationRouteContext, decision app.ConversationRouteDecision) app.ConversationRouteDecision {
 	clarify := app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
 		Question: "我还不能安全确认这项操作的目标或范围，因此尚未执行。请补充具体目标，或说明要处理哪项任务。"}
@@ -953,7 +992,9 @@ func safeConversationRouteDecision(value app.ConversationRouteContext, decision 
 		}
 	case app.ConversationRouteReply:
 		if !decision.Acknowledge && decision.TaskID == "" && decision.TargetMessageID == "" && !decision.ExplicitNew && decision.ExpectedRevision == 0 && decision.Question == "" &&
-			len(decision.DependencyTaskIDs) == 0 && len(decision.AggregateMessageIDs) == 0 && app.ValidConversationRouteReply(decision.Reply) {
+			len(decision.DependencyTaskIDs) == 0 && len(decision.AggregateMessageIDs) == 0 &&
+			(value.ResultReview != nil && app.ValidConversationResultReviewReply(decision.Reply) ||
+				value.ResultReview == nil && app.ValidConversationRouteReply(decision.Reply)) {
 			return decision
 		}
 	case app.ConversationRouteTool:

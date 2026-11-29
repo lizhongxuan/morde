@@ -11,25 +11,31 @@ import (
 )
 
 func TestCloudDSHTaskLegacyModelOutputTokens(t *testing.T) {
-	revision := int64(1)
 	for _, test := range []struct {
-		name  string
-		value task.Task
-		want  int64
+		name           string
+		budget         int64
+		window, output int
+		want           int64
 	}{
-		{name: "ordinary task retains legacy cap", value: task.Task{Budget: task.Budget{ModelTokens: 50_000}}, want: cloudDSHDefaultOutputTokenCap},
-		{name: "initial web research uses concise cap", value: task.Task{Budget: task.Budget{ModelTokens: 50_000}, ConversationContext: &task.ConversationContext{
-			AgentToolProfile: task.AgentToolProfileWebResearch}}, want: cloudDSHWebResearchOutputTokenCap},
-		{name: "small task budget remains authoritative", value: task.Task{Budget: task.Budget{ModelTokens: 512}, ConversationContext: &task.ConversationContext{
-			AgentToolProfile: task.AgentToolProfileWebResearch}}, want: 512},
-		{name: "later revision returns to legacy cap", value: task.Task{CurrentRevision: &revision, Budget: task.Budget{ModelTokens: 50_000}, ConversationContext: &task.ConversationContext{
-			AgentToolProfile: task.AgentToolProfileWebResearch}}, want: cloudDSHDefaultOutputTokenCap},
+		{"unknown model keeps conservative cap", 50_000, 0, 0, 2048},
+		{"known deepseek window and output", 50_000, 1_048_576, 393_216, 6250},
+		{"large models still bounded", 200_000, 1_048_576, 393_216, 8192},
+		{"small context keeps room for input", 50_000, 4096, 393_216, 1024},
+		{"verified provider limit wins", 50_000, 1_048_576, 768, 768},
+		{"unknown context cannot raise cap", 50_000, 0, 32_768, 2048},
+		{"small task budget remains authoritative", 512, 4096, 768, 512},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := cloudDSHTaskLegacyModelOutputTokens(test.value); got != test.want {
+			value := task.Task{Budget: task.Budget{ModelTokens: test.budget}, ConversationContext: &task.ConversationContext{
+				AgentToolProfile: task.AgentToolProfileWebResearch}}
+			if got := cloudDSHTaskLegacyModelOutputTokens(value, test.window, test.output); got != test.want {
 				t.Fatalf("legacy output cap = %d, want %d", got, test.want)
 			}
 		})
+	}
+	ordinary := task.Task{Budget: task.Budget{ModelTokens: 50_000}}
+	if got := cloudDSHTaskLegacyModelOutputTokens(ordinary, 1_048_576, 393_216); got != 2048 {
+		t.Fatalf("did not preserve the unsigned ordinary cap: %d", got)
 	}
 }
 

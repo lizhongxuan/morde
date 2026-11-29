@@ -231,6 +231,19 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 	if len(request.Input) != 1 || request.Input[0].Text == "" || len(request.Input[0].Images) != 0 || len(request.Tools) != 0 {
 		return app.ConversationRouteDecision{}, domain.InvalidArgument("coordinator", "coordinator context must be text-only")
 	}
+	outputTokens := request.MaxOutputTokens
+	if value.ResultReview != nil {
+		if resolver, ok := c.options.Models.(interface {
+			ResolveConversationResultReviewOutputTokens(context.Context, app.ConversationRouteClaim, string, app.ModelRequest) (int, error)
+		}); ok {
+			outputTokens, err = resolver.ResolveConversationResultReviewOutputTokens(ctx, claim, value.ModelID, request)
+			if err != nil {
+				return app.ConversationRouteDecision{}, err
+			}
+		}
+	} else {
+		outputTokens = coordinatorRouteOutputTokens(ctx, c, claim, value.ModelID, request)
+	}
 	start := map[string]any{
 		"type": "coordinator_start", "version": 1, "context_role": "coordinator",
 		"conversation_id": identity.ConversationID, "message_id": identity.MessageID,
@@ -238,7 +251,7 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 		"authorization_version": identity.AuthorizationVersion, "session_id": identity.SessionID,
 		"purpose": identity.Purpose, "operation_id": identity.OperationID,
 		"model": value.ModelID, "tools": []any{},
-		"system_prompt": request.Instructions, "max_tokens": coordinatorRouteOutputTokens(ctx, c, claim, value.ModelID, request),
+		"system_prompt": request.Instructions, "max_tokens": outputTokens,
 		"resume": head.Through >= 0,
 	}
 	if head.Through >= 0 {
@@ -393,6 +406,9 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 				decision.InvalidOutputLengthBytes = len(frame.Result)
 				decision.InvalidOutputUTF8Valid = utf8.ValidString(frame.Result)
 				decision.InvalidOutputCategory = "model_completion_shape"
+				if lastModel.StopReason == "content_filter" {
+					decision.InvalidOutputCategory = "model_content_filtered"
+				}
 			}
 			if !decision.InvalidOutput {
 				decision.ModelOutput = frame.Result
@@ -444,7 +460,7 @@ func cloudDSHCoordinatorIdentity(claim app.ConversationRouteClaim, value app.Con
 }
 
 func validCoordinatorModelResponse(response app.ModelResponse, maxOutputBytes int) bool {
-	return (response.StopReason == "stop" || response.StopReason == "length" || response.StopReason == "invalid_response") &&
+	return (response.StopReason == "stop" || response.StopReason == "length" || response.StopReason == "invalid_response" || response.StopReason == "content_filter") &&
 		len(response.ToolCalls) == 0 && response.Usage.Known &&
 		response.Usage.InputTokens >= 0 && response.Usage.OutputTokens >= 0 &&
 		utf8.ValidString(response.Text) && len(response.Text) > 0 && len(response.Text) <= maxOutputBytes

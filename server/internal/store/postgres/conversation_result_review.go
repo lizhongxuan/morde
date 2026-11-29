@@ -404,7 +404,7 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 	if len(notices) != 0 {
 		suffix = "\n\n" + strings.Join(notices, " ")
 	}
-	available := app.MaxConversationRouteReplyRunes - utf8.RuneCountInString(suffix)
+	available := app.MaxConversationResultReviewReplyRunes - utf8.RuneCountInString(suffix)
 	runes := []rune(summary)
 	if len(runes) > available {
 		summary = string(runes[:available-1]) + "…"
@@ -413,7 +413,7 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 }
 
 func publishConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, reply string) error {
-	if claim.Input.ResultReviewID == "" || !app.ValidConversationRouteReply(reply) {
+	if claim.Input.ResultReviewID == "" || !app.ValidConversationResultReviewReply(reply) {
 		return domain.InvalidArgument("result_review", "task result review reply is invalid")
 	}
 	review, err := loadConversationTaskResultReviewInTx(ctx, tx, claim)
@@ -485,7 +485,7 @@ WHERE message_id=$1 AND state='processing'`, replyMessageID); err != nil {
 		return err
 	}
 	receipt := conversationTaskResultReceiptWithDeliveryFacts(reply, review.Sources, validationStates, deliveryFacts)
-	if !app.ValidConversationRouteReply(receipt) {
+	if !app.ValidConversationResultReviewReply(receipt) {
 		return domain.InvalidArgument("result_review", "task result review receipt is invalid")
 	}
 	for _, source := range review.Sources {

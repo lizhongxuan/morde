@@ -86,7 +86,9 @@ type ModelCall struct {
 	// BoundedWebResearch is set only by the Worker from the persisted Task
 	// tool profile, never parsed from a DSH/provider frame.
 	BoundedWebResearch bool
-	webResearchNoThink bool
+	// AllowTaskTextContinuation is set by the durable root runner, not the model.
+	AllowTaskTextContinuation bool
+	webResearchNoThink        bool
 }
 
 type ModelCallReservation struct {
@@ -535,6 +537,18 @@ func (s *ModelGatewayService) ResolveTaskContextWindow(ctx context.Context, valu
 	return copyInt(endpoint.ContextWindowTokens), nil
 }
 
+// ResolveTaskModelOutputCapacity reports verified, connection-scoped output metadata.
+func (s *ModelGatewayService) ResolveTaskModelOutputCapacity(ctx context.Context, value task.Task) (int, error) {
+	if ctx == nil || !domain.ValidUserID(value.InitiatorID) || !domain.ValidModelConnectionID(value.ModelID) {
+		return 0, domain.InvalidArgument("model", "task model identity is invalid")
+	}
+	endpoint, err := s.models.ResolveGatewayEndpoint(ctx, value.InitiatorID, value.ModelID, false, false)
+	if err != nil {
+		return 0, err
+	}
+	return verifiedGatewayOutputCapacity(endpoint), nil
+}
+
 var dshModelIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 func DSHModelCallID(taskID, sessionID string, throughSequence int64) (string, error) {
@@ -706,10 +720,10 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 		} else {
 			s.applyGPT6LunaReasoning(endpoint.Endpoint, &request, true)
 			if call.Source == ModelCallTask && call.BoundedWebResearch && !adaptiveTaskBudget &&
-				request.MaxOutputTokens <= 1024 && isFirstPartyDeepSeekFlash(endpoint.Endpoint) {
+				isFirstPartyDeepSeekFlash(endpoint.Endpoint) {
 				// This least-privilege profile only reads public sources and
-				// synthesizes a short answer. Keep its existing small cap
-				// available for tool arguments and text, not hidden thinking.
+				// synthesizes an evidence-based answer. Reserve the
+				// available output for tool arguments and visible text.
 				request.DisableThinking = true
 				request.Instructions += "\n\n" + boundedWebResearchOutputPolicy
 				call.webResearchNoThink = true
@@ -800,7 +814,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				if err := taskDelivery.ValidateTaskModelDelivery(ctx, reservation); err != nil {
 					return ModelResponse{}, err
 				}
-				if adaptiveTaskBudget {
+				if adaptiveTaskBudget || call.AllowTaskTextContinuation {
 					response.KnownTextTruncation = true
 					return response, nil
 				}
@@ -1068,7 +1082,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				} else {
 					settlement.TaskCall = &reservation
 					settlement.ResponseCiphertext, settlement.ResponseDigest = stored.Ciphertext, stored.Digest
-					if adaptiveTaskBudget {
+					if adaptiveTaskBudget || call.AllowTaskTextContinuation {
 						partial.KnownTextTruncation = true
 						response = partial
 					} else {

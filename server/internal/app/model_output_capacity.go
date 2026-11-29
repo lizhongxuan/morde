@@ -39,6 +39,15 @@ var modelMaxOutputCapacityCatalog = []modelMaxOutputCapacityEntry{
 		sourceURL: "https://api-docs.deepseek.com/api/create-chat-completion/", catalogVersion: modelMaxOutputCapacityCatalogVersion},
 }
 
+// verifiedGatewayOutputCapacity accepts only metadata resolved for this exact connection.
+func verifiedGatewayOutputCapacity(endpoint ModelGatewayEndpoint) int {
+	if endpoint.MaxOutputTokens == nil || *endpoint.MaxOutputTokens < 1 || *endpoint.MaxOutputTokens > MaxModelOutputTokens ||
+		(endpoint.MaxOutputSource != ModelMaxOutputModelCatalog && endpoint.MaxOutputSource != ModelMaxOutputOverride) {
+		return 0
+	}
+	return *endpoint.MaxOutputTokens
+}
+
 func lookupModelMaxOutputCapacity(baseURL, modelID string) (modelMaxOutputCapacityEntry, bool) {
 	key := modelMaxOutputCapacityRouteKey(baseURL, modelID)
 	if key == "" {

@@ -431,7 +431,9 @@ func (s *Store) PrepareConversationRouteModelCall(ctx context.Context, call app.
 	if call.Source != app.ModelCallRoute || call.Route == nil || call.OwnerID != call.Route.Claim.Message.ActorID ||
 		call.ProjectID != call.Route.Claim.Input.ProjectID || len(call.RequestDigest) != 32 || call.ReservedTokens < 1 ||
 		(call.LegacyCallID == "") != (len(call.LegacyDigest) == 0) || (call.LegacyCallID != "" &&
-		(!strings.HasPrefix(call.CallID, "mdl_") || !strings.HasPrefix(call.LegacyCallID, "route_") || len(call.LegacyDigest) != 32)) {
+		(!strings.HasPrefix(call.LegacyCallID, "route_") || len(call.LegacyDigest) != 32 ||
+			(!strings.HasPrefix(call.CallID, "mdl_") &&
+				(call.Route.Context.ResultReview == nil || !strings.HasPrefix(call.CallID, "route_"))))) {
 		return nil, domain.InvalidArgument("route_model", "route model call is invalid")
 	}
 	if err := validateConversationRouteOutputBudget(call); err != nil {
@@ -1130,7 +1132,8 @@ func validStoredRouteDecision(value app.ConversationRouteDecision, context app.C
 	case app.ConversationRouteReply:
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 && value.Question == "" && len(value.DependencyTaskIDs) == 0 &&
 			len(value.AggregateMessageIDs) == 0 &&
-			app.ValidConversationRouteReply(value.Reply)
+			(context.ResultReview != nil && app.ValidConversationResultReviewReply(value.Reply) ||
+				context.ResultReview == nil && app.ValidConversationRouteReply(value.Reply))
 	case app.ConversationRouteTool:
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 &&
 			value.Question == "" && value.Reply == "" && len(value.DependencyTaskIDs) == 0 && len(value.AggregateMessageIDs) == 0 &&
@@ -1197,7 +1200,7 @@ func (s *Store) RecoverConversationCoordinatorModelOutput(ctx context.Context, f
 		return app.ModelResponse{}, domain.InvalidArgument("route_context", "coordinator model recovery fence is invalid")
 	}
 	var output string
-	var invalidOutput bool
+	stopReason := "stop"
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
 		if err := checkConversationRouteModelFence(ctx, tx, fence, value.ModelID); err != nil {
 			return err
@@ -1222,7 +1225,12 @@ WHERE message_id=$1 AND actor_id=$2 AND phase=$3 AND attempt=$4`, claim.Message.
 			!validStoredRouteDecision(decision, value, fence.Claim.Input.ResponseMode == app.ConversationResponseLongForm) {
 			return domain.NewError(domain.CodeInvalidState, "coordinator model result is not safely recoverable")
 		}
-		invalidOutput = decision.InvalidOutput
+		if decision.InvalidOutput {
+			stopReason = "invalid_response"
+			if decision.InvalidOutputCategory == "model_content_filtered" {
+				stopReason = "content_filter"
+			}
+		}
 		if attempt == 0 && staleAttemptZeroRouteDecision(decision, value) {
 			return domain.NewError(domain.CodeConflict, "legacy coordinator result predates current request candidates")
 		}
@@ -1250,10 +1258,6 @@ WHERE message_id=$1 AND actor_id=$2 AND phase=$3 AND attempt=$4`, claim.Message.
 	})
 	if err != nil {
 		return app.ModelResponse{}, err
-	}
-	stopReason := "stop"
-	if invalidOutput {
-		stopReason = "invalid_response"
 	}
 	return app.ModelResponse{Text: output, StopReason: stopReason, Usage: app.ModelUsage{Known: true}}, nil
 }

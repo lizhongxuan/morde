@@ -550,10 +550,10 @@ func TestConversationResultReceiptBoundsDeliveryFactFooter(t *testing.T) {
 			toolName: strings.Repeat("long-tool-name-", 8), decision: "批准", operation: resultOperationUnknown,
 		}
 	}
-	receipt := conversationTaskResultReceiptWithDeliveryFacts(strings.Repeat("摘要", app.MaxConversationRouteReplyRunes),
+	receipt := conversationTaskResultReceiptWithDeliveryFacts(strings.Repeat("摘要", app.MaxConversationResultReviewReplyRunes),
 		[]app.ConversationTaskResultSource{{TaskID: "task1234", TaskRevision: 3}},
 		[]app.TaskValidationState{app.TaskValidationPending}, []conversationResultDeliveryFacts{facts})
-	if utf8.RuneCountInString(receipt) > app.MaxConversationRouteReplyRunes || !strings.Contains(receipt, "有操作的结果尚未确认") {
+	if utf8.RuneCountInString(receipt) > app.MaxConversationResultReviewReplyRunes || !strings.Contains(receipt, "有操作的结果尚未确认") {
 		t.Fatalf("delivery facts exceeded the durable reply limit or hid truncation: runes=%d receipt=%q",
 			utf8.RuneCountInString(receipt), receipt)
 	}

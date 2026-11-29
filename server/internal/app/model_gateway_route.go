@@ -246,6 +246,40 @@ func (s *ModelGatewayService) ResolveConversationRouteContextWindow(ctx context.
 	return *endpoint.ContextWindowTokens, true, nil
 }
 
+// ResolveConversationResultReviewOutputTokens uses the same verified capacity
+// for the account DSH coordinator and the text-only gateway fallback.
+func (s *ModelGatewayService) ResolveConversationResultReviewOutputTokens(ctx context.Context, claim ConversationRouteClaim,
+	modelID string, request ModelRequest) (int, error) {
+	endpoint, err := s.models.ResolveGatewayEndpoint(ctx, claim.Message.ActorID, modelID, false, false)
+	if err != nil {
+		return 0, err
+	}
+	return conversationResultReviewOutputTokens(request, endpoint), nil
+}
+
+func conversationResultReviewOutputTokens(request ModelRequest, endpoint ModelGatewayEndpoint) int {
+	window, modelMax := endpoint.ContextWindowTokens, verifiedGatewayOutputCapacity(endpoint)
+	if modelMax == 0 {
+		return request.MaxOutputTokens
+	}
+	base := min(request.MaxOutputTokens, modelMax)
+	if window == nil {
+		return base
+	}
+	for _, desired := range []int{4096, 2048, 1024} {
+		candidate := min(desired, modelMax)
+		if candidate <= base {
+			break
+		}
+		trial := request
+		trial.MaxOutputTokens = candidate
+		if ConversationRouteInputFitsContextWindow(trial, *window) {
+			return candidate
+		}
+	}
+	return base
+}
+
 func (s *ModelGatewayService) CompleteConversationSummaryDSHModel(ctx context.Context, fence ConversationSummaryModelFence,
 	modelID string, raw json.RawMessage) (ModelResponse, error) {
 	if len(raw) == 0 || len(raw) > 1<<20 {
@@ -523,6 +557,15 @@ func (s *ModelGatewayService) ClassifyConversationRoute(ctx context.Context, cla
 		return ConversationRouteDecision{}, err
 	}
 	s.applyGPT6LunaReasoning(endpoint.Endpoint, &request, true)
+	legacyRequest := request
+	if value.ResultReview != nil {
+		request.MaxOutputTokens = conversationResultReviewOutputTokens(request, endpoint)
+		request.JSONMode = true
+		if request.ReasoningEffort == "" {
+			request.DisableThinking = true
+		}
+	}
+
 	contextWindow := 4096
 	if endpoint.ContextWindowTokens != nil {
 		contextWindow = *endpoint.ContextWindowTokens
@@ -543,6 +586,14 @@ func (s *ModelGatewayService) ClassifyConversationRoute(ctx context.Context, cla
 		ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 		ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
 		CallID: callID, RequestDigest: digest, ReservedTokens: reserve}
+	if request.MaxOutputTokens != legacyRequest.MaxOutputTokens || request.DisableThinking != legacyRequest.DisableThinking || request.JSONMode != legacyRequest.JSONMode {
+		// Reuse a previously settled review across the budget migration. Never
+		// redispatch an old call with unresolved usage or use its old reserve.
+		call.LegacyDigest, call.LegacyCallID, err = conversationRouteCallDigest(claim, value, legacyRequest)
+		if err != nil {
+			return ConversationRouteDecision{}, err
+		}
+	}
 	prior, err := store.PrepareConversationRouteModelCall(ctx, call, nil)
 	if errors.Is(err, ErrRouteProjectReservationRequired) {
 		projectReservation, rateErr := s.routeProjectReservation(ctx, call, request)
@@ -570,8 +621,12 @@ func (s *ModelGatewayService) ClassifyConversationRoute(ctx context.Context, cla
 	var decision *ConversationRouteDecision
 	if !unknown {
 		parsed := ParseConversationRouteDecisionForContext(response.Text, value)
-		if response.StopReason != "stop" || len(response.ToolCalls) != 0 {
+		if response.StopReason != "stop" || len(response.ToolCalls) != 0 ||
+			(value.ResultReview != nil && !ValidConversationRouteModelOutput(response.Text)) {
 			parsed = invalidConversationRouteDecision(response.Text, "model_completion_shape")
+		}
+		if value.ResultReview != nil && response.StopReason == "content_filter" {
+			parsed = invalidConversationRouteDecision("", "model_content_filtered")
 		}
 		decision = &parsed
 	}
@@ -642,6 +697,9 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 		return ModelResponse{}, err
 	}
 	s.applyGPT6LunaReasoning(endpoint.Endpoint, &request, true)
+	if maximum := verifiedGatewayOutputCapacity(endpoint); value.ResultReview != nil && maximum > 0 && request.MaxOutputTokens > maximum {
+		return ModelResponse{}, domain.NewError(domain.CodeConflict, "result review output capacity changed since preparation")
+	}
 	contextWindow := 4096
 	if endpoint.ContextWindowTokens != nil {
 		contextWindow = *endpoint.ContextWindowTokens
@@ -729,6 +787,9 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 		stopReason := "stop"
 		if prior.InvalidOutput {
 			stopReason = "invalid_response"
+			if prior.InvalidOutputCategory == "model_content_filtered" {
+				stopReason = "content_filter"
+			}
 		}
 		return ModelResponse{Text: output, StopReason: stopReason, Usage: ModelUsage{Known: true}}, nil
 	}
@@ -749,6 +810,9 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 			!utf8.ValidString(response.Text) || !ValidConversationRouteModelOutput(response.Text) {
 			parsed = invalidConversationRouteDecision(response.Text, "model_completion_shape")
 		}
+		if value.ResultReview != nil && response.StopReason == "content_filter" {
+			parsed = invalidConversationRouteDecision("", "model_content_filtered")
+		}
 		decision = &parsed
 	}
 	settleCtx, cancelSettle := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -766,6 +830,10 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 	}
 	if decision.InvalidOutput {
 		response.StopReason = "invalid_response"
+		if decision.InvalidOutputCategory == "model_content_filtered" {
+			response.StopReason = "content_filter"
+			response.Text = "INVALID_MODEL_OUTPUT"
+		}
 		if !utf8.ValidString(response.Text) || !ValidConversationRouteModelOutput(response.Text) || strings.TrimSpace(response.Text) == "" {
 			response.Text = "INVALID_MODEL_OUTPUT"
 		}

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -218,13 +219,13 @@ func TestConversationTaskResultReceiptLabelsValidationAndBoundsSummary(t *testin
 			t.Errorf("receipt exposed %q: %q", internal, receipt)
 		}
 	}
-	if !app.ValidConversationRouteReply(receipt) {
+	if !app.ValidConversationResultReviewReply(receipt) {
 		t.Fatalf("receipt is not a valid durable route reply: %q", receipt)
 	}
 
-	large := conversationTaskResultReceipt(strings.Repeat("长", app.MaxConversationRouteReplyRunes+100), sources,
+	large := conversationTaskResultReceipt(strings.Repeat("长", app.MaxConversationResultReviewReplyRunes+100), sources,
 		[]app.TaskValidationState{app.TaskValidationPending, app.TaskValidationPending, app.TaskValidationPending})
-	if !app.ValidConversationRouteReply(large) || !strings.HasSuffix(large, "…") {
+	if !app.ValidConversationResultReviewReply(large) || !strings.HasSuffix(large, "…") {
 		t.Fatalf("bounded summary was not truncated safely: runes=%d receipt=%q",
 			len([]rune(large)), large)
 	}
@@ -1399,5 +1400,110 @@ FROM now WHERE b.state='pending' AND b.owner_id=$1`, f.ownerID); err != nil {
 	}
 	if found != 1 {
 		t.Fatalf("published %d assistant replies; want 1", found)
+	}
+}
+
+type longResultReviewResolver struct {
+	conversationSummaryTestGatewayResolver
+}
+
+func (r longResultReviewResolver) ResolveGatewayEndpoint(context.Context, string, string, bool, bool) (app.ModelGatewayEndpoint, error) {
+	contextWindow, maxOutput := 65_536, 8192
+	return app.ModelGatewayEndpoint{Endpoint: app.ModelEndpoint{BaseURL: "https://example.test/v1", ModelID: "review-fixture-model"},
+		Version: r.version, Personal: true, ContextWindowTokens: &contextWindow, MaxOutputTokens: &maxOutput, MaxOutputSource: app.ModelMaxOutputOverride}, nil
+}
+
+type longResultReviewProvider struct {
+	t       *testing.T
+	calls   int
+	sources []string
+	reply   string
+}
+
+func (*longResultReviewProvider) Check(context.Context, app.ModelEndpoint) (app.ModelCapabilities, error) {
+	return app.ModelCapabilities{Text: true}, nil
+}
+
+func (p *longResultReviewProvider) Complete(_ context.Context, request app.ModelRequest) (app.ModelResponse, error) {
+	p.t.Helper()
+	p.calls++
+	for _, source := range p.sources {
+		if !strings.Contains(request.Input[0].Text, source) {
+			p.t.Fatalf("result review request lost %s", source)
+		}
+	}
+	if !request.JSONMode || !request.DisableThinking || request.MaxOutputTokens != 4096 {
+		p.t.Fatalf("result review output policy was not applied: max=%d no-think=%t", request.MaxOutputTokens, request.DisableThinking)
+	}
+	raw, err := json.Marshal(map[string]string{"action": "reply", "task_id": "", "question": "", "reply": p.reply})
+	if err != nil {
+		return app.ModelResponse{}, err
+	}
+	return app.ModelResponse{Text: string(raw), StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 700, OutputTokens: 1200}}, nil
+}
+
+func TestPostgresTwoCompletedResultsUseVerifiedReviewCapacityAndDeliverOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newResultAggregationFixture(t)
+	version := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO model_connections
+(id,owner_id,name,base_url,model_name,api_key_cipher,checked_at,capability_text,updated_at)
+VALUES ('p1234567',$1,'verified result review model','https://example.test/v1','review-fixture-model',decode(repeat('ab',29),'hex'),$2,true,$2)`, f.ownerID, version); err != nil {
+		t.Fatal(err)
+	}
+	const one = "https://example.com/a"
+	const two = "https://example.com/b"
+	first := f.createTask(t, f.ownerID, "first evidence")
+	second := f.createTask(t, f.ownerID, "second evidence")
+	if !f.complete(t, &first, "First result: "+one) || !f.complete(t, &second, "Second result: "+two) {
+		t.Fatal("completed source was not queued")
+	}
+	if _, err := f.store.pool.Exec(ctx, `WITH now AS (SELECT clock_timestamp() AS value)
+UPDATE conversation_result_batches b SET created_at=now.value-interval '3 seconds', deadline=now.value-interval '1 second'
+FROM now WHERE b.state='pending' AND b.owner_id=$1`, f.ownerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.QueueReadyConversationResultReviews(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	reply := one + "\n\n" + strings.Repeat("两项结论均需保留引用。", 230) + "\n\n" + two
+	client := &longResultReviewProvider{t: t, sources: []string{one, two}, reply: reply}
+	resolver := longResultReviewResolver{conversationSummaryTestGatewayResolver{version: version}}
+	gateway, err := app.NewModelGatewayService(f.store, resolver, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
+		Queue: f.store, Actions: f.store, Models: gateway, WorkerID: "result-verified-review-test",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := router.RunOnce(ctx); err != nil || !worked || client.calls != 1 {
+		t.Fatalf("review: worked=%t calls=%d err=%v", worked, client.calls, err)
+	}
+	f.replay(t, first)
+	f.replay(t, second)
+	if worked, err := router.RunOnce(ctx); err != nil || worked || client.calls != 1 {
+		t.Fatalf("replay: worked=%t calls=%d err=%v", worked, client.calls, err)
+	}
+	page, err := f.store.ListMessages(ctx, f.ownerID, f.conversation.ID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered := 0
+	for _, msg := range page.Items {
+		if msg.Role != conversation.RoleAssistant {
+			continue
+		}
+		delivered++
+		if msg.Content != reply || len(msg.Sources) != 2 {
+			t.Fatalf("review clipped or lost sources: bytes=%d want=%d sources=%d", len(msg.Content), len(reply), len(msg.Sources))
+		}
+	}
+	if delivered != 1 {
+		t.Fatalf("published %d replies; want one", delivered)
 	}
 }

@@ -504,7 +504,7 @@ func TestTaskModelGatewayReservesVisibleOutputForBoundedDeepSeekWebResearch(t *t
 		{"other model", "https://api.deepseek.com", "deepseek-v4-pro", true, 1024, false, false},
 		{"third-party endpoint", "https://gateway.example.test", "deepseek-flash", true, 1024, false, false},
 		{"other provider keeps existing thinking policy", "https://api.openai.com/v1", "gpt-6-luna", true, 1024, true, false},
-		{"larger cap", "https://api.deepseek.com", "deepseek-flash", true, 2048, false, false},
+		{"larger cap maintains grounded policy", "https://api.deepseek.com", "deepseek-flash", true, 6250, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(fmt.Sprintf(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"Verify a public source"}]}],"tools":[],"max_tokens":%d}`, tc.max))
@@ -712,6 +712,42 @@ func TestTaskModelGatewayPersistsKnownTextTruncationAndDoesNotReplayProvider(t *
 	if !errors.As(err, &upstream) || upstream.Details["reason"] != string(ModelErrorTruncatedResponse) ||
 		store.settleN != 1 || client.calls != 1 {
 		t.Fatalf("partial response replay dispatched or settled twice: settlement=%+v calls=%d err=%v", store.settlement, client.calls, err)
+	}
+}
+
+func TestTaskModelGatewayLegacyContinuationRequiresVerifiedPureText(t *testing.T) {
+	prefix := `{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"write a report"}]}],"max_tokens":128,"tools":`
+	for _, tt := range []struct {
+		name, tools, stop                       string
+		usageKnown, toolBatch, wantContinuation bool
+	}{
+		{"metered pure text", `[]`, "length", true, false, true},
+		{"unknown charge is not retried", `[]`, "length", false, false, false},
+		{"filter is not a length stop", `[]`, "content_filter", true, false, false},
+		{"tool-enabled turn is not pure text", `[{"name":"file_read","description":"read one file","parameters":{"type":"object"}}]`, "length", true, false, false},
+		{"discarded tool batch is not retried", `[]`, "length", true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			text := "first finding"
+			if tt.toolBatch {
+				text = ""
+			}
+			response := ModelResponse{Text: text, StopReason: tt.stop, TruncatedToolCall: tt.toolBatch,
+				ProviderReportedModel: "provider-fixture", Usage: ModelUsage{Known: tt.usageKnown, InputTokens: 10, OutputTokens: 8}}
+			service, store, client, call := taskGatewayFixture(t, []byte(prefix+tt.tools+"}"), response)
+			call.AllowTaskTextContinuation = true
+			observed, err := service.Complete(context.Background(), call)
+			if appAllowed := ValidTaskModelTextTruncation(observed); appAllowed != tt.wantContinuation || (err == nil) != tt.wantContinuation {
+				t.Fatalf("want continuation=%t, got=%t error=%v", tt.wantContinuation, appAllowed, err)
+			}
+			if tt.wantContinuation {
+				replay, err := service.Complete(context.Background(), call)
+				if err != nil || !ValidTaskModelTextTruncation(replay) || replay.Text != text || replay.Reasoning != "" ||
+					client.calls != 1 || store.settleN != 1 {
+					t.Fatalf("replay did not use the metered saved response: error=%v, calls=%d settlements=%d", err, client.calls, store.settleN)
+				}
+			}
+		})
 	}
 }
 

@@ -957,7 +957,11 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 				return domain.InvalidArgument("route_decision", "long-form reply fields are unavailable for this route")
 			}
 			if decision.Action == app.ConversationRouteReply {
-				if decision.TaskID != "" || decision.ExpectedRevision != 0 || decision.Question != "" || !app.ValidConversationRouteReply(decision.Reply) {
+				validReply := app.ValidConversationRouteReply(decision.Reply)
+				if current.Context.ResultReview != nil {
+					validReply = app.ValidConversationResultReviewReply(decision.Reply)
+				}
+				if decision.TaskID != "" || decision.ExpectedRevision != 0 || decision.Question != "" || !validReply {
 					return domain.InvalidArgument("route_decision", "direct conversation reply is invalid")
 				}
 				decision.Reply = strings.TrimSpace(decision.Reply)

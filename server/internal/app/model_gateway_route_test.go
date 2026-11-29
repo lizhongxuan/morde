@@ -550,6 +550,33 @@ func TestConversationRouteGatewayKeepsJokesAndTimeAsTasklessReplies(t *testing.T
 	}
 }
 
+func TestConversationResultReviewOutputTokensFollowsVerifiedCapacityAndContext(t *testing.T) {
+	request := ModelRequest{Instructions: strings.Repeat("a", 7600), Input: []ModelInput{{Type: "message", Role: "user", Text: "review the verified sources"}}, MaxOutputTokens: 512}
+	for _, test := range []struct {
+		name              string
+		window, max, want int
+		source            ModelMaxOutputSource
+	}{
+		{"large verified route", 65_536, 8192, 4096, ModelMaxOutputModelCatalog},
+		{"provider override wins", 65_536, 1100, 1100, ModelMaxOutputOverride},
+		{"small provider honors its real limit", 65_536, 256, 256, ModelMaxOutputOverride},
+		{"short context retains safe default", 4096, 8192, 512, ModelMaxOutputModelCatalog},
+		{"unknown output metadata stays conservative", 65_536, 8192, 512, ModelMaxOutputUnknown},
+		{"unknown context stays conservative", 0, 8192, 512, ModelMaxOutputModelCatalog},
+		{"unknown context still honors known small max", 0, 256, 256, ModelMaxOutputOverride},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint := ModelGatewayEndpoint{MaxOutputTokens: &test.max, MaxOutputSource: test.source}
+			if test.window > 0 {
+				endpoint.ContextWindowTokens = &test.window
+			}
+			if got := conversationResultReviewOutputTokens(request, endpoint); got != test.want {
+				t.Fatalf("result review cap = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 func TestConversationResultReviewRetryUsesFreshModelCallIdentity(t *testing.T) {
 	claim, value := routeGatewayFixture()
 	value.ResultReview = &ConversationTaskResultReview{Sources: []ConversationTaskResultSource{{

@@ -2318,7 +2318,8 @@ export async function runAgent(ipc, frame) {
           state.modelFailureCode = error.code
         }
       })
-      if (sessionDurable.start.model_budget_admission === true) {
+      const signedBudget = sessionDurable.start.model_budget_admission === true
+      if (signedBudget || (!coordinator && !taskValidationReview && sessionDurable === durable)) {
         agentCtx.on('agent/pre-step', async ({ agent: subject, messages }, next) => {
           if (subject === agent && currentMordeBudgetContinuation(messages) && agent.inbox.hasPending) {
             return { kind: 'reject' }
@@ -2331,13 +2332,15 @@ export async function runAgent(ipc, frame) {
           const sourceCallID = latestMordeTaskTextTruncation(observedSessionEvents, agent)
           if (sourceCallID === '') return
           const continuationCount = mordeBudgetContinuationCount(observedSessionEvents)
-          if (continuationCount >= MAX_MORDE_BUDGET_TEXT_CONTINUATIONS) {
+          if (continuationCount >= (signedBudget ? MAX_MORDE_BUDGET_TEXT_CONTINUATIONS : 1)) {
             state.failed = true
             state.modelFailureCode = 'MODEL_OUTPUT_LIMIT'
             return
           }
           const message = createUserMessage({
-            content: [{ type: 'text', text: 'The preceding assistant message is a partial answer stopped by its signed output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.' }],
+            content: [{ type: 'text', text: signedBudget
+              ? 'The preceding assistant message is a partial answer stopped by its output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.'
+              : 'The preceding assistant message stopped at its output-token limit. Use it as context, but give one complete standalone answer, not only the remainder. Retain the earlier valid findings and requested sections and be concise enough to finish within the available output.' }],
             source: { kind: 'plugin', plugin: MORDE_BUDGET_CONTINUATION_PLUGIN,
               call_id: sourceCallID, ordinal: continuationCount + 1 },
           })
@@ -2894,7 +2897,7 @@ export async function runAgent(ipc, frame) {
         throw new Error('Task validation review model request is not text-only')
       }
       await sessionDurable.waitForMessageDeliveryCheckpoints(options.signal)
-      if (sessionDurable.start.model_budget_admission === true && currentMordeBudgetContinuation(options.messages)) {
+      if (currentMordeBudgetContinuation(options.messages)) {
         if (sessionDurable.agent.inbox.hasPending) {
           sessionDurable.modelBudgetPlans.clearSession(sessionDurable.identity.session_id)
           yield { type: 'finish', reason: { kind: 'stop' } }

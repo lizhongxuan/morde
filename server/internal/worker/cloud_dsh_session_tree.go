@@ -2933,7 +2933,6 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if frame.Type != "ready" || frame.Version != 1 || frame.Engine != "dsh" || frame.EngineVer != cloudDSHEngineVersion {
 				return errors.New("dsh startup handshake is invalid")
 			}
-			maxTokens := cloudDSHTaskLegacyModelOutputTokens(value)
 			start := map[string]any{"type": "start", "version": 1, "task_id": rootIdentity.TaskID, "owner_id": rootIdentity.OwnerID,
 				"agent_id": rootIdentity.AgentID, "session_id": rootIdentity.SessionID, "generation": rootIdentity.Generation,
 				"authorization_version": rootIdentity.AuthorizationVersion, "task_revision": cloudDSHTaskRevision(value), "model": value.ModelID,
@@ -2943,7 +2942,6 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				// never infer a profile from the tool definitions sent to DSH.
 				start["agent_tool_profile"] = string(task.AgentToolProfileWebResearch)
 			}
-			configureCloudDSHModelBudgetAdmission(start, e.options.ModelBudgetPlanner, modelBudgetAdmission, maxTokens)
 			if traceparent := cloudDSHTraceparent(trace.ContextWithSpan(ctx, rootState.traceSpan)); traceparent != "" {
 				start["version"] = 2
 				start["traceparent"] = traceparent
@@ -2951,15 +2949,30 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if domain.ValidConversationID(value.ConversationID) {
 				start["conversation_id"] = value.ConversationID
 			}
+			contextCapacity, outputCapacity := 0, 0
 			if models, ok := e.options.Models.(CloudDSHTaskContextWindowResolver); ok {
 				contextWindow, resolveErr := models.ResolveTaskContextWindow(ctx, value)
 				if resolveErr != nil {
 					return errors.New("dsh task model context capacity is unavailable")
 				}
 				if contextWindow != nil {
-					start["context_window_tokens"] = *contextWindow
+					contextCapacity = *contextWindow
+					start["context_window_tokens"] = contextCapacity
 				}
 			}
+			if !modelBudgetAdmission {
+				if models, ok := e.options.Models.(interface {
+					ResolveTaskModelOutputCapacity(context.Context, task.Task) (int, error)
+				}); ok {
+					var resolveErr error
+					outputCapacity, resolveErr = models.ResolveTaskModelOutputCapacity(ctx, value)
+					if resolveErr != nil {
+						return errors.New("dsh task model output capacity is unavailable")
+					}
+				}
+			}
+			configureCloudDSHModelBudgetAdmission(start, e.options.ModelBudgetPlanner, modelBudgetAdmission,
+				cloudDSHTaskLegacyModelOutputTokens(value, contextCapacity, outputCapacity))
 			failureStage = cloudDSHPreModelPendingMessages
 			pending, err := e.options.Checkpoints.PendingMessages(ctx, checkpointFence(fence))
 			if err != nil {
@@ -3610,7 +3623,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				ModelID: value.ModelID, CallID: frame.ID, LedgerCallID: ledgerCallID,
 				BudgetPlanID: frame.BudgetPlanID, BudgetCallID: frame.BudgetCallID,
 				BudgetRequestDigest: frame.RequestDigest, RawRequest: append(json.RawMessage(nil), frame.Request...), ImageResolver: state.images,
-				BoundedWebResearch: state.identity.SessionID == rootIdentity.SessionID && cloudDSHWebResearchProfileActive(value)}
+				BoundedWebResearch:        state.identity.SessionID == rootIdentity.SessionID && cloudDSHWebResearchProfileActive(value),
+				AllowTaskTextContinuation: state.identity.SessionID == rootIdentity.SessionID && value.StepRetry == nil && value.ModelRecovery == nil}
 			var memoryVersions []app.CloudDSHMemoryVersion
 			if protectsMemory {
 				memoryVersions, err = cloudDSHMemoryWritesWithReceipts(states, false, recoveredPersonalWrites)

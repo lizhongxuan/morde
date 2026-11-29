@@ -676,6 +676,31 @@ test('budget admission stays disabled by default and preserves the old model fra
   assert.equal(Object.hasOwn(model, 'request_digest'), false)
 })
 
+test('legacy standalone text recovers once from a verified length stop and never replays tools', { timeout: 30_000 }, async () => {
+  for (const recovered of [true, false]) {
+    const sessionID = `legacy_text_limit_${recovered}`
+    const start = {
+      type: 'start', version: 1, ...taskIdentity(sessionID), task_revision: 1, model: 'budget-test-model',
+      tools: [], initial_message: { message_id: 'mlegacy1', content: 'Give a complete answer.', attachment_ids: [] },
+      max_tokens: 2048,
+    }
+    const { frames, result } = await runLocalRuntime({
+      sessionID, start,
+      respondToModel: (frame, { input, identity, index }) => index === 0 || !recovered
+        ? truncatedModelChunks(identity, { ...frame, output: input }, 'The first finding.')
+        : modelChunks(identity, { ...frame, output: input }, 'The first finding. The second finding.'),
+    })
+    const models = frames.filter(frame => frame.type === 'model')
+    assert.equal(models.length, 2)
+    assert.notEqual(models[0].id, models[1].id)
+    assert.equal(models[1].request.max_tokens, 2048)
+    assert.equal(frames.some(frame => ['model_budget_prepare', 'tool_call'].includes(frame.type)), false)
+    assert.match(JSON.stringify(models[1].request.messages), /one complete standalone answer/)
+    assert.match(JSON.stringify(models[1].request.messages), /The first finding/)
+    assert.equal(result.state, recovered ? 'completed_candidate' : 'failed')
+  }
+})
+
 test('signed pure-text truncation continues once with a fresh budget plan', { timeout: 30_000 }, async () => {
   const sessionID = 'budget_session_text_continue'
   const start = {

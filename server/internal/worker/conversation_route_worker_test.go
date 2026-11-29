@@ -212,6 +212,8 @@ func TestConversationRouteKeepsSingleCompletedResultWhenReviewIsTruncated(t *tes
 		{"single verified source", "model_completion_shape", 1, fullResult, true},
 		{"multiple sources need review", "model_completion_shape", 2, fullResult, false},
 		{"missing result", "model_completion_shape", 1, "", false},
+		{"misformatted review", "invalid_json", 1, fullResult, true},
+		{"provider content filter", "model_content_filtered", 1, fullResult, false},
 		{"unexpected JSON failure", "unknown_json_field", 1, fullResult, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -237,6 +239,37 @@ func TestConversationRouteKeepsSingleCompletedResultWhenReviewIsTruncated(t *tes
 				}
 			} else if len(stub.applied) != 0 || len(stub.failures) != 1 {
 				t.Fatalf("unqualified fallback changed state: applied=%#v failure=%#v", stub.applied, stub.failures)
+			}
+		})
+	}
+}
+
+func TestConversationRouteKeepsSingleOriginalIfValidReviewLosesItsLink(t *testing.T) {
+	const link = "https://github.com/example/project/blob/frozen/README.md"
+	const raw = "Original verified finding. [Read evidence](" + link + ")"
+	for _, test := range []struct {
+		name, reviewed string
+		count          int
+		want           string
+	}{
+		{"review stripped a citation", "A valid review without the URL.", 1, raw},
+		{"exact source retained", "The same evidence exists: " + link, 1, "The same evidence exists: " + link},
+		{"lookalike is not the same source", "A link at " + link + ".evil", 1, raw},
+		{"aggregate not replaced by just one source", "Aggregate reviewed text.", 2, "Aggregate reviewed text."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w, stub := newRouteWorkerTest(t)
+			stub.claim.Input.ResultReviewID = "m2345678"
+			review := &app.ConversationTaskResultReview{}
+			for n := 0; n < test.count; n++ {
+				review.Sources = append(review.Sources, app.ConversationTaskResultSource{TaskID: "q1234567", TaskRevision: 0,
+					EventSequence: 2, AuthorizationVersion: 1, Content: raw})
+			}
+			stub.snapshot.Context.ResultReview = review
+			stub.decision = app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: test.reviewed}
+			worked, err := w.RunOnce(context.Background())
+			if !worked || err != nil || len(stub.applied) != 1 || stub.applied[0].Reply != test.want {
+				t.Fatalf("citation preservation: worked=%t applied=%+v failures=%+v err=%v", worked, stub.applied, stub.failures, err)
 			}
 		})
 	}

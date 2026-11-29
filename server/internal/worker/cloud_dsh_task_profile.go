@@ -13,21 +13,24 @@ const (
 	cloudDSHWebResearchSearchToolName = "morde_web_search"
 	cloudDSHWebResearchReadToolName   = "morde_web_read"
 	cloudDSHDefaultOutputTokenCap     = int64(2048)
-	cloudDSHWebResearchOutputTokenCap = int64(1024)
+	cloudDSHVerifiedOutputTokenCap    = int64(8192)
 )
 
-// cloudDSHTaskLegacyModelOutputTokens keeps the existing DSH cap for ordinary
-// Tasks while giving the initial public-research profile enough room for a
-// concise evidence-based answer without reserving an unnecessary 2048 tokens.
-func cloudDSHTaskLegacyModelOutputTokens(value task.Task) int64 {
-	cap := value.Budget.ModelTokens
-	if cap > cloudDSHDefaultOutputTokenCap {
-		cap = cloudDSHDefaultOutputTokenCap
+// Legacy DSH still needs a start-frame ceiling. Only the bounded web profile
+// can raise it using verified metadata; all profiles honor smaller verified
+// capacities. The current ledger remains authoritative for available quota.
+func cloudDSHTaskLegacyModelOutputTokens(value task.Task, contextWindow, modelOutput int) int64 {
+	cap := cloudDSHDefaultOutputTokenCap
+	if contextWindow >= 4096 && cloudDSHWebResearchProfileActive(value) {
+		if modelOutput > 0 {
+			cap = min(cloudDSHVerifiedOutputTokenCap, max(cap, value.Budget.ModelTokens/8))
+		}
+		cap = min(cap, int64(contextWindow/4))
 	}
-	if cap > cloudDSHWebResearchOutputTokenCap && cloudDSHWebResearchProfileActive(value) {
-		cap = cloudDSHWebResearchOutputTokenCap
+	if modelOutput > 0 {
+		cap = min(cap, int64(modelOutput))
 	}
-	return cap
+	return min(cap, value.Budget.ModelTokens)
 }
 
 // cloudDSHTaskProfileToolDefinitions applies the Task's least-privilege tool
