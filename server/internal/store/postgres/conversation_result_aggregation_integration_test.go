@@ -1439,7 +1439,14 @@ func (p *longResultReviewProvider) Complete(_ context.Context, request app.Model
 	if err != nil {
 		return app.ModelResponse{}, err
 	}
-	return app.ModelResponse{Text: string(raw), StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 700, OutputTokens: 1200}}, nil
+	// Real DeepSeek returned literal line feeds inside the reply string
+	// while finishing normally with JSON mode requested.
+	providerOutput := strings.ReplaceAll(string(raw), `\n`, "\n")
+	if json.Valid([]byte(providerOutput)) {
+		p.t.Fatal("the fixture did not produce literal line feeds inside JSON")
+	}
+
+	return app.ModelResponse{Text: providerOutput, StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 700, OutputTokens: 1200}}, nil
 }
 
 func TestPostgresTwoCompletedResultsUseVerifiedReviewCapacityAndDeliverOnce(t *testing.T) {

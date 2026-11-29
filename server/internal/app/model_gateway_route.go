@@ -803,6 +803,10 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 	unknown := callErr != nil || !response.Usage.Known || response.Usage.InputTokens < 0 || response.Usage.OutputTokens < 0 ||
 		response.Usage.InputTokens > math.MaxInt64-response.Usage.OutputTokens ||
 		(!endpoint.Personal && response.Usage.InputTokens+response.Usage.OutputTokens > reserve)
+	if value.ResultReview != nil && response.StopReason == "stop" && len(response.ToolCalls) == 0 && !unknown {
+		// Checkpoint and ledger must both retain the same canonical bytes.
+		response.Text = normalizeConversationResultReviewJSON(response.Text)
+	}
 	var decision *ConversationRouteDecision
 	if !unknown {
 		parsed := ParseConversationRouteDecisionForContext(response.Text, value)

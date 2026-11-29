@@ -930,6 +930,12 @@ func ParseConversationRouteDecision(text string, candidates []ConversationRouteC
 // ParseConversationRouteDecisionForContext retains the distinction between an
 // unknown Task and an explicitly referenced Task that cannot be recovered.
 func ParseConversationRouteDecisionForContext(text string, value ConversationRouteContext) ConversationRouteDecision {
+	if value.ResultReview != nil {
+		text = normalizeConversationResultReviewJSON(text)
+		if conversationResultReviewHasDuplicateField(text) {
+			return invalidConversationRouteDecision(text, "json_duplicate_field")
+		}
+	}
 	if value.FailureDiagnosis != nil {
 		if !ValidConversationRouteFailureDiagnosis(*value.FailureDiagnosis) {
 			return invalidConversationRouteDecision(text, "action_fields_invalid")
@@ -1223,7 +1229,7 @@ func invalidConversationRouteDecision(text, category string) ConversationRouteDe
 // classifications. It never carries model text or provider diagnostics.
 func ValidConversationRouteInvalidOutputCategory(value string) bool {
 	switch value {
-	case "", "output_size_or_encoding", "invalid_json", "json_field_type", "unknown_json_field", "empty_output",
+	case "", "output_size_or_encoding", "invalid_json", "json_field_type", "unknown_json_field", "json_duplicate_field", "empty_output",
 		"trailing_json_data", "invalid_file_delivery_field", "unsupported_action", "action_fields_invalid",
 		"model_completion_shape", "model_content_filtered":
 		return true
@@ -1451,6 +1457,81 @@ func ValidConversationRouteReply(value string) bool {
 func ValidConversationResultReviewReply(value string) bool {
 	return utf8.ValidString(value) && !strings.ContainsRune(value, '\x00') &&
 		strings.TrimSpace(value) != "" && utf8.RuneCountInString(value) <= MaxConversationResultReviewReplyRunes
+}
+
+// Review fields must not depend on which duplicate a JSON reader retains.
+// Restrict the scan to the protocol's top-level object. Its typed decoder
+// rejects unsupported nested values and fields after this check.
+func conversationResultReviewHasDuplicateField(text string) bool {
+	if !ValidConversationRouteModelOutput(text) {
+		return false
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return false
+		}
+		key = strings.ToLower(key)
+		if _, repeated := seen[key]; repeated {
+			return true
+		}
+		seen[key] = struct{}{}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// normalizeConversationResultReviewJSON handles providers that finish a
+// tool-free JSON review but emit literal line breaks inside a JSON string.
+// Re-encode only CR/LF, and only when the whole result then parses; action,
+// authorization, output size and source checks still run on the result.
+func normalizeConversationResultReviewJSON(text string) string {
+	if !ValidConversationRouteModelOutput(text) || json.Valid([]byte(text)) {
+		return text
+	}
+	var fixed strings.Builder
+	fixed.Grow(len(text))
+	inString, escaped, changed := false, false, false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+		} else if escaped {
+			escaped = false
+		} else {
+			switch b {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			case '\n':
+				fixed.WriteString(`\n`)
+				changed = true
+				continue
+			case '\r':
+				fixed.WriteString(`\r`)
+				changed = true
+				continue
+			}
+		}
+		fixed.WriteByte(b)
+	}
+	if result := fixed.String(); changed && ValidConversationRouteModelOutput(result) && json.Valid([]byte(result)) {
+		return result
+	}
+	return text
 }
 
 // ValidConversationRouteModelOutput reports whether a durable model response

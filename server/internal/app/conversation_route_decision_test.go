@@ -1650,3 +1650,29 @@ func TestConversationRouteTaskTitleIsOptionalPresentationOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestConversationResultReviewAcceptsOnlyRepairableLiteralLineBreaks(t *testing.T) {
+	const content = "First preserved source.\r\nSecond preserved source."
+	raw := `{"action":"reply","task_id":"","question":"","reply":"` + content + `"}`
+	value := ConversationRouteContext{ResultReview: &ConversationTaskResultReview{}}
+	got := ParseConversationRouteDecisionForContext(raw, value)
+	if got.InvalidOutput || got.Action != ConversationRouteReply || got.Reply != content || !json.Valid([]byte(got.ModelOutput)) {
+		t.Fatalf("provider's literal CR/LF lost content or failed review: %+v", got)
+	}
+	if ordinary := ParseConversationRouteDecisionForContext(raw, ConversationRouteContext{}); !ordinary.InvalidOutput {
+		t.Fatal("ordinary route tolerated malformed JSON")
+	}
+	for _, unrepairable := range []string{
+		strings.TrimSuffix(raw, "}"),
+		strings.ReplaceAll(raw, "Second", "unescaped \" inside"),
+		strings.ReplaceAll(raw, "Second", "raw\x00control"),
+		strings.ReplaceAll(raw, "Second", "raw\tcontrol"),
+		raw + `{}`,
+		strings.Replace(raw, `"question":"",`, `"question":"","ACTION":"stop",`, 1),
+		strings.TrimSuffix(raw, "}") + `,"reply":"replacement"}`,
+	} {
+		if decision := ParseConversationRouteDecisionForContext(unrepairable, value); !decision.InvalidOutput {
+			t.Fatalf("unrepairable result gained a decision: %+v", decision)
+		}
+	}
+}
