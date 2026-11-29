@@ -869,9 +869,12 @@ func TestPostgresTaskValidationEvidenceResolvesFinalResultAndDelegatedStep(t *te
 	}); err != nil {
 		t.Fatalf("save child checkpoint: %v", err)
 	}
+	childResult := []byte("Child step recorded.")
+	childResultDigest := sha256.Sum256(childResult)
 	if _, _, err := children.Settle(ctx, app.AgentChildSessionSettleCommand{
 		Fence: lease.Fence, ActorSessionID: lease.Fence.AgentSessionID, SessionID: child.SessionID,
-		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: "Child step recorded.",
+		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: string(childResult),
+		ResultBytes: int64(len(childResult)), ResultSHA256: childResultDigest[:],
 	}); err != nil {
 		t.Fatalf("settle delegated child: %v", err)
 	}

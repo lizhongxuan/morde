@@ -154,12 +154,16 @@ func TestNestedCancellationFencesAdmissionAndFinalDispatch(t *testing.T) {
 	if _, err := children.Get(ctx, fixture.fence, coordinator.SessionID, worker.SessionID); err != nil {
 		t.Fatalf("cancelled coordinator could not inspect its worker during cleanup: %v", err)
 	}
+	workerResult := []byte("finished")
+	workerResultDigest := sha256.Sum256(workerResult)
 	settlement := app.AgentChildSessionSettleCommand{Fence: fixture.fence, ActorSessionID: coordinator.SessionID,
-		SessionID: worker.SessionID, Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: digest[:], Summary: "finished"}
+		SessionID: worker.SessionID, Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: digest[:], Summary: string(workerResult),
+		ResultBytes: int64(len(workerResult)), ResultSHA256: workerResultDigest[:]}
 	if _, _, err := children.Settle(ctx, settlement); domain.CodeOf(err) != domain.CodeInvalidState {
 		t.Fatalf("worker succeeded after ancestor cancellation: %v", err)
 	}
 	settlement.Status, settlement.Summary = task.StepFailed, "cancelled after stop confirmation"
+	settlement.ResultBytes, settlement.ResultSHA256 = 0, nil
 	if child, replayed, err := children.Settle(ctx, settlement); err != nil || replayed || child.Step.Status != task.StepFailed {
 		t.Fatalf("cancelled worker could not settle for cleanup: child=%+v replayed=%t err=%v", child, replayed, err)
 	}

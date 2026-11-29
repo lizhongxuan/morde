@@ -247,9 +247,12 @@ func TestStep5PlanBoundChildSuccessUnlocksAndUnknownBlocksDependencies(t *testin
 		t.Fatal(err)
 	}
 	digest := saveStep5AgentChildCheckpoint(t, ctx, checkpoints, fixture, source)
+	sourceResult := "Source notes collected."
+	sourceResultDigest := sha256.Sum256([]byte(sourceResult))
 	settledSource, replayed, err := service.Settle(ctx, app.AgentChildSessionSettleCommand{Fence: fixture.fence,
 		ActorSessionID: fixture.fence.AgentSessionID, SessionID: source.SessionID, Status: task.StepSucceeded,
-		CheckpointThrough: 0, CheckpointDigest: digest, Summary: "Source notes collected."})
+		CheckpointThrough: 0, CheckpointDigest: digest, Summary: sourceResult,
+		ResultBytes: int64(len(sourceResult)), ResultSHA256: sourceResultDigest[:]})
 	if err != nil || replayed || settledSource.Step.Status != task.StepSucceeded {
 		t.Fatalf("settle source child: child=%+v replayed=%t err=%v", settledSource, replayed, err)
 	}

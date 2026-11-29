@@ -17,8 +17,10 @@ import (
 
 type taskActivityRecordsStore struct {
 	*taskStoreStub
-	checkpoint *StoredAgentCheckpoint
-	createdAt  time.Time
+	checkpoint              *StoredAgentCheckpoint
+	createdAt               time.Time
+	checkpointPageReadCalls int
+	taskEventPageReadCalls  int
 }
 
 func (s *taskActivityRecordsStore) SaveAgentCheckpoint(_ context.Context, checkpoint StoredAgentCheckpoint) (bool, error) {
@@ -40,6 +42,7 @@ func (s *taskActivityRecordsStore) PendingMessages(context.Context, AgentCheckpo
 
 func (s *taskActivityRecordsStore) ReadTaskAgentCheckpointPage(_ context.Context, actorID, taskID, sessionID string,
 	from int64) (StoredAgentCheckpointAdminPage, error) {
+	s.checkpointPageReadCalls++
 	page := StoredAgentCheckpointAdminPage{TaskID: taskID, OwnerID: s.details.Task.OwnerID, SessionID: sessionID,
 		RootSessionID: sessionID, Watermark: -1}
 	if s.checkpoint == nil {
@@ -61,6 +64,7 @@ func (s *taskActivityRecordsStore) ReadTaskAgentCheckpointPage(_ context.Context
 
 func (s *taskActivityRecordsStore) GetTaskEventPage(_ context.Context, _ string, _ string, after int64,
 	limit int32) (TaskEventPage, error) {
+	s.taskEventPageReadCalls++
 	page := TaskEventPage{HostID: s.details.Task.HostID, Status: s.details.Task.Status,
 		CurrentSequence: s.details.Task.EventSequence}
 	for _, event := range s.events {
@@ -365,18 +369,97 @@ func TestTaskActivityPlanHistoryStartsAtNewestAndPagesOlderVersions(t *testing.T
 }
 
 func TestTaskActivityRejectsReadRestrictedTasks(t *testing.T) {
-	const sessionID = "session_root"
-	details := taskActivityDetails(sessionID)
-	details.Task.Status = task.StatusCancelled
-	authorizer := &taskAuthorizerStub{err: domain.NewError(domain.CodeForbidden, "permission revoked")}
-	service, store, sealer := newTaskActivityRecordsService(t, details, nil, authorizer)
-	saveTaskActivityCheckpoint(t, store, sealer, sessionID,
-		taskActivityCheckpointPayload(t, sessionID, []map[string]any{taskActivityMessageEvent(0, 1,
-			[]map[string]string{{"type": "text", "text": "must not be read"}})}))
-	if _, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
-		TaskActivityRequest{AgentID: sessionID}); domain.CodeOf(err) != domain.CodeForbidden {
-		t.Fatalf("read-restricted activity was not denied: %v", err)
-	}
+	t.Run("initially restricted", func(t *testing.T) {
+		const sessionID = "session_root"
+		details := taskActivityDetails(sessionID)
+		details.Task.Status = task.StatusCancelled
+		authorizer := &taskAuthorizerStub{err: domain.NewError(domain.CodeForbidden, "permission revoked")}
+		service, store, sealer := newTaskActivityRecordsService(t, details, nil, authorizer)
+		saveTaskActivityCheckpoint(t, store, sealer, sessionID,
+			taskActivityCheckpointPayload(t, sessionID, []map[string]any{taskActivityMessageEvent(0, 1,
+				[]map[string]string{{"type": "text", "text": "must not be read"}})}))
+		if _, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID}); domain.CodeOf(err) != domain.CodeForbidden {
+			t.Fatalf("read-restricted activity was not denied: %v", err)
+		}
+		if store.checkpointPageReadCalls != 0 || store.taskEventPageReadCalls != 0 {
+			t.Fatalf("read-restricted activity reached protected stores: checkpoint_reads=%d event_reads=%d",
+				store.checkpointPageReadCalls, store.taskEventPageReadCalls)
+		}
+	})
+
+	t.Run("permission revoked between pages", func(t *testing.T) {
+		const sessionID = "session_root"
+		details := taskActivityDetails(sessionID)
+		details.Task.Status = task.StatusCancelled
+		authorizer := &taskAuthorizerStub{}
+		service, store, sealer := newTaskActivityRecordsService(t, details, nil, authorizer)
+		content := make([]map[string]string, 10)
+		largeContent := strings.Repeat("界", 13_000) + "DO_NOT_READ_AFTER_REVOKE"
+		content[0] = map[string]string{"type": "text", "text": largeContent}
+		for index := 1; index < len(content); index++ {
+			text := fmt.Sprintf("message-%02d", index)
+			if index == len(content)-1 {
+				text = largeContent
+			}
+			content[index] = map[string]string{"type": "text", "text": text}
+		}
+		saveTaskActivityCheckpoint(t, store, sealer, sessionID,
+			taskActivityCheckpointPayload(t, sessionID, []map[string]any{taskActivityMessageEvent(0, 1, content)}))
+
+		first, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID})
+		if err != nil || len(first.Items) != 8 || first.NextCursor == nil {
+			t.Fatalf("authorized first activity page: count=%d has_next=%t err=%v",
+				len(first.Items), first.NextCursor != nil, err)
+		}
+		var contentRecordID, contentCursor string
+		for _, item := range first.Items {
+			firstContent, contentErr := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+				item.ID, "")
+			if contentErr != nil {
+				t.Fatalf("authorized first content page for %s: %v", item.ID, contentErr)
+			}
+			if firstContent.NextCursor == nil {
+				continue
+			}
+			if firstContent.Content == nil || strings.Contains(*firstContent.Content, "DO_NOT_READ_AFTER_REVOKE") {
+				t.Fatalf("first content page exposed invalid or later-page content: %+v", firstContent)
+			}
+			contentRecordID, contentCursor = item.ID, *firstContent.NextCursor
+			break
+		}
+		if contentRecordID == "" {
+			t.Fatal("authorized content read did not return a continuation cursor")
+		}
+
+		checkpointReadsBeforeRevoke := store.checkpointPageReadCalls
+		eventReadsBeforeRevoke := store.taskEventPageReadCalls
+		authorizerCallsBeforeRevoke := authorizer.calls
+		authorizer.err = domain.NewError(domain.CodeForbidden, "permission revoked")
+
+		activityPage, err := service.GetTaskActivityPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			TaskActivityRequest{AgentID: sessionID, Cursor: *first.NextCursor})
+		if domain.CodeOf(err) != domain.CodeForbidden || len(activityPage.Items) != 0 {
+			t.Fatalf("activity continuation after revocation was not denied before returning records: page=%+v err=%v",
+				activityPage, err)
+		}
+		contentPage, err := service.GetTaskActivityContentPage(context.Background(), taskTestPrincipal(), details.Task.ID,
+			contentRecordID, contentCursor)
+		if domain.CodeOf(err) != domain.CodeForbidden || contentPage.Content != nil {
+			t.Fatalf("content continuation after revocation was not denied before returning content: page=%+v err=%v",
+				contentPage, err)
+		}
+		if authorizer.calls != authorizerCallsBeforeRevoke+2 {
+			t.Fatalf("each continuation must reauthorize the Task: calls_before=%d calls_after=%d",
+				authorizerCallsBeforeRevoke, authorizer.calls)
+		}
+		if store.checkpointPageReadCalls != checkpointReadsBeforeRevoke || store.taskEventPageReadCalls != eventReadsBeforeRevoke {
+			t.Fatalf("revoked continuation reached checkpoint/event content stores: checkpoint_reads=%d/%d event_reads=%d/%d",
+				checkpointReadsBeforeRevoke, store.checkpointPageReadCalls,
+				eventReadsBeforeRevoke, store.taskEventPageReadCalls)
+		}
+	})
 }
 
 func TestTaskActivityDistinguishesEmptyCheckpointFromSequenceZero(t *testing.T) {

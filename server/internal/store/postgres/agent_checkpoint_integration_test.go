@@ -370,28 +370,34 @@ func TestPostgresAgentCheckpointPagesRequireCurrentRecoveredLease(t *testing.T) 
 		t.Fatalf("read recovered child session = %#v, %v", recoveredChild, err)
 	}
 	wrongDigest := sha256.Sum256([]byte("different checkpoint"))
+	childResult := []byte("Child work finished.")
+	childResultDigest := sha256.Sum256(childResult)
 	if _, _, err := childSessions.Settle(ctx, app.AgentChildSessionSettleCommand{
 		Fence: secondLease.Fence, ActorSessionID: secondLease.Fence.AgentSessionID, SessionID: childSessionID,
 		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: wrongDigest[:], Summary: "must not settle",
+		ResultBytes: int64(len(childResult)), ResultSHA256: childResultDigest[:],
 	}); domain.CodeOf(err) != domain.CodeInvalidState {
 		t.Fatalf("child session settled with an uncommitted checkpoint head: %v", err)
 	}
 	settledChild, replayed, err := childSessions.Settle(ctx, app.AgentChildSessionSettleCommand{
 		Fence: secondLease.Fence, ActorSessionID: secondLease.Fence.AgentSessionID, SessionID: childSessionID,
-		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: "Child work finished.",
+		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: string(childResult),
+		ResultBytes: int64(len(childResult)), ResultSHA256: childResultDigest[:],
 	})
-	if err != nil || replayed || settledChild.Step.Status != task.StepSucceeded || settledChild.Step.Summary != "Child work finished." {
+	if err != nil || replayed || settledChild.Step.Status != task.StepSucceeded || settledChild.Step.Summary != string(childResult) {
 		t.Fatalf("settle recovered child session = %#v replayed=%t err=%v", settledChild, replayed, err)
 	}
 	if _, replayed, err := childSessions.Settle(ctx, app.AgentChildSessionSettleCommand{
 		Fence: secondLease.Fence, ActorSessionID: secondLease.Fence.AgentSessionID, SessionID: childSessionID,
-		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: "Child work finished.",
+		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: string(childResult),
+		ResultBytes: int64(len(childResult)), ResultSHA256: childResultDigest[:],
 	}); err != nil || !replayed {
 		t.Fatalf("replay child settlement = replayed %t err=%v", replayed, err)
 	}
 	if _, _, err := childSessions.Settle(ctx, app.AgentChildSessionSettleCommand{
 		Fence: secondLease.Fence, ActorSessionID: secondLease.Fence.AgentSessionID, SessionID: childSessionID,
 		Status: task.StepSucceeded, CheckpointThrough: 0, CheckpointDigest: childDigest[:], Summary: "Changed result.",
+		ResultBytes: int64(len(childResult)), ResultSHA256: childResultDigest[:],
 	}); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("changed child settlement summary error = %v", err)
 	}

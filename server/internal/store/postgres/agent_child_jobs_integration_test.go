@@ -182,9 +182,12 @@ func TestPostgresBackgroundAgentJobsListAndCancelFence(t *testing.T) {
 		From: 0, Through: 0, Digest: digest[:], Payload: payload}); err != nil {
 		t.Fatalf("save child checkpoint: %v", err)
 	}
+	claimedSuccessResult := []byte("completed after cancel request")
+	claimedSuccessDigest := sha256.Sum256(claimedSuccessResult)
 	if _, _, err := service.Settle(ctx, app.AgentChildSessionSettleCommand{Fence: lease.Fence,
 		ActorSessionID: lease.Fence.AgentSessionID, SessionID: job.SessionID, Status: task.StepSucceeded,
-		CheckpointThrough: 0, CheckpointDigest: digest[:], Summary: "completed after cancel request"}); domain.CodeOf(err) != domain.CodeInvalidState {
+		CheckpointThrough: 0, CheckpointDigest: digest[:], Summary: string(claimedSuccessResult),
+		ResultBytes: int64(len(claimedSuccessResult)), ResultSHA256: claimedSuccessDigest[:]}); domain.CodeOf(err) != domain.CodeInvalidState {
 		t.Fatalf("background job succeeded after a persisted cancel request: %v", err)
 	}
 	settled, replayed, err := service.Settle(ctx, app.AgentChildSessionSettleCommand{Fence: lease.Fence,

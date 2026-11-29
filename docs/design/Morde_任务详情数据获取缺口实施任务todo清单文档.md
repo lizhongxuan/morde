@@ -25,6 +25,7 @@
   - 实现：同步和后台委派均能读取实际结果；分页支持单条消息超过 32 KiB，单页不超过 32 KiB、单份已提交结果不超过 1 MiB；恢复、重复结算和旧 `after_seq` 不丢结果、不重复执行。未记录、超过上限或校验失败时不报成功。
   - 验收：隔离环境覆盖 16,000 UTF-16 代码单元边界、中文和 emoji 安全截断、超过 32 KiB 的分页、超限、同步 / 后台、断点恢复及重复结算；完整结果与 checkpoint 一致。
   - 验证（2026-11-29）：Node 摘要边界测试确认 2,049 字节新摘要有效、16,000 UTF-16 代码单元边界及安全截断；`go test ./internal/worker -run 'TestCloudDSHChildSummary' -count=1` 通过，覆盖新摘要超过旧记录 2,048 字节兼容边界；完整 `go test ./internal/worker -count=1` 通过，包含长消息 UTF-8 分页、结果引用校验、后台恢复和重复结算。
+  - 本轮补充：一次性本地 Postgres 中，`TestStep5*`、`TestPostgresAgentCheckpoint*`、`TestPostgresBackgroundAgentJobsListAndCancelFence`、`TestPostgresTaskTool*`、`TestNested*` 和 `TestPostgresTaskValidationEvidenceResolvesFinalResultAndDelegatedStep` 均通过。初次运行发现旧集成测试成功结算仍未提供必需的结果字节数与 SHA-256；已更新合成夹具，让检查能到达计划依赖、撤销/取消栅栏和 checkpoint 断点断言。只改测试夹具，未改生产逻辑；临时 Postgres 容器已停止并删除。
 
 - [x] **T02 · 固定 Agent 名称和记录归属**
   - 修改：`server/internal/app`、`server/internal/store/postgres/agent_sessions.go`、任务查询和必要迁移。子会话创建时在任务内按父子关系稳定分配名称；历史会话仅按已有可靠身份和顺序关联，无法确认的归属或任务版本标为未知。
@@ -46,7 +47,7 @@
   - 修改：`web/portal/src/routes/Assistant.tsx` 及对应 API / 测试。现有 `MAIN / SUBAGENT` 分组展示真实计划、思考、委派、回传和工具工作项；详情支持分页、缺失状态、返回位置和模型处理中提示。
   - 实现：复用任务 SSE，页面可见且任务运行时有界补读各 Agent 水位，结束后补读；刷新、重连按记录 ID 去重，旧版本不覆盖新状态。
   - 验收：在实际 `morde-pc` 中操作任务详情，验证列表、详情、子 Agent、无内容、刷新重连和返回位置；对话页与任务列表保持原样。
-  - 验证（2026-11-29）：在独立 bundle ID 和临时用户数据目录运行的本地 `morde-pc` 中，用合成账号从对话发起任务、打开任务列表和详情，并查看 MAIN 工作项及恢复状态；同一任务 `q2bcb038` 显示已确认工作和“待核对”步骤，活动记录正常加载。`Assistant.test.tsx` 组件回归覆盖 MAIN / SUBAGENT 分组、活动及正文分页、返回位置、显式未记录状态和增量刷新时拒绝旧 `task_version`；本轮新增旧版本 / 空内容 2 个回归用例。组件测试不能替代实际客户端的多 Agent、分页、断线重连和返回位置验收，故 T05 保持未完成。
+  - 验证（2026-11-29）：在独立 bundle ID 和临时用户数据目录运行的本地 `morde-pc` 中，用合成账号从对话发起任务、打开任务列表和详情，并查看 MAIN 工作项及恢复状态；同一任务 `q2bcb038` 显示已确认工作和“待核对”步骤，活动记录正常加载。`Assistant.test.tsx` 组件回归覆盖 MAIN / SUBAGENT 分组、计划版本、Agent 回传、活动及正文分页、返回位置、显式未记录状态、增量刷新按 ID 去重和拒绝旧 `task_version`；新增计划版本、子 Agent 回传、增量去重 3 个回归用例。整份 Assistant 路由测试 357/357 通过，Portal `npm run typecheck` 通过。组件测试不能替代实际客户端的多 Agent、分页、断线重连和返回位置验收，故 T05 保持未完成。
   - 补充复验（2026-11-29）：按用户选择重新绑定隔离 PC 窗口；`make pc` 的 Portal 与 Workbench 构建通过，但目标 bundle 的 CUA 无障碍绑定返回 `AXError.cannotComplete`，未能在该窗口继续执行交互验收。未查看或操作常规 Electron 用户会话，也未输入账号凭据；此次失败不改变此前 `q2bcb038` 基础场景通过的记录，T05 仍未完成。
 
 - [x] **T06 · 接入 iOS 任务详情**（同一活动 / 内容接口已接入；实际 PC 与 iOS 共享任务对照通过）
@@ -57,16 +58,18 @@
 - [ ] **T07 · 综合验收并同步文档**（文档已同步；恢复未知场景的实际 PC / iOS 共享任务验收通过，完整综合场景待完成）
   - 修改：[需求文档](Morde_任务详情运行过程展示需求文档.md)、[可观测设计](Morde-Harness可观测系统设计方案.md)、[Harness 总流程](../Morde%20复刻%20Muse%20最终流程与开发设计.md)和实际验证记录；同步已删除标题等最新设计，记录用户侧投影权限与实现状态。
   - 验收：用本地隔离环境与合成数据，执行并发子 Agent、计划变更、工具失败 / 未知、权限失效、断网恢复及无重复执行；使用 `make pc` 启动实际 `morde-pc`，并在 iOS 原生客户端验证同一任务。环境或客户端不可用时记录未覆盖项，不能将单元测试或设计稿视为实机验收通过。
+  - 验证（2026-11-29）：新增 stream 场景 iOS XCTest `testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor`，要求 Portal fixture 中 browser / iOS 两端同时订阅同一 Task，断开后由 fixture 校验双端续连及游标不回退，再确认旧记录仍在 iOS 详情中；Swift 语法解析通过。Xcode `test` 与 `build-for-testing` 均在 app / test runner 编译阶段以 exit 75 中断，没有测试结果；此用例仍待本地 Postgres、实际 PC watcher 和 XCTest fixture 参数齐备后运行。新增 `TestBrowserActivitySelectionSupportsRecoveryFailureComposite` 并通过，仅验证失败、恢复未知、stream、MCP 重试与完成竞争可编排及 reconnect 校验要求，不代表这些场景已运行或跨端验收通过。子 Agent 结算、checkpoint 恢复、取消栅栏和工具失败的 PostgreSQL 分层测试通过，但不等于并发 Agent 的跨端综合验收。
 
 执行顺序：T01 → T02 → T03 → T04 → T05 / T06 → T07。实施时优先复用当前 DSH 会话、checkpoint 与工具机制；若需新增或升级插件，先核对兼容性和许可证。
 
 ## 综合验证记录（2026-11-29）
 
 - 通过：`go test ./internal/app -run 'TestTaskActivity|TestAgentChildSession|TestTaskModelResponse|TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation' -count=1`；`go test ./internal/api -count=1`；完整 `go test ./internal/worker -count=1`；Node 子 Agent 摘要边界测试。
-- 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、427 项）；Assistant 路由单文件 354/354；新增“旧 task_version 增量不得覆盖新记录”和“空内容明确显示未记录”回归用例 2/2；OpenAPI 类型生成和 `git diff --check`。
+- 通过（本轮）：`go test ./internal/app -run '^TestTaskActivity' -count=1`；`go test ./internal/store/postgres -run '^TestBrowserActivitySelectionSupportsRecoveryFailureComposite$' -count=1`；前者覆盖 Task 活动权限/分页用例，后者只验证合成场景选择与 reconnect 预期。
+- 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、430 项）；Assistant 路由单文件 357/357；旧 `task_version`、空内容 2 个回归用例以及计划版本、子 Agent 回传、稳定 ID 增量去重 3 个新用例均通过；OpenAPI 类型生成和 `git diff --check`。
 - Lint：新增的 `Assistant.test.tsx` 定向 ESLint 检查通过。对 `Assistant.tsx` 与测试文件执行严格 ESLint 时报告一项已有警告：`Assistant.tsx:3063` 的 `localFinalDeliveries` 令 `useEffect` 依赖变化；该代码不在本次差异中，未在本任务内调整。
 - 通过：iOS `MordeTaskEventIsolationTests` 21 项；`IOS03SimulatorAcceptanceUITests.testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval`、`testMordeTaskDetailDropsLateResponseAfterAccountSwitch`、`testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS`（本地合成数据，分别 1/1、1/1、1/1）。`go test ./internal/store/postgres -run '^TestConversationBrowserAcceptance$' -count=1` 使用本机 PostgreSQL 临时测试库通过（432.509 秒）；实际隔离 `morde-pc` UI 与 iOS 原生客户端都读取并展示同一 Task。为使夹具活动接口与生产配置一致，本次为其 `TaskService` 接上步骤详情和 Agent 活动记录密封器。
 - PC UI 验证使用独立 bundle ID 和临时用户数据目录，没有操作含个人会话的 Electron 窗口；本机 PostgreSQL 测试库由 helper 创建并清理，没有访问测试服务器或修改已有业务数据。
 - 追加 PC 复验：在相同隔离用户数据目录重启 `make pc` 时 Portal / Workbench 构建成功；CUA 绑定隔离 bundle 返回 `AXError.cannotComplete`，没有完成额外页面交互。常规 Electron 窗口未被检查或操作；T05 仍按未完成处理。
-- 未覆盖：T05 尚未在实际 PC 客户端操作多 Agent 活动、多页历史、空内容、刷新 / 重连和返回位置的完整组合；组件测试覆盖不等于实机验收。T07 尚未执行一个综合跨端套件验证同一任务内并发子 Agent、计划修改、失败 / 未知工具、任务读取权限撤销、PC+iOS UI 断网恢复及已确认副作用不重复执行。现有 `recovery-unknown` 只证明单场景跨端读取；其他服务端 / 组件测试是分层证据，不能替代综合闭环。因此 T05、T07 保持未完成。
+- 未覆盖：T05 尚未在实际 PC 客户端操作多 Agent 活动、多页历史、空内容、刷新 / 重连和返回位置的完整组合；组件测试覆盖不等于实机验收。T07 尚未执行一个综合跨端套件验证同一任务内并发子 Agent、计划修改、失败 / 未知工具、任务读取权限撤销、PC+iOS UI 断网恢复及已确认副作用不重复执行。app 级本轮新增测试证明撤权后活动续页和内容续页均会重新鉴权；新 iOS stream 用例尚未能在真机夹具运行。现有 `recovery-unknown` 只证明单场景跨端读取；其他服务端 / 组件测试是分层证据，不能替代综合闭环。因此 T05、T07 保持未完成。
 - 额外回归结果：完整 `go test ./internal/app -count=1` 有一项已有路由测试 `TestConversationRouteGatewayJoinsFollowupToSameDeliverable` 失败，断言的路由决策缺少 Task ID；本次活动记录、模型摘要定向测试通过。此项不属于任务详情改动范围，保留为待单独排查项。

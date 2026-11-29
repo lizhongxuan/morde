@@ -561,6 +561,67 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
     }
 
     @MainActor
+    func testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor() async throws {
+        let configuration = try taskActivityConfiguration(loopbackOnly: true)
+        let fixture = try taskActivityFixtureConfiguration(stepTitle: configuration.stepTitle)
+        guard fixture.scenario == "stream", configuration.objective == "跨端活动验收：流式" else {
+            XCTFail("The reconnect acceptance test requires the real local Portal stream Task fixture.")
+            return
+        }
+
+        let app = openTaskActivityDetail(configuration)
+        let existingStep = app.staticTexts.matching(NSPredicate(
+            format: "label == %@", configuration.stepTitle
+        )).firstMatch
+        XCTAssertTrue(existingStep.waitForExistence(timeout: 20),
+                      "The persisted Task step should be visible before the SSE disconnect.")
+
+        let liveEventQuery = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+            "morde.task.event.", fixture.progressTitle
+        ))
+        let liveStepQuery = app.staticTexts.matching(NSPredicate(
+            format: "label == %@", fixture.progressTitle
+        ))
+        XCTAssertFalse(liveEventQuery.firstMatch.exists,
+                       "The progress event must be new so it can be checked after reconnection.")
+
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.httpCookieStorage = nil
+        sessionConfiguration.httpShouldSetCookies = false
+        sessionConfiguration.timeoutIntervalForRequest = 8
+        let fixtureSession = URLSession(configuration: sessionConfiguration,
+            delegate: IOS03NoRedirectURLSessionDelegate(), delegateQueue: nil)
+        defer { fixtureSession.invalidateAndCancel() }
+        defer { app.terminate() }
+
+        try await waitForTaskActivityWatcher(configuration: configuration, fixture: fixture,
+                                             session: fixtureSession)
+        try await advanceTaskActivityFixture(configuration: configuration, fixture: fixture,
+                                             session: fixtureSession)
+        XCTAssertTrue(liveEventQuery.firstMatch.waitForExistence(timeout: 30),
+                      "The real Portal SSE event should appear before the fixture disconnects both clients.")
+        XCTAssertTrue(liveStepQuery.firstMatch.waitForExistence(timeout: 30),
+                      "The persisted progress step should be visible before the fixture disconnects both clients.")
+
+        try await waitForTaskActivityWatchers(configuration: configuration, fixture: fixture,
+                                              session: fixtureSession, expectedClients: ["browser", "ios"])
+        try await disconnectTaskActivityFixture(configuration: configuration, fixture: fixture,
+                                                session: fixtureSession)
+        try await waitForTaskActivityReconnectVerification(configuration: configuration, fixture: fixture,
+                                                           session: fixtureSession)
+        try await waitForTaskActivityWatchers(configuration: configuration, fixture: fixture,
+                                              session: fixtureSession, expectedClients: ["browser", "ios"])
+
+        XCTAssertTrue(liveEventQuery.firstMatch.waitForExistence(timeout: 5),
+                      "The Task event record must remain visible after both clients reconnect.")
+        XCTAssertTrue(liveStepQuery.firstMatch.waitForExistence(timeout: 5),
+                      "The Task step snapshot must retain the record after both clients reconnect.")
+        XCTAssertTrue(existingStep.waitForExistence(timeout: 5),
+                      "An older Task record must remain visible after SSE reconnection.")
+    }
+
+    @MainActor
     func testE02ReadsExistingPCConversationWithoutSending() throws {
         let environment = ProcessInfo.processInfo.environment
         let checksMainConversation = environment["MORDE_E02_MAIN_CONVERSATION"] == "1"
@@ -6354,6 +6415,88 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         }
         throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 9,
                       userInfo: [NSLocalizedDescriptionKey: "The iOS SSE watcher did not attach to the fixture Task in stage \(expectedStage) within 30 seconds (\(lastObservation))."])
+    }
+
+    private func waitForTaskActivityWatchers(
+        configuration: TaskActivityConfiguration,
+        fixture: TaskActivityFixtureConfiguration,
+        session: URLSession,
+        expectedClients: [String],
+        timeout: TimeInterval = 30
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastObservation = "fixture run not found"
+        while Date() < deadline {
+            let status = try await taskActivityFixtureStatus(
+                configuration: configuration, fixture: fixture, session: session)
+            if let run = status.runs.first(where: { $0.name == fixture.scenario }) {
+                guard run.objective == configuration.objective, run.taskID == configuration.taskID else {
+                    throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 35,
+                                  userInfo: [NSLocalizedDescriptionKey: "The configured Task does not match the selected fixture run."])
+                }
+                let active = status.activeEventStreams[configuration.taskID] ?? [:]
+                let missing = expectedClients.filter { (active[$0] ?? 0) == 0 }
+                if missing.isEmpty { return }
+                lastObservation = "active clients=\(active), waiting for=\(missing)"
+            }
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 36,
+                      userInfo: [NSLocalizedDescriptionKey: "The same Task did not have all required SSE clients connected within \(Int(timeout)) seconds (\(lastObservation))."])
+    }
+
+    private func disconnectTaskActivityFixture(
+        configuration: TaskActivityConfiguration,
+        fixture: TaskActivityFixtureConfiguration,
+        session: URLSession,
+        timeout: TimeInterval = 30
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastObservation = "disconnect control was not called"
+        while Date() < deadline {
+            let (data, response) = try await taskActivityFixtureRequest(
+                configuration: configuration, fixture: fixture, session: session,
+                path: "/__morde_fixture/disconnect/stream", method: "POST")
+            if response.statusCode == 204 { return }
+            let message = String(data: data, encoding: .utf8) ?? "HTTP \(response.statusCode)"
+            guard response.statusCode == 409 else {
+                throw NSError(domain: "MordeUITests.PortalTaskActivity", code: response.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "The local fixture could not disconnect the shared Task SSE streams: \(message)"])
+            }
+            if message.contains("active synthetic task is required") {
+                throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 37,
+                              userInfo: [NSLocalizedDescriptionKey: "The stream Task stopped before its SSE disconnect could be synchronized."])
+            }
+            lastObservation = message
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 38,
+                      userInfo: [NSLocalizedDescriptionKey: "The fixture could not synchronize a disconnect while browser and iOS watched the same Task: \(lastObservation)"])
+    }
+
+    private func waitForTaskActivityReconnectVerification(
+        configuration: TaskActivityConfiguration,
+        fixture: TaskActivityFixtureConfiguration,
+        session: URLSession,
+        timeout: TimeInterval = 30
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastObservation = "neither client has reconnected"
+        while Date() < deadline {
+            let (data, response) = try await taskActivityFixtureRequest(
+                configuration: configuration, fixture: fixture, session: session,
+                path: "/__morde_fixture/verify/reconnect", method: "GET")
+            if response.statusCode == 200 { return }
+            let message = String(data: data, encoding: .utf8) ?? "HTTP \(response.statusCode)"
+            if response.statusCode != 409 || !message.contains("wait for both clients to reconnect") {
+                throw NSError(domain: "MordeUITests.PortalTaskActivity", code: response.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "The local fixture rejected SSE cursor recovery: \(message)"])
+            }
+            lastObservation = message
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        throw NSError(domain: "MordeUITests.PortalTaskActivity", code: 39,
+                      userInfo: [NSLocalizedDescriptionKey: "Both clients did not reconnect to the same Task SSE stream within \(Int(timeout)) seconds (\(lastObservation))."])
     }
 
     private func advanceTaskActivityFixture(

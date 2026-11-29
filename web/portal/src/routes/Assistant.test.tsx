@@ -1106,6 +1106,122 @@ describe('Assistant durable tasks', () => {
     expect(panel.scrollTop).toBe(123);
   });
 
+  it('keeps MAIN plan versions as separate activity records with their task versions', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 2, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    const firstPlan = taskActivityRecord('main-plan-version-1', { agent_id: mainAgentID, display_name: 'MAIN', task_version: 1,
+      type: 'plan', title: '执行计划 · 版本 1', preview: '先确认交付范围。', event_sequence: 1 });
+    const secondPlan = taskActivityRecord('main-plan-version-2', { agent_id: mainAgentID, display_name: 'MAIN', task_version: 2,
+      type: 'plan', title: '执行计划 · 版本 2', preview: '补充验证步骤。', event_sequence: 3 });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope) => ({
+      task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+      scope: 'agentID' in scope ? 'agent' : 'unassigned',
+      items: 'agentID' in scope && scope.agentID === mainAgentID ? [firstPlan, secondPlan] : [], watermarks: [],
+      watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null,
+    }));
+    vi.spyOn(portalApi, 'taskActivityContentPage').mockImplementation(async (_taskID, recordID) => ({
+      id: recordID, source: 'task_plan', completeness: 'complete',
+      content: recordID === firstPlan.id ? '计划版本一正文。' : '计划版本二正文。', next_cursor: null,
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const versionOne = await within(activity).findByRole('button', { name: '查看计划工作项：执行计划 · 版本 1' });
+    expect(within(activity).getByRole('button', { name: '查看计划工作项：执行计划 · 版本 2' })).toBeInTheDocument();
+    expect(versionOne.closest('.task-agent-group')?.querySelector('h4')).toHaveTextContent('MAIN');
+    expect(activity.querySelectorAll('[data-task-activity-id^="main-plan-version-"]')).toHaveLength(2);
+
+    await user.click(versionOne);
+    let detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    expect(await within(detail).findByText('计划版本一正文。')).toBeInTheDocument();
+    expect(detail).toHaveTextContent('任务版本 1');
+    expect(detail).toHaveTextContent('任务计划记录');
+
+    const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
+    await user.click(within(panel).getByRole('button', { name: /返回任务详情/ }));
+    await user.click(within(activity).getByRole('button', { name: '查看计划工作项：执行计划 · 版本 2' }));
+    detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    expect(await within(detail).findByText('计划版本二正文。')).toBeInTheDocument();
+    expect(detail).toHaveTextContent('任务版本 2');
+  });
+
+  it('shows a child Agent return record inside its SUBAGENT group', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const subagentID = 'dsh-subagent-session-private';
+    const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+      { id: subagentID, parent_id: mainAgentID, step_id: null, task_revision: 1, role: 'subagent', status: 'idle', observed_at: timestamp,
+        display_name: 'SUBAGENT 01' },
+    ] };
+    const returned = taskActivityRecord('subagent-return-record', { agent_id: subagentID, display_name: 'SUBAGENT 01',
+      type: 'return', title: '页面核对结果', preview: '已完成页面入口核对。', status: 'recorded' });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope) => ({
+      task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+      scope: 'agentID' in scope ? 'agent' : 'unassigned',
+      items: 'agentID' in scope && scope.agentID === subagentID ? [returned] : [], watermarks: [],
+      watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null,
+    }));
+    vi.spyOn(portalApi, 'taskActivityContentPage').mockResolvedValue({
+      id: returned.id, source: 'dsh_checkpoint', completeness: 'complete', content: '子 Agent 回传的核对结果。', next_cursor: null,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const returnItem = await within(activity).findByRole('button', { name: '查看对话工作项：页面核对结果' });
+    expect(returnItem.closest('.task-agent-group')?.querySelector('h4')).toHaveTextContent('SUBAGENT 01');
+    expect(returnItem).toHaveAttribute('data-task-activity-id', returned.id);
+    await user.click(returnItem);
+    const detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    expect(await within(detail).findByText('子 Agent 回传的核对结果。')).toBeInTheDocument();
+    expect(detail).toHaveTextContent('Agent SUBAGENT 01');
+  });
+
+  it('deduplicates an activity record repeated by incremental refresh using its stable ID', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    const record = taskActivityRecord('stable-refreshed-activity', { agent_id: mainAgentID, display_name: 'MAIN',
+      title: '持续记录的工作项', task_version: 1 });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    let incrementalReads = 0;
+    const pageRead = vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope, options = {}) => {
+      const isMainAgent = 'agentID' in scope && scope.agentID === mainAgentID;
+      if (isMainAgent && options.afterCursor) incrementalReads += 1;
+      return {
+        task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+        scope: 'agentID' in scope ? 'agent' : 'unassigned',
+        items: isMainAgent ? [record] : [], watermarks: [],
+        watermark_cursor: isMainAgent && options.afterCursor ? `main-watermark-${incrementalReads + 1}`
+          : isMainAgent ? 'main-watermark-1' : 'unassigned-watermark',
+        next_after_cursor: null, has_more_after: false, next_cursor: null,
+      };
+    });
+    const view = renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    await waitFor(() => expect(incrementalReads).toBe(1));
+    expect(activity.querySelectorAll(`[data-task-activity-id="${record.id}"]`)).toHaveLength(1);
+
+    await act(async () => { await view.client.invalidateQueries({ queryKey: ['task-activity-after'] }); });
+    await waitFor(() => expect(incrementalReads).toBe(2));
+    expect(pageRead).toHaveBeenCalledWith(task.id, { agentID: mainAgentID },
+      { afterCursor: 'main-watermark-2' }, expect.anything());
+    expect(activity.querySelectorAll(`[data-task-activity-id="${record.id}"]`)).toHaveLength(1);
+  });
+
   it('does not let an older Task version replace a newer activity record during incremental refresh', async () => {
     const mainAgentID = 'dsh-main-session-private';
     const currentTask: Task = { ...task, status: 'running', result: null, finished_at: null, steps: [], agents: [

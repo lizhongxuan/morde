@@ -1995,6 +1995,23 @@ func TestBrowserActivitySelection(t *testing.T) {
 	}
 }
 
+func TestBrowserActivitySelectionSupportsRecoveryFailureComposite(t *testing.T) {
+	selected, required, err := browserActivitySelection("failed,recovery-unknown,stream,mcp-retry,completion-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(selected, ","), "failed,recovery-unknown,stream,stream-other,mcp-retry,completion-race"; got != want {
+		t.Fatalf("selected runs = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(required, ","), "failed,recovery-unknown,stream,reconnect,mcp-retry,completion-race"; got != want {
+		t.Fatalf("required verifications = %q, want %q", got, want)
+	}
+	t.Setenv("MORDE_BROWSER_ACTIVITY_CROSS_CLIENT", "recovery-unknown")
+	if got := browserActivityCrossClientScenario(); got != "recovery-unknown" {
+		t.Fatalf("cross-client scenario = %q, want recovery-unknown", got)
+	}
+}
+
 func TestBrowserAcceptanceAutoStopRequiresAllVerifiedScenarios(t *testing.T) {
 	activity := &browserAcceptanceActivity{required: []string{"approval-host-member-revoked"},
 		verified: map[string]bool{"approval-host-member-revoked": true}}
