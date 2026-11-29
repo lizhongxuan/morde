@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { recoveryToolCalls, validStart, webResearchToolGuardReason, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
+import { recoveryToolCalls, repeatedPublicSearchGuardReason, validStart, webResearchToolGuardReason, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
 
 test('public research starts from a known source and only searches for discovery', () => {
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Read a known public source directly first/u)
@@ -265,4 +265,29 @@ test('checkpoint recovery recognizes a guard denial as settled without replaying
   assert.equal(history.calls.length, 1)
   assert.equal(history.calls[0].resultGuardDenied, true)
   assert.equal(history.calls[0].resultText.startsWith('Error: web_research guard:'), true)
+})
+
+test('general public search redirects exact same-turn repeats before dispatch', () => {
+  const name = searchTool.name
+  const args = { query: 'checkpoint recovery', time_range: 'week' }
+  const earlier = call('first', name, args, 1)
+  const reorder = { time_range: 'week', query: 'checkpoint recovery' }
+  const current = call('second', name, reorder, 3)
+  const success = result('first', 'Public evidence returned.', 2)
+  const failed = result('first', 'Tool failed: definitive upstream failure', 2)
+  assert.match(repeatedPublicSearchGuardReason([earlier, success, current], 'second', name, reorder), /recorded result/u)
+  assert.match(repeatedPublicSearchGuardReason([earlier, current], 'second', name, reorder), /in progress/u)
+  assert.equal(repeatedPublicSearchGuardReason([earlier, current], 'first', name, args), undefined)
+  assert.equal(repeatedPublicSearchGuardReason([earlier, failed, current], 'second', name, reorder), undefined)
+
+  for (const changed of [{ ...args, time_range: 'month' }, { ...args, query: 'checkpoint ledger' }]) {
+    assert.equal(repeatedPublicSearchGuardReason([earlier, success, call('second', name, changed, 3)], 'second', name, changed), undefined)
+  }
+  const nextTurn = { ...current, data: { ...current.data, turn: 2 } }
+  assert.equal(repeatedPublicSearchGuardReason([earlier, success, nextTurn], 'second', name, reorder), undefined)
+  const page = { url: 'https://example.test/', start_char: 1200 }
+  const pages = [call('a', readTool.name, page, 1), result('a', 'Page evidence.', 2), call('b', readTool.name, page, 3)]
+  assert.equal(repeatedPublicSearchGuardReason(pages, 'b', readTool.name, page), undefined)
+  const guard = result('first', 'Error: web_research guard: skipped.', 2, { guardDenied: true })
+  assert.equal(repeatedPublicSearchGuardReason([earlier, guard, current], 'second', name, reorder), undefined)
 })

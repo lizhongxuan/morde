@@ -785,7 +785,7 @@ function webResearchHistory(events) {
           typeof data.callId !== 'string' || calls.has(data.callId)) continue
       let args
       try { args = JSON.parse(data.arguments) } catch { args = undefined }
-      calls.set(data.callId, { id: data.callId, name: data.name, args, result: undefined })
+      calls.set(data.callId, { id: data.callId, name: data.name, turn: data.turn, args, result: undefined })
     } else if (event?.type === 'tool/result') {
       const callID = event.data?.message?.source?.callId
       const call = calls.get(callID)
@@ -793,6 +793,33 @@ function webResearchHistory(events) {
     }
   }
   return [...calls.values()]
+}
+
+function exactPublicSearchKey(args) {
+  if (!isObject(args) || typeof args.query !== 'string' || !args.query.trim()) return undefined
+  const keys = Object.keys(args).sort()
+  if (!keys.every(key => ['query', 'category', 'time_range', 'lookup_purpose'].includes(key) &&
+      typeof args[key] === 'string')) return undefined
+  return JSON.stringify(keys.map(key => [key, args[key]]))
+}
+
+// The general task profile can need several different searches, and failed
+// searches may need retrying. Only skip an exact repeat with evidence already
+// available or a call in progress, in this agent's current turn. Use the
+// existing durable web guard result so restart won't replay a skipped call.
+export function repeatedPublicSearchGuardReason(events, callID, toolName, args) {
+  if (toolName !== WEB_RESEARCH_SEARCH_TOOL || !Array.isArray(events)) return undefined
+  const key = exactPublicSearchKey(args)
+  if (key === undefined) return undefined
+  const calls = webResearchHistory(events)
+  const index = calls.findIndex(call => call.id === callID && call.name === toolName)
+  const turn = calls[index]?.turn
+  if (!Number.isSafeInteger(turn) || turn < 1 || exactPublicSearchKey(calls[index].args) !== key) return undefined
+  if (calls.slice(0, index).some(call => call.turn === turn && call.name === toolName &&
+      (call.result === undefined || webResearchSuccessfulResult(call.result)) && exactPublicSearchKey(call.args) === key)) {
+    return 'web_research guard: this exact search already succeeded or is in progress. Use its recorded result to read the relevant sources, or use a different query if more discovery is necessary.'
+  }
+  return undefined
 }
 
 // Return a denial only when the persisted DSH event history proves the current
@@ -2376,7 +2403,8 @@ export async function runAgent(ipc, frame) {
       const tools = retryMode ? [] : (sessionDurable.start.tools ?? [])
       const toolNames = new Set(tools.map(tool => tool.name))
       agentCtx.on('tools/pre-execute', async exec => {
-        const assistantMessage = agent.session.snapshotEvents().findLast(event =>
+        const events = agent.session.snapshotEvents()
+        const assistantMessage = events.findLast(event =>
           event.type === 'assistant/message' && event.data?.message?.role === 'assistant' &&
           Array.isArray(event.data.message.content) &&
           event.data.message.content.some(block => block.type === 'tool-call' && block.id === exec.callId))
@@ -2398,7 +2426,10 @@ export async function runAgent(ipc, frame) {
           return { kind: 'deny', reason: sessionDurable.terminalFailureReason ?? sessionDurable.supersedeReason ?? STALE_MODEL_TOOL_MESSAGE }
         }
         if (sessionDurable.start.agent_tool_profile === WEB_RESEARCH_PROFILE && sessionDurable.depth === 0) {
-          const reason = webResearchToolGuardReason(agent.session.snapshotEvents(), exec.callId, exec.name, exec.arguments)
+          const reason = webResearchToolGuardReason(events, exec.callId, exec.name, exec.arguments)
+          if (reason) return { kind: 'deny', reason, info: WEB_RESEARCH_GUARD_ERROR }
+        } else if (exec.name === WEB_RESEARCH_SEARCH_TOOL) {
+          const reason = repeatedPublicSearchGuardReason(events, exec.callId, exec.name, exec.arguments)
           if (reason) return { kind: 'deny', reason, info: WEB_RESEARCH_GUARD_ERROR }
         }
         return { kind: 'allow' }
