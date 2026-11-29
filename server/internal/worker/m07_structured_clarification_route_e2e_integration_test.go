@@ -244,9 +244,11 @@ func TestM07RoutedConversationExposesStructuredTaskClarification(t *testing.T) {
 		t.Fatalf("GET routed Task: %v", err)
 	}
 	var taskBody struct {
-		ID            string `json:"id"`
-		Status        string `json:"status"`
-		WaitingReason string `json:"waiting_reason"`
+		ID            string             `json:"id"`
+		Status        string             `json:"status"`
+		WaitingReason string             `json:"waiting_reason"`
+		EventSequence int64              `json:"event_sequence"`
+		Attention     *app.TaskAttention `json:"attention"`
 		Clarification *struct {
 			ID            string `json:"id"`
 			Version       int64  `json:"version"`
@@ -280,6 +282,12 @@ func TestM07RoutedConversationExposesStructuredTaskClarification(t *testing.T) {
 		taskBody.Clarification.QuestionGroup.Version != request.Version || len(taskBody.Clarification.QuestionGroup.Questions) != 1 {
 		t.Fatalf("GET Task did not project the pending question_group: status=%d body=%+v",
 			taskResponse.StatusCode, taskBody)
+	}
+	if taskBody.Attention == nil || taskBody.Attention.Kind != app.TaskAttentionNeedsUserAction ||
+		taskBody.Attention.Reason != "clarification_required" || taskBody.Attention.Action == nil ||
+		*taskBody.Attention.Action != app.TaskAttentionActionClarify || taskBody.Attention.EventSequence != taskBody.EventSequence {
+		t.Fatalf("GET Task did not authorize the current in-conversation clarification action: event=%d attention=%+v",
+			taskBody.EventSequence, taskBody.Attention)
 	}
 	projectedQuestion := taskBody.Clarification.QuestionGroup.Questions[0]
 	if projectedQuestion.ID != "format" || projectedQuestion.Type != string(task.ClarificationSingleChoice) ||

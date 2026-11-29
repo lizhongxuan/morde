@@ -1765,6 +1765,8 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	store := &cloudDSHBrokerTaskStore{runtimeToolTaskStore: fixture.store}
 	fixture.executor.store = store
 	store.details.Task.HostID = ""
+	revision := int64(4)
+	store.details.Task.CurrentRevision = &revision
 	store.details.Task.Usage.ToolCalls = 3
 	broker, err := NewCloudDSHToolBroker(store, fixture.executor, nil, nil)
 	if err != nil {
@@ -1789,6 +1791,11 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	if err != nil || details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" ||
 		details.Task.Lease.Owner != "" || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 || len(details.Steps) != 2 {
 		t.Fatalf("persisted clarification state = %#v, err=%v", details, err)
+	}
+	for _, step := range details.Steps {
+		if step.TaskRevision == nil || *step.TaskRevision != revision {
+			t.Fatalf("clarification step %s is not bound to revision %d: %+v", step.Kind, revision, step)
+		}
 	}
 	request := details.ClarificationRequests[0]
 	if request.TaskID != claimed.ID || request.CallID != call.CallID || request.Question != "Which environment should I use?" ||
@@ -3349,6 +3356,12 @@ func TestCloudDSHToolBrokerUsesStructuredFileDeliveryIntent(t *testing.T) {
 					store.details.ClarificationRequests[1].Version != 2 ||
 					store.details.ClarificationRequests[1].Status != task.ClarificationPending {
 					t.Fatalf("unclear file intent did not create an answerable request: %#v", store.details)
+				}
+				for _, step := range store.details.Steps {
+					if step.TaskRevision == nil || *step.TaskRevision != *claimed.CurrentRevision {
+						t.Fatalf("file delivery clarification step %s is not bound to revision %d: %+v",
+							step.Kind, *claimed.CurrentRevision, step)
+					}
 				}
 			} else if len(store.details.Steps) != 1 || store.details.Steps[0].Status != task.StepUnknown {
 				t.Fatalf("required file pause did not preserve its verification step: %#v", store.details.Steps)

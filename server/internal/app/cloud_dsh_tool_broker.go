@@ -1385,6 +1385,9 @@ func (b *CloudDSHToolBroker) pauseForFileDelivery(ctx context.Context, current t
 		if err != nil {
 			return err
 		}
+		for index := range initialSteps {
+			initialSteps[index].TaskRevision = current.CurrentRevision
+		}
 		clarificationStep := initialSteps[1]
 		usage := cloneTaskUsage(current.Usage)
 		payload, err := agentStepEvent(clarificationStep, usage, map[string]any{
@@ -2588,6 +2591,8 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	modelStep.TaskRevision = current.CurrentRevision
+	step.TaskRevision = current.CurrentRevision
 	request := &task.ClarificationRequest{
 		ID: id, TaskID: current.ID, Version: version, ModelStepID: modelStep.ID,
 		CallID: call.CallID, Question: input.Question, Questions: input.Questions,

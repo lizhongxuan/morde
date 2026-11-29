@@ -2859,7 +2859,16 @@ func (a *browserAcceptanceActivity) commitApprovalContinuation(ctx context.Conte
 }
 
 func (a *browserAcceptanceActivity) commitClarificationOutcome(ctx context.Context, run *browserActivityRun) error {
-	current := run.current
+	if err := persistBrowserClarificationOutcome(ctx, a.store, run.current); err != nil {
+		return err
+	}
+	return a.verifyActivityEvents(ctx, run, false)
+}
+
+func persistBrowserClarificationOutcome(ctx context.Context, store *Store, current task.Task) error {
+	if current.CurrentRevision == nil {
+		return errors.New("synthetic clarification requires the current Task revision")
+	}
 	modelStepID, err := domain.NewStepID()
 	if err != nil {
 		return err
@@ -2875,9 +2884,9 @@ func (a *browserAcceptanceActivity) commitClarificationOutcome(ctx context.Conte
 	callID := "browser-clarification-" + current.ID
 	question := "请告诉我应该把报告保存到哪个目录？"
 	modelStep := task.Step{ID: modelStepID, TaskID: current.ID, Sequence: 3, Kind: "model", Status: task.StepSucceeded,
-		Title: "整理任务要求", Summary: "已识别还缺少一个必要信息。"}
+		TaskRevision: current.CurrentRevision, Title: "整理任务要求", Summary: "已识别还缺少一个必要信息。"}
 	clarificationStep := task.Step{ID: clarificationStepID, TaskID: current.ID, Sequence: 4, Kind: "clarification",
-		Status: task.StepWaitingUser, Title: "需要补充一个信息", Summary: question}
+		Status: task.StepWaitingUser, TaskRevision: current.CurrentRevision, Title: "需要补充一个信息", Summary: question}
 	request := &task.ClarificationRequest{ID: clarificationID, TaskID: current.ID, Version: 1,
 		ModelStepID: modelStep.ID, CallID: callID, Question: question, Status: task.ClarificationPending}
 	payload, err := json.Marshal(map[string]any{"reason": "clarification_required", "step_id": clarificationStep.ID,
@@ -2885,14 +2894,14 @@ func (a *browserAcceptanceActivity) commitClarificationOutcome(ctx context.Conte
 	if err != nil {
 		return err
 	}
-	_, err = a.store.CommitTaskProgress(ctx, app.TaskProgress{TaskID: current.ID, LeaseOwner: current.Lease.Owner,
+	_, err = store.CommitTaskProgress(ctx, app.TaskProgress{TaskID: current.ID, LeaseOwner: current.Lease.Owner,
 		LeaseVersion: current.Lease.Version, Status: task.StatusWaitingUser, CurrentStep: clarificationStep.ID,
 		WaitingReason: "clarification_required", Usage: current.Usage, Steps: []task.Step{modelStep, clarificationStep},
 		Event: task.Event{Type: "task.waiting_user", Payload: payload}, ClarificationRequest: request})
 	if err != nil {
 		return fmt.Errorf("commit synthetic clarification wait: %w", err)
 	}
-	return a.verifyActivityEvents(ctx, run, false)
+	return nil
 }
 
 func (a *browserAcceptanceActivity) commitRecoveryUnknownOutcome(ctx context.Context, run *browserActivityRun) error {

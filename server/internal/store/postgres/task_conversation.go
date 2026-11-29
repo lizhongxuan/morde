@@ -1351,7 +1351,9 @@ func insertInitialFileDeliveryClarification(ctx context.Context, tx pgx.Tx, subm
 		return nil
 	}
 	for _, step := range submission.InitialSteps {
-		if _, err := tx.Exec(ctx, `INSERT INTO task_steps (id, task_id, sequence, kind, status, title, summary) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		// Bind both steps to the revision of the Task inserted in this transaction.
+		if _, err := tx.Exec(ctx, `INSERT INTO task_steps (id, task_id, sequence, kind, status, title, summary, task_revision)
+VALUES ($1,$2,$3,$4,$5,$6,$7,(SELECT current_revision FROM tasks WHERE id=$2))`,
 			step.ID, step.TaskID, step.Sequence, step.Kind, string(step.Status), step.Title, step.Summary); err != nil {
 			return fmt.Errorf("persist initial task step: %w", err)
 		}
