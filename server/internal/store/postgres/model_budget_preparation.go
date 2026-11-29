@@ -58,7 +58,7 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 		sendTokens := min(preparation.GoalTokens, safeTokens)
 		if sendTokens < preparation.MinimumTokens {
 			budgetErr := domain.NewError(domain.CodeQuotaExceeded, "model budget is below the selected stage minimum")
-			budgetErr.Details["reason"] = "model_budget_below_stage_minimum"
+			budgetErr.Details["reason"] = app.TaskModelBudgetStageMinimumReason
 			return budgetErr
 		}
 		requestDigest, err := app.ModelBudgetFinalRequestDigest(preparation.ProviderRequestDigest, sendTokens)

@@ -382,3 +382,79 @@ func TestCloudDSHModelBudgetPlanExpiresAndStoreIsBounded(t *testing.T) {
 		t.Fatal("plan map exceeded its bound")
 	}
 }
+
+func TestCloudDSHStageMinimumDenialRequiresTypedLocalQuota(t *testing.T) {
+	for _, sample := range []struct {
+		name       string
+		code       domain.ErrorCode
+		reason     any
+		classified bool
+	}{
+		{"known local refusal", domain.CodeQuotaExceeded, app.TaskModelBudgetStageMinimumReason, true},
+		{"same wording with wrong kind", domain.CodeUpstreamError, app.TaskModelBudgetStageMinimumReason, false},
+		{"unrelated quota", domain.CodeQuotaExceeded, "private detail", false},
+		{"non-string structured detail", domain.CodeQuotaExceeded, []string{app.TaskModelBudgetStageMinimumReason}, false},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			failure := domain.NewError(sample.code, "private upstream text")
+			failure.Details["reason"] = sample.reason
+			err := cloudDSHModelBudgetPlanDenialError(failure, nil)
+			if err == nil || errors.Is(err, errCloudDSHModelResultUnavailable) != sample.classified ||
+				strings.Contains(err.Error(), "private") {
+				t.Fatalf("unexpected classification: %v", err)
+			}
+			var source cloudDSHModelFailureDiagnosticSource
+			if errors.As(err, &source) != sample.classified {
+				t.Fatalf("unexpected trusted diagnostic: %v", err)
+			}
+		})
+	}
+}
+
+type stageMinimumDiagnosticPlanner struct{ calls int }
+
+func (*stageMinimumDiagnosticPlanner) SupportsTaskModelBudgetAdmission(context.Context, task.Task) (bool, error) {
+	return true, nil
+}
+
+func (p *stageMinimumDiagnosticPlanner) PrepareModelBudget(context.Context, CloudDSHModelBudgetPlanRequest) (CloudDSHModelBudgetPlan, error) {
+	p.calls++
+	if p.calls == 1 {
+		return CloudDSHModelBudgetPlan{PlanID: "green-first-reservation", MaxTokens: 2048}, nil
+	}
+	e := domain.NewError(domain.CodeQuotaExceeded, "quota below stage minimum (private upstream context)")
+	e.Details["reason"] = app.TaskModelBudgetStageMinimumReason
+	return CloudDSHModelBudgetPlan{}, e
+}
+
+func TestCloudDSHAdaptiveStageMinimumDenialKeepsEarlierReceipt(t *testing.T) {
+	executor, _, instances, _, models, value := cloudDSHFixture(t)
+	read := cloudDSHReadTool()
+	tools := &cloudDSHModelPauseCapture{cloudDSHTestTools: &cloudDSHTestTools{
+		definitions: []app.AgentToolDefinition{read},
+		result:      app.AgentToolResult{Status: app.AgentToolSucceeded, Output: "read receipt before budget refusal"},
+	}}
+	executor.options.Tools = tools
+	completion := &cloudDSHTestCompleter{instances: instances}
+	executor.options.Completion = completion
+	planner := &stageMinimumDiagnosticPlanner{}
+	executor.options.ModelBudgetPlanner = planner
+	models.responses = []app.ModelResponse{{
+		StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 100, OutputTokens: 20},
+		ToolCalls: []app.ModelToolCall{{CallID: "read_before_budget_refusal", Name: read.Name,
+			Arguments: `{"workspace_id":"w1234567","path":"README.md"}`}},
+	}}
+	err := executor.ExecuteTask(context.Background(), value)
+	if !errors.Is(err, errCloudDSHModelResultUnavailable) {
+		t.Fatalf("budget rejection should enter the diagnosed safe pause; got %v", err)
+	}
+	if planner.calls != 2 || len(models.calls) != 1 || len(tools.calls) != 1 || completion.calls != 0 || tools.pauseCalls != 1 {
+		t.Fatalf("prepare=%d model=%d tool=%d completion=%d diagnostic pauses=%d; want 2/1/1/0/1",
+			planner.calls, len(models.calls), len(tools.calls), completion.calls, tools.pauseCalls)
+	}
+	got := tools.diagnostic
+	if got.Stage != "model_call_reservation" || got.Category != "quota_exhausted" ||
+		got.ReasonCode != app.TaskModelBudgetStageMinimumReason || strings.Contains(err.Error(), "private upstream") {
+		t.Fatalf("budget refusal did not preserve just the trusted facts: %+v (err=%v)", got, err)
+	}
+}

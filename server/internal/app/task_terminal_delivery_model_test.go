@@ -436,3 +436,23 @@ func TestTaskTerminalDeliveryNamesVerifiedRuntimeStartupFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskTerminalDeliveryExplainsAdaptiveStageMinimumDenial(t *testing.T) {
+	const expected = "模型请求在发送前被拦截：可用额度不足以满足这一步的最低预算预留。"
+	payload := []byte(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":"model_call_reservation","failure_category":"quota_exhausted","failure_reason":"model_budget_below_stage_minimum","provider_detail":"private draft"}}`)
+	diagnosis := TaskTerminalDeliveryRecoveryDiagnosisFromEvent(payload, TaskTerminalDeliveryReadOnlyToolExecution{})
+	if diagnosis != expected || !validTerminalDeliveryRecoveryDiagnosis(diagnosis) {
+		t.Fatalf("adaptive budget diagnosis = %q; want safe description %q", diagnosis, expected)
+	}
+	facts := TaskTerminalDeliverySourceFacts{
+		Identity:   TaskTerminalDeliveryIdentity{SourceKind: TaskTerminalDeliverySourceWaiting},
+		TaskStatus: "waiting_user", WaitingReason: "external_dependency", RecoveryDiagnosis: diagnosis,
+	}
+	if !TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("known no-dispatch denial was mislabeled as needing a user action")
+	}
+	mismatched := []byte(strings.Replace(string(payload), "model_call_reservation", "model_response_validation", 1))
+	if got := TaskTerminalDeliveryRecoveryDiagnosisFromEvent(mismatched, TaskTerminalDeliveryReadOnlyToolExecution{}); got == expected {
+		t.Fatal("a reason on the wrong stage should not prove a pre-dispatch refusal")
+	}
+}

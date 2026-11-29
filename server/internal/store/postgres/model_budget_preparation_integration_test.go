@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"testing"
 	"time"
 
@@ -63,6 +64,32 @@ func finalizeTestModelBudgetReservation(t *testing.T, preparation app.ModelBudge
 	reservation.BudgetCallID = preparation.BudgetCallID
 	reservation.BudgetRequestDigest = preparation.ProviderRequestDigest
 	return reservation
+}
+
+func TestPostgresTaskModelBudgetPreparationRejectsStageMinimumBeforeReservation(t *testing.T) {
+	fixture, preparation := taskModelBudgetPreparationFixture(t)
+	ctx := context.Background()
+	limit := preparation.InputTokenReservation + preparation.MinimumTokens - 1
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE tasks SET budget_model_tokens=$2 WHERE id=$1`,
+		preparation.Reservation.Task.TaskID, limit); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := fixture.store.PrepareTaskModelBudget(ctx, preparation)
+	var refusal *domain.Error
+	if !errors.As(err, &refusal) || refusal.Code != domain.CodeQuotaExceeded ||
+		refusal.Details["reason"] != app.TaskModelBudgetStageMinimumReason || plan.PlanID != "" {
+		t.Fatalf("expected typed pre-dispatch budget refusal without a plan; got plan=%+v error=%v", plan, err)
+	}
+	var calls, plans int64
+	if err := fixture.store.pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM model_call_ledger WHERE owner_id=$1 AND call_id=$2),
+		(SELECT count(*) FROM model_budget_preparations WHERE owner_id=$1 AND call_id=$2)`,
+		preparation.Reservation.OwnerID, preparation.Reservation.CallID).Scan(&calls, &plans); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || plans != 0 {
+		t.Fatalf("denied step left %d model calls and %d plans", calls, plans)
+	}
 }
 
 func TestPostgresTaskModelBudgetPreparationReservesOnceAndSettles(t *testing.T) {

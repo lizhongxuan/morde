@@ -75,6 +75,10 @@ type ModelBudgetReservationResult struct {
 	MaxOutputTokens int64
 }
 
+// TaskModelBudgetStageMinimumReason records that the internal budget
+// reservation did not have enough headroom before any provider dispatch.
+const TaskModelBudgetStageMinimumReason = "model_budget_below_stage_minimum"
+
 type ModelBudgetPreparationStore interface {
 	PrepareTaskModelBudget(context.Context, ModelBudgetReservationPreparation) (ModelBudgetReservationResult, error)
 	ModelBudgetPreparationValidator

@@ -69,6 +69,14 @@ func cloudDSHModelBudgetPlanDenialError(planErr, denialWriteErr error) error {
 		// the session loop alive so it can consume the typed denial frame.
 		return nil
 	}
+	var budgetErr *domain.Error
+	if errors.As(planErr, &budgetErr) && budgetErr != nil && budgetErr.Code == domain.CodeQuotaExceeded &&
+		budgetErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
+		// This is a local reservation decision, not a provider error, retry or
+		// capacity wait. Preserve only the typed fact through confirmed stop.
+		return cloudDSHModelResultError{stage: "model_call_reservation", category: "quota_exhausted",
+			reasonCode: app.TaskModelBudgetStageMinimumReason}
+	}
 	return errors.New("dsh model budget plan was denied")
 }
 

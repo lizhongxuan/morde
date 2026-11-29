@@ -515,8 +515,8 @@ func taskTerminalDeliveryRecoveryDiagnosisWithExecution(diagnosis string,
 	return prefix + diagnosis
 }
 
-// TaskTerminalDeliveryBudgetRefusalWasNotDispatched identifies the one
-// verified budget failure that happens before a model request is dispatched.
+// TaskTerminalDeliveryBudgetRefusalWasNotDispatched identifies verified
+// budget refusals that happen before a model request is dispatched.
 // The diagnosis is generated from a bounded event allowlist and is included
 // here only to decide whether a deterministic fallback can say that no user
 // input or approval is currently needed.
@@ -525,12 +525,15 @@ func TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts TaskTerminalDeliver
 		facts.WaitingReason != "external_dependency" {
 		return false
 	}
-	const budgetRefusal = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
-	if terminalDeliveryReadOnlyToolExecutionIsEmpty(facts.ReadOnlyToolExecution) {
-		return facts.RecoveryDiagnosis == budgetRefusal
+	diagnosis := facts.RecoveryDiagnosis
+	if !terminalDeliveryReadOnlyToolExecutionIsEmpty(facts.ReadOnlyToolExecution) {
+		prefix := terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution)
+		if prefix == "" || !strings.HasPrefix(diagnosis, prefix+"后续") {
+			return false
+		}
+		diagnosis = strings.TrimPrefix(diagnosis, prefix+"后续")
 	}
-	prefix := terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution)
-	return prefix != "" && facts.RecoveryDiagnosis == prefix+"后续"+budgetRefusal
+	return diagnosis == terminalDeliveryTaskBudgetRefusalDiagnosis || diagnosis == terminalDeliveryAdaptiveStageMinimumDiagnosis
 }
 
 func terminalDeliveryReadOnlyToolExecutionPrefix(execution TaskTerminalDeliveryReadOnlyToolExecution) string {
@@ -561,9 +564,13 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 	if ladderExhausted || diagnostic.Category == "model_retry_ladder_exhausted" {
 		return "模型服务经过有限次恢复尝试后仍未能完成回复。"
 	}
+	if diagnostic.Stage == "model_call_reservation" && diagnostic.Category == "quota_exhausted" &&
+		diagnostic.ReasonCode == TaskModelBudgetStageMinimumReason {
+		return terminalDeliveryAdaptiveStageMinimumDiagnosis
+	}
 	if diagnostic.Category == "task_budget_exhausted" {
 		if diagnostic.Stage == "model_call_reservation" && diagnostic.ReasonCode == "task_budget_reservation_exceeded" {
-			return "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
+			return terminalDeliveryTaskBudgetRefusalDiagnosis
 		}
 		return "任务的模型预算不足，模型请求未能发送。"
 	}
@@ -613,6 +620,10 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 
 const terminalDeliveryRuntimeStartupDiagnosis = "任务执行环境未能启动；本轮任务执行未发送模型或工具请求。"
 
+const terminalDeliveryTaskBudgetRefusalDiagnosis = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
+
+const terminalDeliveryAdaptiveStageMinimumDiagnosis = "模型请求在发送前被拦截：可用额度不足以满足这一步的最低预算预留。"
+
 const terminalDeliveryToolTruncationDiagnosis = "模型达到本次输出上限，没有完整生成后续工具操作；这一批工具没有执行。"
 
 const terminalDeliveryNoVisibleResultDiagnosis = "模型达到本次输出上限，没有生成可使用的答复或工具操作。"
@@ -625,7 +636,8 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 	case "模型提出了当前任务未授权的工具操作，系统在派发前已拦截。",
 		"模型提出了当前任务不允许的工具操作，系统已拦截。",
 		"模型服务经过有限次恢复尝试后仍未能完成回复。",
-		"模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。",
+		terminalDeliveryTaskBudgetRefusalDiagnosis,
+		terminalDeliveryAdaptiveStageMinimumDiagnosis,
 		"任务的模型预算不足，模型请求未能发送。",
 		"模型服务在本次时限内没有返回完整回复。",
 		"连接模型服务时发生网络错误。",
