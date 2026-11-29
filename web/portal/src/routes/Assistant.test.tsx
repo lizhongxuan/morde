@@ -5868,13 +5868,19 @@ describe('Assistant durable tasks', () => {
     const source = taskEventStreams.find((item) => item.url.includes(second.id))!;
     await act(async () => { source.send('task.step', { task_id: first.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(invalidate).not.toHaveBeenCalled();
-    await act(async () => { source.send('task.step', { task_id: second.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['task', second.id] });
+    await act(async () => {
+      source.send('task.step', { task_id: second.id, sequence: 8 });
+      source.send('task.step', { task_id: second.id, sequence: 9 });
+      source.send('task.step', { task_id: second.id, sequence: 10 });
+    });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
+      { queryKey: ['task', second.id], exact: true }, { cancelRefetch: false }));
+    expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'task')).toHaveLength(1);
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
     const calls = invalidate.mock.calls.length;
     await act(async () => { source.send('task.step', { task_id: second.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(invalidate).toHaveBeenCalledTimes(calls);
-    await act(async () => { source.send('task.step', { task_id: second.id, sequence: 9, payload: { phase: 'started' } }); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { source.send('task.step', { task_id: second.id, sequence: 11, payload: { phase: 'started' } }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
   });
 
@@ -5900,7 +5906,7 @@ describe('Assistant durable tasks', () => {
     expect(panel).toHaveTextContent('执行中');
     expect(panel).not.toHaveTextContent('更多信息');
     expect(panel).not.toHaveTextContent('旧修订结果不能覆盖当前任务');
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['task', task.id] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['task', task.id], exact: true }, { cancelRefetch: false });
   });
 
   it('waits for a snapshot to catch up before reconnecting after an observed event', async () => {

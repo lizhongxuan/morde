@@ -27,6 +27,7 @@ import { isTransientNetworkError } from '../api/errors';
 import { useAuth } from '../app/auth';
 import { formatBytes, formatDate, hostStateLabel } from '../app/format';
 import { useToast } from '../app/toast';
+import { assistantTaskDetailInterval, assistantTaskListInterval, assistantTaskPreviewNeedsDetail } from '../app/assistant-task-refresh';
 import { AssistantVoiceInput } from '../components/AssistantVoiceInput';
 import { AgentWorkspaceBrowser } from '../components/AgentWorkspaceBrowser';
 import { ChatMarkdown } from '../components/ChatMarkdown';
@@ -2049,9 +2050,11 @@ function TaskStream({ task, conversationID, onState }: {
     let disposed = false;
     let resyncing = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let snapshotRefresh: ReturnType<typeof setTimeout> | undefined;
     const resync = (reconnectDelay = 0) => {
       if (disposed || resyncing) return;
       resyncing = true;
+      if (snapshotRefresh !== undefined) { clearTimeout(snapshotRefresh); snapshotRefresh = undefined; }
       controller.abort();
       onState(task.id, 'resyncing');
       void client.fetchQuery({ queryKey: ['task', task.id], queryFn: () => portalApi.task(task.id), staleTime: 0,
@@ -2075,6 +2078,19 @@ function TaskStream({ task, conversationID, onState }: {
         }
       });
     };
+    const queueSnapshotRefresh = () => {
+      if (snapshotRefresh !== undefined) return;
+      snapshotRefresh = setTimeout(() => {
+        snapshotRefresh = undefined;
+        if (disposed || resyncing) return;
+        const queryKey = ['task', task.id];
+        const alreadyFetching = client.getQueryState(queryKey)?.fetchStatus === 'fetching';
+        void client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false }).then(() => {
+          if (!disposed && !resyncing && alreadyFetching &&
+              (client.getQueryData<Task>(queryKey)?.event_sequence ?? -1) < cursor.current) queueSnapshotRefresh();
+        });
+      }, 180);
+    };
     const consumeEvent = (type: string, eventData: string) => {
         if (disposed || resyncing) return;
         let value: unknown;
@@ -2091,7 +2107,8 @@ function TaskStream({ task, conversationID, onState }: {
         }
         cursor.current = value.sequence;
         onState(task.id, 'connected');
-        void client.invalidateQueries({ queryKey: ['task', task.id] });
+        // Coalesce consecutive task events; don't cancel a snapshot already in flight.
+        queueSnapshotRefresh();
         void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === task.id });
         if (type === 'task.status' || type === 'task.waiting_user') {
           void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
@@ -2126,7 +2143,12 @@ function TaskStream({ task, conversationID, onState }: {
       }
     };
     void connect();
-    return () => { disposed = true; if (retry) clearTimeout(retry); controller.abort(); };
+    return () => {
+      disposed = true;
+      if (retry !== undefined) clearTimeout(retry);
+      if (snapshotRefresh !== undefined) clearTimeout(snapshotRefresh);
+      controller.abort();
+    };
   }, [client, conversationID, generation, onState, task.id, terminal]);
   return null;
 }
@@ -2937,7 +2959,7 @@ export function Assistant() {
     queryKey: ['conversation-tasks', conversationID],
     queryFn: () => portalApi.conversationTasks(conversationID!),
     enabled: Boolean(conversationID),
-    refetchInterval: 5000,
+    refetchInterval: (query) => assistantTaskListInterval(query.state.data?.items, isResourceNoLongerAccessible(query.state.error)),
   });
   const accountTasks = useQuery({
     queryKey: ['assistant-account-tasks'], queryFn: () => portalApi.tasks(),
@@ -2962,7 +2984,9 @@ export function Assistant() {
   for (const item of [...conversationTaskItems, ...recentConversationTaskItems]) taskPanelItemsByID.set(item.id, item);
   const taskPanelSummaryItems = [...taskPanelItemsByID.values()].sort((left, right) =>
     Number(taskActivityIsExecuting(right.status)) - Number(taskActivityIsExecuting(left.status)) || Date.parse(right.updated_at) - Date.parse(left.updated_at));
-  const taskPanelPreviewTaskIDs = new Set(taskPanelSummaryItems.slice(0, visibleTaskPanelCount).map((item) => item.id));
+  const taskPanelPreviewTaskIDs = new Set(taskPanelOpen && taskPanelTab === 'tasks'
+    ? taskPanelSummaryItems.slice(0, visibleTaskPanelCount).filter((item) => assistantTaskPreviewNeedsDetail(item.status)).map((item) => item.id)
+    : []);
   const taskIDs = [...new Set([
     ...conversationTaskItems.map((item) => item.id),
     ...recentConversationTaskItems.map((item) => item.id),
@@ -2981,9 +3005,9 @@ export function Assistant() {
     queryKey: ['task', id], queryFn: () => portalApi.task(id),
     enabled: currentConversationTaskIDs.has(id) || taskPanelPreviewTaskIDs.has(id) || taskDetailTaskID === id,
     structuralSharing: latestTaskSnapshot,
-    refetchInterval: (query: { state: { data: Task | undefined } }) => query.state.data?.result_message_pending ? 1000
-      : query.state.data && terminalTaskStatuses.has(query.state.data.status) ? false
-        : query.state.data && query.state.data.conversation_id !== conversationID ? 5000 : 1500,
+    refetchInterval: (query: { state: { data: Task | undefined; error: unknown } }) => assistantTaskDetailInterval(
+      query.state.data, isResourceNoLongerAccessible(query.state.error), taskEventFeeds[id] === 'connected',
+      conversationID, taskDetailTaskID === id),
   })) });
   const allTasks = taskQueries.flatMap((query) => query.data && !isResourceNoLongerAccessible(query.error) ? [query.data] : []);
   const tasks = allTasks.filter((task) => task.conversation_id === conversationID);
