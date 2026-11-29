@@ -139,7 +139,8 @@ test('the two-search cap is reconstructed from DSH history', () => {
 
 test('the web research prompt describes the same bounded one-pass workflow as the runtime guard', () => {
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /one focused search/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /after one successful search, do not search again/)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /after one successful search with candidates, do not search again/)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /a clean empty result when no direct source is known/)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /at most two relevant direct sources/)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /A third read is allowed only as a second window/)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /do not continue broadening the search/)
@@ -149,6 +150,34 @@ test('one successful search blocks a different follow-up query', () => {
   const history = successfulCall('search_one', 'morde_web_search', { query: 'today technology news', category: 'news' }, 1, 2)
   const [reason] = currentCall(history, 'search_two', 'morde_web_search', { query: 'today science news', category: 'news' })
   assert.match(reason, /one successful search is already recorded/)
+})
+
+test('a clean empty response from the pinned search connector permits one different discovery query', () => {
+  const query = 'synthetic missing release notes'
+  const empty = `🔍 No results found for "${query}". Try different search terms or check if SearXNG search engines are working.`
+  const envelope = text => JSON.stringify({ is_error: false, text: [text] })
+  const history = [
+    call('search_empty', 'morde_web_search', { query }, 1),
+    result('search_empty', envelope(empty), 2),
+  ]
+  const [retrySame] = currentCall(history, 'search_repeat', 'morde_web_search', { query: 'SYNTHETIC missing release notes' })
+  assert.match(retrySame, /already succeeded/)
+  const next = { query: 'project changelog' }
+  const [retryDifferent] = currentCall(history, 'search_next', 'morde_web_search', next)
+  assert.equal(retryDifferent, undefined)
+  const [readKnown] = currentCall(history, 'read_known', 'morde_web_read', { url: 'https://example.test/release' })
+  assert.equal(readKnown, undefined)
+  const [third] = currentCall([
+    ...history,
+    call('search_next', 'morde_web_search', next, 3),
+    result('search_next', 'Tool failed: timed out', 4),
+  ], 'search_third', 'morde_web_search', { query: 'another source' })
+  assert.match(third, /two-search limit/)
+  for (const text of [envelope(empty + '\n\nTitle: Actual candidate'), envelope(empty.replace(query, 'other query')), empty]) {
+    const [unexpected] = currentCall([history[0], result('search_empty', text, 2)],
+      'search_next', 'morde_web_search', next)
+    assert.match(unexpected, /one successful search/)
+  }
 })
 
 test('failed searches may retry, and guard-denied calls do not consume the search cap', () => {

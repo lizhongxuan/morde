@@ -3023,6 +3023,61 @@ test('fences stale tool dispatch when delivery arrives after the tool checkpoint
   assert.ok(frames.some(frame => frame.type === 'settled' && frame.state === 'completed_candidate'))
 })
 
+test('web research can refine a clean empty search through the DSH execution hook', { timeout: 15_000 }, async t => {
+  const tool = (name, properties, required = []) => ({
+    name, description: name, parameters: { type: 'object', properties, required, additionalProperties: false },
+  })
+  const query = 'synthetic missing release notes'
+  const searches = [query, 'synthetic project changelog']
+  const outputs = [
+    JSON.stringify({ is_error: false, text: [`🔍 No results found for "${query}". Try different search terms or check if SearXNG search engines are working.`] }),
+    JSON.stringify({ is_error: false, text: ['Title: Synthetic changelog\nURL: https://example.test/release'] }),
+  ]
+  const launchFrame = { ...start, task_revision: 0, agent_tool_profile: 'web_research', tools: [
+    tool('morde_web_search', { query: { type: 'string' } }, ['query']),
+    tool('morde_web_read', { url: { type: 'string' } }, ['url']),
+    tool('morde_task_result_evidence', {}),
+  ] }
+  let round = 0
+  const dispatched = []
+  const evidence = []
+  const { child, frames } = launch((frame, proc) => {
+    if (frame.type === 'ready') send(proc, launchFrame)
+    if (frame.type === 'checkpoint') {
+      send(proc, { type: 'checkpoint_ack', id: frame.id, ok: true, through_seq: frame.through_seq, sha256: frame.sha256 })
+    }
+    if (frame.type === 'tool_call') {
+      dispatched.push(frame.arguments.query)
+      send(proc, { type: 'tool_result', id: frame.id, ...taskFence(frame), call_id: frame.call_id,
+        status: 'succeeded', output: outputs[dispatched.length - 1] })
+    }
+    if (frame.type === 'model') {
+      if (round > 0) evidence.push(frame.request.messages.find(
+        entry => entry.role === 'tool' && entry.toolCallId === `synthetic_search_${round - 1}`)?.content[0]?.text)
+      const final = 'One candidate was found; its page has not yet been verified.'
+      const chunks = round < searches.length ? [
+        { type: 'tool-call-delta', index: 0, id: `synthetic_search_${round}`, name: 'morde_web_search',
+          argumentsDelta: JSON.stringify({ query: searches[round] }) },
+        { type: 'finish', reason: { kind: 'tool-calls' } },
+      ] : [
+        { type: 'block-start', index: 0, blockType: 'text' },
+        { type: 'text-delta', index: 0, text: final },
+        { type: 'block-end', index: 0, block: { type: 'text', text: final } },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ]
+      round += 1
+      chunks.forEach((chunk, index) => send(proc, { type: 'model_chunk', id: frame.id, index, chunk }))
+      send(proc, { type: 'model_end', id: frame.id, ok: true })
+    }
+  })
+  t.after(() => { if (child.exitCode === null) child.kill() })
+  const [code] = await once(child, 'close')
+  assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
+  assert.deepEqual(dispatched, searches)
+  assert.deepEqual(evidence, outputs)
+  assert.ok(frames.some(frame => frame.type === 'settled' && frame.state === 'completed_candidate'))
+})
+
 test('runs an authorized dsh tool through the parent and persists its result before the next model call', async () => {
   const tool = {
     name: 'file_write',

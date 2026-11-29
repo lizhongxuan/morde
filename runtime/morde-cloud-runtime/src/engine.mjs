@@ -99,7 +99,7 @@ const ACTIVITY_STATES = new Set(['started', 'waiting', 'completed', 'failed', 'c
 const SOUL = readFileSync(new URL('./SOUL.md', import.meta.url), 'utf8')
 export const WEB_RESEARCH_PROFILE_PROMPT = [
   'Web research profile: use the authorized search and page-reading tools to verify current facts, then answer in your own words with direct source URLs and publication dates when relevant. Search snippets are candidate leads, not verified evidence.',
-  'Read a known public source directly first, including a named public GitHub owner/repository. Honor the requested ref and follow the commit-pinned file link. Search only when discovery is needed. Use one focused search; after one successful search, do not search again. A different second search is allowed only after confirmed failure when no direct source is known. Read at most two relevant direct sources. A third read is allowed only as a second window.',
+  'Read a known public source directly first, including a named public GitHub owner/repository. Honor the requested ref and follow the commit-pinned file link. Search only when discovery is needed. Use one focused search; after one successful search with candidates, do not search again. A different second search is allowed only after a confirmed failure or a clean empty result when no direct source is known. Read at most two relevant direct sources. A third read is allowed only as a second window.',
   'Once the source supports the requested facts, stop using tools and answer; do not continue broadening the search. A successful fetch without relevant content is not evidence. If you cannot verify a fact, say what you could and could not check. Do not repeat a successful query or URL window.',
   'A tool denial is feedback from the runtime. Do not retry it with equivalent arguments or another tool call; synthesize from recorded results and state their limits.',
 ].join('\n')
@@ -756,6 +756,21 @@ function webResearchSuccessfulResult(event) {
   return typeof text === 'string' && text.trim() !== '' && !text.startsWith('Tool failed: ')
 }
 
+// The built-in connector (mcp-searxng 2.10.0) returns a clean empty response
+// as successful text. Recognize only its exact single-item Broker envelope
+// and the original query, not a phrase found in a result snippet or page.
+function webResearchCleanEmptySearch(call) {
+  if (!webResearchSuccessfulResult(call.result) || typeof call.args?.query !== 'string') return false
+  const content = call.result.data.message.content
+  if (content.length !== 1) return false
+  let output
+  try { output = JSON.parse(content[0].text) } catch { return false }
+  if (!isObject(output) || !exactKeys(output, ['is_error', 'text']) ||
+      output.is_error !== false || !Array.isArray(output.text) || output.text.length !== 1) return false
+  const query = call.args.query.trim()
+  return output.text[0] === `🔍 No results found for "${query}". Try different search terms or check if SearXNG search engines are working.`
+}
+
 function webResearchHistory(events) {
   const calls = new Map()
   for (const event of events) {
@@ -793,7 +808,8 @@ export function webResearchToolGuardReason(events, callID, toolName, args) {
         (webResearchSuccessfulResult(call.result) || call.result === undefined))) {
       return 'web_research guard: this search query already succeeded or is still unresolved. Use its recorded result, choose a materially different query, or synthesize the answer.'
     }
-    if (prior.filter(call => call.name === WEB_RESEARCH_SEARCH_TOOL && webResearchSuccessfulResult(call.result)).length >= WEB_RESEARCH_MAX_SUCCESSFUL_SEARCHES) {
+    if (prior.filter(call => call.name === WEB_RESEARCH_SEARCH_TOOL &&
+        webResearchSuccessfulResult(call.result) && !webResearchCleanEmptySearch(call)).length >= WEB_RESEARCH_MAX_SUCCESSFUL_SEARCHES) {
       return 'web_research guard: one successful search is already recorded. Use its results and the authorized page reads, or state the evidence gap.'
     }
     if (prior.filter(call => call.name === WEB_RESEARCH_SEARCH_TOOL).length >= WEB_RESEARCH_MAX_SEARCH_CALLS) {

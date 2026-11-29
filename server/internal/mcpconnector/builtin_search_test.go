@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -200,5 +202,38 @@ func TestBuiltinSearchWithLocalSearxng(t *testing.T) {
 	blocked, err := client.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"http://127.0.0.1:8189/"}`))
 	if err == nil && !blocked.IsError {
 		t.Fatalf("private URL was not blocked by the fixed MCP server: err=%v isError=%t", err, blocked.IsError)
+	}
+}
+
+// Check the 2.10.0 transport contract used by the DSH discovery quota without
+// depending on a real search engine or making a public request.
+func TestBuiltinSearchCleanEmptyWireContract(t *testing.T) {
+	script := strings.TrimSpace(os.Getenv("CH_TEST_BUILTIN_SEARCH_SCRIPT"))
+	if script == "" {
+		t.Skip("CH_TEST_BUILTIN_SEARCH_SCRIPT is unset")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const query = "synthetic missing release notes"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search" || r.URL.Query().Get("q") != query {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"query":"synthetic missing release notes","number_of_results":0,"results":[],"answers":[],"corrections":[],"suggestions":[],"infoboxes":[],"unresponsive_engines":[]}`))
+	}))
+	defer server.Close()
+	client, err := NewBuiltinSearchClient(node, script, server.URL, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.CallTool(context.Background(), "searxng_web_search", json.RawMessage(`{"query":"synthetic missing release notes"}`))
+	const expected = `🔍 No results found for "synthetic missing release notes". Try different search terms or check if SearXNG search engines are working.`
+	if err != nil || result.IsError || result.UnsupportedContent || len(result.StructuredContent) != 0 ||
+		len(result.Text) != 1 || result.Text[0] != expected {
+		t.Fatalf("unexpected clean empty search result: %#v, err=%v", result, err)
 	}
 }
