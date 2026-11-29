@@ -264,6 +264,25 @@ func TestCloudDSHAttachmentReaderScopesFilesToCurrentTask(t *testing.T) {
 	if domain.CodeOf(err) != domain.CodeForbidden || len(fileStore.opened) != before+6 {
 		t.Fatalf("unlinked attachment read error=%v opened=%v; want forbidden without opening the requested unlinked id", err, fileStore.opened)
 	}
+	rawPDFID := "pa_7123456789abcdef0123456789abcdef"
+	rawPDF := []byte("%PDF-1.6\nOnly metadata is exposed by the original attachment tool.")
+	fileStore.metadata[rawPDFID] = personal.AttachmentMetadata{AttachmentID: rawPDFID, ObjectType: personal.ObjectTypeLibraryItem,
+		ObjectID: "li_pdf_original", MediaType: "application/pdf", SizeBytes: int64(len(rawPDF)), SHA256: strings.Repeat("f", 64)}
+	fileStore.content[rawPDFID] = rawPDF
+	rawObject, err := json.Marshal(map[string]any{"name": "original.pdf", "kind": "media",
+		"mime": "application/pdf", "size_bytes": len(rawPDF), "attachment_id": rawPDFID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects["li_pdf_original"] = personal.Object{ObjectType: personal.ObjectTypeLibraryItem, ObjectID: "li_pdf_original", Revision: 1, Body: rawObject}
+	store.messages[0].AttachmentIDs = append(store.messages[0].AttachmentIDs, rawPDFID)
+	pdfResult, err := broker.Execute(context.Background(), current, ModelToolCall{
+		CallID: "read-pdf-metadata", Name: cloudDSHTaskAttachmentReadToolName, Arguments: `{"attachment_id":"` + rawPDFID + `"}`,
+	})
+	if err != nil || pdfResult.Status != AgentToolFailed || !strings.Contains(pdfResult.Output, "PDF original") ||
+		strings.Contains(pdfResult.Output, string(rawPDF)) || len(pdfResult.Images) != 0 {
+		t.Fatalf("reading metadata alone must not count as page evidence: %#v, %v", pdfResult, err)
+	}
 	if !validCloudDSHToolImages(cloudDSHTaskAttachmentReadToolName, result) ||
 		!validCloudDSHToolImages(cloudDSHTaskAttachmentReadToolName, pngResult) ||
 		!validCloudDSHTaskAttachmentMediaType("text/plain") ||

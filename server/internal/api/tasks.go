@@ -220,8 +220,15 @@ type taskValidationResponse struct {
 	State app.TaskValidationState `json:"state"`
 }
 
+type taskConversationTargetResponse struct {
+	Kind           string `json:"kind"`
+	ConversationID string `json:"conversation_id"`
+	ProjectID      string `json:"project_id,omitempty"`
+}
+
 type taskResponse struct {
 	taskSummaryResponse
+	ConversationTarget              *taskConversationTargetResponse        `json:"conversation_target,omitempty"`
 	EventSequence                   int64                                  `json:"event_sequence"`
 	Attention                       *app.TaskAttention                     `json:"attention"`
 	Result                          *string                                `json:"result"`
@@ -1558,6 +1565,15 @@ func (h *api) getTask(service TaskService) gin.HandlerFunc {
 		if err != nil {
 			writeError(c, err)
 			return
+		}
+		if !value.ReadRestricted && domain.ValidConversationID(value.Task.ConversationID) {
+			target := &taskConversationTargetResponse{Kind: "personal", ConversationID: value.Task.ConversationID}
+			if value.Task.ProjectID == "" {
+				response.ConversationTarget = target
+			} else if project.ValidID(value.Task.ProjectID) {
+				target.Kind, target.ProjectID = "project", value.Task.ProjectID
+				response.ConversationTarget = target
+			}
 		}
 		c.Header("Cache-Control", "private, no-store")
 		c.JSON(http.StatusOK, response)

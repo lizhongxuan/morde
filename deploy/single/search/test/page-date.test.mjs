@@ -77,7 +77,13 @@ test("patched web_url_read preserves date metadata from a local HTML fixture", a
     }
     response.setHeader("content-type", "text/html; charset=utf-8");
     if (request.method === "HEAD") return response.end();
-    response.end('<html><head><meta property="article:published_time" content="2026-11-06"></head><body><h1>Local test article</h1><p>Fixture body.</p></body></html>');
+    if (request.url === "/short") {
+      return response.end('<body><article><p>Stub.</p></article><section>Fallback page content.</section></body>');
+    }
+    response.end(`<html><head><meta property="article:published_time" content="2026-11-06"></head><body>
+      <nav>${"Site navigation ".repeat(150)}</nav><main><article><h1>Local test article</h1>
+      <p>${"Fixture body with substantive source text. ".repeat(4)}</p><pre><code>echo Morde</code></pre>
+      <div hidden>Hidden HTML</div></article></main></body></html>`);
   });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -89,6 +95,10 @@ test("patched web_url_read preserves date metadata from a local HTML fixture", a
   assert.match(markdown, /Page date metadata \(unverified\)/u);
   assert.match(markdown, /Published: 2026-11-06/u);
   assert.match(markdown, /Local test article/u);
+  assert.match(markdown, /echo Morde/u);
+  assert.doesNotMatch(markdown, /Site navigation|Hidden HTML/u);
+  const fallback = await fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/short`, 3000);
+  assert.match(fallback, /Fallback page content/u);
   await assert.rejects(
     fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/redirect`, 3000),
     /Insecure URL redirect blocked/u,
@@ -176,6 +186,7 @@ test("patcher verifies the exact package version and updates the installed URL r
   const packageRoot = path.join(tempRoot, "node_modules", "mcp-searxng");
   await mkdir(path.join(tempRoot, "patches"), { recursive: true });
   await writeFile(path.join(tempRoot, "patches", "page-date.mjs"), "export function extractPageDateMetadata() {}\n");
+  await writeFile(path.join(tempRoot, "patches", "article-content.mjs"), "export function extractArticleHTML() {}\n");
   await writeFile(path.join(tempRoot, "patches", "github-code-view.mjs"), "export function extractGitHubCodeView() {}\n");
   const dist = path.join(packageRoot, "dist");
   await mkdir(dist, { recursive: true });

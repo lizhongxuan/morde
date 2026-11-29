@@ -29,3 +29,9 @@ ssh -F "$HOME/.lima/morde-f01-u2604/ssh.config" -o ControlPath=none \
 该进程必须保持运行；重连后检查端口，并在虚拟机内请求 `http://127.0.0.1:8189/`。若端口已被其他进程占用，应先核对用途，不终止未知进程。确认转发和依赖后，虚拟机 Portal 配置使用 `/usr/bin/node`、`/opt/morde-search/node_modules/mcp-searxng/dist/cli.js` 和 `http://127.0.0.1:8189`，再由服务管理器完成更新。上述步骤仅为本机集成说明，未修改虚拟机已有进程或数据。
 
 Portal 配置模板默认启用内置搜索；启用前必须完成 SearXNG、Node、固定脚本路径和 Portal 回环连通检查。配置就绪后，`scripts/start-macos.sh` 会启动或复用本机搜索容器，并在已有的本地 Lima 启动环境下检查 DSH、Guardian 和 Portal 搜索配置，自动建立或复用回环转发；缺少依赖或检查失败时会提示原因。它不会替虚拟机安装 Node 或修改 Portal 配置，首次集成需要先完成上述准备。`--demo` 使用模拟数据，不启动搜索。
+
+## 普通网页的正文优先提取
+
+参考 [OpenClaw 的正文提取与回退](https://github.com/openclaw/openclaw/blob/ec90f8b46052de1536506bbebcb26f302552235b/src/agents/tools/web-fetch-utils.ts#L561)，在原有 `web_url_read` 后处理内优先转换唯一且有正文的 HTML `article`。保留标题、代码块、表格和原有未验证日期候选；弱信号、多文章或提取失败时退回原整页转换。GitHub 的仓库、分支、提交固定链接和源码匹配仍优先，不增加搜索依赖、出站请求、外部提取服务或权限。URL 与重定向校验、原始内容检查、分页和取消边界保持不变。新增解析使用上游已经锁定的 `node-html-parser` 版本，无运行脚本。
+
+`npm run test:morde-patches` 以本地 HTML fixture 验证导航不会挤占正文、代码和日期仍可读、短 stub 回退、GitHub 固定分支及拒绝非 HTTPS 跳转/私网策略；它不等同于 PC 的模型选择或工具调用端到端验收。

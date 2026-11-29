@@ -69,6 +69,19 @@ WHERE task_id=$1 AND sequence=$2`, claim.TaskID, claim.SourceEventSequence); err
 func TestPostgresTaskTerminalDeliveryMessageAndPublishedMarkerAreAtomicAndIdempotent(t *testing.T) {
 	f := newAgentLifecycleFixture(t)
 	ctx := context.Background()
+	var originalConversationID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT conversation_id FROM tasks WHERE id=$1`,
+		f.request.Fence.TaskID).Scan(&originalConversationID); err != nil {
+		t.Fatal(err)
+	}
+	sideConversationID, err := domain.NewConversationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO conversations (id,owner_id,title) VALUES ($1,$2,$3)`,
+		sideConversationID, f.request.Fence.OwnerID, "Another conversation"); err != nil {
+		t.Fatal(err)
+	}
 	commitTaskTerminalDeliveryFailure(t, f)
 	reply := "系统状态说明：任务执行状态为失败。原因：" + app.TaskTerminalDeliveryFailureExplanation("provider_unavailable")
 	claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-publisher", 30*time.Second, 1)
@@ -140,6 +153,16 @@ WHERE id=$1 AND task_id=$2 AND role='assistant' AND content=$3`, messageID, read
 	}
 	if assistantMessages != 1 {
 		t.Fatalf("published assistant messages=%d, want one", assistantMessages)
+	}
+	var originalReplies, misplacedReplies int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE conversation_id=$1),
+       count(*) FILTER (WHERE conversation_id<>$1)
+FROM conversation_messages WHERE owner_id=$2 AND role='assistant' AND (task_id=$3 OR content=$4)`,
+		originalConversationID, f.request.Fence.OwnerID, ready.TaskID, reply).Scan(&originalReplies, &misplacedReplies); err != nil {
+		t.Fatal(err)
+	}
+	if originalReplies != 1 || misplacedReplies != 0 {
+		t.Fatalf("assistant reply location after replay: original=%d misplaced=%d; want 1/0", originalReplies, misplacedReplies)
 	}
 	var storedState, storedMessageID string
 	if err := f.store.pool.QueryRow(ctx, `SELECT state,published_message_id FROM task_terminal_delivery_outbox WHERE id=$1`,

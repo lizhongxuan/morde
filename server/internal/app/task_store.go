@@ -115,6 +115,7 @@ type TaskK2Projection struct {
 
 type TaskDetails struct {
 	Task                            task.Task
+	ReadRestricted                  bool // Status remains readable, but operational details and chat navigation are withheld.
 	Attention                       *TaskAttention
 	Dependencies                    []Dependency
 	ChildJobs                       []ChildJob

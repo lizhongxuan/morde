@@ -253,6 +253,7 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 	result := AgentToolResult{Status: AgentToolSucceeded}
 	switch selected.MediaType {
 	case "application/pdf":
+		result.Status = AgentToolFailed
 		output = fmt.Sprintf("PDF original %q is attached. Read extracted text and page previews only if they are listed as Task files; otherwise explain that this PDF's contents are unavailable. The original PDF is not sent as raw model input.", selected.Name)
 	case "text/plain":
 		if sizeBytes < 0 || sizeBytes > maxAgentToolOutputBytes-1024 {
@@ -323,8 +324,12 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 			return AgentToolResult{Status: AgentToolNeedsUser, WaitingReason: "tool_call_budget"}, nil
 		}
 		usage.ToolCalls++
-		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", task.StepSucceeded,
-			"Read Task attachment", "Read an attachment linked to this Task.")
+		stepStatus, detail := task.StepSucceeded, "Read an attachment linked to this Task."
+		if result.Status == AgentToolFailed {
+			stepStatus, detail = task.StepFailed, "An original PDF was located, but this call did not read any pages."
+		}
+		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", stepStatus,
+			"Read Task attachment", detail)
 		if err != nil {
 			return AgentToolResult{}, err
 		}

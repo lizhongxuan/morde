@@ -558,6 +558,33 @@ private extension Optional where Wrapped == String {
     var isNilOrEmpty: Bool { self?.isEmpty != false }
 }
 
+struct MordeTaskConversationTarget: Decodable {
+    enum Destination: Equatable {
+        case personal(conversationID: String)
+        case project(projectID: String, conversationID: String)
+    }
+
+    let kind: String
+    let conversation_id: String
+    let project_id: String?
+
+    // A legacy response can try only the personal endpoint; the caller must
+    // still confirm that endpoint authorizes this exact conversation.
+    static func resolve(_ target: Self?, taskConversationID: String) -> Destination? {
+        guard taskConversationID.range(of: #"^c[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
+        guard let target else { return .personal(conversationID: taskConversationID) }
+        guard target.conversation_id == taskConversationID else { return nil }
+        if target.kind == "personal", target.project_id == nil {
+            return .personal(conversationID: taskConversationID)
+        }
+        if target.kind == "project", let projectID = target.project_id,
+           projectID.range(of: #"^j[a-z0-9]{7}$"#, options: .regularExpression) != nil {
+            return .project(projectID: projectID, conversationID: taskConversationID)
+        }
+        return nil
+    }
+}
+
 enum MordeNotificationPresentationPolicy {
     static func summary(_ summary: String?, redacted: Bool?) -> String {
         guard redacted == false, let summary else { return "不可查看" }

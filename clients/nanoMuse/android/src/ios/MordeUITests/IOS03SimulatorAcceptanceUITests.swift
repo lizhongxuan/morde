@@ -4147,7 +4147,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         cancelRemoteOpen.tap()
         app.buttons["返回"].tap()
 
-        for row in ["connectors", "permissions", "approvalRules", "notifications", "appearance"] {
+        for row in ["connectors", "permissions", "approvalRules", "appearance"] {
             let settingsRow = app.buttons["morde.settings.row.\(row)"]
             XCTAssertTrue(settingsRow.waitForExistence(timeout: 5))
             XCTAssertTrue(waitForHittable(settingsRow), "Settings row \(row) is covered by a transition")
@@ -4158,6 +4158,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             XCTAssertTrue(settingsRow.waitForExistence(timeout: 5))
         }
 
+        let notifications = app.buttons["morde.settings.row.notifications"]
+        XCTAssertTrue(waitForHittable(notifications), "Settings must offer the task notification list")
+        notifications.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["morde.notifications.list"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["当前没有通知。"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["暂未实现"].exists)
+        app.buttons["返回"].tap()
         app.buttons["morde.settings.row.about"].tap()
         XCTAssertTrue(app.staticTexts["Morde iOS"].waitForExistence(timeout: 5))
     }

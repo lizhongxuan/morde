@@ -5,6 +5,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const PATCH_MARKER = "MORDE_PAGE_DATE_METADATA_PATCH_V1";
 export const GITHUB_CODE_VIEW_MARKER = "MORDE_GITHUB_CODE_VIEW_V1";
 const GITHUB_IMPORT = 'import { extractGitHubCodeView } from "../../../patches/github-code-view.mjs";';
+export const ARTICLE_CONTENT_MARKER = "MORDE_ARTICLE_CONTENT_V1";
+const ARTICLE_IMPORT = 'import { extractArticleHTML } from "../../../patches/article-content.mjs";';
 export const HTTPS_REDIRECT_MARKER = "MORDE_HTTPS_REDIRECT_POLICY_V1";
 
 const UPSTREAM_IMPORT = 'import { NodeHtmlMarkdown } from "node-html-markdown";';
@@ -28,6 +30,16 @@ const GITHUB_CONVERSION = [
   '    }',
   PATCHED_CONVERSION,
 ].join("\n");
+const ARTICLE_CONVERSION = GITHUB_CONVERSION.replace(
+  '    const markdown = convertText(read.text, type, attempt.url);',
+  [
+    '    attempt.signal?.throwIfAborted();',
+    '    assertSafeOutput(read.text);',
+    '    const article = type.kind === "html" ? extractArticleHTML(read.text) : "";',
+    '    const preferred = article ? convertText(article, type, attempt.url) : "";',
+    '    const markdown = preferred.trim() ? preferred : convertText(read.text, type, attempt.url);',
+  ].join("\n"),
+);
 const PATCHED_REDIRECT = [
   "    const next = new URL(location, current);",
   "    assertUrlAllowed(next);",
@@ -59,8 +71,17 @@ export function patchUrlReader(source) {
     source = source
       .replace(PATCH_IMPORT, `${GITHUB_IMPORT} // ${GITHUB_CODE_VIEW_MARKER}\n${PATCH_IMPORT}`)
       .replace(PATCHED_CONVERSION, GITHUB_CONVERSION);
-  } else if (!source.includes(GITHUB_IMPORT) || !source.includes(GITHUB_CONVERSION)) {
+  } else if (!source.includes(GITHUB_IMPORT) ||
+    !(source.includes(GITHUB_CONVERSION) || source.includes(ARTICLE_CONVERSION))) {
     throw new Error("The existing Morde code view patch is incomplete; refusing to continue.");
+  }
+  if (!source.includes(ARTICLE_CONTENT_MARKER)) {
+    if (!source.includes(GITHUB_CONVERSION)) throw new Error("The Morde article patch cannot find the installed conversion.");
+    source = source
+      .replace(GITHUB_IMPORT, `${ARTICLE_IMPORT} // ${ARTICLE_CONTENT_MARKER}\n${GITHUB_IMPORT}`)
+      .replace(GITHUB_CONVERSION, ARTICLE_CONVERSION);
+  } else if (!source.includes(ARTICLE_IMPORT) || !source.includes(ARTICLE_CONVERSION)) {
+    throw new Error("The Morde article patch is incomplete; refusing to continue.");
   }
   return source;
 }
@@ -76,6 +97,10 @@ export async function applyPatch(packageDir) {
   const githubHelper = await readFile(githubHelperPath, "utf8");
   if (!githubHelper.includes("export function extractGitHubCodeView")) {
     throw new Error("The Morde GitHub code view helper is missing or invalid.");
+  }
+  const articleHelper = await readFile(path.join(path.dirname(helperPath), "article-content.mjs"), "utf8");
+  if (!articleHelper.includes("export function extractArticleHTML")) {
+    throw new Error("The Morde article helper is missing or invalid.");
   }
   const packagePath = path.join(packageRoot, "package.json");
   const metadata = JSON.parse(await readFile(packagePath, "utf8"));

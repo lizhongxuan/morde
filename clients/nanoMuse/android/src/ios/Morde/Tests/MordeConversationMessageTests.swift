@@ -559,6 +559,24 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertFalse(MordeProjectMessageHistory.validCursor(String(repeating: "a", count: 1025)))
     }
 
+    func testTaskNotificationChatTargetRequiresMatchingTypedSideAndSafeIDs() {
+        let chat = "c1234567"
+        func target(_ kind: String, _ conversation: String = "c1234567",
+                    _ project: String? = nil) -> MordeTaskConversationTarget {
+            MordeTaskConversationTarget(kind: kind, conversation_id: conversation, project_id: project)
+        }
+        XCTAssertEqual(MordeTaskConversationTarget.resolve(target("personal"), taskConversationID: chat),
+                       .personal(conversationID: chat))
+        XCTAssertEqual(MordeTaskConversationTarget.resolve(target("project", chat, "j1234567"), taskConversationID: chat),
+                       .project(projectID: "j1234567", conversationID: chat))
+        XCTAssertEqual(MordeTaskConversationTarget.resolve(nil, taskConversationID: chat), .personal(conversationID: chat))
+        for bad in [target("project"), target("personal", chat, "j1234567"), target("project", chat, "../bad"),
+                    target("project", "c7654321", "j1234567"), target("unknown")] {
+            XCTAssertNil(MordeTaskConversationTarget.resolve(bad, taskConversationID: chat))
+        }
+        XCTAssertNil(MordeTaskConversationTarget.resolve(nil, taskConversationID: "../bad"))
+    }
+
     func testConversationHistoryCursorStateRejectsCyclesAndAllowsRetryAfterInvalidPage() {
         var cursors = MordeConversationHistoryCursorState()
         XCTAssertTrue(cursors.acceptPage(requestCursor: "page-1", nextCursor: "page-2"))

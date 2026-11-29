@@ -1537,6 +1537,7 @@ func taskStatusOnlyProjection(value task.Task) task.Task {
 }
 
 func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
+	value.ReadRestricted = true
 	value.Task = taskStatusOnlyProjection(value.Task)
 	value.Dependencies = nil
 	value.ChildJobs = nil

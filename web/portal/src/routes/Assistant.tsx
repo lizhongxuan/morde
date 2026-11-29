@@ -95,6 +95,8 @@ type TaskArtifact = Task['artifacts'][number];
 type ClarificationQuestionGroup = components['schemas']['TaskClarificationQuestionGroup'];
 type ClarificationAnswerDraft = { optionIDs?: string[]; text?: string; skipped?: boolean };
 type ClarificationInteraction = {
+  conversationID: string;
+  actorID: string;
   clarificationID: string;
   version: number;
   question: string;
@@ -2624,6 +2626,7 @@ export function Assistant() {
     ...conversationTaskItems.map((item) => item.id),
     ...recentConversationTaskItems.map((item) => item.id),
     ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
+    ...(waitingAccountTasks.data?.items ?? []).filter((item) => item.conversation_id === conversationID).map((item) => item.id),
   ]);
   const taskQueries = useQueries({ queries: taskIDs.map((id) => ({
     queryKey: ['task', id], queryFn: () => portalApi.task(id),
@@ -3029,6 +3032,22 @@ export function Assistant() {
   }
   for (const [taskID, messageID] of relatedUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
   for (const [taskID, messageID] of latestSourceUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
+  // Keep live questions near the composer instead of depending on which history
+  // pages happen to be open. Authorization still comes from fresh Task details.
+  const liveClarifications = new Map<string, Task | undefined>();
+  const liveClarificationKeys: string[] = [];
+  for (const task of tasks) {
+    const request = task.clarification_request;
+    if (!request || !taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', user?.id)) continue;
+    liveClarifications.set(task.id, task);
+    liveClarificationKeys.push(clarificationDraftKey(task.id, request.id, request.version));
+  }
+  // Keep the response receipt in the same card while fresh Task details converge.
+  for (const [taskID, interaction] of Object.entries(clarificationInteractions)) {
+    if (interaction.conversationID === conversationID && interaction.actorID === user?.id &&
+        !liveClarifications.has(taskID)) liveClarifications.set(taskID, tasksByID.get(taskID));
+  }
+  const liveClarificationKey = liveClarificationKeys.sort().join('|');
   const acknowledgedUserMessageByTaskID = new Map<string, string>();
   const ambiguousAcknowledgementTaskIDs = new Set<string>();
   for (const message of displayMessages) {
@@ -3415,7 +3434,8 @@ export function Assistant() {
   };
   const submitClarificationAnswer = async (task: Task) => {
     const request = task.clarification_request;
-    if (!request || !taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', user?.id) || task.conversation_id !== conversationID) {
+    const actorID = user?.id;
+    if (!actorID || !request || !taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', actorID) || task.conversation_id !== conversationID) {
       notify('澄清请求已变化，请核对任务最新状态。', 'error');
       return;
     }
@@ -3440,7 +3460,7 @@ export function Assistant() {
         ...(fileDeliveryIntent ? { file_delivery_intent: fileDeliveryIntent } : {}) });
     const key = taskActionKey(actionScope, fingerprint);
     setClarificationInteractions((current) => ({ ...current, [task.id]: {
-      clarificationID: request.id, version: request.version, question: request.question, status: 'sending',
+      conversationID: task.conversation_id, actorID, clarificationID: request.id, version: request.version, question: request.question, status: 'sending',
     } }));
     try {
       if (structuredBody) {
@@ -3468,7 +3488,7 @@ export function Assistant() {
         return next;
       });
       setClarificationInteractions((current) => ({ ...current, [task.id]: {
-        clarificationID: request.id, version: request.version, question: request.question,
+        conversationID: task.conversation_id, actorID, clarificationID: request.id, version: request.version, question: request.question,
         status: 'submitted', message: '补充信息已提交，等待任务状态更新。',
       } }));
       await Promise.all([
@@ -3482,7 +3502,7 @@ export function Assistant() {
       if (isResourceNoLongerAccessible(error)) {
         clearTaskActionKey(actionScope, key);
         setClarificationInteractions((current) => ({ ...current, [task.id]: {
-          clarificationID: request.id, version: request.version, question: request.question,
+          conversationID: task.conversation_id, actorID, clarificationID: request.id, version: request.version, question: request.question,
           status: 'revoked', message: details.message,
         } }));
         client.removeQueries({ queryKey: ['task', task.id], exact: true });
@@ -3495,7 +3515,7 @@ export function Assistant() {
       } else if (details.code === 'conflict') {
         clearTaskActionKey(actionScope, key);
         setClarificationInteractions((current) => ({ ...current, [task.id]: {
-          clarificationID: request.id, version: request.version, question: request.question,
+          conversationID: task.conversation_id, actorID, clarificationID: request.id, version: request.version, question: request.question,
           status: 'expired', message: '此澄清已过期或版本已变化，正在刷新任务状态。请核对最新问题后再回答。',
         } }));
         await Promise.all([
@@ -3507,7 +3527,7 @@ export function Assistant() {
       } else {
         const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
         setClarificationInteractions((current) => ({ ...current, [task.id]: {
-          clarificationID: request.id, version: request.version, question: request.question,
+          conversationID: task.conversation_id, actorID, clarificationID: request.id, version: request.version, question: request.question,
           status: uncertain ? 'unknown' : 'failed',
           message: uncertain ? '提交结果待确认；重试相同回答会复用原请求编号。' : details.message,
         } }));
@@ -4175,7 +4195,7 @@ export function Assistant() {
       setShowJumpToLatest(false);
     }
   }, [conversationID, conversationScrollPositionKey, messages.data, displayMessages.length, latestDisplayMessageContent,
-    outbox.entries.length, historyPageLoadVersion, variantSelectionSignature]);
+    outbox.entries.length, historyPageLoadVersion, variantSelectionSignature, liveClarificationKey]);
 
   useEffect(() => {
     if (conversationID && finishedTaskIDs) {
@@ -4253,6 +4273,136 @@ export function Assistant() {
         </div>
       </div>
     </div>;
+  };
+  const renderClarificationCard = (messageTaskID: string, messageTask?: Task) => {
+    const activeClarification = messageTask?.conversation_id === conversationID &&
+      taskAttentionActionIsAvailableForCurrentUser(messageTask, 'clarify', user?.id)
+      ? messageTask.clarification_request : null;
+    const interaction = clarificationInteractions[messageTaskID];
+    const savedClarificationInteraction = interaction?.conversationID === conversationID &&
+      interaction?.actorID === user?.id ? interaction : undefined;
+    const clarificationInteraction = activeClarification && savedClarificationInteraction &&
+      (savedClarificationInteraction.clarificationID !== activeClarification.id || savedClarificationInteraction.version !== activeClarification.version)
+      ? undefined : savedClarificationInteraction;
+    const clarificationDisplay = activeClarification ?? (clarificationInteraction ? {
+      id: clarificationInteraction.clarificationID,
+      version: clarificationInteraction.version,
+      question: clarificationInteraction.question,
+    } : null);
+    const clarificationDraftID = activeClarification
+      ? clarificationDraftKey(messageTaskID, activeClarification.id, activeClarification.version) : '';
+    const clarificationAnswer = clarificationDraftID ? clarificationAnswers[clarificationDraftID] ?? '' : '';
+    const clarificationQuestionGroup = activeClarification?.question_group ?? null;
+    const clarificationStructuredDraft = clarificationDraftID ? clarificationStructuredDrafts[clarificationDraftID] ?? {} : {};
+    const clarificationStructuredDraftIsSubmittable = clarificationQuestionGroup
+      ? clarificationStructuredDraftIsValid(clarificationQuestionGroup, clarificationStructuredDraft) : false;
+    const fileDeliveryClarification = !clarificationQuestionGroup && isFileDeliveryIntentClarification(activeClarification?.call_id);
+    const clarificationFileDeliveryIntent = fileDeliveryClarification
+      ? clarificationFileDeliveryIntents[clarificationDraftID] : undefined;
+    const updateStructuredClarificationAnswer = (questionID: string, changes: Partial<ClarificationAnswerDraft>) => {
+      setClarificationStructuredDrafts((current) => {
+        const draft = current[clarificationDraftID] ?? {};
+        return { ...current, [clarificationDraftID]: {
+          ...draft, [questionID]: { ...draft[questionID], ...changes },
+        } };
+      });
+    };
+    const clarificationInteractionLabel = clarificationInteraction?.status === 'submitted' ? '已提交'
+      : clarificationInteraction?.status === 'sending' ? '正在提交'
+        : clarificationInteraction?.status === 'expired' ? '已过期'
+          : clarificationInteraction?.status === 'failed' ? '提交失败'
+            : clarificationInteraction?.status === 'unknown' ? '结果待确认'
+              : clarificationInteraction?.status === 'revoked' ? '权限已变化' : '等待回复';
+    if (!clarificationDisplay) return null;
+    return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的澄清回复">
+        <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+        <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+          <section className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
+            <header className="task-approval-card-heading">
+              <h3>需要补充信息</h3>
+              <span>{clarificationInteractionLabel}</span>
+            </header>
+            {messageTask && clarificationInteraction?.status !== 'revoked' && <p>{safeTaskActivityText(clarificationDisplay.question, 1_000).value}</p>}
+            {clarificationInteraction?.status === 'submitted' && <p role="status">{clarificationInteraction.message}</p>}
+            {clarificationInteraction?.status === 'sending' && <p role="status">正在提交补充信息…</p>}
+            {clarificationInteraction?.status === 'unknown' && <p role="status">{clarificationInteraction.message}</p>}
+            {(clarificationInteraction?.status === 'expired' || clarificationInteraction?.status === 'failed' || clarificationInteraction?.status === 'revoked') &&
+              <p role="alert">{clarificationInteraction.message}</p>}
+            {activeClarification && clarificationInteraction?.status !== 'submitted' &&
+              clarificationInteraction?.status !== 'sending' && clarificationInteraction?.status !== 'expired' &&
+              clarificationInteraction?.status !== 'revoked' &&
+              <form aria-label="提交澄清回复" onSubmit={(event) => {
+                event.preventDefault();
+                if (messageTask) void submitClarificationAnswer(messageTask);
+              }}>
+                {clarificationQuestionGroup ? clarificationQuestionGroup.questions.map((question) => {
+                  const answerDraft = clarificationStructuredDraft[question.id] ?? {};
+                  const selectedOptionIDs = answerDraft.optionIDs ?? [];
+                  const skipped = Boolean(answerDraft.skipped);
+                  const controlsDisabled = clarificationInteraction?.status === 'unknown' || skipped;
+                  const inputName = `clarification-${encodeURIComponent(messageTaskID)}-${encodeURIComponent(clarificationQuestionGroup.id)}-${question.id}`;
+                  return <fieldset className="fieldset task-clarification-question" key={question.id}>
+                    <legend>{safeTaskActivityText(question.prompt, 1_024).value}{question.required ? '（必填）' : '（可选）'}</legend>
+                    {question.type === 'free_text' ? <textarea aria-label={`${question.prompt}答复`}
+                      value={answerDraft.text ?? ''} maxLength={4_096} disabled={controlsDisabled}
+                      placeholder="在这里填写…"
+                      onChange={(event) => updateStructuredClarificationAnswer(question.id, {
+                        optionIDs: [], text: event.target.value, skipped: false,
+                      })} /> : question.options.map((option) => <label key={option.id}>
+                      <input type={question.type === 'single_choice' ? 'radio' : 'checkbox'} name={inputName}
+                        checked={selectedOptionIDs.includes(option.id)} disabled={controlsDisabled}
+                        onChange={(event) => {
+                          if (question.type === 'single_choice') {
+                            updateStructuredClarificationAnswer(question.id, { optionIDs: [option.id], text: '', skipped: false });
+                            return;
+                          }
+                          const nextSelected = new Set(selectedOptionIDs);
+                          if (event.currentTarget.checked) nextSelected.add(option.id);
+                          else nextSelected.delete(option.id);
+                          updateStructuredClarificationAnswer(question.id, {
+                            optionIDs: question.options.filter((item) => nextSelected.has(item.id)).map((item) => item.id),
+                            text: '', skipped: false,
+                          });
+                        }} />{option.label}
+                    </label>)}
+                    {question.allow_skip && <label><input type="checkbox" checked={skipped}
+                      disabled={clarificationInteraction?.status === 'unknown'}
+                      onChange={(event) => updateStructuredClarificationAnswer(question.id, {
+                        optionIDs: [], text: '', skipped: event.currentTarget.checked,
+                      })} />跳过此问题</label>}
+                  </fieldset>;
+                }) : <>
+                  <label className="sr-only" htmlFor={`clarification-answer-${encodeURIComponent(messageTaskID)}`}>澄清问题答复</label>
+                  <textarea id={`clarification-answer-${encodeURIComponent(messageTaskID)}`} aria-label="澄清问题答复"
+                    value={clarificationAnswer} maxLength={16_384}
+                    onChange={(event) => setClarificationAnswers((current) => ({ ...current, [clarificationDraftID]: event.target.value }))}
+                    placeholder="在这里补充信息…" disabled={clarificationInteraction?.status === 'unknown'} />
+                </>}
+                {fileDeliveryClarification && <fieldset aria-label="文件交付方式">
+                  <legend>文件交付方式</legend>
+                  <label><input type="radio" name={`file-delivery-intent-${encodeURIComponent(messageTaskID)}`}
+                    checked={clarificationFileDeliveryIntent === 'none'}
+                    disabled={clarificationInteraction?.status === 'unknown'}
+                    onChange={() => setClarificationFileDeliveryIntents((current) => ({ ...current, [clarificationDraftID]: 'none' }))} />
+                    只需在聊天中回答</label>
+                  {messageTask?.workspace_id ? <label><input type="radio" name={`file-delivery-intent-${encodeURIComponent(messageTaskID)}`}
+                    checked={clarificationFileDeliveryIntent === 'required'}
+                    disabled={clarificationInteraction?.status === 'unknown'}
+                    onChange={() => setClarificationFileDeliveryIntents((current) => ({ ...current, [clarificationDraftID]: 'required' }))} />
+                    需要交付文件</label> : <p role="note">当前任务尚未绑定 Workspace。若需要交付文件，请先绑定 Workspace，再重新提交此澄清。</p>}
+                </fieldset>}
+                <div className="chat-approval-actions">
+                  <button type="submit" className="button button-primary"
+                    disabled={clarificationQuestionGroup ? !clarificationStructuredDraftIsSubmittable
+                      : !clarificationAnswer.trim() || (fileDeliveryClarification && (!clarificationFileDeliveryIntent ||
+                        (clarificationFileDeliveryIntent === 'required' && !messageTask?.workspace_id)))}>
+                    {clarificationInteraction?.status === 'unknown' ? '使用相同回答重试' : '提交并继续'}
+                  </button>
+                </div>
+              </form>}
+          </section>
+        </div>
+      </div>;
   };
   const renderTaskDetail = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
@@ -4687,44 +4837,8 @@ export function Assistant() {
                   const canRetryModelRecovery = Boolean(user?.id && messageTask && taskAttention?.kind === 'paused_retryable' &&
                     taskAttention.action === 'retry' && taskModelRecoveryRetryIsAvailable(messageTask));
                   const retryingModelRecovery = messageTask ? modelRecoveryRetryingTaskIDs.has(messageTask.id) : false;
-                  const activeClarification = messageTask?.conversation_id === conversationID &&
-                    taskAttentionActionIsAvailableForCurrentUser(messageTask, 'clarify', user?.id)
-                    ? messageTask.clarification_request : null;
                   const canHandleApproval = messageTask?.conversation_id === conversationID &&
                     taskAttentionActionIsAvailableForCurrentUser(messageTask, 'approve', user?.id);
-                  const savedClarificationInteraction = messageTaskID ? clarificationInteractions[messageTaskID] : undefined;
-                  const clarificationInteraction = activeClarification && savedClarificationInteraction &&
-                    (savedClarificationInteraction.clarificationID !== activeClarification.id || savedClarificationInteraction.version !== activeClarification.version)
-                    ? undefined : savedClarificationInteraction;
-                  const clarificationDisplay = activeClarification ?? (clarificationInteraction ? {
-                    id: clarificationInteraction.clarificationID,
-                    version: clarificationInteraction.version,
-                    question: clarificationInteraction.question,
-                  } : null);
-                  const clarificationDraftID = activeClarification
-                    ? clarificationDraftKey(messageTaskID, activeClarification.id, activeClarification.version) : '';
-                  const clarificationAnswer = clarificationDraftID ? clarificationAnswers[clarificationDraftID] ?? '' : '';
-                  const clarificationQuestionGroup = activeClarification?.question_group ?? null;
-                  const clarificationStructuredDraft = clarificationDraftID ? clarificationStructuredDrafts[clarificationDraftID] ?? {} : {};
-                  const clarificationStructuredDraftIsSubmittable = clarificationQuestionGroup
-                    ? clarificationStructuredDraftIsValid(clarificationQuestionGroup, clarificationStructuredDraft) : false;
-                  const fileDeliveryClarification = !clarificationQuestionGroup && isFileDeliveryIntentClarification(activeClarification?.call_id);
-                  const clarificationFileDeliveryIntent = fileDeliveryClarification
-                    ? clarificationFileDeliveryIntents[clarificationDraftID] : undefined;
-                  const updateStructuredClarificationAnswer = (questionID: string, changes: Partial<ClarificationAnswerDraft>) => {
-                    setClarificationStructuredDrafts((current) => {
-                      const draft = current[clarificationDraftID] ?? {};
-                      return { ...current, [clarificationDraftID]: {
-                        ...draft, [questionID]: { ...draft[questionID], ...changes },
-                      } };
-                    });
-                  };
-                  const clarificationInteractionLabel = clarificationInteraction?.status === 'submitted' ? '已提交'
-                    : clarificationInteraction?.status === 'sending' ? '正在提交'
-                      : clarificationInteraction?.status === 'expired' ? '已过期'
-                        : clarificationInteraction?.status === 'failed' ? '提交失败'
-                          : clarificationInteraction?.status === 'unknown' ? '结果待确认'
-                            : clarificationInteraction?.status === 'revoked' ? '权限已变化' : '等待回复';
                   const showRoutingFailure = isUnlinkedRoutingFailure(message);
                   const routingRetryActorMatches = conversationMessageActorID(message) === user?.id;
                   const retryEligibilityQuery = routingRetryEligibilityByMessageID.get(message.id);
@@ -4735,8 +4849,6 @@ export function Assistant() {
                     && retryConversationMessageProcessing.variables?.messageID === message.id;
                   const routingFailureNextStepText = routingFailureNextStep(message, routingRetryActorMatches,
                     routingRetryCapabilityState, retryEligibilityQuery);
-                  const showClarificationCard = message.role === 'user' && Boolean(messageTaskID) &&
-                    latestUserMessageByTaskID.get(messageTaskID) === message.id && Boolean(clarificationDisplay);
                   const previous = displayMessages[index - 1];
                   const messageDate = formatDate(message.created_at).split(' ')[0];
                   const showDate = !previous || formatDate(previous.created_at).split(' ')[0] !== messageDate;
@@ -4844,97 +4956,11 @@ export function Assistant() {
                             onDecision={(decision) => submitApprovalDecision(messageTask, decision)} />
                         </div>
                       </div>}
-                    {showClarificationCard && clarificationDisplay && <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的澄清回复">
-                      <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                      <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
-                        <section className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
-                          <header className="task-approval-card-heading">
-                            <h3>需要补充信息</h3>
-                            <span>{clarificationInteractionLabel}</span>
-                          </header>
-                          <p>{safeTaskActivityText(clarificationDisplay.question, 1_000).value}</p>
-                          {clarificationInteraction?.status === 'submitted' && <p role="status">{clarificationInteraction.message}</p>}
-                          {clarificationInteraction?.status === 'sending' && <p role="status">正在提交补充信息…</p>}
-                          {clarificationInteraction?.status === 'unknown' && <p role="status">{clarificationInteraction.message}</p>}
-                          {(clarificationInteraction?.status === 'expired' || clarificationInteraction?.status === 'failed' || clarificationInteraction?.status === 'revoked') &&
-                            <p role="alert">{clarificationInteraction.message}</p>}
-                          {activeClarification && clarificationInteraction?.status !== 'submitted' &&
-                            clarificationInteraction?.status !== 'sending' && clarificationInteraction?.status !== 'expired' &&
-                            clarificationInteraction?.status !== 'revoked' &&
-                            <form aria-label="提交澄清回复" onSubmit={(event) => {
-                              event.preventDefault();
-                              void submitClarificationAnswer(messageTask!);
-                            }}>
-                              {clarificationQuestionGroup ? clarificationQuestionGroup.questions.map((question) => {
-                                const answerDraft = clarificationStructuredDraft[question.id] ?? {};
-                                const selectedOptionIDs = answerDraft.optionIDs ?? [];
-                                const skipped = Boolean(answerDraft.skipped);
-                                const controlsDisabled = clarificationInteraction?.status === 'unknown' || skipped;
-                                const inputName = `clarification-${encodeURIComponent(messageTaskID)}-${encodeURIComponent(clarificationQuestionGroup.id)}-${question.id}`;
-                                return <fieldset className="fieldset task-clarification-question" key={question.id}>
-                                  <legend>{safeTaskActivityText(question.prompt, 1_024).value}{question.required ? '（必填）' : '（可选）'}</legend>
-                                  {question.type === 'free_text' ? <textarea aria-label={`${question.prompt}答复`}
-                                    value={answerDraft.text ?? ''} maxLength={4_096} disabled={controlsDisabled}
-                                    placeholder="在这里填写…"
-                                    onChange={(event) => updateStructuredClarificationAnswer(question.id, {
-                                      optionIDs: [], text: event.target.value, skipped: false,
-                                    })} /> : question.options.map((option) => <label key={option.id}>
-                                    <input type={question.type === 'single_choice' ? 'radio' : 'checkbox'} name={inputName}
-                                      checked={selectedOptionIDs.includes(option.id)} disabled={controlsDisabled}
-                                      onChange={(event) => {
-                                        if (question.type === 'single_choice') {
-                                          updateStructuredClarificationAnswer(question.id, { optionIDs: [option.id], text: '', skipped: false });
-                                          return;
-                                        }
-                                        const nextSelected = new Set(selectedOptionIDs);
-                                        if (event.currentTarget.checked) nextSelected.add(option.id);
-                                        else nextSelected.delete(option.id);
-                                        updateStructuredClarificationAnswer(question.id, {
-                                          optionIDs: question.options.filter((item) => nextSelected.has(item.id)).map((item) => item.id),
-                                          text: '', skipped: false,
-                                        });
-                                      }} />{option.label}
-                                  </label>)}
-                                  {question.allow_skip && <label><input type="checkbox" checked={skipped}
-                                    disabled={clarificationInteraction?.status === 'unknown'}
-                                    onChange={(event) => updateStructuredClarificationAnswer(question.id, {
-                                      optionIDs: [], text: '', skipped: event.currentTarget.checked,
-                                    })} />跳过此问题</label>}
-                                </fieldset>;
-                              }) : <>
-                                <label className="sr-only" htmlFor={`clarification-answer-${encodeURIComponent(messageTaskID)}`}>澄清问题答复</label>
-                                <textarea id={`clarification-answer-${encodeURIComponent(messageTaskID)}`} aria-label="澄清问题答复"
-                                  value={clarificationAnswer} maxLength={16_384}
-                                  onChange={(event) => setClarificationAnswers((current) => ({ ...current, [clarificationDraftID]: event.target.value }))}
-                                  placeholder="在这里补充信息…" disabled={clarificationInteraction?.status === 'unknown'} />
-                              </>}
-                              {fileDeliveryClarification && <fieldset aria-label="文件交付方式">
-                                <legend>文件交付方式</legend>
-                                <label><input type="radio" name={`file-delivery-intent-${encodeURIComponent(messageTaskID)}`}
-                                  checked={clarificationFileDeliveryIntent === 'none'}
-                                  disabled={clarificationInteraction?.status === 'unknown'}
-                                  onChange={() => setClarificationFileDeliveryIntents((current) => ({ ...current, [clarificationDraftID]: 'none' }))} />
-                                  只需在聊天中回答</label>
-                                {messageTask?.workspace_id ? <label><input type="radio" name={`file-delivery-intent-${encodeURIComponent(messageTaskID)}`}
-                                  checked={clarificationFileDeliveryIntent === 'required'}
-                                  disabled={clarificationInteraction?.status === 'unknown'}
-                                  onChange={() => setClarificationFileDeliveryIntents((current) => ({ ...current, [clarificationDraftID]: 'required' }))} />
-                                  需要交付文件</label> : <p role="note">当前任务尚未绑定 Workspace。若需要交付文件，请先绑定 Workspace，再重新提交此澄清。</p>}
-                              </fieldset>}
-                              <div className="chat-approval-actions">
-                                <button type="submit" className="button button-primary"
-                                  disabled={clarificationQuestionGroup ? !clarificationStructuredDraftIsSubmittable
-                                    : !clarificationAnswer.trim() || (fileDeliveryClarification && (!clarificationFileDeliveryIntent ||
-                                      (clarificationFileDeliveryIntent === 'required' && !messageTask?.workspace_id)))}>
-                                  {clarificationInteraction?.status === 'unknown' ? '使用相同回答重试' : '提交并继续'}
-                                </button>
-                              </div>
-                            </form>}
-                        </section>
-                      </div>
-                    </div>}
                   </Fragment>;
                 })}
+                {[...liveClarifications].map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
+                  {renderClarificationCard(taskID, task)}
+                </Fragment>)}
               </div>}
           {pendingMessages.map(renderPendingMessage)}
           {showConversationThinking && <div className="chat-message-row chat-message-row-assistant chat-thinking-row" role="status" aria-label="Morde 正在思考">

@@ -5323,6 +5323,7 @@ struct MordeTask: Decodable, Identifiable {
     let model_id: String?; let queue_priority: String?
     let workspace_id: String?; let input_revision: Int64?
     let objective: String; let display_title: String?; let status: String
+    let conversation_target: MordeTaskConversationTarget?
     let event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
@@ -6964,6 +6965,7 @@ private struct MordeIndependentSendTarget {
     private var projectConversationLoadGeneration = UUID()
     private var projectConversationMessagesGeneration = UUID()
     private var earlierProjectMessagesRequest = UUID()
+    private var notificationOpenGeneration = UUID()
     private var devicesLoadGeneration = UUID()
     @Published var currentConversation: String?
     @Published var currentTask: MordeTask?
@@ -14425,25 +14427,87 @@ private struct MordeIndependentSendTarget {
         }
     }
 
-    func openNotification(_ notice: MordeNotification) async -> Bool {
-        var focusedTask = false
-        let scope = currentDataScope
+    func openNotification(_ notice: MordeNotification) async -> MordeTaskConversationTarget.Destination? {
+        guard let scope = currentDataScope,
+              notice.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
+        let generation = UUID()
+        notificationOpenGeneration = generation
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && currentDataScope == scope && notificationOpenGeneration == generation
+        }
+
+        var destination: MordeTaskConversationTarget.Destination?
         do {
-            let _: MordeEmpty = try await call("/api/notifications/\(notice.id)/read", method: "POST")
             if notice.canOpenTask, let id = notice.task_id {
-                let linkedTask: MordeTask = try await call("/api/tasks/\(id)")
-                guard linkedTask.id == id else { throw URLError(.cannotParseResponse) }
-                await chooseConversation(linkedTask.conversation_id)
-                guard MordeConversationTaskState.belongs(
-                    taskConversationID: linkedTask.conversation_id,
-                    toSelectedConversationID: currentConversation) else { return false }
-                currentTask = linkedTask
-                applyCurrentTaskAssistantSnapshot(linkedTask)
-                focusedTask = true
+                guard MordeTaskResponsePolicy.hasValidTaskID(id) else { throw URLError(.cannotParseResponse) }
+                let linkedTask: MordeTask = try await portalCall("/api/tasks/\(id)", expectedScope: scope)
+                guard stillCurrent() else { return nil }
+                guard linkedTask.id == id,
+                      let target = MordeTaskConversationTarget.resolve(linkedTask.conversation_target,
+                                                                      taskConversationID: linkedTask.conversation_id)
+                else { throw URLError(.cannotParseResponse) }
+
+                switch target {
+                case .personal(let conversationID):
+                    let conversation: MordeConversation = try await portalCall(
+                        "/api/conversations/\(conversationID)", expectedScope: scope)
+                    guard stillCurrent() else { return nil }
+                    guard conversation.id == conversationID else { throw URLError(.cannotParseResponse) }
+                    await chooseConversation(conversationID)
+                    guard stillCurrent(), currentConversation == conversationID else { return nil }
+                    guard resourceState(.messages).isLoaded else { throw URLError(.resourceUnavailable) }
+                    currentTask = linkedTask
+                    applyCurrentTaskAssistantSnapshot(linkedTask)
+                case .project(let projectID, let conversationID):
+                    guard projectBudgetExecutionAvailable == true else { throw URLError(.resourceUnavailable) }
+                    let project: MordeProject = try await portalCall("/api/projects/\(projectID)", expectedScope: scope)
+                    guard stillCurrent() else { return nil }
+                    let conversation: MordeProjectConversation = try await portalCall(
+                        "/api/projects/\(projectID)/conversations/\(conversationID)", expectedScope: scope)
+                    guard stillCurrent() else { return nil }
+                    guard project.id == projectID, isValidProject(project), conversation.id == conversationID,
+                          isValidProjectConversation(conversation, projectID: projectID)
+                    else { throw URLError(.cannotParseResponse) }
+                    // Refresh only this authorized target. Do not depend on its position in a list.
+                    if let index = projects.firstIndex(where: { $0.id == projectID }) {
+                        projects[index] = project
+                    } else {
+                        projects.append(project)
+                    }
+                    guard prepareProjectSelection(projectID) else { return nil }
+                    if let index = projectConversations.firstIndex(where: { $0.id == conversationID }) {
+                        projectConversations[index] = conversation
+                    } else {
+                        projectConversations.append(conversation)
+                    }
+                    await selectProjectConversation(conversationID)
+                    guard stillCurrent(), selectedProjectID == projectID,
+                          selectedProjectConversationID == conversationID else { return nil }
+                    guard projectConversationMessagesState.isLoaded else { throw URLError(.resourceUnavailable) }
+                    projectConversationTask = projectConversationTasks.first { $0.id == id } ?? linkedTask
+                }
+                destination = target
             }
-        } catch { self.error = error.localizedDescription }
+
+            // Keep the notice unread if opening the original chat failed.
+            let _: MordeEmpty = try await portalCall("/api/notifications/\(notice.id)/read", method: "POST",
+                                                     expectedScope: scope)
+        } catch {
+            guard stillCurrent() else { return nil }
+            self.error = AppLocalized("Task details unavailable")
+        }
+        guard stillCurrent() else { return nil }
         await refreshNotifications(scope: scope)
-        return focusedTask
+        guard stillCurrent() else { return nil }
+        switch destination {
+        case .personal(let conversationID) where currentConversation == conversationID:
+            return destination
+        case .project(let projectID, let conversationID)
+            where selectedProjectID == projectID && selectedProjectConversationID == conversationID:
+            return destination
+        default:
+            return nil
+        }
     }
 
     private func notificationPage(cursor: String?) async throws -> MordePage<MordeNotification> {
@@ -14454,6 +14518,10 @@ private struct MordeIndependentSendTarget {
         if let cursor { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
         guard let path = components.string else { throw URLError(.badURL) }
         return try await call(path)
+    }
+
+    func refreshTaskNotifications() async {
+        await refreshNotifications(scope: currentDataScope)
     }
 
     private func refreshNotifications(scope: MordeClientDataScope?) async {
@@ -18347,7 +18415,20 @@ private struct MordeRoot: View {
                          comment: "Task notification category")
     }
     private func openNotification(_ notice: MordeNotification) {
-        Task { if await client.openNotification(notice) { selectedTab = 0 } }
+        Task {
+            switch await client.openNotification(notice) {
+            case .personal:
+                designNavigationPath = []
+                eventChainTaskID = nil
+                selectedDesignTab = .chat
+                selectedDesignRoute = .chat
+                selectedTab = 0
+            case .project:
+                selectDesignRoute(.projects)
+            case nil:
+                break
+            }
+        }
     }
     private func handleNewConversationRequest(_ note: Notification) {
         guard layout == .conversation else { return }
@@ -19383,12 +19464,15 @@ private struct MordeRoot: View {
         }
     }
 
-    private var notificationTab: some View {
-        NavigationStack {
+    private func taskNotifications(onBack: @escaping () -> Void) -> some View {
+        VStack(spacing: 0) {
+            NanoMuseTopBar(title: AppLocalized("通知"), onBack: onBack)
             List {
                 emptyResourceState(.notifications, itemCount: client.notifications.count,
                                    emptyMessage: "当前没有通知。")
-                ForEach(client.notifications) { item in notificationRow(item) }
+                ForEach(client.notifications) { item in
+                    notificationRow(item).accessibilityIdentifier("morde.notifications.row.\(item.id)")
+                }
                 if client.notificationNextCursor != nil {
                     Button(client.loadingMoreNotifications ? "正在读取…" : "读取更多通知") {
                         Task { await client.loadMoreNotifications() }
@@ -19400,10 +19484,11 @@ private struct MordeRoot: View {
             .background(NanoMuseTones.canvas)
             .listRowBackground(NanoMuseTones.surface)
             .listRowSeparatorTint(NanoMuseTones.hairline)
-            .navigationTitle("通知")
-            Button("退出登录", role: .destructive) { confirmsSignOut = true }
-                .disabled(client.busy)
-        }.tabItem { Label("通知", systemImage: "bell") }.tag(3)
+            .accessibilityIdentifier("morde.notifications.list")
+            .refreshable { await client.refreshTaskNotifications() }
+        }
+        .background(NanoMuseTones.canvas.ignoresSafeArea())
+        .task { await client.refreshTaskNotifications() }
     }
 
     private var designDrawerSections: [MordeDesignDrawerSection] {
@@ -19596,7 +19681,11 @@ private struct MordeRoot: View {
             })
         case .settingsDetail(let rawValue):
             if let destination = MordeDesignSettingsDestination(rawValue: rawValue) {
-                MordeDesignSettingsDetail(destination: destination, onBack: { selectDesignRoute(.settings) })
+                if destination == .notifications {
+                    taskNotifications(onBack: { selectDesignRoute(.settings) })
+                } else {
+                    MordeDesignSettingsDetail(destination: destination, onBack: { selectDesignRoute(.settings) })
+                }
             } else {
                 unavailableRoute("设置项不可用", symbol: "gearshape")
             }

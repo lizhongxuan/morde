@@ -13839,6 +13839,19 @@ components:
         size_bytes: { type: integer, format: int64, minimum: 0 }
         sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
         created_at: { type: string, format: date-time }
+    TaskConversationTarget:
+      oneOf:
+        - type: object
+          required: [kind, conversation_id]
+          properties:
+            kind: { type: string, const: personal }
+            conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        - type: object
+          required: [kind, conversation_id, project_id]
+          properties:
+            kind: { type: string, const: project }
+            conversation_id: { $ref: '#/components/schemas/ConversationId' }
+            project_id: { $ref: '#/components/schemas/ProjectId' }
     Task:
       allOf:
         - { $ref: '#/components/schemas/TaskSummary' }
@@ -13846,6 +13859,7 @@ components:
           required: [event_sequence, result, waiting_reason, steps, batch_items, artifacts, pending_request, clarification_request, stop_request, assistant_message, finished_at]
           properties:
             event_sequence: { type: integer, format: int64, minimum: 0, description: Event cursor from the same database snapshot as this Task; resume task events after this sequence. }
+            conversation_target: { $ref: '#/components/schemas/TaskConversationTarget', description: Navigation hint on authorized Task detail GET. The client must still open the original conversation via its authorized scoped endpoint. }
             attention: { oneOf: [{ $ref: '#/components/schemas/TaskAttention' }, { type: 'null' }], description: Server-derived presentation state for this authenticated caller. Action is non-null only for a current operation the caller can perform; event_sequence must match this Task snapshot. }
             result: { type: [string, 'null'] }
             validation_detail: { $ref: '#/components/schemas/TaskValidationEvidenceDetail', description: Optional read-only claim-to-evidence mapping for the current Task revision. Event streams do not expose this detail. }

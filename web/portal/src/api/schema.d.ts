@@ -10609,12 +10609,24 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        TaskConversationTarget: {
+            /** @constant */
+            kind: "personal";
+            conversation_id: components["schemas"]["ConversationId"];
+        } | {
+            /** @constant */
+            kind: "project";
+            conversation_id: components["schemas"]["ConversationId"];
+            project_id: components["schemas"]["ProjectId"];
+        };
         Task: components["schemas"]["TaskSummary"] & {
             /**
              * Format: int64
              * @description Event cursor from the same database snapshot as this Task; resume task events after this sequence.
              */
             event_sequence: number;
+            /** @description Navigation hint on authorized Task detail GET. The client must still open the original conversation via its authorized scoped endpoint. */
+            conversation_target?: components["schemas"]["TaskConversationTarget"];
             /** @description Server-derived presentation state for this authenticated caller. Action is non-null only for a current operation the caller can perform; event_sequence must match this Task snapshot. */
             attention?: components["schemas"]["TaskAttention"] | null;
             result: string | null;

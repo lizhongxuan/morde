@@ -6897,6 +6897,59 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('button', { name: /补充|提交并继续/u })).not.toBeInTheDocument();
   });
 
+  it('shows an actionable clarification even when the original task message is on an older page', async () => {
+    const newest = { ...message, id: 'm7654333', sequence: 60, task_id: undefined, content: '较新的普通聊天消息' };
+    mockCommon({ conversations: [conversation], messages: [newest] });
+    const clarification = { id: 'k7654321', version: 2, call_id: 'call-clarify', question: '要哪一版报告？' };
+    const waitingTask = { ...task, status: 'waiting_user' as const, result: null,
+      waiting_reason: 'clarification_required' as const, clarification_request: clarification, finished_at: null };
+    // Background task is absent from the visible page and active conversation list.
+    vi.mocked(portalApi.tasks).mockResolvedValue({ items: [waitingTask], next_cursor: null });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (_id, cursor) =>
+      cursor === 'older' ? { items: [message], next_cursor: null } : { items: [newest], next_cursor: 'older' });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    const answer = vi.spyOn(portalApi, 'answerTaskInput').mockResolvedValue({
+      task_id: task.id, action: 'answer_input', status: 'running', unsettled_operation_ids: [],
+    });
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage');
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '对话中的澄清请求' });
+    expect(card).toHaveTextContent(clarification.question);
+    await user.type(within(card).getByRole('textbox', { name: '澄清问题答复' }), '选第二版');
+
+    await user.click(screen.getByRole('button', { name: '加载更早消息' }));
+    await waitFor(() => expect(screen.getAllByRole('article', { name: '你的消息' }).map((item) => item.textContent)).toContain(message.content));
+    const cards = screen.getAllByRole('region', { name: '对话中的澄清请求' });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.closest('.chat-message-row')?.previousElementSibling).toHaveTextContent(newest.content);
+    expect(within(cards[0]!).getByRole('textbox', { name: '澄清问题答复' })).toHaveValue('选第二版');
+    await user.click(within(cards[0]!).getByRole('button', { name: '提交并继续' }));
+    await waitFor(() => expect(answer).toHaveBeenCalledExactlyOnceWith(task.id, {
+      clarification_id: clarification.id, clarification_version: clarification.version, answer: '选第二版',
+    }, expect.any(String)));
+    expect(accept).not.toHaveBeenCalled();
+  });
+
+  it('does not show an off-page clarification for someone else or another conversation', async () => {
+    mockCommon({ conversations: [conversation], messages: [{ ...message, task_id: undefined }] });
+    const clarification = { id: 'k7654321', version: 2, call_id: 'call-clarify', question: '不可显示的澄清请求' };
+    const first = { ...task, initiator_id: 'u7654321', status: 'waiting_user' as const,
+      waiting_reason: 'clarification_required' as const, clarification_request: clarification, finished_at: null };
+    const second = { ...first, id: 'q7654321', initiator_id: task.initiator_id, conversation_id: 'c7654321' };
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [first, second], next_cursor: null, pending_count: 0 });
+    const taskDetails = vi.spyOn(portalApi, 'task').mockImplementation(async (id) => id === first.id ? first : second);
+    const { client } = renderPage();
+    await waitFor(() => {
+      expect(taskDetails).toHaveBeenCalledTimes(2);
+      expect(client.getQueryData(['task', first.id])).toEqual(first);
+      expect(client.getQueryData(['task', second.id])).toEqual(second);
+    });
+    expect(screen.queryByRole('region', { name: '对话中的澄清请求' })).not.toBeInTheDocument();
+    expect(screen.queryByText(clarification.question)).not.toBeInTheDocument();
+  });
+
   it('answers structured single-choice, multi-choice, free-text, and skippable questions in the chat card', async () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     const clarification = {

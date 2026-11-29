@@ -1755,6 +1755,56 @@ func TestTaskSummaryCarriesSafeWaitReason(t *testing.T) {
 	}
 }
 
+func TestGetTaskConversationTarget(t *testing.T) {
+	for _, tt := range []struct {
+		name, projectID, expectedKind string
+		restricted, notFound          bool
+	}{
+		{name: "personal", expectedKind: "personal"},
+		{name: "project", projectID: "j1234567", expectedKind: "project"},
+		{name: "restricted status", projectID: "j1234567", restricted: true},
+		{name: "revoked membership", projectID: "j1234567", notFound: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			current := apiTestTask()
+			current.ProjectID = tt.projectID
+			service := &taskServiceStub{getDetails: &app.TaskDetails{Task: current, ReadRestricted: tt.restricted}}
+			if tt.notFound {
+				service.err = domain.NewError(domain.CodeNotFound, "task not found")
+			}
+			engine := taskAPIRouter(service, nil)
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/tasks/"+current.ID, nil))
+			var body struct {
+				Target *taskConversationTargetResponse `json:"conversation_target"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if tt.notFound {
+				if response.Code != http.StatusNotFound || body.Target != nil {
+					t.Fatalf("revoked reader got status=%d target=%#v", response.Code, body.Target)
+				}
+				return
+			}
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if tt.expectedKind == "" {
+				if body.Target != nil {
+					t.Fatalf("unexpected target %#v", body.Target)
+				}
+				return
+			}
+			want := taskConversationTargetResponse{Kind: tt.expectedKind,
+				ConversationID: current.ConversationID, ProjectID: tt.projectID}
+			if body.Target == nil || *body.Target != want {
+				t.Fatalf("target=%#v, want %#v", body.Target, want)
+			}
+		})
+	}
+}
+
 func TestGetTaskRouteDoesNotCacheValidationDetails(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	current := apiTestTask()

@@ -7,12 +7,18 @@ const maxAssistantPDFPages = 100;
 const maxAssistantPDFTextBytes = 48 * 1024;
 const maxAssistantPDFOCRPages = 5;
 const maxAssistantPDFOCRPixels = 2_000_000;
+// PDF.js treats zero as "skip every embedded image". Scans need their
+// embedded images, but decoding them still needs a finite source-pixel cap.
+const maxAssistantPDFSourceImagePixels = 16_000_000;
+const maxAssistantPDFOCRTotalPixels = maxAssistantPDFOCRPages * maxAssistantPDFOCRPixels;
+// Page numbers are bounded to 100; reserve room for the coverage note even
+// when all remaining text bytes have been consumed.
+const pdfCoverageReserveBytes = 1024;
 const maxAssistantPDFOCRSide = 2400;
 const maxAssistantPDFOCRScale = 1.5;
 const truncatedPDFTextMarker = '\n[PDF 文字已截断：达到读取上限。]';
 const truncatedPDFTextMarkerBytes = new TextEncoder().encode(truncatedPDFTextMarker).length;
 
-type PDFTextItem = { str: string; hasEOL?: boolean };
 type PDFRenderTask = { promise: Promise<unknown>; cancel(): void };
 
 function utf8ByteLength(character: string): number {
@@ -30,7 +36,7 @@ function createBoundedText() {
     append(value: string): boolean {
       for (const character of value) {
         const bytes = utf8ByteLength(character);
-        if (outputBytes + bytes + truncatedPDFTextMarkerBytes > maxAssistantPDFTextBytes) {
+        if (outputBytes + bytes + truncatedPDFTextMarkerBytes > maxAssistantPDFTextBytes - pdfCoverageReserveBytes) {
           truncated = true;
           return false;
         }
@@ -98,31 +104,59 @@ async function createLocalOCRWorker(signal?: AbortSignal) {
   });
 }
 
-export async function extractAssistantPDFText(file: File, signal?: AbortSignal): Promise<string> {
+export type AssistantPDFExtractOptions = { pages?: readonly number[] };
+
+function selectedPDFPages(total: number, options?: AssistantPDFExtractOptions): number[] {
+  if (options?.pages === undefined) return Array.from({ length: total }, (_, index) => index + 1);
+  if (!Array.isArray(options.pages) || options.pages.length < 1 || options.pages.length > maxAssistantPDFPages ||
+      options.pages.some((page) => !Number.isSafeInteger(page) || page < 1 || page > total)) {
+    throw new Error(`请选择 1 到 ${total} 之间的有效 PDF 页码。`);
+  }
+  return [...new Set(options.pages)].sort((left, right) => left - right);
+}
+
+function pageRanges(pages: readonly number[]): string {
+  const ranges: string[] = [];
+  for (let index = 0; index < pages.length; index += 1) {
+    const first = pages[index]!;
+    let last = first;
+    while (pages[index + 1] === last + 1) last = pages[++index]!;
+    ranges.push(first === last ? String(first) : `${first}–${last}`);
+  }
+  return ranges.join('、');
+}
+
+export async function extractAssistantPDFText(
+  file: File, signal?: AbortSignal, options?: AssistantPDFExtractOptions,
+): Promise<string> {
   if (file.size < 1) throw new Error('PDF 文件为空。');
   if (file.size > maxAssistantPDFBytes) throw new Error('PDF 文件不能超过 16 MiB。');
   throwIfAborted(signal);
 
   const pdfjs = await import('pdfjs-dist');
+  throwIfAborted(signal);
+  const bytes = await waitForAbortable(file.arrayBuffer(), signal);
+  throwIfAborted(signal);
   pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerURL;
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(await file.arrayBuffer()),
+    data: new Uint8Array(bytes),
     disableFontFace: true,
-    maxImageSize: 0,
+    maxImageSize: maxAssistantPDFSourceImagePixels,
     stopAtErrors: true,
     useWasm: false,
   });
 
   let renderTask: PDFRenderTask | undefined;
   let ocrWorker: Awaited<ReturnType<typeof createLocalOCRWorker>> | undefined;
+  let pendingOCRWorker: ReturnType<typeof createLocalOCRWorker> | undefined;
   let destroyPromise: Promise<void> | undefined;
   let terminatePromise: Promise<void> | undefined;
   const destroyPDF = () => destroyPromise ??= loadingTask.destroy();
   const terminateOCR = () => ocrWorker ? terminatePromise ??= ocrWorker.terminate().then(() => undefined) : Promise.resolve();
   const cancelWork = () => {
     renderTask?.cancel();
-    void destroyPDF();
-    void terminateOCR();
+    void destroyPDF().catch(() => undefined);
+    void terminateOCR().catch(() => undefined);
   };
   signal?.addEventListener('abort', cancelWork, { once: true });
 
@@ -132,82 +166,117 @@ export async function extractAssistantPDFText(file: File, signal?: AbortSignal):
       throw new Error(`PDF 页数不能超过 ${maxAssistantPDFPages} 页。`);
     }
 
+    const selected = selectedPDFPages(document.numPages, options);
     const extracted = createBoundedText();
-    let hasMeaningfulText = false;
-    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
-      throwIfAborted(signal);
-      const page = await waitForAbortable(document.getPage(pageNumber), signal);
-      try {
-        const textContent = await waitForAbortable(page.getTextContent({ includeMarkedContent: false }), signal);
-        if (pageNumber > 1) extracted.append('\n');
-        extracted.append(`[第 ${pageNumber} 页]\n`);
-        for (const value of textContent.items) {
-          if (typeof value !== 'object' || value === null || !('str' in value)) continue;
-          const item = value as PDFTextItem;
-          if (item.str.trim()) hasMeaningfulText = true;
-          if (!extracted.append(item.str) || (item.hasEOL && !extracted.append('\n'))) break;
-        }
-        extracted.append('\n');
-      } finally {
-        page.cleanup();
+    const fullTextPages: number[] = [];
+    const ocrTextPages: number[] = [];
+    const incompletePages: number[] = [];
+    let usedOCRPages = 0;
+    let usedOCRPixels = 0;
+    let outputFull = false;
+    for (const pageNumber of selected) {
+      if (outputFull) {
+        incompletePages.push(pageNumber);
+        continue;
       }
-    }
-
-    if (hasMeaningfulText) return extracted.finish();
-
-    const recognized = createBoundedText();
-    let hasOCRText = false;
-    const pagesToOCR = Math.min(document.numPages, maxAssistantPDFOCRPages);
-    const pendingWorker = createLocalOCRWorker(signal).then((worker) => {
-      ocrWorker = worker;
-      if (signal?.aborted) void terminateOCR();
-      return worker;
-    });
-    const worker = await waitForAbortable(pendingWorker, signal);
-    for (let pageNumber = 1; pageNumber <= pagesToOCR; pageNumber += 1) {
       throwIfAborted(signal);
-      const page = await waitForAbortable(document.getPage(pageNumber), signal);
-      const canvas = globalThis.document.createElement('canvas');
+      let page: Awaited<ReturnType<typeof document.getPage>> | undefined;
       try {
+        page = await waitForAbortable(document.getPage(pageNumber), signal);
+        const textContent = await waitForAbortable(page.getTextContent({ includeMarkedContent: false }), signal);
+        const items = textContent.items.filter((value): value is Extract<typeof value, { str: string }> =>
+          typeof value === 'object' && value !== null && 'str' in value && typeof value.str === 'string');
+        if (items.some((item) => item.str.trim() !== '')) {
+          outputFull = !extracted.append(`\n[第 ${pageNumber} 页]\n`);
+          for (const item of items) {
+            if (outputFull || !extracted.append(item.str) || (item.hasEOL && !extracted.append('\n'))) {
+              outputFull = true;
+              break;
+            }
+          }
+          outputFull = outputFull || !extracted.append('\n');
+          (outputFull ? incompletePages : fullTextPages).push(pageNumber);
+          continue;
+        }
+
+        if (usedOCRPages >= maxAssistantPDFOCRPages || usedOCRPixels >= maxAssistantPDFOCRTotalPixels) {
+          incompletePages.push(pageNumber);
+          continue;
+        }
         const naturalViewport = page.getViewport({ scale: 1 });
         const naturalPixels = naturalViewport.width * naturalViewport.height;
         if (!Number.isFinite(naturalPixels) || naturalPixels <= 0) throw new Error('扫描件页面尺寸无效。');
-        const scale = Math.min(maxAssistantPDFOCRScale, Math.sqrt(maxAssistantPDFOCRPixels / naturalPixels),
+        const remainingPixels = Math.min(maxAssistantPDFOCRPixels, maxAssistantPDFOCRTotalPixels - usedOCRPixels);
+        const scale = Math.min(maxAssistantPDFOCRScale, Math.sqrt(remainingPixels / naturalPixels),
           maxAssistantPDFOCRSide / Math.max(naturalViewport.width, naturalViewport.height));
         if (!Number.isFinite(scale) || scale < 0.05) throw new Error('扫描件页面尺寸过大，无法安全进行 OCR。');
         const viewport = page.getViewport({ scale });
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
-        const pixels = canvas.width * canvas.height;
-        if (!Number.isSafeInteger(pixels) || pixels > maxAssistantPDFOCRPixels) throw new Error('扫描件页面超过 OCR 像素上限。');
-        const context = canvas.getContext('2d', { willReadFrequently: true });
-        if (!context) throw new Error('浏览器无法创建 PDF 页面画布。');
-        renderTask = page.render({ canvas, canvasContext: context, viewport });
-        await waitForAbortable(renderTask.promise, signal);
-        renderTask = undefined;
-        const result = await waitForAbortable(worker.recognize(canvas), signal);
-        if (result.data.text.trim()) hasOCRText = true;
-        if (pageNumber > 1) recognized.append('\n');
-        recognized.append(`[第 ${pageNumber} 页]\n`);
-        recognized.append(result.data.text);
-        recognized.append('\n');
+        const width = Math.max(1, Math.floor(viewport.width));
+        const height = Math.max(1, Math.floor(viewport.height));
+        const pixels = width * height;
+        if (!Number.isSafeInteger(pixels) || pixels > remainingPixels) throw new Error('扫描件页面超过 OCR 像素上限。');
+
+        usedOCRPages += 1;
+        usedOCRPixels += pixels;
+        pendingOCRWorker ??= createLocalOCRWorker(signal).then((worker) => {
+          ocrWorker = worker;
+          if (signal?.aborted) void terminateOCR().catch(() => undefined);
+          return worker;
+        });
+        const worker = await waitForAbortable(pendingOCRWorker, signal);
+        const canvas = globalThis.document.createElement('canvas');
+        try {
+          canvas.width = width;
+          canvas.height = height;
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          if (!context) throw new Error('浏览器无法创建 PDF 页面画布。');
+          renderTask = page.render({ canvas, canvasContext: context, viewport });
+          await waitForAbortable(renderTask.promise, signal);
+          renderTask = undefined;
+          const result = await waitForAbortable(worker.recognize(canvas), signal);
+          if (result.data.text.trim()) {
+            outputFull = !extracted.append(`\n[第 ${pageNumber} 页]\n`) ||
+              !extracted.append(result.data.text) || !extracted.append('\n');
+            (outputFull ? incompletePages : ocrTextPages).push(pageNumber);
+          } else {
+            incompletePages.push(pageNumber);
+          }
+        } finally {
+          renderTask?.cancel();
+          renderTask = undefined;
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      } catch (error) {
+        if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error;
+        // A blank, malformed or unreadable page must not hide already
+        // extracted pages. Report it as incomplete rather than as evidence.
+        incompletePages.push(pageNumber);
       } finally {
-        renderTask?.cancel();
-        renderTask = undefined;
-        canvas.width = 0;
-        canvas.height = 0;
-        page.cleanup();
+        page?.cleanup();
       }
-      if (signal?.aborted) throw abortError();
-      if (recognized.finish().includes(truncatedPDFTextMarker)) break;
     }
-    if (!hasOCRText) throw new Error('PDF 中没有可提取或可识别的文字。');
-    if (document.numPages > pagesToOCR) recognized.append(`\n[扫描件 OCR 仅处理前 ${pagesToOCR} 页，共 ${document.numPages} 页。]`);
-    return recognized.finish();
+
+    const text = extracted.finish();
+    if (!text) throw new Error('PDF 中没有可提取或可识别的文字。');
+    if (options?.pages !== undefined || incompletePages.length > 0 || ocrTextPages.length > 0) {
+      const coverage = [
+        `共 ${document.numPages} 页`,
+        options?.pages !== undefined ? `本次选择第 ${pageRanges(selected)} 页` : '',
+        fullTextPages.length ? `提取文字：${pageRanges(fullTextPages)}` : '',
+        ocrTextPages.length ? `OCR：${pageRanges(ocrTextPages)}` : '',
+        incompletePages.length ? `未完整读取：${pageRanges(incompletePages)}` : '',
+      ].filter(Boolean).join('；');
+      return `${text}\n[PDF 读取范围：${coverage}。]`;
+    }
+    return text;
   } finally {
     signal?.removeEventListener('abort', cancelWork);
     renderTask?.cancel();
-    await terminateOCR();
-    await destroyPDF();
+    try {
+      await terminateOCR();
+    } finally {
+      await destroyPDF();
+    }
   }
 }

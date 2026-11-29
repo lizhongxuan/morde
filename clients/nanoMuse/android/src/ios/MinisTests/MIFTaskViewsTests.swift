@@ -679,7 +679,7 @@ final class MIFTaskViewsTests: XCTestCase {
         MordeTask(owner_id: nil, initiator_id: nil, id: id, conversation_id: "c1234567", host_id: nil,
                   execution_location: "server", model_id: nil, queue_priority: nil,
                   workspace_id: nil, input_revision: nil,
-                  objective: objective, display_title: nil, status: status, event_sequence: 1,
+                  objective: objective, display_title: nil, status: status, conversation_target: nil, event_sequence: 1,
                   current_revision: nil, desired_revision: nil, current_revision_started: nil,
                   result: result, result_message_pending: nil,
                   result_message_published: nil,

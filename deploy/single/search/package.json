@@ -6,6 +6,7 @@
     "test:morde-patches": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "mcp-searxng": "2.10.0"
+    "mcp-searxng": "2.10.0",
+    "node-html-parser": "9.0.6"
   }
 }
