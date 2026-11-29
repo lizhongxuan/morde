@@ -15,6 +15,12 @@ func ValidConversationRouteStopDecision(value ConversationRouteContext, decision
 		decision.ToolName != "" || decision.ToolArguments != "" || len(decision.DependencyTaskIDs) != 0 || len(decision.AggregateMessageIDs) != 0 {
 		return false
 	}
+	// A selected task is an authoritative user choice, not a model hint.
+	// A stop for a different Task or a queued message must not override it.
+	if decision.Action == ConversationRouteStop && value.ReferenceTaskID != "" &&
+		(decision.TaskID != value.ReferenceTaskID || decision.TargetMessageID != "") {
+		return false
+	}
 	parsed := parseConversationRouteDecision(decision.ModelOutput, value.Content, value.Candidates, value.RequestCandidates,
 		value.AggregationCandidates, value.ReferenceUnavailable, false)
 	return !parsed.InvalidOutput && parsed.Action == decision.Action && parsed.TaskID == decision.TaskID &&

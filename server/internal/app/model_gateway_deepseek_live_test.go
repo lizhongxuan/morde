@@ -14,6 +14,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/task"
 	"morde/server/internal/model"
 )
 
@@ -392,5 +393,67 @@ func TestDeepSeekFlashRoutesTwoAttachedPDFsToTask(t *testing.T) {
 		store.calls != 1 || len(store.settlements) != 1 || !store.settlements[0].usage.Known {
 		t.Fatalf("real provider route did not select attachment Task: action=%q, invalid=%t, delivery=%q, calls=%d, settlements=%d",
 			decision.Action, decision.InvalidOutput, decision.FileDeliveryIntent, store.calls, len(store.settlements))
+	}
+}
+
+// This is classification-only: neither the requested diagram nor any stop
+// is executed, and the synthetic Tasks do not identify external resources.
+func TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation(t *testing.T) {
+	key := strings.TrimSpace(os.Getenv("MORDE_TEST_DEEPSEEK_KEY"))
+	if key == "" {
+		t.Skip("MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result")
+	}
+	client, err := model.NewResponsesClient([]string{"api.deepseek.com"}, os.Getenv("MORDE_TEST_MODEL_PROXY"))
+	if err != nil {
+		t.Fatal("could not initialize the isolated DeepSeek provider client")
+	}
+	store := &liveConversationRouteStore{}
+	gateway, err := app.NewModelGatewayService(store, &liveModelResolver{endpoint: app.ModelEndpoint{
+		BaseURL: "https://api.deepseek.com", APIKey: key, ModelID: "deepseek-flash",
+	}}, client)
+	if err != nil {
+		t.Fatal("could not initialize the isolated model gateway")
+	}
+	const owner, review, sibling = "u1234567", "q1234567", "q2345678"
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+	defer cancel()
+	for index, check := range []struct {
+		name, input, reference, wantTask string
+		wantAction                       app.ConversationRouteAction
+		wantRevision                     int64
+	}{
+		{"narrow existing review", "把正在做的代码审查改一下：范围只留 Harness，模型预算不用检查，交付时再附一张流程图。", review, review, app.ConversationRouteUpdate, 4},
+		{"narrow with different wording", "继续刚才的代码审查，但请剔除模型预算，把审查收窄到 Harness，并补一张流程图。不要另起任务。", review, review, app.ConversationRouteUpdate, 4},
+		{"stop by explicit reference", "这项审查就到这里，停止继续执行；另一项别停。", review, review, app.ConversationRouteStop, 4},
+		{"stop the sibling instead", "这项审查就到这里，停止继续执行；另一项别停。", sibling, sibling, app.ConversationRouteStop, 8},
+		{"stop has no target", "这两项里面我只想暂停一项，但还没告诉你是哪一项。先问我，不要停任何任务。", "", "", app.ConversationRouteClarify, 0},
+		{"quoted language is not a stop", "评审界面文案：「不搞了」会不会太随意？只给中文措辞建议，不要停止任何任务。", "", "", app.ConversationRouteReply, 0},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			messageID := fmt.Sprintf("m%07d", index+1)
+			claim := app.ConversationRouteClaim{Message: conversation.Message{
+				ID: messageID, ConversationID: "c1234567", OwnerID: owner, ActorID: owner,
+				Role: conversation.RoleUser, Sequence: int64(index + 1), Content: check.input,
+			}, ServiceInstanceID: "00000000-0000-4000-8000-000000000001", RouteAttempt: 1,
+				LeaseOwner: "deepseek-dialogue-controls-test", LeaseVersion: 1,
+				Input: app.ConversationRoutingInput{ReferenceTaskID: check.reference}}
+			decision, err := gateway.ClassifyConversationRoute(ctx, claim, app.ConversationRouteContext{
+				ActorID: owner, ModelID: "p1234567", RouteAttempt: 1, Content: check.input,
+				ReferenceTaskID: check.reference,
+				Candidates: []app.ConversationRouteCandidate{
+					{TaskID: review, InitiatorID: owner, Objective: "整仓代码审查，包括 Harness 和模型预算", Status: task.StatusRunning, Revision: 4},
+					{TaskID: sibling, InitiatorID: owner, Objective: "另一项独立代码审查，检查 PC 的设置菜单", Status: task.StatusRunning, Revision: 8},
+				},
+			})
+			if err != nil {
+				t.Fatalf("real provider route: code=%s", domain.CodeOf(err))
+			}
+			if decision.InvalidOutput || decision.Action != check.wantAction || decision.TaskID != check.wantTask ||
+				decision.ExpectedRevision != check.wantRevision {
+				t.Fatalf("route action=%q task=%q revision=%d invalid=%t; want %q %q %d (synthetic model output: %q)",
+					decision.Action, decision.TaskID, decision.ExpectedRevision, decision.InvalidOutput,
+					check.wantAction, check.wantTask, check.wantRevision, decision.ModelOutput)
+			}
+		})
 	}
 }

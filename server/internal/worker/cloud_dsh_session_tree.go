@@ -2199,6 +2199,13 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	input io.WriteCloser, output io.ReadCloser, resume, toolsAllowed, streamAllowed bool, completion *app.CloudDSHTaskCompletion, onStart func()) (runErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	failureStage := cloudDSHPreModelToolSetup
+	modelStarted := false
+	defer func() {
+		if !modelStarted && cloudDSHAttemptSpanStatus(runErr) == "failed" {
+			cloudDSHAnnotatePreModelFailure(trace.SpanFromContext(ctx), failureStage)
+		}
+	}()
 	modelBudgetAdmission := false
 	if e.options.ModelBudgetPlanner != nil {
 		eligible, err := e.options.ModelBudgetPlanner.SupportsTaskModelBudgetAdmission(ctx, value)
@@ -2294,6 +2301,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	rootState := newCloudDSHSessionState(fence, rootIdentity, "", "", rootDefinitions, canDelegate, resume, rootThrough, rootDigest)
 	states := map[string]*cloudDSHSessionState{rootIdentity.SessionID: rootState}
 	e.startSessionTrace(ctx, value, rootState)
+	failureStage = cloudDSHPreModelSessionSetup
 	defer func() {
 		recovered := recover()
 		cause := runErr
@@ -2301,6 +2309,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		if recovered != nil {
 			cause = errors.New("dsh session tree panicked")
 			status = "failed"
+		}
+		if recovered == nil && !modelStarted && status == "failed" {
+			cloudDSHAnnotatePreModelFailure(rootState.traceSpan, failureStage)
 		}
 		for _, state := range states {
 			if state.traceSpan == nil {
@@ -2518,6 +2529,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		explicitCtx, cancelExplicit := context.WithCancel(context.Background())
 		pending.cancelExplicit = cancelExplicit
 		modelCall, modelIdentity := pending.modelCall, pending.identity
+		modelStarted = true
 		modelCtx, modelSpan := e.startModelCallTrace(modelCtx, value, pending.state, modelCall)
 		modelCtx = app.WithModelExplicitCancellation(modelCtx, explicitCtx)
 		memoryVersions := append([]app.CloudDSHMemoryVersion(nil), pending.memoryVersions...)
@@ -2759,6 +2771,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		return result, nil
 	}
 	for {
+		// An asynchronous context cause is not necessarily an IPC failure.
+		failureStage = ""
 		var item cloudDSHRead
 		if len(deferredFrames) > 0 {
 			item = deferredFrames[0]
@@ -2906,13 +2920,16 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 		}
 		if item.err != nil {
+			failureStage = cloudDSHPreModelRuntimeTransport
 			return fmt.Errorf("%w: %w", errCloudDSHConnectionInterrupted, item.err)
 		}
+		failureStage = cloudDSHPreModelRuntimeFrame
 		frame, err := decodeCloudDSHFrame(item.frame)
 		if err != nil {
 			return err
 		}
 		if !ready {
+			failureStage = cloudDSHPreModelHandshake
 			if frame.Type != "ready" || frame.Version != 1 || frame.Engine != "dsh" || frame.EngineVer != cloudDSHEngineVersion {
 				return errors.New("dsh startup handshake is invalid")
 			}
@@ -2943,10 +2960,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					start["context_window_tokens"] = *contextWindow
 				}
 			}
+			failureStage = cloudDSHPreModelPendingMessages
 			pending, err := e.options.Checkpoints.PendingMessages(ctx, checkpointFence(fence))
 			if err != nil {
 				return errors.New("pending conversation messages are unavailable")
 			}
+			failureStage = cloudDSHPreModelInitialInput
 			var revisionBatch []map[string]any
 			longRevisionObjectiveReferenced := false
 			longRevisionObjectiveIndex := -1
@@ -3203,9 +3222,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					seenDeliveries[initial.ID] = fingerprint
 				}
 			}
+			failureStage = cloudDSHPreModelStartFrame
 			if err := writeCloudDSHFrame(ctx, input, start); err != nil {
 				return err
 			}
+			failureStage = cloudDSHPreModelPendingMessages
 			if err := deliverPendingMessagesOnce(ctx); err != nil {
 				return errors.New("pending conversation messages are unavailable")
 			}
@@ -3227,6 +3248,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if frame.cloudDSHIdentity != rootIdentity {
 				return errors.New("dsh runtime failure frame identity is invalid")
 			}
+			failureStage = cloudDSHPreModelRuntimeReportedFailure
 			if frame.Reason != "" {
 				return fmt.Errorf("dsh reported an unavailable runtime: %s", frame.Reason)
 			}
@@ -3279,6 +3301,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		switch frame.Type {
 		case "checkpoint_read":
+			failureStage = cloudDSHPreModelCheckpointRead
 			if !state.resume || !cloudDSHID.MatchString(frame.ID) || frame.From == nil || *frame.From != state.readThrough+1 ||
 				*frame.From > state.restoreThrough || len(state.pageReadIDs) >= 100_000 {
 				return errors.New("dsh checkpoint read request is invalid")
@@ -3356,6 +3379,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 			}
 		case "checkpoint":
+			failureStage = cloudDSHPreModelCheckpointWrite
 			if !cloudDSHID.MatchString(frame.ID) || frame.From == nil || frame.Through == nil ||
 				*frame.From != state.through+1 || *frame.Through < *frame.From || *frame.Through > 1<<53-1 ||
 				len(frame.Payload) == 0 || len(frame.Payload) > 1<<20 || !utf8.ValidString(frame.Payload) ||
@@ -3379,6 +3403,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return errors.New("dsh checkpoint lacks its model-visible tool definitions")
 			}
 			digest, _ := hex.DecodeString(frame.SHA256)
+			failureStage = cloudDSHPreModelCheckpointPersist
 			historyValue, err := runAgentRequest(state, request, func() (any, error) {
 				return saveCloudDSHCheckpoint(ctx, e.options.Checkpoints, state.history, app.AgentCheckpointCommand{
 					Fence: checkpointFenceForSession(fence, state.identity.SessionID),
@@ -3388,6 +3413,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil {
 				return err
 			}
+			failureStage = cloudDSHPreModelCheckpointWrite
 			history, ok := historyValue.(*cloudDSHCheckpointHistory)
 			if !ok || history == nil {
 				return errors.New("dsh checkpoint persistence result is invalid")
@@ -3407,6 +3433,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return err
 			}
 		case "model_budget_prepare":
+			failureStage = cloudDSHPreModelModelAdmission
 			if !modelBudgetAdmission {
 				return errors.New("dsh model budget admission is not enabled")
 			}
@@ -3493,6 +3520,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return err
 			}
 		case "model":
+			failureStage = cloudDSHPreModelModelAdmission
 			if state.resume && state.readThrough != state.restoreThrough {
 				return errors.New("dsh model request resume state is invalid")
 			}

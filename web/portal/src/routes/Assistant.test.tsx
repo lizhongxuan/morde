@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
@@ -6555,6 +6555,63 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('article', { name: '你的消息' })).toBeInTheDocument();
     expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 5_000 })).toBeInTheDocument();
     expect(messageFetches).toBe(3);
+  });
+
+  it('reads a terminal reply saved while offline on reconnect without resending the original request', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const plan = { ...reply, id: 'm7654341', sequence: 2, content: '先核对来源。', task_id: task.id,
+      message_kind: 'task_start_plan' } as ConversationMessage;
+    const terminalReply: ConversationMessage = { ...reply, id: 'm7654342', sequence: 3,
+      content: '已核对来源，但没有生成摘要。无需你操作。', task_id: task.id };
+    const terminalTask: Task = { ...task, status: 'failed', result: null, waiting_reason: 'model_call_failed',
+      finished_at: timestamp, event_sequence: 9, assistant_message: null,
+      result_message_pending: false, result_message_published: false };
+    mockCommon({ conversations: [conversation], messages: [source, plan], tasks: [terminalTask] });
+    vi.mocked(portalApi.task).mockResolvedValue(terminalTask);
+    const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
+    const submitTask = vi.spyOn(portalApi, 'submitTask');
+    const retryModelRecovery = vi.spyOn(portalApi, 'retryTaskModelRecovery');
+    const retryStep = vi.spyOn(portalApi, 'retryTaskStep');
+    let published = false;
+    const readMessages = vi.mocked(portalApi.conversationMessages).mockImplementation(async () => ({
+      items: published ? [source, plan, terminalReply] : [source, plan],
+      next_cursor: null,
+    }));
+    const { client, unmount } = renderPage();
+    const queryKey = ['conversation-messages', conversation.id];
+
+    try {
+      expect(await screen.findByText(plan.content)).toBeInTheDocument();
+      await waitFor(() => expect(client.getQueryState(queryKey)?.fetchStatus).toBe('idle'));
+      act(() => onlineManager.setOnline(false));
+      published = true;
+      const beforeReconnect = readMessages.mock.calls.length;
+      await waitFor(() => expect(client.getQueryState(queryKey)?.fetchStatus).toBe('paused'), { timeout: 3_000 });
+      expect(readMessages).toHaveBeenCalledTimes(beforeReconnect);
+      expect(screen.queryByText(terminalReply.content)).not.toBeInTheDocument();
+
+      act(() => onlineManager.setOnline(true));
+      expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+
+      // Another network transition reads the same durable message ID; it
+      // must neither append another bubble nor replay a user mutation.
+      await waitFor(() => expect(client.getQueryState(queryKey)?.fetchStatus).toBe('idle'));
+      const beforeSecondReconnect = readMessages.mock.calls.length;
+      act(() => onlineManager.setOnline(false));
+      act(() => onlineManager.setOnline(true));
+      await waitFor(() => expect(readMessages.mock.calls.length).toBeGreaterThan(beforeSecondReconnect));
+      await waitFor(() => expect(client.getQueryState(queryKey)?.fetchStatus).toBe('idle'));
+      expect(screen.getAllByText(terminalReply.content)).toHaveLength(1);
+      expect(readMessages).toHaveBeenLastCalledWith(conversation.id, undefined);
+      expect(portalApi.acceptConversationMessage).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+      expect(submitTask).not.toHaveBeenCalled();
+      expect(retryModelRecovery).not.toHaveBeenCalled();
+      expect(retryStep).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      onlineManager.setOnline(true);
+    }
   });
 
   it('keeps refreshing after a start plan and a late reply from an older revision', async () => {

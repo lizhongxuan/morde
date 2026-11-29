@@ -229,6 +229,41 @@ func (e *CloudDSHExecutor) startToolCallTrace(parent context.Context, value task
 	return e.tracerOrNoop().Start(base, "morde.tool.call", trace.WithAttributes(attributes...))
 }
 
+// The stage is chosen at the runtime boundary, never derived from an error,
+// IPC frame contents, or request data. Use the existing exporter key so the
+// stage survives the PostgreSQL trace allowlist.
+type cloudDSHPreModelFailureStage string
+
+const (
+	cloudDSHPreModelToolSetup              cloudDSHPreModelFailureStage = "pre_model_tool_setup"
+	cloudDSHPreModelSessionSetup           cloudDSHPreModelFailureStage = "pre_model_session_setup"
+	cloudDSHPreModelRuntimeTransport       cloudDSHPreModelFailureStage = "pre_model_runtime_transport"
+	cloudDSHPreModelRuntimeFrame           cloudDSHPreModelFailureStage = "pre_model_runtime_frame"
+	cloudDSHPreModelHandshake              cloudDSHPreModelFailureStage = "pre_model_handshake"
+	cloudDSHPreModelPendingMessages        cloudDSHPreModelFailureStage = "pre_model_pending_messages"
+	cloudDSHPreModelInitialInput           cloudDSHPreModelFailureStage = "pre_model_initial_input"
+	cloudDSHPreModelStartFrame             cloudDSHPreModelFailureStage = "pre_model_start_frame"
+	cloudDSHPreModelRuntimeReportedFailure cloudDSHPreModelFailureStage = "pre_model_runtime_reported_failure"
+	cloudDSHPreModelCheckpointRead         cloudDSHPreModelFailureStage = "pre_model_checkpoint_read"
+	cloudDSHPreModelCheckpointWrite        cloudDSHPreModelFailureStage = "pre_model_checkpoint_write"
+	cloudDSHPreModelCheckpointPersist      cloudDSHPreModelFailureStage = "pre_model_checkpoint_persist"
+	cloudDSHPreModelModelAdmission         cloudDSHPreModelFailureStage = "pre_model_model_admission"
+)
+
+func cloudDSHAnnotatePreModelFailure(span trace.Span, stage cloudDSHPreModelFailureStage) {
+	if span == nil {
+		return
+	}
+	switch stage {
+	case cloudDSHPreModelToolSetup, cloudDSHPreModelSessionSetup, cloudDSHPreModelRuntimeTransport,
+		cloudDSHPreModelRuntimeFrame, cloudDSHPreModelHandshake, cloudDSHPreModelPendingMessages,
+		cloudDSHPreModelInitialInput, cloudDSHPreModelStartFrame, cloudDSHPreModelRuntimeReportedFailure,
+		cloudDSHPreModelCheckpointRead, cloudDSHPreModelCheckpointWrite, cloudDSHPreModelCheckpointPersist,
+		cloudDSHPreModelModelAdmission:
+		span.SetAttributes(attribute.String("morde.failure_code", string(stage)))
+	}
+}
+
 func cloudDSHEndSpan(span trace.Span, status string, cause error) {
 	if span == nil {
 		return
