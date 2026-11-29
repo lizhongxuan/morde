@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -46,11 +46,12 @@ describe('GoalsAndSchedules', () => {
   function renderPage(path = '/goals', cachedDetail?: components['schemas']['Schedule']) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     if (cachedDetail) queryClient.setQueryData(['schedules', 'detail', cachedDetail.id], cachedDetail);
-    return render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={[path]}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
+    const page = render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={[path]}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
       <Route element={<PortalLayout />}><Route path="/goals" element={<GoalsAndSchedules />} />
         <Route path="/assistant" element={<ChatMarkdownContent content="[查看定时计划](/goals?view=schedules&schedule=j1234567)" />} />
       </Route>
     </Routes></RecoverablePageBoundary></MemoryRouter></ToastProvider></QueryClientProvider>);
+    return { ...page, queryClient };
   }
 
   function mockAvailableModels() {
@@ -497,6 +498,40 @@ describe('GoalsAndSchedules', () => {
     expect(write).toHaveBeenCalledTimes(1);
     expect(path.includes('&schedule') ? detail : list).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['confirmed', 'revoked'] as const)(
+    'gates an open draft while the original-chat schedule is revalidated: %s', async (access) => {
+      const user = userEvent.setup();
+      mockEmptyGoalsAndSchedules();
+      let finishCheck: (() => void) | undefined;
+      vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(schedule).mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishCheck = () => access === 'confirmed'
+          ? resolve(schedule)
+          : reject(new ApiError({ status: 403, code: 'forbidden', message: 'schedule unavailable' }));
+      }));
+      vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+      const update = vi.spyOn(portalApi, 'updateSchedule').mockResolvedValue(schedule);
+      const { queryClient } = renderPage('/goals?view=schedules&schedule=j1234567');
+      await user.click(await screen.findByRole('button', { name: '编辑版本' }));
+      await user.clear(screen.getByRole('textbox', { name: '计划内容' }));
+      await user.type(screen.getByRole('textbox', { name: '计划内容' }), '切换窗口前的未保存草稿');
+
+      let pendingCheck: Promise<void>;
+      act(() => { pendingCheck = queryClient.invalidateQueries({ queryKey: ['schedules', 'detail', schedule.id] }); });
+      expect(await screen.findByText('正在读取定时计划…')).toBeInTheDocument();
+      expect(screen.queryByRole('textbox', { name: '计划内容' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '保存新版本' })).not.toBeInTheDocument();
+      await act(async () => { finishCheck?.(); await pendingCheck; });
+
+      if (access === 'confirmed') {
+        expect(await screen.findByRole('textbox', { name: '计划内容' })).toHaveValue('切换窗口前的未保存草稿');
+      } else {
+        expect(await screen.findByText('该计划不存在或现在无法读取。')).toBeInTheDocument();
+        expect(screen.queryByLabelText('计划内容')).not.toBeInTheDocument();
+      }
+      expect(update).not.toHaveBeenCalled();
+    }
+  );
 
   it('does not read history or expose controls for an unauthorized schedule link', async () => {
     mockEmptyGoalsAndSchedules();

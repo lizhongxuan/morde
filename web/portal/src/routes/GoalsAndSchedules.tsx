@@ -285,8 +285,12 @@ export function GoalsAndSchedules() {
   const scheduleReadPending = scheduleLinkID === null ? schedules.isPending && !schedules.data : Boolean(focusedScheduleID && (scheduleDetail.isPending || scheduleDetail.isFetching));
   const scheduleReadError = scheduleLinkID !== null &&
     (!focusedScheduleID || Boolean(scheduleDetail.isError || (!scheduleReadPending && !focusedSchedule)));
+  // Keep the existing form mounted during a same-plan background read, but
+  // do not expose its contents or allow writes until access is confirmed again.
+  const revalidatingScheduleDraft = scheduleForm?.mode === 'edit' && focusedScheduleID === scheduleForm.schedule.id &&
+    scheduleDetail.data?.id === focusedScheduleID && scheduleDetail.isFetching && !scheduleDetail.isError;
   const displayedScheduleForm = scheduleForm?.mode === 'edit' && scheduleLinkID !== null &&
-    focusedSchedule?.id !== scheduleForm.schedule.id ? null : scheduleForm;
+    focusedSchedule?.id !== scheduleForm.schedule.id && !revalidatingScheduleDraft ? null : scheduleForm;
   const ruleOptions = scheduleRuleOptions(personalData.data?.pages.flatMap((page) => page.items) ?? []);
   const hostItems = hosts.data?.items ?? [];
   const defaultHostID = preferences.data?.default_host_id ?? null;
@@ -369,29 +373,31 @@ export function GoalsAndSchedules() {
       {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{staleScheduleToggle ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : errorDetails(scheduleWriteError).message}</FloatingError>}
       {preferences.isError && <FloatingError inline className="error-card" role="alert">无法读取默认云端电脑设置，不能确定新计划的运行目标。{preferences.data && '当前仍显示最近一次确认的设置。'}<button type="button" className="button button-secondary" onClick={() => void preferences.refetch()}>重试</button></FloatingError>}
       {defaultHostUnavailable && <FloatingNotice className="notice-warning" data-notice-label="默认主机不可用">当前默认云端电脑不可用。请先在云端电脑页面重新选择默认电脑；不会自动切换到其他电脑。</FloatingNotice>}
-      {displayedScheduleForm && <ScheduleEditor
-        key={displayedScheduleForm.mode === 'edit' ? `${displayedScheduleForm.schedule.id}:${displayedScheduleForm.schedule.version}` : 'new-schedule'}
-        initial={displayedScheduleForm.mode === 'edit' ? displayedScheduleForm.schedule : null}
-        hosts={hostItems}
-        defaultHost={defaultHost}
-        models={modelItems}
-        personalRules={ruleOptions}
-        personalRulesLoading={personalData.isPending}
-        personalRulesError={personalData.isError}
-        personalRulesHasMore={personalData.hasNextPage}
-        personalRulesLoadingMore={personalData.isFetchingNextPage}
-        onLoadMorePersonalRules={() => void personalData.fetchNextPage()}
-        busy={scheduleCreate.isPending || scheduleUpdate.isPending}
-        stale={staleScheduleDraft}
-        onCancel={() => {
-          setScheduleForm(null);
-          if (displayedScheduleForm.mode === 'edit') scheduleUpdate.reset();
-          if (staleScheduleDraft) void client.invalidateQueries({ queryKey: ['schedules'] });
-        }}
-        onSubmit={(fields) => displayedScheduleForm.mode === 'create'
-          ? scheduleCreate.mutate(fields)
-          : scheduleUpdate.mutate({ id: displayedScheduleForm.schedule.id, expectedVersion: displayedScheduleForm.schedule.version, fields })}
-      />}
+      {displayedScheduleForm && <div hidden={revalidatingScheduleDraft} inert={revalidatingScheduleDraft}>
+        <ScheduleEditor
+          key={displayedScheduleForm.mode === 'edit' ? `${displayedScheduleForm.schedule.id}:${displayedScheduleForm.schedule.version}` : 'new-schedule'}
+          initial={displayedScheduleForm.mode === 'edit' ? displayedScheduleForm.schedule : null}
+          hosts={hostItems}
+          defaultHost={defaultHost}
+          models={modelItems}
+          personalRules={ruleOptions}
+          personalRulesLoading={personalData.isPending}
+          personalRulesError={personalData.isError}
+          personalRulesHasMore={personalData.hasNextPage}
+          personalRulesLoadingMore={personalData.isFetchingNextPage}
+          onLoadMorePersonalRules={() => void personalData.fetchNextPage()}
+          busy={scheduleCreate.isPending || scheduleUpdate.isPending || revalidatingScheduleDraft}
+          stale={staleScheduleDraft}
+          onCancel={() => {
+            setScheduleForm(null);
+            if (displayedScheduleForm.mode === 'edit') scheduleUpdate.reset();
+            if (staleScheduleDraft) void client.invalidateQueries({ queryKey: ['schedules'] });
+          }}
+          onSubmit={(fields) => displayedScheduleForm.mode === 'create'
+            ? scheduleCreate.mutate(fields)
+            : scheduleUpdate.mutate({ id: displayedScheduleForm.schedule.id, expectedVersion: displayedScheduleForm.schedule.version, fields })}
+        />
+      </div>}
       {(hosts.isError || models.isError) && <FloatingError inline className="error-card" role="alert">
         <span>{hosts.isError ? `无法读取可用主机${hosts.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(hosts.error).message}` : `无法读取可用模型${models.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(models.error).message}`}</span>
         <button type="button" className="button button-secondary" onClick={() => { if (hosts.isError) void hosts.refetch(); if (models.isError) void models.refetch(); }}>重试</button>

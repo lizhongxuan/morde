@@ -30,4 +30,10 @@ Release 收尾：从独立检出重跑 Connections、GoalsAndSchedules、Persona
 - 改为提交打开编辑器时的版本。服务端拒绝过期请求后，草稿留在当前表单可复制，不自动更新版本或重试；用户主动刷新后可重开并保存。未改当前运行处置入口。
 - 24 项计划界面测试、TypeScript 检查和 PC 界面构建通过；参数回归覆盖列表和原聊天详情的草稿保留、主动刷新和按新版本保存。隔离 PostgreSQL 的 `TestPostgresScheduleDefinitionsPublishBusinessVersionsAndSyncProjection` 验证过期保存返回实际/预期版本，且定义与同步修订不变。实际原生 Electron 启动时系统套接字被隔离权限拒绝，未完成原生登录操作。未部署。
 
+### D06｜PC 原聊天直达编辑的后台重读
+
+- 基线 `5fb9f4f`：打开原聊天中的定时计划链接，输入未保存内容，后台重读同一计划时卸载表单；成功确认后编辑框恢复的是旧计划内容，而非草稿。组件回归在基线复现。
+- 编辑器在同一计划重读时保留本地状态，但保持隐藏且不可操作；核验成功后恢复草稿，403 时卸载表单且不发写入。未改变计划保存的版本校验，也未放宽聊天链接的读取授权。
+- 两条参数回归覆盖核验成功与撤权，计划界面共 26 项通过；TypeScript 检查及 PC 界面构建通过。隔离环境拒绝 Electron 创建系统套接字，原生 PC 登录未验；未部署。
+
 关联：[功能补齐 TODO](../design/Morde_Muse功能差距_实施任务TODO.md) · [iOS 推送验收](../design/Morde_iOS系统推送部署与验收.md) · [GitHub 连接验收](../design/Morde_GitHub只读连接器_实施与验收.md)
