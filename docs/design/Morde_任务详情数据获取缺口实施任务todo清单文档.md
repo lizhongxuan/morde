@@ -21,10 +21,10 @@
 ## 实施任务
 
 - [x] **T01 · 修复子 Agent 长结果回传**
-  - 修改：`runtime/morde-cloud-runtime/src/engine.mjs`、`server/internal/worker/cloud_dsh_{session_tree,jobs,checkpoint_history}.go`、`server/internal/app/agent_sessions.go` 和相关存储 / 迁移。短摘要对齐 `project/openclaw/packages/agent-core/src/harness/compaction/compaction-summary-budget.ts` 的持久摘要默认上限 16,000 个 UTF-16 代码单元；安全截断时附标记。另设 64 KiB UTF-8 字节防线，独立于字符上限，未引入 token 限制。完整结果绑定会话、调用、checkpoint 水位及校验值，调整原有“摘要等于完整结果”的成功校验。
+  - 修改：`runtime/morde-cloud-runtime/src/engine.mjs`、`server/internal/worker/cloud_dsh_{session_tree,jobs,checkpoint_history}.go`、`server/internal/app/agent_sessions.go` 和相关存储 / 迁移。短摘要对齐 `project/openclaw/packages/agent-core/src/harness/compaction/compaction-summary-budget.ts` 的持久摘要默认上限 16,000 个 UTF-16 代码单元；安全截断时附标记。另设 64 KiB UTF-8 字节防线，独立于字符上限，未引入 token 限制。旧记录校验保留 2,048 字节兼容边界，但不限制新摘要。完整结果绑定会话、调用、checkpoint 水位及校验值，调整原有“摘要等于完整结果”的成功校验。
   - 实现：同步和后台委派均能读取实际结果；分页支持单条消息超过 32 KiB，单页不超过 32 KiB、单份已提交结果不超过 1 MiB；恢复、重复结算和旧 `after_seq` 不丢结果、不重复执行。未记录、超过上限或校验失败时不报成功。
   - 验收：隔离环境覆盖 16,000 UTF-16 代码单元边界、中文和 emoji 安全截断、超过 32 KiB 的分页、超限、同步 / 后台、断点恢复及重复结算；完整结果与 checkpoint 一致。
-  - 验证（2026-11-29）：Node 摘要边界测试 1/1；完整 `go test ./internal/worker -count=1` 通过，包含长消息 UTF-8 分页、结果引用校验、后台恢复和重复结算。
+  - 验证（2026-11-29）：Node 摘要边界测试确认 2,049 字节新摘要有效、16,000 UTF-16 代码单元边界及安全截断；`go test ./internal/worker -run 'TestCloudDSHChildSummary' -count=1` 通过，覆盖新摘要超过旧记录 2,048 字节兼容边界；完整 `go test ./internal/worker -count=1` 通过，包含长消息 UTF-8 分页、结果引用校验、后台恢复和重复结算。
 
 - [x] **T02 · 固定 Agent 名称和记录归属**
   - 修改：`server/internal/app`、`server/internal/store/postgres/agent_sessions.go`、任务查询和必要迁移。子会话创建时在任务内按父子关系稳定分配名称；历史会话仅按已有可靠身份和顺序关联，无法确认的归属或任务版本标为未知。
@@ -47,12 +47,12 @@
   - 实现：复用任务 SSE，页面可见且任务运行时有界补读各 Agent 水位，结束后补读；刷新、重连按记录 ID 去重，旧版本不覆盖新状态。
   - 验收：在实际 `morde-pc` 中操作任务详情，验证列表、详情、子 Agent、无内容、刷新重连和返回位置；对话页与任务列表保持原样。
 
-- [ ] **T06 · 接入 iOS 任务详情**（代码已接入；与真实服务任务联调待完成）
+- [ ] **T06 · 接入 iOS 任务详情**（代码已接入；本地共享任务联调通过，实际 PC 对照验收待完成）
   - 修改：`clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift`、`clients/nanoMuse/android/src/ios/Morde/MordeApp.swift`、`MordeCredentialExpiry.swift` 及相关测试。接入同一活动 / 内容接口和稳定名称；前台补读、后台停止轮询，切换账号或撤权清除旧内容。
   - 验收：在 iOS 原生客户端查看同一测试任务，工作项、名称、状态和缺失提示与 PC 一致；详情分页、返回位置及账号切换正常。
-  - 验证（2026-11-29）：MordeTaskEventIsolationTests 21 项通过；本地合成数据模拟器 UI 用例 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置。未与 PC 共用同一服务端任务。
+  - 验证（2026-11-29）：MordeTaskEventIsolationTests 21 项通过；本地合成数据模拟器 UI 用例 `testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval` 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置。另用本机 PostgreSQL 测试夹具创建共享 Task `qurhg098`，`TestConversationBrowserAcceptance` 和 iOS 原生 UI 用例 `testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS` 均通过；夹具确认 PC 会话 API 快照与 iOS 快照读取同一 Task、同一 `waiting_user` 状态，iOS 页面显示原始目标、未知结果、工作项和恢复提示。PC 侧为隔离合成用户的 API 会话读取，实际 `morde-pc` 页面尚未操作，故本项仍待 PC 对照验收。
 
-- [ ] **T07 · 综合验收并同步文档**（文档已同步；综合端到端验收待完成）
+- [ ] **T07 · 综合验收并同步文档**（文档已同步；本地共享任务 iOS 联调通过，实际 PC 客户端综合验收待完成）
   - 修改：[需求文档](Morde_任务详情运行过程展示需求文档.md)、[可观测设计](Morde-Harness可观测系统设计方案.md)、[Harness 总流程](../Morde%20复刻%20Muse%20最终流程与开发设计.md)和实际验证记录；同步已删除标题等最新设计，记录用户侧投影权限与实现状态。
   - 验收：用本地隔离环境与合成数据，执行并发子 Agent、计划变更、工具失败 / 未知、权限失效、断网恢复及无重复执行；使用 `make pc` 启动实际 `morde-pc`，并在 iOS 原生客户端验证同一任务。环境或客户端不可用时记录未覆盖项，不能将单元测试或设计稿视为实机验收通过。
 
@@ -62,7 +62,7 @@
 
 - 通过：`go test ./internal/app -run 'TestTaskActivity|TestAgentChildSession|TestTaskModelResponse|TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation' -count=1`；`go test ./internal/api -count=1`；完整 `go test ./internal/worker -count=1`；Node 子 Agent 摘要边界测试。
 - 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、425 项）；OpenAPI 类型生成和 `git diff --check`。
-- 通过：iOS `MordeTaskEventIsolationTests` 21 项，以及 `IOS03SimulatorAcceptanceUITests.testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval`（本地合成数据模拟器，1/1）。
-- 未覆盖：`make pc` 构建成功，但 CUA 未能建立到此次启动实例的独立窗口绑定（曾定位到既有登录窗口；本轮 app 绑定调用超时），因此没有操作该客户端；PC 用户流程未验收。PC 与 iOS 共用真实任务的端到端联调也未执行。
+- 通过：iOS `MordeTaskEventIsolationTests` 21 项；`IOS03SimulatorAcceptanceUITests.testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval`（本地合成数据模拟器，1/1）；`IOS03SimulatorAcceptanceUITests.testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS`（本地共享 Task，1/1）。`go test ./internal/store/postgres -run '^TestConversationBrowserAcceptance$' -count=1` 使用本机 PostgreSQL 临时测试库通过；PC 会话 API 快照与 iOS 原生客户端对同一 Task 的读取通过夹具校验。
+- 未覆盖：`make pc` 隔离测试实例已启动，但 CUA 只能绑定到同一 Electron 标识下的既有登录窗口（`127.0.0.1:53174`，包含原有个人会话）；没有在该窗口执行输入或点击。实际 `morde-pc` 用户流程和 PC 页面与 iOS 页面并排对照未验收。共享 Task 联调中的 PC 侧只验证了隔离合成会话的服务端快照 API，不能代替实际 PC UI；因此 T05、T06 的 PC 对照部分及 T07 保持未完成。
 - PostgreSQL 验证使用本机 `morde-local-postgres`，测试 helper 创建并清理临时库；没有访问测试服务器或修改已有业务数据。
 - 额外回归结果：完整 `go test ./internal/app -count=1` 有一项已有路由测试 `TestConversationRouteGatewayJoinsFollowupToSameDeliverable` 失败，断言的路由决策缺少 Task ID；本次活动记录、模型摘要定向测试通过。此项不属于任务详情改动范围，保留为待单独排查项。

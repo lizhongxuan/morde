@@ -1023,14 +1023,16 @@ func cloudDSHChildSummaryMatchesResult(output, summary string, truncated bool) b
 	return !truncated && strings.TrimSpace(summary) == cloudDSHLegacyChildSummary(output)
 }
 
-const legacyChildSummaryMaxBytes = 2048
+// Only used to verify summaries persisted before the OpenClaw-aligned limit;
+// newly settled child summaries use cloudDSHShortChildSummary above.
+const legacyChildSummaryCompatibilityBytes = 2048
 
 func cloudDSHLegacyChildSummary(value string) string {
 	summary := strings.TrimSpace(value)
-	if len(summary) <= legacyChildSummaryMaxBytes {
+	if len(summary) <= legacyChildSummaryCompatibilityBytes {
 		return summary
 	}
-	end := legacyChildSummaryMaxBytes
+	end := legacyChildSummaryCompatibilityBytes
 	for end > 0 && end < len(summary) && !utf8.RuneStart(summary[end]) {
 		end--
 	}

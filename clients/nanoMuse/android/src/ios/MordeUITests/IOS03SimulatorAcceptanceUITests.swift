@@ -150,7 +150,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = openTaskActivityDetail(configuration, expectedObjectivePrefix: "跨端活动验收")
         defer { app.terminate() }
 
-        let taskStatus = app.staticTexts["morde.task.status"]
+        let taskStatus = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(taskStatus.waitForExistence(timeout: 20))
         XCTAssertEqual(taskStatus.label, "操作结果待核对",
                        "A recovery result without a final answer must remain unknown, not failed or completed.")
@@ -181,8 +181,8 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let openTask = app.buttons["morde.chat.message.taskRecovery.open.\(configuration.taskID)"]
         XCTAssertTrue(openTask.waitForExistence(timeout: 10))
         openTask.tap()
-        XCTAssertTrue(app.staticTexts["morde.task.objective"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["morde.task.objective"].label.hasPrefix("跨端活动验收"),
+        XCTAssertTrue(app.staticTexts["morde.task.originalObjective"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["morde.task.originalObjective"].label.hasPrefix("跨端活动验收"),
                       "The original message entry must open the same shared Task.")
         let openedTaskStatus = app.staticTexts["morde.task.status"]
         XCTAssertTrue(openedTaskStatus.waitForExistence(timeout: 10))
@@ -6272,7 +6272,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(taskRow.waitForExistence(timeout: 30), "iOS should load the configured synthetic Task.")
         taskRow.tap()
 
-        let objective = app.staticTexts["morde.task.objective"]
+        let objective = app.staticTexts["morde.task.originalObjective"]
         XCTAssertTrue(objective.waitForExistence(timeout: 20))
         if let expectedObjectivePrefix {
             XCTAssertTrue(objective.label.hasPrefix(expectedObjectivePrefix))

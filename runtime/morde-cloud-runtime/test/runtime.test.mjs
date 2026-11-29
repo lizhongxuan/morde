@@ -23,6 +23,11 @@ const start = {
 }
 
 test('child summaries follow OpenClaw persisted summary character limits', () => {
+  const overLegacyByteLimit = shortChildSummary('界'.repeat(683))
+  assert.equal(Buffer.byteLength(overLegacyByteLimit.summary, 'utf8'), 2_049)
+  assert.equal(overLegacyByteLimit.truncated, false)
+  assert.equal(validChildSummary(overLegacyByteLimit.summary), true)
+
   const atLimit = shortChildSummary('界'.repeat(MAX_CHILD_SUMMARY_UTF16_UNITS))
   assert.equal(atLimit.truncated, false)
   assert.equal(validChildSummary(atLimit.summary), true)
