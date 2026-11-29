@@ -355,3 +355,42 @@ func TestDeepSeekFlashDialogueThroughMordeModelGateway(t *testing.T) {
 		t.Fatalf("usage ledger calls: calls=%d reservations=%d settlements=%d", nextCall, len(store.reservations), len(store.settlements))
 	}
 }
+
+func TestDeepSeekFlashRoutesTwoAttachedPDFsToTask(t *testing.T) {
+	key := strings.TrimSpace(os.Getenv("MORDE_TEST_DEEPSEEK_KEY"))
+	if key == "" {
+		t.Skip("MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result")
+	}
+	client, err := model.NewResponsesClient([]string{"api.deepseek.com"}, os.Getenv("MORDE_TEST_MODEL_PROXY"))
+	if err != nil {
+		t.Fatal("could not initialize the isolated DeepSeek provider client")
+	}
+	store := &liveConversationRouteStore{}
+	resolver := &liveModelResolver{endpoint: app.ModelEndpoint{
+		BaseURL: "https://api.deepseek.com", APIKey: key, ModelID: "deepseek-flash",
+	}}
+	gateway, err := app.NewModelGatewayService(store, resolver, client)
+	if err != nil {
+		t.Fatal("could not initialize the isolated model gateway")
+	}
+	const prompt = "只根据这条消息里上传的两份测试 PDF，给出 Aurora 上线日期从哪天改到哪天，标注 A 和 B 各自的 PDF 页码。不要报告预算，也不要上网。如果附件拿不到，请说明不能核验，别猜。"
+	claim := app.ConversationRouteClaim{Message: conversation.Message{
+		ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+		Role: conversation.RoleUser, Sequence: 1, Content: prompt,
+	}, ServiceInstanceID: "00000000-0000-4000-8000-000000000001", RouteAttempt: 1, LeaseOwner: "deepseek-pdf-test", LeaseVersion: 1,
+		Input: app.ConversationRoutingInput{ClientAttachmentIDs: []string{"pdf-fixture-a", "pdf-fixture-b"}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	decision, err := gateway.ClassifyConversationRoute(ctx, claim, app.ConversationRouteContext{
+		ActorID: claim.Message.ActorID, ModelID: "p1234567", RouteAttempt: 1, Content: prompt,
+		CurrentMessageHasAttachments: true, CurrentMessageAttachmentCount: 2,
+	})
+	if err != nil {
+		t.Fatalf("real provider route failed: code=%s", domain.CodeOf(err))
+	}
+	if decision.InvalidOutput || decision.Action != app.ConversationRouteNew || string(decision.FileDeliveryIntent) != "none" ||
+		store.calls != 1 || len(store.settlements) != 1 || !store.settlements[0].usage.Known {
+		t.Fatalf("real provider route did not select attachment Task: action=%q, invalid=%t, delivery=%q, calls=%d, settlements=%d",
+			decision.Action, decision.InvalidOutput, decision.FileDeliveryIntent, store.calls, len(store.settlements))
+	}
+}
