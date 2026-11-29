@@ -1,0 +1,21 @@
+# Morde Muse 必要功能｜执行记录
+
+**对照基线：** `38ffcf516d7fcc1061624a6b0ac48b4fbdb2b496`。候选改动仅在隔离环境验证。下表不将 API 接受写成设备已经显示，也不将用户打开会话写成人已读。
+
+| 用例 | 证据 | 尚未验证 |
+|---|---|---|
+| A02 改口、冷重连和单一结果 | `TestConversationRevisionStopsRealAgentAndRestartsWithLatestMessages` 在实际 DSH + 隔离 PostgreSQL 16.16 上通过，使用替身模型；旧修订结果和迟到回执不盖掉当前回复，冷读仍只有一份有效结果。 | PC/iPhone 真机改口、冷启动和到屏。 |
+| A03 同一个浏览器接管和归还 | `TestDSHBrowserUserHandoffResumesSameTaskThroughWorker` 与 `TestRuntimeBrowserUserHandoffResultMustMatchRequestedTaskTarget` 均通过。实际 DSH/Worker 使用替身模型、浏览器和用户决定；原 Task/Session/目标保留，已记账调用不重复。 | 真实浏览器由人登录后归还。 |
+| B01 签名与权限契约 | `TestAPNsPayloadIsGenericAndResponseIsClassified`、`TestIOSPushAPIRoutesUseVerifiedInstallationAndCurrentRevision` 通过。测试签名、固定通用载荷、结果分类和安装范围。`TestPostgresIOSPushFollowsDurableNoticesAndScopesInstallations` 在隔离 PostgreSQL 通过，覆盖水位、注册去重、跨账号、租约重试、旧修订、审批过期、安装撤权及回收。真实 APNs 未调用。 | Sandbox 签名包、系统权限，以及 iPhone 锁屏、冷启动和真实送达。 |
+| B02/B03 iOS 源码 | Xcode 27.2 Simulator SDK 对 APNs delegate、注册方法代表片段类型检查；新增 4 个 XCTest 仅语法检查。两处通知详情 GET 使用原生客户端凭据，Task/Conversation 继续使用既有 Portal 路径。 | 全 App 构建；CoreSimulator 不可连接，当前 Mac 无可写缓存；设备 XCTest 未执行。 |
+| C01–C03 GitHub 只读 | PC Connections 33 项通过，隔离 PostgreSQL 授权/撤权 2 组通过。Go 目标用例检查官方 MCP、仓库选择、只读约束、撤权及服务端预配置 OAuth。 | 真实 GitHub App 的 OAuth 授权和隔离仓库的现场复验。 |
+| D01–D03 周报日期变化 | 22 项 PC 组件测试覆盖原聊天链接、授权详情、下次运行、历史、暂停和查不到时的状态；7 项 Host 用例及 4 组 PostgreSQL 集成包含 baseline、无变化、变化、重复、失败、撤权。 | PC 实际登录操作、iOS 原生深链接、真实模型和实际浏览器的端到端组合。 |
+| E01–E02 可控记忆 | 36 项 PersonalData 组件测试、TypeScript/定向 lint、应用/API Go 9 组；隔离 PostgreSQL 10 组（另含同意撤回、删除清理、旧修订与作用域），离线经验评分器 9 项。修复 PC 切换账号/服务或更新源记忆后旧草稿继续生效的缺口。 | 获授权的真实模型交叉会话验证和留出盲评；自动经验复用未接入正式对话。 |
+
+跨端核验先用已知合成数据、同一隔离账号和同一候选提交记录正反两种流程。单独核对 PC 接活、服务端发布、原会话到屏、审批当前状态和并行任务未受影响。云端运行实际 Electron 的启动尝试因创建应用单实例系统套接字被拒绝；已连接的 Mac 不具备当前真机/模拟器验收能力。本轮发布范围为 release 源码，不部署，不读写生产数据或凭据。
+
+综合 PC 渲染回归：Assistant、Connections、GoalsAndSchedules 和 PersonalData 共 441 项通过，另有 TypeScript 类型检查及 PC 界面构建通过；Portal 启动装配测试、Go app/API/config/APNs/MCP 通过。由 `38ffcf5` 可独立重现一项既有路由测试失败：模型指令已改写，旧断言仍匹配过时原句；本轮只对齐断言，仍保留对实际路由结果和仅可合并目标的检查，未改变生产路由。
+
+Release 收尾：从独立检出重跑 Connections、GoalsAndSchedules、PersonalData，89 项通过。独立检出按项目脚本构建 DSH 后，冷重连、iOS 推送、仓库权限、经验作用域四组隔离 PostgreSQL 集成全部通过。系统推送到屏、真机、真实 GitHub 授权和真实模型仍标为未验。
+
+关联：[功能补齐 TODO](../design/Morde_Muse功能差距_实施任务TODO.md) · [iOS 推送验收](../design/Morde_iOS系统推送部署与验收.md) · [GitHub 连接验收](../design/Morde_GitHub只读连接器_实施与验收.md)

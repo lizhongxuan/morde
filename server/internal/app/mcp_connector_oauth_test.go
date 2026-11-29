@@ -252,3 +252,57 @@ func TestMCPConnectorOAuthDeletedConnectorDoesNotExchangeCode(t *testing.T) {
 		t.Fatalf("deleted connector exchanged a code or retained its flow: err=%v calls=%d flows=%d", err, client.exchangeCalls, len(store.flows))
 	}
 }
+
+type configuredGitHubOAuthStub struct {
+	mcpConnectorOAuthClientStub
+}
+
+func (client *configuredGitHubOAuthStub) Begin(_ context.Context, endpoint, redirect, clientID, clientSecret string, previous *mcpconnector.ConnectorOAuthCredentials) (mcpconnector.ConnectorOAuthStart, error) {
+	client.beginCalls++
+	if endpoint != githubMCPScopedEndpoint || clientID != "deployment-client" || clientSecret != "deployment-secret" || previous != nil {
+		return mcpconnector.ConnectorOAuthStart{}, domain.InvalidArgument("oauth", "unexpected GitHub OAuth configuration")
+	}
+	return client.start, nil
+}
+
+func TestScopedGitHubOAuthUsesConfiguredClientAndRejectsOverride(t *testing.T) {
+	service, store, sealer := mcpConnectorTestService(t)
+	principal := mcpConnectorPrincipal("u1234567")
+	ctx := context.Background()
+	created, err := service.Create(ctx, principal, CreateMCPConnectorCommand{
+		Name: "GitHub scope", EndpointURL: githubMCPScopedEndpoint, GitHubRepository: "acme/demo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.BeginOAuth(ctx, principal, created.ID, created.Revision, "", ""); domain.CodeOf(err) != domain.CodeUnsupported {
+		t.Fatalf("GitHub OAuth without deployment registration = %v", err)
+	}
+	service, err = NewMCPConnectorServiceWithGitHubOAuth(store, sealer, "https://portal.example.test/api/mcp/oauth/callback", GitHubMCPOAuthClient{
+		ClientID: "deployment-client", ClientSecret: "deployment-secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+	client := &configuredGitHubOAuthStub{
+		mcpConnectorOAuthClientStub: mcpConnectorOAuthClientStub{start: mcpconnector.ConnectorOAuthStart{
+			AuthorizationURL: "https://github.com/login/oauth/authorize?state=" + state, State: state,
+			Payload: []byte(`{"verifier":"v","issuer":"https://github.com/login/oauth","authorization_endpoint":"https://github.com/login/oauth/authorize","token_endpoint":"https://github.com/login/oauth/access_token","resource":"https://api.githubcopilot.com/mcp","scope":"repo","redirect_uri":"https://portal.example.test/api/mcp/oauth/callback","registration":{"client_id":"deployment-client","client_secret":"deployment-secret","auth_method":"client_secret_post"}}`),
+		}},
+	}
+	service.oauthClient = client
+	if _, err := service.BeginOAuth(ctx, principal, created.ID, created.Revision, "override", "override"); domain.CodeOf(err) != domain.CodeInvalidArgument || client.beginCalls != 0 {
+		t.Fatalf("user override reached the OAuth client: err=%v calls=%d", err, client.beginCalls)
+	}
+	start, err := service.BeginOAuth(ctx, principal, created.ID, created.Revision, "", "")
+	if err != nil || start.Kind != "authorize" || strings.Contains(start.AuthorizationURL, "deployment-secret") ||
+		client.beginCalls != 1 || len(store.flows) != 1 {
+		t.Fatalf("registered OAuth flow not prepared safely: kind=%q err=%v calls=%d", start.Kind, err, client.beginCalls)
+	}
+	for _, flow := range store.flows {
+		if bytes.Contains(flow.PayloadCipher, []byte("deployment-secret")) {
+			t.Fatal("registered secret was not encrypted in the durable flow")
+		}
+	}
+}

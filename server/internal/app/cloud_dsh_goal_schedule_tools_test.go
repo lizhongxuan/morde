@@ -395,6 +395,12 @@ func TestCloudDSHScheduleToolsUseScheduleServiceIdempotencyAndActionFlow(t *test
 	if !ok || !schedule.ValidID(scheduleID) {
 		t.Fatalf("schedule create result = %s", first.Output)
 	}
+	if want := "/goals?view=schedules&schedule=" + scheduleID; created["details_path"] != want {
+		t.Fatalf("schedule details path = %v, want %q", created["details_path"], want)
+	}
+	if ScheduleDetailPath("j1234567?extra") != "" {
+		t.Fatal("invalid schedule id was embedded in a detail path")
+	}
 	if got := store.values[scheduleID].FileDeliveryIntent; got != task.FileDeliveryNone {
 		t.Fatalf("omitted create file_delivery_intent = %q, want none", got)
 	}

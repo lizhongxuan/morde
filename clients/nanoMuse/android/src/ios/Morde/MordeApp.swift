@@ -10,6 +10,9 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
+#if MORDE_STANDALONE
+import UserNotifications
+#endif
 
 enum MordePersonalStorage {
     static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -5956,6 +5959,7 @@ private struct MordeTaskMediaPreviewControls: View {
 private struct MordeNotification: Decodable, Identifiable {
     let id: String; let summary: String?; let redacted: Bool?; let actionable: Bool?
     let kind: String; let task_id: String?; let read_at: String?
+    let task_revision: Int64?
 
     var displaySummary: String { MordeNotificationPresentationPolicy.summary(summary, redacted: redacted) }
     var canOpenTask: Bool {
@@ -7191,6 +7195,14 @@ private struct MordeIndependentSendTarget {
     @Published private(set) var taskTimelineNoHistory: Set<String> = []
     @Published private(set) var taskPageActionErrors: [String: String] = [:]
     @Published private(set) var taskStepRetryErrors = MordeTaskStepRetryErrorStore()
+#if MORDE_STANDALONE
+    @Published private(set) var iosPushAvailable = false
+    @Published private(set) var iosPushStatus: String?
+    @Published private(set) var iosPushPermissionInFlight = false
+    private var iosPushRegistered: (scope: MordeClientDataScope, token: String)?
+    private var iosPushReconcileInFlight = false
+    private var iosPushReconcileRequested = false
+#endif
     @Published var notifications: [MordeNotification] = []
     @Published var notificationNextCursor: String?
     @Published var loadingMoreNotifications = false
@@ -9752,6 +9764,11 @@ private struct MordeIndependentSendTarget {
         projectWorkItemsV2Available = capabilities.supported_features.contains("project_work_items_v2")
         hubAvailable = capabilities.hub_version == "1" && capabilities.supported_features.contains("hub")
         taskMediaGenerationAvailable = MordeTaskCapability.mediaGenerationIsAvailable(capabilities.supported_features)
+#if MORDE_STANDALONE
+        iosPushAvailable = capabilities.supported_features.contains("ios_push_notifications_v1") &&
+            MordePushNotificationReference.environment(
+                signingValue: Bundle.main.object(forInfoDictionaryKey: "MordePushSigningEnvironment") as? String) != nil
+#endif
         return capabilities
     }
 
@@ -9808,6 +9825,11 @@ private struct MordeIndependentSendTarget {
     private func resetViewState() {
         // nanoMuse: Keep the original app shell's Morde sign-in gate in sync with local authorization resets.
         resourceLoadGeneration = UUID()
+#if MORDE_STANDALONE
+        iosPushAvailable = false
+        iosPushStatus = nil
+        iosPushRegistered = nil
+#endif
         expiredConversationAvailable = false
         offlineRequiresLoginScreen = false
         retainedOfflineScope = nil
@@ -13018,6 +13040,9 @@ private struct MordeIndependentSendTarget {
         busy = true; defer { busy = false }
         let oldInstallation = installation
         let oldClientCredential = authorization?.credential
+#if MORDE_STANDALONE
+        if let oldScope = pushScope { await deactivateIOSPushBeforeSignOut(scope: oldScope) }
+#endif
         var confirmed = false
         var ownerLogoutConfirmed: Bool?
         if signedIn, oldInstallation != nil {
@@ -14950,13 +14975,142 @@ private struct MordeIndependentSendTarget {
         }
     }
 
-    func openNotification(_ notice: MordeNotification) async -> MordeTaskConversationTarget.Destination? {
+#if MORDE_STANDALONE
+    private var pushScope: MordeClientDataScope? { signedIn ? currentDataScope : nil }
+    var pushScopeKey: String? { pushScope?.storageKey }
+    private static let pushRegistrationPath = "/api/notifications/push/ios"
+    private func pushPreferenceKey(_ scope: MordeClientDataScope) -> String { "morde.pushOptIn." + scope.storageKey }
+    private func pushServerStateKey(_ scope: MordeClientDataScope) -> String { "morde.pushMayBeRegistered." + scope.storageKey }
+    var iosPushEnabled: Bool {
+        pushScope.map { UserDefaults.standard.bool(forKey: pushPreferenceKey($0)) } ?? false
+    }
+
+    func pushMatches(_ reference: MordePushNotificationReference) -> Bool {
+        guard let scope = pushScope, iosPushAvailable, iosPushEnabled else { return false }
+        return reference.matches(scope)
+    }
+
+    func setIOSPushEnabled(_ enabled: Bool) async {
+        guard let scope = pushScope, iosPushAvailable, !iosPushPermissionInFlight else { return }
+        iosPushPermissionInFlight = true
+        defer { iosPushPermissionInFlight = false }
+        if enabled {
+            do {
+                let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                guard scope == pushScope, !Task.isCancelled else { return }
+                guard allowed else {
+                    iosPushStatus = AppLocalized("Allow Morde notifications in iPhone Settings.")
+                    return
+                }
+            } catch {
+                guard scope == pushScope else { return }
+                iosPushStatus = AppLocalized("System notifications could not be enabled.")
+                return
+            }
+        }
+        UserDefaults.standard.set(enabled, forKey: pushPreferenceKey(scope))
+        iosPushStatus = nil
+        if !enabled {
+            UIApplication.shared.unregisterForRemoteNotifications()
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        }
+        await reconcileIOSPushRegistration()
+    }
+
+    func reconcileIOSPushRegistration() async {
+        guard let scope = pushScope, iosPushAvailable,
+              let environment = MordePushNotificationReference.environment(
+                signingValue: Bundle.main.object(forInfoDictionaryKey: "MordePushSigningEnvironment") as? String)
+        else { return }
+        guard !iosPushReconcileInFlight else { iosPushReconcileRequested = true; return }
+        iosPushReconcileInFlight = true
+        defer {
+            iosPushReconcileInFlight = false
+            if iosPushReconcileRequested {
+                iosPushReconcileRequested = false
+                Task { await reconcileIOSPushRegistration() }
+            }
+        }
+
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        guard scope == pushScope, !Task.isCancelled else { return }
+        let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+        let desired = allowed && iosPushEnabled
+        do {
+            if desired {
+                guard let rawToken = MordePushBridge.shared.registration,
+                      let token = MordePushNotificationReference.hexToken(rawToken) else {
+                    UIApplication.shared.registerForRemoteNotifications()
+                    return
+                }
+                if iosPushRegistered?.scope == scope, iosPushRegistered?.token == token { return }
+                // Persist uncertainty before the write so stopping after a lost response still deletes registration.
+                UserDefaults.standard.set(true, forKey: pushServerStateKey(scope))
+                let _: MordeEmpty = try await call(Self.pushRegistrationPath, method: "PUT",
+                    body: ["device_token": token, "environment": environment])
+                guard scope == pushScope else { return }
+                iosPushRegistered = (scope, token)
+                iosPushStatus = nil
+            } else {
+                guard UserDefaults.standard.bool(forKey: pushServerStateKey(scope)) else { return }
+                iosPushRegistered = nil
+                let _: MordeEmpty = try await call(Self.pushRegistrationPath, method: "DELETE")
+                UserDefaults.standard.removeObject(forKey: pushServerStateKey(scope))
+                guard scope == pushScope else { return }
+                iosPushStatus = iosPushEnabled && !allowed
+                    ? AppLocalized("Allow Morde notifications in iPhone Settings.") : nil
+            }
+        } catch {
+            guard scope == pushScope, !Task.isCancelled else { return }
+            // Do not show or log the raw endpoint response or the APNs device token.
+            iosPushStatus = AppLocalized("Could not sync system notifications. Open Morde again to retry.")
+        }
+    }
+
+    func reportIOSPushRegistrationFailure() {
+        guard iosPushEnabled else { return }
+        iosPushStatus = AppLocalized("System notifications could not be enabled.")
+    }
+
+    private func deactivateIOSPushBeforeSignOut(scope: MordeClientDataScope) async {
+        UserDefaults.standard.removeObject(forKey: pushPreferenceKey(scope))
+        UIApplication.shared.unregisterForRemoteNotifications()
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        guard UserDefaults.standard.bool(forKey: pushServerStateKey(scope)) else { return }
+        // The backend re-checks client installation revocation before dispatch as well.
+        do {
+            let _: MordeEmpty = try await call(Self.pushRegistrationPath, method: "DELETE", handleUnauthorized: false)
+            UserDefaults.standard.removeObject(forKey: pushServerStateKey(scope))
+        } catch {
+            // Revocation is the authoritative fallback if this client is offline.
+        }
+        if iosPushRegistered?.scope == scope { iosPushRegistered = nil }
+    }
+
+    func openPushNotification(_ reference: MordePushNotificationReference) async -> MordeTaskConversationTarget.Destination? {
+        guard let scope = pushScope, pushMatches(reference) else { return nil }
+        do {
+            let notice: MordeNotification = try await call("/api/notifications/\(reference.notificationID)")
+            guard scope == pushScope, pushMatches(reference), !Task.isCancelled,
+                  notice.id == reference.notificationID, notice.canOpenTask, notice.task_id != nil,
+                  notice.task_revision != nil else { return nil }
+            return await openNotification(notice, requireCurrentPushRevision: true)
+        } catch {
+            guard scope == pushScope, !Task.isCancelled else { return nil }
+            self.error = AppLocalized("Task details unavailable")
+            return nil
+        }
+    }
+#endif
+
+    func openNotification(_ notice: MordeNotification, requireCurrentPushRevision: Bool = false) async
+        -> MordeTaskConversationTarget.Destination? {
         guard let scope = currentDataScope,
               notice.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil else { return nil }
         let generation = UUID()
         notificationOpenGeneration = generation
         func stillCurrent() -> Bool {
-            !Task.isCancelled && currentDataScope == scope && notificationOpenGeneration == generation
+            !Task.isCancelled && signedIn && currentDataScope == scope && notificationOpenGeneration == generation
         }
 
         var destination: MordeTaskConversationTarget.Destination?
@@ -14970,6 +15124,15 @@ private struct MordeIndependentSendTarget {
                                                                       taskConversationID: linkedTask.conversation_id)
                 else { throw URLError(.cannotParseResponse) }
 
+                if requireCurrentPushRevision {
+                    guard MordePushNotificationReference.validRevision(notification: notice.task_revision,
+                            current: linkedTask.current_revision, desired: linkedTask.desired_revision)
+                    else { return nil }
+                    let checked: MordeNotification = try await call("/api/notifications/\(notice.id)")
+                    guard stillCurrent(), checked.canOpenTask, checked.id == notice.id,
+                          checked.task_revision == notice.task_revision, checked.task_id == id else { return nil }
+                }
+
                 switch target {
                 case .personal(let conversationID):
                     let conversation: MordeConversation = try await portalCall(
@@ -14979,8 +15142,10 @@ private struct MordeIndependentSendTarget {
                     await chooseConversation(conversationID)
                     guard stillCurrent(), currentConversation == conversationID else { return nil }
                     guard resourceState(.messages).isLoaded else { throw URLError(.resourceUnavailable) }
-                    currentTask = linkedTask
-                    applyCurrentTaskAssistantSnapshot(linkedTask)
+                    if !requireCurrentPushRevision {
+                        currentTask = linkedTask
+                        applyCurrentTaskAssistantSnapshot(linkedTask)
+                    }
                 case .project(let projectID, let conversationID):
                     guard projectBudgetExecutionAvailable == true else { throw URLError(.resourceUnavailable) }
                     let project: MordeProject = try await portalCall("/api/projects/\(projectID)", expectedScope: scope)
@@ -15007,7 +15172,9 @@ private struct MordeIndependentSendTarget {
                     guard stillCurrent(), selectedProjectID == projectID,
                           selectedProjectConversationID == conversationID else { return nil }
                     guard projectConversationMessagesState.isLoaded else { throw URLError(.resourceUnavailable) }
-                    projectConversationTask = projectConversationTasks.first { $0.id == id } ?? linkedTask
+                    if !requireCurrentPushRevision {
+                        projectConversationTask = projectConversationTasks.first { $0.id == id } ?? linkedTask
+                    }
                 }
                 destination = target
             }
@@ -18950,21 +19117,48 @@ private struct MordeRoot: View {
                          comment: "Task notification category")
     }
     private func openNotification(_ notice: MordeNotification) {
-        Task {
-            switch await client.openNotification(notice) {
-            case .personal:
-                designNavigationPath = []
-                eventChainTaskID = nil
-                selectedDesignTab = .chat
-                selectedDesignRoute = .chat
-                selectedTab = 0
-            case .project:
-                selectDesignRoute(.projects)
-            case nil:
-                break
+        Task { navigateFromNotification(await client.openNotification(notice)) }
+    }
+
+    private func navigateFromNotification(_ target: MordeTaskConversationTarget.Destination?) {
+        switch target {
+        case .personal:
+            designNavigationPath = []
+            eventChainTaskID = nil
+            selectedDesignTab = .chat
+            selectedDesignRoute = .chat
+            selectedTab = 0
+        case .project:
+            selectDesignRoute(.projects)
+        case nil:
+            break
+        }
+    }
+
+#if MORDE_STANDALONE
+    private func handlePendingPushTap() {
+        let bridge = MordePushBridge.shared
+        guard layout == .full, let reference = bridge.tap, client.pushScopeKey != nil,
+              client.iosPushAvailable else { return }
+        bridge.consumeTap(reference)
+        guard client.pushMatches(reference) else { return }
+        Task { navigateFromNotification(await client.openPushNotification(reference)) }
+    }
+
+    private var iosPushSettings: some View {
+        Section {
+            Toggle(AppLocalized("iPhone system notifications"), isOn: Binding(
+                get: { client.iosPushEnabled },
+                set: { enabled in Task { await client.setIOSPushEnabled(enabled) } }))
+                .disabled(client.iosPushPermissionInFlight)
+                .accessibilityIdentifier("morde.notifications.iosPush")
+            if let pushStatus = client.iosPushStatus {
+                Text(pushStatus).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
             }
         }
     }
+#endif
+
     private func handleNewConversationRequest(_ note: Notification) {
         guard layout == .conversation else { return }
         let shouldFocusComposer = note.userInfo?["focusComposer"] as? Bool == true
@@ -20026,6 +20220,9 @@ private struct MordeRoot: View {
         VStack(spacing: 0) {
             NanoMuseTopBar(title: AppLocalized("通知"), onBack: onBack)
             List {
+#if MORDE_STANDALONE
+                if client.signedIn, client.iosPushAvailable { iosPushSettings }
+#endif
                 emptyResourceState(.notifications, itemCount: client.notifications.count,
                                    emptyMessage: "当前没有通知。")
                 ForEach(client.notifications) { item in
@@ -20468,8 +20665,46 @@ private struct MordeRoot: View {
         }
     }
 
-    private var rootWithStateObservers: some View {
+    private var rootWithPushObservers: some View {
+#if MORDE_STANDALONE
         rootWithShellNotifications
+            .onReceive(MordePushBridge.shared.$tap) { _ in
+                // @Published emits before the backing property changes.
+                Task { @MainActor in handlePendingPushTap() }
+            }
+            .onReceive(MordePushBridge.shared.$registration) { token in
+                guard layout == .full, token != nil, client.iosPushEnabled else { return }
+                Task { @MainActor in await client.reconcileIOSPushRegistration() }
+            }
+            .onReceive(MordePushBridge.shared.$registrationFailed) { failed in
+                if layout == .full, failed { client.reportIOSPushRegistrationFailure() }
+            }
+            .onReceive(MordePushBridge.shared.$foreground) { reference in
+                guard layout == .full, let reference, client.pushMatches(reference) else { return }
+                Task { await client.refreshTaskNotifications() }
+            }
+            .nmOnChange(of: client.pushScopeKey) { _ in
+                guard layout == .full else { return }
+                handlePendingPushTap()
+                Task { await client.reconcileIOSPushRegistration() }
+            }
+            .nmOnChange(of: client.iosPushAvailable) { enabled in
+                guard layout == .full, enabled else { return }
+                handlePendingPushTap()
+                Task { await client.reconcileIOSPushRegistration() }
+            }
+            .nmOnChange(of: conversationReceiptScenePhase) { phase in
+                guard layout == .full, phase == .active else { return }
+                handlePendingPushTap()
+                Task { await client.reconcileIOSPushRegistration() }
+            }
+#else
+        rootWithShellNotifications
+#endif
+    }
+
+    private var rootWithStateObservers: some View {
+        rootWithPushObservers
         .nmOnChange(of: client.signedIn, perform: signedInChanged)
         .nmOnChange(of: authorization.signedIn) { _ in
             startLocalChatAttachmentFixtureIfNeeded()

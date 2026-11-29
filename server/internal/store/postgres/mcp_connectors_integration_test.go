@@ -146,3 +146,62 @@ $$ LANGUAGE plpgsql`); err != nil {
 		}
 	}
 }
+
+func TestMCPGitHubRepositoryScopePersistsWithRevisionAndOwner(t *testing.T) {
+	store, _, _, owner := clientLoginFixture(t)
+	other := createTestUser(t, store, 1, 10_000, 20_000)
+	ctx := context.Background()
+	sealer, err := app.NewSealer(bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := app.NewMCPConnectorService(store, sealer, "https://portal.example.test/api/mcp/oauth/callback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal := identity.Principal{UserID: owner.ID, Role: owner.Role, Kind: identity.KindSession, TokenID: "t1234567"}
+	const endpoint = "https://api.githubcopilot.com/mcp/"
+	created, err := service.Create(ctx, principal, app.CreateMCPConnectorCommand{
+		Name: "GitHub Scoped", EndpointURL: endpoint, GitHubRepository: " Acme/Selected ",
+	})
+	if err != nil || created.GitHubRepository != "acme/selected" || created.Enabled {
+		t.Fatalf("Create() = %#v, %v", created, err)
+	}
+	if _, err := service.SetEnabled(ctx, principal, created.ID, true, app.MCPConnectorRevisionCommand{ExpectedRevision: created.Revision}); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("enable without provider authorization = %v", err)
+	}
+	if _, err := store.GetMCPConnector(ctx, other.ID, created.ID); domain.CodeOf(err) != domain.CodeNotFound {
+		t.Fatalf("cross-owner store Get() = %v", err)
+	}
+	if items, err := service.List(ctx, principal); err != nil || len(items) != 1 || items[0].GitHubRepository != created.GitHubRepository {
+		t.Fatalf("List() lost scope: %#v, %v", items, err)
+	}
+	next, empty := "Acme/New", ""
+	if _, err := service.Update(ctx, principal, created.ID, app.UpdateMCPConnectorCommand{
+		Name: created.Name, EndpointURL: endpoint, GitHubRepository: &empty, ExpectedRevision: created.Revision,
+	}); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("removing a scope broadened the connection: %v", err)
+	}
+	if _, err := service.Update(ctx, principal, created.ID, app.UpdateMCPConnectorCommand{
+		Name: created.Name, EndpointURL: "https://mcp.example.test/", ExpectedRevision: created.Revision,
+	}); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("scope allowed a credential destination change: %v", err)
+	}
+	saved, err := service.Update(ctx, principal, created.ID, app.UpdateMCPConnectorCommand{
+		Name: created.Name, EndpointURL: endpoint, GitHubRepository: &next, ExpectedRevision: created.Revision,
+	})
+	if err != nil || saved.Revision != created.Revision+1 || saved.GitHubRepository != "acme/new" {
+		t.Fatalf("Update() = %#v, %v", saved, err)
+	}
+	got, err := store.GetMCPConnector(ctx, owner.ID, created.ID)
+	if err != nil || got.GitHubRepository != "acme/new" || got.Revision != saved.Revision {
+		t.Fatalf("Get() lost committed repo and revision: %#v, %v", got, err)
+	}
+	if err := service.Delete(ctx, principal, saved.ID, app.MCPConnectorRevisionCommand{ExpectedRevision: saved.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := store.pool.QueryRow(ctx, `SELECT COUNT(*) FROM mcp_github_repository_scopes WHERE connector_id=$1`, saved.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("scope remained after deletion: count=%d err=%v", count, err)
+	}
+}

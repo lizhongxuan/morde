@@ -510,6 +510,72 @@ func TestCloudDSHInitialContextLoadsAuthorizedProfileMemoryAndGoals(t *testing.T
 	}
 }
 
+func TestCloudDSHNewPersonalConversationUsesOnlyCurrentMemoryRevision(t *testing.T) {
+	broker, store, first, _, _ := cloudDSHGoalScheduleTaskFixture(t)
+	ctx := context.Background()
+	const memoryID = "m_abcdef01"
+	const oldPreference = "old preference: long introduction"
+	const newPreference = "current preference: start with the conclusion"
+	original := personal.Object{ObjectType: personal.ObjectTypeMemory, ObjectID: memoryID, Revision: 1,
+		Body: json.RawMessage(`{"content":"` + oldPreference + `","category":"preference"}`)}
+	objects := map[string]personal.Object{
+		"skill_setting/builtin_memory": enabledMemorySetting(),
+		"memory/" + memoryID:           original,
+	}
+	mutations, err := NewPersonalMutationService(&personalMutationStoreStub{objects: objects})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &cloudDSHPersonalSnapshotStub{items: []personal.Object{original}}
+	broker.personalData = mutations
+	broker.personalSync = reader
+
+	initial, err := broker.InitialContext(ctx, first)
+	if err != nil || !strings.Contains(initial, oldPreference) {
+		t.Fatalf("first conversation did not receive the initial preference: %q, %v", initial, err)
+	}
+
+	corrected := original
+	corrected.Revision = 2
+	corrected.Body = json.RawMessage(`{"content":"` + newPreference + `","category":"preference"}`)
+	objects["memory/"+memoryID] = corrected
+	reader.items = []personal.Object{corrected}
+
+	newConversation, err := domain.NewConversationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.ID, err = domain.NewTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.AgentSessionID = "session_corrected_memory"
+	second.ConversationID = newConversation
+	contextValue := *first.ConversationContext
+	contextValue.ConversationID = newConversation
+	second.ConversationContext = &contextValue
+	store.details.Task = second
+	fresh, err := broker.InitialContext(ctx, second)
+	if err != nil || !strings.Contains(fresh, newPreference) || strings.Contains(fresh, oldPreference) {
+		t.Fatalf("subsequent conversation did not use only the corrected preference: %q, %v", fresh, err)
+	}
+	proof := strings.TrimPrefix(fresh[strings.LastIndex(fresh, "\n")+1:], CloudDSHMemoryProofPrefix)
+	if proof == "" || broker.ValidatePersonalMemoryProof(ctx, second, proof, nil) != nil {
+		t.Fatal("corrected memory proof was not valid")
+	}
+
+	delete(objects, "memory/"+memoryID)
+	reader.items = nil
+	if err := broker.ValidatePersonalMemoryProof(ctx, second, proof, nil); domain.CodeOf(err) != domain.CodeInvalidState {
+		t.Fatalf("deletion did not invalidate the old context: %v", err)
+	}
+	fresh, err = broker.InitialContext(ctx, second)
+	if err != nil || strings.Contains(fresh, newPreference) || strings.Contains(fresh, oldPreference) {
+		t.Fatalf("deleted preference leaked into a fresh context: %q, %v", fresh, err)
+	}
+}
+
 func TestCloudDSHToolBrokerRoutesAuthorizedPersonalUpdateThroughTaskProgress(t *testing.T) {
 	fixture := newRuntimeToolExecutorFixture(t, nil)
 	baseStore := &cloudDSHBrokerTaskStore{runtimeToolTaskStore: fixture.store}

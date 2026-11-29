@@ -585,6 +585,63 @@ struct MordeTaskConversationTarget: Decodable {
     }
 }
 
+/// No deep link, task fields, or approval parameters are accepted from APNs.
+struct MordePushNotificationReference: Equatable, Hashable, Sendable {
+    let notificationID: String
+    let accountID: String
+    let serviceInstanceID: String
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let notificationID = userInfo["morde_notification_id"] as? String,
+              notificationID.range(of: #"\An[a-z0-9]{7}\z"#, options: .regularExpression) != nil,
+              let accountID = userInfo["morde_account_id"] as? String,
+              accountID.range(of: #"\Au[a-z0-9]{7}\z"#, options: .regularExpression) != nil,
+              let instance = userInfo["morde_service_instance_id"] as? String,
+              let serviceID = UUID(uuidString: instance) else { return nil }
+        self.notificationID = notificationID
+        self.accountID = accountID
+        self.serviceInstanceID = serviceID.uuidString.lowercased()
+    }
+
+    func matches(_ scope: MordeClientDataScope) -> Bool {
+        accountID == scope.accountID && serviceInstanceID == scope.serviceInstanceID
+    }
+
+    static func validRevision(notification: Int64?, current: Int64?, desired: Int64?) -> Bool {
+        guard let notification, let current, let desired else { return false }
+        return notification >= 0 && notification == current && desired == current
+    }
+
+    static func environment(signingValue: String?) -> String? {
+        switch signingValue {
+        case "development": "sandbox"
+        case "production": "production"
+        default: nil
+        }
+    }
+
+    static func hexToken(_ token: Data) -> String? {
+        guard (32...256).contains(token.count) else { return nil }
+        return token.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Bound memory and repeated foreground refreshes. Taps use the authoritative
+/// endpoint every time and must not share this foreground suppression.
+struct MordePushRecentEvents {
+    private var entries = [MordePushNotificationReference]()
+    private let limit: Int
+
+    init(limit: Int = 128) { self.limit = max(1, limit) }
+
+    mutating func insert(_ event: MordePushNotificationReference) -> Bool {
+        guard !entries.contains(event) else { return false }
+        entries.append(event)
+        if entries.count > limit { entries.removeFirst() }
+        return true
+    }
+}
+
 enum MordeNotificationPresentationPolicy {
     static func summary(_ summary: String?, redacted: Bool?) -> String {
         guard redacted == false, let summary else { return "不可查看" }

@@ -71,6 +71,7 @@ type cloudDSHMCPExecutionSource struct {
 	scope               identity.Scope
 	endpoint            string
 	remoteTool          string
+	githubRepository    string
 	taskContextLimit    int
 	client              MCPConnectorToolClient
 	headers             func(context.Context) (http.Header, error)
@@ -208,8 +209,8 @@ func (b *CloudDSHToolBroker) executeMCP(ctx context.Context, details TaskDetails
 	if !connector.Enabled || connector.Revision != grant.ConnectorRevision || connector.CredentialVersion != grant.CredentialVersion {
 		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "MCP connector changed after this task was authorized")
 	}
-	if isGitHubMCPRemoteEndpoint(connector.EndpointURL) && !isGitHubMCPReadOnlyTool(definition.MCPRemoteToolName) {
-		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "GitHub MCP tool is outside the server-side read-only allowlist")
+	if err := authorizeGitHubMCPRepository(connector, definition.MCPRemoteToolName, arguments); err != nil {
+		return AgentToolResult{}, err
 	}
 	if _, err := definitionForPinnedMCPTool(grant.ToolSchema, grant.ConnectorID, call.Name, definition.MCPRemoteToolName); err != nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "MCP connector tool is not in this task's authorized catalog")
@@ -219,13 +220,13 @@ func (b *CloudDSHToolBroker) executeMCP(ctx context.Context, details TaskDetails
 		connectorRevision: grant.ConnectorRevision, credentialVersion: grant.CredentialVersion,
 		grantVersion: grant.GrantVersion, projectID: grant.ProjectID, projectGrantVersion: grant.ProjectGrantVersion,
 		scope: identity.ScopeMCPControl, endpoint: connector.EndpointURL,
-		remoteTool: definition.MCPRemoteToolName, client: b.mcpClient,
+		remoteTool: definition.MCPRemoteToolName, client: b.mcpClient, githubRepository: connector.GitHubRepository,
 		headers: func(ctx context.Context) (http.Header, error) {
 			headers, err := b.mcpCredentials.CredentialHeaders(ctx, connector)
 			if err != nil {
 				return nil, err
 			}
-			return githubMCPRequestHeaders(connector.EndpointURL, headers), nil
+			return githubMCPConnectorHeaders(connector, headers), nil
 		},
 	}
 	_, planBound := cloudDSHMCPPlanStepMetadataFromContext(ctx)
@@ -410,10 +411,14 @@ func cloudDSHMCPApprovalFence(source cloudDSHMCPExecutionSource) AgentHostFence 
 
 func cloudDSHMCPApprovalRequest(source cloudDSHMCPExecutionSource, arguments json.RawMessage, requestHash []byte) AgentApprovalRequest {
 	argumentPreview := cloudDSHMCPApprovalArgumentPreview(arguments)
+	impact := "This may read or change data in the connected external service. Approval is limited to this task, connector version, tool, and exact arguments."
+	if source.githubRepository != "" {
+		impact = "Read release or pull request data from " + source.githubRepository + " on GitHub. No changes will be made. Approval applies only to this exact request."
+	}
 	return AgentApprovalRequest{
 		Object:               fmt.Sprintf("External MCP connector %s (%s)", source.connectorName, source.connectorID),
 		Content:              fmt.Sprintf("Run tool %q with arguments %s? Request fingerprint: %s", source.remoteTool, argumentPreview, hex.EncodeToString(requestHash)),
-		Impact:               "This may read or change data in the connected external service. Approval is limited to this task, connector version, tool, and exact arguments.",
+		Impact:               impact,
 		RejectionConsequence: "If you reject, the connected service is not called and the task stops at this step.",
 	}
 }
@@ -850,6 +855,13 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 	}
 	if source.connectorID == BuiltinSearchMCPConnectorID && remoteResult.IsError {
 		remoteResult = cloudDSHBuiltinSearchSafeErrorResult()
+	}
+	if source.githubRepository != "" && remoteResult.IsError {
+		// Provider error text is not source evidence and may contain sensitive
+		// diagnostics. Never add it to the checkpoint, model context or thread.
+		remoteResult = MCPConnectorToolResult{IsError: true, Text: []string{
+			"GitHub 未返回可核实的结果。请检查当前仓库访问、连接凭据和 GitHub 服务状态。",
+		}}
 	}
 	output, err := encodeCloudDSHMCPOutput(remoteResult)
 	if err != nil {

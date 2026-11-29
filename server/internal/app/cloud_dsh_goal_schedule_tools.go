@@ -152,7 +152,7 @@ func cloudDSHScheduleToolDefinitions() []AgentToolDefinition {
 			"List this user's schedules. Use status all to include enabled, disabled, and completed schedules.",
 			`{"type":"object","properties":{"status":{"type":"string","enum":["all","enabled","disabled","completed"]},"limit":{"type":"integer","minimum":1,"maximum":20},"cursor":{"type":"string","maxLength":1024}},"required":["status","limit","cursor"],"additionalProperties":false}`, identity.ScopeScheduleRead),
 		cloudDSHScheduleTool(cloudDSHScheduleCreateToolName,
-			"Create a recurring or one-time personal schedule. It runs using this conversation task's selected model and Host (if any), with the same budget. Always include an IANA time_zone; ask the user if the intended timezone is unclear. Set file_delivery_intent from the user's explicit request, never by classifying objective text; omission defaults to none. This intent does not grant computer or Workspace capability; the service enforces those requirements. Set result_delivery=current_chat only if the user explicitly asks for future results in this private conversation. Otherwise omit it or set isolated. A result destination never shares this conversation history with the run. For an explicitly requested weekly change-only update in this chat, include observation (verified source URL, unique CSS selector and field text, value, or iso_date. Use iso_date only if the user wants the old and new date for an exact HTTPS calendar-date field; it retains just the verified ten-character date). Ask when the source or field is unclear; do not invent a selector. Observation requires this task's authorized Host.",
+			"Create a recurring or one-time personal schedule. It runs using this conversation task's selected model and Host (if any), with the same budget. Always include an IANA time_zone; ask the user if the intended timezone is unclear. Set file_delivery_intent from the user's explicit request, never by classifying objective text; omission defaults to none. This intent does not grant computer or Workspace capability; the service enforces those requirements. Set result_delivery=current_chat only if the user explicitly asks for future results in this private conversation. Otherwise omit it or set isolated. A result destination never shares this conversation history with the run. For an explicitly requested weekly change-only update in this chat, include observation (verified source URL, unique CSS selector and field text, value, or iso_date. Use iso_date only if the user wants the old and new date for an exact HTTPS calendar-date field; it retains just the verified ten-character date). Confirm the source and exact field, frequency and timing, timezone, and result chat when unclear. Use an explicitly supplied selector or inspect the authorized source on this task's Host to find a unique selector; never invent one. Ask the user to identify the field in everyday language only when it cannot be unambiguously determined. Observation requires this task's authorized Host. On success, confirm the returned timing and next check and include the returned relative details_path as a Markdown link; do not make up a location.",
 			`{"type":"object","properties":{"title":{"type":"string","maxLength":32768},"objective":{"type":"string","minLength":1,"maxLength":32768},"file_delivery_intent":{"type":"string","enum":["none","required","unclear"]},"result_delivery":{"type":"string","enum":["isolated","current_chat"]},"observation":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":2048},"selector":{"type":"string","minLength":1,"maxLength":1024},"field":{"type":"string","enum":["text","value","iso_date"]}},"required":["url","selector","field"],"additionalProperties":false},"timing":{"type":"object","properties":{"kind":{"type":"string","enum":["once","daily","weekly","every_n_hours"]},"run_at":{"type":"string"},"starts_on":{"type":"string"},"local_time":{"type":"string"},"time_zone":{"type":"string","minLength":1,"maxLength":64},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_hours":{"type":"integer"},"anchor_at":{"type":"string"}},"required":["kind","run_at","starts_on","local_time","time_zone","weekdays","interval_hours","anchor_at"],"additionalProperties":false}},"required":["title","objective","timing"],"additionalProperties":false}`, identity.ScopeScheduleManage),
 		cloudDSHScheduleTool(cloudDSHScheduleUpdateToolName,
 			"Update a schedule with its current version. Set title, objective, or timing to null to leave it unchanged. Set file_delivery_intent explicitly to none, required, or unclear to change it; omission preserves its current value. Base the value on the user's explicit request, never objective text. This intent does not grant computer or Workspace capability; the service enforces those requirements. The owner, model, and Host binding cannot be changed here.",
@@ -594,15 +594,25 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 func cloudDSHScheduleSummary(value schedule.Schedule) map[string]any {
 	return map[string]any{
 		"id": value.ID, "version": value.Version, "status": value.Status,
-		"title":     cloudDSHClipText(value.Title, cloudDSHScheduleTextLimit),
-		"objective": cloudDSHClipText(value.Objective, cloudDSHScheduleTextLimit),
-		"host_id":   value.HostID, "model_id": value.ModelID, "timing": value.Timing,
+		"details_path": ScheduleDetailPath(value.ID),
+		"title":        cloudDSHClipText(value.Title, cloudDSHScheduleTextLimit),
+		"objective":    cloudDSHClipText(value.Objective, cloudDSHScheduleTextLimit),
+		"host_id":      value.HostID, "model_id": value.ModelID, "timing": value.Timing,
 		"file_delivery_intent": value.FileDeliveryIntent,
 		"next_run_at":          value.NextRunAt, "last_run": cloudDSHRunSummary(value.LastRun),
 		"current_run":                 cloudDSHRunSummary(value.CurrentRun),
 		"origin_result_delivery":      value.OriginConversationID != "",
 		"change_only_origin_delivery": value.OriginConversationID != "" && value.Observation != nil,
 	}
+}
+
+// ScheduleDetailPath links to an authenticated Morde PC screen. The path
+// contains only the schedule ID; it is not a grant and does not encode a source.
+func ScheduleDetailPath(scheduleID string) string {
+	if !schedule.ValidID(scheduleID) {
+		return ""
+	}
+	return "/goals?view=schedules&schedule=" + scheduleID
 }
 
 func cloudDSHParseOptionalScheduleFileDeliveryIntent(raw json.RawMessage) (*task.FileDeliveryIntent, bool) {
@@ -636,6 +646,7 @@ func cloudDSHRunSummary(value *schedule.Run) map[string]any {
 		"id": value.ID, "schedule_version": value.ScheduleVersion, "scheduled_at": value.ScheduledAt,
 		"status": value.Status, "skip_reason": value.SkipReason, "task_id": value.TaskID,
 		"created_at": value.CreatedAt, "finished_at": value.FinishedAt,
+		"observation_outcome": value.ObservationOutcome,
 	}
 }
 

@@ -9,6 +9,7 @@ import { portalApi } from '../app/api';
 import { RecoverablePageBoundary } from '../app/PageErrorBoundary';
 import { ToastProvider } from '../app/toast';
 import { PortalLayout } from '../components/PortalLayout';
+import ChatMarkdownContent from '../components/ChatMarkdownContent';
 import { GoalsAndSchedules } from './GoalsAndSchedules';
 
 vi.mock('../app/auth', () => ({ useAuth: () => ({ user: { name: 'Alice', role: 'user' }, signOut: async () => {} }) }));
@@ -42,10 +43,13 @@ describe('GoalsAndSchedules', () => {
     vi.spyOn(portalApi, 'preferences').mockResolvedValue({ assistant_name: 'Morde', selected_model_id: null, default_host_id: null, updated_at: null });
   });
 
-  function renderPage() {
+  function renderPage(path = '/goals', cachedDetail?: components['schemas']['Schedule']) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    return render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={['/goals']}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
-      <Route element={<PortalLayout />}><Route path="/goals" element={<GoalsAndSchedules />} /></Route>
+    if (cachedDetail) queryClient.setQueryData(['schedules', 'detail', cachedDetail.id], cachedDetail);
+    return render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={[path]}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
+      <Route element={<PortalLayout />}><Route path="/goals" element={<GoalsAndSchedules />} />
+        <Route path="/assistant" element={<ChatMarkdownContent content="[查看定时计划](/goals?view=schedules&schedule=j1234567)" />} />
+      </Route>
     </Routes></RecoverablePageBoundary></MemoryRouter></ToastProvider></QueryClientProvider>);
   }
 
@@ -381,6 +385,55 @@ describe('GoalsAndSchedules', () => {
     const denied = await screen.findByText(/不会请求或保存额外授权凭据/);
     expect(denied.closest('[role="alert"]')).toHaveClass('error-inline');
     expect(screen.getByRole('button', { name: '＋ 新建云端计划' })).toBeDisabled();
+  });
+
+
+  it('opens a linked watch directly, distinguishes unknown from unchanged and can pause it', async () => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const observation = { url: 'https://example.test/private-report', selector: '#date', field: 'iso_date' as const };
+    const outcome = (id: string, value: components['schemas']['ScheduleRun']['observation_outcome'], date: string):
+      components['schemas']['ScheduleRun'] => ({
+      id, schedule_id: schedule.id, schedule_version: 2, occurrence_key: id, scheduled_at: date,
+      coalesced_count: 0, status: 'completed', skip_reason: null, task_id: null, notification_events: [], observation,
+      personal_rule: null, personal_rule_validation_status: 'not_bound', personal_rule_validated_at: null, personal_rule_revoked_at: null,
+      observation_outcome: value, created_at: date, updated_at: date, finished_at: date,
+    });
+    const unknown = outcome('y1234567', 'unknown', '2026-11-03T02:00:00Z');
+    const verified = outcome('y1234568', 'no_change', '2026-11-02T02:00:00Z');
+    const watch = { ...schedule, observation, last_run: unknown };
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValue(watch);
+    const history = vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [unknown, verified], next_cursor: '' });
+    const action = vi.spyOn(portalApi, 'scheduleAction').mockResolvedValue({ schedule: { ...watch, status: 'disabled' }, current_run: null });
+    renderPage('/assistant');
+    await user.click(screen.getByRole('link', { name: '查看定时计划' }));
+
+    expect(await screen.findByRole('heading', { name: '日报标题' })).toBeInTheDocument();
+    expect(detail).toHaveBeenCalledWith('j1234567');
+    expect(portalApi.schedules).not.toHaveBeenCalled();
+    expect(screen.getByText('https://example.test')).toBeInTheDocument();
+    expect(screen.queryByText(/private-report/)).not.toBeInTheDocument();
+    expect(screen.getByText('未能核实，不能判断变化')).toBeInTheDocument();
+    expect(await screen.findByText(/已核实无变化/)).toBeInTheDocument();
+    expect(history).toHaveBeenCalledWith('j1234567', {});
+    const expectedTime = new Date(verified.finished_at!).toLocaleString();
+    expect(screen.getByText('最后成功核实').nextElementSibling).toHaveTextContent(expectedTime);
+
+    await user.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith('j1234567', { expected_version: 2, action: 'disable' }));
+  });
+
+  it('does not read history or expose controls for an unauthorized schedule link', async () => {
+    mockEmptyGoalsAndSchedules();
+    vi.spyOn(portalApi, 'getSchedule').mockRejectedValue(new ApiError({ status: 403, code: 'forbidden', message: 'schedule unavailable' }));
+    const history = vi.spyOn(portalApi, 'scheduleRuns');
+    renderPage('/goals?view=schedules&schedule=j1234567', schedule);
+    expect(screen.queryByRole('heading', { name: '日报标题' })).not.toBeInTheDocument();
+
+    expect(await screen.findByText('该计划不存在或现在无法读取。')).toBeInTheDocument();
+    expect(history).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '停用' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '日报标题' })).not.toBeInTheDocument();
   });
 
   it('loads schedule run history when requested', async () => {

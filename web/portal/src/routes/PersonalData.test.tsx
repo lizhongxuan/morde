@@ -432,6 +432,87 @@ describe('PersonalData', () => {
     expect((activation?.[3] as { status: string } | undefined)?.status).toBe('active');
   });
 
+  it('requires a new rule proposal after switching service even if the memory ID and revision match', async () => {
+    const user = userEvent.setup();
+    const memorySnapshot = (content: string) => ({
+      watermark: 4,
+      items: [{ object_type: 'memory', object_id: 'm_abcdef01', revision: 2, body: { content } }],
+      next_cursor: null,
+    });
+    apiMocks.snapshot
+      .mockResolvedValueOnce(memorySnapshot('旧服务偏好'))
+      .mockResolvedValueOnce(memorySnapshot('新服务偏好'));
+    const { queryClient } = renderPage();
+    await screen.findByText(/保存后自动更新云端/);
+    await user.click(screen.getByRole('link', { name: '记忆' }));
+    await screen.findByDisplayValue('旧服务偏好');
+    await user.click(screen.getByRole('button', { name: '提议为规则' }));
+    expect(screen.getByText(/^来源内容：/)).toHaveTextContent('旧服务偏好');
+    await user.type(screen.getByLabelText('新增记忆'), '旧服务未保存记忆');
+    await user.type(screen.getByLabelText('分类（可选）'), '旧分类');
+
+    await act(async () => {
+      queryClient.setQueryData(['service-capabilities'], { service_instance_id: 'service-next-memory-rule' });
+    });
+    await screen.findByDisplayValue('新服务偏好');
+    expect(screen.queryByRole('button', { name: '保存为候选' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('新增记忆')).toHaveValue('');
+    expect(screen.getByLabelText('分类（可选）')).toHaveValue('');
+    expect(apiMocks.replace).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '提议为规则' }));
+    expect(screen.getByText(/^来源内容：/)).toHaveTextContent('新服务偏好');
+    await user.click(screen.getByRole('button', { name: '保存为候选' }));
+    await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledWith(
+      'rule_candidate', expect.any(String), 0, {
+        scope: 'personal', status: 'candidate', source_memory_id: 'm_abcdef01', source_memory_revision: 2,
+      }, expect.any(String), currentUser.id, 'service-next-memory-rule',
+    ));
+  });
+
+  it.each(['correct', 'delete'] as const)('invalidates an open rule proposal when its source memory is changed (%s)', async (operation) => {
+    const user = userEvent.setup();
+    const memoryID = 'm_abcdef01';
+    apiMocks.snapshot.mockResolvedValue({
+      watermark: 4,
+      items: [{ object_type: 'memory', object_id: memoryID, revision: 2, body: { content: '最初偏好' } }],
+      next_cursor: null,
+    });
+    apiMocks.replace.mockResolvedValue({ result_revision: 3, account_change_sequence: 5 });
+    apiMocks.delete.mockResolvedValue({ result_revision: 3, account_change_sequence: 5 });
+    renderPage();
+    await screen.findByText(/保存后自动更新云端/);
+    await user.click(screen.getByRole('link', { name: '记忆' }));
+    await user.click(await screen.findByRole('button', { name: '提议为规则' }));
+    expect(screen.getByText(/^来源内容：/)).toHaveTextContent('最初偏好');
+
+    if (operation === 'correct') {
+      await user.clear(screen.getByLabelText('记忆内容'));
+      await user.type(screen.getByLabelText('记忆内容'), '纠正后的偏好');
+      await user.click(screen.getByRole('button', { name: '保存修改' }));
+    } else {
+      await user.click(screen.getByRole('button', { name: '删除' }));
+    }
+
+    expect(await screen.findByText('来源记忆已变化或不可用，请从当前版本重新提议。')).toBeInTheDocument();
+    expect(screen.queryByText(/^来源内容：/)).not.toBeInTheDocument();
+    const saveCandidate = screen.getByRole('button', { name: '保存为候选' });
+    expect(saveCandidate).toBeDisabled();
+    await user.click(saveCandidate);
+    expect(apiMocks.replace.mock.calls.filter(([type]) => type === 'rule_candidate')).toHaveLength(0);
+
+    if (operation === 'correct') {
+      await user.click(screen.getByRole('button', { name: '提议为规则' }));
+      expect(screen.getByText(/^来源内容：/)).toHaveTextContent('纠正后的偏好');
+      await user.click(screen.getByRole('button', { name: '保存为候选' }));
+      await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledWith(
+        'rule_candidate', expect.any(String), 0, {
+          scope: 'personal', status: 'candidate', source_memory_id: memoryID, source_memory_revision: 3,
+        }, expect.any(String), currentUser.id, 'service-personal-test',
+      ));
+    }
+  });
+
   it('requires server validation and explicit approval before a personal Skill can be read', async () => {
     const user = userEvent.setup();
     apiMocks.snapshot.mockResolvedValue({ watermark: 1, items: [], next_cursor: null });

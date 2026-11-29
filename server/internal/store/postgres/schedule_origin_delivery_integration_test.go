@@ -213,8 +213,12 @@ FROM schedule_origin_delivery_receipts d LEFT JOIN conversation_messages m
 			if test.wantReply != "" {
 				wantCount = 1
 			}
-			if count != wantCount || reply != test.wantReply {
-				t.Fatalf("original chat count=%d reply=%q, want %d %q", count, reply, wantCount, test.wantReply)
+			wantReply := test.wantReply
+			if wantCount == 1 {
+				wantReply += "\n\n[查看定时计划](" + app.ScheduleDetailPath(value.ID) + ")"
+			}
+			if count != wantCount || reply != wantReply {
+				t.Fatalf("original chat count=%d reply=%q, want %d %q", count, reply, wantCount, wantReply)
 			}
 			value, err = store.GetSchedule(ctx, owner.ID, value.ID)
 			if err != nil {
@@ -314,8 +318,12 @@ FROM schedule_origin_delivery_receipts d JOIN conversation_messages m
 			if check.reply != "" {
 				wantCount = 1
 			}
-			if count != wantCount || reply != check.reply || strings.Contains(reply, "private-route-marker") || strings.Contains(reply, "2099") {
-				t.Fatalf("origin count=%d reply=%q, want %d %q", count, reply, wantCount, check.reply)
+			wantReply := check.reply
+			if wantCount == 1 {
+				wantReply += "\n\n[查看定时计划](" + app.ScheduleDetailPath(value.ID) + ")"
+			}
+			if count != wantCount || reply != wantReply || strings.Contains(reply, "private-route-marker") || strings.Contains(reply, "2099") {
+				t.Fatalf("origin count=%d reply=%q, want %d %q", count, reply, wantCount, wantReply)
 			}
 			value, err = store.GetSchedule(ctx, owner.ID, value.ID)
 			if err != nil {

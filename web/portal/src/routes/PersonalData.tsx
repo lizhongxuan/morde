@@ -212,9 +212,12 @@ export function PersonalData() {
   const quota = scopedQuota && scopedQuota.scope === storeScope ? scopedQuota.value : null;
   const [scopedQuotaError, setScopedQuotaError] = useState<{ scope: string; value: string } | null>(null);
   const quotaError = scopedQuotaError && scopedQuotaError.scope === storeScope ? scopedQuotaError.value : null;
-  const [memoryContent, setMemoryContent] = useState('');
-  const [memoryCategory, setMemoryCategory] = useState('');
-  const [ruleDraft, setRuleDraft] = useState<{ memoryID: string; revision: number } | null>(null);
+  const [memoryDraft, setMemoryDraft] = useState<{ scope: string; content: string; category: string } | null>(null);
+  const [scopedRuleDraft, setRuleDraft] = useState<{ scope: string; memoryID: string; revision: number } | null>(null);
+  const currentMemoryDraft = memoryDraft?.scope === storeScope ? memoryDraft : null;
+  const ruleDraft = scopedRuleDraft?.scope === storeScope ? scopedRuleDraft : null;
+  const ruleDraftSource = ruleDraft ? state?.objects[personalObjectKey('memory', ruleDraft.memoryID)] : undefined;
+  const ruleDraftSourceCurrent = Boolean(ruleDraft && ruleDraftSource?.revision === ruleDraft.revision);
   const [skillName, setSkillName] = useState('');
   const [skillDescription, setSkillDescription] = useState('');
   const [skillContent, setSkillContent] = useState('');
@@ -383,24 +386,30 @@ export function PersonalData() {
     }
   }, [store, sync]);
 
+  const updateMemoryDraft = (field: 'content' | 'category', value: string) => {
+    if (!storeScope || activeScopeRef.current !== storeScope) return;
+    setMemoryDraft((previous) => ({
+      ...(previous?.scope === storeScope ? previous : { scope: storeScope, content: '', category: '' }),
+      [field]: value,
+    }));
+  };
+
   const addMemory = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const content = memoryContent.trim();
+    if (!currentMemoryDraft || activeScopeRef.current !== currentMemoryDraft.scope) return;
+    const content = currentMemoryDraft.content.trim();
+    const category = currentMemoryDraft.category.trim();
     if (!content) return;
     const ids = new Set(memoryObjects.map((item) => item.object_id));
     const id = randomMemoryID(ids);
-    const saved = await saveObject('memory', id, { content, ...(memoryCategory.trim() ? { category: memoryCategory.trim() } : {}) });
-    if (saved) {
-      setMemoryContent('');
-      setMemoryCategory('');
-    }
+    const saved = await saveObject('memory', id, { content, ...(category ? { category } : {}) });
+    if (saved) setMemoryDraft((current) => current === currentMemoryDraft ? null : current);
   };
 
   const saveRuleCandidate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!ruleDraft || !store) return;
-    const source = state?.objects[personalObjectKey('memory', ruleDraft.memoryID)];
-    if (!source || source.revision !== ruleDraft.revision) {
+    if (!ruleDraft || !store || activeScopeRef.current !== ruleDraft.scope) return;
+    if (!ruleDraftSourceCurrent) {
       setActionError('来源记忆已变化；请从当前版本重新提议规则。');
       setRuleDraft(null);
       return;
@@ -410,7 +419,7 @@ export function PersonalData() {
       scope: 'personal', status: 'candidate',
       source_memory_id: ruleDraft.memoryID, source_memory_revision: ruleDraft.revision,
     });
-    if (saved) setRuleDraft(null);
+    if (saved) setRuleDraft((current) => current === ruleDraft ? null : current);
   };
 
   const activateRuleCandidate = (item: PersonalObject) => {
@@ -711,8 +720,8 @@ export function PersonalData() {
       <p className="muted">{memorySettingPending ? '同步中，服务端确认后生效。' : '默认开启，仅用于个人对话；关闭后不再读取历史片段或已存记忆。'}</p>
       <p className="muted">普通记忆只作为事实和表达偏好的参考。你可以从记忆提议一条个人规则；候选只有经你明确确认后，才会作为个人对话的常驻指引。当前请求优先；规则不会授予工具权限、跳过审批或增加预算。</p>
       <form className="form-card form-stack" onSubmit={addMemory}>
-        <label>新增记忆<textarea value={memoryContent} maxLength={65536} required onChange={(event) => setMemoryContent(event.target.value)} /></label>
-        <label>分类（可选）<input value={memoryCategory} maxLength={64} onChange={(event) => setMemoryCategory(event.target.value)} /></label>
+        <label>新增记忆<textarea value={currentMemoryDraft?.content ?? ''} maxLength={65536} required onChange={(event) => updateMemoryDraft('content', event.target.value)} /></label>
+        <label>分类（可选）<input value={currentMemoryDraft?.category ?? ''} maxLength={64} onChange={(event) => updateMemoryDraft('category', event.target.value)} /></label>
         <button className="button button-primary" type="submit">保存记忆</button>
       </form>
       {memoryObjects.length === 0 ? <p className="muted">暂无记忆。</p> : <ScreenPagination
@@ -723,14 +732,16 @@ export function PersonalData() {
           canProposeRule={Boolean(state.objects[personalObjectKey('memory', item.object_id)]?.revision === item.revision)}
           onSave={(body) => void saveObject('memory', item.object_id, body)}
           onRestore={(body) => saveObject('memory', item.object_id, body)}
-          onProposeRule={() => setRuleDraft({ memoryID: item.object_id, revision: item.revision })}
+          onProposeRule={() => { if (storeScope) setRuleDraft({ scope: storeScope, memoryID: item.object_id, revision: item.revision }); }}
           onDelete={() => void deleteObject('memory', item.object_id)} />}
       />}
       {ruleDraft && <form className="form-card form-stack" onSubmit={saveRuleCandidate}>
         <h3>新建规则候选</h3>
         <p className="muted">来源：记忆第 {ruleDraft.revision} 版。候选只引用这条记忆，不另存一份文本；想调整内容，请先编辑并保存记忆。保存后仍须单独确认才能启用。</p>
-        <p className="muted">来源内容：{asString(state.objects[personalObjectKey('memory', ruleDraft.memoryID)]?.body.content)}</p>
-        <div className="inline-actions"><button className="button button-primary" type="submit">保存为候选</button>
+        {ruleDraftSourceCurrent
+          ? <p className="muted">来源内容：{asString(ruleDraftSource?.body.content)}</p>
+          : <p className="muted">来源记忆已变化或不可用，请从当前版本重新提议。</p>}
+        <div className="inline-actions"><button className="button button-primary" type="submit" disabled={!ruleDraftSourceCurrent}>保存为候选</button>
           <button className="button button-secondary" type="button" onClick={() => setRuleDraft(null)}>取消</button></div>
       </form>}
       <section className="personal-data-setting" aria-labelledby="personal-rule-candidates-title">

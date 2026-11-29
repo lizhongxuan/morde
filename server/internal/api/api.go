@@ -61,6 +61,7 @@ type Deps struct {
 	Tokens                       TokenService
 	ClientLogin                  ClientLoginService
 	Notifications                NotificationService
+	IOSPush                      IOSPushNotificationService
 	Control                      ControlService
 	ExecutionControl             ExecutionControlService
 	Tasks                        TaskService
@@ -266,6 +267,7 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterPersonalOfficePreviewRoute(personalDataGroup)
 	RegisterPersonalHistoryImportRoutes(personalDataGroup, deps.PersonalHistoryImport)
 	h.registerNotifications(group, deps.Notifications)
+	h.registerIOSPush(group, deps.IOSPush)
 	h.registerModelConnections(group)
 	h.registerMCPConnectors(group)
 	group.GET("/hub", hubConnectionHandler(deps.Hub, options.PortalDomain))
@@ -660,7 +662,7 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/goals", "/api/goals/:id",
 			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs",
 			"/api/sync/snapshot", "/api/sync/changes",
-			"/api/notifications", "/api/available-models", "/api/model-connections", "/api/model-connections/:id":
+			"/api/notifications", "/api/notifications/:id", "/api/available-models", "/api/model-connections", "/api/model-connections/:id":
 			return true
 		}
 	case http.MethodPost:
@@ -701,7 +703,7 @@ func clientCredentialRoute(method, path string) bool {
 			return true
 		}
 	case http.MethodPut:
-		return path == "/api/personal-data/:type/:id" || path == "/api/personal-data/uploads/:upload_id/chunks/:sequence" ||
+		return path == "/api/notifications/push/ios" || path == "/api/personal-data/:type/:id" || path == "/api/personal-data/uploads/:upload_id/chunks/:sequence" ||
 			path == "/api/codex/connections/:profile_key/session-discovery-status" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id" ||
 			path == "/api/conversations/:id/message-uploads/:client_message_id/chunks/:sequence" ||
@@ -715,7 +717,7 @@ func clientCredentialRoute(method, path string) bool {
 	case http.MethodPatch:
 		return path == "/api/devices/:id" || path == "/api/goals/:id"
 	case http.MethodDelete:
-		return path == "/api/clients/:id" || path == "/api/devices/:id" || path == "/api/personal-data/:type/:id" ||
+		return path == "/api/notifications/push/ios" || path == "/api/clients/:id" || path == "/api/devices/:id" || path == "/api/personal-data/:type/:id" ||
 			path == "/api/goals/:id" || path == "/api/auth/client-schedule-grant" ||
 			path == "/api/codex/connections/:profile_key" ||
 			path == "/api/personal-data/uploads/:upload_id" || path == "/api/model-connections/:id"

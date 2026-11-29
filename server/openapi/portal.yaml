@@ -3482,6 +3482,76 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict', description: The continuation cursor expired; reconcile through the existing notification list, then retry without cursor to establish a fresh baseline. }
         default: { $ref: '#/components/responses/Error' }
+  /api/notifications/push/ios:
+    put:
+      tags: [Notifications]
+      operationId: registerIOSPushInstallation
+      summary: Register the authenticated iOS installation for push delivery
+      description: Requires an active iOS client credential. The account and installation are taken from that credential, never from the request body. A token in active use by another installation is not reassigned.
+      security:
+        - bearerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_token, environment]
+              additionalProperties: false
+              properties:
+                device_token:
+                  type: string
+                  description: Hex-encoded token supplied by APNs.
+                environment:
+                  type: string
+                  enum: [sandbox, production]
+      responses:
+        '204': { description: Registration updated }
+        '400': { description: Invalid token or APNs environment mismatch }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Notifications]
+      operationId: unregisterIOSPushInstallation
+      summary: Stop push delivery for the authenticated iOS installation
+      description: Requires an active iOS client credential. Idempotent for that installation; cannot stop delivery to another installation.
+      security:
+        - bearerToken: []
+      responses:
+        '204': { description: Push delivery disabled or already disabled for this installation }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/notifications/{id}:
+    parameters:
+      - $ref: '#/components/parameters/NotificationId'
+    get:
+      tags: [Notifications]
+      operationId: getNotification
+      summary: Read one notification after revalidating current access
+      description: Requires an active iOS client credential. Reads only a current push-eligible notification. Missing, stale or inaccessible notifications return 404. Includes the task revision for validation before opening the original conversation. This request does not mark read or execute any action.
+      security:
+        - bearerToken: []
+      responses:
+        '200':
+          description: Currently authorized notification
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Notification'
+                  - type: object
+                    required: [task_revision]
+                    properties:
+                      task_revision: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
   /api/notifications/{id}/read:
     parameters:
       - $ref: '#/components/parameters/NotificationId'
@@ -10175,6 +10245,11 @@ components:
           maxLength: 2048
           pattern: '^https://'
           description: HTTPS endpoint using DNS and port 443, without URL credentials, query or fragment. Actual DNS/IP authorization is performed by the server at connection time.
+        github_repository:
+          type: string
+          minLength: 3
+          maxLength: 140
+          description: Optional single owner/repository for the fixed official GitHub MCP endpoint. Enables repository-scoped release and pull request reads only.
         credential:
           type: object
           maxProperties: 128
@@ -10216,6 +10291,11 @@ components:
           format: uri
           maxLength: 2048
           pattern: '^https://'
+        github_repository:
+          type: string
+          minLength: 3
+          maxLength: 140
+          description: Optional replacement GitHub repository scope. Omission preserves the current scope. An existing scope cannot be removed.
         expected_revision: { type: integer, minimum: 1 }
       additionalProperties: false
     RotateMCPConnectorCredentialRequest:
@@ -10237,6 +10317,11 @@ components:
         id: { $ref: '#/components/schemas/MCPConnectorId' }
         name: { type: string }
         endpoint_url: { type: string, format: uri }
+        github_repository:
+          type: string
+          minLength: 3
+          maxLength: 140
+          description: Canonical owner/repository when this connection is restricted to GitHub release and pull request reads.
         enabled: { type: boolean }
         has_credential: { type: boolean }
         credential_version: { type: integer, minimum: 0 }
@@ -14267,6 +14352,7 @@ components:
         id: { $ref: '#/components/schemas/NotificationId' }
         kind: { type: string, enum: [completed, failed, waiting_user, goal_step_blocked, goal_completed, project_work_item_blocked, project_work_item_delivered] }
         task_id: { oneOf: [{ $ref: '#/components/schemas/TaskId' }, { type: 'null' }] }
+        task_revision: { type: integer, minimum: 0, description: Present on single push notification detail only. }
         event_sequence: { type: integer, minimum: 0, description: Positive for Task-backed notices and 0 for source notices. }
         source_kind: { type: string, enum: [goal, project_work_item], description: Omitted for Task-backed notices. }
         source_id: { type: string, minLength: 1, maxLength: 128, description: Omitted for Task-backed notices. }

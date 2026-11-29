@@ -367,3 +367,40 @@ func (transport *singleResponseConnectorTransport) RoundTrip(request *http.Reque
 	transport.targets = append(transport.targets, request.URL.String())
 	return transport.response, nil
 }
+
+func TestGitHubReadOnlyConnectorDoesNotRetryRateLimitedReadOrExposeProviderBody(t *testing.T) {
+	var calls int
+	server := sdk.NewServer(&sdk.Implementation{Name: "fake-github", Version: "1"}, nil)
+	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, &sdk.StreamableHTTPOptions{})
+	client := &ConnectorClient{transport: inProcessConnectorTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var msg struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(body, &msg)
+			if msg.Method == "tools/call" {
+				calls++
+				if r.Header.Get("X-MCP-Readonly") != "true" || r.Header.Get("X-MCP-Tools") != "get_latest_release" {
+					t.Fatal("read-only tool profile was not preserved")
+				}
+				w.Header().Set("Retry-After", "30")
+				http.Error(w, "synthetic-provider-sensitive-diagnostic", http.StatusTooManyRequests)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	})}}
+	got, err := client.CallTool(context.Background(), "https://api.githubcopilot.com/mcp/", http.Header{
+		"Authorization":  {"Bearer synthetic"},
+		"X-Mcp-Readonly": {"true"},
+		"X-Mcp-Tools":    {"get_latest_release"},
+	}, "get_latest_release", json.RawMessage(`{"owner":"acme","repo":"demo"}`))
+	if err == nil || calls != 1 || len(got.Text) != 0 || strings.Contains(err.Error(), "synthetic-provider-sensitive-diagnostic") {
+		t.Fatalf("rate-limited result was not handled safely: calls=%d err=%v", calls, err)
+	}
+}

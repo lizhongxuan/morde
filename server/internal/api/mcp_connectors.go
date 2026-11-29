@@ -17,6 +17,7 @@ type mcpConnectorResponse struct {
 	ID                string    `json:"id"`
 	Name              string    `json:"name"`
 	EndpointURL       string    `json:"endpoint_url"`
+	GitHubRepository  string    `json:"github_repository,omitempty"`
 	Enabled           bool      `json:"enabled"`
 	HasCredential     bool      `json:"has_credential"`
 	CredentialVersion int64     `json:"credential_version"`
@@ -30,15 +31,17 @@ type mcpConnectorListResponse struct {
 }
 
 type createMCPConnectorRequest struct {
-	Name        string          `json:"name"`
-	EndpointURL string          `json:"endpoint_url"`
-	Credential  json.RawMessage `json:"credential"`
+	Name             string          `json:"name"`
+	EndpointURL      string          `json:"endpoint_url"`
+	GitHubRepository string          `json:"github_repository"`
+	Credential       json.RawMessage `json:"credential"`
 }
 
 type updateMCPConnectorRequest struct {
-	Name             string `json:"name"`
-	EndpointURL      string `json:"endpoint_url"`
-	ExpectedRevision int64  `json:"expected_revision"`
+	Name             string  `json:"name"`
+	EndpointURL      string  `json:"endpoint_url"`
+	GitHubRepository *string `json:"github_repository"`
+	ExpectedRevision int64   `json:"expected_revision"`
 }
 
 type rotateMCPConnectorCredentialRequest struct {
@@ -162,7 +165,7 @@ func (h *api) createMCPConnector(c *gin.Context) {
 		return
 	}
 	item, err := manager.Create(c.Request.Context(), principal, app.CreateMCPConnectorCommand{
-		Name: request.Name, EndpointURL: request.EndpointURL, CredentialJSON: request.Credential,
+		Name: request.Name, EndpointURL: request.EndpointURL, GitHubRepository: request.GitHubRepository, CredentialJSON: request.Credential,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -204,7 +207,7 @@ func (h *api) updateMCPConnector(c *gin.Context) {
 		return
 	}
 	item, err := manager.Update(c.Request.Context(), principal, id, app.UpdateMCPConnectorCommand{
-		Name: request.Name, EndpointURL: request.EndpointURL, ExpectedRevision: request.ExpectedRevision,
+		Name: request.Name, EndpointURL: request.EndpointURL, GitHubRepository: request.GitHubRepository, ExpectedRevision: request.ExpectedRevision,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -338,7 +341,7 @@ func toMCPConnectorResponse(item app.MCPConnectorView) (mcpConnectorResponse, er
 		return mcpConnectorResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 	}
 	return mcpConnectorResponse{
-		ID: item.ID, Name: item.Name, EndpointURL: item.EndpointURL, Enabled: item.Enabled,
+		ID: item.ID, Name: item.Name, EndpointURL: item.EndpointURL, GitHubRepository: item.GitHubRepository, Enabled: item.Enabled,
 		HasCredential: item.HasCredential, CredentialVersion: item.CredentialVersion, Revision: item.Revision,
 		CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt,
 	}, nil

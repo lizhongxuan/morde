@@ -112,6 +112,7 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	if err != nil {
 		return ConnectorOAuthStart{}, errors.New("MCP OAuth connector endpoint is invalid")
 	}
+	registeredGitHub := connectorURL == "https://api.githubcopilot.com/mcp/" && clientID != "" && clientSecret != ""
 	probe := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + connectorOAuthProtocol + `","capabilities":{},"clientInfo":{"name":"morde-cloud","version":"1"}}}`)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), strings.NewReader(string(probe)))
 	if err != nil {
@@ -120,6 +121,10 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
 	request.Header.Set("MCP-Protocol-Version", connectorOAuthProtocol)
+	if registeredGitHub {
+		request.Header.Set("X-MCP-Readonly", "true")
+		request.Header.Set("X-MCP-Tools", "get_latest_release,get_release_by_tag,list_releases,list_pull_requests,pull_request_read")
+	}
 	response, err := client.do(request)
 	if err != nil {
 		return ConnectorOAuthStart{}, errors.New("MCP OAuth probe failed")
@@ -135,15 +140,42 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	}
 	fields := parseOAuthChallenge(challenge)
 	scope := fields["scope"]
-	if _, ok := oauthScopes(scope); !ok {
+	if _, ok := oauthScopes(scope); !ok && !registeredGitHub {
 		return ConnectorOAuthStart{}, errors.New("MCP server did not provide a valid explicit OAuth scope")
 	}
-	if previous != nil && !oauthScopeSubset(scope, previous.Scope) {
+	if !registeredGitHub && previous != nil && !oauthScopeSubset(scope, previous.Scope) {
 		return ConnectorOAuthStart{}, errors.New("MCP server requested broader OAuth scope than the existing authorization")
+	}
+	if registeredGitHub {
+		for _, key := range []string{"resource_metadata", "resource_metadata_uri"} {
+			if value := strings.TrimSuffix(fields[key], "/"); value != "" &&
+				value != "https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp" &&
+				value != "https://api.githubcopilot.com/.well-known/oauth-protected-resource" {
+				return ConnectorOAuthStart{}, errors.New("GitHub OAuth metadata is not on the expected resource server")
+			}
+		}
 	}
 	resourceMeta, err := client.discoverProtectedResource(ctx, endpoint, fields)
 	if err != nil {
 		return ConnectorOAuthStart{}, errors.New("MCP server OAuth metadata is unavailable")
+	}
+	// GitHub's initialize challenge currently omits scope. The fixed
+	// pre-registered app is the only fallback; the published MCP resource
+	// metadata and upstream release/PR tools must agree on the repo scope.
+	if registeredGitHub {
+		if !containsOAuthValue(resourceMeta.ScopesSupported, "repo") ||
+			len(resourceMeta.AuthorizationServers) != 1 ||
+			resourceMeta.AuthorizationServers[0] != "https://github.com/login/oauth" ||
+			strings.TrimSuffix(resourceMeta.Resource, "/") != "https://api.githubcopilot.com/mcp" {
+			return ConnectorOAuthStart{}, errors.New("GitHub OAuth resource metadata is invalid")
+		}
+		scope = "repo"
+	}
+	if _, ok := oauthScopes(scope); !ok {
+		return ConnectorOAuthStart{}, errors.New("MCP server did not provide a valid explicit OAuth scope")
+	}
+	if registeredGitHub && previous != nil && !oauthScopeSubset(scope, previous.Scope) {
+		return ConnectorOAuthStart{}, errors.New("MCP server requested broader OAuth scope than the existing authorization")
 	}
 	issuer := endpoint.Scheme + "://" + endpoint.Host
 	if len(resourceMeta.AuthorizationServers) > 0 {
@@ -156,6 +188,9 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	if len(authorizationServer.CodeChallengeMethodsSupported) > 0 && !containsOAuthValue(authorizationServer.CodeChallengeMethodsSupported, "S256") {
 		return ConnectorOAuthStart{}, errors.New("MCP authorization server does not support PKCE S256")
 	}
+	if registeredGitHub && !githubConnectorOAuthEndpoints(authorizationServer.Issuer, authorizationServer.AuthorizationEndpoint, authorizationServer.TokenEndpoint) {
+		return ConnectorOAuthStart{}, errors.New("GitHub OAuth authorization metadata is invalid")
+	}
 	resource := resourceMeta.Resource
 	if resource == "" {
 		resource = connectorURL
@@ -167,6 +202,10 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	var registration ConnectorOAuthRegistration
 	if clientID != "" {
 		method, methodErr := manualOAuthAuthMethod(authorizationServer.TokenEndpointAuthMethods, clientSecret != "")
+		if registeredGitHub {
+			// GitHub App's token exchange takes client_secret as a form field.
+			method, methodErr = "client_secret_post", nil
+		}
 		if methodErr != nil {
 			return ConnectorOAuthStart{}, errors.New("MCP authorization server does not support the provided client credentials")
 		}
@@ -209,7 +248,7 @@ func (client *ConnectorOAuthClient) Begin(ctx context.Context, connectorURL, red
 	query.Set("code_challenge_method", "S256")
 	query.Set("state", state)
 	query.Set("resource", resource)
-	if scope != "" {
+	if scope != "" && !registeredGitHub {
 		query.Set("scope", scope)
 	}
 	authorize.RawQuery = query.Encode()
@@ -632,4 +671,32 @@ func ValidateConnectorOAuthFlowPayload(payload []byte) error {
 		return fmt.Errorf("MCP OAuth flow scope is invalid")
 	}
 	return nil
+}
+
+// ValidateGitHubConnectorOAuthEndpoints pins the discovered issuer and actions
+// before a deployment-registered GitHub App secret may be sent in a token exchange.
+func ValidateGitHubConnectorOAuthEndpoints(payload []byte, authorizationURL string) error {
+	var flow connectorOAuthFlow
+	if json.Unmarshal(payload, &flow) != nil ||
+		!githubConnectorOAuthEndpoints(flow.Issuer, flow.AuthorizationEndpoint, flow.TokenEndpoint) {
+		return errors.New("GitHub OAuth endpoint is invalid")
+	}
+	if authorizationURL != "" {
+		actual, err := url.Parse(authorizationURL)
+		if err != nil || actual.User != nil || actual.Fragment != "" {
+			return errors.New("GitHub OAuth authorization URL is invalid")
+		}
+		actual.RawQuery = ""
+		actual.ForceQuery = false
+		if actual.String() != flow.AuthorizationEndpoint {
+			return errors.New("GitHub OAuth authorization destination is invalid")
+		}
+	}
+	return nil
+}
+
+func githubConnectorOAuthEndpoints(issuer, authorize, token string) bool {
+	return strings.TrimSuffix(issuer, "/") == "https://github.com/login/oauth" &&
+		authorize == "https://github.com/login/oauth/authorize" &&
+		token == "https://github.com/login/oauth/access_token"
 }

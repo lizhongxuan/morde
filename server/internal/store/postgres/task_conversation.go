@@ -1633,7 +1633,8 @@ func insertTaskEvent(ctx context.Context, tx pgx.Tx, value task.Event) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO task_events (task_id, sequence, event_type, payload) VALUES ($1,$2,$3,$4)`,
+	_, err = tx.Exec(ctx, `INSERT INTO task_events (task_id, sequence, event_type, payload, task_revision)
+VALUES ($1,$2,$3,$4,CASE WHEN $3='task.waiting_user' THEN (SELECT current_revision FROM tasks WHERE id=$1) END)`,
 		value.TaskID, value.Sequence, value.Type, payload)
 	if err != nil {
 		return fmt.Errorf("insert task event: %w", err)

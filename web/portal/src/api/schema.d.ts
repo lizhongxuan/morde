@@ -2387,6 +2387,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications/push/ios": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Register the authenticated iOS installation for push delivery
+         * @description Requires an active iOS client credential. The account and installation are taken from that credential, never from the request body. A token in active use by another installation is not reassigned.
+         */
+        put: operations["registerIOSPushInstallation"];
+        post?: never;
+        /**
+         * Stop push delivery for the authenticated iOS installation
+         * @description Requires an active iOS client credential. Idempotent for that installation; cannot stop delivery to another installation.
+         */
+        delete: operations["unregisterIOSPushInstallation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["NotificationId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one notification after revalidating current access
+         * @description Requires an active iOS client credential. Reads only a current push-eligible notification. Missing, stale or inaccessible notifications return 404. Includes the task revision for validation before opening the original conversation. This request does not mark read or execute any action.
+         */
+        get: operations["getNotification"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications/{id}/read": {
         parameters: {
             query?: never;
@@ -7192,6 +7238,8 @@ export interface components {
              * @description HTTPS endpoint using DNS and port 443, without URL credentials, query or fragment. Actual DNS/IP authorization is performed by the server at connection time.
              */
             endpoint_url: string;
+            /** @description Optional single owner/repository for the fixed official GitHub MCP endpoint. Enables repository-scoped release and pull request reads only. */
+            github_repository?: string;
             /** @description Optional provider credential bundle. The serialized object is limited to 32 KiB, encrypted at rest and never returned. */
             credential?: {
                 [key: string]: unknown;
@@ -7221,6 +7269,8 @@ export interface components {
             name: string;
             /** Format: uri */
             endpoint_url: string;
+            /** @description Optional replacement GitHub repository scope. Omission preserves the current scope. An existing scope cannot be removed. */
+            github_repository?: string;
             expected_revision: number;
         };
         RotateMCPConnectorCredentialRequest: {
@@ -7236,6 +7286,8 @@ export interface components {
             name: string;
             /** Format: uri */
             endpoint_url: string;
+            /** @description Canonical owner/repository when this connection is restricted to GitHub release and pull request reads. */
+            github_repository?: string;
             enabled: boolean;
             has_credential: boolean;
             credential_version: number;
@@ -11002,6 +11054,8 @@ export interface components {
             /** @enum {string} */
             kind: "completed" | "failed" | "waiting_user" | "goal_step_blocked" | "goal_completed" | "project_work_item_blocked" | "project_work_item_delivered";
             task_id: components["schemas"]["TaskId"] | null;
+            /** @description Present on single push notification detail only. */
+            task_revision?: number;
             /** @description Positive for Task-backed notices and 0 for source notices. */
             event_sequence: number;
             /**
@@ -15862,6 +15916,95 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             /** @description The continuation cursor expired; reconcile through the existing notification list */
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    registerIOSPushInstallation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Hex-encoded token supplied by APNs. */
+                    device_token: string;
+                    /** @enum {string} */
+                    environment: "sandbox" | "production";
+                };
+            };
+        };
+        responses: {
+            /** @description Registration updated */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid token or APNs environment mismatch */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    unregisterIOSPushInstallation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Push delivery disabled or already disabled for this installation */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getNotification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["NotificationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Currently authorized notification */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notification"] & {
+                        task_revision: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             default: components["responses"]["Error"];
         };
     };

@@ -24,6 +24,7 @@ type MCPConnectorRecord struct {
 	OwnerID           string
 	Name              string
 	EndpointURL       string
+	GitHubRepository  string
 	Enabled           bool
 	CredentialCipher  []byte
 	CredentialVersion int64
@@ -66,6 +67,7 @@ type MCPConnectorView struct {
 	ID                string
 	Name              string
 	EndpointURL       string
+	GitHubRepository  string
 	Enabled           bool
 	HasCredential     bool
 	CredentialVersion int64
@@ -75,14 +77,16 @@ type MCPConnectorView struct {
 }
 
 type CreateMCPConnectorCommand struct {
-	Name           string
-	EndpointURL    string
-	CredentialJSON []byte
+	Name             string
+	EndpointURL      string
+	GitHubRepository string
+	CredentialJSON   []byte
 }
 
 type UpdateMCPConnectorCommand struct {
 	Name             string
 	EndpointURL      string
+	GitHubRepository *string
 	ExpectedRevision int64
 }
 
@@ -101,16 +105,33 @@ type MCPConnectorService struct {
 	sealer      *Sealer
 	oauthClient connectorOAuthClient
 	redirectURI string
+	githubOAuth GitHubMCPOAuthClient
+}
+
+// GitHubMCPOAuthClient contains deployment-only credentials for a pre-registered GitHub App.
+type GitHubMCPOAuthClient struct {
+	ClientID     string
+	ClientSecret string
 }
 
 func NewMCPConnectorService(store MCPConnectorStore, sealer *Sealer, redirectURI string) (*MCPConnectorService, error) {
+	return NewMCPConnectorServiceWithGitHubOAuth(store, sealer, redirectURI, GitHubMCPOAuthClient{})
+}
+
+func NewMCPConnectorServiceWithGitHubOAuth(store MCPConnectorStore, sealer *Sealer, redirectURI string, githubOAuth GitHubMCPOAuthClient) (*MCPConnectorService, error) {
 	oauthStore, ok := store.(MCPConnectorOAuthStore)
 	if store == nil || sealer == nil || !ok || (redirectURI != "" && !validMCPConnectorOAuthRedirect(redirectURI)) {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "MCP connector dependencies are required")
 	}
+	if (githubOAuth.ClientID == "") != (githubOAuth.ClientSecret == "") ||
+		githubOAuth.ClientID != "" && redirectURI == "" ||
+		len(githubOAuth.ClientID) > 2048 || len(githubOAuth.ClientSecret) > 4096 ||
+		strings.ContainsAny(githubOAuth.ClientID+githubOAuth.ClientSecret, " \t\r\n\x00") {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "GitHub MCP OAuth requires HTTPS and valid pre-registered client details")
+	}
 	return &MCPConnectorService{
 		store: store, oauthStore: oauthStore, sealer: sealer,
-		oauthClient: mcpconnector.NewConnectorOAuthClient(), redirectURI: redirectURI,
+		oauthClient: mcpconnector.NewConnectorOAuthClient(), redirectURI: redirectURI, githubOAuth: githubOAuth,
 	}, nil
 }
 
@@ -151,8 +172,15 @@ func (s *MCPConnectorService) Create(ctx context.Context, principal identity.Pri
 	if err != nil {
 		return MCPConnectorView{}, err
 	}
+	repository, err := githubMCPRepositoryScope(endpoint, command.GitHubRepository)
+	if err != nil {
+		return MCPConnectorView{}, err
+	}
 	if err := validateMCPConnectorCredential(command.CredentialJSON, true); err != nil {
 		return MCPConnectorView{}, err
+	}
+	if repository != "" && len(command.CredentialJSON) != 0 {
+		return MCPConnectorView{}, domain.InvalidArgument("credential", "use GitHub OAuth for a scoped connector")
 	}
 	id, err := domain.NewMCPConnectorID()
 	if err != nil {
@@ -171,7 +199,7 @@ func (s *MCPConnectorService) Create(ctx context.Context, principal identity.Pri
 		"revision": int64(1), "has_credential": len(cipher) > 0,
 	})
 	created, err := s.store.CreateMCPConnector(ctx, MCPConnectorRecord{
-		ID: id, OwnerID: principal.UserID, Name: name, EndpointURL: endpoint,
+		ID: id, OwnerID: principal.UserID, Name: name, EndpointURL: endpoint, GitHubRepository: repository,
 		CredentialCipher: cipher, CredentialVersion: credentialVersion,
 	}, entry)
 	if err != nil {
@@ -198,17 +226,32 @@ func (s *MCPConnectorService) Update(ctx context.Context, principal identity.Pri
 	if err != nil {
 		return MCPConnectorView{}, err
 	}
+	repository := current.GitHubRepository
+	if command.GitHubRepository != nil {
+		repository = *command.GitHubRepository
+	}
+	if repository == "" && current.GitHubRepository != "" {
+		return MCPConnectorView{}, domain.InvalidArgument("github_repository", "a scoped GitHub connector cannot be broadened")
+	}
+	repository, err = githubMCPRepositoryScope(endpoint, repository)
+	if err != nil {
+		return MCPConnectorView{}, err
+	}
 	endpointChanged := current.EndpointURL != endpoint
-	if endpointChanged {
+	scopedConversion := current.GitHubRepository == "" && repository != ""
+	if endpointChanged || scopedConversion {
 		if current.CredentialVersion == int64(^uint64(0)>>1) {
 			return MCPConnectorView{}, domain.NewError(domain.CodeConflict, "MCP connector credential version is exhausted")
 		}
 		current.CredentialCipher = nil
 		current.CredentialVersion++
 	}
-	current.Name, current.EndpointURL = name, endpoint
+	if scopedConversion {
+		current.Enabled = false
+	}
+	current.Name, current.EndpointURL, current.GitHubRepository = name, endpoint, repository
 	detail := map[string]any{"expected_revision": command.ExpectedRevision}
-	if endpointChanged {
+	if endpointChanged || scopedConversion {
 		detail["credential_invalidated"] = true
 	}
 	entry := mcpConnectorAudit(principal.UserID, audit.ActionMCPConnectorUpdate, id, detail)
@@ -235,6 +278,9 @@ func (s *MCPConnectorService) RotateCredential(ctx context.Context, principal id
 	current, err := s.store.GetMCPConnector(ctx, principal.UserID, id)
 	if err != nil {
 		return MCPConnectorView{}, err
+	}
+	if current.GitHubRepository != "" {
+		return MCPConnectorView{}, domain.InvalidArgument("credential", "use GitHub OAuth for a scoped connector")
 	}
 	if current.CredentialVersion == int64(^uint64(0)>>1) {
 		return MCPConnectorView{}, domain.NewError(domain.CodeConflict, "MCP connector credential version is exhausted")
@@ -274,6 +320,9 @@ func (s *MCPConnectorService) SetEnabled(ctx context.Context, principal identity
 	}
 	if current.Enabled == enabled {
 		return mcpConnectorView(current), nil
+	}
+	if enabled && current.GitHubRepository != "" && len(current.CredentialCipher) == 0 {
+		return MCPConnectorView{}, domain.NewError(domain.CodeConflict, "authorize the GitHub connection before enabling it")
 	}
 	current.Enabled = enabled
 	action := audit.ActionMCPConnectorDisable
@@ -370,7 +419,7 @@ func mcpConnectorAudit(ownerID string, action audit.Action, connectorID string, 
 
 func mcpConnectorView(record MCPConnectorRecord) MCPConnectorView {
 	return MCPConnectorView{
-		ID: record.ID, Name: record.Name, EndpointURL: record.EndpointURL, Enabled: record.Enabled,
+		ID: record.ID, Name: record.Name, EndpointURL: record.EndpointURL, GitHubRepository: record.GitHubRepository, Enabled: record.Enabled,
 		HasCredential: len(record.CredentialCipher) > 0, CredentialVersion: record.CredentialVersion,
 		Revision: record.Revision, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 	}
