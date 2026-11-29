@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -335,6 +336,20 @@ func TestPostgresTaskTerminalDeliveryRecoveryDiagnosisReachesModelFacts(t *testi
 }
 
 func TestPostgresTaskTerminalDeliveryBudgetDiagnosisCountsOnlyCurrentRevisionSuccessfulWebCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage, category, reason, want string
+	}{
+		{"budget reservation", "model_call_reservation", "task_budget_exhausted", "task_budget_reservation_exceeded", "后续模型请求在派发前被任务预算检查拦截"},
+		{"tool output truncation", "model_response_validation", "truncated_response", app.TaskModelToolBatchTruncatedReason, "这一批工具没有执行"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTaskTerminalDeliveryWebCallEvidence(t, tc.stage, tc.category, tc.reason, tc.want)
+		})
+	}
+}
+
+func testTaskTerminalDeliveryWebCallEvidence(t *testing.T, stage, category, reason, want string) {
+	t.Helper()
 	f := newAgentLifecycleFixture(t)
 	ctx := context.Background()
 	if _, _, err := f.service.Start(ctx, f.request); err != nil {
@@ -387,7 +402,7 @@ VALUES ($1,$2,$3,'tool',$4,'Web tool call',$5,$6,$7,$8,$9,$10,'execute','availab
 			t.Fatalf("insert %s tool evidence: %v", item.key, err)
 		}
 	}
-	event := []byte(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":"model_call_reservation","failure_category":"task_budget_exhausted","failure_reason":"task_budget_reservation_exceeded","query":"private event query","url":"https://private.example/event","result":"private event result","tool_call_id":"private-event-call"}}`)
+	event := []byte(fmt.Sprintf(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":%q,"failure_category":%q,"failure_reason":%q,"query":"private event query","url":"https://private.example/event","result":"private event result","tool_call_id":"private-event-call"}}`, stage, category, reason))
 	sequence := commitTaskTerminalDeliveryWaiting(t, f, "dsh_recovery_unresolved", event)
 	claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-budget-facts-reader", 30*time.Second, 1)
 	if err != nil || len(claims) != 1 || claims[0].SourceEventSequence != sequence {
@@ -403,7 +418,7 @@ VALUES ($1,$2,$3,'tool',$4,'Web tool call',$5,$6,$7,$8,$9,$10,'execute','availab
 			facts.ReadOnlyToolExecution)
 	}
 	if !strings.Contains(facts.RecoveryDiagnosis, "此前有2 次网页搜索和 1 次网页读取调用记录为成功") ||
-		!strings.Contains(facts.RecoveryDiagnosis, "后续模型请求在派发前被任务预算检查拦截") ||
+		!strings.Contains(facts.RecoveryDiagnosis, want) ||
 		!strings.Contains(facts.RecoveryDiagnosis, "不能证明网页信息已核实或答复已完成") {
 		t.Fatalf("budget diagnosis does not distinguish earlier calls from unverified synthesis: %q", facts.RecoveryDiagnosis)
 	}
@@ -414,10 +429,41 @@ VALUES ($1,$2,$3,'tool',$4,'Web tool call',$5,$6,$7,$8,$9,$10,'execute','availab
 	for _, privateValue := range []string{"morde_web_search", "morde_web_read", "morde_private_tool", "private query", "private search 2",
 		"https://private.example/news", "https://private.example/second", "https://private.example/read", "private page output",
 		"private event query", "https://private.example/event", "private event result", "private-event-call",
-		claim.TaskID, claim.OwnerID, claim.ConversationID, "source_sha256"} {
+		claim.TaskID, claim.OwnerID, claim.ConversationID, "source_sha256", reason} {
 		if bytes.Contains(request, []byte(privateValue)) {
 			t.Fatalf("model input leaked tool detail or identity %q: %s", privateValue, request)
 		}
+	}
+	// Persist the safe explanation against that exact source and replay
+	// publication to prove it stays in the initiating chat once.
+	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x61}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := "这次任务没有形成可核实的答复。" + facts.RecoveryDiagnosis
+	ciphertext, err := app.SealTaskTerminalDeliveryReply(sealer, claim, app.TaskTerminalDeliveryReply{
+		Kind: app.TaskTerminalDeliveryReplySystemState, Text: reply,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, changed, err := f.store.PersistTaskTerminalDeliveryReplyReady(ctx, claim, ciphertext)
+	if err != nil || !changed {
+		t.Fatalf("persist recovery explanation: changed=%t err=%v", changed, err)
+	}
+	published, messageID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready, reply)
+	if err != nil || !published || !domain.ValidMessageID(messageID) {
+		t.Fatalf("publish recovery explanation: published=%t message=%q err=%v", published, messageID, err)
+	}
+	published, replayID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready, reply)
+	if err != nil || published || replayID != messageID {
+		t.Fatalf("replay recovery explanation: published=%t message=%q err=%v", published, replayID, err)
+	}
+	var count int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages
+WHERE task_id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='assistant' AND content=$5`,
+		claim.TaskID, claim.OwnerID, claim.ConversationID, claim.InitiatorID, reply).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("explanation not unique in originating chat: count=%d err=%v", count, err)
 	}
 }
 

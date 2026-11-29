@@ -36,6 +36,31 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+func TestCloudDSHModelFailurePreservesOnlyVerifiedToolTruncationFact(t *testing.T) {
+	for _, tc := range []struct {
+		name, category, fact, want string
+	}{
+		{"known tool batch", "truncated_response", app.TaskModelToolBatchTruncatedReason, app.TaskModelToolBatchTruncatedReason},
+		{"plain truncation", "truncated_response", "", ""},
+		{"invalid response", "invalid_response", app.TaskModelToolBatchTruncatedReason, ""},
+		{"private diagnostic", "truncated_response", "private provider text", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := domain.NewError(domain.CodeUpstreamError, "provider request failed")
+			upstream.Details["reason"], upstream.Details["diagnostic_reason"] = tc.category, tc.fact
+			var source cloudDSHModelFailureDiagnosticSource
+			if err := cloudDSHModelResultErrorFor(upstream); !errors.As(err, &source) {
+				t.Fatal("no safe model failure diagnostic")
+			}
+			got := source.ModelFailureDiagnostic()
+			if got.ReasonCode != tc.want || (got.Stage == "model_response_validation") != (tc.want != "") ||
+				got.ToolName != "" || got.ToolCallID != "" {
+				t.Fatalf("unexpected model failure diagnostic: %#v", got)
+			}
+		})
+	}
+}
+
 func TestCloudDSHModelFailureCategoryUsesOnlySafeAllowlistedReason(t *testing.T) {
 	for _, test := range []struct {
 		name         string

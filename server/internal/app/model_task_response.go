@@ -305,8 +305,13 @@ func validateTaskModelResponse(request ModelRequest, response ModelResponse) err
 	return nil
 }
 
+// TaskModelToolBatchTruncatedReason is an allowlisted internal fact, not
+// provider prose or an instruction to replay the discarded tool batch.
+const TaskModelToolBatchTruncatedReason = "output_limit_tool_batch_discarded"
+
 func invalidTaskModelResponseError(response ModelResponse, message string) *domain.Error {
 	reason := ModelErrorInvalidResponse
+	diagnosticReason := ""
 	switch {
 	case response.TruncatedToolCall && response.StopReason == "length" &&
 		response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&
@@ -314,6 +319,7 @@ func invalidTaskModelResponseError(response ModelResponse, message string) *doma
 		response.Usage.OutputTokens > 0 && response.Usage.OutputTokens <= maxDSHModelResponseTokenCount &&
 		response.Text == "" && response.Reasoning == "" && response.ReasoningSummary == "" && len(response.ToolCalls) == 0:
 		reason = ModelErrorTruncatedResponse
+		diagnosticReason = TaskModelToolBatchTruncatedReason
 	case validTaskModelTruncatedTextProviderResponse(response):
 		reason = ModelErrorTruncatedResponse
 	case response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&
@@ -326,5 +332,8 @@ func invalidTaskModelResponseError(response ModelResponse, message string) *doma
 	}
 	err := domain.NewError(domain.CodeUpstreamError, message)
 	err.Details["reason"] = string(reason)
+	if diagnosticReason != "" {
+		err.Details["diagnostic_reason"] = diagnosticReason
+	}
 	return err
 }

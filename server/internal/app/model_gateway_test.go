@@ -736,6 +736,14 @@ func TestTaskModelGatewayDoesNotPersistTruncationWithToolsOrContentFilter(t *tes
 				store.settlement.Usage != test.response.Usage || len(store.settlement.ResponseCiphertext) != 0 || client.calls != 1 {
 				t.Fatalf("unsafe partial response was persisted or misclassified: settlement=%+v calls=%d err=%v", store.settlement, client.calls, err)
 			}
+			wantDiagnostic := ""
+			if test.response.TruncatedToolCall {
+				wantDiagnostic = TaskModelToolBatchTruncatedReason
+			}
+			gotDiagnostic, _ := upstream.Details["diagnostic_reason"].(string)
+			if gotDiagnostic != wantDiagnostic {
+				t.Fatalf("truncation provenance = %q, want %q", gotDiagnostic, wantDiagnostic)
+			}
 		})
 	}
 }
