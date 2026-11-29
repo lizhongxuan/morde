@@ -341,6 +341,7 @@ func TestPostgresTaskTerminalDeliveryBudgetDiagnosisCountsOnlyCurrentRevisionSuc
 	}{
 		{"budget reservation", "model_call_reservation", "task_budget_exhausted", "task_budget_reservation_exceeded", "后续模型请求在派发前被任务预算检查拦截"},
 		{"tool output truncation", "model_response_validation", "truncated_response", app.TaskModelToolBatchTruncatedReason, "这一批工具没有执行"},
+		{"output limit without result", "model_response_validation", "truncated_response", app.TaskModelOutputLimitNoVisibleResultReason, "没有生成可使用的答复或工具操作"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testTaskTerminalDeliveryWebCallEvidence(t, tc.stage, tc.category, tc.reason, tc.want)

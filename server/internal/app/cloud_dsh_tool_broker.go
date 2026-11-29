@@ -2854,7 +2854,7 @@ func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentMod
 	}
 	switch value.ReasonCode {
 	case "response_shape_invalid", "tool_call_metadata_invalid", "task_has_no_authorized_tools", "tool_not_in_task_allowlist", "tool_arguments_not_object",
-		"task_budget_reservation_exceeded", TaskModelToolBatchTruncatedReason:
+		"task_budget_reservation_exceeded", TaskModelToolBatchTruncatedReason, TaskModelOutputLimitNoVisibleResultReason:
 	default:
 		value.ReasonCode = ""
 	}

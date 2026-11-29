@@ -309,6 +309,11 @@ func validateTaskModelResponse(request ModelRequest, response ModelResponse) err
 // provider prose or an instruction to replay the discarded tool batch.
 const TaskModelToolBatchTruncatedReason = "output_limit_tool_batch_discarded"
 
+// TaskModelOutputLimitNoVisibleResultReason identifies a metered output-limit
+// stop that yielded neither visible text nor a tool batch. It is a terminal
+// diagnostic only, not proof of zero provider work or permission to retry.
+const TaskModelOutputLimitNoVisibleResultReason = "output_limit_no_visible_result"
+
 func invalidTaskModelResponseError(response ModelResponse, message string) *domain.Error {
 	reason := ModelErrorInvalidResponse
 	diagnosticReason := ""
@@ -320,6 +325,13 @@ func invalidTaskModelResponseError(response ModelResponse, message string) *doma
 		response.Text == "" && response.Reasoning == "" && response.ReasoningSummary == "" && len(response.ToolCalls) == 0:
 		reason = ModelErrorTruncatedResponse
 		diagnosticReason = TaskModelToolBatchTruncatedReason
+	case !response.TruncatedToolCall && response.StopReason == "length" && response.Text == "" && len(response.ToolCalls) == 0 &&
+		response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&
+		response.Usage.Known && response.Usage.InputTokens > 0 && response.Usage.InputTokens <= maxDSHModelResponseTokenCount &&
+		response.Usage.OutputTokens > 0 && response.Usage.OutputTokens <= maxDSHModelResponseTokenCount &&
+		validTaskModelReasoningSummary(response.Reasoning) && validTaskModelReasoningSummary(response.ReasoningSummary):
+		reason = ModelErrorTruncatedResponse
+		diagnosticReason = TaskModelOutputLimitNoVisibleResultReason
 	case validTaskModelTruncatedTextProviderResponse(response):
 		reason = ModelErrorTruncatedResponse
 	case response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) &&

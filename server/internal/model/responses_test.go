@@ -1336,3 +1336,14 @@ func TestCompleteNeverReturnsToolsFromTokenTruncatedResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesOutputLimitDoesNotHideRefusalMarker(t *testing.T) {
+	var raw responseBodyJSON
+	if err := json.Unmarshal([]byte(`{"status":"incomplete","model":"deepseek-flash","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":17,"output_tokens":2048},"output":[{"type":"message","content":[{"type":"refusal","refusal":""}]}]}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	response, err := parseResponse(raw)
+	if err != nil || response.StopReason != "refusal" || !response.Usage.Known || response.Usage.OutputTokens != 2048 {
+		t.Fatalf("lost safety or billing evidence: %#v, %v", response, err)
+	}
+}

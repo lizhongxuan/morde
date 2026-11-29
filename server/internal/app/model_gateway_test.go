@@ -695,6 +695,54 @@ func TestTaskModelGatewayClassifiesOnlyUnambiguousEmptyAndTruncatedResponses(t *
 	}
 }
 
+func TestTaskModelGatewayDistinguishesVerifiedOutputLimitWithoutVisibleResult(t *testing.T) {
+	raw := []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"continue after read"}]}],"tools":[{"name":"lookup","parameters":{"type":"object"}}],"max_tokens":2048}`)
+	const reason = TaskModelOutputLimitNoVisibleResultReason
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*ModelResponse)
+		wantKind ModelClientErrorKind
+		wantFact string
+	}{
+		{"no output", nil, ModelErrorTruncatedResponse, reason},
+		{"reasoning only", func(r *ModelResponse) { r.Reasoning = "private thought" }, ModelErrorTruncatedResponse, reason},
+		{"summary only", func(r *ModelResponse) { r.ReasoningSummary = "private summary" }, ModelErrorTruncatedResponse, reason},
+		{"visible prefix", func(r *ModelResponse) { r.Text = "visible" }, ModelErrorTruncatedResponse, ""},
+		{"discarded tool batch", func(r *ModelResponse) { r.TruncatedToolCall = true }, ModelErrorTruncatedResponse, TaskModelToolBatchTruncatedReason},
+		{"filter", func(r *ModelResponse) { r.StopReason = "content_filter" }, ModelErrorContentFiltered, ""},
+		{"refusal", func(r *ModelResponse) { r.StopReason = "refusal" }, ModelErrorInvalidResponse, ""},
+		{"no measured output", func(r *ModelResponse) { r.Usage.OutputTokens = 0 }, ModelErrorInvalidResponse, ""},
+		{"no reported model", func(r *ModelResponse) { r.ProviderReportedModel = "" }, ModelErrorInvalidResponse, ""},
+		{"unknown usage", func(r *ModelResponse) { r.Usage.Known = false }, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := ModelResponse{StopReason: "length", ProviderReportedModel: "provider-snapshot-3",
+				Usage: ModelUsage{Known: true, InputTokens: 17, OutputTokens: 2048}}
+			if tc.mutate != nil {
+				tc.mutate(&response)
+			}
+			s, ledger, provider, call := taskGatewayFixture(t, raw, response)
+			got, err := s.Complete(context.Background(), call)
+			var detail *domain.Error
+			if !errors.As(err, &detail) || provider.calls != 1 || ledger.settleN != 1 ||
+				ledger.settlement.Unknown == response.Usage.Known || len(got.ToolCalls) != 0 || got.Text != "" ||
+				len(ledger.settlement.ResponseCiphertext) != 0 {
+				t.Fatalf("output or dispatch state changed: %v", err)
+			}
+			if !response.Usage.Known {
+				if detail.Code != domain.CodeInvalidState {
+					t.Fatalf("unknown usage became confirmed: %v", err)
+				}
+				return
+			}
+			fact, _ := detail.Details["diagnostic_reason"].(string)
+			if detail.Details["reason"] != string(tc.wantKind) || fact != tc.wantFact || ledger.settlement.Usage != response.Usage {
+				t.Fatalf("reason/fact/usage = %v/%q/%+v, want %q/%q/%+v", detail.Details["reason"], fact, ledger.settlement.Usage, tc.wantKind, tc.wantFact, response.Usage)
+			}
+		})
+	}
+}
+
 func TestTaskModelGatewayPersistsKnownTextTruncationAndDoesNotReplayProvider(t *testing.T) {
 	rawRequest := []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"write a report"}]}],"tools":[]}`)
 	service, store, client, call := taskGatewayFixture(t, rawRequest, ModelResponse{Reasoning: "private reasoning", Text: "saved visible prefix",

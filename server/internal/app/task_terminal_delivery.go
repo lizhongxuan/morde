@@ -585,8 +585,13 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 	case "attachment_reader_unavailable":
 		return "当前模型无法读取本次请求中的附件。"
 	case "truncated_response":
-		if diagnostic.Stage == "model_response_validation" && diagnostic.ReasonCode == TaskModelToolBatchTruncatedReason {
-			return terminalDeliveryToolTruncationDiagnosis
+		if diagnostic.Stage == "model_response_validation" {
+			switch diagnostic.ReasonCode {
+			case TaskModelToolBatchTruncatedReason:
+				return terminalDeliveryToolTruncationDiagnosis
+			case TaskModelOutputLimitNoVisibleResultReason:
+				return terminalDeliveryNoVisibleResultDiagnosis
+			}
 		}
 		return "模型回复为空或未完整返回，系统无法据此继续。"
 	case "invalid_response", "empty_response", "stream_result_mismatch":
@@ -610,6 +615,8 @@ const terminalDeliveryRuntimeStartupDiagnosis = "任务执行环境未能启动�
 
 const terminalDeliveryToolTruncationDiagnosis = "模型达到本次输出上限，没有完整生成后续工具操作；这一批工具没有执行。"
 
+const terminalDeliveryNoVisibleResultDiagnosis = "模型达到本次输出上限，没有生成可使用的答复或工具操作。"
+
 func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 	if value == "" {
 		return true
@@ -630,6 +637,7 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 		"当前模型无法读取本次请求中的附件。",
 		"模型回复为空或未完整返回，系统无法据此继续。",
 		terminalDeliveryToolTruncationDiagnosis,
+		terminalDeliveryNoVisibleResultDiagnosis,
 		terminalDeliveryRuntimeStartupDiagnosis,
 		"发给模型服务的请求未通过校验。",
 		"当前配置的模型不可用。",

@@ -552,6 +552,11 @@ func parseResponseWithReasoningSummary(result responseBodyJSON, captureReasoning
 		}
 	}
 	if result.Status == "incomplete" {
+		// A refusal block is safety evidence even when the provider did not
+		// include refusal text. Never collapse it into a recoverable length stop.
+		if response.StopReason == "refusal" && result.IncompleteDetails != nil && result.IncompleteDetails.Reason == "max_output_tokens" {
+			return response, nil
+		}
 		if result.IncompleteDetails != nil && result.IncompleteDetails.Reason == "max_output_tokens" {
 			response.StopReason = "length"
 		} else if result.IncompleteDetails != nil && result.IncompleteDetails.Reason == "content_filter" {

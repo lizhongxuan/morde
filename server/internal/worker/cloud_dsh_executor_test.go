@@ -36,11 +36,13 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-func TestCloudDSHModelFailurePreservesOnlyVerifiedToolTruncationFact(t *testing.T) {
+func TestCloudDSHModelFailurePreservesOnlyVerifiedTruncationFacts(t *testing.T) {
 	for _, tc := range []struct {
 		name, category, fact, want string
 	}{
 		{"known tool batch", "truncated_response", app.TaskModelToolBatchTruncatedReason, app.TaskModelToolBatchTruncatedReason},
+		{"no visible result", "truncated_response", app.TaskModelOutputLimitNoVisibleResultReason, app.TaskModelOutputLimitNoVisibleResultReason},
+		{"wrong category for no visible result", "invalid_response", app.TaskModelOutputLimitNoVisibleResultReason, ""},
 		{"plain truncation", "truncated_response", "", ""},
 		{"invalid response", "invalid_response", app.TaskModelToolBatchTruncatedReason, ""},
 		{"private diagnostic", "truncated_response", "private provider text", ""},
@@ -2794,6 +2796,40 @@ func TestCloudDSHExecutorPausesUnconfirmedModelFailures(t *testing.T) {
 				t.Fatalf("model calls=%d pauses=%d diagnostic=%+v", len(models.calls), tools.pauseCalls, tools.diagnostic)
 			}
 		})
+	}
+}
+
+func TestCloudDSHVerifiedOutputLimitAfterReadDoesNotReplay(t *testing.T) {
+	executor, _, instances, _, models, value := cloudDSHFixture(t)
+	read := cloudDSHReadTool()
+	tools := &cloudDSHModelPauseCapture{cloudDSHTestTools: &cloudDSHTestTools{
+		definitions: []app.AgentToolDefinition{read},
+		result:      app.AgentToolResult{Status: app.AgentToolSucceeded, Output: "saved read result"},
+	}}
+	executor.options.Tools = tools
+	completion := &cloudDSHTestCompleter{instances: instances}
+	executor.options.Completion = completion
+	models.complete = func(context.Context, app.ModelCall) (app.ModelResponse, error) {
+		if len(models.calls) == 1 {
+			return app.ModelResponse{StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 10, OutputTokens: 4},
+				ToolCalls: []app.ModelToolCall{{CallID: "call_before_ceiling", Name: read.Name,
+					Arguments: `{"workspace_id":"w1234567","path":"README.md"}`}}}, nil
+		}
+		failure := domain.NewError(domain.CodeUpstreamError, "provider returned no usable output")
+		failure.Details["reason"] = string(app.ModelErrorTruncatedResponse)
+		failure.Details["diagnostic_reason"] = app.TaskModelOutputLimitNoVisibleResultReason
+		return app.ModelResponse{}, failure
+	}
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, errCloudDSHModelResultUnavailable) {
+		t.Fatalf("expected safe pause, got %v", err)
+	}
+	if len(models.calls) != 2 || len(tools.calls) != 1 || completion.calls != 0 || tools.pauseCalls != 1 ||
+		tools.diagnostic.Stage != "model_response_validation" || tools.diagnostic.Category != "truncated_response" ||
+		tools.diagnostic.ReasonCode != app.TaskModelOutputLimitNoVisibleResultReason {
+		t.Fatalf("model=%d tool=%d complete=%d pause=%d diagnostic=%+v", len(models.calls), len(tools.calls), completion.calls, tools.pauseCalls, tools.diagnostic)
+	}
+	if !bytes.Contains(models.calls[1].RawRequest, []byte("saved read result")) {
+		t.Fatal("the successful read was not present before the metered stop")
 	}
 }
 
