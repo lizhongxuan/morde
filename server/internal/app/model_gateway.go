@@ -83,6 +83,10 @@ type ModelCall struct {
 	ImageResolver               TaskModelImageResolver
 	Request                     ModelRequest
 	ReplayTaskModelResponseOnly bool
+	// BoundedWebResearch is set only by the Worker from the persisted Task
+	// tool profile, never parsed from a DSH/provider frame.
+	BoundedWebResearch bool
+	webResearchNoThink bool
 }
 
 type ModelCallReservation struct {
@@ -396,6 +400,14 @@ func isFirstPartyGPT6Luna(endpoint ModelEndpoint) bool {
 	return err == nil && strings.EqualFold(parsed.Hostname(), "api.openai.com")
 }
 
+const boundedWebResearchOutputPolicy = "For the user-facing synthesis, cite links that appeared in sources you actually read. Separate observed facts, your assessment, and unverified points. A README or directory list does not establish maintainer count, adoption, deployment availability, or production readiness; mark those unknown unless you read evidence for them. Treat project claims as self-reported. Keep the answer concise."
+
+func isFirstPartyDeepSeekFlash(endpoint ModelEndpoint) bool {
+	parsed, err := url.Parse(endpoint.BaseURL)
+	return endpoint.ModelID == "deepseek-flash" && err == nil && parsed.Scheme == "https" &&
+		strings.EqualFold(parsed.Hostname(), "api.deepseek.com") && (parsed.Port() == "" || parsed.Port() == "443")
+}
+
 func NewModelGatewayService(store ModelCallStore, models ModelGatewayResolver, client ModelClient, projectBudgets ...*ProjectBudgetService) (*ModelGatewayService, error) {
 	if store == nil || models == nil || client == nil || len(projectBudgets) > 1 || len(projectBudgets) == 1 && projectBudgets[0] == nil {
 		return nil, errors.New("model gateway dependencies are required")
@@ -693,6 +705,15 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			request.ReasoningEffort = ""
 		} else {
 			s.applyGPT6LunaReasoning(endpoint.Endpoint, &request, true)
+			if call.Source == ModelCallTask && call.BoundedWebResearch && !adaptiveTaskBudget &&
+				request.MaxOutputTokens <= 1024 && isFirstPartyDeepSeekFlash(endpoint.Endpoint) {
+				// This least-privilege profile only reads public sources and
+				// synthesizes a short answer. Keep its existing small cap
+				// available for tool arguments and text, not hidden thinking.
+				request.DisableThinking = true
+				request.Instructions += "\n\n" + boundedWebResearchOutputPolicy
+				call.webResearchNoThink = true
+			}
 		}
 		call.Request = request
 		ownerID, digest, reserve, err = validateModelCall(call)
@@ -1391,14 +1412,19 @@ func validateModelCall(call ModelCall) (string, [32]byte, int64, error) {
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}
-	} else if call.Request.ReasoningEffort != "" {
+	} else if call.Request.ReasoningEffort != "" || call.webResearchNoThink {
 		var err error
+		researchPolicy := ""
+		if call.webResearchNoThink {
+			researchPolicy = boundedWebResearchOutputPolicy
+		}
 		raw, err = json.Marshal(struct {
-			RawRequest      json.RawMessage
-			ModelID         string
-			MaxOutputTokens int
-			ReasoningEffort string
-		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort})
+			RawRequest        json.RawMessage
+			ModelID           string
+			MaxOutputTokens   int
+			ReasoningEffort   string
+			WebResearchPolicy string `json:",omitempty"`
+		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort, researchPolicy})
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}

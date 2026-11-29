@@ -1344,3 +1344,60 @@ func (f resultAggregationFixture) routeHistoryForActor(t *testing.T, actorID str
 	}
 	return snapshot.Context.History
 }
+
+type truncatedSingleResultReviewModel struct{ resultReviewRouteModel }
+
+func (m *truncatedSingleResultReviewModel) ClassifyConversationRoute(ctx context.Context, claim app.ConversationRouteClaim,
+	value app.ConversationRouteContext) (app.ConversationRouteDecision, error) {
+	_, err := m.resultReviewRouteModel.ClassifyConversationRoute(ctx, claim, value)
+	return app.ConversationRouteDecision{InvalidOutput: true, InvalidOutputCategory: "model_completion_shape"}, err
+}
+
+func TestPostgresSingleCompletedResultPublishesOnceWhenReviewIsTruncated(t *testing.T) {
+	ctx := context.Background()
+	f := newResultAggregationFixture(t)
+	value := f.createTask(t, f.ownerID, "Review the named repository with sources.")
+	full := "The checked README documents the platform and its verification limits. [Repository README](https://github.com/example/repo/blob/frozen/README.md)"
+	if !f.complete(t, &value, full) {
+		t.Fatal("completed Task was not queued for result delivery")
+	}
+	if _, err := f.store.pool.Exec(ctx, `WITH now AS (SELECT clock_timestamp() AS value)
+UPDATE conversation_result_batches b SET created_at=now.value-interval '3 seconds', deadline=now.value-interval '1 second'
+FROM now WHERE b.state='pending' AND b.owner_id=$1`, f.ownerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.QueueReadyConversationResultReviews(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	model := &truncatedSingleResultReviewModel{}
+	router, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
+		Queue: f.store, Actions: f.store, Models: model, WorkerID: "result-truncation-test",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := router.RunOnce(ctx); err != nil || !worked || model.calls != 1 {
+		t.Fatalf("run result review: worked=%t calls=%d err=%v", worked, model.calls, err)
+	}
+	f.replay(t, value)
+	if worked, err := router.RunOnce(ctx); err != nil || worked || model.calls != 1 {
+		t.Fatalf("replayed fallback dispatched again: worked=%t calls=%d err=%v", worked, model.calls, err)
+	}
+	page, err := f.store.ListMessages(ctx, f.ownerID, f.conversation.ID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, message := range page.Items {
+		if message.Role == conversation.RoleAssistant {
+			found++
+			if !strings.Contains(message.Content, full) || len(message.Sources) != 1 || message.Sources[0].TaskID != value.ID {
+				t.Fatalf("original result or source changed: %#v", message)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("published %d assistant replies; want 1", found)
+	}
+}

@@ -492,6 +492,40 @@ func TestTaskModelGatewayUsesConfiguredGPT6LunaMaxReasoning(t *testing.T) {
 	}
 }
 
+func TestTaskModelGatewayReservesVisibleOutputForBoundedDeepSeekWebResearch(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, model string
+		profile           bool
+		max               int
+		want, bind        bool
+	}{
+		{"short public research", "https://api.deepseek.com", "deepseek-flash", true, 1024, true, true},
+		{"ordinary task", "https://api.deepseek.com", "deepseek-flash", false, 1024, false, false},
+		{"other model", "https://api.deepseek.com", "deepseek-v4-pro", true, 1024, false, false},
+		{"third-party endpoint", "https://gateway.example.test", "deepseek-flash", true, 1024, false, false},
+		{"other provider keeps existing thinking policy", "https://api.openai.com/v1", "gpt-6-luna", true, 1024, true, false},
+		{"larger cap", "https://api.deepseek.com", "deepseek-flash", true, 2048, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"Verify a public source"}]}],"tools":[],"max_tokens":%d}`, tc.max))
+			service, store, client, call := taskGatewayFixture(t, raw, ModelResponse{Text: "source result", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 16, OutputTokens: 8}})
+			service.models = &modelGatewayResolverTest{personal: true, endpoint: ModelEndpoint{BaseURL: tc.base, ModelID: tc.model, APIKey: "test-only"}}
+			call.BoundedWebResearch = tc.profile
+			_, err := service.Complete(context.Background(), call)
+			if err != nil || client.calls != 1 || client.request.DisableThinking != tc.want || client.request.MaxOutputTokens != tc.max {
+				t.Fatalf("wrong dispatch policy: calls=%d cap=%d no_think=%v err=%v", client.calls, client.request.MaxOutputTokens, client.request.DisableThinking, err)
+			}
+			if strings.Contains(client.request.Instructions, boundedWebResearchOutputPolicy) != tc.bind {
+				t.Fatal("research output instructions leaked outside the bounded profile")
+			}
+			rawDigest := sha256.Sum256(raw)
+			if bytes.Equal(rawDigest[:], store.reservation.RequestDigest) == tc.bind {
+				t.Fatalf("wire policy digest changed for wrong scope: no_think=%v", tc.want)
+			}
+		})
+	}
+}
+
 func TestModelGatewayRejectsToolCallsNotAllowedByRequest(t *testing.T) {
 	for _, test := range []struct {
 		name         string
