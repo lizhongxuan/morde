@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -1067,6 +1068,22 @@ func TestPostgresScheduleDefinitionsPublishBusinessVersionsAndSyncProjection(t *
 	if _, err := store.UpdateSchedule(ctx, owner.ID, conflictingRecord, value, value.Version); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("schedule update key reuse error = %v, want idempotency_conflict", err)
 	}
+
+	stale := value
+	stale.Objective = "stale draft must not be saved"
+	staleRecord := testIdempotency(owner.ID, "schedule.update", "schedule-sync-stale-version-key")
+	staleRecord.ResourceID = value.ID
+	_, err = store.UpdateSchedule(ctx, owner.ID, staleRecord, stale, stale.Version)
+	var conflict *domain.Error
+	if !errors.As(err, &conflict) || conflict.Code != domain.CodeConflict ||
+		conflict.Details["expected_version"] != stale.Version || conflict.Details["actual_version"] != updated.Version {
+		t.Fatalf("stale schedule update conflict = %#v, %v", conflict, err)
+	}
+	current, err := store.GetSchedule(ctx, owner.ID, updated.ID)
+	if err != nil || current.Version != updated.Version || current.Objective != updated.Objective {
+		t.Fatalf("schedule after stale update = %#v, %v", current, err)
+	}
+	assertScheduleSyncRevision(t, store, owner.ID, updated.ID, updated.Version, 2)
 
 	disabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, updated.ID, "sync-disable-key"), updated.ID,
 		schedule.StatusDisabled, updated.Version, updated.Authorization)

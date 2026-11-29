@@ -340,6 +340,52 @@ describe('GoalsAndSchedules', () => {
     await waitFor(() => expect(action).toHaveBeenCalledWith(schedule.id, { action: 'disable', expected_version: 2 }));
   });
 
+  it.each(['/goals?view=schedules', '/goals?view=schedules&schedule=j1234567'])(
+    'preserves an unsaved draft when another device edits the plan (%s)', async (path) => {
+      const user = userEvent.setup();
+      mockEmptyGoalsAndSchedules();
+      const newer = { ...schedule, version: 3, title: '另一端更新后的计划', objective: '另一端的新内容' };
+      const linked = path.includes('&schedule');
+      const list = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [schedule], next_cursor: '' })
+        .mockResolvedValue({ items: [newer], next_cursor: '' });
+      const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(linked ? schedule : newer).mockResolvedValue(newer);
+      vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+      const update = vi.spyOn(portalApi, 'updateSchedule').mockImplementation(async (_id, request) => {
+        if (request.expected_version === 2) {
+          throw new ApiError({ status: 409, code: 'conflict', message: 'schedule version changed', details: { expected_version: 2, actual_version: 3 } });
+        }
+        return { ...newer, version: 4, objective: request.objective ?? newer.objective };
+      });
+      renderPage(path);
+
+      await user.click(await screen.findByRole('button', { name: '编辑版本' }));
+      const objective = screen.getByLabelText('计划内容');
+      await user.clear(objective);
+      await user.type(objective, '我的未保存草稿');
+      await user.click(screen.getByRole('button', { name: '保存新版本' }));
+      await waitFor(() => expect(update).toHaveBeenCalledWith(schedule.id, expect.objectContaining({
+        expected_version: 2, objective: '我的未保存草稿',
+      })));
+      expect(await screen.findByText(/计划已有更新，草稿未保存/)).toBeInTheDocument();
+      expect(screen.getByLabelText('计划内容')).toHaveValue('我的未保存草稿');
+      expect(screen.getByRole('button', { name: '保存新版本' })).toBeDisabled();
+      expect(linked ? detail : list).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: '放弃草稿并刷新计划' }));
+      expect(await screen.findByRole('heading', { name: newer.title })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '编辑版本' }));
+      expect(screen.getByLabelText('计划内容')).toHaveValue(newer.objective);
+      expect(screen.getByRole('button', { name: '保存新版本' })).toBeEnabled();
+      expect(update).toHaveBeenCalledTimes(1);
+      await user.type(screen.getByLabelText('计划内容'), '，确认后再保存');
+      await user.click(screen.getByRole('button', { name: '保存新版本' }));
+      await waitFor(() => expect(update).toHaveBeenNthCalledWith(2, schedule.id, expect.objectContaining({
+        expected_version: 3, objective: '另一端的新内容，确认后再保存',
+      })));
+      await waitFor(() => expect(screen.queryByLabelText('计划内容')).not.toBeInTheDocument());
+    }
+  );
+
   it('preserves and previews the schedule cadence anchor when editing an hourly schedule', async () => {
     const user = userEvent.setup();
     const anchor = '2026-11-04T10:15:00+08:00';

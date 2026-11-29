@@ -243,9 +243,8 @@ export function GoalsAndSchedules() {
     onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
   });
   const scheduleUpdate = useMutation({
-    mutationFn: async ({ id, fields }: { id: string; fields: ScheduleFields }) => {
-      const latest = await portalApi.getSchedule(id);
-      const body: ScheduleUpdateRequest = { expected_version: latest.version, ...fields };
+    mutationFn: ({ id, expectedVersion, fields }: { id: string; expectedVersion: number; fields: ScheduleFields }) => {
+      const body: ScheduleUpdateRequest = { ...fields, expected_version: expectedVersion };
       return portalApi.updateSchedule(id, body);
     },
     onSuccess: async () => {
@@ -295,7 +294,11 @@ export function GoalsAndSchedules() {
   const defaultHostUnavailable = hosts.isSuccess && Boolean(defaultHostID && !defaultHost);
   const modelItems = models.data?.items ?? [];
   const detail = goalDetail.data ? toGoalRecord(goalDetail.data) : null;
-  const scheduleWriteError = scheduleCreate.error ?? scheduleUpdate.error ?? scheduleAction.error;
+  const staleScheduleDraft = displayedScheduleForm?.mode === 'edit' &&
+    scheduleUpdate.variables?.id === displayedScheduleForm.schedule.id &&
+    scheduleUpdate.variables.expectedVersion === displayedScheduleForm.schedule.version &&
+    scheduleVersionChanged(scheduleUpdate.error);
+  const scheduleWriteError = scheduleCreate.error ?? (staleScheduleDraft ? null : scheduleUpdate.error) ?? scheduleAction.error;
   const staleScheduleToggle = Boolean(scheduleAction.variables && 'expectedVersion' in scheduleAction.variables &&
     scheduleVersionChanged(scheduleAction.error) && scheduleWriteError === scheduleAction.error);
   const goalWriteError = goalCreate.error ?? goalUpdate.error ?? goalDelete.error ?? goalStatus.error;
@@ -360,14 +363,14 @@ export function GoalsAndSchedules() {
       <div className="connection-section-heading">
         <div><h2 id="schedules-title" className="sr-only">定时计划</h2><p className="muted">查看计划版本、运行状态和历史记录。</p>
           {scheduleLinkID !== null && <Link to="/goals?view=schedules" onClick={() => { setScheduleForm(null); setCollapsedFocusedScheduleID(null); }}>查看全部定时计划</Link>}</div>
-        <button type="button" className="button button-primary" disabled={scheduleWriteDenied || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
+        <button type="button" className="button button-primary" disabled={scheduleWriteDenied || staleScheduleDraft || scheduleUpdate.isPending || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
       </div>
       {scheduleWriteDenied && <FloatingError inline className="error-inline" role="alert">服务端拒绝了计划写操作（403）。此页已切换为只读状态，不会请求或保存额外授权凭据。</FloatingError>}
       {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{staleScheduleToggle ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : errorDetails(scheduleWriteError).message}</FloatingError>}
       {preferences.isError && <FloatingError inline className="error-card" role="alert">无法读取默认云端电脑设置，不能确定新计划的运行目标。{preferences.data && '当前仍显示最近一次确认的设置。'}<button type="button" className="button button-secondary" onClick={() => void preferences.refetch()}>重试</button></FloatingError>}
       {defaultHostUnavailable && <FloatingNotice className="notice-warning" data-notice-label="默认主机不可用">当前默认云端电脑不可用。请先在云端电脑页面重新选择默认电脑；不会自动切换到其他电脑。</FloatingNotice>}
       {displayedScheduleForm && <ScheduleEditor
-        key={displayedScheduleForm.mode === 'edit' ? displayedScheduleForm.schedule.id : 'new-schedule'}
+        key={displayedScheduleForm.mode === 'edit' ? `${displayedScheduleForm.schedule.id}:${displayedScheduleForm.schedule.version}` : 'new-schedule'}
         initial={displayedScheduleForm.mode === 'edit' ? displayedScheduleForm.schedule : null}
         hosts={hostItems}
         defaultHost={defaultHost}
@@ -379,10 +382,15 @@ export function GoalsAndSchedules() {
         personalRulesLoadingMore={personalData.isFetchingNextPage}
         onLoadMorePersonalRules={() => void personalData.fetchNextPage()}
         busy={scheduleCreate.isPending || scheduleUpdate.isPending}
-        onCancel={() => setScheduleForm(null)}
+        stale={staleScheduleDraft}
+        onCancel={() => {
+          setScheduleForm(null);
+          if (displayedScheduleForm.mode === 'edit') scheduleUpdate.reset();
+          if (staleScheduleDraft) void client.invalidateQueries({ queryKey: ['schedules'] });
+        }}
         onSubmit={(fields) => displayedScheduleForm.mode === 'create'
           ? scheduleCreate.mutate(fields)
-          : scheduleUpdate.mutate({ id: displayedScheduleForm.schedule.id, fields })}
+          : scheduleUpdate.mutate({ id: displayedScheduleForm.schedule.id, expectedVersion: displayedScheduleForm.schedule.version, fields })}
       />}
       {(hosts.isError || models.isError) && <FloatingError inline className="error-card" role="alert">
         <span>{hosts.isError ? `无法读取可用主机${hosts.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(hosts.error).message}` : `无法读取可用模型${models.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(models.error).message}`}</span>
@@ -426,7 +434,10 @@ export function GoalsAndSchedules() {
                     <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'continue' })}>停用并继续当前运行</button>
                     <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'cancel' })}>停用并取消当前运行</button>
                   </>}
-                  {!scheduleWriteDenied && <button type="button" className="button button-secondary" onClick={() => setScheduleForm({ mode: 'edit', schedule })}>编辑版本</button>}
+                  {!scheduleWriteDenied && <button type="button" className="button button-secondary" disabled={staleScheduleDraft || scheduleUpdate.isPending} onClick={() => {
+                    scheduleUpdate.reset();
+                    setScheduleForm({ mode: 'edit', schedule });
+                  }}>编辑版本</button>}
                   <button type="button" className="button button-secondary" onClick={() => focusedScheduleID
                     ? setCollapsedFocusedScheduleID((current) => current === schedule.id ? null : schedule.id)
                     : setExpandedScheduleID((current) => current === schedule.id ? null : schedule.id)}>{expandedScheduleID === schedule.id ? '收起运行记录' : '运行记录'}</button>
@@ -476,7 +487,7 @@ function GoalEditorForm({ initial, busy, onCancel, onSubmit }: { initial?: GoalB
 }
 
 function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, personalRulesLoading, personalRulesError,
-  personalRulesHasMore, personalRulesLoadingMore, onLoadMorePersonalRules, busy, onCancel, onSubmit }: {
+  personalRulesHasMore, personalRulesLoadingMore, onLoadMorePersonalRules, busy, stale, onCancel, onSubmit }: {
   initial: Schedule | null;
   hosts: Host[];
   defaultHost: Host | null;
@@ -488,6 +499,7 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
   personalRulesLoadingMore: boolean;
   onLoadMorePersonalRules: () => void;
   busy: boolean;
+  stale: boolean;
   onCancel: () => void;
   onSubmit: (fields: ScheduleFields) => void;
 }) {
@@ -516,6 +528,7 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
   const selectedModelExists = models.some((model) => model.id === modelID) || (initial?.model_id === modelID);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy || stale) return;
     try {
       const timing: components['schemas']['ScheduleTiming'] = kind === 'once'
         ? { kind, run_at: zonedDateTimeToISO(runAt, timeZone), time_zone: timeZone }
@@ -601,7 +614,8 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
     <fieldset className="fieldset"><legend>通知事件</legend>{(['completed', 'failed', 'waiting_user'] as const).map((value) => <label className="checkbox-row" key={value}><input type="checkbox" checked={notificationEvents.includes(value)} onChange={() => toggleNotification(value)} />{({ completed: '运行完成', failed: '运行失败', waiting_user: '等待用户输入' })[value]}</label>)}</fieldset>
     {!initial && <p className="notice notice-warning">提交后会创建并启用这个云端计划。请检查主机、模型和触发时间。</p>}
     {formError && <FloatingError inline>{formError}</FloatingError>}
-    <div className="form-actions"><button type="button" className="button button-secondary" onClick={onCancel}>取消</button><button type="submit" className="button button-primary" disabled={busy || !selectedHostExists || !selectedModelExists || (kind === 'weekly' && weekdays.length === 0)}>{busy ? '保存中…' : initial ? '保存新版本' : '创建并启用'}</button></div>
+    {stale && <FloatingError inline role="alert">计划已有更新，草稿未保存。可先复制要保留的内容，再刷新计划、重新编辑。</FloatingError>}
+    <div className="form-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onCancel}>{stale ? '放弃草稿并刷新计划' : '取消'}</button><button type="submit" className="button button-primary" disabled={busy || stale || !selectedHostExists || !selectedModelExists || (kind === 'weekly' && weekdays.length === 0)}>{busy ? '保存中…' : initial ? '保存新版本' : '创建并启用'}</button></div>
   </form>;
 }
 

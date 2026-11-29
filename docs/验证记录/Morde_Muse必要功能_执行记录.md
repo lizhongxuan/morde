@@ -24,4 +24,10 @@ Release 收尾：从独立检出重跑 Connections、GoalsAndSchedules、Persona
 - 候选：提交用户看到的版本，已有的服务端校验拒绝过期版本；只刷新计划，不重试写入。以 [OpenClaw 的版本对照写入](https://docs.openclaw.ai/gateway/configuration/config-rpc) 作实现参考。编辑和有当前运行处置的入口未变更。
 - 22 项 PC 界面测试、TypeScript 检查、PC 界面构建，以及隔离 PostgreSQL 的既有启停版本冲突测试通过；原生 Electron 启动因隔离环境拒绝创建系统套接字，未完成实际 PC 登录操作。未部署。
 
+### D05｜PC 保存计划草稿与并行改动
+
+- 基线 `e3b1775`：在计划列表或从原聊天进入详情，打开 v2 编辑后另一端保存 v3。本端提交前重读 v3，导致仍装着 v2 内容的草稿以 v3 写入。两条 PC 组件用例均复现发出错误版本。
+- 改为提交打开编辑器时的版本。服务端拒绝过期请求后，草稿留在当前表单可复制，不自动更新版本或重试；用户主动刷新后可重开并保存。未改当前运行处置入口。
+- 24 项计划界面测试、TypeScript 检查和 PC 界面构建通过；参数回归覆盖列表和原聊天详情的草稿保留、主动刷新和按新版本保存。隔离 PostgreSQL 的 `TestPostgresScheduleDefinitionsPublishBusinessVersionsAndSyncProjection` 验证过期保存返回实际/预期版本，且定义与同步修订不变。实际原生 Electron 启动时系统套接字被隔离权限拒绝，未完成原生登录操作。未部署。
+
 关联：[功能补齐 TODO](../design/Morde_Muse功能差距_实施任务TODO.md) · [iOS 推送验收](../design/Morde_iOS系统推送部署与验收.md) · [GitHub 连接验收](../design/Morde_GitHub只读连接器_实施与验收.md)
