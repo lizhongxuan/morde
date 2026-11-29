@@ -423,6 +423,35 @@ describe('GoalsAndSchedules', () => {
     await waitFor(() => expect(action).toHaveBeenCalledWith('j1234567', { expected_version: 2, action: 'disable' }));
   });
 
+  it.each([
+    { path: '/goals?view=schedules', status: 'enabled', label: '停用', action: 'disable' },
+    { path: '/goals?view=schedules&schedule=j1234567', status: 'disabled', label: '启用', action: 'enable' },
+  ] as const)('does not apply $action to a schedule version updated elsewhere', async ({ path, status, label, action }) => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const displayed = { ...schedule, status };
+    const updated = { ...displayed, version: 3, title: '另一端更新后的计划' };
+    const list = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [displayed], next_cursor: '' })
+      .mockResolvedValue({ items: [updated], next_cursor: '' });
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(path.includes('&schedule') ? displayed : updated)
+      .mockResolvedValue(updated);
+    vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+    const write = vi.spyOn(portalApi, 'scheduleAction').mockImplementation(async (_id, request) => {
+      if (request.expected_version !== displayed.version) {
+        return { schedule: updated, current_run: null };
+      }
+      throw new ApiError({ status: 409, code: 'conflict', message: 'schedule version changed', details: { expected_version: 2, actual_version: 3 } });
+    });
+    renderPage(path);
+
+    await user.click(await screen.findByRole('button', { name: label }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(schedule.id, { action, expected_version: displayed.version }));
+    expect(await screen.findByText(/计划已有更新，本次操作未执行/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: updated.title })).toBeInTheDocument();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(path.includes('&schedule') ? detail : list).toHaveBeenCalledTimes(2);
+  });
+
   it('does not read history or expose controls for an unauthorized schedule link', async () => {
     mockEmptyGoalsAndSchedules();
     vi.spyOn(portalApi, 'getSchedule').mockRejectedValue(new ApiError({ status: 403, code: 'forbidden', message: 'schedule unavailable' }));

@@ -18,4 +18,10 @@
 
 Release 收尾：从独立检出重跑 Connections、GoalsAndSchedules、PersonalData，89 项通过。独立检出按项目脚本构建 DSH 后，冷重连、iOS 推送、仓库权限、经验作用域四组隔离 PostgreSQL 集成全部通过。系统推送到屏、真机、真实 GitHub 授权和真实模型仍标为未验。
 
+### D04｜PC 启停与并行改动
+
+- 基线 `fb92128`：PC 展示 v2，另一端更新到 v3 后，普通启用/停用会先读 v3 并用它提交，覆盖了用户尚未看见的新版本。列表停用和原聊天直达详情启用两条参数用例均在基线复现。
+- 候选：提交用户看到的版本，已有的服务端校验拒绝过期版本；只刷新计划，不重试写入。以 [OpenClaw 的版本对照写入](https://docs.openclaw.ai/gateway/configuration/config-rpc) 作实现参考。编辑和有当前运行处置的入口未变更。
+- 22 项 PC 界面测试、TypeScript 检查、PC 界面构建，以及隔离 PostgreSQL 的既有启停版本冲突测试通过；原生 Electron 启动因隔离环境拒绝创建系统套接字，未完成实际 PC 登录操作。未部署。
+
 关联：[功能补齐 TODO](../design/Morde_Muse功能差距_实施任务TODO.md) · [iOS 推送验收](../design/Morde_iOS系统推送部署与验收.md) · [GitHub 连接验收](../design/Morde_GitHub只读连接器_实施与验收.md)

@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation } from 'react-router';
 import type { components } from '../api/schema';
-import { api, unwrapApiResponse } from '../api/client';
+import { ApiError, api, unwrapApiResponse } from '../api/client';
 import { errorDetails, portalApi } from '../app/api';
 import { useNetworkReadNotice } from '../app/use-network-read-notice';
 import { ScreenPagination } from '../components/ScreenPagination';
@@ -18,6 +18,9 @@ type ScheduleRun = components['schemas']['ScheduleRun'];
 type ScheduleCreateRequest = components['schemas']['ScheduleCreateRequest'];
 type ScheduleUpdateRequest = components['schemas']['ScheduleUpdateRequest'];
 type ScheduleFields = Omit<ScheduleCreateRequest, 'observation' | 'host_id'> & { host_id?: string | null };
+type ScheduleStatusChange =
+  | { id: string; action: 'enable' | 'disable'; expectedVersion: number }
+  | { id: string; action: 'disable'; currentRunAction: 'continue' | 'cancel' };
 type ScheduleRuleOption = { candidateID: string; revision: number; sourceMemoryID: string; sourceMemoryRevision: number; label: string };
 type Host = Awaited<ReturnType<typeof portalApi.hosts>>['items'][number];
 type AvailableModel = Awaited<ReturnType<typeof loadAvailableModels>>['items'][number];
@@ -58,6 +61,11 @@ function scheduleRuleOptions(objects: PersonalObject[]): ScheduleRuleOption[] {
 
 function forbidden(error: unknown) {
   return typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 403;
+}
+
+function scheduleVersionChanged(error: unknown) {
+  return error instanceof ApiError && error.status === 409 &&
+    typeof error.details?.expected_version === 'number' && typeof error.details?.actual_version === 'number';
 }
 
 function statusLabel(status: GoalBody['status']) {
@@ -247,12 +255,15 @@ export function GoalsAndSchedules() {
     onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
   });
   const scheduleAction = useMutation({
-    mutationFn: async ({ id, action, currentRunAction }: { id: string; action: 'enable' | 'disable'; currentRunAction?: 'continue' | 'cancel' }) => {
-      const latest = await portalApi.getSchedule(id);
-      return portalApi.scheduleAction(id, {
-        action,
-        expected_version: latest.version,
-        ...(currentRunAction ? { current_run_action: currentRunAction } : {}),
+    mutationFn: async (change: ScheduleStatusChange) => {
+      // Only the simple status toggle can safely bind to the displayed
+      // version without changing the existing active-run command semantics.
+      const withRun = 'currentRunAction' in change;
+      const expectedVersion = withRun ? (await portalApi.getSchedule(change.id)).version : change.expectedVersion;
+      return portalApi.scheduleAction(change.id, {
+        action: change.action,
+        expected_version: expectedVersion,
+        ...(withRun ? { current_run_action: change.currentRunAction } : {}),
       });
     },
     onSuccess: async (_result, variables) => {
@@ -261,7 +272,13 @@ export function GoalsAndSchedules() {
         client.invalidateQueries({ queryKey: ['schedules', variables.id, 'runs'] }),
       ]);
     },
-    onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
+    onError: async (error, change) => {
+      if (forbidden(error)) setScheduleWriteDenied(true);
+      if ('expectedVersion' in change && scheduleVersionChanged(error)) {
+        // Re-read the plan for review; do not replay the user's write.
+        await client.invalidateQueries({ queryKey: ['schedules'] });
+      }
+    },
   });
 
   const goalRecords = (goals.data?.pages.flatMap((page) => page.items.map(toGoalRecord).filter((item): item is GoalRecord => item !== null)) ?? []);
@@ -279,6 +296,8 @@ export function GoalsAndSchedules() {
   const modelItems = models.data?.items ?? [];
   const detail = goalDetail.data ? toGoalRecord(goalDetail.data) : null;
   const scheduleWriteError = scheduleCreate.error ?? scheduleUpdate.error ?? scheduleAction.error;
+  const staleScheduleToggle = Boolean(scheduleAction.variables && 'expectedVersion' in scheduleAction.variables &&
+    scheduleVersionChanged(scheduleAction.error) && scheduleWriteError === scheduleAction.error);
   const goalWriteError = goalCreate.error ?? goalUpdate.error ?? goalDelete.error ?? goalStatus.error;
 
   return <section className="goals-grid">
@@ -344,7 +363,7 @@ export function GoalsAndSchedules() {
         <button type="button" className="button button-primary" disabled={scheduleWriteDenied || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
       </div>
       {scheduleWriteDenied && <FloatingError inline className="error-inline" role="alert">服务端拒绝了计划写操作（403）。此页已切换为只读状态，不会请求或保存额外授权凭据。</FloatingError>}
-      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{errorDetails(scheduleWriteError).message}</FloatingError>}
+      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{staleScheduleToggle ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : errorDetails(scheduleWriteError).message}</FloatingError>}
       {preferences.isError && <FloatingError inline className="error-card" role="alert">无法读取默认云端电脑设置，不能确定新计划的运行目标。{preferences.data && '当前仍显示最近一次确认的设置。'}<button type="button" className="button button-secondary" onClick={() => void preferences.refetch()}>重试</button></FloatingError>}
       {defaultHostUnavailable && <FloatingNotice className="notice-warning" data-notice-label="默认主机不可用">当前默认云端电脑不可用。请先在云端电脑页面重新选择默认电脑；不会自动切换到其他电脑。</FloatingNotice>}
       {displayedScheduleForm && <ScheduleEditor
@@ -402,7 +421,7 @@ export function GoalsAndSchedules() {
                     : runs.hasNextPage && expandedScheduleID === schedule.id ? '已加载记录中未找到，可加载更多' : '没有可显示的核实记录'}</dd></div>
                 </dl>}
                 <div className="schedule-actions">
-                  {!scheduleWriteDenied && schedule.status !== 'completed' && !(schedule.status === 'enabled' && currentRunActive) && <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: schedule.status === 'enabled' ? 'disable' : 'enable' })}>{schedule.status === 'enabled' ? '停用' : '启用'}</button>}
+                  {!scheduleWriteDenied && schedule.status !== 'completed' && !(schedule.status === 'enabled' && currentRunActive) && <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: schedule.status === 'enabled' ? 'disable' : 'enable', expectedVersion: schedule.version })}>{schedule.status === 'enabled' ? '停用' : '启用'}</button>}
                   {!scheduleWriteDenied && schedule.status !== 'completed' && currentRunActive && schedule.status === 'enabled' && <>
                     <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'continue' })}>停用并继续当前运行</button>
                     <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'cancel' })}>停用并取消当前运行</button>
