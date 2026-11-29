@@ -6959,7 +6959,7 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 3_000 })).toBeInTheDocument();
   });
 
-  it('refreshes a routed message after the first Task snapshot already includes its committed start', async () => {
+  it.each(['running', 'waiting_user'] as const)('refreshes a routed message after the first %s Task snapshot already includes its committed start', async (status) => {
     const source = { ...message, actor_id: authUser.id, routing_status: 'routed' } as ConversationMessage;
     const plan: ConversationMessage = { ...reply, content: '先核对仓库和近期发布，再给出结论。', message_kind: 'task_start_plan' };
     mockCommon({ conversations: [conversation], messages: [source] });
@@ -6973,11 +6973,11 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText(source.content)).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
     expect(history).toHaveBeenCalledTimes(1);
-    await act(async () => finishInitialTaskRead({ ...task, status: 'running', finished_at: null, result: null,
+    await act(async () => finishInitialTaskRead({ ...task, status, finished_at: null, result: null, waiting_reason: status === 'waiting_user' ? 'approval_required' : null,
       current_revision: 0, desired_revision: 0, current_revision_started: true, event_sequence: 7 }));
-    expect(taskEventStreams[0]?.url).toContain('after=7');
 
     expect(await screen.findByText(plan.content)).toBeInTheDocument();
+    expect(taskEventStreams[0]?.url).toContain('after=7');
     expect(screen.getByRole('img', { name: '已接下后台任务' })).toHaveTextContent('👌🏻');
     expect(history).toHaveBeenCalledTimes(2);
   });

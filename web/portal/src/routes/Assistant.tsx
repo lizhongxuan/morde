@@ -3022,7 +3022,8 @@ export function Assistant() {
   const allTasksByID = new Map(allTasks.map((task) => [task.id, task]));
   // The first Task snapshot can be newer than the already loaded conversation
   // page. In that case its event cursor is past the committed start event, so
-  // the stream won't prompt us to read the durable acknowledgement/plan.
+  // the stream won't prompt us to read the durable acknowledgement/plan. A
+  // fast approval or clarification can already put the started Task on hold.
   const startFeedbackActor = user?.id;
   const startFeedbackScope = capabilities.data?.service_instance_id && startFeedbackActor && conversationID
     ? JSON.stringify([capabilities.data.service_instance_id, startFeedbackActor, conversationID]) : '';
@@ -3030,10 +3031,10 @@ export function Assistant() {
   const startedWithoutVisibleFeedback = startFeedbackScope ? conversationMessageItems.flatMap((message) => {
     if (message.role !== 'user' || conversationMessageActorID(message) !== startFeedbackActor || message.routing_status !== 'routed' ||
         message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visiblePlans.has(message.task_id)) return [];
-    const running = allTasksByID.get(message.task_id);
-    return running?.conversation_id === conversationID && running.initiator_id === startFeedbackActor &&
-      running.status === 'running' && running.current_revision_started === true &&
-      running.current_revision === 0 && running.desired_revision === 0 ? [running.id] : [];
+    const started = allTasksByID.get(message.task_id);
+    return started?.conversation_id === conversationID && started.initiator_id === startFeedbackActor &&
+      (started.status === 'running' || started.status === 'waiting_user') && started.current_revision_started === true &&
+      started.current_revision === 0 && started.desired_revision === 0 ? [started.id] : [];
   }).sort().join('|') : '';
   const startFeedbackRefreshed = useRef({ scope: '', taskIDs: new Set<string>() });
   useEffect(() => {
