@@ -154,6 +154,12 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := tasks.SetTaskStepDetailSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
+	if err := tasks.SetTaskAgentActivitySealer(sealer); err != nil {
+		t.Fatal(err)
+	}
 	conversations, err := app.NewConversationService(store, credentials)
 	if err != nil {
 		t.Fatal(err)
