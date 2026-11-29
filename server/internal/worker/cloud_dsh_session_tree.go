@@ -2726,8 +2726,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					if pending.modelCall.Task != nil {
 						callThrough = pending.modelCall.Task.ThroughSequence
 					}
-					e.options.Logger.Info("discarding stale DSH model call after Task checkpoint advanced",
-						zap.String("task_id", value.ID), zap.String("session_id", pending.identity.SessionID),
+					e.cloudDSHDiagnosticLogger(ctx, value, pending.state).Info("discarding stale DSH model call after Task checkpoint advanced",
+						zap.String("session_id", pending.identity.SessionID),
+						zap.String("operation", "model_call"), zap.String("model_call_id", safeCloudDSHDiagnosticCallID(pending.modelCall.CallID)),
+						zap.String("failure_stage", "model_admission"), zap.String("failure_reason", "checkpoint_advanced"),
 						zap.Int64("model_call_through_sequence", callThrough), zap.Int64("current_session_through_sequence", pending.state.through),
 						zap.Bool("recovery_call", recoveryModelCall))
 				}
@@ -3965,14 +3967,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			if result.Status == app.AgentToolFailed && !result.TerminalForAttempt {
 				if webResearchPolicyDenial != "" {
-					e.options.Logger.Info("DSH web research call was stopped by its bounded policy",
-						zap.String("task_id", state.identity.TaskID),
+					e.cloudDSHDiagnosticLogger(ctx, value, state).Info("DSH web research call was stopped by its bounded policy",
+						zap.String("operation", "tool_call"),
+						zap.String("tool_call_id", safeCloudDSHDiagnosticCallID(frame.CallID)),
 						zap.String("failure_stage", "web_research_policy"),
 						zap.String("failure_reason", "attempt_or_duplicate_limit"),
 					)
 				} else {
-					e.options.Logger.Warn("DSH tool returned a definitive failure",
-						zap.String("task_id", state.identity.TaskID),
+					e.cloudDSHDiagnosticLogger(ctx, value, state).Warn("DSH tool returned a definitive failure",
+						zap.String("operation", "tool_call"),
 						zap.String("failure_stage", "tool_execution"),
 						zap.String("failure_reason", "tool_returned_failed"),
 						zap.String("tool_name", cloudDSHSafeDiagnosticToolName(frame.Name)),
@@ -3985,7 +3988,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if result.TerminalForAttempt {
 				retryAfterSeconds, retryAfterKnown := app.MCPConnectorTerminalRetryAfterSeconds(result.Output)
 				fields := []zap.Field{
-					zap.String("task_id", state.identity.TaskID),
+					zap.String("operation", "tool_call"),
 					zap.String("failure_stage", "tool_execution"),
 					zap.String("failure_reason", "connector_rate_limited"),
 					zap.String("tool_name", cloudDSHSafeDiagnosticToolName(frame.Name)),
@@ -3996,7 +3999,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if retryAfterKnown {
 					fields = append(fields, zap.Int64("retry_after_seconds", retryAfterSeconds))
 				}
-				e.options.Logger.Warn("DSH connector returned a terminal failure result", fields...)
+				e.cloudDSHDiagnosticLogger(ctx, value, state).Warn("DSH connector returned a terminal failure result", fields...)
 				if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 					return err
 				}

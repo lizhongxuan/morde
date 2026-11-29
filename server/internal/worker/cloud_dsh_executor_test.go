@@ -30,6 +30,8 @@ import (
 	"morde/server/internal/domain/task"
 	"morde/server/internal/dshguardian"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -3071,6 +3073,18 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 	executor, _, store, _, models, value := cloudDSHFixture(t)
 	logCore, logs := observer.New(zap.WarnLevel)
 	executor.options.Logger = zap.New(logCore)
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSyncer(exporter))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	executor.tracer = provider.Tracer("morde/test")
+	_, origin := provider.Tracer("morde/test").Start(context.Background(), "http.request")
+	origin.End()
+	executor.options.ObservabilityContext = &cloudDSHTraceContextReaderStub{
+		found: true, value: app.TaskObservabilityContext{
+			OriginTraceID: origin.SpanContext().TraceID().String(), OriginSpanID: origin.SpanContext().SpanID().String(),
+			RequestID: "request_terminal_1", MessageID: "m1234567",
+		},
+	}
 	tool := cloudDSHReadTool()
 	tools := &cloudDSHTerminalTestTools{cloudDSHTestTools: &cloudDSHTestTools{definitions: []app.AgentToolDefinition{tool}, result: app.AgentToolResult{
 		Status: app.AgentToolFailed, TerminalForAttempt: true,
@@ -3101,6 +3115,29 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprint(fields), "structured_content") {
 		t.Fatalf("terminal connector diagnostic log included raw output: %+v", fields)
+	}
+	var session, toolLinked bool
+	var exported []string
+	for _, span := range exporter.GetSpans() {
+		exported = append(exported, span.Name+":"+span.SpanContext.TraceID().String()+":"+span.SpanContext.SpanID().String())
+		if fields["trace_id"] != span.SpanContext.TraceID().String() {
+			continue
+		}
+		if span.Name == "morde.agent.session" && fields["span_id"] == span.SpanContext.SpanID().String() {
+			session = true
+		}
+		if span.Name == "morde.tool.call" {
+			for _, field := range span.Attributes {
+				if string(field.Key) == "morde.call_id" && field.Value.AsString() == fields["tool_call_id"] {
+					toolLinked = true
+				}
+			}
+		}
+	}
+	if !session || !toolLinked || fields["agent_session_id"] == nil || fields["attempt"] != value.Lease.Version ||
+		fields["request_id"] != "request_terminal_1" || fields["trace_id"] == origin.SpanContext().TraceID().String() {
+		t.Fatalf("diagnostic is not joinable (session=%t tool=%t attempt=%T/%v want=%T/%v origin=%s, exported=%v): %+v",
+			session, toolLinked, fields["attempt"], fields["attempt"], value.Lease.Version, value.Lease.Version, origin.SpanContext().TraceID(), exported, fields)
 	}
 }
 

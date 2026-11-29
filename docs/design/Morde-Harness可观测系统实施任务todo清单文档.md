@@ -81,3 +81,9 @@
 **执行顺序：**O01 → O02 / O03 → O04 → O05 → O06 → O07 → O08 / O09 → O10。O04 与 O05 共改 DSH 运行时及 Worker，按文件串行集成。单机 Portal/PostgreSQL 故障时不承诺后台可用。
 
 **本轮验证（2026-11-28）：** 在 `fdb5567a` 隔离 worktree 执行 `go test ./internal/httpserver ./internal/tracing -count=1` 通过。线上 Portal 运行且数据库迁移版本 `269/269`，health=`ok`、readiness=200；未认证观测 API=401。用管理员会话实际打开 `/admin/observability`，概览/trace 列表 API=200、显示 50 条记录、页面错误数=0。线上源码 HEAD=`fdb5567a`、Portal 二进制 SHA-256=`8f4c4480698ba5c5b80f8d7eac5d6cdc92971303cbbad0493d6a4841731efa37`；服务器已是目标版本，本轮未重复部署或迁移。此前定向 PostgreSQL 集成、API、Portal 72 个测试文件 / 988 用例、TypeScript、ESLint、Runtime 258 通过 / 1 跳过以及实际 `morde-pc` 合成对话和管理员详情验收均保留。完整 `make test` 已知失败 `TestConversationRouteWorkerTriggersSummaryByTokenPressureBeforeTransportWatermark`；未执行 iOS 远程对话、子 Agent / 并发恢复端到端、凭据扫描、故障与资源压力、数据库回滚演练。工作区其余未提交改动未部署。
+
+### DSH 失败日志跨调用链关联
+
+旧版工具失败在进程日志里有原因，但缺少 trace/span ID，因此管理员后台的关联日志不会收录。DSH 工具失败、研究预算拦截和模型调用因检查点前进而丢弃，现在使用真实 DSH session span 关联；有原始输入链路时保留 Request ID，同时保留 Task、attempt 和适用的模型/工具调用 ID。可以从原始请求跨到 attempt，再用调用 ID 对上子 span。预算拦截不代表真的执行了工具；没有追踪上下文时不伪造关联。关联日志仅新增有限的结构化诊断字段，不保存 prompt、工具参数或返回正文；已持久化 DSH 历史继续从原有 checkpoint 读取。
+
+升级后建议用隔离账号从实际 PC 发起带测试工具的合成任务，制造一次确定的失败或限流，用 Request ID 在管理后台逐一确认原始 HTTP、Task attempt、DSH session、tool span、失败日志和已提交事件记录。普通直接对话没有 Task 时，不应期待 DSH Task checkpoint。部署和实际生产样本验收单独记录，不用自动化测试替代。
