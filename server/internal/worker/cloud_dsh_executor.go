@@ -279,6 +279,12 @@ func cloudDSHModelResultErrorForCall(err error, call app.ModelCall, checkpoints 
 		return preclassified
 	}
 	failure := cloudDSHModelResultError{category: cloudDSHModelErrorCategory(err), cause: err}
+	var modelErr *domain.Error
+	if failure.category == "truncated_response" && errors.As(err, &modelErr) &&
+		modelErr.Code == domain.CodeUpstreamError && modelErr.Details["diagnostic_reason"] == app.TaskModelToolBatchTruncatedReason {
+		failure.stage = "model_response_validation"
+		failure.reasonCode = app.TaskModelToolBatchTruncatedReason
+	}
 	if failure.category == "task_budget_exhausted" {
 		// The PostgreSQL reservation guard rejected this call before the
 		// provider was dispatched. Preserve that allowlisted fact so the

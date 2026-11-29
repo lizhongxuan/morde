@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -373,5 +374,28 @@ func TestTaskTerminalDeliveryBudgetDiagnosisIncludesSafeExecutionCounts(t *testi
 	}
 	if !strings.Contains(decoded.Messages[0].Content[0].Text, "Never claim that news results were verified") {
 		t.Fatal("model instructions did not explicitly forbid claiming that news results were verified")
+	}
+}
+
+func TestTaskTerminalDeliveryNamesVerifiedToolTruncationWithoutInventingProgress(t *testing.T) {
+	execution := TaskTerminalDeliveryReadOnlyToolExecution{SuccessfulWebSearchCalls: 1}
+	for _, tc := range []struct {
+		name, stage, category, reason string
+		specific                      bool
+	}{
+		{"known tool batch", "model_response_validation", "truncated_response", "output_limit_tool_batch_discarded", true},
+		{"legacy text truncation", "model_response_validation", "truncated_response", "", false},
+		{"wrong stage", "model_call_reservation", "truncated_response", "output_limit_tool_batch_discarded", false},
+		{"wrong category", "model_response_validation", "invalid_response", "output_limit_tool_batch_discarded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := []byte(fmt.Sprintf(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":%q,"failure_category":%q,"failure_reason":%q,"tool_name":"private-tool","tool_call_id":"private-id"}}`, tc.stage, tc.category, tc.reason))
+			got := TaskTerminalDeliveryRecoveryDiagnosisFromEvent(event, execution)
+			if !validTerminalDeliveryRecoveryDiagnosisForExecution(got, execution) ||
+				!strings.Contains(got, "此前有1 次网页搜索调用记录为成功") || strings.Contains(got, "private") ||
+				strings.Contains(got, "这一批工具没有执行") != tc.specific {
+				t.Fatalf("unexpected specific model failure diagnosis: %q", got)
+			}
+		})
 	}
 }

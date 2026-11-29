@@ -577,7 +577,12 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 		return "本次消息和上下文超过了模型可处理的长度。"
 	case "attachment_reader_unavailable":
 		return "当前模型无法读取本次请求中的附件。"
-	case "invalid_response", "empty_response", "truncated_response", "stream_result_mismatch":
+	case "truncated_response":
+		if diagnostic.Stage == "model_response_validation" && diagnostic.ReasonCode == TaskModelToolBatchTruncatedReason {
+			return terminalDeliveryToolTruncationDiagnosis
+		}
+		return "模型回复为空或未完整返回，系统无法据此继续。"
+	case "invalid_response", "empty_response", "stream_result_mismatch":
 		return "模型回复为空或未完整返回，系统无法据此继续。"
 	case "invalid_request", "client_request_invalid", "provider_invalid_request", "provider_unsupported_parameter":
 		return "发给模型服务的请求未通过校验。"
@@ -593,6 +598,8 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 		return ""
 	}
 }
+
+const terminalDeliveryToolTruncationDiagnosis = "模型达到本次输出上限，没有完整生成后续工具操作；这一批工具没有执行。"
 
 func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 	if value == "" {
@@ -613,6 +620,7 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 		"本次消息和上下文超过了模型可处理的长度。",
 		"当前模型无法读取本次请求中的附件。",
 		"模型回复为空或未完整返回，系统无法据此继续。",
+		terminalDeliveryToolTruncationDiagnosis,
 		"发给模型服务的请求未通过校验。",
 		"当前配置的模型不可用。",
 		"模型服务拒绝了本次请求。",
