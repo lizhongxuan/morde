@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1011,7 +1010,7 @@ func cloudDSHShortChildSummary(value string) (string, bool) {
 		prefix.WriteRune(r)
 		units += runeUnits
 	}
-	return strings.TrimRightFunc(prefix.String(), unicode.IsSpace) + marker, true
+	return prefix.String() + marker, true
 }
 
 func cloudDSHChildSummaryMatchesResult(output, summary string, truncated bool) bool {
@@ -1019,17 +1018,19 @@ func cloudDSHChildSummaryMatchesResult(output, summary string, truncated bool) b
 	if strings.TrimSpace(summary) == expected && truncated == expectedTruncated {
 		return true
 	}
-	// Existing rows predate summary_truncated and may contain a UTF-8-safe 2 KiB
-	// prefix. Accept that exact legacy projection only when verifying old rows.
+	// Existing rows predate summary_truncated and may contain a UTF-8-safe
+	// legacy prefix. Accept that exact projection only when verifying old rows.
 	return !truncated && strings.TrimSpace(summary) == cloudDSHLegacyChildSummary(output)
 }
 
+const legacyChildSummaryMaxBytes = 2048
+
 func cloudDSHLegacyChildSummary(value string) string {
 	summary := strings.TrimSpace(value)
-	if len(summary) <= 2048 {
+	if len(summary) <= legacyChildSummaryMaxBytes {
 		return summary
 	}
-	end := 2048
+	end := legacyChildSummaryMaxBytes
 	for end > 0 && end < len(summary) && !utf8.RuneStart(summary[end]) {
 		end--
 	}

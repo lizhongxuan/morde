@@ -1596,7 +1596,7 @@ struct MordeTaskActivityWatermark: Decodable, Equatable, Sendable {
     let sequence: Int64
 
     var isValid: Bool {
-        !source.isEmpty && source.utf8.count <= 64 && !source.contains(where: \.isNewline) && sequence >= 0
+        !source.isEmpty && source.utf8.count <= 64 && !source.contains(where: \.isNewline) && sequence >= -1
     }
 }
 
@@ -1687,7 +1687,7 @@ struct MordeTaskActivityContentPage: Decodable, Equatable, Sendable {
 enum MordeTaskActivityPolicy {
     static let maximumPageItems = 100
     static let maximumWatermarks = 32
-    static let maximumCursorBytes = 2_048
+    static let maximumCursorBytes = 8_192
     static let maximumPreviewBytes = 4_096
     static let maximumContentPageBytes = 32 * 1_024
     static let maximumRecordBytes = 1_048_576

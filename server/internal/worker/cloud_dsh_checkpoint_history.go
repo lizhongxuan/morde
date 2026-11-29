@@ -12,6 +12,7 @@ import (
 )
 
 const cloudDSHCompletionInputLimit = 12 << 20
+const cloudDSHAssistantOutputMessageMaxBytes = 1 << 20
 
 const (
 	cloudDSHToolResultPruneThresholdChars = 8192
@@ -767,7 +768,7 @@ func (h *cloudDSHCheckpointHistory) appendAssistantMessage(sequence int64, data 
 			h.bytes += len(canonical) + len(block.ID) + len(block.Name)
 		}
 	}
-	if text.Len() > app.MaxAssistantMessageBytes || !utf8.ValidString(text.String()) {
+	if text.Len() > cloudDSHAssistantOutputMessageMaxBytes || !utf8.ValidString(text.String()) {
 		return errors.New("dsh assistant result exceeds its limit")
 	}
 	h.result = text.String()

@@ -2477,8 +2477,11 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(subagentSummary.waitForExistence(timeout: 15))
         XCTAssertFalse(subagentGroup.descendants(matching: .any)["morde.task.activityItem.r7654322"].exists,
                        "A tool activity with the same stable step ID should not duplicate the existing tool work item.")
-        XCTAssertTrue(app.descendants(matching: .any)["morde.task.agentGroup.unassigned"].waitForExistence(timeout: 15),
-                      "An unknown state with no agent attribution stays in the unassigned group.")
+        let unassignedGroup = app.descendants(matching: .any)["morde.taskDynamics.agentGroup.unassigned"]
+        XCTAssertTrue(unassignedGroup.waitForExistence(timeout: 15),
+                      "An unknown state with no agent attribution stays in the dynamics unassigned group.")
+        XCTAssertTrue(unassignedGroup.descendants(matching: .any)["morde.task.activityItem.r7654325"].exists,
+                      "The unknown attribution record should remain inside its unassigned group.")
 
         XCTAssertFalse(app.staticTexts["morde.task.approval.object"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)

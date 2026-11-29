@@ -112,6 +112,12 @@ B03 另实现默认关闭的 Task-only 影子路径：用只读 repeatable-read 
 3. 补齐 H07 的实际 runner、测试清单与覆盖范围证据；没有这些证据时不把任务标为验证通过。
 4. 完成真实 DSH 下的追问/任务关联、审批恢复、未知结果对账、长上下文理解、并发委派及默认 Workspace 同步验收。
 
+## 任务详情活动记录实施状态（2026-11-29）
+
+任务详情从已校验的 Task 计划事件和授权 DSH checkpoint 生成 Agent 活动记录，服务端 app/API 路由已接入，详情正文按 32 KiB 分页；投影明确区分 `reasoning`、`reasoning_summary` 与 Agent 发言，不直接暴露 checkpoint 中的工具调用 / 返回 block。稳定 Agent 显示名为 `MAIN` / `SUBAGENT NN`。子 Agent 摘要上限为 16,000 个 UTF-16 code units，另有 64 KiB 字节防线；不是 token 限制，完整结果由独立结果引用保留，旧 2,048 字节规则仅用于兼容检查。
+
+水位 `-1` 表示对应来源尚无已提交事件，`0` 是合法 DSH 事件序号；游标上限为 8,192 字节。PC 任务详情 UI 尚未实测：`make pc` 启动后自动化入口绑定到另一份既有登录窗口，因此没有操作该会话。iOS 本地合成任务的原生模拟器 UI 用例 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置；这不代表 PC 与 iOS 共用真实服务任务的端到端验收完成。现状与缺口详见[任务详情工作记录需求](design/Morde_任务详情运行过程展示需求文档.md)及[Harness 可观测方案](design/Morde-Harness可观测系统设计方案.md)。
+
 ## 本轮结构化追问移植状态（2026-11-28）
 
 M05–M07 已在本地代码中形成同一条持久化路径：`task.ClarificationRequest` 保存单题或结构化题组、稳定题目/选项 ID、版本与答案格式；PostgreSQL 写入时同步持久化 `answer_format` 并校验其与题组一致，`POST /api/v2/tasks/{id}/clarifications/{clarification_id}/responses` 将答复绑定请求版本和幂等键；`CloudDSHToolBroker` 在原 `ask_user` DSH 调用下创建或恢复待答项，答复返回时校验原 CallID、题组和版本。旧单题 schema 与旧 checkpoint 仍保留兼容；PG16 定向 E2E 已覆盖旧 checkpoint 恢复。PC 聊天气泡提供单选、多选、自填、可跳过和提交/冲突/失败/结果未知状态，侧栏仅展示只读详情。

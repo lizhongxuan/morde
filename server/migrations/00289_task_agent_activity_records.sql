@@ -5,7 +5,8 @@ ALTER TABLE task_agent_sessions
   ADD COLUMN result_sha256 bytea,
   ADD CONSTRAINT task_agent_sessions_result_reference_pair CHECK (
     (result_bytes IS NULL AND result_sha256 IS NULL)
-    OR (result_bytes BETWEEN 1 AND 1048576 AND octet_length(result_sha256) = 32)
+    OR (result_bytes IS NOT NULL AND result_bytes BETWEEN 1 AND 1048576 AND
+        result_sha256 IS NOT NULL AND octet_length(result_sha256) = 32)
   );
 
 WITH ranked_children AS (

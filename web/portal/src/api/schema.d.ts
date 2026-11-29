@@ -4064,6 +4064,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/activity": {
+        parameters: {
+            query?: {
+                /** @description Select one authorized Agent's activity. Use exactly one of agent_id or scope. */
+                agent_id?: string;
+                /** @description Set to unassigned to read records whose Agent attribution is unknown. Use exactly one of agent_id or scope. */
+                scope?: "unassigned";
+                /** @description Signed cursor for older history pages; cannot be combined with after_cursor. */
+                cursor?: string;
+                /** @description Signed cursor for incremental events after a previously returned watermark; cannot be combined with cursor. */
+                after_cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read an authorized, paginated Task activity projection
+         * @description Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Activity is read-only and never executes tools. Responses are never shared-cacheable.
+         */
+        get: operations["getTaskActivityPage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{id}/activity/{record_id}": {
+        parameters: {
+            query?: {
+                /** @description Signed cursor for the next content page. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+                record_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one page of a saved Task activity record
+         * @description Each page rechecks Task read permissions. Record identifiers and cursors cannot be used to read another Task. Content pages are limited to 32 KiB and are never shared-cacheable.
+         */
+        get: operations["getTaskActivityContentPage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/steps/{step_id}/output": {
         parameters: {
             query: {
@@ -10018,6 +10075,8 @@ export interface components {
             status: components["schemas"]["TaskStepStatus"];
             title: string;
             summary: string;
+            /** @description The summary uses the OpenClaw 16000 UTF-16 code-unit default limit and includes a truncation marker when the persisted result is longer. */
+            summary_truncated: boolean;
             /** @enum {string|null} */
             failure_reason?: "not_dispatched" | "tool_failed_after_dispatch" | "tool_execution_failed" | "side_effect_unknown" | "authorization_changed" | "resource_changed" | "connector_rate_limited" | null;
             /** @description True only when persisted evidence confirms this exact failed operation is safe to retry and any connector retry-after window has elapsed. */
@@ -10183,6 +10242,11 @@ export interface components {
         TaskAgentExecution: {
             /** @description Opaque DSH Agent session identifier. */
             id: string;
+            /**
+             * @description Stable server-assigned display name.
+             * @enum {string}
+             */
+            display_name: "MAIN" | "SUBAGENT 01" | "SUBAGENT 02" | "SUBAGENT 03" | "SUBAGENT 04" | "SUBAGENT 05" | "SUBAGENT 06" | "SUBAGENT 07" | "SUBAGENT 08" | "SUBAGENT 09" | "SUBAGENT 10" | "SUBAGENT 11" | "SUBAGENT 12" | "SUBAGENT 13" | "SUBAGENT 14" | "SUBAGENT 15" | "SUBAGENT 16";
             parent_id: string | null;
             step_id: components["schemas"]["StepId"] | null;
             /** Format: int64 */
@@ -10223,6 +10287,50 @@ export interface components {
             content_evidence?: components["schemas"]["TaskStepContentEvidence"];
             /** @description Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict. */
             source_locations?: components["schemas"]["TaskStepSourceLocation"][];
+        };
+        TaskActivityPage: {
+            task_id: components["schemas"]["TaskId"];
+            agent_id: string | null;
+            /** @enum {string} */
+            scope: "agent" | "unassigned";
+            items: components["schemas"]["TaskActivityRecord"][];
+            watermarks: components["schemas"]["TaskActivityWatermark"][];
+            watermark_cursor: string;
+            next_after_cursor: string | null;
+            has_more_after: boolean;
+            next_cursor: string | null;
+        };
+        TaskActivityRecord: {
+            id: string;
+            agent_id: string | null;
+            display_name: string | null;
+            task_version: number | null;
+            type: string;
+            title: string;
+            preview: string | null;
+            status: string;
+            content_state: string;
+            created_at: string | null;
+            step_id?: string;
+            call_id?: string;
+            /** Format: int64 */
+            event_sequence?: number;
+            event_index?: number;
+        };
+        TaskActivityWatermark: {
+            source: string;
+            /**
+             * Format: int64
+             * @description -1 means that no event from this source has been committed yet; event sequence 0 is valid.
+             */
+            sequence: number;
+        };
+        TaskActivityContentPage: {
+            id: string;
+            source: string;
+            completeness: string;
+            content: string | null;
+            next_cursor: string | null;
         };
         TaskStepOutputCaptureResponse: components["schemas"]["TaskStepOutputCapturePage"] | components["schemas"]["TaskStepOutputCaptureStatus"];
         TaskStepOutputCapturePage: {
@@ -18862,6 +18970,75 @@ export interface operations {
                     "application/json": components["schemas"]["TaskStepDetail"];
                 };
             };
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getTaskActivityPage: {
+        parameters: {
+            query?: {
+                /** @description Select one authorized Agent's activity. Use exactly one of agent_id or scope. */
+                agent_id?: string;
+                /** @description Set to unassigned to read records whose Agent attribution is unknown. Use exactly one of agent_id or scope. */
+                scope?: "unassigned";
+                /** @description Signed cursor for older history pages; cannot be combined with after_cursor. */
+                cursor?: string;
+                /** @description Signed cursor for incremental events after a previously returned watermark; cannot be combined with cursor. */
+                after_cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Activity records, source watermarks, and history/incremental cursors. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskActivityPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getTaskActivityContentPage: {
+        parameters: {
+            query?: {
+                /** @description Signed cursor for the next content page. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+                record_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of saved activity content, or a safe unavailable state. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskActivityContentPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             default: components["responses"]["Error"];
         };

@@ -83,6 +83,9 @@ function isClarificationToolName(name) {
 }
 const MAX_DELEGATE_TITLE_BYTES = 256
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
+// OpenClaw's persisted-summary default is counted with JavaScript string.length
+// (UTF-16 code units), not model tokens. The byte limit is an independent
+// transport/storage guard; the complete child result is persisted separately.
 export const MAX_CHILD_SUMMARY_UTF16_UNITS = 16_000
 export const MAX_CHILD_SUMMARY_BYTES = 64 * 1024
 const CHILD_SUMMARY_TRUNCATED_MARKER = '\n\n[摘要已截断；完整结果可在任务详情中查看]'
@@ -927,7 +930,7 @@ export function shortChildSummary(value) {
   const normalized = value.trim()
   if (normalized.length <= MAX_CHILD_SUMMARY_UTF16_UNITS) return { summary: normalized, truncated: false }
   const prefix = truncateUTF16Safe(normalized, MAX_CHILD_SUMMARY_UTF16_UNITS - CHILD_SUMMARY_TRUNCATED_MARKER.length)
-  return { summary: `${prefix.trimEnd()}${CHILD_SUMMARY_TRUNCATED_MARKER}`, truncated: true }
+  return { summary: `${prefix}${CHILD_SUMMARY_TRUNCATED_MARKER}`, truncated: true }
 }
 
 function childIdentity(frame, parent) {

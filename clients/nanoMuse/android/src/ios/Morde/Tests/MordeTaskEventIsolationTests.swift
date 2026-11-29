@@ -261,6 +261,42 @@ final class MordeTaskEventIsolationTests: XCTestCase {
         XCTAssertEqual(page.items.first?.type, "reasoning_summary")
         XCTAssertEqual(page.items.first?.display_name, "MAIN")
 
+        let initialWatermark = try JSONDecoder().decode(MordeTaskActivityWatermark.self,
+            from: Data(#"{"source":"main-session","sequence":-1}"#.utf8))
+        let invalidWatermark = try JSONDecoder().decode(MordeTaskActivityWatermark.self,
+            from: Data(#"{"source":"main-session","sequence":-2}"#.utf8))
+        XCTAssertTrue(initialWatermark.isValid, "-1 denotes that no checkpoint has been committed yet.")
+        XCTAssertFalse(invalidWatermark.isValid, "Watermark sequences below the initial sentinel are invalid.")
+
+        let initialWatermarkPageJSON = listJSON.replacingOccurrences(of: #""sequence":7"#,
+                                                                       with: #""sequence":-1"#)
+        let initialWatermarkPage = try JSONDecoder().decode(MordeTaskActivityPage.self,
+            from: Data(initialWatermarkPageJSON.utf8))
+        XCTAssertTrue(initialWatermarkPage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                                   requestCursor: nil, requestAfterCursor: nil))
+
+        let negativeEventSequenceJSON = listJSON.replacingOccurrences(of: #""event_sequence":7"#,
+                                                                       with: #""event_sequence":-1"#)
+        let negativeEventSequencePage = try JSONDecoder().decode(MordeTaskActivityPage.self,
+            from: Data(negativeEventSequenceJSON.utf8))
+        XCTAssertFalse(negativeEventSequencePage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                                          requestCursor: nil, requestAfterCursor: nil),
+                       "Event sequence values remain nonnegative even when a source watermark is -1.")
+
+        let maximumCursor = String(repeating: "c", count: MordeTaskActivityPolicy.maximumCursorBytes)
+        let maximumCursorJSON = listJSON.replacingOccurrences(of: #""next_cursor":"older-7""#,
+            with: "\"next_cursor\":\"\(maximumCursor)\"")
+        let maximumCursorPage = try JSONDecoder().decode(MordeTaskActivityPage.self, from: Data(maximumCursorJSON.utf8))
+        XCTAssertTrue(maximumCursorPage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                                requestCursor: nil, requestAfterCursor: nil))
+        let oversizedCursor = maximumCursor + "c"
+        let oversizedCursorJSON = listJSON.replacingOccurrences(of: #""next_cursor":"older-7""#,
+            with: "\"next_cursor\":\"\(oversizedCursor)\"")
+        let oversizedCursorPage = try JSONDecoder().decode(MordeTaskActivityPage.self,
+            from: Data(oversizedCursorJSON.utf8))
+        XCTAssertFalse(oversizedCursorPage.isValid(taskID: "q1234567", agentID: "main-session", unassigned: false,
+                                                   requestCursor: nil, requestAfterCursor: nil))
+
         let afterJSON = listJSON.replacingOccurrences(of: #""next_after_cursor":null,"has_more_after":false"#,
             with: #""next_after_cursor":"after-8","has_more_after":true"#)
         let afterPage = try JSONDecoder().decode(MordeTaskActivityPage.self, from: Data(afterJSON.utf8))
@@ -309,6 +345,11 @@ final class MordeTaskEventIsolationTests: XCTestCase {
         XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: "../session", unassigned: false))
         XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: nil, unassigned: true,
                                                               cursor: "history-1", afterCursor: "watermark-1"))
+        let maximumCursor = String(repeating: "c", count: MordeTaskActivityPolicy.maximumCursorBytes)
+        XCTAssertNotNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: nil, unassigned: true,
+                                                                 cursor: maximumCursor))
+        XCTAssertNil(MordeTaskResponsePolicy.taskActivityPath(taskID: "q1234567", agentID: nil, unassigned: true,
+                                                              cursor: maximumCursor + "c"))
         XCTAssertEqual(MordeTaskResponsePolicy.taskActivityDetailPath(taskID: "q1234567", recordID: "record:1"),
                        "/api/tasks/q1234567/activity/record:1")
         XCTAssertNil(MordeTaskResponsePolicy.taskActivityDetailPath(taskID: "q1234567", recordID: "../secret"))

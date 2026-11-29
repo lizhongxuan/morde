@@ -20,35 +20,49 @@
 
 ## 实施任务
 
-- [ ] **T01 · 修复子 Agent 长结果回传**（进行中）
-  - 修改：`runtime/morde-cloud-runtime/src/engine.mjs`、`server/internal/worker/cloud_dsh_{session_tree,jobs,checkpoint_history}.go`、`server/internal/app/agent_sessions.go` 和相关存储 / 迁移。短摘要采用 `project/openclaw` 持久摘要默认上限 16,000 个 UTF-16 代码单元，安全截断时附标记；另设 64 KiB UTF-8 字节防线。完整结果绑定会话、调用、checkpoint 水位及校验值，调整原有“摘要等于完整结果”的成功校验。
+- [x] **T01 · 修复子 Agent 长结果回传**
+  - 修改：`runtime/morde-cloud-runtime/src/engine.mjs`、`server/internal/worker/cloud_dsh_{session_tree,jobs,checkpoint_history}.go`、`server/internal/app/agent_sessions.go` 和相关存储 / 迁移。短摘要对齐 `project/openclaw/packages/agent-core/src/harness/compaction/compaction-summary-budget.ts` 的持久摘要默认上限 16,000 个 UTF-16 代码单元；安全截断时附标记。另设 64 KiB UTF-8 字节防线，独立于字符上限，未引入 token 限制。完整结果绑定会话、调用、checkpoint 水位及校验值，调整原有“摘要等于完整结果”的成功校验。
   - 实现：同步和后台委派均能读取实际结果；分页支持单条消息超过 32 KiB，单页不超过 32 KiB、单份已提交结果不超过 1 MiB；恢复、重复结算和旧 `after_seq` 不丢结果、不重复执行。未记录、超过上限或校验失败时不报成功。
   - 验收：隔离环境覆盖 16,000 UTF-16 代码单元边界、中文和 emoji 安全截断、超过 32 KiB 的分页、超限、同步 / 后台、断点恢复及重复结算；完整结果与 checkpoint 一致。
+  - 验证（2026-11-29）：Node 摘要边界测试 1/1；完整 `go test ./internal/worker -count=1` 通过，包含长消息 UTF-8 分页、结果引用校验、后台恢复和重复结算。
 
-- [ ] **T02 · 固定 Agent 名称和记录归属**
+- [x] **T02 · 固定 Agent 名称和记录归属**
   - 修改：`server/internal/app`、`server/internal/store/postgres/agent_sessions.go`、任务查询和必要迁移。子会话创建时在任务内按父子关系稳定分配名称；历史会话仅按已有可靠身份和顺序关联，无法确认的归属或任务版本标为未知。
   - 验收：并发创建、刷新、恢复和跨端读取时同一会话名称不变；旧记录缺少依据时不猜测，不把并行事件排序为因果关系。
+  - 验证（2026-11-29）：本机 `morde-local-postgres` 临时测试库中，迁移下探 / 重放后的历史名称回填、并发创建、重放和查询稳定性集成测试通过。
 
-- [ ] **T03 · 接入可用的模型思考摘要**（进行中）
+- [x] **T03 · 接入可用的模型思考摘要**
   - 修改：`server/internal/model/responses.go`、Model Gateway、DSH Worker 及必要的持久化合同。对支持且已配置的模型请求并解析摘要；保留现有智谱思考文本，确保重启后仍能区分原文、摘要和 Agent 发言。摘要仅按实际来源投影，不能当作模型原始思考回放。
   - 验收：用可控响应覆盖原文、摘要、模型未提供、中断已保存部分和中断未保存；不生成虚构思考，不把摘要冒充原文。
+  - 验证（2026-11-29）：Responses 适配、流式中断、加密响应重放和 Worker checkpoint 分类定向测试通过；模型未提供时不合成摘要。
 
-- [ ] **T04 · 提供授权后的过程记录**（接口设计进行中；集成依赖 T01–T03）
+- [x] **T04 · 提供授权后的过程记录**
   - 修改：`server/internal/api`、`server/internal/app`、`server/internal/store/postgres`、`server/openapi/portal.yaml` 和客户端 API 类型。读取已提交 checkpoint、已有任务计划和工具详情，提供上述活动及内容分页接口；提供实际存在的历史计划版本。
   - 实现：以任务、Agent、事件及调用身份去重；委派和回传分别保留。支持已记录、未记录、截断、过期、受限和读取失败；文件正文只展示当时保存且仍获授权的结果。每页重新鉴权，限制并发、扫描量和大小；不返回系统提示、凭据或无法确认权限的内容。
   - 验收：检查跨用户、跨任务、撤权、游标越权及脱敏；分页中新增事件、缺失历史和关联不明均如实返回，读取过程不执行工具。
+  - 验证（2026-11-29）：app 活动记录权限 / 游标 / UTF-8 内容分页定向测试、API 全套测试通过；覆盖跨范围游标、只读 no-store 路由及撤权后拒绝读取。
 
-- [ ] **T05 · 接入 PC 任务详情**（依赖 T04）
+- [ ] **T05 · 接入 PC 任务详情**（代码与 DTO 已接入；实际客户端验收待完成）
   - 修改：`web/portal/src/routes/Assistant.tsx` 及对应 API / 测试。现有 `MAIN / SUBAGENT` 分组展示真实计划、思考、委派、回传和工具工作项；详情支持分页、缺失状态、返回位置和模型处理中提示。
   - 实现：复用任务 SSE，页面可见且任务运行时有界补读各 Agent 水位，结束后补读；刷新、重连按记录 ID 去重，旧版本不覆盖新状态。
   - 验收：在实际 `morde-pc` 中操作任务详情，验证列表、详情、子 Agent、无内容、刷新重连和返回位置；对话页与任务列表保持原样。
 
-- [ ] **T06 · 接入 iOS 任务详情**（按接口合同开发中；联调依赖 T04）
+- [ ] **T06 · 接入 iOS 任务详情**（代码已接入；与真实服务任务联调待完成）
   - 修改：`clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift`、`clients/nanoMuse/android/src/ios/Morde/MordeApp.swift`、`MordeCredentialExpiry.swift` 及相关测试。接入同一活动 / 内容接口和稳定名称；前台补读、后台停止轮询，切换账号或撤权清除旧内容。
   - 验收：在 iOS 原生客户端查看同一测试任务，工作项、名称、状态和缺失提示与 PC 一致；详情分页、返回位置及账号切换正常。
+  - 验证（2026-11-29）：MordeTaskEventIsolationTests 21 项通过；本地合成数据模拟器 UI 用例 1/1 通过，覆盖 Agent 分组、未知归属、详情分页和返回位置。未与 PC 共用同一服务端任务。
 
-- [ ] **T07 · 综合验收并同步文档**（依赖 T01–T06）
+- [ ] **T07 · 综合验收并同步文档**（文档已同步；综合端到端验收待完成）
   - 修改：[需求文档](Morde_任务详情运行过程展示需求文档.md)、[可观测设计](Morde-Harness可观测系统设计方案.md)、[Harness 总流程](../Morde%20复刻%20Muse%20最终流程与开发设计.md)和实际验证记录；同步已删除标题等最新设计，记录用户侧投影权限与实现状态。
   - 验收：用本地隔离环境与合成数据，执行并发子 Agent、计划变更、工具失败 / 未知、权限失效、断网恢复及无重复执行；使用 `make pc` 启动实际 `morde-pc`，并在 iOS 原生客户端验证同一任务。环境或客户端不可用时记录未覆盖项，不能将单元测试或设计稿视为实机验收通过。
 
 执行顺序：T01 → T02 → T03 → T04 → T05 / T06 → T07。实施时优先复用当前 DSH 会话、checkpoint 与工具机制；若需新增或升级插件，先核对兼容性和许可证。
+
+## 综合验证记录（2026-11-29）
+
+- 通过：`go test ./internal/app -run 'TestTaskActivity|TestAgentChildSession|TestTaskModelResponse|TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation' -count=1`；`go test ./internal/api -count=1`；完整 `go test ./internal/worker -count=1`；Node 子 Agent 摘要边界测试。
+- 通过：`web/portal` 的 `npm run typecheck` 和 `npm test -- src/app/api.test.ts src/routes/Assistant.test.tsx`（2 个测试文件、425 项）；OpenAPI 类型生成和 `git diff --check`。
+- 通过：iOS `MordeTaskEventIsolationTests` 21 项，以及 `IOS03SimulatorAcceptanceUITests.testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval`（本地合成数据模拟器，1/1）。
+- 未覆盖：`make pc` 构建成功，但 CUA 未能建立到此次启动实例的独立窗口绑定（曾定位到既有登录窗口；本轮 app 绑定调用超时），因此没有操作该客户端；PC 用户流程未验收。PC 与 iOS 共用真实任务的端到端联调也未执行。
+- PostgreSQL 验证使用本机 `morde-local-postgres`，测试 helper 创建并清理临时库；没有访问测试服务器或修改已有业务数据。
+- 额外回归结果：完整 `go test ./internal/app -count=1` 有一项已有路由测试 `TestConversationRouteGatewayJoinsFollowupToSameDeliverable` 失败，断言的路由决策缺少 Task ID；本次活动记录、模型摘要定向测试通过。此项不属于任务详情改动范围，保留为待单独排查项。

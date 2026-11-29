@@ -53,6 +53,7 @@ type taskModelResponseIdentity struct {
 
 type taskModelResponseBody struct {
 	Reasoning             string          `json:"reasoning"`
+	ReasoningSummary      string          `json:"reasoning_summary"`
 	Text                  string          `json:"text"`
 	ToolCalls             []taskModelCall `json:"tool_calls"`
 	Usage                 ModelUsage      `json:"usage"`
@@ -79,7 +80,7 @@ type taskModelResponseEnvelope struct {
 // recovery/display as partial content, never as a successful DSH response.
 func validTaskModelTruncatedTextResponse(response ModelResponse) bool {
 	return response.StopReason == "length" && len(response.ToolCalls) == 0 &&
-		response.Reasoning == "" && strings.TrimSpace(response.Text) != "" &&
+		response.Reasoning == "" && validTaskModelReasoningSummary(response.ReasoningSummary) && strings.TrimSpace(response.Text) != "" &&
 		utf8.ValidString(response.Text) && len(response.Text) <= MaxDSHModelResponseTextBytes &&
 		!strings.ContainsRune(response.Text, 0) && response.Usage.Known &&
 		response.Usage.InputTokens > 0 && response.Usage.InputTokens <= maxDSHModelResponseTokenCount &&
@@ -96,12 +97,16 @@ func ValidTaskModelTextTruncation(response ModelResponse) bool {
 func validTaskModelTruncatedTextProviderResponse(response ModelResponse) bool {
 	return response.StopReason == "length" && len(response.ToolCalls) == 0 &&
 		utf8.ValidString(response.Reasoning) && len(response.Reasoning) <= MaxDSHModelResponseTextBytes &&
-		!strings.ContainsRune(response.Reasoning, 0) && strings.TrimSpace(response.Text) != "" &&
+		!strings.ContainsRune(response.Reasoning, 0) && validTaskModelReasoningSummary(response.ReasoningSummary) && strings.TrimSpace(response.Text) != "" &&
 		utf8.ValidString(response.Text) && len(response.Text) <= MaxDSHModelResponseTextBytes &&
 		!strings.ContainsRune(response.Text, 0) && response.Usage.Known &&
 		response.Usage.InputTokens > 0 && response.Usage.InputTokens <= maxDSHModelResponseTokenCount &&
 		response.Usage.OutputTokens > 0 && response.Usage.OutputTokens <= maxDSHModelResponseTokenCount &&
 		response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel)
+}
+
+func validTaskModelReasoningSummary(value string) bool {
+	return utf8.ValidString(value) && len(value) <= MaxDSHModelResponseTextBytes && !strings.ContainsRune(value, 0)
 }
 
 func validTaskModelTruncatedTextRequest(request ModelRequest) bool {
@@ -200,7 +205,8 @@ func SealTaskModelResponse(sealer *Sealer, reservation ModelCallReservation, res
 	if sealer == nil || (!ValidDSHModelResponse(response) && !validTaskModelTruncatedTextResponse(response)) {
 		return TaskModelResponseRecord{}, domain.InvalidArgument("task_model_response", "task model response is invalid")
 	}
-	body := taskModelResponseBody{Reasoning: response.Reasoning, Text: response.Text, Usage: response.Usage,
+	body := taskModelResponseBody{Reasoning: response.Reasoning, ReasoningSummary: response.ReasoningSummary,
+		Text: response.Text, Usage: response.Usage,
 		StopReason: response.StopReason, ProviderEndpoint: reservation.ProviderEndpoint,
 		ProviderReportedModel: response.ProviderReportedModel}
 	if len(response.ToolCalls) != 0 {
@@ -252,6 +258,7 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&envelope) != nil || envelope.Identity != identity || envelope.AgentInstanceID != record.AgentInstanceID ||
 		envelope.AgentGeneration != record.AgentGeneration || !utf8.ValidString(envelope.Response.Reasoning) ||
+		!validTaskModelReasoningSummary(envelope.Response.ReasoningSummary) ||
 		!utf8.ValidString(envelope.Response.Text) {
 		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response identity changed")
 	}
@@ -259,7 +266,8 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 	if decoder.Decode(&trailing) != io.EOF {
 		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response has trailing data")
 	}
-	response := ModelResponse{Reasoning: envelope.Response.Reasoning, Text: envelope.Response.Text,
+	response := ModelResponse{Reasoning: envelope.Response.Reasoning, ReasoningSummary: envelope.Response.ReasoningSummary,
+		Text:  envelope.Response.Text,
 		Usage: envelope.Response.Usage, StopReason: envelope.Response.StopReason,
 		ProviderReportedModel: envelope.Response.ProviderReportedModel}
 	if len(envelope.Response.ToolCalls) != 0 {
@@ -306,7 +314,7 @@ func invalidTaskModelResponseError(response ModelResponse, message string) *doma
 		response.Usage.Known && response.StopReason == "content_filter":
 		reason = ModelErrorContentFiltered
 	case response.ProviderReportedModel != "" && ValidProviderReportedModel(response.ProviderReportedModel) && response.StopReason == "stop" &&
-		len(response.ToolCalls) == 0 && response.Text == "" && response.Reasoning == "" && response.Usage.Known &&
+		len(response.ToolCalls) == 0 && response.Text == "" && response.Reasoning == "" && response.ReasoningSummary == "" && response.Usage.Known &&
 		response.Usage.InputTokens > 0 && response.Usage.InputTokens <= maxDSHModelResponseTokenCount && response.Usage.OutputTokens == 0:
 		reason = ModelErrorEmptyResponse
 	}

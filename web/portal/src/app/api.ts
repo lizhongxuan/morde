@@ -90,6 +90,7 @@ export type TaskActivityContentPage = {
 
 const taskActivityMaxPageBytes = 32 * 1024;
 const taskActivityMaxItems = 500;
+const taskActivityMaxCursorChars = 8192;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -103,6 +104,10 @@ function isActivitySequence(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
 }
 
+function isActivityWatermarkSequence(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= -1;
+}
+
 async function readTaskActivityPage(response: Response, taskID: string, requestedScope: TaskActivityScope): Promise<TaskActivityPage> {
   if (!response.ok) await throwResponseError(response);
   const value: unknown = await response.json();
@@ -111,9 +116,9 @@ async function readTaskActivityPage(response: Response, taskID: string, requeste
   if (!isRecord(value) || value.task_id !== taskID || value.scope !== expectedScope ||
     value.agent_id !== expectedAgentID || !Array.isArray(value.items) || value.items.length > taskActivityMaxItems ||
     !Array.isArray(value.watermarks) || value.watermarks.length > 32 ||
-    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 4096)) ||
-    !(value.watermark_cursor === null || (typeof value.watermark_cursor === 'string' && value.watermark_cursor.length > 0 && value.watermark_cursor.length <= 4096)) ||
-    !(value.next_after_cursor === null || (typeof value.next_after_cursor === 'string' && value.next_after_cursor.length > 0 && value.next_after_cursor.length <= 4096)) ||
+    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= taskActivityMaxCursorChars)) ||
+    !(value.watermark_cursor === null || (typeof value.watermark_cursor === 'string' && value.watermark_cursor.length > 0 && value.watermark_cursor.length <= taskActivityMaxCursorChars)) ||
+    !(value.next_after_cursor === null || (typeof value.next_after_cursor === 'string' && value.next_after_cursor.length > 0 && value.next_after_cursor.length <= taskActivityMaxCursorChars)) ||
     typeof value.has_more_after !== 'boolean' || (value.has_more_after && value.next_after_cursor === null)) {
     throw new Error('任务活动分页响应格式无效。');
   }
@@ -150,7 +155,7 @@ async function readTaskActivityPage(response: Response, taskID: string, requeste
   });
   const watermarks = value.watermarks.map((raw): TaskActivityWatermark => {
     if (!isRecord(raw) || typeof raw.source !== 'string' || !raw.source || raw.source.length > 80 ||
-      typeof raw.sequence !== 'number' || !Number.isSafeInteger(raw.sequence) || raw.sequence < 0) {
+      !isActivityWatermarkSequence(raw.sequence)) {
       throw new Error('任务活动水位格式无效。');
     }
     return { source: raw.source, sequence: raw.sequence };
@@ -166,7 +171,7 @@ async function readTaskActivityContentPage(response: Response, recordID: string)
   if (!isRecord(value) || value.id !== recordID || typeof value.source !== 'string' || !value.source || value.source.length > 80 ||
     typeof value.completeness !== 'string' || !value.completeness || value.completeness.length > 80 ||
     !(value.content === null || typeof value.content === 'string') ||
-    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 4096))) {
+    !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= taskActivityMaxCursorChars))) {
     throw new Error('任务活动详情响应格式无效。');
   }
   if (typeof value.content === 'string' && new TextEncoder().encode(value.content).byteLength > taskActivityMaxPageBytes) {

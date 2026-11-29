@@ -138,6 +138,41 @@ describe('typed Portal API client', () => {
     await expect(portalApi.taskActivityContentPage('q1234567', 'activity-1')).rejects.toThrow('任务活动详情分页超过大小上限。');
   });
 
+  it('accepts activity cursors up to the server bound and rejects larger cursors', async () => {
+    const cursor = (length: number) => 'c'.repeat(length);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      task_id: 'q1234567', agent_id: 'session-1', scope: 'agent', items: [],
+      watermarks: [{ source: 'agent_checkpoint', sequence: -1 }],
+      watermark_cursor: cursor(8192), next_after_cursor: cursor(8192), has_more_after: true, next_cursor: cursor(8192),
+    })));
+    const page = await portalApi.taskActivityPage('q1234567', { agentID: 'session-1' });
+    expect(page.watermarks).toEqual([{ source: 'agent_checkpoint', sequence: -1 }]);
+    expect(page.watermark_cursor).toHaveLength(8192);
+    expect(page.next_after_cursor).toHaveLength(8192);
+    expect(page.next_cursor).toHaveLength(8192);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      task_id: 'q1234567', agent_id: 'session-1', scope: 'agent', items: [], watermarks: [],
+      watermark_cursor: null, next_after_cursor: null, has_more_after: false, next_cursor: cursor(8193),
+    })));
+    await expect(portalApi.taskActivityPage('q1234567', { agentID: 'session-1' })).rejects.toThrow('任务活动分页响应格式无效。');
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      task_id: 'q1234567', agent_id: 'session-1', scope: 'agent', items: [],
+      watermarks: [{ source: 'agent_checkpoint', sequence: -2 }],
+      watermark_cursor: null, next_after_cursor: null, has_more_after: false, next_cursor: null,
+    })));
+    await expect(portalApi.taskActivityPage('q1234567', { agentID: 'session-1' })).rejects.toThrow('任务活动水位格式无效。');
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'activity-1', source: 'agent_checkpoint',
+      completeness: 'partial', content: 'next page', next_cursor: cursor(8192) })));
+    const contentPage = await portalApi.taskActivityContentPage('q1234567', 'activity-1');
+    expect(contentPage.next_cursor).toHaveLength(8192);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'activity-1', source: 'agent_checkpoint',
+      completeness: 'partial', content: 'next page', next_cursor: cursor(8193) })));
+    await expect(portalApi.taskActivityContentPage('q1234567', 'activity-1')).rejects.toThrow('任务活动详情响应格式无效。');
+  });
+
   it('cancels a pending streamed response when the owning request is cancelled', async () => {
     let streamCancelled = false;
     const stream = new ReadableStream<Uint8Array>({ cancel: () => { streamCancelled = true; } });

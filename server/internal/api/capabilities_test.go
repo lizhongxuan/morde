@@ -641,7 +641,7 @@ func TestConversationTaskOpenAPIIsReadOnly(t *testing.T) {
 	if routeStart < 0 {
 		t.Fatal("Portal OpenAPI conversation Task route is missing")
 	}
-	routeEnd := strings.Index(contract[routeStart+1:], "  /api/conversations/{id}/messages:\n")
+	routeEnd := strings.Index(contract[routeStart+1:], "\n  /api/")
 	if routeEnd < 0 {
 		t.Fatal("Portal OpenAPI conversation Task route is not bounded")
 	}

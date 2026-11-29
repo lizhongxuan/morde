@@ -683,7 +683,7 @@ func TestTaskModelGatewayPersistsKnownTextTruncationAndDoesNotReplayProvider(t *
 
 func TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation(t *testing.T) {
 	rawRequest := []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"write a report"}]}],"tools":[],"max_tokens":16}`)
-	service, store, client, call := taskGatewayFixture(t, rawRequest, ModelResponse{Reasoning: "private reasoning", Text: "saved visible prefix",
+	service, store, client, call := taskGatewayFixture(t, rawRequest, ModelResponse{Reasoning: "private reasoning", ReasoningSummary: "Supported partial summary", Text: "saved visible prefix",
 		StopReason: "length", ProviderReportedModel: "provider-snapshot-3",
 		Usage: ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}})
 	verifiedOutput := 32
@@ -692,7 +692,7 @@ func TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation(t
 	call.BudgetPlanID, call.BudgetCallID, call.BudgetRequestDigest = "budget-plan-123", "budget-call-123", strings.Repeat("a", 64)
 
 	response, err := service.Complete(context.Background(), call)
-	if err != nil || response.Text != "saved visible prefix" || response.Reasoning != "" || !ValidTaskModelTextTruncation(response) ||
+	if err != nil || response.Text != "saved visible prefix" || response.Reasoning != "" || response.ReasoningSummary != "Supported partial summary" || !ValidTaskModelTextTruncation(response) ||
 		response.StopReason != "length" || store.settleN != 1 || store.settlement.ResponseInvalid || store.settlement.TaskCall == nil ||
 		store.settlement.CallID != call.LedgerCallID || len(store.settlement.ResponseCiphertext) == 0 || client.calls != 1 {
 		t.Fatalf("signed Task truncation was not returned as a safe partial: response=%+v settlement=%+v calls=%d err=%v",
@@ -703,7 +703,7 @@ func TestTaskModelGatewayReturnsSignedPureTextTruncationForBoundedContinuation(t
 	}
 
 	replayed, err := service.Complete(context.Background(), call)
-	if err != nil || replayed.Text != "saved visible prefix" || !ValidTaskModelTextTruncation(replayed) ||
+	if err != nil || replayed.Text != "saved visible prefix" || replayed.ReasoningSummary != "Supported partial summary" || !ValidTaskModelTextTruncation(replayed) ||
 		store.settleN != 1 || client.calls != 1 {
 		t.Fatalf("settled signed partial was not replayed without provider dispatch: response=%+v settlements=%d calls=%d err=%v",
 			replayed, store.settleN, client.calls, err)

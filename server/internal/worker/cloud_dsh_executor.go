@@ -1297,9 +1297,10 @@ func readCloudDSHFrames(ctx context.Context, source io.Reader, out chan<- cloudD
 // the required keys for a frame type. The task runtime reports a failure
 // reason on "failed" frames; older runtimes omit it.
 var cloudDSHFrameOptionalFields = map[string][]string{
-	"failed":    {"reason"},
-	"tool_call": {"current_task_turn_message_id"},
-	"model":     {"budget_plan_id", "budget_call_id", "request_digest"},
+	"failed":       {"reason"},
+	"tool_call":    {"current_task_turn_message_id"},
+	"model":        {"budget_plan_id", "budget_call_id", "request_digest"},
+	"child_settle": {"summary_truncated"},
 }
 
 func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
@@ -2034,6 +2035,13 @@ func writeCloudDSHModel(ctx context.Context, target io.WriteCloser, id string, i
 	chunks, blockIndex, err = appendCloudDSHModelContent(chunks, blockIndex, "reasoning", response.Reasoning)
 	if err != nil {
 		return err
+	}
+	if response.ReasoningSummary != "" {
+		chunks, blockIndex, err = appendCloudDSHModelContent(chunks, blockIndex, "reasoning",
+			app.TaskAgentActivityReasoningSummaryMarker+response.ReasoningSummary)
+		if err != nil {
+			return err
+		}
 	}
 	chunks, blockIndex, err = appendCloudDSHModelContent(chunks, blockIndex, "text", response.Text)
 	if err != nil {

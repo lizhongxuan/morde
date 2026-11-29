@@ -541,6 +541,19 @@ func TestStreamingResponsePreservesSupportedReasoningSummary(t *testing.T) {
 	}
 }
 
+func TestStreamingResponseKeepsProviderSummaryOnIncompleteTerminal(t *testing.T) {
+	body := strings.Join([]string{
+		"event: response.incomplete",
+		`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"model":"gpt-6-luna","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Saved partial summary."}]},{"type":"message","content":[{"type":"output_text","text":"Saved visible prefix."}]}],"usage":{"input_tokens":3,"output_tokens":4}}}`,
+		"",
+	}, "\n")
+	got, err := readStreamingResponse(strings.NewReader(body), func(string) error { return nil }, true)
+	if err != nil || got.StopReason != "length" || got.Text != "Saved visible prefix." ||
+		got.ReasoningSummary != "Saved partial summary." || got.Reasoning != "" || !got.Usage.Known {
+		t.Fatalf("incomplete stream response = %#v, %v", got, err)
+	}
+}
+
 func TestCompleteLeavesReportedModelEmptyWhenProviderOmitsIt(t *testing.T) {
 	client := newTestClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusOK, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Done"}]}]}`), nil

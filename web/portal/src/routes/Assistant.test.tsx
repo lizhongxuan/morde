@@ -200,7 +200,7 @@ function taskWithStepEvidence(value: Task): Task {
 }
 
 function taskToolStep(id: string, sequence: number, overrides: Partial<Task['steps'][number]> = {}): Task['steps'][number] {
-  return { id, sequence, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+  return { summary_truncated: false, id, sequence, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
     title: 'Run cloud dsh MCP tool: morde_web_search',
     summary: 'The cloud dsh MCP tool completed and its result was saved.', created_at: timestamp,
     agent_id: 'main-agent', task_revision: 1, ...overrides };
@@ -1015,9 +1015,9 @@ describe('Assistant durable tasks', () => {
   it('shows current model and tool activity for agents that have no recorded work items yet', async () => {
     const mainAgentID = 'dsh-main-session-private';
     const currentTask: Task = { ...task, status: 'running', result: null, finished_at: null, steps: [], agents: [
-      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'running', observed_at: timestamp,
+      { display_name: 'MAIN', id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'running', observed_at: timestamp,
         activity_phase: 'model', activity_state: 'started' },
-      { id: 'dsh-subagent-session-private', parent_id: mainAgentID, step_id: null, task_revision: 1, role: 'subagent', status: 'running', observed_at: timestamp,
+      { display_name: 'SUBAGENT 01', id: 'dsh-subagent-session-private', parent_id: mainAgentID, step_id: null, task_revision: 1, role: 'subagent', status: 'running', observed_at: timestamp,
         activity_phase: 'tool', activity_state: 'waiting' },
     ] };
     mockCommon({ conversations: [conversation], messages: [message] });
@@ -1111,7 +1111,7 @@ describe('Assistant durable tasks', () => {
       title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件',
       disclosures: unknownApprovalDisclosures, expires_at: null };
     const currentTask: Task = { ...task, status: 'waiting_user', result: null, finished_at: null, waiting_reason: 'approval',
-      pending_request: approval, steps: [], agents: [{ id: 'dsh-main-session-private', parent_id: null, step_id: null,
+      pending_request: approval, steps: [], agents: [{ display_name: 'MAIN', id: 'dsh-main-session-private', parent_id: null, step_id: null,
         task_revision: 1, role: 'main', status: 'running', observed_at: timestamp, activity_phase: 'tool', activity_state: 'waiting' }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
@@ -1131,9 +1131,9 @@ describe('Assistant durable tasks', () => {
 
   it('keeps agent activity unassigned when the agent tree is invalid', async () => {
     const currentTask: Task = { ...task, status: 'running', result: null, finished_at: null,
-      steps: [{ id: 's1111111', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
+      steps: [{ summary_truncated: false, id: 's1111111', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
         title: '运行工具', summary: '', created_at: timestamp, agent_id: 'unknown-agent' }],
-      agents: [{ id: 'dsh-subagent-session-private', parent_id: 'missing-parent', step_id: null, task_revision: 1,
+      agents: [{ display_name: 'SUBAGENT 01', id: 'dsh-subagent-session-private', parent_id: 'missing-parent', step_id: null, task_revision: 1,
         role: 'subagent', status: 'running', observed_at: timestamp, activity_phase: 'tool', activity_state: 'waiting' }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
@@ -4490,17 +4490,17 @@ describe('Assistant durable tasks', () => {
   it('shows a readable progress label for a built-in search step', async () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     const runningTask = { ...task, status: 'running' as const, result: null, finished_at: null, current_step: 's1234567', steps: [
-      { id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'succeeded' as const,
+      { summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'succeeded' as const,
         title: 'Run cloud dsh MCP tool: morde_web_search', summary: '正在从公开新闻来源检索候选文章。', created_at: timestamp },
-      { id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
+      { summary_truncated: false, id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
         title: 'Run cloud dsh MCP tool: morde_web_read', summary: '', created_at: timestamp },
-      { id: 's3456789', sequence: 3, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
+      { summary_truncated: false, id: 's3456789', sequence: 3, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
         title: 'Run cloud dsh MCP tool: lookup', summary: '', created_at: timestamp },
-      { id: 's4567890', sequence: 4, attempt: 1, retryable: false, kind: 'tool' as const, status: 'succeeded' as const,
+      { summary_truncated: false, id: 's4567890', sequence: 4, attempt: 1, retryable: false, kind: 'tool' as const, status: 'succeeded' as const,
         title: 'Run Hostless Workspace tool: morde_workspace_read', summary: '', created_at: timestamp },
-      { id: 's5678901', sequence: 5, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
+      { summary_truncated: false, id: 's5678901', sequence: 5, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
         title: 'Run cloud dsh tool: internal_tool_name', summary: '', created_at: timestamp },
-      { id: 's6789012', sequence: 6, attempt: 1, retryable: false, kind: 'progress' as const, status: 'succeeded' as const,
+      { summary_truncated: false, id: 's6789012', sequence: 6, attempt: 1, retryable: false, kind: 'progress' as const, status: 'succeeded' as const,
         title: '开始处理', summary: '正在处理你的请求。', created_at: timestamp },
     ] };
     vi.spyOn(portalApi, 'task').mockResolvedValue(runningTask);
@@ -4521,7 +4521,7 @@ describe('Assistant durable tasks', () => {
       taskToolStep('s0000015', 15, { agent_id: mainAgentID, status: 'unknown' }),
     ];
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 15,
-      steps: [...groupedSteps, ...exceptionalSteps], agents: [{ id: mainAgentID, parent_id: null, step_id: null,
+      steps: [...groupedSteps, ...exceptionalSteps], agents: [{ display_name: 'MAIN', id: mainAgentID, parent_id: null, step_id: null,
         task_revision: 1, role: 'main', status: 'running', observed_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(runningTask);
@@ -4574,8 +4574,8 @@ describe('Assistant durable tasks', () => {
         taskToolStep('s0000009', 9, { agent_id: subagentID, task_revision: 2 }),
         taskToolStep('s000000a', 10, { agent_id: subagentID, task_revision: 2 })],
       agents: [
-        { id: mainAgentID, parent_id: null, step_id: null, task_revision: 2, role: 'main', status: 'idle', observed_at: timestamp },
-        { id: subagentID, parent_id: mainAgentID, step_id: null, task_revision: 2, role: 'subagent', status: 'idle', observed_at: timestamp },
+        { display_name: 'MAIN', id: mainAgentID, parent_id: null, step_id: null, task_revision: 2, role: 'main', status: 'idle', observed_at: timestamp },
+        { display_name: 'SUBAGENT 01', id: subagentID, parent_id: mainAgentID, step_id: null, task_revision: 2, role: 'subagent', status: 'idle', observed_at: timestamp },
       ] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithAgentBoundaries);
@@ -4610,7 +4610,7 @@ describe('Assistant durable tasks', () => {
     const mainAgentID = 'main-agent';
     const initial: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 2,
       steps: [taskToolStep('s0000001', 1, { agent_id: mainAgentID }), taskToolStep('s0000002', 2, { agent_id: mainAgentID })],
-      agents: [{ id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'running', observed_at: timestamp }] };
+      agents: [{ display_name: 'MAIN', id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'running', observed_at: timestamp }] };
     const updated: Task = { ...initial, event_sequence: 3,
       steps: [...initial.steps, taskToolStep('s0000003', 3, { agent_id: mainAgentID })] };
     mockCommon({ conversations: [conversation], messages: [message] });
@@ -4649,13 +4649,13 @@ describe('Assistant durable tasks', () => {
   it('summarizes real search, file, and command work without generic tool noise', async () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     const readableTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 4, steps: [
-      { id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      { summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh MCP tool: morde_web_search',
         summary: 'The cloud dsh MCP tool completed and its result was saved.', created_at: timestamp },
-      { id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      { summary_truncated: false, id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run Hostless Workspace tool: file_read',
         summary: 'The Hostless Workspace tool completed and its result was checked.', created_at: timestamp },
-      { id: 's3456789', sequence: 3, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      { summary_truncated: false, id: 's3456789', sequence: 3, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec',
         summary: 'The cloud dsh tool completed and its result was saved.', created_at: timestamp },
     ] };
@@ -4677,7 +4677,7 @@ describe('Assistant durable tasks', () => {
     const query = '配置文件中的 API base URL';
     const result = 'config/settings.json: API base URL = https://api.example.test';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 4, steps: [
-      { id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      { summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run Hostless Workspace tool: morde_workspace_search',
         summary: 'The Hostless Workspace tool completed and its result was checked.', created_at: timestamp },
     ] };
@@ -4701,7 +4701,7 @@ describe('Assistant durable tasks', () => {
   it('labels a cancelled work item in its list and detail', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'cancelled' as Task['steps'][number]['status'],
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'cancelled' as Task['steps'][number]['status'],
         title: 'Run cloud dsh tool: shell_exec', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4722,7 +4722,7 @@ describe('Assistant durable tasks', () => {
     const stepID = 's1234567';
     const alias = 'morde_mcp_k1234567_abcdef123456';
     const runningTask = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const,
         title: 'Run cloud dsh MCP tool: lookup', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4743,7 +4743,7 @@ describe('Assistant durable tasks', () => {
   it('shows authorized shell evidence and only reports known truncation counts', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4775,7 +4775,7 @@ describe('Assistant durable tasks', () => {
   it('does not infer the truncation source from legacy shell details', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4796,7 +4796,7 @@ describe('Assistant durable tasks', () => {
   it('shows disclosed parameters for non-shell tools without inventing shell fields', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh MCP tool: morde_web_search', summary: '搜索完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4820,7 +4820,7 @@ describe('Assistant durable tasks', () => {
     const preview = '本地合成网页结果：页面标题与摘要。https://example.test/article';
     const sha256 = 'a'.repeat(64);
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_web_search', summary: '搜索完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -4844,7 +4844,7 @@ describe('Assistant durable tasks', () => {
   it('shows an HTTPS web request address without claiming that it is a verified source', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_web_read', summary: '网页读取完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -4874,7 +4874,7 @@ describe('Assistant durable tasks', () => {
   it('does not show an empty source list', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_web_read', summary: '网页读取完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -4891,7 +4891,7 @@ describe('Assistant durable tasks', () => {
   it('fails closed for an unknown source type', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_web_read', summary: '网页读取完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -4912,7 +4912,7 @@ describe('Assistant durable tasks', () => {
   it('shows an authorized workspace path, match line, and recorded revision without claiming citation verification', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_workspace_search', summary: '文件搜索完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -4937,7 +4937,7 @@ describe('Assistant durable tasks', () => {
   it('fails closed for unsafe workspace paths and omits invalid line and revision values', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: morde_workspace_search', summary: '文件搜索完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -4981,7 +4981,7 @@ describe('Assistant durable tasks', () => {
       current_revision: revision,
       desired_revision: revision,
       event_sequence: 8,
-      steps: [{ id: stepID, sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run Hostless Workspace tool: morde_workspace_search', summary: '文件搜索完成', created_at: timestamp }],
       validation_detail: {
         task_revision: revision,
@@ -5022,7 +5022,7 @@ describe('Assistant durable tasks', () => {
   it('does not show web result evidence for an unconfirmed step', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'unknown',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'unknown',
         title: 'Run cloud dsh tool: morde_web_search', summary: '结果尚未确认', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -5042,7 +5042,7 @@ describe('Assistant durable tasks', () => {
   it('shows unavailable shell evidence without inventing execution results', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
         title: 'Run cloud dsh tool: shell_exec', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -5062,7 +5062,7 @@ describe('Assistant durable tasks', () => {
   it('previews authorized output and expands the full bounded record without another request', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
@@ -5092,7 +5092,7 @@ describe('Assistant durable tasks', () => {
     const fullOutput = `${'a'.repeat(16_383)}界${'b'.repeat(70_000)}\nSYNTHETIC_TAIL_MARKER`;
     const pages = taskStepOutputPages(fullOutput);
     const runningTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5134,7 +5134,7 @@ describe('Assistant durable tasks', () => {
   ] as const)('keeps the legacy summary and labels a %s full-output status', async (state, statusText) => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5163,7 +5163,7 @@ describe('Assistant durable tasks', () => {
   ] as const)('rechecks Task detail authorization after an output 404 (%s)', async (_caseName, remainsAvailable) => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5199,7 +5199,7 @@ describe('Assistant durable tasks', () => {
     const fullOutput = `PAGE_PRIVATE_MARKER${'a'.repeat(70_000)}SYNTHETIC_TAIL_MARKER`;
     const pages = taskStepOutputPages(fullOutput);
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5239,7 +5239,7 @@ describe('Assistant durable tasks', () => {
     const fullOutput = `PAGE_PRIVATE_MARKER${'a'.repeat(70_000)}SYNTHETIC_TAIL_MARKER`;
     const pages = taskStepOutputPages(fullOutput);
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5278,7 +5278,7 @@ describe('Assistant durable tasks', () => {
     const fullOutput = `${'safe output '.repeat(6_000)}SYNTHETIC_TAIL_MARKER`;
     const pages = taskStepOutputPages(fullOutput);
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5321,7 +5321,7 @@ describe('Assistant durable tasks', () => {
     const fullOutput = `ACCOUNT_PRIVATE_MARKER${'a'.repeat(70_000)}SYNTHETIC_TAIL_MARKER`;
     const pages = taskStepOutputPages(fullOutput);
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '命令完成', created_at: timestamp }] };
     const detail = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
@@ -5369,9 +5369,9 @@ describe('Assistant durable tasks', () => {
     const cancelledStepID = 's2345678';
     const taskWithUnconfirmedSteps: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
       steps: [
-        { id: unknownStepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'unknown',
+        { summary_truncated: false, id: unknownStepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'unknown',
           title: '未知状态输出', summary: '', created_at: timestamp },
-        { id: cancelledStepID, sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'cancelled',
+        { summary_truncated: false, id: cancelledStepID, sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'cancelled',
           title: '已取消输出', summary: '', created_at: timestamp },
       ] };
     mockCommon({ conversations: [conversation], messages: [message] });
@@ -5401,7 +5401,7 @@ describe('Assistant durable tasks', () => {
   it('caps expanded output at 64 KiB per stream', async () => {
     const stepID = 's1234567';
     const completedTask: Task = { ...task, status: 'completed', result: null, finished_at: timestamp, event_sequence: 4,
-      steps: [{ id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: shell_exec', summary: '完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
@@ -5427,6 +5427,7 @@ describe('Assistant durable tasks', () => {
   it('keeps failed work-item details visible without a mechanical step retry', async () => {
     const stepID = 's1234567';
     const failedStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null, retryable: true,
       failure_reason: 'connector_rate_limited', retry_after_at: new Date(Date.now() - 60_000).toISOString(),
       kind: 'tool', status: 'failed', title: 'Run cloud dsh MCP tool: lookup',
@@ -5456,6 +5457,7 @@ describe('Assistant durable tasks', () => {
   it('does not expose a connector retry before its Retry-After window', async () => {
     const stepID = 's1234567';
     const delayed: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null, retryable: false,
       failure_reason: 'connector_rate_limited', retry_after_at: new Date(Date.now() + 60_000).toISOString(),
       kind: 'tool', status: 'failed', title: 'Run cloud dsh MCP tool: lookup', summary: 'Rate limited',
@@ -5482,6 +5484,7 @@ describe('Assistant durable tasks', () => {
   it('keeps unknown-side-effect steps non-retryable', async () => {
     const stepID = 's1234567';
     const unknownStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null, retryable: false,
       failure_reason: 'side_effect_unknown', kind: 'tool', status: 'failed', title: 'Review connector result',
       summary: 'The connector operation result could not be confirmed.', created_at: timestamp,
@@ -5517,6 +5520,7 @@ describe('Assistant durable tasks', () => {
   ])('does not offer a retry when %s contradicts the persisted safety evidence', async (_case, stepChanges, taskChanges) => {
     const stepID = 's1234567';
     const failedStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retryable: true, failure_reason: 'connector_rate_limited',
       retry_after_at: new Date(Date.now() - 60_000).toISOString(), kind: 'tool', status: 'failed',
       title: 'Run cloud dsh MCP tool: lookup', summary: 'Rate limited', created_at: timestamp,
@@ -5543,6 +5547,7 @@ describe('Assistant durable tasks', () => {
   ] as const)('shows the recorded %s failure in Task Dynamics without a retry control', async (failureReason, explanation) => {
     const stepID = 's1234567';
     const failedStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null,
       retryable: failureReason === 'not_dispatched', failure_reason: failureReason,
       kind: 'tool', status: 'failed', title: 'Run cloud dsh MCP tool: lookup',
@@ -5568,6 +5573,7 @@ describe('Assistant durable tasks', () => {
   it('shows a confirmed tool failure in Task Dynamics without a retry control', async () => {
     const stepID = 's1234567';
     const failedStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null, retryable: false,
       failure_reason: 'tool_failed_after_dispatch', kind: 'tool', status: 'failed',
       title: 'Run cloud dsh MCP tool: lookup', summary: 'The tool call failed after dispatch.', created_at: timestamp,
@@ -5594,6 +5600,7 @@ describe('Assistant durable tasks', () => {
   it('shows a recorded failure reason even when the step summary is a generic task failure', async () => {
     const stepID = 's1234567';
     const failedStep: Task['steps'][number] = {
+      summary_truncated: false,
       id: stepID, sequence: 1, attempt: 1, retry_of_step_id: null, retryable: false,
       failure_reason: 'tool_execution_failed', kind: 'tool', status: 'failed',
       title: 'Run cloud dsh MCP tool: lookup', summary: 'The task failed while processing the request.', created_at: timestamp,
@@ -5746,7 +5753,7 @@ describe('Assistant durable tasks', () => {
   });
 
   it('summarizes internal model errors in non-tool work item details', async () => {
-    const failedStep = { id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'progress' as const,
+    const failedStep = { summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'progress' as const,
       status: 'failed' as const, title: 'Review cloud task recovery',
       summary: 'The model request could not be verified (category: upstream_error); retry after checking the model configuration.',
       created_at: timestamp };
@@ -5765,7 +5772,7 @@ describe('Assistant durable tasks', () => {
 
   it('clears an open step detail when resource access is revoked', async () => {
     const running: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running', title: '读取受保护文件', summary: '', created_at: timestamp }] };
+      steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running', title: '读取受保护文件', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.mocked(portalApi.task).mockResolvedValue(taskWithStepEvidence(running));
     vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValueOnce({ task_id: task.id, step_id: 's1234567', event_sequence: 3,
@@ -5785,7 +5792,7 @@ describe('Assistant durable tasks', () => {
 
   it('discards cached content when a detail becomes restricted even if its task cursor is older', async () => {
     const running: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 5,
-      steps: [{ id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded', title: '读取授权内容', summary: '', created_at: timestamp }] };
+      steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded', title: '读取授权内容', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.mocked(portalApi.task).mockResolvedValue(taskWithStepEvidence(running));
     const available = { task_id: task.id, step_id: 's1234567', event_sequence: 5,
@@ -5816,7 +5823,7 @@ describe('Assistant durable tasks', () => {
 
   it('does not show step detail from a snapshot older than the selected task', async () => {
     const running: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
-      steps: [{ id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running', title: '读取最新内容', summary: '', created_at: timestamp }] };
+      steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running', title: '读取最新内容', summary: '', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.mocked(portalApi.task).mockResolvedValue(taskWithStepEvidence(running));
     vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValueOnce({ task_id: task.id, step_id: 's1234567', event_sequence: 2,
@@ -5947,7 +5954,7 @@ describe('Assistant durable tasks', () => {
     const firstTask: Task = {
       ...task, status: 'waiting_user', objective: '第一项任务：审批写入', current_step: 's1234567', event_sequence: 5,
       result: null, finished_at: null, waiting_reason: 'approval', current_revision: 1, desired_revision: 1,
-      steps: [{ id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'waiting_user',
+      steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'waiting_user',
         title: 'Run cloud dsh MCP tool: morde_workspace_write', summary: '', created_at: timestamp }],
       pending_request: approval,
       assistant_message: { ...firstOutput, task_id: task.id, status: 'completed', task_revision: 1 },
@@ -5956,7 +5963,7 @@ describe('Assistant durable tasks', () => {
       ...task, id: secondMessage.task_id, status: 'running', objective: secondMessage.content,
       current_step: 's2345678', event_sequence: 7, result: null, finished_at: null, waiting_reason: null,
       current_revision: 1, desired_revision: 1,
-      steps: [{ id: 's2345678', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
+      steps: [{ summary_truncated: false, id: 's2345678', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'running',
         title: 'Run cloud dsh MCP tool: morde_web_read', summary: '', created_at: timestamp }],
       assistant_message: { ...secondOutput, status: 'streaming', task_revision: 1 },
     };
@@ -6069,9 +6076,11 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [source, pending] });
     const interrupted = { ...task, status: 'waiting_user' as const, result: null, finished_at: null,
       waiting_reason: 'dsh_recovery_unresolved', current_step: 's2345678', steps: [{
+        summary_truncated: false,
         id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'succeeded' as const,
         title: '检索当前消息', summary: '已校验并检索原文全部 32 页，返回 3 个相关片段。', created_at: timestamp,
       }, {
+        summary_truncated: false,
         id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'verification' as const, status: 'unknown' as const,
         title: 'Review cloud task recovery',
         summary: 'The model request could not be verified (category: unauthorized_tool); retry after checking the model connection. failure_stage: model_response_validation. diagnostic_reason: tool_not_in_task_allowlist. tool_name: morde_mcp_unsafe. tool_dispatched: false.',
@@ -6713,6 +6722,7 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue({ ...task, status: 'waiting_user', result: null, finished_at: null,
       waiting_reason: 'model_context_limit', current_step: 's1234567', steps: [{
+        summary_truncated: false,
         id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'verification', status: 'unknown', title: '消息超过模型输入上限',
         summary: '消息及上下文超过当前模型输入上限，原文已保留；请缩短后重新发送。', created_at: timestamp,
       }] });
@@ -6747,6 +6757,7 @@ describe('Assistant durable tasks', () => {
   it('resyncs task events after a sequence gap without displaying internal event history', async () => {
     mockCommon({ conversations: [conversation], messages: [message, reply] });
     const runningTask = { ...task, status: 'running' as const, result: null, finished_at: null, current_step: 's1234567', steps: [{
+      summary_truncated: false,
       id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool' as const, status: 'running' as const, title: '正在整理资料', summary: '', created_at: timestamp,
     }] };
     const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(runningTask).mockResolvedValue({ ...runningTask, event_sequence: 3 });
@@ -6854,7 +6865,7 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue({ ...task, status: 'waiting_user', result: null,
       waiting_reason: 'approval_required', pending_request: null, finished_at: null,
-      current_revision: 4, desired_revision: 4, steps: [{ id: 's1234567', sequence: 1, attempt: 1,
+      current_revision: 4, desired_revision: 4, steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1,
         retryable: false, failure_reason: 'not_dispatched', kind: 'tool', status: 'failed',
         title: '本地测试步骤', summary: '', created_at: timestamp }] });
     renderPage();
@@ -7331,7 +7342,7 @@ describe('Assistant durable tasks', () => {
     const clarification = { id: 'k7654321', version: 2, call_id: 'call-clarify', question: '请先在云端浏览器登录，然后告诉我继续。' };
     vi.spyOn(portalApi, 'task').mockResolvedValue({
       ...task, status: 'waiting_user', result: null, waiting_reason: 'clarification_required', clarification_request: clarification,
-      host_id: targetHost.id, steps: [{ id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      host_id: targetHost.id, steps: [{ summary_truncated: false, id: 's1234567', sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run cloud dsh tool: browser_prepare_user_handoff', summary: '', created_at: timestamp }], finished_at: null,
     });
     renderPage();

@@ -6,7 +6,9 @@
 
 现有代码已具备 `X-Request-Id`、结构化日志、进程内 Prometheus 指标库，以及由任务、模型、操作、审批等账本构建的[只读 Workflow Trace](../../server/internal/api/admin_workflow_trace.go)。目前没有独立 Prometheus 服务，也没有贯穿客户端、异步任务和 DSH 的分布式追踪。现有 Workflow Trace 的 `trace_id` 是任务流程快照 ID，**不是**本方案的 W3C 分布式 `trace_id`；管理页面需分别标识，通过业务 ID 关联，保留现有接口语义。
 
-DSH 会话事件包含每轮 Agent 消息、模型思考块、工具请求及结果，当前 Worker 也能传递 `reasoning`；这些能力尚未组成管理员可检索的完整视图。[Z.AI 适配](../../server/internal/model/zai.go)能解析 `reasoning_content`；当前 [Responses 适配](../../server/internal/model/responses.go)尚未解析返回的思考摘要，需补齐并按实际模型验收。
+DSH 会话 checkpoint 可提供已持久化的 Agent 消息、模型内容和工具事件；当前仍未组成管理员可检索的完整视图。[Z.AI 适配](../../server/internal/model/zai.go)将 `reasoning_content` 保存在 `Reasoning`；[Responses 适配](../../server/internal/model/responses.go)只对首方 GPT-6 Luna 请求 `reasoning.summary=auto`，并将支持的 `summary_text` 单独解析为 `ReasoningSummary`。Worker 将此摘要以独立标记写入 checkpoint，任务详情投影再归类为 `reasoning_summary`，与模型 `reasoning` 和 Agent 发言分开；这不代表所有模型都会提供摘要，也不代表管理员检索视图已实现。
+
+普通用户任务详情使用独立的受限投影，不直接开放管理员 checkpoint 读取接口。服务端 app/API 已按 Task 权限读取计划事件和 Agent checkpoint，并对记录内容分页；活动游标最多 8,192 字节，详情每页最多 32 KiB，水位 `-1` 表示该来源尚无已提交事件。投影不直接暴露 checkpoint 中原始工具调用 / 返回 block，工具执行详情仍由 Task 工作项和操作账本提供。iOS 本地合成任务模拟器用例通过；PC UI 尚未验收，双端共用真实任务的端到端闭环尚未验证。该用户侧投影不等同于本方案规划的管理员 OTel / Workflow Trace 入口。
 
 ## 2. 总体方案
 

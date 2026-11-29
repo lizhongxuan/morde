@@ -541,6 +541,8 @@ func ValidDSHModelResponse(response ModelResponse) bool {
 	if !ValidProviderReportedModel(response.ProviderReportedModel) || !response.Usage.Known || response.Usage.InputTokens < 0 || response.Usage.OutputTokens < 0 ||
 		response.Usage.InputTokens > maxDSHModelResponseTokenCount || response.Usage.OutputTokens > maxDSHModelResponseTokenCount ||
 		!utf8.ValidString(response.Reasoning) || len(response.Reasoning) > MaxDSHModelResponseTextBytes ||
+		!utf8.ValidString(response.ReasoningSummary) || len(response.ReasoningSummary) > MaxDSHModelResponseTextBytes ||
+		strings.ContainsRune(response.ReasoningSummary, '\x00') ||
 		!utf8.ValidString(response.Text) || len(response.Text) > MaxDSHModelResponseTextBytes ||
 		len(response.ToolCalls) > MaxDSHModelResponseToolCalls {
 		return false

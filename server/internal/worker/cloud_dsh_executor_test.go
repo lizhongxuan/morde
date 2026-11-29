@@ -851,6 +851,9 @@ func (s *cloudDSHTestChildSessions) Settle(_ context.Context, command app.AgentC
 	s.child.CheckpointThrough = command.CheckpointThrough
 	s.child.CheckpointDigest = append([]byte(nil), command.CheckpointDigest...)
 	s.child.Step.Status, s.child.Step.Summary = command.Status, command.Summary
+	s.child.Step.SummaryTruncated = command.SummaryTruncated
+	s.child.ResultBytes = command.ResultBytes
+	s.child.ResultSHA256 = append([]byte(nil), command.ResultSHA256...)
 	return s.child, false, nil
 }
 
@@ -1854,6 +1857,58 @@ func TestWriteCloudDSHModelChunksLongUTF8ContentIntoBoundedFrames(t *testing.T) 
 	}
 	if lastChunkType != "finish" {
 		t.Fatalf("last model chunk = %q, want finish after usage", lastChunkType)
+	}
+}
+
+func TestWriteCloudDSHModelKeepsReasoningSummaryDistinctFromReasoning(t *testing.T) {
+	identity := cloudDSHIdentity{TaskID: "q1234567", OwnerID: "u1234567", AgentID: "agent_1", SessionID: "session_1", Generation: 2, AuthorizationVersion: 1}
+	const rawReasoning = "provider reasoning text"
+	const summary = "The model summarized the reasoning."
+	var output cloudDSHBufferCloser
+	if err := writeCloudDSHModel(context.Background(), &output, "model_123", identity, app.ModelResponse{
+		Reasoning: rawReasoning, ReasoningSummary: summary, Text: "Visible answer.",
+		Usage: app.ModelUsage{Known: true, InputTokens: 3, OutputTokens: 4}, StopReason: "stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(output.Bytes()))
+	var currentType string
+	var current strings.Builder
+	var reasoningBlocks []string
+	var visibleText strings.Builder
+	for scanner.Scan() {
+		var frame struct {
+			Type  string         `json:"type"`
+			Chunk map[string]any `json:"chunk"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Type != "model_chunk" {
+			continue
+		}
+		switch frame.Chunk["type"] {
+		case "block-start":
+			currentType, _ = frame.Chunk["blockType"].(string)
+			current.Reset()
+		case "reasoning-delta", "text-delta":
+			text, _ := frame.Chunk["text"].(string)
+			current.WriteString(text)
+		case "block-end":
+			if currentType == "reasoning" {
+				reasoningBlocks = append(reasoningBlocks, current.String())
+			} else if currentType == "text" {
+				visibleText.WriteString(current.String())
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reasoningBlocks) != 2 || reasoningBlocks[0] != rawReasoning ||
+		reasoningBlocks[1] != app.TaskAgentActivityReasoningSummaryMarker+summary || visibleText.String() != "Visible answer." {
+		t.Fatalf("DSH reasoning blocks=%q visible=%q", reasoningBlocks, visibleText.String())
 	}
 }
 
@@ -2912,6 +2967,7 @@ func TestCloudDSHChildSuccessRequiresReconciledHistory(t *testing.T) {
 	history := newCloudDSHCheckpointHistory("child_session")
 	history.nextSeq = 8
 	history.result, history.resultTurn, history.completedTurn, history.lastTurnCompleted = "Finished", 1, 1, true
+	history.assistantOutputs = []cloudDSHAssistantOutput{{sequence: 7, text: "Finished"}}
 	call := &cloudDSHToolCall{callSeen: true, resultSeen: true, historical: true}
 	history.calls["call_1"] = call
 	if validCloudDSHChildSuccess(history, 7, "Finished", false) {
@@ -3731,6 +3787,9 @@ func TestCloudDSHBackgroundOutputContinuationRequiresMatchingTerminalStatusAndCu
 				SpawnKey: spawnKey, Background: true, CancelRequested: test.cancel, AllowedTools: []string{"file_read"},
 				CheckpointThrough: 7, CheckpointDigest: bytes.Repeat([]byte{3}, sha256.Size),
 				Step: task.Step{ID: "step_" + test.name, TaskID: "q1234567", Sequence: 1, Kind: "subagent", Status: test.stepStatus}}
+			child.ResultBytes = int64(len("terminal output"))
+			resultDigest := sha256.Sum256([]byte("terminal output"))
+			child.ResultSHA256 = resultDigest[:]
 			continuations, waiting, err := cloudDSHBackgroundOutputContinuations(history, []app.AgentChildSession{child},
 				child.TaskID, history.sessionID, []app.AgentToolDefinition{definition})
 			if err != nil || waiting || len(continuations) != 1 || continuations[0].JobID != jobID ||
@@ -3766,7 +3825,7 @@ func TestCloudDSHBackgroundOutputContinuationRequiresContiguousOutput(t *testing
 	child := app.AgentChildSession{TaskID: "q1234567", SessionID: jobID, ParentSessionID: history.sessionID,
 		SpawnKey: "spawn_contiguous", Background: true, AllowedTools: []string{"file_read"},
 		CheckpointThrough: 7, CheckpointDigest: bytes.Repeat([]byte{3}, sha256.Size),
-		Step: task.Step{ID: "step_contiguous", TaskID: "q1234567", Sequence: 1, Kind: "subagent", Status: task.StepSucceeded}}
+		Step: task.Step{ID: "step_contiguous", TaskID: "q1234567", Sequence: 1, Kind: "subagent", Status: task.StepFailed}}
 	addOutput := func(id string, after, next int64, status string) {
 		history.calls[id] = &cloudDSHToolCall{name: cloudDSHJobOutputToolName,
 			arguments: []byte(fmt.Sprintf(`{"after_seq":%d,"job_id":"%s"}`, after, jobID)), callSeen: true, resultSeen: true,
@@ -3782,13 +3841,15 @@ func TestCloudDSHBackgroundOutputContinuationRequiresContiguousOutput(t *testing
 		}
 	}
 
-	addOutput("tail_only", 7, 7, "succeeded")
+	addOutput("tail_only", 6, 7, "failed")
 	check(-1, true)
 	addOutput("first_page", -1, 2, "running")
-	addOutput("last_page", 4, 7, "succeeded")
+	addOutput("last_page", 4, 7, "failed")
 	check(2, true)
 	addOutput("middle_page", 2, 4, "running")
 	check(7, false)
+	addOutput("last_page", 4, 7, "succeeded")
+	check(7, true)
 }
 
 func latestAgentCheckpoint(commands []app.AgentCheckpointCommand, sessionID string) app.AgentCheckpointCommand {

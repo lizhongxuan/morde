@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 
@@ -61,6 +62,15 @@ func TestStep5IndependentAgentChildSpawnsPersistDistinctSessionsStepsAndEvents(t
 	if children[0].SessionID == children[1].SessionID || children[0].Step.ID == children[1].Step.ID ||
 		children[0].Step.Sequence == children[1].Step.Sequence {
 		t.Fatalf("independent children shared a session or step identity: first=%+v second=%+v", children[0], children[1])
+	}
+	sort.Slice(children, func(i, j int) bool { return children[i].Step.Sequence < children[j].Step.Sequence })
+	for index, child := range children {
+		wantName := fmt.Sprintf("SUBAGENT %02d", index+1)
+		stored, err := service.Get(ctx, fixture.fence, fixture.fence.AgentSessionID, child.SessionID)
+		if child.DisplayName != wantName || err != nil || stored.DisplayName != wantName {
+			t.Fatalf("child display name changed across persistence: child=%+v stored=%+v err=%v; want %q",
+				child, stored, err, wantName)
+		}
 	}
 	firstEventSequence := assertStep5AgentChildPersisted(t, fixture.route.store, fixture.task.ID,
 		fixture.fence.AgentSessionID, children[0])
@@ -121,10 +131,14 @@ func TestStep5ConcurrentIdenticalAgentChildSpawnCreatesOneChild(t *testing.T) {
 			created++
 		}
 	}
-	if first.SessionID == "" || created != 1 || replayedCount != 1 {
+	if first.SessionID == "" || first.DisplayName != "SUBAGENT 01" || created != 1 || replayedCount != 1 {
 		t.Fatalf("identical concurrent spawn created=%d replayed=%d child=%+v; want one create and one replay", created, replayedCount, first)
 	}
 	assertStep5AgentChildPersisted(t, fixture.route.store, fixture.task.ID, fixture.fence.AgentSessionID, first)
+	replayed, replayedAgain, err := service.Create(ctx, command)
+	if err != nil || !replayedAgain || replayed.DisplayName != first.DisplayName {
+		t.Fatalf("replayed child display name changed: child=%+v replayed=%t err=%v", replayed, replayedAgain, err)
+	}
 	var childCount, stepCount, eventCount int
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_agent_sessions
 WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3 AND spawn_key=$4`,
@@ -139,6 +153,54 @@ WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3 AND spawn_key=$4`,
 WHERE task_id=$1 AND event_type='task.step' AND payload->>'phase'='subagent_started' AND payload->>'session_id'=$2`,
 		fixture.task.ID, first.SessionID).Scan(&eventCount); err != nil || eventCount != 1 {
 		t.Fatalf("identical spawn started events=%d err=%v; want 1", eventCount, err)
+	}
+}
+
+func TestPostgresAgentSessionDisplayNameMigrationBackfillsExistingChildren(t *testing.T) {
+	ctx := context.Background()
+	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "display-name-backfill", false)
+	service, err := app.NewAgentChildSessionService(fixture.route.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := rootAgentCheckpointBaselineForTest(t, fixture.route.store, fixture.task.ID, fixture.task.OwnerID, fixture.fence.AgentSessionID)
+	commands := []app.AgentChildSessionCommand{
+		{Fence: fixture.fence, ParentSessionID: fixture.fence.AgentSessionID, SpawnKey: "display_name_first",
+			RootCheckpointThroughSequence: baseline, Arguments: []byte(`{"objective":"first"}`), Title: "First", AllowedTools: []string{"workspace_read"}},
+		{Fence: fixture.fence, ParentSessionID: fixture.fence.AgentSessionID, SpawnKey: "display_name_second",
+			RootCheckpointThroughSequence: baseline, Arguments: []byte(`{"objective":"second"}`), Title: "Second", AllowedTools: []string{"workspace_read"}},
+	}
+	children := make([]app.AgentChildSession, 0, len(commands))
+	for _, command := range commands {
+		child, replayed, err := service.Create(ctx, command)
+		if err != nil || replayed {
+			t.Fatalf("create child before legacy migration: child=%+v replayed=%t err=%v", child, replayed, err)
+		}
+		children = append(children, child)
+	}
+
+	provider, closeProvider, err := newMigrationProvider(fixture.route.store.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeProvider()
+	if _, err := provider.DownTo(ctx, 288); err != nil {
+		t.Fatalf("restore schema before task Agent display names: %v", err)
+	}
+	if _, err := provider.UpTo(ctx, 289); err != nil {
+		t.Fatalf("backfill task Agent display names: %v", err)
+	}
+
+	got, err := service.List(ctx, fixture.fence, fixture.fence.AgentSessionID)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("list migrated children: children=%+v err=%v", got, err)
+	}
+	for index, child := range got {
+		wantName := fmt.Sprintf("SUBAGENT %02d", index+1)
+		if child.SessionID != children[index].SessionID || child.DisplayName != wantName {
+			t.Fatalf("migration did not preserve deterministic child name at index %d: got=%+v want_session=%q want_name=%q",
+				index, child, children[index].SessionID, wantName)
+		}
 	}
 }
 

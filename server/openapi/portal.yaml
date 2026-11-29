@@ -5859,6 +5859,85 @@ paths:
               schema: { $ref: '#/components/schemas/TaskStepDetail' }
         '404': { $ref: '#/components/responses/NotFound' }
         default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/activity:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+      - name: agent_id
+        in: query
+        required: false
+        description: Select one authorized Agent's activity. Use exactly one of agent_id or scope.
+        schema: { type: string, minLength: 1, maxLength: 128 }
+      - name: scope
+        in: query
+        required: false
+        description: Set to unassigned to read records whose Agent attribution is unknown. Use exactly one of agent_id or scope.
+        schema: { type: string, enum: [unassigned] }
+      - name: cursor
+        in: query
+        required: false
+        description: Signed cursor for older history pages; cannot be combined with after_cursor.
+        schema: { type: string, maxLength: 8192 }
+      - name: after_cursor
+        in: query
+        required: false
+        description: Signed cursor for incremental events after a previously returned watermark; cannot be combined with cursor.
+        schema: { type: string, maxLength: 8192 }
+    get:
+      tags: [Tasks]
+      operationId: getTaskActivityPage
+      summary: Read an authorized, paginated Task activity projection
+      description: Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Activity is read-only and never executes tools. Responses are never shared-cacheable.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: Activity records, source watermarks, and history/incremental cursors.
+          headers:
+            Cache-Control: { schema: { type: string, const: 'private, no-store' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskActivityPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/activity/{record_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+      - name: record_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 2048 }
+      - name: cursor
+        in: query
+        required: false
+        description: Signed cursor for the next content page.
+        schema: { type: string, maxLength: 8192 }
+    get:
+      tags: [Tasks]
+      operationId: getTaskActivityContentPage
+      summary: Read one page of a saved Task activity record
+      description: Each page rechecks Task read permissions. Record identifiers and cursors cannot be used to read another Task. Content pages are limited to 32 KiB and are never shared-cacheable.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: One page of saved activity content, or a safe unavailable state.
+          headers:
+            Cache-Control: { schema: { type: string, const: 'private, no-store' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskActivityContentPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
   /api/tasks/{id}/steps/{step_id}/output:
     parameters:
       - name: id
@@ -13319,7 +13398,7 @@ components:
         status: { $ref: '#/components/schemas/TaskStepStatus' }
         title: { type: string }
         summary: { type: string }
-        summary_truncated: { type: boolean, description: The summary is a UTF-8 safe prefix of a longer persisted result. }
+        summary_truncated: { type: boolean, description: The summary uses the OpenClaw 16000 UTF-16 code-unit default limit and includes a truncation marker when the persisted result is longer. }
         failure_reason: { type: [string, 'null'], enum: [not_dispatched, tool_failed_after_dispatch, tool_execution_failed, side_effect_unknown, authorization_changed, resource_changed, connector_rate_limited, null] }
         retryable: { type: boolean, description: True only when persisted evidence confirms this exact failed operation is safe to retry and any connector retry-after window has elapsed. }
         retry_after_at: { type: string, format: date-time, description: Earliest user-triggered retry time derived from a verified connector rate-limit result. }
@@ -13499,6 +13578,56 @@ components:
           maxItems: 30
           description: Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict.
           items: { $ref: '#/components/schemas/TaskStepSourceLocation' }
+    TaskActivityPage:
+      type: object
+      additionalProperties: false
+      required: [task_id, agent_id, scope, items, watermarks, watermark_cursor, next_after_cursor, has_more_after, next_cursor]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        agent_id: { oneOf: [{ type: string, maxLength: 128 }, { type: 'null' }] }
+        scope: { type: string, enum: [agent, unassigned] }
+        items: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/TaskActivityRecord' } }
+        watermarks: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/TaskActivityWatermark' } }
+        watermark_cursor: { type: string, maxLength: 8192 }
+        next_after_cursor: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
+        has_more_after: { type: boolean }
+        next_cursor: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
+    TaskActivityRecord:
+      type: object
+      additionalProperties: false
+      required: [id, agent_id, display_name, task_version, type, title, preview, status, content_state, created_at]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 2048 }
+        agent_id: { oneOf: [{ type: string, maxLength: 128 }, { type: 'null' }] }
+        display_name: { oneOf: [{ type: string, maxLength: 120 }, { type: 'null' }] }
+        task_version: { oneOf: [{ type: integer, format: int64, minimum: 0 }, { type: 'null' }] }
+        type: { type: string, minLength: 1, maxLength: 80 }
+        title: { type: string, maxLength: 500 }
+        preview: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
+        status: { type: string, minLength: 1, maxLength: 80 }
+        content_state: { type: string, minLength: 1, maxLength: 80 }
+        created_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        step_id: { type: string, maxLength: 128 }
+        call_id: { type: string, maxLength: 256 }
+        event_sequence: { type: integer, format: int64, minimum: 0 }
+        event_index: { type: integer, minimum: 0 }
+    TaskActivityWatermark:
+      type: object
+      additionalProperties: false
+      required: [source, sequence]
+      properties:
+        source: { type: string, minLength: 1, maxLength: 80 }
+        sequence: { type: integer, format: int64, minimum: -1, description: -1 means that no event from this source has been committed yet; event sequence 0 is valid. }
+    TaskActivityContentPage:
+      type: object
+      additionalProperties: false
+      required: [id, source, completeness, content, next_cursor]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 2048 }
+        source: { type: string, minLength: 1, maxLength: 80 }
+        completeness: { type: string, minLength: 1, maxLength: 80 }
+        content: { oneOf: [{ type: string, maxLength: 32768 }, { type: 'null' }] }
+        next_cursor: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
     TaskStepOutputCaptureResponse:
       oneOf:
         - $ref: '#/components/schemas/TaskStepOutputCapturePage'

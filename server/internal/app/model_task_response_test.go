@@ -29,14 +29,14 @@ func taskModelResponseFixture(t *testing.T) (*Sealer, ModelCallReservation) {
 
 func TestTaskModelResponseSealOpenAndRejectsChangedFence(t *testing.T) {
 	sealer, reservation := taskModelResponseFixture(t)
-	want := ModelResponse{Reasoning: "private reasoning", ToolCalls: []ModelToolCall{{CallID: "tool-1", Name: "lookup", Arguments: `{"query":"x"}`}},
+	want := ModelResponse{Reasoning: "private reasoning", ReasoningSummary: "Supported summary only", ToolCalls: []ModelToolCall{{CallID: "tool-1", Name: "lookup", Arguments: `{"query":"x"}`}},
 		Usage: ModelUsage{Known: true, InputTokens: 4, OutputTokens: 2}, StopReason: "tool_calls", ProviderReportedModel: "provider-snapshot-3"}
 	record, err := SealTaskModelResponse(sealer, reservation, want)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := OpenTaskModelResponse(sealer, record, reservation)
-	if err != nil || got.Reasoning != want.Reasoning || got.Text != want.Text || got.StopReason != want.StopReason ||
+	if err != nil || got.Reasoning != want.Reasoning || got.ReasoningSummary != want.ReasoningSummary || got.Text != want.Text || got.StopReason != want.StopReason ||
 		got.Usage != want.Usage || got.ProviderReportedModel != want.ProviderReportedModel || len(got.ToolCalls) != 1 || got.ToolCalls[0] != want.ToolCalls[0] {
 		t.Fatalf("response round trip = %#v, err=%v", got, err)
 	}
@@ -66,6 +66,11 @@ func TestTaskModelResponseSealOpenAndRejectsChangedFence(t *testing.T) {
 	if _, err := SealTaskModelResponse(sealer, reservation, oversized); err == nil {
 		t.Fatal("oversized response was sealed")
 	}
+	invalidSummary := ModelResponse{ReasoningSummary: strings.Repeat("x", MaxDSHModelResponseTextBytes+1), Text: "answer", StopReason: "stop",
+		Usage: ModelUsage{Known: true, InputTokens: 1, OutputTokens: 1}}
+	if _, err := SealTaskModelResponse(sealer, reservation, invalidSummary); err == nil {
+		t.Fatal("oversized reasoning summary was sealed")
+	}
 
 	tampered := record
 	tampered.Ciphertext = append([]byte(nil), record.Ciphertext...)
@@ -85,7 +90,7 @@ func TestTaskModelResponseSealOpenAndRejectsChangedFence(t *testing.T) {
 
 func TestTaskModelResponseSealOpenKnownTextTruncationWithoutReasoning(t *testing.T) {
 	sealer, reservation := taskModelResponseFixture(t)
-	response := ModelResponse{Reasoning: "private reasoning", Text: "saved visible prefix",
+	response := ModelResponse{Reasoning: "private reasoning", ReasoningSummary: "Supported partial summary", Text: "saved visible prefix",
 		Usage: ModelUsage{Known: true, InputTokens: 6, OutputTokens: 3}, StopReason: "length", ProviderReportedModel: "provider-snapshot-3"}
 	partial := response
 	partial.Reasoning = ""
@@ -97,7 +102,8 @@ func TestTaskModelResponseSealOpenKnownTextTruncationWithoutReasoning(t *testing
 		t.Fatal(err)
 	}
 	got, err := OpenTaskModelResponse(sealer, record, reservation)
-	if err != nil || got.StopReason != "length" || got.Text != response.Text || got.Reasoning != "" || got.Usage != response.Usage {
+	if err != nil || got.StopReason != "length" || got.Text != response.Text || got.Reasoning != "" ||
+		got.ReasoningSummary != response.ReasoningSummary || got.Usage != response.Usage {
 		t.Fatalf("partial response round trip = %#v, err=%v", got, err)
 	}
 	for name, invalid := range map[string]ModelResponse{
