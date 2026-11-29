@@ -2826,7 +2826,7 @@ func safeAgentRecoveryDiagnostic(value AgentRecoveryDiagnostic) AgentRecoveryDia
 	if value.Stage != AgentRecoveryStageCloudDSHRun {
 		value.Stage = ""
 	}
-	if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime {
+	if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime && value.ReasonCode != AgentRecoveryReasonRuntimeStartFailedBeforeDispatch {
 		value.ReasonCode = ""
 	}
 	return value

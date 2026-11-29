@@ -86,6 +86,7 @@ var errCloudDSHTerminalToolAttempt = errors.New("dsh tool attempt was durably te
 var errCloudDSHModelResultUnavailable = errors.New("dsh model result is unavailable or contains an unauthorized tool")
 
 var errCloudDSHConnectionInterrupted = errors.New("dsh connection ended before a verified result")
+var errCloudDSHStartBeforeDispatch = errors.New("dsh Task start was not confirmed before dispatch")
 
 // errCloudDSHBackgroundOutputPending asks the task worker to reclaim the Task
 // after its lease expires so a completed parent checkpoint can resume with a
@@ -624,10 +625,14 @@ func pauseCloudDSHModelRecovery(ctx context.Context, tools CloudDSHRecoveryTools
 	return tools.PauseRecovery(ctx, value)
 }
 
-func pauseCloudDSHRecovery(ctx context.Context, tools CloudDSHRecoveryTools, value task.Task) error {
+func pauseCloudDSHRecovery(ctx context.Context, tools CloudDSHRecoveryTools, value task.Task, cause error) error {
 	if detailed, ok := tools.(cloudDSHDetailedRecoveryTools); ok {
+		reason := app.AgentRecoveryReasonUnclassifiedRuntime
+		if errors.Is(cause, errCloudDSHStartBeforeDispatch) {
+			reason = app.AgentRecoveryReasonRuntimeStartFailedBeforeDispatch
+		}
 		return detailed.PauseRecoveryDiagnostic(ctx, value, app.AgentRecoveryDiagnostic{
-			Stage: app.AgentRecoveryStageCloudDSHRun, ReasonCode: app.AgentRecoveryReasonUnclassifiedRuntime,
+			Stage: app.AgentRecoveryStageCloudDSHRun, ReasonCode: reason,
 		})
 	}
 	return tools.PauseRecovery(ctx, value)
@@ -1098,7 +1103,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		!errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) && recoveringAgent && ctx.Err() == nil {
 		if recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools); ok {
 			pauseCtx, cancelPause := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			err = errors.Join(err, pauseCloudDSHRecovery(pauseCtx, recoveryTools, value))
+			err = errors.Join(err, pauseCloudDSHRecovery(pauseCtx, recoveryTools, value, err))
 			cancelPause()
 		}
 	}

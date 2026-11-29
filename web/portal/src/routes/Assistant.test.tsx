@@ -6959,6 +6959,103 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 3_000 })).toBeInTheDocument();
   });
 
+  it('refreshes a routed message after the first Task snapshot already includes its committed start', async () => {
+    const source = { ...message, actor_id: authUser.id, routing_status: 'routed' } as ConversationMessage;
+    const plan: ConversationMessage = { ...reply, content: '先核对仓库和近期发布，再给出结论。', message_kind: 'task_start_plan' };
+    mockCommon({ conversations: [conversation], messages: [source] });
+    installTaskEventStreamFetch();
+    let finishInitialTaskRead!: (value: Task) => void;
+    vi.spyOn(portalApi, 'task').mockReturnValue(new Promise<Task>((resolve) => { finishInitialTaskRead = resolve; }));
+    const history = vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [source], next_cursor: null })
+      .mockResolvedValue({ items: [{ ...source, agent_acknowledged: true }, plan], next_cursor: null });
+    renderPage();
+
+    expect(await screen.findByText(source.content)).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
+    expect(history).toHaveBeenCalledTimes(1);
+    await act(async () => finishInitialTaskRead({ ...task, status: 'running', finished_at: null, result: null,
+      current_revision: 0, desired_revision: 0, current_revision_started: true, event_sequence: 7 }));
+    expect(taskEventStreams[0]?.url).toContain('after=7');
+
+    expect(await screen.findByText(plan.content)).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '已接下后台任务' })).toHaveTextContent('👌🏻');
+    expect(history).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not poll or invent feedback if the scoped catch-up read finds neither acknowledgement nor plan', async () => {
+    const source = { ...message, actor_id: authUser.id, routing_status: 'routed' } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [source] });
+    installTaskEventStreamFetch();
+    const history = vi.mocked(portalApi.conversationMessages);
+    const started: Task = { ...task, status: 'running', finished_at: null, result: null,
+      current_revision: 0, desired_revision: 0, current_revision_started: true, event_sequence: 7 };
+    vi.spyOn(portalApi, 'task').mockResolvedValue(started);
+    const { client } = renderPage();
+
+    await waitFor(() => expect(history).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      client.setQueryData(['task', task.id], { ...started, event_sequence: 8 });
+    });
+
+    expect(history).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: 'Morde 的回复' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { status: 'queued', current_revision_started: false, actor: authUser.id },
+    { status: 'running', current_revision_started: false, actor: authUser.id },
+    { status: 'running', current_revision_started: true, actor: 'u7654321' },
+    { status: 'running', current_revision_started: false, actor: 'u7654321' },
+  ] as const)('does not infer acknowledgement or refresh history without its own committed start: $status $current_revision_started $actor',
+    async ({ status, current_revision_started, actor }) => {
+      const source = { ...message, actor_id: actor, routing_status: 'routed' } as ConversationMessage;
+      mockCommon({ conversations: [conversation], messages: [source] });
+      installTaskEventStreamFetch();
+      const history = vi.mocked(portalApi.conversationMessages);
+      vi.spyOn(portalApi, 'task').mockResolvedValue({ ...task, status, finished_at: null, result: null,
+        current_revision: 0, desired_revision: 0, current_revision_started, event_sequence: 7 });
+      const { client } = renderPage();
+
+      await waitFor(() => expect(client.getQueryData<Task>(['task', task.id])?.status).toBe(status));
+      await act(async () => {});
+      expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
+      if (actor !== authUser.id) expect(screen.queryByText(/已收到，/)).not.toBeInTheDocument();
+      expect(history).toHaveBeenCalledTimes(1);
+    });
+
+  it.each(['terminal reply', 'durable acknowledgement'] as const)('shows original-chat receipt and startup progress until $0', async (end) => {
+    const source = { ...message, actor_id: authUser.id, routing_status: 'routed' } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [source] });
+    installTaskEventStreamFetch();
+    const queued: Task = { ...task, status: 'queued', finished_at: null, result: null,
+      current_revision: 0, desired_revision: 0, current_revision_started: false, event_sequence: 1 };
+    vi.spyOn(portalApi, 'task').mockResolvedValue(queued);
+    const { client } = renderPage();
+    expect(await screen.findByText('已收到，等待后台任务启动')).toHaveAttribute('role', 'status');
+    expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      client.setQueryData(['task', task.id], { ...queued, status: 'running', event_sequence: 2 });
+    });
+    expect(await screen.findByText('已收到，正在尝试启动后台任务')).toHaveAttribute('role', 'status');
+    expect(screen.queryByText('已收到，等待后台任务启动')).not.toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: '已接下后台任务' })).not.toBeInTheDocument();
+
+    const showTerminalReply = end === 'terminal reply';
+    const freshPage = { items: showTerminalReply ? [source, { ...reply, content: '这次未能启动任务。' }]
+      : [{ ...source, agent_acknowledged: true }], next_cursor: null };
+    vi.mocked(portalApi.conversationMessages).mockResolvedValue(freshPage);
+    await act(async () => {
+      client.setQueryData(['conversation-messages', conversation.id], { pages: [freshPage], pageParams: [undefined] });
+      client.setQueryData(['task', task.id], { ...queued, status: showTerminalReply ? 'failed' : 'running', event_sequence: 3,
+        current_revision_started: !showTerminalReply });
+    });
+    if (showTerminalReply) expect(await screen.findByText('这次未能启动任务。')).toBeInTheDocument();
+    else expect(await screen.findByRole('img', { name: '已接下后台任务' })).toHaveTextContent('👌🏻');
+    expect(screen.queryByText('已收到，正在尝试启动后台任务')).not.toBeInTheDocument();
+  });
+
   it('shows the acknowledgement only when the current user’s message is explicitly acknowledged by the server', async () => {
     const acknowledged = { ...message, actor_id: authUser.id, agent_acknowledged: true } as ConversationMessage;
     const fastAnswer = { ...reply, id: 'm7654322', sequence: 3, role: 'user' as const, content: '快答',

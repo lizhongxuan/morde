@@ -2853,6 +2853,68 @@ test('accepts dynamic arguments only for the Morde selected MCP broker tool', ()
   assert.equal(validStart({ ...start, tools: [{ ...tool, parameters: { ...parameters, extra: true } }] }), false)
 })
 
+function selectedMCPPlanTool() {
+  // These are the schemas produced by the Go broker's
+  // selectedMCPDefinitions and addPlanStepArgumentToMCPTools.
+  const properties = {
+    connector_id: { type: 'string' },
+    tool_name: { type: 'string' },
+    arguments: { type: 'object' },
+    morde_plan_step_id: {
+      type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$',
+      description: 'ID of the current persisted plan step this operation performs.',
+    },
+    morde_plan_revision: {
+      type: 'integer', enum: [9],
+      description: 'Current persisted plan revision; copy the provided value exactly.',
+    },
+  }
+  return {
+    name: 'mcp_call', description: 'Call a selected connector tool.',
+    parameters: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
+  }
+}
+
+test('accepts only the exact paired plan selectors on the selected MCP tool', () => {
+  const accepted = selectedMCPPlanTool()
+  assert.equal(validStart({ ...start, tools: [accepted] }), true)
+  for (const modify of [
+    p => { delete p.properties.morde_plan_step_id },
+    p => { delete p.properties.morde_plan_revision },
+    p => { p.required.pop() },
+    p => { p.required[4] = p.required[3] },
+    p => { p.properties.morde_plan_step_id.pattern = '.*' },
+    p => { p.properties.morde_plan_step_id.minLength = 1 },
+    p => { p.properties.morde_plan_revision.enum = [0] },
+    p => { p.properties.morde_plan_revision.enum = [9, 10] },
+    p => { p.properties.morde_plan_revision.enum = [9.5] },
+    p => { p.properties.morde_plan_revision.enum = [Number.MAX_SAFE_INTEGER + 1] },
+    p => { p.properties.arguments.additionalProperties = true },
+    p => { p.properties.other = { type: 'boolean' }; p.required.push('other') },
+  ]) {
+    const tool = selectedMCPPlanTool()
+    modify(tool.parameters)
+    assert.equal(validStart({ ...start, tools: [tool] }), false)
+  }
+  assert.equal(validStart({ ...start, tools: [{ ...accepted, name: 'other_tool' }] }), false)
+})
+
+test('account runtime starts a Task exposing the selected MCP tool with a plan', { timeout: 5000 }, async t => {
+  const taskID = 'task_mcp_plan'
+  const { child, frames } = launchAccount((frame, proc) => {
+    if (frame.type === 'runtime_ready') send(proc, { ...accountTask(taskID), tools: [selectedMCPPlanTool()] })
+    if (frame.type === 'checkpoint') acknowledgeCheckpoint(proc, frame)
+    if (frame.type === 'model') replyWithText(proc, frame, 'planned MCP tool accepted')
+    if (frame.type === 'settled' || frame.type === 'protocol_error') proc.stdin.end()
+  })
+  t.after(() => child.kill())
+  send(child, account)
+  await once(child, 'close')
+  assert.equal(frames.some(frame => frame.type === 'protocol_error'), false)
+  assert.equal(frames.some(frame => frame.type === 'task_started' && frame.task_id === taskID), true)
+  assert.equal(frames.some(frame => frame.type === 'settled' && frame.task_id === taskID), true)
+})
+
 test('accepts strict Morde tool schemas with nullable JSON Schema types', () => {
   const tools = [
     {

@@ -475,8 +475,15 @@ func taskTerminalDeliveryRecoveryDiagnosisFromEvent(payload []byte) string {
 		recovery := safeAgentRecoveryDiagnostic(AgentRecoveryDiagnostic{
 			Stage: event.Detail.RecoveryStage, ReasonCode: event.Detail.RecoveryReason,
 		})
-		if recovery.Stage == AgentRecoveryStageCloudDSHRun && recovery.ReasonCode == AgentRecoveryReasonUnclassifiedRuntime {
-			return "执行会话在恢复时遇到运行时错误；现有记录没有更具体的原因。"
+		if recovery.Stage == AgentRecoveryStageCloudDSHRun {
+			switch recovery.ReasonCode {
+			case AgentRecoveryReasonRuntimeStartFailedBeforeDispatch:
+				if event.Reason == "dsh_recovery_unresolved" {
+					return terminalDeliveryRuntimeStartupDiagnosis
+				}
+			case AgentRecoveryReasonUnclassifiedRuntime:
+				return "执行会话在恢复时遇到运行时错误；现有记录没有更具体的原因。"
+			}
 		}
 		return "执行在恢复检查阶段中断；现有记录无法确定更具体的原因。"
 	}
@@ -599,6 +606,8 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 	}
 }
 
+const terminalDeliveryRuntimeStartupDiagnosis = "任务执行环境未能启动；本轮任务执行未发送模型或工具请求。"
+
 const terminalDeliveryToolTruncationDiagnosis = "模型达到本次输出上限，没有完整生成后续工具操作；这一批工具没有执行。"
 
 func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
@@ -621,6 +630,7 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 		"当前模型无法读取本次请求中的附件。",
 		"模型回复为空或未完整返回，系统无法据此继续。",
 		terminalDeliveryToolTruncationDiagnosis,
+		terminalDeliveryRuntimeStartupDiagnosis,
 		"发给模型服务的请求未通过校验。",
 		"当前配置的模型不可用。",
 		"模型服务拒绝了本次请求。",

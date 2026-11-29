@@ -399,3 +399,40 @@ func TestTaskTerminalDeliveryNamesVerifiedToolTruncationWithoutInventingProgress
 		})
 	}
 }
+
+func TestTaskTerminalDeliveryNamesVerifiedRuntimeStartupFailure(t *testing.T) {
+	const wantStartup = "任务执行环境未能启动；本轮任务执行未发送模型或工具请求。"
+	const wantLegacy = "执行会话在恢复时遇到运行时错误；现有记录没有更具体的原因。"
+	const wantUnknown = "执行在恢复检查阶段中断；现有记录无法确定更具体的原因。"
+	for _, tc := range []struct {
+		name, phase, stage, reason string
+		waitingReason              string
+		execution                  TaskTerminalDeliveryReadOnlyToolExecution
+		want                       string
+	}{
+		{name: "known pre-dispatch failure", phase: "recovery", stage: "cloud_dsh_run", reason: "runtime_start_failed_before_dispatch", want: wantStartup},
+		{name: "known failure can follow earlier reads", phase: "recovery", stage: "cloud_dsh_run", reason: "runtime_start_failed_before_dispatch",
+			execution: TaskTerminalDeliveryReadOnlyToolExecution{SuccessfulWebReadCalls: 1},
+			want:      "此前有1 次网页读取调用记录为成功；这只能说明调用完成，不能证明网页信息已核实或答复已完成。" + wantStartup},
+		{name: "legacy generic remains honest", phase: "recovery", stage: "cloud_dsh_run", reason: "unclassified_recovery_error", want: wantLegacy},
+		{name: "private stage is not allowlisted", phase: "recovery", stage: "private-stage", reason: "runtime_start_failed_before_dispatch", want: wantUnknown},
+		{name: "private reason is not allowlisted", phase: "recovery", stage: "cloud_dsh_run", reason: "private-reason", want: wantUnknown},
+		{name: "wrong wait reason is not a startup diagnosis", phase: "recovery", stage: "cloud_dsh_run", reason: "runtime_start_failed_before_dispatch",
+			waitingReason: "approval_required", want: wantUnknown},
+		{name: "irrelevant event does not diagnose", phase: "running", stage: "cloud_dsh_run", reason: "runtime_start_failed_before_dispatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waitingReason := tc.waitingReason
+			if waitingReason == "" {
+				waitingReason = "dsh_recovery_unresolved"
+			}
+			event := []byte(fmt.Sprintf(`{"reason":%q,"detail":{"phase":%q,"recovery_stage":%q,"recovery_reason":%q,"error":"private error"}}`,
+				waitingReason, tc.phase, tc.stage, tc.reason))
+			got := TaskTerminalDeliveryRecoveryDiagnosisFromEvent(event, tc.execution)
+			if got != tc.want || !validTerminalDeliveryRecoveryDiagnosisForExecution(got, tc.execution) {
+				t.Fatalf("startup diagnosis = %q, want %q (bounded=%t)", got, tc.want,
+					validTerminalDeliveryRecoveryDiagnosisForExecution(got, tc.execution))
+			}
+		})
+	}
+}

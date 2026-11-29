@@ -670,12 +670,29 @@ function validParameterSchema(root) {
 
 function validMordeMCPCallParameters(schema) {
   const rootKeys = ['additionalProperties', 'properties', 'required', 'type']
-  const properties = schema?.properties
-  const argumentsSchema = properties?.arguments
-  if (!isObject(schema) || Object.keys(schema).sort().join(',') !== rootKeys.join(',') || schema.type !== 'object' ||
-      schema.additionalProperties !== false || !isObject(properties) || Object.keys(properties).sort().join(',') !== 'arguments,connector_id,tool_name' ||
-      !Array.isArray(schema.required) || [...schema.required].sort().join(',') !== 'arguments,connector_id,tool_name' ||
-      new Set(schema.required).size !== 3 || !isObject(argumentsSchema) || argumentsSchema.type !== 'object' ||
+  if (!isObject(schema) || !exactKeys(schema, rootKeys) || schema.type !== 'object' ||
+      schema.additionalProperties !== false || !isObject(schema.properties) || !Array.isArray(schema.required)) return false
+  const properties = schema.properties
+  const step = 'morde_plan_step_id'
+  const revision = 'morde_plan_revision'
+  const planned = Object.hasOwn(properties, step) || Object.hasOwn(properties, revision)
+  const expected = ['arguments', 'connector_id', 'tool_name', ...(planned ? [step, revision] : [])]
+  if (Object.keys(properties).length !== expected.length || schema.required.length !== expected.length ||
+      !expected.every(name => Object.hasOwn(properties, name) && schema.required.includes(name))) return false
+  if (planned) {
+    const planStep = properties[step]
+    const planRevision = properties[revision]
+    // Match the paired selectors emitted by Go's addPlanStepArgumentToMCPTools.
+    if (!isObject(planStep) || !exactKeys(planStep, ['type', 'pattern', 'description']) ||
+        planStep.type !== 'string' || planStep.pattern !== '^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$' ||
+        typeof planStep.description !== 'string' ||
+        !isObject(planRevision) || !exactKeys(planRevision, ['type', 'enum', 'description']) ||
+        planRevision.type !== 'integer' || !Array.isArray(planRevision.enum) || planRevision.enum.length !== 1 ||
+        !Number.isSafeInteger(planRevision.enum[0]) || planRevision.enum[0] < 1 ||
+        typeof planRevision.description !== 'string') return false
+  }
+  const argumentsSchema = properties.arguments
+  if (!isObject(argumentsSchema) || argumentsSchema.type !== 'object' ||
       Object.keys(argumentsSchema).some(key => !['type', 'description', 'title'].includes(key)) ||
       (Object.hasOwn(argumentsSchema, 'description') && typeof argumentsSchema.description !== 'string') ||
       (Object.hasOwn(argumentsSchema, 'title') && typeof argumentsSchema.title !== 'string')) return false

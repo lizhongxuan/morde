@@ -3020,6 +3020,35 @@ export function Assistant() {
   const allTasks = taskQueries.flatMap((query) => query.data && !isResourceNoLongerAccessible(query.error) ? [query.data] : []);
   const tasks = allTasks.filter((task) => task.conversation_id === conversationID);
   const allTasksByID = new Map(allTasks.map((task) => [task.id, task]));
+  // The first Task snapshot can be newer than the already loaded conversation
+  // page. In that case its event cursor is past the committed start event, so
+  // the stream won't prompt us to read the durable acknowledgement/plan.
+  const startFeedbackActor = user?.id;
+  const startFeedbackScope = capabilities.data?.service_instance_id && startFeedbackActor && conversationID
+    ? JSON.stringify([capabilities.data.service_instance_id, startFeedbackActor, conversationID]) : '';
+  const visiblePlans = new Set(conversationMessageItems.filter(isTaskStartPlanMessage).map((message) => message.task_id));
+  const startedWithoutVisibleFeedback = startFeedbackScope ? conversationMessageItems.flatMap((message) => {
+    if (message.role !== 'user' || conversationMessageActorID(message) !== startFeedbackActor || message.routing_status !== 'routed' ||
+        message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visiblePlans.has(message.task_id)) return [];
+    const running = allTasksByID.get(message.task_id);
+    return running?.conversation_id === conversationID && running.initiator_id === startFeedbackActor &&
+      running.status === 'running' && running.current_revision_started === true &&
+      running.current_revision === 0 && running.desired_revision === 0 ? [running.id] : [];
+  }).sort().join('|') : '';
+  const startFeedbackRefreshed = useRef({ scope: '', taskIDs: new Set<string>() });
+  useEffect(() => {
+    if (startFeedbackRefreshed.current.scope !== startFeedbackScope) {
+      startFeedbackRefreshed.current = { scope: startFeedbackScope, taskIDs: new Set<string>() };
+    }
+    if (!conversationID || !startedWithoutVisibleFeedback || messages.fetchStatus !== 'idle') return;
+    const alreadyRefreshed = startFeedbackRefreshed.current.taskIDs;
+    const unresolved = startedWithoutVisibleFeedback.split('|').filter((id) => !alreadyRefreshed.has(id));
+    if (!unresolved.length) return;
+    unresolved.forEach((id) => alreadyRefreshed.add(id));
+    // At most one catch-up read per Task; only the conversation response may
+    // supply the actual acknowledgement or plan. Do not make this polling.
+    void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID], exact: true }, { cancelRefetch: false });
+  }, [client, conversationID, messages.fetchStatus, startFeedbackScope, startedWithoutVisibleFeedback]);
   useEffect(() => {
     const serviceInstanceID = capabilities.data?.service_instance_id;
     const actorID = user?.id;
@@ -5266,8 +5295,21 @@ export function Assistant() {
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     !taskHasTerminalReply &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
+                  const messageTaskQuery = messageTask ? taskQueries[taskIDs.indexOf(messageTask.id)] : undefined;
+                  // A claimed Task can be "running" before the Agent has
+                  // committed its first checkpoint. Show receipt/startup, not
+                  // the durable Agent acknowledgement or active tool work.
+                  const waitingForTaskStart = Boolean(user?.id && messageActorID === user.id &&
+                    message.role === 'user' && message.delivery_status === 'applied' && message.routing_status === 'routed' &&
+                    message.task_id && !message.duplicate_of_message_id && latestUserMessageByTaskID.get(message.task_id) === message.id &&
+                    messageTask && messageTask.conversation_id === conversationID && messageTask.initiator_id === user.id &&
+                    messageTask.current_revision === 0 && messageTask.desired_revision === 0 && messageTask.current_revision_started === false &&
+                    !messageTask.waiting_reason && !messageTaskQuery?.isError && !messageTaskQuery?.isRefetchError &&
+                    !message.agent_acknowledged && !visiblePlans.has(message.task_id) && !taskHasTerminalReply && !taskAttention);
+                  const taskStartupText = waitingForTaskStart ? messageTask?.status === 'queued' ? '已收到，等待后台任务启动'
+                    : messageTask?.status === 'running' ? '已收到，正在尝试启动后台任务' : null : null;
                   const visibleRoutingStatus = message.role === 'user' && messageResponseMode !== 'long_form'
-                    ? userVisibleRoutingStatusText(message.routing_status) : null;
+                    ? userVisibleRoutingStatusText(message.routing_status) ?? taskStartupText : null;
                   const canRetryModelRecovery = Boolean(user?.id && messageTask && taskAttention?.kind === 'paused_retryable' &&
                     taskAttention.action === 'retry' && taskModelRecoveryRetryIsAvailable(messageTask));
                   const retryingModelRecovery = messageTask ? modelRecoveryRetryingTaskIDs.has(messageTask.id) : false;

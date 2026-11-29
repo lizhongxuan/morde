@@ -247,8 +247,9 @@ type AgentRecoveryDiagnostic struct {
 }
 
 const (
-	AgentRecoveryStageCloudDSHRun          = "cloud_dsh_run"
-	AgentRecoveryReasonUnclassifiedRuntime = "unclassified_recovery_error"
+	AgentRecoveryStageCloudDSHRun                       = "cloud_dsh_run"
+	AgentRecoveryReasonUnclassifiedRuntime              = "unclassified_recovery_error"
+	AgentRecoveryReasonRuntimeStartFailedBeforeDispatch = "runtime_start_failed_before_dispatch"
 )
 
 // AgentToolTerminalAttemptFinisher durably closes a Task after the worker has

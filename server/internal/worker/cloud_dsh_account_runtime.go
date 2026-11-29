@@ -685,6 +685,18 @@ func (s *cloudDSHAccountRuntimeSession) routeFrame(raw []byte) error {
 		if len(frame["code"]) <= 64 {
 			_ = json.Unmarshal(frame["code"], &code)
 		}
+		// Do not persist arbitrary Runtime text. A fenced protocol rejection
+		// carries a bounded diagnostic; the normal stop behavior is unchanged.
+		if kind == "protocol_error" && s.validateRuntimeIdentity(frame) == nil {
+			switch code {
+			case "invalid_task_start":
+				return cloudDSHStartupFailure("task_protocol_start_invalid", "account Agent Runtime rejected the Task start frame", nil)
+			case "task_capacity_exceeded", "duplicate_task", "stale_runtime_sequence", "runtime_sequence_conflict", "task_start_already_settled":
+				return cloudDSHStartupFailure("task_protocol_admission_rejected", "account Agent Runtime rejected Task admission", nil)
+			case "invalid_task_process_admission", "task_process_admission_mismatch":
+				return cloudDSHStartupFailure("task_process_admission_rejected", "account Agent Runtime rejected isolated Task admission", nil)
+			}
+		}
 		if code != "" {
 			return fmt.Errorf("account Agent Runtime stopped: %s (%s)", kind, code)
 		}
@@ -761,7 +773,9 @@ func (s *cloudDSHAccountRuntimeSession) routeFrame(raw []byte) error {
 		if len(frame["reason"]) <= 128 {
 			_ = json.Unmarshal(frame["reason"], &reason)
 		}
-		if reason != "" {
+		if reason == "task_start_failed" {
+			task.fail(cloudDSHStartupFailure("task_child_start_failed", "isolated Task exited before confirming start", nil))
+		} else if reason != "" {
 			task.fail(errors.New("account Agent Runtime Task process exited without a result: " + reason))
 		} else {
 			task.fail(errors.New("account Agent Runtime Task process exited without a result"))
@@ -891,12 +905,14 @@ func (s *cloudDSHAccountRuntimeSession) admitTaskProcess(task *cloudDSHAccountTa
 	guard := dshguardian.TaskProcessGuard{RuntimeFence: s.runtime.Fence, TaskFence: task.fence,
 		RuntimeContainerID: s.process.ContainerID, ContainerPID: pid, NonceSHA256: task.nonceSHA256, ExpiresAt: task.expiresAt}
 	if err := s.manager.options.Guardian.ArmTaskProcess(task.ctx, guard); err != nil {
-		task.fail(errors.New("guardian could not isolate the task process"))
+		task.fail(cloudDSHStartupFailure("task_guardian_arm", "guardian could not isolate the task process", err))
 		return nil
 	}
 	if err := s.manager.options.Guardian.StartedTaskProcess(task.ctx, guard); err != nil {
+		task.mu.Lock()
 		task.guard = &guard
-		task.fail(errors.New("guardian could not verify the isolated task process"))
+		task.mu.Unlock()
+		task.fail(cloudDSHStartupFailure("task_guardian_started", "guardian could not verify the isolated task process", err))
 		return nil
 	}
 	task.mu.Lock()
@@ -908,7 +924,7 @@ func (s *cloudDSHAccountRuntimeSession) admitTaskProcess(task *cloudDSHAccountTa
 		"agent_id": task.fence.AgentInstanceID, "session_id": task.fence.AgentSessionID,
 		"generation": task.fence.AgentGeneration, "authorization_version": task.fence.AuthorizationVersion}
 	if err := s.input.WriteFrame(task.ctx, admit); err != nil {
-		task.fail(errors.New("account Agent Runtime could not admit the isolated Task process"))
+		task.fail(cloudDSHStartupFailure("task_process_admission_send", "account Agent Runtime could not admit the isolated Task process", err))
 	}
 	return nil
 }
@@ -1246,7 +1262,7 @@ func (p *cloudDSHAccountTaskPipes) send(raw []byte) error {
 	}
 	if identity.SessionID == p.task.fence.AgentSessionID && frame["type"] == "start" {
 		if !validCloudDSHAccountTaskStartFrame(frame) {
-			return errors.New("account Task start frame is invalid")
+			return cloudDSHStartupFailure("task_start_frame_invalid", "account Task start frame is invalid", nil)
 		}
 		frame["type"] = "task_start"
 		frame["server_instance_id"] = p.session.runtime.Fence.ServiceInstanceID
@@ -1254,7 +1270,7 @@ func (p *cloudDSHAccountTaskPipes) send(raw []byte) error {
 		frame["runtime_generation"] = p.session.runtime.Fence.RuntimeGeneration
 		frame["runtime_sequence"] = p.task.sequence
 		if err := p.session.input.WriteFrame(p.ctx, frame); err != nil {
-			return err
+			return cloudDSHStartupFailure("task_start_frame_send", "account Agent Runtime could not receive the Task start request", err)
 		}
 		select {
 		case <-p.ctx.Done():

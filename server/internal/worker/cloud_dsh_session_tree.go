@@ -3224,7 +3224,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			failureStage = cloudDSHPreModelStartFrame
 			if err := writeCloudDSHFrame(ctx, input, start); err != nil {
-				return err
+				// This synchronous start must be confirmed before this execution
+				// loop admits any model or tool frame for the Task attempt.
+				return fmt.Errorf("%w: %w", errCloudDSHStartBeforeDispatch, err)
 			}
 			failureStage = cloudDSHPreModelPendingMessages
 			if err := deliverPendingMessagesOnce(ctx); err != nil {

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain/task"
+	"morde/server/internal/dshguardian"
 )
 
 type cloudDSHFailCheckpointSave struct {
@@ -81,5 +84,56 @@ func TestCloudDSHPreModelFailureTraceDistinguishesInboxFromCheckpointPersistence
 				}
 			}
 		})
+	}
+}
+
+type cloudDSHStartRefusalGuardian struct{ cloudDSHExecutorTestGuardian }
+
+func (*cloudDSHStartRefusalGuardian) ArmTaskProcess(context.Context, dshguardian.TaskProcessGuard) error {
+	return errors.New("private test guardian refusal")
+}
+
+func TestCloudDSHRecoveredStartRefusalKeepsSafeReasonBeforeAnyDispatch(t *testing.T) {
+	executor, _, _, checkpoints, models, value := cloudDSHFixture(t)
+	value.AgentInstanceID = "agent_previous"
+	value.AgentGeneration = 1
+	value.AgentSessionID = "session_previous"
+	value.AgentEngineVersion = cloudDSHEngineVersion
+	value.AgentProfileVersion = cloudDSHProfileVersion
+	// Prior attempt did not reach a checkpoint; the new attempt must still
+	// use the real account Runtime and negotiate Task startup.
+	executor.options.AccountRuntimes.options.Guardian = &cloudDSHStartRefusalGuardian{}
+	store := &cloudDSHRecoveryPauseTaskStore{details: app.TaskDetails{Task: value}}
+	broker, err := app.NewCloudDSHToolBroker(store, &app.RuntimeToolExecutor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := &cloudDSHFailingDefinitionsBroker{CloudDSHToolBroker: broker}
+	executor.options.Tools = tools
+	err = executor.ExecuteTask(context.Background(), value)
+	if err == nil {
+		t.Fatal("injected Task start refusal did not stop the attempt")
+	}
+	if len(models.calls) != 0 || tools.executeCalls != 0 || len(checkpoints.commands) != 0 {
+		t.Fatalf("startup refusal dispatched work: model=%d tools=%d checkpoints=%d", len(models.calls), tools.executeCalls, len(checkpoints.commands))
+	}
+	if len(store.progress) != 1 || store.details.Task.Status != task.StatusWaitingUser {
+		t.Fatalf("startup refusal did not produce one durable pause: progress=%d status=%s", len(store.progress), store.details.Task.Status)
+	}
+	var event struct {
+		Detail struct {
+			Stage  string `json:"recovery_stage"`
+			Reason string `json:"recovery_reason"`
+		} `json:"detail"`
+	}
+	body := store.progress[0].Event.Payload
+	if json.Unmarshal(body, &event) != nil || event.Detail.Stage != app.AgentRecoveryStageCloudDSHRun ||
+		event.Detail.Reason != app.AgentRecoveryReasonRuntimeStartFailedBeforeDispatch ||
+		strings.Contains(string(body), "private test guardian refusal") {
+		t.Fatalf("missing bounded pre-dispatch reason: %s", body)
+	}
+	var startup interface{ RuntimeStartupStage() string }
+	if !errors.As(err, &startup) || startup.RuntimeStartupStage() != "task_guardian_arm" {
+		t.Fatalf("missing safe Guardian startup stage: %v", err)
 	}
 }
