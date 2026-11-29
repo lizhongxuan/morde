@@ -278,7 +278,9 @@ func (s *ScheduleService) Action(ctx context.Context, principal identity.Princip
 	}
 	if !schedule.ValidID(id) || command.ExpectedVersion < 1 ||
 		(command.Action != schedule.ActionEnable && command.Action != schedule.ActionDisable) ||
-		(command.CurrentRunAction != "" && command.CurrentRunAction != schedule.CurrentRunContinue && command.CurrentRunAction != schedule.CurrentRunCancel) {
+		(command.CurrentRunAction != "" && command.CurrentRunAction != schedule.CurrentRunContinue && command.CurrentRunAction != schedule.CurrentRunCancel) ||
+		(command.CurrentRunAction == schedule.CurrentRunCancel && (command.Action != schedule.ActionDisable || !schedule.ValidRunID(command.ExpectedRunID))) ||
+		(command.CurrentRunAction != schedule.CurrentRunCancel && command.ExpectedRunID != "") {
 		return ScheduleActionResult{}, domain.InvalidArgument("schedule_action", "schedule action fields are invalid")
 	}
 	if err := validateIdempotencyKey(idempotencyKey); err != nil {
@@ -294,11 +296,6 @@ func (s *ScheduleService) Action(ctx context.Context, principal identity.Princip
 	if err := validateScheduleResources(ctx, s.authorizer, principal, current.HostID, current.Observation); err != nil {
 		return ScheduleActionResult{}, err
 	}
-	if command.CurrentRunAction == schedule.CurrentRunCancel && current.CurrentRun != nil && current.CurrentRun.TaskID != nil {
-		if err := s.cancelCurrentRun(ctx, principal, id, idempotencyKey, *current.CurrentRun); err != nil {
-			return ScheduleActionResult{}, err
-		}
-	}
 	target := schedule.StatusDisabled
 	if command.Action == schedule.ActionEnable {
 		target = schedule.StatusEnabled
@@ -308,13 +305,14 @@ func (s *ScheduleService) Action(ctx context.Context, principal identity.Princip
 		Action           schedule.Action           `json:"action"`
 		ExpectedVersion  int64                     `json:"expected_version"`
 		CurrentRunAction schedule.CurrentRunAction `json:"current_run_action"`
-	}{id, command.Action, command.ExpectedVersion, command.CurrentRunAction})
+		ExpectedRunID    string                    `json:"expected_run_id,omitempty"`
+	}{id, command.Action, command.ExpectedVersion, command.CurrentRunAction, command.ExpectedRunID})
 	if err != nil {
 		return ScheduleActionResult{}, err
 	}
 	record := IdempotencyRecord{OwnerID: principal.UserID, Operation: "schedule.action", Key: idempotencyKey,
 		RequestHash: requestHash, ResourceID: id}
-	updated, err := s.store.SetScheduleStatus(ctx, record, id, target, command.ExpectedVersion, scheduleAuthorization(principal))
+	updated, err := s.store.SetScheduleStatus(ctx, record, id, target, command.ExpectedVersion, scheduleAuthorization(principal), command.ExpectedRunID)
 	if err != nil {
 		return ScheduleActionResult{}, err
 	}
@@ -450,30 +448,6 @@ func planDueSchedule(value schedule.Schedule, now time.Time, coalescedCount int6
 		next = &upcoming
 	}
 	return occurrence, next, nil
-}
-
-func (s *ScheduleService) cancelCurrentRun(ctx context.Context, principal identity.Principal, scheduleID, key string, run schedule.Run) error {
-	if run.TaskID == nil || !domain.ValidTaskID(*run.TaskID) || !validScheduleRunCancellable(run.Status) {
-		return nil
-	}
-	requestID, err := domain.NewTaskActionID()
-	if err != nil {
-		return err
-	}
-	request, err := idempotencyRecord(principal.UserID, "schedule.cancel_run", key, struct {
-		ScheduleID     string      `json:"schedule_id"`
-		RunID          string      `json:"run_id"`
-		ExpectedStatus task.Status `json:"expected_status"`
-	}{scheduleID, run.ID, task.Status(run.Status)}, requestID, *run.TaskID)
-	if err != nil {
-		return err
-	}
-	_, err = s.store.RequestTaskAction(ctx, request, *run.TaskID, task.ActionCancel, task.Status(run.Status), nil, requestID)
-	return err
-}
-
-func validScheduleRunCancellable(status schedule.RunStatus) bool {
-	return status == schedule.RunQueued || status == schedule.RunRunning || status == schedule.RunWaitingUser || status == schedule.RunPaused
 }
 
 func validateSchedulePrincipal(principal identity.Principal, required identity.Scope) error {

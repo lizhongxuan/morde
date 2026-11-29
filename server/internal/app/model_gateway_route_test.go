@@ -381,7 +381,7 @@ func TestConversationRouteGatewayJoinsFollowupToSameDeliverable(t *testing.T) {
 	}
 	decision, err := service.ClassifyConversationRoute(context.Background(), claim, value)
 	if err != nil || decision.Action != ConversationRouteJoin || decision.TargetMessageID != targetMessageID || client.calls != 1 ||
-		!strings.Contains(client.request.Instructions, "a follow-up that adds requirements to the same deliverable, use join") ||
+		!strings.Contains(client.request.Instructions, "join (same deliverable's repeat/addition only when the supplied prior_requests joinable field is true)") ||
 		!strings.Contains(client.request.Input[0].Text, `"joinable":true`) || !strings.Contains(client.request.Input[0].Text, followup) {
 		t.Fatalf("same-deliverable follow-up did not join its authorized Task: decision=%+v err=%v request=%+v",
 			decision, err, client.request)

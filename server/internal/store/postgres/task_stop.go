@@ -167,66 +167,8 @@ FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID).
 			}
 			switch action {
 			case task.ActionPause, task.ActionCancel:
-				if action == task.ActionCancel && status == string(task.StatusPaused) {
-					// Keep cancellation recoverable if a prior incomplete pause row is
-					// present; normal finalized pauses already mark it completed.
-					if _, err := tx.Exec(ctx, `UPDATE task_stop_requests SET status='completed', lease_owner='', lease_expires_at=NULL,
-completed_at=clock_timestamp(), updated_at=clock_timestamp()
-WHERE task_id=$1 AND action='pause' AND status='pending'`, taskID); err != nil {
-						return fmt.Errorf("complete paused stop request before cancellation: %w", err)
-					}
-				}
-				var safeAfter time.Time
-				err := tx.QueryRow(ctx, `SELECT GREATEST(
-COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz),
-COALESCE(lease_expires_at, '-infinity'::timestamptz), clock_timestamp())
-FROM tasks WHERE id=$1`, taskID).Scan(&safeAfter)
-				if err != nil {
-					return fmt.Errorf("compute task stop safe_after: %w", err)
-				}
-				targetStatus := task.StatusPausing
-				if action == task.ActionCancel {
-					targetStatus = task.StatusCancelling
-					if err := cancelPendingTaskRequest(ctx, tx, taskID); err != nil {
-						return err
-					}
-				}
-				var sequence int64
-				err = tx.QueryRow(ctx, `UPDATE tasks SET status=$3, lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
-waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
-WHERE id=$1 AND owner_id=$2 AND status=$4 RETURNING event_seq`,
-					taskID, taskOwnerID, string(targetStatus), status).Scan(&sequence)
-				if errors.Is(err, pgx.ErrNoRows) {
-					return domain.NewError(domain.CodeConflict, "task state changed while applying the action")
-				}
-				if err != nil {
-					return fmt.Errorf("begin task stop transition: %w", err)
-				}
-				if err := interruptAssistantMessageSnapshot(ctx, tx, taskID, "", true); err != nil {
+				if err := queueTaskStopInTx(ctx, tx, taskID, taskOwnerID, action, task.Status(status), requestIDToUse); err != nil {
 					return err
-				}
-				// Fence any in-flight MCP result before the stop request becomes
-				// visible. The Task row is already locked, matching MCP result
-				// settlement's Task-before-operation lock order.
-				if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET cancel_requested=true, updated_at=clock_timestamp()
-WHERE task_id=$1 AND status='dispatched' AND cancel_requested=false`, taskID); err != nil {
-					return fmt.Errorf("request cancellation of in-flight MCP operations during task stop: %w", err)
-				}
-				if _, err := tx.Exec(ctx, `INSERT INTO task_stop_requests (id, task_id, action, status, safe_after)
-VALUES ($1,$2,$3,'pending',$4)`, requestIDToUse, taskID, string(action), safeAfter); err != nil {
-					return fmt.Errorf("persist task stop request: %w", err)
-				}
-				if err := insertTaskStatusEvent(ctx, tx, taskID, sequence, targetStatus, action, requestIDToUse); err != nil {
-					return err
-				}
-				if action == task.ActionCancel {
-					if err := requestActiveTaskAgentChildCancellations(ctx, tx, taskID, taskOwnerID); err != nil {
-						return err
-					}
-					if err := settleStoppedCurrentTaskAgentChildrenIfProven(ctx, tx, taskID, taskOwnerID); err != nil {
-						return err
-					}
 				}
 			case task.ActionResume:
 				var sequence int64
@@ -263,6 +205,73 @@ WHERE id=$1 AND owner_id=$2 AND status='paused' RETURNING event_seq`, taskID, ta
 		return nil
 	})
 	return result, err
+}
+
+// queueTaskStopInTx publishes the ordinary Task stop request after the caller
+// has locked the Task and checked its lease version and allowed status.
+func queueTaskStopInTx(ctx context.Context, tx pgx.Tx, taskID, taskOwnerID string, action task.Action, status task.Status, requestID string) error {
+	if action == task.ActionCancel && status == task.StatusPaused {
+		// Keep cancellation recoverable if a prior incomplete pause row is
+		// present; normal finalized pauses already mark it completed.
+		if _, err := tx.Exec(ctx, `UPDATE task_stop_requests SET status='completed', lease_owner='', lease_expires_at=NULL,
+completed_at=clock_timestamp(), updated_at=clock_timestamp()
+WHERE task_id=$1 AND action='pause' AND status='pending'`, taskID); err != nil {
+			return fmt.Errorf("complete paused stop request before cancellation: %w", err)
+		}
+	}
+	var safeAfter time.Time
+	err := tx.QueryRow(ctx, `SELECT GREATEST(
+COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz),
+COALESCE(lease_expires_at, '-infinity'::timestamptz), clock_timestamp())
+FROM tasks WHERE id=$1`, taskID).Scan(&safeAfter)
+	if err != nil {
+		return fmt.Errorf("compute task stop safe_after: %w", err)
+	}
+	targetStatus := task.StatusPausing
+	if action == task.ActionCancel {
+		targetStatus = task.StatusCancelling
+		if err := cancelPendingTaskRequest(ctx, tx, taskID); err != nil {
+			return err
+		}
+	}
+	var sequence int64
+	err = tx.QueryRow(ctx, `UPDATE tasks SET status=$3, lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
+waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status=$4 RETURNING event_seq`,
+		taskID, taskOwnerID, string(targetStatus), string(status)).Scan(&sequence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "task state changed while applying the action")
+	}
+	if err != nil {
+		return fmt.Errorf("begin task stop transition: %w", err)
+	}
+	if err := interruptAssistantMessageSnapshot(ctx, tx, taskID, "", true); err != nil {
+		return err
+	}
+	// Fence any in-flight MCP result before the stop request becomes
+	// visible. The Task row is already locked, matching MCP result
+	// settlement's Task-before-operation lock order.
+	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET cancel_requested=true, updated_at=clock_timestamp()
+WHERE task_id=$1 AND status='dispatched' AND cancel_requested=false`, taskID); err != nil {
+		return fmt.Errorf("request cancellation of in-flight MCP operations during task stop: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO task_stop_requests (id, task_id, action, status, safe_after)
+VALUES ($1,$2,$3,'pending',$4)`, requestID, taskID, string(action), safeAfter); err != nil {
+		return fmt.Errorf("persist task stop request: %w", err)
+	}
+	if err := insertTaskStatusEvent(ctx, tx, taskID, sequence, targetStatus, action, requestID); err != nil {
+		return err
+	}
+	if action == task.ActionCancel {
+		if err := requestActiveTaskAgentChildCancellations(ctx, tx, taskID, taskOwnerID); err != nil {
+			return err
+		}
+		if err := settleStoppedCurrentTaskAgentChildrenIfProven(ctx, tx, taskID, taskOwnerID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ClaimNextTaskStop(ctx context.Context, worker string, leaseDuration time.Duration) (app.TaskStopClaim, bool, error) {

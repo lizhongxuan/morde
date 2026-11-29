@@ -192,7 +192,7 @@ describe('Connections', () => {
     const card = (await screen.findByRole('heading', { name: mcpConnector.name, level: 3 })).closest('article')!;
     await user.click(within(card).getByRole('button', { name: '删除' }));
     const dialog = screen.getByRole('dialog');
-    expect(dialog).toHaveTextContent('正在运行的任务不受影响');
+    expect(dialog).toHaveTextContent('现有任务尚未执行的步骤都不能继续使用');
     await user.click(within(dialog).getByRole('button', { name: '删除连接' }));
 
     await waitFor(() => expect(remove).toHaveBeenCalledWith(mcpConnector.id, mcpConnector.revision));
@@ -250,6 +250,39 @@ describe('Connections', () => {
     await waitFor(() => expect(create).toHaveBeenCalledWith({
       name: 'Gmail', endpoint_url: 'https://gmailmcp.googleapis.com/mcp/v1',
     }));
+  });
+
+  it('opens GitHub authorization for a repository-scoped read-only connection without requesting a service URL or token', async () => {
+    const user = userEvent.setup();
+    const scope = { ...mcpConnector, name: 'GitHub 只读', endpoint_url: 'https://api.githubcopilot.com/mcp/', github_repository: 'acme/demo' };
+    let rows: typeof scope[] = [];
+    vi.spyOn(portalApi, 'modelConnections').mockResolvedValue({ items: [], configuration_status: 'not_configured' });
+    vi.spyOn(portalApi, 'mcpConnectors').mockImplementation(async () => ({ items: [...rows] }));
+    const create = vi.spyOn(portalApi, 'createMCPConnector').mockImplementation(async () => {
+      rows = [scope];
+      return scope;
+    });
+    const begin = vi.spyOn(portalApi, 'beginMCPConnectorOAuth').mockResolvedValue({
+      kind: 'authorize', authorization_url: 'https://github.com/login/oauth/authorize?state=opaque',
+      redirect_uri: 'https://morde.example.test/api/mcp/oauth/callback',
+    });
+    const popup = createOAuthPopup();
+    const open = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    renderPage();
+    await selectArea(user, 'MCP 工具');
+
+    await user.click(await screen.findByRole('button', { name: '连接 GitHub（只读）' }));
+    expect(screen.queryByLabelText('MCP 服务地址')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Personal Access Token/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('GitHub 仓库'), 'Acme/Demo');
+    await user.click(screen.getByRole('button', { name: '保存并授权' }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith({
+      name: 'GitHub 只读', endpoint_url: 'https://api.githubcopilot.com/mcp/', github_repository: 'Acme/Demo',
+    }));
+    await waitFor(() => expect(begin).toHaveBeenCalledWith(scope.id, { expected_revision: scope.revision }));
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(popup.location.href).toContain('https://github.com/login/oauth/authorize');
+    expect(screen.getByText('acme/demo')).toBeInTheDocument();
   });
 
   it('opens OAuth separately and refreshes the connector after the provider callback completes', async () => {

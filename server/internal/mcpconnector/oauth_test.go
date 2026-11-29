@@ -527,3 +527,59 @@ func readOAuthRequestBody(t *testing.T, request *http.Request) string {
 	}
 	return string(body)
 }
+
+func TestGitHubRegisteredOAuthMatchesDiscoverablePublicMetadata(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		t.Run(map[bool]string{false: "scope omitted in challenge", true: "malformed token destination"}[mismatch], func(t *testing.T) {
+			tokenRequests := 0
+			client := &ConnectorOAuthClient{transport: connectorOAuthRoundTripper(func(r *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, ""
+				headers := make(http.Header)
+				switch r.URL.String() {
+				case "https://api.githubcopilot.com/mcp/":
+					status = http.StatusUnauthorized
+					headers.Set("WWW-Authenticate", `Bearer error="invalid_request", resource_metadata="https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/"`)
+					if r.Header.Get("X-MCP-Readonly") != "true" || r.Header.Get("Authorization") != "" {
+						t.Fatal("GitHub capability discovery did not use an anonymous read-only profile")
+					}
+				case "https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/":
+					body = `{"resource":"https://api.githubcopilot.com/mcp","authorization_servers":["https://github.com/login/oauth"],"scopes_supported":["repo","gist","write:packages"]}`
+				case "https://github.com/.well-known/oauth-authorization-server/login/oauth":
+					body = `{"issuer":"https://github.com/login/oauth","authorization_endpoint":"https://github.com/login/oauth/authorize","token_endpoint":"https://github.com/login/oauth/access_token","code_challenge_methods_supported":["S256"]}`
+					if mismatch {
+						body = strings.ReplaceAll(body, "https://github.com/login/oauth/access_token", "https://other.example.test/token")
+					}
+				case "https://github.com/login/oauth/access_token":
+					tokenRequests++
+					form, err := url.ParseQuery(readOAuthRequestBody(t, r))
+					if err != nil || form.Get("client_secret") != "test-secret" || r.Header.Get("Authorization") != "" ||
+						form.Get("code_verifier") == "" || form.Get("client_id") != "test-client" {
+						t.Fatal("GitHub App token exchange did not use PKCE with the registered client")
+					}
+					body = `{"access_token":"synthetic-access","expires_in":3600}`
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			ctx := context.Background()
+			start, err := client.Begin(ctx, "https://api.githubcopilot.com/mcp/", "https://portal.example.test/api/mcp/oauth/callback", "test-client", "test-secret", nil)
+			if mismatch {
+				if err == nil || start.AuthorizationURL != "" || tokenRequests != 0 {
+					t.Fatal("GitHub metadata mismatch was not rejected without contacting the token endpoint")
+				}
+				return
+			}
+			if err != nil || ValidateGitHubConnectorOAuthEndpoints(start.Payload, start.AuthorizationURL) != nil {
+				t.Fatalf("pre-registered GitHub start failed: %v", err)
+			}
+			if strings.Contains(start.AuthorizationURL, "test-secret") || strings.Contains(start.AuthorizationURL, "scope=") {
+				t.Fatal("provider authorization URL should not carry the secret or classic OAuth repo scope")
+			}
+			got, err := client.Exchange(ctx, start.Payload, "test-code", "https://github.com/login/oauth")
+			if err != nil || got.Scope != "repo" || got.AccessToken != "synthetic-access" || tokenRequests != 1 {
+				t.Fatalf("GitHub token exchange failed: err=%v tokenRequests=%d", err, tokenRequests)
+			}
+		})
+	}
+}

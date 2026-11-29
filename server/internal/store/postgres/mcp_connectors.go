@@ -34,10 +34,14 @@ func (s *Store) CreateMCPConnector(ctx context.Context, value app.MCPConnectorRe
 		if err != nil {
 			return fmt.Errorf("create MCP connector: %w", err)
 		}
+		if err := storeMCPGitHubRepository(ctx, tx, value.ID, value.GitHubRepository); err != nil {
+			return err
+		}
 		if _, err := queries.CreateAuditLog(ctx, auditEntry); err != nil {
 			return fmt.Errorf("write MCP connector audit: %w", err)
 		}
 		created = mcpConnectorDomain(row)
+		created.GitHubRepository = value.GitHubRepository
 		return nil
 	})
 	if err != nil {
@@ -50,20 +54,65 @@ func (s *Store) CreateMCPConnector(ctx context.Context, value app.MCPConnectorRe
 	return created, nil
 }
 
+// Fetch scoped metadata and connector revision in the same snapshot so an
+// operation never sees an absent or newer repository scope on an older row.
+const mcpConnectorScopedSelect = `SELECT c.id,c.owner_id,c.name,c.endpoint_url,c.enabled,c.credential_cipher,
+  c.credential_version,c.revision,c.created_at,c.updated_at,COALESCE(scope.repository,'')
+FROM mcp_connectors c LEFT JOIN mcp_github_repository_scopes scope ON scope.connector_id=c.id`
+
+type mcpConnectorScanner interface {
+	Scan(...any) error
+}
+
+func scanScopedMCPConnector(row mcpConnectorScanner) (app.MCPConnectorRecord, error) {
+	var data sqlcgen.McpConnector
+	var repository string
+	if err := row.Scan(&data.ID, &data.OwnerID, &data.Name, &data.EndpointUrl, &data.Enabled,
+		&data.CredentialCipher, &data.CredentialVersion, &data.Revision, &data.CreatedAt, &data.UpdatedAt, &repository); err != nil {
+		return app.MCPConnectorRecord{}, err
+	}
+	record := mcpConnectorDomain(data)
+	record.GitHubRepository = repository
+	return record, nil
+}
+
 func (s *Store) ListMCPConnectors(ctx context.Context, ownerID string) ([]app.MCPConnectorRecord, error) {
-	rows, err := s.q.ListMCPConnectors(ctx, ownerID)
+	rows, err := s.pool.Query(ctx, mcpConnectorScopedSelect+` WHERE c.owner_id=$1 ORDER BY lower(c.name),c.id`, ownerID)
 	if err != nil {
 		return nil, fmt.Errorf("list MCP connectors: %w", err)
 	}
-	return mapRows(rows, mcpConnectorDomain), nil
+	defer rows.Close()
+	items := make([]app.MCPConnectorRecord, 0)
+	for rows.Next() {
+		record, err := scanScopedMCPConnector(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan MCP connector: %w", err)
+		}
+		items = append(items, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate MCP connectors: %w", err)
+	}
+	return items, nil
 }
 
 func (s *Store) GetMCPConnector(ctx context.Context, ownerID, id string) (app.MCPConnectorRecord, error) {
-	row, err := s.q.GetMCPConnector(ctx, sqlcgen.GetMCPConnectorParams{OwnerID: ownerID, ID: id})
+	value, err := scanScopedMCPConnector(s.pool.QueryRow(ctx, mcpConnectorScopedSelect+` WHERE c.owner_id=$1 AND c.id=$2`, ownerID, id))
 	if err != nil {
 		return app.MCPConnectorRecord{}, storeError("get MCP connector", "MCP connector", err)
 	}
-	return mcpConnectorDomain(row), nil
+	return value, nil
+}
+
+func storeMCPGitHubRepository(ctx context.Context, tx pgx.Tx, connectorID, repository string) error {
+	if repository == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO mcp_github_repository_scopes (connector_id,repository)
+VALUES ($1,$2) ON CONFLICT (connector_id) DO UPDATE SET repository=EXCLUDED.repository`, connectorID, repository); err != nil {
+		return fmt.Errorf("save MCP GitHub repository scope: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) UpdateMCPConnector(ctx context.Context, ownerID string, value app.MCPConnectorRecord, expectedRevision int64, entry audit.Entry) (app.MCPConnectorRecord, error) {
@@ -94,6 +143,9 @@ func (s *Store) UpdateMCPConnector(ctx context.Context, ownerID string, value ap
 			}
 			return fmt.Errorf("update MCP connector: %w", err)
 		}
+		if err := storeMCPGitHubRepository(ctx, tx, value.ID, value.GitHubRepository); err != nil {
+			return err
+		}
 		if err := fenceMCPConnectorOperations(ctx, tx, ownerID, value.ID); err != nil {
 			return err
 		}
@@ -101,6 +153,7 @@ func (s *Store) UpdateMCPConnector(ctx context.Context, ownerID string, value ap
 			return fmt.Errorf("write MCP connector audit: %w", err)
 		}
 		updated = mcpConnectorDomain(row)
+		updated.GitHubRepository = value.GitHubRepository
 		return nil
 	})
 	if err != nil {

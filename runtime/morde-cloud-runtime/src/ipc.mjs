@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { LlmError, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import {
   coordinatorCompactionModelCallID, coordinatorModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
-  MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
+  MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, trimGoSpace, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
 } from './engine.mjs'
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024
@@ -104,11 +104,6 @@ function validModelBudgetPlanFrame(frame, pending) {
   if (!exactKeys(frame, successKeys)) return false
   return typeof frame.budget_plan_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(frame.budget_plan_id) &&
     Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0
-}
-
-function trimGoSpace(value) {
-  return value.replace(/^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
-    .replace(/[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '')
 }
 
 function abortError() {

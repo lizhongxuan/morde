@@ -2886,3 +2886,9 @@ Tokenizer 与 token 统计来源：
 ### P1-2 经验对照评分器（离线）
 
 执行 `python3 scripts/task-experience-holdout.test.py`：9 项合成测试通过。覆盖评分命令与退出码、聚合脱敏、样本不足、总正确率掩盖逐任务退化、错误范围复用、失败不当收益、正向均值但配对证据不足、附加成本增加和无效输入。真实模型留出的实际收益和原生端到端仍未验收；不改变默认关闭的运行链路。
+
+### MH-AGENT-001 Child Summary Whitespace
+
+- **基线**：`release@f534772`。JS `trim` 与 Go `strings.TrimSpace` 对 BOM / NEL 的定义不同，DSH 发出的摘要可与 Worker 从检查点重算的摘要不一致，导致实际成功的子结果被拒绝。同一实际 DSH 入口测试在基线复现两种不一致：BOM 字符丢失、前缀 NEL 导致错误截断；普通文本及原样截断前缀对照通过。
+- **修复与回归**：复用 Worker 的 Unicode White_Space 定义，并统一 IPC 结算超时摘要的去空白逻辑。参数测试用实际 DSH 子进程、替身模型及本地 IPC 对端，确认四种输入的摘要和截断标记均符合预期，父会话只在结算确认后收到结果。同步旧测试夹具到已有的 `after_offset` 和截断标记协议，不改变生产协议。
+- **边界**：无生产访问、未部署；未运行实际 Go Portal Worker、真实模型或 PC/iOS 真机。OpenClaw 的[父会话交付说明](https://docs.openclaw.ai/tools/subagents/announce)仅作行为对照。

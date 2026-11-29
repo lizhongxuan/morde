@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -44,15 +45,42 @@ func (c *failFirstInitialCheckpoint) Save(ctx context.Context, value app.AgentCh
 }
 
 type initialAttachmentModel struct {
-	mu    sync.Mutex
-	calls []app.ModelCall
+	mu     sync.Mutex
+	calls  []app.ModelCall
+	pdfIDs []string
 }
 
 func (m *initialAttachmentModel) Complete(_ context.Context, value app.ModelCall) (app.ModelResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, value)
-	return app.ModelResponse{Text: "Attachment understood.", StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 3}}, nil
+	usage := app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 3}
+	if len(m.pdfIDs) == 2 {
+		switch len(m.calls) {
+		case 1, 2:
+			n := len(m.calls)
+			page := 2 * n
+			args, err := json.Marshal(map[string]any{"attachment_id": m.pdfIDs[n-1], "page": page})
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			if n == 2 && (!bytes.Contains(value.RawRequest, []byte("[PDF page 2 of 2;")) ||
+				!bytes.Contains(value.RawRequest, []byte("Aurora launch date: Dec 3"))) {
+				return app.ModelResponse{}, errors.New("DSH did not receive page 2 from the first attachment")
+			}
+			return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: fmt.Sprintf("pdf_eval_%d", n),
+				Name: "morde_read_task_attachment", Arguments: string(args)}}, StopReason: "tool_calls", Usage: usage}, nil
+		case 3:
+			if !bytes.Contains(value.RawRequest, []byte("[PDF page 4 of 4;")) ||
+				!bytes.Contains(value.RawRequest, []byte("Aurora launch date: Dec 5")) {
+				return app.ModelResponse{}, errors.New("DSH did not receive page 4 from the second attachment")
+			}
+			return app.ModelResponse{Text: "Aurora: Dec 3 (A page 2) to Dec 5 (B page 4).", StopReason: "stop", Usage: usage}, nil
+		default:
+			return app.ModelResponse{}, errors.New("unexpected duplicate model call")
+		}
+	}
+	return app.ModelResponse{Text: "Attachment understood.", StopReason: "stop", Usage: usage}, nil
 }
 
 func (*initialAttachmentModel) TaskToolCapability(context.Context, task.Task) (bool, error) {
@@ -73,36 +101,79 @@ func (initialAttachmentReader) Execute(context.Context, task.Task, app.ModelTool
 }
 
 func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *testing.T) {
-	for _, test := range []struct{ name, content string }{
-		{"long text and attachment", "Please inspect: " + strings.Repeat("a", 40<<10)},
-		{"attachment only", ""},
+	for _, test := range []struct {
+		name, content string
+		pdf           bool
+	}{
+		{"long text and attachment", "Please inspect: " + strings.Repeat("a", 40<<10), false},
+		{"attachment only", "", false},
+		{"two PDF attachments with explicit pages", "Compare both attached Aurora reports. Cite A page 2 and B page 4. No web.", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newRouteActionsTestFixture(t)
 			ctx := context.Background()
 			principal := identity.Principal{UserID: f.ownerID, Role: identity.RoleUser, Kind: identity.KindSession, TokenID: f.authorization.TokenID}
-			createPersonalLibraryItemForAttachmentTest(t, f.store, principal, "initial-attachment-item")
-			data := []byte("synthetic local attachment")
-			upload := newPersonalAttachmentUploadForTest(t, f.ownerID, "initial-attachment-item", 1, data)
-			created, err := f.store.CreatePersonalAttachmentUpload(ctx, principal, upload, "initial-upload-001")
-			if err != nil {
-				t.Fatal(err)
+			data := [][]byte{[]byte("synthetic local attachment")}
+			if test.pdf {
+				f.authorization.Scopes = []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}
+				data = nil
+				for _, page := range []int{2, 4} {
+					d := sha256.Sum256([]byte(fmt.Sprintf("synthetic PDF %d", page)))
+					text := "MORDE_PDF_PAGES_V1\n" + fmt.Sprintf(`{"source_sha256":"%x","total_pages":%d,"pages":[{"page":%d,"source":"text","complete":true,"text":"Aurora launch date: Dec %d"}]}`,
+						d, page, page, page+1)
+					data = append(data, []byte(text))
+				}
 			}
-			reservation, err := f.store.ReservePersonalAttachment(ctx, principal, created.UploadID, int64(len(data)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.store.ActivatePersonalAttachmentUpload(ctx, principal, created.UploadID, reservation); err != nil {
-				t.Fatal(err)
-			}
-			digest := sha256.Sum256(data)
-			chunk := personal.AttachmentChunk{UploadID: created.UploadID, Sequence: 0, SizeBytes: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
-			if _, err := f.store.PutPersonalAttachmentChunk(ctx, principal, chunk, bytes.NewReader(data)); err != nil {
-				t.Fatal(err)
-			}
-			attachment, err := f.store.CommitPersonalAttachment(ctx, principal, created.UploadID, "initial-commit-001")
-			if err != nil {
-				t.Fatal(err)
+			var ids, slots []string
+			for i, content := range data {
+				itemID := fmt.Sprintf("initial-attachment-item-%d", i)
+				if test.pdf {
+					mutation := personal.Mutation{OwnerID: f.ownerID, MutationID: fmt.Sprintf("initial-personal-item-%d", i),
+						ObjectType: personal.ObjectTypeLibraryItem, ObjectID: itemID,
+						Body: []byte(fmt.Sprintf(`{"name":"Aurora-Report-%c.pdf.txt","kind":"artifact"}`, 'A'+i))}
+					var err error
+					mutation.RequestHash, err = personal.HashMutationContent(mutation)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := f.store.ApplyPersonalMutation(ctx, principal, mutation); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					createPersonalLibraryItemForAttachmentTest(t, f.store, principal, itemID)
+				}
+				upload := newPersonalAttachmentUploadForTest(t, f.ownerID, itemID, 1, content)
+				if test.pdf {
+					upload.MediaType = "text/plain"
+					var err error
+					upload.RequestHash, err = personal.HashAttachmentUploadContent(upload)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				key := fmt.Sprintf("initial-upload-%03d", i)
+				created, err := f.store.CreatePersonalAttachmentUpload(ctx, principal, upload, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reservation, err := f.store.ReservePersonalAttachment(ctx, principal, created.UploadID, int64(len(content)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.ActivatePersonalAttachmentUpload(ctx, principal, created.UploadID, reservation); err != nil {
+					t.Fatal(err)
+				}
+				digest := sha256.Sum256(content)
+				chunk := personal.AttachmentChunk{UploadID: created.UploadID, Sequence: 0, SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:])}
+				if _, err := f.store.PutPersonalAttachmentChunk(ctx, principal, chunk, bytes.NewReader(content)); err != nil {
+					t.Fatal(err)
+				}
+				attachment, err := f.store.CommitPersonalAttachment(ctx, principal, created.UploadID, fmt.Sprintf("initial-commit-%03d", i))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids = append(ids, attachment.AttachmentID)
+				slots = append(slots, fmt.Sprintf("initial-attachment-%03d", i))
 			}
 			if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
 				return insertMessage(ctx, tx, conversation.Message{ID: mustID(t, domain.NewMessageID), ConversationID: f.conversation.ID,
@@ -116,14 +187,21 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 					ConversationID: f.conversation.ID, Role: conversation.RoleUser, Content: test.content},
 				ServiceInstanceID: f.instanceID, ClientID: "initial-message-001", RequestHash: hash[:], Authorization: f.authorization,
 				Input: app.ConversationRoutingInput{ModelID: "p1234567", Budget: task.Budget{ActiveSeconds: 120, ToolCalls: 5, ModelTokens: 1000},
-					ClientAttachmentIDs: []string{"initial-attachment-001"}},
+					ClientAttachmentIDs: slots},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.store.AssociateConversationMessageAttachment(ctx, principal, f.conversation.ID, message.ID,
-				"initial-attachment-001", attachment.AttachmentID, f.instanceID); err != nil {
-				t.Fatal(err)
+			for i, id := range ids {
+				if err := f.store.AssociateConversationMessageAttachment(ctx, principal, f.conversation.ID, message.ID,
+					slots[i], id, f.instanceID); err != nil {
+					t.Fatal(err)
+				}
+				if i+1 < len(ids) {
+					if _, found, err := f.store.ClaimConversationRoute(ctx, "initial-route-worker", time.Minute); err != nil || found {
+						t.Fatalf("routing began before all attachment slots were committed: found=%t err=%v", found, err)
+					}
+				}
 			}
 			claim, found, err := f.store.ClaimConversationRoute(ctx, "initial-route-worker", time.Minute)
 			if err != nil || !found || claim.Message.ID != message.ID {
@@ -134,7 +212,21 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 				t.Fatal(err)
 			}
 			snapshot.Context.ModelID = "p1234567"
-			if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew}); err != nil {
+			decision := app.ConversationRouteDecision{Action: app.ConversationRouteNew}
+			if test.pdf {
+				request, err := app.ConversationRouteModelRequest(snapshot.Context)
+				if err != nil || len(request.Input) != 1 || !strings.Contains(request.Input[0].Text, `"current_message_attachment_count":2`) {
+					t.Fatalf("routed request did not declare both attachments: %v", err)
+				}
+				if got := app.ParseConversationRouteDecisionForContext(`{"action":"reply","reply":"No files are available."}`, snapshot.Context); !got.InvalidOutput {
+					t.Fatal("classifier must not finalize attached requests as plain text")
+				}
+				decision = app.ParseConversationRouteDecisionForContext(`{"action":"new","file_delivery_intent":"none"}`, snapshot.Context)
+				if decision.Action != app.ConversationRouteNew || decision.InvalidOutput {
+					t.Fatalf("attached-file route = %+v", decision)
+				}
+			}
+			if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, decision); err != nil {
 				t.Fatal(err)
 			}
 			var taskID, delivery string
@@ -207,8 +299,13 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 				t.Fatal(err)
 			}
 			model := &initialAttachmentModel{}
+			var tools worker.CloudDSHTools = initialAttachmentReader{}
+			if test.pdf {
+				model.pdfIDs = ids
+				tools = revisionPersonalBroker(t, f.store)
+			}
 			executor, err := worker.NewCloudDSHExecutor(worker.CloudDSHExecutorOptions{SupervisorID: "initial-test-supervisor",
-				AccountRuntimes: manager, Instances: instances, Checkpoints: checkpoints, Models: model, Tools: initialAttachmentReader{}})
+				AccountRuntimes: manager, Instances: instances, Checkpoints: checkpoints, Models: model, Tools: tools})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,8 +335,12 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 			if err := f.store.pool.QueryRow(ctx, `SELECT delivery_status FROM conversation_messages WHERE id=$1`, message.ID).Scan(&delivery); err != nil || delivery != "applied" {
 				t.Fatalf("recovered delivery=%q err=%v", delivery, err)
 			}
-			if len(model.calls) != 1 {
-				t.Fatalf("recovered startup made %d model calls", len(model.calls))
+			wantCalls := 1
+			if test.pdf {
+				wantCalls = 3
+			}
+			if len(model.calls) != wantCalls {
+				t.Fatalf("recovered startup made %d model calls, wanted %d", len(model.calls), wantCalls)
 			}
 			var request struct {
 				Messages []struct {
@@ -261,8 +362,12 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 					if test.content != "" && block.Text == test.content {
 						textCount++
 					}
-					if block.Text == "[MORDE_TASK_ATTACHMENT_IDS_V1:"+attachment.AttachmentID+"]" {
-						attachmentCount++
+					if strings.HasPrefix(block.Text, "[MORDE_TASK_ATTACHMENT_IDS_V1:") {
+						for _, id := range ids {
+							if strings.Contains(block.Text, id) {
+								attachmentCount++
+							}
+						}
 					}
 					if strings.Contains(block.Text, "The earlier report is for the board.") {
 						contextCount++
@@ -273,7 +378,7 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 			if test.content == "" {
 				expectedText = 0
 			}
-			if messageCount != 1 || textCount != expectedText || attachmentCount != 1 || contextCount != 1 {
+			if messageCount != 1 || textCount != expectedText || attachmentCount != len(ids) || contextCount != 1 {
 				t.Fatalf("first model request lost or duplicated input: message=%d text=%d attachment=%d context=%d", messageCount, textCount, attachmentCount, contextCount)
 			}
 		})

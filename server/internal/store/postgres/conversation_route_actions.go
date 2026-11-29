@@ -319,8 +319,9 @@ func loadConversationRouteSnapshotInTx(ctx context.Context, tx pgx.Tx, claim app
 	value := app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: claim.Message.ActorID, RouteAttempt: claim.RouteAttempt,
 		Content: claim.Message.Content, TimeZone: claim.Input.TimeZone, ServerReceivedAt: claim.Message.CreatedAt,
 		ReferenceTaskID: claim.Input.ReferenceTaskID, CurrentMessageHasAttachments: len(claim.Input.ClientAttachmentIDs) != 0,
-		CurrentRequestModelID: claim.Input.ModelID,
-		History:               []app.ConversationRouteHistory{}, Candidates: []app.ConversationRouteCandidate{},
+		CurrentMessageAttachmentCount: len(claim.Input.ClientAttachmentIDs),
+		CurrentRequestModelID:         claim.Input.ModelID,
+		History:                       []app.ConversationRouteHistory{}, Candidates: []app.ConversationRouteCandidate{},
 		RequestCandidates: []app.ConversationRouteRequestCandidate{}, AggregationCandidates: []app.ConversationRouteAggregationCandidate{}}}
 	scopeDigest, err := app.ConversationRouteExecutionScopeDigest(claim.Input)
 	if err != nil {

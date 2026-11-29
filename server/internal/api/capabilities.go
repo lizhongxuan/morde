@@ -68,6 +68,9 @@ func (h *api) capabilities(c *gin.Context) {
 	conversationAutoRoutingAvailable := h.deps.ConversationAutoRoutingReady && taskAPIAvailable &&
 		h.deps.ProjectConversations != nil && h.deps.ClientLogin != nil && clientVerifier &&
 		h.deps.ModelConnections != nil && h.deps.ModelGateway != nil
+	if h.deps.IOSPush != nil && clientVerifier {
+		features = append(features, "ios_push_notifications_v1")
+	}
 	if h.deps.ConversationDeliveryReceipts != nil {
 		features = append(features, "conversation_delivery_receipts_v1")
 	}

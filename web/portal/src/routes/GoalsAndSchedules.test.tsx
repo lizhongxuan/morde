@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -9,6 +9,7 @@ import { portalApi } from '../app/api';
 import { RecoverablePageBoundary } from '../app/PageErrorBoundary';
 import { ToastProvider } from '../app/toast';
 import { PortalLayout } from '../components/PortalLayout';
+import ChatMarkdownContent from '../components/ChatMarkdownContent';
 import { GoalsAndSchedules } from './GoalsAndSchedules';
 
 vi.mock('../app/auth', () => ({ useAuth: () => ({ user: { name: 'Alice', role: 'user' }, signOut: async () => {} }) }));
@@ -42,11 +43,15 @@ describe('GoalsAndSchedules', () => {
     vi.spyOn(portalApi, 'preferences').mockResolvedValue({ assistant_name: 'Morde', selected_model_id: null, default_host_id: null, updated_at: null });
   });
 
-  function renderPage() {
+  function renderPage(path = '/goals', cachedDetail?: components['schemas']['Schedule']) {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    return render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={['/goals']}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
-      <Route element={<PortalLayout />}><Route path="/goals" element={<GoalsAndSchedules />} /></Route>
+    if (cachedDetail) queryClient.setQueryData(['schedules', 'detail', cachedDetail.id], cachedDetail);
+    const page = render(<QueryClientProvider client={queryClient}><ToastProvider><MemoryRouter initialEntries={[path]}><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><Routes>
+      <Route element={<PortalLayout />}><Route path="/goals" element={<GoalsAndSchedules />} />
+        <Route path="/assistant" element={<ChatMarkdownContent content="[查看定时计划](/goals?view=schedules&schedule=j1234567)" />} />
+      </Route>
     </Routes></RecoverablePageBoundary></MemoryRouter></ToastProvider></QueryClientProvider>);
+    return { ...page, queryClient };
   }
 
   function mockAvailableModels() {
@@ -336,6 +341,52 @@ describe('GoalsAndSchedules', () => {
     await waitFor(() => expect(action).toHaveBeenCalledWith(schedule.id, { action: 'disable', expected_version: 2 }));
   });
 
+  it.each(['/goals?view=schedules', '/goals?view=schedules&schedule=j1234567'])(
+    'preserves an unsaved draft when another device edits the plan (%s)', async (path) => {
+      const user = userEvent.setup();
+      mockEmptyGoalsAndSchedules();
+      const newer = { ...schedule, version: 3, title: '另一端更新后的计划', objective: '另一端的新内容' };
+      const linked = path.includes('&schedule');
+      const list = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [schedule], next_cursor: '' })
+        .mockResolvedValue({ items: [newer], next_cursor: '' });
+      const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(linked ? schedule : newer).mockResolvedValue(newer);
+      vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+      const update = vi.spyOn(portalApi, 'updateSchedule').mockImplementation(async (_id, request) => {
+        if (request.expected_version === 2) {
+          throw new ApiError({ status: 409, code: 'conflict', message: 'schedule version changed', details: { expected_version: 2, actual_version: 3 } });
+        }
+        return { ...newer, version: 4, objective: request.objective ?? newer.objective };
+      });
+      renderPage(path);
+
+      await user.click(await screen.findByRole('button', { name: '编辑版本' }));
+      const objective = screen.getByLabelText('计划内容');
+      await user.clear(objective);
+      await user.type(objective, '我的未保存草稿');
+      await user.click(screen.getByRole('button', { name: '保存新版本' }));
+      await waitFor(() => expect(update).toHaveBeenCalledWith(schedule.id, expect.objectContaining({
+        expected_version: 2, objective: '我的未保存草稿',
+      })));
+      expect(await screen.findByText(/计划已有更新，草稿未保存/)).toBeInTheDocument();
+      expect(screen.getByLabelText('计划内容')).toHaveValue('我的未保存草稿');
+      expect(screen.getByRole('button', { name: '保存新版本' })).toBeDisabled();
+      expect(linked ? detail : list).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: '放弃草稿并刷新计划' }));
+      expect(await screen.findByRole('heading', { name: newer.title })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '编辑版本' }));
+      expect(screen.getByLabelText('计划内容')).toHaveValue(newer.objective);
+      expect(screen.getByRole('button', { name: '保存新版本' })).toBeEnabled();
+      expect(update).toHaveBeenCalledTimes(1);
+      await user.type(screen.getByLabelText('计划内容'), '，确认后再保存');
+      await user.click(screen.getByRole('button', { name: '保存新版本' }));
+      await waitFor(() => expect(update).toHaveBeenNthCalledWith(2, schedule.id, expect.objectContaining({
+        expected_version: 3, objective: '另一端的新内容，确认后再保存',
+      })));
+      await waitFor(() => expect(screen.queryByLabelText('计划内容')).not.toBeInTheDocument());
+    }
+  );
+
   it('preserves and previews the schedule cadence anchor when editing an hourly schedule', async () => {
     const user = userEvent.setup();
     const anchor = '2026-11-04T10:15:00+08:00';
@@ -381,6 +432,157 @@ describe('GoalsAndSchedules', () => {
     const denied = await screen.findByText(/不会请求或保存额外授权凭据/);
     expect(denied.closest('[role="alert"]')).toHaveClass('error-inline');
     expect(screen.getByRole('button', { name: '＋ 新建云端计划' })).toBeDisabled();
+  });
+
+
+  it('opens a linked watch directly, distinguishes unknown from unchanged and can pause it', async () => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const observation = { url: 'https://example.test/private-report', selector: '#date', field: 'iso_date' as const };
+    const outcome = (id: string, value: components['schemas']['ScheduleRun']['observation_outcome'], date: string):
+      components['schemas']['ScheduleRun'] => ({
+      id, schedule_id: schedule.id, schedule_version: 2, occurrence_key: id, scheduled_at: date,
+      coalesced_count: 0, status: 'completed', skip_reason: null, task_id: null, notification_events: [], observation,
+      personal_rule: null, personal_rule_validation_status: 'not_bound', personal_rule_validated_at: null, personal_rule_revoked_at: null,
+      observation_outcome: value, created_at: date, updated_at: date, finished_at: date,
+    });
+    const unknown = outcome('y1234567', 'unknown', '2026-11-03T02:00:00Z');
+    const verified = outcome('y1234568', 'no_change', '2026-11-02T02:00:00Z');
+    const watch = { ...schedule, observation, last_run: unknown };
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValue(watch);
+    const history = vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [unknown, verified], next_cursor: '' });
+    const action = vi.spyOn(portalApi, 'scheduleAction').mockResolvedValue({ schedule: { ...watch, status: 'disabled' }, current_run: null });
+    renderPage('/assistant');
+    await user.click(screen.getByRole('link', { name: '查看定时计划' }));
+
+    expect(await screen.findByRole('heading', { name: '日报标题' })).toBeInTheDocument();
+    expect(detail).toHaveBeenCalledWith('j1234567');
+    expect(portalApi.schedules).not.toHaveBeenCalled();
+    expect(screen.getByText('https://example.test')).toBeInTheDocument();
+    expect(screen.queryByText(/private-report/)).not.toBeInTheDocument();
+    expect(screen.getByText('未能核实，不能判断变化')).toBeInTheDocument();
+    expect(await screen.findByText(/已核实无变化/)).toBeInTheDocument();
+    expect(history).toHaveBeenCalledWith('j1234567', {});
+    const expectedTime = new Date(verified.finished_at!).toLocaleString();
+    expect(screen.getByText('最后成功核实').nextElementSibling).toHaveTextContent(expectedTime);
+
+    await user.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith('j1234567', { expected_version: 2, action: 'disable' }));
+  });
+
+  it.each([
+    { path: '/goals?view=schedules', status: 'enabled', label: '停用', action: 'disable' },
+    { path: '/goals?view=schedules&schedule=j1234567', status: 'disabled', label: '启用', action: 'enable' },
+  ] as const)('does not apply $action to a schedule version updated elsewhere', async ({ path, status, label, action }) => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const displayed = { ...schedule, status };
+    const updated = { ...displayed, version: 3, title: '另一端更新后的计划' };
+    const list = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [displayed], next_cursor: '' })
+      .mockResolvedValue({ items: [updated], next_cursor: '' });
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(path.includes('&schedule') ? displayed : updated)
+      .mockResolvedValue(updated);
+    vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+    const write = vi.spyOn(portalApi, 'scheduleAction').mockImplementation(async (_id, request) => {
+      if (request.expected_version !== displayed.version) {
+        return { schedule: updated, current_run: null };
+      }
+      throw new ApiError({ status: 409, code: 'conflict', message: 'schedule version changed', details: { expected_version: 2, actual_version: 3 } });
+    });
+    renderPage(path);
+
+    await user.click(await screen.findByRole('button', { name: label }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(schedule.id, { action, expected_version: displayed.version }));
+    expect(await screen.findByText(/计划已有更新，本次操作未执行/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: updated.title })).toBeInTheDocument();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(path.includes('&schedule') ? detail : list).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { command: 'continue', label: '停用并继续当前运行', conflict: false },
+    { command: 'cancel', label: '停用并取消当前运行', conflict: false },
+    { command: 'cancel', label: '停用并取消当前运行', conflict: true },
+  ] as const)('binds $command to the displayed plan and run (conflict: $conflict)', async ({ command, label, conflict }) => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const currentRun: components['schemas']['ScheduleRun'] = {
+      id: 'y1234567', schedule_id: schedule.id, schedule_version: 2, occurrence_key: 'occurrence-1', scheduled_at: schedule.next_run_at,
+      coalesced_count: 0, status: 'running', skip_reason: null, task_id: 'q1234567', notification_events: [],
+      observation: null, personal_rule: null, personal_rule_validation_status: 'not_bound',
+      personal_rule_validated_at: null, personal_rule_revoked_at: null, observation_outcome: 'unknown',
+      created_at: schedule.created_at, updated_at: schedule.updated_at, finished_at: null,
+    };
+    const displayed = { ...schedule, current_run: currentRun };
+    const refreshed = { ...schedule, title: '刷新后的计划', current_run: { ...currentRun, id: 'y7654321' } };
+    const reads = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [displayed], next_cursor: '' })
+      .mockResolvedValue({ items: [refreshed], next_cursor: '' });
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValue(refreshed);
+    const write = vi.spyOn(portalApi, 'scheduleAction').mockImplementation(async () => {
+      if (conflict) {
+        throw new ApiError({ status: 409, code: 'conflict', message: 'run changed', details: { expected_run_id: currentRun.id } });
+      }
+      return { schedule: { ...displayed, status: 'disabled', version: 3 }, current_run: currentRun };
+    });
+    renderPage('/goals?view=schedules');
+
+    await user.click(await screen.findByRole('button', { name: label }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(schedule.id, {
+      action: 'disable', expected_version: 2, current_run_action: command,
+      ...(command === 'cancel' ? { expected_run_id: currentRun.id } : {}),
+    }));
+    if (conflict) expect(await screen.findByText(/当前运行已变更或正在更新，本次操作未执行/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: refreshed.title })).toBeInTheDocument();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(detail).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'revoked'] as const)(
+    'gates an open draft while the original-chat schedule is revalidated: %s', async (access) => {
+      const user = userEvent.setup();
+      mockEmptyGoalsAndSchedules();
+      let finishCheck: (() => void) | undefined;
+      vi.spyOn(portalApi, 'getSchedule').mockResolvedValueOnce(schedule).mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishCheck = () => access === 'confirmed'
+          ? resolve(schedule)
+          : reject(new ApiError({ status: 403, code: 'forbidden', message: 'schedule unavailable' }));
+      }));
+      vi.spyOn(portalApi, 'scheduleRuns').mockResolvedValue({ items: [], next_cursor: '' });
+      const update = vi.spyOn(portalApi, 'updateSchedule').mockResolvedValue(schedule);
+      const { queryClient } = renderPage('/goals?view=schedules&schedule=j1234567');
+      await user.click(await screen.findByRole('button', { name: '编辑版本' }));
+      await user.clear(screen.getByRole('textbox', { name: '计划内容' }));
+      await user.type(screen.getByRole('textbox', { name: '计划内容' }), '切换窗口前的未保存草稿');
+
+      let pendingCheck: Promise<void>;
+      act(() => { pendingCheck = queryClient.invalidateQueries({ queryKey: ['schedules', 'detail', schedule.id] }); });
+      expect(await screen.findByText('正在读取定时计划…')).toBeInTheDocument();
+      expect(screen.queryByRole('textbox', { name: '计划内容' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '保存新版本' })).not.toBeInTheDocument();
+      await act(async () => { finishCheck?.(); await pendingCheck; });
+
+      if (access === 'confirmed') {
+        expect(await screen.findByRole('textbox', { name: '计划内容' })).toHaveValue('切换窗口前的未保存草稿');
+      } else {
+        expect(await screen.findByText('该计划不存在或现在无法读取。')).toBeInTheDocument();
+        expect(screen.queryByLabelText('计划内容')).not.toBeInTheDocument();
+      }
+      expect(update).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not read history or expose controls for an unauthorized schedule link', async () => {
+    mockEmptyGoalsAndSchedules();
+    vi.spyOn(portalApi, 'getSchedule').mockRejectedValue(new ApiError({ status: 403, code: 'forbidden', message: 'schedule unavailable' }));
+    const history = vi.spyOn(portalApi, 'scheduleRuns');
+    renderPage('/goals?view=schedules&schedule=j1234567', schedule);
+    expect(screen.queryByRole('heading', { name: '日报标题' })).not.toBeInTheDocument();
+
+    expect(await screen.findByText('该计划不存在或现在无法读取。')).toBeInTheDocument();
+    expect(history).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '停用' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '日报标题' })).not.toBeInTheDocument();
   });
 
   it('loads schedule run history when requested', async () => {

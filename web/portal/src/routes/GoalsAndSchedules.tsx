@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useLocation } from 'react-router';
+import { Link, useLocation } from 'react-router';
 import type { components } from '../api/schema';
-import { api, unwrapApiResponse } from '../api/client';
+import { ApiError, api, unwrapApiResponse } from '../api/client';
 import { errorDetails, portalApi } from '../app/api';
 import { useNetworkReadNotice } from '../app/use-network-read-notice';
 import { ScreenPagination } from '../components/ScreenPagination';
@@ -18,6 +18,11 @@ type ScheduleRun = components['schemas']['ScheduleRun'];
 type ScheduleCreateRequest = components['schemas']['ScheduleCreateRequest'];
 type ScheduleUpdateRequest = components['schemas']['ScheduleUpdateRequest'];
 type ScheduleFields = Omit<ScheduleCreateRequest, 'observation' | 'host_id'> & { host_id?: string | null };
+type ScheduleStatusChange = { id: string; expectedVersion: number } & (
+  | { action: 'enable' | 'disable'; currentRunAction?: undefined; expectedRunID?: undefined }
+  | { action: 'disable'; currentRunAction: 'continue'; expectedRunID?: undefined }
+  | { action: 'disable'; currentRunAction: 'cancel'; expectedRunID: string }
+);
 type ScheduleRuleOption = { candidateID: string; revision: number; sourceMemoryID: string; sourceMemoryRevision: number; label: string };
 type Host = Awaited<ReturnType<typeof portalApi.hosts>>['items'][number];
 type AvailableModel = Awaited<ReturnType<typeof loadAvailableModels>>['items'][number];
@@ -60,6 +65,15 @@ function forbidden(error: unknown) {
   return typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 403;
 }
 
+function scheduleVersionChanged(error: unknown) {
+  return error instanceof ApiError && error.status === 409 &&
+    typeof error.details?.expected_version === 'number' && typeof error.details?.actual_version === 'number';
+}
+
+function scheduleRunChanged(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && typeof error.details?.expected_run_id === 'string';
+}
+
 function statusLabel(status: GoalBody['status']) {
   return ({ active: '进行中', paused: '已暂停', done: '已完成', cancelled: '已取消' })[status];
 }
@@ -80,16 +94,48 @@ function isActiveRun(run: ScheduleRun | null) {
   return run !== null && ['queued', 'running', 'waiting_user', 'pausing', 'paused', 'stopping'].includes(run.status);
 }
 
+function observationLabel(run: ScheduleRun) {
+  if (!run.observation) return '';
+  if (run.observation_outcome === 'baseline') return '已建立核实基线';
+  if (run.observation_outcome === 'changed') return '已核实有变化';
+  if (run.observation_outcome === 'no_change') return '已核实无变化';
+  return run.finished_at ? '未能核实，不能判断变化' : '尚未核实';
+}
+
+function lastVerifiedObservation(schedule: Schedule, history: ScheduleRun[]) {
+  return [schedule.last_run, ...history].filter((run): run is ScheduleRun =>
+    Boolean(run?.finished_at && run.schedule_id === schedule.id &&
+      run.schedule_version === schedule.version && run.observation &&
+      run.status === 'completed' && ['baseline', 'no_change', 'changed'].includes(run.observation_outcome)))
+    .sort((a, b) => Date.parse(b.finished_at!) - Date.parse(a.finished_at!))[0];
+}
+
+function observationSourceOrigin(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : '';
+  } catch {
+    return '';
+  }
+}
+
 export function GoalsAndSchedules() {
   const client = useQueryClient();
   const location = useLocation();
-  const activeView = new URLSearchParams(location.search).get('view') === 'schedules' ? 'schedules' : 'goals';
+  const search = new URLSearchParams(location.search);
+  const activeView = search.get('view') === 'schedules' ? 'schedules' : 'goals';
+  const scheduleLinkID = activeView === 'schedules' ? search.get('schedule') : null;
+  const focusedScheduleID = scheduleLinkID && /^j[a-z0-9]{7}$/.test(scheduleLinkID) ? scheduleLinkID : null;
   const [goalFormOpen, setGoalFormOpen] = useState(false);
   const [expandedGoalID, setExpandedGoalID] = useState<string | null>(null);
   const [editingGoalID, setEditingGoalID] = useState<string | null>(null);
   const [deleteGoalID, setDeleteGoalID] = useState<string | null>(null);
   const [scheduleForm, setScheduleForm] = useState<{ mode: 'create' } | { mode: 'edit'; schedule: Schedule } | null>(null);
-  const [expandedScheduleID, setExpandedScheduleID] = useState<string | null>(null);
+  const [manualExpandedScheduleID, setExpandedScheduleID] = useState<string | null>(null);
+  const [collapsedFocusedScheduleID, setCollapsedFocusedScheduleID] = useState<string | null>(null);
+  const expandedScheduleID = focusedScheduleID
+    ? (collapsedFocusedScheduleID === focusedScheduleID ? null : focusedScheduleID)
+    : manualExpandedScheduleID;
   const [scheduleWriteDenied, setScheduleWriteDenied] = useState(false);
   const goals = useInfiniteQuery({
     queryKey: ['goals'],
@@ -99,6 +145,7 @@ export function GoalsAndSchedules() {
   });
   const schedules = useInfiniteQuery({
     queryKey: ['schedules'],
+    enabled: scheduleLinkID === null,
     queryFn: ({ pageParam }) => portalApi.schedules(pageParam ? { cursor: pageParam } : {}),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor || undefined,
@@ -118,12 +165,24 @@ export function GoalsAndSchedules() {
     queryFn: () => portalApi.getGoal(expandedGoalID!),
     enabled: Boolean(expandedGoalID),
   });
+  const scheduleDetail = useQuery({
+    queryKey: ['schedules', 'detail', focusedScheduleID],
+    queryFn: () => portalApi.getSchedule(focusedScheduleID!),
+    enabled: Boolean(focusedScheduleID),
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: 'always',
+  });
+  // A bookmarked link can outlive ownership or a sign-in. Do not expose a
+  // cached title or enable actions until the current request confirmed access.
+  const focusedSchedule = !scheduleDetail.isFetching && !scheduleDetail.isError &&
+    scheduleDetail.data?.id === focusedScheduleID ? scheduleDetail.data : null;
   const runs = useInfiniteQuery({
     queryKey: ['schedules', expandedScheduleID, 'runs'],
     queryFn: ({ pageParam }) => portalApi.scheduleRuns(expandedScheduleID!, pageParam ? { cursor: pageParam } : {}),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor || undefined,
-    enabled: Boolean(expandedScheduleID),
+    enabled: Boolean(expandedScheduleID && (!focusedScheduleID || focusedSchedule)),
   });
   const readFailures = [
     { failed: goals.isError, error: goals.error, retry: () => goals.isFetchNextPageError ? goals.fetchNextPage() : goals.refetch() },
@@ -190,9 +249,8 @@ export function GoalsAndSchedules() {
     onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
   });
   const scheduleUpdate = useMutation({
-    mutationFn: async ({ id, fields }: { id: string; fields: ScheduleFields }) => {
-      const latest = await portalApi.getSchedule(id);
-      const body: ScheduleUpdateRequest = { expected_version: latest.version, ...fields };
+    mutationFn: ({ id, expectedVersion, fields }: { id: string; expectedVersion: number; fields: ScheduleFields }) => {
+      const body: ScheduleUpdateRequest = { ...fields, expected_version: expectedVersion };
       return portalApi.updateSchedule(id, body);
     },
     onSuccess: async () => {
@@ -202,25 +260,38 @@ export function GoalsAndSchedules() {
     onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
   });
   const scheduleAction = useMutation({
-    mutationFn: async ({ id, action, currentRunAction }: { id: string; action: 'enable' | 'disable'; currentRunAction?: 'continue' | 'cancel' }) => {
-      const latest = await portalApi.getSchedule(id);
-      return portalApi.scheduleAction(id, {
-        action,
-        expected_version: latest.version,
-        ...(currentRunAction ? { current_run_action: currentRunAction } : {}),
-      });
-    },
+    mutationFn: (change: ScheduleStatusChange) => portalApi.scheduleAction(change.id, {
+      action: change.action,
+      expected_version: change.expectedVersion,
+      ...(change.currentRunAction ? { current_run_action: change.currentRunAction } : {}),
+      ...(change.expectedRunID ? { expected_run_id: change.expectedRunID } : {}),
+    }),
     onSuccess: async (_result, variables) => {
       await Promise.all([
         client.invalidateQueries({ queryKey: ['schedules'] }),
         client.invalidateQueries({ queryKey: ['schedules', variables.id, 'runs'] }),
       ]);
     },
-    onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
+    onError: async (error) => {
+      if (forbidden(error)) setScheduleWriteDenied(true);
+      if (scheduleVersionChanged(error) || scheduleRunChanged(error)) {
+        // Re-read the plan for review; do not replay the user's write.
+        await client.invalidateQueries({ queryKey: ['schedules'] });
+      }
+    },
   });
 
   const goalRecords = (goals.data?.pages.flatMap((page) => page.items.map(toGoalRecord).filter((item): item is GoalRecord => item !== null)) ?? []);
-  const scheduleRecords = schedules.data?.pages.flatMap((page) => page.items) ?? [];
+  const scheduleRecords = scheduleLinkID === null ? schedules.data?.pages.flatMap((page) => page.items) ?? [] : focusedSchedule ? [focusedSchedule] : [];
+  const scheduleReadPending = scheduleLinkID === null ? schedules.isPending && !schedules.data : Boolean(focusedScheduleID && (scheduleDetail.isPending || scheduleDetail.isFetching));
+  const scheduleReadError = scheduleLinkID !== null &&
+    (!focusedScheduleID || Boolean(scheduleDetail.isError || (!scheduleReadPending && !focusedSchedule)));
+  // Keep the existing form mounted during a same-plan background read, but
+  // do not expose its contents or allow writes until access is confirmed again.
+  const revalidatingScheduleDraft = scheduleForm?.mode === 'edit' && focusedScheduleID === scheduleForm.schedule.id &&
+    scheduleDetail.data?.id === focusedScheduleID && scheduleDetail.isFetching && !scheduleDetail.isError;
+  const displayedScheduleForm = scheduleForm?.mode === 'edit' && scheduleLinkID !== null &&
+    focusedSchedule?.id !== scheduleForm.schedule.id && !revalidatingScheduleDraft ? null : scheduleForm;
   const ruleOptions = scheduleRuleOptions(personalData.data?.pages.flatMap((page) => page.items) ?? []);
   const hostItems = hosts.data?.items ?? [];
   const defaultHostID = preferences.data?.default_host_id ?? null;
@@ -228,7 +299,15 @@ export function GoalsAndSchedules() {
   const defaultHostUnavailable = hosts.isSuccess && Boolean(defaultHostID && !defaultHost);
   const modelItems = models.data?.items ?? [];
   const detail = goalDetail.data ? toGoalRecord(goalDetail.data) : null;
-  const scheduleWriteError = scheduleCreate.error ?? scheduleUpdate.error ?? scheduleAction.error;
+  const staleScheduleDraft = displayedScheduleForm?.mode === 'edit' &&
+    scheduleUpdate.variables?.id === displayedScheduleForm.schedule.id &&
+    scheduleUpdate.variables.expectedVersion === displayedScheduleForm.schedule.version &&
+    scheduleVersionChanged(scheduleUpdate.error);
+  const scheduleWriteError = scheduleCreate.error ?? (staleScheduleDraft ? null : scheduleUpdate.error) ?? scheduleAction.error;
+  const actionConflict = scheduleAction.error && scheduleWriteError === scheduleAction.error
+    ? scheduleRunChanged(scheduleAction.error) ? '当前运行已变更或正在更新，本次操作未执行。请查看最新状态后再操作。'
+      : scheduleVersionChanged(scheduleAction.error) ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : null
+    : null;
   const goalWriteError = goalCreate.error ?? goalUpdate.error ?? goalDelete.error ?? goalStatus.error;
 
   return <section className="goals-grid">
@@ -289,40 +368,49 @@ export function GoalsAndSchedules() {
 
     <section className="connection-section" aria-labelledby="schedules-title" hidden={activeView !== 'schedules'}>
       <div className="connection-section-heading">
-        <div><h2 id="schedules-title" className="sr-only">定时计划</h2><p className="muted">查看计划版本、运行状态和历史记录。</p></div>
-        <button type="button" className="button button-primary" disabled={scheduleWriteDenied || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
+        <div><h2 id="schedules-title" className="sr-only">定时计划</h2><p className="muted">查看计划版本、运行状态和历史记录。</p>
+          {scheduleLinkID !== null && <Link to="/goals?view=schedules" onClick={() => { setScheduleForm(null); setCollapsedFocusedScheduleID(null); }}>查看全部定时计划</Link>}</div>
+        <button type="button" className="button button-primary" disabled={scheduleWriteDenied || staleScheduleDraft || scheduleUpdate.isPending || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
       </div>
       {scheduleWriteDenied && <FloatingError inline className="error-inline" role="alert">服务端拒绝了计划写操作（403）。此页已切换为只读状态，不会请求或保存额外授权凭据。</FloatingError>}
-      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{errorDetails(scheduleWriteError).message}</FloatingError>}
+      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{actionConflict ?? errorDetails(scheduleWriteError).message}</FloatingError>}
       {preferences.isError && <FloatingError inline className="error-card" role="alert">无法读取默认云端电脑设置，不能确定新计划的运行目标。{preferences.data && '当前仍显示最近一次确认的设置。'}<button type="button" className="button button-secondary" onClick={() => void preferences.refetch()}>重试</button></FloatingError>}
       {defaultHostUnavailable && <FloatingNotice className="notice-warning" data-notice-label="默认主机不可用">当前默认云端电脑不可用。请先在云端电脑页面重新选择默认电脑；不会自动切换到其他电脑。</FloatingNotice>}
-      {scheduleForm && <ScheduleEditor
-        key={scheduleForm.mode === 'edit' ? scheduleForm.schedule.id : 'new-schedule'}
-        initial={scheduleForm.mode === 'edit' ? scheduleForm.schedule : null}
-        hosts={hostItems}
-        defaultHost={defaultHost}
-        models={modelItems}
-        personalRules={ruleOptions}
-        personalRulesLoading={personalData.isPending}
-        personalRulesError={personalData.isError}
-        personalRulesHasMore={personalData.hasNextPage}
-        personalRulesLoadingMore={personalData.isFetchingNextPage}
-        onLoadMorePersonalRules={() => void personalData.fetchNextPage()}
-        busy={scheduleCreate.isPending || scheduleUpdate.isPending}
-        onCancel={() => setScheduleForm(null)}
-        onSubmit={(fields) => scheduleForm.mode === 'create'
-          ? scheduleCreate.mutate(fields)
-          : scheduleUpdate.mutate({ id: scheduleForm.schedule.id, fields })}
-      />}
+      {displayedScheduleForm && <div hidden={revalidatingScheduleDraft} inert={revalidatingScheduleDraft}>
+        <ScheduleEditor
+          key={displayedScheduleForm.mode === 'edit' ? `${displayedScheduleForm.schedule.id}:${displayedScheduleForm.schedule.version}` : 'new-schedule'}
+          initial={displayedScheduleForm.mode === 'edit' ? displayedScheduleForm.schedule : null}
+          hosts={hostItems}
+          defaultHost={defaultHost}
+          models={modelItems}
+          personalRules={ruleOptions}
+          personalRulesLoading={personalData.isPending}
+          personalRulesError={personalData.isError}
+          personalRulesHasMore={personalData.hasNextPage}
+          personalRulesLoadingMore={personalData.isFetchingNextPage}
+          onLoadMorePersonalRules={() => void personalData.fetchNextPage()}
+          busy={scheduleCreate.isPending || scheduleUpdate.isPending || revalidatingScheduleDraft}
+          stale={staleScheduleDraft}
+          onCancel={() => {
+            setScheduleForm(null);
+            if (displayedScheduleForm.mode === 'edit') scheduleUpdate.reset();
+            if (staleScheduleDraft) void client.invalidateQueries({ queryKey: ['schedules'] });
+          }}
+          onSubmit={(fields) => displayedScheduleForm.mode === 'create'
+            ? scheduleCreate.mutate(fields)
+            : scheduleUpdate.mutate({ id: displayedScheduleForm.schedule.id, expectedVersion: displayedScheduleForm.schedule.version, fields })}
+        />
+      </div>}
       {(hosts.isError || models.isError) && <FloatingError inline className="error-card" role="alert">
         <span>{hosts.isError ? `无法读取可用主机${hosts.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(hosts.error).message}` : `无法读取可用模型${models.data ? '，当前仍显示最近一次确认的数据' : ''}：${errorDetails(models.error).message}`}</span>
         <button type="button" className="button button-secondary" onClick={() => { if (hosts.isError) void hosts.refetch(); if (models.isError) void models.refetch(); }}>重试</button>
       </FloatingError>}
       {!hosts.isPending && !hosts.isError && !hostItems.length && <FloatingNotice className="notice-warning" data-notice-label="主机不可用">当前没有可访问的主机。可以创建仅文本计划；使用浏览器观察时必须选择 Host。</FloatingNotice>}
-      {schedules.isPending && !schedules.data ? <div className="loading-card" role="status">正在读取定时计划…</div>
-        : schedules.isError && !schedules.data ? <FloatingError inline className="error-card" role="alert">无法读取定时计划：{errorDetails(schedules.error).message}<button type="button" className="button button-secondary" onClick={() => void schedules.refetch()}>重试</button></FloatingError>
+      {scheduleReadPending ? <div className="loading-card" role="status">正在读取定时计划…</div>
+        : scheduleReadError ? <FloatingError inline className="error-card" role="alert">该计划不存在或现在无法读取。{focusedScheduleID && <button type="button" className="button button-secondary" onClick={() => void scheduleDetail.refetch()}>重试</button>}</FloatingError>
+        : scheduleLinkID === null && schedules.isError && !schedules.data ? <FloatingError inline className="error-card" role="alert">无法读取定时计划：{errorDetails(schedules.error).message}<button type="button" className="button button-secondary" onClick={() => void schedules.refetch()}>重试</button></FloatingError>
           : <>
-            {schedules.isError && <FloatingError inline className="error-card" role="alert">计划刷新失败，当前仍显示最近一次确认的数据。{errorDetails(schedules.error).message}<button type="button" className="button button-secondary" onClick={() => void schedules.refetch()}>重试</button></FloatingError>}
+            {scheduleLinkID === null && schedules.isError && <FloatingError inline className="error-card" role="alert">计划刷新失败，当前仍显示最近一次确认的数据。{errorDetails(schedules.error).message}<button type="button" className="button button-secondary" onClick={() => void schedules.refetch()}>重试</button></FloatingError>}
             {scheduleRecords.length === 0 ? <div className="empty-card"><p>只有通过上方按钮提交创建后，计划才会写入云端。</p></div>
             : <ScreenPagination
               items={scheduleRecords}
@@ -333,22 +421,38 @@ export function GoalsAndSchedules() {
               ariaLabel="定时计划列表"
               className="schedule-list"
               renderItem={(schedule) => {
-              const currentRunActive = isActiveRun(schedule.current_run);
+              const currentRun = schedule.current_run;
+              const currentRunActive = isActiveRun(currentRun);
+              const cancellableRun = currentRun?.task_id && ['queued', 'running', 'waiting_user', 'paused'].includes(currentRun.status)
+                ? currentRun : null;
               const scheduleRuns = expandedScheduleID === schedule.id ? runs.data?.pages.flatMap((page) => page.items) ?? [] : [];
+              const lastVerified = schedule.observation ? lastVerifiedObservation(schedule, scheduleRuns) : null;
               return <article className="schedule-card" key={schedule.id}>
                 <div className="schedule-card-heading"><div><h3>{schedule.title}</h3><span className={`status ${schedule.status === 'enabled' ? 'status-running' : schedule.status === 'completed' ? 'status-ready' : ''}`}>{scheduleStatusLabel(schedule.status)}</span></div><span className="muted">版本 {schedule.version}</span></div>
                 <p className="schedule-card-meta">执行内容：{schedule.objective}</p>
                 <p className="schedule-card-meta">{timingLabel(schedule.timing)} · 主机：{schedule.host_id ? hostItems.find((host) => host.id === schedule.host_id)?.name ?? schedule.host_id : '无（文本计划）'} · 模型：{modelItems.find((model) => model.id === schedule.model_id)?.name ?? schedule.model_id}</p>
                 {schedule.personal_rule && <p className="schedule-card-meta">已绑定个人规则 {schedule.personal_rule.candidate_id} v{schedule.personal_rule.candidate_revision} · 来源记忆 {schedule.personal_rule.source_memory_id} v{schedule.personal_rule.source_memory_revision}</p>}
                 <dl className="schedule-facts"><div><dt>下次运行</dt><dd>{schedule.next_run_at ? formatDate(schedule.next_run_at) : '无'}</dd></div><div><dt>当前运行</dt><dd>{schedule.current_run ? runStatusLabel(schedule.current_run.status) : '未运行'}</dd></div><div><dt>上次运行</dt><dd>{schedule.last_run ? `${runStatusLabel(schedule.last_run.status)} · ${formatDate(schedule.last_run.updated_at)}` : '尚无记录'}</dd></div><div><dt>运行预算</dt><dd>{schedule.budget.active_seconds} 秒 · {schedule.budget.tool_calls} 次工具调用 · {schedule.budget.model_tokens.toLocaleString()} tokens</dd></div></dl>
+                {schedule.observation && <dl className="schedule-facts" aria-label="观察状态">
+                  <div><dt>核实来源</dt><dd>{observationSourceOrigin(schedule.observation.url) || '来源不可显示'}</dd></div>
+                  <div><dt>最近一次检查</dt><dd>{schedule.last_run?.schedule_version === schedule.version ? observationLabel(schedule.last_run) || '尚未核实' : '当前版本尚未检查'}</dd></div>
+                  <div><dt>最后成功核实</dt><dd>{lastVerified?.finished_at ? formatDate(lastVerified.finished_at)
+                    : expandedScheduleID === schedule.id && runs.isPending ? '正在查询…'
+                    : runs.hasNextPage && expandedScheduleID === schedule.id ? '已加载记录中未找到，可加载更多' : '没有可显示的核实记录'}</dd></div>
+                </dl>}
                 <div className="schedule-actions">
-                  {!scheduleWriteDenied && schedule.status !== 'completed' && !(schedule.status === 'enabled' && currentRunActive) && <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: schedule.status === 'enabled' ? 'disable' : 'enable' })}>{schedule.status === 'enabled' ? '停用' : '启用'}</button>}
-                  {!scheduleWriteDenied && schedule.status !== 'completed' && currentRunActive && schedule.status === 'enabled' && <>
-                    <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'continue' })}>停用并继续当前运行</button>
-                    <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'cancel' })}>停用并取消当前运行</button>
+                  {!scheduleWriteDenied && schedule.status !== 'completed' && !(schedule.status === 'enabled' && currentRunActive) && <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: schedule.status === 'enabled' ? 'disable' : 'enable', expectedVersion: schedule.version })}>{schedule.status === 'enabled' ? '停用' : '启用'}</button>}
+                  {!scheduleWriteDenied && currentRunActive && schedule.status === 'enabled' && <>
+                    <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', expectedVersion: schedule.version, currentRunAction: 'continue' })}>停用并继续当前运行</button>
+                    {cancellableRun && <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', expectedVersion: schedule.version, currentRunAction: 'cancel', expectedRunID: cancellableRun.id })}>停用并取消当前运行</button>}
                   </>}
-                  {!scheduleWriteDenied && <button type="button" className="button button-secondary" onClick={() => setScheduleForm({ mode: 'edit', schedule })}>编辑版本</button>}
-                  <button type="button" className="button button-secondary" onClick={() => setExpandedScheduleID((current) => current === schedule.id ? null : schedule.id)}>{expandedScheduleID === schedule.id ? '收起运行记录' : '运行记录'}</button>
+                  {!scheduleWriteDenied && <button type="button" className="button button-secondary" disabled={staleScheduleDraft || scheduleUpdate.isPending} onClick={() => {
+                    scheduleUpdate.reset();
+                    setScheduleForm({ mode: 'edit', schedule });
+                  }}>编辑版本</button>}
+                  <button type="button" className="button button-secondary" onClick={() => focusedScheduleID
+                    ? setCollapsedFocusedScheduleID((current) => current === schedule.id ? null : schedule.id)
+                    : setExpandedScheduleID((current) => current === schedule.id ? null : schedule.id)}>{expandedScheduleID === schedule.id ? '收起运行记录' : '运行记录'}</button>
                 </div>
                 {expandedScheduleID === schedule.id && <div className="schedule-runs">
                   {runs.isPending && !runs.data ? <p role="status">正在读取运行记录…</p>
@@ -361,7 +465,7 @@ export function GoalsAndSchedules() {
                         gap={8}
                         ariaLabel={`${schedule.title}运行记录`}
                         className="schedule-run-pagination"
-                        renderItem={(run) => <div className="schedule-run-row"><span>{run.scheduled_at ? formatDate(run.scheduled_at) : formatDate(run.created_at)} · {runStatusLabel(run.status)}{run.skip_reason ? ` · ${skipReasonLabel(run.skip_reason)}` : ''}</span><span>计划版本 {run.schedule_version}{run.task_id ? ` · 任务 ${run.task_id}` : ''}{run.personal_rule && ` · 规则 ${run.personal_rule.candidate_id} v${run.personal_rule.candidate_revision} / 来源 ${run.personal_rule.source_memory_id} v${run.personal_rule.source_memory_revision}`}{run.personal_rule_validation_status === 'validated' && ` · 来源校验通过${run.personal_rule_validated_at ? ` ${formatDate(run.personal_rule_validated_at)}` : ''}`}{run.personal_rule_validation_status === 'revoked' && ` · 来源已撤销${run.personal_rule_revoked_at ? ` ${formatDate(run.personal_rule_revoked_at)}` : ''}`}</span></div>}
+                        renderItem={(run) => <div className="schedule-run-row"><span>{run.scheduled_at ? formatDate(run.scheduled_at) : formatDate(run.created_at)} · {runStatusLabel(run.status)}{run.skip_reason ? ` · ${skipReasonLabel(run.skip_reason)}` : ''}{run.observation && ` · ${observationLabel(run)}`}</span><span>计划版本 {run.schedule_version}{run.task_id ? ` · 任务 ${run.task_id}` : ''}{run.personal_rule && ` · 规则 ${run.personal_rule.candidate_id} v${run.personal_rule.candidate_revision} / 来源 ${run.personal_rule.source_memory_id} v${run.personal_rule.source_memory_revision}`}{run.personal_rule_validation_status === 'validated' && ` · 来源校验通过${run.personal_rule_validated_at ? ` ${formatDate(run.personal_rule_validated_at)}` : ''}`}{run.personal_rule_validation_status === 'revoked' && ` · 来源已撤销${run.personal_rule_revoked_at ? ` ${formatDate(run.personal_rule_revoked_at)}` : ''}`}</span></div>}
                       />
                       : <p>还没有运行记录。</p>}
                   {runs.isError && runs.data && <FloatingError inline className="error-inline" role="alert">运行记录刷新失败，当前仍显示最近一次确认的数据。{errorDetails(runs.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void runs.refetch()}>重试</button></FloatingError>}
@@ -371,7 +475,7 @@ export function GoalsAndSchedules() {
               }}
             />}
           </>}
-      {schedules.hasNextPage && <button type="button" className="button button-secondary schedule-load-more" disabled={schedules.isFetchingNextPage} onClick={() => void schedules.fetchNextPage()}>{schedules.isFetchingNextPage ? '正在加载…' : '加载更多计划'}</button>}
+      {scheduleLinkID === null && schedules.hasNextPage && <button type="button" className="button button-secondary schedule-load-more" disabled={schedules.isFetchingNextPage} onClick={() => void schedules.fetchNextPage()}>{schedules.isFetchingNextPage ? '正在加载…' : '加载更多计划'}</button>}
     </section>
   </section>;
 }
@@ -395,7 +499,7 @@ function GoalEditorForm({ initial, busy, onCancel, onSubmit }: { initial?: GoalB
 }
 
 function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, personalRulesLoading, personalRulesError,
-  personalRulesHasMore, personalRulesLoadingMore, onLoadMorePersonalRules, busy, onCancel, onSubmit }: {
+  personalRulesHasMore, personalRulesLoadingMore, onLoadMorePersonalRules, busy, stale, onCancel, onSubmit }: {
   initial: Schedule | null;
   hosts: Host[];
   defaultHost: Host | null;
@@ -407,6 +511,7 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
   personalRulesLoadingMore: boolean;
   onLoadMorePersonalRules: () => void;
   busy: boolean;
+  stale: boolean;
   onCancel: () => void;
   onSubmit: (fields: ScheduleFields) => void;
 }) {
@@ -435,6 +540,7 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
   const selectedModelExists = models.some((model) => model.id === modelID) || (initial?.model_id === modelID);
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy || stale) return;
     try {
       const timing: components['schemas']['ScheduleTiming'] = kind === 'once'
         ? { kind, run_at: zonedDateTimeToISO(runAt, timeZone), time_zone: timeZone }
@@ -520,7 +626,8 @@ function ScheduleEditor({ initial, hosts, defaultHost, models, personalRules, pe
     <fieldset className="fieldset"><legend>通知事件</legend>{(['completed', 'failed', 'waiting_user'] as const).map((value) => <label className="checkbox-row" key={value}><input type="checkbox" checked={notificationEvents.includes(value)} onChange={() => toggleNotification(value)} />{({ completed: '运行完成', failed: '运行失败', waiting_user: '等待用户输入' })[value]}</label>)}</fieldset>
     {!initial && <p className="notice notice-warning">提交后会创建并启用这个云端计划。请检查主机、模型和触发时间。</p>}
     {formError && <FloatingError inline>{formError}</FloatingError>}
-    <div className="form-actions"><button type="button" className="button button-secondary" onClick={onCancel}>取消</button><button type="submit" className="button button-primary" disabled={busy || !selectedHostExists || !selectedModelExists || (kind === 'weekly' && weekdays.length === 0)}>{busy ? '保存中…' : initial ? '保存新版本' : '创建并启用'}</button></div>
+    {stale && <FloatingError inline role="alert">计划已有更新，草稿未保存。可先复制要保留的内容，再刷新计划、重新编辑。</FloatingError>}
+    <div className="form-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onCancel}>{stale ? '放弃草稿并刷新计划' : '取消'}</button><button type="submit" className="button button-primary" disabled={busy || stale || !selectedHostExists || !selectedModelExists || (kind === 'weekly' && weekdays.length === 0)}>{busy ? '保存中…' : initial ? '保存新版本' : '创建并启用'}</button></div>
   </form>;
 }
 

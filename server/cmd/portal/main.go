@@ -407,7 +407,9 @@ func serve(ctx context.Context, configPath string) error {
 	if cfg.Domains.Scheme == "https" {
 		connectorOAuthRedirect = "https://" + cfg.Domains.Portal + "/api/mcp/oauth/callback"
 	}
-	mcpConnectors, err := app.NewMCPConnectorService(store, sealer, connectorOAuthRedirect)
+	mcpConnectors, err := app.NewMCPConnectorServiceWithGitHubOAuth(store, sealer, connectorOAuthRedirect, app.GitHubMCPOAuthClient{
+		ClientID: cfg.MCP.GitHubOAuthClientID, ClientSecret: cfg.MCP.GitHubOAuthClientSecret,
+	})
 	if err != nil {
 		return fmt.Errorf("initialize MCP connectors: %w", err)
 	}
@@ -804,6 +806,18 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	var iosPushService *app.IOSPushService
+	if cfg.IOSPush.Enabled {
+		adapter, err := newIOSPushProvider(cfg.IOSPush, registry)
+		if err != nil {
+			return err
+		}
+		iosPushService, err = app.NewIOSPushService(store, sealer, adapter, cfg.IOSPush.Environment, serviceInstanceID)
+		if err != nil {
+			return fmt.Errorf("initialize iOS push service: %w", err)
+		}
+	}
+
 	onboardingService, err := app.NewOnboardingService(store, hosts, modelConnections, cfg.Templates.Default)
 	if err != nil {
 		return fmt.Errorf("initialize onboarding service: %w", err)
@@ -936,6 +950,7 @@ func serve(ctx context.Context, configPath string) error {
 		Sites: siteService, Templates: templateAdapter{values: templates},
 		Tokens: tokenAdapter{service: tokens}, ClientLogin: clientLogin,
 		Notifications: notificationService,
+		IOSPush:       iosPushDependency(iosPushService),
 		Control:       controlService, ExecutionControl: executionControlService, Tasks: executionAdapters.tasks, TaskArtifactContent: tasks, TaskFileFetch: tasks,
 		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, Conversations: conversations, Codex: codexService,
 		ProjectConversations:           projectConversations,
@@ -1041,6 +1056,19 @@ func serve(ctx context.Context, configPath string) error {
 	outputCaptureCleanupCtx, stopOutputCaptureCleanup := context.WithCancel(ctx)
 	defer stopOutputCaptureCleanup()
 	go runTaskStepOutputCaptureCleanup(outputCaptureCleanupCtx, tasks, logger)
+
+	if iosPushService != nil {
+		pushCtx, stopIOSPush := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			worker.RunIOSPush(pushCtx, iosPushService, logger)
+		}()
+		defer func() {
+			stopIOSPush()
+			<-done
+		}()
+	}
 	return runServers(ctx, logger, cfg.HTTP.ShutdownTimeout, background, taskStopWorker, notificationWorker, taskWorker, routeWorker,
 		taskValidationReviewWorker, taskTerminalDeliveryWorker, resultWorker, recordWorker, scheduleWorker, goalAgentTriggerWorker, runtime,
 		gatewayHandler, apiServer, gatewayServer, metricsServer)

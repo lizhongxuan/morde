@@ -180,6 +180,12 @@ VALUES ($1) ON CONFLICT (run_id) DO NOTHING`, candidate.runID)
 			content = "这次定时检查未能核实所跟踪的字段，暂时无法判断是否有变化。上次核实的基线没有更新。"
 		}
 
+		if changedObservation || unverifiedObservation {
+			if details := app.ScheduleDetailPath(value.ID); details != "" {
+				content += "\n\n[查看定时计划](" + details + ")"
+			}
+		}
+
 		messageID, err := domain.NewMessageID()
 		if err != nil {
 			return err

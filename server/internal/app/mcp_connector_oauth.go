@@ -61,6 +61,16 @@ func (s *MCPConnectorService) BeginOAuth(ctx context.Context, principal identity
 	if record.Revision != expectedRevision {
 		return MCPConnectorOAuthStart{}, domain.NewError(domain.CodeConflict, "MCP connector changed before OAuth authorization")
 	}
+	scopedGitHub := record.GitHubRepository != ""
+	if scopedGitHub {
+		if record.EndpointURL != githubMCPScopedEndpoint || s.githubOAuth.ClientID == "" {
+			return MCPConnectorOAuthStart{}, domain.NewError(domain.CodeUnsupported, "GitHub sign-in needs a GitHub App configured by the Morde administrator")
+		}
+		if clientID != "" || clientSecret != "" {
+			return MCPConnectorOAuthStart{}, domain.InvalidArgument("oauth", "GitHub read-only connection uses the administrator-configured client")
+		}
+		clientID, clientSecret = s.githubOAuth.ClientID, s.githubOAuth.ClientSecret
+	}
 	var previous *mcpconnector.ConnectorOAuthCredentials
 	if len(record.CredentialCipher) > 0 {
 		bundle, decodeErr := s.openMCPConnectorCredential(record)
@@ -78,6 +88,9 @@ func (s *MCPConnectorService) BeginOAuth(ctx context.Context, principal identity
 	}
 	if start.AuthorizationURL == "" || start.State == "" || mcpconnector.ValidateConnectorOAuthFlowPayload(start.Payload) != nil {
 		return MCPConnectorOAuthStart{}, domain.NewError(domain.CodeInternal, "MCP server OAuth authorization could not be prepared")
+	}
+	if scopedGitHub && mcpconnector.ValidateGitHubConnectorOAuthEndpoints(start.Payload, start.AuthorizationURL) != nil {
+		return MCPConnectorOAuthStart{}, domain.NewError(domain.CodeForbidden, "GitHub OAuth advertised an unexpected authorization service")
 	}
 	flowID, err := randomMCPConnectorOAuthFlowID()
 	if err != nil {
@@ -133,6 +146,10 @@ func (s *MCPConnectorService) CompleteOAuth(ctx context.Context, state, code, pr
 	}
 	if authorized.ID != flow.ConnectorID || authorized.OwnerID != flow.OwnerID || authorized.Revision != flow.ConnectorRevision {
 		return domain.NewError(domain.CodeConflict, "MCP connector changed during OAuth authorization")
+	}
+	if authorized.GitHubRepository != "" && (authorized.EndpointURL != githubMCPScopedEndpoint ||
+		mcpconnector.ValidateGitHubConnectorOAuthEndpoints(payload, "") != nil) {
+		return domain.NewError(domain.CodeForbidden, "GitHub OAuth authorization service is unavailable")
 	}
 	credentials, err := s.oauthClient.Exchange(ctx, payload, code, issuer)
 	if err != nil {

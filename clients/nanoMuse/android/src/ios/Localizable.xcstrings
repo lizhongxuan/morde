@@ -1,6 +1,62 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "iPhone system notifications" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "iPhone-Systemmitteilungen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "iPhone system notifications" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Notificaciones del sistema del iPhone" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Notifications système de l’iPhone" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "iPhoneのシステム通知" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "iPhone 시스템 알림" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Системные уведомления iPhone" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "iPhone 系统通知" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "iPhone 系統通知" } }
+      }
+    },
+    "Allow Morde notifications in iPhone Settings." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Erlaube Morde-Mitteilungen in den iPhone-Einstellungen." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Allow Morde notifications in iPhone Settings." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Permite las notificaciones de Morde en los ajustes del iPhone." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Autorisez les notifications de Morde dans les réglages de l’iPhone." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "iPhoneの設定でMordeの通知を許可してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "iPhone 설정에서 Morde 알림을 허용하세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Разрешите уведомления Morde в настройках iPhone." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请在 iPhone「设置」中允许 Morde 通知。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "請在 iPhone「設定」中允許 Morde 通知。" } }
+      }
+    },
+    "System notifications could not be enabled." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Systemmitteilungen konnten nicht aktiviert werden." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "System notifications could not be enabled." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "No se pudieron activar las notificaciones del sistema." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Impossible d’activer les notifications système." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "システム通知を有効にできませんでした。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "시스템 알림을 켜지 못했습니다." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Не удалось включить системные уведомления." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法启用系统通知。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "無法啟用系統通知。" } }
+      }
+    },
+    "Could not sync system notifications. Open Morde again to retry." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Systemmitteilungen konnten nicht synchronisiert werden. Öffne Morde erneut, um es noch einmal zu versuchen." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not sync system notifications. Open Morde again to retry." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "No se pudieron sincronizar las notificaciones del sistema. Vuelve a abrir Morde para reintentar." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Échec de la synchronisation des notifications système. Rouvrez Morde pour réessayer." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "システム通知を同期できませんでした。Mordeを再度開いてお試しください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "시스템 알림을 동기화하지 못했습니다. Morde를 다시 열어 시도하세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Не удалось синхронизировать системные уведомления. Снова откройте Morde, чтобы повторить попытку." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "系统通知同步失败，请重新打开 Morde 重试。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "系統通知同步失敗，請重新開啟 Morde 再試。" } }
+      }
+    },
     "Web search" : {
       "extractionState" : "manual",
       "localizations" : {

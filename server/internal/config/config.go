@@ -48,6 +48,17 @@ type Config struct {
 	MCP               MCP               `yaml:"mcp"`
 	PortalWeb         PortalWeb         `yaml:"portal_web"`
 	Log               Log               `yaml:"log"`
+	IOSPush           IOSPush           `yaml:"ios_push"`
+}
+
+// IOSPush is opt-in and fixed to one signing environment per deployment.
+type IOSPush struct {
+	Enabled     bool   `yaml:"enabled"`
+	Environment string `yaml:"environment"`
+	TeamID      string `yaml:"team_id"`
+	KeyID       string `yaml:"key_id"`
+	KeyFile     string `yaml:"key_file"`
+	Topic       string `yaml:"topic"`
 }
 
 type Listen struct {
@@ -426,6 +437,10 @@ func containsOutputBudgetShadowStage(value string) bool {
 }
 
 func (c Config) validate() error {
+	if c.IOSPush.Enabled && ((c.IOSPush.Environment != "sandbox" && c.IOSPush.Environment != "production") ||
+		!filepath.IsAbs(c.IOSPush.KeyFile) || c.IOSPush.TeamID == "" || c.IOSPush.KeyID == "" || c.IOSPush.Topic == "") {
+		return fmt.Errorf("ios_push requires sandbox/production, an absolute key_file, team_id, key_id and topic")
+	}
 	if c.CloudDSH.BuiltinSearch.Enabled {
 		search := c.CloudDSH.BuiltinSearch
 		parsed, err := url.Parse(search.SearxngURL)
