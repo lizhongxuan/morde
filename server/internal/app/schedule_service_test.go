@@ -59,19 +59,13 @@ type scheduleServiceStoreFake struct {
 	runsHostIDs         []string
 	runsPage            PageRequest
 	runsResult          ScheduleRunPage
-	taskActionCalls     int
-	taskActionRecord    IdempotencyRecord
-	taskActionTaskID    string
-	taskActionAction    task.Action
-	taskActionExpected  task.Status
-	taskActionRequestID string
+	statusExpectedRunID string
 	createErr           error
 	getErr              error
 	updateErr           error
 	statusErr           error
 	listErr             error
 	runsErr             error
-	taskActionErr       error
 }
 
 type scheduleCreateReplay struct {
@@ -239,10 +233,10 @@ func (s *scheduleServiceStoreFake) UpdateSchedule(_ context.Context, ownerID str
 	return value, nil
 }
 
-func (s *scheduleServiceStoreFake) SetScheduleStatus(_ context.Context, record IdempotencyRecord, id string, target schedule.Status, expectedVersion int64, authorization task.Authorization) (schedule.Schedule, error) {
+func (s *scheduleServiceStoreFake) SetScheduleStatus(_ context.Context, record IdempotencyRecord, id string, target schedule.Status, expectedVersion int64, authorization task.Authorization, expectedRunID string) (schedule.Schedule, error) {
 	s.setStatusCalls++
 	s.statusRecord, s.statusID, s.statusTarget = record, id, target
-	s.statusExpected, s.statusAuthorization = expectedVersion, authorization
+	s.statusExpected, s.statusAuthorization, s.statusExpectedRunID = expectedVersion, authorization, expectedRunID
 	if s.statusErr != nil {
 		return schedule.Schedule{}, s.statusErr
 	}
@@ -275,13 +269,6 @@ func (s *scheduleServiceStoreFake) ListScheduleRuns(_ context.Context, ownerID, 
 		return ScheduleRunPage{}, domain.NewError(domain.CodeNotFound, "schedule not found")
 	}
 	return s.runsResult, s.runsErr
-}
-
-func (s *scheduleServiceStoreFake) RequestTaskAction(_ context.Context, record IdempotencyRecord, taskID string, action task.Action, expectedStatus task.Status, _ *TaskActionRevisionFence, requestID string) (TaskActionResult, error) {
-	s.taskActionCalls++
-	s.taskActionRecord, s.taskActionTaskID = record, taskID
-	s.taskActionAction, s.taskActionExpected, s.taskActionRequestID = action, expectedStatus, requestID
-	return TaskActionResult{}, s.taskActionErr
 }
 
 func scheduleServiceIdempotencyMapKey(record IdempotencyRecord) string {
@@ -1169,22 +1156,39 @@ func TestScheduleClientGrantCanReadAndManageButReadOnlyCannotManage(t *testing.T
 }
 
 func TestScheduleDisableCanRequestCurrentRunCancellation(t *testing.T) {
-	store := newScheduleServiceStoreFake()
-	value := validStoredSchedule(t, schedule.StatusEnabled)
-	taskID := "q1234567"
-	value.CurrentRun = &schedule.Run{ID: "y1234567", ScheduleID: value.ID, ScheduleVersion: value.Version, Status: schedule.RunWaitingUser, TaskID: &taskID}
-	store.values[value.ID] = value
-	service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
-
-	result, err := service.Action(context.Background(), scheduleServicePrincipal(), value.ID, ScheduleActionCommand{
-		Action: schedule.ActionDisable, ExpectedVersion: value.Version, CurrentRunAction: schedule.CurrentRunCancel,
-	}, "schedule-cancel-run-001")
-	if err != nil || result.Schedule.Status != schedule.StatusDisabled || store.taskActionCalls != 1 ||
-		store.taskActionTaskID != taskID || store.taskActionAction != task.ActionCancel ||
-		store.taskActionExpected != task.StatusWaitingUser || !domain.ValidTaskActionID(store.taskActionRequestID) ||
-		store.taskActionRecord.Operation != "schedule.cancel_run" || store.taskActionRecord.Key != "schedule-cancel-run-001" ||
-		store.taskActionRecord.ResourceID != store.taskActionRequestID || store.taskActionRecord.RelatedID != taskID {
-		t.Fatalf("cancel current run Action() = %#v, %v store=%+v", result, err, store)
+	for _, tc := range []struct {
+		name      string
+		action    schedule.Action
+		runAction schedule.CurrentRunAction
+		runID     string
+		valid     bool
+	}{
+		{"continue", schedule.ActionDisable, schedule.CurrentRunContinue, "", true},
+		{"explicit cancel", schedule.ActionDisable, schedule.CurrentRunCancel, "y1234567", true},
+		{"cancel without run ID", schedule.ActionDisable, schedule.CurrentRunCancel, "", false},
+		{"invalid run ID", schedule.ActionDisable, schedule.CurrentRunCancel, "q1234567", false},
+		{"enable cannot cancel", schedule.ActionEnable, schedule.CurrentRunCancel, "y1234567", false},
+		{"run ID cannot be passed to continue", schedule.ActionDisable, schedule.CurrentRunContinue, "y1234567", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newScheduleServiceStoreFake()
+			value := validStoredSchedule(t, schedule.StatusEnabled)
+			store.values[value.ID] = value
+			service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+			result, err := service.Action(context.Background(), scheduleServicePrincipal(), value.ID, ScheduleActionCommand{
+				Action: tc.action, ExpectedVersion: value.Version, CurrentRunAction: tc.runAction, ExpectedRunID: tc.runID,
+			}, "schedule-cancel-run-001")
+			if tc.valid {
+				if err != nil || result.Schedule.Status != schedule.StatusDisabled || store.setStatusCalls != 1 ||
+					store.statusExpected != value.Version || store.statusExpectedRunID != tc.runID || store.statusRecord.Operation != "schedule.action" {
+					t.Fatalf("schedule action = %#v, %v", result, err)
+				}
+				return
+			}
+			if domain.CodeOf(err) != domain.CodeInvalidArgument || store.setStatusCalls != 0 {
+				t.Fatalf("invalid schedule action = %#v, %v, calls %d", result, err, store.setStatusCalls)
+			}
+		})
 	}
 }
 

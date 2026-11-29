@@ -4832,7 +4832,7 @@ export interface paths {
         put?: never;
         /**
          * Enable or disable a schedule
-         * @description Requires an Idempotency-Key and expected_version. Hostless schedules can be enabled when they do not configure browser observation. Disabling does not cancel the current run unless current_run_action is cancel.
+         * @description Requires an Idempotency-Key and expected_version. Hostless schedules can be enabled when they do not configure browser observation. Disabling preserves the current run by default. Explicit cancellation requires expected_run_id from the observed current run. If the schedule version or cancellable run no longer matches, neither change is applied.
          */
         post: operations["updateScheduleStatus"];
         delete?: never;
@@ -8779,6 +8779,8 @@ export interface components {
             expected_version: number;
             /** @enum {string} */
             current_run_action?: "continue" | "cancel";
+            /** @description Required only for disable with current_run_action cancel; identifies the specific current run to cancel. */
+            expected_run_id?: string;
         };
         /** @enum {string} */
         ScheduleRunStatus: "queued" | "running" | "waiting_user" | "pausing" | "paused" | "stopping" | "completed" | "failed" | "cancelled" | "skipped" | "missed";

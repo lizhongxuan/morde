@@ -357,14 +357,14 @@ func TestScheduleActionForwardsExpectedVersionAndIdempotencyKey(t *testing.T) {
 	service := &scheduleRoutesServiceStub{value: scheduleRoutesTestValue()}
 	principal := identity.Principal{UserID: "u1234567", Kind: identity.KindClient, TokenID: "t1234567"}
 	request := httptest.NewRequest(http.MethodPost, "/api/schedules/j1234567/actions",
-		strings.NewReader(`{"action":"disable","expected_version":2,"current_run_action":"cancel"}`))
+		strings.NewReader(`{"action":"disable","expected_version":2,"current_run_action":"cancel","expected_run_id":"y1234567"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Idempotency-Key", "schedule-action-1")
 	response := httptest.NewRecorder()
 	scheduleRoutesRouter(&principal, service).ServeHTTP(response, request)
 	if response.Code != http.StatusOK || service.actionCalls != 1 || service.actionID != "j1234567" ||
 		service.action.Action != schedule.ActionDisable || service.action.ExpectedVersion != 2 ||
-		service.action.CurrentRunAction != schedule.CurrentRunCancel || service.actionKey != "schedule-action-1" {
+		service.action.CurrentRunAction != schedule.CurrentRunCancel || service.action.ExpectedRunID != "y1234567" || service.actionKey != "schedule-action-1" {
 		t.Fatalf("POST schedule action status=%d action=%+v key=%q body=%s", response.Code, service.action, service.actionKey, response.Body)
 	}
 }

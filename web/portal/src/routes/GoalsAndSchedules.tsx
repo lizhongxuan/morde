@@ -18,9 +18,11 @@ type ScheduleRun = components['schemas']['ScheduleRun'];
 type ScheduleCreateRequest = components['schemas']['ScheduleCreateRequest'];
 type ScheduleUpdateRequest = components['schemas']['ScheduleUpdateRequest'];
 type ScheduleFields = Omit<ScheduleCreateRequest, 'observation' | 'host_id'> & { host_id?: string | null };
-type ScheduleStatusChange =
-  | { id: string; action: 'enable' | 'disable'; expectedVersion: number }
-  | { id: string; action: 'disable'; currentRunAction: 'continue' | 'cancel' };
+type ScheduleStatusChange = { id: string; expectedVersion: number } & (
+  | { action: 'enable' | 'disable'; currentRunAction?: undefined; expectedRunID?: undefined }
+  | { action: 'disable'; currentRunAction: 'continue'; expectedRunID?: undefined }
+  | { action: 'disable'; currentRunAction: 'cancel'; expectedRunID: string }
+);
 type ScheduleRuleOption = { candidateID: string; revision: number; sourceMemoryID: string; sourceMemoryRevision: number; label: string };
 type Host = Awaited<ReturnType<typeof portalApi.hosts>>['items'][number];
 type AvailableModel = Awaited<ReturnType<typeof loadAvailableModels>>['items'][number];
@@ -66,6 +68,10 @@ function forbidden(error: unknown) {
 function scheduleVersionChanged(error: unknown) {
   return error instanceof ApiError && error.status === 409 &&
     typeof error.details?.expected_version === 'number' && typeof error.details?.actual_version === 'number';
+}
+
+function scheduleRunChanged(error: unknown) {
+  return error instanceof ApiError && error.status === 409 && typeof error.details?.expected_run_id === 'string';
 }
 
 function statusLabel(status: GoalBody['status']) {
@@ -254,26 +260,21 @@ export function GoalsAndSchedules() {
     onError: (error) => { if (forbidden(error)) setScheduleWriteDenied(true); },
   });
   const scheduleAction = useMutation({
-    mutationFn: async (change: ScheduleStatusChange) => {
-      // Only the simple status toggle can safely bind to the displayed
-      // version without changing the existing active-run command semantics.
-      const withRun = 'currentRunAction' in change;
-      const expectedVersion = withRun ? (await portalApi.getSchedule(change.id)).version : change.expectedVersion;
-      return portalApi.scheduleAction(change.id, {
-        action: change.action,
-        expected_version: expectedVersion,
-        ...(withRun ? { current_run_action: change.currentRunAction } : {}),
-      });
-    },
+    mutationFn: (change: ScheduleStatusChange) => portalApi.scheduleAction(change.id, {
+      action: change.action,
+      expected_version: change.expectedVersion,
+      ...(change.currentRunAction ? { current_run_action: change.currentRunAction } : {}),
+      ...(change.expectedRunID ? { expected_run_id: change.expectedRunID } : {}),
+    }),
     onSuccess: async (_result, variables) => {
       await Promise.all([
         client.invalidateQueries({ queryKey: ['schedules'] }),
         client.invalidateQueries({ queryKey: ['schedules', variables.id, 'runs'] }),
       ]);
     },
-    onError: async (error, change) => {
+    onError: async (error) => {
       if (forbidden(error)) setScheduleWriteDenied(true);
-      if ('expectedVersion' in change && scheduleVersionChanged(error)) {
+      if (scheduleVersionChanged(error) || scheduleRunChanged(error)) {
         // Re-read the plan for review; do not replay the user's write.
         await client.invalidateQueries({ queryKey: ['schedules'] });
       }
@@ -303,8 +304,10 @@ export function GoalsAndSchedules() {
     scheduleUpdate.variables.expectedVersion === displayedScheduleForm.schedule.version &&
     scheduleVersionChanged(scheduleUpdate.error);
   const scheduleWriteError = scheduleCreate.error ?? (staleScheduleDraft ? null : scheduleUpdate.error) ?? scheduleAction.error;
-  const staleScheduleToggle = Boolean(scheduleAction.variables && 'expectedVersion' in scheduleAction.variables &&
-    scheduleVersionChanged(scheduleAction.error) && scheduleWriteError === scheduleAction.error);
+  const actionConflict = scheduleAction.error && scheduleWriteError === scheduleAction.error
+    ? scheduleRunChanged(scheduleAction.error) ? '当前运行已变更或正在更新，本次操作未执行。请查看最新状态后再操作。'
+      : scheduleVersionChanged(scheduleAction.error) ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : null
+    : null;
   const goalWriteError = goalCreate.error ?? goalUpdate.error ?? goalDelete.error ?? goalStatus.error;
 
   return <section className="goals-grid">
@@ -370,7 +373,7 @@ export function GoalsAndSchedules() {
         <button type="button" className="button button-primary" disabled={scheduleWriteDenied || staleScheduleDraft || scheduleUpdate.isPending || hosts.isPending || hosts.isError || preferences.isPending || preferences.isError || defaultHostUnavailable || models.isPending || !modelItems.length} onClick={() => setScheduleForm({ mode: 'create' })}>＋ 新建云端计划</button>
       </div>
       {scheduleWriteDenied && <FloatingError inline className="error-inline" role="alert">服务端拒绝了计划写操作（403）。此页已切换为只读状态，不会请求或保存额外授权凭据。</FloatingError>}
-      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{staleScheduleToggle ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : errorDetails(scheduleWriteError).message}</FloatingError>}
+      {scheduleWriteError && <FloatingError inline className="error-card" role="alert">{actionConflict ?? errorDetails(scheduleWriteError).message}</FloatingError>}
       {preferences.isError && <FloatingError inline className="error-card" role="alert">无法读取默认云端电脑设置，不能确定新计划的运行目标。{preferences.data && '当前仍显示最近一次确认的设置。'}<button type="button" className="button button-secondary" onClick={() => void preferences.refetch()}>重试</button></FloatingError>}
       {defaultHostUnavailable && <FloatingNotice className="notice-warning" data-notice-label="默认主机不可用">当前默认云端电脑不可用。请先在云端电脑页面重新选择默认电脑；不会自动切换到其他电脑。</FloatingNotice>}
       {displayedScheduleForm && <div hidden={revalidatingScheduleDraft} inert={revalidatingScheduleDraft}>
@@ -418,7 +421,10 @@ export function GoalsAndSchedules() {
               ariaLabel="定时计划列表"
               className="schedule-list"
               renderItem={(schedule) => {
-              const currentRunActive = isActiveRun(schedule.current_run);
+              const currentRun = schedule.current_run;
+              const currentRunActive = isActiveRun(currentRun);
+              const cancellableRun = currentRun?.task_id && ['queued', 'running', 'waiting_user', 'paused'].includes(currentRun.status)
+                ? currentRun : null;
               const scheduleRuns = expandedScheduleID === schedule.id ? runs.data?.pages.flatMap((page) => page.items) ?? [] : [];
               const lastVerified = schedule.observation ? lastVerifiedObservation(schedule, scheduleRuns) : null;
               return <article className="schedule-card" key={schedule.id}>
@@ -436,9 +442,9 @@ export function GoalsAndSchedules() {
                 </dl>}
                 <div className="schedule-actions">
                   {!scheduleWriteDenied && schedule.status !== 'completed' && !(schedule.status === 'enabled' && currentRunActive) && <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: schedule.status === 'enabled' ? 'disable' : 'enable', expectedVersion: schedule.version })}>{schedule.status === 'enabled' ? '停用' : '启用'}</button>}
-                  {!scheduleWriteDenied && schedule.status !== 'completed' && currentRunActive && schedule.status === 'enabled' && <>
-                    <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'continue' })}>停用并继续当前运行</button>
-                    <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', currentRunAction: 'cancel' })}>停用并取消当前运行</button>
+                  {!scheduleWriteDenied && currentRunActive && schedule.status === 'enabled' && <>
+                    <button type="button" className="button button-secondary" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', expectedVersion: schedule.version, currentRunAction: 'continue' })}>停用并继续当前运行</button>
+                    {cancellableRun && <button type="button" className="button button-danger-quiet" disabled={scheduleAction.isPending} onClick={() => scheduleAction.mutate({ id: schedule.id, action: 'disable', expectedVersion: schedule.version, currentRunAction: 'cancel', expectedRunID: cancellableRun.id })}>停用并取消当前运行</button>}
                   </>}
                   {!scheduleWriteDenied && <button type="button" className="button button-secondary" disabled={staleScheduleDraft || scheduleUpdate.isPending} onClick={() => {
                     scheduleUpdate.reset();

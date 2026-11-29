@@ -909,17 +909,17 @@ func TestPostgresScheduleEnableDisableUsesOptimisticVersionAndRecomputesNextRun(
 	value, _ := createPostgresSchedule(t, ctx, store, owner.ID, hostValue.ID, timing, schedule.MisfireSkip,
 		[]schedule.NotificationEvent{schedule.NotifyWaitingUser})
 	disabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "schedule-disable-key"), value.ID,
-		schedule.StatusDisabled, value.Version, value.Authorization)
+		schedule.StatusDisabled, value.Version, value.Authorization, "")
 	if err != nil || disabled.Status != schedule.StatusDisabled || disabled.Version != value.Version+1 || disabled.NextCheckAt != nil || disabled.NextOccurrenceKey != "" {
 		t.Fatalf("disabled schedule = %#v, %v", disabled, err)
 	}
 	enabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "schedule-enable-key"), value.ID,
-		schedule.StatusEnabled, disabled.Version, value.Authorization)
+		schedule.StatusEnabled, disabled.Version, value.Authorization, "")
 	if err != nil || enabled.Status != schedule.StatusEnabled || enabled.Version != disabled.Version+1 || enabled.NextCheckAt == nil || enabled.NextOccurrenceKey == "" {
 		t.Fatalf("re-enabled schedule = %#v, %v", enabled, err)
 	}
 	if _, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "schedule-stale-key"), value.ID,
-		schedule.StatusDisabled, value.Version, value.Authorization); domain.CodeOf(err) != domain.CodeConflict {
+		schedule.StatusDisabled, value.Version, value.Authorization, ""); domain.CodeOf(err) != domain.CodeConflict {
 		t.Fatalf("stale schedule version error = %v", err)
 	}
 }
@@ -938,13 +938,13 @@ func TestPostgresEveryNHoursTimingPersistsAndRestartsAfterEnable(t *testing.T) {
 		t.Fatalf("persisted every-N-hours timing = %#v, %v", loaded.Timing, err)
 	}
 	disabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "every-n-hours-disable"), value.ID,
-		schedule.StatusDisabled, loaded.Version, loaded.Authorization)
+		schedule.StatusDisabled, loaded.Version, loaded.Authorization, "")
 	if err != nil {
 		t.Fatalf("disable every-N-hours schedule: %v", err)
 	}
 	beforeEnable := time.Now().UTC()
 	enabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "every-n-hours-enable"), value.ID,
-		schedule.StatusEnabled, disabled.Version, disabled.Authorization)
+		schedule.StatusEnabled, disabled.Version, disabled.Authorization, "")
 	if err != nil || enabled.NextCheckAt == nil || enabled.Timing.IntervalHours != 6 ||
 		enabled.NextCheckAt.Before(beforeEnable.Add(time.Minute-time.Second)) ||
 		enabled.NextCheckAt.After(beforeEnable.Add(time.Minute+time.Second)) {
@@ -979,12 +979,12 @@ func TestPostgresAnchoredEveryNHoursTimingPersistsAndRestartsOnPhase(t *testing.
 	assertPhase("created", value.NextRunAt)
 
 	disabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "anchored-every-disable"), value.ID,
-		schedule.StatusDisabled, loaded.Version, loaded.Authorization)
+		schedule.StatusDisabled, loaded.Version, loaded.Authorization, "")
 	if err != nil {
 		t.Fatalf("disable anchored every-N-hours schedule: %v", err)
 	}
 	enabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, value.ID, "anchored-every-enable"), value.ID,
-		schedule.StatusEnabled, disabled.Version, disabled.Authorization)
+		schedule.StatusEnabled, disabled.Version, disabled.Authorization, "")
 	if err != nil {
 		t.Fatalf("re-enable anchored every-N-hours schedule: %v", err)
 	}
@@ -1086,14 +1086,14 @@ func TestPostgresScheduleDefinitionsPublishBusinessVersionsAndSyncProjection(t *
 	assertScheduleSyncRevision(t, store, owner.ID, updated.ID, updated.Version, 2)
 
 	disabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, updated.ID, "sync-disable-key"), updated.ID,
-		schedule.StatusDisabled, updated.Version, updated.Authorization)
+		schedule.StatusDisabled, updated.Version, updated.Authorization, "")
 	if err != nil || disabled.Version != updated.Version+1 {
 		t.Fatalf("disable schedule definition = %#v, %v", disabled, err)
 	}
 	assertScheduleSyncRevision(t, store, owner.ID, disabled.ID, disabled.Version, 3)
 
 	enabled, err := store.SetScheduleStatus(ctx, scheduleActionIdempotency(owner.ID, disabled.ID, "sync-enable-key"), disabled.ID,
-		schedule.StatusEnabled, disabled.Version, disabled.Authorization)
+		schedule.StatusEnabled, disabled.Version, disabled.Authorization, "")
 	if err != nil || enabled.Version != disabled.Version+1 {
 		t.Fatalf("enable schedule definition = %#v, %v", enabled, err)
 	}

@@ -17,6 +17,7 @@ import (
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/schedule"
 	"morde/server/internal/domain/task"
+	"morde/server/internal/httpserver"
 )
 
 // ScheduleService is the application boundary used by the Schedule HTTP
@@ -71,6 +72,7 @@ type scheduleActionRequest struct {
 	Action           schedule.Action           `json:"action"`
 	ExpectedVersion  *int64                    `json:"expected_version"`
 	CurrentRunAction schedule.CurrentRunAction `json:"current_run_action"`
+	ExpectedRunID    string                    `json:"expected_run_id"`
 }
 
 type scheduleBudgetResponse struct {
@@ -329,7 +331,7 @@ func (h *api) registerSchedules(group *gin.RouterGroup, service ScheduleService)
 		}
 		value, err := service.Update(c.Request.Context(), principal, id, command, key)
 		if err != nil {
-			writeError(c, err)
+			writeScheduleMutationError(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, toScheduleResponse(value))
@@ -362,10 +364,10 @@ func (h *api) registerSchedules(group *gin.RouterGroup, service ScheduleService)
 			return
 		}
 		result, err := service.Action(c.Request.Context(), principal, id, app.ScheduleActionCommand{
-			Action: request.Action, ExpectedVersion: *request.ExpectedVersion, CurrentRunAction: request.CurrentRunAction,
+			Action: request.Action, ExpectedVersion: *request.ExpectedVersion, CurrentRunAction: request.CurrentRunAction, ExpectedRunID: request.ExpectedRunID,
 		}, key)
 		if err != nil {
-			writeError(c, err)
+			writeScheduleMutationError(c, err)
 			return
 		}
 		var currentRun *scheduleRunResponse
@@ -407,6 +409,31 @@ func (h *api) registerSchedules(group *gin.RouterGroup, service ScheduleService)
 		}
 		c.JSON(http.StatusOK, scheduleRunListResponse{Items: items, NextCursor: result.NextCursor})
 	})
+}
+
+// Schedule writes can safely disclose the version pair or the caller's
+// expected run ID. Keep arbitrary domain messages and details out of the API.
+func writeScheduleMutationError(c *gin.Context, err error) {
+	var conflict *domain.Error
+	if !errors.As(err, &conflict) || conflict == nil || conflict.Code != domain.CodeConflict {
+		writeError(c, err)
+		return
+	}
+	expected, hasExpected := conflict.Details["expected_version"].(int64)
+	actual, hasActual := conflict.Details["actual_version"].(int64)
+	expectedRunID, hasRun := conflict.Details["expected_run_id"].(string)
+	safe := domain.NewError(domain.CodeConflict, safeMessage(domain.CodeConflict))
+	switch {
+	case hasExpected && hasActual && expected > 0 && actual > 0:
+		safe.Details["expected_version"] = expected
+		safe.Details["actual_version"] = actual
+	case hasRun && schedule.ValidRunID(expectedRunID):
+		safe.Details["expected_run_id"] = expectedRunID
+	default:
+		writeError(c, err)
+		return
+	}
+	httpserver.WriteError(c, safe)
 }
 
 func registerScheduleRoutes(group *gin.RouterGroup, service scheduleRoutesService) {

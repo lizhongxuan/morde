@@ -6916,7 +6916,7 @@ paths:
       tags: [Schedules]
       operationId: updateScheduleStatus
       summary: Enable or disable a schedule
-      description: Requires an Idempotency-Key and expected_version. Hostless schedules can be enabled when they do not configure browser observation. Disabling does not cancel the current run unless current_run_action is cancel.
+      description: Requires an Idempotency-Key and expected_version. Hostless schedules can be enabled when they do not configure browser observation. Disabling preserves the current run by default. Explicit cancellation requires expected_run_id from the observed current run. If the schedule version or cancellable run no longer matches, neither change is applied.
       security: [{ portalSession: [] }, { clientCredential: [] }]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -11998,6 +11998,10 @@ components:
         action: { type: string, enum: [enable, disable] }
         expected_version: { type: integer, format: int64, minimum: 1 }
         current_run_action: { type: string, enum: [continue, cancel] }
+        expected_run_id:
+          type: string
+          pattern: '^y[a-z0-9]{7}$'
+          description: Required only for disable with current_run_action cancel; identifies the specific current run to cancel.
     ScheduleRunStatus: { type: string, enum: [queued, running, waiting_user, pausing, paused, stopping, completed, failed, cancelled, skipped, missed] }
     ScheduleRunSkipReason: { type: string, enum: [dst_gap, overlap, authorization_ended, personal_rule_revoked] }
     SchedulePersonalRuleValidationStatus: { type: string, enum: [not_bound, validated, revoked] }

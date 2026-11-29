@@ -121,6 +121,7 @@ type cloudDSHScheduleActionArguments struct {
 	ExpectedVersion  int64  `json:"expected_version"`
 	Action           string `json:"action"`
 	CurrentRunAction string `json:"current_run_action"`
+	ExpectedRunID    string `json:"expected_run_id"`
 }
 
 type cloudDSHScheduleRunsArguments struct {
@@ -158,8 +159,8 @@ func cloudDSHScheduleToolDefinitions() []AgentToolDefinition {
 			"Update a schedule with its current version. Set title, objective, or timing to null to leave it unchanged. Set file_delivery_intent explicitly to none, required, or unclear to change it; omission preserves its current value. Base the value on the user's explicit request, never objective text. This intent does not grant computer or Workspace capability; the service enforces those requirements. The owner, model, and Host binding cannot be changed here.",
 			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"expected_version":{"type":"integer","minimum":1},"title":{"type":["string","null"],"maxLength":32768},"objective":{"type":["string","null"],"maxLength":32768},"file_delivery_intent":{"type":"string","enum":["none","required","unclear"]},"timing":{"type":["object","null"],"properties":{"kind":{"type":"string","enum":["once","daily","weekly","every_n_hours"]},"run_at":{"type":"string"},"starts_on":{"type":"string"},"local_time":{"type":"string"},"time_zone":{"type":"string","minLength":1,"maxLength":64},"weekdays":{"type":"array","items":{"type":"integer"}},"interval_hours":{"type":"integer"},"anchor_at":{"type":"string"}},"required":["kind","run_at","starts_on","local_time","time_zone","weekdays","interval_hours","anchor_at"],"additionalProperties":false}},"required":["schedule_id","expected_version","title","objective","timing"],"additionalProperties":false}`, identity.ScopeScheduleManage),
 		cloudDSHScheduleTool(cloudDSHScheduleActionToolName,
-			"Enable or disable a schedule using its current version. current_run_action may be empty, continue, or cancel; choose cancel only when the user asks to stop an active run.",
-			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"expected_version":{"type":"integer","minimum":1},"action":{"type":"string","enum":["enable","disable"]},"current_run_action":{"type":"string","enum":["","continue","cancel"]}},"required":["schedule_id","expected_version","action","current_run_action"],"additionalProperties":false}`, identity.ScopeScheduleManage),
+			"Enable or disable a schedule using its current version. current_run_action may be empty, continue, or cancel; choose cancel only when the user asks to stop an active run, and pass the observed current_run.id as expected_run_id.",
+			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"expected_version":{"type":"integer","minimum":1},"action":{"type":"string","enum":["enable","disable"]},"current_run_action":{"type":"string","enum":["","continue","cancel"]},"expected_run_id":{"type":"string","pattern":"^y[a-z0-9]{7}$"}},"required":["schedule_id","expected_version","action","current_run_action"],"additionalProperties":false}`, identity.ScopeScheduleManage),
 		cloudDSHScheduleTool(cloudDSHScheduleRunsToolName,
 			"Read run history for a schedule owned by the current user.",
 			`{"type":"object","properties":{"schedule_id":{"type":"string","minLength":8,"maxLength":8},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":1024}},"required":["schedule_id","limit","cursor"],"additionalProperties":false}`, identity.ScopeScheduleRead),
@@ -566,7 +567,7 @@ func (b *CloudDSHToolBroker) executeScheduleServiceTool(ctx context.Context, cur
 		}
 		result, err := b.schedules.Action(ctx, principal, args.ScheduleID, ScheduleActionCommand{
 			Action: schedule.Action(args.Action), ExpectedVersion: args.ExpectedVersion,
-			CurrentRunAction: schedule.CurrentRunAction(args.CurrentRunAction),
+			CurrentRunAction: schedule.CurrentRunAction(args.CurrentRunAction), ExpectedRunID: args.ExpectedRunID,
 		}, idempotencyKey)
 		if err != nil {
 			return nil, "", err

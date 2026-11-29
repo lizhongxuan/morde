@@ -499,6 +499,45 @@ describe('GoalsAndSchedules', () => {
     expect(path.includes('&schedule') ? detail : list).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    { command: 'continue', label: '停用并继续当前运行', conflict: false },
+    { command: 'cancel', label: '停用并取消当前运行', conflict: false },
+    { command: 'cancel', label: '停用并取消当前运行', conflict: true },
+  ] as const)('binds $command to the displayed plan and run (conflict: $conflict)', async ({ command, label, conflict }) => {
+    const user = userEvent.setup();
+    mockEmptyGoalsAndSchedules();
+    const currentRun: components['schemas']['ScheduleRun'] = {
+      id: 'y1234567', schedule_id: schedule.id, schedule_version: 2, occurrence_key: 'occurrence-1', scheduled_at: schedule.next_run_at,
+      coalesced_count: 0, status: 'running', skip_reason: null, task_id: 'q1234567', notification_events: [],
+      observation: null, personal_rule: null, personal_rule_validation_status: 'not_bound',
+      personal_rule_validated_at: null, personal_rule_revoked_at: null, observation_outcome: 'unknown',
+      created_at: schedule.created_at, updated_at: schedule.updated_at, finished_at: null,
+    };
+    const displayed = { ...schedule, current_run: currentRun };
+    const refreshed = { ...schedule, title: '刷新后的计划', current_run: { ...currentRun, id: 'y7654321' } };
+    const reads = vi.mocked(portalApi.schedules).mockResolvedValueOnce({ items: [displayed], next_cursor: '' })
+      .mockResolvedValue({ items: [refreshed], next_cursor: '' });
+    const detail = vi.spyOn(portalApi, 'getSchedule').mockResolvedValue(refreshed);
+    const write = vi.spyOn(portalApi, 'scheduleAction').mockImplementation(async () => {
+      if (conflict) {
+        throw new ApiError({ status: 409, code: 'conflict', message: 'run changed', details: { expected_run_id: currentRun.id } });
+      }
+      return { schedule: { ...displayed, status: 'disabled', version: 3 }, current_run: currentRun };
+    });
+    renderPage('/goals?view=schedules');
+
+    await user.click(await screen.findByRole('button', { name: label }));
+    await waitFor(() => expect(write).toHaveBeenCalledWith(schedule.id, {
+      action: 'disable', expected_version: 2, current_run_action: command,
+      ...(command === 'cancel' ? { expected_run_id: currentRun.id } : {}),
+    }));
+    if (conflict) expect(await screen.findByText(/当前运行已变更或正在更新，本次操作未执行/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: refreshed.title })).toBeInTheDocument();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(detail).not.toHaveBeenCalled();
+  });
+
   it.each(['confirmed', 'revoked'] as const)(
     'gates an open draft while the original-chat schedule is revalidated: %s', async (access) => {
       const user = userEvent.setup();

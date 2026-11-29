@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"morde/server/internal/app"
@@ -288,9 +289,10 @@ func (s *Store) UpdateSchedule(ctx context.Context, ownerID string, record app.I
 	return result, err
 }
 
-func (s *Store) SetScheduleStatus(ctx context.Context, record app.IdempotencyRecord, id string, target schedule.Status, expectedVersion int64, authorization task.Authorization) (schedule.Schedule, error) {
+func (s *Store) SetScheduleStatus(ctx context.Context, record app.IdempotencyRecord, id string, target schedule.Status, expectedVersion int64, authorization task.Authorization, expectedRunID string) (schedule.Schedule, error) {
 	if !schedule.ValidID(id) || !domain.ValidUserID(record.OwnerID) || record.ResourceID != id || expectedVersion < 1 ||
-		(target != schedule.StatusEnabled && target != schedule.StatusDisabled) {
+		(target != schedule.StatusEnabled && target != schedule.StatusDisabled) ||
+		(expectedRunID != "" && (target != schedule.StatusDisabled || !schedule.ValidRunID(expectedRunID))) {
 		return schedule.Schedule{}, domain.InvalidArgument("schedule_action", "schedule action fields are invalid")
 	}
 	var result schedule.Schedule
@@ -316,6 +318,11 @@ func (s *Store) SetScheduleStatus(ctx context.Context, record app.IdempotencyRec
 		}
 		if value.Version != expectedVersion {
 			return scheduleVersionConflictError(expectedVersion, value.Version)
+		}
+		if expectedRunID != "" {
+			if err := cancelScheduleRunInTx(ctx, tx, value, expectedRunID); err != nil {
+				return err
+			}
 		}
 		if target == schedule.StatusEnabled && gate.state != execution.StateEnabled {
 			return ownerExecutionDisabledError(gate)
@@ -376,6 +383,41 @@ func (s *Store) SetScheduleStatus(ctx context.Context, record app.IdempotencyRec
 		return err
 	})
 	return result, err
+}
+
+// cancelScheduleRunInTx runs under the schedule row lock after the definition
+// version check. Never wait for a running Task that is settling a result and may
+// need the schedule row itself; report a conflict so neither write is committed.
+func cancelScheduleRunInTx(ctx context.Context, tx pgx.Tx, value schedule.Schedule, expectedRunID string) error {
+	conflict := domain.NewError(domain.CodeConflict, "current schedule run changed or is busy")
+	conflict.Details["expected_run_id"] = expectedRunID
+	run := value.CurrentRun
+	if run == nil || run.ID != expectedRunID || run.TaskID == nil {
+		return conflict
+	}
+
+	var status task.Status
+	var leaseVersion int64
+	err := tx.QueryRow(ctx, `SELECT status, lease_version
+FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE NOWAIT`, *run.TaskID, value.OwnerID).Scan(&status, &leaseVersion)
+	var pgErr *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "55P03") {
+		return conflict
+	}
+	if err != nil {
+		return fmt.Errorf("lock current scheduled task for cancellation: %w", err)
+	}
+	if !actionAllowedFrom(task.ActionCancel, status) {
+		return conflict
+	}
+	if leaseVersion == math.MaxInt64 {
+		return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+	}
+	requestID, err := domain.NewTaskActionID()
+	if err != nil {
+		return fmt.Errorf("generate scheduled task stop id: %w", err)
+	}
+	return queueTaskStopInTx(ctx, tx, *run.TaskID, value.OwnerID, task.ActionCancel, status, requestID)
 }
 
 // recordScheduleDefinitionChange publishes the definition's business version
