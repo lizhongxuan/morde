@@ -275,7 +275,10 @@ func TestConversationRevisionStopsRealAgentAndRestartsWithLatestMessages(t *test
 		t.Fatalf("claim initial task: found=%t err=%v", found, err)
 	}
 	model := &revisionSideEffectModel{started: make(chan struct{}), firstNoted: make(chan struct{})}
-	executor := revisionTestExecutorWithCheckpoints(t, f.store, model, nil, revisionPersonalBroker(t, f.store))
+	broker := revisionPersonalBroker(t, f.store)
+	executor := revisionTestExecutorWithOptions(t, f.store, model, nil, func(options *worker.CloudDSHExecutorOptions) {
+		options.Completion = broker
+	}, broker)
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- executor.ExecuteTask(ctx, first) }()
 	select {
@@ -392,7 +395,7 @@ ON i.task_id=t.id AND i.agent_generation=t.agent_generation WHERE t.id=$1`, task
 	if err != nil || !found || second.ID != taskID {
 		t.Fatalf("claim revised task: found=%t err=%v", found, err)
 	}
-	if err := executor.ExecuteTask(ctx, second); !errors.Is(err, worker.ErrCloudDSHCompletionPending) {
+	if err := executor.ExecuteTask(ctx, second); err != nil {
 		model.mu.Lock()
 		modelCalls := len(model.calls)
 		model.mu.Unlock()
@@ -451,5 +454,57 @@ FROM task_revision_starts WHERE task_id=$1`, taskID).Scan(&initialStarts, &skipp
  (SELECT count(*) FROM conversation_message_routes WHERE message_id=ANY($1::text[]) AND state='routed'),
  (SELECT count(*) FROM conversation_messages WHERE id=ANY($1::text[]) AND delivery_status='applied')`, changes).Scan(&routed, &delivered); err != nil || routed != len(changes) || delivered != len(changes) {
 		t.Fatalf("checkpoint did not acknowledge all revision messages: routed=%d delivered=%d err=%v", routed, delivered, err)
+	}
+
+	if details.Task.Status != task.StatusCompleted || details.Task.Result != "Updated result." {
+		t.Fatalf("latest result did not settle: status=%s result=%q", details.Task.Status, details.Task.Result)
+	}
+	if _, err := f.store.QueueReadyConversationResultReviews(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	reviewFixture := resultAggregationFixture{store: f.store, ownerID: f.ownerID, conversation: f.conversation}
+	review := reviewFixture.runNextReview(t)
+	if len(review.sources) != 1 || review.sources[0].TaskID != taskID || review.sources[0].TaskRevision != 2 ||
+		review.sources[0].Content != "Updated result." {
+		t.Fatalf("review did not receive exactly the current result: sources=%+v", review.sources)
+	}
+	// A second subscriber may reconnect after completion. Its active task
+	// list is empty; only the persisted conversation page can identify the
+	// grouped receipt's exact current revision.
+	active, err := f.store.ListConversationTasks(ctx, f.ownerID, "", f.conversation.ID, nil, app.ConversationTaskViewActive,
+		app.PageRequest{Limit: 10})
+	if err != nil || len(active.Items) != 0 {
+		t.Fatalf("active view on cold reconnect: tasks=%v err=%v", active.Items, err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		page, err := f.store.ListMessages(ctx, f.ownerID, f.conversation.ID, app.PageRequest{Limit: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var finalMessages int
+		for _, message := range page.Items {
+			if strings.Contains(message.Content, "STALE ORIGINAL RESULT") {
+				t.Fatal("obsolete result visible after reconnect")
+			}
+			for _, source := range message.Sources {
+				if source.TaskID != taskID {
+					continue
+				}
+				if source.TaskRevision != 2 || source.Content != "Updated result." {
+					t.Fatalf("unexpected delivered source after reconnect: %+v", source)
+				}
+				finalMessages++
+				revision := source.TaskRevision
+				matched, recorded, err := f.store.RecordConversationDeliveryReceipt(ctx, f.ownerID, app.ConversationDeliveryReceipt{
+					ConversationID: f.conversation.ID, TaskID: taskID, MessageID: message.ID, TaskRevision: &revision, Surface: "ios",
+				})
+				if err != nil || !matched || recorded != (attempt == 0) {
+					t.Fatalf("reconnect receipt attempt %d: matched=%t recorded=%t err=%v", attempt, matched, recorded, err)
+				}
+			}
+		}
+		if finalMessages != 1 {
+			t.Fatalf("reconnect attempt %d: got %d final task sources, want one", attempt, finalMessages)
+		}
 	}
 }
