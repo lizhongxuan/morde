@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, Notification, safeStorage, session, shell, Tray, WebContentsView, type MessageBoxOptions, type Session, type WebContents } from "electron";
+import { shouldLogMordeHTTPTrace } from "./morde-http-trace.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
@@ -23,6 +24,7 @@ function outgoingHeaders(input: RequestInfo | URL, init?: RequestInit): Headers 
   return headers;
 }
 function recordRequestTrace(requestHeaders: Headers, responseHeaders: Headers | undefined, status: number): void {
+  if (!shouldLogMordeHTTPTrace(status, process.env.MORDE_DEBUG_HTTP_TRACE)) return;
   const requestID = requestHeaders.get("X-Request-Id");
   const parentTraceID = requestHeaders.get("traceparent")?.split("-")[1];
   const responseTraceID = responseHeaders?.get("X-Trace-Id");

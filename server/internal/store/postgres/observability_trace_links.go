@@ -3,9 +3,13 @@ package postgres
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
+	"morde/server/internal/app"
 	"morde/server/internal/domain"
 )
 
@@ -36,4 +40,23 @@ func validLowerHexIdentifier(value string, length int) bool {
 		}
 	}
 	return false
+}
+
+func (s *Store) GetConversationRouteObservabilityContext(ctx context.Context, ownerID, conversationID, messageID string) (app.TaskObservabilityContext, bool, error) {
+	if !domain.ValidUserID(ownerID) || !domain.ValidConversationID(conversationID) || !domain.ValidMessageID(messageID) {
+		return app.TaskObservabilityContext{}, false, domain.InvalidArgument("trace_link", "conversation trace link identity is invalid")
+	}
+	var value app.TaskObservabilityContext
+	err := s.pool.QueryRow(ctx, `SELECT link.trace_id,link.span_id,link.request_id,message.id
+FROM conversation_messages message JOIN observability_trace_links link ON link.message_id=message.id
+WHERE message.id=$1 AND message.owner_id=$2 AND message.conversation_id=$3 AND message.role='user'
+ORDER BY link.created_at ASC,link.span_id ASC LIMIT 1`, messageID, ownerID, conversationID).
+		Scan(&value.OriginTraceID, &value.OriginSpanID, &value.RequestID, &value.MessageID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.TaskObservabilityContext{}, false, nil
+	}
+	if err != nil {
+		return app.TaskObservabilityContext{}, false, fmt.Errorf("read conversation route trace link: %w", err)
+	}
+	return value, true, nil
 }

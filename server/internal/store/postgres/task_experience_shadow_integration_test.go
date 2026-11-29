@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain/task"
+	"morde/server/migrations"
 )
 
 func TestPostgresTaskExperienceShadowScopeAndRetirement(t *testing.T) {
@@ -65,4 +67,45 @@ func TestPostgresTaskExperienceShadowScopeAndRetirement(t *testing.T) {
 	if didSave, err := store.SaveTaskExperienceShadow(ctx, entry); didSave || err != nil {
 		t.Fatalf("revoked reference cannot be recaptured: saved=%t err=%v", didSave, err)
 	}
+
+	// Exercise the actual migration SQL against this disposable database
+	// without moving the Goose version or rolling back unrelated migrations.
+	sql, err := migrations.FS.ReadFile("00287_task_experience_shadow.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, down, found := strings.Cut(string(sql), "-- +goose Down")
+	if !found {
+		t.Fatal("experience migration is missing its rollback")
+	}
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, down); err != nil {
+		t.Fatalf("rehearse experience schema rollback: %v", err)
+	}
+	var removed bool
+	var originalResult string
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('task_experience_shadow') IS NULL,
+  coalesce((SELECT content FROM conversation_messages WHERE id=$1),'')`, evidence.MessageID).Scan(&removed, &originalResult); err != nil || !removed || originalResult != result {
+		t.Fatalf("rollback must remove only shadow references: removed=%t source_same=%t err=%v", removed, originalResult == result, err)
+	}
+	if _, err := tx.Exec(ctx, up); err != nil {
+		t.Fatalf("rehearse clean shadow schema restoration: %v", err)
+	}
+	var remaining int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM task_experience_shadow`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("restoration must not recapture retired experience: count=%d err=%v", remaining, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("discard shadow schema rehearsal: %v", err)
+	}
+	var state string
+	if err := store.pool.QueryRow(ctx, `SELECT state FROM task_experience_shadow WHERE task_id=$1 AND claim_id=$2`,
+		evidence.TaskID, evidence.ClaimID).Scan(&state); err != nil || state != "revoked" {
+		t.Fatalf("schema rehearsal escaped its transaction: state=%q err=%v", state, err)
+	}
+
 }

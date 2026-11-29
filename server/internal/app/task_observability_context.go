@@ -22,3 +22,9 @@ type TaskObservabilityContextReader interface {
 type TaskAttemptTraceLinker interface {
 	LinkTaskAttemptTrace(context.Context, string, int64, TaskObservabilityContext, string, string) error
 }
+
+// ConversationRouteObservabilityContextReader finds only correlation metadata
+// belonging to the leased input, including when no Task is created.
+type ConversationRouteObservabilityContextReader interface {
+	GetConversationRouteObservabilityContext(ctx context.Context, ownerID, conversationID, messageID string) (TaskObservabilityContext, bool, error)
+}
