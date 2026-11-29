@@ -201,6 +201,47 @@ func TestConversationRouteFailureLogIncludesSafeErrorCode(t *testing.T) {
 	}
 }
 
+func TestConversationRouteKeepsSingleCompletedResultWhenReviewIsTruncated(t *testing.T) {
+	const fullResult = "项目结论。 [已读取的来源](https://github.com/example/project/blob/frozen/README.md)"
+	for _, tc := range []struct {
+		name, category string
+		count          int
+		content        string
+		fallback       bool
+	}{
+		{"single verified source", "model_completion_shape", 1, fullResult, true},
+		{"multiple sources need review", "model_completion_shape", 2, fullResult, false},
+		{"missing result", "model_completion_shape", 1, "", false},
+		{"unexpected JSON failure", "unknown_json_field", 1, fullResult, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, stub := newRouteWorkerTest(t)
+			stub.claim.Input.ResultReviewID = "m2345678"
+			review := &app.ConversationTaskResultReview{}
+			for index := 0; index < tc.count; index++ {
+				review.Sources = append(review.Sources, app.ConversationTaskResultSource{TaskID: "q1234567", TaskRevision: 0, AuthorizationVersion: 1, EventSequence: 2, Content: tc.content})
+			}
+			stub.snapshot.Context.ResultReview = review
+			stub.decision = app.ConversationRouteDecision{InvalidOutput: true, InvalidOutputCategory: tc.category}
+			_, err := worker.RunOnce(context.Background())
+			wantCalls := 1
+			if tc.content == "" {
+				wantCalls = 0 // Missing result is rejected during request preflight.
+			}
+			if err != nil || stub.classifies != wantCalls {
+				t.Fatalf("route review calls=%d, want %d, err=%v", stub.classifies, wantCalls, err)
+			}
+			if tc.fallback {
+				if len(stub.applied) != 1 || len(stub.failures) != 0 || stub.applied[0].Action != app.ConversationRouteReply || stub.applied[0].Reply != fullResult {
+					t.Fatalf("complete cited result was not preserved: applied=%#v failure=%#v", stub.applied, stub.failures)
+				}
+			} else if len(stub.applied) != 0 || len(stub.failures) != 1 {
+				t.Fatalf("unqualified fallback changed state: applied=%#v failure=%#v", stub.applied, stub.failures)
+			}
+		})
+	}
+}
+
 func TestConversationRouteInvalidOutputLogContainsMetadataOnly(t *testing.T) {
 	worker, stub := newRouteWorkerTest(t)
 	core, logs := observer.New(zap.WarnLevel)

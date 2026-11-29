@@ -3609,7 +3609,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			modelCall := app.ModelCall{Source: app.ModelCallTask, Task: &modelFence,
 				ModelID: value.ModelID, CallID: frame.ID, LedgerCallID: ledgerCallID,
 				BudgetPlanID: frame.BudgetPlanID, BudgetCallID: frame.BudgetCallID,
-				BudgetRequestDigest: frame.RequestDigest, RawRequest: append(json.RawMessage(nil), frame.Request...), ImageResolver: state.images}
+				BudgetRequestDigest: frame.RequestDigest, RawRequest: append(json.RawMessage(nil), frame.Request...), ImageResolver: state.images,
+				BoundedWebResearch: state.identity.SessionID == rootIdentity.SessionID && cloudDSHWebResearchProfileActive(value)}
 			var memoryVersions []app.CloudDSHMemoryVersion
 			if protectsMemory {
 				memoryVersions, err = cloudDSHMemoryWritesWithReceipts(states, false, recoveredPersonalWrites)

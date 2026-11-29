@@ -318,6 +318,19 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 	}
 	if decision.InvalidOutput {
+		if claim.Input.ResultReviewID != "" && decision.InvalidOutputCategory == "model_completion_shape" &&
+			snapshot.Context.ResultReview != nil && len(snapshot.Context.ResultReview.Sources) == 1 {
+			// The provider's rewriting turn was incomplete. Do not discard a
+			// single already-completed result or publish the partial rewrite.
+			// Apply rechecks authorization, the source/revision and result
+			// validation in the same transaction as original-chat delivery.
+			source := snapshot.Context.ResultReview.Sources[0]
+			if app.ValidConversationRouteReply(source.Content) {
+				fallback := app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: source.Content}
+				w.conversationRouteTraceEvent(ctx, "result_review_original_fallback", "selected", "model_completion_shape")
+				return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, fallback)
+			}
+		}
 		if claim.Input.ResultReviewID == "" {
 			if recovery, ok := w.options.Actions.(app.ConversationRouteInvalidOutputRecovery); ok {
 				requeued, recoveryErr := recovery.RequeueConversationRouteAfterInvalidOutput(ctx, claim)

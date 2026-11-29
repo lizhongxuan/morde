@@ -259,6 +259,14 @@ func TestConversationRouteModelToolDecisionRoutesLookupToDSHTask(t *testing.T) {
 	if err := store.ReleaseConversationRoute(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the initial decision inside the fixed aggregation window even if a
+	// loaded test runner pauses briefly before the first classification.
+	if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes
+SET aggregation_started_at=statement_timestamp()+interval '1 minute',
+    aggregation_deadline=statement_timestamp()+interval '1 minute 350 milliseconds'
+WHERE message_id=$1`, claim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
 	routeWorker, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
 		Queue: store, Actions: store, Models: gateway, WorkerID: "route-direct-tool-model-test",
 		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
@@ -273,11 +281,44 @@ func TestConversationRouteModelToolDecisionRoutesLookupToDSHTask(t *testing.T) {
 		t.Fatalf("controlled model calls = %d, want 1", calls)
 	}
 
+	var firstRouteState, aggregationState, firstTaskID, firstCallID, firstCallState, firstLedgerState, firstAction string
+	var nextAttempt int64
+	if err := store.pool.QueryRow(ctx, `SELECT r.state,r.aggregation_state,r.route_attempt,COALESCE(m.task_id,''),c.call_id,c.state,l.state,
+COALESCE(c.decision->>'Action','')
+FROM conversation_message_routes r
+JOIN conversation_messages m ON m.id=r.message_id
+JOIN conversation_route_model_calls c ON c.message_id=r.message_id AND c.phase='normal' AND c.attempt=$2
+JOIN model_call_ledger l ON l.owner_id=c.actor_id AND l.source=c.source AND l.call_id=c.call_id
+WHERE r.message_id=$1`, claim.Message.ID, claim.RouteAttempt).Scan(&firstRouteState, &aggregationState, &nextAttempt, &firstTaskID,
+		&firstCallID, &firstCallState, &firstLedgerState, &firstAction); err != nil {
+		t.Fatal(err)
+	}
+	if firstRouteState != "pending" || aggregationState != "waiting" || nextAttempt != claim.RouteAttempt+1 || firstTaskID != "" ||
+		firstCallID == "" || firstCallState != "settled" || firstLedgerState != "settled" || firstAction != string(app.ConversationRouteNew) {
+		t.Fatalf("lookup did not settle its first classification before aggregation: route=%q/%q attempt=%d task=%q call=%q/%q ledger=%q action=%q",
+			firstRouteState, aggregationState, nextAttempt, firstTaskID, firstCallID, firstCallState, firstLedgerState, firstAction)
+	}
+	// Advance the isolated route to the far side of that same-size window;
+	// production still performs the deadline check and claims the next attempt.
+	if _, err := store.pool.Exec(ctx, `UPDATE conversation_message_routes
+SET aggregation_started_at=statement_timestamp()-interval '1 second',
+    aggregation_deadline=statement_timestamp()-interval '650 milliseconds'
+WHERE message_id=$1`, claim.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := routeWorker.RunOnce(ctx); err != nil || !found {
+		t.Fatalf("finalize aggregated lookup route: found=%t err=%v", found, err)
+	}
+	if calls := client.calls.Load(); calls != 2 {
+		t.Fatalf("controlled model calls = %d, want initial plus one aggregation classification", calls)
+	}
+
 	var routeState, deliveryStatus, sourceTaskID, taskStatus string
-	var routeCallState, ledgerState, action string
+	var routeCallID, routeCallState, ledgerState, action string
+	var finalAttempt int64
 	var hidden, acknowledgementRequested bool
 	if err := store.pool.QueryRow(ctx, `SELECT r.state,m.delivery_status,COALESCE(m.task_id,''),c.state,l.state,
-COALESCE(c.decision->>'Action',''),COALESCE(t.status,''),
+COALESCE(c.decision->>'Action',''),COALESCE(t.status,''),r.route_attempt,c.call_id,
 EXISTS(SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=t.id),r.acknowledgement_requested
 FROM conversation_message_routes r
 JOIN conversation_messages m ON m.id=r.message_id
@@ -285,8 +326,12 @@ JOIN conversation_route_model_calls c ON c.message_id=r.message_id AND c.phase='
 JOIN model_call_ledger l ON l.owner_id=c.actor_id AND l.source=c.source AND l.call_id=c.call_id
 LEFT JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id
 WHERE r.message_id=$1`, claim.Message.ID).Scan(&routeState, &deliveryStatus, &sourceTaskID,
-		&routeCallState, &ledgerState, &action, &taskStatus, &hidden, &acknowledgementRequested); err != nil {
+		&routeCallState, &ledgerState, &action, &taskStatus, &finalAttempt, &routeCallID, &hidden, &acknowledgementRequested); err != nil {
 		t.Fatal(err)
+	}
+	if finalAttempt != nextAttempt || routeCallID == "" || routeCallID == firstCallID {
+		t.Fatalf("aggregation classification reused or drifted from its metered attempt: first=%q final=%q attempt=%d want=%d",
+			firstCallID, routeCallID, finalAttempt, nextAttempt)
 	}
 	if routeState != "routed" || deliveryStatus != string(conversation.DeliveryApplied) || sourceTaskID == "" ||
 		routeCallState != "settled" || ledgerState != "settled" || action != string(app.ConversationRouteNew) ||
