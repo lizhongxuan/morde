@@ -632,6 +632,10 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 }
 
 func taskTerminalDeliveryHasLaterConversationInputInTx(ctx context.Context, tx pgx.Tx, claim TaskTerminalDeliveryClaim) (bool, error) {
+	// Publication holds the conversation lock. Exempt only an applied route that
+	// started a distinct Task and did not explicitly reference the source Task.
+	// The new Task's initial context ends immediately before its starting message,
+	// not before a subsequent steer, stop, or other follow-up to that Task.
 	var found bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM task_events source
@@ -640,6 +644,17 @@ func taskTerminalDeliveryHasLaterConversationInputInTx(ctx context.Context, tx p
  LEFT JOIN conversation_message_routes route ON route.message_id=message.id
  WHERE source.task_id=$1 AND source.sequence=$3 AND source.event_type=$4
    AND GREATEST(message.created_at,COALESCE(route.updated_at,message.created_at))>source.created_at
+   AND NOT EXISTS (
+     SELECT 1 FROM tasks other
+     JOIN task_events initial ON initial.task_id=other.id AND initial.sequence=1
+     WHERE route.state='routed' AND route.owner_id=message.owner_id AND route.actor_id=message.actor_id
+       AND route.conversation_id=message.conversation_id AND route.duplicate_of_message_id IS NULL
+       AND COALESCE(route.reference_task_id,'')<>source.task_id
+       AND message.delivery_status='applied' AND other.id=message.task_id AND other.id<>source.task_id
+       AND other.owner_id=message.owner_id AND other.initiator_id=message.actor_id
+       AND other.conversation_id=message.conversation_id
+       AND initial.payload#>'{conversation_context,through_sequence}'=to_jsonb(message.sequence-1)
+   )
 )`, claim.TaskID, claim.OwnerID, claim.SourceEventSequence, claim.SourceEventType, claim.InitiatorID,
 		claim.ConversationID).Scan(&found)
 	if err != nil {

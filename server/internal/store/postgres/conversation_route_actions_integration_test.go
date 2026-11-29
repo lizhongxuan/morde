@@ -179,6 +179,8 @@ func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The real Route Worker selects the requested model before applying its decision.
+	snapshot.Context.ModelID = claim.Input.ModelID
 	rawDecision := `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"今天科技新闻","category":"news","time_range":"day"}}`
 	decision := app.ParseConversationRouteDecisionForContext(rawDecision, snapshot.Context)
 	if decision.Action != app.ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch {
@@ -206,6 +208,8 @@ func TestConversationRoutePersistsExplicitWebResearchProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The real Route Worker selects the requested model before applying its decision.
+	snapshot.Context.ModelID = claim.Input.ModelID
 	rawDecision := `{"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}`
 	decision := app.ParseConversationRouteDecisionForContext(rawDecision, snapshot.Context)
 	if decision.InvalidOutput || decision.Action != app.ConversationRouteNew ||

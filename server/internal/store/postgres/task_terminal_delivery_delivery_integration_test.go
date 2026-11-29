@@ -11,6 +11,8 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/task"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -481,5 +483,89 @@ SELECT instance_id,$1,$2,$3,$4,'later-input-0001',$5,'{}'::jsonb,'{}'::jsonb FRO
 	}
 	if state != TaskTerminalDeliveryStateInvalidated {
 		t.Fatalf("source after later input state=%q, want invalidated", state)
+	}
+}
+
+func TestPostgresTaskTerminalDeliverySurvivesRoutedIndependentTask(t *testing.T) {
+	t.Run("independent root", func(t *testing.T) { verifyTaskTerminalDeliveryAfterNewRoute(t, false) })
+	t.Run("root references original task", func(t *testing.T) { verifyTaskTerminalDeliveryAfterNewRoute(t, true) })
+}
+
+func verifyTaskTerminalDeliveryAfterNewRoute(t *testing.T, referencesOriginal bool) {
+	t.Helper()
+	f := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	commitTaskTerminalDeliveryFailure(t, f)
+	claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-independent-route", 30*time.Second, 1)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim terminal delivery source: claims=%+v err=%v", claims, err)
+	}
+	ready, changed, err := f.store.PersistTaskTerminalDeliveryReplyReady(ctx, claims[0], []byte("synthetic encrypted reply"))
+	if err != nil || !changed {
+		t.Fatalf("persist terminal reply-ready: changed=%t err=%v", changed, err)
+	}
+	instanceID, err := f.store.ServiceInstanceID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := f.store.GetTokenByID(ctx, f.principal.TokenID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO model_connections
+(id,owner_id,name,base_url,model_name,api_key_cipher,capability_text,checked_at)
+VALUES ('p1234567',$1,'route test','http://127.0.0.1','test',decode(repeat('01',29),'hex'),true,clock_timestamp())`, ready.OwnerID); err != nil {
+		t.Fatal(err)
+	}
+	routes := routeActionsTestFixture{store: f.store, ownerID: ready.OwnerID, instanceID: instanceID,
+		authorization: task.Authorization{Kind: string(identity.KindClient), TokenID: token.ID,
+			ClientInstallationID: token.ClientInstallationID, Version: 1, ExpiresAt: &token.ExpiresAt}}
+	input := app.ConversationRoutingInput{}
+	if referencesOriginal {
+		input.ReferenceTaskID = ready.TaskID
+	}
+	claim := routes.receiveInConversation(t, ready.ConversationID, "terminal-independent-0001", "Start a different task.", input)
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = "p1234567"
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew, ExplicitNew: true}); err != nil {
+		t.Fatal(err)
+	}
+	var independentTaskID, routeState, deliveryStatus string
+	if err := f.store.pool.QueryRow(ctx, `SELECT message.task_id,route.state,message.delivery_status
+FROM conversation_messages message JOIN conversation_message_routes route ON route.message_id=message.id
+WHERE message.id=$1 AND message.conversation_id=$2`,
+		claim.Message.ID, ready.ConversationID).Scan(&independentTaskID, &routeState, &deliveryStatus); err != nil ||
+		!domain.ValidTaskID(independentTaskID) || independentTaskID == ready.TaskID ||
+		routeState != "routed" || deliveryStatus != string(conversation.DeliveryApplied) {
+		t.Fatalf("expected a second routed Task in the same conversation: task=%q route=%q delivery=%q err=%v",
+			independentTaskID, routeState, deliveryStatus, err)
+	}
+	const reply = "The first task stopped before it could verify the results."
+	published, messageID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready, reply)
+	if referencesOriginal {
+		if err != nil || published || messageID != "" {
+			t.Fatalf("reply published despite explicit reference to the source Task: published=%t message=%q err=%v",
+				published, messageID, err)
+		}
+		var state string
+		if err := f.store.pool.QueryRow(ctx, `SELECT state FROM task_terminal_delivery_outbox WHERE id=$1`,
+			ready.DeliveryID).Scan(&state); err != nil || state != TaskTerminalDeliveryStateInvalidated {
+			t.Fatalf("source after explicitly referenced input state=%q, want invalidated; err=%v", state, err)
+		}
+		return
+	}
+	if err != nil || !published || !domain.ValidMessageID(messageID) {
+		t.Fatalf("independent routed Task suppressed the first reply: published=%t message=%q err=%v", published, messageID, err)
+	}
+	if published, replayID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready, reply); err != nil || published || replayID != messageID {
+		t.Fatalf("publication replay=%t id=%q want=%q err=%v", published, replayID, messageID, err)
+	}
+	var count int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND task_id=$2 AND role='assistant' AND content=$3`,
+		ready.ConversationID, ready.TaskID, reply).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("first Task reply count=%d err=%v", count, err)
 	}
 }
