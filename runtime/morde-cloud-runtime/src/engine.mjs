@@ -926,8 +926,22 @@ function truncateUTF16Safe(value, maxUnits) {
   return result
 }
 
+// Go strings.TrimSpace uses Unicode White_Space, unlike JS trim (NEL/BOM).
+const goSpace = /\p{White_Space}/u
+function goSpaceEnd(value, start) {
+  let end = value.length
+  while (end > start && goSpace.test(value[end - 1])) end--
+  return end
+}
+
+export function trimGoSpace(value) {
+  let start = 0
+  while (start < value.length && goSpace.test(value[start])) start++
+  return value.slice(start, goSpaceEnd(value, start))
+}
+
 export function shortChildSummary(value) {
-  const normalized = value.trim()
+  const normalized = trimGoSpace(value)
   if (normalized.length <= MAX_CHILD_SUMMARY_UTF16_UNITS) return { summary: normalized, truncated: false }
   const prefix = truncateUTF16Safe(normalized, MAX_CHILD_SUMMARY_UTF16_UNITS - CHILD_SUMMARY_TRUNCATED_MARKER.length)
   return { summary: `${prefix}${CHILD_SUMMARY_TRUNCATED_MARKER}`, truncated: true }
@@ -3277,7 +3291,7 @@ function delegatedSummary(agent) {
     event.type === 'assistant/message' && event.data?.message?.role === 'assistant' &&
     (end.data?.turn === undefined || event.data.turn === end.data.turn))
   const content = message?.data?.message?.content
-  return Array.isArray(content) ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('').trim() : ''
+  return Array.isArray(content) ? trimGoSpace(content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')) : ''
 }
 
 function coordinatorSettled(identity, agent, durable) {

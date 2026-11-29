@@ -177,7 +177,8 @@ const budgetJobTools = [
   { name: 'dsh_job_list', description: 'List background jobs.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } },
   { name: 'dsh_job_get', description: 'Get a background job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
   { name: 'dsh_job_output', description: 'Read background job output.', parameters: {
-    type: 'object', properties: { job_id: { type: 'string' }, after_seq: { type: 'integer', minimum: -1 } },
+    type: 'object', properties: { job_id: { type: 'string' }, after_seq: { type: 'integer', minimum: -1 },
+      after_offset: { type: 'integer', minimum: 0 } },
     required: ['job_id', 'after_seq'], additionalProperties: false,
   } },
   { name: 'dsh_job_cancel', description: 'Cancel a background job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },

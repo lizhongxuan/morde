@@ -31,7 +31,7 @@ flowchart TD
   end
 
   subgraph execute[Task 与 DSH 执行]
-    C["02 / 03 Task Worker + DSH 主 Agent<br/>唯一 Agent Runtime，按需 brief / 计划 / 依赖<br/>子会话代码已接入，真实并发汇总待验"]
+    C["02 / 03 Task Worker + DSH 主 Agent<br/>唯一 Agent Runtime，按需 brief / 计划 / 依赖<br/>子会话摘要与服务端校验一致，真实并发汇总待验"]
     B["04 / 05 Tool Broker 与操作账本<br/>代码接入：白名单、授权、预算、Workspace / MCP / Host<br/>审批同显于对话和审核列表，批准后重验；真实 PC 闭环待验"]
   end
 

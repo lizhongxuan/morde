@@ -491,7 +491,8 @@ const jobGetTool = {
 const jobOutputTool = {
   name: 'dsh_job_output', description: 'Read new delegated job output.',
   parameters: {
-    type: 'object', properties: { job_id: { type: 'string' }, after_seq: { type: 'integer', minimum: -1 } },
+    type: 'object', properties: { job_id: { type: 'string' }, after_seq: { type: 'integer', minimum: -1 },
+      after_offset: { type: 'integer', minimum: 0 } },
     required: ['job_id', 'after_seq'], additionalProperties: false,
   },
 }
@@ -1020,7 +1021,7 @@ test('WorkerIPC reports each request timeout digest and consumes exact late repl
       name: 'child settlement', delay: 6 * 60_000,
       call: (ipc, onTimeout) => ipc.settleChild(childIdentity, 'call_timeout_settle', 'succeeded', 2, checkpointDigest,
         settleSummary, undefined, { onTimeout }),
-      kind: 'child_settle', digest: hash(`child_settle\nsucceeded\n2\n${checkpointDigest}\n${hash('Child completed.')}`),
+      kind: 'child_settle', digest: hash(`child_settle\nsucceeded\n2\n${checkpointDigest}\n${hash('Child completed.')}\nfalse`),
       response: request => ({ type: 'child_settle_ack', ...childIdentity, call_id: request.call_id, ok: true,
         status: 'succeeded', summary: 'Child completed.' }),
       timedOut: /child settlement response timed out/,
@@ -3843,7 +3844,18 @@ test('rejects an expired or mismatched step retry before IPC dispatch', async ()
   assert.equal(mismatched.modelCalls, 0)
 })
 
-test('runs a zero-tool child session without dispatching application tools', async () => {
+for (const { label, raw, expected, truncated } of [
+  { label: 'plain text', raw: 'The result is supported by the supplied evidence.',
+    expected: 'The result is supported by the supplied evidence.', truncated: false },
+  { label: 'leading BOM is result content', raw: '\ufeffEvidence supplied.\u0085',
+    expected: '\ufeffEvidence supplied.', truncated: false },
+  { label: 'Go whitespace outside the limit', raw: '\u0085' + '界'.repeat(16_000),
+    expected: '界'.repeat(16_000), truncated: false },
+  { label: 'truncation preserves the original prefix',
+    raw: 'A'.repeat(16_000 - '\n\n[摘要已截断；完整结果可在任务详情中查看]'.length - 1) + '\u0085' + 'B'.repeat(50),
+    expected: 'A'.repeat(16_000 - '\n\n[摘要已截断；完整结果可在任务详情中查看]'.length - 1) +
+      '\u0085\n\n[摘要已截断；完整结果可在任务详情中查看]', truncated: true },
+]) test(`runs a zero-tool child session without dispatching application tools (${label})`, async t => {
   const childIdentity = {
     task_id: start.task_id, owner_id: start.owner_id, agent_id: start.agent_id,
     generation: start.generation, authorization_version: start.authorization_version,
@@ -3876,7 +3888,7 @@ test('runs a zero-tool child session without dispatching application tools', asy
       }
       assert.equal(childSettled, true, 'parent must wait for the read-only child to settle')
       const result = frame.request.messages.find(message => message.role === 'tool' && message.toolCallId === 'call_readonly_review')
-      assert.equal(result?.content[0].text, 'The result is supported by the supplied evidence.')
+      assert.equal(result?.content[0].text, expected)
       replyWithText(proc, frame, 'Review complete.')
       return
     }
@@ -3884,7 +3896,7 @@ test('runs a zero-tool child session without dispatching application tools', asy
       assert.deepEqual(frame.request.tools, [], 'read-only reviewer receives no application tools')
       assert.ok(frame.request.messages.some(message => message.role === 'user' &&
         message.content.some(block => block.text.includes('Check the supplied result evidence.'))))
-      replyWithText(proc, frame, 'The result is supported by the supplied evidence.')
+      replyWithText(proc, frame, raw)
       return
     }
     if (frame.type === 'child_create') {
@@ -3899,11 +3911,13 @@ test('runs a zero-tool child session without dispatching application tools', asy
       assert.equal(frame.session_id, childIdentity.session_id)
       assert.equal(frame.call_id, 'call_readonly_review')
       assert.equal(frame.status, 'succeeded')
-      assert.equal(frame.summary, 'The result is supported by the supplied evidence.')
+      assert.ok(frame.summary === expected, 'summary matches the server projection of the result')
+      assert.equal(frame.summary_truncated, truncated)
       send(proc, { type: 'child_settle_ack', ...taskFence(frame), call_id: frame.call_id, ok: true })
       childSettled = true
     }
   })
+  t.after(() => child.kill())
   const [code] = await once(child, 'close')
   assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
   assert.equal(parentModels, 2)
@@ -8739,7 +8753,8 @@ test('account runtime accepts an empty background-job restore without delegation
     { name: 'dsh_job_list', description: 'List delegated jobs.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } },
     { name: 'dsh_job_get', description: 'Read a delegated job.', parameters: jobIDParameters },
     { name: 'dsh_job_output', description: 'Read delegated job output.', parameters: {
-      type: 'object', properties: { job_id: jobIDParameters.properties.job_id, after_seq: { type: 'integer', minimum: -1 } },
+      type: 'object', properties: { job_id: jobIDParameters.properties.job_id, after_seq: { type: 'integer', minimum: -1 },
+        after_offset: { type: 'integer', minimum: 0 } },
       required: ['job_id', 'after_seq'], additionalProperties: false,
     } },
     { name: 'dsh_job_cancel', description: 'Cancel a delegated job.', parameters: jobIDParameters },
