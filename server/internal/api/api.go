@@ -103,6 +103,7 @@ type Deps struct {
 	AdminControls                AdminControlsService
 	AdminOperations              AdminOperationsService
 	Observability                AdminObservabilityDeps
+	ConversationDeliveryReceipts conversationDeliveryReceiptRecorder
 	AdminModelBudgetDefaults     AdminModelBudgetDefaultService
 	AdminModelDefaults           AdminModelDefaultService
 	RecordConsents               RecordConsentService
@@ -212,6 +213,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	h.registerControl(group, deps.Control)
 	h.registerExecutionControl(group, deps.ExecutionControl)
 	h.registerConversations(group, deps.Conversations, deps.Tasks)
+	if deps.ConversationDeliveryReceipts != nil {
+		group.POST("/conversation-delivery-receipts", h.recordConversationDeliveryReceipt)
+	}
 	registerCodexRoutes(group, deps.Codex)
 	RegisterProjectRoutes(group, deps.Projects)
 	RegisterProjectHostUsageRoutes(group, deps.HostUsage)

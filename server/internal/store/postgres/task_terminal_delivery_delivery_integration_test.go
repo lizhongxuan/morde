@@ -172,6 +172,45 @@ FROM conversation_messages WHERE owner_id=$2 AND role='assistant' AND (task_id=$
 	if storedState != TaskTerminalDeliveryStatePublished || storedMessageID != messageID {
 		t.Fatalf("published source identity changed: state=%q message=%q", storedState, storedMessageID)
 	}
+
+	receipt := app.ConversationDeliveryReceipt{ConversationID: originalConversationID,
+		TaskID: ready.TaskID, MessageID: messageID, TaskRevision: &ready.TaskRevision, Surface: "pc"}
+	record := func(actor string, value app.ConversationDeliveryReceipt, wantMatched, wantRecorded bool) {
+		t.Helper()
+		matched, recorded, err := f.store.RecordConversationDeliveryReceipt(ctx, actor, value)
+		if err != nil || matched != wantMatched || recorded != wantRecorded {
+			t.Fatalf("receipt matched=%t recorded=%t err=%v; want %t/%t", matched, recorded, err, wantMatched, wantRecorded)
+		}
+	}
+	wrongChat := receipt
+	wrongChat.ConversationID = sideConversationID
+	record(f.request.Fence.OwnerID, wrongChat, false, false)
+	record("u0000000", receipt, false, false)
+	wrongRevision := receipt
+	otherRevision := ready.TaskRevision + 1
+	wrongRevision.TaskRevision = &otherRevision
+	record(f.request.Fence.OwnerID, wrongRevision, false, false)
+	wrongMessage := receipt
+	wrongMessage.MessageID = "m0000000"
+	if wrongMessage.MessageID == messageID {
+		wrongMessage.MessageID = "m0000001"
+	}
+	record(f.request.Fence.OwnerID, wrongMessage, false, false)
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET desired_revision=$2 WHERE id=$1`, receipt.TaskID, otherRevision); err != nil {
+		t.Fatal(err)
+	}
+	record(f.request.Fence.OwnerID, receipt, false, false)
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET desired_revision=$2 WHERE id=$1`, receipt.TaskID, ready.TaskRevision); err != nil {
+		t.Fatal(err)
+	}
+	record(f.request.Fence.OwnerID, receipt, true, true)
+	record(f.request.Fence.OwnerID, receipt, true, false)
+	receipt.Surface = "ios"
+	record(f.request.Fence.OwnerID, receipt, true, true)
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_delivery_receipts WHERE task_id=$1 AND message_id=$2`,
+		receipt.TaskID, receipt.MessageID).Scan(&assistantMessages); err != nil || assistantMessages != 2 {
+		t.Fatalf("native surface receipts=%d err=%v; want exactly two", assistantMessages, err)
+	}
 }
 
 func TestPostgresTaskTerminalDeliveryWaitingReplyPublishesOnceAfterTokenExpiry(t *testing.T) {

@@ -2,6 +2,33 @@ import XCTest
 @testable import MordeTaskPolicies
 
 final class MordeConversationMessageTests: XCTestCase {
+    func testFinalDeliveryReceiptNeedsAppliedForegroundCandidateAndExactRevision() {
+        let id = "m1234567", conversation = "c1234567", task = "q1234567"
+        let snapshot = MordeClientMessage(id: id, conversation_id: conversation, task_id: task, role: "assistant",
+            content: "final text", status: "completed", task_revision: 0, result_event_sequence: 9)
+        func row(_ status: String? = "completed", revision: Int64? = 0, synthetic: String? = nil) -> MordeClientMessage {
+            MordeClientMessage(id: id, conversation_id: conversation, task_id: task, role: "assistant", content: "private",
+                status: synthetic, delivery_status: "applied", output_status: status, output_task_revision: revision,
+                output_result_event_sequence: 9)
+        }
+        func receipt(_ row: MordeClientMessage, useSnapshot: Bool = true,
+                     desired: Int64? = 0, terminal: Bool = true) -> MordeConversationFinalReceipt? {
+            MordeConversationFinalReceipt.candidate(message: row, confirmed: useSnapshot ? snapshot : nil,
+                conversationID: conversation, taskID: task, currentRevision: 0, desiredRevision: desired,
+                pending: false, published: false, terminal: terminal)
+        }
+        let value = receipt(row())
+        XCTAssertEqual(value?.revision, 0)
+        XCTAssertEqual(Set((value?.payload ?? [:]).keys), ["conversation_id", "task_id", "task_revision", "message_id", "surface"])
+        XCTAssertNil(receipt(row("streaming")))
+        XCTAssertNil(receipt(row("interrupted")))
+        XCTAssertNil(receipt(row(revision: 1)))
+        XCTAssertNil(receipt(row(synthetic: "completed")))
+        XCTAssertNil(receipt(row(), desired: 1))
+        XCTAssertNotNil(receipt(row(nil, revision: nil), useSnapshot: false))
+        XCTAssertNil(receipt(row(nil, revision: nil), useSnapshot: false, terminal: false))
+    }
+
     func testSelectedModelPreferenceWinsOnlyWhenItIsAvailable() {
         let available = Set(["personal", "admin-default"])
 

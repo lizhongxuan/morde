@@ -7112,6 +7112,14 @@ private struct MordeIndependentSendTarget {
     @Published var busy = false
     @Published var taskAPIAvailable: Bool?
     @Published private(set) var autoRoutingAvailable: Bool?
+    @Published private(set) var conversationDeliveryReceiptsAvailable = false
+    private struct ScopedDeliveryReceipt: Hashable {
+        let scopeKey: String
+        let receipt: MordeConversationFinalReceipt
+    }
+    private var attemptedDeliveryReceipts: [ScopedDeliveryReceipt] = []
+    private var activeDeliveryReceipts = Set<ScopedDeliveryReceipt>()
+
     @Published private(set) var expiredConversationAvailable = false
     @Published private(set) var offlineRequiresLoginScreen = false
     private var retainedOfflineScope: MordeClientDataScope?
@@ -8043,6 +8051,63 @@ private struct MordeIndependentSendTarget {
     func invalidateModelConfiguration() {
         modelConfigurationStatus = "unknown"
         modelConfigurationCheckedAt = nil
+    }
+
+    func displayedFinalReceipts(_ message: MordeClientMessage, projectID: String? = nil) -> [MordeConversationFinalReceipt] {
+        guard conversationDeliveryReceiptsAvailable, let actorID = user?.id, currentDataScope != nil else { return [] }
+        let conversationID: String
+        let tasks: [MordeTask]
+        if let projectID {
+            guard projectID == selectedProjectID, let selectedProjectConversationID,
+                  projectConversationMessagesState.isLoaded else { return [] }
+            conversationID = selectedProjectConversationID
+            tasks = projectConversationTasks
+        } else {
+            guard let currentConversation, resourceState(.messages).isLoaded else { return [] }
+            conversationID = currentConversation
+            tasks = conversationTasks
+        }
+        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
+        return tasks.compactMap { task in
+            guard taskIDs.contains(task.id), task.conversation_id == conversationID, task.initiator_id == actorID,
+                  projectID != nil || task.owner_id == actorID else { return nil }
+            return MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: task.assistant_message, conversationID: conversationID, taskID: task.id,
+                currentRevision: task.current_revision, desiredRevision: task.desired_revision,
+                pending: task.result_message_pending, published: task.result_message_published,
+                terminal: ["completed", "failed", "cancelled"].contains(task.status))
+        }.sorted { $0.taskID < $1.taskID }
+    }
+
+    func recordDisplayedFinalReceipt(_ receipt: MordeConversationFinalReceipt, projectID: String?,
+                                     expectedScopeKey: String?) async {
+        guard let scope = currentDataScope, scope.storageKey == expectedScopeKey else { return }
+        let key = ScopedDeliveryReceipt(scopeKey: scope.storageKey, receipt: receipt)
+        guard !attemptedDeliveryReceipts.contains(key), activeDeliveryReceipts.count < 4,
+              activeDeliveryReceipts.insert(key).inserted else { return }
+        defer { activeDeliveryReceipts.remove(key) }
+        for delay: UInt64 in [0, 350_000_000, 1_000_000_000] {
+            if delay > 0 {
+                do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            }
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active, scope == currentDataScope else { return }
+            let displayed = projectID == nil
+                ? displayedConversationMessages.first(where: { $0.id == receipt.messageID })
+                : displayedProjectConversationMessages.first(where: { $0.id == receipt.messageID })?.clientMessage
+            guard let displayed, displayedFinalReceipts(displayed, projectID: projectID).contains(receipt) else { return }
+            do {
+                let (_, response) = try await responseData("/api/conversation-delivery-receipts", method: "POST",
+                    body: receipt.payload, key: nil, authorized: true, handleUnauthorized: false, scheduleAuthorized: false)
+                guard !Task.isCancelled, scope == currentDataScope else { return }
+                if response.statusCode == 204 { break }
+                return
+            } catch {
+                if Task.isCancelled || scope != currentDataScope { return }
+                if !MordeConversationFinalReceipt.isRetryable(error as NSError) { break }
+            }
+        }
+        attemptedDeliveryReceipts.append(key)
+        if attemptedDeliveryReceipts.count > 200 { attemptedDeliveryReceipts.removeFirst() }
     }
 
     var displayedConversationMessages: [MordeClientMessage] {
@@ -9085,6 +9150,7 @@ private struct MordeIndependentSendTarget {
                               userInfo: [NSLocalizedDescriptionKey: "服务实例已变化，消息保留在原账号中。"])
             }
             autoRoutingAvailable = capabilities.supported_features.contains("conversation_auto_routing_v1")
+            conversationDeliveryReceiptsAvailable = capabilities.supported_features.contains("conversation_delivery_receipts_v1")
             guard signedIn, currentDataScope?.hasSameAccount(as: scope) == true else { return }
             if queued.awaitingAttachmentBatch == true {
                 // Recover messages persisted by the former preparation-first client without losing their sources.
@@ -9383,6 +9449,7 @@ private struct MordeIndependentSendTarget {
         if let installation { clearAuthorization(for: installation) }
         if preserveConversation {
             autoRoutingAvailable = nil
+            conversationDeliveryReceiptsAvailable = false
             modelConfigurationStatus = "unknown"
             modelConfigurationCheckedAt = nil
             publishShellAuthorization()
@@ -9401,6 +9468,7 @@ private struct MordeIndependentSendTarget {
         cloudTasksAvailable = nil
         taskAPIAvailable = nil
         autoRoutingAvailable = nil
+        conversationDeliveryReceiptsAvailable = false
         workspaceSyncAvailable = nil
         projectBudgetExecutionAvailable = nil
         projectWorkItemsV2Available = nil
@@ -9432,6 +9500,7 @@ private struct MordeIndependentSendTarget {
         cloudTasksAvailable = MordeTaskCapability.cloudWorkerIsAvailable(capabilities.supported_features)
         taskAPIAvailable = MordeTaskCapability.taskAPIIsAvailable(capabilities.supported_features)
         autoRoutingAvailable = capabilities.supported_features.contains("conversation_auto_routing_v1")
+        conversationDeliveryReceiptsAvailable = capabilities.supported_features.contains("conversation_delivery_receipts_v1")
         workspaceSyncAvailable = MordeWorkspaceSyncCapability.isAvailable(capabilities.supported_features)
         projectBudgetExecutionAvailable = MordeProjectExecutionCapability.isAvailable(capabilities.supported_features)
         projectWorkItemsV2Available = capabilities.supported_features.contains("project_work_items_v2")
@@ -9567,6 +9636,7 @@ private struct MordeIndependentSendTarget {
         cloudTasksAvailable = nil
         taskAPIAvailable = nil
         autoRoutingAvailable = nil
+        conversationDeliveryReceiptsAvailable = false
         workspaceSyncAvailable = nil
         projectBudgetExecutionAvailable = nil
         projectWorkItemsV2Available = nil
@@ -18302,6 +18372,7 @@ private struct MordeChatMascotMarks: View {
 }
 
 private struct MordeRoot: View {
+    @Environment(\.scenePhase) private var conversationReceiptScenePhase
     @ObservedObject var client: MordeClient
     @ObservedObject private var authorization = MordeShellAuthorization.shared
     @ObservedObject private var personal = NanoMuseMordePersonalContentStore.shared
@@ -19168,6 +19239,9 @@ private struct MordeRoot: View {
                             .accessibilityIdentifier("morde.chat.messages.loadEarlier")
                         }
                         ForEach(client.displayedConversationMessages) { message in
+                            let receipts = conversationReceiptScenePhase == .active
+                                ? client.displayedFinalReceipts(message) : []
+                            let receiptScope = client.taskPageScopeKey
                             let isLatestMessage = message.id == client.displayedConversationMessages.last?.id
                             let pending = client.pendingMessages.first { $0.id == message.client_message_id }
                             let recoveryTask = message.task_id.flatMap { taskID in
@@ -19203,6 +19277,11 @@ private struct MordeRoot: View {
                                 },
                                 onAttachmentPreview: previewChatAttachment)
                                 .id(message.id)
+                                .task(id: receipts.map { [receiptScope ?? "", $0.taskID, String($0.revision), $0.messageID] }) {
+                                    for receipt in receipts {
+                                        await client.recordDisplayedFinalReceipt(receipt, projectID: nil, expectedScopeKey: receiptScope)
+                                    }
+                                }
                                 .onAppear { if isLatestMessage { latestMessageVisible = true } }
                                 .onDisappear { if isLatestMessage { latestMessageVisible = false } }
                             MordeConversationVariantControls(message: message,
@@ -21762,6 +21841,7 @@ struct MordeProjectsEntryView: View {
 }
 
 private struct MordeProjectsRoom: View {
+    @Environment(\.scenePhase) private var conversationReceiptScenePhase
     private struct DerivativeSkipTarget {
         let messageID: String
         let attachmentID: String
@@ -22686,8 +22766,16 @@ private struct MordeProjectsRoom: View {
                 .disabled(client.loadingEarlierProjectMessages)
                 .accessibilityIdentifier("morde.projectConversation.messages.loadEarlier")
             }
-            ForEach(conversationMessages) {
-                projectConversationMessageRow($0, showsProcessingBubble: processingMessageIDs.contains($0.id))
+            ForEach(conversationMessages) { message in
+                let receipts = conversationReceiptScenePhase == .active
+                    ? client.displayedFinalReceipts(message.clientMessage, projectID: project.id) : []
+                let receiptScope = client.taskPageScopeKey
+                projectConversationMessageRow(message, showsProcessingBubble: processingMessageIDs.contains(message.id))
+                    .task(id: receipts.map { [receiptScope ?? "", $0.taskID, String($0.revision), $0.messageID] }) {
+                        for receipt in receipts {
+                            await client.recordDisplayedFinalReceipt(receipt, projectID: project.id, expectedScopeKey: receiptScope)
+                        }
+                    }
             }
             ForEach(client.visibleUnconfirmedMessages.filter {
                 $0.projectID == project.id && $0.conversationID == conversation.id

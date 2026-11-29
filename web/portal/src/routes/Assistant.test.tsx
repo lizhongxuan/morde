@@ -6151,7 +6151,7 @@ describe('Assistant durable tasks', () => {
       ...finalMessage, id: 'm7654320', sequence: 2, output_status: 'streaming', content: '不能当最终的片段',
     };
     const completedTask = {
-      ...task, status: 'completed', current_revision: 2, finished_at: timestamp,
+      ...task, initiator_id: authUser.id, status: 'completed', current_revision: 2, desired_revision: 2, finished_at: timestamp,
       result_message_pending: false, result_message_published: true, event_sequence: 9,
       assistant_message: { ...finalMessage, task_revision: 2, result_event_sequence: 9, status: 'completed' },
     } as unknown as Task;
@@ -6176,6 +6176,31 @@ describe('Assistant durable tasks', () => {
     } finally {
       window.removeEventListener('morde:conversation-final-applied', listener);
       spy.mockRestore();
+    }
+  });
+
+  it('does not settle the pending revision when the previous final message arrived first', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const oldReply: ConversationMessage = { ...reply, id: 'm7654321', sequence: 2, task_id: task.id,
+      content: '上一修订的结果', output_status: 'completed', delivery_status: 'applied',
+      output_task_revision: 1, output_result_event_sequence: 7 };
+    const revised = { ...task, initiator_id: authUser.id, status: 'running', current_revision: 1,
+      desired_revision: 2, result_message_pending: false, result_message_published: true, event_sequence: 9,
+      assistant_message: { ...oldReply, task_revision: 1, result_event_sequence: 7, status: 'completed' },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source, oldReply], tasks: [revised] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(revised);
+    const fetchMessages = vi.spyOn(portalApi, 'conversationMessages');
+    const listener = vi.fn();
+    window.addEventListener('morde:conversation-final-applied', listener);
+    try {
+      renderPage();
+      expect(await screen.findByText('上一修订的结果')).toBeInTheDocument();
+      const afterFirstRead = fetchMessages.mock.calls.length;
+      await waitFor(() => expect(fetchMessages.mock.calls.length).toBeGreaterThan(afterFirstRead), { timeout: 3000 });
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('morde:conversation-final-applied', listener);
     }
   });
 

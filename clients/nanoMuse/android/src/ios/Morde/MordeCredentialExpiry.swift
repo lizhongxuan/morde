@@ -1798,6 +1798,57 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
     }
 }
 
+struct MordeConversationFinalReceipt: Hashable {
+    let conversationID: String
+    let taskID: String
+    let revision: Int64
+    let messageID: String
+
+    var payload: [String: Any] {
+        ["conversation_id": conversationID, "task_id": taskID, "task_revision": revision,
+         "message_id": messageID, "surface": "ios"]
+    }
+
+    static func candidate(message: MordeClientMessage, confirmed: MordeClientMessage?,
+                          conversationID: String, taskID: String, currentRevision: Int64?,
+                          desiredRevision: Int64?, pending: Bool?, published: Bool?, terminal: Bool) -> Self? {
+        guard pending != true, let revision = currentRevision,
+              revision >= 0, desiredRevision == nil || desiredRevision == revision,
+              MordeProjectPolicy.hasValidConversationID(conversationID), MordeTaskResponsePolicy.hasValidTaskID(taskID),
+              message.id.range(of: #"^m[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              message.conversation_id == conversationID, message.role == "assistant", !message.isTaskStartPlan,
+              message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
+              message.output_status == nil || message.output_status == "completed" else { return nil }
+        if message.task_id == taskID, let directRevision = message.output_task_revision,
+           directRevision != revision { return nil }
+        let namedSources = message.sources?.filter { $0.task_id == taskID } ?? []
+        let currentSourceExists = namedSources.contains { $0.task_revision == revision }
+        if !namedSources.isEmpty, !currentSourceExists,
+           !(message.task_id == taskID && message.output_task_revision == revision) { return nil }
+        let fromBatch = published == true && currentSourceExists
+        let fromSnapshot = confirmed?.id == message.id && confirmed?.conversation_id == conversationID &&
+            confirmed?.displayStatus == "completed" && confirmed?.displayTaskRevision == revision &&
+            confirmed?.displayResultEventSequence != nil
+        // Older terminal-outbox replies have no row-level revision. The
+        // server matches exact published evidence before accepting them.
+        let terminalCandidate = terminal && message.task_id == taskID &&
+            (message.output_task_revision == nil || message.output_task_revision == revision) &&
+            (confirmed?.displayTaskRevision != revision || confirmed?.displayStatus != "completed" || confirmed?.id == message.id)
+        guard fromBatch || fromSnapshot || terminalCandidate else { return nil }
+        return Self(conversationID: conversationID, taskID: taskID, revision: revision, messageID: message.id)
+    }
+
+    static func isRetryable(_ error: NSError) -> Bool {
+        if error.domain == "Morde" {
+            return [408, 425, 429, 500, 502, 503, 504].contains(error.code)
+        }
+        guard error.domain == NSURLErrorDomain else { return false }
+        return [URLError.timedOut.rawValue, URLError.networkConnectionLost.rawValue,
+                URLError.notConnectedToInternet.rawValue, URLError.cannotConnectToHost.rawValue,
+                URLError.cannotFindHost.rawValue, URLError.dnsLookupFailed.rawValue].contains(error.code)
+    }
+}
+
 struct MordeAgentMessageProcessingTaskState: Equatable, Sendable {
     let taskID: String
     let status: String

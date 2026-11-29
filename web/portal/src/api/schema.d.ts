@@ -3699,6 +3699,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/conversation-delivery-receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record foreground application of a verified original-chat final message
+         * @description Idempotent per task revision and native surface. This is not a human read receipt or a task state change.
+         */
+        post: operations["recordConversationDeliveryReceipt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/conversations/{id}/messages": {
         parameters: {
             query?: never;
@@ -18234,6 +18254,38 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ConversationActiveTaskPage"];
                 };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    recordConversationDeliveryReceipt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    conversation_id: components["schemas"]["ConversationId"];
+                    task_id: string;
+                    task_revision: number;
+                    message_id: string;
+                    /** @enum {string} */
+                    surface: "pc" | "ios";
+                };
+            };
+        };
+        responses: {
+            /** @description The verified target was recorded or this surface already recorded that revision */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];

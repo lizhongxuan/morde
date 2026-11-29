@@ -127,6 +127,24 @@ VALUES ($1,1,'task.result','{}'::jsonb,0,sha256(convert_to('shared streamed answ
 		t.Fatal(err)
 	}
 	memberTask := aggregation.createTask(t, f.member.UserID, "own pending task")
+	revision := int64(0)
+	for _, tc := range []struct {
+		actor, taskID, messageID string
+		allowed                  bool
+	}{
+		{f.owner.UserID, first.ID, batchID, true},
+		{f.owner.UserID, second.ID, batchID, true},
+		{f.owner.UserID, stream.ID, streamID, true},
+		{f.member.UserID, first.ID, batchID, false},
+		{f.owner.UserID, unverified.ID, unverifiedID, false},
+	} {
+		matched, recorded, err := f.store.RecordConversationDeliveryReceipt(ctx, tc.actor, app.ConversationDeliveryReceipt{
+			ConversationID: f.conversationID, TaskID: tc.taskID, TaskRevision: &revision, MessageID: tc.messageID, Surface: "pc",
+		})
+		if err != nil || matched != tc.allowed || recorded != tc.allowed {
+			t.Fatalf("project receipt task=%s matched=%t recorded=%t err=%v; want allowed=%t", tc.taskID, matched, recorded, err, tc.allowed)
+		}
+	}
 	claim := projectHistoryClaim(t, f, "project-history-001")
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
 	if err != nil {

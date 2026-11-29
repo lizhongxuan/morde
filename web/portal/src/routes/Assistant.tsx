@@ -3,7 +3,7 @@ import type { CSSProperties, DragEvent as ReactDragEvent, FormEvent, KeyboardEve
 import { Link, useLocation, useNavigate, useOutletContext } from 'react-router';
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
-import { conversationFinalAppliedEvent, newConversationDeliveryObserver } from '../app/conversation-delivery-observation';
+import { conversationFinalAppliedEvent, newConversationDeliveryObserver, reportNativePCFinalDelivery } from '../app/conversation-delivery-observation';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketRequest, HostMemberPermission, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
@@ -710,6 +710,10 @@ type TaskReplyCandidate = Pick<ConversationMessage, 'id' | 'role' | 'sequence'> 
   output_task_revision?: ConversationMessage['output_task_revision'];
   output_result_event_sequence?: ConversationMessage['output_result_event_sequence'];
 };
+
+function taskHasPendingRevision(task?: { current_revision?: number | null; desired_revision?: number | null } | null): boolean {
+  return task?.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision;
+}
 
 function isTaskStartPlanMessage(message: { role: string; message_kind?: string }): boolean {
   return message.message_kind === 'task_start_plan';
@@ -2683,6 +2687,9 @@ export function Assistant() {
   ];
   const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
+    // A newly requested revision owns the next result even while the previous
+    // revision is still current on the worker. Its late reply stays in history.
+    if (taskHasPendingRevision(task)) return true;
     const sourceSequence = conversationMessageItems.reduce((latest, message) =>
       message.role === 'user' && (message.task_id === task.id || message.related_task_id === task.id)
         ? Math.max(latest, message.sequence) : latest, -1);
@@ -2690,11 +2697,18 @@ export function Assistant() {
       isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision));
     const revision = task.current_revision;
     const confirmed = task.assistant_message;
-    if (appliedReplyVisible && conversationID && !task.result_message_pending && task.result_message_published &&
-        typeof revision === 'number' && confirmed?.task_revision === revision) {
-      const appliedFinal = conversationMessageItems.find((message) =>
-        message.id === confirmed.id && message.conversation_id === conversationID &&
-        isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision));
+    if (appliedReplyVisible && conversationID && task.initiator_id === user?.id && !task.result_message_pending &&
+        typeof revision === 'number' &&
+        (task.result_message_published || terminalTaskStatuses.has(task.status))) {
+      const hasExactSnapshot = confirmed?.task_revision === revision && confirmed.status === 'completed' &&
+        confirmed.result_event_sequence != null;
+      const appliedFinal = conversationMessageItems.reduce<ConversationMessage | undefined>((latest, message) => {
+        if (message.conversation_id !== conversationID || !isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision)) return latest;
+        const isPublishedBatchSource = task.result_message_published && message.sources?.some((source) =>
+          source.task_id === task.id && source.task_revision === revision);
+        if (!isPublishedBatchSource && (hasExactSnapshot ? message.id !== confirmed.id : message.task_id !== task.id)) return latest;
+        return !latest || message.sequence > latest.sequence ? message : latest;
+      }, undefined);
       if (appliedFinal) localFinalDeliveries.push({ conversationID, taskID: task.id, revision, messageID: appliedFinal.id });
     }
     if (task.result_message_pending || (task.result_message_published && !appliedReplyVisible)) return true;
@@ -2708,21 +2722,8 @@ export function Assistant() {
     if (!terminalDeliveryCanReply) return false;
     return !appliedReplyVisible;
   });
-  const localDeliveryObserver = useMemo(() => newConversationDeliveryObserver((detail) => {
-    window.dispatchEvent(new CustomEvent(conversationFinalAppliedEvent, { detail }));
-  }), []);
-  const localDeliveryScope = user?.id && capabilities.data?.service_instance_id && conversationID
-    ? JSON.stringify([capabilities.data.service_instance_id, user.id, conversationID]) : '';
-  useEffect(() => {
-    const observeVisibleConversation = () => {
-      if (document.visibilityState === 'visible') localDeliveryObserver(localDeliveryScope, localFinalDeliveries);
-    };
-    observeVisibleConversation();
-    document.addEventListener('visibilitychange', observeVisibleConversation);
-    return () => document.removeEventListener('visibilitychange', observeVisibleConversation);
-  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveries]);
   const conversationReplyRefreshKey = tasksAwaitingConversationReply.map((task) =>
-    `${task.id}:${task.status}:${task.current_revision ?? ''}:${task.event_sequence ?? ''}:${task.waiting_reason ?? ''}:` +
+    `${task.id}:${task.status}:${task.current_revision ?? ''}:${task.desired_revision ?? ''}:${task.event_sequence ?? ''}:${task.waiting_reason ?? ''}:` +
     `${task.result_message_pending ? 'pending' : ''}:` +
     `${task.result_message_published ? 'published' : ''}:${task.assistant_message?.result_event_sequence ?? ''}`)
     .sort().join('|');
@@ -3037,6 +3038,37 @@ export function Assistant() {
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const variantTimeline = buildMessageVariantTimeline(mergedDisplayMessages, selectedVariantMap);
   const displayMessages = variantTimeline.items;
+  const localDeliveryObserver = useMemo(() => newConversationDeliveryObserver((detail) => {
+    window.dispatchEvent(new CustomEvent(conversationFinalAppliedEvent, { detail }));
+  }), []);
+  const localDeliveryScope = user?.id && capabilities.data?.service_instance_id && conversationID
+    ? JSON.stringify([capabilities.data.service_instance_id, user.id, conversationID]) : '';
+  const remoteReceiptReady = Boolean(nativeWorkbenchBridge() &&
+    capabilities.data?.supported_features.includes('conversation_delivery_receipts_v1'));
+  useEffect(() => {
+    if (!remoteReceiptReady || !localDeliveryScope || !conversationID) return;
+    const lifetime = new AbortController();
+    const capture = (event: Event) => {
+      const receipt = (event as CustomEvent<FinalConversationDelivery>).detail;
+      if (!receipt || receipt.conversationID !== conversationID) return;
+      void reportNativePCFinalDelivery(receipt, lifetime.signal, () => document.visibilityState === 'visible');
+    };
+    window.addEventListener(conversationFinalAppliedEvent, capture);
+    return () => {
+      lifetime.abort();
+      window.removeEventListener(conversationFinalAppliedEvent, capture);
+    };
+  }, [remoteReceiptReady, localDeliveryScope, conversationID]);
+  useEffect(() => {
+    const appliedIDs = new Set(displayMessages.filter((message) => !message.snapshotStatus || message.snapshotStatus === 'completed').map((message) => message.id));
+    const observeVisibleConversation = () => {
+      if (document.visibilityState === 'visible') localDeliveryObserver(localDeliveryScope, localFinalDeliveries.filter((item) => appliedIDs.has(item.messageID)));
+    };
+    observeVisibleConversation();
+    document.addEventListener('visibilitychange', observeVisibleConversation);
+    return () => document.removeEventListener('visibilitychange', observeVisibleConversation);
+  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveries, displayMessages]);
+
   const messageVariantOperationGroups = [...variantTimeline.groups.values()].flatMap((group) => {
     const groupMessages = [...group.versions.values()].flatMap((version) => version.messages);
     const interruptedMessages = groupMessages.filter((item) => item.role === 'assistant' && item.output_status === 'interrupted');
@@ -4851,7 +4883,7 @@ export function Assistant() {
                     (!messageTask || messageTask.initiator_id === messageActorID);
                   const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
-                  const taskHasTerminalReply = Boolean(messageTaskID && displayMessages.some((item) =>
+                  const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
                     isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message, messageTask?.current_revision)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&

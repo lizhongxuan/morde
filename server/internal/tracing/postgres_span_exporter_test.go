@@ -411,7 +411,7 @@ func TestExporterWritesBatchAtomicallyAndHandlesDatabaseFailures(t *testing.T) {
 }
 
 func TestPurgeExpiredSpansUsesBoundedBatch(t *testing.T) {
-	database := &fakeSpanDatabase{tx: &fakeSpanTx{execRows: []int64{3, 2, 1}}}
+	database := &fakeSpanDatabase{tx: &fakeSpanTx{execRows: []int64{3, 2, 1, 4}}}
 	exporter, err := newPostgresSpanExporter(database, defaultExporterLimits())
 	if err != nil {
 		t.Fatal(err)
@@ -421,11 +421,11 @@ func TestPurgeExpiredSpansUsesBoundedBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deleted != 6 || len(database.tx.execQueries) != 3 || len(database.tx.execArgs) != 3 {
+	if deleted != 10 || len(database.tx.execQueries) != 4 || len(database.tx.execArgs) != 4 {
 		t.Fatalf("purge result/query/args = %d, %#v, %#v", deleted, database.tx.execQueries, database.tx.execArgs)
 	}
 	if database.tx.execQueries[0] != pruneSpansSQL || database.tx.execQueries[1] != pruneTraceLinksSQL ||
-		database.tx.execQueries[2] != pruneTaskTraceLinksSQL || !database.tx.committed || !database.tx.rolledBack {
+		database.tx.execQueries[2] != pruneTaskTraceLinksSQL || database.tx.execQueries[3] != pruneConversationDeliveryReceiptsSQL || !database.tx.committed || !database.tx.rolledBack {
 		t.Fatalf("purge did not atomically remove spans and trace links: %+v", database.tx)
 	}
 	for _, args := range database.tx.execArgs {

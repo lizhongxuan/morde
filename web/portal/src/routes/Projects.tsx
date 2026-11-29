@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError } from '../api/client';
 import { isTransientNetworkError } from '../api/errors';
@@ -17,6 +17,8 @@ import { clearProcessingRetryKey, processingRetryKey } from '../app/message-proc
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import type { PendingConversationMessage } from '../app/message-outbox';
 import { outboxReceiptRequest } from '../app/message-outbox';
+import { reportNativePCFinalDelivery } from '../app/conversation-delivery-observation';
+import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ScreenPagination } from '../components/ScreenPagination';
@@ -281,6 +283,62 @@ function UserProjects() {
   const selectedVariantMap = new Map(Object.entries(selectedMessageVariantVersions).map(([groupID, version]) => [groupID, version]));
   const projectVariantTimeline = buildMessageVariantTimeline(projectConversationMessages as ProjectVersionableMessage[], selectedVariantMap);
   const visibleProjectConversationMessages = projectVariantTimeline.items;
+  const deliveryScope = user?.id && projectID && selectedProjectConversation &&
+    (window as Window & { morde?: unknown }).morde &&
+    projectTaskCapabilitiesQuery.data?.supported_features.includes('conversation_delivery_receipts_v1') &&
+    projectTaskCapabilitiesQuery.data.service_instance_id && !projectConversationMessagesQuery.isError
+    ? JSON.stringify([projectTaskCapabilitiesQuery.data.service_instance_id, user.id, projectID, selectedProjectConversation.id]) : '';
+  const finalProjectDeliveries = deliveryScope && selectedProjectConversation
+    ? projectConversationTaskQueries.flatMap((query): FinalConversationDelivery[] => {
+      const task = query.isError ? null : query.data;
+      const revision = task?.current_revision;
+      if (!task || task.initiator_id !== user?.id || task.conversation_id !== selectedProjectConversation.id ||
+          typeof revision !== 'number' || (task.desired_revision != null && task.desired_revision !== revision) ||
+          task.result_message_pending) return [];
+      const message = visibleProjectConversationMessages.reduce<ProjectConversationMessage | undefined>((latest, row) => {
+        if (row.role !== 'assistant' || row.conversation_id !== selectedProjectConversation.id ||
+            row.message_kind === 'task_start_plan' || row.delivery_status !== 'applied' ||
+            row.output_status === 'streaming' || row.output_status === 'interrupted' ||
+            (row.task_id === task.id && row.output_task_revision != null && row.output_task_revision !== revision)) return latest;
+        const publishedSource = task.result_message_published && row.sources?.some((source) =>
+          source.task_id === task.id && source.task_revision === revision);
+        const snapshot = task.assistant_message;
+        const confirmed = snapshot?.task_revision === revision && snapshot.status === 'completed';
+        const matched = publishedSource || (row.task_id === task.id && (confirmed ? snapshot.id === row.id :
+          ['completed', 'failed', 'cancelled'].includes(task.status)));
+        return matched && (!latest || row.sequence > latest.sequence) ? row : latest;
+      }, undefined);
+      return message ? [{ conversationID: selectedProjectConversation.id, taskID: task.id, revision, messageID: message.id }] : [];
+    }) : [];
+  const projectReceiptJSON = JSON.stringify(finalProjectDeliveries);
+  const reportedProjectReceipts = useRef({ scope: '', keys: new Set<string>() });
+  useEffect(() => {
+    if (reportedProjectReceipts.current.scope !== deliveryScope) {
+      reportedProjectReceipts.current = { scope: deliveryScope, keys: new Set() };
+    }
+    if (!deliveryScope) return;
+    const lifetime = new AbortController();
+    const visible = () => document.visibilityState === 'visible';
+    const report = () => {
+      if (!visible()) return;
+      const seen = reportedProjectReceipts.current.keys;
+      for (const receipt of JSON.parse(projectReceiptJSON) as FinalConversationDelivery[]) {
+        const key = JSON.stringify(receipt);
+        if (seen.has(key) || seen.size >= 200) continue;
+        seen.add(key);
+        void reportNativePCFinalDelivery(receipt, lifetime.signal, visible);
+      }
+    };
+    const timer = window.setTimeout(report, 0);
+    document.addEventListener('visibilitychange', report);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', report);
+      lifetime.abort();
+    };
+  }, [deliveryScope, projectReceiptJSON]);
+
+
   const canOperateProjectConversation = members.some((member) => member.user_id === user?.id && member.role !== 'viewer');
   useLayoutEffect(() => {
     currentProjectRetryIdentity.current = { actorID: user?.id, serviceInstanceID: projectTaskCapabilitiesQuery.data?.service_instance_id };

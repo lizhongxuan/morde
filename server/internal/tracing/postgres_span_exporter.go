@@ -76,6 +76,16 @@ const pruneTaskTraceLinksSQL = `WITH expired AS (
 DELETE FROM observability_task_attempt_links AS links USING expired
 WHERE links.ctid=expired.ctid`
 
+const pruneConversationDeliveryReceiptsSQL = `WITH expired AS (
+ SELECT ctid FROM conversation_delivery_receipts
+ WHERE applied_at < $1
+ ORDER BY applied_at,task_id,surface
+ LIMIT $2
+ FOR UPDATE SKIP LOCKED
+)
+DELETE FROM conversation_delivery_receipts AS receipts USING expired
+WHERE receipts.ctid=expired.ctid`
+
 // PostgresSpanExporter stores low-sensitivity span metadata using the Portal's
 // existing pgxpool. The SDK's BatchSpanProcessor provides the bounded async
 // queue; this exporter bounds each batch and its serialized payload as well.
@@ -281,10 +291,14 @@ func (e *PostgresSpanExporter) PurgeExpiredSpans(ctx context.Context, cutoff tim
 	if err != nil {
 		return 0, fmt.Errorf("purge expired Task trace links: %w", err)
 	}
+	receipts, err := tx.Exec(cleanupCtx, pruneConversationDeliveryReceiptsSQL, cutoff.UTC(), limit)
+	if err != nil {
+		return 0, fmt.Errorf("purge expired conversation delivery receipts: %w", err)
+	}
 	if err := tx.Commit(cleanupCtx); err != nil {
 		return 0, fmt.Errorf("commit observability retention transaction: %w", err)
 	}
-	return spans.RowsAffected() + links.RowsAffected() + taskLinks.RowsAffected(), nil
+	return spans.RowsAffected() + links.RowsAffected() + taskLinks.RowsAffected() + receipts.RowsAffected(), nil
 }
 
 // Shutdown prevents new exports but leaves the shared pool open. The SDK
