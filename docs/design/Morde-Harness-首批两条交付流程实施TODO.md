@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S06 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -25,11 +25,11 @@
 
 ## 2. 共用实现
 
-- [ ] **S00（进行中：已定样本，正式端到端配置及验收留出待冻结）冻结两条基线及独立判据。**
+- [ ] **S00（进行中：两条流程的复验操作单与 G13 公开红例已落库，正式实例与独立留出待冻结）冻结两条基线及独立判据。**
 
   - **改动。** 建立本批验收夹具与样本清单，为每例登记输入原文、改要求的时点、账户和动作权限、模型/预算、初始版本、允许目的地、必要检查和故障注入点。C07 准备业务描述与设计标注两种输入，并登记实际可操作页面。G13 固定获准的真实 Issue URL、修前完整 SHA、锁文件、普通功能红例及独立留出，预先验证旧版本确能运行。修后 PR、标准答案和留出内容不进入 Agent 输入。
   - **可复用。** 既有发布测评的记录格式，按适用范围复用 `ValidateRun`、`ComparisonKey`。
-  - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
+  - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[C07 复验操作单](../验证记录/fixtures/harness-first-two/C07-setup.md) · [G13 复验操作单](../验证记录/fixtures/harness-first-two/G13-setup.md) · [评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
 
 - [ ] **S01（进行中：起始消息、项目 Workspace 围栏与会话改要求后撤下旧确认已验证，要求覆盖、修订后的验证证据及其他资源仍待做）将一次交办持久绑定到原会话。**
 
@@ -61,7 +61,7 @@
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。
   - **验收。** 连续发两次修改并重放第二条，对照生效要求、旧审批/子结果/测试归属，再测仅停止其中一项 Task。再测试先终态后改目标，按同一 client message ID 补发仅建一个关联后续。独立任务照常，截止时只交仍符合新边界的材料。[修订事务](../../server/internal/store/postgres/conversation_route_revisions.go) · [旧代停止证明](../../server/internal/store/postgres/conversation_route_revision_cause.go) · [停止与对账](../../server/internal/worker/task_stop_worker.go)
 
-- [ ] **S06（未开始，依赖 S01）生成可复核的隔离候选。**
+- [ ] **S06（进行中：候选清单与写回执已加一致性校验，范围补丁、多文件与实机待做）生成可复核的隔离候选。**
 
   - **改动。** 在 `cloudDSHWorkspaceTools.execute/read/write` 与受权 Host 工具接入有界范围读、按实际文件摘要的局部补丁和候选引用。拟增 `ApplyCandidatePatch`，入目标、期望基线、路径、旧摘要和修改，返回操作键、修改前后摘要与候选 ID。
   - **可复用。** 使用现有 `PrepareTaskWorkspaceView` 创建/恢复绑定的 Task 视图，按实际 Workspace 类型复用 `CommitTaskWorkspacePublishDirect`、`GetDiff`、`VerifyCommittedArtifact`。候选产出在授权隔离副本。产物发布函数只指向任务私有目标。若现有发布配置指向共享工作区，先建立受权私有目标或导出到任务产物，禁止把评审候选提交到原共享目录。

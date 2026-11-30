@@ -152,7 +152,7 @@ func (s *WorkspaceSyncService) commitTaskWorkspacePublish(ctx context.Context, v
 	}
 	if receipt, err := s.GetTaskWorkspacePublishReceipt(ctx, value); err == nil {
 		if receipt.State != TaskWorkspacePublishPending {
-			return s.finishTaskWorkspacePublish(ctx, value.WorkspaceID, receipt)
+			return s.finishTaskWorkspacePublish(ctx, value.WorkspaceID, manifestSHA, receipt)
 		}
 	} else if domain.CodeOf(err) != domain.CodeNotFound {
 		return TaskWorkspacePublishReceipt{}, err
@@ -255,13 +255,20 @@ func (s *WorkspaceSyncService) commitTaskWorkspacePublish(ctx context.Context, v
 	if err != nil {
 		return TaskWorkspacePublishReceipt{}, err
 	}
-	return s.finishTaskWorkspacePublish(ctx, value.WorkspaceID, receipt)
+	return s.finishTaskWorkspacePublish(ctx, value.WorkspaceID, manifestSHA, receipt)
 }
 
-func (s *WorkspaceSyncService) finishTaskWorkspacePublish(ctx context.Context, workspaceID string, receipt TaskWorkspacePublishReceipt) (TaskWorkspacePublishReceipt, error) {
+func (s *WorkspaceSyncService) finishTaskWorkspacePublish(ctx context.Context, workspaceID, manifestSHA string, receipt TaskWorkspacePublishReceipt) (TaskWorkspacePublishReceipt, error) {
 	result, err := taskWorkspacePublishReceiptResult(receipt)
 	if err != nil {
 		return result, err
+	}
+	// The request key identifies the operation, not its reconstructed output.
+	// Only use the durable success if it committed this exact candidate. Check
+	// both the fast replay and the result of Commit: a competing worker may
+	// have finalized the operation after we read the pending receipt.
+	if result.ManifestSHA256 != manifestSHA {
+		return TaskWorkspacePublishReceipt{}, domain.NewError(domain.CodeIdempotencyConflict, "Task Workspace publish key already committed a different output manifest")
 	}
 	if receipt.DirectDirectorySource {
 		return result, nil

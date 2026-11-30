@@ -259,14 +259,15 @@ func resumeCloudDSHT08WorkspaceApproval(store *cloudDSHBrokerTaskStore, status t
 
 type cloudDSHT08WorkspaceStore struct {
 	*syncServiceStore
-	commits                          int
-	commitAttempts                   int
-	commitReturnError                error
-	commitErrorAfterApply            bool
-	receiptLookupFailuresAfterCommit int
-	receiptLookupErrorAfterCommit    error
-	receiptMissingAfterCommitError   bool
-	receiptStateOverrideAfterCommit  TaskWorkspacePublishState
+	commits                            int
+	commitAttempts                     int
+	commitReturnError                  error
+	commitErrorAfterApply              bool
+	receiptLookupFailuresAfterCommit   int
+	receiptLookupErrorAfterCommit      error
+	receiptMissingAfterCommitError     bool
+	receiptStateOverrideAfterCommit    TaskWorkspacePublishState
+	receiptManifestOverrideAfterCommit string
 }
 
 type cloudDSHT08MultiOwnerWorkspaceStore struct {
@@ -343,6 +344,9 @@ func (s *cloudDSHT08WorkspaceStore) FindTaskWorkspacePublishReceipt(ctx context.
 		receipt.RequestHash = hex.EncodeToString(command.RequestHash)
 		if s.receiptStateOverrideAfterCommit != "" {
 			receipt.State = s.receiptStateOverrideAfterCommit
+		}
+		if s.commitAttempts > 0 && s.receiptManifestOverrideAfterCommit != "" {
+			receipt.ManifestSHA256 = s.receiptManifestOverrideAfterCommit
 		}
 	}
 	return receipt, err
@@ -730,6 +734,28 @@ func TestCloudDSHWorkspaceWriteRequiresApprovalAndCommitsOnlyTheApprovedCall(t *
 	replayed, err := broker.Reconcile(context.Background(), resumed, call, &checkpoint)
 	if err != nil || replayed.Status != result.Status || replayed.Output != result.Output || workspaceStore.commits != 1 {
 		t.Fatalf("approved Workspace write replay = %#v, err=%v; commits=%d", replayed, err, workspaceStore.commits)
+	}
+}
+
+func TestCloudDSHWorkspaceWriteReconciliationCannotConfirmDifferentManifest(t *testing.T) {
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "write-mismatched-commit-response", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0, Path: "reports/result.txt", Content: "expected candidate",
+	})
+	first, err := broker.Execute(context.Background(), current, call)
+	if err != nil || first.Status != AgentToolNeedsUser {
+		t.Fatalf("initial Workspace write = %#v, err=%v; want approval", first, err)
+	}
+	resumed := resumeCloudDSHT08WorkspaceApproval(store, task.PendingRequestApproved, task.PendingDecisionApprove)
+	workspaceStore.commitReturnError = errors.New("commit response was lost")
+	workspaceStore.commitErrorAfterApply = true
+	workspaceStore.receiptManifestOverrideAfterCommit = strings.Repeat("a", 64)
+	result, err := broker.Reconcile(context.Background(), resumed, call, nil)
+	if err != nil || result.Status != AgentToolUnknown || store.details.Task.Status != task.StatusWaitingUser ||
+		store.details.Task.WaitingReason != "tool_result_unknown" || workspaceStore.commitAttempts != 1 ||
+		workspaceStore.commits != 1 || workspaceStore.workspace.Revision != 1 {
+		t.Fatalf("a receipt for another candidate must not settle the write: result=%#v err=%v state=%s attempts=%d commits=%d",
+			result, err, store.details.Task.Status, workspaceStore.commitAttempts, workspaceStore.commits)
 	}
 }
 

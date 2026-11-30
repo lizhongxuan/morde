@@ -635,7 +635,11 @@ func (t *cloudDSHWorkspaceTools) write(ctx context.Context, current task.Task, c
 		})
 	if err != nil {
 		foundReceipt, found, findErr := findReceipt()
-		if findErr != nil || (found && foundReceipt.State == TaskWorkspacePublishPending) {
+		if findErr != nil || (found && (foundReceipt.State == TaskWorkspacePublishPending ||
+			foundReceipt.State == TaskWorkspacePublishSucceeded && foundReceipt.ManifestSHA256 != manifestSHA)) {
+			// A lost response is not proof that a different stored candidate
+			// matches the manifest we just reconstructed. Preserve uncertainty;
+			// let the existing exact-operation reconciliation path investigate it.
 			return AgentToolResult{Status: AgentToolUnknown}, nil
 		}
 		if found {
