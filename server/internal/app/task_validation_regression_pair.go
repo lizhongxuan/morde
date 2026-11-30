@@ -10,6 +10,8 @@ import (
 	"morde/server/internal/runtimeclient"
 )
 
+const TaskValidationRegressionPairG13Command = "go test -vet=off -run '^TestG13PublicLiteralBracketValue$' -count=1 -v ."
+
 // candidateRegressionTestPairRequest authorizes a paired trusted Go run only
 // after the candidate has advanced beyond the B01 input. The model supplies a
 // command already bound to the current required plan check; this method adds
@@ -23,6 +25,7 @@ func (e *RuntimeToolExecutor) candidateRegressionTestPairRequest(ctx context.Con
 	if e == nil || e.store == nil || !hasActivity || activity.current.ID != current.ID ||
 		activity.verificationCheck == nil || activity.verificationCheck.Kind != task.PlanVerificationCheckTest ||
 		activity.verificationCheck.Basis != task.PlanVerificationCheckRequired ||
+		activity.verificationCheck.Command != TaskValidationRegressionPairG13Command ||
 		activity.verificationCheck.ScopeMode != task.PlanVerificationScopeTargeted || !validTarget ||
 		len(activity.verificationCheck.Selectors) != 1 || activity.verificationCheck.Selectors[0] != testName ||
 		len(activity.verificationCheck.CoveragePaths) != 1 || activity.verificationCheck.CoveragePaths[0] != strings.TrimPrefix(packageSelector, "./") ||

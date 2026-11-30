@@ -229,11 +229,6 @@ func parseRegressionTestPairCommand(command string) (regressionTestPairCommand, 
 	vetOff, countOne, verbose := false, false, false
 	var selector, packageSelector string
 	switch {
-	case len(fields) == 4 && strings.HasPrefix(fields[2], "-run="):
-		selector, packageSelector = strings.TrimPrefix(fields[2], "-run="), fields[3]
-	case len(fields) == 5 && fields[2] == "-vet=off" && strings.HasPrefix(fields[3], "-run="):
-		vetOff = true
-		selector, packageSelector = strings.TrimPrefix(fields[3], "-run="), fields[4]
 	case len(fields) == 8 && fields[2] == "-vet=off" && fields[3] == "-run" &&
 		strings.HasPrefix(fields[4], "'^") && strings.HasSuffix(fields[4], "$'") &&
 		fields[5] == "-count=1" && fields[6] == "-v":

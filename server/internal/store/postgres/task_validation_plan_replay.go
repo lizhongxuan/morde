@@ -1053,7 +1053,8 @@ func taskValidationRegressionPairReplay(ctx context.Context, tx pgx.Tx, claim ap
 	}
 	checkStep, check := replayPlanStep(plan, candidateFact.CheckID)
 	testName, packageSelector, targetOK := taskValidationPlanTargetedGoTestIdentity(check)
-	if checkStep.ID != candidateFact.CheckID || !targetOK || len(check.RequirementIDs) != 1 ||
+	if checkStep.ID != candidateFact.CheckID || !targetOK || check.Command != app.TaskValidationRegressionPairG13Command ||
+		len(check.RequirementIDs) != 1 ||
 		check.RequirementIDs[0] != requirementID || requirementID == "" || operation.row.executionKind != "operation" ||
 		operation.row.operationTaskRevision != claim.TaskRevision || operation.row.operationWorkspaceID != baseline.WorkspaceID ||
 		operation.row.operationBindingVersion != baseline.WorkspaceBindingVersion ||

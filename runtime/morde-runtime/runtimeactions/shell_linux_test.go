@@ -388,7 +388,7 @@ func TestParseRegressionTestPairCommandUsesNarrowTargetedWhitelist(t *testing.T)
 	}{
 		{command: "go test -vet=off -run '^TestG13PublicLiteralBracketValue$' -count=1 -v .", valid: true},
 		{command: "go test -vet=off -run '^TestPairCase$' -count=1 -v ./internal/app", valid: true},
-		{command: "go test -run=^TestPairCase$ .", valid: true},
+		{command: "go test -run=^TestPairCase$ ."},
 		{command: "go test ./..."},
 		{command: "go test -run '^TestPairCase$' ."},
 		{command: "go test -vet=all -run '^TestPairCase$' -count=1 -v ."},

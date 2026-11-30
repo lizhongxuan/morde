@@ -111,8 +111,8 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("read exact user requirement source: %v", err)
 	}
 	sourceDigest := sha256.Sum256([]byte(sourceContent))
-	const testName = "TestPairRegression"
-	const targetedCommand = "go test -vet=off -run '^TestPairRegression$' -count=1 -v ."
+	const testName = "TestG13PublicLiteralBracketValue"
+	const targetedCommand = app.TaskValidationRegressionPairG13Command
 	obligation := task.PlanVerificationObligation{Statement: "Run the targeted regression test",
 		Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeTargeted,
 		CoveragePaths: []string{"."}, Selectors: []string{testName}, Source: task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
@@ -200,7 +200,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
 	const overlayPath = "pair_test.go"
-	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestPairRegression(t *testing.T) {}\n")
+	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestG13PublicLiteralBracketValue(t *testing.T) {}\n")
 	overlaySHA := sha256.Sum256(overlaySource)
 	overlayChunk := workspace.Chunk{SHA256: hex.EncodeToString(overlaySHA[:]), SizeBytes: int64(len(overlaySource))}
 	overlayChunks, err := json.Marshal([]workspace.Chunk{overlayChunk})
