@@ -292,7 +292,9 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		if plan != nil {
 			sequence := planEventSequence
 			planEventSequencePointer = &sequence
-			if plan.RequirementManifest != nil {
+			// The old plan may remain available while its Agent is stopping,
+			// but its confirmation is not current after a user revision is accepted.
+			if plan.RequirementManifest != nil && row.CurrentRevision == row.DesiredRevision {
 				digest, digestErr := plan.RequirementManifestDigest()
 				if digestErr != nil {
 					return domain.NewError(domain.CodeInvalidState, "stored task requirement manifest is invalid")
