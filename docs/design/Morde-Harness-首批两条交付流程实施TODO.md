@@ -61,7 +61,7 @@
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。
   - **验收。** 连续发两次修改并重放第二条，对照生效要求、旧审批/子结果/测试归属，再测仅停止其中一项 Task。再测试先终态后改目标，按同一 client message ID 补发仅建一个关联后续。独立任务照常，截止时只交仍符合新边界的材料。[修订事务](../../server/internal/store/postgres/conversation_route_revisions.go) · [旧代停止证明](../../server/internal/store/postgres/conversation_route_revision_cause.go) · [停止与对账](../../server/internal/worker/task_stop_worker.go)
 
-- [ ] **S06（进行中：候选清单与写回执已加一致性校验，范围补丁、多文件与实机待做）生成可复核的隔离候选。**
+- [ ] **S06（进行中：无主机快照的范围读取及候选回执校验已回归，范围补丁、多文件与实机待做）生成可复核的隔离候选。**
 
   - **改动。** 在 `cloudDSHWorkspaceTools.execute/read/write` 与受权 Host 工具接入有界范围读、按实际文件摘要的局部补丁和候选引用。拟增 `ApplyCandidatePatch`，入目标、期望基线、路径、旧摘要和修改，返回操作键、修改前后摘要与候选 ID。
   - **可复用。** 使用现有 `PrepareTaskWorkspaceView` 创建/恢复绑定的 Task 视图，按实际 Workspace 类型复用 `CommitTaskWorkspacePublishDirect`、`GetDiff`、`VerifyCommittedArtifact`。候选产出在授权隔离副本。产物发布函数只指向任务私有目标。若现有发布配置指向共享工作区，先建立受权私有目标或导出到任务产物，禁止把评审候选提交到原共享目录。

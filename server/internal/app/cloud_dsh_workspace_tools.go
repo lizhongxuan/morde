@@ -147,7 +147,7 @@ func newCloudDSHWorkspaceTools(workspaces *WorkspaceSyncService) *cloudDSHWorksp
 
 func cloudDSHWorkspaceToolName(name string) bool {
 	switch name {
-	case cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceSearchToolName, cloudDSHWorkspaceWriteToolName:
+	case cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceRangeToolName, cloudDSHWorkspaceSearchToolName, cloudDSHWorkspaceWriteToolName:
 		return true
 	default:
 		return false
@@ -233,6 +233,9 @@ func cloudDSHWorkspaceToolDefinitions(revision int64, liveDirectory bool) []Agen
 			RequiredScope: identity.ScopeTaskSubmit,
 		},
 	}
+	if !liveDirectory {
+		definitions = append(definitions, cloudDSHWorkspaceRangeToolDefinition(revisionNote))
+	}
 	return definitions
 }
 
@@ -264,6 +267,12 @@ func (t *cloudDSHWorkspaceTools) execute(ctx context.Context, current task.Task,
 				return domain.InvalidArgument("tool_call.arguments", "Workspace read arguments are invalid")
 			}
 			result, err = t.read(operationCtx, current, value)
+		case cloudDSHWorkspaceRangeToolName:
+			var value cloudDSHWorkspaceRangeArguments
+			if decodeStrictRuntimeResult(arguments, &value) != nil || !value.valid() {
+				return domain.InvalidArgument("tool_call.arguments", "Workspace range read arguments are invalid")
+			}
+			result, err = t.readRange(operationCtx, current, value)
 		case cloudDSHWorkspaceSearchToolName:
 			var value cloudDSHWorkspaceSearchArguments
 			if decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < 0 || !utf8.ValidString(value.Query) || len([]rune(value.Query)) > 160 || strings.TrimSpace(value.Query) == "" || value.MaxResults < 0 || value.MaxResults > cloudDSHWorkspaceSearchMaxResults {
@@ -976,6 +985,20 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 	current := details.Task
 	if !cloudDSHWorkspaceToolsEligible(current) || !sameCloudDSHAuthorization(current.Authorization, claimed.Authorization) {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "Workspace tools are not authorized for this task")
+	}
+	if call.Name == cloudDSHWorkspaceRangeToolName {
+		authorization := current.Authorization
+		principal := identity.Principal{Kind: identity.Kind(authorization.Kind), Scopes: agentScopeSnapshot(authorization.Scopes)}
+		if !principal.HasScope(identity.ScopeTaskRead) {
+			return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "Workspace range read is not authorized")
+		}
+		// Project reads are revalidated by WithProjectTaskWorkspaceAccess with
+		// the task initiator's grant. Personal reads need the direct check.
+		if current.ProjectID == "" {
+			if err := b.authorizeServerTaskScope(ctx, current, identity.ScopeTaskRead); err != nil {
+				return AgentToolResult{}, err
+			}
+		}
 	}
 	if call.Name == cloudDSHWorkspaceWriteToolName {
 		if result, handled, gateErr := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput, ""); handled {

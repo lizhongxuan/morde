@@ -407,6 +407,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		definitions = append(definitions, hostDefinitions...)
 	}
 	var selectedMCP []AgentToolDefinition
+	var optionalRange *AgentToolDefinition
 	if !goalFollowupReadOnly {
 		selectedMCP = b.selectedMCPDefinitions(claimed)
 	}
@@ -501,6 +502,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 			definitions = append(definitions, cloudDSHTaskAttachmentReadDefinition(attachments))
 		}
 		if !goalFollowupReadOnly {
+			definitions, optionalRange = takeCloudDSHOptionalWorkspaceRange(definitions)
 			hubDefinitions, err := b.hubTaskDefinitions(ctx, details.Task)
 			if err != nil {
 				return nil, err
@@ -530,6 +532,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
 	}
 	definitions = appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
+	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
 	if !goalFollowupReadOnly && len(definitions)+1 > maxCloudDSHToolDefinitions {
 		return nil, domain.NewError(domain.CodeResultTooLarge, "the task has more tools than the model can accept")
 	}
@@ -573,6 +576,25 @@ func filterGoalFollowupReadOnlyTools(definitions []AgentToolDefinition) []AgentT
 		}
 	}
 	return filtered
+}
+
+// Range reading is an additive convenience. Keep existing Broker and Hub
+// tools in their original order and admit the range helper only after them.
+func takeCloudDSHOptionalWorkspaceRange(definitions []AgentToolDefinition) ([]AgentToolDefinition, *AgentToolDefinition) {
+	for i, definition := range definitions {
+		if definition.Name == cloudDSHWorkspaceRangeToolName {
+			return append(definitions[:i], definitions[i+1:]...), &definition
+		}
+	}
+	return definitions, nil
+}
+
+func appendCloudDSHOptionalWorkspaceRange(definitions []AgentToolDefinition, optional *AgentToolDefinition) []AgentToolDefinition {
+	// One slot is still needed for clarification and one for Worker evidence.
+	if optional != nil && len(definitions)+2 < maxCloudDSHToolDefinitions {
+		return append(definitions, *optional)
+	}
+	return definitions
 }
 
 func appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP []AgentToolDefinition) []AgentToolDefinition {

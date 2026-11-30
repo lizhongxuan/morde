@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -3452,5 +3453,30 @@ func cloudDSHCompletionFor(value task.Task, result string, inputs []ModelInput) 
 		AuthorizationVersion: value.Authorization.Version, AgentSessionID: value.AgentSessionID,
 		CheckpointThroughSequence: value.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), value.CheckpointDigest...),
 		Result: result, Inputs: inputs,
+	}
+}
+
+func TestOptionalWorkspaceRangeDoesNotDisplaceExistingCatalog(t *testing.T) {
+	for _, size := range []int{61, 62, 63} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			rangeTool := cloudDSHWorkspaceRangeToolDefinition("")
+			definitions := []AgentToolDefinition{
+				{ModelTool: ModelTool{Name: cloudDSHTaskPlanToolName}},
+				rangeTool,
+			}
+			for len(definitions) <= size {
+				definitions = append(definitions, AgentToolDefinition{ModelTool: ModelTool{Name: fmt.Sprintf("existing_%02d", len(definitions))}})
+			}
+			base, extra := takeCloudDSHOptionalWorkspaceRange(definitions)
+			original := append([]AgentToolDefinition(nil), base...)
+			if extra == nil || extra.Name != rangeTool.Name || len(base) != size {
+				t.Fatalf("optional range misidentified: baseline=%d range=%+v", len(base), extra)
+			}
+			got := appendCloudDSHOptionalWorkspaceRange(base, extra)
+			if !reflect.DeepEqual(got[:len(original)], original) ||
+				containsAgentTool(got, rangeTool.Name) != (size == 61) {
+				t.Fatalf("required tools changed or range consumed a reserved slot: count=%d", len(got))
+			}
+		})
 	}
 }
