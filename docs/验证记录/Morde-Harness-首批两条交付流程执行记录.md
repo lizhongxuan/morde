@@ -119,11 +119,25 @@
 - 这次解决的是现有 Task/修订/权限/能力目录的可信投影与运行时边界；尚无按条目的 requirement receipt、Issue 到 Task 的固定基线记录、新修订绑定流水、结果发布仲裁或 PC/iOS 真实 Task 端到端。使用不含绑定解析器的测试适配器仍沿用原协议。
 - 回归：`server` 全量 `go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过；Node `test/runtime.test.mjs` 全量 243 项通过（0 失败、0 跳过）。PC 用 `make pc` 本地构建并启动，辅助树显示 Morde PC 对话入口和输入框；未发送消息或写入测试服务器，不计作 Harness 功能验收。
 
+## S01h · 后续会话修订绑定原始消息
+
+对原会话中的 update 路由，在创建修订意图的事务内固定来源消息 ID、会话、序号和正文 SHA-256。应用修订前重新校验来源身份与摘要；来源被篡改时，旧修订进入安全停止，更新保持待处理，不写入新修订。数据库约束阻止跨会话来源和已保存摘要变更，并发重复应用只允许一个路由获胜。
+
+- 隔离 PostgreSQL 16 的 `TestConversationTaskRevisionBindsImmutableSourceAndFailsClosedOnTampering` 通过，覆盖两个并发应用、正确来源、跨会话来源拒绝、摘要不可变及正文篡改后的停止/不应用。
+- `go test ./internal/app -count=1` 通过。该增量只固定后续修订的来源；逐条要求、候选与证据绑定以及真实 PC/iOS 验收仍未完成。
+
 ## S03a · 持久等待和唤醒底层契约
 
 新增 Task 等待记录和去重事件模型、PostgreSQL migration `00293_task_external_waits.sql`、在当前租约/检查点下登记等待、随进度事务原子释放到 external-wait 队列、记录并去重外部事件，以及独立 Worker 对到期/复查/超时项的认领。双 Worker 竞争、修订和租约栅栏、checkpoint 匹配均有持久层覆盖。
 
 - 回归：`go test ./internal/domain/task ./internal/worker -run 'TestTaskWait|TestTaskWorkerSchedulesDueWaits' -count=1 -v` 通过；隔离 PostgreSQL 16 的 `TestPostgresTaskWait` 集成组通过。正式 DSH 回合尚未按当前要求产生/提交等待，应用层无 wait outcome 读取，PC/iOS 和跨夜实测仍待做，因此 S03 只标进行中。
+
+## S03b · 根 Agent 持久等待调用接入
+
+增加仅根 Agent 可见的 `morde_task_wait`。它要求当前修订的计划与用户确认有效、等待项属于已确认要求清单、没有可继续的独立步骤，并校验租约、授权和根会话 checkpoint。DSH 先把打开的等待调用连同 checkpoint 写入并收到 ACK，再派发给 Broker；持久 CallID 关联预登记、等待释放及唤醒后的原结果消费，恢复不会重新执行等待前的外部操作。等待注册与 Task 转入 external-wait 队列仍在同一持久进度事务完成。
+
+- 应用、Worker 与 Node 回归覆盖确认/范围门禁、子 Agent 不得等待、CallID/Task 修订栅栏，以及 checkpoint ACK 前不派发、ACK 失败时 fail closed。服务端全量 `go test ./... -count=1` 通过；数据库启用的来源绑定和 `TestPostgresTaskWait` 组另在隔离 PostgreSQL 16 上通过。Node 全量 `npm test` 为 340/340，通过且无跳过。
+- 仍缺 PC/iOS 可见的等待对象和复查时间、真实 DSH/模型产生等待、跨夜恢复及用户端验收，因此不勾选 S03。
 
 ## S06c · 合并范围读取并持久化源码位置
 
@@ -153,4 +167,4 @@
 - 真实本地 DSH 子进程、受控模型及 Broker 回执替身：旧版在「初稿说已经完成」后只调用模型两次直接准备结稿；候选四次调用，恰好新增一个复核回合，只有一次原计划调用和一次只读核验，最终答复承认待验。按保存检查点重启只对账，不增加模型回合。纯函数同时覆盖已确验、旧计划、持久标记和未知操作。
 - 未在真实 PC/iOS、真实供应商模型或实际获准的替代目标上跑过；不等同完整 S02 签收，也没有扩大模型任何工具权限。
 
-- 运行时全量 `npm test`：336/336 通过，零跳过，包含已有恢复、取消、预算、工具权限与子任务路径；通过的是本地 DSH 测试，不是发布验收。
+- 运行时全量 `npm test`：340/340 通过，零跳过，包含已有恢复、取消、预算、工具权限与子任务路径；通过的是本地 DSH 测试，不是发布验收。
