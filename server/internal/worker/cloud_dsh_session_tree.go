@@ -1922,6 +1922,48 @@ func validCloudDSHMessageAttachmentIDs(ids []string) bool {
 	return true
 }
 
+func cloudDSHRootToolDefinitions(baseDefinitions []app.AgentToolDefinition, childrenAllowed, evidenceAllowed bool) ([]app.AgentToolDefinition, bool, error) {
+	rootDefinitions := append([]app.AgentToolDefinition(nil), baseDefinitions...)
+	for _, definition := range baseDefinitions {
+		if definition.Name == cloudDSHDelegateToolName || cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHResultEvidenceToolName {
+			return nil, false, errors.New("dsh tool definitions use a reserved name")
+		}
+	}
+	// Keep all Broker-authorized definitions and reserve the evidence slot
+	// before fitting optional child tools. An overfull catalog cannot start,
+	// and the main Agent must be able to verify results without delegation.
+	const toolLimit = 64
+	includeEvidence := evidenceAllowed && len(baseDefinitions) > 0 && len(baseDefinitions) < toolLimit
+	available := toolLimit - len(baseDefinitions)
+	if includeEvidence {
+		available--
+	}
+	canDelegate := false
+	jobTools := cloudDSHJobTools()
+	if childrenAllowed && len(jobTools) <= available {
+		rootDefinitions = append(rootDefinitions, jobTools...)
+		available -= len(jobTools)
+		hasDelegableTools := false
+		for _, definition := range baseDefinitions {
+			if definition.Name != cloudDSHDelegateToolName && !app.IsCloudDSHClarificationToolName(definition.Name) {
+				hasDelegableTools = true
+				break
+			}
+		}
+		if hasDelegableTools && available > 0 {
+			rootDefinitions = append(rootDefinitions, cloudDSHDelegateToolWithPlanSelectors(baseDefinitions))
+			canDelegate = true
+		}
+	}
+	if includeEvidence {
+		rootDefinitions = append(rootDefinitions, cloudDSHResultEvidenceTool())
+	}
+	if !validCloudDSHToolDefinitions(rootDefinitions) {
+		return nil, false, errors.New("dsh tool definitions are unavailable")
+	}
+	return rootDefinitions, canDelegate, nil
+}
+
 func cloudDSHEnableTaskAttachmentQueue(value task.Task, definitions []app.AgentToolDefinition, hasChildren bool) ([]app.AgentToolDefinition, error) {
 	contextValue := value.ConversationContext
 	if value.ExecutionLocation != "server" || contextValue == nil || value.ProjectID != "" || value.InitiatorID != value.OwnerID ||
@@ -2267,32 +2309,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		childrenAllowed = childrenAllowed && profileAllowsChildren
 		baseDefinitions = definitions
 	}
-	rootDefinitions := append([]app.AgentToolDefinition(nil), baseDefinitions...)
-	for _, definition := range baseDefinitions {
-		if definition.Name == cloudDSHDelegateToolName || cloudDSHJobTool(definition.Name) || definition.Name == cloudDSHResultEvidenceToolName {
-			return errors.New("dsh tool definitions use a reserved name")
-		}
-	}
-	canDelegate := false
-	if childrenAllowed {
-		rootDefinitions = append(rootDefinitions, cloudDSHJobTools()...)
-		hasDelegableTools := false
-		for _, definition := range baseDefinitions {
-			if definition.Name != cloudDSHDelegateToolName && !app.IsCloudDSHClarificationToolName(definition.Name) {
-				hasDelegableTools = true
-				break
-			}
-		}
-		if hasDelegableTools && len(rootDefinitions) < 64 {
-			rootDefinitions = append(rootDefinitions, cloudDSHDelegateToolWithPlanSelectors(baseDefinitions))
-			canDelegate = true
-		}
-	}
-	if toolsAllowed && e.options.Tools != nil && len(baseDefinitions) > 0 && len(rootDefinitions) < 64 {
-		rootDefinitions = append(rootDefinitions, cloudDSHResultEvidenceTool())
-	}
-	if !validCloudDSHToolDefinitions(rootDefinitions) {
-		return errors.New("dsh tool definitions are unavailable")
+	rootDefinitions, canDelegate, err := cloudDSHRootToolDefinitions(baseDefinitions, childrenAllowed, toolsAllowed && e.options.Tools != nil)
+	if err != nil {
+		return err
 	}
 	rootThrough := int64(-1)
 	var rootDigest []byte

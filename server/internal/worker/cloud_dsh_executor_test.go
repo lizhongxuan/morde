@@ -5758,3 +5758,84 @@ func TestCloudDSHInitialAcceptanceProposalIsAdvisoryAndNotInherited(t *testing.T
 		t.Fatal("accepted a routing proposal without an origin")
 	}
 }
+
+func TestCloudDSHRootToolCatalogKeepsEvidenceAtCapacity(t *testing.T) {
+	cases := []struct {
+		brokerTools int
+		jobs        bool
+		delegate    bool
+	}{{57, true, true}, {58, true, true}, {59, true, false}, {60, false, false}, {62, false, false}, {63, false, false}}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.brokerTools), func(t *testing.T) {
+			definitions := []app.AgentToolDefinition{app.CloudDSHAskUserToolDefinition()}
+			for _, name := range []string{"plan_update", "mcp_discover", "mcp_call"} {
+				definition := cloudDSHReadTool()
+				definition.Name = name
+				definitions = append(definitions, definition)
+			}
+			for len(definitions) < tc.brokerTools {
+				definition := cloudDSHReadTool()
+				definition.Name = fmt.Sprintf("authorized_tool_%02d", len(definitions))
+				definitions = append(definitions, definition)
+			}
+			root, canDelegate, err := cloudDSHRootToolDefinitions(definitions, true, true)
+			if err != nil || !validCloudDSHToolDefinitions(root) {
+				t.Fatalf("authorized broker tools should still be usable: root=%d err=%v", len(root), err)
+			}
+			if !cloudDSHToolAllowed(root, cloudDSHResultEvidenceToolName) {
+				t.Fatal("the worker dropped the root evidence tool at capacity")
+			}
+			for _, definition := range definitions {
+				if !cloudDSHToolAllowed(root, definition.Name) {
+					t.Fatalf("missing broker-authorized tool %s", definition.Name)
+				}
+			}
+			for _, job := range cloudDSHJobTools() {
+				if cloudDSHToolAllowed(root, job.Name) != tc.jobs {
+					t.Fatalf("job tool bundle was incomplete or exceeded its budget: %s", job.Name)
+				}
+			}
+			if tc.delegate != canDelegate || tc.delegate != cloudDSHToolAllowed(root, cloudDSHDelegateToolName) {
+				t.Fatalf("delegation visibility=%t want %t", canDelegate, tc.delegate)
+			}
+		})
+	}
+}
+
+func TestCloudDSHRootToolCatalogRestoresOldCapacityCheckpoint(t *testing.T) {
+	var base []app.AgentToolDefinition
+	for index := 0; index < 60; index++ {
+		definition := cloudDSHReadTool()
+		definition.Name = fmt.Sprintf("authorized_tool_%02d", index)
+		base = append(base, definition)
+	}
+	// Historically 60 Broker tools consumed all 64 slots after the jobs
+	// were added. A fresh turn must prefer evidence, but an existing
+	// checkpoint must keep the exact previously admitted set.
+	historical := append(append([]app.AgentToolDefinition(nil), base...), cloudDSHJobTools()...)
+	raw := cloudDSHToolPayload(historical)
+	payload := make([]json.RawMessage, len(raw))
+	for index, definition := range raw {
+		encoded, err := json.Marshal(definition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload[index] = encoded
+	}
+	current, _, err := cloudDSHRootToolDefinitions(base, true, true)
+	if err != nil || cloudDSHToolAllowed(current, cloudDSHJobListToolName) || !cloudDSHToolAllowed(current, cloudDSHResultEvidenceToolName) {
+		t.Fatalf("fresh catalog did not prefer the evidence slot: %v", err)
+	}
+	restored, err := cloudDSHDefinitionsFromCheckpointToolPayload(current, payload, true, true)
+	if err != nil || len(restored) != len(historical) {
+		t.Fatalf("could not restore the exact historical catalog: count=%d err=%v", len(restored), err)
+	}
+	for index := range historical {
+		if restored[index].Name != historical[index].Name {
+			t.Fatalf("restored catalog changed order or identity at %d: %s", index, restored[index].Name)
+		}
+	}
+	if _, err := cloudDSHDefinitionsFromCheckpointToolPayload(current, payload, false, true); err == nil {
+		t.Fatal("restored child tools after their current policy stopped allowing them")
+	}
+}

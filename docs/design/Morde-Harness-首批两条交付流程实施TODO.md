@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -37,7 +37,7 @@
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。
   - **验收。** 在收到响应前断线，用原 ID 重发只建一项 Task；受理后关 PC 仍执行；两会话同名项目互不串用，纯问答仍走原快答。[收件](../../server/internal/app/conversation_message_routing.go) · [创建与应用路由](../../server/internal/store/postgres/conversation_route_actions.go) · [Task 领取](../../server/internal/store/postgres/task_execution.go)
 
-- [ ] **S02（未开始，依赖 S01）让同一主 Agent 依据缺口选下一步。**
+- [ ] **S02（进行中：主 Agent 工具清单上限已回归，下一步选择、证据缺口及权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
 
   - **改动。** 改 `CloudDSHExecutor.ExecuteTask`、`runCloudDSH` 与 Node `runAgent` 的工具回包、恢复及 `completed_candidate` 边界。在合法性过滤后，由 DSH 选继续、换路、对账、等待、提问或交付。把决定及预期观察关联到要求、候选和已处理输入水位，重复输入复用原决定。改 `Definitions`、`appendSelectedMCPDefinitionsWithinLimit`、`cloudDSHTaskProfileToolDefinitions`，每个修订只投影交付需要的受权能力。
   - **可复用。** `executeTaskPlan`、`resolveTaskPlanRequirementSources`、`AdmitAgentToolCall` 和网关预算准入，为验证和回告保留可用额度。
