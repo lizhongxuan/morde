@@ -1651,6 +1651,16 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	if call.Name == CloudDSHPlanVerificationToolName {
 		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
 	}
+	if !cloudDSHRequirementRebaseReadOnlyTool(call.Name) {
+		details, err := b.currentTaskDetails(ctx, claimed)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+		if cloudDSHTaskPlanRequirementRebasePending(details) {
+			return AgentToolResult{Status: AgentToolFailed,
+				Output: "Reconcile every prior verification requirement in requirement_rebase before executing this operation."}, nil
+		}
+	}
 	claimed, target, routed, err := b.refreshDeferredTask(ctx, claimed)
 	if err != nil {
 		return AgentToolResult{}, err

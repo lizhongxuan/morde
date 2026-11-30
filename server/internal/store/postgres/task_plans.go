@@ -315,7 +315,88 @@ WHERE task_id=$1 AND event_type='task.plan' AND payload #>> '{plan,task_revision
 	if commit.Plan.Revision != previousRevision+1 {
 		return task.Event{}, false, domain.NewError(domain.CodeConflict, "task plan revision is stale")
 	}
+	previousPlan, _, err := latestTaskPlanBeforeRevision(ctx, tx, current.ID, commit.Plan.TaskRevision)
+	if err != nil {
+		return task.Event{}, false, err
+	}
+	if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(commit.Plan, previousPlan); err != nil {
+		return task.Event{}, false, domain.NewError(domain.CodeInvalidState, "task plan requirement rebase does not match the persisted prior revision")
+	}
 	return task.Event{}, false, nil
+}
+
+func validateCloudDSHTaskPlanRebaseAgainstPrevious(current task.Plan, previous *task.Plan) error {
+	if previous == nil || previous.RequirementManifest == nil {
+		if current.RequirementRebase != nil {
+			return errors.New("task plan has a rebase without a prior requirement manifest")
+		}
+		return nil
+	}
+	rebase := current.RequirementRebase
+	if rebase == nil || current.RequirementManifest == nil || previous.Validate() != nil || current.TaskRevision <= previous.TaskRevision {
+		return errors.New("task plan rebase is missing or invalid")
+	}
+	digest, err := previous.RequirementManifestDigest()
+	if err != nil || digest != previous.RequirementManifest.Digest || rebase.Version != 1 ||
+		rebase.PriorTaskRevision != previous.TaskRevision || rebase.PriorPlanRevision != previous.Revision ||
+		rebase.PriorManifestSHA256 != digest || len(rebase.Dispositions) != len(previous.RequirementManifest.Obligations) {
+		return errors.New("task plan rebase does not match the previous manifest")
+	}
+	prior := make(map[task.PlanVerificationRequirementID]task.PlanVerificationObligation, len(previous.RequirementManifest.Obligations))
+	currentRequirements := make(map[task.PlanVerificationRequirementID]task.PlanVerificationObligation, len(current.RequirementManifest.Obligations))
+	for _, obligation := range previous.RequirementManifest.Obligations {
+		prior[obligation.ID] = obligation
+	}
+	for _, obligation := range current.RequirementManifest.Obligations {
+		currentRequirements[obligation.ID] = obligation
+	}
+	seen := make(map[task.PlanVerificationRequirementID]struct{}, len(rebase.Dispositions))
+	for _, disposition := range rebase.Dispositions {
+		priorObligation, exists := prior[disposition.PriorRequirementID]
+		if !exists {
+			return errors.New("task plan rebase references an unknown prior requirement")
+		}
+		if _, exists := seen[disposition.PriorRequirementID]; exists {
+			return errors.New("task plan rebase duplicates a prior requirement")
+		}
+		seen[disposition.PriorRequirementID] = struct{}{}
+		if disposition.Action == task.PlanRequirementRebasePreserve || disposition.Action == task.PlanRequirementRebaseReverify {
+			for _, targetID := range disposition.CurrentRequirementIDs {
+				target, exists := currentRequirements[targetID]
+				if !exists || !sameCloudDSHTaskPlanRequirementDefinition(priorObligation, target) {
+					return errors.New("preserved task plan requirement changed")
+				}
+			}
+		}
+	}
+	if len(seen) != len(prior) {
+		return errors.New("task plan rebase omits a prior requirement")
+	}
+	return nil
+}
+
+func sameCloudDSHTaskPlanRequirementDefinition(left, right task.PlanVerificationObligation) bool {
+	return left.Statement == right.Statement && left.Kind == right.Kind && left.ScopeMode == right.ScopeMode &&
+		sameCloudDSHTaskPlanStringSet(left.CoveragePaths, right.CoveragePaths) && sameCloudDSHTaskPlanStringSet(left.Selectors, right.Selectors)
+}
+
+func sameCloudDSHTaskPlanStringSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	values := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		if _, exists := values[value]; exists {
+			return false
+		}
+		values[value] = struct{}{}
+	}
+	for _, value := range right {
+		if _, exists := values[value]; !exists {
+			return false
+		}
+	}
+	return true
 }
 
 // BindCloudDSHTaskPlanStepOperation records an existing task_operations row

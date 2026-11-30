@@ -398,3 +398,131 @@ func TestPlanRequirementManifestInputUsesLocalRefsAndRejectsModelIdentity(t *tes
 		})
 	}
 }
+
+func TestPlanRequirementRebaseValidatesAllActions(t *testing.T) {
+	base, priorID, currentID := planWithRequirementRebaseFixture(t)
+	for _, test := range []struct {
+		name       string
+		action     PlanRequirementRebaseAction
+		currentIDs []PlanVerificationRequirementID
+	}{
+		{name: "preserve", action: PlanRequirementRebasePreserve, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "reverify", action: PlanRequirementRebaseReverify, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "redo", action: PlanRequirementRebaseRedo, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "remove", action: PlanRequirementRebaseRemove, currentIDs: []PlanVerificationRequirementID{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan := clonePlanWithRequirementRebase(base)
+			plan.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{{
+				PriorRequirementID: priorID, Action: test.action,
+				CurrentRequirementIDs: append([]PlanVerificationRequirementID(nil), test.currentIDs...),
+			}}
+			if err := plan.Validate(); err != nil {
+				t.Fatalf("valid %s rebase rejected: %v", test.name, err)
+			}
+		})
+	}
+}
+
+func TestPlanRequirementRebaseRejectsInvalidMappings(t *testing.T) {
+	base, priorID, currentID := planWithRequirementRebaseFixture(t)
+	mutations := map[string]func(*Plan){
+		"unsupported version":           func(plan *Plan) { plan.RequirementRebase.Version = 2 },
+		"prior revision is current":     func(plan *Plan) { plan.RequirementRebase.PriorTaskRevision = plan.TaskRevision },
+		"prior plan revision invalid":   func(plan *Plan) { plan.RequirementRebase.PriorPlanRevision = 0 },
+		"invalid prior manifest digest": func(plan *Plan) { plan.RequirementRebase.PriorManifestSHA256 = "bad" },
+		"invalid prior requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].PriorRequirementID = "rq_bad"
+		},
+		"duplicate prior requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions = append(plan.RequirementRebase.Dispositions,
+				PlanRequirementRebaseDisposition{PriorRequirementID: priorID, Action: PlanRequirementRebaseRemove,
+					CurrentRequirementIDs: []PlanVerificationRequirementID{}})
+		},
+		"invalid current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{"rq_bad"}
+		},
+		"duplicate current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{currentID, currentID}
+		},
+		"unknown current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{
+				PlanVerificationRequirementID("rq_" + strings.Repeat("b", 64)),
+			}
+		},
+		"removed requirement has target": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].Action = PlanRequirementRebaseRemove
+		},
+		"active disposition has no target": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{}
+		},
+		"unknown action": func(plan *Plan) { plan.RequirementRebase.Dispositions[0].Action = "carry" },
+		"too many dispositions": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions = make([]PlanRequirementRebaseDisposition, MaxPlanRequirementRebaseItems+1)
+		},
+		"rebase without current manifest": func(plan *Plan) { plan.RequirementManifest = nil },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			plan := clonePlanWithRequirementRebase(base)
+			plan.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{{
+				PriorRequirementID: priorID, Action: PlanRequirementRebaseReverify,
+				CurrentRequirementIDs: []PlanVerificationRequirementID{currentID},
+			}}
+			mutate(&plan)
+			if err := plan.Validate(); err == nil {
+				t.Fatal("invalid requirement rebase was accepted")
+			}
+		})
+	}
+}
+
+func planWithRequirementRebaseFixture(t *testing.T) (Plan, PlanVerificationRequirementID, PlanVerificationRequirementID) {
+	t.Helper()
+	current := PlanVerificationObligation{Statement: "Run the complete test suite", Kind: PlanVerificationCheckTest,
+		ScopeMode: PlanVerificationScopeFullSuite, CoveragePaths: []string{"."},
+		Source: PlanVerificationRequirementSource{Kind: PlanVerificationRequirementUserMessage,
+			MessageID: "m1234567", ContentSHA256: strings.Repeat("a", 64)}}
+	id, err := current.CanonicalID()
+	if err != nil {
+		t.Fatalf("canonical current requirement ID: %v", err)
+	}
+	current.ID = PlanVerificationRequirementID(id)
+	plan := Plan{TaskRevision: 2, Revision: 1, Goal: "Fix behavior", CostEstimateState: "unknown",
+		RequirementManifest: &PlanVerificationRequirementManifest{Version: 1, Obligations: []PlanVerificationObligation{current}},
+		RequirementRebase: &PlanRequirementRebase{Version: 1, PriorTaskRevision: 1, PriorPlanRevision: 3,
+			PriorManifestSHA256: strings.Repeat("b", 64), Dispositions: []PlanRequirementRebaseDisposition{}},
+		Steps: []PlanStep{{ID: "verify", Title: "Run complete test suite", Status: PlanStepPending,
+			VerificationApplicability: PlanVerificationApplicabilityCheck,
+			VerificationCheck: &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
+				Command: "go test ./...", ScopeMode: PlanVerificationScopeFullSuite, CoveragePaths: []string{"."},
+				RequirementIDs: []PlanVerificationRequirementID{current.ID}}}}}
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatalf("compute current manifest digest: %v", err)
+	}
+	plan.RequirementManifest.Digest = digest
+	priorID := PlanVerificationRequirementID("rq_" + strings.Repeat("c", 64))
+	return plan, priorID, current.ID
+}
+
+func clonePlanWithRequirementRebase(value Plan) Plan {
+	clone := value
+	if value.RequirementManifest != nil {
+		manifest := *value.RequirementManifest
+		manifest.Obligations = append([]PlanVerificationObligation(nil), value.RequirementManifest.Obligations...)
+		clone.RequirementManifest = &manifest
+	}
+	clone.Steps = append([]PlanStep(nil), value.Steps...)
+	if value.Steps[0].VerificationCheck != nil {
+		check := *value.Steps[0].VerificationCheck
+		check.RequirementIDs = append([]PlanVerificationRequirementID(nil), check.RequirementIDs...)
+		clone.Steps[0].VerificationCheck = &check
+	}
+	if value.RequirementRebase != nil {
+		rebase := *value.RequirementRebase
+		rebase.Dispositions = append([]PlanRequirementRebaseDisposition(nil), value.RequirementRebase.Dispositions...)
+		clone.RequirementRebase = &rebase
+	}
+	return clone
+}

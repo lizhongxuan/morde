@@ -20,6 +20,7 @@ const (
 	MaxPlanRequirementRefBytes       = 40
 	MaxPlanRequirementStatementBytes = 512
 	MaxPlanRequirementIDsPerCheck    = 32
+	MaxPlanRequirementRebaseItems    = 32
 )
 
 type PlanStepStatus string
@@ -43,6 +44,10 @@ type Plan struct {
 	// RequirementManifest is the candidate set of explicit verification
 	// obligations. Its digest is server-computed; it does not assert completeness.
 	RequirementManifest *PlanVerificationRequirementManifest `json:"requirement_manifest,omitempty"`
+	// RequirementRebase records how each explicit obligation in the latest
+	// earlier revision was carried into this revision. The App checks coverage
+	// against the server-loaded prior manifest before persisting the plan.
+	RequirementRebase *PlanRequirementRebase `json:"requirement_rebase,omitempty"`
 	// FixPlan is optional: when present it marks the task as a bug fix and
 	// carries the structured fix proposal. Plans stored before E03 omit it.
 	FixPlan *FixPlan `json:"fix_plan,omitempty"`
@@ -96,6 +101,32 @@ type PlanVerificationRequirementManifest struct {
 	Version     int                          `json:"version"`
 	Digest      string                       `json:"digest,omitempty"`
 	Obligations []PlanVerificationObligation `json:"obligations"`
+}
+
+// PlanRequirementRebase describes a candidate disposition for each explicit
+// obligation in one earlier revision. It records no evidence and grants no
+// authority; the App verifies it against the persisted prior manifest.
+type PlanRequirementRebase struct {
+	Version             int                                `json:"version"`
+	PriorTaskRevision   int64                              `json:"prior_task_revision"`
+	PriorPlanRevision   int64                              `json:"prior_plan_revision"`
+	PriorManifestSHA256 string                             `json:"prior_manifest_sha256"`
+	Dispositions        []PlanRequirementRebaseDisposition `json:"dispositions"`
+}
+
+type PlanRequirementRebaseAction string
+
+const (
+	PlanRequirementRebasePreserve PlanRequirementRebaseAction = "preserve"
+	PlanRequirementRebaseReverify PlanRequirementRebaseAction = "reverify"
+	PlanRequirementRebaseRedo     PlanRequirementRebaseAction = "redo"
+	PlanRequirementRebaseRemove   PlanRequirementRebaseAction = "remove"
+)
+
+type PlanRequirementRebaseDisposition struct {
+	PriorRequirementID    PlanVerificationRequirementID   `json:"prior_requirement_id"`
+	Action                PlanRequirementRebaseAction     `json:"action"`
+	CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
 }
 
 // PlanVerificationObligation is one candidate explicit verification request.
@@ -264,6 +295,63 @@ func (p Plan) Validate() error {
 		}
 		if err := p.validateRequirementMappings(); err != nil {
 			return err
+		}
+	}
+	if p.RequirementRebase != nil {
+		if err := p.validateRequirementRebase(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p Plan) validateRequirementRebase() error {
+	rebase := p.RequirementRebase
+	if rebase == nil || rebase.Version != 1 || rebase.PriorTaskRevision < 0 || rebase.PriorTaskRevision >= p.TaskRevision ||
+		rebase.PriorPlanRevision < 1 || !validPlanSHA256(rebase.PriorManifestSHA256) ||
+		len(rebase.Dispositions) > MaxPlanRequirementRebaseItems || p.RequirementManifest == nil {
+		return errors.New("task plan requirement rebase is invalid")
+	}
+	currentRequirements := make(map[PlanVerificationRequirementID]struct{}, len(p.RequirementManifest.Obligations))
+	for _, obligation := range p.RequirementManifest.Obligations {
+		currentRequirements[obligation.ID] = struct{}{}
+	}
+	seenPrior := make(map[PlanVerificationRequirementID]struct{}, len(rebase.Dispositions))
+	for _, disposition := range rebase.Dispositions {
+		if !validPlanRequirementID(disposition.PriorRequirementID) {
+			return errors.New("task plan requirement rebase prior ID is invalid")
+		}
+		if _, exists := seenPrior[disposition.PriorRequirementID]; exists {
+			return errors.New("task plan requirement rebase prior ID is duplicated")
+		}
+		seenPrior[disposition.PriorRequirementID] = struct{}{}
+		if len(disposition.CurrentRequirementIDs) > MaxPlanRequirementRebaseItems {
+			return errors.New("task plan requirement rebase target list is invalid")
+		}
+		seenCurrent := make(map[PlanVerificationRequirementID]struct{}, len(disposition.CurrentRequirementIDs))
+		for _, id := range disposition.CurrentRequirementIDs {
+			if !validPlanRequirementID(id) {
+				return errors.New("task plan requirement rebase target ID is invalid")
+			}
+			if _, exists := seenCurrent[id]; exists {
+				return errors.New("task plan requirement rebase target ID is duplicated")
+			}
+			if _, exists := currentRequirements[id]; !exists {
+				return errors.New("task plan requirement rebase target is not in the current manifest")
+			}
+			seenCurrent[id] = struct{}{}
+		}
+		switch disposition.Action {
+		case PlanRequirementRebaseRemove:
+			if len(disposition.CurrentRequirementIDs) != 0 {
+				return errors.New("removed task plan requirement cannot have current targets")
+			}
+		case PlanRequirementRebasePreserve, PlanRequirementRebaseReverify, PlanRequirementRebaseRedo:
+			if len(disposition.CurrentRequirementIDs) == 0 {
+				return errors.New("active task plan requirement disposition needs a current target")
+			}
+		default:
+			return errors.New("task plan requirement rebase action is invalid")
 		}
 	}
 	return nil
@@ -645,6 +733,11 @@ func validPlanRequirementRef(value string) bool {
 		}
 	}
 	return true
+}
+
+func validPlanRequirementID(value PlanVerificationRequirementID) bool {
+	raw := string(value)
+	return len(raw) == len("rq_")+hex.EncodedLen(32) && strings.HasPrefix(raw, "rq_") && validPlanSHA256(strings.TrimPrefix(raw, "rq_"))
 }
 
 func canonicalPlanStrings(values []string) []string {

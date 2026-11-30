@@ -55,7 +55,7 @@
   - **可复用。** 保留普通失败返回同一 DSH 会话的机制、`CloudDSHToolBroker.Reconcile`、`authorizeMCPCall` 的精确审批，以及 `TaskService.RetryStep` 到 `RequestTaskStepRetry` 的手动重试语义。重投先查操作状态。协议或 checkpoint 不可信时沿现有停机与对账处理。[重试入口](../../server/internal/app/task_service.go)
   - **验收。** 注入 300 秒限流、冲突导致的确定读取失败、已执行的候选写回包丢失。已有受控 Worker 回归验证同一 DSH session 收到安全限流指引后选择另一已授权工具，并得到匹配来源结果；PostgreSQL 回归验证同 Task 同连接器冷却阻止新派发，其他已授权连接器不受影响。Workspace 候选写回包丢失的对账用例验证先保持未知，收据可读后复用原结果且只提交一次。真实供应商/实机 Task、冲突换路的真实证据、未知 MCP 写状态仍待验；没有连接器状态查询协议时继续安全暂停。重复唤醒不增加该次写的外部效果。[限流分支](../../server/internal/app/cloud_dsh_mcp.go) · [Worker 工具回包](../../server/internal/worker/cloud_dsh_session_tree.go) · [Broker 对账](../../server/internal/app/cloud_dsh_tool_broker.go) · [精确步骤重试](../../server/internal/store/postgres/task_step_retry.go)
 
-- [ ] **S05（进行中：有序接收、消息摘要绑定、旧代停止栅栏与未知操作对账已实现；本次将前一修订的结构化验收项只读投影到 DSH start/resume，并明确旧证据不能满足新修订；逐项处置记录、失效派生物映射、终态后续 Task 与端到端仍待实现，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
+- [ ] **S05（进行中：有序接收、消息摘要绑定、旧代停止栅栏与未知操作对账已实现；前一修订验收项只读投影到 DSH start/resume；本次新增逐项保留/重取证/重做/移除的持久 rebase 映射、前后清单摘要与事务内旧计划核对，并在映射落库前阻止写/操作类工具；证据失效派生物、无旧清单时的恢复、终态后续 Task 与完整端到端仍待实现，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
 
   - **改动。** 改 `beginConversationTaskRevision / ApplyNextConversationTaskRevision` 的绑定、等待失效和摘要投影。拟增 `RebaseRequirements`，按顺序合并用户修正，每项标保留、重取证、重做或移除。活动期间改同一 Task。若旧任务先提交终态，再接到明确的新交办，则用来源消息幂等建关联后续任务，原终稿和未知操作保留原归属。
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。

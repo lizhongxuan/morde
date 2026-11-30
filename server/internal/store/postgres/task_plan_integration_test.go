@@ -122,6 +122,56 @@ func TestPostgresCloudDSHTaskPlanPersistsReplaysAndFencesRevisions(t *testing.T)
 	}
 }
 
+func TestPostgresCloudDSHTaskPlanPersistsAndReplaysRequirementRebase(t *testing.T) {
+	f := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	lease, replayed, err := f.service.Start(ctx, f.request)
+	if err != nil || replayed {
+		t.Fatalf("start Agent instance: replayed=%t err=%v", replayed, err)
+	}
+	initial, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || initial.Task.CurrentRevision == nil || *initial.Task.CurrentRevision != 0 {
+		t.Fatalf("load initial Task revision: details=%+v err=%v", initial.Task, err)
+	}
+	previous := postgresRebasePlan(t, 0, 1, "m1234567", "The required regression test passes.")
+	first := postgresCloudDSHTaskPlanProgress(t, initial.Task, lease.Fence, previous, "plan-rebase-prior",
+		mustID(t, domain.NewStepID), 1)
+	if _, err := f.store.CommitTaskProgress(ctx, first); err != nil {
+		t.Fatalf("persist prior requirement plan: %v", err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET current_revision=1,desired_revision=1 WHERE id=$1 AND current_revision=0 AND desired_revision=0`,
+		lease.Fence.TaskID); err != nil {
+		t.Fatalf("advance fixture to revised Task input: %v", err)
+	}
+	current, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || current.Task.CurrentRevision == nil || *current.Task.CurrentRevision != 1 || current.PreviousRevisionPlan == nil {
+		t.Fatalf("load revised Task with historical plan: task=%+v previous=%+v err=%v", current.Task, current.PreviousRevisionPlan, err)
+	}
+	revised := postgresRebasePlan(t, 1, 1, "m7654321", "The required regression test passes.")
+	revised.RequirementRebase = &task.PlanRequirementRebase{Version: 1, PriorTaskRevision: previous.TaskRevision,
+		PriorPlanRevision: previous.Revision, PriorManifestSHA256: previous.RequirementManifest.Digest,
+		Dispositions: []task.PlanRequirementRebaseDisposition{{PriorRequirementID: previous.RequirementManifest.Obligations[0].ID,
+			Action:                task.PlanRequirementRebasePreserve,
+			CurrentRequirementIDs: []task.PlanVerificationRequirementID{revised.RequirementManifest.Obligations[0].ID}}}}
+	second := postgresCloudDSHTaskPlanProgress(t, current.Task, lease.Fence, revised, "plan-rebase-current",
+		mustID(t, domain.NewStepID), 2)
+	committed, err := f.store.CommitTaskProgress(ctx, second)
+	if err != nil || committed.Type != "task.plan" {
+		t.Fatalf("persist rebased plan: event=%+v err=%v", committed, err)
+	}
+	projected, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || projected.Plan == nil || projected.Plan.RequirementRebase == nil ||
+		projected.Plan.RequirementRebase.PriorManifestSHA256 != previous.RequirementManifest.Digest {
+		t.Fatalf("persisted current plan lost its rebase receipt: plan=%+v err=%v", projected.Plan, err)
+	}
+	receipt, err := f.store.GetCloudDSHTaskPlanReceipt(ctx, lease.Fence.TaskID, lease.Fence.OwnerID,
+		lease.Fence.AgentSessionID, "plan-rebase-current")
+	if err != nil || receipt.RequirementRebase == nil || len(receipt.RequirementRebase.Dispositions) != 1 ||
+		receipt.RequirementRebase.Dispositions[0].CurrentRequirementIDs[0] != revised.RequirementManifest.Obligations[0].ID {
+		t.Fatalf("replayed plan receipt lost canonical rebase mapping: receipt=%+v err=%v", receipt.RequirementRebase, err)
+	}
+}
+
 func postgresCloudDSHTaskPlanProgress(t *testing.T, current task.Task, fence app.AgentInstanceFence,
 	plan task.Plan, callID, stepID string, stepSequence int64) app.TaskProgress {
 	t.Helper()

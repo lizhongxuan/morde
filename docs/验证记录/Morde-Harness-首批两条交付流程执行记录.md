@@ -200,3 +200,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 定向回归：Harness binding 投影及前序计划读取/验证通过；Runtime 单项新增协议用例通过。
 - 全量验证：`cd server && go test ./... -count=1` 通过；`cd runtime/morde-cloud-runtime && node --test --test-concurrency=1 test/*.test.mjs` 通过，341/341，0 失败、0 跳过；`git diff --check` 通过。
 - S05 仍进行中：逐项保留/重取证/重做/移除的持久处置、派生证据与审批失效映射、终态后续 Task 及端到端交付尚未实现或验收。本次没有启动 PC 测试 Task、调用真实模型或部署服务。
+
+## S05b · 持久化逐项要求处置并在执行前设栅栏
+
+- 修订计划现在必须按前一修订的完整 manifest 摘要，为每个旧要求记录 `preserve`、`reverify`、`redo` 或 `remove`，并将保留项映射到当前要求引用。服务端将引用解析为 canonical ID；`preserve`/`reverify` 必须保留定义，变更项须标为 `redo`。计划事件保存该映射，PostgreSQL 在同一提交事务中重新读取前一修订计划并核对摘要与完整覆盖。新修订的映射尚未落库时，写入及副作用未知的工具调用被拒绝；只读观察仍可运行。
+- 定向回归：`cd server && go test ./internal/domain/task -count=1`、计划工具/修订处置/副作用栅栏 App 用例、PostgreSQL 计划 rebase 持久化和完整覆盖用例通过。PostgreSQL 用例验证先保存旧修订候选清单、推进 Task 修订，再保存并重新读取 canonical 处置记录。
+- 全量回归：`cd server && go test ./... -count=1` 通过；`git diff --check` 通过。S05 尚未完成：旧计划没有结构化清单时的要求恢复、证据/审批及派生物失效映射、先终态后建立关联后续 Task、连续改要求重放与 PC/iOS 原会话端到端仍待实现或验收。没有调用真实模型、登录生产/测试 Portal 或部署服务。
