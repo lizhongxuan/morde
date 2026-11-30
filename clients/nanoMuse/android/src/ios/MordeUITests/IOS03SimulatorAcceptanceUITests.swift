@@ -2409,7 +2409,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
         ])
 
-        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait.q0000201"]
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
         XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
                       "The current-revision external wait should be shown in the conversation Task card.")
         for expected in [
@@ -2436,7 +2436,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
         ])
 
-        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait.q0000201"]
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
         XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
                       "The current-revision external wait should be shown in the conversation Task card.")
         for expected in [

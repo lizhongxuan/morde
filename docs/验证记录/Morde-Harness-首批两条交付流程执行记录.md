@@ -139,6 +139,14 @@
 - 应用、Worker 与 Node 回归覆盖确认/范围门禁、子 Agent 不得等待、CallID/Task 修订栅栏，以及 checkpoint ACK 前不派发、ACK 失败时 fail closed。服务端全量 `go test ./... -count=1` 通过；数据库启用的来源绑定和 `TestPostgresTaskWait` 组另在隔离 PostgreSQL 16 上通过。Node 全量 `npm test` 为 340/340，通过且无跳过。
 - 仍缺 PC/iOS 可见的等待对象和复查时间、真实 DSH/模型产生等待、跨夜恢复及用户端验收，因此不勾选 S03。
 
+## S03c · 授权等待 outcome 与 PC/iOS 展示
+
+- Task 详情现在投影当前修订的外部等待 outcome：active、ready 或 expired 状态、当前已确认计划中的要求文本、允许公开的唤醒事件、复查/到期时间及到期动作。投影要求当前/期望修订一致、等待归属当前 Task、当前授权快照仍有效且计划要求已经用户确认；受限详情省略该字段。CallID、OperationKey、要求内部 ID 和资源 ID 不进入响应。
+- PC Assistant 显示等待要求、唤醒条件、复查时间与到期动作；隐藏旧修订详情。`npm test -- src/routes/Assistant.test.tsx --reporter=dot` 通过，371/371；`npm run typecheck` 通过。测试日志有既有 MSW unhandled-request 警告。
+- iOS 对话/项目 Task 状态卡已接入同一 `external_wait` 字段和修订检查；客户端现在要求 current/desired revision 都存在且一致，并校验状态与等待原因。Requirements 数量/文本长度与 OpenAPI 的 64/2048 上限一致。原生 Debug build 通过。模拟器 UI 验收未通过：iPhone 18 Pro 上两条用例失败，专用 `Morde C20 T3 Local UI` simulator 上复跑中文单测 1 条失败；均在 `launchLocalChat` 登录 fixture 阶段报 `NSURLErrorDomain -3003`、未进入已认证路由，因此没有执行新等待卡片断言。该失败定位为 UI 测试 fixture/登录前置，不能记作卡片通过，也不能据此判定卡片断言本身失败。
+- 验证：`go test ./... -count=1` 通过；独立 PostgreSQL 16 容器下 `TestPostgresTaskWaitOutcomeResolvesCurrentPlanAndOmitsInternalIDs` 通过；API/App 等待投影定向测试通过。`make pc` 成功启动 `morde-pc`，已在实际客户端打开现有对话并查看任务状态；当前连接的会话没有返回 `external_wait` 数据，因此无法在 PC 内观察新等待卡片及其重连刷新。本次没有部署服务端，也未运行真实供应商模型等待或墙钟跨夜恢复。
+- 因 iOS 卡片 UI 断言、真实 Task 从 PC 发起后的等待卡片/重连端到端、模型产生等待和跨夜恢复未验收，S03 保持进行中。
+
 ## S06c · 合并范围读取并持久化源码位置
 
 基于 S06b 的只读范围工具统一快照与 live Workspace 行为，最多单次 16 KiB、文件 2 MiB，按工具预期修订和可选全文件摘要读取；快照只验证所需及 UTF-8 边界附近的内容块，回执携带文件摘要、范围摘要和准确偏移。成功的 Task Workspace 读/搜索步骤可持久化来源位置；授权读者在 Task Step 详情看位置与摘要，不向普通结果页泄露源码正文。

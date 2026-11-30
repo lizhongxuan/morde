@@ -5837,11 +5837,12 @@ enum MordeTaskExternalWaitPresentation {
               let currentRevision = task.current_revision,
               let taskRevision = wait.task_revision,
               taskRevision == currentRevision,
-              task.desired_revision == nil || task.desired_revision == taskRevision,
+              let desiredRevision = task.desired_revision,
+              desiredRevision == taskRevision,
               let sequence = wait.wait_sequence, sequence > 0,
               let state = wait.state.flatMap(State.init(rawValue:)),
               let requirements = wait.requirements,
-              (1...8).contains(requirements.count),
+              (1...64).contains(requirements.count),
               requirements.allSatisfy(validRequirement),
               let rawEvents = wait.wake_event_types,
               !rawEvents.isEmpty,
@@ -5853,9 +5854,17 @@ enum MordeTaskExternalWaitPresentation {
               let rawExpiry = wait.expires_at,
               let expiresAt = date(from: rawExpiry) else { return nil }
 
+        switch state {
+        case .active, .ready:
+            guard task.status == "queued", task.waiting_reason == "external_conditions" else { return nil }
+        case .expired:
+            guard task.status == "paused", task.waiting_reason == "external_conditions_expired",
+                  expiryAction == .pause else { return nil }
+        }
+
         let recheckAt: Date?
         if let rawRecheck = wait.recheck_at {
-            guard let parsed = date(from: rawRecheck) else { return nil }
+            guard let parsed = date(from: rawRecheck), parsed <= expiresAt else { return nil }
             recheckAt = parsed
         } else {
             recheckAt = nil
@@ -5917,7 +5926,7 @@ enum MordeTaskExternalWaitPresentation {
 
     private static func validRequirement(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && !trimmed.contains("\0") && trimmed.unicodeScalars.count <= 1_024
+        return !trimmed.isEmpty && !trimmed.contains("\0") && trimmed.unicodeScalars.count <= 2_048
     }
 
     private static func date(from value: String) -> Date? {
@@ -5932,7 +5941,6 @@ enum MordeTaskExternalWaitPresentation {
 }
 
 private struct MordeTaskExternalWaitCard: View {
-    let taskID: String
     let display: MordeTaskExternalWaitPresentation.Display
 
     var body: some View {
@@ -5960,7 +5968,7 @@ private struct MordeTaskExternalWaitCard: View {
         }
         .foregroundStyle(NanoMuseTones.secondaryText)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("morde.chat.task.externalWait.\(taskID)")
+        .accessibilityIdentifier("morde.chat.task.externalWait")
     }
 }
 
@@ -20347,7 +20355,7 @@ private struct MordeRoot: View {
                 .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
             if let externalWait = task.currentExternalWait {
-                MordeTaskExternalWaitCard(taskID: task.id, display: externalWait)
+                MordeTaskExternalWaitCard(display: externalWait)
             }
             NavigationLink {
                 MIFTaskDetailView(taskID: task.id)
@@ -23815,7 +23823,7 @@ private struct MordeProjectsRoom: View {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
             }
             if let externalWait = task.currentExternalWait {
-                MordeTaskExternalWaitCard(taskID: task.id, display: externalWait)
+                MordeTaskExternalWaitCard(display: externalWait)
             }
             if let result = task.result, !result.isEmpty, !projectResultAlreadyDisplayed(task) {
                 Text(result).font(.footnote)
