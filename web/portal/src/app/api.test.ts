@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, consumeServerSentEvents, requestFetch, unwrapApiResponse } from '../api/client';
 import { enterHostInNewTab, portalApi } from './api';
+import type { TaskCandidateObservation } from './api';
 import { projectApi } from './project-api';
 import { createMessageVariant, messageVariantContentTooLong } from './message-variants';
 
@@ -61,6 +62,44 @@ describe('typed Portal API client', () => {
     expect((thrown as ApiError).details).toMatchObject({
       request_id: '123e4567-e89b-42d3-a456-426614174000', trace_id: 'd'.repeat(32),
     });
+  });
+
+  it('reads and writes candidate observations with exact Task and plan revisions', async () => {
+    const item: TaskCandidateObservation = {
+      id: 1, task_id: 'q1234567', owner_id: 'u1234567', observer_id: 'u1234567', client_installation_id: 'ci1234567',
+      client_platform: 'desktop', task_revision: 4, plan_revision: 2, requirement_id: 'requirement-list',
+      requirement_manifest_sha256: 'a'.repeat(64), workspace_id: 'w1234567', workspace_revision: 8,
+      workspace_manifest_sha256: 'b'.repeat(64), client_event_id: 'event-1', client_build_identity: 'morde-pc',
+      client_build_identity_status: 'client_reported_unverified', surface: 'morde-pc', input_action: '切换筛选器',
+      expected_postcondition: '空结果可辨识', observed_result: 'pass', evidence_ref: { kind: 'artifact', id: 'a1234567' },
+      source: 'user_client_observation', observed_at: '2026-12-01T00:00:00Z',
+    };
+    const requests: Request[] = [];
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), window.location.origin), init);
+      requests.push(request);
+      return requests.length === 1 ? Response.json({ items: [item], truncated: true }) : Response.json({ item, replayed: false }, { status: 201 });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const listed = await portalApi.taskCandidateObservations('q1234567', 4, 2);
+    const body = {
+      task_id: 'q1234567', task_revision: 4, plan_revision: 2, requirement_id: 'requirement-list',
+      client_event_id: 'event-1', client_build_identity: 'morde-pc', surface: 'morde-pc', input_action: '切换筛选器',
+      expected_postcondition: '空结果可辨识', observed_result: 'pass' as const,
+      evidence_ref: { kind: 'artifact' as const, id: 'a1234567' },
+    };
+    const saved = await portalApi.recordTaskCandidateObservation('q1234567', body);
+
+    expect(listed).toEqual({ items: [item], truncated: true });
+    expect(saved).toEqual({ item, replayed: false });
+    expect(new URL(requests[0]!.url).pathname).toBe('/api/tasks/q1234567/candidate-observations');
+    expect(new URL(requests[0]!.url).searchParams.get('task_revision')).toBe('4');
+    expect(new URL(requests[0]!.url).searchParams.get('plan_revision')).toBe('2');
+    expect(requests[0]!.cache).toBe('no-store');
+    expect(new URL(requests[1]!.url).pathname).toBe('/api/tasks/q1234567/candidate-observations');
+    expect(await requests[1]!.json()).toEqual(body);
+    await expect(portalApi.recordTaskCandidateObservation('q7654321', body)).rejects.toThrow('任务身份与请求路径不一致');
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('reads streamed task events while tracing and cancelling the request', async () => {

@@ -4487,6 +4487,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/candidate-observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List observations for one exact current Task and plan revision
+         * @description Requires the authenticated user's active installed client session. Only observations whose Task revision, plan revision, requirement manifest and Workspace snapshot still match are returned; stale observations are omitted. The response contains at most the 100 newest observations and reports whether additional current-candidate observations were truncated. Results remain client assertions and do not prove a trusted runner or verified UI behavior.
+         */
+        get: operations["listCurrentTaskCandidateObservations"];
+        put?: never;
+        /**
+         * Record an authenticated client's observation of the current Task candidate
+         * @description Records a bounded user/client assertion, not a trusted runner result or server verification verdict. The request must use the authenticated user's active installed client session; the body Task ID must match the path. The server derives observer and installation identity, then transactionally binds evidence to the exact current Task/plan requirement and Workspace manifest. Client build identity remains client_reported_unverified. Replaying a client_event_id with identical content returns the original observation.
+         */
+        post: operations["recordTaskCandidateObservation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/workspace-view-deletions": {
         parameters: {
             query?: never;
@@ -10832,6 +10858,77 @@ export interface components {
              * @description Exact revision represented by the completed assistant message.
              */
             task_revision: number;
+        };
+        TaskCandidateObservationEvidenceRef: {
+            /** @constant */
+            kind: "artifact";
+            id: components["schemas"]["ArtifactId"];
+        } | {
+            /** @constant */
+            kind: "step";
+            id: components["schemas"]["StepId"];
+        };
+        TaskCandidateObservationRequest: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            requirement_id: string;
+            client_event_id: string;
+            client_build_identity: string;
+            surface: string;
+            input_action: string;
+            expected_postcondition: string;
+            /** @enum {string} */
+            observed_result: "pass" | "fail" | "inconclusive";
+            evidence_ref: components["schemas"]["TaskCandidateObservationEvidenceRef"];
+        };
+        TaskCandidateObservation: {
+            /** Format: int64 */
+            id: number;
+            task_id: components["schemas"]["TaskId"];
+            owner_id: components["schemas"]["UserId"];
+            observer_id: components["schemas"]["UserId"];
+            client_installation_id: components["schemas"]["ClientInstallationId"];
+            /**
+             * @description Candidate UI observation is currently restricted to the Morde PC client.
+             * @constant
+             */
+            client_platform: "desktop";
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            requirement_id: string;
+            requirement_manifest_sha256: string;
+            workspace_id: components["schemas"]["WorkspaceId"];
+            /** Format: int64 */
+            workspace_revision: number;
+            workspace_manifest_sha256: string;
+            client_event_id: string;
+            client_build_identity: string;
+            /** @constant */
+            client_build_identity_status: "client_reported_unverified";
+            surface: string;
+            input_action: string;
+            expected_postcondition: string;
+            /** @enum {string} */
+            observed_result: "pass" | "fail" | "inconclusive";
+            evidence_ref: components["schemas"]["TaskCandidateObservationEvidenceRef"];
+            /** @constant */
+            source: "user_client_observation";
+            /** Format: date-time */
+            observed_at: string;
+        };
+        TaskCandidateObservationPostResponse: {
+            item: components["schemas"]["TaskCandidateObservation"];
+            replayed: boolean;
+        };
+        TaskCandidateObservationListResponse: {
+            items: components["schemas"]["TaskCandidateObservation"][];
+            /** @description True when more current-candidate observations exist beyond the response limit. */
+            truncated: boolean;
         };
         /** @description Read-only Task projection. It contains no objective, Task result, event payload, file path, mutation field, or Host control capability. */
         TaskWorkbenchObservationSnapshot: {
@@ -19723,6 +19820,77 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listCurrentTaskCandidateObservations: {
+        parameters: {
+            query: {
+                task_revision: number;
+                plan_revision: number;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current observation assertions for the exact candidate fence. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    recordTaskCandidateObservation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCandidateObservationRequest"];
+            };
+        };
+        responses: {
+            /** @description An identical client_event_id replay returned the original observation. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationPostResponse"];
+                };
+            };
+            /** @description A new client observation was persisted. */
+            201: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationPostResponse"];
+                };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];

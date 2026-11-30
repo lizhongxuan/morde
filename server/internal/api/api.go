@@ -66,6 +66,7 @@ type Deps struct {
 	ExecutionControl             ExecutionControlService
 	Tasks                        TaskService
 	TaskPCDeliveryObservations   TaskPCDeliveryObservationService
+	TaskCandidateObservations    TaskCandidateObservationService
 	Codex                        CodexService
 	TaskArtifactContent          TaskArtifactContentEndpointService
 	TaskMedia                    TaskMediaService
@@ -238,6 +239,7 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	}
 	h.registerTaskWorkbenchObservationTickets(group, deps.TaskObservationTickets)
 	h.registerTaskPCDeliveryObservations(group, deps.TaskPCDeliveryObservations)
+	h.registerTaskCandidateObservations(group, deps.TaskCandidateObservations)
 	h.registerResources(group)
 	h.registerAgentWorkspaceFiles(group, deps.AgentWorkspaceFiles)
 	h.registerWorkspaceSync(group, deps.WorkspaceSync, deps.WorkspaceSyncDevices)

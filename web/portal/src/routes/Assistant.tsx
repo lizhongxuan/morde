@@ -36,6 +36,7 @@ import { HostControlPanel } from '../components/HostControlPanel';
 import { MordeIcon } from '../components/MordeIcon';
 import { ScreenPagination } from '../components/ScreenPagination';
 import { TaskApprovalCard } from '../components/TaskApprovalCard';
+import { TaskCandidateObservations } from '../components/TaskCandidateObservations';
 import { sha256Hex } from './personal-data-store';
 import { extractAssistantPDFArtifact } from './assistant-pdf';
 import { assistantComposerDraftIdentity, AssistantDraftPreviewURLRegistry, assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
@@ -1923,6 +1924,7 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
         : <p role="status">当前候选没有可打开的完整核验成果。</p>}
       <p className="muted">成果仅在完整核验且属于当前候选修订时显示。</p>
     </section>
+    <TaskCandidateObservations task={task} actorID={actorID} />
   </section>;
 }
 

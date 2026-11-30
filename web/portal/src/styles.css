@@ -460,6 +460,18 @@ tbody tr:last-child td { border-bottom: 0; }
 .task-requirement-attestation input { flex: 0 0 auto; margin-top: 3px; accent-color: var(--brand); }
 .task-activity-requirements .task-requirement-confirmed { color: var(--success); font-weight: 650; }
 .task-activity-requirements > .button { margin-top: 2px; }
+.task-candidate-observations > p { margin: 5px 0 8px; color: var(--muted); font-size: .82rem; line-height: 1.5; }
+.task-candidate-observation-form { display: grid; gap: 8px; margin: 10px 0; }
+.task-candidate-observation-form label { display: grid; gap: 4px; font-size: .8rem; font-weight: 600; }
+.task-candidate-observation-form input,
+.task-candidate-observation-form select,
+.task-candidate-observation-form textarea { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); font: inherit; font-weight: 400; }
+.task-candidate-observation-form textarea { min-height: 64px; resize: vertical; }
+.task-candidate-observation-form > small { color: var(--muted); font-size: .76rem; line-height: 1.45; }
+.task-candidate-observation-list { max-height: 320px; overflow: auto; }
+.task-candidate-observation-list li { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.task-candidate-observation-list li p { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+.task-candidate-observation-list li > small { display: block; margin-top: 3px; }
 .task-activity-review p { margin: 7px 0 4px; font-size: .88rem; }
 .task-activity-review details { margin-top: 8px; }
 .task-activity-review details > :last-child { margin-top: 6px; }

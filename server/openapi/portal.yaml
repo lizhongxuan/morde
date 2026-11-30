@@ -6400,6 +6400,69 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/candidate-observations:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+    post:
+      tags: [Tasks]
+      operationId: recordTaskCandidateObservation
+      summary: Record an authenticated client's observation of the current Task candidate
+      description: Records a bounded user/client assertion, not a trusted runner result or server verification verdict. The request must use the authenticated user's active installed client session; the body Task ID must match the path. The server derives observer and installation identity, then transactionally binds evidence to the exact current Task/plan requirement and Workspace manifest. Client build identity remains client_reported_unverified. Replaying a client_event_id with identical content returns the original observation.
+      security: [{ portalSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskCandidateObservationRequest' }
+      responses:
+        '201':
+          description: A new client observation was persisted.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationPostResponse' }
+        '200':
+          description: An identical client_event_id replay returned the original observation.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationPostResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      tags: [Tasks]
+      operationId: listCurrentTaskCandidateObservations
+      summary: List observations for one exact current Task and plan revision
+      description: Requires the authenticated user's active installed client session. Only observations whose Task revision, plan revision, requirement manifest and Workspace snapshot still match are returned; stale observations are omitted. The response contains at most the 100 newest observations and reports whether additional current-candidate observations were truncated. Results remain client assertions and do not prove a trusted runner or verified UI behavior.
+      security: [{ portalSession: [] }]
+      parameters:
+        - name: task_revision
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: plan_revision
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: Current observation assertions for the exact candidate fence.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
   /api/tasks/{id}/workspace-view-deletions:
     parameters:
       - name: id
@@ -14094,6 +14157,80 @@ components:
       properties:
         message_id: { $ref: '#/components/schemas/MessageId' }
         task_revision: { type: integer, format: int64, minimum: 0, description: Exact revision represented by the completed assistant message. }
+    TaskCandidateObservationEvidenceRef:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, id]
+          properties:
+            kind: { type: string, const: artifact }
+            id: { $ref: '#/components/schemas/ArtifactId' }
+        - type: object
+          additionalProperties: false
+          required: [kind, id]
+          properties:
+            kind: { type: string, const: step }
+            id: { $ref: '#/components/schemas/StepId' }
+    TaskCandidateObservationRequest:
+      type: object
+      additionalProperties: false
+      required: [task_id, task_revision, plan_revision, requirement_id, client_event_id, client_build_identity, surface, input_action, expected_postcondition, observed_result, evidence_ref]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        plan_revision: { type: integer, format: int64, minimum: 1 }
+        requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        client_event_id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$' }
+        client_build_identity: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:+-]+$' }
+        surface: { type: string, minLength: 1, maxLength: 128 }
+        input_action: { type: string, minLength: 1, maxLength: 2048 }
+        expected_postcondition: { type: string, minLength: 1, maxLength: 2048 }
+        observed_result: { type: string, enum: [pass, fail, inconclusive] }
+        evidence_ref: { $ref: '#/components/schemas/TaskCandidateObservationEvidenceRef' }
+    TaskCandidateObservation:
+      type: object
+      additionalProperties: false
+      required: [id, task_id, owner_id, observer_id, client_installation_id, client_platform, task_revision, plan_revision, requirement_id, requirement_manifest_sha256, workspace_id, workspace_revision, workspace_manifest_sha256, client_event_id, client_build_identity, client_build_identity_status, surface, input_action, expected_postcondition, observed_result, evidence_ref, source, observed_at]
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        owner_id: { $ref: '#/components/schemas/UserId' }
+        observer_id: { $ref: '#/components/schemas/UserId' }
+        client_installation_id: { $ref: '#/components/schemas/ClientInstallationId' }
+        client_platform: { type: string, const: desktop, description: Candidate UI observation is currently restricted to the Morde PC client. }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        plan_revision: { type: integer, format: int64, minimum: 1 }
+        requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        requirement_manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        workspace_id: { $ref: '#/components/schemas/WorkspaceId' }
+        workspace_revision: { type: integer, format: int64, minimum: 0 }
+        workspace_manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        client_event_id: { type: string, minLength: 1, maxLength: 128 }
+        client_build_identity: { type: string, minLength: 1, maxLength: 128 }
+        client_build_identity_status: { type: string, const: client_reported_unverified }
+        surface: { type: string, minLength: 1, maxLength: 128 }
+        input_action: { type: string, minLength: 1, maxLength: 2048 }
+        expected_postcondition: { type: string, minLength: 1, maxLength: 2048 }
+        observed_result: { type: string, enum: [pass, fail, inconclusive] }
+        evidence_ref: { $ref: '#/components/schemas/TaskCandidateObservationEvidenceRef' }
+        source: { type: string, const: user_client_observation }
+        observed_at: { type: string, format: date-time }
+    TaskCandidateObservationPostResponse:
+      type: object
+      additionalProperties: false
+      required: [item, replayed]
+      properties:
+        item: { $ref: '#/components/schemas/TaskCandidateObservation' }
+        replayed: { type: boolean }
+    TaskCandidateObservationListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, truncated]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TaskCandidateObservation' }
+        truncated: { type: boolean, description: True when more current-candidate observations exist beyond the response limit. }
     TaskWorkbenchObservationSnapshot:
       type: object
       additionalProperties: false

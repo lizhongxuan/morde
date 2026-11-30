@@ -23,10 +23,10 @@ import (
 )
 
 type taskValidationReplayTask struct {
-	ownerID, initiatorID, conversationID, projectID, workspaceID, hostID string
-	inputRevision, checkpointRevision                                    pgtype.Int8
-	contextDigest                                                        []byte
-	currentRevision, desiredRevision, authVersion                        int64
+	ownerID, initiatorID, conversationID, projectID, workspaceID, workspaceOwnerID, hostID, agentSessionID string
+	inputRevision, checkpointRevision                                                                      pgtype.Int8
+	contextDigest                                                                                          []byte
+	currentRevision, desiredRevision, authVersion                                                          int64
 }
 
 type taskValidationReplayBinding struct {
@@ -107,11 +107,12 @@ func (s *Store) ReadTaskValidationReplayEvidence(ctx context.Context,
 func readTaskValidationReplayTask(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim) (taskValidationReplayTask, error) {
 	var current taskValidationReplayTask
 	err := tx.QueryRow(ctx, `SELECT owner_id,initiator_id,conversation_id,COALESCE(project_id,''),COALESCE(workspace_id,''),
-COALESCE(host_id,''),input_revision,workspace_checkpoint_revision,COALESCE(context_digest,''::bytea),
+COALESCE(workspace_owner_id,owner_id),COALESCE(host_id,''),COALESCE(agent_session_id,''),input_revision,workspace_checkpoint_revision,COALESCE(context_digest,''::bytea),
 current_revision,desired_revision,auth_version
 FROM tasks WHERE id=$1`, claim.TaskID).Scan(&current.ownerID, &current.initiatorID, &current.conversationID,
-		&current.projectID, &current.workspaceID, &current.hostID, &current.inputRevision, &current.checkpointRevision,
-		&current.contextDigest, &current.currentRevision, &current.desiredRevision, &current.authVersion)
+		&current.projectID, &current.workspaceID, &current.workspaceOwnerID, &current.hostID, &current.agentSessionID,
+		&current.inputRevision, &current.checkpointRevision, &current.contextDigest, &current.currentRevision,
+		&current.desiredRevision, &current.authVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return taskValidationReplayTask{}, missingTaskError()
 	}
@@ -140,6 +141,9 @@ func loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app
 		return nil, err
 	}
 	evidence.RequirementSetVerified = requirementSetVerified
+	if err := appendTaskValidationClientObservations(ctx, tx, claim, current, plan, evidence); err != nil {
+		return nil, err
+	}
 	checkIDs := make([]string, 0, len(plan.Steps))
 	for _, step := range plan.Steps {
 		if step.VerificationCheck != nil {

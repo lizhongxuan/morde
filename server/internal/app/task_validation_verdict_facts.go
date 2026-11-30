@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"time"
 
 	"morde/server/internal/domain/task"
 )
@@ -235,12 +236,37 @@ type TaskValidationReplayEvidence struct {
 	FinalWorkspaceSnapshotProof *TaskValidationFinalWorkspaceSnapshotProof `json:"-"`
 	PlanRevision                int64                                      `json:"plan_revision"`
 	Checks                      []TaskValidationReplayCheckEvidence        `json:"checks"`
-	PlanStepsWithoutChecks      []string                                   `json:"plan_steps_without_checks,omitempty"`
-	NewTestPassed               bool                                       `json:"-"`
-	FullSuitePassed             bool                                       `json:"-"`
-	NewTestFailedSequence       int64                                      `json:"-"`
-	NewTestPassedSequence       int64                                      `json:"-"`
-	FullSuitePassedSequence     int64                                      `json:"-"`
+	// ClientObservations are current-candidate assertions submitted by an
+	// installed user client. They are explicitly unverified and never satisfy
+	// a runner check or change the replay state.
+	ClientObservations           []TaskValidationClientObservationEvidence `json:"client_observations,omitempty"`
+	ClientObservationsIncomplete bool                                      `json:"client_observations_incomplete,omitempty"`
+	PlanStepsWithoutChecks       []string                                  `json:"plan_steps_without_checks,omitempty"`
+	NewTestPassed                bool                                      `json:"-"`
+	FullSuitePassed              bool                                      `json:"-"`
+	NewTestFailedSequence        int64                                     `json:"-"`
+	NewTestPassedSequence        int64                                     `json:"-"`
+	FullSuitePassedSequence      int64                                     `json:"-"`
+}
+
+// TaskValidationClientObservationEvidence is a bounded user/client account of
+// a surface interaction. Its provenance and unverified build status stay next
+// to the observation so the review model cannot mistake it for a runner fact.
+type TaskValidationClientObservationEvidence struct {
+	RequirementID             task.PlanVerificationRequirementID  `json:"requirement_id"`
+	Source                    string                              `json:"source"`
+	ClientPlatform            string                              `json:"client_platform"`
+	ClientBuildIdentity       string                              `json:"client_build_identity"`
+	ClientBuildIdentityStatus string                              `json:"client_build_identity_status"`
+	Surface                   string                              `json:"surface"`
+	InputAction               string                              `json:"input_action"`
+	ExpectedPostcondition     string                              `json:"expected_postcondition"`
+	ObservedResult            TaskCandidateObservationResult      `json:"observed_result"`
+	EvidenceRef               TaskCandidateObservationEvidenceRef `json:"evidence_ref"`
+	WorkspaceID               string                              `json:"workspace_id"`
+	WorkspaceRevision         int64                               `json:"workspace_revision"`
+	WorkspaceManifestSHA256   string                              `json:"workspace_manifest_sha256"`
+	ObservedAt                time.Time                           `json:"observed_at"`
 }
 
 type TaskValidationReplayState string

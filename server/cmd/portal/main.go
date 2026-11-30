@@ -708,6 +708,10 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize task service: %w", err)
 	}
+	taskCandidateObservations, err := app.NewTaskCandidateObservationService(store)
+	if err != nil {
+		return fmt.Errorf("initialize Task candidate observation service: %w", err)
+	}
 	if err := tasks.SetTaskStepDetailSealer(sealer); err != nil {
 		return fmt.Errorf("configure task step detail encryption: %w", err)
 	}
@@ -952,7 +956,8 @@ func serve(ctx context.Context, configPath string) error {
 		Notifications: notificationService,
 		IOSPush:       iosPushDependency(iosPushService),
 		Control:       controlService, ExecutionControl: executionControlService, Tasks: executionAdapters.tasks, TaskArtifactContent: tasks, TaskFileFetch: tasks,
-		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, Conversations: conversations, Codex: codexService,
+		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, TaskCandidateObservations: taskCandidateObservations,
+		Conversations: conversations, Codex: codexService,
 		ProjectConversations:           projectConversations,
 		ProjectConversationAttachments: projectConversationAttachments,
 		ProjectWorkItems:               projectWorkItems,
