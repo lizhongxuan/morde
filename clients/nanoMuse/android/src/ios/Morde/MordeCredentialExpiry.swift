@@ -2066,6 +2066,14 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
     }
 }
 
+struct MordeTaskOutcomeProjection: Decodable, Hashable {
+    let version: Int
+    let state: String
+    let task_revision: Int64
+    let kind: String
+    let message_id: String
+}
+
 struct MordeConversationFinalReceipt: Hashable {
     let conversationID: String
     let taskID: String
@@ -2079,7 +2087,8 @@ struct MordeConversationFinalReceipt: Hashable {
 
     static func candidate(message: MordeClientMessage, confirmed: MordeClientMessage?,
                           conversationID: String, taskID: String, currentRevision: Int64?,
-                          desiredRevision: Int64?, pending: Bool?, published: Bool?, terminal: Bool) -> Self? {
+                          desiredRevision: Int64?, pending: Bool?, published: Bool?, terminal: Bool,
+                          formalOutcome: MordeTaskOutcomeProjection? = nil) -> Self? {
         guard pending != true, let revision = currentRevision,
               revision >= 0, desiredRevision == nil || desiredRevision == revision,
               MordeProjectPolicy.hasValidConversationID(conversationID), MordeTaskResponsePolicy.hasValidTaskID(taskID),
@@ -2087,6 +2096,11 @@ struct MordeConversationFinalReceipt: Hashable {
               message.conversation_id == conversationID, message.role == "assistant", !message.isTaskStartPlan,
               message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
               message.output_status == nil || message.output_status == "completed" else { return nil }
+        if let formalOutcome {
+            guard formalOutcome.version == 1, formalOutcome.state == "published",
+                  formalOutcome.task_revision == revision, formalOutcome.message_id == message.id,
+                  formalOutcome.kind == "stage" || formalOutcome.kind == "final" else { return nil }
+        }
         if message.task_id == taskID, let directRevision = message.output_task_revision,
            directRevision != revision { return nil }
         let namedSources = message.sources?.filter { $0.task_id == taskID } ?? []

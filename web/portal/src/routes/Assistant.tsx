@@ -67,6 +67,7 @@ type AssistantTaskStatusInput = {
   desired_revision?: number | null;
   result_message_published?: boolean;
   result_message_pending?: boolean;
+  outcome?: Task['outcome'];
   result_review?: TaskSummary['result_review'];
   validation?: TaskSummary['validation'];
   waiting_reason?: string | null;
@@ -810,6 +811,7 @@ function isAppliedTaskReplyMessage(
   afterSequence: number,
   assistantMessage?: Task['assistant_message'],
   currentRevision?: Task['current_revision'],
+  formalOutcome?: Task['outcome'],
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
       message.sequence <= afterSequence) return false;
@@ -824,6 +826,11 @@ function isAppliedTaskReplyMessage(
   const snapshotRevision = assistantMessage?.task_revision;
   const snapshotIsCurrent = !Number.isSafeInteger(currentRevision) || snapshotRevision === currentRevision;
   const revision = Number.isSafeInteger(currentRevision) ? currentRevision : snapshotRevision;
+  if (formalOutcome) {
+    return formalOutcome.version === 1 && formalOutcome.state === 'published' &&
+      (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
+      formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+  }
   const resultEventSequence = snapshotIsCurrent ? assistantMessage?.result_event_sequence : undefined;
   if (Number.isSafeInteger(revision)) {
     // A late structured result from an earlier revision must not end the refresh
@@ -2033,6 +2040,10 @@ function taskActivityIsExecuting(status: string): boolean {
 function completedTaskPresentation(task: AssistantTaskStatusInput): { label: string; status: string } {
   if (task.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision) {
     return { label: '正在处理更新', status: 'queued' };
+  }
+  if (task.outcome?.version === 1 && task.outcome.state === 'published' &&
+      task.outcome.task_revision === task.current_revision) {
+    return { label: '已回复', status: 'unknown' };
   }
   if (task.result_review?.state === 'failed') return { label: '未能回复', status: 'failed' };
   if (task.result_message_pending || task.result_review?.state === 'pending' || task.result_review?.state === 'processing') {
@@ -3326,7 +3337,7 @@ export function Assistant() {
       message.role === 'user' && (message.task_id === task.id || message.related_task_id === task.id)
         ? Math.max(latest, message.sequence) : latest, -1);
     const appliedReplyVisible = conversationMessageItems.some((message) =>
-      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision));
+      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision, task.outcome));
     const revision = task.current_revision;
     const confirmed = task.assistant_message;
     if (appliedReplyVisible && conversationID && task.initiator_id === user?.id && !task.result_message_pending &&
@@ -3335,7 +3346,7 @@ export function Assistant() {
       const hasExactSnapshot = confirmed?.task_revision === revision && confirmed.status === 'completed' &&
         confirmed.result_event_sequence != null;
       const appliedFinal = conversationMessageItems.reduce<ConversationMessage | undefined>((latest, message) => {
-        if (message.conversation_id !== conversationID || !isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision)) return latest;
+        if (message.conversation_id !== conversationID || !isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision, task.outcome)) return latest;
         const isPublishedBatchSource = task.result_message_published && message.sources?.some((source) =>
           source.task_id === task.id && source.task_revision === revision);
         if (!isPublishedBatchSource && (hasExactSnapshot ? message.id !== confirmed.id : message.task_id !== task.id)) return latest;
@@ -5519,7 +5530,8 @@ export function Assistant() {
                   const taskExternalWait = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskExternalWaitPresentation(messageTaskAttentionSource) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
-                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message, messageTask?.current_revision)));
+                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message,
+                      messageTask?.current_revision, messageTask?.outcome)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     !taskExternalWait &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&

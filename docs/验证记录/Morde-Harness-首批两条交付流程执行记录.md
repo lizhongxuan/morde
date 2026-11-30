@@ -326,3 +326,10 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - App 层新增红绿配对收据与确定性评估。每份运行收据摘要绑定 Task/修订、计划/检查/要求、Issue 基线收据、精确测试定义、环境、工具链、来源身份、退出码及发现/执行/通过/失败/跳过计数和失败签名。只有两份收据匹配同一修订和检查、测试定义/环境/工具链一致，基线是内容已验证的固定 Git commit/tree、候选是内容已验证的最终 Workspace 快照，且基线目标断言按预期失败、候选无跳过完整通过时返回 `red_to_green`；可复验的失败返回 `still_failing`，其余均为 `pending`。
 - 定向验证通过：`cd server && go test ./internal/app -run 'TaskValidationRedGreenPair|TaskValidationRegressionRunReceipt|TaskValidationPlanReplay' -count=1`；`git diff --check` 无错误。
 - 本次只加入 App 评估类型与单元用例；未加入能够产生这些运行收据的可信 Runner，也未增加 Store 持久化、授权校验或 Review/API 展示。收据 SHA-256 是完整性自检，不是来源认证；`ContentMatchesSource` 目前没有 Store 证据来源，不能当作已验证输入。B01 的精确 checkout、C07/G13 客户端流程及真实模型仍待接通，B02 保持进行中。
+
+## P02a · 当前修订正式结果引用与两端匹配 · 2026-12-01
+
+- `GET /api/tasks/{id}` 的 Task 详情现在从 P01 共享正式结果槽读取当前修订 outcome。Store 只在正式助手消息属于当前 owner/会话/initiator、已应用且内容摘要仍匹配槽位时投影；访问降级的 Task 状态响应清除 outcome。API 返回版本 1 的 `published` 引用、修订、stage/final 类型和精确 `message_id`。Portal 只有精确消息匹配当前 outcome 才认定为正式回复；iOS final-receipt 投影使用同样的当前修订、消息 ID、状态和类型约束。
+- 服务端定向验证通过：`cd server && go test ./internal/api ./internal/app -run '^(TestTaskResponseIncludesVersionedFormalOutcomeReference|TestTaskServicePreservesInitiatorTaskReadAfterHostAccessLoss)$' -count=1`；`cd server && go test ./internal/store/postgres -run '^(TestConversationResultReviewUpgradesEarlierTaskOutcomeStage|TestConversationResultReviewSupersedesAlreadyPublishedFinalSource)$' -count=1`。此前同批 Portal 正式回复用例及 `src/routes/Assistant.test.tsx` 380 项通过；`web/portal`、`web/workbench` 的 `npm run typecheck` 与 API 类型生成通过。iOS 的 `MordeConversationMessageTests.testVersionedFormalOutcomeRestrictsReceiptToItsCurrentMessage` 通过，Xcode `Morde` Simulator scheme build 退出码 0。
+- `npx eslint src/routes/Assistant.tsx src/routes/Assistant.test.tsx` 无错误，只有既有 `localFinalDeliveries` effect 依赖警告。`make pc` 从源码构建并启动原生客户端，Portal 与 Workbench 生产构建成功；本轮只查看现有原会话，没有 outcome 样例可供归因检查，未发送 Task、未登录服务器或提交外部写操作。
+- 已完成的是正式结果引用 API 与两端精确匹配入口，不是整项 P02 签收。仍需让首屏清楚呈现成品、验证依据和待决动作/链接，并用同账号实际 Task 在 PC 与 iOS 依次打开同一正式结果、核对前台收件回执；当前测试机默认云端电脑恢复失败，无法创建隔离候选 Task。P02 继续进行中。

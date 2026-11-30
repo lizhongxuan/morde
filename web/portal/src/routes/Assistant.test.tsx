@@ -5984,6 +5984,19 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText(reviewed.content)).toBeInTheDocument();
   });
 
+  it('uses the current formal outcome message when terminal delivery has no result-review flag', async () => {
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0, result_message_published: false,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'stage', message_id: reply.id } };
+    const terminalReply: ConversationMessage = { ...reply, content: '任务执行状态为失败。' };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    const detail = await findTaskActivity(task.id);
+    expect(detail.querySelector('.task-activity-status')).toHaveTextContent('已回复');
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+  });
+
   it('does not display a verified completion for an older task revision', async () => {
     const finished: Task = { ...task, status: 'completed', current_revision: 1, desired_revision: 2,
       validation: { state: 'PASS' } };

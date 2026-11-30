@@ -9999,6 +9999,21 @@ export interface components {
             trigger_message_id?: components["schemas"]["MessageId"] | null;
             reply_message_id: components["schemas"]["MessageId"] | null;
         };
+        /** @description Versioned reference to the current revision's formally published assistant message. The body remains in the authorized original conversation. */
+        TaskOutcome: {
+            /** @constant */
+            version: 1;
+            /** @constant */
+            state: "published";
+            /** Format: int64 */
+            task_revision: number;
+            /**
+             * @description Stage is a terminal state reply; final is the reviewed conversation result.
+             * @enum {string}
+             */
+            kind: "stage" | "final";
+            message_id: components["schemas"]["MessageId"];
+        };
         /** @description Independent review state, orthogonal to Task.status. The server emits pending until a trusted, revision-bound validation record exists; ResultReview is not a validation verdict. */
         TaskValidationSummary: {
             /** @enum {string} */
@@ -10872,6 +10887,8 @@ export interface components {
             result_message_pending?: boolean;
             /** @description The final result is published as a conversation message with sources; use that message rather than displaying a separate Task result. */
             result_message_published?: boolean;
+            /** @description Optional current-revision formal message reference. Open the referenced message only through the authorized original conversation API. */
+            outcome?: components["schemas"]["TaskOutcome"];
             /** @description Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available. */
             waiting_reason: string | null;
             /** @description Current durable external wait details for the authorized Task owner. Requirement text is resolved from the current plan; internal call */

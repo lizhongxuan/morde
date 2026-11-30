@@ -722,6 +722,34 @@ func TestTaskResponseIncludesBatchAttemptAndArtifactAssociation(t *testing.T) {
 	}
 }
 
+func TestTaskResponseIncludesVersionedFormalOutcomeReference(t *testing.T) {
+	revision := int64(3)
+	current := apiTestTask()
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	value := app.TaskDetails{Task: current, Outcome: &app.TaskOutcome{
+		TaskRevision: revision, Kind: app.TaskOutcomeKindFinal, MessageID: "m1234567",
+	}}
+	view, err := toTaskResponse(value)
+	if err != nil || view.Outcome == nil || view.Outcome.Version != 1 || view.Outcome.State != "published" ||
+		view.Outcome.TaskRevision != revision || view.Outcome.Kind != string(app.TaskOutcomeKindFinal) || view.Outcome.MessageID != "m1234567" {
+		t.Fatalf("formal Task outcome response = %#v err=%v", view.Outcome, err)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil || !strings.Contains(string(encoded), `"outcome":{"version":1,"state":"published","task_revision":3,"kind":"final","message_id":"m1234567"}`) {
+		t.Fatalf("versioned formal outcome was not encoded: %s err=%v", encoded, err)
+	}
+
+	value.Outcome.TaskRevision++
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("stale outcome revision was accepted: %v", err)
+	}
+	value.Outcome.TaskRevision = revision
+	value.Outcome.Kind = "unknown"
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("unknown outcome kind was accepted: %v", err)
+	}
+}
+
 func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing.T) {
 	current := apiTestTask()
 	current.EventSequence = 7

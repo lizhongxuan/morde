@@ -113,7 +113,7 @@
   - **可复用。** `PersistTaskTerminalDeliveryReplyReady`、`TaskTerminalDeliveryWorker.RunOnce`、原会话鉴权与可安全使用的确定性回告。沿用 `lockConversationReceiptScopeInTx` 中项目与原会话的锁定顺序，调整两路发布在取得 Task/来源锁前先与收件串行，再在锁内复核输入水位。[收件事务](../../server/internal/store/postgres/conversation_message_routing.go)
   - **验收。** 重排“模型整理完成／用户进度追问／修改要求／已经发布”的事务次序：追问后结果能恢复，改要求先落则旧稿不作为现行，先发布的旧稿保留历史。提交后确认响应丢失只返回原消息 ID，两个发布者不重复发消息。[接受路由](../../server/internal/store/postgres/conversation_route_actions.go) · [异常回告事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) · [结果批次](../../server/internal/store/postgres/conversation_result_review.go) · [发布恢复](../../server/internal/worker/task_terminal_delivery_worker.go)
 
-- [ ] **P02（未开始，依赖 P01、S06）原聊天打开成品，PC/iOS 接续同一结果。**
+- [ ] **P02（进行中：Task 详情已验证 P01 共享槽中的当前修订正式消息，并返回版本化 outcome 引用；PC 按修订、正式状态和精确 message ID 匹配回复，iOS final-receipt 仅接受同一条件下的 outcome；Portal/Workbench API 类型与定向测试通过，源码 `morde-pc` 已启动并检查原会话。当前会话没有本轮 outcome 样例，尚未验证同帐号跨端打开同一正式结果；交付内容/验证依据/待决动作的完整首屏呈现和链接仍需完成，依赖 P01、S06）原聊天打开成品，PC/iOS 接续同一结果。**
 
   - **改动。** 改 `TaskService.Get` 返回当前修订、候选/核验、发布状态、正式消息和受众可用动作。改 PC 的 `completedTaskPresentation / isAppliedTaskReplyMessage` 与原生 iOS 的 `displayedFinalReceipts` 对齐 outcome/正式来源，首屏说明交了什么、凭什么、还有哪件事需要决定；依赖项或审批跳到对应待答 ID。
   - **可复用。** 沿用既有个人及项目 `ListMessages`、`OpenTaskArtifactContent`、`newConversationDeliveryObserver` 和 `RecordConversationDeliveryReceipt`。

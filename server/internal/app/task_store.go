@@ -106,6 +106,21 @@ type ResultReview struct {
 	ReplyMessageID      *string
 }
 
+type TaskOutcomeKind string
+
+const (
+	TaskOutcomeKindStage TaskOutcomeKind = "stage"
+	TaskOutcomeKindFinal TaskOutcomeKind = "final"
+)
+
+// TaskOutcome identifies the one currently published assistant message for a
+// Task revision. The conversation remains the source for the message body.
+type TaskOutcome struct {
+	TaskRevision int64
+	Kind         TaskOutcomeKind
+	MessageID    string
+}
+
 type TaskK2Projection struct {
 	Dependencies []Dependency
 	ChildJobs    []ChildJob
@@ -120,6 +135,7 @@ type TaskDetails struct {
 	Dependencies           []Dependency
 	ChildJobs              []ChildJob
 	ResultReview           *ResultReview
+	Outcome                *TaskOutcome
 	Validation             TaskValidationSummary
 	ValidationEvidence     *TaskValidationEvidenceRecord
 	AssistantMessage       *AssistantMessageSnapshot

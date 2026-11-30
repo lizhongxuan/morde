@@ -221,6 +221,14 @@ type taskValidationResponse struct {
 	State app.TaskValidationState `json:"state"`
 }
 
+type taskOutcomeResponse struct {
+	Version      int    `json:"version"`
+	State        string `json:"state"`
+	TaskRevision int64  `json:"task_revision"`
+	Kind         string `json:"kind"`
+	MessageID    string `json:"message_id"`
+}
+
 type taskConversationTargetResponse struct {
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id"`
@@ -237,6 +245,7 @@ type taskResponse struct {
 	CurrentRevisionStarted          *bool                                  `json:"current_revision_started,omitempty"`
 	ResultMessagePending            bool                                   `json:"result_message_pending,omitempty"`
 	ResultMessagePublished          bool                                   `json:"result_message_published,omitempty"`
+	Outcome                         *taskOutcomeResponse                   `json:"outcome,omitempty"`
 	WaitingReason                   *string                                `json:"waiting_reason"`
 	Steps                           []taskStepResponse                     `json:"steps"`
 	Agents                          []taskAgentResponse                    `json:"agents,omitempty"`
@@ -1853,6 +1862,15 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		Steps: make([]taskStepResponse, 0, len(value.Steps)), Agents: make([]taskAgentResponse, 0, len(value.Agents)), BatchItems: make([]taskBatchItemResponse, 0, len(value.BatchItems)),
 		Artifacts: make([]taskArtifactResponse, 0, len(value.Artifacts)), FinishedAt: value.Task.FinishedAt, Plan: value.Plan,
 		PlanEventSequence: value.PlanEventSequence, Billing: billing, ExternalWait: externalWait,
+	}
+	if outcome := value.Outcome; outcome != nil {
+		if value.Task.CurrentRevision == nil || outcome.TaskRevision != *value.Task.CurrentRevision ||
+			(outcome.Kind != app.TaskOutcomeKindStage && outcome.Kind != app.TaskOutcomeKindFinal) ||
+			!domain.ValidMessageID(outcome.MessageID) {
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		response.Outcome = &taskOutcomeResponse{Version: 1, State: "published", TaskRevision: outcome.TaskRevision,
+			Kind: string(outcome.Kind), MessageID: outcome.MessageID}
 	}
 	if value.RequirementManifestConfirmation != nil {
 		if value.Plan == nil || value.Plan.RequirementManifest == nil || !value.RequirementManifestConfirmation.RequirementsCompleteAttested ||

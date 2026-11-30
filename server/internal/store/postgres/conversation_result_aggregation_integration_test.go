@@ -702,6 +702,11 @@ FROM task_outcome_publication_slots WHERE task_id=$1 AND task_revision=$2`, valu
 		f.conversation.ID).Scan(&assistantMessageCount); err != nil || assistantMessageCount != 2 {
 		t.Fatalf("stage and final assistant history count=%d err=%v; want two history messages", assistantMessageCount, err)
 	}
+	details, err := f.store.GetTask(ctx, value.ID, f.ownerID)
+	if err != nil || details.Outcome == nil || details.Outcome.TaskRevision != value.TaskRevision ||
+		details.Outcome.Kind != app.TaskOutcomeKindFinal || details.Outcome.MessageID != finalMessageID {
+		t.Fatalf("Task detail formal outcome = %#v err=%v", details.Outcome, err)
+	}
 }
 
 func TestConversationResultReviewSupersedesAlreadyPublishedFinalSource(t *testing.T) {

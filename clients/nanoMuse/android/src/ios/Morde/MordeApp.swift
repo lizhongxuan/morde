@@ -5776,6 +5776,7 @@ struct MordeTask: Decodable, Identifiable {
     let event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
+    let outcome: MordeTaskOutcomeProjection?
     let current_step: String?; let waiting_reason: String?; let stop_request: StopRequest?
     let external_wait: ExternalWait?
     let step_count: Int64; let completed_step_count: Int64
@@ -8668,7 +8669,7 @@ private struct MordeIndependentSendTarget {
                 message: message, confirmed: task.assistant_message, conversationID: conversationID, taskID: task.id,
                 currentRevision: task.current_revision, desiredRevision: task.desired_revision,
                 pending: task.result_message_pending, published: task.result_message_published,
-                terminal: ["completed", "failed", "cancelled"].contains(task.status))
+                terminal: ["completed", "failed", "cancelled"].contains(task.status), formalOutcome: task.outcome)
         }
         let reconnect = MordeConversationFinalReceipt.reconnectCandidates(
             message: message, conversationID: conversationID, actorID: actorID,
@@ -20411,7 +20412,7 @@ private struct MordeRoot: View {
     private func conversationTaskRelations(_ task: MordeTask) -> some View {
         let dependencies = task.dependencies ?? []
         let childJobs = task.child_jobs ?? []
-        if !dependencies.isEmpty || !childJobs.isEmpty || task.result_review != nil {
+        if !dependencies.isEmpty || !childJobs.isEmpty || task.result_review != nil || task.outcome != nil {
             VStack(alignment: .leading, spacing: 6) {
                 if !dependencies.isEmpty {
                     Text(AppLocalized("Dependencies"))
@@ -20444,6 +20445,11 @@ private struct MordeRoot: View {
                     Text(String(format: AppLocalized("Source %@ · revision %lld · event %lld"),
                                 review.source_task_id, review.source_task_revision, review.source_event_sequence))
                         .font(.caption)
+                }
+                if let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                   outcome.task_revision == task.current_revision, ["stage", "final"].contains(outcome.kind) {
+                    Text(AppLocalized("Result published"))
+                        .font(.caption.weight(.semibold))
                 }
             }
             .foregroundStyle(NanoMuseTones.secondaryText)

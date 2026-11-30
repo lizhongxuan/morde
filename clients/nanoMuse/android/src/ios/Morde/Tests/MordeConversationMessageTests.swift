@@ -29,6 +29,28 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertNil(receipt(row(nil, revision: nil), useSnapshot: false, terminal: false))
     }
 
+    func testVersionedFormalOutcomeRestrictsReceiptToItsCurrentMessage() {
+        let conversation = "c1234567", task = "q1234567", messageID = "m1234567"
+        let message = MordeClientMessage(id: messageID, conversation_id: conversation, task_id: task, role: "assistant",
+            content: "Reviewed reply", delivery_status: "applied", output_status: "completed", output_task_revision: 2)
+        let outcome = MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
+            kind: "final", message_id: messageID)
+        func receipt(_ candidate: MordeClientMessage, _ formalOutcome: MordeTaskOutcomeProjection?) -> MordeConversationFinalReceipt? {
+            MordeConversationFinalReceipt.candidate(message: candidate, confirmed: nil, conversationID: conversation,
+                taskID: task, currentRevision: 2, desiredRevision: 2, pending: false, published: true,
+                terminal: true, formalOutcome: formalOutcome)
+        }
+
+        XCTAssertEqual(receipt(message, outcome)?.messageID, messageID)
+        XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
+            kind: "final", message_id: "m7654321")))
+        XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 1,
+            kind: "final", message_id: messageID)))
+        XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
+            kind: "unknown", message_id: messageID)))
+        XCTAssertNotNil(receipt(message, nil), "Older Task responses keep their existing exact-revision fallback")
+    }
+
     func testColdReconnectCanReportPersistedFinalWithoutActiveTaskSnapshot() throws {
         let payload = #"{"id":"m1234567","conversation_id":"c1234567","actor_id":"u1234567","sequence":42,"task_id":"q1234567","role":"assistant","content":"Only the dates were compared","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":17}"#
         func decode(_ value: String) throws -> MordeClientMessage {

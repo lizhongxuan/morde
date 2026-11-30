@@ -1565,6 +1565,7 @@ func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
 	value.Dependencies = nil
 	value.ChildJobs = nil
 	value.ResultReview = nil
+	value.Outcome = nil
 	value.Validation = TaskValidationSummary{}
 	value.ValidationEvidence = nil
 	value.AssistantMessage = nil

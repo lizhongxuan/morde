@@ -13389,6 +13389,17 @@ components:
         source_event_sequence: { type: integer, format: int64, minimum: 1 }
         trigger_message_id: { oneOf: [{ $ref: '#/components/schemas/MessageId' }, { type: 'null' }] }
         reply_message_id: { oneOf: [{ $ref: '#/components/schemas/MessageId' }, { type: 'null' }] }
+    TaskOutcome:
+      type: object
+      additionalProperties: false
+      required: [version, state, task_revision, kind, message_id]
+      description: Versioned reference to the current revision's formally published assistant message. The body remains in the authorized original conversation.
+      properties:
+        version: { type: integer, const: 1 }
+        state: { type: string, const: published }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        kind: { type: string, enum: [stage, final], description: Stage is a terminal state reply; final is the reviewed conversation result. }
+        message_id: { $ref: '#/components/schemas/MessageId' }
     TaskValidationSummary:
       type: object
       additionalProperties: false
@@ -14138,6 +14149,7 @@ components:
             current_revision_started: { type: boolean, description: True only after the current Task revision's root Agent has durably begun a turn; also compare current_revision and desired_revision before showing it for a pending change. }
             result_message_pending: { type: boolean, description: A completed result is being held for a conversation reply; do not display it as a separate final message until published. }
             result_message_published: { type: boolean, description: The final result is published as a conversation message with sources; use that message rather than displaying a separate Task result. }
+            outcome: { $ref: '#/components/schemas/TaskOutcome', description: Optional current-revision formal message reference. Open the referenced message only through the authorized original conversation API. }
             waiting_reason: { type: [string, 'null'], description: 'Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available.' }
             external_wait: { $ref: '#/components/schemas/TaskExternalWaitOutcome', description: Current durable external wait details for the authorized Task owner. Requirement text is resolved from the current plan; internal call, operation, and requirement identifiers are omitted. }
             steps: { type: array, items: { $ref: '#/components/schemas/TaskStep' } }

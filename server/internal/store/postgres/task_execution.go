@@ -472,6 +472,32 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 `, row.ID, *projected[0].CurrentRevision).Scan(&resultMessagePending, &resultMessagePublished, &currentRevisionStarted); err != nil {
 			return fmt.Errorf("read pending Task result message: %w", err)
 		}
+		var outcomeKind, outcomeMessageID string
+		var outcomeContentSHA256 []byte
+		err = tx.QueryRow(ctx, `SELECT publication_kind,message_id,content_sha256
+FROM task_outcome_publication_slots WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3`,
+			row.ID, row.OwnerID, *projected[0].CurrentRevision).Scan(&outcomeKind, &outcomeMessageID, &outcomeContentSHA256)
+		var outcome *app.TaskOutcome
+		if err == nil {
+			var outcomeContent string
+			if err := tx.QueryRow(ctx, `SELECT content FROM conversation_messages
+WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='assistant' AND delivery_status='applied'`,
+				outcomeMessageID, row.OwnerID, row.ConversationID, projected[0].InitiatorID).Scan(&outcomeContent); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return domain.NewError(domain.CodeInvalidState, "stored Task outcome message is unavailable")
+				}
+				return fmt.Errorf("read stored Task outcome message: %w", err)
+			}
+			digest := sha256.Sum256([]byte(outcomeContent))
+			if (outcomeKind != string(app.TaskOutcomeKindStage) && outcomeKind != string(app.TaskOutcomeKindFinal)) ||
+				!equalDigest(outcomeContentSHA256, digest[:]) {
+				return domain.NewError(domain.CodeInvalidState, "stored Task outcome message does not match its publication slot")
+			}
+			outcome = &app.TaskOutcome{TaskRevision: *projected[0].CurrentRevision,
+				Kind: app.TaskOutcomeKind(outcomeKind), MessageID: outcomeMessageID}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read current Task outcome publication: %w", err)
+		}
 		dependencies, childJobs, resultReview, validation, err := loadTaskK2Projection(ctx, tx, row.ID, *projected[0].CurrentRevision)
 		if err != nil {
 			return err
@@ -540,7 +566,7 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			}
 		}
 		result = app.TaskDetails{
-			Task: projected[0], AssistantMessage: assistantMessage, CurrentRevisionStarted: &currentRevisionStarted,
+			Task: projected[0], AssistantMessage: assistantMessage, CurrentRevisionStarted: &currentRevisionStarted, Outcome: outcome,
 			Dependencies: dependencies, ChildJobs: childJobs, ResultReview: resultReview,
 			ValidationEvidence: validationEvidence, Validation: validation,
 			ResultMessagePending: resultMessagePending, ResultMessagePublished: resultMessagePublished,
