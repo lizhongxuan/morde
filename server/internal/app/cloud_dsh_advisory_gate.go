@@ -19,6 +19,8 @@ func advisoryGateOutput(summary string) string {
 		return "The task plan is invalid or has a dependency cycle. Correct the plan and resubmit."
 	case "Reproduction test is missing; no action was executed.":
 		return "Run a failing reproduction test before changing code, then retry."
+	case "Keep design_review_only enabled for this Task revision and carry the current product_change summary into the next plan revision.":
+		return "The current Task revision is design-review-only. Keep explicit design_review_only mode enabled and carry its product_change summary into every revised plan."
 	case "File is outside the fix plan; no action was executed.":
 		return "This file is outside fix_plan.changed_files. Update the fix plan if the change is needed, then retry."
 	default:

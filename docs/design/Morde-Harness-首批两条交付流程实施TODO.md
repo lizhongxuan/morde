@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S03、S06、A01 和 B01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S03、S06、A01、B01 和 B02 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -77,7 +77,7 @@
 
 ## 3. 路径 A · 含糊需求变成可评审改动
 
-- [ ] **A01（进行中：Task 附件现可作为计划要求来源；服务端只从同 Task/修订已成功读取的工具步骤生成附件 ID、页码、调用 ID 与内容摘要回执，真实模型的要求覆盖和 C07 交互验收仍待做）将含糊交办转成可观察的验收项。**
+- [ ] **A01（进行中：除 Task 附件要求来源外，Task plan/Brief 现可保存有界的 product_change 摘要，覆盖入口、四类 UI 状态及 observed/inferred/not_checked 证据、可逆假设、回退方案和影响交付的决定；同一 Task 修订中的 design_review_only 不能静默解除，并阻止写操作和非 typed 测试。字段仍由模型提交且可整体省略，不能证明原话或实际界面观察；真实模型要求覆盖与 C07 交互验收待做）将含糊交办转成可观察的验收项。**
 
   - **改动。** 在 `cloudDSHSkillCatalog` 加入拟建的 Morde 产品改动方法，在 `executeTaskPlan` 绑定原消息、设计标注、项目约定与各条验收。主 Agent 从实际入口区分加载、错误、原始空表、筛选无结果，登记可逆假设和一个确会改变交付的决策。
   - **可复用。** `currentTaskAttachments`、`executeSkillRead`、`resolveTaskPlanRequirementSources` 和 `PlanVerificationRequirementManifest` 的来源标识。设计标注引用 `task_attachment` 时，只能使用本修订中成功的 `morde_read_task_attachment` 回执；哈希与读取调用 ID 由服务端解析，旧修订或失败读取不得作为来源。
@@ -93,13 +93,13 @@
 
 ## 4. 路径 B · 真实缺陷从复现到验证
 
-- [ ] **B01（进行中：已加入仓库限定的 Issue 详情、固定 SHA commit/tree 与精确源码读取；`resolve_issue_baseline` 只重验同 Task/修订已批准读操作，不发起新 GitHub 请求，migration `00300` 将 Issue、commit、tree/source 调用、审批/参数/结果摘要、Task `auth_version`、connector grant/schema 与 Workspace 输入身份绑定为可重读回执。Store 当前版本重验授权、selection、scope、schema、不可变 Workspace 输入及操作收据；允许候选推进 Workspace revision/checkpoint，但保留基线对原输入快照的绑定。Task 修订/授权版本/输入摘要/schema 漂移或 grant 撤销会使旧回执失效。比较器仅在完整未截断 Git tree、每个文件精确 SHA 内容及完整 Workspace 快照均能读取时置 `matches_source_content=true`；不完整树或副本条件不足时保留 pending/false。App 与隔离 PostgreSQL 测试通过；尚未验证真实 GitHub 授权调用、完整非截断树到 Workspace 全文件比对及真实 Task，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
+- [ ] **B01（进行中：已加入仓库限定的 Issue 详情、固定 SHA commit/tree 与精确源码读取；`resolve_issue_baseline` 只重验同 Task/修订已批准读操作，不发起新 GitHub 请求，migration `00300` 将 Issue、commit、tree/source 调用、审批/参数/结果摘要、Task `auth_version`、connector grant/schema 与 Workspace 输入身份绑定为可重读回执。Store 当前版本重验授权、selection、scope、schema、不可变 Workspace 输入及操作收据；允许候选推进 Workspace revision/checkpoint，但保留基线对原输入快照的绑定。源内容逐文件匹配时，Runtime 可把初始 Task Workspace view 固定为独立只读 baseline view；唯一当前 Store Reader 按原授权/输入重验选择该 view，仅在 checkpoint 仍等于初始输入时用于首个 typed Go 测试。Runtime pin 缺失时，B01 来源回执仍可 current，但不能供 B02 配对。Task 修订/授权版本/输入摘要/schema 漂移或 grant 撤销会使旧回执失效。比较器仅在完整未截断 Git tree、每个文件精确 SHA 内容及完整 Workspace 快照均能读取时置 `matches_source_content=true`；不完整树或副本条件不足时保留 pending/false。App 与隔离 PostgreSQL 测试通过；尚未验证真实 GitHub 授权调用、完整非截断树到 Workspace 全文件比对及真实 Task，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
 
   - **改动。** 在 `discoverSelectedMCP / executeSelectedMCP` 路径增加本地 `resolve_issue_baseline`，从同 Task/修订已批准的仓库限定 Issue/commit/tree/source 读调用中核对原参数、授权摘要、来源回执与固定提交 SHA，再生成完整性摘要回执。它不发起新的 GitHub 请求，也不增加写权限。真实 Workspace 副本身份仍待接通，当前回执不声称远端源码与工作区内容一致。
   - **可复用。** 优先复用现有受权且实际发现的只读操作、`ListTools / CallTool`、`PinSelectedTaskMCPSchema`、`authorizeMCPCall`。
   - **验收。** 用授权的真实只读工具核对 Issue 和修前提交，检查副本身份。选中连接器和精确批准分别验，同属一个仓库不能授权任意新调用。无相关权限继续做已授权材料的分析，G13 标受阻；同名仓、浮动分支、PR 列表或 G04 均不能抵扣。[发现与调用](../../server/internal/app/cloud_dsh_mcp_selected.go) · [仓库作用域](../../server/internal/app/mcp_github_readonly.go) · [钉住 schema](../../server/internal/store/postgres/task_mcp_selected.go) · [传输](../../server/internal/mcpconnector/client.go)
 
-- [ ] **B02（进行中：可信 Go Runner 已对完整、无截断的通过/失败运行输出结构化测试源、固定环境契约、Go 工具链、测试事件及 root/subtest pass/fail/skip 计数与失败签名；Task Step 将失败收据经安全脱敏持久化，Store 按授权 operation/plan/check binding 复核，并只在当前最终 Workspace 快照匹配时把事实加入 Review replay。App red/green evaluator 有不可序列化 Store 信任门，自哈希/模型输入不能得到信任标记；同 Task Workspace 的 baseline 与 final candidate 需是不同不可变 view 和 snapshot。B01 唯一 Issue 回执现会在同一 Review replay 事务中重验并投影 Task/修订、授权、输入快照、当前 grant/schema/selection 与来源 operation；零回执为 pending，多回执或失效回执为 incomplete，Store 回执当前性与源码内容一致性分开表达。隔离 PostgreSQL 的公开 Reader 用例覆盖候选推进后重读、授权/输入/schema/grant/source result 漂移失效及重复回执歧义；截断树 fixture 明确保持 `StoreCurrent=true`、`SourceContentVerified=false`、baseline incomplete、H07 pending。尚无完整 Git tree 与 Workspace 全量内容一致的正例、baseline/candidate 角色绑定及可重放红绿配对，因此 evaluator 仍安全保持 pending；真实 GitHub 授权任务、Linux Runner 执行、独立留出、PC/iOS 与 Review/API 配对呈现仍待验，依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
+- [ ] **B02（进行中：可信 Go Runner 已对完整、无截断的通过/失败运行输出结构化测试源、固定环境契约、Go 工具链、测试事件及 root/subtest pass/fail/skip 计数与失败签名；Task Step 将失败收据经安全脱敏持久化，Store 按授权 operation/plan/check binding 复核，并只在当前最终 Workspace 快照匹配时把事实加入 Review replay。App evaluator 有不可序列化 Store 信任门，自哈希/模型输入不能得到信任标记。Store Review replay 已接入唯一当前 B01 回执、唯一固定 baseline view 下的必需 typed-test 失败及最终候选通过配对；重复基线/签名冲突、错误 view、无 pin 均保持 pending，baseline facts 不会替换候选 H07。隔离 PostgreSQL 用例验证唯一红绿配对与这些 fail-closed 路径；B01 回执零条为 pending、多条或失效为 incomplete，Store 回执当前性与源码内容一致性分开表达。Trusted Go 阶段现始终以只读 Workspace mount 执行，避免测试进程改写候选或基线证据源。仍缺完整 Git tree 与 Workspace 全量内容一致的正例，以及将候选中新写的同一回归测试安全施于旧提交的 Runtime overlay：当前 baseline 运行路由受初始 checkpoint 限制，Runner 测试定义摘要绑定包内完整测试源码 inventory，因此该真实 G13 场景仍须 pending。真实 GitHub 授权任务、Linux Runner 实际执行、独立留出、PC/iOS 与 Review/API 配对呈现仍待验，依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
 
   - **改动。** 加入拟建的 Morde 缺陷修复方法。改 `taskToolExecutionDetails` 与回放证据组装，将修前版本、回归定义摘要、运行环境、期望失败原因、修后候选及相邻检查逐项关联。对冻结样本实际需要且现有 runner 不支持的检查，扩充对应的可信执行/范围证据。新写的回归用同一测试定义分别施于旧源码和候选，记录两边的实际快照；不能拿“旧版没有这个测试”的成功退出冒充红例。
   - **可复用。** 对适用的 Go 检查直接复用 `parseShellGoTestSpec`、`executeTrustedGoTest`、`ReadTaskValidationFinalWorkspaceSnapshot` 和已有回放验证。沿用 `taskValidationRequirementSetVerified` 的完整性证明。未取得有效证明时，交付已独立验证的具体检查并展示整体验收待定。若交办明确要求正式签核，才将其列为用户待决项。

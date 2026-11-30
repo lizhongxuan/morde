@@ -37,6 +37,19 @@ type TaskGitHubIssueBaselineOperation struct {
 	Result                []byte
 }
 
+// TaskGitHubIssueBaselineWorkspaceView identifies the Runtime's private view
+// that was pinned from the source-identical Task input. PairingReceiptSHA256
+// is the stable pre-pin receipt identity used for Runtime idempotency; the
+// final B01 receipt includes these Runtime-returned view facts.
+type TaskGitHubIssueBaselineWorkspaceView struct {
+	PairingReceiptSHA256 string `json:"pairing_receipt_sha256"`
+	SourceViewID         string `json:"source_view_id"`
+	SourceSnapshotSHA256 string `json:"source_snapshot_sha256"`
+	ViewID               string `json:"view_id"`
+	SnapshotSHA256       string `json:"snapshot_sha256"`
+	ReadOnly             bool   `json:"read_only"`
+}
+
 // TaskGitHubIssueBaselineEvidence is the immutable, re-readable proof envelope
 // for the selected Issue, exact source tree, approved MCP reads, and Task
 // Workspace snapshot. MatchesSourceContent is meaningful only when the full
@@ -72,6 +85,7 @@ type TaskGitHubIssueBaselineEvidence struct {
 	WorkspaceCopyRevision           int64
 	WorkspaceCopyObserved           bool
 	MatchesSourceContent            bool
+	BaselineView                    *TaskGitHubIssueBaselineWorkspaceView
 	Receipt                         []byte
 	ReceiptSHA256                   []byte
 	Operations                      []TaskGitHubIssueBaselineOperation
@@ -86,6 +100,14 @@ type StoredTaskGitHubIssueBaseline struct {
 type TaskGitHubIssueBaselineStore interface {
 	RecordTaskGitHubIssueBaseline(context.Context, TaskGitHubIssueBaselineEvidence) (StoredTaskGitHubIssueBaseline, bool, error)
 	GetTaskGitHubIssueBaseline(context.Context, string, string, int64, []byte) (StoredTaskGitHubIssueBaseline, error)
+}
+
+// TaskGitHubIssueBaselineCurrentReader returns the unique current authorized
+// receipt for a running Task. Runtime uses it only to select the pinned
+// read-only view for the first typed regression test at the unchanged input
+// checkpoint.
+type TaskGitHubIssueBaselineCurrentReader interface {
+	ReadCurrentTaskGitHubIssueBaseline(context.Context, string, string, int64) (StoredTaskGitHubIssueBaseline, error)
 }
 
 func ValidateTaskGitHubIssueBaselineEvidence(value TaskGitHubIssueBaselineEvidence) error {
@@ -147,6 +169,26 @@ func ValidateTaskGitHubIssueBaselineEvidence(value TaskGitHubIssueBaselineEviden
 			receipt.WorkspaceCopy.CopyManifestSHA256 != hexLower(value.WorkspaceCopySHA256)) ||
 		!value.WorkspaceCopyObserved && (receipt.WorkspaceCopy.CopyRevision != -1 || receipt.WorkspaceCopy.CopyManifestSHA256 != "") {
 		return domain.InvalidArgument("github_issue_baseline", "Issue baseline receipt does not bind its evidence identity")
+	}
+	if !sameTaskGitHubIssueBaselineWorkspaceView(receipt.WorkspaceCopy.BaselineView, value.BaselineView) {
+		return domain.InvalidArgument("github_issue_baseline", "Issue baseline Runtime view does not match its receipt")
+	}
+	if value.BaselineView != nil {
+		view := value.BaselineView
+		if !value.MatchesSourceContent || !value.WorkspaceCopyObserved || !view.ReadOnly ||
+			!taskWorkspaceViewIDPattern.MatchString(view.SourceViewID) || !taskWorkspaceViewIDPattern.MatchString(view.ViewID) ||
+			view.SourceViewID == view.ViewID || !validSyncDigest(view.SourceSnapshotSHA256) ||
+			!validSyncDigest(view.SnapshotSHA256) ||
+			!validSyncDigest(view.PairingReceiptSHA256) {
+			return domain.InvalidArgument("github_issue_baseline", "Issue baseline Runtime view identity is invalid")
+		}
+		draft := receipt
+		draft.ReceiptSHA256 = ""
+		draft.WorkspaceCopy.BaselineView = nil
+		draftDigest, err := githubIssueBaselineReceiptSHA256(draft)
+		if err != nil || draftDigest != view.PairingReceiptSHA256 {
+			return domain.InvalidArgument("github_issue_baseline", "Runtime baseline pin does not bind the pre-pin Issue receipt")
+		}
 	}
 	byKind := make(map[string]TaskGitHubIssueBaselineOperation, len(value.Operations))
 	byPath := make(map[string]TaskGitHubIssueBaselineOperation, len(value.Operations))
@@ -217,6 +259,13 @@ func ValidateTaskGitHubIssueBaselineEvidence(value TaskGitHubIssueBaselineEviden
 		return domain.InvalidArgument("github_issue_baseline", "Issue baseline source reads are missing from the receipt")
 	}
 	return nil
+}
+
+func sameTaskGitHubIssueBaselineWorkspaceView(left, right *TaskGitHubIssueBaselineWorkspaceView) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
 }
 
 // GitHubIssueBaselineReceiptDigest returns the SHA-256 digest of the canonical

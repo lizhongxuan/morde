@@ -208,12 +208,15 @@ func (h *ShellHandler) Action() string { return shellAction }
 
 func (h *ShellHandler) SupportsSupplementalOutputCapture() bool { return true }
 
+func (h *ShellHandler) SupportsReadOnlyTaskWorkspaceBaseline() bool { return h.goPath != "" }
+
 func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequest) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if request.Capability != shellCapability || request.Action != shellAction || !validOperationID(request.OperationID) ||
 		!validWorkspaceDirectory(request.WorkspaceID) || request.BindingVersion < 1 ||
+		(request.WorkspaceViewRole != "" && request.WorkspaceViewRole != contract.WorkspaceViewRoleBaseline) ||
 		(request.WorkspaceViewID == "" && request.WorkspaceDirectory != request.WorkspaceID) ||
 		(request.WorkspaceViewID != "" && (!validTaskWorkspaceDirectory(request.TaskID, request.WorkspaceViewID) || request.WorkspaceDirectory != request.TaskID+"/"+request.WorkspaceViewID)) {
 		return nil, ErrInvalidShellRequest
@@ -227,11 +230,16 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	if err != nil {
 		return nil, err
 	}
+	baselineRole := request.WorkspaceViewRole == contract.WorkspaceViewRoleBaseline
+	trustedSpec, trustedCommand := parseShellGoTestSpec(args.Command)
+	if baselineRole && (!trustedCommand || h.goPath == "" || request.WorkspaceViewID == "" || !validShellSHA256(request.WorkspaceViewSnapshotSHA256)) {
+		return nil, ErrInvalidShellRequest
+	}
 	var workspaceRoot *os.Root
 	if request.WorkspaceViewID == "" {
 		workspaceRoot, err = h.ensureWorkspaceDirectory(request.WorkspaceDirectory)
 	} else {
-		workspaceRoot, err = h.ensureTaskWorkspaceDirectory(request.TaskID, request.WorkspaceViewID)
+		workspaceRoot, err = h.ensureTaskWorkspaceDirectoryRole(request.TaskID, request.WorkspaceViewID, baselineRole)
 	}
 	if err != nil {
 		return nil, ErrInvalidShellRequest
@@ -266,6 +274,9 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	if relErr != nil || relativeCWD == ".." || strings.HasPrefix(relativeCWD, ".."+string(filepath.Separator)) || statErr != nil || !info.IsDir() {
 		return nil, ErrInvalidShellRequest
 	}
+	if baselineRole && relativeCWD != "." {
+		return nil, ErrInvalidShellRequest
+	}
 	jailWorkspace := filepath.Join("/home/gem/workspace", request.WorkspaceID)
 	jailCWD := filepath.Join(jailWorkspace, relativeCWD)
 	operationContext, cancel := context.WithTimeout(ctx, timeout)
@@ -286,9 +297,12 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 		if err != nil {
 			return nil, fmt.Errorf("scan Task Workspace snapshot before shell execution: %w", err)
 		}
+		if baselineRole && workspaceSnapshotBefore != request.WorkspaceViewSnapshotSHA256 {
+			return nil, ErrInvalidShellRequest
+		}
 	}
 	captureSink := contract.SupplementalOutputSinkFromContext(operationContext)
-	if spec, recognized := parseShellGoTestSpec(args.Command); recognized && h.goPath != "" &&
+	if spec, recognized := trustedSpec, trustedCommand; recognized && h.goPath != "" &&
 		request.WorkspaceViewID != "" && relativeCWD == "." {
 		if captureSink != nil {
 			captureSink.MarkSupplementalOutputUnsupported("trusted_go_runner")
@@ -301,6 +315,9 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 		workspaceSnapshotAfter, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, workspaceRoot)
 		if snapshotErr != nil {
 			return nil, fmt.Errorf("scan Task Workspace snapshot after shell execution: %w", snapshotErr)
+		}
+		if baselineRole && workspaceSnapshotAfter != request.WorkspaceViewSnapshotSHA256 {
+			return nil, ErrInvalidShellRequest
 		}
 		if receipt != nil {
 			receipt.WorkspaceSnapshotSHA256After = workspaceSnapshotAfter
@@ -646,6 +663,14 @@ func validTaskWorkspaceDirectory(taskID, viewID string) bool {
 	return true
 }
 
+func validShellSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(decoded) == value
+}
+
 func validIdentifier(value string, prefix byte) bool {
 	if len(value) != 8 || value[0] != prefix {
 		return false
@@ -712,6 +737,10 @@ func (h *ShellHandler) ensureWorkspaceDirectory(directory string) (*os.Root, err
 }
 
 func (h *ShellHandler) ensureTaskWorkspaceDirectory(taskID, viewID string) (*os.Root, error) {
+	return h.ensureTaskWorkspaceDirectoryRole(taskID, viewID, false)
+}
+
+func (h *ShellHandler) ensureTaskWorkspaceDirectoryRole(taskID, viewID string, readOnly bool) (*os.Root, error) {
 	if h.workspaceRoot == nil || !validTaskWorkspaceDirectory(taskID, viewID) {
 		return nil, ErrInvalidShellRequest
 	}
@@ -743,7 +772,11 @@ func (h *ShellHandler) ensureTaskWorkspaceDirectory(taskID, viewID string) (*os.
 	}
 	openedInfo, err := viewRoot.Stat(".")
 	stat, ok := openedInfo.Sys().(*syscall.Stat_t)
-	if err != nil || !ok || stat.Uid != h.credential.Uid || stat.Gid != h.credential.Gid || openedInfo.Mode().Perm()&0o770 != 0o770 {
+	ownerOK := ok && stat.Uid == h.credential.Uid && stat.Gid == h.credential.Gid && openedInfo.Mode().Perm()&0o770 == 0o770
+	if readOnly {
+		ownerOK = ok && stat.Uid == 0 && stat.Gid == h.credential.Gid && openedInfo.Mode().Perm()&0o222 == 0 && openedInfo.Mode().Perm()&0o050 == 0o050
+	}
+	if err != nil || !ownerOK || !openedInfo.IsDir() || openedInfo.Mode()&os.ModeSymlink != 0 {
 		_ = viewRoot.Close()
 		return nil, ErrInvalidShellRequest
 	}
@@ -1491,6 +1524,8 @@ func hashStringInventory(items []string) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
+// goCommand runs verification against a read-only Task view so tests cannot
+// mutate the source whose identity the runner reports.
 func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorkspace, jailCWD string) *exec.Cmd {
 	commandArgs := append([]string(nil), h.bwrapBase...)
 	commandArgs = append(commandArgs,
@@ -1509,7 +1544,7 @@ func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorks
 		parent = filepath.Join(parent, component)
 		commandArgs = append(commandArgs, "--dir", parent)
 	}
-	commandArgs = append(commandArgs, "--bind", "/proc/self/fd/3", jailWorkspace,
+	commandArgs = append(commandArgs, "--ro-bind", "/proc/self/fd/3", jailWorkspace,
 		"--chdir", jailCWD, "--", h.setprivPath, "--no-new-privs", "--", h.goPath)
 	commandArgs = append(commandArgs, argv...)
 	command := exec.Command(h.bwrapPath, commandArgs...)
@@ -1524,6 +1559,8 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 			StdoutTruncated: stage.visibleStdout.truncated, StderrTruncated: stage.visibleStderr.truncated, TimedOut: stage.timedOut}, nil, nil
 	}
 	run := func(name string, argv []string) (shellGoStageResult, error) {
+		// Trusted verification may inspect an immutable candidate or baseline,
+		// but it must not mutate either source while collecting evidence.
 		return h.runTrustedGoStage(ctx, request.OperationID, name, argv, workspaceDir, jailWorkspace, jailCWD)
 	}
 	runWithoutReceipt := func() (shellResult, *shellRunnerCoverageReceipt, error) {

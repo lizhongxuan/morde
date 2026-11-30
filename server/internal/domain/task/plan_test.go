@@ -1,6 +1,8 @@
 package task
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -26,6 +28,78 @@ func TestPlanValidate(t *testing.T) {
 			mutate(&value)
 			if err := value.Validate(); err == nil {
 				t.Fatal("invalid plan was accepted")
+			}
+		})
+	}
+}
+
+func productChangePlanForTest(designReviewOnly bool) *ProductChangePlan {
+	return &ProductChangePlan{
+		EntryPoint: "Projects > Data table", EntryPointEvidence: ProductChangeEvidenceObserved,
+		StateObservations: []ProductChangeStateObservation{
+			{State: ProductChangeStateLoading, Summary: "Rows show a loading indicator.", Evidence: ProductChangeEvidenceObserved},
+			{State: ProductChangeStateError, Summary: "A retry action appears after a request error.", Evidence: ProductChangeEvidenceInferred},
+			{State: ProductChangeStateOriginalEmpty, Summary: "The unfiltered table shows its first-use empty state.", Evidence: ProductChangeEvidenceNotChecked},
+			{State: ProductChangeStateFilteredNoMatch, Summary: "A filter with no matches has a distinct empty result.", Evidence: ProductChangeEvidenceObserved},
+		},
+		ReversibleAssumption: "The empty-state wording can change without changing stored data.",
+		ReversalPlan:         "Restore the previous component copy if the wording is unclear.",
+		MaterialDecision:     "Keep the first-use empty state separate from filtered no-results.",
+		DeliveryImpact:       "Add a distinct no-results state and focused regression coverage.",
+		DesignReviewOnly:     &designReviewOnly,
+	}
+}
+
+func TestPlanProductChangeBoundsStatesAndRoundTrip(t *testing.T) {
+	plan := Plan{TaskRevision: 1, Revision: 2, Goal: "Clarify empty states", CostEstimateState: "unknown",
+		ProductChange: productChangePlanForTest(false), Steps: []PlanStep{{ID: "review", Title: "Review states", Status: PlanStepPending}}}
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("valid product change plan rejected: %v", err)
+	}
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Plan
+	if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(decoded, plan) {
+		t.Fatalf("product change plan round-trip differs: decoded=%+v want=%+v err=%v", decoded.ProductChange, plan.ProductChange, err)
+	}
+
+	for name, mutate := range map[string]func(*ProductChangePlan){
+		"entry point upper bound": func(value *ProductChangePlan) {
+			value.EntryPoint = strings.Repeat("x", MaxProductChangeEntryPointBytes+1)
+		},
+		"entry evidence enum": func(value *ProductChangePlan) { value.EntryPointEvidence = "claimed_by_user" },
+		"summary upper bound": func(value *ProductChangePlan) {
+			value.StateObservations[0].Summary = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"state enum":        func(value *ProductChangePlan) { value.StateObservations[0].State = "no_data" },
+		"evidence enum":     func(value *ProductChangePlan) { value.StateObservations[1].Evidence = "verified_by_server" },
+		"duplicate state":   func(value *ProductChangePlan) { value.StateObservations[1].State = ProductChangeStateLoading },
+		"incomplete states": func(value *ProductChangePlan) { value.StateObservations = value.StateObservations[:3] },
+		"assumption upper bound": func(value *ProductChangePlan) {
+			value.ReversibleAssumption = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"missing reversal": func(value *ProductChangePlan) { value.ReversalPlan = "" },
+		"reversal upper bound": func(value *ProductChangePlan) {
+			value.ReversalPlan = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"decision upper bound": func(value *ProductChangePlan) {
+			value.MaterialDecision = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"impact upper bound": func(value *ProductChangePlan) {
+			value.DeliveryImpact = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"missing plan mode": func(value *ProductChangePlan) { value.DesignReviewOnly = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := *productChangePlanForTest(false)
+			invalid.StateObservations = append([]ProductChangeStateObservation(nil), invalid.StateObservations...)
+			mutate(&invalid)
+			candidate := plan
+			candidate.ProductChange = &invalid
+			if err := candidate.Validate(); err == nil {
+				t.Fatal("invalid product change plan was accepted")
 			}
 		})
 	}

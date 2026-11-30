@@ -445,6 +445,61 @@ func TestSetTaskWorkspaceViewEchoesTheExactTaskCheckpoint(t *testing.T) {
 	}
 }
 
+func TestPinTaskWorkspaceBaselineViewRequiresExactReadOnlySourceIdentity(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	request := PinTaskWorkspaceBaselineViewRequest{
+		HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 4,
+		InputRevision: 3, WorkspaceCheckpointRevision: 3, InputManifestSHA256: strings.Repeat("b", 64),
+		SourceViewID: "v" + strings.Repeat("a", 64), SourceSnapshotSHA256: strings.Repeat("c", 64),
+		PairingReceiptSHA256: strings.Repeat("d", 64),
+	}
+	var mismatch atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/runtime/v1/tasks/"+taskID+"/workspace-baseline-view" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		var got PinTaskWorkspaceBaselineViewRequest
+		readJSON(t, r, &got)
+		if got.ProtocolVersion != ProtocolVersion || got.HostFence != fence || got.TaskID != taskID ||
+			got.WorkspaceID != request.WorkspaceID || got.BindingVersion != request.BindingVersion ||
+			got.InputRevision != request.InputRevision || got.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
+			got.InputManifestSHA256 != request.InputManifestSHA256 || got.SourceViewID != request.SourceViewID ||
+			got.SourceSnapshotSHA256 != request.SourceSnapshotSHA256 || got.PairingReceiptSHA256 != request.PairingReceiptSHA256 {
+			t.Errorf("baseline pin request = %#v", got)
+		}
+		response := PinTaskWorkspaceBaselineViewResponse{
+			ProtocolVersion: ProtocolVersion, HostFence: fence, TaskID: taskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+			WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, InputManifestSHA256: request.InputManifestSHA256,
+			SourceViewID: request.SourceViewID, SourceSnapshotSHA256: request.SourceSnapshotSHA256,
+			PairingReceiptSHA256: request.PairingReceiptSHA256, BaselineViewID: "v" + strings.Repeat("e", 64),
+			BaselineSnapshotSHA256: strings.Repeat("f", 64), ReadOnly: true,
+		}
+		if mismatch.Load() {
+			response.ReadOnly = false
+		}
+		writeJSON(t, w, response)
+	}))
+	defer server.Close()
+	client, err := New(server.URL, runtimeCredential, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request)
+	if err != nil || !response.ReadOnly || response.BaselineViewID == response.SourceViewID ||
+		response.BaselineSnapshotSHA256 == response.SourceSnapshotSHA256 {
+		t.Fatalf("PinTaskWorkspaceBaselineView() = %#v, %v", response, err)
+	}
+	mismatch.Store(true)
+	if _, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request); err == nil {
+		t.Fatal("PinTaskWorkspaceBaselineView accepted a writable baseline view")
+	}
+	request.WorkspaceCheckpointRevision++
+	if _, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request); err == nil {
+		t.Fatal("PinTaskWorkspaceBaselineView accepted a checkpoint beyond the Task input")
+	}
+}
+
 func TestApplicationsUsesCurrentFenceAndRejectsUnvalidatedResponses(t *testing.T) {
 	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
 	checkedAt := "2026-10-21T03:04:05Z"

@@ -269,6 +269,10 @@ SELECT $2,ordinal,operation_kind,source_path,operation_id,call_id,tool_name,requ
 		got.IssueBaseline.StoreCurrent || got.IssueBaseline.ReceiptCount != 2 || got.State != app.TaskValidationReplayPending {
 		t.Fatalf("multiple Issue receipts = %+v H07=%q; want incomplete, no current selection, and pending H07", got.IssueBaseline, got.State)
 	}
+	currentBaseline, err := store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, evidence.TaskRevision)
+	if err != nil || currentBaseline.Current {
+		t.Fatalf("unique current baseline reader selected among duplicates: current=%t err=%v; want no selection", currentBaseline.Current, err)
+	}
 }
 
 func duplicateGitHubBaselineReceiptForTest(t *testing.T, raw []byte) []byte {

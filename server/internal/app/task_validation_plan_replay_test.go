@@ -127,6 +127,12 @@ func TestEvaluateTaskValidationRedGreenPairKeepsUnboundOrAmbiguousRunsPending(t 
 		{name: "baseline and candidate have the same snapshot", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
 			pair.Candidate.Source.WorkspaceSnapshotSHA256 = pair.Baseline.Source.WorkspaceSnapshotSHA256
 		}, seal: true},
+		{name: "candidate predates the baseline checkpoint", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceCheckpointRevision = pair.Baseline.Source.WorkspaceCheckpointRevision - 1
+		}, seal: true},
+		{name: "candidate did not advance from the baseline checkpoint", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceCheckpointRevision = pair.Baseline.Source.WorkspaceCheckpointRevision
+		}, seal: true},
 		{name: "duplicate run receipt", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
 			pair.Candidate.ReceiptID = pair.Baseline.ReceiptID
 		}, seal: true},
@@ -201,7 +207,7 @@ func taskValidationRedGreenPairFixture(t *testing.T) TaskValidationRedGreenPairE
 		IssueBaselineReceiptSHA256: baseline.IssueBaselineReceiptSHA256,
 		TestDefinitionSHA256:       definition, EnvironmentSHA256: environment, ToolchainSHA256: toolchain,
 		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionWorkspaceSnapshot, WorkspaceID: baseline.Source.WorkspaceID,
-			WorkspaceBindingVersion: 2, WorkspaceCheckpointRevision: 9, WorkspaceViewID: "v" + strings.Repeat("5", 64),
+			WorkspaceBindingVersion: 2, WorkspaceCheckpointRevision: 10, WorkspaceViewID: "v" + strings.Repeat("5", 64),
 			WorkspaceSnapshotSHA256: finalSnapshot, ContentMatchesSource: true},
 		ExitCode: 0, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 2, PassedTestEvents: 2,
 	}

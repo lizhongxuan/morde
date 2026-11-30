@@ -544,14 +544,29 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 	workspaceCheckpointRevision := int64(0)
 	if preparation.WorkspaceID != "" {
 		if runtimeclient.WorkspaceScopedCapability(mapping.capability) {
-			_, workspaceViewID, err = session.SetTaskWorkspaceView(ctx, current, preparation.WorkspaceID, preparation.BindingVersion)
+			baselineView, baselineErr := e.initialIssueBaselineGoTestView(ctx, current, request, preparation.WorkspaceID)
+			if baselineErr != nil {
+				return AgentToolResult{}, baselineErr
+			}
+			var sourceViewID string
+			_, sourceViewID, err = session.SetTaskWorkspaceView(ctx, current, preparation.WorkspaceID, preparation.BindingVersion)
 			if err != nil {
 				if domain.CodeOf(err) == domain.CodeWorkspaceConflict {
 					return workspaceInputChangedResult(), nil
 				}
 				return AgentToolResult{Status: AgentToolFailed}, err
 			}
+			workspaceViewID = sourceViewID
 			workspaceCheckpointRevision = *current.WorkspaceCheckpointRevision
+			if baselineView != nil {
+				if sourceViewID != baselineView.SourceViewID || current.InputRevision == nil ||
+					workspaceCheckpointRevision != *current.InputRevision {
+					return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict,
+						"pinned Issue baseline no longer matches the initial Task Workspace view")
+				}
+				workspaceViewID = baselineView.ViewID
+				workspaceCheckpointRevision = *current.InputRevision
+			}
 		} else if _, err = session.SyncTaskWorkspaceBindings(ctx, current, preparation.WorkspaceID, preparation.BindingVersion); err != nil {
 			if domain.CodeOf(err) == domain.CodeWorkspaceConflict {
 				return workspaceInputChangedResult(), nil

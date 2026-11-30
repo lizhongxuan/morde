@@ -2,19 +2,32 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/domain/workspace"
 )
 
 func TestPostgresTaskValidationPlanCheckReplayVerifiesReceiptAndSources(t *testing.T) {
-	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "h07-plan-check-replay", true)
+	route := newRouteActionsTestFixture(t)
 	ctx := context.Background()
+	connectorID := mustID(t, domain.NewMCPConnectorID)
+	if _, err := route.store.pool.Exec(ctx, `INSERT INTO mcp_connectors
+(id,owner_id,name,endpoint_url,enabled,credential_version,revision)
+VALUES ($1,$2,'validation replay connector','https://connector.example.test/mcp',true,0,1)`, connectorID, route.ownerID); err != nil {
+		t.Fatalf("create selected Issue baseline connector: %v", err)
+	}
+	fixture := createS03RunningAgentTask(t, route, "h07-plan-check-replay", true, connectorID)
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE mcp_connectors SET endpoint_url='https://api.githubcopilot.com/mcp/' WHERE id=$1`, connectorID); err != nil {
+		t.Fatalf("set GitHub MCP endpoint for Issue baseline fixture: %v", err)
+	}
 	var workspaceID string
 	var bindingVersion int64
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT workspace_id,binding_version FROM workspace_bindings
@@ -25,6 +38,23 @@ WHERE host_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1`, fixture.host
 	workspaceValue, err := fixture.route.store.GetWorkspace(ctx, workspaceID)
 	if err != nil {
 		t.Fatalf("read existing Host Workspace: %v", err)
+	}
+	if workspaceValue.Revision != 0 {
+		t.Fatalf("initial Task Workspace revision=%d; want 0 for the source-identical B01 fixture", workspaceValue.Revision)
+	}
+	readmeSHA256 := sha256.Sum256(nil)
+	readmeChunks, err := json.Marshal([]workspace.Chunk{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `INSERT INTO workspace_revision_files
+(workspace_id,valid_from_revision,file_path,folded_path,size_bytes,sha256,mode,chunks,metadata_known)
+VALUES ($1,0,'README.md','readme.md',0,$2,420,$3::jsonb,true)`, workspaceValue.ID, hex.EncodeToString(readmeSHA256[:]), readmeChunks); err != nil {
+		t.Fatalf("seed source-identical empty README: %v", err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE workspace_revisions SET file_count=1,total_bytes=0
+WHERE workspace_id=$1 AND revision=0`, workspaceValue.ID); err != nil {
+		t.Fatalf("update source-identical Workspace manifest counts: %v", err)
 	}
 	binding, err := fixture.route.store.GetWorkspaceBinding(ctx, fixture.host.ID, workspaceID)
 	if err != nil {
@@ -41,13 +71,36 @@ WHERE host_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1`, fixture.host
 	inputRevision := workspaceValue.Revision
 	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks
 SET workspace_id=$2,workspace_owner_id=$3,input_revision=$4,workspace_checkpoint_revision=$4,context_digest=$5
-WHERE id=$1`, fixture.task.ID, workspaceValue.ID, fixture.task.OwnerID, inputRevision, hashBytes("H07 input manifest")); err != nil {
+WHERE id=$1`, fixture.task.ID, workspaceValue.ID, fixture.task.OwnerID, inputRevision, hashBytes("pending source digest")); err != nil {
 		t.Fatalf("bind Task Workspace checkpoint: %v", err)
 	}
+	inputDigest := setTaskGitHubBaselineInputDigest(t, ctx, fixture.route.store.pool, fixture.task.ID, workspaceValue.ID)
 	current, err := fixture.route.store.GetTask(ctx, fixture.task.ID, fixture.task.OwnerID)
 	if err != nil || current.Task.WorkspaceID != workspaceValue.ID || current.Task.InputRevision == nil ||
 		current.Task.WorkspaceCheckpointRevision == nil {
 		t.Fatalf("load bound Task Workspace: task=%+v err=%v", current.Task, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `INSERT INTO mcp_github_repository_scopes(connector_id,repository)
+VALUES ($1,'acme/demo')`, connectorID); err != nil {
+		t.Fatalf("authorize Issue baseline repository: %v", err)
+	}
+	grant, err := fixture.route.store.GrantSelectedTaskMCPConnector(ctx, current.Task, connectorID)
+	if err != nil {
+		t.Fatalf("grant selected Issue baseline connector: %v", err)
+	}
+	schema := []byte(`[ {"name":"issue_read"}, {"name":"get_commit"}, {"name":"get_repository_tree"}, {"name":"get_file_contents"} ]`)
+	schemaSHA := sha256.Sum256(schema)
+	grant, err = fixture.route.store.SetTaskMCPConnectorToolSchema(ctx, current.Task.OwnerID, current.Task.ID, connectorID, grant.GrantVersion, schema, schemaSHA[:])
+	if err != nil {
+		t.Fatalf("pin Issue baseline connector tool schema: %v", err)
+	}
+	mcpFixture := mcpConnectorOperationFixture{t: t, store: fixture.route.store, ownerID: current.Task.OwnerID,
+		connectorID: connectorID, hostID: fixture.host.ID, hostGeneration: fixture.host.RuntimeGeneration,
+		workspaceID: workspaceValue.ID, bindingVersion: bindingVersion, inputRevision: current.Task.InputRevision,
+		workspaceCheckpointRevision: current.Task.WorkspaceCheckpointRevision, running: current.Task, leaseOwner: current.Task.Lease.Owner}
+	issueBaseline := recordPinnedTaskValidationIssueBaseline(t, mcpFixture, current.Task, workspaceValue, grant, inputDigest)
+	if stored, replayed, err := fixture.route.store.RecordTaskGitHubIssueBaseline(ctx, issueBaseline); err != nil || replayed || !stored.Current {
+		t.Fatalf("record unique source-identical pinned B01 receipt: replay=%t current=%t err=%v", replayed, stored.Current, err)
 	}
 	var sourceMessageID, sourceContent string
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT id,content FROM conversation_messages
@@ -88,8 +141,61 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("read live plan evidence before execution: evidence=%+v err=%v", before, err)
 	}
 
-	callID := "call_h07_shell_check"
 	requestDigest := taskPlanStepTestDigest("shell_exec:{\"command\":\"go test ./...\"}")
+	baselineSnapshotSHA := hex.EncodeToString(inputDigest)
+	baselineViewID := "v" + strings.Repeat("b", 64)
+	baselineFailureSHA := hex.EncodeToString(hashBytes("baseline test failure signature"))
+	baselineCallID := "call_h07_baseline_shell_check"
+	baselineToolCall, baselineOperation := taskPlanStepOperationFixture(t, fixture, current.Task, baselineCallID, "shell_exec", requestDigest)
+	baselineOperation.WorkspaceID, baselineOperation.BindingVersion = workspaceValue.ID, bindingVersion
+	baselineOperation.InputRevision, baselineOperation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
+	baselineCreated, replayed, err := fixture.route.store.CreateOperation(ctx, baselineOperation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create pinned baseline regression operation: operation=%+v replayed=%t err=%v", baselineCreated, replayed, err)
+	}
+	commitToolCallStepForPlanBindingWithStatus(t, fixture, current.Task, baselineToolCall, "h07-baseline-check-result", task.StepFailed, "")
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, baselineCreated,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatalf("bind pinned baseline regression operation: %v", err)
+	}
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, baselineCreated,
+		0, "", task.OperationFailed)); err != nil {
+		t.Fatalf("settle pinned baseline regression operation: %v", err)
+	}
+	baselineResult := taskValidationPlanRunnerResult(t, check, plan, current.Task, baselineCreated.ID, requestDigest,
+		baselineViewID, bindingVersion, inputRevision, baselineSnapshotSHA, 1, baselineFailureSHA)
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(baselineResult)); err != nil {
+		t.Fatalf("store pinned baseline regression runner receipt: %v", err)
+	}
+	duplicateCallID := "call_h07_duplicate_baseline_shell_check"
+	duplicateToolCall, duplicateOperation := taskPlanStepOperationFixture(t, fixture, current.Task, duplicateCallID, "shell_exec", requestDigest)
+	duplicateOperation.WorkspaceID, duplicateOperation.BindingVersion = workspaceValue.ID, bindingVersion
+	duplicateOperation.InputRevision, duplicateOperation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
+	duplicateCreated, replayed, err := fixture.route.store.CreateOperation(ctx, duplicateOperation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create conflicting pinned baseline regression operation: operation=%+v replayed=%t err=%v", duplicateCreated, replayed, err)
+	}
+	commitToolCallStepForPlanBindingWithStatus(t, fixture, current.Task, duplicateToolCall, "h07-conflicting-baseline-check-result", task.StepFailed, "")
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, duplicateCreated,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatalf("bind conflicting pinned baseline regression operation: %v", err)
+	}
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, duplicateCreated,
+		0, "", task.OperationFailed)); err != nil {
+		t.Fatalf("settle conflicting pinned baseline regression operation: %v", err)
+	}
+	conflictingBaselineResult := taskValidationPlanRunnerResult(t, check, plan, current.Task, duplicateCreated.ID, requestDigest,
+		baselineViewID, bindingVersion, inputRevision, baselineSnapshotSHA, 1, hex.EncodeToString(hashBytes("different baseline failure signature")))
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, duplicateCreated.ID, string(conflictingBaselineResult)); err != nil {
+		t.Fatalf("store conflicting baseline failure signature: %v", err)
+	}
+	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
+	currentDetails, err := fixture.route.store.GetTask(ctx, current.Task.ID, current.Task.OwnerID)
+	if err != nil || currentDetails.Task.WorkspaceCheckpointRevision == nil || *currentDetails.Task.WorkspaceCheckpointRevision <= inputRevision {
+		t.Fatalf("advance candidate checkpoint after B01 baseline test: task=%+v err=%v", currentDetails.Task, err)
+	}
+	current.Task = currentDetails.Task
+	callID := "call_h07_shell_check"
 	toolCall, operation := taskPlanStepOperationFixture(t, fixture, current.Task, callID, "shell_exec", requestDigest)
 	operation.WorkspaceID, operation.BindingVersion = workspaceValue.ID, bindingVersion
 	operation.InputRevision, operation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
@@ -315,6 +421,129 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		verifiedCoverage.Checks[0].RegressionRunnerEvidence.PassedTestRootCount != coverageReceipt.PassedTestRootCount {
 		t.Fatalf("explicit completeness attestation, valid runner receipt, and final snapshot should pass replay: %+v", verifiedCoverage)
 	}
+	if verifiedCoverage.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending ||
+		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence != nil {
+		t.Fatalf("two pinned baseline runs with conflicting failure signatures must not be selected: %+v", verifiedCoverage.Checks[0])
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result='' WHERE id=$1`, duplicateCreated.ID); err != nil {
+		t.Fatalf("remove duplicate baseline runner result for uniqueness case: %v", err)
+	}
+	paired := loadReplay(finalProof)
+	if paired.State != app.TaskValidationReplayPass || len(paired.Checks) != 1 ||
+		paired.Checks[0].Status != app.TaskValidationReplayPass || paired.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen ||
+		paired.Checks[0].RegressionBaselineRunnerEvidence == nil ||
+		paired.Checks[0].RegressionBaselineRunnerEvidence.FailureSignatureSHA256 != baselineFailureSHA {
+		t.Fatalf("unique source-identical pinned baseline plus final candidate should form red-to-green pair without replacing H07 proof: %+v", paired)
+	}
+	var sameCheckpointFields map[string]json.RawMessage
+	if err := json.Unmarshal(coverageResult, &sameCheckpointFields); err != nil {
+		t.Fatal(err)
+	}
+	var sameCheckpointCoverage app.TaskValidationRunnerCoverageReceipt
+	if err := json.Unmarshal(sameCheckpointFields["coverage_receipt"], &sameCheckpointCoverage); err != nil {
+		t.Fatal(err)
+	}
+	sameCheckpoint := inputRevision
+	sameCheckpointCoverage.WorkspaceCheckpointRevision = &sameCheckpoint
+	sameCheckpointFields["coverage_receipt"], err = json.Marshal(sameCheckpointCoverage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameCheckpointFields["workspace_checkpoint_revision"], err = json.Marshal(sameCheckpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameCheckpointResult, err := json.Marshal(sameCheckpointFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`, current.Task.ID, sameCheckpoint); err != nil {
+		t.Fatalf("temporarily set candidate Task to baseline checkpoint: %v", err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
+		created.ID, sameCheckpoint, string(sameCheckpointResult)); err != nil {
+		t.Fatalf("temporarily bind candidate runner to baseline checkpoint: %v", err)
+	}
+	sameCheckpointProof := *finalProof
+	sameCheckpointProof.WorkspaceCheckpointRevision = sameCheckpoint
+	sameCheckpointReplay := loadReplay(&sameCheckpointProof)
+	if !sameCheckpointReplay.FinalWorkspaceSnapshotVerified || sameCheckpointReplay.State != app.TaskValidationReplayPass ||
+		len(sameCheckpointReplay.Checks) != 1 || sameCheckpointReplay.Checks[0].Status != app.TaskValidationReplayPass ||
+		sameCheckpointReplay.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending {
+		t.Fatalf("same-checkpoint baseline and candidate must keep H07 proof but leave pair pending: %+v", sameCheckpointReplay)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`,
+		current.Task.ID, checkpointRevision); err != nil {
+		t.Fatalf("restore candidate Task checkpoint after same-checkpoint case: %v", err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
+		created.ID, checkpointRevision, string(coverageResult)); err != nil {
+		t.Fatalf("restore candidate runner result after same-checkpoint case: %v", err)
+	}
+	var changedBaselineResult map[string]json.RawMessage
+	if err := json.Unmarshal(baselineResult, &changedBaselineResult); err != nil {
+		t.Fatal(err)
+	}
+	changedBaselineResult["workspace_view_id"], _ = json.Marshal("v" + strings.Repeat("c", 64))
+	changedBaselineJSON, err := json.Marshal(changedBaselineResult)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(changedBaselineJSON)); err != nil {
+		t.Fatalf("set a non-pinned view on the baseline runner: %v", err)
+	}
+	wrongView := loadReplay(finalProof)
+	if wrongView.State != app.TaskValidationReplayPass || len(wrongView.Checks) != 1 ||
+		wrongView.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending ||
+		wrongView.Checks[0].Status != app.TaskValidationReplayPass {
+		t.Fatalf("wrong baseline view must leave pair pending and preserve candidate H07 proof: %+v", wrongView)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(baselineResult)); err != nil {
+		t.Fatalf("restore pinned baseline runner result: %v", err)
+	}
+	var baselineRowID int64
+	var baselineReceiptBytes []byte
+	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT id,receipt FROM task_github_issue_baselines WHERE task_id=$1 AND task_revision=$2`,
+		current.Task.ID, plan.TaskRevision).Scan(&baselineRowID, &baselineReceiptBytes); err != nil {
+		t.Fatalf("read persisted pinned B01 receipt for unpinned replay case: %v", err)
+	}
+	var unpinnedReceipt map[string]any
+	if err := json.Unmarshal(baselineReceiptBytes, &unpinnedReceipt); err != nil {
+		t.Fatal(err)
+	}
+	workspaceCopy := unpinnedReceipt["workspace_copy"].(map[string]any)
+	delete(workspaceCopy, "baseline_view")
+	unpinnedReceipt["receipt_sha256"] = ""
+	unpinnedRaw, err := json.Marshal(unpinnedReceipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedDigest, err := app.GitHubIssueBaselineReceiptDigest(unpinnedRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinnedReceipt["receipt_sha256"] = hex.EncodeToString(unpinnedDigest)
+	unpinnedRaw, err = json.Marshal(unpinnedReceipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_github_issue_baselines SET receipt=$2::jsonb,receipt_sha256=$3 WHERE id=$1`,
+		baselineRowID, string(unpinnedRaw), unpinnedDigest); err != nil {
+		t.Fatalf("store valid but unpinned B01 receipt: %v", err)
+	}
+	unpinned := loadReplay(finalProof)
+	if unpinned.State != app.TaskValidationReplayPass || len(unpinned.Checks) != 1 ||
+		unpinned.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending ||
+		unpinned.Checks[0].RegressionBaselineRunnerEvidence != nil || unpinned.Checks[0].Status != app.TaskValidationReplayPass {
+		t.Fatalf("unpinned B01 cannot pair and must not replace candidate proof: %+v", unpinned)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_github_issue_baselines SET receipt=$2::jsonb,receipt_sha256=$3 WHERE id=$1`,
+		baselineRowID, string(issueBaseline.Receipt), issueBaseline.ReceiptSHA256); err != nil {
+		t.Fatalf("restore pinned B01 receipt: %v", err)
+	}
+	if got := loadReplay(finalProof); got.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen {
+		t.Fatalf("restored unique pinned baseline did not restore pair: %+v", got.Checks[0])
+	}
 	for name, mutate := range map[string]func(*app.TaskValidationRunnerCoverageReceipt){
 		"package inventory differs": func(receipt *app.TaskValidationRunnerCoverageReceipt) {
 			receipt.ExecutedPackageInventorySHA256 = coverageInventoryDigest("different executed packages")
@@ -386,6 +615,163 @@ WHERE id=$1`, sourceMessageID); err != nil {
 	if got := loadReplay(); got.State != app.TaskValidationReplayPending || got.Checks[0].RequirementSourceVerified {
 		t.Fatalf("changed required-message source replay = %+v; want pending", got)
 	}
+}
+
+func recordPinnedTaskValidationIssueBaseline(t *testing.T, fixture mcpConnectorOperationFixture, current task.Task,
+	workspaceValue workspace.Workspace, grant app.TaskMCPConnectorGrant, inputDigest []byte) app.TaskGitHubIssueBaselineEvidence {
+	t.Helper()
+	const commitSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const rootTreeSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	emptyBlobSHA := sha1.Sum([]byte("blob 0\x00"))
+	outputs := []struct {
+		kind, path, remote, key string
+		structured              any
+	}{
+		{kind: app.TaskGitHubIssueBaselineReadIssue, remote: "issue_read", key: "pair-baseline-issue",
+			structured: map[string]any{"number": int64(42), "html_url": "https://github.com/acme/demo/issues/42"}},
+		{kind: app.TaskGitHubIssueBaselineReadCommit, remote: "get_commit", key: "pair-baseline-commit",
+			structured: map[string]any{"sha": commitSHA, "tree": map[string]any{"sha": rootTreeSHA}}},
+		{kind: app.TaskGitHubIssueBaselineReadTree, remote: "get_repository_tree", key: "pair-baseline-tree",
+			structured: map[string]any{"sha": rootTreeSHA, "tree_sha": rootTreeSHA, "truncated": false,
+				"tree": []any{map[string]any{"path": "README.md", "mode": "100644", "type": "blob",
+					"sha": hex.EncodeToString(emptyBlobSHA[:]), "size": 0}}}},
+		{kind: app.TaskGitHubIssueBaselineReadSource, path: "README.md", remote: "get_file_contents", key: "pair-baseline-source",
+			structured: map[string]any{"path": "README.md", "sha": hex.EncodeToString(emptyBlobSHA[:]), "size": 0,
+				"content": "", "encoding": "base64"}},
+	}
+	operations := make([]app.TaskGitHubIssueBaselineOperation, 0, len(outputs))
+	for _, item := range outputs {
+		toolName := githubBaselineMCPToolName(fixture.connectorID, item.remote)
+		operation := fixture.operation(item.key, toolName)
+		prepared, replayed, err := fixture.store.PrepareMCPConnectorOperation(context.Background(), operation, fixture.leaseOwner)
+		if err != nil || replayed {
+			t.Fatalf("prepare %s pairing MCP read: replay=%t err=%v", item.kind, replayed, err)
+		}
+		dispatched, err := fixture.store.MarkMCPConnectorOperationDispatched(context.Background(), prepared, fixture.leaseOwner)
+		if err != nil {
+			t.Fatalf("dispatch %s pairing MCP read: %v", item.kind, err)
+		}
+		structured, err := json.Marshal(item.structured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := json.Marshal(map[string]any{"is_error": false, "structured_content": structured, "text": []string{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completed, err := fixture.store.CompleteMCPConnectorOperation(context.Background(), dispatched, fixture.leaseOwner,
+			task.OperationSucceeded, string(result))
+		if err != nil {
+			t.Fatalf("complete %s pairing MCP read: %v", item.kind, err)
+		}
+		resultSHA := sha256.Sum256([]byte(completed.Result))
+		operations = append(operations, app.TaskGitHubIssueBaselineOperation{Kind: item.kind, Path: item.path,
+			OperationID: completed.ID, CallID: completed.CallID, ToolName: completed.ToolName,
+			RequestSHA256: completed.RequestHash, ApprovalID: completed.ApprovalID, ApprovalVersion: completed.ApprovalVersion,
+			ApprovalRequestSHA256: completed.ApprovalRequestHash, ResultSHA256: resultSHA[:], Result: []byte(completed.Result)})
+	}
+	evidence := taskGitHubBaselineEvidence(t, current, workspaceValue, fixture.bindingVersion, grant, inputDigest,
+		commitSHA, rootTreeSHA, operations)
+	var receipt map[string]any
+	if err := json.Unmarshal(evidence.Receipt, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	workspaceCopy := receipt["workspace_copy"].(map[string]any)
+	workspaceCopy["comparison_state"] = "observed"
+	workspaceCopy["matches_source_content"] = true
+	delete(workspaceCopy, "comparison_reason")
+	receipt["receipt_sha256"] = ""
+	draft, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairingSHA, err := app.GitHubIssueBaselineReceiptDigest(draft)
+	if err != nil {
+		t.Fatalf("compute pre-pin B01 receipt identity: %v", err)
+	}
+	view := &app.TaskGitHubIssueBaselineWorkspaceView{PairingReceiptSHA256: hex.EncodeToString(pairingSHA),
+		SourceViewID: "v" + strings.Repeat("0", 64), SourceSnapshotSHA256: hex.EncodeToString(inputDigest),
+		ViewID: "v" + strings.Repeat("b", 64), SnapshotSHA256: hex.EncodeToString(inputDigest), ReadOnly: true}
+	workspaceCopy["baseline_view"] = view
+	withView, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalSHA, err := app.GitHubIssueBaselineReceiptDigest(withView)
+	if err != nil {
+		t.Fatalf("compute pinned B01 receipt identity: %v", err)
+	}
+	receipt["receipt_sha256"] = hex.EncodeToString(finalSHA)
+	evidence.Receipt, err = json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence.ReceiptSHA256 = finalSHA
+	evidence.MatchesSourceContent = true
+	evidence.BaselineView = view
+	return evidence
+}
+
+func taskValidationPlanRunnerResult(t *testing.T, check task.PlanVerificationCheck, plan task.Plan, current task.Task,
+	operationID string, requestDigest []byte, viewID string, bindingVersion, checkpointRevision int64, snapshotSHA256 string,
+	exitCode int, failureSignatureSHA256 string) []byte {
+	t.Helper()
+	commandSHA := sha256.Sum256([]byte(check.Command))
+	checkBytes, err := json.Marshal(check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSHA := sha256.Sum256(checkBytes)
+	coverageBytes, err := json.Marshal(check.CoveragePaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverageSHA := sha256.Sum256(coverageBytes)
+	requestSHA := hex.EncodeToString(requestDigest)
+	workspaceCheckpoint := checkpointRevision
+	definitionSHA := hex.EncodeToString(hashBytes("go source inventory"))
+	runnerVersion := "go version go1.25.3 linux/amd64"
+	coverage := app.TaskValidationRunnerCoverageReceipt{
+		Version: 1, OperationID: operationID, Runner: "go", RunnerVersion: runnerVersion,
+		TestDefinitionSHA256: definitionSHA, EnvironmentSHA256: hex.EncodeToString(hashBytes("fixed trusted Go runner environment")),
+		ToolchainSHA256: taskValidationGoToolchainSHA256(runnerVersion), ScopeMode: string(check.ScopeMode),
+		ScopeContract: taskValidationRunnerCoverageScopeContract, PackageSelector: "./...",
+		ExactCommandSHA256: hex.EncodeToString(commandSHA[:]), TaskID: current.ID,
+		WorkspaceID: current.WorkspaceID, WorkspaceDirectory: current.ID + "/" + viewID,
+		BindingVersion: bindingVersion, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: &workspaceCheckpoint,
+		WorkspaceCWD: ".", WorkspaceSnapshotSHA256Before: snapshotSHA256, WorkspaceSnapshotSHA256After: snapshotSHA256,
+		DiscoveredSourceInventorySHA256: definitionSHA, DiscoveredSourceInventoryCount: 1,
+		DiscoveredPackageInventorySHA256: hex.EncodeToString(hashBytes("discovered Go test packages")),
+		DiscoveredPackageInventoryCount:  2,
+		ExecutedPackageInventorySHA256:   hex.EncodeToString(hashBytes("discovered Go test packages")),
+		ExecutedPackageInventoryCount:    2,
+		DiscoveredTestInventorySHA256:    hex.EncodeToString(hashBytes("discovered Go test roots")),
+		DiscoveredTestInventoryCount:     2,
+		ExecutedTestInventorySHA256:      hex.EncodeToString(hashBytes("discovered Go test roots")),
+		ExecutedTestInventoryCount:       2, ParserComplete: true, FailureSignatureSHA256: failureSignatureSHA256,
+	}
+	if exitCode == 0 {
+		coverage.PassedTestRootCount, coverage.PassedTestCount = 2, 3
+	} else {
+		coverage.PassedTestRootCount, coverage.FailedTestRootCount = 1, 1
+		coverage.PassedTestCount, coverage.FailedTestCount = 1, 1
+	}
+	checkReceipt := app.TaskValidationCheckExecutionReceipt{Version: 2, TaskRevision: plan.TaskRevision,
+		PlanRevision: plan.Revision, CheckID: "verify", Kind: string(check.Kind), Basis: string(check.Basis),
+		CommandSHA256: hex.EncodeToString(commandSHA[:]), CheckSHA256: hex.EncodeToString(checkSHA[:]),
+		CoverageSHA256: hex.EncodeToString(coverageSHA[:]), RequestSHA256: requestSHA}
+	result, err := json.Marshal(map[string]any{
+		"exit_code": exitCode, "timed_out": false, "stdout": "", "stderr": "",
+		"stdout_truncated": false, "stderr_truncated": false,
+		"task_id": current.ID, "workspace_id": current.WorkspaceID, "binding_version": bindingVersion,
+		"workspace_view_id": viewID, "workspace_checkpoint_revision": checkpointRevision,
+		"workspace_snapshot_sha256_before": snapshotSHA256, "workspace_snapshot_sha256_after": snapshotSHA256,
+		"verification_check": checkReceipt, "coverage_receipt": coverage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
 }
 
 // Provenance authenticates the user message, not the model's interpretation of

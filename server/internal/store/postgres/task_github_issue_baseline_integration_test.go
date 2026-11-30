@@ -97,6 +97,10 @@ func TestPostgresTaskGitHubIssueBaselineAppendReplayAndRevalidate(t *testing.T) 
 	if err != nil || replayed || !stored.Current || !sameTaskGitHubIssueBaseline(stored.Evidence, evidence) {
 		t.Fatalf("record baseline: replay=%t current=%t err=%v", replayed, stored.Current, err)
 	}
+	currentBaseline, err := store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0)
+	if err != nil || !currentBaseline.Current || !sameTaskGitHubIssueBaseline(currentBaseline.Evidence, evidence) {
+		t.Fatalf("read unique current baseline: current=%t err=%v", currentBaseline.Current, err)
+	}
 	stored, replayed, err = store.RecordTaskGitHubIssueBaseline(ctx, evidence)
 	if err != nil || !replayed || !stored.Current || !sameTaskGitHubIssueBaseline(stored.Evidence, evidence) {
 		t.Fatalf("replay baseline: replay=%t current=%t err=%v", replayed, stored.Current, err)
@@ -109,6 +113,10 @@ func TestPostgresTaskGitHubIssueBaselineAppendReplayAndRevalidate(t *testing.T) 
 	stored, err = store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256)
 	if err != nil || !stored.Current {
 		t.Fatalf("baseline after Task checkpoint and Workspace revision advance: current=%t err=%v, want true", stored.Current, err)
+	}
+	currentBaseline, err = store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0)
+	if err != nil || !currentBaseline.Current || !sameTaskGitHubIssueBaseline(currentBaseline.Evidence, evidence) {
+		t.Fatalf("read current baseline after checkpoint advance: current=%t err=%v, want original source receipt", currentBaseline.Current, err)
 	}
 	stored, replayed, err = store.RecordTaskGitHubIssueBaseline(ctx, evidence)
 	if err != nil || !replayed || !stored.Current {
@@ -123,6 +131,10 @@ func TestPostgresTaskGitHubIssueBaselineAppendReplayAndRevalidate(t *testing.T) 
 	stored, err = store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256)
 	if err != nil || stored.Current {
 		t.Fatalf("changed Task auth_version baseline current=%t err=%v, want false", stored.Current, err)
+	}
+	currentBaseline, err = store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0)
+	if err != nil || currentBaseline.Current {
+		t.Fatalf("read current baseline after authorization drift: current=%t err=%v, want no selectable receipt", currentBaseline.Current, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET auth_version=$2 WHERE id=$1`, fixture.running.ID, evidence.TaskAuthorizationVersion); err != nil {
 		t.Fatal(err)

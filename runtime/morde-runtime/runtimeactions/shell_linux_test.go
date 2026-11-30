@@ -487,6 +487,72 @@ func TestBubblewrapWorkspaceBindUsesInheritedDirectoryDescriptor(t *testing.T) {
 	t.Fatalf("bubblewrap did not bind from the inherited directory descriptor: %v", command.Args)
 }
 
+func TestTrustedGoBaselineUsesReadOnlyBindAndRejectsWrites(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("read-only bubblewrap integration requires Runtime root privileges")
+	}
+	bwrap, err := findTrustedBubblewrap()
+	if err != nil {
+		t.Skipf("trusted bubblewrap is unavailable: %v", err)
+	}
+	bwrapBase, err := bubblewrapBaseArguments()
+	if err != nil {
+		t.Skipf("bubblewrap namespace is unavailable: %v", err)
+	}
+	setpriv, err := findTrustedSetpriv()
+	if err != nil {
+		t.Skipf("trusted setpriv is unavailable: %v", err)
+	}
+	credential, _, err := gemCredential()
+	if err != nil {
+		t.Skipf("gem credentials are unavailable: %v", err)
+	}
+	workspacePath := t.TempDir()
+	if err := os.Chmod(workspacePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := os.Open(workspacePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	const jailWorkspace = "/home/gem/workspace/wabc1234"
+	handler := &ShellHandler{bwrapPath: bwrap, bwrapBase: bwrapBase, setprivPath: setpriv, goPath: "/bin/sh"}
+	run := func(argv ...string) ([]byte, error) {
+		command := handler.goCommand(argv, workspace, jailWorkspace, jailWorkspace)
+		command.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
+		return command.CombinedOutput()
+	}
+	if output, err := run("-c", "test -r /home/gem/workspace/wabc1234"); err != nil {
+		t.Skipf("bubblewrap read-only probe is unavailable: %v: %s", err, output)
+	}
+	output, err := run("-c", "printf forbidden > /home/gem/workspace/wabc1234/forbidden.txt")
+	if err == nil {
+		t.Fatalf("write in baseline mount succeeded: %s", output)
+	}
+	if _, err := os.Lstat(filepath.Join(workspacePath, "forbidden.txt")); !os.IsNotExist(err) {
+		t.Fatalf("read-only baseline write created a file: %v", err)
+	}
+}
+
+func TestBaselineShellRejectsGenericCommands(t *testing.T) {
+	viewID := "v" + strings.Repeat("a", 64)
+	handler := &ShellHandler{maxTimeout: maxShellTimeout, outputLimit: defaultOutputLimit, operations: make(map[string]operationRecord)}
+	arguments, err := json.Marshal(map[string]string{"command": "echo not trusted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = handler.Execute(context.Background(), contract.ExecuteRequest{
+		TaskID: "qabc1234", WorkspaceID: "wabc1234", BindingVersion: 1,
+		WorkspaceViewID: viewID, WorkspaceDirectory: "qabc1234/" + viewID,
+		WorkspaceViewRole: contract.WorkspaceViewRoleBaseline, WorkspaceViewSnapshotSHA256: strings.Repeat("b", 64),
+		OperationID: "oabc1234", Capability: shellCapability, Action: shellAction, Arguments: arguments,
+	})
+	if !errors.Is(err, ErrInvalidShellRequest) {
+		t.Fatalf("generic baseline command error = %v; want ErrInvalidShellRequest", err)
+	}
+}
+
 func TestShellWorkspaceRootRejectsDirectoryReplacement(t *testing.T) {
 	parentPath := t.TempDir()
 	parent, err := os.OpenRoot(parentPath)

@@ -64,6 +64,10 @@ type ActionHandler interface {
 	Stop(context.Context, contract.Operation) (StopResult, error)
 }
 
+type readOnlyTaskWorkspaceBaselineRunner interface {
+	SupportsReadOnlyTaskWorkspaceBaseline() bool
+}
+
 type StopResult struct {
 	VerifiedStopped bool
 	PendingIDs      []string
@@ -83,6 +87,8 @@ type Options struct {
 
 type TaskWorkspaceViewStore interface {
 	PrepareTaskWorkspaceView(context.Context, string, string, string, string, int64, int64, int64, string) error
+	PinTaskWorkspaceBaselineView(context.Context, contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error)
+	RestoreTaskWorkspaceBaselineView(context.Context, contract.SetTaskWorkspaceViewRequest, string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error)
 	DeleteTaskWorkspaceView(context.Context, string, string, string) error
 	ExportTaskWorkspaceManifestPage(context.Context, contract.TaskWorkspaceManifestRequest) (contract.TaskWorkspaceManifestResponse, error)
 	ReadTaskWorkspaceBlock(context.Context, string, string, string, string) ([]byte, error)
@@ -95,6 +101,19 @@ type taskWorkspaceView struct {
 	checkpointRevision int64
 	manifestSHA256     string
 	viewID             string
+}
+
+type taskWorkspaceBaselineView struct {
+	workspaceID        string
+	bindingVersion     int64
+	inputRevision      int64
+	checkpointRevision int64
+	inputManifestSHA   string
+	sourceViewID       string
+	sourceSnapshotSHA  string
+	pairingReceiptSHA  string
+	viewID             string
+	snapshotSHA        string
 }
 
 type taskWorkspacePublish struct {
@@ -142,32 +161,34 @@ type activeOperation struct {
 }
 
 type Manager struct {
-	closeMu                   sync.Mutex
-	mu                        sync.Mutex
-	workspaceBindingMu        sync.Mutex
-	store                     operationstore.EventStore
-	legacyStore               *operationstore.Store
-	state                     runtimeState
-	stateSet                  bool
-	workspaceBindings         map[string]contract.WorkspaceBinding
-	workspaceBindingVersions  map[string]workspaceBindingVersion
-	taskWorkspaceViews        map[string]taskWorkspaceView
-	taskWorkspaceAdvancing    map[string]bool
-	taskWorkspacePublishing   map[string]taskWorkspacePublish
-	taskWorkspaceDeleting     map[string]string
-	taskWorkspaceDeleted      map[string]string
-	taskWorkspaceViewStore    TaskWorkspaceViewStore
-	blockedWorkspaceBindings  map[string]struct{}
-	workspaceBindingsUpdating bool
-	ops                       map[string]operationRecord
-	outputCaptures            *supplementalOutputCaptureStore
-	handlers                  map[string]ActionHandler
-	active                    map[string]activeOperation
-	protocol                  string
-	now                       func() time.Time
-	closed                    bool
-	poison                    error
-	wg                        sync.WaitGroup
+	closeMu                      sync.Mutex
+	mu                           sync.Mutex
+	workspaceBindingMu           sync.Mutex
+	store                        operationstore.EventStore
+	legacyStore                  *operationstore.Store
+	state                        runtimeState
+	stateSet                     bool
+	workspaceBindings            map[string]contract.WorkspaceBinding
+	workspaceBindingVersions     map[string]workspaceBindingVersion
+	taskWorkspaceViews           map[string]taskWorkspaceView
+	taskWorkspaceBaselineViews   map[string]taskWorkspaceBaselineView
+	taskWorkspaceBaselinePinning map[string]bool
+	taskWorkspaceAdvancing       map[string]bool
+	taskWorkspacePublishing      map[string]taskWorkspacePublish
+	taskWorkspaceDeleting        map[string]string
+	taskWorkspaceDeleted         map[string]string
+	taskWorkspaceViewStore       TaskWorkspaceViewStore
+	blockedWorkspaceBindings     map[string]struct{}
+	workspaceBindingsUpdating    bool
+	ops                          map[string]operationRecord
+	outputCaptures               *supplementalOutputCaptureStore
+	handlers                     map[string]ActionHandler
+	active                       map[string]activeOperation
+	protocol                     string
+	now                          func() time.Time
+	closed                       bool
+	poison                       error
+	wg                           sync.WaitGroup
 }
 
 type workspaceBindingVersion struct {
@@ -217,6 +238,7 @@ func Open(options Options) (*Manager, error) {
 		outputCaptures:    newSupplementalOutputCaptureStore(options.Now),
 		workspaceBindings: make(map[string]contract.WorkspaceBinding), workspaceBindingVersions: make(map[string]workspaceBindingVersion),
 		taskWorkspaceViews: make(map[string]taskWorkspaceView), taskWorkspaceAdvancing: make(map[string]bool),
+		taskWorkspaceBaselineViews: make(map[string]taskWorkspaceBaselineView), taskWorkspaceBaselinePinning: make(map[string]bool),
 		taskWorkspacePublishing:  make(map[string]taskWorkspacePublish),
 		taskWorkspaceDeleting:    make(map[string]string),
 		taskWorkspaceDeleted:     make(map[string]string),
@@ -499,7 +521,7 @@ func (m *Manager) Capabilities(request contract.CapabilitiesRequest) (contract.C
 	}
 	capabilities := []string{"operation.execute", "operation.query", "operation.cancel", "control.fence", "control.quiesce", "task_lease.fence"}
 	if m.taskWorkspaceViewStore != nil {
-		capabilities = append(capabilities, "workspace.task_view")
+		capabilities = append(capabilities, "workspace.task_view", "workspace.task_baseline_view")
 	}
 	seen := make(map[string]struct{}, len(capabilities)+len(m.handlers))
 	for _, capability := range capabilities {
@@ -702,7 +724,7 @@ func (m *Manager) SetTaskWorkspaceView(ctx context.Context, taskID string, reque
 		m.mu.Unlock()
 		return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
 	}
-	if m.taskWorkspaceAdvancing[taskID] {
+	if m.taskWorkspaceAdvancing[taskID] || m.taskWorkspaceBaselinePinning[taskID] {
 		m.mu.Unlock()
 		return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
 	}
@@ -734,6 +756,12 @@ func (m *Manager) SetTaskWorkspaceView(ctx context.Context, taskID string, reque
 			return contract.SetTaskWorkspaceViewResponse{}, ErrOperationsPending
 		}
 	}
+	if baseline, exists := m.taskWorkspaceBaselineViews[taskID]; exists &&
+		(baseline.workspaceID != request.WorkspaceID || baseline.bindingVersion != request.BindingVersion ||
+			baseline.inputRevision != request.InputRevision || baseline.inputManifestSHA != request.ManifestSHA256 || baseline.sourceViewID != viewID) {
+		m.mu.Unlock()
+		return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
+	}
 	m.taskWorkspaceAdvancing[taskID] = true
 	m.mu.Unlock()
 	defer func() {
@@ -744,6 +772,10 @@ func (m *Manager) SetTaskWorkspaceView(ctx context.Context, taskID string, reque
 
 	if err := m.taskWorkspaceViewStore.PrepareTaskWorkspaceView(ctx, request.HostID, taskID, request.WorkspaceID, viewID,
 		request.BindingVersion, request.InputRevision, request.WorkspaceCheckpointRevision, request.ManifestSHA256); err != nil {
+		return contract.SetTaskWorkspaceViewResponse{}, ErrRuntimeStateUnavailable
+	}
+	baselineIdentity, hasBaseline, err := m.taskWorkspaceViewStore.RestoreTaskWorkspaceBaselineView(ctx, request, viewID)
+	if err != nil || hasBaseline && !validRestoredTaskWorkspaceBaseline(baselineIdentity, request, viewID) {
 		return contract.SetTaskWorkspaceViewResponse{}, ErrRuntimeStateUnavailable
 	}
 
@@ -758,14 +790,142 @@ func (m *Manager) SetTaskWorkspaceView(ctx context.Context, taskID string, reque
 		m.mu.Unlock()
 		return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
 	}
+	if _, knownBaseline := m.taskWorkspaceBaselineViews[taskID]; knownBaseline && !hasBaseline {
+		m.mu.Unlock()
+		return contract.SetTaskWorkspaceViewResponse{}, ErrRuntimeStateUnavailable
+	}
+	if hasBaseline {
+		if existing, exists := m.taskWorkspaceBaselineViews[taskID]; exists &&
+			(existing.viewID != baselineIdentity.BaselineViewID || existing.snapshotSHA != baselineIdentity.BaselineSnapshotSHA256 ||
+				existing.sourceSnapshotSHA != baselineIdentity.SourceSnapshotSHA256 || existing.pairingReceiptSHA != baselineIdentity.PairingReceiptSHA256) {
+			m.mu.Unlock()
+			return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
+		}
+	}
 	m.taskWorkspaceViews[taskID] = taskWorkspaceView{
 		workspaceID: request.WorkspaceID, bindingVersion: request.BindingVersion,
 		inputRevision: request.InputRevision, checkpointRevision: request.WorkspaceCheckpointRevision,
 		manifestSHA256: request.ManifestSHA256, viewID: viewID,
 	}
+	if hasBaseline {
+		m.taskWorkspaceBaselineViews[taskID] = taskWorkspaceBaselineView{
+			workspaceID: baselineIdentity.WorkspaceID, bindingVersion: baselineIdentity.BindingVersion,
+			inputRevision: baselineIdentity.InputRevision, checkpointRevision: baselineIdentity.WorkspaceCheckpointRevision,
+			inputManifestSHA: baselineIdentity.InputManifestSHA256, sourceViewID: baselineIdentity.SourceViewID,
+			sourceSnapshotSHA: baselineIdentity.SourceSnapshotSHA256, pairingReceiptSHA: baselineIdentity.PairingReceiptSHA256,
+			viewID: baselineIdentity.BaselineViewID, snapshotSHA: baselineIdentity.BaselineSnapshotSHA256,
+		}
+	}
 	delete(m.taskWorkspacePublishing, taskID)
 	m.mu.Unlock()
 	return taskWorkspaceViewResponse(m.protocol, request, viewID), nil
+}
+
+func validRestoredTaskWorkspaceBaseline(identity contract.TaskWorkspaceBaselineViewIdentity, request contract.SetTaskWorkspaceViewRequest, sourceViewID string) bool {
+	return identity.TaskID == request.TaskID && identity.WorkspaceID == request.WorkspaceID &&
+		identity.BindingVersion == request.BindingVersion && identity.InputRevision == request.InputRevision &&
+		identity.WorkspaceCheckpointRevision <= request.WorkspaceCheckpointRevision &&
+		identity.InputManifestSHA256 == request.ManifestSHA256 && identity.SourceViewID == sourceViewID &&
+		validLowerSHA256(identity.SourceSnapshotSHA256) && validLowerSHA256(identity.PairingReceiptSHA256) &&
+		validTaskWorkspaceViewID(identity.BaselineViewID) && identity.BaselineViewID != sourceViewID &&
+		validLowerSHA256(identity.BaselineSnapshotSHA256) && identity.ReadOnly
+}
+
+// PinTaskWorkspaceBaselineView freezes the current candidate view into a
+// separate durable Runtime view. The workspace binding lock prevents source
+// view replacement while the filesystem store verifies and copies it.
+func (m *Manager) PinTaskWorkspaceBaselineView(ctx context.Context, taskID string, request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := m.checkProtocol(request.ProtocolVersion); err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	if !contract.ValidPinTaskWorkspaceBaselineViewRequest(request, taskID) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrInvalidRequest
+	}
+	if m.taskWorkspaceViewStore == nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrCapabilityUnavailable
+	}
+	m.workspaceBindingMu.Lock()
+	defer m.workspaceBindingMu.Unlock()
+
+	m.mu.Lock()
+	if err := m.readyLocked(); err != nil {
+		m.mu.Unlock()
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	binding, bindingOK := m.workspaceBindings[request.WorkspaceID]
+	view, viewOK := m.taskWorkspaceViews[taskID]
+	previousBaseline, hasBaseline := m.taskWorkspaceBaselineViews[taskID]
+	if !m.matchesCurrentFenceLocked(request.HostFence) || m.state.Mode != contract.ModeAI || m.workspaceBindingsUpdating ||
+		!bindingOK || binding.BindingVersion != request.BindingVersion || binding.Directory != request.WorkspaceID ||
+		!viewOK || view.workspaceID != request.WorkspaceID || view.bindingVersion != request.BindingVersion ||
+		view.inputRevision != request.InputRevision || view.manifestSHA256 != request.InputManifestSHA256 ||
+		view.viewID != request.SourceViewID || view.checkpointRevision < request.WorkspaceCheckpointRevision ||
+		m.taskWorkspaceAdvancing[taskID] || m.taskWorkspaceBaselinePinning[taskID] ||
+		m.taskWorkspacePublishing[taskID].viewID != "" || m.taskWorkspaceDeleting[taskID] != "" ||
+		m.taskWorkspaceDeleted[taskID] != "" || m.hasPendingTaskOperationLocked(taskID) {
+		m.mu.Unlock()
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrFenceRejected
+	}
+	if hasBaseline && !sameTaskWorkspaceBaselineRequest(previousBaseline, request) {
+		m.mu.Unlock()
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrFenceRejected
+	}
+	if hasBaseline && view.checkpointRevision < previousBaseline.checkpointRevision {
+		m.mu.Unlock()
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrFenceRejected
+	}
+	m.taskWorkspaceBaselinePinning[taskID] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.taskWorkspaceBaselinePinning, taskID)
+		m.mu.Unlock()
+	}()
+
+	response, err := m.taskWorkspaceViewStore.PinTaskWorkspaceBaselineView(ctx, request)
+	if err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrRuntimeStateUnavailable
+	}
+	if !contract.ValidPinTaskWorkspaceBaselineViewResponse(response, request) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrRuntimeStateUnavailable
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	binding, bindingOK = m.workspaceBindings[request.WorkspaceID]
+	view, viewOK = m.taskWorkspaceViews[taskID]
+	if !m.matchesCurrentFenceLocked(request.HostFence) || m.state.Mode != contract.ModeAI || !bindingOK ||
+		binding.BindingVersion != request.BindingVersion || binding.Directory != request.WorkspaceID || !viewOK ||
+		view.workspaceID != request.WorkspaceID || view.bindingVersion != request.BindingVersion ||
+		view.inputRevision != request.InputRevision || view.manifestSHA256 != request.InputManifestSHA256 ||
+		view.viewID != request.SourceViewID || view.checkpointRevision < request.WorkspaceCheckpointRevision {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrFenceRejected
+	}
+	if existing, exists := m.taskWorkspaceBaselineViews[taskID]; exists {
+		if !sameTaskWorkspaceBaselineRequest(existing, request) || existing.viewID != response.BaselineViewID ||
+			existing.snapshotSHA != response.BaselineSnapshotSHA256 {
+			return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrFenceRejected
+		}
+	} else {
+		m.taskWorkspaceBaselineViews[taskID] = taskWorkspaceBaselineView{
+			workspaceID: request.WorkspaceID, bindingVersion: request.BindingVersion, inputRevision: request.InputRevision,
+			checkpointRevision: request.WorkspaceCheckpointRevision, inputManifestSHA: request.InputManifestSHA256,
+			sourceViewID: request.SourceViewID, sourceSnapshotSHA: request.SourceSnapshotSHA256,
+			pairingReceiptSHA: request.PairingReceiptSHA256, viewID: response.BaselineViewID,
+			snapshotSHA: response.BaselineSnapshotSHA256,
+		}
+	}
+	return response, nil
+}
+
+func sameTaskWorkspaceBaselineRequest(baseline taskWorkspaceBaselineView, request contract.PinTaskWorkspaceBaselineViewRequest) bool {
+	return baseline.workspaceID == request.WorkspaceID && baseline.bindingVersion == request.BindingVersion &&
+		baseline.inputRevision == request.InputRevision && baseline.checkpointRevision == request.WorkspaceCheckpointRevision &&
+		baseline.inputManifestSHA == request.InputManifestSHA256 && baseline.sourceViewID == request.SourceViewID &&
+		baseline.sourceSnapshotSHA == request.SourceSnapshotSHA256 && baseline.pairingReceiptSHA == request.PairingReceiptSHA256
 }
 
 func (m *Manager) DeleteTaskWorkspaceView(ctx context.Context, taskID string, request contract.DeleteTaskWorkspaceViewRequest) (contract.DeleteTaskWorkspaceViewResponse, error) {
@@ -808,7 +968,7 @@ func (m *Manager) DeleteTaskWorkspaceView(ctx context.Context, taskID string, re
 		m.mu.Unlock()
 		return contract.DeleteTaskWorkspaceViewResponse{}, ErrFenceRejected
 	}
-	if m.taskWorkspaceAdvancing[taskID] || m.taskWorkspacePublishing[taskID].viewID != "" || m.hasPendingTaskOperationLocked(taskID) {
+	if m.taskWorkspaceAdvancing[taskID] || m.taskWorkspaceBaselinePinning[taskID] || m.taskWorkspacePublishing[taskID].viewID != "" || m.hasPendingTaskOperationLocked(taskID) {
 		m.mu.Unlock()
 		return contract.DeleteTaskWorkspaceViewResponse{}, ErrOperationsPending
 	}
@@ -845,6 +1005,7 @@ func (m *Manager) DeleteTaskWorkspaceView(ctx context.Context, taskID string, re
 
 	m.mu.Lock()
 	delete(m.taskWorkspaceViews, taskID)
+	delete(m.taskWorkspaceBaselineViews, taskID)
 	m.outputCaptures.deleteTask(taskID)
 	delete(m.taskWorkspacePublishing, taskID)
 	delete(m.taskWorkspaceDeleting, taskID)
@@ -1099,6 +1260,9 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 	if err := m.checkProtocol(request.ProtocolVersion); err != nil {
 		return contract.Operation{}, err
 	}
+	if request.WorkspaceViewRole != "" || request.WorkspaceViewSnapshotSHA256 != "" {
+		return contract.Operation{}, ErrInvalidRequest
+	}
 	arguments, requestHash, err := normalizedRequest(request)
 	if err != nil {
 		return contract.Operation{}, ErrInvalidRequest
@@ -1110,7 +1274,7 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 		m.mu.Unlock()
 		return contract.Operation{}, err
 	}
-	if m.taskWorkspaceAdvancing[request.TaskID] || m.taskWorkspacePublishing[request.TaskID].viewID != "" ||
+	if m.taskWorkspaceAdvancing[request.TaskID] || m.taskWorkspaceBaselinePinning[request.TaskID] || m.taskWorkspacePublishing[request.TaskID].viewID != "" ||
 		m.taskWorkspaceDeleting[request.TaskID] != "" || m.taskWorkspaceDeleted[request.TaskID] != "" {
 		m.mu.Unlock()
 		return contract.Operation{}, ErrFenceRejected
@@ -1146,7 +1310,24 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 		if !validIdentifier(request.WorkspaceID, 'w') || request.BindingVersion < 1 || !validTaskWorkspaceViewID(request.WorkspaceViewID) ||
 			request.WorkspaceCheckpointRevision < 0 || !ok || binding.BindingVersion != request.BindingVersion || !viewOK ||
 			view.workspaceID != request.WorkspaceID || view.bindingVersion != request.BindingVersion ||
-			view.checkpointRevision != request.WorkspaceCheckpointRevision || view.viewID != request.WorkspaceViewID {
+			request.WorkspaceCheckpointRevision > view.checkpointRevision {
+			m.mu.Unlock()
+			return contract.Operation{}, ErrFenceRejected
+		}
+		if baseline, baselineOK := m.taskWorkspaceBaselineViews[request.TaskID]; baselineOK && request.WorkspaceViewID == baseline.viewID {
+			runner, trustedBaselineRunner := m.handlers[handlerKey(request.Capability, request.Action)].(readOnlyTaskWorkspaceBaselineRunner)
+			if request.Capability != "shell.exec" || request.Action != "run" ||
+				!trustedBaselineRunner || !runner.SupportsReadOnlyTaskWorkspaceBaseline() ||
+				baseline.workspaceID != request.WorkspaceID || baseline.bindingVersion != request.BindingVersion ||
+				baseline.inputRevision != view.inputRevision || baseline.inputManifestSHA != view.manifestSHA256 ||
+				baseline.sourceViewID != view.viewID || baseline.checkpointRevision != request.WorkspaceCheckpointRevision ||
+				!validLowerSHA256(baseline.snapshotSHA) {
+				m.mu.Unlock()
+				return contract.Operation{}, ErrFenceRejected
+			}
+			request.WorkspaceViewRole = contract.WorkspaceViewRoleBaseline
+			request.WorkspaceViewSnapshotSHA256 = baseline.snapshotSHA
+		} else if view.checkpointRevision != request.WorkspaceCheckpointRevision || view.viewID != request.WorkspaceViewID {
 			m.mu.Unlock()
 			return contract.Operation{}, ErrFenceRejected
 		}

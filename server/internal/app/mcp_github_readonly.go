@@ -280,6 +280,8 @@ type githubIssueBaselineSourceRead struct {
 	Evidence githubIssueBaselineReadEvidence `json:"evidence"`
 }
 
+type githubIssueBaselineRuntimeView = TaskGitHubIssueBaselineWorkspaceView
+
 type githubIssueBaselineReceipt struct {
 	Version                  string                           `json:"version"`
 	ReceiptSHA256            string                           `json:"receipt_sha256"`
@@ -305,19 +307,20 @@ type githubIssueBaselineReceipt struct {
 		Reads          []githubIssueBaselineSourceRead `json:"reads"`
 	} `json:"source"`
 	WorkspaceCopy struct {
-		Kind                   string `json:"kind"`
-		WorkspaceID            string `json:"workspace_id"`
-		WorkspaceOwnerID       string `json:"workspace_owner_id"`
-		ProjectResourceVersion int64  `json:"project_resource_version"`
-		BindingVersion         int64  `json:"binding_version"`
-		InputRevision          int64  `json:"input_revision"`
-		CheckpointRevision     int64  `json:"checkpoint_revision"`
-		InputContextSHA256     string `json:"input_context_sha256"`
-		CopyRevision           int64  `json:"copy_revision"`
-		CopyManifestSHA256     string `json:"copy_manifest_sha256,omitempty"`
-		ComparisonState        string `json:"comparison_state"`
-		ComparisonReason       string `json:"comparison_reason,omitempty"`
-		MatchesSourceContent   bool   `json:"matches_source_content"`
+		Kind                   string                          `json:"kind"`
+		WorkspaceID            string                          `json:"workspace_id"`
+		WorkspaceOwnerID       string                          `json:"workspace_owner_id"`
+		ProjectResourceVersion int64                           `json:"project_resource_version"`
+		BindingVersion         int64                           `json:"binding_version"`
+		InputRevision          int64                           `json:"input_revision"`
+		CheckpointRevision     int64                           `json:"checkpoint_revision"`
+		InputContextSHA256     string                          `json:"input_context_sha256"`
+		CopyRevision           int64                           `json:"copy_revision"`
+		CopyManifestSHA256     string                          `json:"copy_manifest_sha256,omitempty"`
+		ComparisonState        string                          `json:"comparison_state"`
+		ComparisonReason       string                          `json:"comparison_reason,omitempty"`
+		MatchesSourceContent   bool                            `json:"matches_source_content"`
+		BaselineView           *githubIssueBaselineRuntimeView `json:"baseline_view,omitempty"`
 	} `json:"workspace_copy"`
 }
 
@@ -404,6 +407,28 @@ func (b *CloudDSHToolBroker) resolveSelectedGitHubIssueBaseline(ctx context.Cont
 			}
 			return AgentToolResult{Status: AgentToolFailed, Output: "无法从同一 Task、同一仓库的已批准读取回执中建立 Issue 基线。"}, nil
 		}
+		if build.Receipt.WorkspaceCopy.MatchesSourceContent && b.runtime != nil {
+			pairingReceiptSHA256, digestErr := githubIssueBaselineReceiptSHA256(build.Receipt)
+			if digestErr == nil && validSyncDigest(pairingReceiptSHA256) {
+				pinned, pinErr := b.runtime.PinTaskWorkspaceBaselineView(ctx, current,
+					build.Receipt.WorkspaceCopy.CopyManifestSHA256, pairingReceiptSHA256)
+				if pinErr == nil {
+					build.Receipt.WorkspaceCopy.BaselineView = &githubIssueBaselineRuntimeView{
+						PairingReceiptSHA256: pairingReceiptSHA256, SourceViewID: pinned.SourceViewID,
+						SourceSnapshotSHA256: pinned.SourceSnapshotSHA256, ViewID: pinned.BaselineViewID,
+						SnapshotSHA256: pinned.BaselineSnapshotSHA256, ReadOnly: pinned.ReadOnly,
+					}
+				} else if ctx.Err() != nil {
+					return AgentToolResult{}, ctx.Err()
+				}
+			}
+		}
+		build.Receipt.ReceiptSHA256 = ""
+		finalReceiptSHA256, digestErr := githubIssueBaselineReceiptSHA256(build.Receipt)
+		if digestErr != nil {
+			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线回执摘要无法确认。"}, nil
+		}
+		build.Receipt.ReceiptSHA256 = finalReceiptSHA256
 		encoded, err := json.Marshal(build.Receipt)
 		if err != nil || len(encoded) > maxAgentToolOutputBytes {
 			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线回执超过当前任务的输出上限。"}, nil
@@ -436,7 +461,9 @@ func (b *CloudDSHToolBroker) resolveSelectedGitHubIssueBaseline(ctx context.Cont
 			InputRevision:                   build.Receipt.WorkspaceCopy.InputRevision, CheckpointRevision: build.Receipt.WorkspaceCopy.CheckpointRevision,
 			WorkspaceInputSHA256: inputSHA, WorkspaceCopySHA256: workspaceCopySHA, WorkspaceCopyRevision: copyRevision,
 			WorkspaceCopyObserved: build.Receipt.WorkspaceCopy.ComparisonState == "observed",
-			MatchesSourceContent:  build.Receipt.WorkspaceCopy.MatchesSourceContent, Receipt: encoded, ReceiptSHA256: receiptSHA,
+			MatchesSourceContent:  build.Receipt.WorkspaceCopy.MatchesSourceContent,
+			BaselineView:          build.Receipt.WorkspaceCopy.BaselineView,
+			Receipt:               encoded, ReceiptSHA256: receiptSHA,
 			Operations: build.Operations,
 		}
 		stored, _, err := baselineStore.RecordTaskGitHubIssueBaseline(ctx, evidence)

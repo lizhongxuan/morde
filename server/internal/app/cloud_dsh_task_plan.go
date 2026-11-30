@@ -26,7 +26,8 @@ type cloudDSHTaskPlanInput struct {
 	RequirementManifest *task.PlanVerificationRequirementManifest `json:"requirement_manifest,omitempty"`
 	RequirementRebase   *cloudDSHTaskPlanRequirementRebaseInput   `json:"requirement_rebase,omitempty"`
 	// FixPlan is optional: when present it marks the task as a bug fix.
-	FixPlan *task.FixPlan `json:"fix_plan,omitempty"`
+	FixPlan       *task.FixPlan           `json:"fix_plan,omitempty"`
+	ProductChange *task.ProductChangePlan `json:"product_change,omitempty"`
 }
 
 type cloudDSHTaskPlanRequirementRebaseInput struct {
@@ -72,19 +73,19 @@ type CloudDSHTaskPlanRequirementSourceResolver interface {
 
 func cloudDSHTaskPlanDefinition() AgentToolDefinition {
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskPlanToolName,
-		Description: strings.TrimSpace(`For complex tasks provide goal, scope, method and acceptance criteria. Don't ask permission or broaden scope. Keep costs unknown unless verified; revise the plan when approach changes.
+		Description: strings.TrimSpace(`For complex work give goal/scope/method/criteria. Don't ask permission or expand scope. Costs stay unknown unless verified; revise on approach change.
 
-For fix plans classify every step's verification_applicability. Map explicit user/project checks to source-backed required checks and requirement_manifest obligations; use risk_selected for risk checks. Use bounded commands and Workspace-relative coverage; run required checks before completing their step. If a check fails or cannot run, leave it unmet and report it; use full_suite only when requested or justified by risk, otherwise targeted. The server resolves source refs and digests. A plan is a candidate; do not claim completeness or verification.
+Fix plans label step verification_applicability and source-link explicit user/project checks through requirement_manifest; use risk_selected for risk checks. Bound commands and use Workspace-relative coverage. run required checks before completing their step. If a check fails or cannot run, keep it unmet. use full_suite only when requested or justified by risk; else targeted. Server resolves refs/digests. Plans are candidates; do not claim completeness or verification.
 
-For user_message use locator=current_task_input, locator=current_task_turn_input or locator=history_search_result with the exact history_result_token from authorized morde_current_conversation_history_search results. Search uses the fixed through_sequence and may omit later messages. Never infer or invent IDs or hashes.
+For user_message cite locator=current_task_input/current_task_turn_input or locator=history_search_result plus the exact history_result_token from authorized morde_current_conversation_history_search. Search has fixed through_sequence and may omit later messages. Never infer or invent IDs or hashes.
 
-For project_file cite path/revision from an authorized immutable Workspace read; the server verifies bytes and hash. This metadata grants no access. Legacy plans keep unknown applicability.
+For project_file cite path/revision from authorized immutable reads; server verifies bytes/hash. This grants no access. Legacy applicability stays unknown.
 
-For task_attachment use locator=current_task_attachment_read and attachment_id from a successful morde_read_task_attachment call in this Task revision. The server binds the read receipt and digest; never supply a hash, call ID or parent ID.
+For task_attachment cite attachment_id from a successful same-revision morde_read_task_attachment using locator=current_task_attachment_read; server binds receipt/digest. Never supply hash, call ID or parent ID.
 
-When rebasing a candidate, include requirement_rebase v1 and account for each prior ID once. Preserve or reverify unchanged items, redo changed items and remove only explicitly withdrawn items. Map active entries to manifest refs. Old evidence does not satisfy the new revision.
+Revisions include requirement_rebase v1: each prior ID once; preserve/reverify unchanged, redo changed, remove only withdrawn, map active items to manifest refs. Old evidence never satisfies a new revision.
 
-Optional fix_plan lists up to 8 changed files, risks and alternatives; root_cause has summary, repro output and up to 8 Workspace-relative locations. Fix only in authorized scope. H07 checks a failing baseline without assuming universal failure.`),
+Optional fix_plan: up to 8 files/risks/alternatives; root_cause: summary, repro output and up to 8 Workspace paths. Product UI include product_change: entry point; loading/error/original-empty/filtered-no-match with observed/inferred/not_checked evidence; reversible assumption/reversal; delivery-changing decision/impact. design_review_only is model-authored, not a user quote; true allows reads, design analysis and typed read-only checks only. Fix in authorized scope. H07 checks a failing baseline; don't assume universal failure.`),
 		Parameters: cloudDSHTaskPlanParameters()}, RequiredScope: identity.ScopeTaskRead}
 }
 
@@ -142,6 +143,27 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 				}, "required": []string{"prior_requirement_id", "action", "current_requirement_refs"}, "additionalProperties": false,
 			}},
 		}, "required": []string{"version", "prior_task_revision", "prior_plan_revision", "prior_manifest_sha256", "dispositions"}, "additionalProperties": false,
+	}
+	properties["product_change"] = map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"entry_point":          map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeEntryPointBytes},
+			"entry_point_evidence": map[string]any{"type": "string", "enum": []string{string(task.ProductChangeEvidenceObserved), string(task.ProductChangeEvidenceInferred), string(task.ProductChangeEvidenceNotChecked)}},
+			"state_observations": map[string]any{"type": "array", "minItems": task.ProductChangeStateCount, "maxItems": task.ProductChangeStateCount, "items": map[string]any{
+				"type": "object", "properties": map[string]any{
+					"state":    map[string]any{"type": "string", "enum": []string{string(task.ProductChangeStateLoading), string(task.ProductChangeStateError), string(task.ProductChangeStateOriginalEmpty), string(task.ProductChangeStateFilteredNoMatch)}},
+					"summary":  map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeTextBytes},
+					"evidence": map[string]any{"type": "string", "enum": []string{string(task.ProductChangeEvidenceObserved), string(task.ProductChangeEvidenceInferred), string(task.ProductChangeEvidenceNotChecked)}},
+				}, "required": []string{"state", "summary", "evidence"}, "additionalProperties": false,
+			}},
+			"reversible_assumption": map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeTextBytes},
+			"reversal_plan":         map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeTextBytes},
+			"material_decision":     map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeTextBytes},
+			"delivery_impact":       map[string]any{"type": "string", "minLength": 1, "maxLength": task.MaxProductChangeTextBytes},
+			"design_review_only":    map[string]any{"type": "boolean"},
+		},
+		"required":             []string{"entry_point", "entry_point_evidence", "state_observations", "reversible_assumption", "reversal_plan", "material_decision", "delivery_impact", "design_review_only"},
+		"additionalProperties": false,
 	}
 	encoded, err := json.Marshal(schema)
 	if err != nil {
@@ -292,9 +314,18 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 	if result, handled, err := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput, ""); handled {
 		return result, err
 	}
+	if details.Plan != nil && details.Plan.TaskRevision == *current.CurrentRevision &&
+		details.Plan.ProductChange != nil && details.Plan.ProductChange.DesignReviewOnly != nil &&
+		*details.Plan.ProductChange.DesignReviewOnly && (input.ProductChange == nil || input.ProductChange.DesignReviewOnly == nil || !*input.ProductChange.DesignReviewOnly) {
+		if result, handled, gateErr := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput,
+			"Keep design_review_only enabled for this Task revision and carry the current product_change summary into the next plan revision."); handled {
+			return result, gateErr
+		}
+		return AgentToolResult{}, domain.InvalidArgument("task_plan.product_change", "design_review_only cannot be disabled in a new plan revision for the same Task revision")
+	}
 	plan := task.Plan{TaskRevision: *current.CurrentRevision, Goal: input.Goal, Scope: input.Scope,
 		VerificationMethod: input.VerificationMethod, CostEstimateState: "unknown", Steps: input.Steps,
-		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan}
+		RequirementManifest: input.RequirementManifest, FixPlan: input.FixPlan, ProductChange: input.ProductChange}
 	if plan.RequirementManifest == nil && !cloudDSHTaskPlanHasLegacyRequirementSource(plan) {
 		plan.RequirementManifest = &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{}}
 	}
@@ -348,7 +379,8 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 		if replay.TaskRevision != plan.TaskRevision || replay.Validate() != nil ||
 			replay.Goal != input.Goal || replay.Scope != input.Scope || replay.VerificationMethod != input.VerificationMethod ||
 			!reflect.DeepEqual(replay.Steps, plan.Steps) || !reflect.DeepEqual(replay.RequirementManifest, plan.RequirementManifest) ||
-			!reflect.DeepEqual(replay.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(replay.FixPlan, input.FixPlan) {
+			!reflect.DeepEqual(replay.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(replay.FixPlan, input.FixPlan) ||
+			!reflect.DeepEqual(replay.ProductChange, plan.ProductChange) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "checkpointed task plan does not match its original call")
 		}
 		plan = replay
@@ -396,7 +428,8 @@ func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.T
 		if err == nil && (stored.Validate() != nil || stored.TaskRevision != plan.TaskRevision || stored.Goal != input.Goal ||
 			stored.Scope != input.Scope || stored.VerificationMethod != input.VerificationMethod || !reflect.DeepEqual(stored.Steps, plan.Steps) ||
 			!reflect.DeepEqual(stored.RequirementManifest, plan.RequirementManifest) ||
-			!reflect.DeepEqual(stored.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(stored.FixPlan, input.FixPlan)) {
+			!reflect.DeepEqual(stored.RequirementRebase, plan.RequirementRebase) || !reflect.DeepEqual(stored.FixPlan, input.FixPlan) ||
+			!reflect.DeepEqual(stored.ProductChange, plan.ProductChange)) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "stored task plan replay receipt is invalid")
 		}
 		if err == nil {

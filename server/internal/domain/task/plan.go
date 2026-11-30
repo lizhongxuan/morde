@@ -51,6 +51,97 @@ type Plan struct {
 	// FixPlan is optional: when present it marks the task as a bug fix and
 	// carries the structured fix proposal. Plans stored before E03 omit it.
 	FixPlan *FixPlan `json:"fix_plan,omitempty"`
+	// ProductChange is an optional, bounded design summary for product-facing
+	// changes. DesignReviewOnly is model-authored plan mode; it does not claim
+	// that the user used those exact words.
+	ProductChange *ProductChangePlan `json:"product_change,omitempty"`
+}
+
+type ProductChangeEvidence string
+
+const (
+	ProductChangeEvidenceObserved   ProductChangeEvidence = "observed"
+	ProductChangeEvidenceInferred   ProductChangeEvidence = "inferred"
+	ProductChangeEvidenceNotChecked ProductChangeEvidence = "not_checked"
+)
+
+type ProductChangeState string
+
+const (
+	ProductChangeStateLoading         ProductChangeState = "loading"
+	ProductChangeStateError           ProductChangeState = "error"
+	ProductChangeStateOriginalEmpty   ProductChangeState = "original_empty"
+	ProductChangeStateFilteredNoMatch ProductChangeState = "filtered_no_match"
+)
+
+// ProductChangeStateObservation describes one required UI state and labels
+// whether the behavior was directly observed, inferred, or not checked.
+type ProductChangeStateObservation struct {
+	State    ProductChangeState    `json:"state"`
+	Summary  string                `json:"summary"`
+	Evidence ProductChangeEvidence `json:"evidence"`
+}
+
+// ProductChangePlan keeps the user-facing change surface, assumptions and
+// delivery-changing choice reviewable without claiming that model-authored
+// content came verbatim from the user's request.
+type ProductChangePlan struct {
+	EntryPoint           string                          `json:"entry_point"`
+	EntryPointEvidence   ProductChangeEvidence           `json:"entry_point_evidence"`
+	StateObservations    []ProductChangeStateObservation `json:"state_observations"`
+	ReversibleAssumption string                          `json:"reversible_assumption"`
+	ReversalPlan         string                          `json:"reversal_plan"`
+	MaterialDecision     string                          `json:"material_decision"`
+	DeliveryImpact       string                          `json:"delivery_impact"`
+	DesignReviewOnly     *bool                           `json:"design_review_only"`
+}
+
+const (
+	MaxProductChangeEntryPointBytes = 256
+	MaxProductChangeTextBytes       = 512
+	ProductChangeStateCount         = 4
+)
+
+func (p ProductChangePlan) Validate() error {
+	if !planText(p.EntryPoint, 1, MaxProductChangeEntryPointBytes) || !validProductChangeEvidence(p.EntryPointEvidence) ||
+		len(p.StateObservations) != ProductChangeStateCount || !planText(p.ReversibleAssumption, 1, MaxProductChangeTextBytes) ||
+		!planText(p.ReversalPlan, 1, MaxProductChangeTextBytes) || !planText(p.MaterialDecision, 1, MaxProductChangeTextBytes) ||
+		!planText(p.DeliveryImpact, 1, MaxProductChangeTextBytes) || p.DesignReviewOnly == nil {
+		return errors.New("product change plan fields are invalid")
+	}
+	seen := make(map[ProductChangeState]struct{}, ProductChangeStateCount)
+	for _, observation := range p.StateObservations {
+		if !validProductChangeState(observation.State) || !planText(observation.Summary, 1, MaxProductChangeTextBytes) ||
+			!validProductChangeEvidence(observation.Evidence) {
+			return errors.New("product change state observation is invalid")
+		}
+		if _, exists := seen[observation.State]; exists {
+			return errors.New("product change state observation is duplicated")
+		}
+		seen[observation.State] = struct{}{}
+	}
+	if len(seen) != ProductChangeStateCount {
+		return errors.New("product change state observations are incomplete")
+	}
+	return nil
+}
+
+func validProductChangeEvidence(value ProductChangeEvidence) bool {
+	switch value {
+	case ProductChangeEvidenceObserved, ProductChangeEvidenceInferred, ProductChangeEvidenceNotChecked:
+		return true
+	default:
+		return false
+	}
+}
+
+func validProductChangeState(value ProductChangeState) bool {
+	switch value {
+	case ProductChangeStateLoading, ProductChangeStateError, ProductChangeStateOriginalEmpty, ProductChangeStateFilteredNoMatch:
+		return true
+	default:
+		return false
+	}
 }
 
 type PlanStep struct {
@@ -225,6 +316,11 @@ func (p Plan) Validate() error {
 	// present it must satisfy its own boundaries.
 	if p.FixPlan != nil {
 		if err := p.FixPlan.Validate(); err != nil {
+			return err
+		}
+	}
+	if p.ProductChange != nil {
+		if err := p.ProductChange.Validate(); err != nil {
 			return err
 		}
 	}

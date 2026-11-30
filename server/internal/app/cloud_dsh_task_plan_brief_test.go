@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,23 @@ func briefPlanCall(current task.Task, callID, arguments string) ModelToolCall {
 			LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version, AgentInstanceID: current.AgentInstanceID,
 			AgentGeneration: current.AgentGeneration, AgentSessionID: current.AgentSessionID,
 			AuthorizationVersion: current.Authorization.Version}}
+}
+
+func appProductChangePlanForTest(designReviewOnly bool) *task.ProductChangePlan {
+	return &task.ProductChangePlan{
+		EntryPoint: "Projects > Data table", EntryPointEvidence: task.ProductChangeEvidenceNotChecked,
+		StateObservations: []task.ProductChangeStateObservation{
+			{State: task.ProductChangeStateLoading, Summary: "Loading behavior has not been inspected.", Evidence: task.ProductChangeEvidenceNotChecked},
+			{State: task.ProductChangeStateError, Summary: "Error behavior has not been inspected.", Evidence: task.ProductChangeEvidenceNotChecked},
+			{State: task.ProductChangeStateOriginalEmpty, Summary: "The original empty state has not been inspected.", Evidence: task.ProductChangeEvidenceNotChecked},
+			{State: task.ProductChangeStateFilteredNoMatch, Summary: "Filtered no-match behavior has not been inspected.", Evidence: task.ProductChangeEvidenceNotChecked},
+		},
+		ReversibleAssumption: "The proposed copy can be reverted without changing stored records.",
+		ReversalPlan:         "Restore the prior copy if the new wording confuses users.",
+		MaterialDecision:     "Keep the original empty state separate from filtered no-results.",
+		DeliveryImpact:       "Add a separate filtered no-results state and test.",
+		DesignReviewOnly:     &designReviewOnly,
+	}
 }
 
 func (s *cloudDSHBrokerTaskStore) GetCloudDSHTaskPlanReceipt(_ context.Context, _, _, sessionID, callID string) (task.Plan, error) {
@@ -101,6 +119,76 @@ func TestTaskPlanSubmissionRequiresCompleteBrief(t *testing.T) {
 	var resubmitted task.Plan
 	if err := json.Unmarshal([]byte(result.Output), &resubmitted); err != nil || resubmitted.Revision != 2 {
 		t.Fatalf("revised plan output = %s, err=%v; want revision 2", result.Output, err)
+	}
+}
+
+func TestTaskPlanProductChangePersistsAndRecoveryUsesExactMode(t *testing.T) {
+	store, broker, current := newBriefPlanBroker(t)
+	input := cloudDSHTaskPlanInput{
+		Goal: "Review the table empty states", Scope: "Data table entry and empty-state design",
+		VerificationMethod: "Review the rendered states and run focused UI tests",
+		Steps: []task.PlanStep{{ID: "review", Title: "Review the four states", Status: task.PlanStepPending,
+			CompletionCriteria: []string{"state summaries and decision are recorded"}}},
+		ProductChange: appProductChangePlanForTest(true),
+	}
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := briefPlanCall(current, "plan-product-change-mode", string(encoded))
+	result, err := broker.Execute(context.Background(), current, call)
+	if err != nil || result.Status != AgentToolSucceeded {
+		t.Fatalf("product-change plan submission = %#v, %v", result, err)
+	}
+	var persisted task.Plan
+	if err := json.Unmarshal([]byte(result.Output), &persisted); err != nil || persisted.ProductChange == nil ||
+		persisted.ProductChange.DesignReviewOnly == nil || !*persisted.ProductChange.DesignReviewOnly || persisted.Validate() != nil {
+		t.Fatalf("product-change output did not retain its plan mode: %+v err=%v", persisted.ProductChange, err)
+	}
+	if len(store.committedTaskProgress) != 1 || store.committedTaskProgress[0].CloudDSHTaskPlan == nil ||
+		store.committedTaskProgress[0].CloudDSHTaskPlan.Plan.ProductChange == nil ||
+		!reflect.DeepEqual(store.committedTaskProgress[0].CloudDSHTaskPlan.Plan.ProductChange, persisted.ProductChange) {
+		t.Fatalf("product-change plan was not durably committed: %+v", store.committedTaskProgress)
+	}
+	store.details.Plan = &persisted
+	recovered, err := broker.Reconcile(context.Background(), store.details.Task, call, nil)
+	if err != nil || recovered.Status != AgentToolSucceeded || recovered.Output != result.Output {
+		t.Fatalf("plan receipt recovery = %#v, %v; original=%#v", recovered, err, result)
+	}
+
+	omittedMode := input
+	omittedMode.ProductChange = nil
+	omittedBytes, err := json.Marshal(omittedMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	omittedResult, err := broker.Execute(context.Background(), store.details.Task,
+		briefPlanCall(store.details.Task, "plan-product-change-mode-omitted", string(omittedBytes)))
+	if err != nil || omittedResult.Status != AgentToolFailed || !strings.Contains(omittedResult.Output, "explicit design_review_only") {
+		t.Fatalf("revised plan silently dropped the current mode: result=%#v err=%v", omittedResult, err)
+	}
+
+	changedMode := input
+	changedMode.ProductChange = appProductChangePlanForTest(false)
+	changedModeBytes, err := json.Marshal(changedMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedModeResult, err := broker.Execute(context.Background(), store.details.Task,
+		briefPlanCall(store.details.Task, "plan-product-change-mode-disabled", string(changedModeBytes)))
+	if err != nil || changedModeResult.Status != AgentToolFailed || !strings.Contains(changedModeResult.Output, "Task revision is design-review-only") {
+		t.Fatalf("same Task revision disabled design-review-only mode: result=%#v err=%v", changedModeResult, err)
+	}
+
+	changed := input
+	changed.ProductChange = appProductChangePlanForTest(false)
+	changedBytes, err := json.Marshal(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedCall := briefPlanCall(store.details.Task, call.CallID, string(changedBytes))
+	if _, err := broker.Reconcile(context.Background(), store.details.Task, changedCall, nil); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("recovery accepted changed design_review_only mode: %v", err)
 	}
 }
 

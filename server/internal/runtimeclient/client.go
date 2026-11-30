@@ -386,6 +386,40 @@ func (c *Client) SetTaskWorkspaceView(ctx context.Context, taskID string, reques
 	return response, nil
 }
 
+// PinTaskWorkspaceBaselineView asks the Runtime to create a separate
+// read-only view of the exact current Task source snapshot. The B01 receipt
+// digest is part of the idempotency identity; Runtime chooses the baseline
+// path and rechecks the live source view before pinning it.
+func (c *Client) PinTaskWorkspaceBaselineView(ctx context.Context, taskID string,
+	request PinTaskWorkspaceBaselineViewRequest) (PinTaskWorkspaceBaselineViewResponse, error) {
+	if !validTaskID(taskID) || validateHostFence(request.HostFence) != nil || request.TaskID != taskID ||
+		!validWorkspaceID(request.WorkspaceID) || request.BindingVersion < 1 || request.InputRevision < 0 ||
+		request.WorkspaceCheckpointRevision != request.InputRevision || !validSHA256(request.InputManifestSHA256) ||
+		!validTaskWorkspaceViewID(request.SourceViewID) || !validSHA256(request.SourceSnapshotSHA256) ||
+		!validSHA256(request.PairingReceiptSHA256) {
+		return PinTaskWorkspaceBaselineViewResponse{}, invalidRequest()
+	}
+	if request.ProtocolVersion != "" && request.ProtocolVersion != ProtocolVersion {
+		return PinTaskWorkspaceBaselineViewResponse{}, incompatibleProtocol()
+	}
+	request.ProtocolVersion = ProtocolVersion
+	var response PinTaskWorkspaceBaselineViewResponse
+	path := "/runtime/v1/tasks/" + url.PathEscape(taskID) + "/workspace-baseline-view"
+	if err := c.doJSON(ctx, http.MethodPut, path, nil, request, &response); err != nil {
+		return PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	if response.ProtocolVersion != ProtocolVersion || response.HostFence != request.HostFence || response.TaskID != taskID ||
+		response.WorkspaceID != request.WorkspaceID || response.BindingVersion != request.BindingVersion ||
+		response.InputRevision != request.InputRevision || response.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
+		response.InputManifestSHA256 != request.InputManifestSHA256 || response.SourceViewID != request.SourceViewID ||
+		response.SourceSnapshotSHA256 != request.SourceSnapshotSHA256 || response.PairingReceiptSHA256 != request.PairingReceiptSHA256 ||
+		!validTaskWorkspaceViewID(response.BaselineViewID) || response.BaselineViewID == response.SourceViewID ||
+		!validSHA256(response.BaselineSnapshotSHA256) || !response.ReadOnly {
+		return PinTaskWorkspaceBaselineViewResponse{}, invalidResponse()
+	}
+	return response, nil
+}
+
 func (c *Client) TaskWorkspaceManifestPage(ctx context.Context, taskID string, request TaskWorkspaceManifestRequest) (TaskWorkspaceManifestResponse, error) {
 	if !validTaskID(taskID) || validateTaskWorkspaceManifestRequest(taskID, request) != nil {
 		return TaskWorkspaceManifestResponse{}, invalidRequest()

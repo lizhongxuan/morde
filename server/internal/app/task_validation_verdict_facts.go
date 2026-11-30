@@ -304,27 +304,29 @@ type TaskValidationReplayCheckEvidence struct {
 	// RegressionRunnerEvidence is constructed only by Store after it checks
 	// the Runtime result against the durable operation and plan binding. It is
 	// descriptive evidence for review; model-returned copies never affect H07.
-	RegressionRunnerEvidence      *TaskValidationRegressionRunnerEvidence `json:"regression_runner_evidence,omitempty"`
-	Status                        TaskValidationReplayState               `json:"status"`
-	TaskRevision                  int64                                   `json:"task_revision,omitempty"`
-	PlanRevision                  int64                                   `json:"plan_revision,omitempty"`
-	OperationID                   string                                  `json:"operation_id,omitempty"`
-	CallID                        string                                  `json:"call_id,omitempty"`
-	RequestSHA256                 string                                  `json:"request_sha256,omitempty"`
-	CommandSHA256                 string                                  `json:"command_sha256,omitempty"`
-	CheckSHA256                   string                                  `json:"check_sha256,omitempty"`
-	CoverageSHA256                string                                  `json:"coverage_sha256,omitempty"`
-	RunSequence                   int64                                   `json:"run_sequence,omitempty"`
-	ExitCode                      int                                     `json:"exit_code,omitempty"`
-	TimedOut                      bool                                    `json:"timed_out,omitempty"`
-	WorkspaceID                   string                                  `json:"workspace_id,omitempty"`
-	WorkspaceBindingVersion       int64                                   `json:"workspace_binding_version,omitempty"`
-	WorkspaceCheckpointRevision   int64                                   `json:"workspace_checkpoint_revision,omitempty"`
-	WorkspaceViewID               string                                  `json:"workspace_view_id,omitempty"`
-	WorkspaceManifestSHA256Before string                                  `json:"workspace_manifest_sha256_before,omitempty"`
-	WorkspaceManifestSHA256After  string                                  `json:"workspace_manifest_sha256_after,omitempty"`
-	WorkspaceSnapshotSHA256Before string                                  `json:"-"`
-	WorkspaceSnapshotSHA256After  string                                  `json:"-"`
+	RegressionRunnerEvidence         *TaskValidationRegressionRunnerEvidence `json:"regression_runner_evidence,omitempty"`
+	RegressionBaselineRunnerEvidence *TaskValidationRegressionRunnerEvidence `json:"regression_baseline_runner_evidence,omitempty"`
+	RegressionPairState              TaskValidationRedGreenPairState         `json:"regression_pair_state,omitempty"`
+	Status                           TaskValidationReplayState               `json:"status"`
+	TaskRevision                     int64                                   `json:"task_revision,omitempty"`
+	PlanRevision                     int64                                   `json:"plan_revision,omitempty"`
+	OperationID                      string                                  `json:"operation_id,omitempty"`
+	CallID                           string                                  `json:"call_id,omitempty"`
+	RequestSHA256                    string                                  `json:"request_sha256,omitempty"`
+	CommandSHA256                    string                                  `json:"command_sha256,omitempty"`
+	CheckSHA256                      string                                  `json:"check_sha256,omitempty"`
+	CoverageSHA256                   string                                  `json:"coverage_sha256,omitempty"`
+	RunSequence                      int64                                   `json:"run_sequence,omitempty"`
+	ExitCode                         int                                     `json:"exit_code,omitempty"`
+	TimedOut                         bool                                    `json:"timed_out,omitempty"`
+	WorkspaceID                      string                                  `json:"workspace_id,omitempty"`
+	WorkspaceBindingVersion          int64                                   `json:"workspace_binding_version,omitempty"`
+	WorkspaceCheckpointRevision      int64                                   `json:"workspace_checkpoint_revision,omitempty"`
+	WorkspaceViewID                  string                                  `json:"workspace_view_id,omitempty"`
+	WorkspaceManifestSHA256Before    string                                  `json:"workspace_manifest_sha256_before,omitempty"`
+	WorkspaceManifestSHA256After     string                                  `json:"workspace_manifest_sha256_after,omitempty"`
+	WorkspaceSnapshotSHA256Before    string                                  `json:"-"`
+	WorkspaceSnapshotSHA256After     string                                  `json:"-"`
 	// Runtime and input identity fields are server-only ledger baselines. The
 	// reviewer model does not need these values to assess the declared checks.
 	HostID                string `json:"-"`

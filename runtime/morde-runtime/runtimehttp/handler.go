@@ -240,6 +240,16 @@ func (h *handler) dispatch(writer http.ResponseWriter, request *http.Request) er
 			return runtimecore.ErrInvalidRequest
 		}
 		switch parts[5] {
+		case "workspace-baseline-view":
+			var body contract.PinTaskWorkspaceBaselineViewRequest
+			if err := readJSON(request, &body); err != nil {
+				return err
+			}
+			response, err := h.manager.PinTaskWorkspaceBaselineView(request.Context(), parts[4], body)
+			if err != nil {
+				return err
+			}
+			return writeJSON(writer, response)
 		case "lease":
 			var body contract.SetTaskLeaseRequest
 			if err := readJSON(request, &body); err != nil {

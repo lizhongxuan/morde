@@ -32,6 +32,8 @@ type Brief struct {
 	VerificationMethod string   `json:"verification_method"`
 	// FixPlan is optional: a structured fix proposal carried with the brief.
 	FixPlan *FixPlan `json:"fix_plan,omitempty"`
+	// ProductChange is the plan's bounded UI/product design review summary.
+	ProductChange *ProductChangePlan `json:"product_change,omitempty"`
 }
 
 // FixPlan is the structured form of a fix proposal: the minimal change set,
@@ -128,6 +130,11 @@ func (b Brief) Validate() error {
 			return err
 		}
 	}
+	if b.ProductChange != nil {
+		if err := b.ProductChange.Validate(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -172,7 +179,7 @@ func BriefFromPlan(plan Plan) (Brief, error) {
 		return Brief{}, errors.New("brief is missing acceptance_criteria")
 	}
 	brief := Brief{Goal: plan.Goal, Scope: plan.Scope, AcceptanceCriteria: criteria, VerificationMethod: plan.VerificationMethod,
-		FixPlan: plan.FixPlan}
+		FixPlan: plan.FixPlan, ProductChange: plan.ProductChange}
 	if err := brief.Validate(); err != nil {
 		return Brief{}, fmt.Errorf("brief from plan is invalid: %w", err)
 	}

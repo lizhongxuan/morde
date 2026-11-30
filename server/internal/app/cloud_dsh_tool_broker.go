@@ -1611,6 +1611,99 @@ func mapTaskInputPendingResult(result AgentToolResult, err error) (AgentToolResu
 		SupersedingMessages: append([]AgentConversationMessage(nil), pending.PendingMessages...)}, nil
 }
 
+// designReviewOnlyToolAllowed is a fail-closed allowlist for the persisted
+// design-review-only plan mode. Unknown and potentially mutating tools are
+// refused; a shell call is allowed only when it exactly matches a current,
+// typed test check in the plan.
+func (b *CloudDSHToolBroker) designReviewOnlyToolAllowed(ctx context.Context, details TaskDetails, call ModelToolCall,
+	metadata cloudDSHPlanStepArguments) bool {
+	switch call.Name {
+	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName:
+		return true
+	case cloudDSHMCPCallToolName:
+		return b.designReviewOnlyMCPCallAllowed(ctx, details.Task, call.Arguments)
+	case runtimeToolShellExec:
+		check, err := cloudDSHVerificationCheckForCall(details, metadata, call)
+		return err == nil && check != nil && check.Kind == task.PlanVerificationCheckTest && validTaskPlanVerificationCommand(*check)
+	}
+	if cloudDSHPlanStepReadTool(call.Name) {
+		return true
+	}
+	if tool, _, _, ok := parseHubTaskToolName(call.Name); ok {
+		switch tool.action {
+		case hub.ActionScreenshot, hub.ActionFiles, hub.ActionFileGet, hub.ActionFileFetch:
+			return true
+		default:
+			return false
+		}
+	}
+	if mapping, ok := runtimeToolMappingByName(call.Name); ok {
+		return runtimeToolRisk(mapping.name, json.RawMessage(call.Arguments)) == runtimeToolRiskSafe
+	}
+	return false
+}
+
+// designReviewOnlyMCPCallAllowed permits only known GitHub read tools and the
+// server's read-only Issue-baseline resolver. Arbitrary connector tools have
+// no server-authored read/write classification, so they fail closed.
+func (b *CloudDSHToolBroker) designReviewOnlyMCPCallAllowed(ctx context.Context, current task.Task, raw string) bool {
+	if len(raw) == 0 || len(raw) > maxAgentToolArgsBytes || !validAgentJSONObject([]byte(raw), maxAgentToolArgsBytes) {
+		return false
+	}
+	var request selectedMCPRequest
+	if decodeStrictRuntimeResult([]byte(raw), &request) != nil || !domain.ValidMCPConnectorID(request.ConnectorID) ||
+		request.ToolName == "" || len(request.ToolName) > 128 {
+		return false
+	}
+	selections, selectionsOK := b.store.(TaskMCPSelectionStore)
+	connectors, connectorsOK := b.store.(MCPConnectorStore)
+	if !selectionsOK || !connectorsOK {
+		return false
+	}
+	grant, err := selections.GrantSelectedTaskMCPConnector(ctx, current, request.ConnectorID)
+	if err != nil || grant.TaskID != current.ID || grant.OwnerID != current.OwnerID || grant.ConnectorID != request.ConnectorID ||
+		grant.RevokedAt != nil || grant.GrantVersion < 1 {
+		return false
+	}
+	connector, err := connectors.GetMCPConnector(ctx, grant.ConnectorOwnerID, grant.ConnectorID)
+	if err != nil || connector.ID != grant.ConnectorID || connector.OwnerID != grant.ConnectorOwnerID || !connector.Enabled ||
+		connector.Revision != grant.ConnectorRevision || connector.CredentialVersion != grant.CredentialVersion {
+		return false
+	}
+	if request.ToolName == cloudDSHMCPResolveIssueBaselineToolName {
+		return connector.EndpointURL == githubMCPScopedEndpoint && connector.GitHubRepository != ""
+	}
+	if !isGitHubMCPRemoteEndpoint(connector.EndpointURL) || !isGitHubMCPReadOnlyTool(request.ToolName) ||
+		validateTaskMCPConnectorToolSchema(grant.ToolSchema, grant.ToolSchemaSHA256) != nil {
+		return false
+	}
+	_, err = definitionForPinnedMCPTool(grant.ToolSchema, grant.ConnectorID,
+		cloudDSHMCPToolName(grant.ConnectorID, request.ToolName), request.ToolName)
+	return err == nil
+}
+
+func (b *CloudDSHToolBroker) enforceDesignReviewOnlyPlan(ctx context.Context, claimed task.Task, call ModelToolCall,
+	metadata cloudDSHPlanStepArguments) error {
+	details, err := b.currentTaskDetails(ctx, claimed)
+	if err != nil {
+		return err
+	}
+	if details.Plan == nil || details.Plan.ProductChange == nil {
+		return nil
+	}
+	productChange := details.Plan.ProductChange
+	if err := productChange.Validate(); err != nil {
+		return domain.NewError(domain.CodeInvalidState, "current product-change plan is invalid")
+	}
+	if productChange.DesignReviewOnly == nil || !*productChange.DesignReviewOnly {
+		return nil
+	}
+	if !b.designReviewOnlyToolAllowed(ctx, details, call, metadata) {
+		return domain.NewError(domain.CodeForbidden, "the current design-review-only plan permits reads, design analysis, and typed test checks only")
+	}
+	return nil
+}
+
 func (b *CloudDSHToolBroker) toolActivityContext(ctx context.Context, claimed task.Task, call ModelToolCall) context.Context {
 	if ctx == nil || call.TaskFence == nil {
 		return ctx
@@ -1655,6 +1748,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "upstream clarification tools are not available through Morde tasks")
 	}
 	if call.Name == CloudDSHTaskWaitToolName {
+		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
+			return AgentToolResult{}, err
+		}
 		return b.executeTaskWait(ctx, claimed, call)
 	}
 	originalCall := call
@@ -1707,6 +1803,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == CloudDSHPlanVerificationToolName {
 		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, planStepMetadata); err != nil {
+		return AgentToolResult{}, err
 	}
 	if !cloudDSHRequirementRebaseReadOnlyTool(call.Name) {
 		details, err := b.currentTaskDetails(ctx, claimed)

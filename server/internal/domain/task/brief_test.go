@@ -19,6 +19,11 @@ func TestBriefValidate(t *testing.T) {
 	if err := withFixPlan.Validate(); err != nil {
 		t.Fatalf("valid brief with fix plan rejected: %v", err)
 	}
+	withProductChange := validBrief()
+	withProductChange.ProductChange = productChangePlanForTest(false)
+	if err := withProductChange.Validate(); err != nil {
+		t.Fatalf("valid brief with product-change summary rejected: %v", err)
+	}
 
 	long := strings.Repeat("x", 2049)
 	cases := map[string]func(*Brief){
@@ -46,6 +51,10 @@ func TestBriefValidate(t *testing.T) {
 		"fix plan alternative too long": func(value *Brief) {
 			value.FixPlan = &FixPlan{Alternatives: []string{strings.Repeat("x", 513)}}
 		},
+		"invalid product-change state": func(value *Brief) {
+			value.ProductChange = productChangePlanForTest(false)
+			value.ProductChange.StateObservations[0].State = "unknown"
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -60,7 +69,8 @@ func TestBriefValidate(t *testing.T) {
 
 func TestBriefFromPlan(t *testing.T) {
 	plan := Plan{TaskRevision: 2, Revision: 1, Goal: "Fix the login crash", Scope: "auth package only",
-		VerificationMethod: "run the failing test, then the auth suite", CostEstimateState: "unknown", Steps: []PlanStep{
+		VerificationMethod: "run the failing test, then the auth suite", CostEstimateState: "unknown",
+		ProductChange: productChangePlanForTest(true), Steps: []PlanStep{
 			{ID: "repro", Title: "Reproduce", Status: PlanStepPending,
 				CompletionCriteria: []string{"crash reproduces", "login succeeds after restart"}},
 			{ID: "fix", Title: "Fix", DependsOn: []string{"repro"}, Status: PlanStepPending,
@@ -72,7 +82,8 @@ func TestBriefFromPlan(t *testing.T) {
 	}
 	want := []string{"crash reproduces", "login succeeds after restart", "no regression in auth suite"}
 	if brief.Goal != plan.Goal || brief.Scope != plan.Scope || brief.VerificationMethod != plan.VerificationMethod ||
-		len(brief.AcceptanceCriteria) != len(want) {
+		len(brief.AcceptanceCriteria) != len(want) || brief.ProductChange == nil || brief.ProductChange.DesignReviewOnly == nil ||
+		!*brief.ProductChange.DesignReviewOnly || brief.ProductChange.MaterialDecision != plan.ProductChange.MaterialDecision {
 		t.Fatalf("derived brief = %+v, want criteria %v", brief, want)
 	}
 	for index, criterion := range want {

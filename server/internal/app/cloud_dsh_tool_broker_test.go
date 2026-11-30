@@ -418,6 +418,102 @@ func TestCloudDSHPlanStepReadAdmissionAndSettlement(t *testing.T) {
 	})
 }
 
+func TestDesignReviewOnlyPlanBlocksWritesKeepsReadsAndUsesCurrentRevision(t *testing.T) {
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	current.AgentInstanceID, current.AgentGeneration, current.AgentSessionID = "agent-design-review", 1, "session-design-review"
+	plan := task.Plan{TaskRevision: *current.CurrentRevision, Revision: 1, Goal: "Review the table states",
+		Scope: "Data table entry and empty-state design", VerificationMethod: "Inspect the states and run focused tests",
+		CostEstimateState: "unknown", ProductChange: appProductChangePlanForTest(true),
+		Steps: []task.PlanStep{{ID: "review", Title: "Review UI states", Status: task.PlanStepPending,
+			CompletionCriteria: []string{"all four states and delivery decision are recorded"}}}}
+	store.details.Task, store.details.Plan = current, &plan
+
+	write := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "design-review-write-blocked", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0, Path: "reports/design.md", Content: "A design draft",
+	})
+	bindCloudDSHStepGateTestCall(&current, &write)
+	store.details.Task = current
+	if _, err := broker.Execute(context.Background(), current, write); domain.CodeOf(err) != domain.CodeForbidden ||
+		workspaceStore.commits != 0 || workspaceStore.workspace.Revision != 0 {
+		t.Fatalf("design-review-only plan allowed a project write: err=%v commits=%d revision=%d",
+			err, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+	wait := ModelToolCall{CallID: "design-review-wait-blocked", Name: CloudDSHTaskWaitToolName, Arguments: `{}`}
+	bindCloudDSHStepGateTestCall(&current, &wait)
+	store.details.Task = current
+	if _, err := broker.Execute(context.Background(), current, wait); domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("design-review-only plan allowed a stateful wait action: %v", err)
+	}
+
+	read := ModelToolCall{CallID: "design-review-workspace-read", Name: cloudDSHWorkspaceListToolName,
+		Arguments: `{"expected_revision":0,"limit":10,"morde_plan_step_id":"review","morde_plan_revision":1}`}
+	bindCloudDSHStepGateTestCall(&current, &read)
+	store.details.Task = current
+	result, err := broker.Execute(context.Background(), current, read)
+	if err != nil || result.Status != AgentToolSucceeded || workspaceStore.commits != 0 {
+		t.Fatalf("design-review-only plan blocked a read: result=%#v err=%v commits=%d", result, err, workspaceStore.commits)
+	}
+
+	// A new plan revision is authoritative for the next Broker call.
+	current = store.details.Task
+	next := plan
+	next.Revision = 2
+	next.ProductChange = appProductChangePlanForTest(false)
+	store.details.Plan = &next
+	revisedWrite := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "design-review-write-after-revision", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0, Path: "reports/design.md", Content: "A design draft",
+	})
+	bindCloudDSHStepGateTestCall(&current, &revisedWrite)
+	store.details.Task = current
+	revisedResult, err := broker.Execute(context.Background(), current, revisedWrite)
+	if err != nil || revisedResult.Status != AgentToolNeedsUser || store.details.PendingRequest == nil || workspaceStore.commits != 0 {
+		t.Fatalf("new non-review-only revision was not used for write admission: result=%#v err=%v pending=%#v commits=%d",
+			revisedResult, err, store.details.PendingRequest, workspaceStore.commits)
+	}
+}
+
+func TestDesignReviewOnlyAllowsOnlyCurrentTypedTestCheckForShell(t *testing.T) {
+	checkpoint := int64(0)
+	current := task.Task{CurrentRevision: int64Pointer(1), WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint}
+	plan := task.Plan{TaskRevision: 1, Revision: 3, Steps: []task.PlanStep{{ID: "verify", Title: "Run focused tests",
+		Status: task.PlanStepPending, VerificationCheck: &task.PlanVerificationCheck{
+			Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+			Command: "go test ./...", CoveragePaths: []string{"."},
+		}}}}
+	details := TaskDetails{Task: current, Plan: &plan}
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "verify", PlanRevision: 3}
+	call := ModelToolCall{Name: runtimeToolShellExec, Arguments: `{"workspace_id":"w1234567","command":"go test ./..."}`}
+	broker := &CloudDSHToolBroker{}
+	if !broker.designReviewOnlyToolAllowed(context.Background(), details, call, metadata) {
+		t.Fatal("exact current typed test check was blocked in design-review-only mode")
+	}
+	call.Arguments = `{"workspace_id":"w1234567","command":"rm -rf output"}`
+	if broker.designReviewOnlyToolAllowed(context.Background(), details, call, metadata) {
+		t.Fatal("unplanned shell command was admitted in design-review-only mode")
+	}
+}
+
+func TestDesignReviewOnlyRejectsExternalWriteToolsAndKeepsReadAllowlist(t *testing.T) {
+	broker := &CloudDSHToolBroker{}
+	details := TaskDetails{}
+	for _, name := range []string{cloudDSHWorkspaceWriteToolName, runtimeToolFileWrite, runtimeToolBrowserType,
+		cloudDSHPersonalUpdateToolName, cloudDSHGoalCreateToolName, cloudDSHScheduleActionToolName,
+		hubTaskToolName("morde_hub_command", "i7654321", 5), cloudDSHMCPCallToolName} {
+		call := ModelToolCall{Name: name, Arguments: `{}`}
+		if broker.designReviewOnlyToolAllowed(context.Background(), details, call, cloudDSHPlanStepArguments{}) {
+			t.Errorf("potentially mutating tool %q was allowed", name)
+		}
+	}
+	for _, name := range []string{cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHImpactMapToolName,
+		cloudDSHWebSearchToolName, cloudDSHWebReadToolName, cloudDSHMCPDiscoverToolName,
+		hubTaskToolName("morde_hub_files", "i7654321", 5)} {
+		call := ModelToolCall{Name: name, Arguments: `{}`}
+		if !broker.designReviewOnlyToolAllowed(context.Background(), details, call, cloudDSHPlanStepArguments{}) {
+			t.Errorf("read-only design tool %q was blocked", name)
+		}
+	}
+}
+
 func TestCloudDSHPlanStepReadResultDigestIncludesImages(t *testing.T) {
 	base, err := cloudDSHPlanStepReadResultDigest(AgentToolResult{Status: AgentToolSucceeded, Output: "same output"})
 	if err != nil {

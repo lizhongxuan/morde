@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"morde-runtime/contract"
 	mordesync "morde-sync"
 )
 
@@ -109,6 +110,11 @@ type persistedTaskView struct {
 	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
 	ManifestSHA256              string `json:"manifest_sha256"`
 	ViewID                      string `json:"view_id"`
+	Role                        string `json:"role,omitempty"`
+	SourceViewID                string `json:"source_view_id,omitempty"`
+	SourceSnapshotSHA256        string `json:"source_snapshot_sha256,omitempty"`
+	PairingReceiptSHA256        string `json:"pairing_receipt_sha256,omitempty"`
+	BaselineSnapshotSHA256      string `json:"baseline_snapshot_sha256,omitempty"`
 }
 
 func ensurePrivateDirectory(directory string) error {
@@ -204,7 +210,7 @@ func (w *Workspace) PrepareTaskWorkspaceView(ctx context.Context, hostID, taskID
 	if err != nil || hasMetadata && (metadata.HostID != persisted.HostID || metadata.TaskID != persisted.TaskID ||
 		metadata.WorkspaceID != persisted.WorkspaceID || metadata.BindingVersion != persisted.BindingVersion ||
 		metadata.InputRevision != persisted.InputRevision || metadata.ManifestSHA256 != persisted.ManifestSHA256 ||
-		metadata.ViewID != persisted.ViewID || metadata.WorkspaceCheckpointRevision > persisted.WorkspaceCheckpointRevision) {
+		metadata.ViewID != persisted.ViewID || metadata.Role != "" || metadata.WorkspaceCheckpointRevision > persisted.WorkspaceCheckpointRevision) {
 		return ErrTaskWorkspaceView
 	}
 	viewInfo, err := taskRoot.Lstat(viewID)
@@ -242,11 +248,16 @@ func (w *Workspace) PrepareTaskWorkspaceView(ctx context.Context, hostID, taskID
 		return ErrTaskWorkspaceView
 	}
 	for _, entry := range otherEntries {
-		if entry.IsDir() && entry.Name() != ".stage-"+viewID {
-			return ErrTaskWorkspaceView
+		if entry.IsDir() && entry.Name() != ".stage-"+viewID && entry.Name() != viewID {
+			if !validTaskViewID(entry.Name()) || !w.validatePersistedBaseline(ctx, taskRoot, taskID, entry.Name(), workspaceDirectory, hostID, bindingVersion, inputRevision, manifestSHA256) {
+				return ErrTaskWorkspaceView
+			}
 		}
 		if strings.HasSuffix(entry.Name(), ".json") && entry.Name() != viewID+".json" {
-			return ErrTaskWorkspaceView
+			baselineID := strings.TrimSuffix(entry.Name(), ".json")
+			if !validTaskViewID(baselineID) || !w.validatePersistedBaseline(ctx, taskRoot, taskID, baselineID, workspaceDirectory, hostID, bindingVersion, inputRevision, manifestSHA256) {
+				return ErrTaskWorkspaceView
+			}
 		}
 	}
 
@@ -331,6 +342,462 @@ func (w *Workspace) PrepareTaskWorkspaceView(ctx context.Context, hostID, taskID
 		return ErrTaskWorkspaceView
 	}
 	return writeTaskViewMetadata(taskRoot, persisted)
+}
+
+// PinTaskWorkspaceBaselineView makes one durable, immutable copy of the
+// currently registered candidate view. The source snapshot check happens
+// before and after copying; the baseline is separately sealed for the Runtime
+// Trusted Go runner.
+func (w *Workspace) PinTaskWorkspaceBaselineView(ctx context.Context, request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	if ctx == nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	if !contract.ValidPinTaskWorkspaceBaselineViewRequest(request, request.TaskID) || w.taskRoot == nil || os.Geteuid() != 0 {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	baselineID, err := taskWorkspaceBaselineViewID(request)
+	if err != nil || baselineID == request.SourceViewID {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	w.taskViewMu.Lock()
+	defer w.taskViewMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	if _, err := w.taskRoot.Lstat(taskWorkspaceDeletionTombstoneName(request.TaskID)); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	taskInfo, err := w.taskRoot.Lstat(request.TaskID)
+	if err != nil || !taskInfo.IsDir() || taskInfo.Mode()&os.ModeSymlink != 0 || taskInfo.Mode().Perm() != 0o700 || !ownedBy(taskInfo, 0) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	taskRoot, err := openWorkspaceRoot(w.taskRoot, request.TaskID, taskInfo)
+	if err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	defer taskRoot.Close()
+
+	sourceMetadata, hasSourceMetadata, err := readTaskViewMetadata(taskRoot, request.SourceViewID)
+	if err != nil || !hasSourceMetadata || sourceMetadata.Role != "" || sourceMetadata.HostID != request.HostID ||
+		sourceMetadata.TaskID != request.TaskID || sourceMetadata.WorkspaceID != request.WorkspaceID ||
+		sourceMetadata.BindingVersion != request.BindingVersion || sourceMetadata.InputRevision != request.InputRevision ||
+		sourceMetadata.WorkspaceCheckpointRevision < request.WorkspaceCheckpointRevision ||
+		sourceMetadata.ManifestSHA256 != request.InputManifestSHA256 || sourceMetadata.ViewID != request.SourceViewID {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	sourceInfo, err := taskRoot.Lstat(request.SourceViewID)
+	if err != nil || !sourceInfo.IsDir() || sourceInfo.Mode()&os.ModeSymlink != 0 ||
+		sourceInfo.Mode().Perm() != 0o770 || !ownedBy(sourceInfo, w.taskViewUID) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	sourceRoot, err := openWorkspaceRoot(taskRoot, request.SourceViewID, sourceInfo)
+	if err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	defer sourceRoot.Close()
+	if err := w.rejectOtherBaselineViews(ctx, taskRoot, request.TaskID, baselineID, request); err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	persisted := persistedTaskView{
+		HostID: request.HostID, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
+		BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+		WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, ManifestSHA256: request.InputManifestSHA256,
+		ViewID: baselineID, Role: "baseline", SourceViewID: request.SourceViewID,
+		SourceSnapshotSHA256: request.SourceSnapshotSHA256, PairingReceiptSHA256: request.PairingReceiptSHA256,
+	}
+	if existing, exists, readErr := readTaskViewMetadata(taskRoot, baselineID); readErr != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	} else if exists {
+		if !sameBaselineIdentity(existing, persisted) || !w.validateSealedBaseline(ctx, taskRoot, existing) {
+			return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+		}
+		return baselineViewResponse(request, existing.BaselineSnapshotSHA256, baselineID, true), nil
+	}
+	if sourceMetadata.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	sourceManifest, sourceSnapshot, err := scanWorkspaceSnapshot(ctx, sourceRoot)
+	if err != nil || sourceSnapshot != request.SourceSnapshotSHA256 {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	if _, err := taskRoot.Lstat(baselineID); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+
+	stageName := ".stage-" + baselineID
+	if err := taskRoot.Mkdir(stageName, 0o700); err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	stageInfo, err := taskRoot.Lstat(stageName)
+	if err != nil || !stageInfo.IsDir() || stageInfo.Mode()&os.ModeSymlink != 0 || stageInfo.Mode().Perm() != 0o700 {
+		_ = taskRoot.RemoveAll(stageName)
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	stageRoot, err := openWorkspaceRoot(taskRoot, stageName, stageInfo)
+	if err != nil {
+		_ = taskRoot.RemoveAll(stageName)
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	copyErr := copyTaskManifest(ctx, sourceRoot, stageRoot, filepath.Join(w.taskRootPath, request.TaskID, stageName), sourceManifest, 0, w.taskViewGID)
+	if copyErr == nil {
+		copyErr = sealTaskWorkspaceTree(stageRoot, w.taskViewGID)
+	}
+	baselineSnapshot := ""
+	if copyErr == nil {
+		_, baselineSnapshot, copyErr = scanWorkspaceSnapshot(ctx, stageRoot)
+	}
+	if copyErr == nil {
+		var currentSourceSnapshot string
+		_, currentSourceSnapshot, copyErr = scanWorkspaceSnapshot(ctx, sourceRoot)
+		if copyErr == nil && currentSourceSnapshot != request.SourceSnapshotSHA256 {
+			copyErr = ErrTaskWorkspaceView
+		}
+	}
+	closeErr := stageRoot.Close()
+	if copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil || !isLowerSHA256(baselineSnapshot) {
+		_ = taskRoot.RemoveAll(stageName)
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	persisted.BaselineSnapshotSHA256 = baselineSnapshot
+	if err := taskRoot.Rename(stageName, baselineID); err != nil {
+		_ = taskRoot.RemoveAll(stageName)
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	if err := writeTaskViewMetadata(taskRoot, persisted); err != nil {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	if !w.validateSealedBaseline(ctx, taskRoot, persisted) {
+		return contract.PinTaskWorkspaceBaselineViewResponse{}, ErrTaskWorkspaceView
+	}
+	return baselineViewResponse(request, baselineSnapshot, baselineID, false), nil
+}
+
+// RestoreTaskWorkspaceBaselineView revalidates persisted baseline metadata and
+// the sealed tree when Runtime re-registers a candidate after restart.
+func (w *Workspace) RestoreTaskWorkspaceBaselineView(ctx context.Context, request contract.SetTaskWorkspaceViewRequest, sourceViewID string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	if ctx == nil || w.taskRoot == nil || !validTaskWorkspaceDirectory(request.TaskID, sourceViewID) {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	if os.Geteuid() != 0 {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
+	}
+	w.taskViewMu.Lock()
+	defer w.taskViewMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, err
+	}
+	taskInfo, err := w.taskRoot.Lstat(request.TaskID)
+	if err != nil || !taskInfo.IsDir() || taskInfo.Mode()&os.ModeSymlink != 0 || taskInfo.Mode().Perm() != 0o700 || !ownedBy(taskInfo, 0) {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	taskRoot, err := openWorkspaceRoot(w.taskRoot, request.TaskID, taskInfo)
+	if err != nil {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	defer taskRoot.Close()
+
+	candidate, exists, err := readTaskViewMetadata(taskRoot, sourceViewID)
+	if err != nil || !exists || candidate.Role != "" || candidate.HostID != request.HostID || candidate.TaskID != request.TaskID ||
+		candidate.WorkspaceID != request.WorkspaceID || candidate.BindingVersion != request.BindingVersion ||
+		candidate.InputRevision != request.InputRevision || candidate.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
+		candidate.ManifestSHA256 != request.ManifestSHA256 || candidate.ViewID != sourceViewID {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	entries, err := readTaskRootDir(taskRoot, ".")
+	if err != nil {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	var baseline *persistedTaskView
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		viewID := strings.TrimSuffix(name, ".json")
+		if !validTaskViewID(viewID) {
+			return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+		}
+		metadata, found, readErr := readTaskViewMetadata(taskRoot, viewID)
+		if readErr != nil {
+			return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+		}
+		if !found || viewID == sourceViewID {
+			continue
+		}
+		if metadata.Role != "baseline" || baseline != nil {
+			return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+		}
+		baseline = &metadata
+	}
+	if baseline == nil {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
+	}
+	if baseline.HostID != request.HostID || baseline.TaskID != request.TaskID || baseline.WorkspaceID != request.WorkspaceID ||
+		baseline.BindingVersion != request.BindingVersion || baseline.InputRevision != request.InputRevision ||
+		baseline.WorkspaceCheckpointRevision > request.WorkspaceCheckpointRevision || baseline.ManifestSHA256 != request.ManifestSHA256 ||
+		baseline.SourceViewID != sourceViewID || !w.validateSealedBaseline(ctx, taskRoot, *baseline) {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, ErrTaskWorkspaceView
+	}
+	return contract.TaskWorkspaceBaselineViewIdentity{
+		TaskID: baseline.TaskID, WorkspaceID: baseline.WorkspaceID, BindingVersion: baseline.BindingVersion,
+		InputRevision: baseline.InputRevision, WorkspaceCheckpointRevision: baseline.WorkspaceCheckpointRevision,
+		InputManifestSHA256: baseline.ManifestSHA256, SourceViewID: baseline.SourceViewID,
+		SourceSnapshotSHA256: baseline.SourceSnapshotSHA256, PairingReceiptSHA256: baseline.PairingReceiptSHA256,
+		BaselineViewID: baseline.ViewID, BaselineSnapshotSHA256: baseline.BaselineSnapshotSHA256, ReadOnly: true,
+	}, true, nil
+}
+
+func taskWorkspaceBaselineViewID(request contract.PinTaskWorkspaceBaselineViewRequest) (string, error) {
+	identity := struct {
+		Version              string `json:"version"`
+		HostID               string `json:"host_id"`
+		TaskID               string `json:"task_id"`
+		WorkspaceID          string `json:"workspace_id"`
+		BindingVersion       int64  `json:"binding_version"`
+		InputRevision        int64  `json:"input_revision"`
+		CheckpointRevision   int64  `json:"workspace_checkpoint_revision"`
+		InputManifestSHA256  string `json:"input_manifest_sha256"`
+		SourceViewID         string `json:"source_view_id"`
+		SourceSnapshotSHA256 string `json:"source_snapshot_sha256"`
+		PairingReceiptSHA256 string `json:"pairing_receipt_sha256"`
+	}{"morde-task-workspace-baseline-view/v1", request.HostID, request.TaskID, request.WorkspaceID,
+		request.BindingVersion, request.InputRevision, request.WorkspaceCheckpointRevision, request.InputManifestSHA256,
+		request.SourceViewID, request.SourceSnapshotSHA256, request.PairingReceiptSHA256}
+	encoded, err := json.Marshal(identity)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return "v" + hex.EncodeToString(digest[:]), nil
+}
+
+func scanWorkspaceSnapshot(ctx context.Context, root *os.Root) (mordesync.Manifest, string, error) {
+	manifest, _, err := scanTaskWorkspaceRoot(ctx, root)
+	if err != nil {
+		return mordesync.Manifest{}, "", ErrTaskWorkspaceView
+	}
+	digest, err := mordesync.TaskWorkspaceSnapshotSHA256(manifest)
+	if err != nil {
+		return mordesync.Manifest{}, "", ErrTaskWorkspaceView
+	}
+	return manifest, digest, nil
+}
+
+func sealTaskWorkspaceTree(root *os.Root, group uint32) error {
+	if root == nil {
+		return ErrTaskWorkspaceView
+	}
+	if err := sealTaskWorkspaceDirectory(root, ".", group); err != nil {
+		return err
+	}
+	return nil
+}
+
+func sealTaskWorkspaceDirectory(root *os.Root, directory string, group uint32) error {
+	entries, err := readTaskRootDir(root, directory)
+	if err != nil {
+		return ErrTaskWorkspaceView
+	}
+	for _, entry := range entries {
+		name := filepath.Join(directory, entry.Name())
+		info, err := root.Lstat(name)
+		if err != nil {
+			return ErrTaskWorkspaceView
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			if err := root.Lchown(name, 0, int(group)); err != nil {
+				return ErrTaskWorkspaceView
+			}
+		case info.IsDir():
+			child, err := root.OpenRoot(name)
+			if err != nil {
+				return ErrTaskWorkspaceView
+			}
+			childErr := sealTaskWorkspaceDirectory(child, ".", group)
+			closeErr := child.Close()
+			if childErr != nil || closeErr != nil || root.Chown(name, 0, int(group)) != nil || root.Chmod(name, sealedTaskDirectoryMode(info.Mode())) != nil {
+				return ErrTaskWorkspaceView
+			}
+		case info.Mode().IsRegular():
+			if root.Chown(name, 0, int(group)) != nil || root.Chmod(name, sealedTaskFileMode(info.Mode())) != nil {
+				return ErrTaskWorkspaceView
+			}
+		default:
+			return ErrTaskWorkspaceView
+		}
+	}
+	info, err := root.Lstat(directory)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || root.Chown(directory, 0, int(group)) != nil || root.Chmod(directory, sealedTaskDirectoryMode(info.Mode())) != nil {
+		return ErrTaskWorkspaceView
+	}
+	return nil
+}
+
+func sealedTaskDirectoryMode(mode os.FileMode) os.FileMode {
+	return mode.Perm()&0o555 | 0o550
+}
+
+func sealedTaskFileMode(mode os.FileMode) os.FileMode {
+	return mode.Perm()&0o555 | 0o440
+}
+
+func (w *Workspace) validateSealedBaseline(ctx context.Context, taskRoot *os.Root, metadata persistedTaskView) bool {
+	if metadata.Role != "baseline" || !validTaskWorkspaceDirectory(metadata.TaskID, metadata.ViewID) ||
+		!validHostDirectory(metadata.HostID) || !validWorkspaceDirectory(metadata.WorkspaceID) ||
+		metadata.BindingVersion < 1 || metadata.InputRevision < 0 || metadata.WorkspaceCheckpointRevision < metadata.InputRevision ||
+		!isLowerSHA256(metadata.ManifestSHA256) || !validTaskViewID(metadata.SourceViewID) ||
+		!isLowerSHA256(metadata.SourceSnapshotSHA256) ||
+		!isLowerSHA256(metadata.PairingReceiptSHA256) || !isLowerSHA256(metadata.BaselineSnapshotSHA256) {
+		return false
+	}
+	info, err := taskRoot.Lstat(metadata.ViewID)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedBy(info, 0) {
+		return false
+	}
+	root, err := openWorkspaceRoot(taskRoot, metadata.ViewID, info)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	if !validateSealedTaskWorkspaceTree(root, w.taskViewGID) {
+		return false
+	}
+	_, digest, err := scanWorkspaceSnapshot(ctx, root)
+	return err == nil && digest == metadata.BaselineSnapshotSHA256
+}
+
+func validateSealedTaskWorkspaceTree(root *os.Root, group uint32) bool {
+	info, err := root.Stat(".")
+	if err != nil || !isSealedTaskDir(info, group) {
+		return false
+	}
+	return validateSealedTaskDirectory(root, ".", group)
+}
+
+func validateSealedTaskDirectory(root *os.Root, directory string, group uint32) bool {
+	entries, err := readTaskRootDir(root, directory)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := filepath.Join(directory, entry.Name())
+		info, err := root.Lstat(name)
+		if err != nil {
+			return false
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			if !ownedBy(info, 0) {
+				return false
+			}
+		case info.IsDir():
+			if !isSealedTaskDir(info, group) {
+				return false
+			}
+			child, err := root.OpenRoot(name)
+			if err != nil {
+				return false
+			}
+			valid := validateSealedTaskDirectory(child, ".", group)
+			_ = child.Close()
+			if !valid {
+				return false
+			}
+		case info.Mode().IsRegular():
+			if !isSealedTaskFile(info, group) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isSealedTaskDir(info os.FileInfo, group uint32) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && stat.Uid == 0 && stat.Gid == group &&
+		info.Mode().Perm()&0o222 == 0 && info.Mode().Perm()&0o050 == 0o050
+}
+
+func isSealedTaskFile(info os.FileInfo, group uint32) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && stat.Uid == 0 && stat.Gid == group &&
+		info.Mode().Perm()&0o222 == 0 && info.Mode().Perm()&0o040 != 0
+}
+
+func (w *Workspace) rejectOtherBaselineViews(ctx context.Context, taskRoot *os.Root, taskID, baselineID string, request contract.PinTaskWorkspaceBaselineViewRequest) error {
+	entries, err := readTaskRootDir(taskRoot, ".")
+	if err != nil {
+		return ErrTaskWorkspaceView
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		viewID := name
+		if strings.HasSuffix(name, ".json") {
+			viewID = strings.TrimSuffix(name, ".json")
+		}
+		if !validTaskViewID(viewID) || viewID == request.SourceViewID {
+			continue
+		}
+		if viewID != baselineID {
+			return ErrTaskWorkspaceView
+		}
+		metadata, exists, err := readTaskViewMetadata(taskRoot, baselineID)
+		if err != nil || !exists || !w.validateSealedBaseline(ctx, taskRoot, metadata) {
+			return ErrTaskWorkspaceView
+		}
+	}
+	return nil
+}
+
+func readTaskRootDir(root *os.Root, directory string) ([]os.DirEntry, error) {
+	if root == nil {
+		return nil, ErrTaskWorkspaceView
+	}
+	file, err := root.Open(directory)
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := file.ReadDir(-1)
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
+		return nil, errors.Join(readErr, closeErr)
+	}
+	return entries, nil
+}
+
+func (w *Workspace) validatePersistedBaseline(ctx context.Context, taskRoot *os.Root, taskID, baselineID, workspaceDirectory, hostID string, bindingVersion, inputRevision int64, manifestSHA256 string) bool {
+	metadata, exists, err := readTaskViewMetadata(taskRoot, baselineID)
+	return err == nil && exists && metadata.TaskID == taskID && metadata.WorkspaceID == workspaceDirectory &&
+		metadata.HostID == hostID && metadata.BindingVersion == bindingVersion && metadata.InputRevision == inputRevision &&
+		metadata.ManifestSHA256 == manifestSHA256 && metadata.Role == "baseline" && w.validateSealedBaseline(ctx, taskRoot, metadata)
+}
+
+func sameBaselineIdentity(existing, expected persistedTaskView) bool {
+	return existing.HostID == expected.HostID && existing.TaskID == expected.TaskID &&
+		existing.WorkspaceID == expected.WorkspaceID && existing.BindingVersion == expected.BindingVersion &&
+		existing.InputRevision == expected.InputRevision &&
+		existing.WorkspaceCheckpointRevision == expected.WorkspaceCheckpointRevision &&
+		existing.ManifestSHA256 == expected.ManifestSHA256 && existing.ViewID == expected.ViewID &&
+		existing.Role == expected.Role && existing.SourceViewID == expected.SourceViewID &&
+		existing.SourceSnapshotSHA256 == expected.SourceSnapshotSHA256 &&
+		existing.PairingReceiptSHA256 == expected.PairingReceiptSHA256
+}
+
+func baselineViewResponse(request contract.PinTaskWorkspaceBaselineViewRequest, baselineSnapshot, baselineID string, replayed bool) contract.PinTaskWorkspaceBaselineViewResponse {
+	return contract.PinTaskWorkspaceBaselineViewResponse{
+		ProtocolVersion: request.ProtocolVersion, HostFence: request.HostFence, TaskID: request.TaskID,
+		WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+		WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, InputManifestSHA256: request.InputManifestSHA256,
+		SourceViewID: request.SourceViewID, SourceSnapshotSHA256: request.SourceSnapshotSHA256,
+		PairingReceiptSHA256: request.PairingReceiptSHA256, BaselineViewID: baselineID,
+		BaselineSnapshotSHA256: baselineSnapshot, ReadOnly: true, Replayed: replayed,
+	}
 }
 
 func validHostDirectory(value string) bool {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -146,6 +147,64 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND receipt_sha256=$4`, ow
 		if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
 			if baselineStalenessError(err) {
 				result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
+				return nil
+			}
+			return err
+		}
+		result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: true}
+		return nil
+	})
+	return result, err
+}
+
+// ReadCurrentTaskGitHubIssueBaseline selects no receipt when the current Task
+// revision has zero or multiple Issue baselines. The caller cannot make a
+// baseline view choice from an ambiguous history.
+func (s *Store) ReadCurrentTaskGitHubIssueBaseline(ctx context.Context, ownerID, taskID string, revision int64) (
+	app.StoredTaskGitHubIssueBaseline, error) {
+	if ctx == nil || !domain.ValidUserID(ownerID) || !domain.ValidTaskID(taskID) || revision < 0 {
+		return app.StoredTaskGitHubIssueBaseline{}, domain.InvalidArgument("github_issue_baseline", "baseline identity is invalid")
+	}
+	var result app.StoredTaskGitHubIssueBaseline
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id FROM task_github_issue_baselines
+WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id LIMIT 2 FOR SHARE`, ownerID, taskID, revision)
+		if err != nil {
+			return fmt.Errorf("find current GitHub Issue baseline: %w", err)
+		}
+		ids := make([]int64, 0, 2)
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan current GitHub Issue baseline: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate current GitHub Issue baseline: %w", err)
+		}
+		rows.Close()
+		if len(ids) != 1 {
+			return nil
+		}
+		record, err := loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
+		if err != nil {
+			return err
+		}
+		current, err := lockTaskGitHubIssueBaselineTask(ctx, tx, ownerID, taskID, false)
+		if errors.Is(err, pgx.ErrNoRows) || domain.CodeOf(err) == domain.CodeNotFound {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != revision || *current.DesiredRevision != revision {
+			return nil
+		}
+		if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
+			if baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState {
 				return nil
 			}
 			return err
@@ -396,6 +455,15 @@ FROM task_github_issue_baselines WHERE id=$1`, id).Scan(
 	} else {
 		evidence.WorkspaceCopyRevision = -1
 	}
+	var receiptView struct {
+		WorkspaceCopy struct {
+			BaselineView *app.TaskGitHubIssueBaselineWorkspaceView `json:"baseline_view"`
+		} `json:"workspace_copy"`
+	}
+	if err := json.Unmarshal(evidence.Receipt, &receiptView); err != nil {
+		return taskGitHubIssueBaselineRecord{}, domain.NewError(domain.CodeInvalidState, "stored GitHub Issue baseline receipt is invalid")
+	}
+	evidence.BaselineView = receiptView.WorkspaceCopy.BaselineView
 	rows, err := tx.Query(ctx, `SELECT evidence.operation_kind,evidence.source_path,evidence.operation_id,evidence.call_id,
  evidence.tool_name,evidence.request_sha256,evidence.approval_id,evidence.approval_version,
  evidence.approval_request_sha256,evidence.result_sha256,operation.result

@@ -90,6 +90,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id FOR SHARE`, cl
 	projection.RootTreeSHA = evidence.RootTreeSHA
 	projection.ReceiptSHA256 = hex.EncodeToString(evidence.ReceiptSHA256)
 	projection.WorkspaceID = evidence.WorkspaceID
+	projection.WorkspaceBindingVersion = evidence.BindingVersion
 	projection.InputRevision = evidence.InputRevision
 	projection.InputManifestSHA256 = hex.EncodeToString(evidence.WorkspaceInputSHA256)
 	projection.CheckpointRevision = evidence.CheckpointRevision
@@ -101,6 +102,14 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id FOR SHARE`, cl
 			return projection, nil
 		}
 		return nil, err
+	}
+	if view := evidence.BaselineView; view != nil {
+		projection.BaselineViewPinned = view.ReadOnly
+		projection.BaselineSourceViewID = view.SourceViewID
+		projection.BaselineSourceSHA256 = view.SourceSnapshotSHA256
+		projection.BaselineViewID = view.ViewID
+		projection.BaselineViewSHA256 = view.SnapshotSHA256
+		projection.PairingReceiptSHA256 = view.PairingReceiptSHA256
 	}
 	projection.StoreCurrent = true
 	if projection.SourceContentVerified {

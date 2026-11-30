@@ -124,7 +124,7 @@ func EvaluateTaskValidationRedGreenPair(evidence TaskValidationRedGreenPairEvide
 		!baseline.Source.ContentMatchesSource || !candidate.Source.ContentMatchesSource ||
 		baseline.Source.WorkspaceID != candidate.Source.WorkspaceID ||
 		baseline.Source.WorkspaceBindingVersion != candidate.Source.WorkspaceBindingVersion ||
-		baseline.Source.WorkspaceCheckpointRevision != candidate.Source.WorkspaceCheckpointRevision ||
+		baseline.Source.WorkspaceCheckpointRevision >= candidate.Source.WorkspaceCheckpointRevision ||
 		baseline.Source.WorkspaceViewID == candidate.Source.WorkspaceViewID ||
 		baseline.Source.WorkspaceSnapshotSHA256 == candidate.Source.WorkspaceSnapshotSHA256 ||
 		candidate.Source.WorkspaceSnapshotSHA256 != evidence.FinalCandidateSnapshotSHA256 ||

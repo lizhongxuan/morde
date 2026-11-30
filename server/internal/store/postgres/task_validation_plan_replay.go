@@ -96,10 +96,6 @@ func (s *Store) ReadTaskValidationReplayEvidence(ctx context.Context,
 			return err
 		}
 		evidence, err = loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, nil)
-		if err != nil || evidence == nil {
-			return err
-		}
-		evidence.IssueBaseline, err = readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
 		return err
 	})
 	if err != nil {
@@ -140,6 +136,11 @@ func loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app
 	if evidence == nil {
 		return nil, nil
 	}
+	issueBaseline, err := readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
+	if err != nil {
+		return nil, err
+	}
+	evidence.IssueBaseline = issueBaseline
 	requirementSetVerified, err := taskValidationRequirementSetVerified(ctx, tx, claim, current, plan)
 	if err != nil {
 		return nil, err
@@ -185,6 +186,14 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 	latest := make(map[string]app.TaskValidationReplayCheckEvidence, len(checkIDs))
 	latestSequence := make(map[string]int64, len(checkIDs))
 	latestCreated := make(map[string]time.Time, len(checkIDs))
+	pairCheckID, _, pairRequirementID, pairCheckUnique := taskValidationRequiredRegressionCheck(plan)
+	var baselinePairRunner *app.TaskValidationRegressionRunnerEvidence
+	baselinePairRunnerCount := 0
+	baselinePairRun := app.TaskValidationReplayCheckEvidence{}
+	baselinePairCurrent := current
+	if taskValidationIssueBaselinePairIdentity(issueBaseline, current) {
+		baselinePairCurrent.checkpointRevision.Int64 = issueBaseline.CheckpointRevision
+	}
 	for rows.Next() {
 		var row taskValidationReplayBinding
 		if err := rows.Scan(&row.planStepID, &row.executionKind, &row.executionID, &row.agentSessionID, &row.callID,
@@ -197,6 +206,23 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			&row.stepTaskRevision, &row.stepSequence, &row.stepStatus, &row.stepToolName, &row.stepCallID,
 			&row.stepAgentSessionID, &row.stepRequestDigest); err != nil {
 			return nil, fmt.Errorf("scan H07 plan-check execution binding: %w", err)
+		}
+		if taskValidationReplayResultUsesBaselineView(row, issueBaseline, current) {
+			if pairCheckUnique && row.planStepID == pairCheckID &&
+				taskValidationBaselineRunnerIdentityMatches(row, issueBaseline, claim.TaskID, current) {
+				baselinePairRunnerCount++
+				fact := replayCheckFactFromBinding(claim, plan, baselinePairCurrent, row)
+				if fact.Status == app.TaskValidationReplayFail && fact.RegressionRunnerEvidence != nil &&
+					taskValidationBaselineRunnerMatchesB01(fact, issueBaseline, current) {
+					baselinePairRunner = fact.RegressionRunnerEvidence
+					baselinePairRun = fact
+				} else {
+					baselinePairRunner = nil
+				}
+			}
+			// A pinned baseline run is historical evidence. It can never become
+			// the latest H07 candidate check, even when it was recorded later.
+			continue
 		}
 		fact := replayCheckFactFromBinding(claim, plan, current, row)
 		_, exists := latest[row.planStepID]
@@ -232,6 +258,19 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 		}
 		evidence.Checks[index].RequirementSourceVerified = verified
 	}
+	if pairCheckUnique {
+		for index := range evidence.Checks {
+			if evidence.Checks[index].CheckID == pairCheckID {
+				evidence.Checks[index].RegressionPairState = app.TaskValidationRedGreenPairPending
+				if taskValidationIssueBaselinePairIdentity(issueBaseline, current) && baselinePairRunnerCount == 1 &&
+					baselinePairRunner != nil && taskValidationBaselineRunnerMatchesB01(baselinePairRun, issueBaseline, current) {
+					baselineEvidence := *baselinePairRunner
+					evidence.Checks[index].RegressionBaselineRunnerEvidence = &baselineEvidence
+				}
+				break
+			}
+		}
+	}
 	if finalProof != nil {
 		hostFence, err := readTaskValidationReplayHostFence(ctx, tx, current.hostID)
 		if err != nil {
@@ -256,6 +295,46 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 					runner.FinalCandidateSnapshotVerified = true
 				}
 			}
+		}
+	}
+	if pairCheckUnique && taskValidationIssueBaselinePairIdentity(issueBaseline, current) && baselinePairRunnerCount == 1 &&
+		baselinePairRunner != nil && taskValidationBaselineRunnerMatchesB01(baselinePairRun, issueBaseline, current) {
+		for index := range evidence.Checks {
+			checkFact := &evidence.Checks[index]
+			if checkFact.CheckID != pairCheckID || !checkFact.RequirementSourceVerified ||
+				checkFact.Status != app.TaskValidationReplayPass || !checkFact.ActualCoverageVerified ||
+				checkFact.RegressionRunnerEvidence == nil || !checkFact.RegressionRunnerEvidence.FinalCandidateSnapshotVerified ||
+				!taskValidationCandidateRunnerMatchesFinalProof(*checkFact, current, finalProof) {
+				continue
+			}
+			baselineRun, ok := taskValidationRegressionRunReceipt(claim, plan, pairCheckID, pairRequirementID,
+				issueBaseline.ReceiptSHA256, *baselinePairRunner, app.TaskValidationRegressionSourceIdentity{
+					Kind: app.TaskValidationRegressionGitCommit, CommitSHA: issueBaseline.CommitSHA,
+					RootTreeSHA: issueBaseline.RootTreeSHA, WorkspaceID: issueBaseline.WorkspaceID,
+					WorkspaceBindingVersion:     issueBaseline.WorkspaceBindingVersion,
+					WorkspaceCheckpointRevision: issueBaseline.CheckpointRevision,
+					WorkspaceViewID:             issueBaseline.BaselineViewID,
+					WorkspaceSnapshotSHA256:     issueBaseline.BaselineViewSHA256, ContentMatchesSource: true,
+				})
+			candidateRun, candidateOK := taskValidationRegressionRunReceipt(claim, plan, pairCheckID, pairRequirementID,
+				issueBaseline.ReceiptSHA256, *checkFact.RegressionRunnerEvidence, app.TaskValidationRegressionSourceIdentity{
+					Kind: app.TaskValidationRegressionWorkspaceSnapshot, WorkspaceID: checkFact.WorkspaceID,
+					WorkspaceBindingVersion:     checkFact.WorkspaceBindingVersion,
+					WorkspaceCheckpointRevision: checkFact.WorkspaceCheckpointRevision,
+					WorkspaceViewID:             checkFact.WorkspaceViewID,
+					WorkspaceSnapshotSHA256:     checkFact.WorkspaceSnapshotSHA256After, ContentMatchesSource: true,
+				})
+			if !ok || !candidateOK {
+				break
+			}
+			pair := app.TaskValidationRedGreenPairEvidence{
+				StoreVerified: true, ExpectedTestCount: baselineRun.DiscoveredTests,
+				ExpectedFailureSignatureSHA256: baselineRun.FailureSignatureSHA256,
+				FinalCandidateSnapshotSHA256:   finalProof.SnapshotSHA256,
+				Baseline:                       baselineRun, Candidate: candidateRun,
+			}
+			checkFact.RegressionPairState = app.EvaluateTaskValidationRedGreenPair(pair)
+			break
 		}
 	}
 	evidence.State = app.EvaluateTaskValidationPlanReplay(plan, evidence)
@@ -387,10 +466,8 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 		!bytes.Equal(row.stepRequestDigest, row.requestDigest) || len(row.operationResult) == 0 || len(row.operationResult) > app.MaxTaskValidationReviewReportBytes*16 {
 		return fact
 	}
-	var shell taskValidationReplayShellResult
-	decoder := json.NewDecoder(bytes.NewReader([]byte(row.operationResult)))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&shell) != nil || decoder.Decode(new(any)) != io.EOF || shell.ExitCode < 0 || shell.ExitCode > 255 || shell.VerificationCheck == nil ||
+	shell, shellOK := taskValidationReplayShellResultFromJSON(row.operationResult)
+	if !shellOK || shell.ExitCode < 0 || shell.ExitCode > 255 || shell.VerificationCheck == nil ||
 		shell.TaskID != claim.TaskID || shell.WorkspaceID != current.workspaceID || shell.BindingVersion != row.operationBindingVersion ||
 		shell.WorkspaceCheckpointRevision == nil || *shell.WorkspaceCheckpointRevision != row.operationCheckpoint ||
 		!validReplayWorkspaceViewID(shell.WorkspaceViewID) ||
@@ -452,6 +529,155 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 		}
 	}
 	return fact
+}
+
+func taskValidationReplayShellResultFromJSON(raw string) (taskValidationReplayShellResult, bool) {
+	var shell taskValidationReplayShellResult
+	if len(raw) == 0 || len(raw) > app.MaxTaskValidationReviewReportBytes*16 {
+		return taskValidationReplayShellResult{}, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader([]byte(raw)))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&shell) != nil || decoder.Decode(new(any)) != io.EOF {
+		return taskValidationReplayShellResult{}, false
+	}
+	return shell, true
+}
+
+func taskValidationRequiredRegressionCheck(plan task.Plan) (string, *task.PlanVerificationCheck, task.PlanVerificationRequirementID, bool) {
+	if plan.Validate() != nil {
+		return "", nil, "", false
+	}
+	var stepID string
+	var selected *task.PlanVerificationCheck
+	for _, step := range plan.Steps {
+		check := step.VerificationCheck
+		if check == nil || check.Kind != task.PlanVerificationCheckTest || check.Basis != task.PlanVerificationCheckRequired {
+			continue
+		}
+		if selected != nil || len(check.RequirementIDs) != 1 || !validPlanRequirementID(string(check.RequirementIDs[0])) {
+			return "", nil, "", false
+		}
+		stepID = step.ID
+		copyOfCheck := *check
+		selected = &copyOfCheck
+	}
+	if selected == nil {
+		return "", nil, "", false
+	}
+	return stepID, selected, selected.RequirementIDs[0], true
+}
+
+func validPlanRequirementID(value string) bool {
+	if len(value) != 67 || !strings.HasPrefix(value, "rq_") || !validReplayDigest(value[3:]) {
+		return false
+	}
+	return true
+}
+
+func taskValidationIssueBaselinePairIdentity(baseline *app.TaskValidationIssueBaselineReplayEvidence,
+	current taskValidationReplayTask) bool {
+	return baseline != nil && baseline.State == app.TaskValidationIssueBaselineReplayCurrent &&
+		baseline.StoreCurrent && baseline.SourceContentVerified && baseline.BaselineViewPinned && baseline.ReceiptCount == 1 &&
+		domain.ValidWorkspaceID(baseline.WorkspaceID) && baseline.WorkspaceID == current.workspaceID &&
+		baseline.WorkspaceBindingVersion > 0 && current.inputRevision.Valid && current.checkpointRevision.Valid &&
+		baseline.InputRevision == current.inputRevision.Int64 && baseline.CheckpointRevision == baseline.InputRevision &&
+		baseline.CheckpointRevision <= current.checkpointRevision.Int64 && len(current.contextDigest) == sha256.Size &&
+		validReplayDigest(baseline.InputManifestSHA256) && baseline.InputManifestSHA256 == hex.EncodeToString(current.contextDigest) &&
+		validReplayGitSHA1(baseline.CommitSHA) && validReplayGitSHA1(baseline.RootTreeSHA) &&
+		validReplayDigest(baseline.ReceiptSHA256) && validReplayDigest(baseline.PairingReceiptSHA256) &&
+		validReplayWorkspaceViewID(baseline.BaselineSourceViewID) &&
+		validReplayDigest(baseline.BaselineSourceSHA256) && validReplayWorkspaceViewID(baseline.BaselineViewID) &&
+		baseline.BaselineViewID != baseline.BaselineSourceViewID && validReplayDigest(baseline.BaselineViewSHA256)
+}
+
+func validReplayGitSHA1(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 20 && value == strings.ToLower(value)
+}
+
+func taskValidationReplayResultUsesBaselineView(row taskValidationReplayBinding,
+	baseline *app.TaskValidationIssueBaselineReplayEvidence, current taskValidationReplayTask) bool {
+	if !taskValidationIssueBaselinePairIdentity(baseline, current) {
+		return false
+	}
+	shell, ok := taskValidationReplayShellResultFromJSON(row.operationResult)
+	return ok && shell.WorkspaceID == baseline.WorkspaceID && shell.BindingVersion == baseline.WorkspaceBindingVersion &&
+		shell.WorkspaceViewID == baseline.BaselineViewID && row.operationWorkspaceID == baseline.WorkspaceID &&
+		row.operationBindingVersion == baseline.WorkspaceBindingVersion && row.operationInputRevision == baseline.InputRevision
+}
+
+func taskValidationBaselineRunnerIdentityMatches(row taskValidationReplayBinding,
+	baseline *app.TaskValidationIssueBaselineReplayEvidence, taskID string, current taskValidationReplayTask) bool {
+	if !taskValidationIssueBaselinePairIdentity(baseline, current) || row.executionKind != "operation" || row.executionID == "" ||
+		row.operationTaskRevision != current.currentRevision || row.operationWorkspaceID != baseline.WorkspaceID ||
+		row.operationBindingVersion != baseline.WorkspaceBindingVersion || row.operationInputRevision != baseline.InputRevision ||
+		row.operationCheckpoint != baseline.CheckpointRevision {
+		return false
+	}
+	shell, ok := taskValidationReplayShellResultFromJSON(row.operationResult)
+	return ok && shell.TaskID == taskID && shell.WorkspaceID == baseline.WorkspaceID &&
+		shell.BindingVersion == baseline.WorkspaceBindingVersion && shell.WorkspaceViewID == baseline.BaselineViewID &&
+		shell.WorkspaceCheckpointRevision != nil && *shell.WorkspaceCheckpointRevision == baseline.CheckpointRevision
+}
+
+func taskValidationBaselineRunnerMatchesB01(fact app.TaskValidationReplayCheckEvidence,
+	baseline *app.TaskValidationIssueBaselineReplayEvidence, current taskValidationReplayTask) bool {
+	runner := fact.RegressionRunnerEvidence
+	return runner != nil && fact.Status == app.TaskValidationReplayFail && fact.ExitCode != 0 && !fact.TimedOut &&
+		fact.WorkspaceID == baseline.WorkspaceID && fact.WorkspaceBindingVersion == baseline.WorkspaceBindingVersion &&
+		fact.InputRevision == baseline.InputRevision && fact.InputManifestSHA256 == baseline.InputManifestSHA256 &&
+		fact.WorkspaceCheckpointRevision == baseline.CheckpointRevision && fact.WorkspaceViewID == baseline.BaselineViewID &&
+		fact.WorkspaceSnapshotSHA256Before == baseline.BaselineViewSHA256 &&
+		fact.WorkspaceSnapshotSHA256After == baseline.BaselineViewSHA256 &&
+		runner.WorkspaceID == baseline.WorkspaceID && runner.WorkspaceBindingVersion == baseline.WorkspaceBindingVersion &&
+		runner.WorkspaceCheckpointRevision == baseline.CheckpointRevision && runner.WorkspaceViewID == baseline.BaselineViewID &&
+		runner.WorkspaceSnapshotSHA256 == baseline.BaselineViewSHA256 && runner.ExitCode != 0 && !runner.FinalCandidateSnapshotVerified &&
+		current.workspaceID == baseline.WorkspaceID
+}
+
+func taskValidationCandidateRunnerMatchesFinalProof(fact app.TaskValidationReplayCheckEvidence,
+	current taskValidationReplayTask, proof *app.TaskValidationFinalWorkspaceSnapshotProof) bool {
+	runner := fact.RegressionRunnerEvidence
+	return proof != nil && runner != nil && runner.FinalCandidateSnapshotVerified &&
+		fact.WorkspaceID == proof.WorkspaceID && fact.WorkspaceBindingVersion == proof.BindingVersion &&
+		fact.WorkspaceCheckpointRevision == proof.WorkspaceCheckpointRevision && fact.WorkspaceViewID == proof.ViewID &&
+		fact.WorkspaceSnapshotSHA256Before == proof.SnapshotSHA256 && fact.WorkspaceSnapshotSHA256After == proof.SnapshotSHA256 &&
+		fact.InputRevision == proof.InputRevision && fact.InputManifestSHA256 == proof.InputManifestSHA256 &&
+		proof.WorkspaceID == current.workspaceID && proof.WorkspaceCheckpointRevision == current.checkpointRevision.Int64
+}
+
+func taskValidationRegressionRunReceipt(claim app.TaskValidationReviewClaim, plan task.Plan, checkID string,
+	requirementID task.PlanVerificationRequirementID, issueBaselineReceiptSHA256 string,
+	runner app.TaskValidationRegressionRunnerEvidence,
+	source app.TaskValidationRegressionSourceIdentity) (app.TaskValidationRegressionRunReceipt, bool) {
+	if runner.OperationID == "" || !runner.ParserComplete || runner.DiscoveredTestCount < 1 ||
+		runner.ExecutedTestCount != runner.DiscoveredTestCount || runner.PassedTestRootCount < 0 ||
+		runner.FailedTestRootCount < 0 || runner.SkippedTestRootCount != 0 ||
+		runner.PassedTestRootCount+runner.FailedTestRootCount != runner.ExecutedTestCount ||
+		runner.PassedTestEventCount < runner.PassedTestRootCount || runner.FailedTestEventCount < runner.FailedTestRootCount ||
+		runner.SkippedTestEventCount != 0 || !validReplayDigest(runner.TestDefinitionSHA256) ||
+		!validReplayDigest(runner.EnvironmentSHA256) || !validReplayDigest(runner.ToolchainSHA256) {
+		return app.TaskValidationRegressionRunReceipt{}, false
+	}
+	receipt := app.TaskValidationRegressionRunReceipt{
+		StoreVerified: true, ReceiptID: runner.OperationID, TaskID: claim.TaskID, TaskRevision: claim.TaskRevision,
+		PlanRevision: plan.Revision, CheckID: checkID, RequirementID: string(requirementID),
+		IssueBaselineReceiptSHA256: issueBaselineReceiptSHA256,
+		TestDefinitionSHA256:       runner.TestDefinitionSHA256, EnvironmentSHA256: runner.EnvironmentSHA256,
+		ToolchainSHA256: runner.ToolchainSHA256, Source: source, ExitCode: runner.ExitCode,
+		DiscoveredTests: runner.DiscoveredTestCount, ExecutedTests: runner.ExecutedTestCount,
+		PassedTests: runner.PassedTestRootCount, FailedTests: runner.FailedTestRootCount,
+		SkippedTests: runner.SkippedTestRootCount, PassedTestEvents: runner.PassedTestEventCount,
+		FailedTestEvents: runner.FailedTestEventCount, SkippedTestEvents: runner.SkippedTestEventCount,
+		FailureSignatureSHA256: runner.FailureSignatureSHA256,
+	}
+	digest, err := app.TaskValidationRegressionRunReceiptSHA256(receipt)
+	if err != nil || !validReplayDigest(digest) {
+		return app.TaskValidationRegressionRunReceipt{}, false
+	}
+	receipt.ReceiptSHA256 = digest
+	return receipt, true
 }
 
 func taskValidationReplayCoverageReceipt(shell taskValidationReplayShellResult) *app.TaskValidationRunnerCoverageReceipt {

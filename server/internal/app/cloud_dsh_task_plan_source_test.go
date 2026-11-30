@@ -749,7 +749,9 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		!strings.Contains(definition.Description, "run required checks before completing their step") ||
 		!strings.Contains(definition.Description, "If a check fails or cannot run") ||
 		!strings.Contains(definition.Description, "use full_suite only when requested or justified by risk") ||
-		!strings.Contains(definition.Description, "do not claim completeness or verification") {
+		!strings.Contains(definition.Description, "do not claim completeness or verification") ||
+		!strings.Contains(definition.Description, "product_change") || !strings.Contains(definition.Description, "design_review_only is model-authored") ||
+		!strings.Contains(definition.Description, "not_checked") {
 		t.Fatalf("plan source instructions do not describe trusted source resolution: %s", definition.Description)
 	}
 	var schema map[string]any
@@ -757,6 +759,24 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		t.Fatal(err)
 	}
 	properties := schema["properties"].(map[string]any)
+	productChange := properties["product_change"].(map[string]any)
+	productProperties := productChange["properties"].(map[string]any)
+	if productProperties["entry_point"].(map[string]any)["maxLength"] != float64(task.MaxProductChangeEntryPointBytes) ||
+		productProperties["reversible_assumption"].(map[string]any)["maxLength"] != float64(task.MaxProductChangeTextBytes) ||
+		productProperties["design_review_only"].(map[string]any)["type"] != "boolean" {
+		t.Fatalf("product-change schema bounds/mode are invalid: %+v", productProperties)
+	}
+	stateObservations := productProperties["state_observations"].(map[string]any)
+	if stateObservations["minItems"] != float64(task.ProductChangeStateCount) ||
+		stateObservations["maxItems"] != float64(task.ProductChangeStateCount) {
+		t.Fatalf("product-change state observation count is not fixed: %+v", stateObservations)
+	}
+	stateItem := stateObservations["items"].(map[string]any)
+	stateProperties := stateItem["properties"].(map[string]any)
+	stateEnum := stateProperties["state"].(map[string]any)["enum"].([]any)
+	if len(stateEnum) != task.ProductChangeStateCount {
+		t.Fatalf("product-change state schema omits required states: %+v", stateEnum)
+	}
 	rebase := properties["requirement_rebase"].(map[string]any)
 	rebaseProperties := rebase["properties"].(map[string]any)
 	dispositions := rebaseProperties["dispositions"].(map[string]any)["items"].(map[string]any)
