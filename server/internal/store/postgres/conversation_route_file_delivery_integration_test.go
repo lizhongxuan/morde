@@ -760,3 +760,95 @@ func classifyFileDeliveryRoute(t *testing.T, store *Store, gateway *app.ModelGat
 	}
 	return snapshot, decision
 }
+
+func TestProjectDeferredWorkspacePreservesAcceptedReceiptScope(t *testing.T) {
+	for _, tc := range []string{"current", "stale-manifest", "resource-version-changed"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newProjectRouteWorkspaceFixture(t)
+			s := f.attachment.store
+			ctx := context.Background()
+			receiptDigest := f.digest
+			if tc == "stale-manifest" {
+				receiptDigest = bytes.Repeat([]byte{0x31}, sha256.Size)
+			}
+			claim := f.receive(t, "project-deferred-receipt-fixture", receiptDigest)
+			snapshot, err := s.LoadConversationRouteSnapshot(ctx, claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.Context.ModelID = claim.Input.ModelID
+			if err := s.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{
+				Action: app.ConversationRouteNew, ExplicitNew: true, FileDeliveryIntent: task.FileDeliveryNone,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			value, found, err := s.ClaimNextTask(ctx, "project-deferred-worker", time.Minute)
+			if err != nil || !found || value.WorkspaceID != "" {
+				t.Fatalf("claimed pre-dispatch Workspace was not empty: found=%t err=%v", found, err)
+			}
+			key := bytes.Repeat([]byte{3}, 32)
+			authenticator, err := app.NewAgentStopAuthenticator("project-receipt-supervisor", key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := app.NewAgentInstanceService(s, authenticator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtimes, err := app.NewAccountAgentRuntimeService(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime, _, err := runtimes.Start(ctx, app.AccountAgentRuntimeStart{
+				OwnerID: value.OwnerID, ConversationID: value.ConversationID, RuntimeID: "project-receipt-runtime",
+				LeaseOwner: "project-receipt-runtime-worker", SupervisorNonce: key, MaxConcurrentTasks: 1, LeaseDuration: 30 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime, err = runtimes.Ready(ctx, runtime.Fence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, _, err := service.Start(ctx, app.AgentInstanceStart{RuntimeFence: &runtime.Fence, Fence: app.AgentInstanceFence{
+				TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID, AgentInstanceID: "agent-project-receipt",
+				AgentSessionID: "session-project-receipt", SupervisorID: "project-receipt-supervisor", LeaseOwner: value.Lease.Owner,
+				LeaseVersion: value.Lease.Version, AuthorizationVersion: value.Authorization.Version, EngineVersion: "0.2.0-rc.2",
+				ProfileVersion: "v1"}, SupervisorNonce: key, LeaseDuration: 25 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value.AgentInstanceID, value.AgentGeneration, value.AgentSessionID = lease.Fence.AgentInstanceID, lease.Fence.AgentGeneration, lease.Fence.AgentSessionID
+			value.AgentEngineVersion, value.AgentProfileVersion = lease.Fence.EngineVersion, lease.Fence.ProfileVersion
+			if tc == "resource-version-changed" {
+				result, err := s.pool.Exec(ctx, `UPDATE project_resources SET version=version+1
+WHERE project_id=$1 AND resource_id=$2`, value.ProjectID, f.workspace.ID)
+				if err != nil || result.RowsAffected() != 1 {
+					t.Fatalf("update project binding generation: %v", err)
+				}
+			}
+			var bound task.Task
+			err = s.WithProjectTaskWorkspaceSelection(ctx, value, app.DeferredTaskTarget{WorkspaceID: f.workspace.ID}, false,
+				func(selectionCtx context.Context, _ string) error {
+					var bindErr error
+					bound, bindErr = s.BindDeferredTaskWorkspace(selectionCtx, value, f.workspace.ID, f.workspace.Revision, f.digest)
+					return bindErr
+				})
+			if tc == "current" {
+				if err != nil || bound.WorkspaceID != f.workspace.ID {
+					t.Fatalf("bind authorized pinned snapshot: bound=%q err=%v", bound.WorkspaceID, err)
+				}
+				return
+			}
+			if domain.CodeOf(err) != domain.CodeWorkspaceConflict {
+				t.Fatalf("changed receipt selection accepted: bound=%q err=%v", bound.WorkspaceID, err)
+			}
+			var applied, grantFences int
+			if err := s.pool.QueryRow(ctx, `SELECT
+ (SELECT count(*) FROM tasks WHERE id=$1 AND workspace_id IS NOT NULL),
+ (SELECT count(*) FROM task_workspace_grant_fences WHERE task_id=$1)`, value.ID).Scan(&applied, &grantFences); err != nil || applied != 0 || grantFences != 0 {
+				t.Fatalf("rejected selection persisted a binding: applied=%d grants=%d err=%v", applied, grantFences, err)
+			}
+		})
+	}
+}

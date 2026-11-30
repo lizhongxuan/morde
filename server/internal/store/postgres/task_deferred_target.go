@@ -36,19 +36,60 @@ func matchesDeferredTaskAgent(current agentTaskLock, value task.Task) bool {
 type deferredTargetSelection struct {
 	target                                         app.DeferredTaskTarget
 	hostSource, workspaceSource, applicationSource string
+	workspaceReceipt                               deferredProjectWorkspaceReceipt
+}
+
+// Receipt facts constrain a proposed target without granting access. The
+// workspace membership and active Agent checks still run every time.
+type deferredProjectWorkspaceReceipt struct {
+	required        bool
+	ownerID         string
+	resourceVersion *int64
+	inputRevision   *int64
+	contextDigest   []byte
+}
+
+func deferredWorkspaceReceipt(input app.ConversationRoutingInput, sourceIsPinned bool) deferredProjectWorkspaceReceipt {
+	if input.ProjectID == "" || input.WorkspaceID == "" {
+		return deferredProjectWorkspaceReceipt{}
+	}
+	return deferredProjectWorkspaceReceipt{
+		required: sourceIsPinned || input.WorkspaceOwnerID != "" || input.WorkspaceProjectResourceVersion != nil,
+		ownerID:  input.WorkspaceOwnerID, resourceVersion: input.WorkspaceProjectResourceVersion,
+		inputRevision: input.WorkspaceInputRevision, contextDigest: input.WorkspaceContextDigest,
+	}
+}
+
+func verifyDeferredProjectWorkspaceReceipt(receipt deferredProjectWorkspaceReceipt, ownerID string,
+	resourceVersion, inputRevision *int64, digest []byte) error {
+	if !receipt.required {
+		return nil
+	}
+	if receipt.ownerID == "" || receipt.ownerID != ownerID || receipt.resourceVersion == nil ||
+		!sameTaskInputRevision(receipt.resourceVersion, resourceVersion) || receipt.inputRevision == nil ||
+		!sameTaskInputRevision(receipt.inputRevision, inputRevision) || len(receipt.contextDigest) != 32 ||
+		!bytes.Equal(receipt.contextDigest, digest) {
+		return domain.NewError(domain.CodeWorkspaceConflict, "project Workspace changed after the accepted conversation selection")
+	}
+	return nil
 }
 
 func loadDeferredTaskTargetInTx(ctx context.Context, tx pgx.Tx, value task.Task) (deferredTargetSelection, bool, error) {
 	var raw []byte
-	var sourceInstance, currentInstance string
-	err := tx.QueryRow(ctx, `SELECT r.request_metadata,r.service_instance_id::text,i.instance_id::text FROM conversation_message_routes r
+	var sourceInstance, currentInstance, originMessageID string
+	err := tx.QueryRow(ctx, `SELECT r.request_metadata,r.service_instance_id::text,i.instance_id::text,
+ COALESCE(initial.payload#>>'{conversation_context,origin_message_id}','') FROM conversation_message_routes r
 JOIN service_identity i ON i.singleton=true
 JOIN conversation_messages m ON m.id=r.message_id AND m.owner_id=r.owner_id
  AND m.conversation_id=r.conversation_id AND m.actor_id=r.actor_id
+LEFT JOIN task_events initial ON initial.task_id=m.task_id AND initial.sequence=1
 WHERE m.task_id=$1 AND m.owner_id=$2 AND m.conversation_id=$3 AND m.actor_id=$4
  AND m.role='user' AND r.state='routed'
+ AND (COALESCE(initial.payload#>>'{conversation_context,origin_message_id}','')='' OR
+  (initial.payload#>>'{conversation_context,origin_message_id}'=m.id AND r.duplicate_of_message_id IS NULL))
  AND NOT EXISTS (SELECT 1 FROM task_revision_intents revision WHERE revision.message_id=m.id)
-ORDER BY m.sequence ASC LIMIT 1`, value.ID, value.OwnerID, value.ConversationID, value.InitiatorID).Scan(&raw, &sourceInstance, &currentInstance)
+ORDER BY m.sequence ASC LIMIT 1`, value.ID, value.OwnerID, value.ConversationID, value.InitiatorID).
+		Scan(&raw, &sourceInstance, &currentInstance, &originMessageID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return deferredTargetSelection{}, false, nil
 	}
@@ -65,7 +106,10 @@ ORDER BY m.sequence ASC LIMIT 1`, value.ID, value.OwnerID, value.ConversationID,
 		(input.ApplicationID != "" && !app.ValidHostApplicationID(input.ApplicationID)) {
 		return deferredTargetSelection{}, false, domain.NewError(domain.CodeInvalidState, "deferred Task target intent is invalid")
 	}
-	selection := deferredTargetSelection{target: app.DeferredTaskTarget{HostID: input.HostID, WorkspaceID: input.WorkspaceID, ApplicationID: input.ApplicationID}}
+	selection := deferredTargetSelection{
+		target:           app.DeferredTaskTarget{HostID: input.HostID, WorkspaceID: input.WorkspaceID, ApplicationID: input.ApplicationID},
+		workspaceReceipt: deferredWorkspaceReceipt(input, originMessageID != ""),
+	}
 	rows, err := tx.Query(ctx, `SELECT r.request_metadata,r.service_instance_id::text,i.instance_id::text,intent.message_id FROM task_revision_intents intent
 JOIN conversation_message_routes r ON r.message_id=intent.message_id AND r.owner_id=intent.owner_id
  AND r.actor_id=intent.initiator_id AND r.conversation_id=intent.conversation_id
@@ -101,11 +145,13 @@ ORDER BY intent.expected_revision`, value.ID, value.OwnerID, value.InitiatorID, 
 			if update.HostID != selection.target.HostID {
 				selection.target.HostID, selection.target.WorkspaceID, selection.target.ApplicationID = update.HostID, "", ""
 				selection.workspaceSource, selection.applicationSource = "", ""
+				selection.workspaceReceipt = deferredProjectWorkspaceReceipt{}
 			}
 			selection.hostSource = messageID
 		}
 		if update.WorkspaceID != "" {
 			selection.target.WorkspaceID, selection.workspaceSource = update.WorkspaceID, messageID
+			selection.workspaceReceipt = deferredWorkspaceReceipt(update, originMessageID != "")
 		}
 		if update.ApplicationID != "" {
 			selection.target.ApplicationID, selection.applicationSource = update.ApplicationID, messageID
@@ -363,6 +409,9 @@ WHERE task_id=$1 AND agent_generation=$2 AND state='active'`, value.ID, value.Ag
 			return domain.NewError(domain.CodeInvalidState, "deferred Workspace Agent lease changed")
 		}
 		if bound.WorkspaceID == "" {
+			if err := verifyDeferredProjectWorkspaceReceipt(intent.workspaceReceipt, workspaceOwner, resourceVersion, &revision, digest); err != nil {
+				return err
+			}
 			var unresolved bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_operations WHERE task_id=$1 AND status IN ('prepared','dispatched','unknown'))
  OR EXISTS (SELECT 1 FROM task_mcp_connector_operations WHERE task_id=$1 AND status IN ('prepared','dispatched','unknown'))
@@ -524,6 +573,9 @@ func (s *Store) BindDeferredTaskTarget(ctx context.Context, value task.Task, sel
 			}
 		}
 		if selected.WorkspaceID != "" && bound.WorkspaceID == "" {
+			if err := verifyDeferredProjectWorkspaceReceipt(intent.workspaceReceipt, workspaceOwner, resourceVersion, revision, digest); err != nil {
+				return err
+			}
 			bound.HostID, bound.WorkspaceID = selected.HostID, selected.WorkspaceID
 			bound.WorkspaceOwnerID, bound.WorkspaceProjectResourceVersion = workspaceOwner, resourceVersion
 			bound.InputRevision, bound.WorkspaceCheckpointRevision, bound.ContextDigest = revision, revision, digest
