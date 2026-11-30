@@ -234,8 +234,12 @@ type TaskValidationReplayEvidence struct {
 	// serialized to the reviewer model; the Store must compare it with the
 	// current Task claim and the durable check-operation fences.
 	FinalWorkspaceSnapshotProof *TaskValidationFinalWorkspaceSnapshotProof `json:"-"`
-	PlanRevision                int64                                      `json:"plan_revision"`
-	Checks                      []TaskValidationReplayCheckEvidence        `json:"checks"`
+	// IssueBaseline is the current Store revalidation of the immutable B01
+	// receipt. It is descriptive context and is intentionally excluded from
+	// EvaluateTaskValidationPlanReplay's H07 result.
+	IssueBaseline *TaskValidationIssueBaselineReplayEvidence `json:"issue_baseline,omitempty"`
+	PlanRevision  int64                                      `json:"plan_revision"`
+	Checks        []TaskValidationReplayCheckEvidence        `json:"checks"`
 	// ClientObservations are current-candidate assertions submitted by an
 	// installed user client. They are explicitly unverified and never satisfy
 	// a runner check or change the replay state.

@@ -28,7 +28,9 @@
 
 ## Morde Harness 总览 · 收件到交付
 
-**首批交付流程开工评审（2026-11-30）。** 图中的 03、04/05、06、07 分别承担任务恢复、工具执行、候选核验与原会话回告。首批用“含糊需求变成可评审改动”和“真实缺陷从复现到验证”检验这条链。新增设计约定了离线等待何时唤醒、失败后怎样选下一步、改要求何时生效，以及进度追问与终稿同时到达时怎样交付。两条流程均待实施与真实客户端签收。[决策顺序](design/Morde-Harness-能力设计与开工评审.md#decision-on-resume) · [原会话发布](design/Morde-Harness-能力设计与开工评审.md#publication-race) · [首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)
+**首批交付流程开工评审（2026-11-30）。** 图中的 03、04/05、06、07 分别承担任务恢复、工具执行、候选核验与原会话回告。首批用“含糊需求变成可评审改动”和“真实缺陷从复现到验证”检验这条链。新增设计约定了离线等待何时唤醒、失败后怎样选下一步、改要求何时生效，以及进度追问与终稿同时到达时怎样交付。[决策顺序](design/Morde-Harness-能力设计与开工评审.md#decision-on-resume) · [原会话发布](design/Morde-Harness-能力设计与开工评审.md#publication-race) · [首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)
+
+**首批交付实现进展（2026-12-01）。** A02 已接入当前候选的桌面用户观察、证据引用与 Review replay；这些观察明确属于未验证的客户端陈述，不能替代可信 Runner。B01 已将已批准的仓库限定 Issue/commit/tree/source 读取持久化为可重验基线回执；只有完整未截断源码树与完整 Workspace 内容逐文件匹配时才认定源副本一致。A02 的真实 PC 候选交互、B01 的真实 GitHub 授权任务、B02 的红绿配对及两条流程签收仍待做，见[首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)与[执行记录](验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
 
 ```mermaid
 flowchart TD
@@ -48,7 +50,7 @@ flowchart TD
   end
 
   subgraph finish[验证与交付]
-    V["06 验证复核<br/>检查回执、覆盖范围和版本栅栏<br/>H07 实际 runner/覆盖证据待补"]
+    V["06 验证复核<br/>A02 客户端观察是未验证陈述；B01 Issue 基线可重验<br/>B02 红绿配对与真实 runner/覆盖仍待验"]
     Q["07 / 09 原会话交付<br/>直接回复、进度、结果、失败/取消或待对账<br/>回执重连补报；iOS 可选系统提醒，原生双端待验"]
   end
 

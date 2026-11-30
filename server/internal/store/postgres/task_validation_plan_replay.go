@@ -96,6 +96,10 @@ func (s *Store) ReadTaskValidationReplayEvidence(ctx context.Context,
 			return err
 		}
 		evidence, err = loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, nil)
+		if err != nil || evidence == nil {
+			return err
+		}
+		evidence.IssueBaseline, err = readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
 		return err
 	})
 	if err != nil {
