@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
@@ -107,6 +109,16 @@ func TestPostgresCloudDSHTaskPlanPersistsReplaysAndFencesRevisions(t *testing.T)
 	var planEvents int
 	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1 AND event_type='task.plan'`, lease.Fence.TaskID).Scan(&planEvents); err != nil || planEvents != 2 {
 		t.Fatalf("append-only plan event count = %d, err=%v", planEvents, err)
+	}
+	var previousPlan *task.Plan
+	var previousPlanSequence int64
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		previousPlan, previousPlanSequence, err = latestTaskPlanBeforeRevision(ctx, tx, lease.Fence.TaskID, 1)
+		return err
+	}); err != nil || previousPlan == nil || previousPlan.TaskRevision != 0 || previousPlan.Revision != 2 ||
+		previousPlanSequence != second.Sequence {
+		t.Fatalf("prior Task revision plan = %+v sequence=%d err=%v", previousPlan, previousPlanSequence, err)
 	}
 }
 

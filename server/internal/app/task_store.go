@@ -114,28 +114,32 @@ type TaskK2Projection struct {
 }
 
 type TaskDetails struct {
-	Task                            task.Task
-	ReadRestricted                  bool // Status remains readable, but operational details and chat navigation are withheld.
-	Attention                       *TaskAttention
-	Dependencies                    []Dependency
-	ChildJobs                       []ChildJob
-	ResultReview                    *ResultReview
-	Validation                      TaskValidationSummary
-	ValidationEvidence              *TaskValidationEvidenceRecord
-	AssistantMessage                *AssistantMessageSnapshot
-	CurrentRevisionStarted          *bool
-	ResultMessagePending            bool
-	ResultMessagePublished          bool
-	ScheduleObservation             *schedule.ObservationSpec
-	Steps                           []task.Step
-	Agents                          []TaskAgentExecution
-	BatchItems                      []task.BatchItem
-	Artifacts                       []task.Artifact
-	PendingRequest                  *task.PendingRequest
-	ClarificationRequests           []task.ClarificationRequest
-	StopRequest                     *task.StopRequest
-	StopOperationIDs                []string
-	Plan                            *task.Plan
+	Task                   task.Task
+	ReadRestricted         bool // Status remains readable, but operational details and chat navigation are withheld.
+	Attention              *TaskAttention
+	Dependencies           []Dependency
+	ChildJobs              []ChildJob
+	ResultReview           *ResultReview
+	Validation             TaskValidationSummary
+	ValidationEvidence     *TaskValidationEvidenceRecord
+	AssistantMessage       *AssistantMessageSnapshot
+	CurrentRevisionStarted *bool
+	ResultMessagePending   bool
+	ResultMessagePublished bool
+	ScheduleObservation    *schedule.ObservationSpec
+	Steps                  []task.Step
+	Agents                 []TaskAgentExecution
+	BatchItems             []task.BatchItem
+	Artifacts              []task.Artifact
+	PendingRequest         *task.PendingRequest
+	ClarificationRequests  []task.ClarificationRequest
+	StopRequest            *task.StopRequest
+	StopOperationIDs       []string
+	Plan                   *task.Plan
+	// PreviousRevisionPlan is internal execution context for requirement
+	// rebasing. It is never returned in the public Task response; old evidence
+	// is historical and cannot satisfy the current revision.
+	PreviousRevisionPlan            *task.Plan `json:"-"`
 	PlanEventSequence               *int64
 	RequirementManifestConfirmation *TaskRequirementManifestConfirmation
 	ExternalWait                    *TaskExternalWaitOutcome

@@ -478,6 +478,31 @@ test('task start validates the current Harness binding against its identity and 
   assert.equal(validStart({ ...taskValidationReviewStart(), harness_binding: bound.harness_binding }), false)
 })
 
+test('task start validates prior requirement context without treating it as current evidence', () => {
+  const bound = {
+    ...start,
+    conversation_id: 'conversation_123',
+    task_revision: 2,
+    harness_binding: {
+      version: 2, task_id: start.task_id, owner_id: start.owner_id, initiator_id: 'actor_123',
+      conversation_id: 'conversation_123', task_revision: 2, objective_sha256: 'ab'.repeat(32),
+      authorization_version: start.authorization_version, authorization_scopes: ['task:read', 'task:submit'],
+      capability_catalog_sha256: 'cd'.repeat(32), capabilities: [], requirement_manifest_state: 'unavailable',
+      evidence_requirements: [],
+      prior_requirement_set: {
+        task_revision: 0, plan_revision: 1, state: 'candidate', manifest_sha256: 'ef'.repeat(32),
+        requirements: [{ id: 'rq_1234567890abcdef', statement: 'The regression remains required.', kind: 'test',
+          scope_mode: 'targeted', coverage_paths: ['server'], source: { kind: 'user_message', message_id: 'message_123', content_sha256: '12'.repeat(32) } }],
+      },
+    },
+  }
+  assert.equal(validStart(bound), true)
+  assert.equal(validStart({ ...bound, harness_binding: { ...bound.harness_binding,
+    prior_requirement_set: { ...bound.harness_binding.prior_requirement_set, task_revision: 2 } } }), false)
+  assert.equal(validStart({ ...bound, harness_binding: { ...bound.harness_binding,
+    prior_requirement_set: { ...bound.harness_binding.prior_requirement_set, manifest_sha256: 'bad' } } }), false)
+})
+
 test('task start rejects the upstream ask_user_question extension entry', () => {
   assert.equal(validStart({ ...start, tools: [upstreamAskUserQuestionTool] }), false)
   assert.equal(validStart({ ...start, tools: [structuredAskUserTool] }), true)

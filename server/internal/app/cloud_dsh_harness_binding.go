@@ -13,11 +13,12 @@ import (
 	"morde/server/internal/domain/task"
 )
 
-const CloudDSHHarnessBindingVersion = 1
+const CloudDSHHarnessBindingVersion = 2
 
 // CloudDSHHarnessBinding is a server-built projection for one Task revision.
-// It describes the current request boundary and exact capability catalog; it
-// does not grant authority or certify that requirements have been met.
+// It describes the current request boundary, exact capability catalog, and
+// any prior obligations supplied only as historical rebase context; it does
+// not grant authority or certify that requirements have been met.
 type CloudDSHHarnessBinding struct {
 	Version                     int                               `json:"version"`
 	TaskID                      string                            `json:"task_id"`
@@ -42,6 +43,18 @@ type CloudDSHHarnessBinding struct {
 	RequirementManifestDigest   string                            `json:"requirement_manifest_digest,omitempty"`
 	RequirementManifestState    string                            `json:"requirement_manifest_state"`
 	EvidenceRequirements        []task.PlanVerificationObligation `json:"evidence_requirements"`
+	PriorRequirementSet         *CloudDSHPriorRequirementSet      `json:"prior_requirement_set,omitempty"`
+}
+
+// CloudDSHPriorRequirementSet gives the current root Agent a bounded view of
+// explicit obligations from the latest earlier Task plan. Its presence never
+// makes old evidence current or confirms that the prior set was complete.
+type CloudDSHPriorRequirementSet struct {
+	TaskRevision   int64                             `json:"task_revision"`
+	PlanRevision   int64                             `json:"plan_revision"`
+	State          string                            `json:"state"`
+	ManifestSHA256 string                            `json:"manifest_sha256,omitempty"`
+	Requirements   []task.PlanVerificationObligation `json:"requirements"`
 }
 
 type CloudDSHHarnessCapability struct {
@@ -179,6 +192,23 @@ func (b *CloudDSHToolBroker) ResolveHarnessBinding(ctx context.Context, claimed 
 				binding.RequirementManifestState = "confirmed"
 			}
 		}
+	}
+	if previous := details.PreviousRevisionPlan; previous != nil {
+		if err := previous.Validate(); err != nil || previous.TaskRevision >= *current.CurrentRevision {
+			return CloudDSHHarnessBinding{}, domain.NewError(domain.CodeInvalidState, "previous Task plan is invalid")
+		}
+		prior := &CloudDSHPriorRequirementSet{TaskRevision: previous.TaskRevision, PlanRevision: previous.Revision,
+			State: "unavailable", Requirements: []task.PlanVerificationObligation{}}
+		if manifest := previous.RequirementManifest; manifest != nil {
+			digest, digestErr := previous.RequirementManifestDigest()
+			if digestErr != nil || digest != manifest.Digest {
+				return CloudDSHHarnessBinding{}, domain.NewError(domain.CodeInvalidState, "previous Task requirement manifest is invalid")
+			}
+			prior.State = "candidate"
+			prior.ManifestSHA256 = digest
+			prior.Requirements = append([]task.PlanVerificationObligation(nil), manifest.Obligations...)
+		}
+		binding.PriorRequirementSet = prior
 	}
 	return binding, nil
 }

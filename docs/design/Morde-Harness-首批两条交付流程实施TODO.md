@@ -55,7 +55,7 @@
   - **可复用。** 保留普通失败返回同一 DSH 会话的机制、`CloudDSHToolBroker.Reconcile`、`authorizeMCPCall` 的精确审批，以及 `TaskService.RetryStep` 到 `RequestTaskStepRetry` 的手动重试语义。重投先查操作状态。协议或 checkpoint 不可信时沿现有停机与对账处理。[重试入口](../../server/internal/app/task_service.go)
   - **验收。** 注入 300 秒限流、冲突导致的确定读取失败、已执行的候选写回包丢失。已有受控 Worker 回归验证同一 DSH session 收到安全限流指引后选择另一已授权工具，并得到匹配来源结果；PostgreSQL 回归验证同 Task 同连接器冷却阻止新派发，其他已授权连接器不受影响。Workspace 候选写回包丢失的对账用例验证先保持未知，收据可读后复用原结果且只提交一次。真实供应商/实机 Task、冲突换路的真实证据、未知 MCP 写状态仍待验；没有连接器状态查询协议时继续安全暂停。重复唤醒不增加该次写的外部效果。[限流分支](../../server/internal/app/cloud_dsh_mcp.go) · [Worker 工具回包](../../server/internal/worker/cloud_dsh_session_tree.go) · [Broker 对账](../../server/internal/app/cloud_dsh_tool_broker.go) · [精确步骤重试](../../server/internal/store/postgres/task_step_retry.go)
 
-- [ ] **S05（未开始，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
+- [ ] **S05（进行中：有序接收、消息摘要绑定、旧代停止栅栏与未知操作对账已实现；本次将前一修订的结构化验收项只读投影到 DSH start/resume，并明确旧证据不能满足新修订；逐项处置记录、失效派生物映射、终态后续 Task 与端到端仍待实现，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
 
   - **改动。** 改 `beginConversationTaskRevision / ApplyNextConversationTaskRevision` 的绑定、等待失效和摘要投影。拟增 `RebaseRequirements`，按顺序合并用户修正，每项标保留、重取证、重做或移除。活动期间改同一 Task。若旧任务先提交终态，再接到明确的新交办，则用来源消息幂等建关联后续任务，原终稿和未知操作保留原归属。
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。
@@ -67,7 +67,7 @@
   - **可复用。** 使用现有 `PrepareTaskWorkspaceView` 创建/恢复绑定的 Task 视图，按实际 Workspace 类型复用 `CommitTaskWorkspacePublishDirect`、`GetDiff`、`VerifyCommittedArtifact`。候选产出在授权隔离副本。产物发布函数只指向任务私有目标。若现有发布配置指向共享工作区，先建立受权私有目标或导出到任务产物，禁止把评审候选提交到原共享目录。
   - **验收。** 大于整文件上限的目标可按范围定位，基线并发变化触发重读，写后崩溃按原键找回，一半写入的多文件改动不可作为成品。原会话能打开受权的固定差异或已验证产物，超大 diff 显示所覆盖的范围。[Workspace 操作](../../server/internal/app/cloud_dsh_workspace_tools.go) · [隔离视图](../../runtime/morde-runtime/runtimefiles/task_workspace.go) · [候选提交](../../server/internal/app/task_workspace_publish.go) · [差异](../../server/internal/app/workspace_diff.go) · [产物证明](../../server/internal/app/task_artifact_proof.go)
 
-- [ ] **S07（未开始，依赖 S03、S04）一项待人决定，独立步骤仍能执行。**
+- [ ] **S07（未开始：审计确认当前审批/澄清会让整 Task 进入 waiting_user，尚无绑定阻塞步骤/要求及仍运行租约的部分等待合同，依赖 S03、S04）一项待人决定，独立步骤仍能执行。**
 
   - **改动。** 改 `pauseForApproval`、`CommitTaskProgress`、`RespondToPendingRequest`、`ExpireNextPendingRequest` 及其到期事务。对新版协议，将唯一待批请求与具体步骤、修订、参数指纹和 operation 绑定，用户两端任一答复即原子消费。在 `clarify`、`AnswerStructuredClarificationRequest` 增加“步骤待答”分支，保留澄清自己的 ID、类型和生效修订。只有所有可执行项都受阻时才整项等候。有运行中的 Worker 时只发唤醒事件，执行权仍归持有效租约的一方。
   - **可复用。** 保留每 Task 一张活动审批、逐次审批哈希和版本检查。普通业务澄清优先完成共同部分，沿用旧协议的整项等待与结构化答复。只有必须提前问且还可推进独立工作时才用新版步骤待答。批准外部动作只消费与该次动作匹配的审批记录。

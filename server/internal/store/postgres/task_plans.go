@@ -166,6 +166,33 @@ AND payload #>> '{plan,task_revision}'=$2 ORDER BY sequence DESC LIMIT 1`, taskI
 	return &event.Plan, planEventSequence, nil
 }
 
+// latestTaskPlanBeforeRevision loads the most recent persisted plan from an
+// earlier Task revision. It is descriptive rebase context only; callers must
+// not treat its evidence or confirmations as current.
+func latestTaskPlanBeforeRevision(ctx context.Context, tx pgx.Tx, taskID string, taskRevision int64) (*task.Plan, int64, error) {
+	if taskRevision < 1 {
+		return nil, 0, nil
+	}
+	var payload []byte
+	var planEventSequence int64
+	err := tx.QueryRow(ctx, `SELECT sequence,payload FROM task_events WHERE task_id=$1 AND event_type='task.plan'
+AND (payload #>> '{plan,task_revision}') ~ '^[0-9]+$'
+AND (payload #>> '{plan,task_revision}')::numeric < $2
+ORDER BY (payload #>> '{plan,task_revision}')::numeric DESC,sequence DESC LIMIT 1`, taskID, taskRevision).Scan(&planEventSequence, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read previous Task revision plan: %w", err)
+	}
+	var event appTaskPlanEvent
+	if planEventSequence < 1 || len(payload) > 64<<10 || json.Unmarshal(payload, &event) != nil || event.Plan.Validate() != nil ||
+		event.Plan.TaskRevision >= taskRevision || event.PlanRevision != event.Plan.Revision || event.TaskRevision != event.Plan.TaskRevision {
+		return nil, 0, domain.NewError(domain.CodeInvalidState, "stored previous Task revision plan is invalid")
+	}
+	return &event.Plan, planEventSequence, nil
+}
+
 type appTaskPlanEvent struct {
 	StepID       string    `json:"step_id"`
 	Sequence     int64     `json:"sequence"`

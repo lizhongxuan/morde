@@ -74,6 +74,35 @@ func TestResolveHarnessBindingIncludesOnlyCurrentPlanAndConfirmation(t *testing.
 	}
 }
 
+func TestResolveHarnessBindingProjectsPriorRequirementsAsHistoricalContext(t *testing.T) {
+	store, broker, current := newBriefPlanBroker(t)
+	current.CurrentRevision = harnessBindingInt64(2)
+	current.DesiredRevision = harnessBindingInt64(2)
+	current.Objective = "Rebase prior evidence requirements"
+	current.ConversationID = "c1234567"
+	store.details.Task = current
+	prior := harnessBindingPlan(t)
+	prior.TaskRevision = 0
+	prior.RequirementManifest.Digest = ""
+	digest, err := prior.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior.RequirementManifest.Digest = digest
+	if err := prior.Validate(); err != nil {
+		t.Fatalf("prior plan is invalid: %v", err)
+	}
+	store.details.PreviousRevisionPlan = &prior
+
+	binding, err := broker.ResolveHarnessBinding(t.Context(), current, []AgentToolDefinition{cloudDSHTaskPlanDefinition()})
+	if err != nil || binding.Version != 2 || binding.PriorRequirementSet == nil ||
+		binding.PriorRequirementSet.TaskRevision != 0 || binding.PriorRequirementSet.PlanRevision != prior.Revision ||
+		binding.PriorRequirementSet.State != "candidate" || binding.PriorRequirementSet.ManifestSHA256 != digest ||
+		len(binding.PriorRequirementSet.Requirements) != 1 || binding.PriorRequirementSet.Requirements[0].Statement != "The required regression test passes." {
+		t.Fatalf("prior requirements were not projected as historical context: %+v err=%v", binding.PriorRequirementSet, err)
+	}
+}
+
 func TestBuildCloudDSHHarnessBindingFailsClosedOnExpiredOrInvalidCatalog(t *testing.T) {
 	expires := time.Now().Add(-time.Minute)
 	current := task.Task{ID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",

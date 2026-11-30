@@ -305,6 +305,13 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		if err != nil {
 			return err
 		}
+		var previousRevisionPlan *task.Plan
+		if *projected[0].CurrentRevision > 0 {
+			previousRevisionPlan, _, err = latestTaskPlanBeforeRevision(ctx, tx, row.ID, *projected[0].CurrentRevision)
+			if err != nil {
+				return err
+			}
+		}
 		var planEventSequencePointer *int64
 		var requirementManifestConfirmation *app.TaskRequirementManifestConfirmation
 		if plan != nil {
@@ -361,7 +368,8 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			ScheduleObservation: scheduleObservation, Steps: steps, Agents: agents,
 			BatchItems: mapRows(items, taskBatchItemDomain), Artifacts: mapRows(artifacts, taskArtifactDomain),
 			PendingRequest: pendingRequest, ClarificationRequests: clarifications,
-			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PlanEventSequence: planEventSequencePointer,
+			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PreviousRevisionPlan: previousRevisionPlan,
+			PlanEventSequence:               planEventSequencePointer,
 			RequirementManifestConfirmation: requirementManifestConfirmation, ExternalWait: externalWait, Billing: &billing,
 		}
 		return nil

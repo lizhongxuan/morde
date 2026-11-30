@@ -192,3 +192,11 @@
 - 已核实的 MCP Retry-After 仍以失败 operation 和 Task Step 元数据持久保存；正常 Worker 不再因此直接结束当前 DSH 回合。它把固定的安全失败说明、经验证的 Retry-After 秒数和换路指引回传同一会话，不含连接器响应体或内部字段。模型可在原授权目录中选择其他连接器或继续独立工作；冷却时间内再次调用同一 Task/连接器仍由 PostgreSQL 派发栅栏拒绝。明确结束尝试后的 Task 级失败/用户重试入口保留。
 - 新 Worker 回归使用受控模型脚本：第一调用收到 300 秒限流，下一回合调用另一已授权连接器并得到与 `target-123` 对应的来源结果，最终回执来自同一 Agent Session。断言第二回合只收到安全指引，没有结构化内部响应。定向 Worker/App 用例通过；本次修改后服务端全量 `go test ./... -count=1` 通过。
 - 候选 Workspace 写入失去回包仍走既有对账：`TestCloudDSHWorkspaceWriteCommitResponseAndReceiptLookupFailureStaysUnknown` 验证收据读取暂不可用时维持 unknown，恢复后复用原回执且提交次数仍为 1。若连接器本身没有 operation-status 查询协议，未知 MCP 写不能被证明完成，仍暂停而不重放。真实供应商模型、实机端到端和隔夜组合未做，本项不代表 S04 签收。
+
+## S05a · 把前一修订验收项投影为历史上下文
+
+Task 详情现在只在内部执行上下文中读取当前修订之前最近一份有效计划。DSH Harness binding 升为 v2，在有前序计划时附带验收清单状态、修订/计划版本、清单摘要和条目；清单缺失时明确标为 unavailable。Runtime 严格校验这一新增字段，并提示主 Agent 对照当前修订重新评估；旧修订的验证、审批均不能满足新修订。此投影不修改 Task 公共响应，不增加任何能力或复用旧 evidence。
+
+- 定向回归：Harness binding 投影及前序计划读取/验证通过；Runtime 单项新增协议用例通过。
+- 全量验证：`cd server && go test ./... -count=1` 通过；`cd runtime/morde-cloud-runtime && node --test --test-concurrency=1 test/*.test.mjs` 通过，341/341，0 失败、0 跳过；`git diff --check` 通过。
+- S05 仍进行中：逐项保留/重取证/重做/移除的持久处置、派生证据与审批失效映射、终态后续 Task 及端到端交付尚未实现或验收。本次没有启动 PC 测试 Task、调用真实模型或部署服务。
