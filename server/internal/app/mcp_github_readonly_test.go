@@ -287,7 +287,9 @@ func TestGitHubIssueBaselineBindsApprovedReadsToTaskWorkspaceSnapshot(t *testing
 	contextDigest := sha256.Sum256([]byte("task input workspace manifest"))
 	claimed.WorkspaceID, claimed.InputRevision, claimed.WorkspaceCheckpointRevision = workspaceID, &inputRevision, &inputRevision
 	claimed.ContextDigest = contextDigest[:]
+	claimed.ConversationID = "c1234567"
 	claimed.CurrentRevision, claimed.DesiredRevision = &taskRevision, &taskRevision
+	claimed.Authorization.Version = 1
 	store.details.Task = claimed
 	store.binding = &workspace.Binding{OwnerID: claimed.OwnerID, Workspace: workspace.Workspace{ID: workspaceID, OwnerID: claimed.OwnerID}, BindingVersion: 1}
 	connector := store.values["k1234567"]
@@ -342,7 +344,8 @@ func TestGitHubIssueBaselineBindsApprovedReadsToTaskWorkspaceSnapshot(t *testing
 		t.Fatalf("baseline receipt digest = %q err=%v, want %q", receipt.ReceiptSHA256, err, expectedReceiptSHA256)
 	}
 	if receipt.Version != "morde.github.issue-baseline.v1" || receipt.ReceiptSHA256 == "" || receipt.TaskID != claimed.ID ||
-		receipt.TaskRevision != taskRevision || receipt.ConnectorID != connector.ID || receipt.Repository != "acme/demo" ||
+		receipt.TaskRevision != taskRevision || receipt.TaskAuthorizationVersion != claimed.Authorization.Version ||
+		receipt.ConnectorID != connector.ID || receipt.Repository != "acme/demo" ||
 		receipt.Issue.Number != 42 || receipt.Issue.URL != "https://github.com/acme/demo/issues/42" ||
 		receipt.Issue.Evidence.ApprovalRequestSHA256 == "" || receipt.Source.CommitEvidence.ApprovalRequestSHA256 == "" ||
 		receipt.Source.CommitSHA != commitSHA || receipt.Source.RootTreeSHA != treeSHA || len(receipt.Source.Reads) != 1 ||

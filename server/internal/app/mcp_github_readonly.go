@@ -264,6 +264,16 @@ type githubIssueBaselineReadEvidence struct {
 	ResultSHA256          string `json:"result_sha256"`
 }
 
+type githubIssueBaselineAuthorization struct {
+	ConnectorOwnerID    string `json:"connector_owner_id"`
+	ProjectID           string `json:"project_id,omitempty"`
+	ProjectGrantVersion int64  `json:"project_grant_version,omitempty"`
+	ConnectorRevision   int64  `json:"connector_revision"`
+	CredentialVersion   int64  `json:"credential_version"`
+	GrantVersion        int64  `json:"grant_version"`
+	ToolSchemaSHA256    string `json:"tool_schema_sha256"`
+}
+
 type githubIssueBaselineSourceRead struct {
 	Path     string                          `json:"path"`
 	Commit   string                          `json:"commit_sha"`
@@ -271,13 +281,18 @@ type githubIssueBaselineSourceRead struct {
 }
 
 type githubIssueBaselineReceipt struct {
-	Version       string `json:"version"`
-	ReceiptSHA256 string `json:"receipt_sha256"`
-	TaskID        string `json:"task_id"`
-	TaskRevision  int64  `json:"task_revision"`
-	ConnectorID   string `json:"connector_id"`
-	Repository    string `json:"repository"`
-	Issue         struct {
+	Version                  string                           `json:"version"`
+	ReceiptSHA256            string                           `json:"receipt_sha256"`
+	TaskID                   string                           `json:"task_id"`
+	TaskOwnerID              string                           `json:"task_owner_id"`
+	InitiatorID              string                           `json:"initiator_id"`
+	ConversationID           string                           `json:"conversation_id"`
+	TaskRevision             int64                            `json:"task_revision"`
+	TaskAuthorizationVersion int64                            `json:"task_authorization_version"`
+	ConnectorID              string                           `json:"connector_id"`
+	Repository               string                           `json:"repository"`
+	Authorization            githubIssueBaselineAuthorization `json:"authorization"`
+	Issue                    struct {
 		Number   int64                           `json:"number"`
 		URL      string                          `json:"url"`
 		Evidence githubIssueBaselineReadEvidence `json:"evidence"`
@@ -290,13 +305,25 @@ type githubIssueBaselineReceipt struct {
 		Reads          []githubIssueBaselineSourceRead `json:"reads"`
 	} `json:"source"`
 	WorkspaceCopy struct {
-		Kind                 string `json:"kind"`
-		WorkspaceID          string `json:"workspace_id"`
-		InputRevision        int64  `json:"input_revision"`
-		CheckpointRevision   int64  `json:"checkpoint_revision"`
-		InputContextSHA256   string `json:"input_context_sha256"`
-		MatchesSourceContent bool   `json:"matches_source_content"`
+		Kind                   string `json:"kind"`
+		WorkspaceID            string `json:"workspace_id"`
+		WorkspaceOwnerID       string `json:"workspace_owner_id"`
+		ProjectResourceVersion int64  `json:"project_resource_version"`
+		BindingVersion         int64  `json:"binding_version"`
+		InputRevision          int64  `json:"input_revision"`
+		CheckpointRevision     int64  `json:"checkpoint_revision"`
+		InputContextSHA256     string `json:"input_context_sha256"`
+		CopyRevision           int64  `json:"copy_revision"`
+		CopyManifestSHA256     string `json:"copy_manifest_sha256,omitempty"`
+		ComparisonState        string `json:"comparison_state"`
+		ComparisonReason       string `json:"comparison_reason,omitempty"`
+		MatchesSourceContent   bool   `json:"matches_source_content"`
 	} `json:"workspace_copy"`
+}
+
+type githubIssueBaselineBuild struct {
+	Receipt    githubIssueBaselineReceipt
+	Operations []TaskGitHubIssueBaselineOperation
 }
 
 type githubIssueReadArguments struct {
@@ -369,35 +396,75 @@ func (b *CloudDSHToolBroker) resolveSelectedGitHubIssueBaseline(ctx context.Cont
 	if currentMCPTaskRevisionValue, err := currentMCPTaskRevision(current); err != nil || currentMCPTaskRevisionValue == nil {
 		return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线 Task 修订不可用或正在变化。"}, nil
 	} else {
-		receipt, err := buildGitHubIssueBaselineReceipt(ctx, operations, connector, grant, current, *currentMCPTaskRevisionValue, repository, raw)
+		build, err := buildGitHubIssueBaselineReceipt(ctx, operations, connector, grant, current, *currentMCPTaskRevisionValue,
+			repository, raw, workspaceServiceForBaseline(b))
 		if err != nil {
 			if ctx.Err() != nil {
 				return AgentToolResult{}, ctx.Err()
 			}
 			return AgentToolResult{Status: AgentToolFailed, Output: "无法从同一 Task、同一仓库的已批准读取回执中建立 Issue 基线。"}, nil
 		}
-		encoded, err := json.Marshal(receipt)
+		encoded, err := json.Marshal(build.Receipt)
 		if err != nil || len(encoded) > maxAgentToolOutputBytes {
 			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线回执超过当前任务的输出上限。"}, nil
+		}
+		baselineStore, ok := b.store.(TaskGitHubIssueBaselineStore)
+		if !ok {
+			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线回执存储暂不可用。"}, nil
+		}
+		workspaceCopySHA, _ := hex.DecodeString(build.Receipt.WorkspaceCopy.CopyManifestSHA256)
+		receiptSHA, decodeErr := hex.DecodeString(build.Receipt.ReceiptSHA256)
+		if decodeErr != nil || len(receiptSHA) != sha256.Size || len(build.Operations) != len(build.Receipt.Source.Reads)+3 {
+			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线回执身份不完整，无法持久保存。"}, nil
+		}
+		inputSHA, _ := hex.DecodeString(build.Receipt.WorkspaceCopy.InputContextSHA256)
+		copyRevision := build.Receipt.WorkspaceCopy.CopyRevision
+		if build.Receipt.WorkspaceCopy.ComparisonState != "observed" && build.Receipt.WorkspaceCopy.ComparisonState != "pending" {
+			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线 Workspace 比较状态无效。"}, nil
+		}
+		evidence := TaskGitHubIssueBaselineEvidence{
+			TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID, ConversationID: current.ConversationID,
+			TaskRevision: *currentMCPTaskRevisionValue, TaskAuthorizationVersion: current.Authorization.Version,
+			ConnectorOwnerID: grant.ConnectorOwnerID, ProjectID: grant.ProjectID,
+			ProjectGrantVersion: grant.ProjectGrantVersion, ConnectorID: grant.ConnectorID, ConnectorRevision: grant.ConnectorRevision,
+			CredentialVersion: grant.CredentialVersion, GrantVersion: grant.GrantVersion, ToolSchemaSHA256: append([]byte(nil), grant.ToolSchemaSHA256...),
+			Repository: build.Receipt.Repository, IssueNumber: build.Receipt.Issue.Number, IssueURL: build.Receipt.Issue.URL,
+			CommitSHA: build.Receipt.Source.CommitSHA, RootTreeSHA: build.Receipt.Source.RootTreeSHA,
+			WorkspaceID: current.WorkspaceID, WorkspaceOwnerID: taskWorkspaceOwner(current),
+			WorkspaceProjectResourceVersion: taskWorkspaceResourceVersion(current),
+			BindingVersion:                  build.Receipt.WorkspaceCopy.BindingVersion,
+			InputRevision:                   build.Receipt.WorkspaceCopy.InputRevision, CheckpointRevision: build.Receipt.WorkspaceCopy.CheckpointRevision,
+			WorkspaceInputSHA256: inputSHA, WorkspaceCopySHA256: workspaceCopySHA, WorkspaceCopyRevision: copyRevision,
+			WorkspaceCopyObserved: build.Receipt.WorkspaceCopy.ComparisonState == "observed",
+			MatchesSourceContent:  build.Receipt.WorkspaceCopy.MatchesSourceContent, Receipt: encoded, ReceiptSHA256: receiptSHA,
+			Operations: build.Operations,
+		}
+		stored, _, err := baselineStore.RecordTaskGitHubIssueBaseline(ctx, evidence)
+		if err != nil || !stored.Current || stored.Evidence.MatchesSourceContent != evidence.MatchesSourceContent ||
+			!bytes.Equal(stored.Evidence.ReceiptSHA256, evidence.ReceiptSHA256) {
+			return AgentToolResult{Status: AgentToolFailed, Output: "Issue 基线身份或授权在保存时已变化，不能保留该回执。"}, nil
 		}
 		return AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, nil
 	}
 }
 
 func buildGitHubIssueBaselineReceipt(ctx context.Context, operations MCPConnectorOperationStore, connector MCPConnectorRecord,
-	grant TaskMCPConnectorGrant, current task.Task, taskRevision int64, repository string, raw json.RawMessage) (githubIssueBaselineReceipt, error) {
+	grant TaskMCPConnectorGrant, current task.Task, taskRevision int64, repository string, raw json.RawMessage,
+	workspaceSync *WorkspaceSyncService) (githubIssueBaselineBuild, error) {
 	arguments, err := validateAgentToolArguments(string(raw))
 	if err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(arguments)))
 	decoder.DisallowUnknownFields()
 	var input githubIssueBaselineInput
 	if err := decoder.Decode(&input); err != nil || len(input.SourceReads) == 0 || len(input.SourceReads) > 32 {
-		return githubIssueBaselineReceipt{}, domain.InvalidArgument("issue_baseline", "baseline read references are invalid")
+		return githubIssueBaselineBuild{}, domain.InvalidArgument("issue_baseline", "baseline read references are invalid")
 	}
 	seenCallIDs := make(map[string]struct{}, 3+len(input.SourceReads))
-	read := func(ref githubIssueBaselineReadRef, toolName string) (MCPConnectorOperation, cloudDSHMCPOutput, githubIssueBaselineReadEvidence, error) {
+	baselineOperations := make([]TaskGitHubIssueBaselineOperation, 0, 3+len(input.SourceReads))
+	var operationBindingVersion int64 = -1
+	read := func(ref githubIssueBaselineReadRef, toolName, readKind, pathValue string) (MCPConnectorOperation, cloudDSHMCPOutput, githubIssueBaselineReadEvidence, error) {
 		if ref.CallID == "" || len(ref.CallID) > 256 || !utf8.ValidString(ref.CallID) || strings.ContainsRune(ref.CallID, '\x00') {
 			return MCPConnectorOperation{}, cloudDSHMCPOutput{}, githubIssueBaselineReadEvidence{}, domain.InvalidArgument("call_id", "is invalid")
 		}
@@ -432,6 +499,11 @@ func buildGitHubIssueBaselineReceipt(ctx context.Context, operations MCPConnecto
 			len(operation.ApprovalRequestHash) != sha256.Size || len(operation.Result) == 0 {
 			return MCPConnectorOperation{}, cloudDSHMCPOutput{}, githubIssueBaselineReadEvidence{}, domain.NewError(domain.CodeConflict, "GitHub baseline operation is not an exact approved result for this Task snapshot")
 		}
+		if operationBindingVersion < 0 {
+			operationBindingVersion = operation.BindingVersion
+		} else if operation.BindingVersion != operationBindingVersion {
+			return MCPConnectorOperation{}, cloudDSHMCPOutput{}, githubIssueBaselineReadEvidence{}, domain.NewError(domain.CodeConflict, "GitHub baseline reads use different Workspace bindings")
+		}
 		expectedApprovalHash, err := cloudDSHMCPApprovalHash(current, taskRevision,
 			ModelToolCall{CallID: ref.CallID, Name: alias}, args, cloudDSHMCPExecutionSource{
 				connectorOwnerID: grant.ConnectorOwnerID, connectorID: grant.ConnectorID,
@@ -451,22 +523,28 @@ func buildGitHubIssueBaselineReceipt(ctx context.Context, operations MCPConnecto
 			return MCPConnectorOperation{}, cloudDSHMCPOutput{}, githubIssueBaselineReadEvidence{}, domain.NewError(domain.CodeConflict, "GitHub baseline operation result is invalid")
 		}
 		resultDigest := sha256.Sum256([]byte(operation.Result))
-		return operation, stored, githubIssueBaselineReadEvidence{OperationID: operation.ID, CallID: operation.CallID, Tool: toolName,
+		evidence := githubIssueBaselineReadEvidence{OperationID: operation.ID, CallID: operation.CallID, Tool: toolName,
 			ApprovalID: operation.ApprovalID, ApprovalVersion: operation.ApprovalVersion, RequestSHA256: hex.EncodeToString(operation.RequestHash),
 			ApprovalRequestSHA256: hex.EncodeToString(operation.ApprovalRequestHash),
-			ResultSHA256:          hex.EncodeToString(resultDigest[:])}, nil
+			ResultSHA256:          hex.EncodeToString(resultDigest[:])}
+		baselineOperations = append(baselineOperations, TaskGitHubIssueBaselineOperation{Kind: readKind, Path: pathValue,
+			OperationID: operation.ID, CallID: operation.CallID, ToolName: operation.ToolName,
+			RequestSHA256: append([]byte(nil), operation.RequestHash...), ApprovalID: operation.ApprovalID,
+			ApprovalVersion: operation.ApprovalVersion, ApprovalRequestSHA256: append([]byte(nil), operation.ApprovalRequestHash...),
+			ResultSHA256: resultDigest[:], Result: []byte(operation.Result)})
+		return operation, stored, evidence, nil
 	}
-	issueOperation, issueResult, issueEvidence, err := read(input.Issue, "issue_read")
+	issueOperation, issueResult, issueEvidence, err := read(input.Issue, "issue_read", TaskGitHubIssueBaselineReadIssue, "")
 	if err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	_ = issueOperation
 	issueArgs, err := decodeGitHubIssueReadArguments(input.Issue.Arguments)
 	if err != nil || issueArgs.Method != "get" || issueArgs.IssueNumber < 1 {
-		return githubIssueBaselineReceipt{}, domain.InvalidArgument("issue", "must identify an exact Issue detail read")
+		return githubIssueBaselineBuild{}, domain.InvalidArgument("issue", "must identify an exact Issue detail read")
 	}
 	if err := requireGitHubBaselineRepository(repository, issueArgs.Owner, issueArgs.Repo); err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	var issueResponse struct {
 		Number  int64  `json:"number"`
@@ -474,19 +552,19 @@ func buildGitHubIssueBaselineReceipt(ctx context.Context, operations MCPConnecto
 	}
 	if len(issueResult.StructuredContent) == 0 || json.Unmarshal(issueResult.StructuredContent, &issueResponse) != nil ||
 		issueResponse.Number != issueArgs.IssueNumber || !githubIssueURLMatches(issueResponse.HTMLURL, repository, issueArgs.IssueNumber) {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub Issue response does not match the approved repository and number")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub Issue response does not match the approved repository and number")
 	}
-	commitOperation, commitResult, commitEvidence, err := read(input.Commit, "get_commit")
+	commitOperation, commitResult, commitEvidence, err := read(input.Commit, "get_commit", TaskGitHubIssueBaselineReadCommit, "")
 	if err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	_ = commitOperation
 	commitArgs, err := decodeGitHubCommitReadArguments(input.Commit.Arguments)
 	if err != nil || !githubMCPObjectSHA1Pattern.MatchString(commitArgs.SHA) || commitArgs.IncludeDiff {
-		return githubIssueBaselineReceipt{}, domain.InvalidArgument("commit", "must identify an exact full-SHA metadata read without a diff")
+		return githubIssueBaselineBuild{}, domain.InvalidArgument("commit", "must identify an exact full-SHA metadata read without a diff")
 	}
 	if err := requireGitHubBaselineRepository(repository, commitArgs.Owner, commitArgs.Repo); err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	var commitResponse struct {
 		SHA  string `json:"sha"`
@@ -501,75 +579,111 @@ func buildGitHubIssueBaselineReceipt(ctx context.Context, operations MCPConnecto
 	}
 	if len(commitResult.StructuredContent) == 0 || json.Unmarshal(commitResult.StructuredContent, &commitResponse) != nil ||
 		commitResponse.SHA != commitArgs.SHA {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub commit response does not match the exact requested SHA")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub commit response does not match the exact requested SHA")
 	}
 	rootTreeSHA := commitResponse.Tree.SHA
 	if rootTreeSHA == "" {
 		rootTreeSHA = commitResponse.Commit.Tree.SHA
 	}
 	if !githubMCPObjectSHA1Pattern.MatchString(rootTreeSHA) {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub commit response has no full root tree SHA")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub commit response has no full root tree SHA")
 	}
-	treeOperation, treeResult, treeEvidence, err := read(input.Tree, "get_repository_tree")
+	treeOperation, treeResult, treeEvidence, err := read(input.Tree, "get_repository_tree", TaskGitHubIssueBaselineReadTree, "")
 	if err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	_ = treeOperation
 	treeArgs, err := decodeGitHubTreeReadArguments(input.Tree.Arguments)
 	if err != nil || treeArgs.TreeSHA != rootTreeSHA {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub tree request is not pinned to the commit root tree")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub tree request is not pinned to the commit root tree")
 	}
 	if err := requireGitHubBaselineRepository(repository, treeArgs.Owner, treeArgs.Repo); err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	var treeResponse struct {
 		SHA     string `json:"sha"`
 		TreeSHA string `json:"tree_sha"`
 	}
 	if len(treeResult.StructuredContent) == 0 || json.Unmarshal(treeResult.StructuredContent, &treeResponse) != nil {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub tree result has no verifiable identity")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub tree result has no verifiable identity")
 	}
 	observedTreeSHA := treeResponse.SHA
 	if observedTreeSHA == "" {
 		observedTreeSHA = treeResponse.TreeSHA
 	}
 	if observedTreeSHA != rootTreeSHA || treeResponse.SHA != "" && treeResponse.TreeSHA != "" && treeResponse.SHA != treeResponse.TreeSHA {
-		return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub tree response does not match the commit root tree")
+		return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub tree response does not match the commit root tree")
 	}
 	reads := make([]githubIssueBaselineSourceRead, 0, len(input.SourceReads))
+	observedReads := make([]githubIssueBaselineObservedSource, 0, len(input.SourceReads))
+	seenPaths := make(map[string]struct{}, len(input.SourceReads))
 	for _, ref := range input.SourceReads {
-		operation, result, evidence, err := read(ref, "get_file_contents")
+		fileArgs, err := decodeGitHubFileReadArguments(ref.Arguments)
+		if err != nil || !safeGitHubRepositoryPath(fileArgs.Path) {
+			return githubIssueBaselineBuild{}, domain.InvalidArgument("source_reads", "source file paths must be unique normalized repository paths")
+		}
+		if _, exists := seenPaths[fileArgs.Path]; exists {
+			return githubIssueBaselineBuild{}, domain.InvalidArgument("source_reads", "source file paths must be unique normalized repository paths")
+		}
+		seenPaths[fileArgs.Path] = struct{}{}
+		operation, result, evidence, err := read(ref, "get_file_contents", TaskGitHubIssueBaselineReadSource, fileArgs.Path)
 		if err != nil {
-			return githubIssueBaselineReceipt{}, err
+			return githubIssueBaselineBuild{}, err
 		}
 		_ = operation
-		fileArgs, err := decodeGitHubFileReadArguments(ref.Arguments)
 		if err != nil || fileArgs.Ref != commitArgs.SHA || !safeGitHubRepositoryPath(fileArgs.Path) ||
 			len(result.StructuredContent) == 0 && len(result.Text) == 0 {
-			return githubIssueBaselineReceipt{}, domain.NewError(domain.CodeConflict, "GitHub source read is not an observed file result at the pinned commit")
+			return githubIssueBaselineBuild{}, domain.NewError(domain.CodeConflict, "GitHub source read is not an observed file result at the pinned commit")
 		}
 		if err := requireGitHubBaselineRepository(repository, fileArgs.Owner, fileArgs.Repo); err != nil {
-			return githubIssueBaselineReceipt{}, err
+			return githubIssueBaselineBuild{}, err
 		}
 		reads = append(reads, githubIssueBaselineSourceRead{Path: fileArgs.Path, Commit: commitArgs.SHA, Evidence: evidence})
+		observedReads = append(observedReads, githubIssueBaselineObservedSource{Path: fileArgs.Path,
+			Operation: baselineOperations[len(baselineOperations)-1], Result: result})
 	}
 	inputRevision := *current.InputRevision
 	checkpointRevision := *current.WorkspaceCheckpointRevision
 	inputContextDigest := hex.EncodeToString(current.ContextDigest)
-	receipt := githubIssueBaselineReceipt{Version: "morde.github.issue-baseline.v1", TaskID: current.ID, TaskRevision: taskRevision,
+	receipt := githubIssueBaselineReceipt{Version: "morde.github.issue-baseline.v1", TaskID: current.ID,
+		TaskOwnerID: current.OwnerID, InitiatorID: current.InitiatorID, ConversationID: current.ConversationID,
+		TaskRevision: taskRevision, TaskAuthorizationVersion: current.Authorization.Version,
 		ConnectorID: grant.ConnectorID, Repository: repository}
+	receipt.Authorization = githubIssueBaselineAuthorization{ConnectorOwnerID: grant.ConnectorOwnerID, ProjectID: grant.ProjectID,
+		ProjectGrantVersion: grant.ProjectGrantVersion, ConnectorRevision: grant.ConnectorRevision,
+		CredentialVersion: grant.CredentialVersion, GrantVersion: grant.GrantVersion, ToolSchemaSHA256: hex.EncodeToString(grant.ToolSchemaSHA256)}
 	receipt.Issue.Number, receipt.Issue.URL, receipt.Issue.Evidence = issueResponse.Number, issueResponse.HTMLURL, issueEvidence
 	receipt.Source.CommitSHA, receipt.Source.RootTreeSHA = commitArgs.SHA, rootTreeSHA
 	receipt.Source.CommitEvidence, receipt.Source.TreeEvidence, receipt.Source.Reads = commitEvidence, treeEvidence, reads
+	comparison := compareGitHubIssueBaselineWorkspace(ctx, workspaceSync, current, commitArgs.SHA, rootTreeSHA, treeResult, observedReads)
 	receipt.WorkspaceCopy.Kind, receipt.WorkspaceCopy.WorkspaceID = "task_workspace_input_snapshot", current.WorkspaceID
+	receipt.WorkspaceCopy.WorkspaceOwnerID = taskWorkspaceOwner(current)
+	receipt.WorkspaceCopy.ProjectResourceVersion = taskWorkspaceResourceVersion(current)
+	receipt.WorkspaceCopy.BindingVersion = operationBindingVersion
 	receipt.WorkspaceCopy.InputRevision, receipt.WorkspaceCopy.CheckpointRevision = inputRevision, checkpointRevision
 	receipt.WorkspaceCopy.InputContextSHA256, receipt.WorkspaceCopy.MatchesSourceContent = inputContextDigest, false
+	receipt.WorkspaceCopy.CopyRevision = comparison.Revision
+	if comparison.Observed {
+		receipt.WorkspaceCopy.ComparisonState = "observed"
+		receipt.WorkspaceCopy.CopyManifestSHA256 = hex.EncodeToString(comparison.ManifestSHA)
+	} else {
+		receipt.WorkspaceCopy.ComparisonState = "pending"
+	}
+	receipt.WorkspaceCopy.ComparisonReason = comparison.Reason
+	receipt.WorkspaceCopy.MatchesSourceContent = comparison.Matches
 	receiptDigest, err := githubIssueBaselineReceiptSHA256(receipt)
 	if err != nil {
-		return githubIssueBaselineReceipt{}, err
+		return githubIssueBaselineBuild{}, err
 	}
 	receipt.ReceiptSHA256 = receiptDigest
-	return receipt, nil
+	return githubIssueBaselineBuild{Receipt: receipt, Operations: baselineOperations}, nil
+}
+
+func workspaceServiceForBaseline(broker *CloudDSHToolBroker) *WorkspaceSyncService {
+	if broker == nil || broker.workspaceTools == nil {
+		return nil
+	}
+	return broker.workspaceTools.workspaces
 }
 
 func githubIssueBaselineReceiptSHA256(value githubIssueBaselineReceipt) (string, error) {

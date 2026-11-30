@@ -93,7 +93,7 @@
 
 ## 4. 路径 B · 真实缺陷从复现到验证
 
-- [ ] **B01（进行中：已加入 Issue 详情、固定 SHA 元数据、精确 SHA 源码树及文件的仓库限定只读工具；`resolve_issue_baseline` 会把同 Task/修订已批准且参数与回执完整匹配的 Issue/commit/tree/source 读证据绑定为摘要回执，并检查 Workspace 输入快照一致；回执明确 `matches_source_content=false`，真实授权调用与 Workspace 副本身份端到端仍待做，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
+- [ ] **B01（进行中：已加入仓库限定的 Issue 详情、固定 SHA commit/tree 与精确源码读取；`resolve_issue_baseline` 只重验同 Task/修订已批准读操作，不发起新 GitHub 请求，migration `00300` 将 Issue、commit、tree/source 调用、审批/参数/结果摘要、Task `auth_version`、connector grant/schema 与 Workspace 输入身份绑定为可重读回执。Store 当前版本重验授权、selection、scope、schema、不可变 Workspace 输入及操作收据；允许候选推进 Workspace revision/checkpoint，但保留基线对原输入快照的绑定。Task 修订/授权版本/输入摘要/schema 漂移或 grant 撤销会使旧回执失效。比较器仅在完整未截断 Git tree、每个文件精确 SHA 内容及完整 Workspace 快照均能读取时置 `matches_source_content=true`；不完整树或副本条件不足时保留 pending/false。App 与隔离 PostgreSQL 测试通过；尚未验证真实 GitHub 授权调用、完整非截断树到 Workspace 全文件比对及真实 Task，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
 
   - **改动。** 在 `discoverSelectedMCP / executeSelectedMCP` 路径增加本地 `resolve_issue_baseline`，从同 Task/修订已批准的仓库限定 Issue/commit/tree/source 读调用中核对原参数、授权摘要、来源回执与固定提交 SHA，再生成完整性摘要回执。它不发起新的 GitHub 请求，也不增加写权限。真实 Workspace 副本身份仍待接通，当前回执不声称远端源码与工作区内容一致。
   - **可复用。** 优先复用现有受权且实际发现的只读操作、`ListTools / CallTool`、`PinSelectedTaskMCPSchema`、`authorizeMCPCall`。
