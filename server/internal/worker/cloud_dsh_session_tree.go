@@ -587,7 +587,7 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		}
 		hasDelegableTools := false
 		for _, definition := range base {
-			if !app.IsCloudDSHClarificationToolName(definition.Name) {
+			if !app.IsCloudDSHClarificationToolName(definition.Name) && definition.Name != app.CloudDSHPlanVerificationToolName {
 				hasDelegableTools = true
 				break
 			}
@@ -1945,7 +1945,8 @@ func cloudDSHRootToolDefinitions(baseDefinitions []app.AgentToolDefinition, chil
 		available -= len(jobTools)
 		hasDelegableTools := false
 		for _, definition := range baseDefinitions {
-			if definition.Name != cloudDSHDelegateToolName && !app.IsCloudDSHClarificationToolName(definition.Name) {
+			if definition.Name != cloudDSHDelegateToolName && !app.IsCloudDSHClarificationToolName(definition.Name) &&
+				definition.Name != app.CloudDSHPlanVerificationToolName {
 				hasDelegableTools = true
 				break
 			}

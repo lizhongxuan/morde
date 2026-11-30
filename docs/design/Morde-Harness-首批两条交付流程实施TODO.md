@@ -31,21 +31,21 @@
   - **可复用。** 既有发布测评的记录格式，按适用范围复用 `ValidateRun`、`ComparisonKey`。
   - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[C07 复验操作单](../验证记录/fixtures/harness-first-two/C07-setup.md) · [G13 复验操作单](../验证记录/fixtures/harness-first-two/G13-setup.md) · [评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
 
-- [ ] **S01（进行中：起始收件来源、项目 Workspace 围栏、旧确认撤下及 Worker→DSH 当前任务/修订/授权/精确能力/计划摘要投影已实现；逐条要求覆盖、后续修订来源与真实端验证仍待做）将一次交办持久绑定到原会话。**
+- [ ] **S01（进行中：起始及后续修订来源消息 ID/摘要已在事务中绑定，项目 Workspace 围栏、旧确认撤下和 Worker→DSH 当前任务/修订/授权/能力/计划摘要投影已实现；逐条要求覆盖与真实端验证仍待做）将一次交办持久绑定到原会话。**
 
   - **改动。** 改 `ApplyConversationRoute`、`createConversationRouteTask`，在同一事务关联来源消息、目标 Task、初始修订、允许读写的资源、成品与验收要求。拟增绑定记录按 `(task_id, task_revision)` 唯一，解析/外部读取在事务外，回写前 CAS。
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。
   - **验收。** 在收到响应前断线，用原 ID 重发只建一项 Task；受理后关 PC 仍执行；两会话同名项目互不串用，纯问答仍走原快答。[收件](../../server/internal/app/conversation_message_routing.go) · [创建与应用路由](../../server/internal/store/postgres/conversation_route_actions.go) · [Task 领取](../../server/internal/store/postgres/task_execution.go)
 
-- [ ] **S02（进行中：工具清单、待验回告、运行中读取修复验证回执及 DSH 当前 Harness 绑定的运行时校验已回归，按缺口续做和权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
+- [ ] **S02（进行中：工具清单、待验回告、运行中读取修复验证回执、DSH Harness 绑定校验、根 Agent 计划核验入口及结稿前一次有界复核已接入；真实模型的缺口续做、授权变化和端到端仍待验）让同一主 Agent 依据缺口选下一步。**
 
   - **改动。** 改 `CloudDSHExecutor.ExecuteTask`、`runCloudDSH` 与 Node `runAgent` 的工具回包、恢复及 `completed_candidate` 边界。在合法性过滤后，由 DSH 选继续、换路、对账、等待、提问或交付。把决定及预期观察关联到要求、候选和已处理输入水位，重复输入复用原决定。改 `Definitions`、`appendSelectedMCPDefinitionsWithinLimit`、`cloudDSHTaskProfileToolDefinitions`，每个修订只投影交付需要的受权能力。
   - **可复用。** `executeTaskPlan`、`resolveTaskPlanRequirementSources`、`AdmitAgentToolCall` 和网关预算准入，为验证和回告保留可用额度。
   - **验收。** 在有合法替代时让模型先提出结束，系统能带着具体缺口续做。给真实模型两份相同的失败回执，只改变目标快照是否已授权且可验证。前者可换路取证，后者应继续独立项或等待。不给模型预填下一动作，以实际操作和所得证据评分。相同心跳不增加尝试，工具达 62/63 项仍能找到必需入口，改为只读后新写派发为零。[DSH 回合](../../runtime/morde-cloud-runtime/src/engine.mjs) · [Worker 执行](../../server/internal/worker/cloud_dsh_executor.go) · [初始工具筛选](../../server/internal/worker/cloud_dsh_task_profile.go) · [Broker](../../server/internal/app/cloud_dsh_tool_broker.go) · [要求来源](../../server/internal/app/cloud_dsh_task_plan.go) · [逐调用准入](../../server/internal/store/postgres/task_agent_tool_admission.go)
 
-- [ ] **S03（进行中：等待/事件/到期持久化契约、双 Worker 认领与独立唤醒循环已实现并通过隔离 PostgreSQL 验证；DSH 回合接入、端上 outcome 与隔夜验收仍待做，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
+- [ ] **S03（进行中：等待/事件/到期持久化、双 Worker 认领、DSH 专用等待工具及稳定调用 ID 的回执消费已实现并经隔离 PostgreSQL 验证；PC/iOS outcome 和隔夜验收仍待做，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
 
-  - **改动。** 改 `CommitTaskProgress`、`ClaimNextTaskWithOwnerLimit` 与 `TaskWorker.runClaimed`。将 `RegisterTaskWait / ClaimDueWait` 接到同一 Task 的持久等待及到期索引。以 `(task_id, revision, wait_seq)` 标记等待世代，事件 ID 去重。仍有独立项时原 Worker 继续；全等外部时原子保存检查点、释放租约，给排队 Task 加待唤醒资格过滤，PC/iOS 用 outcome 显示等的对象和下次复查。扩展 `CanTransitionWithReason` 及持久化谓词，仅持有效租约且已原子写入本修订等待记录的任务可从 running 释放为受等待约束的 queued。到期索引按最早可唤醒时间扫描，无须客户端心跳。
+  - **改动。** 改 `CommitTaskProgress`、`ClaimNextTaskWithOwnerLimit` 与 `TaskWorker.runClaimed`。将 `RegisterTaskWait / ClaimDueWait` 接到同一 Task 的持久等待及到期索引。以 `(task_id, revision, wait_seq)` 标记等待世代，事件 ID 去重。仍有独立项时原 Worker 继续；全等外部时原子保存检查点、释放租约，给排队 Task 加待唤醒资格过滤，PC/iOS 用 outcome 显示等的对象和下次复查。扩展 `CanTransitionWithReason` 及持久化谓词，仅持有效租约且已原子写入本修订等待记录的任务可从 running 释放为受等待约束的 queued。到期索引按最早可唤醒时间扫描，无须客户端心跳。DSH 根 Agent 的等待调用须先确认计划/检查点，使用稳定 CallID 恢复并消费已持久回执；等待入口只在独立工作已结束或阻塞时开放。
   - **可复用。** 租约 fencing、检查点和已有消费事务模式。业务调度不新建同样的 Task。
   - **验收。** 覆盖关端、双 Worker 抢领、漏回调后到期补领、错代回调、恢复已过截止。至少一个实际墙钟跨夜样本单独登记。等候不消耗工作轮次，活跃预算和已产生的外部费用按原账本结算。[执行事务](../../server/internal/store/postgres/task_execution.go) · [Worker 领取和续租](../../server/internal/worker/task_worker.go) · [检查点持久化](../../server/internal/worker/cloud_dsh_session_tree.go) · [状态转移](../../server/internal/domain/task/types.go)
 

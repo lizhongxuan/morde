@@ -18,6 +18,8 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { apply as nativeToolExecutorApply, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
 import { hermesCompactionBudget, hermesCompactionMadeProgress, originalToolResultsForRange, selectHermesCompactionRange, taskBudgetHermesCompactionBudget } from './hermes-compaction-window.mjs'
 
+import { PLAN_VERIFICATION_HANDOFF, PLAN_VERIFICATION_TOOL, planVerificationHandoff } from './plan-verification-handoff.mjs'
+
 const MAX_CHECKPOINT_PAYLOAD_BYTES = 1024 * 1024
 const MAX_RESTORE_BYTES = 8 * 1024 * 1024
 const MAX_RESTORE_EVENTS = 100_000
@@ -2846,6 +2848,23 @@ export async function runAgent(ipc, frame) {
     if (jobs.some(job => job.status === 'unknown')) throw new Error('background child outcome is unknown')
   }
 
+  async function reviewPlanBeforeDelivery(agent, state) {
+    if (state.failed || state.toolFailure || ipc.cancelled || durable.superseded || durable.terminalFailureReason ||
+        frame.step_retry !== undefined || agent.inbox.hasPending ||
+        durable.modelDeliveryVersion !== durable.messageDeliveryVersion ||
+        !(frame.tools ?? []).some(tool => tool.name === PLAN_VERIFICATION_TOOL)) return
+    const events = agent.session.snapshotEvents()
+    if (!events.some(event => event.type === 'tool/call' && event.data?.name === 'morde_task_plan_update')) return
+    let recovery
+    try { recovery = recoveryToolCalls(events, frame.tools) } catch { return }
+    if (!recovery.completed) return
+    const text = planVerificationHandoff(events, recovery.calls, frame.task_revision)
+    if (!text) return
+    agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'plugin', plugin: PLAN_VERIFICATION_HANDOFF } }))
+    await agent.whenIdle()
+    if (!await ctx.sessions.flush(agent.session)) throw new Error('plan verification handoff checkpoint unavailable')
+  }
+
   function completedBackgroundHandoffs(events) {
     const reviewed = new Set()
     for (let index = 0; index < events.length; index++) {
@@ -3383,6 +3402,9 @@ export async function runAgent(ipc, frame) {
       if (taskValidationReview) return taskValidationReviewSettled(identity, agent, durable)
       await waitForBackgroundJobs()
       await agent.whenIdle()
+      await reviewPlanBeforeDelivery(agent, state)
+      await waitForBackgroundJobs()
+      await agent.whenIdle()
       if (!await ctx.sessions.flush(agent.session)) throw new Error('checkpoint listener unavailable after background jobs')
       if (state.failed || state.toolFailure || ipc.cancelled) throw new Error('session did not remain idle after background jobs')
       if (agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data?.reason?.kind !== 'completed') {
@@ -3427,6 +3449,9 @@ export async function runAgent(ipc, frame) {
       return taskValidationReviewSettled(identity, agent, durable)
     }
     if (resultState === 'completed_candidate') {
+      await waitForBackgroundJobs()
+      await agent.whenIdle()
+      await reviewPlanBeforeDelivery(agent, state)
       await waitForBackgroundJobs()
       await agent.whenIdle()
       if (!await ctx.sessions.flush(agent.session)) throw new Error('checkpoint listener unavailable after background jobs')

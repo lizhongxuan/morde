@@ -760,7 +760,8 @@ func openCloudDSHTaskSummary(value task.Task, contextValue *task.ConversationCon
 func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
 	toolNames := make([]string, 0, len(available))
 	for _, tool := range available {
-		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" && !tool.WaitCapable {
+		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" && !tool.WaitCapable &&
+			tool.Name != app.CloudDSHPlanVerificationToolName {
 			toolNames = append(toolNames, tool.Name)
 		}
 	}
@@ -876,7 +877,7 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 	selected := make(map[string]struct{}, len(arguments.ToolNames))
 	for _, name := range arguments.ToolNames {
 		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || cloudDSHJobTool(name) ||
-			name == cloudDSHResultEvidenceToolName || name == "ask_user" {
+			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName {
 			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent tool selection is invalid")
 		}
 		if _, exists := selected[name]; exists {

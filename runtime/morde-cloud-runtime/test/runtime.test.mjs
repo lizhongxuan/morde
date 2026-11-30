@@ -9074,3 +9074,65 @@ test('account runtime shutdown explicitly terminates unfinished Tasks', async t 
   assert.ok(frames.some(frame => frame.type === 'runtime_stopped'))
   assert.ok(frames.some(frame => frame.type === 'model_cancel' && frame.task_id === 'task_A'))
 })
+
+test('a planned repair gets one persisted verification turn before delivery without repeating actions', { timeout: 15_000 }, async t => {
+  const tool = name => ({ name, description: name,
+    parameters: { type: 'object', properties: {}, additionalProperties: false } })
+  const update = 'morde_task_plan_update'
+  const verify = 'morde_task_plan_verification'
+  const launchFrame = { ...start, tools: [tool(update), tool(verify)] }
+  const check = 'focused-check'
+  const plan = JSON.stringify({ task_revision: 1, revision: 2, fix_plan: {},
+    steps: [{ id: check, verification_check: { basis: 'required' } }] })
+  const observed = JSON.stringify({ task_revision: 1, plan_revision: 2, requirement_set_confirmed: false,
+    checks: [{ check_id: check, observation: 'pending', runner_scope_proven: false }] })
+  const dispatched = []
+  const pages = []
+  let modelCalls = 0
+  let stderr = ''
+  const { child, frames } = launch((frame, proc) => {
+    if (frame.type === 'ready') send(proc, launchFrame)
+    if (frame.type === 'checkpoint') {
+      pages.push(JSON.parse(frame.payload))
+      send(proc, { type: 'checkpoint_ack', id: frame.id, ok: true, through_seq: frame.through_seq, sha256: frame.sha256 })
+    }
+    if (frame.type === 'tool_call') {
+      dispatched.push(frame.name)
+      send(proc, { type: 'tool_result', id: frame.id, ...taskFence(frame), call_id: frame.call_id,
+        status: 'succeeded', output: frame.name === update ? plan : observed })
+    }
+    if (frame.type !== 'model') return
+    modelCalls++
+    if (modelCalls === 1 || modelCalls === 3) {
+      if (modelCalls === 3) {
+        const handoff = frame.request.messages.find(message => message.source?.plugin === 'morde-plan-verification-handoff')
+        assert.match(handoff?.content[0]?.text ?? '', /focused-check/)
+        assert.match(handoff?.content[0]?.text ?? '', /unknown outcome/)
+      }
+      const name = modelCalls === 1 ? update : verify
+      send(proc, { type: 'model_chunk', id: frame.id, index: 0, chunk: { type: 'tool-call-delta', index: 0,
+        id: `call_verification_${modelCalls}`, name, argumentsDelta: modelCalls === 1 ? '{}' : '{"plan_revision":2}' } })
+      send(proc, { type: 'model_chunk', id: frame.id, index: 1, chunk: { type: 'finish', reason: { kind: 'tool-calls' } } })
+      send(proc, { type: 'model_end', id: frame.id, ok: true })
+    } else {
+      replyWithText(proc, frame, modelCalls === 2 ? 'Initial draft says work is finished.' : 'Checked the evidence; candidate coverage is still unverified.')
+    }
+  })
+  child.stderr.on('data', chunk => { stderr += chunk })
+  t.after(() => child.kill())
+  const [code] = await once(child, 'close')
+  assert.equal(code, 0, `stderr=${stderr} frames=${frames.map(frame => frame.type).join(',')}`)
+  assert.equal(modelCalls, 4)
+  assert.deepEqual(dispatched, [update, verify])
+  const events = pages.flatMap(page => page.events)
+  assert.equal(events.filter(event => event.type === 'user/message' &&
+    event.data?.source?.plugin === 'morde-plan-verification-handoff').length, 1)
+  assert.ok(frames.some(frame => frame.type === 'settled' && frame.state === 'completed_candidate'))
+  const resumed = await resumeSession(frames.filter(frame => frame.type === 'checkpoint'), {
+    tools: launchFrame.tools,
+    onToolCall: frame => ({ status: 'succeeded', output: frame.name === update ? plan : observed }),
+    onModel: () => assert.fail('an already persisted plan review must not open another model turn'),
+  })
+  assert.equal(resumed.code, 0, `resume frames: ${resumed.frames.map(frame => frame.type).join(',')}`)
+  assert.ok(resumed.frames.some(frame => frame.type === 'settled' && frame.state === 'completed_candidate'))
+})
