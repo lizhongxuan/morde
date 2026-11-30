@@ -1,6 +1,10 @@
 package task
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+	"time"
+)
 
 func TestBudgetValidate(t *testing.T) {
 	if err := (Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: DefaultModelTokens}).Validate(); err != nil {
@@ -51,7 +55,7 @@ func TestTaskTransitions(t *testing.T) {
 	}
 }
 
-func TestTaskTransitionsWithReasonOnlyRequeuesOrPausesCapacityWaits(t *testing.T) {
+func TestTaskTransitionsWithReasonRequireWorkflowSpecificEdges(t *testing.T) {
 	for _, tc := range []struct {
 		from, to Status
 		reason   string
@@ -62,10 +66,86 @@ func TestTaskTransitionsWithReasonOnlyRequeuesOrPausesCapacityWaits(t *testing.T
 		{StatusWaitingUser, StatusQueued, "approval_required", false},
 		{StatusWaitingUser, StatusPaused, "clarification_required", false},
 		{StatusWaitingUser, StatusQueued, "", false},
+		{StatusRunning, StatusQueued, WaitingReasonExternalConditions, true},
+		{StatusRunning, StatusQueued, "", false},
+		{StatusWaitingUser, StatusQueued, WaitingReasonExternalConditions, false},
 	} {
 		if got := CanTransitionWithReason(tc.from, tc.to, tc.reason); got != tc.want {
 			t.Errorf("CanTransitionWithReason(%q, %q, %q) = %t, want %t", tc.from, tc.to, tc.reason, got, tc.want)
 		}
+	}
+}
+
+func TestTaskWaitRegistrationNormalizeCanonicalizesAndCopiesInputs(t *testing.T) {
+	checkpoint := bytes.Repeat([]byte{7}, 32)
+	recheckAt := time.Date(2026, 11, 30, 8, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	registration := TaskWaitRegistration{
+		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 3, OperationKey: "o1234567",
+		LeaseOwner: "worker-1", LeaseVersion: 8, AuthorizationVersion: 2, AgentInstanceID: "agent_2",
+		AgentGeneration: 4, AgentSessionID: "session_4", CheckpointThroughSequence: 21,
+		CheckpointDigest: checkpoint, BlockedRequirementIDs: []string{"req_b", "req_a"},
+		ResourceIDs: []string{"repo/example", "project/ui"}, WakeEventTypes: []string{"workspace_changed", "approval_resolved"},
+		RecheckAt: &recheckAt, ExpiresAt: recheckAt.Add(2 * time.Hour), ExpiryAction: WaitExpiryPause,
+	}
+	normalized, err := registration.Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalized.BlockedRequirementIDs[0] != "req_a" || normalized.ResourceIDs[0] != "project/ui" ||
+		normalized.WakeEventTypes[0] != "approval_resolved" || normalized.RecheckAt.Location() != time.UTC {
+		t.Fatalf("registration was not canonicalized: %#v", normalized)
+	}
+	checkpoint[0] = 1
+	if normalized.CheckpointDigest[0] != 7 {
+		t.Fatal("normalized registration retained caller-owned checkpoint bytes")
+	}
+	if registration.BlockedRequirementIDs[0] != "req_b" || registration.WakeEventTypes[0] != "workspace_changed" {
+		t.Fatal("normalization mutated caller-owned slices")
+	}
+}
+
+func TestTaskWaitRegistrationNormalizeRejectsUnsafeOrAmbiguousInputs(t *testing.T) {
+	base := TaskWaitRegistration{
+		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 1, OperationKey: "o1234567",
+		LeaseOwner: "worker-1", LeaseVersion: 1, AuthorizationVersion: 1, AgentInstanceID: "agent_1",
+		AgentGeneration: 1, AgentSessionID: "session_1", CheckpointThroughSequence: 1,
+		CheckpointDigest: bytes.Repeat([]byte{1}, 32), BlockedRequirementIDs: []string{"req_a"},
+		ResourceIDs: []string{"repo/example"}, WakeEventTypes: []string{"source_ready"},
+		ExpiresAt: time.Now().Add(time.Hour), ExpiryAction: WaitExpiryResume,
+	}
+	for name, mutate := range map[string]func(*TaskWaitRegistration){
+		"missing wake events":    func(value *TaskWaitRegistration) { value.WakeEventTypes = nil },
+		"duplicate requirements": func(value *TaskWaitRegistration) { value.BlockedRequirementIDs = []string{"req_a", "req_a"} },
+		"unsafe resource":        func(value *TaskWaitRegistration) { value.ResourceIDs = []string{"../outside"} },
+		"unknown expiry action":  func(value *TaskWaitRegistration) { value.ExpiryAction = "ignore" },
+		"recheck after expiry": func(value *TaskWaitRegistration) {
+			later := value.ExpiresAt.Add(time.Second)
+			value.RecheckAt = &later
+		},
+		"bad checkpoint": func(value *TaskWaitRegistration) { value.CheckpointDigest = []byte{1} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := base
+			value.CheckpointDigest = append([]byte(nil), base.CheckpointDigest...)
+			value.WakeEventTypes = append([]string(nil), base.WakeEventTypes...)
+			value.BlockedRequirementIDs = append([]string(nil), base.BlockedRequirementIDs...)
+			value.ResourceIDs = append([]string(nil), base.ResourceIDs...)
+			mutate(&value)
+			if _, err := value.Normalize(); err == nil {
+				t.Fatal("invalid wait registration was accepted")
+			}
+		})
+	}
+}
+
+func TestTaskWaitEventValidate(t *testing.T) {
+	valid := TaskWaitEvent{TaskID: "q1234567", TaskRevision: 0, WaitSequence: 2, EventID: "o1234567", EventType: "resource_ready"}
+	if err := valid.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	valid.EventType = "ResourceReady"
+	if err := valid.Validate(); err == nil {
+		t.Fatal("non-canonical event type was accepted")
 	}
 }
 

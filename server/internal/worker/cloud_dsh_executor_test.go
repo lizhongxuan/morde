@@ -1467,6 +1467,8 @@ func cloudDSHTaskPlanWorkerFixture(t *testing.T, executor *CloudDSHExecutor, val
 	t.Helper()
 	revision := int64(1)
 	value.CurrentRevision = &revision
+	desiredRevision := revision
+	value.DesiredRevision = &desiredRevision
 	value.Authorization = task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,
 		Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}}
 	expires := time.Now().Add(time.Hour).UTC()

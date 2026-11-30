@@ -22,10 +22,13 @@ import (
 const (
 	cloudDSHWorkspaceListToolName          = "morde_workspace_list"
 	cloudDSHWorkspaceReadToolName          = "morde_workspace_read"
+	cloudDSHWorkspaceReadRangeToolName     = "morde_workspace_read_range"
 	cloudDSHWorkspaceSearchToolName        = "morde_workspace_search"
 	CloudDSHWorkspaceWriteToolName         = "morde_workspace_write"
 	cloudDSHWorkspaceWriteToolName         = CloudDSHWorkspaceWriteToolName
 	cloudDSHWorkspaceReadMaxBytes          = 48 << 10
+	cloudDSHWorkspaceReadRangeMaxBytes     = 16 << 10
+	cloudDSHWorkspaceReadRangeMaxFileBytes = 2 << 20
 	cloudDSHWorkspaceWriteMaxBytes         = 24 << 10
 	cloudDSHWorkspaceListMaxItems          = 100
 	cloudDSHWorkspaceSearchMaxFiles        = 100
@@ -72,6 +75,14 @@ type cloudDSHWorkspaceReadArguments struct {
 	Path             string `json:"path"`
 }
 
+type cloudDSHWorkspaceReadRangeArguments struct {
+	ExpectedRevision   int64  `json:"expected_revision"`
+	Path               string `json:"path"`
+	StartByte          int64  `json:"start_byte"`
+	MaxBytes           int    `json:"max_bytes,omitempty"`
+	ExpectedFileSHA256 string `json:"expected_file_sha256,omitempty"`
+}
+
 type cloudDSHWorkspaceSearchArguments struct {
 	ExpectedRevision int64  `json:"expected_revision"`
 	Query            string `json:"query"`
@@ -108,6 +119,21 @@ type cloudDSHWorkspaceReadOutput struct {
 	SizeBytes      int64  `json:"size_bytes"`
 	SHA256         string `json:"sha256"`
 	Content        string `json:"content"`
+}
+
+type cloudDSHWorkspaceReadRangeOutput struct {
+	WorkspaceID      string `json:"workspace_id"`
+	Revision         int64  `json:"revision"`
+	SourceMode       string `json:"source_mode"`
+	ManifestSHA256   string `json:"manifest_sha256,omitempty"`
+	Path             string `json:"path"`
+	SizeBytes        int64  `json:"size_bytes"`
+	FileSHA256       string `json:"file_sha256"`
+	RequestedStart   int64  `json:"requested_start_byte"`
+	StartByte        int64  `json:"start_byte"`
+	EndByteExclusive int64  `json:"end_byte_exclusive"`
+	RangeSHA256      string `json:"range_sha256"`
+	Content          string `json:"content"`
 }
 
 type cloudDSHWorkspaceSearchMatch struct {
@@ -147,7 +173,8 @@ func newCloudDSHWorkspaceTools(workspaces *WorkspaceSyncService) *cloudDSHWorksp
 
 func cloudDSHWorkspaceToolName(name string) bool {
 	switch name {
-	case cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceRangeToolName, cloudDSHWorkspaceSearchToolName, cloudDSHWorkspaceWriteToolName:
+	case cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName,
+		cloudDSHWorkspaceSearchToolName, cloudDSHWorkspaceWriteToolName:
 		return true
 	default:
 		return false
@@ -233,9 +260,7 @@ func cloudDSHWorkspaceToolDefinitions(revision int64, liveDirectory bool) []Agen
 			RequiredScope: identity.ScopeTaskSubmit,
 		},
 	}
-	if !liveDirectory {
-		definitions = append(definitions, cloudDSHWorkspaceRangeToolDefinition(revisionNote))
-	}
+	definitions = append(definitions, cloudDSHWorkspaceRangeToolDefinition(revisionNote))
 	return definitions
 }
 
@@ -267,10 +292,18 @@ func (t *cloudDSHWorkspaceTools) execute(ctx context.Context, current task.Task,
 				return domain.InvalidArgument("tool_call.arguments", "Workspace read arguments are invalid")
 			}
 			result, err = t.read(operationCtx, current, value)
-		case cloudDSHWorkspaceRangeToolName:
-			var value cloudDSHWorkspaceRangeArguments
-			if decodeStrictRuntimeResult(arguments, &value) != nil || !value.valid() {
+		case cloudDSHWorkspaceReadRangeToolName:
+			var value cloudDSHWorkspaceReadRangeArguments
+			var requiredFields map[string]json.RawMessage
+			if json.Unmarshal(arguments, &requiredFields) != nil || len(requiredFields["expected_revision"]) == 0 ||
+				strings.TrimSpace(string(requiredFields["expected_revision"])) == "null" ||
+				decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < 0 || value.StartByte < 0 ||
+				(value.MaxBytes != 0 && value.MaxBytes < utf8.UTFMax) || value.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes ||
+				(value.ExpectedFileSHA256 != "" && !validSyncDigest(value.ExpectedFileSHA256)) {
 				return domain.InvalidArgument("tool_call.arguments", "Workspace range read arguments are invalid")
+			}
+			if value.MaxBytes == 0 {
+				value.MaxBytes = cloudDSHWorkspaceReadRangeMaxBytes
 			}
 			result, err = t.readRange(operationCtx, current, value)
 		case cloudDSHWorkspaceSearchToolName:
@@ -389,6 +422,9 @@ func (t *cloudDSHWorkspaceTools) read(ctx context.Context, current task.Task, ar
 	if err != nil {
 		return cloudDSHWorkspaceFailure(err), nil
 	}
+	if snapshot.revision == *current.InputRevision && snapshot.manifestSHA256 != hex.EncodeToString(current.ContextDigest) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace input manifest no longer matches this task")), nil
+	}
 	if workspacePathHasSymlinkAncestor(snapshot.files, arguments.Path, true) {
 		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace symbolic links cannot be read")), nil
 	}
@@ -413,6 +449,84 @@ func (t *cloudDSHWorkspaceTools) read(ctx context.Context, current task.Task, ar
 		return AgentToolResult{}, fmt.Errorf("encode Workspace read result: %w", err)
 	}
 	return AgentToolResult{Status: AgentToolSucceeded, Output: string(output)}, nil
+}
+
+func (t *cloudDSHWorkspaceTools) readRange(ctx context.Context, current task.Task, arguments cloudDSHWorkspaceReadRangeArguments) (AgentToolResult, error) {
+	if err := validateCloudDSHWorkspacePath(arguments.Path); err != nil {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace path is invalid")), nil
+	}
+	if cloudDSHWorkspacePathIsSensitive(arguments.Path) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeForbidden, "sensitive Workspace paths are unavailable")), nil
+	}
+	if arguments.ExpectedRevision < 0 || arguments.StartByte < 0 || arguments.MaxBytes < utf8.UTFMax || arguments.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes {
+		return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "Workspace range read arguments are invalid")
+	}
+	liveDirectory, err := t.workspaces.UsesLiveDirectorySource(ctx, taskWorkspaceOwner(current), current.WorkspaceID)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	if liveDirectory {
+		return t.readRangeLive(ctx, current, arguments)
+	}
+	snapshot, err := t.readSnapshot(ctx, current, arguments.ExpectedRevision)
+	if err != nil {
+		return cloudDSHWorkspaceFailure(err), nil
+	}
+	if snapshot.revision == *current.InputRevision && snapshot.manifestSHA256 != hex.EncodeToString(current.ContextDigest) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace input manifest no longer matches this task")), nil
+	}
+	if workspacePathHasSymlinkAncestor(snapshot.files, arguments.Path, true) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace symbolic links cannot be read")), nil
+	}
+	file, found := workspaceFileByPath(snapshot.files, arguments.Path)
+	if !found {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeNotFound, "Workspace file not found")), nil
+	}
+	if workspace.CanonicalFileKind(file.Kind) != workspace.FileKindRegular || file.HardlinkTo != "" {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeRequestTooLarge, "Workspace file is linked or is not a regular file")), nil
+	}
+	if file.SizeBytes > cloudDSHWorkspaceReadRangeMaxFileBytes {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeRequestTooLarge, "Workspace file exceeds the range read limit")), nil
+	}
+	if arguments.ExpectedFileSHA256 != "" && arguments.ExpectedFileSHA256 != file.SHA256 {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace file no longer matches the expected digest")), nil
+	}
+	if arguments.StartByte > file.SizeBytes {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace range starts beyond the file")), nil
+	}
+	windowStart, windowEnd, requestedEnd := cloudDSHWorkspaceRangeWindow(arguments.StartByte, arguments.MaxBytes, file.SizeBytes)
+	window := make([]byte, windowEnd-windowStart)
+	var offset int64
+	for _, chunk := range file.Chunks {
+		chunkStart, chunkEnd := offset, offset+chunk.SizeBytes
+		copyStart, copyEnd := max(chunkStart, windowStart), min(chunkEnd, windowEnd)
+		if copyStart < copyEnd {
+			data, readErr := readVerifiedBlock(t.workspaces.blocks, snapshot.workspaceID, chunk)
+			if readErr != nil {
+				return cloudDSHWorkspaceFailure(readErr), nil
+			}
+			if int64(len(data)) != chunk.SizeBytes {
+				return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file block size does not match its manifest")
+			}
+			copy(window[copyStart-windowStart:copyEnd-windowStart], data[copyStart-chunkStart:copyEnd-chunkStart])
+		}
+		if chunkEnd < offset {
+			return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk offsets are invalid")
+		}
+		offset = chunkEnd
+	}
+	if offset != file.SizeBytes {
+		return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk sizes do not match its manifest")
+	}
+	actualStart, actualEnd, content, err := alignCloudDSHWorkspaceRange(window, windowStart, arguments.StartByte, requestedEnd, file.SizeBytes)
+	if err != nil {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace range is not valid UTF-8 text")), nil
+	}
+	output := cloudDSHWorkspaceReadRangeOutput{WorkspaceID: snapshot.workspaceID, Revision: snapshot.revision,
+		SourceMode: cloudDSHWorkspaceSourceModeImmutableRevision, ManifestSHA256: snapshot.manifestSHA256,
+		Path: file.Path, SizeBytes: file.SizeBytes, FileSHA256: file.SHA256, RequestedStart: arguments.StartByte,
+		StartByte: actualStart, EndByteExclusive: actualEnd, RangeSHA256: sha256Hex(content), Content: string(content)}
+	return encodeCloudDSHWorkspaceReadRange(output)
 }
 
 func (t *cloudDSHWorkspaceTools) search(ctx context.Context, current task.Task, arguments cloudDSHWorkspaceSearchArguments) (AgentToolResult, error) {

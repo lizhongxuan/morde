@@ -199,6 +199,78 @@ func TestTaskToolWorkspaceSourceLocationsUseVerifiedReadAndSearchReceipts(t *tes
 	}
 }
 
+func TestTaskToolWorkspaceSourceLocationsBindVerifiedByteRangesToFullFile(t *testing.T) {
+	const workspaceID = "w1234567"
+	inputRevision, checkpointRevision := int64(4), int64(8)
+	current := task.Task{ID: "q1234567", OwnerID: "u1234567", WorkspaceID: workspaceID,
+		InputRevision: &inputRevision, WorkspaceCheckpointRevision: &checkpointRevision}
+	fileContent := []byte("header\nselected range\ntail\n")
+	start, end := int64(7), int64(21)
+	rangeContent := string(fileContent[start:end])
+	fileDigest, rangeDigest := sha256.Sum256(fileContent), sha256.Sum256([]byte(rangeContent))
+	manifestDigest := strings.Repeat("b", 64)
+	output := cloudDSHWorkspaceReadRangeOutput{WorkspaceID: workspaceID, Revision: 6,
+		SourceMode: cloudDSHWorkspaceSourceModeImmutableRevision, ManifestSHA256: manifestDigest,
+		Path: "docs/source.md", SizeBytes: int64(len(fileContent)), FileSHA256: hex.EncodeToString(fileDigest[:]),
+		RequestedStart: start, StartByte: start, EndByteExclusive: end,
+		RangeSHA256: hex.EncodeToString(rangeDigest[:]), Content: rangeContent}
+	encoded, err := json.Marshal(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arguments := `{"expected_revision":6,"path":"docs/source.md","start_byte":7,"max_bytes":16384}`
+	locations := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, arguments,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, current)
+	if len(locations) != 1 || locations[0].Kind != taskStepSourceLocationKindWorkspaceFileRange ||
+		locations[0].WorkspaceID != workspaceID || locations[0].Revision == nil || *locations[0].Revision != 6 ||
+		locations[0].Path != "docs/source.md" || locations[0].StartByte == nil || *locations[0].StartByte != start ||
+		locations[0].EndByteExclusive == nil || *locations[0].EndByteExclusive != end ||
+		locations[0].FileSHA256 != hex.EncodeToString(fileDigest[:]) || locations[0].ContentSHA256 != hex.EncodeToString(rangeDigest[:]) ||
+		locations[0].State != taskStepSourceLocationStateWorkspaceRevision || locations[0].ManifestSHA256 != manifestDigest ||
+		!validTaskStepSourceLocationFields(locations[0]) {
+		t.Fatalf("range source locator=%+v", locations)
+	}
+
+	withPlanMetadata := `{"expected_revision":6,"path":"docs/source.md","start_byte":7,"max_bytes":16384,"morde_plan_step_id":"inspect","morde_plan_revision":2}`
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, withPlanMetadata,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, current); len(got) != 1 || got[0].StartByte == nil || *got[0].StartByte != start {
+		t.Fatalf("plan-bound range source locator=%+v", got)
+	}
+
+	badOutput := output
+	badOutput.RangeSHA256 = strings.Repeat("0", 64)
+	badEncoded, _ := json.Marshal(badOutput)
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, arguments,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(badEncoded)}, current); len(got) != 0 {
+		t.Fatalf("mismatched range digest created a source locator: %+v", got)
+	}
+	badOutput = output
+	badOutput.StartByte = start + utf8.UTFMax
+	badOutput.EndByteExclusive = badOutput.StartByte + int64(len(rangeContent))
+	badOutput.RangeSHA256 = sha256Hex([]byte(rangeContent))
+	badEncoded, _ = json.Marshal(badOutput)
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, arguments,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(badEncoded)}, current); len(got) != 0 {
+		t.Fatalf("range locator accepted an unrequested offset shift: %+v", got)
+	}
+	badOutput = output
+	badOutput.FileSHA256 = "invalid-digest"
+	badEncoded, _ = json.Marshal(badOutput)
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, arguments,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(badEncoded)}, current); len(got) != 0 {
+		t.Fatalf("malformed full-file digest created a source locator: %+v", got)
+	}
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName,
+		`{"expected_revision":6,"path":".env","start_byte":7,"max_bytes":16384}`,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, current); len(got) != 0 {
+		t.Fatalf("sensitive range path created a source locator: %+v", got)
+	}
+	if got := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadRangeToolName, arguments,
+		AgentToolResult{Status: AgentToolFailed, Output: string(encoded)}, current); len(got) != 0 {
+		t.Fatalf("failed range read created a source locator: %+v", got)
+	}
+}
+
 func TestTaskToolCallProgressPersistsWorkspaceSourceLocationWithoutFileContent(t *testing.T) {
 	sealer, err := NewSealer(bytes.Repeat([]byte{14}, 32))
 	if err != nil {
@@ -753,5 +825,36 @@ func TestTaskServiceReturnsWorkspaceSourceLocationsOnlyToAuthorizedWorkspaceRead
 	detail, err = service.GetStepDetail(context.Background(), taskTestPrincipal(), taskID, stepID)
 	if err != nil || detail.DetailState != "restricted" || len(detail.SourceLocations) != 0 {
 		t.Fatalf("Workspace source location escaped Workspace visibility: %+v err=%v", detail, err)
+	}
+
+	startByte, endByte := int64(20), int64(48)
+	rangeLocation := TaskStepSourceLocation{Kind: taskStepSourceLocationKindWorkspaceFileRange, WorkspaceID: workspaceID,
+		Revision: int64Pointer(6), Path: "docs/private-project.md", StartByte: &startByte, EndByteExclusive: &endByte,
+		ManifestSHA256: strings.Repeat("d", 64), FileSHA256: strings.Repeat("e", 64),
+		State: taskStepSourceLocationStateWorkspaceRevision, ContentSHA256: strings.Repeat("f", 64)}
+	rangeLocation.ID = taskStepSourceLocationID(ownerID, taskID, stepID, revision, callID, rangeLocation)
+	document = TaskStepDetailDocument{Object: cloudDSHWorkspaceReadRangeToolName, Input: "Workspace range source read.",
+		Result: "Range read completed.", SourceLocations: []TaskStepSourceLocation{rangeLocation}}
+	ciphertext, digest, size, err = sealTaskStepDetail(sealer, ownerID, taskID, stepID, revision, document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.details.Steps[0].ToolName = cloudDSHWorkspaceReadRangeToolName
+	store.record.Ciphertext, store.record.SHA256, store.record.SizeBytes = ciphertext, digest, size
+	store.workspace.OwnerID = ownerID
+	store.details.Steps[0].DetailState = "available"
+	if visible, visibleErr := service.taskWorkspaceDetailVisible(context.Background(), taskTestPrincipal(), store.details.Task); visibleErr != nil || !visible {
+		t.Fatalf("Workspace reader visibility before range detail: visible=%t err=%v task=%+v workspace=%+v",
+			visible, visibleErr, store.details.Task, store.workspace)
+	}
+	detail, err = service.GetStepDetail(context.Background(), taskTestPrincipal(), taskID, stepID)
+	if err != nil || detail.DetailState != "available" || len(detail.SourceLocations) != 1 ||
+		!reflect.DeepEqual(detail.SourceLocations[0], rangeLocation) {
+		t.Fatalf("authorized Workspace reader range source location=%+v state=%q err=%v", detail.SourceLocations, detail.DetailState, err)
+	}
+	store.workspace.OwnerID = "u7654321"
+	detail, err = service.GetStepDetail(context.Background(), taskTestPrincipal(), taskID, stepID)
+	if err != nil || detail.DetailState != "restricted" || len(detail.SourceLocations) != 0 {
+		t.Fatalf("Workspace range source location escaped Workspace visibility: %+v err=%v", detail, err)
 	}
 }

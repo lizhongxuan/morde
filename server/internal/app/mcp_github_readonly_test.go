@@ -19,6 +19,15 @@ func TestGitHubScopedConnectorRejectsOutsideSelectedRepository(t *testing.T) {
 		{"get_latest_release", `{"owner":"ACME","repo":"Demo"}`, true},
 		{"list_releases", `{"owner":"acme","repo":"demo"}`, true},
 		{"pull_request_read", `{"owner":"acme","repo":"demo","method":"get","pullNumber":42}`, true},
+		{"issue_read", `{"owner":"acme","repo":"demo","method":"get","issue_number":413}`, true},
+		{"issue_read", `{"owner":"acme","repo":"demo","method":"get_comments","issue_number":413}`, false},
+		{"get_commit", `{"owner":"acme","repo":"demo","sha":"2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab","include_diff":false}`, true},
+		{"get_commit", `{"owner":"acme","repo":"demo","sha":"release/v1.0.5","include_diff":false}`, false},
+		{"get_repository_tree", `{"owner":"acme","repo":"demo","tree_sha":"2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"}`, true},
+		{"get_repository_tree", `{"owner":"acme","repo":"demo","tree_sha":"main"}`, false},
+		{"get_file_contents", `{"owner":"acme","repo":"demo","path":"flag.go","ref":"2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"}`, true},
+		{"get_file_contents", `{"owner":"acme","repo":"demo","path":"flag.go","ref":"main"}`, false},
+		{"get_file_contents", `{"owner":"acme","repo":"demo","path":"../other/secret.go","ref":"2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"}`, false},
 		{"list_pull_requests", `{"owner":"acme","repo":"elsewhere"}`, false},
 		{"get_latest_release", `{"owner":"acme/demo","repo":""}`, false},
 		{"get_latest_release", `{"owner":" acme","repo":"demo"}`, false},
@@ -26,6 +35,7 @@ func TestGitHubScopedConnectorRejectsOutsideSelectedRepository(t *testing.T) {
 		{"get_latest_release", `{"owner":"other","owner":"acme","repo":"demo"}`, false},
 		{"get_release_by_tag", `{"owner":"acme","repo":"demo/../elsewhere"}`, false},
 		{"merge_pull_request", `{"owner":"acme","repo":"demo"}`, false},
+		{"create_issue", `{"owner":"acme","repo":"demo","title":"write"}`, false},
 		{"search_pull_requests", `{"query":"repo:acme/elsewhere"}`, false},
 	} {
 		connector := MCPConnectorRecord{EndpointURL: githubMCPScopedEndpoint, GitHubRepository: "acme/demo"}
@@ -44,6 +54,46 @@ func TestGitHubScopedConnectorRejectsOutsideSelectedRepository(t *testing.T) {
 	}
 	if _, err := githubMCPRepositoryScope("https://mcp.example.test/", "acme/demo"); err == nil {
 		t.Fatal("scope accepted on an unrelated endpoint")
+	}
+}
+
+func TestGitHubScopedMCPCatalogAndFixedSourceReads(t *testing.T) {
+	const originalSchema = `{"type":"object","properties":{"owner":{"type":"string"},"repo":{"type":"string"}},"required":["owner","repo"],"additionalProperties":false}`
+	tools := []MCPConnectorToolDefinition{
+		{Name: "issue_read", InputSchema: json.RawMessage(originalSchema)},
+		{Name: "get_commit", InputSchema: json.RawMessage(originalSchema)},
+		{Name: "get_repository_tree", InputSchema: json.RawMessage(originalSchema)},
+		{Name: "get_file_contents", InputSchema: json.RawMessage(originalSchema)},
+		{Name: "issue_write", InputSchema: json.RawMessage(originalSchema)},
+	}
+	connector := MCPConnectorRecord{EndpointURL: githubMCPScopedEndpoint, GitHubRepository: "acme/demo"}
+	filtered := filterScopedGitHubMCPTools(connector, tools)
+	if len(filtered) != 4 {
+		t.Fatalf("scoped catalogue has %d tools, want 4", len(filtered))
+	}
+	for _, tool := range filtered {
+		if !strings.Contains(tool.Description, "acme/demo") || !strings.Contains(string(tool.InputSchema), "additionalProperties") ||
+			strings.Contains(string(tool.InputSchema), `"properties":{"owner":{"type":"string"},"repo"`) {
+			t.Errorf("scoped tool does not publish a constrained input contract: %+v", tool)
+		}
+	}
+	if githubMCPConnectorHeaders(connector, nil).Get(githubMCPToolsHeader) != githubMCPScopedTools {
+		t.Fatal("repository-scoped connector did not request the expanded read-only allowlist")
+	}
+
+	for _, test := range []struct {
+		tool, arguments string
+	}{
+		{"issue_read", `{"owner":"acme","repo":"demo","method":"get_comments","issue_number":413}`},
+		{"get_commit", `{"owner":"acme","repo":"demo","sha":"main","include_diff":false}`},
+		{"get_repository_tree", `{"owner":"acme","repo":"demo","tree_sha":"refs/heads/main"}`},
+		{"get_file_contents", `{"owner":"acme","repo":"demo","path":"flag.go","ref":"main"}`},
+		{"get_file_contents", `{"owner":"acme","repo":"elsewhere","path":"flag.go","ref":"2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"}`},
+		{"issue_write", `{"owner":"acme","repo":"demo","title":"write"}`},
+	} {
+		if err := authorizeGitHubMCPRepository(connector, test.tool, []byte(test.arguments)); err == nil || domain.CodeOf(err) != domain.CodeForbidden {
+			t.Errorf("unsafe scoped call %s %s returned %v", test.tool, test.arguments, err)
+		}
 	}
 }
 
@@ -140,5 +190,79 @@ func TestGitHubScopedMCPBrokerPullRequestReadDoesNotLeakProviderErrors(t *testin
 				}
 			}
 		})
+	}
+}
+
+func TestGitHubScopedMCPBrokerReadsIssueAndPinnedSource(t *testing.T) {
+	const genericSchema = `{"type":"object","properties":{"owner":{"type":"string"},"repo":{"type":"string"}},"required":["owner","repo"],"additionalProperties":false}`
+	client := &recordingSelectedMCPClient{cloudDSHMCPClientStub: &cloudDSHMCPClientStub{
+		tools: []MCPConnectorToolDefinition{
+			{Name: "issue_read", InputSchema: json.RawMessage(genericSchema)},
+			{Name: "get_commit", InputSchema: json.RawMessage(genericSchema)},
+			{Name: "get_repository_tree", InputSchema: json.RawMessage(genericSchema)},
+			{Name: "get_file_contents", InputSchema: json.RawMessage(genericSchema)},
+			{Name: "issue_write", InputSchema: json.RawMessage(genericSchema)},
+		},
+		result: MCPConnectorToolResult{StructuredContent: json.RawMessage(`{"number":413,"title":"Example issue","html_url":"https://github.com/acme/demo/issues/413"}`)},
+	}}
+	broker, store, claimed := selectedMCPTestFixture(t, client)
+	connector := store.values["k1234567"]
+	connector.EndpointURL, connector.GitHubRepository = githubMCPScopedEndpoint, "acme/demo"
+	store.values["k1234567"] = connector
+
+	catalog, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "scoped-source-discover", Name: cloudDSHMCPDiscoverToolName,
+		Arguments: `{"connector_id":"k1234567"}`})
+	if err != nil || catalog.Status != AgentToolSucceeded || !strings.Contains(catalog.Output, "issue_read") ||
+		!strings.Contains(catalog.Output, "get_file_contents") || strings.Contains(catalog.Output, "issue_write") {
+		t.Fatalf("scoped issue/source tools were not projected: %+v err=%v", catalog, err)
+	}
+	var pinned []MCPConnectorToolDefinition
+	if err := json.Unmarshal(store.grants[0].ToolSchema, &pinned); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"issue_read", "get_commit", "get_repository_tree", "get_file_contents"} {
+		found := false
+		for _, tool := range pinned {
+			found = found || tool.Name == name
+		}
+		if !found {
+			t.Fatalf("pinned schema omitted %s", name)
+		}
+	}
+
+	invalid := selectedMCPCallForTest(t, "floating-source", "k1234567", "get_file_contents",
+		`{"owner":"acme","repo":"demo","path":"flag.go","ref":"main"}`)
+	refused, err := broker.Execute(context.Background(), claimed, invalid)
+	if err != nil || refused.Status != AgentToolFailed || client.callCalls != 0 || len(store.operations) != 0 {
+		t.Fatalf("floating source ref reached authorization or provider: result=%+v err=%v calls=%d operations=%d",
+			refused, err, client.callCalls, len(store.operations))
+	}
+
+	issue := selectedMCPCallForTest(t, "issue-read-413", "k1234567", "issue_read",
+		`{"method":"get","owner":"acme","repo":"demo","issue_number":413}`)
+	pending, err := broker.Execute(context.Background(), claimed, issue)
+	if err != nil || pending.Status != AgentToolNeedsUser || client.callCalls != 0 {
+		t.Fatalf("issue read bypassed exact-call approval: %+v err=%v calls=%d", pending, err, client.callCalls)
+	}
+	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
+	result, err := broker.Execute(context.Background(), store.details.Task, issue)
+	if err != nil || result.Status != AgentToolSucceeded || client.callCalls != 1 || client.lastTool != "issue_read" ||
+		!strings.Contains(result.Output, "Example issue") || client.callHeaders.Get(githubMCPToolsHeader) != githubMCPScopedTools {
+		t.Fatalf("approved issue read did not return scoped result: %+v err=%v calls=%d", result, err, client.callCalls)
+	}
+
+	const commitSHA = "2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"
+	source := selectedMCPCallForTest(t, "source-read-v1", "k1234567", "get_file_contents",
+		`{"owner":"acme","repo":"demo","path":"flag.go","ref":"`+commitSHA+`"}`)
+	pending, err = broker.Execute(context.Background(), store.details.Task, source)
+	if err != nil || pending.Status != AgentToolNeedsUser || client.callCalls != 1 {
+		t.Fatalf("fixed source read bypassed exact-call approval: %+v err=%v calls=%d", pending, err, client.callCalls)
+	}
+	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
+	result, err = broker.Execute(context.Background(), store.details.Task, source)
+	if err != nil || result.Status != AgentToolSucceeded || client.callCalls != 2 || client.lastTool != "get_file_contents" ||
+		!strings.Contains(string(client.lastRequest), commitSHA) {
+		t.Fatalf("approved fixed source read did not use the pinned commit argument: %+v err=%v calls=%d arguments=%s",
+			result, err, client.callCalls, client.lastRequest)
 	}
 }

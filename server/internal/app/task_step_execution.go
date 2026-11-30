@@ -271,7 +271,8 @@ func taskToolExecutionWorkspaceID(activity cloudDSHToolActivity) string {
 	name := activity.call.Name
 	switch name {
 	case runtimeToolShellExec, runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind:
-	case cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+	case cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 	default:
 		return ""
 	}
@@ -295,7 +296,8 @@ func taskToolExecutionWorkspaceID(activity cloudDSHToolActivity) string {
 func taskToolExecutionParameters(name, raw string) string {
 	switch name {
 	case runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind,
-		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 	case runtimeToolBrowserOpenTab, runtimeToolBrowserNavigate, runtimeToolBrowserClick, runtimeToolBrowserType,
 		runtimeToolBrowserPressKey:
 	default:
@@ -305,10 +307,24 @@ func taskToolExecutionParameters(name, raw string) string {
 	if json.Unmarshal([]byte(raw), &fields) != nil {
 		return ""
 	}
+	var rangeStartByte, rangeMaxBytes int64
+	if name == cloudDSHWorkspaceReadRangeToolName {
+		path := decodeSafeString(fields["path"], 4096)
+		if len(fields["start_byte"]) == 0 || json.Unmarshal(fields["start_byte"], &rangeStartByte) != nil || rangeStartByte < 0 ||
+			validateCloudDSHWorkspacePath(path) != nil || cloudDSHWorkspacePathIsSensitive(path) {
+			return ""
+		}
+		if len(fields["max_bytes"]) > 0 && (json.Unmarshal(fields["max_bytes"], &rangeMaxBytes) != nil ||
+			rangeMaxBytes < 0 || rangeMaxBytes > cloudDSHWorkspaceReadRangeMaxBytes ||
+			rangeMaxBytes != 0 && rangeMaxBytes < utf8.UTFMax) {
+			return ""
+		}
+	}
 	selected := make(map[string]any)
 	switch name {
 	case runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind,
-		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 		if path := decodeSafeString(fields["path"], 2048); path != "" && !cloudDSHWorkspacePathIsSensitive(path) {
 			cleaned, _, _ := taskStepDisclosureText(path)
 			selected["path"] = cleaned
@@ -322,6 +338,12 @@ func taskToolExecutionParameters(name, raw string) string {
 			var number int64
 			if len(fields[key]) > 0 && json.Unmarshal(fields[key], &number) == nil && number > 0 {
 				selected[key] = number
+			}
+		}
+		if name == cloudDSHWorkspaceReadRangeToolName {
+			selected["start_byte"] = rangeStartByte
+			if len(fields["max_bytes"]) > 0 {
+				selected["max_bytes"] = rangeMaxBytes
 			}
 		}
 	case runtimeToolBrowserOpenTab, runtimeToolBrowserNavigate:

@@ -119,6 +119,7 @@ const maxTaskStepContentEvidencePreviewBytes = 4096
 const (
 	taskStepSourceLocationKindPublicWebPage        = "public_web_page"
 	taskStepSourceLocationKindWorkspaceFile        = "workspace_file"
+	taskStepSourceLocationKindWorkspaceFileRange   = "workspace_file_range"
 	taskStepSourceLocationKindWorkspaceSearchMatch = "workspace_search_match"
 	taskStepSourceLocationStateRequestedURIOnly    = "requested_uri_only"
 	taskStepSourceLocationStateWorkspaceRevision   = "immutable_workspace_revision"
@@ -265,13 +266,18 @@ func withTaskToolWorkspaceSourceLocations(ctx context.Context, current task.Task
 func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToolResult, current task.Task) []TaskStepSourceLocation {
 	if result.Status != AgentToolSucceeded || current.WorkspaceID == "" || current.WorkspaceCheckpointRevision == nil ||
 		current.InputRevision == nil || *current.WorkspaceCheckpointRevision < *current.InputRevision ||
-		(name != cloudDSHWorkspaceReadToolName && name != cloudDSHWorkspaceSearchToolName) {
+		(name != cloudDSHWorkspaceReadToolName && name != cloudDSHWorkspaceReadRangeToolName && name != cloudDSHWorkspaceSearchToolName) {
 		return nil
 	}
 	arguments, err := validateAgentToolArguments(rawArguments)
 	if err != nil {
 		return nil
 	}
+	planArguments, planErr := extractCloudDSHPlanStepArguments(rawArguments)
+	if planErr != nil {
+		return nil
+	}
+	arguments = planArguments.BusinessArgs
 	var expectedRevision int64
 	if name == cloudDSHWorkspaceReadToolName {
 		var request cloudDSHWorkspaceReadArguments
@@ -301,6 +307,48 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 		location := TaskStepSourceLocation{Kind: taskStepSourceLocationKindWorkspaceFile, WorkspaceID: output.WorkspaceID,
 			Revision: &workspaceRevision, Path: output.Path, ManifestSHA256: output.ManifestSHA256,
 			State: state, ContentSHA256: output.SHA256}
+		if !validTaskStepSourceLocationFields(location) {
+			return nil
+		}
+		return []TaskStepSourceLocation{location}
+	}
+	if name == cloudDSHWorkspaceReadRangeToolName {
+		var request cloudDSHWorkspaceReadRangeArguments
+		if decodeStrictRuntimeResult(arguments, &request) != nil {
+			return nil
+		}
+		expectedRevision = request.ExpectedRevision
+		if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
+			return nil
+		}
+		if request.MaxBytes == 0 {
+			request.MaxBytes = cloudDSHWorkspaceReadRangeMaxBytes
+		}
+		if request.MaxBytes < utf8.UTFMax || request.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes || request.StartByte < 0 {
+			return nil
+		}
+		var output cloudDSHWorkspaceReadRangeOutput
+		if decodeStrictRuntimeResult([]byte(result.Output), &output) != nil || output.WorkspaceID != current.WorkspaceID ||
+			output.Revision != expectedRevision || output.Path != request.Path || output.SizeBytes < 0 ||
+			output.SizeBytes > cloudDSHWorkspaceReadRangeMaxFileBytes || !validSyncDigest(output.FileSHA256) ||
+			!validSyncDigest(output.RangeSHA256) || output.RequestedStart != request.StartByte || request.StartByte > output.SizeBytes ||
+			output.EndByteExclusive <= output.StartByte || output.StartByte < request.StartByte ||
+			output.StartByte > request.StartByte+utf8.UTFMax-1 ||
+			output.StartByte > min(output.SizeBytes, request.StartByte+int64(request.MaxBytes)) ||
+			output.EndByteExclusive > min(output.SizeBytes, request.StartByte+int64(request.MaxBytes)) || output.EndByteExclusive > output.SizeBytes ||
+			int64(len(output.Content)) != output.EndByteExclusive-output.StartByte || !utf8.ValidString(output.Content) ||
+			sha256Hex([]byte(output.Content)) != output.RangeSHA256 {
+			return nil
+		}
+		state := taskStepWorkspaceSourceState(output.SourceMode, output.ManifestSHA256)
+		if state == "" {
+			return nil
+		}
+		workspaceRevision := output.Revision
+		startByte, endByte := output.StartByte, output.EndByteExclusive
+		location := TaskStepSourceLocation{Kind: taskStepSourceLocationKindWorkspaceFileRange, WorkspaceID: output.WorkspaceID,
+			Revision: &workspaceRevision, Path: output.Path, StartByte: &startByte, EndByteExclusive: &endByte,
+			ManifestSHA256: output.ManifestSHA256, FileSHA256: output.FileSHA256, State: state, ContentSHA256: output.RangeSHA256}
 		if !validTaskStepSourceLocationFields(location) {
 			return nil
 		}
@@ -376,8 +424,9 @@ func validTaskStepSourceLocationFields(source TaskStepSourceLocation) bool {
 	case taskStepSourceLocationKindPublicWebPage:
 		canonical, ok := canonicalTaskStepPublicHTTPSURI(source.URI)
 		return ok && canonical == source.URI && source.State == taskStepSourceLocationStateRequestedURIOnly &&
-			source.WorkspaceID == "" && source.Revision == nil && source.Path == "" && source.Line == nil && source.ManifestSHA256 == ""
-	case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceSearchMatch:
+			source.WorkspaceID == "" && source.Revision == nil && source.Path == "" && source.Line == nil &&
+			source.StartByte == nil && source.EndByteExclusive == nil && source.ManifestSHA256 == "" && source.FileSHA256 == ""
+	case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceFileRange, taskStepSourceLocationKindWorkspaceSearchMatch:
 		if source.URI != "" || !validRuntimeWorkspaceID(source.WorkspaceID) || source.Revision == nil || *source.Revision < 0 ||
 			validateCloudDSHWorkspacePath(source.Path) != nil || cloudDSHWorkspacePathIsSensitive(source.Path) {
 			return false
@@ -394,10 +443,15 @@ func validTaskStepSourceLocationFields(source TaskStepSourceLocation) bool {
 		default:
 			return false
 		}
-		if source.Kind == taskStepSourceLocationKindWorkspaceFile {
-			return source.Line == nil
+		switch source.Kind {
+		case taskStepSourceLocationKindWorkspaceFile:
+			return source.Line == nil && source.StartByte == nil && source.EndByteExclusive == nil && source.FileSHA256 == ""
+		case taskStepSourceLocationKindWorkspaceFileRange:
+			return source.Line == nil && source.StartByte != nil && source.EndByteExclusive != nil && *source.StartByte >= 0 &&
+				*source.EndByteExclusive > *source.StartByte && validSyncDigest(source.FileSHA256)
+		default:
+			return source.Line != nil && *source.Line > 0 && source.StartByte == nil && source.EndByteExclusive == nil && source.FileSHA256 == ""
 		}
-		return source.Line != nil && *source.Line > 0
 	default:
 		return false
 	}

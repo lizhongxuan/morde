@@ -15,17 +15,20 @@ import (
 func TestCloudDSHWorkspaceRangeReadsOnlyTouchedBlocksAtPinnedRevision(t *testing.T) {
 	ctx := context.Background()
 	prefix := bytes.Repeat([]byte("x"), cloudDSHWorkspaceReadMaxBytes+41)
-	first, second := []byte("ok\n"), []byte("你好\nEND")
-	full := bytes.Join([][]byte{prefix, first, second}, nil)
+	boundary, first, second := []byte("abc"), []byte("ok\n"), []byte("你好\nEND")
+	full := bytes.Join([][]byte{prefix, boundary, first, second}, nil)
 	file := workspace.File{Path: "project/large.txt", SizeBytes: int64(len(full)), SHA256: sha256Hex(full), Mode: 0o644,
 		Chunks: []workspace.Chunk{{SizeBytes: int64(len(prefix)), SHA256: sha256Hex(prefix)},
+			{SizeBytes: int64(len(boundary)), SHA256: sha256Hex(boundary)},
 			{SizeBytes: int64(len(first)), SHA256: sha256Hex(first)}, {SizeBytes: int64(len(second)), SHA256: sha256Hex(second)}}}
 	tools, _, blocks, current := newCloudDSHT08WorkspaceTools(t, []workspace.File{file}, nil, nil)
 	// Do not install the unrequested prefix block; a full-file read would
-	// fail. The requested UTF-8 window spans two present, verified blocks.
-	blocks.data[file.Chunks[1].SHA256] = first
-	blocks.data[file.Chunks[2].SHA256] = second
-	start := int64(len(prefix))
+	// fail. The requested UTF-8 window spans present, verified blocks, including
+	// the adjacent boundary bytes needed to align text safely.
+	blocks.data[file.Chunks[1].SHA256] = boundary
+	blocks.data[file.Chunks[2].SHA256] = first
+	blocks.data[file.Chunks[3].SHA256] = second
+	start := int64(len(prefix) + len(boundary))
 	call := workspaceToolCall(t, cloudDSHWorkspaceRangeToolName, "large-range", map[string]any{
 		"expected_revision": 0, "path": file.Path, "start_byte": start, "max_bytes": 8, "expected_file_sha256": file.SHA256,
 	})
@@ -33,22 +36,13 @@ func TestCloudDSHWorkspaceRangeReadsOnlyTouchedBlocksAtPinnedRevision(t *testing
 	if err != nil || result.Status != AgentToolSucceeded {
 		t.Fatalf("pinned large file range read did not execute: status=%s err=%v output=%q", result.Status, err, result.Output)
 	}
-	var resultRange struct {
-		Revision       int64  `json:"revision"`
-		ManifestSHA256 string `json:"manifest_sha256"`
-		SHA256         string `json:"sha256"`
-		RangeSHA256    string `json:"range_sha256"`
-		Content        string `json:"content"`
-		StartByte      int64  `json:"start_byte"`
-		EndByte        int64  `json:"end_byte"`
-		NextStartByte  *int64 `json:"next_start_byte"`
-	}
+	var resultRange cloudDSHWorkspaceReadRangeOutput
 	content := "ok\n你"
 	if err := json.Unmarshal([]byte(result.Output), &resultRange); err != nil || resultRange.Content != content ||
-		resultRange.StartByte != start || resultRange.EndByte != start+int64(len(content)) ||
-		resultRange.NextStartByte == nil || *resultRange.NextStartByte != resultRange.EndByte ||
+		resultRange.RequestedStart != start || resultRange.StartByte != start ||
+		resultRange.EndByteExclusive != start+int64(len(content)) ||
 		resultRange.Revision != 0 || !validSyncDigest(resultRange.ManifestSHA256) ||
-		resultRange.SHA256 != file.SHA256 || resultRange.RangeSHA256 != sha256Hex([]byte(content)) {
+		resultRange.FileSHA256 != file.SHA256 || resultRange.RangeSHA256 != sha256Hex([]byte(content)) {
 		t.Fatalf("range proof does not identify exact coverage and the immutable file: %+v err=%v", resultRange, err)
 	}
 	if output := dshToolResultText(result); output == "" {
@@ -89,7 +83,7 @@ func TestCloudDSHWorkspaceRangeGuardsUTF8AndDigest(t *testing.T) {
 		name  string
 		start int64
 		sha   string
-	}{{"inside rune", 1, file.SHA256}, {"past EOF", file.SizeBytes + 1, file.SHA256}, {"changed expected file", 0, sha256Hex([]byte("other"))}} {
+	}{{"past EOF", file.SizeBytes + 1, file.SHA256}, {"changed expected file", 0, sha256Hex([]byte("other"))}} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := run(tc.start, tc.sha)
 			if err != nil || got.Status != AgentToolFailed {
@@ -97,11 +91,17 @@ func TestCloudDSHWorkspaceRangeGuardsUTF8AndDigest(t *testing.T) {
 			}
 		})
 	}
+	insideRune, err := run(1, file.SHA256)
+	var aligned cloudDSHWorkspaceReadRangeOutput
+	if err != nil || insideRune.Status != AgentToolSucceeded || json.Unmarshal([]byte(insideRune.Output), &aligned) != nil ||
+		aligned.RequestedStart != 1 || aligned.StartByte != 3 || aligned.EndByteExclusive != 3 || aligned.Content != "" {
+		t.Fatalf("a range inside a UTF-8 rune must advance to the next boundary: %+v, %v", aligned, err)
+	}
 	got, err := run(file.SizeBytes, file.SHA256)
-	var output cloudDSHWorkspaceRangeOutput
+	var output cloudDSHWorkspaceReadRangeOutput
 	if err != nil || got.Status != AgentToolSucceeded || json.Unmarshal([]byte(got.Output), &output) != nil ||
-		output.StartByte != file.SizeBytes || output.EndByte != file.SizeBytes || output.Content != "" ||
-		output.NextStartByte != nil || output.RangeSHA256 != sha256Hex(nil) {
+		output.StartByte != file.SizeBytes || output.EndByteExclusive != file.SizeBytes || output.Content != "" ||
+		output.RangeSHA256 != sha256Hex(nil) {
 		t.Fatalf("EOF must give an empty final verified window: %+v, %v", output, err)
 	}
 	blocks.data[file.SHA256] = []byte("世界\n")
@@ -113,8 +113,8 @@ func TestCloudDSHWorkspaceRangeGuardsUTF8AndDigest(t *testing.T) {
 func TestCloudDSHWorkspaceRangeIsOfferedOnlyForImmutableWorkspace(t *testing.T) {
 	for _, live := range []bool{true, false} {
 		definitions := cloudDSHWorkspaceToolDefinitions(3, live)
-		if found := containsAgentTool(definitions, cloudDSHWorkspaceRangeToolName); found == live {
-			t.Fatalf("range tool offered=%t with live=%t", found, live)
+		if found := containsAgentTool(definitions, cloudDSHWorkspaceRangeToolName); !found {
+			t.Fatalf("range tool missing with live=%t", live)
 		}
 		if !containsAgentTool(definitions, cloudDSHWorkspaceReadToolName) {
 			t.Fatal("old read tool schema was removed")
@@ -157,7 +157,7 @@ func TestCloudDSHWorkspaceRangeBrokerRevalidatesPersonalScope(t *testing.T) {
 		"expected_revision": 0, "path": file.Path, "start_byte": 0, "max_bytes": 16,
 	})
 	result, err := broker.Execute(context.Background(), current, call)
-	var output cloudDSHWorkspaceRangeOutput
+	var output cloudDSHWorkspaceReadRangeOutput
 	if err != nil || result.Status != AgentToolSucceeded || json.Unmarshal([]byte(result.Output), &output) != nil || output.Content != string(text) {
 		t.Fatalf("authorized bounded read not dispatched: result=%+v err=%v", result, err)
 	}

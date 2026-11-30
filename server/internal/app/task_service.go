@@ -70,15 +70,15 @@ type BatchItemInput struct {
 }
 
 type TaskService struct {
-	store               TaskStore
-	authorizer          TaskAuthorizer
-	executionAuthorizer TaskExecutionAuthorizer
-	models              ConfiguredModelCatalog
-	artifactReader      TaskArtifactReader
-	actions             TaskActionRequester
-	viewDeletions       TaskWorkspaceViewDeletionStore
-	projectAccess       ProjectAccessChecker
-	stepDetailSealer    *Sealer
+	store                TaskStore
+	authorizer           TaskAuthorizer
+	executionAuthorizer  TaskExecutionAuthorizer
+	models               ConfiguredModelCatalog
+	artifactReader       TaskArtifactReader
+	actions              TaskActionRequester
+	viewDeletions        TaskWorkspaceViewDeletionStore
+	projectAccess        ProjectAccessChecker
+	stepDetailSealer     *Sealer
 	agentActivityHistory *AgentCheckpointService
 }
 
@@ -1060,8 +1060,10 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			if step.ToolName != cloudDSHWebReadToolName || step.Status != task.StepSucceeded {
 				return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 			}
-		case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceSearchMatch:
-			if (step.ToolName != cloudDSHWorkspaceReadToolName && step.ToolName != cloudDSHWorkspaceSearchToolName) ||
+		case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceFileRange, taskStepSourceLocationKindWorkspaceSearchMatch:
+			if (source.Kind == taskStepSourceLocationKindWorkspaceFile && step.ToolName != cloudDSHWorkspaceReadToolName) ||
+				(source.Kind == taskStepSourceLocationKindWorkspaceFileRange && step.ToolName != cloudDSHWorkspaceReadRangeToolName) ||
+				(source.Kind == taskStepSourceLocationKindWorkspaceSearchMatch && step.ToolName != cloudDSHWorkspaceSearchToolName) ||
 				step.Status != task.StepSucceeded || source.WorkspaceID != details.Task.WorkspaceID {
 				return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 			}

@@ -95,6 +95,8 @@ func (*cloudDSHStartRefusalGuardian) ArmTaskProcess(context.Context, dshguardian
 
 func TestCloudDSHRecoveredStartRefusalKeepsSafeReasonBeforeAnyDispatch(t *testing.T) {
 	executor, _, _, checkpoints, models, value := cloudDSHFixture(t)
+	currentRevision := int64(0)
+	value.CurrentRevision, value.DesiredRevision = &currentRevision, &currentRevision
 	value.AgentInstanceID = "agent_previous"
 	value.AgentGeneration = 1
 	value.AgentSessionID = "session_previous"

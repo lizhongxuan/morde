@@ -785,7 +785,7 @@ func cloudDSHPlanStepReadTool(name string) bool {
 	case cloudDSHSkillReadToolName, cloudDSHTaskAttachmentReadToolName,
 		cloudDSHConversationHistorySearchToolName, cloudDSHRecentHistorySummaryToolName,
 		cloudDSHCurrentHistorySearchToolName, cloudDSHCurrentMessageReadToolName, cloudDSHCurrentMessageSearchToolName,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceSearchToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceSearchToolName,
 		cloudDSHImpactMapToolName, cloudDSHGoalListToolName, cloudDSHScheduleListToolName, cloudDSHScheduleRunsToolName:
 		return true
 	}

@@ -111,3 +111,28 @@
 - Broker 将新增读取工具放在原有 Host/Hub/MCP 能力之后，仅在可保留澄清和结果证据席位时加入；不挤掉已可用的工具。范围补丁、Host/live 路径、多文件交付和实际 PC 差异打开仍待完成。
 
 - 回归：应用层 27 组、Worker 3 组各三轮，90 次顶层执行全部通过，无跳过。覆盖授权、快照、旧会话重放、工具容量和相邻读工具。未做部署、真实模型或实际客户端验收。
+
+## S01g · 当前 Harness 绑定进入 DSH Task 会话
+
+服务端从当前运行的 Task、授权、目标和同修订计划构造 `harness_binding`，不把它当授权或验证证据。Worker 仅在使用服务端 Broker 解析器时，将该绑定放进 DSH Task start 帧，并校验 Task/所有者/发起者/修订/授权版本、精确能力名和帧大小。Node Account Runtime 对身份、权限范围、能力名、清单状态和大小再次校验；system prompt 明确要求把绑定数据视为不可信内容，不得从绑定本身宣称操作或验证已完成。
+
+- 这次解决的是现有 Task/修订/权限/能力目录的可信投影与运行时边界；尚无按条目的 requirement receipt、Issue 到 Task 的固定基线记录、新修订绑定流水、结果发布仲裁或 PC/iOS 真实 Task 端到端。使用不含绑定解析器的测试适配器仍沿用原协议。
+- 回归：`server` 全量 `go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过；Node `test/runtime.test.mjs` 全量 243 项通过（0 失败、0 跳过）。PC 用 `make pc` 本地构建并启动，辅助树显示 Morde PC 对话入口和输入框；未发送消息或写入测试服务器，不计作 Harness 功能验收。
+
+## S03a · 持久等待和唤醒底层契约
+
+新增 Task 等待记录和去重事件模型、PostgreSQL migration `00293_task_external_waits.sql`、在当前租约/检查点下登记等待、随进度事务原子释放到 external-wait 队列、记录并去重外部事件，以及独立 Worker 对到期/复查/超时项的认领。双 Worker 竞争、修订和租约栅栏、checkpoint 匹配均有持久层覆盖。
+
+- 回归：`go test ./internal/domain/task ./internal/worker -run 'TestTaskWait|TestTaskWorkerSchedulesDueWaits' -count=1 -v` 通过；隔离 PostgreSQL 16 的 `TestPostgresTaskWait` 集成组通过。正式 DSH 回合尚未按当前要求产生/提交等待，应用层无 wait outcome 读取，PC/iOS 和跨夜实测仍待做，因此 S03 只标进行中。
+
+## S06c · 合并范围读取并持久化源码位置
+
+基于 S06b 的只读范围工具统一快照与 live Workspace 行为，最多单次 16 KiB、文件 2 MiB，按工具预期修订和可选全文件摘要读取；快照只验证所需及 UTF-8 边界附近的内容块，回执携带文件摘要、范围摘要和准确偏移。成功的 Task Workspace 读/搜索步骤可持久化来源位置；授权读者在 Task Step 详情看位置与摘要，不向普通结果页泄露源码正文。
+
+- 回归：`go test ./internal/app -run 'TestCloudDSHWorkspace(Range|ReadRange)|TestOptionalWorkspaceRangeDoesNotDisplaceExistingCatalog|TestTaskToolWorkspaceSourceLocations' -count=1` 和 App 包全量通过。未实现局部候选补丁、写操作账本、多文件原子提交、重启找回候选以及原会话打开差异。
+
+## B01a · 仓库限定的 GitHub 只读材料
+
+现有已选仓库 MCP 目录增加 Issue 详情、精确 commit 元数据、指定完整 SHA 的目录树与文件读取。每次调用核对被选仓库、固定 SHA/路径和当前 Task scope；不增加写入、跨仓库、浮动引用或差异工具，不改变 Release/PR 原有授权。
+
+- 回归：`go test ./internal/app -run 'TestGitHubScoped' -count=1` 定向组通过，之后 App 包全量通过。只读材料能力已接入；尚未把 Issue/commit/tree/source SHA 事务化绑定为 G13 baseline receipt，也未验证真实账号授权、工作区 checkout 身份或缺权回告，所以 B01 仍进行中。

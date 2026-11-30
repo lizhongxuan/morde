@@ -2334,6 +2334,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			return errors.New("dsh step retry tool is not available in the pinned task context")
 		}
 	}
+	harnessBinding, hasHarnessBinding, err := cloudDSHCurrentHarnessBinding(ctx, e.options.Tools, value, rootDefinitions)
+	if err != nil {
+		return err
+	}
+	if hasHarnessBinding && (harnessBinding.TaskID != rootIdentity.TaskID || harnessBinding.OwnerID != rootIdentity.OwnerID ||
+		harnessBinding.InitiatorID != fence.InitiatorID ||
+		harnessBinding.AuthorizationVersion != rootIdentity.AuthorizationVersion) {
+		return errors.New("dsh current Task binding does not match the agent fence")
+	}
 	rootState := newCloudDSHSessionState(fence, rootIdentity, "", "", rootDefinitions, canDelegate, resume, rootThrough, rootDigest)
 	states := map[string]*cloudDSHSessionState{rootIdentity.SessionID: rootState}
 	e.startSessionTrace(ctx, value, rootState)
@@ -2973,6 +2982,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				"agent_id": rootIdentity.AgentID, "session_id": rootIdentity.SessionID, "generation": rootIdentity.Generation,
 				"authorization_version": rootIdentity.AuthorizationVersion, "task_revision": cloudDSHTaskRevision(value), "model": value.ModelID,
 				"tools": cloudDSHToolPayload(rootDefinitions)}
+			if hasHarnessBinding {
+				start["harness_binding"] = harnessBinding
+			}
 			if cloudDSHWebResearchProfileActive(value) {
 				// This value comes from the persisted, server-owned Task context;
 				// never infer a profile from the tool definitions sent to DSH.

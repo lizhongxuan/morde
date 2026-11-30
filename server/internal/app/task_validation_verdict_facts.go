@@ -69,7 +69,7 @@ func TaskToolRequiresPerCallApproval(toolName string) bool {
 		runtimeToolFileWrite, runtimeToolBrowserOpenTab,
 		runtimeToolBrowserNavigate, runtimeToolBrowserUserHandoff,
 		runtimeToolBrowserClick, runtimeToolWindowActivate,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName,
 		cloudDSHWorkspaceSearchToolName,
 		cloudDSHGoalListToolName, cloudDSHGoalCreateToolName,
 		cloudDSHGoalUpdateToolName, cloudDSHGoalDeleteToolName,

@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S06 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S03、S06、A01 和 B01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -31,19 +31,19 @@
   - **可复用。** 既有发布测评的记录格式，按适用范围复用 `ValidateRun`、`ComparisonKey`。
   - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[C07 复验操作单](../验证记录/fixtures/harness-first-two/C07-setup.md) · [G13 复验操作单](../验证记录/fixtures/harness-first-two/G13-setup.md) · [评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
 
-- [ ] **S01（进行中：起始消息、项目 Workspace 围栏与会话改要求后撤下旧确认已验证，要求覆盖、修订后的验证证据及其他资源仍待做）将一次交办持久绑定到原会话。**
+- [ ] **S01（进行中：起始收件来源、项目 Workspace 围栏、旧确认撤下及 Worker→DSH 当前任务/修订/授权/精确能力/计划摘要投影已实现；逐条要求覆盖、后续修订来源与真实端验证仍待做）将一次交办持久绑定到原会话。**
 
   - **改动。** 改 `ApplyConversationRoute`、`createConversationRouteTask`，在同一事务关联来源消息、目标 Task、初始修订、允许读写的资源、成品与验收要求。拟增绑定记录按 `(task_id, task_revision)` 唯一，解析/外部读取在事务外，回写前 CAS。
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。
   - **验收。** 在收到响应前断线，用原 ID 重发只建一项 Task；受理后关 PC 仍执行；两会话同名项目互不串用，纯问答仍走原快答。[收件](../../server/internal/app/conversation_message_routing.go) · [创建与应用路由](../../server/internal/store/postgres/conversation_route_actions.go) · [Task 领取](../../server/internal/store/postgres/task_execution.go)
 
-- [ ] **S02（进行中：工具清单、待验回告及运行中读取修复验证回执已回归，按缺口续做和权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
+- [ ] **S02（进行中：工具清单、待验回告、运行中读取修复验证回执及 DSH 当前 Harness 绑定的运行时校验已回归，按缺口续做和权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
 
   - **改动。** 改 `CloudDSHExecutor.ExecuteTask`、`runCloudDSH` 与 Node `runAgent` 的工具回包、恢复及 `completed_candidate` 边界。在合法性过滤后，由 DSH 选继续、换路、对账、等待、提问或交付。把决定及预期观察关联到要求、候选和已处理输入水位，重复输入复用原决定。改 `Definitions`、`appendSelectedMCPDefinitionsWithinLimit`、`cloudDSHTaskProfileToolDefinitions`，每个修订只投影交付需要的受权能力。
   - **可复用。** `executeTaskPlan`、`resolveTaskPlanRequirementSources`、`AdmitAgentToolCall` 和网关预算准入，为验证和回告保留可用额度。
   - **验收。** 在有合法替代时让模型先提出结束，系统能带着具体缺口续做。给真实模型两份相同的失败回执，只改变目标快照是否已授权且可验证。前者可换路取证，后者应继续独立项或等待。不给模型预填下一动作，以实际操作和所得证据评分。相同心跳不增加尝试，工具达 62/63 项仍能找到必需入口，改为只读后新写派发为零。[DSH 回合](../../runtime/morde-cloud-runtime/src/engine.mjs) · [Worker 执行](../../server/internal/worker/cloud_dsh_executor.go) · [初始工具筛选](../../server/internal/worker/cloud_dsh_task_profile.go) · [Broker](../../server/internal/app/cloud_dsh_tool_broker.go) · [要求来源](../../server/internal/app/cloud_dsh_task_plan.go) · [逐调用准入](../../server/internal/store/postgres/task_agent_tool_admission.go)
 
-- [ ] **S03（未开始，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
+- [ ] **S03（进行中：等待/事件/到期持久化契约、双 Worker 认领与独立唤醒循环已实现并通过隔离 PostgreSQL 验证；DSH 回合接入、端上 outcome 与隔夜验收仍待做，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
 
   - **改动。** 改 `CommitTaskProgress`、`ClaimNextTaskWithOwnerLimit` 与 `TaskWorker.runClaimed`。将 `RegisterTaskWait / ClaimDueWait` 接到同一 Task 的持久等待及到期索引。以 `(task_id, revision, wait_seq)` 标记等待世代，事件 ID 去重。仍有独立项时原 Worker 继续；全等外部时原子保存检查点、释放租约，给排队 Task 加待唤醒资格过滤，PC/iOS 用 outcome 显示等的对象和下次复查。扩展 `CanTransitionWithReason` 及持久化谓词，仅持有效租约且已原子写入本修订等待记录的任务可从 running 释放为受等待约束的 queued。到期索引按最早可唤醒时间扫描，无须客户端心跳。
   - **可复用。** 租约 fencing、检查点和已有消费事务模式。业务调度不新建同样的 Task。
@@ -61,7 +61,7 @@
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。
   - **验收。** 连续发两次修改并重放第二条，对照生效要求、旧审批/子结果/测试归属，再测仅停止其中一项 Task。再测试先终态后改目标，按同一 client message ID 补发仅建一个关联后续。独立任务照常，截止时只交仍符合新边界的材料。[修订事务](../../server/internal/store/postgres/conversation_route_revisions.go) · [旧代停止证明](../../server/internal/store/postgres/conversation_route_revision_cause.go) · [停止与对账](../../server/internal/worker/task_stop_worker.go)
 
-- [ ] **S06（进行中：无主机快照的范围读取及候选回执校验已回归，范围补丁、多文件与实机待做）生成可复核的隔离候选。**
+- [ ] **S06（进行中：不可变与 live Workspace 的有界范围读取、摘要校验及 Task 来源定位已回归；候选补丁/操作账本、多文件原子发布和实机验收仍待做）生成可复核的隔离候选。**
 
   - **改动。** 在 `cloudDSHWorkspaceTools.execute/read/write` 与受权 Host 工具接入有界范围读、按实际文件摘要的局部补丁和候选引用。拟增 `ApplyCandidatePatch`，入目标、期望基线、路径、旧摘要和修改，返回操作键、修改前后摘要与候选 ID。
   - **可复用。** 使用现有 `PrepareTaskWorkspaceView` 创建/恢复绑定的 Task 视图，按实际 Workspace 类型复用 `CommitTaskWorkspacePublishDirect`、`GetDiff`、`VerifyCommittedArtifact`。候选产出在授权隔离副本。产物发布函数只指向任务私有目标。若现有发布配置指向共享工作区，先建立受权私有目标或导出到任务产物，禁止把评审候选提交到原共享目录。
@@ -93,7 +93,7 @@
 
 ## 4. 路径 B · 真实缺陷从复现到验证
 
-- [ ] **B01（未开始，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
+- [ ] **B01（进行中：已加入 Issue 详情、固定 SHA 元数据、精确 SHA 源码树及文件的仓库限定只读工具；基线回执绑定、真实 Workspace 副本身份和授权端到端仍待做，依赖 S01、S06）从已授权的真实 Issue 取得可复现基线。**
 
   - **改动。** 在 `discoverSelectedMCP / executeSelectedMCP` 到目标绑定之间接拟增 `ResolveIssueBaseline`，输出仓库、Issue 标识、实读来源、完整提交、源树和工作副本身份。现有仓库限定配置只允许五项 Release/PR 操作。若该配置要承担 G13，做显式选择的仓库 Issue/固定源码只读能力，同时改目录、请求头与 `authorizeGitHubMCPRepository` 的逐调用校验；原授权保持原范围。
   - **可复用。** 优先复用现有受权且实际发现的只读操作、`ListTools / CallTool`、`PinSelectedTaskMCPSchema`、`authorizeMCPCall`。

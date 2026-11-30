@@ -3,8 +3,11 @@ package task
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"morde/server/internal/domain"
 )
@@ -24,6 +27,154 @@ const (
 )
 
 const WaitingReasonWorkspaceHostSync = "workspace_host_sync"
+const WaitingReasonExternalConditions = "external_conditions"
+const WaitingReasonExternalConditionsExpired = "external_conditions_expired"
+
+type WaitState string
+
+const (
+	WaitStatePrepared   WaitState = "prepared"
+	WaitStateActive     WaitState = "active"
+	WaitStateReady      WaitState = "ready"
+	WaitStateConsumed   WaitState = "consumed"
+	WaitStateExpired    WaitState = "expired"
+	WaitStateSuperseded WaitState = "superseded"
+)
+
+func (state WaitState) Valid() bool {
+	switch state {
+	case WaitStatePrepared, WaitStateActive, WaitStateReady, WaitStateConsumed, WaitStateExpired, WaitStateSuperseded:
+		return true
+	default:
+		return false
+	}
+}
+
+type WaitExpiryAction string
+
+const (
+	WaitExpiryResume WaitExpiryAction = "resume"
+	WaitExpiryPause  WaitExpiryAction = "pause"
+)
+
+var taskWaitIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
+var taskWaitRuntimeIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var taskWaitEventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// TaskWaitRegistration records a proposed suspension under the current worker
+// lease. CommitTaskProgress activates it in the same transaction that releases
+// the lease, so an uncommitted registration can never strand a queued Task.
+type TaskWaitRegistration struct {
+	TaskID                    string
+	OwnerID                   string
+	TaskRevision              int64
+	OperationKey              string
+	LeaseOwner                string
+	LeaseVersion              int64
+	AuthorizationVersion      int64
+	AgentInstanceID           string
+	AgentGeneration           int64
+	AgentSessionID            string
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
+	BlockedRequirementIDs     []string
+	ResourceIDs               []string
+	WakeEventTypes            []string
+	RecheckAt                 *time.Time
+	ExpiresAt                 time.Time
+	ExpiryAction              WaitExpiryAction
+}
+
+// Normalize validates and canonicalizes fields used in an idempotency digest.
+func (registration TaskWaitRegistration) Normalize() (TaskWaitRegistration, error) {
+	if !domain.ValidTaskID(registration.TaskID) || !domain.ValidUserID(registration.OwnerID) || registration.TaskRevision < 0 ||
+		!domain.ValidOperationID(registration.OperationKey) || strings.TrimSpace(registration.LeaseOwner) == "" ||
+		registration.LeaseOwner != strings.TrimSpace(registration.LeaseOwner) || len(registration.LeaseOwner) > 255 ||
+		!utf8.ValidString(registration.LeaseOwner) || strings.ContainsRune(registration.LeaseOwner, '\x00') ||
+		registration.LeaseVersion < 1 || registration.AuthorizationVersion < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(registration.AgentInstanceID) || registration.AgentGeneration < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(registration.AgentSessionID) || registration.CheckpointThroughSequence < 0 ||
+		len(registration.CheckpointDigest) != 32 || registration.ExpiresAt.IsZero() ||
+		(registration.ExpiryAction != WaitExpiryResume && registration.ExpiryAction != WaitExpiryPause) {
+		return TaskWaitRegistration{}, errors.New("task wait registration is invalid")
+	}
+	var err error
+	if registration.BlockedRequirementIDs, err = normalizeTaskWaitIdentifiers(registration.BlockedRequirementIDs, 64, 128); err != nil {
+		return TaskWaitRegistration{}, errors.New("task wait requirements are invalid")
+	}
+	if registration.ResourceIDs, err = normalizeTaskWaitIdentifiers(registration.ResourceIDs, 64, 128); err != nil {
+		return TaskWaitRegistration{}, errors.New("task wait resources are invalid")
+	}
+	if len(registration.WakeEventTypes) < 1 || len(registration.WakeEventTypes) > 16 {
+		return TaskWaitRegistration{}, errors.New("task wait wake events are invalid")
+	}
+	registration.WakeEventTypes = append([]string(nil), registration.WakeEventTypes...)
+	for _, eventType := range registration.WakeEventTypes {
+		if !taskWaitEventTypePattern.MatchString(eventType) {
+			return TaskWaitRegistration{}, errors.New("task wait wake events are invalid")
+		}
+	}
+	sort.Strings(registration.WakeEventTypes)
+	for index := 1; index < len(registration.WakeEventTypes); index++ {
+		if registration.WakeEventTypes[index-1] == registration.WakeEventTypes[index] {
+			return TaskWaitRegistration{}, errors.New("task wait wake events are duplicated")
+		}
+	}
+	if registration.RecheckAt != nil {
+		value := registration.RecheckAt.UTC()
+		if value.After(registration.ExpiresAt) {
+			return TaskWaitRegistration{}, errors.New("task wait recheck exceeds its expiry")
+		}
+		registration.RecheckAt = &value
+	}
+	registration.ExpiresAt = registration.ExpiresAt.UTC()
+	registration.CheckpointDigest = append([]byte(nil), registration.CheckpointDigest...)
+	return registration, nil
+}
+
+func normalizeTaskWaitIdentifiers(values []string, maxCount, maxBytes int) ([]string, error) {
+	if len(values) > maxCount {
+		return nil, errors.New("too many task wait identifiers")
+	}
+	values = append([]string{}, values...)
+	for _, value := range values {
+		if value == "" || strings.TrimSpace(value) != value || len(value) > maxBytes || !taskWaitIdentifierPattern.MatchString(value) {
+			return nil, errors.New("invalid task wait identifier")
+		}
+	}
+	sort.Strings(values)
+	for index := 1; index < len(values); index++ {
+		if values[index-1] == values[index] {
+			return nil, errors.New("duplicate task wait identifier")
+		}
+	}
+	return values, nil
+}
+
+type TaskWait struct {
+	TaskWaitRegistration
+	WaitSequence int64
+	State        WaitState
+	ReadyAt      *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+type TaskWaitEvent struct {
+	TaskID       string
+	TaskRevision int64
+	WaitSequence int64
+	EventID      string
+	EventType    string
+}
+
+func (event TaskWaitEvent) Validate() error {
+	if !domain.ValidTaskID(event.TaskID) || event.TaskRevision < 0 || event.WaitSequence < 1 ||
+		!domain.ValidOperationID(event.EventID) || !taskWaitEventTypePattern.MatchString(event.EventType) {
+		return errors.New("task wait event is invalid")
+	}
+	return nil
+}
 
 type FileDeliveryIntent string
 
@@ -804,9 +955,12 @@ func CanTransition(from, to Status) bool {
 }
 
 // CanTransitionWithReason permits workflow-specific transitions only when the
-// persisted reason names the workflow that owns the edge. Generic Task state
-// transitions remain conservative for all other waiting_user reasons.
+// persisted reason names the workflow that owns the edge. The external wait
+// edge also requires its durable lease/checkpoint fence in the Store.
 func CanTransitionWithReason(from, to Status, reason string) bool {
+	if from == StatusRunning && to == StatusQueued && reason == WaitingReasonExternalConditions {
+		return true
+	}
 	if from == StatusWaitingUser && reason == "model_budget_capacity" &&
 		(to == StatusQueued || to == StatusPaused) {
 		return true

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sort"
@@ -114,6 +115,157 @@ func (t *cloudDSHWorkspaceTools) readLive(ctx context.Context, current task.Task
 		return AgentToolResult{}, err
 	}
 	return AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, nil
+}
+
+func (t *cloudDSHWorkspaceTools) readRangeLive(ctx context.Context, current task.Task, arguments cloudDSHWorkspaceReadRangeArguments) (AgentToolResult, error) {
+	if err := t.validateLiveRevision(ctx, current, arguments.ExpectedRevision); err != nil {
+		return cloudDSHWorkspaceFailure(err), nil
+	}
+	file, info, err := t.workspaces.currentDirectory.OpenRegularFile(taskWorkspaceOwner(current), current.WorkspaceID, arguments.Path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeNotFound, "Workspace file not found")), nil
+		}
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceUnavailable, "live Workspace file could not be opened")), nil
+	}
+	defer func() { _ = file.Close() }()
+	if info == nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > cloudDSHWorkspaceReadRangeMaxFileBytes {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeRequestTooLarge, "Workspace file is not regular or exceeds the range read limit")), nil
+	}
+	if arguments.StartByte > info.Size() {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace range starts beyond the file")), nil
+	}
+	windowStart, windowEnd, requestedEnd := cloudDSHWorkspaceRangeWindow(arguments.StartByte, arguments.MaxBytes, info.Size())
+	window := make([]byte, windowEnd-windowStart)
+	fileHasher := sha256.New()
+	buffer := make([]byte, 32<<10)
+	for offset := int64(0); offset < info.Size(); {
+		if err := ctx.Err(); err != nil {
+			return AgentToolResult{}, err
+		}
+		count := int64(min(int64(len(buffer)), info.Size()-offset))
+		chunk := buffer[:count]
+		read, readErr := file.ReadAt(chunk, offset)
+		if readErr != nil && !(errors.Is(readErr, io.EOF) && read == len(chunk)) || read != len(chunk) {
+			return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file changed while reading its range")
+		}
+		_, _ = fileHasher.Write(chunk)
+		chunkStart, chunkEnd := offset, offset+int64(read)
+		copyStart, copyEnd := max(chunkStart, windowStart), min(chunkEnd, windowEnd)
+		if copyStart < copyEnd {
+			copy(window[copyStart-windowStart:copyEnd-windowStart], chunk[copyStart-chunkStart:copyEnd-chunkStart])
+		}
+		offset = chunkEnd
+	}
+	currentInfo, err := file.Stat()
+	if err != nil || !os.SameFile(info, currentInfo) || currentInfo.Size() != info.Size() || !currentInfo.ModTime().Equal(info.ModTime()) {
+		return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file changed while reading its range")
+	}
+	actualStart, actualEnd, content, err := alignCloudDSHWorkspaceRange(window, windowStart, arguments.StartByte, requestedEnd, info.Size())
+	if err != nil {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace range is not valid UTF-8 text")), nil
+	}
+	fileSHA256 := hex.EncodeToString(fileHasher.Sum(nil))
+	if arguments.ExpectedFileSHA256 != "" && arguments.ExpectedFileSHA256 != fileSHA256 {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file no longer matches the expected digest")), nil
+	}
+	return encodeCloudDSHWorkspaceReadRange(cloudDSHWorkspaceReadRangeOutput{WorkspaceID: current.WorkspaceID, Revision: arguments.ExpectedRevision,
+		SourceMode: cloudDSHWorkspaceSourceModeLiveDirectory, Path: arguments.Path, SizeBytes: info.Size(), FileSHA256: fileSHA256,
+		RequestedStart: arguments.StartByte, StartByte: actualStart, EndByteExclusive: actualEnd,
+		RangeSHA256: sha256Hex(content), Content: string(content)})
+}
+
+func cloudDSHWorkspaceRangeWindow(startByte int64, maxBytes int, sizeBytes int64) (int64, int64, int64) {
+	requestedEnd := min(sizeBytes, startByte+int64(maxBytes))
+	windowStart := max(int64(0), startByte-(utf8.UTFMax-1))
+	windowEnd := min(sizeBytes, requestedEnd+(utf8.UTFMax-1))
+	return windowStart, windowEnd, requestedEnd
+}
+
+func cloudDSHUTF8SequenceLength(first byte) int {
+	switch {
+	case first <= 0x7f:
+		return 1
+	case first >= 0xc2 && first <= 0xdf:
+		return 2
+	case first >= 0xe0 && first <= 0xef:
+		return 3
+	case first >= 0xf0 && first <= 0xf4:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func alignCloudDSHWorkspaceRange(window []byte, windowStart, requestedStart, requestedEnd, sizeBytes int64) (int64, int64, []byte, error) {
+	startIndex, endIndex := requestedStart-windowStart, requestedEnd-windowStart
+	if windowStart < 0 || startIndex < 0 || endIndex < startIndex || endIndex > int64(len(window)) || requestedEnd > sizeBytes {
+		return 0, 0, nil, errors.New("Workspace range window is invalid")
+	}
+	actualStart, actualEnd := requestedStart, requestedEnd
+	if requestedStart < sizeBytes && startIndex < int64(len(window)) && window[startIndex]&0xc0 == 0x80 {
+		leadIndex := startIndex - 1
+		for leadIndex >= 0 && window[leadIndex]&0xc0 == 0x80 && startIndex-leadIndex <= utf8.UTFMax-1 {
+			leadIndex--
+		}
+		if leadIndex < 0 {
+			return 0, 0, nil, errors.New("Workspace range begins within an invalid UTF-8 sequence")
+		}
+		width := cloudDSHUTF8SequenceLength(window[leadIndex])
+		runeEnd := leadIndex + int64(width)
+		if width < 2 || runeEnd <= startIndex || runeEnd > int64(len(window)) || !utf8.Valid(window[leadIndex:runeEnd]) {
+			return 0, 0, nil, errors.New("Workspace range begins within an invalid UTF-8 sequence")
+		}
+		actualStart = windowStart + runeEnd
+	}
+	if requestedEnd < sizeBytes && endIndex < int64(len(window)) && window[endIndex]&0xc0 == 0x80 {
+		leadIndex := endIndex - 1
+		for leadIndex >= 0 && window[leadIndex]&0xc0 == 0x80 && endIndex-leadIndex <= utf8.UTFMax-1 {
+			leadIndex--
+		}
+		if leadIndex < 0 {
+			return 0, 0, nil, errors.New("Workspace range ends within an invalid UTF-8 sequence")
+		}
+		width := cloudDSHUTF8SequenceLength(window[leadIndex])
+		runeEnd := leadIndex + int64(width)
+		if width < 2 || runeEnd <= endIndex || runeEnd > int64(len(window)) || !utf8.Valid(window[leadIndex:runeEnd]) {
+			return 0, 0, nil, errors.New("Workspace range ends within an invalid UTF-8 sequence")
+		}
+		actualEnd = windowStart + leadIndex
+	}
+	if actualEnd < actualStart {
+		actualEnd = actualStart
+	}
+	contentStart, contentEnd := actualStart-windowStart, actualEnd-windowStart
+	if contentStart < 0 || contentEnd < contentStart || contentEnd > int64(len(window)) || !utf8.Valid(window[contentStart:contentEnd]) {
+		return 0, 0, nil, errors.New("Workspace range contains invalid UTF-8 text")
+	}
+	return actualStart, actualEnd, append([]byte(nil), window[contentStart:contentEnd]...), nil
+}
+
+func encodeCloudDSHWorkspaceReadRange(output cloudDSHWorkspaceReadRangeOutput) (AgentToolResult, error) {
+	content := []byte(output.Content)
+	for {
+		encoded, err := json.Marshal(output)
+		if err != nil {
+			return AgentToolResult{}, fmt.Errorf("encode Workspace range read result: %w", err)
+		}
+		if len(encoded) <= maxAgentToolOutputBytes {
+			return AgentToolResult{Status: AgentToolSucceeded, Output: string(encoded)}, nil
+		}
+		if len(content) == 0 {
+			return AgentToolResult{}, domain.NewError(domain.CodeResultTooLarge, "Workspace range read output exceeds the task limit")
+		}
+		remove := max(1, len(encoded)-maxAgentToolOutputBytes)
+		keep := max(0, len(content)-remove)
+		for keep > 0 && !utf8.RuneStart(content[keep]) {
+			keep--
+		}
+		content = content[:keep]
+		output.Content = string(content)
+		output.EndByteExclusive = output.StartByte + int64(keep)
+		output.RangeSHA256 = sha256Hex(content)
+	}
 }
 
 func (t *cloudDSHWorkspaceTools) searchLive(ctx context.Context, current task.Task, arguments cloudDSHWorkspaceSearchArguments) (AgentToolResult, error) {

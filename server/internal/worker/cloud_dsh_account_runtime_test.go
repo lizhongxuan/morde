@@ -1300,6 +1300,7 @@ func TestCloudDSHAccountTaskStartProfileAllowlist(t *testing.T) {
 	}{
 		{name: "ordinary task omits profile", want: true},
 		{name: "persisted web research profile", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "web_research" }, want: true},
+		{name: "current Harness binding", mutate: func(frame map[string]any) { frame["harness_binding"] = map[string]any{"version": 1} }, want: true},
 		{name: "empty profile is not serialized", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "" }},
 		{name: "forged profile", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "all_tools" }},
 		{name: "wrong profile type", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = map[string]any{"name": "web_research"} }},

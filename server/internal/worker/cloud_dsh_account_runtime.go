@@ -1203,6 +1203,7 @@ var cloudDSHAccountTaskStartKeys = map[string]struct{}{
 	"prompt": {}, "initial_message": {}, "initial_context": {}, "revision_messages": {}, "resume": {},
 	"checkpoint_through_seq": {}, "checkpoint_sha256": {}, "max_tokens": {}, "context_window_tokens": {},
 	"background_jobs": {}, "step_retry": {}, "model_budget_admission": {}, "model_recovery": {}, "agent_tool_profile": {},
+	"harness_binding": {},
 }
 
 func validCloudDSHAccountTaskStartFrame(frame map[string]any) bool {

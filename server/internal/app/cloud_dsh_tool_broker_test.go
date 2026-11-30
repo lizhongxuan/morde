@@ -229,7 +229,7 @@ func TestCloudDSHPlanMetadataIsExposedOnlyOnDirectReadTools(t *testing.T) {
 		cloudDSHSkillReadToolName, cloudDSHTaskAttachmentReadToolName,
 		cloudDSHConversationHistorySearchToolName, cloudDSHRecentHistorySummaryToolName,
 		cloudDSHCurrentHistorySearchToolName, cloudDSHCurrentMessageReadToolName, cloudDSHCurrentMessageSearchToolName,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceSearchToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceSearchToolName,
 		cloudDSHImpactMapToolName, cloudDSHGoalListToolName, cloudDSHScheduleListToolName, cloudDSHScheduleRunsToolName,
 	}
 	readNames = append(readNames, hubReadNames...)

@@ -227,6 +227,44 @@ func TestWorkspaceSearchExecutionParametersPreserveQueryAndOmitCredentials(t *te
 	}
 }
 
+func TestWorkspaceRangeReadExecutionParametersRecordOnlySafeOffsets(t *testing.T) {
+	activity := cloudDSHToolActivity{call: ModelToolCall{Name: cloudDSHWorkspaceReadRangeToolName,
+		Arguments: `{"expected_revision":4,"path":"src/main.go","start_byte":4096,"max_bytes":16384}`},
+		current: task.Task{WorkspaceID: "w1234567"}}
+	detail, _ := taskToolExecutionDetails(activity)
+	if detail == nil || detail.Parameters == nil {
+		t.Fatalf("Workspace range identity missing from execution detail: %+v", detail)
+	}
+	var parameters map[string]any
+	if err := json.Unmarshal([]byte(*detail.Parameters), &parameters); err != nil {
+		t.Fatalf("decode range execution parameters %q: %v", *detail.Parameters, err)
+	}
+	if parameters["path"] != "src/main.go" || parameters["start_byte"] != float64(4096) || parameters["max_bytes"] != float64(16384) ||
+		!taskStepExecutionRequiresWorkspace(cloudDSHWorkspaceReadRangeToolName, detail) ||
+		!validTaskStepDetailDocument(TaskStepDetailDocument{Object: cloudDSHWorkspaceReadRangeToolName,
+			Execution: detail, ExecutionWorkspaceID: "w1234567"}) {
+		t.Fatalf("Workspace range execution summary = %#v, detail=%+v", parameters, detail)
+	}
+	for index, raw := range []string{
+		`{"path":"src/main.go","start_byte":-1,"max_bytes":4096}`,
+		`{"path":"src/main.go","start_byte":0,"max_bytes":3}`,
+		`{"path":"src/main.go","start_byte":0,"max_bytes":16385}`,
+		`{"path":"src/main.go","start_byte":0,"max_bytes":4096,"token":"synthetic-secret"}`,
+	} {
+		got := taskToolExecutionParameters(cloudDSHWorkspaceReadRangeToolName, raw)
+		if index < 3 {
+			if got != "" {
+				t.Errorf("invalid range execution parameters were recorded: %s -> %q", raw, got)
+			}
+			continue
+		}
+		var projected map[string]any
+		if json.Unmarshal([]byte(got), &projected) != nil || strings.Contains(got, "synthetic-secret") {
+			t.Errorf("range execution summary was invalid or exposed an extra field: %s -> %q", raw, got)
+		}
+	}
+}
+
 func TestBrowserExecutionParametersDoNotBypassWorkspaceEvidenceGate(t *testing.T) {
 	safeBrowserDetail := TaskStepDetailDocument{Object: runtimeToolBrowserOpenTab,
 		Execution: &TaskStepExecution{Parameters: stringPointer(`{"site":"https://example.test"}`)}}

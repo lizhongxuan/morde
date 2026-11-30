@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -462,6 +463,78 @@ func TestCloudDSHWorkspaceToolsReadOwnerSnapshotAndRejectTraversal(t *testing.T)
 	}
 }
 
+func TestCloudDSHWorkspaceReadRangePaginatesLargeSnapshotAndBindsDigests(t *testing.T) {
+	content := append([]byte("header: 世界\n"), bytes.Repeat([]byte("x"), cloudDSHWorkspaceReadMaxBytes+cloudDSHWorkspaceReadRangeMaxBytes+32)...)
+	content = append(content, []byte("\nend\n")...)
+	file := syncServiceFile("src/large.go", content)
+	tools, _, blocks, current := newCloudDSHT08WorkspaceTools(t, []workspace.File{file}, nil, nil)
+	blocks.data[file.SHA256] = content
+
+	start := int64(0)
+	for page := 0; start < int64(len(content)); page++ {
+		call := workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, fmt.Sprintf("read-range-%d", page), cloudDSHWorkspaceReadRangeArguments{
+			ExpectedRevision: 0, Path: file.Path, StartByte: start, MaxBytes: cloudDSHWorkspaceReadRangeMaxBytes,
+		})
+		result, err := tools.execute(context.Background(), current, call, nil, false, nil)
+		var output cloudDSHWorkspaceReadRangeOutput
+		if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &output) != nil {
+			t.Fatalf("Workspace range page %d = %#v, output=%q, err=%v", page, result, result.Output, err)
+		}
+		if output.WorkspaceID != current.WorkspaceID || output.Revision != 0 || output.SourceMode != cloudDSHWorkspaceSourceModeImmutableRevision ||
+			!validSyncDigest(output.ManifestSHA256) || output.Path != file.Path || output.SizeBytes != int64(len(content)) ||
+			output.FileSHA256 != file.SHA256 || output.RequestedStart != start || output.StartByte != start ||
+			output.EndByteExclusive <= output.StartByte || output.EndByteExclusive > int64(len(content)) ||
+			output.EndByteExclusive-output.StartByte > cloudDSHWorkspaceReadRangeMaxBytes ||
+			output.Content != string(content[output.StartByte:output.EndByteExclusive]) || output.RangeSHA256 != sha256Hex([]byte(output.Content)) {
+			t.Fatalf("Workspace range page %d has invalid source/range identity: %+v", page, output)
+		}
+		start = output.EndByteExclusive
+	}
+	if start != int64(len(content)) {
+		t.Fatalf("range pagination ended at byte %d, want %d", start, len(content))
+	}
+}
+
+func TestCloudDSHWorkspaceReadRangeAlignsUTF8AndRejectsUnsafeRanges(t *testing.T) {
+	content := []byte("é🙂abc")
+	file := syncServiceFile("src/unicode.go", content)
+	tools, _, blocks, current := newCloudDSHT08WorkspaceTools(t, []workspace.File{file}, nil, nil)
+	blocks.data[file.SHA256] = content
+
+	call := workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, "read-range-mid-rune", cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: file.Path, StartByte: 1, MaxBytes: 4,
+	})
+	result, err := tools.execute(context.Background(), current, call, nil, false, nil)
+	var output cloudDSHWorkspaceReadRangeOutput
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &output) != nil ||
+		output.RequestedStart != 1 || output.StartByte != 2 || output.EndByteExclusive != 2 || output.Content != "" {
+		t.Fatalf("range starting in a multi-byte rune = %#v, %+v, %v", result, output, err)
+	}
+	call = workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, "read-range-next-rune", cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: file.Path, StartByte: output.EndByteExclusive, MaxBytes: 4,
+	})
+	result, err = tools.execute(context.Background(), current, call, nil, false, nil)
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &output) != nil || output.Content != "🙂" ||
+		output.StartByte != 2 || output.EndByteExclusive != 6 {
+		t.Fatalf("next UTF-8 aligned range = %#v, %+v, %v", result, output, err)
+	}
+
+	bad := workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, "read-range-past-end", cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: file.Path, StartByte: int64(len(content) + 1), MaxBytes: 4,
+	})
+	result, err = tools.execute(context.Background(), current, bad, nil, false, nil)
+	if err != nil || result.Status != AgentToolFailed {
+		t.Fatalf("range beyond EOF = %#v, %v; want deterministic failure", result, err)
+	}
+	secret := workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, "read-range-secret", cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: ".env", StartByte: 0, MaxBytes: 4,
+	})
+	result, err = tools.execute(context.Background(), current, secret, nil, false, nil)
+	if err != nil || result.Status != AgentToolFailed {
+		t.Fatalf("sensitive range read = %#v, %v; want deterministic failure", result, err)
+	}
+}
+
 func TestCloudDSHWorkspaceReadDoesNotPersistContentForExternalReview(t *testing.T) {
 	const content = "A private Workspace source passage."
 	file := syncServiceFile("docs/readme.md", []byte(content))
@@ -542,6 +615,28 @@ func TestCloudDSHWorkspaceToolsReadLiveDirectoryInsteadOfSnapshot(t *testing.T) 
 		searchValue.SourceMode != cloudDSHWorkspaceSourceModeLiveDirectory || searchValue.ManifestSHA256 != "" ||
 		searchValue.Matches[0].ContentSHA256 != hex.EncodeToString(liveDigest[:]) {
 		t.Fatalf("live Workspace search = %#v, err=%v", search, err)
+	}
+}
+
+func TestCloudDSHWorkspaceReadRangeReadsLargeLiveFileAndDetectsUtf8Boundary(t *testing.T) {
+	tools, _, _, current := newCloudDSHT08WorkspaceTools(t, nil, nil, nil)
+	root := t.TempDir()
+	content := append([]byte("prefix 世界\n"), bytes.Repeat([]byte("z"), cloudDSHWorkspaceReadMaxBytes+8)...)
+	if err := os.WriteFile(filepath.Join(root, "large.txt"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tools.workspaces.currentDirectory = cloudDSHLiveWorkspaceDirectory{root: root}
+	tools.workspaces.liveDirectorySource = true
+	call := workspaceToolCall(t, cloudDSHWorkspaceReadRangeToolName, "read-live-range", cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: "large.txt", StartByte: 0, MaxBytes: cloudDSHWorkspaceReadRangeMaxBytes,
+	})
+	result, err := tools.execute(context.Background(), current, call, nil, false, nil)
+	var output cloudDSHWorkspaceReadRangeOutput
+	digest := sha256.Sum256(content)
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &output) != nil ||
+		output.SourceMode != cloudDSHWorkspaceSourceModeLiveDirectory || output.ManifestSHA256 != "" || output.FileSHA256 != hex.EncodeToString(digest[:]) ||
+		output.Content != string(content[output.StartByte:output.EndByteExclusive]) || output.EndByteExclusive-output.StartByte > cloudDSHWorkspaceReadRangeMaxBytes {
+		t.Fatalf("live Workspace range = %#v, %+v, %v", result, output, err)
 	}
 }
 

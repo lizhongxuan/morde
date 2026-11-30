@@ -36,6 +36,12 @@ type TaskApprovalExpiryStore interface {
 	ExpireNextPendingRequest(context.Context) (bool, error)
 }
 
+// TaskWaitSchedulerStore advances one due external-condition wait before the
+// normal Task claim. Store implementations use durable rows and database time.
+type TaskWaitSchedulerStore interface {
+	ClaimDueWait(context.Context) (bool, error)
+}
+
 type TaskExecutor interface {
 	ExecuteTask(context.Context, task.Task) error
 }
@@ -168,6 +174,13 @@ func (w *TaskWorker) Run(ctx context.Context) (runErr error) {
 			w.runApprovalExpiryLoopRecovering(runCtx, expirer)
 		}()
 	}
+	if scheduler, ok := w.store.(TaskWaitSchedulerStore); ok {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			w.runTaskWaitLoopRecovering(runCtx, scheduler)
+		}()
+	}
 	for range w.maxConcurrentTasks {
 		go func() {
 			defer workers.Done()
@@ -213,6 +226,39 @@ func (w *TaskWorker) runApprovalExpiryLoop(ctx context.Context, expirer TaskAppr
 			w.logger.Warn("expire pending task approval failed", zap.String("error_type", fmt.Sprintf("%T", err)))
 		}
 		if expired && err == nil {
+			continue
+		}
+		if !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
+func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+	for ctx.Err() == nil {
+		panicked := func() (panicked bool) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					w.logger.Error("task wait loop panicked", zap.String("worker_id", w.workerID), zap.ByteString("stack", debug.Stack()))
+					panicked = true
+				}
+			}()
+			w.runTaskWaitLoop(ctx, scheduler)
+			return false
+		}()
+		if !panicked || !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
+func (w *TaskWorker) runTaskWaitLoop(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+	for ctx.Err() == nil {
+		handled, err := scheduler.ClaimDueWait(ctx)
+		if err != nil && ctx.Err() == nil {
+			w.logger.Warn("advance due task wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		}
+		if handled && err == nil {
 			continue
 		}
 		if !waitTaskWorker(ctx, w.pollInterval) {

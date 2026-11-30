@@ -68,6 +68,24 @@ AND ` + taskRootDSHCheckpointClaimPredicate + ` AND EXISTS (
     AND active.sync_stage IN ('pending','local_applied','sync_pending')
 ))`
 
+const taskExternalWaitClaimPredicate = `EXISTS (
+SELECT 1 FROM task_external_waits wait
+WHERE wait.task_id=t.id AND wait.owner_id=t.owner_id AND wait.task_revision=t.current_revision
+  AND wait.task_revision=t.desired_revision AND wait.state='ready'
+  AND wait.lease_version=t.lease_version AND wait.authorization_version=t.auth_version
+  AND wait.agent_instance_id=t.agent_instance_id AND wait.agent_generation=t.agent_generation
+  AND wait.agent_session_id=t.agent_session_id
+  AND wait.checkpoint_through_sequence=t.checkpoint_through_seq AND wait.checkpoint_digest=t.checkpoint_digest
+  AND EXISTS (SELECT 1 FROM task_agent_sessions root_session
+    WHERE root_session.task_id=t.id AND root_session.owner_id=t.owner_id
+      AND root_session.session_id=wait.agent_session_id AND root_session.parent_session_id IS NULL
+      AND root_session.checkpoint_through_seq=wait.checkpoint_through_sequence
+      AND root_session.checkpoint_digest=wait.checkpoint_digest)
+)`
+
+const taskQueuedClaimPredicate = `(t.status='queued' AND
+(t.waiting_reason<>'external_conditions' OR ` + taskExternalWaitClaimPredicate + `))`
+
 const taskQueueClaimOrder = `ORDER BY
   CASE WHEN t.created_at <= transaction_timestamp() - interval '15 minutes' THEN 0 ELSE 1 END,
   CASE WHEN t.created_at <= transaction_timestamp() - interval '15 minutes' THEN 0
@@ -888,6 +906,404 @@ func (s *Store) ClaimNextTaskWithOwnerLimit(ctx context.Context, worker string, 
 	return s.claimNextTask(ctx, worker, leaseDuration, maxActivePerOwner)
 }
 
+const taskExternalWaitColumns = `task_id, owner_id, task_revision, wait_seq, operation_key,
+lease_owner, lease_version, authorization_version, agent_instance_id, agent_generation, agent_session_id,
+checkpoint_through_sequence, checkpoint_digest, blocked_requirement_ids, resource_ids, wake_event_types,
+recheck_at, expires_at, expiry_action, state, ready_at, created_at, updated_at`
+
+func scanTaskExternalWait(row pgx.Row) (task.TaskWait, error) {
+	var value task.TaskWait
+	var recheckAt, readyAt pgtype.Timestamptz
+	err := row.Scan(&value.TaskID, &value.OwnerID, &value.TaskRevision, &value.WaitSequence, &value.OperationKey,
+		&value.LeaseOwner, &value.LeaseVersion, &value.AuthorizationVersion, &value.AgentInstanceID, &value.AgentGeneration,
+		&value.AgentSessionID, &value.CheckpointThroughSequence, &value.CheckpointDigest, &value.BlockedRequirementIDs,
+		&value.ResourceIDs, &value.WakeEventTypes, &recheckAt, &value.ExpiresAt, &value.ExpiryAction, &value.State,
+		&readyAt, &value.CreatedAt, &value.UpdatedAt)
+	if err != nil {
+		return task.TaskWait{}, err
+	}
+	if recheckAt.Valid {
+		recheck := recheckAt.Time.UTC()
+		value.RecheckAt = &recheck
+	}
+	if readyAt.Valid {
+		ready := readyAt.Time.UTC()
+		value.ReadyAt = &ready
+	}
+	value.ExpiresAt = value.ExpiresAt.UTC()
+	value.CreatedAt = value.CreatedAt.UTC()
+	value.UpdatedAt = value.UpdatedAt.UTC()
+	return value, nil
+}
+
+func taskExternalWaitRequestDigest(registration task.TaskWaitRegistration) ([32]byte, error) {
+	var recheckAt string
+	if registration.RecheckAt != nil {
+		recheckAt = registration.RecheckAt.UTC().Format(time.RFC3339Nano)
+	}
+	canonical := struct {
+		TaskID                    string
+		OwnerID                   string
+		TaskRevision              int64
+		AuthorizationVersion      int64
+		AgentInstanceID           string
+		AgentGeneration           int64
+		AgentSessionID            string
+		CheckpointThroughSequence int64
+		CheckpointDigest          []byte
+		BlockedRequirementIDs     []string
+		ResourceIDs               []string
+		WakeEventTypes            []string
+		RecheckAt                 string
+		ExpiresAt                 string
+		ExpiryAction              task.WaitExpiryAction
+	}{
+		TaskID: registration.TaskID, OwnerID: registration.OwnerID, TaskRevision: registration.TaskRevision,
+		AuthorizationVersion: registration.AuthorizationVersion, AgentInstanceID: registration.AgentInstanceID,
+		AgentGeneration: registration.AgentGeneration, AgentSessionID: registration.AgentSessionID,
+		CheckpointThroughSequence: registration.CheckpointThroughSequence,
+		CheckpointDigest:          registration.CheckpointDigest, BlockedRequirementIDs: registration.BlockedRequirementIDs,
+		ResourceIDs: registration.ResourceIDs, WakeEventTypes: registration.WakeEventTypes,
+		RecheckAt: recheckAt, ExpiresAt: registration.ExpiresAt.UTC().Format(time.RFC3339Nano), ExpiryAction: registration.ExpiryAction,
+	}
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("encode Task wait identity: %w", err)
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+// RegisterTaskWait persists a staged wait under the current Task/Agent lease.
+// CommitTaskProgress activates it atomically with lease release; a crash before
+// that commit leaves the Task running and therefore still recoverable normally.
+func (s *Store) RegisterTaskWait(ctx context.Context, input task.TaskWaitRegistration) (task.TaskWait, error) {
+	registration, err := input.Normalize()
+	if err != nil {
+		return task.TaskWait{}, domain.InvalidArgument("task_wait", "Task wait registration is invalid or already expired")
+	}
+	digest, err := taskExternalWaitRequestDigest(registration)
+	if err != nil {
+		return task.TaskWait{}, err
+	}
+	var result task.TaskWait
+	err = s.WithTx(ctx, func(tx pgx.Tx) error {
+		var ownerID, executionLocation, status, leaseOwner, agentInstanceID, agentSessionID string
+		var currentRevision, desiredRevision, leaseVersion, authorizationVersion, agentGeneration, checkpointThroughSequence int64
+		var leaseExpiresAt time.Time
+		var checkpointDigest []byte
+		err := tx.QueryRow(ctx, `SELECT owner_id,execution_location,status,lease_owner,lease_version,lease_expires_at,
+current_revision,desired_revision,auth_version,agent_instance_id,agent_generation,agent_session_id,
+checkpoint_through_seq,checkpoint_digest
+FROM tasks WHERE id=$1 FOR UPDATE`, registration.TaskID).Scan(&ownerID, &executionLocation, &status, &leaseOwner, &leaseVersion,
+			&leaseExpiresAt, &currentRevision, &desiredRevision, &authorizationVersion, &agentInstanceID, &agentGeneration,
+			&agentSessionID, &checkpointThroughSequence, &checkpointDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		}
+		if err != nil {
+			return fmt.Errorf("read Task fence for wait registration: %w", err)
+		}
+		if ownerID != registration.OwnerID || executionLocation != "server" || status != string(task.StatusRunning) ||
+			leaseOwner != registration.LeaseOwner || leaseVersion != registration.LeaseVersion || !leaseExpiresAt.After(time.Now()) ||
+			currentRevision != registration.TaskRevision || desiredRevision != registration.TaskRevision ||
+			authorizationVersion != registration.AuthorizationVersion || agentInstanceID != registration.AgentInstanceID ||
+			agentGeneration != registration.AgentGeneration || agentSessionID != registration.AgentSessionID ||
+			checkpointThroughSequence != registration.CheckpointThroughSequence || !bytes.Equal(checkpointDigest, registration.CheckpointDigest) {
+			return taskLeaseConflict()
+		}
+		var authorized bool
+		if err := tx.QueryRow(ctx, `SELECT auth_kind='schedule_task' OR auth_expires_at>clock_timestamp() FROM tasks WHERE id=$1`, registration.TaskID).Scan(&authorized); err != nil {
+			return fmt.Errorf("check Task authorization for wait registration: %w", err)
+		}
+		if !authorized {
+			return domain.NewError(domain.CodeUnauthenticated, "Task authorization expired before wait registration")
+		}
+		var rootThroughSequence int64
+		var rootCheckpointDigest []byte
+		var parentSessionID pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT checkpoint_through_seq,checkpoint_digest,parent_session_id
+FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR SHARE`, registration.TaskID,
+			registration.OwnerID, registration.AgentSessionID).Scan(&rootThroughSequence, &rootCheckpointDigest, &parentSessionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeConflict, "Task root checkpoint is unavailable for wait registration")
+			}
+			return fmt.Errorf("read Task root checkpoint for wait registration: %w", err)
+		}
+		if parentSessionID.Valid || rootThroughSequence != registration.CheckpointThroughSequence ||
+			!bytes.Equal(rootCheckpointDigest, registration.CheckpointDigest) {
+			return domain.NewError(domain.CodeConflict, "Task root checkpoint changed before wait registration")
+		}
+		var activeAgent bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_instances WHERE task_id=$1 AND owner_id=$2 AND agent_instance_id=$3
+  AND agent_generation=$4 AND agent_session_id=$5 AND lease_owner=$6 AND lease_version=$7 AND auth_version=$8
+  AND state='active' AND lease_expires_at>clock_timestamp())`, registration.TaskID, registration.OwnerID,
+			registration.AgentInstanceID, registration.AgentGeneration, registration.AgentSessionID,
+			registration.LeaseOwner, registration.LeaseVersion, registration.AuthorizationVersion).Scan(&activeAgent); err != nil {
+			return fmt.Errorf("check active Task Agent before wait registration: %w", err)
+		}
+		if !activeAgent {
+			return taskLeaseConflict()
+		}
+
+		var existingDigest []byte
+		var existingState task.WaitState
+		err = tx.QueryRow(ctx, `SELECT request_digest,state FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3 FOR UPDATE`, registration.TaskID, registration.TaskRevision,
+			registration.OperationKey).Scan(&existingDigest, &existingState)
+		if err == nil {
+			if !bytes.Equal(existingDigest, digest[:]) {
+				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait operation key was reused with different conditions")
+			}
+			if existingState == task.WaitStatePrepared {
+				if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET lease_owner=$4,lease_version=$5,updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3 AND state='prepared'`, registration.TaskID,
+					registration.TaskRevision, registration.OperationKey, registration.LeaseOwner, registration.LeaseVersion); err != nil {
+					return fmt.Errorf("refresh prepared Task wait lease: %w", err)
+				}
+			}
+			result, err = scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+` FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3`, registration.TaskID, registration.TaskRevision, registration.OperationKey))
+			if err != nil {
+				return fmt.Errorf("read idempotent Task wait registration: %w", err)
+			}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read existing Task wait registration: %w", err)
+		}
+		var expiresInFuture bool
+		if err := tx.QueryRow(ctx, `SELECT $1::timestamptz>clock_timestamp()`, registration.ExpiresAt).Scan(&expiresInFuture); err != nil {
+			return fmt.Errorf("check Task wait expiry: %w", err)
+		}
+		if !expiresInFuture {
+			return domain.InvalidArgument("task_wait.expires_at", "Task wait expiry must be in the future")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND state IN ('prepared','active','ready') AND task_revision<>$2`, registration.TaskID, registration.TaskRevision); err != nil {
+			return fmt.Errorf("supersede old-revision Task waits: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND state='prepared' AND lease_version<>$3`, registration.TaskID,
+			registration.TaskRevision, registration.LeaseVersion); err != nil {
+			return fmt.Errorf("supersede abandoned prepared Task waits: %w", err)
+		}
+		var competing bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND state='prepared' AND lease_version=$3)`, registration.TaskID,
+			registration.TaskRevision, registration.LeaseVersion).Scan(&competing); err != nil {
+			return fmt.Errorf("check competing Task wait registration: %w", err)
+		}
+		if competing {
+			return domain.NewError(domain.CodeConflict, "another Task wait is already being committed under this lease")
+		}
+		var waitSequence int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(wait_seq),0)+1 FROM task_external_waits WHERE task_id=$1 AND task_revision=$2`,
+			registration.TaskID, registration.TaskRevision).Scan(&waitSequence); err != nil {
+			return fmt.Errorf("allocate Task wait generation: %w", err)
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO task_external_waits (
+task_id,owner_id,task_revision,wait_seq,operation_key,request_digest,lease_owner,lease_version,authorization_version,
+agent_instance_id,agent_generation,agent_session_id,checkpoint_through_sequence,checkpoint_digest,
+blocked_requirement_ids,resource_ids,wake_event_types,recheck_at,expires_at,expiry_action,state)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'prepared')`,
+			registration.TaskID, registration.OwnerID, registration.TaskRevision, waitSequence, registration.OperationKey, digest[:],
+			registration.LeaseOwner, registration.LeaseVersion, registration.AuthorizationVersion, registration.AgentInstanceID,
+			registration.AgentGeneration, registration.AgentSessionID, registration.CheckpointThroughSequence,
+			registration.CheckpointDigest, registration.BlockedRequirementIDs, registration.ResourceIDs, registration.WakeEventTypes,
+			registration.RecheckAt, registration.ExpiresAt, string(registration.ExpiryAction))
+		if err != nil {
+			return fmt.Errorf("persist Task wait registration: %w", err)
+		}
+		result, err = scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+` FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, registration.TaskID, registration.TaskRevision, waitSequence))
+		if err != nil {
+			return fmt.Errorf("read Task wait registration: %w", err)
+		}
+		return nil
+	})
+	return result, err
+}
+
+// RecordTaskWaitEvent durably deduplicates a wake event. It promotes an active
+// wait to ready in the same transaction, and accepts exact retries without
+// producing a second wake.
+func (s *Store) RecordTaskWaitEvent(ctx context.Context, event task.TaskWaitEvent) (bool, error) {
+	if err := event.Validate(); err != nil {
+		return false, domain.InvalidArgument("task_wait_event", "Task wait event is invalid")
+	}
+	var accepted bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var ownerID, status, waitingReason string
+		var currentRevision, desiredRevision int64
+		err := tx.QueryRow(ctx, `SELECT owner_id,status,waiting_reason,current_revision,desired_revision
+FROM tasks WHERE id=$1 FOR UPDATE`, event.TaskID).Scan(&ownerID, &status, &waitingReason, &currentRevision, &desiredRevision)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		}
+		if err != nil {
+			return fmt.Errorf("read Task before recording wait event: %w", err)
+		}
+		var priorRevision, priorSequence int64
+		var priorType string
+		err = tx.QueryRow(ctx, `SELECT task_revision,wait_seq,event_type FROM task_external_wait_events
+WHERE task_id=$1 AND event_id=$2`, event.TaskID, event.EventID).Scan(&priorRevision, &priorSequence, &priorType)
+		if err == nil {
+			if priorRevision != event.TaskRevision || priorSequence != event.WaitSequence || priorType != event.EventType {
+				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait event ID was reused with different conditions")
+			}
+			accepted = true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read prior Task wait event: %w", err)
+		}
+		if currentRevision != event.TaskRevision || desiredRevision != event.TaskRevision {
+			return nil
+		}
+		var state task.WaitState
+		var allowedEventTypes []string
+		var expiresAt time.Time
+		var leaseOwner string
+		var leaseVersion int64
+		err = tx.QueryRow(ctx, `SELECT state,wake_event_types,expires_at,lease_owner,lease_version
+FROM task_external_waits WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 FOR UPDATE`,
+			event.TaskID, event.TaskRevision, event.WaitSequence).Scan(&state, &allowedEventTypes, &expiresAt, &leaseOwner, &leaseVersion)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Task wait before recording event: %w", err)
+		}
+		if (state != task.WaitStatePrepared && state != task.WaitStateActive && state != task.WaitStateReady) ||
+			!expiresAt.After(time.Now()) || !containsString(allowedEventTypes, event.EventType) {
+			return nil
+		}
+		if state == task.WaitStatePrepared {
+			if status != string(task.StatusRunning) || leaseOwner == "" || leaseVersion < 1 {
+				return nil
+			}
+		} else if status != string(task.StatusQueued) || waitingReason != task.WaitingReasonExternalConditions {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO task_external_wait_events (task_id,task_revision,wait_seq,event_id,event_type)
+VALUES ($1,$2,$3,$4,$5)`, event.TaskID, event.TaskRevision, event.WaitSequence, event.EventID, event.EventType); err != nil {
+			return fmt.Errorf("persist Task wait event: %w", err)
+		}
+		if state == task.WaitStateActive {
+			if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='ready',ready_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='active'`,
+				event.TaskID, event.TaskRevision, event.WaitSequence); err != nil {
+				return fmt.Errorf("make Task wait eligible after event: %w", err)
+			}
+		}
+		accepted = true
+		return nil
+	})
+	return accepted, err
+}
+
+// ClaimDueWait promotes one current wait whose review time or expiry has
+// arrived. The worker calls this from its normal poll loop; client liveness is
+// not required for due waits to become claimable.
+func (s *Store) ClaimDueWait(ctx context.Context) (bool, error) {
+	var handled bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var taskID, ownerID, conversationID, status, waitingReason, expiryAction string
+		var taskRevision, currentRevision, desiredRevision, waitSequence int64
+		var expiresAt time.Time
+		var recheckAt pgtype.Timestamptz
+		var expired bool
+		err := tx.QueryRow(ctx, `SELECT t.id,t.owner_id,t.conversation_id,t.status,t.waiting_reason,t.current_revision,
+t.desired_revision,w.task_revision,w.wait_seq,w.expiry_action,w.recheck_at,w.expires_at,(w.expires_at<=clock_timestamp())
+FROM task_external_waits w JOIN tasks t ON t.id=w.task_id AND t.owner_id=w.owner_id
+WHERE w.state='active' AND (
+  t.status<>'queued' OR t.waiting_reason<>'external_conditions' OR t.current_revision<>w.task_revision OR
+  t.desired_revision<>w.task_revision OR w.recheck_at<=clock_timestamp() OR w.expires_at<=clock_timestamp()
+)
+ORDER BY CASE WHEN t.status<>'queued' OR t.waiting_reason<>'external_conditions' OR t.current_revision<>w.task_revision OR
+  t.desired_revision<>w.task_revision THEN 0 ELSE 1 END,
+  COALESCE(w.recheck_at,w.expires_at),w.expires_at,t.id,w.wait_seq
+LIMIT 1 FOR UPDATE OF t SKIP LOCKED`).Scan(&taskID, &ownerID, &conversationID, &status, &waitingReason,
+			&currentRevision, &desiredRevision, &taskRevision, &waitSequence, &expiryAction, &recheckAt, &expiresAt, &expired)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("select due Task wait: %w", err)
+		}
+		if status != string(task.StatusQueued) || waitingReason != task.WaitingReasonExternalConditions ||
+			currentRevision != taskRevision || desiredRevision != taskRevision {
+			_, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='active'`, taskID, taskRevision, waitSequence)
+			if err != nil {
+				return fmt.Errorf("retire stale Task wait: %w", err)
+			}
+			handled = true
+			return nil
+		}
+		if expired && expiryAction == string(task.WaitExpiryPause) {
+			var sequence int64
+			err := tx.QueryRow(ctx, `UPDATE tasks SET status='paused',waiting_reason='external_conditions_expired',lease_owner='',
+lease_expires_at=NULL,finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='queued' AND waiting_reason='external_conditions'
+  AND current_revision=$3 AND desired_revision=$3 AND lease_owner='' AND lease_expires_at IS NULL
+RETURNING event_seq`, taskID, ownerID, taskRevision).Scan(&sequence)
+			if errors.Is(err, pgx.ErrNoRows) {
+				_, err = tx.Exec(ctx, `UPDATE task_external_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='active'`, taskID, taskRevision, waitSequence)
+				if err != nil {
+					return fmt.Errorf("retire changed expired Task wait: %w", err)
+				}
+				handled = true
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("pause Task after external wait expiry: %w", err)
+			}
+			payload, err := json.Marshal(map[string]any{
+				"status": string(task.StatusPaused), "reason": task.WaitingReasonExternalConditionsExpired,
+				"task_revision": taskRevision, "wait_seq": waitSequence,
+			})
+			if err != nil {
+				return fmt.Errorf("encode expired Task wait event: %w", err)
+			}
+			if err := insertTaskEvent(ctx, tx, task.Event{TaskID: taskID, Sequence: sequence, Type: "task.status", Payload: payload}); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='expired',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='active'`, taskID, taskRevision, waitSequence); err != nil {
+				return fmt.Errorf("expire Task wait: %w", err)
+			}
+			if err := recordAccountObjectChanges(ctx, tx,
+				accountObjectChange{OwnerID: ownerID, ObjectType: "task", ObjectID: taskID, Operation: "upsert"},
+				accountObjectChange{OwnerID: ownerID, ObjectType: "conversation", ObjectID: conversationID, Operation: "upsert"},
+			); err != nil {
+				return err
+			}
+			handled = true
+			return nil
+		}
+		_, err = tx.Exec(ctx, `UPDATE task_external_waits SET state='ready',ready_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='active'`, taskID, taskRevision, waitSequence)
+		if err != nil {
+			return fmt.Errorf("make due Task wait eligible: %w", err)
+		}
+		handled = true
+		return nil
+	})
+	return handled, err
+}
+
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) claimNextTask(ctx context.Context, worker string, leaseDuration time.Duration, maxActivePerOwner int) (task.Task, bool, error) {
 	if worker == "" || len(worker) > 255 || leaseDuration <= 0 {
 		return task.Task{}, false, domain.InvalidArgument("lease", "worker and positive lease duration are required")
@@ -903,7 +1319,7 @@ func (s *Store) claimNextTask(ctx context.Context, worker string, leaseDuration 
 		var taskEpoch int64
 		err := tx.QueryRow(ctx, `
 SELECT t.initiator_id, t.execution_epoch FROM tasks AS t
-WHERE (t.status='queued' OR (t.status='running' AND t.lease_expires_at <= clock_timestamp()) OR
+WHERE (`+taskQueuedClaimPredicate+` OR (t.status='running' AND t.lease_expires_at <= clock_timestamp()) OR
   `+taskHubWorkspaceSyncClaimPredicate+` OR
   (t.status='waiting_user' AND t.waiting_reason='workspace_host_sync' AND `+taskRootDSHCheckpointClaimPredicate+` AND EXISTS (
     SELECT 1 FROM workspace_bindings wb JOIN workspaces w ON w.id=wb.workspace_id
@@ -988,7 +1404,7 @@ LIMIT 1`, maxActivePerOwner, host.RuntimeHeartbeatFreshness.Seconds()).Scan(&ini
 SELECT t.id, t.owner_id, COALESCE(t.host_id,''), t.lease_version,
   (t.project_id IS NOT NULL AND t.checkpoint_through_seq>=0) FROM tasks AS t
 WHERE t.initiator_id=$1 AND t.execution_epoch=$2
-  AND (t.status='queued' OR (t.status='running' AND t.lease_expires_at <= clock_timestamp()) OR
+  AND (`+taskQueuedClaimPredicate+` OR (t.status='running' AND t.lease_expires_at <= clock_timestamp()) OR
     `+taskHubWorkspaceSyncClaimPredicate+` OR
     (t.status='waiting_user' AND t.waiting_reason='workspace_host_sync' AND `+taskRootDSHCheckpointClaimPredicate+` AND EXISTS (
       SELECT 1 FROM workspace_bindings wb JOIN workspaces w ON w.id=wb.workspace_id
@@ -1171,6 +1587,26 @@ WHERE id=$1 AND owner_id=$2`, id, taskOwnerID, explanation); err != nil {
 		dependencyResults, err := loadTaskDependencyResultsInTx(ctx, tx, id, taskOwnerID)
 		if err != nil {
 			return err
+		}
+		if taskRow.WaitingReason == task.WaitingReasonExternalConditions {
+			var consumedSequence int64
+			err := tx.QueryRow(ctx, `UPDATE task_external_waits SET state='consumed',updated_at=clock_timestamp()
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND state='ready'
+  AND lease_version=$4 AND authorization_version=$5 AND agent_instance_id=$6 AND agent_generation=$7
+  AND agent_session_id=$8 AND checkpoint_through_sequence=$9 AND checkpoint_digest=$10
+RETURNING wait_seq`, id, taskOwnerID, taskRow.CurrentRevision, taskRow.LeaseVersion, taskRow.AuthVersion,
+				taskRow.AgentInstanceID, taskRow.AgentGeneration, taskRow.AgentSessionID, taskRow.CheckpointThroughSeq,
+				taskRow.CheckpointDigest).Scan(&consumedSequence)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("consume due Task wait before lease claim: %w", err)
+			}
+		} else if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='superseded',updated_at=clock_timestamp()
+WHERE task_id=$1 AND state IN ('prepared','active','ready') AND (task_revision<>$2 OR state IN ('active','ready'))`,
+			id, taskRow.CurrentRevision); err != nil {
+			return fmt.Errorf("retire Task waits before ordinary lease claim: %w", err)
 		}
 		found = true
 		if oldVersion == int64(^uint64(0)>>1) {
@@ -2149,7 +2585,62 @@ WHERE t.id=$1 AND t.owner_id=$2 AND ec.state='enabled' AND ec.epoch=t.execution_
 				return nil
 			}
 		}
-		if currentTask.Status != progress.Status && !task.CanTransition(currentTask.Status, progress.Status) {
+		var externalWaitSequence int64
+		if progress.Status == task.StatusQueued && progress.WaitingReason == task.WaitingReasonExternalConditions {
+			if progress.Event.Type != "task.status" {
+				return domain.InvalidArgument("task_wait", "external wait must be committed as a task status event")
+			}
+			var eventFields struct {
+				Status       string `json:"status"`
+				Reason       string `json:"reason"`
+				TaskRevision int64  `json:"task_revision"`
+				WaitSeq      int64  `json:"wait_seq"`
+				OperationKey string `json:"operation_key"`
+			}
+			if err := json.Unmarshal(eventPayload, &eventFields); err != nil {
+				return domain.InvalidArgument("task_wait", "external wait status event is invalid")
+			}
+			if eventFields.Status != string(task.StatusQueued) || eventFields.Reason != task.WaitingReasonExternalConditions ||
+				eventFields.TaskRevision != currentRevision || eventFields.WaitSeq < 1 || !domain.ValidOperationID(eventFields.OperationKey) {
+				return domain.InvalidArgument("task_wait", "external wait status event is invalid")
+			}
+			var preparedOperationKey string
+			err := tx.QueryRow(ctx, `SELECT operation_key FROM task_external_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND operation_key=$5 AND state='prepared'
+  AND lease_owner=$6 AND lease_version=$7 AND authorization_version=$8 AND agent_instance_id=$9
+  AND agent_generation=$10 AND agent_session_id=$11 AND checkpoint_through_sequence=$12 AND checkpoint_digest=$13
+
+		FOR UPDATE`, current.ID, current.OwnerID, currentRevision, eventFields.WaitSeq, eventFields.OperationKey,
+				progress.LeaseOwner, progress.LeaseVersion, current.AuthVersion, current.AgentInstanceID,
+				current.AgentGeneration, current.AgentSessionID, current.CheckpointThroughSeq, current.CheckpointDigest).Scan(&preparedOperationKey)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeInvalidState, "current Task wait registration or checkpoint is unavailable")
+			}
+			if err != nil {
+				return fmt.Errorf("verify prepared Task wait during progress commit: %w", err)
+			}
+			var activeAgent, matchingRootCheckpoint bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_instances WHERE task_id=$1 AND owner_id=$2 AND agent_instance_id=$3
+  AND agent_generation=$4 AND agent_session_id=$5 AND lease_owner=$6 AND lease_version=$7 AND auth_version=$8
+  AND state='active' AND lease_expires_at>clock_timestamp())`, current.ID, current.OwnerID, current.AgentInstanceID,
+				current.AgentGeneration, current.AgentSessionID, progress.LeaseOwner, progress.LeaseVersion, current.AuthVersion).Scan(&activeAgent); err != nil {
+				return fmt.Errorf("recheck active Agent before committing Task wait: %w", err)
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 AND parent_session_id IS NULL
+  AND checkpoint_through_seq=$4 AND checkpoint_digest=$5)`, current.ID, current.OwnerID, current.AgentSessionID,
+				current.CheckpointThroughSeq, current.CheckpointDigest).Scan(&matchingRootCheckpoint); err != nil {
+				return fmt.Errorf("recheck root checkpoint before committing Task wait: %w", err)
+			}
+			if !activeAgent || !matchingRootCheckpoint {
+				return domain.NewError(domain.CodeConflict, "Task Agent or root checkpoint changed before wait commit")
+			}
+			externalWaitSequence = eventFields.WaitSeq
+		} else if progress.Status == task.StatusQueued && progress.WaitingReason == task.WaitingReasonExternalConditionsExpired {
+			return domain.InvalidArgument("task_wait", "expired Task wait is stored only by the wait scheduler")
+		}
+		if currentTask.Status != progress.Status && !task.CanTransitionWithReason(currentTask.Status, progress.Status, progress.WaitingReason) {
 			conflict := domain.NewError(domain.CodeInvalidState, "task status transition is invalid")
 			conflict.Details["status"] = string(currentTask.Status)
 			return conflict
@@ -2472,6 +2963,30 @@ RETURNING event_seq`,
 		}
 		if err != nil {
 			return fmt.Errorf("commit task progress: %w", err)
+		}
+		if externalWaitSequence > 0 {
+			tag, err := tx.Exec(ctx, `UPDATE task_external_waits SET
+state=CASE WHEN EXISTS (SELECT 1 FROM task_external_wait_events event
+  WHERE event.task_id=task_external_waits.task_id AND event.task_revision=task_external_waits.task_revision
+    AND event.wait_seq=task_external_waits.wait_seq)
+  OR recheck_at<=clock_timestamp()
+  OR (expires_at<=clock_timestamp() AND expiry_action='resume') THEN 'ready' ELSE 'active' END,
+ready_at=CASE WHEN EXISTS (SELECT 1 FROM task_external_wait_events event
+  WHERE event.task_id=task_external_waits.task_id AND event.task_revision=task_external_waits.task_revision
+    AND event.wait_seq=task_external_waits.wait_seq)
+  OR recheck_at<=clock_timestamp()
+  OR (expires_at<=clock_timestamp() AND expiry_action='resume') THEN clock_timestamp() ELSE NULL END,
+updated_at=clock_timestamp()
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND state='prepared'
+  AND lease_owner=$5 AND lease_version=$6 AND checkpoint_through_sequence=$7 AND checkpoint_digest=$8`,
+				progress.TaskID, current.OwnerID, currentRevision, externalWaitSequence, progress.LeaseOwner,
+				progress.LeaseVersion, current.CheckpointThroughSeq, current.CheckpointDigest)
+			if err != nil {
+				return fmt.Errorf("activate committed Task wait: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeInvalidState, "prepared Task wait changed during progress commit")
+			}
 		}
 		if pending := progress.PendingRequest; pending != nil {
 			mediaOperationID := pgtype.Text{}

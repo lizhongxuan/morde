@@ -278,16 +278,19 @@ type TaskStepContentEvidence struct {
 // A requested_uri_only web entry records the submitted URL, not the redirect
 // target or an independently verified page version.
 type TaskStepSourceLocation struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	URI            string `json:"uri,omitempty"`
-	WorkspaceID    string `json:"workspace_id,omitempty"`
-	Revision       *int64 `json:"revision,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Line           *int   `json:"line,omitempty"`
-	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
-	State          string `json:"state"`
-	ContentSHA256  string `json:"content_sha256"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	URI              string `json:"uri,omitempty"`
+	WorkspaceID      string `json:"workspace_id,omitempty"`
+	Revision         *int64 `json:"revision,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Line             *int   `json:"line,omitempty"`
+	StartByte        *int64 `json:"start_byte,omitempty"`
+	EndByteExclusive *int64 `json:"end_byte_exclusive,omitempty"`
+	ManifestSHA256   string `json:"manifest_sha256,omitempty"`
+	FileSHA256       string `json:"file_sha256,omitempty"`
+	State            string `json:"state"`
+	ContentSHA256    string `json:"content_sha256"`
 }
 
 // TaskStepExecution contains only bounded, redacted details visible to the

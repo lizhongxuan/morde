@@ -1,0 +1,262 @@
+package postgres
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"sync"
+	"testing"
+	"time"
+
+	"morde/server/internal/app"
+	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
+)
+
+type taskExternalWaitFixture struct {
+	store       *Store
+	ctx         context.Context
+	fence       app.AgentInstanceFence
+	taskValue   task.Task
+	checkpoint  []byte
+	checkpointN int64
+}
+
+func newTaskExternalWaitFixture(t *testing.T) taskExternalWaitFixture {
+	t.Helper()
+	f := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	lease, replayed, err := f.service.Start(ctx, f.request)
+	if err != nil || replayed {
+		t.Fatalf("start Agent for external wait: replayed=%t err=%v", replayed, err)
+	}
+	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || details.Task.CurrentRevision == nil {
+		t.Fatalf("load Task for external wait: current revision=%v err=%v", details.Task.CurrentRevision, err)
+	}
+	checkpoint := sha256.Sum256([]byte("persisted checkpoint before external wait"))
+	const through = int64(11)
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3 WHERE id=$1`,
+		lease.Fence.TaskID, through, checkpoint[:]); err != nil {
+		t.Fatalf("set Task checkpoint fixture: %v", err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$3,checkpoint_digest=$4,
+root_checkpoint_through_seq=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$5 AND parent_session_id IS NULL`,
+		lease.Fence.TaskID, lease.Fence.OwnerID, through, checkpoint[:], lease.Fence.AgentSessionID); err != nil {
+		t.Fatalf("set root Agent checkpoint fixture: %v", err)
+	}
+	details, err = f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil {
+		t.Fatalf("reload Task checkpoint fixture: %v", err)
+	}
+	return taskExternalWaitFixture{store: f.store, ctx: ctx, fence: lease.Fence, taskValue: details.Task,
+		checkpoint: checkpoint[:], checkpointN: through}
+}
+
+func (fixture taskExternalWaitFixture) registration(t *testing.T, operationKey string, expiresAt time.Time) task.TaskWaitRegistration {
+	t.Helper()
+	if fixture.taskValue.CurrentRevision == nil {
+		t.Fatal("Task fixture has no current revision")
+	}
+	return task.TaskWaitRegistration{
+		TaskID: fixture.taskValue.ID, OwnerID: fixture.taskValue.OwnerID, TaskRevision: *fixture.taskValue.CurrentRevision,
+		OperationKey: operationKey, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+		AuthorizationVersion: fixture.fence.AuthorizationVersion, AgentInstanceID: fixture.fence.AgentInstanceID,
+		AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
+		CheckpointThroughSequence: fixture.checkpointN, CheckpointDigest: append([]byte(nil), fixture.checkpoint...),
+		BlockedRequirementIDs: []string{"req_validation"}, ResourceIDs: []string{"workspace/project"},
+		WakeEventTypes: []string{"source_ready"}, ExpiresAt: expiresAt.UTC(), ExpiryAction: task.WaitExpiryPause,
+	}
+}
+
+func commitTaskExternalWait(t *testing.T, fixture taskExternalWaitFixture, wait task.TaskWait) task.Event {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"status": string(task.StatusQueued), "reason": task.WaitingReasonExternalConditions,
+		"task_revision": wait.TaskRevision, "wait_seq": wait.WaitSequence, "operation_key": wait.OperationKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := fixture.store.CommitTaskProgress(fixture.ctx, app.TaskProgress{
+		TaskID: fixture.taskValue.ID, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+		Status: task.StatusQueued, WaitingReason: task.WaitingReasonExternalConditions,
+		Event: task.Event{Type: "task.status", Payload: payload},
+	})
+	if err != nil {
+		t.Fatalf("commit external wait: %v", err)
+	}
+	return event
+}
+
+func TestPostgresTaskWaitRegistrationIsIdempotentAndCheckpointBound(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	op, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration := f.registration(t, op, time.Now().Add(time.Hour))
+	first, err := f.store.RegisterTaskWait(f.ctx, registration)
+	if err != nil || first.WaitSequence != 1 || first.State != task.WaitStatePrepared {
+		t.Fatalf("register external wait: wait=%+v err=%v", first, err)
+	}
+	replayed, err := f.store.RegisterTaskWait(f.ctx, registration)
+	if err != nil || replayed.WaitSequence != first.WaitSequence || replayed.State != first.State {
+		t.Fatalf("idempotent wait registration: replay=%+v err=%v", replayed, err)
+	}
+	changed := registration
+	changed.BlockedRequirementIDs = []string{"req_other"}
+	if _, err := f.store.RegisterTaskWait(f.ctx, changed); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("changed wait registration reused its key: %v", err)
+	}
+	changedCheckpoint := sha256.Sum256([]byte("changed checkpoint"))
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_agent_sessions SET checkpoint_digest=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$4`,
+		registration.TaskID, registration.OwnerID, changedCheckpoint[:], registration.AgentSessionID); err != nil {
+		t.Fatal(err)
+	}
+	stalePayload, err := json.Marshal(map[string]any{"status": string(task.StatusQueued),
+		"reason": task.WaitingReasonExternalConditions, "task_revision": registration.TaskRevision,
+		"wait_seq": first.WaitSequence, "operation_key": registration.OperationKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CommitTaskProgress(f.ctx, app.TaskProgress{
+		TaskID: registration.TaskID, LeaseOwner: registration.LeaseOwner, LeaseVersion: registration.LeaseVersion,
+		Status: task.StatusQueued, WaitingReason: task.WaitingReasonExternalConditions,
+		Event: task.Event{Type: "task.status", Payload: stalePayload},
+	}); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("wait commit accepted a changed root checkpoint: %v", err)
+	}
+}
+
+func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	op, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := f.store.RegisterTaskWait(f.ctx, f.registration(t, op, time.Now().Add(time.Hour)))
+	if err != nil {
+		t.Fatalf("register wait: %v", err)
+	}
+	commitTaskExternalWait(t, f, wait)
+	if _, found, err := f.store.ClaimNextTask(f.ctx, "too-early-worker", 25*time.Second); err != nil || found {
+		t.Fatalf("unwoken wait was claimable: found=%t err=%v", found, err)
+	}
+	wrong := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+		EventID: "o0000001", EventType: "other_event"}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, wrong); err != nil || accepted {
+		t.Fatalf("unlisted event type was accepted: accepted=%t err=%v", accepted, err)
+	}
+	eventID, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+		EventID: eventID, EventType: "source_ready"}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, event); err != nil || !accepted {
+		t.Fatalf("record wake event: accepted=%t err=%v", accepted, err)
+	}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, event); err != nil || !accepted {
+		t.Fatalf("replay wake event: accepted=%t err=%v", accepted, err)
+	}
+	changedEvent := event
+	changedEvent.EventType = "other_event"
+	if _, err := f.store.RecordTaskWaitEvent(f.ctx, changedEvent); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("changed event reused its identity: %v", err)
+	}
+
+	var workers sync.WaitGroup
+	claims := make(chan task.Task, 2)
+	errs := make(chan error, 2)
+	for _, workerID := range []string{"external-wait-a", "external-wait-b"} {
+		workers.Add(1)
+		go func(workerID string) {
+			defer workers.Done()
+			claimed, found, err := f.store.ClaimNextTaskWithOwnerLimit(f.ctx, workerID, 25*time.Second, 2)
+			if err != nil {
+				errs <- err
+			} else if found {
+				claims <- claimed
+			}
+		}(workerID)
+	}
+	workers.Wait()
+	close(claims)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent due wait claim: %v", err)
+	}
+	claimedCount := 0
+	for claimed := range claims {
+		claimedCount++
+		if claimed.ID != wait.TaskID || claimed.Status != task.StatusRunning {
+			t.Fatalf("claimed wait Task = %+v", claimed)
+		}
+	}
+	if claimedCount != 1 {
+		t.Fatalf("concurrent worker claims = %d, want exactly one", claimedCount)
+	}
+	var state string
+	if err := f.store.pool.QueryRow(f.ctx, `SELECT state FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence).Scan(&state); err != nil || state != string(task.WaitStateConsumed) {
+		t.Fatalf("wait state after claim = %q err=%v", state, err)
+	}
+}
+
+func TestPostgresTaskWaitTimerWakesAndExpiryPausesWithoutClientHeartbeat(t *testing.T) {
+	t.Run("scheduled recheck", func(t *testing.T) {
+		f := newTaskExternalWaitFixture(t)
+		op, err := domain.NewOperationID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		registration := f.registration(t, op, time.Now().Add(time.Hour))
+		recheck := time.Now().Add(5 * time.Minute).UTC()
+		registration.RecheckAt = &recheck
+		wait, err := f.store.RegisterTaskWait(f.ctx, registration)
+		if err != nil {
+			t.Fatalf("register timer wait: %v", err)
+		}
+		commitTaskExternalWait(t, f, wait)
+		if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_external_waits SET recheck_at=clock_timestamp()-interval '1 second'
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+			t.Fatal(err)
+		}
+		if handled, err := f.store.ClaimDueWait(f.ctx); err != nil || !handled {
+			t.Fatalf("claim timer due wait: handled=%t err=%v", handled, err)
+		}
+		claimed, found, err := f.store.ClaimNextTask(f.ctx, "timer-wait-worker", 25*time.Second)
+		if err != nil || !found || claimed.ID != wait.TaskID {
+			t.Fatalf("claim timer-woken Task: claimed=%t task=%q err=%v", found, claimed.ID, err)
+		}
+	})
+
+	t.Run("expiry pause", func(t *testing.T) {
+		f := newTaskExternalWaitFixture(t)
+		op, err := domain.NewOperationID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait, err := f.store.RegisterTaskWait(f.ctx, f.registration(t, op, time.Now().Add(time.Hour)))
+		if err != nil {
+			t.Fatalf("register expiring wait: %v", err)
+		}
+		commitTaskExternalWait(t, f, wait)
+		if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_external_waits SET created_at=clock_timestamp()-interval '2 minutes',
+expires_at=clock_timestamp()-interval '1 second'
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+			t.Fatal(err)
+		}
+		if handled, err := f.store.ClaimDueWait(f.ctx); err != nil || !handled {
+			t.Fatalf("expire external wait: handled=%t err=%v", handled, err)
+		}
+		details, err := f.store.GetTask(f.ctx, wait.TaskID, wait.OwnerID)
+		if err != nil || details.Task.Status != task.StatusPaused || details.Task.WaitingReason != task.WaitingReasonExternalConditionsExpired {
+			t.Fatalf("expired wait Task status=%s reason=%s err=%v", details.Task.Status, details.Task.WaitingReason, err)
+		}
+		if _, found, err := f.store.ClaimNextTask(f.ctx, "expired-wait-worker", 25*time.Second); err != nil || found {
+			t.Fatalf("expired Task was automatically resumed: found=%t err=%v", found, err)
+		}
+	})
+}

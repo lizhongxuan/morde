@@ -148,6 +148,15 @@ func (s *taskLeaseStoreStub) counts() (int, int) {
 	return s.claims, s.renews
 }
 
+type taskWaitSchedulerStore struct {
+	*taskLeaseStoreStub
+	due func(context.Context) (bool, error)
+}
+
+func (s *taskWaitSchedulerStore) ClaimDueWait(ctx context.Context) (bool, error) {
+	return s.due(ctx)
+}
+
 type taskExecutorFunc func(context.Context, task.Task) error
 
 func (f taskExecutorFunc) ExecuteTask(ctx context.Context, value task.Task) error {
@@ -263,6 +272,53 @@ func TestTaskWorkerPollWithoutTasksStopsOnCancellation(t *testing.T) {
 	claims, renewals := store.counts()
 	if claims < 2 || renewals != 0 {
 		t.Fatalf("claim/renew counts = %d/%d, want repeated claims and no renewals", claims, renewals)
+	}
+}
+
+func TestTaskWorkerSchedulesDueWaitsWhileTaskSlotsAreBusy(t *testing.T) {
+	started := make(chan struct{})
+	schedulerCalled := make(chan struct{}, 1)
+	base := &taskLeaseStoreStub{}
+	base.claimWithOwnerLimit = func(_ context.Context, workerID string, _ time.Duration, _ int) (task.Task, bool, error) {
+		claims, _ := base.counts()
+		if claims == 1 {
+			return validTaskClaim(workerID), true, nil
+		}
+		return task.Task{}, false, nil
+	}
+	store := &taskWaitSchedulerStore{taskLeaseStoreStub: base, due: func(ctx context.Context) (bool, error) {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		select {
+		case schedulerCalled <- struct{}{}:
+		default:
+		}
+		return false, nil
+	}}
+	worker, err := NewTaskWorker(TaskWorkerOptions{
+		Store: store, Executor: taskExecutorFunc(func(ctx context.Context, _ task.Task) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}), WorkerID: "worker-test", LeaseDuration: time.Second, PollInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startTaskWorker(ctx, worker)
+	select {
+	case <-schedulerCalled:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("due wait scheduler did not run while the task executor occupied its slot")
+	}
+	cancel()
+	if err := waitTaskWorkerResult(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}
 }
 
