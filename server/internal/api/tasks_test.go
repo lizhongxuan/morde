@@ -961,11 +961,17 @@ func TestTaskResponseIncludesVerifiedArtifactWorkspaceProof(t *testing.T) {
 		t.Fatalf("verified artifact response = %#v, err=%v", view.Artifacts, err)
 	}
 	artifact := view.Artifacts[0]
-	if !artifact.Verified || artifact.WorkspaceID == nil || *artifact.WorkspaceID != current.WorkspaceID ||
+	if artifact.TaskRevision != 0 || !artifact.Verified || artifact.WorkspaceID == nil || *artifact.WorkspaceID != current.WorkspaceID ||
 		artifact.WorkspaceRevision == nil || *artifact.WorkspaceRevision != 4 || artifact.SizeBytes == nil || *artifact.SizeBytes != 12 ||
 		artifact.SHA256 == nil || *artifact.SHA256 != digest {
 		t.Fatalf("artifact proof response = %#v", artifact)
 	}
+
+	value.Artifacts[0].TaskRevision = -1
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("artifact with negative Task revision was accepted: %v", err)
+	}
+	value.Artifacts[0].TaskRevision = 0
 
 	value.Artifacts[0].SHA256 = ""
 	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {

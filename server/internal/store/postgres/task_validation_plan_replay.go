@@ -1303,12 +1303,15 @@ func taskValidationPlanTargetedGoTestIdentity(check *task.PlanVerificationCheck)
 	default:
 		return "", "", false
 	}
-	if !validExactGoTestName(testName) || check.Selectors[0] != testName ||
-		(packageSelector != "." && (!strings.HasPrefix(packageSelector, "./") || path.Clean(packageSelector) != packageSelector ||
-			strings.Contains(packageSelector, "...") || strings.HasSuffix(packageSelector, "/"))) {
+	if !validExactGoTestName(testName) || check.Selectors[0] != testName {
 		return "", "", false
 	}
 	coveragePath := strings.TrimPrefix(packageSelector, "./")
+	if packageSelector != "." && (!strings.HasPrefix(packageSelector, "./") || path.Clean(coveragePath) != coveragePath ||
+		coveragePath == ".." || strings.HasPrefix(coveragePath, "../") || strings.Contains(packageSelector, "...") ||
+		strings.HasSuffix(packageSelector, "/")) {
+		return "", "", false
+	}
 	if check.CoveragePaths[0] != packageSelector && check.CoveragePaths[0] != coveragePath {
 		return "", "", false
 	}

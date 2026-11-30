@@ -649,6 +649,7 @@ type taskBatchItemResponse struct {
 
 type taskArtifactResponse struct {
 	ID                string    `json:"id"`
+	TaskRevision      int64     `json:"task_revision"`
 	StepID            string    `json:"step_id"`
 	Label             string    `json:"label"`
 	Path              string    `json:"path"`
@@ -2112,7 +2113,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		batchItemIDs[item.ID] = struct{}{}
 	}
 	for _, artifact := range value.Artifacts {
-		if !domain.ValidArtifactID(artifact.ID) || !domain.ValidStepID(artifact.StepID) || artifact.TaskID != value.Task.ID || artifact.Label == "" || artifact.Path == "" || artifact.MediaType == "" || artifact.CreatedAt.IsZero() ||
+		if !domain.ValidArtifactID(artifact.ID) || artifact.TaskRevision < 0 || !domain.ValidStepID(artifact.StepID) || artifact.TaskID != value.Task.ID || artifact.Label == "" || artifact.Path == "" || artifact.MediaType == "" || artifact.CreatedAt.IsZero() ||
 			(artifact.BatchItemID == "" && artifact.BatchAttempt != 0) ||
 			(artifact.BatchItemID != "" && (!domain.ValidBatchItemID(artifact.BatchItemID) || artifact.BatchAttempt < 1)) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
@@ -2134,7 +2135,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			workspaceRevision, sizeBytes = &revision, &size
 		}
 		response.Artifacts = append(response.Artifacts, taskArtifactResponse{
-			ID: artifact.ID, StepID: artifact.StepID, Label: artifact.Label, Path: artifact.Path,
+			ID: artifact.ID, TaskRevision: artifact.TaskRevision, StepID: artifact.StepID, Label: artifact.Label, Path: artifact.Path,
 			MediaType: artifact.MediaType, WorkspaceID: workspaceID, WorkspaceRevision: workspaceRevision, SizeBytes: sizeBytes,
 			SHA256: sha256, Verified: proofPresent,
 			BatchItemID: stringPointer(artifact.BatchItemID), BatchAttempt: artifact.BatchAttempt, CreatedAt: artifact.CreatedAt,

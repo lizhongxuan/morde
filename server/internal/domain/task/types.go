@@ -635,6 +635,7 @@ type BatchItem struct {
 type Artifact struct {
 	ID           string
 	TaskID       string
+	TaskRevision int64
 	StepID       string
 	SourceCallID string `json:"-"`
 	BatchItemID  string

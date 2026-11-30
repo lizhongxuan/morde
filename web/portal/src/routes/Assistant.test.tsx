@@ -3101,7 +3101,7 @@ describe('Assistant durable tasks', () => {
     const mainTask = { ...task, conversation_id: main.id, objective: '主会话任务', status: 'running' as const, result: null, finished_at: null };
     const sideTask = { ...task, id: 'q7654321', conversation_id: side.id, objective: '旁聊任务', status: 'completed' as const,
       artifacts: [{ id: 'f7654321', step_id: 's7654321', label: '旁聊成果', path: 'reports/side.txt', media_type: 'text/plain',
-        workspace_id: 'w7654321', workspace_revision: 5, size_bytes: 12, sha256: 'a'.repeat(64), verified: true,
+        task_revision: 1, workspace_id: 'w7654321', workspace_revision: 5, size_bytes: 12, sha256: 'a'.repeat(64), verified: true,
         batch_item_id: null, batch_attempt: 1, created_at: timestamp }] };
     const sideTask2 = { ...sideTask, id: 'q8765432', objective: '旁聊第二任务', artifacts: [] };
     let resolveMainTasks!: (value: Awaited<ReturnType<typeof portalApi.conversationTasks>>) => void;
@@ -4566,7 +4566,7 @@ describe('Assistant durable tasks', () => {
       ...task,
       result: '仅授权任务可见的原始结果',
       artifacts: [{ id: 'a1234567', step_id: 's1234567', label: '受限成果名称', path: 'private/report.md',
-        media_type: 'text/markdown', workspace_id: 'w1234567', workspace_revision: 2, size_bytes: 12,
+        media_type: 'text/markdown', task_revision: 1, workspace_id: 'w1234567', workspace_revision: 2, size_bytes: 12,
         sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp }],
     } satisfies Task;
     mockCommon({ conversations: [conversation], messages: [message] });
@@ -4594,12 +4594,13 @@ describe('Assistant durable tasks', () => {
 
   it('downloads only verified task artifacts with complete Workspace proof', async () => {
     const verifiedArtifact = { id: 'a7654321', step_id: 's7654321', label: '设计方案.md', path: 'reports/design.md',
-      media_type: 'text/markdown', workspace_id: 'w7654321', workspace_revision: 4, size_bytes: 28,
+      media_type: 'text/markdown', task_revision: 1, workspace_id: 'w7654321', workspace_revision: 4, size_bytes: 28,
       sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp };
     const incompleteArtifact = { ...verifiedArtifact, id: 'a7654322', label: '证据不完整', sha256: null };
     const unverifiedArtifact = { ...verifiedArtifact, id: 'a7654323', label: '未核验文件', verified: false };
     mockCommon({ conversations: [conversation], messages: [message] });
-    vi.mocked(portalApi.task).mockResolvedValue({ ...task, artifacts: [verifiedArtifact, incompleteArtifact, unverifiedArtifact] });
+    vi.mocked(portalApi.task).mockResolvedValue({ ...task, current_revision: 1, desired_revision: 1,
+      artifacts: [verifiedArtifact, incompleteArtifact, unverifiedArtifact] });
     const contentURL = vi.spyOn(portalApi, 'taskArtifactContentURL').mockReturnValue('/api/tasks/q1234567/artifacts/a7654321/content');
     const user = userEvent.setup();
     renderPage();
@@ -4620,9 +4621,9 @@ describe('Assistant durable tasks', () => {
 
   it('opens the exact Task candidate diff and exposes only verified artifacts from that candidate revision', async () => {
     const candidateArtifact = { id: 'a7654391', step_id: 's7654321', label: '候选报告.md', path: 'reports/candidate.md',
-      media_type: 'text/markdown', workspace_id: 'w1234567', workspace_revision: 5, size_bytes: 24,
+      media_type: 'text/markdown', task_revision: 1, workspace_id: 'w1234567', workspace_revision: 5, size_bytes: 24,
       sha256: 'b'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp };
-    const earlierArtifact = { ...candidateArtifact, id: 'a7654392', label: '旧版本报告.md', workspace_revision: 4 };
+    const earlierArtifact = { ...candidateArtifact, id: 'a7654392', label: '旧版本报告.md', task_revision: 0, workspace_revision: 4 };
     const incompleteCandidateArtifact = { ...candidateArtifact, id: 'a7654393', label: '未核验候选报告.md', verified: false };
     const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
       current_revision: 1, desired_revision: 1, validation: { state: 'PASS' as const },
@@ -4636,7 +4637,8 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
     const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue(candidateDiff);
-    vi.spyOn(portalApi, 'taskArtifactContentURL').mockReturnValue('/api/tasks/q1234567/artifacts/a7654391/content');
+    const contentURL = vi.spyOn(portalApi, 'taskArtifactContentURL').mockImplementation((taskID, artifactID) =>
+      `/api/tasks/${taskID}/artifacts/${artifactID}/content`);
     const user = userEvent.setup();
     renderPage();
 
@@ -4650,6 +4652,12 @@ describe('Assistant durable tasks', () => {
     expect(within(candidateArtifacts).queryByText('未核验候选报告.md')).not.toBeInTheDocument();
     expect(within(candidateArtifacts).getByRole('link', { name: '下载当前候选成果 候选报告.md' })).toHaveAttribute(
       'href', '/api/tasks/q1234567/artifacts/a7654391/content');
+    const historicalArtifacts = within(activity).getByRole('region', { name: '历史任务成果' });
+    expect(within(historicalArtifacts).getByText('旧版本报告.md')).toBeInTheDocument();
+    expect(within(historicalArtifacts).getByText(/Task 修订 0 · 历史产物/)).toBeInTheDocument();
+    expect(within(historicalArtifacts).getByRole('link', { name: '下载历史任务成果 旧版本报告.md' })).toHaveAttribute(
+      'href', '/api/tasks/q1234567/artifacts/a7654392/content');
+    expect(contentURL).toHaveBeenCalledWith(task.id, earlierArtifact.id);
 
     await user.click(within(candidate).getByRole('button', { name: '查看候选差异' }));
     expect(await within(candidate).findByText('候选内容')).toBeInTheDocument();
@@ -4706,7 +4714,7 @@ describe('Assistant durable tasks', () => {
   it('explains when task artifacts have no complete verification proof without revealing their metadata', async () => {
     const artifacts = [
       { id: 'a7654322', step_id: 's7654321', label: '受限成果名称', path: 'private/secret.md',
-        media_type: 'text/markdown', workspace_id: null, workspace_revision: null, size_bytes: null,
+        media_type: 'text/markdown', task_revision: 1, workspace_id: null, workspace_revision: null, size_bytes: null,
         sha256: null, verified: false, batch_item_id: null, batch_attempt: 1, created_at: timestamp },
     ];
     mockCommon({ conversations: [conversation], messages: [message] });
@@ -4727,7 +4735,7 @@ describe('Assistant durable tasks', () => {
     const restrictedTask = {
       ...task, result: '受限任务结果',
       artifacts: [{ id: 'a1234567', step_id: 's1234567', label: '受限任务成果', path: 'private/report.md',
-        media_type: 'text/markdown', workspace_id: 'w1234567', workspace_revision: 2, size_bytes: 12,
+        media_type: 'text/markdown', task_revision: 1, workspace_id: 'w1234567', workspace_revision: 2, size_bytes: 12,
         sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp }],
     } satisfies Task;
     mockCommon({ conversations: [conversation], messages: [privateMessage] });

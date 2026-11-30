@@ -13894,9 +13894,10 @@ components:
     TaskArtifact:
       type: object
       description: A saved Task output. Generated media becomes an artifact only after the Task owner confirms saving and the Workspace revision, relative path, size and digest are verified.
-      required: [id, step_id, label, path, media_type, workspace_id, workspace_revision, size_bytes, sha256, verified, batch_item_id, batch_attempt, created_at]
+      required: [id, task_revision, step_id, label, path, media_type, workspace_id, workspace_revision, size_bytes, sha256, verified, batch_item_id, batch_attempt, created_at]
       properties:
         id: { $ref: '#/components/schemas/ArtifactId' }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision that produced this artifact. }
         step_id: { $ref: '#/components/schemas/StepId' }
         label: { type: string }
         path: { type: string, description: Workspace-relative path }

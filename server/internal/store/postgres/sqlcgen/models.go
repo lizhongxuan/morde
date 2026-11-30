@@ -2201,6 +2201,7 @@ type TaskArtifact struct {
 	WorkspaceRevision pgtype.Int8        `json:"workspace_revision"`
 	SizeBytes         pgtype.Int8        `json:"size_bytes"`
 	Sha256            pgtype.Text        `json:"sha256"`
+	TaskRevision      int64              `json:"task_revision"`
 }
 
 type TaskAssistantMessageSnapshot struct {
@@ -2230,21 +2231,59 @@ type TaskBatchItem struct {
 	FileDeliveryIntent string             `json:"file_delivery_intent"`
 }
 
+type TaskCandidateObservation struct {
+	ID                        int64              `json:"id"`
+	TaskID                    string             `json:"task_id"`
+	OwnerID                   string             `json:"owner_id"`
+	ObserverID                string             `json:"observer_id"`
+	ClientInstallationID      string             `json:"client_installation_id"`
+	ClientPlatform            string             `json:"client_platform"`
+	TaskRevision              int64              `json:"task_revision"`
+	PlanRevision              int64              `json:"plan_revision"`
+	RequirementID             string             `json:"requirement_id"`
+	RequirementManifestSha256 string             `json:"requirement_manifest_sha256"`
+	WorkspaceID               string             `json:"workspace_id"`
+	WorkspaceRevision         int64              `json:"workspace_revision"`
+	WorkspaceManifestSha256   string             `json:"workspace_manifest_sha256"`
+	ClientEventID             string             `json:"client_event_id"`
+	ClientBuildIdentity       string             `json:"client_build_identity"`
+	ClientBuildIdentityStatus string             `json:"client_build_identity_status"`
+	Surface                   string             `json:"surface"`
+	InputAction               string             `json:"input_action"`
+	ExpectedPostcondition     string             `json:"expected_postcondition"`
+	ObservedResult            string             `json:"observed_result"`
+	EvidenceArtifactID        pgtype.Text        `json:"evidence_artifact_id"`
+	EvidenceStepID            pgtype.Text        `json:"evidence_step_id"`
+	SourceKind                string             `json:"source_kind"`
+	RequestSha256             []byte             `json:"request_sha256"`
+	ObservedAt                pgtype.Timestamptz `json:"observed_at"`
+}
+
 type TaskClarificationRequest struct {
-	ID           string             `json:"id"`
-	TaskID       string             `json:"task_id"`
-	Version      int64              `json:"version"`
-	ModelStepID  string             `json:"model_step_id"`
-	CallID       string             `json:"call_id"`
-	Question     string             `json:"question"`
-	Status       string             `json:"status"`
-	Answer       string             `json:"answer"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	RespondedAt  pgtype.Timestamptz `json:"responded_at"`
-	BatchItemID  pgtype.Text        `json:"batch_item_id"`
-	BatchAttempt pgtype.Int4        `json:"batch_attempt"`
-	Questions    []byte             `json:"questions"`
-	AnswerFormat string             `json:"answer_format"`
+	ID                          string             `json:"id"`
+	TaskID                      string             `json:"task_id"`
+	Version                     int64              `json:"version"`
+	ModelStepID                 string             `json:"model_step_id"`
+	CallID                      string             `json:"call_id"`
+	Question                    string             `json:"question"`
+	Status                      string             `json:"status"`
+	Answer                      string             `json:"answer"`
+	CreatedAt                   pgtype.Timestamptz `json:"created_at"`
+	RespondedAt                 pgtype.Timestamptz `json:"responded_at"`
+	BatchItemID                 pgtype.Text        `json:"batch_item_id"`
+	BatchAttempt                pgtype.Int4        `json:"batch_attempt"`
+	Questions                   []byte             `json:"questions"`
+	AnswerFormat                string             `json:"answer_format"`
+	WaitScope                   string             `json:"wait_scope"`
+	TaskRevision                pgtype.Int8        `json:"task_revision"`
+	BlockedStepID               pgtype.Text        `json:"blocked_step_id"`
+	ToolName                    string             `json:"tool_name"`
+	RequestHash                 []byte             `json:"request_hash"`
+	OperationKey                string             `json:"operation_key"`
+	OperationID                 string             `json:"operation_id"`
+	ResolutionAckAt             pgtype.Timestamptz `json:"resolution_ack_at"`
+	ResolutionCheckpointThrough pgtype.Int8        `json:"resolution_checkpoint_through"`
+	ResolutionCheckpointDigest  []byte             `json:"resolution_checkpoint_digest"`
 }
 
 type TaskDependency struct {
@@ -2366,6 +2405,58 @@ type TaskFollowupLink struct {
 	PreviousTaskID  string             `json:"previous_task_id"`
 	FollowupTaskID  string             `json:"followup_task_id"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskGithubIssueBaseline struct {
+	ID                              int64              `json:"id"`
+	TaskID                          string             `json:"task_id"`
+	OwnerID                         string             `json:"owner_id"`
+	InitiatorID                     string             `json:"initiator_id"`
+	ConversationID                  string             `json:"conversation_id"`
+	TaskRevision                    int64              `json:"task_revision"`
+	TaskAuthorizationVersion        int64              `json:"task_authorization_version"`
+	ConnectorID                     string             `json:"connector_id"`
+	ConnectorOwnerID                string             `json:"connector_owner_id"`
+	ProjectID                       pgtype.Text        `json:"project_id"`
+	ProjectGrantVersion             pgtype.Int8        `json:"project_grant_version"`
+	ConnectorRevision               int64              `json:"connector_revision"`
+	CredentialVersion               int64              `json:"credential_version"`
+	GrantVersion                    int64              `json:"grant_version"`
+	ToolSchemaSha256                []byte             `json:"tool_schema_sha256"`
+	Repository                      string             `json:"repository"`
+	IssueNumber                     int64              `json:"issue_number"`
+	IssueUrl                        string             `json:"issue_url"`
+	CommitSha                       string             `json:"commit_sha"`
+	RootTreeSha                     string             `json:"root_tree_sha"`
+	WorkspaceID                     string             `json:"workspace_id"`
+	WorkspaceOwnerID                string             `json:"workspace_owner_id"`
+	WorkspaceProjectResourceVersion int64              `json:"workspace_project_resource_version"`
+	BindingVersion                  int64              `json:"binding_version"`
+	InputRevision                   int64              `json:"input_revision"`
+	CheckpointRevision              int64              `json:"checkpoint_revision"`
+	WorkspaceInputSha256            []byte             `json:"workspace_input_sha256"`
+	WorkspaceCopyRevision           pgtype.Int8        `json:"workspace_copy_revision"`
+	WorkspaceCopySha256             []byte             `json:"workspace_copy_sha256"`
+	WorkspaceCopyObserved           bool               `json:"workspace_copy_observed"`
+	MatchesSourceContent            bool               `json:"matches_source_content"`
+	Receipt                         []byte             `json:"receipt"`
+	ReceiptSha256                   []byte             `json:"receipt_sha256"`
+	CreatedAt                       pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskGithubIssueBaselineOperation struct {
+	BaselineID            int64  `json:"baseline_id"`
+	Ordinal               int32  `json:"ordinal"`
+	OperationKind         string `json:"operation_kind"`
+	SourcePath            string `json:"source_path"`
+	OperationID           string `json:"operation_id"`
+	CallID                string `json:"call_id"`
+	ToolName              string `json:"tool_name"`
+	RequestSha256         []byte `json:"request_sha256"`
+	ApprovalID            string `json:"approval_id"`
+	ApprovalVersion       int64  `json:"approval_version"`
+	ApprovalRequestSha256 []byte `json:"approval_request_sha256"`
+	ResultSha256          []byte `json:"result_sha256"`
 }
 
 type TaskHubOperation struct {
@@ -2586,6 +2677,21 @@ type TaskOperation struct {
 	ApprovalRequestHash         []byte             `json:"approval_request_hash"`
 }
 
+type TaskOutcomePublicationSlot struct {
+	TaskID          string             `json:"task_id"`
+	OwnerID         string             `json:"owner_id"`
+	ConversationID  string             `json:"conversation_id"`
+	InitiatorID     string             `json:"initiator_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	PublicationKind string             `json:"publication_kind"`
+	SourceType      string             `json:"source_type"`
+	SourceKey       string             `json:"source_key"`
+	MessageID       string             `json:"message_id"`
+	ContentSha256   []byte             `json:"content_sha256"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type TaskPcDeliveryObservation struct {
 	TaskID               string             `json:"task_id"`
 	OwnerID              string             `json:"owner_id"`
@@ -2597,33 +2703,40 @@ type TaskPcDeliveryObservation struct {
 }
 
 type TaskPendingRequest struct {
-	ID                      string             `json:"id"`
-	TaskID                  string             `json:"task_id"`
-	Version                 int64              `json:"version"`
-	Kind                    string             `json:"kind"`
-	Title                   string             `json:"title"`
-	Object                  string             `json:"object"`
-	Content                 string             `json:"content"`
-	Impact                  string             `json:"impact"`
-	CallID                  string             `json:"call_id"`
-	ToolName                string             `json:"tool_name"`
-	RequestHash             []byte             `json:"request_hash"`
-	RuntimeGeneration       int64              `json:"runtime_generation"`
-	RuntimeInstanceID       string             `json:"runtime_instance_id"`
-	ControlVersion          int64              `json:"control_version"`
-	Status                  string             `json:"status"`
-	Decision                string             `json:"decision"`
-	CreatedAt               pgtype.Timestamptz `json:"created_at"`
-	RespondedAt             pgtype.Timestamptz `json:"responded_at"`
-	MediaPreviewOperationID pgtype.Text        `json:"media_preview_operation_id"`
-	ExpiresAt               pgtype.Timestamptz `json:"expires_at"`
-	TaskRevision            pgtype.Int8        `json:"task_revision"`
-	RespondedByUserID       pgtype.Text        `json:"responded_by_user_id"`
-	EvidencePointer         pgtype.Text        `json:"evidence_pointer"`
-	ThisCostMicros          pgtype.Int8        `json:"this_cost_micros"`
-	TotalCostMicros         pgtype.Int8        `json:"total_cost_micros"`
-	TriggerRule             pgtype.Text        `json:"trigger_rule"`
-	RejectionConsequence    pgtype.Text        `json:"rejection_consequence"`
+	ID                          string             `json:"id"`
+	TaskID                      string             `json:"task_id"`
+	Version                     int64              `json:"version"`
+	Kind                        string             `json:"kind"`
+	Title                       string             `json:"title"`
+	Object                      string             `json:"object"`
+	Content                     string             `json:"content"`
+	Impact                      string             `json:"impact"`
+	CallID                      string             `json:"call_id"`
+	ToolName                    string             `json:"tool_name"`
+	RequestHash                 []byte             `json:"request_hash"`
+	RuntimeGeneration           int64              `json:"runtime_generation"`
+	RuntimeInstanceID           string             `json:"runtime_instance_id"`
+	ControlVersion              int64              `json:"control_version"`
+	Status                      string             `json:"status"`
+	Decision                    string             `json:"decision"`
+	CreatedAt                   pgtype.Timestamptz `json:"created_at"`
+	RespondedAt                 pgtype.Timestamptz `json:"responded_at"`
+	MediaPreviewOperationID     pgtype.Text        `json:"media_preview_operation_id"`
+	ExpiresAt                   pgtype.Timestamptz `json:"expires_at"`
+	TaskRevision                pgtype.Int8        `json:"task_revision"`
+	RespondedByUserID           pgtype.Text        `json:"responded_by_user_id"`
+	EvidencePointer             pgtype.Text        `json:"evidence_pointer"`
+	ThisCostMicros              pgtype.Int8        `json:"this_cost_micros"`
+	TotalCostMicros             pgtype.Int8        `json:"total_cost_micros"`
+	TriggerRule                 pgtype.Text        `json:"trigger_rule"`
+	RejectionConsequence        pgtype.Text        `json:"rejection_consequence"`
+	WaitScope                   string             `json:"wait_scope"`
+	BlockedStepID               pgtype.Text        `json:"blocked_step_id"`
+	OperationKey                string             `json:"operation_key"`
+	OperationID                 string             `json:"operation_id"`
+	ResolutionAckAt             pgtype.Timestamptz `json:"resolution_ack_at"`
+	ResolutionCheckpointThrough pgtype.Int8        `json:"resolution_checkpoint_through"`
+	ResolutionCheckpointDigest  []byte             `json:"resolution_checkpoint_digest"`
 }
 
 type TaskPlanStepExecutionBinding struct {

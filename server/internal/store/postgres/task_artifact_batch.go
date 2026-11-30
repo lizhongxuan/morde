@@ -250,7 +250,8 @@ FROM task_batch_items WHERE task_id=$1`, taskID).Scan(&totalItems, &nonTerminalI
 		if totalItems == 0 || nonTerminalItems != 0 {
 			return domain.NewError(domain.CodeInvalidState, "all other batch items must be terminal before retry")
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM task_artifacts WHERE task_id=$1 AND batch_item_id=$2`, taskID, batchItemID); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM task_artifacts
+WHERE task_id=$1 AND batch_item_id=$2 AND task_revision=(SELECT current_revision FROM tasks WHERE id=$1)`, taskID, batchItemID); err != nil {
 			return fmt.Errorf("discard artifacts from failed batch attempt: %w", err)
 		}
 		var unresolvedOperations bool
@@ -360,6 +361,10 @@ func (s *Store) RecordValidatedArtifact(ctx context.Context, ownerID string, art
 		if !stepExists {
 			return domain.NewError(domain.CodeNotFound, "artifact source step not found")
 		}
+		artifact, err = bindTaskArtifactRevision(ctx, tx, artifact)
+		if err != nil {
+			return err
+		}
 		if artifact.BatchItemID != "" {
 			var attempt int32
 			err := tx.QueryRow(ctx, `SELECT attempt FROM task_batch_items WHERE task_id=$1 AND id=$2`, artifact.TaskID, artifact.BatchItemID).Scan(&attempt)
@@ -397,12 +402,15 @@ func validateTaskArtifactWorkspaceProof(ctx context.Context, tx pgx.Tx, ownerID 
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
   SELECT 1
   FROM tasks t
+  JOIN task_steps s ON s.task_id=t.id AND s.id=$9
   JOIN workspaces w ON w.id=$3 AND w.owner_id=t.workspace_owner_id AND w.deleted_at IS NULL
   JOIN workspace_revision_files f ON f.workspace_id=$3 AND f.file_path=$4
     AND f.valid_from_revision <= $5 AND (f.valid_to_revision IS NULL OR f.valid_to_revision > $5)
     AND f.kind='file' AND f.size_bytes=$6 AND f.sha256=$7
   WHERE t.id=$1 AND t.owner_id=$2 AND t.workspace_id=$3 AND t.workspace_checkpoint_revision=$5
-)`, artifact.TaskID, ownerID, artifact.WorkspaceID, artifact.Path, artifact.Revision, artifact.SizeBytes, artifact.SHA256).Scan(&matches)
+    AND t.current_revision=$8 AND COALESCE(s.task_revision,t.current_revision)=$8
+)`, artifact.TaskID, ownerID, artifact.WorkspaceID, artifact.Path, artifact.Revision, artifact.SizeBytes, artifact.SHA256,
+		artifact.TaskRevision, artifact.StepID).Scan(&matches)
 	if err != nil {
 		return fmt.Errorf("verify task artifact workspace manifest proof: %w", err)
 	}
@@ -412,12 +420,34 @@ func validateTaskArtifactWorkspaceProof(ctx context.Context, tx pgx.Tx, ownerID 
 	return nil
 }
 
+func bindTaskArtifactRevision(ctx context.Context, tx pgx.Tx, artifact task.Artifact) (task.Artifact, error) {
+	var taskRevision int64
+	err := tx.QueryRow(ctx, `SELECT COALESCE(s.task_revision,t.current_revision)
+FROM task_steps s JOIN tasks t ON t.id=s.task_id
+WHERE s.task_id=$1 AND s.id=$2`, artifact.TaskID, artifact.StepID).Scan(&taskRevision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return task.Artifact{}, domain.NewError(domain.CodeNotFound, "artifact source step not found")
+	}
+	if err != nil {
+		return task.Artifact{}, fmt.Errorf("read Task revision for artifact: %w", err)
+	}
+	artifact.TaskRevision = taskRevision
+	return artifact, nil
+}
+
 func recordTaskArtifactTx(ctx context.Context, tx pgx.Tx, artifact task.Artifact) (task.Artifact, error) {
 	if artifact.SourceCallID != "" && app.SafeTaskValidationCallID(artifact.SourceCallID) != artifact.SourceCallID {
 		return task.Artifact{}, domain.InvalidArgument("artifact.source_call_id", "artifact source call ID is invalid")
 	}
+	bound, err := bindTaskArtifactRevision(ctx, tx, artifact)
+	if err != nil {
+		return task.Artifact{}, err
+	}
+	if bound.TaskRevision != artifact.TaskRevision {
+		return task.Artifact{}, domain.NewError(domain.CodeInvalidState, "artifact Task revision does not match its source step")
+	}
 	var current sqlcgen.TaskArtifact
-	current, err := loadTaskArtifactByPath(ctx, tx, artifact)
+	current, err = loadTaskArtifactByPath(ctx, tx, artifact)
 	if err == nil {
 		if !sameArtifact(current, artifact) {
 			return task.Artifact{}, domain.NewError(domain.CodeInvalidState, "artifact path already has different metadata")
@@ -428,7 +458,7 @@ func recordTaskArtifactTx(ctx context.Context, tx pgx.Tx, artifact task.Artifact
 		return task.Artifact{}, fmt.Errorf("check existing artifact path: %w", err)
 	}
 	err = scanTaskArtifact(tx.QueryRow(ctx, `SELECT id, task_id, step_id, label, path, media_type, created_at, batch_item_id, batch_attempt,
-workspace_id, workspace_revision, size_bytes, sha256
+workspace_id, workspace_revision, size_bytes, sha256, task_revision
 FROM task_artifacts WHERE id=$1 FOR UPDATE`, artifact.ID), &current)
 	if err == nil {
 		if !sameArtifact(current, artifact) {
@@ -440,11 +470,11 @@ FROM task_artifacts WHERE id=$1 FOR UPDATE`, artifact.ID), &current)
 		return task.Artifact{}, fmt.Errorf("check existing artifact metadata: %w", err)
 	}
 	inserted, err := tx.Exec(ctx, `INSERT INTO task_artifacts
-(id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt, workspace_id, workspace_revision, size_bytes, sha256)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
+(id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt, workspace_id, workspace_revision, size_bytes, sha256, task_revision)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`,
 		artifact.ID, artifact.TaskID, artifact.StepID, artifact.Label, artifact.Path, artifact.MediaType,
 		nullableBatchItemID(artifact.BatchItemID), nullableBatchAttempt(artifact.BatchItemID, artifact.BatchAttempt),
-		artifact.WorkspaceID, artifact.Revision, artifact.SizeBytes, artifact.SHA256)
+		artifact.WorkspaceID, artifact.Revision, artifact.SizeBytes, artifact.SHA256, artifact.TaskRevision)
 	if err != nil {
 		return task.Artifact{}, fmt.Errorf("record validated artifact proof: %w", err)
 	}
@@ -459,7 +489,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING`,
 		return task.Artifact{}, domain.NewError(domain.CodeInvalidState, "artifact identity is already in use")
 	}
 	if err := scanTaskArtifact(tx.QueryRow(ctx, `SELECT id, task_id, step_id, label, path, media_type, created_at, batch_item_id, batch_attempt,
-workspace_id, workspace_revision, size_bytes, sha256
+workspace_id, workspace_revision, size_bytes, sha256, task_revision
 FROM task_artifacts WHERE id=$1`, artifact.ID), &current); err != nil {
 		return task.Artifact{}, fmt.Errorf("read recorded artifact proof: %w", err)
 	}
@@ -467,13 +497,8 @@ FROM task_artifacts WHERE id=$1`, artifact.ID), &current); err != nil {
 		"artifact_id": artifact.ID, "step_id": artifact.StepID, "label": artifact.Label,
 		"media_type": artifact.MediaType, "path": artifact.Path, "workspace_id": artifact.WorkspaceID,
 		"revision": artifact.Revision, "size_bytes": artifact.SizeBytes, "sha256": artifact.SHA256,
+		"task_revision": artifact.TaskRevision,
 	}
-	var taskRevision int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(s.task_revision,t.current_revision)
-FROM task_steps s JOIN tasks t ON t.id=s.task_id WHERE s.task_id=$1 AND s.id=$2`, artifact.TaskID, artifact.StepID).Scan(&taskRevision); err != nil {
-		return task.Artifact{}, fmt.Errorf("read Task revision for artifact event: %w", err)
-	}
-	payloadFields["task_revision"] = taskRevision
 	if artifact.SourceCallID != "" {
 		payloadFields["source_call_id"] = artifact.SourceCallID
 	}
@@ -507,7 +532,11 @@ func persistTaskProgressArtifacts(ctx context.Context, tx pgx.Tx, ownerID, taskI
 			(artifact.BatchItemID != "" && (!domain.ValidBatchItemID(artifact.BatchItemID) || artifact.BatchAttempt < 1)) {
 			return domain.InvalidArgument("artifacts", "task artifact fields are invalid")
 		}
-		key := artifact.BatchItemID + "\x00" + fmt.Sprint(artifact.BatchAttempt) + "\x00" + artifact.Path
+		artifact, err := bindTaskArtifactRevision(ctx, tx, artifact)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprint(artifact.TaskRevision) + "\x00" + artifact.BatchItemID + "\x00" + fmt.Sprint(artifact.BatchAttempt) + "\x00" + artifact.Path
 		if _, duplicate := seen[key]; duplicate {
 			return domain.InvalidArgument("artifacts", "task artifact paths must be unique")
 		}
@@ -534,7 +563,7 @@ func validateCompletedTaskArtifacts(ctx context.Context, tx pgx.Tx, ownerID, tas
     AND (f.valid_to_revision IS NULL OR f.valid_to_revision > a.workspace_revision)
     AND f.kind='file' AND f.size_bytes=a.size_bytes AND f.sha256=a.sha256
   LEFT JOIN task_batch_items bi ON bi.task_id=a.task_id AND bi.id=a.batch_item_id
-  WHERE a.task_id=$1 AND (
+  WHERE a.task_id=$1 AND a.task_revision=t.current_revision AND (
     a.workspace_id IS NULL OR a.workspace_revision IS NULL OR a.size_bytes IS NULL OR a.sha256 IS NULL
     OR t.workspace_id IS NULL OR a.workspace_id <> t.workspace_id OR a.workspace_revision IS DISTINCT FROM t.workspace_checkpoint_revision
     OR w.id IS NULL OR f.file_path IS NULL
@@ -642,7 +671,7 @@ func sameArtifact(current sqlcgen.TaskArtifact, candidate task.Artifact) bool {
 	if current.BatchAttempt.Valid {
 		batchAttempt = current.BatchAttempt.Int32
 	}
-	return current.TaskID == candidate.TaskID && current.StepID == candidate.StepID && current.Label == candidate.Label &&
+	return current.TaskID == candidate.TaskID && current.TaskRevision == candidate.TaskRevision && current.StepID == candidate.StepID && current.Label == candidate.Label &&
 		current.Path == candidate.Path && current.MediaType == candidate.MediaType && batchItemID == candidate.BatchItemID &&
 		batchAttempt == candidate.BatchAttempt && current.WorkspaceID.Valid && current.WorkspaceID.String == candidate.WorkspaceID &&
 		current.WorkspaceRevision.Valid && current.WorkspaceRevision.Int64 == candidate.Revision &&
@@ -652,16 +681,16 @@ func sameArtifact(current sqlcgen.TaskArtifact, candidate task.Artifact) bool {
 func scanTaskArtifact(row pgx.Row, result *sqlcgen.TaskArtifact) error {
 	return row.Scan(&result.ID, &result.TaskID, &result.StepID, &result.Label, &result.Path,
 		&result.MediaType, &result.CreatedAt, &result.BatchItemID, &result.BatchAttempt, &result.WorkspaceID,
-		&result.WorkspaceRevision, &result.SizeBytes, &result.Sha256)
+		&result.WorkspaceRevision, &result.SizeBytes, &result.Sha256, &result.TaskRevision)
 }
 
 func loadTaskArtifactByPath(ctx context.Context, tx pgx.Tx, candidate task.Artifact) (sqlcgen.TaskArtifact, error) {
 	var result sqlcgen.TaskArtifact
 	err := scanTaskArtifact(tx.QueryRow(ctx, `SELECT id, task_id, step_id, label, path, media_type, created_at, batch_item_id, batch_attempt,
-workspace_id, workspace_revision, size_bytes, sha256
+	workspace_id, workspace_revision, size_bytes, sha256, task_revision
 FROM task_artifacts
-WHERE task_id=$1 AND path=$2 AND batch_item_id IS NOT DISTINCT FROM $3 AND batch_attempt IS NOT DISTINCT FROM $4
-FOR UPDATE`, candidate.TaskID, candidate.Path, nullableBatchItemID(candidate.BatchItemID),
+WHERE task_id=$1 AND task_revision=$2 AND path=$3 AND batch_item_id IS NOT DISTINCT FROM $4 AND batch_attempt IS NOT DISTINCT FROM $5
+FOR UPDATE`, candidate.TaskID, candidate.TaskRevision, candidate.Path, nullableBatchItemID(candidate.BatchItemID),
 		nullableBatchAttempt(candidate.BatchItemID, candidate.BatchAttempt)), &result)
 	return result, err
 }

@@ -80,7 +80,7 @@ func taskArtifactDomain(row sqlcgen.TaskArtifact) task.Artifact {
 		batchAttempt = row.BatchAttempt.Int32
 	}
 	return task.Artifact{
-		ID: row.ID, TaskID: row.TaskID, StepID: row.StepID, BatchItemID: batchItemID,
+		ID: row.ID, TaskID: row.TaskID, TaskRevision: row.TaskRevision, StepID: row.StepID, BatchItemID: batchItemID,
 		BatchAttempt: batchAttempt, WorkspaceID: row.WorkspaceID.String, Revision: row.WorkspaceRevision.Int64,
 		SizeBytes: row.SizeBytes.Int64, SHA256: row.Sha256.String,
 		Label: row.Label, Path: row.Path, MediaType: row.MediaType,

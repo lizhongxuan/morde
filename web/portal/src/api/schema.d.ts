@@ -10571,6 +10571,11 @@ export interface components {
         /** @description A saved Task output. Generated media becomes an artifact only after the Task owner confirms saving and the Workspace revision, relative path, size and digest are verified. */
         TaskArtifact: {
             id: components["schemas"]["ArtifactId"];
+            /**
+             * Format: int64
+             * @description Task revision that produced this artifact.
+             */
+            task_revision: number;
             step_id: components["schemas"]["StepId"];
             label: string;
             /** @description Workspace-relative path */

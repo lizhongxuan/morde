@@ -415,3 +415,22 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - PC Portal 的原会话现在会在唯一匹配的已发布 outcome 消息下显示正式回复预览、Task 修订和服务端 `Task.validation` 状态，并提供打开任务详情验证依据/候选的入口。摘要要求 outcome 仍属于当前稳定修订、消息 ID 精确匹配、消息已 applied 且 stream/snapshot 已完成；验证来源只取当前 Task 详情，不把客户端自述观察升级为 PASS。有效审批/澄清请求使用 task/request/version 稳定锚点，摘要仅在当前用户授权及 Task 状态仍允许动作时提供跳转。
 - Portal 验证通过：`Assistant.test.tsx` 386/386，新增摘要/锚点及候选差异定向用例 7/7，`npm run typecheck`，`git diff --check`。目标文件 ESLint 无错误，仅报告既有 `localFinalDeliveries` 依赖警告；全量 lint 被既有 `AccountSettings.tsx:38` 错误拦截。`make pc` 完成 Portal、Workbench、同步/语音 helper 与 Electron 源码构建，随后实际 `morde-pc` 打开。Vite 有已有大 chunk advisory。
 - PC 当前会话的 Task 列表中没有本轮可核验的正式 G13 outcome 样例，因此本次只算源码构建/启动 smoke，未验证真实 outcome 摘要、待决卡片跳转或 iOS 同帐号续接；没有发送消息或修改服务器数据。
+
+## S05b · 连续修订重放与历史 Task 产物 · 2026-12-01
+
+- PostgreSQL 回归在连续应用两条 Task 修订后，用第二条相同 `client_message_id` 与 receipt 重放；确认返回原 applied 消息，消息与 route 各一份，Task 仍为修订 2，修订意图仍为 2，rev2 只启动一次、模型调用次数不变，且没有新 Task 可领取。
+- 新 migration `00301_task_artifact_task_revision.sql` 从既有 `task.artifact` 事件、source step 或当前 Task 修订回填 `task_revision`，并将普通/批次产物的路径唯一键按 Task 修订分区。Store 产物写入从 source step 绑定修订，Task 详情仍列出所有修订；完成门只验证当前 Task 修订。批次重试仅清理当前修订产物。API/OpenAPI 返回必填 `task_revision`。
+- PC Portal 当前候选/证据只接受 `artifact.task_revision === task.current_revision`；较早修订另列并可按原 Task artifact content API 打开，修订归属不明的记录不作为当前证据。历史成果文件面板带有修订标签。
+- PostgreSQL 集成测试验证同路径两版产物同时保留、Task 详情回读两版，并可在旧产物 Workspace checkpoint 已过期时仅凭当前修订产物完成 Task。服务端验证通过：`cd server && go test ./internal/store/postgres ./internal/app ./internal/api -count=1`；单项 API artifact 响应测试与 Task artifact 修订集成测试通过。Portal `Assistant.test.tsx` 386 项、产物/候选定向用例 7 项、typecheck 通过。连续修订重放定向测试 `go test ./internal/store/postgres -run '^TestConversationRevisionStopsRealAgentAndRestartsWithLatestMessages$' -count=1` 通过；`gofmt` 与 `git diff --check` 通过。
+- 这验证了本地 PostgreSQL 持久化/事务和 PC 页面投影，没有真实 G13 Task 的历史产物或跨端同帐号场景可验；iOS 展示与实际授权 artifact 内容读取仍待端到端验收。逐项 redo/remove 确认仍未完成。
+
+## B02f · Trusted Go 定向包路径规范化 · 2026-12-01
+
+- 服务端相关包全量测试首次发现 targeted Go runner 身份检查拒绝合法 `./server/internal/app` 路径，因为检查在 `path.Clean` 前包含 `./`。现在先剥离合法前缀再校验相对路径，并明确拒绝 `../` 越界及清理后变化的路径。
+- 增加合法带前缀 package selector 的回归覆盖，并断言 `./../outside` 被拒绝。`go test ./internal/store/postgres -run '^TestTaskValidationRunnerCoverageReceiptRequiresExactPlanScope$' -count=1` 通过；随后 `cd server && go test ./internal/store/postgres ./internal/app ./internal/api -count=1` 全部通过。
+- 此修正只验证 runner 计划/收据中的包路径身份，不代表 Linux Trusted Go 或 G13 红绿配对的真实 Task 执行；B02 仍待真实环境及独立留出验收。
+
+## P02b · 当前与历史产物呈现 · 2026-12-01
+
+- PC Task 详情将所有已核验产物按 `task_revision` 分为当前、历史与修订待确认；当前候选差异与当前成果证据只读取当前 Task 修订，历史产物保留打开入口，不会冒充新候选证据。PC 文件面板显示产物来源修订。
+- Portal `Assistant.test.tsx` 全部 386 项通过，包含产物/候选定向用例；`npm run typecheck`、按 OpenAPI 重新生成 `schema.d.ts` 和 `git diff --check` 通过。`make pc` 从源码完成 PC 构建并打开原生客户端；只读查看现有 Task 页面，没有同一 Task 多修订产物样例可验证历史读取权限。iOS 与正式结果的跨端接续仍待实机验收。

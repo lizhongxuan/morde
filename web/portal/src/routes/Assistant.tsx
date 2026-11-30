@@ -505,6 +505,22 @@ function hasCompleteVerifiedArtifactProof(artifact: TaskArtifact): boolean {
     && Boolean(artifact.path.trim()) && Boolean(artifact.media_type.trim());
 }
 
+function taskArtifactRevisionStatus(task: Pick<Task, 'current_revision'>, artifact: TaskArtifact): 'current' | 'history' | 'unknown' {
+  if (Number.isSafeInteger(task.current_revision) && (task.current_revision ?? -1) >= 0 &&
+      Number.isSafeInteger(artifact.task_revision) && artifact.task_revision === task.current_revision) return 'current';
+  if (Number.isSafeInteger(task.current_revision) && (task.current_revision ?? -1) >= 0 &&
+      Number.isSafeInteger(artifact.task_revision) && (artifact.task_revision ?? -1) >= 0 &&
+      artifact.task_revision! < task.current_revision!) return 'history';
+  return 'unknown';
+}
+
+function taskArtifactRevisionLabel(task: Pick<Task, 'current_revision'>, artifact: TaskArtifact): string {
+  const artifactRevision = Number.isSafeInteger(artifact.task_revision) && (artifact.task_revision ?? -1) >= 0
+    ? `Task 修订 ${artifact.task_revision}` : 'Task 修订待确认';
+  const status = taskArtifactRevisionStatus(task, artifact);
+  return `${artifactRevision} · ${status === 'current' ? '当前修订产物' : status === 'history' ? '历史产物' : '修订归属待确认'}`;
+}
+
 function hostEmbedTargetPlan(host: ComputerHostOption): HostEmbedTicketRequest['targets'] {
   if (host.owned) return ['browser', 'terminal', 'workspace', 'files', 'vscode'];
   const has = (permission: HostMemberPermission) => host.permissions.includes(permission);
@@ -874,7 +890,7 @@ function isAppliedTaskReplyMessage(
 
 type ConversationFileItem =
   | { kind: 'attachment'; key: string; attachmentID: string; messageID: string; index: number; createdAt: string }
-  | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; artifact: TaskArtifact };
+  | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; revisionLabel: string; artifact: TaskArtifact };
 // shortcut: stream four tasks per tab; the rest use 1.5s snapshot polling until task events are multiplexed.
 const maxTaskEventStreams = 4;
 function resolveTaskSnapshotStatus(task: Task | undefined, status: AssistantDisplayMessage['snapshotStatus']): AssistantDisplayMessage['snapshotStatus'] {
@@ -1932,7 +1948,8 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
   if (!workspaceID) return null;
   const candidateArtifacts = candidateIdentityReady
     ? task.artifacts.filter((artifact) => hasCompleteVerifiedArtifactProof(artifact) &&
-      artifact.workspace_id === workspaceID && artifact.workspace_revision === toRevision)
+      taskArtifactRevisionStatus(task, artifact) === 'current' && artifact.workspace_id === workspaceID &&
+      artifact.workspace_revision === toRevision)
     : [];
   const diff = diffQuery.data;
   const diffMatchesIdentity = Boolean(diff && candidateIdentityReady && diff.workspace_id === workspaceID &&
@@ -1979,7 +1996,7 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
       <h4>当前候选的已核验产物</h4>
       {candidateArtifacts.length > 0
         ? <ul>{candidateArtifacts.map((artifact) => <li key={artifact.id}>
-          <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · Workspace 修订 {artifact.workspace_revision}</small>
+          <strong>{artifact.label}</strong><small>{taskArtifactRevisionLabel(task, artifact)} · {artifact.path} · {artifact.media_type} · Workspace 修订 {artifact.workspace_revision}</small>
           <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
             aria-label={`下载当前候选成果 ${artifact.label}`}>打开已核验成果 ↓</a>
         </li>)}</ul>
@@ -3391,7 +3408,8 @@ export function Assistant() {
       messageID: item.id, index: index + 1, createdAt: item.created_at,
     }))),
     ...tasks.flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
-      key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务', artifact }))),
+      key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务',
+      revisionLabel: taskArtifactRevisionLabel(item, artifact), artifact }))),
   ];
   const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
@@ -5235,6 +5253,9 @@ export function Assistant() {
         message.sources?.some((source) => source.task_id === review.source_task_id &&
           source.task_revision === review.source_task_revision && source.event_sequence === review.source_event_sequence))));
     const verifiedArtifacts = task.artifacts.filter(hasCompleteVerifiedArtifactProof);
+    const currentRevisionArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'current');
+    const historicalArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'history');
+    const unclassifiedRevisionArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'unknown');
     const hasUnverifiedArtifacts = verifiedArtifacts.length < task.artifacts.length;
     const validationDetail = task.validation_detail;
     const validationDetailIsCurrent = Boolean(validationDetail && Number.isSafeInteger(task.current_revision) &&
@@ -5282,11 +5303,22 @@ export function Assistant() {
         <TaskCandidateWorkspaceReview task={task} actorID={user?.id ?? ''} />
       </section>
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
-        <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
-          <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
+        <h3>任务成果</h3>
+        {currentRevisionArtifacts.length > 0 && <section aria-label="当前修订任务成果"><h4>当前修订任务成果</h4><ul>{currentRevisionArtifacts.map((artifact) => <li key={artifact.id}>
+          <strong>{artifact.label}</strong><small>{taskArtifactRevisionLabel(task, artifact)} · {artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
           <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
             aria-label={`下载任务成果 ${artifact.label}`}>下载成果 ↓</a>
-        </li>)}</ul>}
+        </li>)}</ul></section>}
+        {historicalArtifacts.length > 0 && <section aria-label="历史任务成果"><h4>历史修订任务成果</h4><ul>{historicalArtifacts.map((artifact) => <li key={artifact.id}>
+          <strong>{artifact.label}</strong><small>{taskArtifactRevisionLabel(task, artifact)} · {artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
+          <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
+            aria-label={`下载历史任务成果 ${artifact.label}`}>下载历史成果 ↓</a>
+        </li>)}</ul></section>}
+        {unclassifiedRevisionArtifacts.length > 0 && <section aria-label="修订待确认任务成果"><h4>修订待确认任务成果</h4><ul>{unclassifiedRevisionArtifacts.map((artifact) => <li key={artifact.id}>
+          <strong>{artifact.label}</strong><small>{taskArtifactRevisionLabel(task, artifact)} · {artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
+          <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
+            aria-label={`下载修订待确认任务成果 ${artifact.label}`}>打开成果 ↓</a>
+        </li>)}</ul></section>}
         {hasUnverifiedArtifacts && <p role="status">有成果尚未通过完整核验，当前不提供下载。可查看相关工作项。</p>}
       </section>}
       <section className="task-detail-work" aria-label="任务工作项">
@@ -6058,7 +6090,7 @@ export function Assistant() {
               </article>
               : <article className="task-file-card" key={item.key}>
                 <strong>{item.artifact.label || '任务成果'}</strong>
-                <small>{item.taskTitle} · {item.artifact.path} · {item.artifact.media_type} · {formatBytes(item.artifact.size_bytes!)}</small>
+                <small>{item.taskTitle} · {item.revisionLabel} · {item.artifact.path} · {item.artifact.media_type} · {formatBytes(item.artifact.size_bytes!)}</small>
                 <a href={portalApi.taskArtifactContentURL(item.taskID, item.artifact.id)} download
                   aria-label={`下载任务成果 ${item.artifact.label}`}>下载成果 ↓</a>
                 <button type="button" className="button button-small button-secondary" onClick={() => {

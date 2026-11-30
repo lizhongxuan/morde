@@ -68,6 +68,18 @@ func TestTaskValidationRunnerCoverageReceiptRequiresExactPlanScope(t *testing.T)
 	if !validTaskValidationRunnerCoverageReceipt(&receipt, targetRoot, claim, current, row, shell) {
 		t.Fatal("exact current-directory package selector was rejected")
 	}
+
+	escaping := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeTargeted,
+		Command: "go test -run=^TestTaskReplay$ ./../outside", CoveragePaths: []string{"../outside"}, Selectors: []string{"TestTaskReplay"}}
+	claim, current, row, shell, receipt = taskValidationRunnerCoverageFixture(escaping)
+	receipt.ScopeMode = string(task.PlanVerificationScopeTargeted)
+	receipt.PackageSelector = "./../outside"
+	receipt.TestSelector = "^TestTaskReplay$"
+	commandDigest = sha256.Sum256([]byte(escaping.Command))
+	receipt.ExactCommandSHA256 = hex.EncodeToString(commandDigest[:])
+	if validTaskValidationRunnerCoverageReceipt(&receipt, escaping, claim, current, row, shell) {
+		t.Fatal("targeted package selector that escapes the workspace was accepted")
+	}
 }
 
 func TestTaskValidationRunnerCoverageReceiptFailsClosedOnIncompleteFacts(t *testing.T) {
