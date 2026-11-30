@@ -462,7 +462,8 @@ func TestTaskModelGatewayUsesConfiguredGPT6LunaMaxReasoning(t *testing.T) {
 	store := &modelGatewayStoreTest{}
 	client := &modelGatewayClientTest{response: ModelResponse{Text: "ok", StopReason: "stop",
 		Usage: ModelUsage{Known: true, InputTokens: 8, OutputTokens: 3}}}
-	resolver := &modelGatewayResolverTest{personal: true, endpoint: ModelEndpoint{
+	maximum := 128_000
+	resolver := &modelGatewayResolverTest{maxOutputTokens: &maximum, personal: true, endpoint: ModelEndpoint{
 		BaseURL: "https://api.openai.com/v1", APIKey: "test-key", ModelID: "gpt-6-luna",
 	}}
 	service, err := NewModelGatewayService(store, resolver, client)
@@ -1393,7 +1394,7 @@ func TestValidateModelCallDoesNotMutateSharedTaskFence(t *testing.T) {
 	}
 }
 
-func TestValidateModelCallRejectsLegacyOutputLimitAbove32768(t *testing.T) {
+func TestValidateModelCallRejectsOutputAboveProtocolCeiling(t *testing.T) {
 	fence := &ModelTaskFence{TaskID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", LeaseOwner: "worker-1", LeaseVersion: 1,
 		AgentInstanceID: "agent-1", AgentGeneration: 1, AgentSessionID: "session-1", AuthorizationVersion: 1, ThroughSequence: 0,
 		EngineVersion: "dsh-1", ProfileVersion: "v1"}
@@ -1403,13 +1404,13 @@ func TestValidateModelCallRejectsLegacyOutputLimitAbove32768(t *testing.T) {
 	}
 	call := ModelCall{Source: ModelCallTask, Task: fence, ModelID: "p1234567", CallID: callID,
 		RawRequest: []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`),
-		Request:    ModelRequest{Input: []ModelInput{{Type: "message", Role: "user", Text: "hello"}}, MaxOutputTokens: 32_769}}
+		Request:    ModelRequest{Input: []ModelInput{{Type: "message", Role: "user", Text: "hello"}}, MaxOutputTokens: MaxModelOutputTokens + 1}}
 	if _, _, _, err := validateModelCall(call); domain.CodeOf(err) != domain.CodeInvalidArgument {
-		t.Fatalf("legacy model call with 32,769 output tokens was accepted: %v", err)
+		t.Fatalf("model call exceeded the protocol ceiling: %v", err)
 	}
 }
 
-func TestValidateModelCallAllowsLargerOutputOnlyWithAdaptiveBudgetIdentity(t *testing.T) {
+func TestValidateModelCallAllowsLargeUnsignedCeilingAndPreservesSignedBinding(t *testing.T) {
 	fence := &ModelTaskFence{TaskID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", LeaseOwner: "worker-1", LeaseVersion: 1,
 		AgentInstanceID: "agent-1", AgentGeneration: 1, AgentSessionID: "session-1", AuthorizationVersion: 1, ThroughSequence: 0,
 		EngineVersion: "dsh-1", ProfileVersion: "v1"}
@@ -1420,14 +1421,15 @@ func TestValidateModelCallAllowsLargerOutputOnlyWithAdaptiveBudgetIdentity(t *te
 	call := ModelCall{Source: ModelCallTask, Task: fence, ModelID: "p1234567", CallID: callID,
 		RawRequest: []byte(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],"tools":[]}`),
 		Request:    ModelRequest{Input: []ModelInput{{Type: "message", Role: "user", Text: "hello"}}, MaxOutputTokens: 40_000}}
-	if _, _, _, err := validateModelCall(call); domain.CodeOf(err) != domain.CodeInvalidArgument {
-		t.Fatalf("unsigned model call with 40,000 output tokens was accepted: %v", err)
+	_, rawDigest, _, err := validateModelCall(call)
+	if err != nil {
+		t.Fatalf("unsigned intent with 40,000 output tokens was rejected: %v", err)
 	}
 	call.LedgerCallID = "mdl_ledger_call_123"
 	call.BudgetPlanID, call.BudgetCallID, call.BudgetRequestDigest = "budget-plan-123", "budget-call-123", strings.Repeat("a", 64)
-	_, _, reserved, err := validateModelCall(call)
-	if err != nil || reserved < int64(call.Request.MaxOutputTokens) {
-		t.Fatalf("signed adaptive model call with 40,000 output tokens was rejected: reservation=%d err=%v", reserved, err)
+	_, signedDigest, reserved, err := validateModelCall(call)
+	if err != nil || reserved < int64(call.Request.MaxOutputTokens) || signedDigest == rawDigest {
+		t.Fatalf("signed cap was not bound: reservation=%d err=%v", reserved, err)
 	}
 	call.Request.MaxOutputTokens = MaxModelOutputTokens + 1
 	if _, _, _, err := validateModelCall(call); domain.CodeOf(err) != domain.CodeInvalidArgument {

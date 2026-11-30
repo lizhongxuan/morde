@@ -257,8 +257,17 @@ func parseZAIResponse(body []byte) (app.ModelResponse, error) {
 	choice := wire.Choices[0]
 	result := app.ModelResponse{Text: choice.Message.Content, Reasoning: choice.Message.Reasoning, ProviderReportedModel: wire.Model}
 	for _, call := range choice.Message.ToolCalls {
+		if call.Type != "function" {
+			return app.ModelResponse{}, errors.New("model provider returned an invalid function call")
+		}
+		if choice.FinishReason == "length" {
+			// Preserve only that the local function batch existed. Its
+			// truncated arguments are never parsed or returned.
+			result.ToolCalls = append(result.ToolCalls, app.ModelToolCall{})
+			continue
+		}
 		arguments, err := zaiArgumentString(call.Function.Arguments)
-		if err != nil || call.Type != "function" {
+		if err != nil {
 			return app.ModelResponse{}, errors.New("model provider returned an invalid function call")
 		}
 		result.ToolCalls = append(result.ToolCalls, app.ModelToolCall{CallID: call.ID, Name: call.Function.Name, Arguments: arguments})
@@ -285,6 +294,11 @@ func finishZAIResponse(result app.ModelResponse, reason string, usage *zaiUsage)
 	if !utf8.ValidString(result.Text) || !utf8.ValidString(result.Reasoning) || len(result.Text) > maxTextBytes ||
 		len(result.Reasoning) > maxTextBytes || len(result.ToolCalls) > maxTools {
 		return app.ModelResponse{}, errors.New("model provider response exceeds its limit")
+	}
+	if reason == "length" && len(result.ToolCalls) != 0 {
+		result.TruncatedToolCall = true
+		result.OutputLimitWithoutSideEffects = result.Text == ""
+		result.ToolCalls, result.Text, result.Reasoning = nil, "", ""
 	}
 	seen := make(map[string]struct{}, len(result.ToolCalls))
 	for _, call := range result.ToolCalls {

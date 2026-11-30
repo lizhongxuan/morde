@@ -17,12 +17,12 @@ func TestCloudDSHTaskLegacyModelOutputTokens(t *testing.T) {
 		window, output int
 		want           int64
 	}{
-		{"unknown model keeps conservative cap", 50_000, 0, 0, 2048},
-		{"known deepseek window and output", 50_000, 1_048_576, 393_216, 6250},
-		{"large models still bounded", 200_000, 1_048_576, 393_216, 8192},
-		{"small context keeps room for input", 50_000, 4096, 393_216, 1024},
+		{"unknown model keeps conservative cap", 50_000, 0, 0, 8192},
+		{"known deepseek window and output", 50_000, 1_048_576, 393_216, 50_000},
+		{"large models still bounded", 200_000, 1_048_576, 393_216, 200_000},
+		{"small context keeps room for input", 50_000, 4096, 393_216, 4095},
 		{"verified provider limit wins", 50_000, 1_048_576, 768, 768},
-		{"unknown context cannot raise cap", 50_000, 0, 32_768, 2048},
+		{"verified model with unknown context honors its cap", 50_000, 0, 32_768, 32_768},
 		{"small task budget remains authoritative", 512, 4096, 768, 512},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -34,8 +34,8 @@ func TestCloudDSHTaskLegacyModelOutputTokens(t *testing.T) {
 		})
 	}
 	ordinary := task.Task{Budget: task.Budget{ModelTokens: 50_000}}
-	if got := cloudDSHTaskLegacyModelOutputTokens(ordinary, 1_048_576, 393_216); got != 2048 {
-		t.Fatalf("did not preserve the unsigned ordinary cap: %d", got)
+	if got := cloudDSHTaskLegacyModelOutputTokens(ordinary, 1_048_576, 393_216); got != 50_000 {
+		t.Fatalf("ordinary tasks should use the same capability policy: %d", got)
 	}
 }
 

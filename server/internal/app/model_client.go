@@ -110,6 +110,10 @@ type ModelResponse struct {
 	// TruncatedToolCall is provider evidence that the output limit cut a
 	// tool-bearing turn. Tool arguments and partial text are discarded.
 	TruncatedToolCall bool `json:"-"`
+	// OutputLimitWithoutSideEffects is transport evidence, never an authorization.
+	OutputLimitWithoutSideEffects bool `json:"-"`
+	// ContinueTaskOutputLimit is set only by the Gateway after durable authorization and settlement.
+	ContinueTaskOutputLimit bool `json:"-"`
 	// KnownTextTruncation is set only by ModelGateway after validating a signed
 	// Task call and a known-usage, pure-text provider truncation. Worker may map
 	// that result to DSH's max-tokens finish; provider adapters cannot assert it.

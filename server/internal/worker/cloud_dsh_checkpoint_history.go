@@ -556,7 +556,7 @@ func (h *cloudDSHCheckpointHistory) summarizeCompaction(sequence int64, data jso
 	}
 	if maxTokens := fields["maxTokens"]; maxTokens != nil {
 		var value int64
-		if json.Unmarshal(maxTokens, &value) != nil || value < 1 || value > 32768 {
+		if json.Unmarshal(maxTokens, &value) != nil || value < 1 || value > app.MaxModelOutputTokens {
 			return errors.New("dsh compaction output limit is invalid")
 		}
 	}

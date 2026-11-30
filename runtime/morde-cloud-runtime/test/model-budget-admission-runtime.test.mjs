@@ -1066,3 +1066,41 @@ test('context-overflow compaction retry prepares a fresh plan after checkpointin
       event.data.summary?.some(block => block.type === 'text' && block.text.includes('覆盖不足'))))
     assert.ok(events.some(event => event.type === 'compaction/end' && !event.data.error))
   })
+
+test('truncated tool batch continues once using settled tools and no unfinished arguments', { timeout: 30000 }, async () => {
+  for (const twice of [false, true]) {
+    const sessionID = `tool_limit_${twice}`
+    const start = {
+      ...startFrame(sessionID, false), max_tokens: 32768,
+      tools: [{ name: 'file_read', description: 'Read the synthetic fixture', parameters: { type: 'object', properties: {}, additionalProperties: false } }],
+    }
+    const { frames, result } = await runLocalRuntime({
+      sessionID, start,
+      respondToModel: (frame, { input, identity, index }) => {
+        if (index === 2 && !twice) {
+          modelChunks(identity, { ...frame, output: input }, 'The fixture was read and the answer is complete.')
+          return
+        }
+        const chunks = index === 0
+          ? [{ type: 'tool-call-delta', index: 0, id: 'completed_read', name: 'file_read', argumentsDelta: '{}' },
+            { type: 'finish', reason: { kind: 'tool-calls' } }]
+          : [{ type: 'usage', usage: { inputTokens: 500, outputTokens: 32768 } },
+            { type: 'finish', reason: { kind: 'max-tokens' }, replayState: {
+              response: { morde_task_tool_truncated: true, morde_task_call_id: frame.id },
+            } }]
+        chunks.forEach((chunk, index) => writeFrame(input, { type: 'model_chunk', ...identity, id: frame.id, index, chunk }))
+        writeFrame(input, { type: 'model_end', ...identity, id: frame.id, ok: true })
+      },
+      respondToToolCall: (frame, { input, identity }) => writeFrame(input, {
+        type: 'tool_result', ...identity, id: frame.id, call_id: frame.call_id, status: 'succeeded', output: 'Exact durable fixture result.',
+      }),
+    })
+    const models = frames.filter(frame => frame.type === 'model')
+    assert.equal(models.length, 3)
+    assert.equal(frames.filter(frame => frame.type === 'tool_call').length, 1)
+    assert.notEqual(models[2].id, models[1].id)
+    assert.match(JSON.stringify(models[2].request.messages), /Exact durable fixture result/)
+    assert.match(JSON.stringify(models[2].request.messages), /Split any remaining work/)
+    assert.equal(result.state, twice ? 'failed' : 'completed_candidate')
+  }
+})

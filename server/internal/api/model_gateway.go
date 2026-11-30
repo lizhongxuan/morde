@@ -167,14 +167,14 @@ func (r chatCompletionRequest) modelRequest() (app.ModelRequest, error) {
 		(!r.Stream && r.StreamOptions != nil) {
 		return invalid()
 	}
-	maxTokens := 2048
+	maxTokens := app.MaxModelOutputTokens
 	if r.MaxTokens != nil {
 		maxTokens = *r.MaxTokens
 	}
 	if r.MaxCompletionTokens != nil {
 		maxTokens = *r.MaxCompletionTokens
 	}
-	if maxTokens < 1 || maxTokens > 32768 {
+	if maxTokens < 1 || maxTokens > app.MaxModelOutputTokens {
 		return invalid()
 	}
 	if len(r.ToolChoice) != 0 && string(r.ToolChoice) != "null" {

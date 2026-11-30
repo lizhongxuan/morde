@@ -12,6 +12,11 @@ const modelMaxOutputCapacityCatalogVersion = "2026-11-27"
 
 const MaxModelOutputTokens = 2_000_000
 
+// DefaultUnverifiedModelOutputTokens is the compatibility fallback for a model
+// without published capacity or an explicit connection override. A verified
+// model is never constrained by this fallback.
+const DefaultUnverifiedModelOutputTokens = 8192
+
 type ModelMaxOutputSource string
 
 const (

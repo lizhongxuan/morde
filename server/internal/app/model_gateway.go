@@ -87,8 +87,9 @@ type ModelCall struct {
 	// tool profile, never parsed from a DSH/provider frame.
 	BoundedWebResearch bool
 	// AllowTaskTextContinuation is set by the durable root runner, not the model.
-	AllowTaskTextContinuation bool
-	webResearchNoThink        bool
+	AllowTaskTextContinuation        bool
+	AllowTaskOutputLimitContinuation bool
+	webResearchNoThink               bool
 }
 
 type ModelCallReservation struct {
@@ -810,6 +811,15 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				return ModelResponse{}, err
 			}
 			attachCurrentTaskTurnMessageID(&response, call.Request.CurrentTaskTurnMessageID)
+			if ValidTaskModelOutputLimitContinuation(response) {
+				if err := taskDelivery.ValidateTaskModelDelivery(ctx, reservation); err != nil {
+					return ModelResponse{}, err
+				}
+				if call.AllowTaskOutputLimitContinuation && !dshTaskAlreadyContinued(call.RawRequest) {
+					return response, nil
+				}
+				return ModelResponse{}, invalidTaskModelResponseError(response, "task output limit continuation unavailable")
+			}
 			if validTaskModelTruncatedTextForRequest(call.Request, response) {
 				if err := taskDelivery.ValidateTaskModelDelivery(ctx, reservation); err != nil {
 					return ModelResponse{}, err
@@ -857,6 +867,28 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	}
 	projectCall := projectID != "" && !endpoint.Personal
 	budgetShadowPlan := s.planTaskModelBudgetShadow(ctx, call, call.Request, endpoint, projectID)
+	if call.Source == ModelCallTask && !adaptiveTaskBudget {
+		// The submitted ceiling remains the idempotency intent. A mutable quota
+		// snapshot must not interfere with recovery of an already-settled call.
+		// Fit only new calls; the ledger still authoritatively checks the hold.
+		var fitErr error
+		call.Request, fitErr = s.fitTaskModelOutput(ctx, call.Request, reservation, endpoint)
+		if fitErr != nil {
+			return ModelResponse{}, fitErr
+		}
+		reserve = modelRequestInputTokenReservation(call.Request) + int64(call.Request.MaxOutputTokens)
+		reservation.ReservedTokens = reserve
+	} else if call.Source == ModelCallChat {
+		// Chat-compatible callers can omit their ceiling. Resolve it against
+		// the same verified model and request-context rules as Task generation.
+		limit, fitErr := s.fitChatModelOutput(ctx, call.Request, reservation, endpoint)
+		if fitErr != nil {
+			return ModelResponse{}, fitErr
+		}
+		call.Request.MaxOutputTokens = int(limit)
+		reserve = modelRequestInputTokenReservation(call.Request) + limit
+		reservation.ReservedTokens = reserve
+	}
 	if call.BudgetPlanID == "" {
 		if err := s.reserveModelCall(ctx, call.Source, projectCall, projectID, reservation, projectUsageReservation(call.Request, reserve)); err != nil {
 			if call.Source == ModelCallTask {
@@ -869,8 +901,8 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	currentTaskTurnMessageID := request.CurrentTaskTurnMessageID
 	request.CurrentTaskTurnMessageID = ""
 	request.Endpoint = endpoint.Endpoint
-	if adaptiveTaskBudget {
-		request.Endpoint.VerifiedMaxOutputTokens = *endpoint.MaxOutputTokens
+	if call.Source == ModelCallTask || call.Source == ModelCallChat {
+		request.Endpoint.VerifiedMaxOutputTokens = verifiedGatewayOutputCapacity(endpoint)
 	}
 	dispatchTimeout := ModelCallTimeout
 	if call.Source == ModelCallTask {
@@ -956,6 +988,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	response, callErr := s.client.Complete(providerCtx, request)
 	finishProvider()
 	response.KnownTextTruncation = false
+	response.ContinueTaskOutputLimit = false
 	observeTaskModelBudgetShadowResult(s, budgetShadowPlan, response, callErr)
 	if call.Source == ModelCallTask {
 		attachCurrentTaskTurnMessageID(&response, currentTaskTurnMessageID)
@@ -1070,7 +1103,24 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	}
 	var taskOutputErr error
 	if call.Source == ModelCallTask && !settlement.Unknown && !retryableFailure {
-		if validTaskModelTruncatedTextForRequest(call.Request, response) {
+		continuable := response
+		continuable.ContinueTaskOutputLimit = true
+		if call.AllowTaskOutputLimitContinuation && request.RequiredTool == "" && (!response.TruncatedToolCall || len(request.Tools) > 0) &&
+			response.OutputLimitWithoutSideEffects && response.Usage.OutputTokens == int64(request.MaxOutputTokens) &&
+			!dshTaskAlreadyContinued(call.RawRequest) && ValidTaskModelOutputLimitContinuation(continuable) {
+			taskOutputErr = taskDelivery.ValidateTaskModelDelivery(ctx, reservation)
+			if taskOutputErr == nil {
+				stored, sealErr := SealTaskModelResponse(s.responseSealer, reservation, continuable)
+				if sealErr != nil {
+					taskOutputErr = sealErr
+				} else {
+					settlement.TaskCall = &reservation
+					settlement.ResponseCiphertext, settlement.ResponseDigest = stored.Ciphertext, stored.Digest
+					response = continuable
+				}
+			}
+			settlement.ResponseInvalid = taskOutputErr != nil
+		} else if validTaskModelTruncatedTextForRequest(call.Request, response) {
 			taskOutputErr = taskDelivery.ValidateTaskModelDelivery(ctx, reservation)
 			if taskOutputErr == nil {
 				partial := response
@@ -1200,7 +1250,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			return ModelResponse{}, err
 		}
 	}
-	if call.Source == ModelCallTask && !ValidDSHModelResponse(response) && !ValidTaskModelTextTruncation(response) {
+	if call.Source == ModelCallTask && !ValidDSHModelResponse(response) && !ValidTaskModelTextTruncation(response) && !ValidTaskModelOutputLimitContinuation(response) {
 		return ModelResponse{}, domain.NewError(domain.CodeUpstreamError, "model provider returned an invalid task response")
 	}
 	seenCallIDs := make(map[string]struct{}, len(response.ToolCalls))
@@ -1376,7 +1426,7 @@ func validateModelCall(call ModelCall) (string, [32]byte, int64, error) {
 		return "", empty, 0, domain.InvalidArgument("model_call", "invalid model call source")
 	}
 	maxOutputTokens := 32_768
-	if adaptiveBudget {
+	if adaptiveBudget || call.Source == ModelCallTask || call.Source == ModelCallChat {
 		maxOutputTokens = MaxModelOutputTokens
 	}
 	if call.Request.MaxOutputTokens < 1 || call.Request.MaxOutputTokens > maxOutputTokens {

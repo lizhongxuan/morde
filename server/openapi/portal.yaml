@@ -503,8 +503,8 @@ paths:
                   additionalProperties: false
                   properties:
                     include_usage: { type: boolean }
-                max_tokens: { type: integer, minimum: 1, maximum: 32768 }
-                max_completion_tokens: { type: integer, minimum: 1, maximum: 32768 }
+                max_tokens: { type: integer, minimum: 1, maximum: 2000000, description: Requested output ceiling. If omitted use the verified model capacity; provider and context limits still apply. }
+                max_completion_tokens: { type: integer, minimum: 1, maximum: 2000000, description: Alias of max_tokens; specify only one. }
                 temperature: { type: number, minimum: 0, maximum: 2 }
       responses:
         '200':

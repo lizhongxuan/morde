@@ -12,25 +12,19 @@ var errCloudDSHWebResearchToolUnavailable = errors.New("required web research to
 const (
 	cloudDSHWebResearchSearchToolName = "morde_web_search"
 	cloudDSHWebResearchReadToolName   = "morde_web_read"
-	cloudDSHDefaultOutputTokenCap     = int64(2048)
-	cloudDSHVerifiedOutputTokenCap    = int64(8192)
 )
 
-// Legacy DSH still needs a start-frame ceiling. Only the bounded web profile
-// can raise it using verified metadata; all profiles honor smaller verified
-// capacities. The current ledger remains authoritative for available quota.
+// The start frame carries a model capability/Task budget ceiling, not the
+// provider request allocation. ModelGateway fits the actual request and quota.
 func cloudDSHTaskLegacyModelOutputTokens(value task.Task, contextWindow, modelOutput int) int64 {
-	cap := cloudDSHDefaultOutputTokenCap
-	if contextWindow >= 4096 && cloudDSHWebResearchProfileActive(value) {
-		if modelOutput > 0 {
-			cap = min(cloudDSHVerifiedOutputTokenCap, max(cap, value.Budget.ModelTokens/8))
-		}
-		cap = min(cap, int64(contextWindow/4))
+	capacity := modelOutput
+	if capacity <= 0 {
+		capacity = app.DefaultUnverifiedModelOutputTokens
 	}
-	if modelOutput > 0 {
-		cap = min(cap, int64(modelOutput))
+	if contextWindow > 1 {
+		capacity = min(capacity, contextWindow-1)
 	}
-	return min(cap, value.Budget.ModelTokens)
+	return min(int64(capacity), value.Budget.ModelTokens)
 }
 
 // cloudDSHTaskProfileToolDefinitions applies the Task's least-privilege tool

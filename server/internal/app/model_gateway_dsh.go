@@ -59,11 +59,13 @@ func parseDSHModelRequest(ctx context.Context, fence ModelTaskFence, modelID str
 	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || input.Provider != "morde" || input.Model != modelID || len(input.Messages) == 0 {
 		return invalid()
 	}
-	request := ModelRequest{MaxOutputTokens: 2048, Temperature: input.Temperature,
+	request := ModelRequest{MaxOutputTokens: DefaultUnverifiedModelOutputTokens, Temperature: input.Temperature,
 		CurrentTaskTurnMessageID: currentTaskTurnMessageID(input.Messages)}
 	var instructions strings.Builder
 	if input.MaxTokens != nil {
 		request.MaxOutputTokens = *input.MaxTokens
+	} else if fence.TaskID != "" {
+		request.MaxOutputTokens = MaxModelOutputTokens
 	}
 	for _, message := range input.Messages {
 		if message.Role != "system" && message.Role != "developer" && message.Role != "user" && message.Role != "assistant" && message.Role != "tool" {
@@ -151,6 +153,32 @@ func parseDSHModelRequest(ctx context.Context, fence ModelTaskFence, modelID str
 		request.Tools = append(request.Tools, ModelTool{Name: tool.Name, Description: tool.Description, Parameters: tool.Parameters})
 	}
 	return request, nil
+}
+
+// The runtime records a trusted continuation as a plugin-authored user message.
+// A new real user input starts a new continuation allowance.
+func dshTaskAlreadyContinued(raw json.RawMessage) bool {
+	var request dshModelRequest
+	if json.Unmarshal(raw, &request) != nil {
+		return true
+	}
+	for i := len(request.Messages) - 1; i >= 0; i-- {
+		msg := request.Messages[i]
+		if msg.Role != "user" {
+			continue
+		}
+		var source struct {
+			Kind   string
+			Plugin string
+		}
+		if json.Unmarshal(msg.Source, &source) != nil || source.Kind == "user" {
+			return false
+		}
+		if source.Kind == "plugin" && source.Plugin == "morde-budget-continuation" {
+			return true
+		}
+	}
+	return false
 }
 
 // currentTaskTurnMessageID returns only the final user message's unique, valid DSH identity.

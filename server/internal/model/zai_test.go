@@ -245,3 +245,17 @@ func TestZAIRejectsUnsafeHostsAndUnmatchedToolOutputs(t *testing.T) {
 		t.Fatalf("unmatched tool output accepted: %v", err)
 	}
 }
+
+func TestZAILengthDiscardsEntireFunctionBatchBeforeArgumentParsing(t *testing.T) {
+	payload := `{"model":"glm-fixture","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"safe1","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"cut2","type":"function","function":{"name":"lookup","arguments":"{\"unfinished\""}}]},"finish_reason":"length"}],"usage":{"prompt_tokens":75,"completion_tokens":8192}}`
+	got, err := parseZAIResponse([]byte(payload))
+	if err != nil || !got.TruncatedToolCall || !got.OutputLimitWithoutSideEffects || got.StopReason != "length" ||
+		len(got.ToolCalls) != 0 || got.Usage.OutputTokens != 8192 {
+		t.Fatalf("unsafe batch handling: %+v %v", got, err)
+	}
+	payload = strings.Replace(payload, `"role":"assistant",`, `"role":"assistant","content":"already visible",`, 1)
+	got, err = parseZAIResponse([]byte(payload))
+	if err != nil || !got.TruncatedToolCall || got.OutputLimitWithoutSideEffects || len(got.ToolCalls) != 0 {
+		t.Fatalf("visible partial was eligible for replay: %+v %v", got, err)
+	}
+}

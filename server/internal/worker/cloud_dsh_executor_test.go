@@ -5699,3 +5699,39 @@ func TestWriteCloudDSHFrameEncodedSizeLimit(t *testing.T) {
 		t.Fatal("oversized frame must not be written")
 	}
 }
+
+func TestCloudDSHWorkerContinuesClippedToolWithoutRepeatingEarlierAction(t *testing.T) {
+	executor, _, instances, checkpoints, models, value := cloudDSHFixture(t)
+	value.Budget.ModelTokens, value.Budget.ToolCalls = 65_000, 8
+	tools := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{cloudDSHReadTool()}, result: app.AgentToolResult{Status: app.AgentToolSucceeded, Output: "durably read fixture"}}
+	executor.options.Tools = tools
+	done := &cloudDSHTestCompleter{instances: instances}
+	executor.options.Completion = done
+	calls := 0
+	known := app.ModelUsage{Known: true, InputTokens: 128, OutputTokens: 8}
+	models.complete = func(_ context.Context, call app.ModelCall) (app.ModelResponse, error) {
+		calls++
+		if !call.AllowTaskOutputLimitContinuation {
+			t.Errorf("root task did not authorize safe output-limit handling")
+		}
+		switch calls {
+		case 1:
+			return app.ModelResponse{Usage: known, StopReason: "tool_calls", ToolCalls: []app.ModelToolCall{{CallID: "verified-read-1", Name: "file_read", Arguments: `{"path":"README.md","workspace_id":"fixture"}`}}}, nil
+		case 2:
+			return app.ModelResponse{Usage: known, StopReason: "length", ProviderReportedModel: "model-fixture", TruncatedToolCall: true, ContinueTaskOutputLimit: true}, nil
+		default:
+			if !bytes.Contains(call.RawRequest, []byte("Do not repeat completed actions")) ||
+				!bytes.Contains(call.RawRequest, []byte("verified-read-1")) {
+				t.Errorf("new call lost the durable continuation or earlier tool result")
+			}
+			return app.ModelResponse{Usage: known, StopReason: "stop", Text: "complete result from verified read"}, nil
+		}
+	}
+	if err := executor.ExecuteTask(context.Background(), value); err != nil {
+		t.Fatalf("runtime continuation failed: %v", err)
+	}
+	if calls != 3 || done.calls != 1 || done.completion.Result != "complete result from verified read" ||
+		len(tools.calls) != 1 || len(checkpoints.commands) < 3 {
+		t.Fatalf("unexpected replay or incomplete result: models=%d completion=%d tools=%d checkpoints=%d", calls, done.calls, len(tools.calls), len(checkpoints.commands))
+	}
+}

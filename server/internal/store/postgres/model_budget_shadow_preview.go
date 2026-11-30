@@ -416,3 +416,35 @@ func modelBudgetShadowAffordableOutputTokens(rate project.RateSnapshot, input, r
 	}
 	return low
 }
+
+// ReadModelAccountOutputCapacity is the same read-only accounting used by the
+// Task projection, for direct chat where there is no Task fence. The caller
+// must still successfully reserve with ReserveModelCall before dispatch.
+func (s *Store) ReadModelAccountOutputCapacity(ctx context.Context, ownerID string, input int64) (*int64, error) {
+	if !domain.ValidUserID(ownerID) || input < 0 {
+		return nil, domain.InvalidArgument("model_budget_preview", "account model budget preview request is invalid")
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("begin account model budget snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	limit, configured, err := readModelBudgetShadowAccountLimit(ctx, tx, ownerID)
+	if err != nil || !configured {
+		return nil, err
+	}
+	spent, reserved, unknown, err := readModelBudgetShadowAccountUsage(ctx, tx, ownerID)
+	if err != nil || unknown {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("finish account model budget snapshot: %w", err)
+	}
+	remaining := remainingModelBudgetTokens(limit, spent, reserved, input)
+	return &remaining, nil
+}
+
+// ReadTaskModelOutputCapacity reuses the fenced and read-only budget snapshot.
+func (s *Store) ReadTaskModelOutputCapacity(ctx context.Context, request app.ModelTaskBudgetShadowPreviewRequest) (app.ModelTaskBudgetShadowPreview, error) {
+	return s.PreviewTaskModelBudget(ctx, request)
+}

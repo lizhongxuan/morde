@@ -58,6 +58,8 @@ type taskModelResponseBody struct {
 	ToolCalls             []taskModelCall `json:"tool_calls"`
 	Usage                 ModelUsage      `json:"usage"`
 	StopReason            string          `json:"stop_reason"`
+	ContinueOutputLimit   bool            `json:"continue_output_limit,omitempty"`
+	ToolBatchTruncated    bool            `json:"tool_batch_truncated,omitempty"`
 	ProviderEndpoint      string          `json:"provider_endpoint,omitempty"`
 	ProviderReportedModel string          `json:"provider_reported_model,omitempty"`
 }
@@ -73,6 +75,16 @@ type taskModelResponseEnvelope struct {
 	AgentInstanceID string                    `json:"agent_instance_id"`
 	AgentGeneration int64                     `json:"agent_generation"`
 	Response        taskModelResponseBody     `json:"response"`
+}
+
+// ValidTaskModelOutputLimitContinuation checks the sealed, argument-free
+// control result used by the DSH runtime. It is never a completed model reply.
+func ValidTaskModelOutputLimitContinuation(r ModelResponse) bool {
+	return r.ContinueTaskOutputLimit && r.StopReason == "length" &&
+		r.Text == "" && r.Reasoning == "" && r.ReasoningSummary == "" && len(r.ToolCalls) == 0 &&
+		r.ProviderReportedModel != "" && ValidProviderReportedModel(r.ProviderReportedModel) &&
+		r.Usage.Known && r.Usage.InputTokens > 0 && r.Usage.InputTokens <= maxDSHModelResponseTokenCount &&
+		r.Usage.OutputTokens > 0 && r.Usage.OutputTokens <= maxDSHModelResponseTokenCount
 }
 
 // validTaskModelTruncatedTextResponse accepts only a known, nonempty pure-text
@@ -202,12 +214,12 @@ func SealTaskModelResponse(sealer *Sealer, reservation ModelCallReservation, res
 	if err != nil {
 		return TaskModelResponseRecord{}, err
 	}
-	if sealer == nil || (!ValidDSHModelResponse(response) && !validTaskModelTruncatedTextResponse(response)) {
+	if sealer == nil || (!ValidDSHModelResponse(response) && !validTaskModelTruncatedTextResponse(response) && !ValidTaskModelOutputLimitContinuation(response)) {
 		return TaskModelResponseRecord{}, domain.InvalidArgument("task_model_response", "task model response is invalid")
 	}
 	body := taskModelResponseBody{Reasoning: response.Reasoning, ReasoningSummary: response.ReasoningSummary,
 		Text: response.Text, Usage: response.Usage,
-		StopReason: response.StopReason, ProviderEndpoint: reservation.ProviderEndpoint,
+		StopReason: response.StopReason, ContinueOutputLimit: response.ContinueTaskOutputLimit, ToolBatchTruncated: response.ContinueTaskOutputLimit && response.TruncatedToolCall, ProviderEndpoint: reservation.ProviderEndpoint,
 		ProviderReportedModel: response.ProviderReportedModel}
 	if len(response.ToolCalls) != 0 {
 		body.ToolCalls = make([]taskModelCall, len(response.ToolCalls))
@@ -269,6 +281,7 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 	response := ModelResponse{Reasoning: envelope.Response.Reasoning, ReasoningSummary: envelope.Response.ReasoningSummary,
 		Text:  envelope.Response.Text,
 		Usage: envelope.Response.Usage, StopReason: envelope.Response.StopReason,
+		TruncatedToolCall: envelope.Response.ToolBatchTruncated, ContinueTaskOutputLimit: envelope.Response.ContinueOutputLimit,
 		ProviderReportedModel: envelope.Response.ProviderReportedModel}
 	if len(envelope.Response.ToolCalls) != 0 {
 		response.ToolCalls = make([]ModelToolCall, len(envelope.Response.ToolCalls))
@@ -276,7 +289,7 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 			response.ToolCalls[index] = ModelToolCall{CallID: call.CallID, Name: call.Name, Arguments: call.Arguments}
 		}
 	}
-	if !ValidDSHModelResponse(response) && !validTaskModelTruncatedTextResponse(response) {
+	if !ValidDSHModelResponse(response) && !validTaskModelTruncatedTextResponse(response) && !ValidTaskModelOutputLimitContinuation(response) {
 		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response is invalid")
 	}
 	if record.ProviderReportedModel != "" && record.ProviderReportedModel != response.ProviderReportedModel ||

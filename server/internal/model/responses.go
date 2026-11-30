@@ -511,12 +511,35 @@ func parseResponseWithReasoningSummary(result responseBodyJSON, captureReasoning
 	// alongside valid siblings. Neither may be replayed or treated as a
 	// pure-text continuation; keep only billing facts from this response.
 	if result.Status == "incomplete" && result.IncompleteDetails != nil && result.IncompleteDetails.Reason == "max_output_tokens" {
+		localOnly, hadReasoningItem := true, false
 		for _, item := range result.Output {
-			if item.Type == "function_call" {
-				response.StopReason = "length"
+			switch item.Type {
+			case "function_call":
 				response.TruncatedToolCall = true
-				return response, nil
+			case "reasoning":
+				hadReasoningItem = true
+			case "message":
+				for _, content := range item.Content {
+					if content.Type != "output_text" || content.Text != "" {
+						localOnly = false
+					}
+				}
+			default:
+				// A provider-hosted tool or unrecognized item cannot be replayed.
+				localOnly = false
 			}
+		}
+		if response.TruncatedToolCall {
+			response.StopReason = "length"
+			response.OutputLimitWithoutSideEffects = localOnly
+			return response, nil
+		}
+		// Empty terminal responses may continue only when the wire provides
+		// affirmative evidence that it did not stop in private reasoning.
+		if localOnly && !hadReasoningItem && result.Usage != nil &&
+			result.Usage.ReasoningDetails != nil && result.Usage.ReasoningDetails.ReasoningTokens != nil &&
+			*result.Usage.ReasoningDetails.ReasoningTokens == 0 {
+			response.OutputLimitWithoutSideEffects = true
 		}
 	}
 	for _, item := range result.Output {
@@ -720,6 +743,7 @@ func readStreamingResponse(body io.Reader, onTextDelta func(string) error, captu
 	var data []byte
 	var result app.ModelResponse
 	terminal := false
+	sawVisibleText := false
 	dispatch := func() error {
 		if len(data) == 0 {
 			eventName = ""
@@ -732,6 +756,7 @@ func readStreamingResponse(body io.Reader, onTextDelta func(string) error, captu
 		switch event.Type {
 		case "response.output_text.delta":
 			if event.Delta != "" {
+				sawVisibleText = true
 				if err := onTextDelta(event.Delta); err != nil {
 					return &streamCallbackError{err: err}
 				}
@@ -751,6 +776,9 @@ func readStreamingResponse(body io.Reader, onTextDelta func(string) error, captu
 			response, err := parseResponseWithReasoningSummary(responseBody, captureReasoningSummary)
 			if err != nil {
 				return errors.New("model provider returned an invalid terminal response")
+			}
+			if sawVisibleText {
+				response.OutputLimitWithoutSideEffects = false
 			}
 			result, terminal = response, true
 		case "response.failed", "error":
@@ -1477,8 +1505,11 @@ type responseContent struct {
 }
 
 type responseUsage struct {
-	InputTokens  *int64 `json:"input_tokens"`
-	OutputTokens *int64 `json:"output_tokens"`
+	InputTokens      *int64 `json:"input_tokens"`
+	OutputTokens     *int64 `json:"output_tokens"`
+	ReasoningDetails *struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 type incompleteDetails struct {

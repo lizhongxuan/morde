@@ -1347,3 +1347,31 @@ func TestResponsesOutputLimitDoesNotHideRefusalMarker(t *testing.T) {
 		t.Fatalf("lost safety or billing evidence: %#v, %v", response, err)
 	}
 }
+
+func TestResponsesLengthContinuationRequiresProvenEmptyOrLocalTools(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, details string
+		clipped, allowed      bool
+	}{
+		{"known empty without reasoning", `[]`, `,"output_tokens_details":{"reasoning_tokens":0}`, false, true},
+		{"all budget spent in reasoning", `[]`, `,"output_tokens_details":{"reasoning_tokens":8192}`, false, false},
+		{"unknown reasoning", `[]`, "", false, false},
+		{"reported reasoning item", `[{"type":"reasoning"}]`, `,"output_tokens_details":{"reasoning_tokens":0}`, false, false},
+		{"local cutoff arguments are never decoded", `[{"type":"function_call","name":"read","arguments":"{\"path\""}]`, "", true, true},
+		{"provider tool present", `[{"type":"web_search_call"},{"type":"function_call","name":"read","arguments":"{\"path\""}]`, "", true, false},
+		{"visible text present", `[{"type":"message","content":[{"type":"output_text","text":"visible"}]},{"type":"function_call","name":"read","arguments":"{\"path\""}]`, "", true, false},
+		{"refusal present", `[{"type":"message","content":[{"type":"refusal"}]},{"type":"function_call","name":"read","arguments":"{\"path\""}]`, "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r responseBodyJSON
+			if err := json.Unmarshal([]byte(`{"status":"incomplete","model":"fixture","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":8192`+tc.details+`},"output":`+tc.output+`}`), &r); err != nil {
+				t.Fatal(err)
+			}
+			got, err := parseResponse(r)
+			if err != nil || got.StopReason != "length" || got.TruncatedToolCall != tc.clipped ||
+				got.OutputLimitWithoutSideEffects != tc.allowed || len(got.ToolCalls) != 0 {
+				t.Fatalf("unexpected continuation evidence: %+v %v", got, err)
+			}
+		})
+	}
+}

@@ -496,7 +496,18 @@ function latestMordeTaskTextTruncation(events, agent) {
   const assistant = events.findLast(event => event.type === 'assistant/message')
   const message = assistant?.data?.message
   const stream = assistant?.data?.stream
-  if (!Array.isArray(stream) || !Array.isArray(message?.content) || message.content.length === 0 ||
+  if (!Array.isArray(stream) || !Array.isArray(message?.content)) return ''
+  const replay = message.source?.replayState?.response
+  const limitMarker = isObject(replay) && ['morde_task_tool_truncated', 'morde_task_empty_output_limit']
+    .find(key => replay[key] === true && exactKeys(replay, [key, 'morde_task_call_id']))
+  if (message.content.length === 0 && limitMarker &&
+      typeof replay.morde_task_call_id === 'string' && ID.test(replay.morde_task_call_id)) {
+    try {
+      return lastAssistantStreamChunk(stream, 'finish')?.reason?.kind === 'max-tokens'
+        ? { callID: replay.morde_task_call_id, limit: limitMarker } : ''
+    } catch { return '' }
+  }
+  if (message.content.length === 0 ||
       message.content.some(block => block?.type !== 'text' || typeof block.text !== 'string' || block.text.trim() === '')) return ''
   let finish
   try {
@@ -507,7 +518,8 @@ function latestMordeTaskTextTruncation(events, agent) {
   if (finish?.reason?.kind !== 'max-tokens') return ''
   const header = agent.session.requestHeader()
   if (header === undefined || Array.isArray(header.tools) && header.tools.length > 0) return ''
-  return mordeTaskTextTruncationCallID(message.source?.replayState)
+  const callID = mordeTaskTextTruncationCallID(message.source?.replayState)
+  return callID ? { callID } : ''
 }
 
 function hasPendingMessageExcept(agent, messageID) {
@@ -1346,7 +1358,7 @@ export function validStart(frame) {
   if (frame.model_recovery !== undefined && (coordinator || taskValidationReview || !validModelRecoveryStart(frame))) return false
   if (frame.step_retry !== undefined && !validStepRetryStart(frame, frame.step_retry)) return false
   if (coordinator && frame.resume === true && frame.prompt !== undefined) return false
-  return frame.max_tokens === undefined || (Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0 && frame.max_tokens <= 1_000_000 &&
+  return frame.max_tokens === undefined || (Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0 && frame.max_tokens <= 2_000_000 &&
     (frame.context_window_tokens === undefined || frame.max_tokens < frame.context_window_tokens))
 }
 
@@ -2016,8 +2028,12 @@ export async function runAgent(ipc, frame) {
   const ctx = new Context()
   const nativeToolExecutor = { name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: nativeToolExecutorApply }
   // shortcut: when max_tokens is omitted the provider default is opaque to this worker; pass a cap to reserve it.
+  // A Task's unsigned start ceiling is not an already-reserved output.
+  // Preserve useful input room in Hermes; the Gateway fits the real request.
+  const runtimeOutputHeadroom = (window, output) => !coordinator && frame.model_budget_admission !== true
+    ? Math.min(output, Math.max(1, Math.floor(window / 8))) : output
   const compactionBudget = Number.isSafeInteger(frame.context_window_tokens)
-    ? hermesCompactionBudget(frame.context_window_tokens, frame.max_tokens ?? 0)
+    ? hermesCompactionBudget(frame.context_window_tokens, runtimeOutputHeadroom(frame.context_window_tokens, frame.max_tokens ?? 0))
     : undefined
   const taskCompactionBudget = frame.model_budget_admission === true && compactionBudget
     ? taskBudgetHermesCompactionBudget(frame.context_window_tokens, frame.max_tokens ?? 0)
@@ -2080,7 +2096,7 @@ export async function runAgent(ipc, frame) {
         : undefined
       return selectHermesCompactionRange(session, measurement, {
         contextWindow: selectedContextWindow,
-        outputTokens: selectionBudget?.rangeOutputTokens ?? selectedOutputTokens,
+        outputTokens: selectionBudget?.rangeOutputTokens ?? runtimeOutputHeadroom(selectedContextWindow, selectedOutputTokens),
         tailTokens: selectionBudget?.tailTokens,
         pinTask: !coordinator,
       })
@@ -2098,7 +2114,7 @@ export async function runAgent(ipc, frame) {
       const taskBudgeted = frame.model_budget_admission === true && !coordinator
       const pressureBudget = taskBudgeted
         ? taskBudgetHermesCompactionBudget(contextWindow, outputTokens)
-        : hermesCompactionBudget(contextWindow, outputTokens)
+        : hermesCompactionBudget(contextWindow, runtimeOutputHeadroom(contextWindow, outputTokens))
       const { thresholdTokens } = pressureBudget
       let measurement = ctx.tokenMeter.measure(agent.session, header)
       if (!force && measurement.totalTokens < thresholdTokens) return null
@@ -2329,20 +2345,22 @@ export async function runAgent(ipc, frame) {
         agentCtx.on('agent/turn-stopping', async ({ agent: subject, signal }) => {
           if (subject !== agent || signal.aborted || sessionDurable.superseded || sessionDurable.terminalFailureReason ||
               agent.inbox.hasPending) return
-          const sourceCallID = latestMordeTaskTextTruncation(observedSessionEvents, agent)
-          if (sourceCallID === '') return
+          const truncated = latestMordeTaskTextTruncation(observedSessionEvents, agent)
+          if (!truncated) return
           const continuationCount = mordeBudgetContinuationCount(observedSessionEvents)
-          if (continuationCount >= (signedBudget ? MAX_MORDE_BUDGET_TEXT_CONTINUATIONS : 1)) {
+          if (continuationCount >= (signedBudget && !truncated.limit ? MAX_MORDE_BUDGET_TEXT_CONTINUATIONS : 1)) {
             state.failed = true
             state.modelFailureCode = 'MODEL_OUTPUT_LIMIT'
             return
           }
           const message = createUserMessage({
-            content: [{ type: 'text', text: signedBudget
-              ? 'The preceding assistant message is a partial answer stopped by its output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.'
+            content: [{ type: 'text', text: truncated.limit === 'morde_task_tool_truncated'
+              ? 'The previous tool call was cut off by the model output limit and did not execute. Continue using the recorded results of completed actions. Do not repeat completed actions. Split any remaining work into smaller tool calls instead of regenerating the whole operation.'
+              : truncated.limit ? 'The previous generation reached the model output limit without an answer. Use the existing verified results, do not repeat completed actions, and continue with one concise answer or smaller remaining steps.'
+              : signedBudget ? 'The preceding assistant message is a partial answer stopped by its output-token limit. Continue from where it ended without repeating existing text. Complete the remaining requested sections and requirements. If nothing remains, say so briefly.'
               : 'The preceding assistant message stopped at its output-token limit. Use it as context, but give one complete standalone answer, not only the remainder. Retain the earlier valid findings and requested sections and be concise enough to finish within the available output.' }],
             source: { kind: 'plugin', plugin: MORDE_BUDGET_CONTINUATION_PLUGIN,
-              call_id: sourceCallID, ordinal: continuationCount + 1 },
+              call_id: truncated.callID, ordinal: continuationCount + 1 },
           })
           agent.followup(message)
           if (!await ctx.sessions.flush(agent.session)) throw new Error('model text continuation inbox checkpoint failed')

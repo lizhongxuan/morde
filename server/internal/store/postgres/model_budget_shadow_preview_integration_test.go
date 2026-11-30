@@ -56,6 +56,15 @@ VALUES
 		preview.ProjectOutputLimit == nil || *preview.ProjectOutputLimit != 370 || len(preview.UnknownReasons) != 0 || preview.CapturedAt.IsZero() {
 		t.Fatalf("shadow preview = %#v; want account=700 Task=49710 project=370 with no unknown reasons", preview)
 	}
+	live, err := store.ReadTaskModelOutputCapacity(ctx, request)
+	if err != nil || live.TaskOutputLimit == nil || *live.TaskOutputLimit != 49_710 ||
+		live.ProjectOutputLimit == nil || *live.ProjectOutputLimit != 370 {
+		t.Fatalf("live fenced sizing did not share hard-budget dimensions: %+v %v", live, err)
+	}
+	chatLimit, err := store.ReadModelAccountOutputCapacity(ctx, fixture.ownerID, request.InputTokenReservation)
+	if err != nil || chatLimit == nil || *chatLimit != 700 {
+		t.Fatalf("direct chat preview did not count settled and reserved input: %v %v", chatLimit, err)
+	}
 	after := modelBudgetShadowStateSnapshot(t, store, fixture.ownerID, fence.TaskID, projectID)
 	if !bytes.Equal(before, after) {
 		t.Fatalf("shadow preview changed Task or ledger state\nbefore: %s\nafter:  %s", before, after)

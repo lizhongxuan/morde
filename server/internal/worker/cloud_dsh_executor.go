@@ -197,6 +197,9 @@ func cloudDSHModelErrorCategory(err error) string {
 		if domainErr.Details["reason"] == "task_model_budget_exhausted" {
 			return "task_budget_exhausted"
 		}
+		if domainErr.Code == domain.CodeQuotaExceeded && domainErr.Details["reason"] == "context_window_below_stage_minimum" {
+			return "context_length_exceeded"
+		}
 		if stage, ok := domainErr.Details["stage"].(string); ok {
 			switch stage {
 			case "client_validation":
@@ -297,6 +300,11 @@ func cloudDSHModelResultErrorForCall(err error, call app.ModelCall, checkpoints 
 				failure.reasonCode = fact
 			}
 		}
+	}
+	if errors.As(err, &modelErr) && modelErr.Code == domain.CodeQuotaExceeded &&
+		modelErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
+		failure.stage = "model_call_reservation"
+		failure.reasonCode = app.TaskModelBudgetStageMinimumReason
 	}
 	if failure.category == "task_budget_exhausted" {
 		// The PostgreSQL reservation guard rejected this call before the
@@ -1944,7 +1952,7 @@ func validCloudDSHJSONObject(raw []byte) bool {
 }
 
 func cloudDSHModelResponseFailureDiagnostic(response app.ModelResponse, definitions []app.AgentToolDefinition) app.AgentModelFailureDiagnostic {
-	if !app.ValidDSHModelResponse(response) && !app.ValidTaskModelTextTruncation(response) {
+	if !app.ValidDSHModelResponse(response) && !app.ValidTaskModelTextTruncation(response) && !app.ValidTaskModelOutputLimitContinuation(response) {
 		reasonCode := "response_shape_invalid"
 		toolName := ""
 		toolCallID := ""
@@ -2045,11 +2053,12 @@ func writeCloudDSHModel(ctx context.Context, target io.WriteCloser, id string, i
 		return context.Cause(ctx)
 	}
 	knownTextTruncation := app.ValidTaskModelTextTruncation(response)
+	knownOutputLimit := app.ValidTaskModelOutputLimitContinuation(response)
 	if response.Usage.InputTokens < 0 || response.Usage.OutputTokens < 0 ||
 		response.Usage.InputTokens > 1<<53-1 || response.Usage.OutputTokens > 1<<53-1 ||
-		(len(response.ToolCalls) == 0 && response.StopReason != "stop" && !knownTextTruncation) ||
+		(len(response.ToolCalls) == 0 && response.StopReason != "stop" && !knownTextTruncation && !knownOutputLimit) ||
 		(len(response.ToolCalls) > 0 && response.StopReason != "tool_calls") ||
-		knownTextTruncation && (len(response.ToolCalls) != 0 || response.Reasoning != "" || !cloudDSHID.MatchString(id)) {
+		(knownTextTruncation || knownOutputLimit) && (len(response.ToolCalls) != 0 || response.Reasoning != "" || !cloudDSHID.MatchString(id)) {
 		return errors.New("dsh model usage is invalid")
 	}
 	chunks := make([]any, 0, 7+len(response.ToolCalls))
@@ -2075,7 +2084,7 @@ func writeCloudDSHModel(ctx context.Context, target io.WriteCloser, id string, i
 			"id": call.CallID, "name": call.Name, "argumentsDelta": call.Arguments})
 	}
 	finishReason := "stop"
-	if knownTextTruncation {
+	if knownTextTruncation || knownOutputLimit {
 		finishReason = "max-tokens"
 	} else if len(response.ToolCalls) > 0 {
 		finishReason = "tool-calls"
@@ -2085,6 +2094,13 @@ func writeCloudDSHModel(ctx context.Context, target io.WriteCloser, id string, i
 		finishChunk["replayState"] = map[string]any{"response": map[string]any{
 			"morde_task_text_truncated": true, "morde_task_call_id": id,
 		}}
+	}
+	if knownOutputLimit {
+		kind := "morde_task_empty_output_limit"
+		if response.TruncatedToolCall {
+			kind = "morde_task_tool_truncated"
+		}
+		finishChunk["replayState"] = map[string]any{"response": map[string]any{kind: true, "morde_task_call_id": id}}
 	}
 	if len(response.ToolCalls) > 0 {
 		messageID := response.ToolCalls[0].CurrentTaskTurnMessageID
