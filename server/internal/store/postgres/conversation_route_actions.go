@@ -1081,11 +1081,19 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 					return err
 				}
 			}
+			var followupOfTaskID string
+			if decision.ExplicitNew && current.PreviousRoutingState == "routed" {
+				followupOfTaskID, err = terminalConversationFollowupParent(ctx, tx, claim, current.PreviousTaskID)
+				if err != nil {
+					return err
+				}
+			}
 			return createConversationRouteTask(ctx, tx, claim, routedContent, modelID, decision.DependencyTaskIDs,
-				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, decision.AcceptancePlan, nil)
+				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, decision.AcceptancePlan, nil,
+				followupOfTaskID)
 		case app.ConversationRouteTool:
 			return createConversationRouteTask(ctx, tx, claim, current.Context.Content, modelID, nil,
-				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision)
+				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision, "")
 		case app.ConversationRouteReply:
 			if current.Context.ResultReview != nil {
 				return publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
@@ -2124,7 +2132,8 @@ WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='use
 func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, routedContent string, modelID string,
 	dependencyTaskIDs []string, fileDeliveryIntent task.FileDeliveryIntent,
 	candidates []app.ConversationRouteCandidate, storedSummary *app.StoredConversationSummary,
-	agentToolProfile task.AgentToolProfile, taskTitle, acceptanceProposal string, internalTool *app.ConversationRouteDecision) error {
+	agentToolProfile task.AgentToolProfile, taskTitle, acceptanceProposal string, internalTool *app.ConversationRouteDecision,
+	followupOfTaskID string) error {
 	if err := validateInitialRouteAttachments(ctx, tx, claim); err != nil {
 		return err
 	}
@@ -2347,8 +2356,46 @@ FROM conversation_message_routes WHERE message_id=$1 AND owner_id=$2 AND actor_i
 	if internalTool != nil {
 		return finishConversationRoute(ctx, tx, claim, "routed", "", "", true)
 	}
-	return finishConversationRoute(ctx, tx, claim, "routed", "", taskID,
-		len(claim.Input.ClientAttachmentIDs) == 0 && !reclassifyingDirectReply)
+	if err := finishConversationRoute(ctx, tx, claim, "routed", "", taskID,
+		len(claim.Input.ClientAttachmentIDs) == 0 && !reclassifyingDirectReply); err != nil {
+		return err
+	}
+	if followupOfTaskID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO task_followup_links
+(source_message_id,owner_id,initiator_id,conversation_id,previous_task_id,followup_task_id)
+VALUES ($1,$2,$3,$4,$5,$6)`, claim.Message.ID, claim.Message.OwnerID, claim.Message.ActorID,
+			claim.Message.ConversationID, followupOfTaskID, taskID); err != nil {
+			return fmt.Errorf("persist terminal Task follow-up association: %w", err)
+		}
+	}
+	return nil
+}
+
+// terminalConversationFollowupParent locks the causal predecessor and only
+// links a new Task when that predecessor was already terminal at route commit.
+// Unknown operations and results remain attached to their original Task.
+func terminalConversationFollowupParent(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	previousTaskID string) (string, error) {
+	if previousTaskID == "" {
+		return "", nil
+	}
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM tasks
+WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4
+ AND project_id IS NOT DISTINCT FROM NULLIF($5,'') FOR UPDATE`, previousTaskID, claim.Message.OwnerID,
+		claim.Message.ActorID, claim.Message.ConversationID, claim.Input.ProjectID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lock predecessor Task for follow-up: %w", err)
+	}
+	switch task.Status(status) {
+	case task.StatusCompleted, task.StatusFailed, task.StatusCancelled:
+		return previousTaskID, nil
+	default:
+		return "", nil
+	}
 }
 
 func validateConversationRouteWorkspaceInputSnapshot(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) (string, *int64, error) {
