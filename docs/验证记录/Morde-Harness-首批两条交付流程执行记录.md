@@ -249,3 +249,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 使用 `make pc` 启动的本地 `morde-pc` 原生客户端，在现有会话中发送“请只回复：测试通过”，观察到客户端收到“测试通过。”，证明本轮实际客户端消息/回复往返可用。一个使用键盘模拟输入的尝试只发出了“PC ”并触发了澄清；随后通过客户端粘贴完整请求完成对话。该误发内容属于本地测试会话记录。
 - 随后从同一实际客户端发起对 `https://example.org/` 的只读读取请求。原生窗口显示回复说明示例页面正文不含标题、`Example Domain` 仅见于元数据，附有页面正文摘录和 `https://example.org/` 来源链接，并说明本次未做写操作。
 - 这两项仅是客户端基础对话和只读网页读取 smoke；未观察或核实对应的服务端 Task、工具调用 ID、候选修订、验证回执，也没有从原会话打开 Workspace 差异或产物。它们不抵扣 S06 的候选交付验收，S06 仍进行中。
+
+## S06h · Workspace 发布中断后的同键恢复
+
+- 新增 PostgreSQL 集成回归 `TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart`。它预留候选回执，在内容块已写入持久块存储后取消提交上下文，确认 Workspace 仍在基线修订、回执仍为 pending；随后关闭并重建 PostgreSQL 连接池与发布服务，用原操作键完成发布。重放成功回执时不再读取候选块，Workspace 修订保持只前进一步，Task checkpoint 与成功回执一致。
+- 定向验证：`cd server && CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> go test ./internal/store/postgres -run '^TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart$' -count=1` 通过（2.598s）；`gofmt` 已执行。
+- 该测试模拟了应用连接中断和服务重建，没有杀死独立进程或重启 PostgreSQL 服务。基线并发变化后的重新读取仍未接通；PC 上的候选差异/产物打开也仍待实际验收，S06 不签收。

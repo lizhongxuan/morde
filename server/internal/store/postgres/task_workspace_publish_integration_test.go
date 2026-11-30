@@ -711,6 +711,86 @@ func TestTaskWorkspacePublishCandidateTransactionRollsBackInjectedChangeFailure(
 	}
 }
 
+func TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart(t *testing.T) {
+	store, pool := newTemporaryStore(t)
+	ctx := context.Background()
+	_, workspaceValue, _, claimed, command := newTaskWorkspacePublishTask(t, ctx, store, "pending-publish-recovery")
+	service, blocks := taskWorkspacePublishTestService(t, store)
+
+	content := []byte("candidate block persisted before the interrupted publish")
+	file := syncTestFile("reports/recovered.txt", content)
+	files, directories, manifestSHA := taskWorkspacePublishSnapshot(t, []workspace.File{file}, nil)
+	reserved, err := service.ReserveTaskWorkspacePublish(ctx, command)
+	if err != nil || reserved.State != app.TaskWorkspacePublishPending {
+		t.Fatalf("reserve candidate before interrupted publish = %#v, %v", reserved, err)
+	}
+
+	// Simulate an interrupted attempt after the immutable block reached durable storage,
+	// but before its reservation was finalized and the Workspace transaction ran.
+	interruptedCtx, cancel := context.WithCancel(ctx)
+	_, interruptedErr := service.CommitTaskWorkspacePublish(interruptedCtx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			cancel()
+			return append([]byte(nil), content...), nil
+		})
+	cancel()
+	if interruptedErr == nil {
+		t.Fatal("interrupted publish unexpectedly completed")
+	}
+	pending, err := service.GetTaskWorkspacePublishReceipt(ctx, command)
+	if err != nil || pending.State != app.TaskWorkspacePublishPending {
+		t.Fatalf("receipt after interrupted publish = %#v, %v; want pending", pending, err)
+	}
+	workspaceAfterInterruption, err := store.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterInterruption.Revision != command.BaseRevision {
+		t.Fatalf("Workspace after interrupted publish = %#v, %v", workspaceAfterInterruption, err)
+	}
+
+	// Reopen PostgreSQL and construct a fresh service, leaving only the durable
+	// receipt, block store, and original operation key available for recovery.
+	reopenConfig := pool.Config().Copy()
+	pool.Close()
+	reopenedPool, err := pgxpool.NewWithConfig(ctx, reopenConfig)
+	if err != nil {
+		t.Fatalf("reopen PostgreSQL after interrupted publish: %v", err)
+	}
+	t.Cleanup(func() { reopenedPool.Close() })
+	reopenedStore := New(reopenedPool)
+	reopenedService, err := app.NewWorkspaceSyncService(reopenedStore, blocks, workspace.MaxSyncManifestBytes, syncTestOwnerQuotaBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := reopenedService.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			t.Fatal("recovery reread a block that was already durably stored")
+			return nil, nil
+		})
+	if err != nil || recovered.State != app.TaskWorkspacePublishSucceeded || recovered.PublishedRevision != command.BaseRevision+1 ||
+		recovered.ManifestSHA256 != manifestSHA {
+		t.Fatalf("recovered publish = %#v, %v", recovered, err)
+	}
+	workspaceAfterRecovery, err := reopenedStore.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterRecovery.Revision != recovered.PublishedRevision {
+		t.Fatalf("Workspace after recovered publish = %#v, %v", workspaceAfterRecovery, err)
+	}
+	details, err := reopenedStore.GetTask(ctx, claimed.ID, claimed.OwnerID)
+	if err != nil || details.Task.WorkspaceCheckpointRevision == nil || *details.Task.WorkspaceCheckpointRevision != recovered.PublishedRevision {
+		t.Fatalf("Task checkpoint after recovered publish = %#v, %v", details.Task.WorkspaceCheckpointRevision, err)
+	}
+	replayed, err := reopenedService.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			t.Fatal("committed operation replay reread its input block")
+			return nil, nil
+		})
+	if err != nil || !reflect.DeepEqual(replayed, recovered) {
+		t.Fatalf("same-key replay after recovery = %#v, %v; recovered=%#v", replayed, err, recovered)
+	}
+	workspaceAfterReplay, err := reopenedStore.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterReplay.Revision != recovered.PublishedRevision {
+		t.Fatalf("Workspace after recovered replay = %#v, %v", workspaceAfterReplay, err)
+	}
+}
+
 func TestTaskWorkspacePublishedArtifactPersistsAcrossPostgresConnectionRestartForOwner(t *testing.T) {
 	store, pool := newTemporaryStore(t)
 	ctx := context.Background()
