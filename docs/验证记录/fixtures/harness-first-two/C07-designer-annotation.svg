@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 490" role="img" aria-labelledby="title desc">
+<title id="title">项目 Todo 与工作项：筛选无结果需求标注</title><desc id="desc">筛选需求有零项：状态保留，工作项面板增加清除筛选入口，保留标题搜索和按标题排序。</desc>
+<rect width="1040" height="490" fill="#f6f7fb"/><rect x="28" y="25" width="984" height="436" rx="16" fill="#fff" stroke="#d5dce8" />
+<g font-family="sans-serif" fill="#192c4c">
+<text x="62" y="72" font-size="14">产品标注 · 仅示意，不是程序截图</text><path d="M62 91h905" stroke="#d5dce8"/><text x="62" y="134" font-size="25" font-weight="bold">项目 Todo 与工作项</text>
+<rect x="62" y="156" width="330" height="41" rx="8" fill="#f6f7fb" stroke="#aebbd0"/><text x="76" y="182" font-size="17">搜索标题: 验收</text>
+<rect x="411" y="156" width="165" height="41" rx="8" fill="#fff" stroke="#aebbd0"/><text x="426" y="182" font-size="17">排序: 按标题</text>
+<text x="64" y="227" font-size="16">全部</text><text x="122" y="227" font-size="16">缺陷</text><rect x="166" y="205" width="70" height="32" rx="8" fill="#254cb9"/><text x="185" y="227" font-size="16" fill="white">需求</text><text x="251" y="227" font-size="16">待认领</text>
+<rect x="62" y="251" width="518" height="166" rx="10" fill="#f6f7fb" stroke="#d5dce8"/><text x="220" y="303" font-size="20">这次没有筛到工作项</text><text x="153" y="332" font-size="15">保留当前条件，可清除分类筛选后再看。</text><rect x="245" y="353" width="145" height="39" rx="8" fill="#254cb9"/><text x="273" y="378" fill="#fff" font-size="16">清除筛选</text>
+<path d="M577 176h55M236 221h397M390 374h243" fill="none" stroke="#be530d" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="651" y="181" font-size="16" fill="#944010">① 标题词、排序独立，不受分类重置影响</text>
+<text x="651" y="226" font-size="16" fill="#944010">② 无结果时仍能看到所选分类</text>
+<text x="651" y="374" font-size="16" fill="#944010">③ 从结果面板清分类，不清搜索词</text>
+<text x="651" y="407" font-size="16" fill="#944010">④ 真空、读取中、读取失败要能区分</text>
+</g></svg>

@@ -102,6 +102,7 @@ type taskConversationContextManifest struct {
 	ConversationID       string                           `json:"conversation_id"`
 	Scope                string                           `json:"scope"`
 	ThroughSequence      int64                            `json:"through_sequence"`
+	OriginMessageID      string                           `json:"origin_message_id,omitempty"`
 	MessageCount         int                              `json:"message_count"`
 	MessageIDs           []string                         `json:"message_ids"`
 	DigestSHA256         string                           `json:"digest_sha256"`
@@ -290,6 +291,9 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 	if !firstTaskMessageSequence.Valid || firstTaskMessageSequence.Int64 <= manifest.ThroughSequence {
 		return nil, taskContextSnapshotError("Task conversation context boundary is invalid")
 	}
+	if err := verifyTaskConversationOriginMessage(ctx, tx, value, manifest, firstTaskMessageSequence.Int64); err != nil {
+		return nil, err
+	}
 	messages, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, manifest.ThroughSequence, manifest.MessageIDs, false)
 	if err != nil {
 		return nil, err
@@ -305,6 +309,7 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 	contextValue := buildTaskConversationContext(value.OwnerID, value.ProjectID, value.InitiatorID, value.ConversationID,
 		manifest.ThroughSequence, messages, summary)
 	contextValue.AgentToolProfile = manifest.AgentToolProfile
+	contextValue.OriginMessageID = manifest.OriginMessageID
 	if manifest.MessageCount != len(contextValue.Messages) || !bytes.Equal(expectedDigest, contextValue.Digest) {
 		return nil, taskContextSnapshotError("Task conversation history no longer matches its fixed boundary")
 	}
@@ -338,6 +343,36 @@ WHERE m.id=$1 AND m.owner_id=$2 AND m.actor_id=$3 AND m.conversation_id=$4 AND m
 		contextValue.CurrentMessageSource = source
 	}
 	return &contextValue, nil
+}
+
+// An initial routed task and its source receipt commit together. Existing tasks
+// without this optional reference retain their historical context contract.
+func verifyTaskConversationOriginMessage(ctx context.Context, tx pgx.Tx, value task.Task,
+	manifest taskConversationContextManifest, firstMessageSequence int64) error {
+	if manifest.OriginMessageID == "" {
+		return nil
+	}
+	if !domain.ValidMessageID(manifest.OriginMessageID) ||
+		firstMessageSequence-1 != manifest.ThroughSequence ||
+		(manifest.CurrentMessageSource != nil && manifest.CurrentMessageSource.MessageID != manifest.OriginMessageID) {
+		return taskContextSnapshotError("Task conversation origin metadata is invalid")
+	}
+	var matches bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM conversation_messages m
+ JOIN conversation_message_routes route ON route.message_id=m.id AND route.owner_id=m.owner_id
+    AND route.actor_id=m.actor_id AND route.conversation_id=m.conversation_id
+ WHERE m.id=$1 AND m.owner_id=$2 AND m.actor_id=$3 AND m.conversation_id=$4
+   AND m.task_id=$5 AND m.sequence=$6 AND m.role='user'
+   AND route.duplicate_of_message_id IS NULL
+)`, manifest.OriginMessageID, value.OwnerID, value.InitiatorID, value.ConversationID,
+		value.ID, firstMessageSequence).Scan(&matches); err != nil {
+		return fmt.Errorf("verify initial routed Task message: %w", err)
+	}
+	if !matches {
+		return taskContextSnapshotError("Task conversation origin no longer matches its source receipt")
+	}
+	return nil
 }
 
 func readTaskConversationSummary(ctx context.Context, tx pgx.Tx, value task.Task, manifest taskConversationContextManifest,

@@ -230,12 +230,14 @@ type DependencyResult struct {
 // stored with the Task's initial event, while Messages are rebuilt and checked
 // by the Store on each claim. Resumed agent sessions use their own checkpoint.
 type ConversationContext struct {
-	OwnerID              string
-	ProjectID            string
-	InitiatorID          string
-	ConversationID       string
-	Scope                string
-	ThroughSequence      int64
+	OwnerID         string
+	ProjectID       string
+	InitiatorID     string
+	ConversationID  string
+	Scope           string
+	ThroughSequence int64
+	// OriginMessageID pins the initial routed request, not a later steer or revision.
+	OriginMessageID      string `json:"-"`
 	Digest               []byte
 	AgentToolProfile     AgentToolProfile `json:"-"`
 	Summary              *ConversationContextSummary

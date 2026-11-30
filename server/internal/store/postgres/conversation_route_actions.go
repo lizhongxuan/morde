@@ -2267,6 +2267,9 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		ConversationID: value.ConversationID, Scope: contextValue.Scope, ThroughSequence: through,
 		MessageCount: len(ids), MessageIDs: ids, DigestSHA256: hex.EncodeToString(contextValue.Digest),
 		AgentToolProfile: agentToolProfile, Summary: contextValue.Summary}
+	if internalTool == nil {
+		manifest.OriginMessageID = claim.Message.ID
+	}
 	if internalTool == nil && claim.Message.Content != "" && routedContent == claim.Message.Content && objective != routedContent {
 		manifest.CurrentMessageSource, err = app.BuildConversationMessageSourceManifest(claim.Message.ID, claim.Message.Sequence, claim.Message.Content)
 		if err != nil {

@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。全部实施项为**未开始**。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；当前启动 S00 与 S01 的初始来源子项，完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -21,15 +21,17 @@
 | 候选及验收（S06、A02、B02） | 受权工作区提供候选引用和变更前后摘要。每条检查返回 `requirement_id, candidate_ref, check_id, runner_or_surface, observed_result, evidence_ref`。工程复核另存基线、测试定义及实际候选身份。候选更换后明示失效范围 |
 | 结果与客户端（P01、P02） | 拟增内部 `PublishTaskOutcome` 在原有发布事务内仲裁来源与终稿位置。扩展 `GET /api/tasks/{id}` 的版本化 outcome、当前候选、待决动作和正式消息引用。个人及项目原消息列表、Step 详情、产物内容和前台回执继续使用既有 API。对仍有阅读权的受众返回允许的引用，拒绝旧权限访问。[OpenAPI](../../server/openapi/portal.yaml) |
 
+[首批执行与验证记录](../验证记录/Morde-Harness-首批两条交付流程执行记录.md)
+
 ## 2. 共用实现
 
-- [ ] **S00（未开始）冻结两条基线及独立判据。**
+- [ ] **S00（进行中：已定样本，正式端到端配置及验收留出待冻结）冻结两条基线及独立判据。**
 
   - **改动。** 建立本批验收夹具与样本清单，为每例登记输入原文、改要求的时点、账户和动作权限、模型/预算、初始版本、允许目的地、必要检查和故障注入点。C07 准备业务描述与设计标注两种输入，并登记实际可操作页面。G13 固定获准的真实 Issue URL、修前完整 SHA、锁文件、普通功能红例及独立留出，预先验证旧版本确能运行。修后 PR、标准答案和留出内容不进入 Agent 输入。
   - **可复用。** 既有发布测评的记录格式，按适用范围复用 `ValidateRun`、`ComparisonKey`。
   - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
 
-- [ ] **S01（未开始，依赖 S00）将一次交办持久绑定到原会话。**
+- [ ] **S01（进行中：初始来源子项，依赖 S00 的正式基线）将一次交办持久绑定到原会话。**
 
   - **改动。** 改 `ApplyConversationRoute`、`createConversationRouteTask`，在同一事务关联来源消息、目标 Task、初始修订、允许读写的资源、成品与验收要求。拟增绑定记录按 `(task_id, task_revision)` 唯一，解析/外部读取在事务外，回写前 CAS。
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。

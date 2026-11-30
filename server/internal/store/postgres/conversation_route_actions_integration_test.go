@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -1925,5 +1928,55 @@ FROM conversation_message_routes r JOIN conversation_messages m ON m.id=r.messag
 		Scan(&duplicateOf, &state, &deliveryStatus); err != nil || duplicateOf != nil || state != "pending" || deliveryStatus != "pending" {
 		t.Fatalf("oversized supplement was not released for its own route: duplicate_of=%v state=%s delivery=%s err=%v",
 			duplicateOf, state, deliveryStatus, err)
+	}
+}
+
+func TestConversationRouteBindsInitialRequestAndReplayToOneTask(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const clientID = "harness-task-origin-replay"
+	const content = "Prepare a reviewable change for the empty state."
+	claim := f.receive(t, clientID, content, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew, ExplicitNew: true}); err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(clientID))
+	replayed, _, err := f.store.AcceptConversationMessage(ctx, app.ConversationMessageReceipt{
+		Message: conversation.Message{ID: mustID(t, domain.NewMessageID), OwnerID: f.ownerID, ActorID: f.ownerID,
+			ConversationID: claim.Message.ConversationID, Role: conversation.RoleUser, Content: content},
+		ServiceInstanceID: f.instanceID, ClientID: clientID, RequestHash: hash[:], Input: claim.Input, Authorization: f.authorization,
+	})
+	if err != nil || replayed.ID != claim.Message.ID {
+		t.Fatalf("request replay did not return its original receipt: id=%s err=%v", replayed.ID, err)
+	}
+	var count int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE conversation_id=$1`, claim.Message.ConversationID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("Task count = %d, want one; err=%v", count, err)
+	}
+	value, found, err := f.store.ClaimNextTask(ctx, "harness-origin-worker", time.Minute)
+	if err != nil || !found || value.ConversationContext == nil {
+		t.Fatalf("claim routed Task: found=%t err=%v", found, err)
+	}
+	var origin string
+	if err := f.store.pool.QueryRow(ctx, `SELECT COALESCE(payload#>>'{conversation_context,origin_message_id}', '') FROM task_events WHERE task_id=$1 AND sequence=1`, value.ID).Scan(&origin); err != nil {
+		t.Fatal(err)
+	}
+	if origin != claim.Message.ID {
+		t.Fatalf("bound origin = %q, want original receipt %q", origin, claim.Message.ID)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events SET payload=jsonb_set(payload,'{conversation_context,origin_message_id}',to_jsonb($2::text)) WHERE task_id=$1 AND sequence=1`,
+		value.ID, mustID(t, domain.NewMessageID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		_, err := readTaskConversationContext(ctx, tx, value)
+		return err
+	}); !errors.Is(err, errTaskContextSnapshotUnavailable) {
+		t.Fatalf("context accepted a mismatched origin: %v", err)
 	}
 }
