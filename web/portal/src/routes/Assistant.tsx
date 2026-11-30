@@ -1992,7 +1992,9 @@ function TaskRequirementManifestReview({ task }: { task: Task }) {
           <small>覆盖范围：{obligation.coverage_paths.join('、')}{obligation.selectors?.length ? ` · 选择器：${obligation.selectors.join('、')}` : ''}</small>
           {source.kind === 'user_message'
             ? <small>需求来源：<a href={`#conversation-message-${encodeURIComponent(source.message_id)}`}>对话消息 {source.message_id}</a></small>
-            : <small>需求来源：项目文件 {source.workspace_path} · Workspace 修订 {source.workspace_revision}</small>}
+            : source.kind === 'project_file'
+              ? <small>需求来源：项目文件 {source.workspace_path} · Workspace 修订 {source.workspace_revision}</small>
+              : <small>需求来源：任务附件 {safeTaskActivityText(source.attachment_id, 36).value}{source.attachment_page ? ` · 第 ${source.attachment_page} 页` : ''} · 读取 {safeTaskActivityText(source.read_call_id, 256).value}</small>}
           <small>对应检查：</small>
           {checksByObligation.get(obligation.id)?.length === 1
             ? checksByObligation.get(obligation.id)?.map((entry) => <small key={entry.stepID}>

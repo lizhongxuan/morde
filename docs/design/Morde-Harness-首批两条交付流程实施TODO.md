@@ -77,10 +77,10 @@
 
 ## 3. 路径 A · 含糊需求变成可评审改动
 
-- [ ] **A01（进行中：内置只读方法已验证，真实绑定与用法仍依赖 S02）将含糊交办转成可观察的验收项。**
+- [ ] **A01（进行中：Task 附件现可作为计划要求来源；服务端只从同 Task/修订已成功读取的工具步骤生成附件 ID、页码、调用 ID 与内容摘要回执，真实模型的要求覆盖和 C07 交互验收仍待做）将含糊交办转成可观察的验收项。**
 
   - **改动。** 在 `cloudDSHSkillCatalog` 加入拟建的 Morde 产品改动方法，在 `executeTaskPlan` 绑定原消息、设计标注、项目约定与各条验收。主 Agent 从实际入口区分加载、错误、原始空表、筛选无结果，登记可逆假设和一个确会改变交付的决策。
-  - **可复用。** `currentTaskAttachments`、`executeSkillRead`、`resolveTaskPlanRequirementSources` 和 `PlanVerificationRequirementManifest` 的来源标识。
+  - **可复用。** `currentTaskAttachments`、`executeSkillRead`、`resolveTaskPlanRequirementSources` 和 `PlanVerificationRequirementManifest` 的来源标识。设计标注引用 `task_attachment` 时，只能使用本修订中成功的 `morde_read_task_attachment` 回执；哈希与读取调用 ID 由服务端解析，旧修订或失败读取不得作为来源。
   - **验收。** 分别输入业务描述和标注图，均不提供文件路径；用户不必指定函数或测试命令。明确“只评设计”时输出建议和验收示例，写次数为零。[现有方法目录](../../server/internal/app/cloud_dsh_skills.go) · [附件绑定](../../server/internal/app/cloud_dsh_task_attachments.go) · [计划和来源](../../server/internal/app/cloud_dsh_task_plan.go) · [验收项模型](../../server/internal/domain/task/plan.go)
 
 - [ ] **A02（未开始，依赖 A01、S06）把改动和交互证据绑到同一候选。**
@@ -99,7 +99,7 @@
   - **可复用。** 优先复用现有受权且实际发现的只读操作、`ListTools / CallTool`、`PinSelectedTaskMCPSchema`、`authorizeMCPCall`。
   - **验收。** 用授权的真实只读工具核对 Issue 和修前提交，检查副本身份。选中连接器和精确批准分别验，同属一个仓库不能授权任意新调用。无相关权限继续做已授权材料的分析，G13 标受阻；同名仓、浮动分支、PR 列表或 G04 均不能抵扣。[发现与调用](../../server/internal/app/cloud_dsh_mcp_selected.go) · [仓库作用域](../../server/internal/app/mcp_github_readonly.go) · [钉住 schema](../../server/internal/store/postgres/task_mcp_selected.go) · [传输](../../server/internal/mcpconnector/client.go)
 
-- [ ] **B02（未开始，依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
+- [ ] **B02（进行中：App 层现可严格比较同 Task/修订/计划/要求、同基线回执、测试定义、环境和工具链的红绿运行收据；仅在基线为精确 Git commit/tree 且内容对应已核验、候选为最终 Workspace 快照且无跳过/超时/零测试时才判红转绿。收据仍未由可信 Runtime runner 产生、Store 持久化或接入 Review/API，B01 的 Workspace 副本身份也未证明，依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
 
   - **改动。** 加入拟建的 Morde 缺陷修复方法。改 `taskToolExecutionDetails` 与回放证据组装，将修前版本、回归定义摘要、运行环境、期望失败原因、修后候选及相邻检查逐项关联。对冻结样本实际需要且现有 runner 不支持的检查，扩充对应的可信执行/范围证据。新写的回归用同一测试定义分别施于旧源码和候选，记录两边的实际快照；不能拿“旧版没有这个测试”的成功退出冒充红例。
   - **可复用。** 对适用的 Go 检查直接复用 `parseShellGoTestSpec`、`executeTrustedGoTest`、`ReadTaskValidationFinalWorkspaceSnapshot` 和已有回放验证。沿用 `taskValidationRequirementSetVerified` 的完整性证明。未取得有效证明时，交付已独立验证的具体检查并展示整体验收待定。若交办明确要求正式签核，才将其列为用户待决项。
@@ -107,7 +107,7 @@
 
 ## 5. 回到原对话
 
-- [ ] **P01（未开始，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
+- [ ] **P01（进行中：终端回告在后续路由未决时会保留已准备回复并暂停发布；进度查询恢复回复，修订/steer/显式引用源 Task 的路由使旧回复失效；路由收敛事件和补扫已接入并经 PostgreSQL 用例验证。结果复核发布尚未与终端发布共用 `(task_id, task_revision)` 唯一正式结果位置，双发布者并发和响应丢失后的统一消息 ID 仍待实现，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
 
   - **改动。** 改 `ApplyConversationRoute / finishConversationRoute` 记录路由效果、目标与修订。将现有布尔函数 `taskTerminalDeliveryHasLaterConversationInputInTx` 的职责改为“可发布／待路由／已被取代”。让 `PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 共用拟增 `PublishTaskOutcome` 的事务内仲裁。路由未决时保留已准备内容和来源，派发路由收敛事件及到期补扫，避免反复领取正在等路由的行。按 `(task_id, task_revision)` 争领一个终稿位置，按来源类型分别记录阶段成果及迟到核验。
   - **可复用。** `PersistTaskTerminalDeliveryReplyReady`、`TaskTerminalDeliveryWorker.RunOnce`、原会话鉴权与可安全使用的确定性回告。沿用 `lockConversationReceiptScopeInTx` 中项目与原会话的锁定顺序，调整两路发布在取得 Task/来源锁前先与收件串行，再在锁内复核输入水位。[收件事务](../../server/internal/store/postgres/conversation_message_routing.go)

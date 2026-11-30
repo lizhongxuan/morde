@@ -13528,16 +13528,21 @@ components:
               additionalProperties: false
               required: [kind, content_sha256]
               properties:
-                kind: { type: string, enum: [user_message, project_file] }
+                kind: { type: string, enum: [user_message, project_file, task_attachment] }
                 message_id: { type: string, pattern: '^m[a-z0-9]{7}$' }
                 workspace_path: { type: string, maxLength: 512 }
                 workspace_revision: { type: integer, format: int64, minimum: 0 }
+                attachment_id: { type: string, pattern: '^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$' }
+                attachment_page: { type: integer, minimum: 1, maximum: 100 }
+                parent_attachment_id: { type: string, pattern: '^pca_[a-f0-9]{32}$' }
+                read_call_id: { type: string, minLength: 1, maxLength: 256 }
                 content_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Canonical digest stored in the plan; new plan-tool submissions have the server resolve the source and compute this value. }
     TaskPlanRequirementSource:
       description: Canonical persisted source identity. Submission-only locator/token fields are never stored in a Plan event.
       oneOf:
         - $ref: '#/components/schemas/TaskPlanUserMessageRequirementSource'
         - $ref: '#/components/schemas/TaskPlanProjectFileRequirementSource'
+        - $ref: '#/components/schemas/TaskPlanTaskAttachmentRequirementSource'
     TaskPlanUserMessageRequirementSource:
       type: object
       additionalProperties: false
@@ -13554,6 +13559,17 @@ components:
         kind: { type: string, const: project_file }
         workspace_path: { type: string, minLength: 1, maxLength: 512 }
         workspace_revision: { type: integer, format: int64, minimum: 0 }
+        content_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+    TaskPlanTaskAttachmentRequirementSource:
+      type: object
+      additionalProperties: false
+      required: [kind, attachment_id, read_call_id, content_sha256]
+      properties:
+        kind: { type: string, const: task_attachment }
+        attachment_id: { type: string, pattern: '^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$' }
+        attachment_page: { type: integer, minimum: 1, maximum: 100 }
+        parent_attachment_id: { type: string, pattern: '^pca_[a-f0-9]{32}$' }
+        read_call_id: { type: string, minLength: 1, maxLength: 256 }
         content_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     TaskPlanRequirementObligation:
       type: object

@@ -235,6 +235,10 @@ WHERE message_id=$1 AND state='processing' AND lease_owner=$4 AND lease_version=
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
 		}
+		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+			return err
+		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err
 		}
@@ -2864,6 +2868,10 @@ lease_owner='',lease_expires_at=NULL,lease_version=lease_version+1,
 failure_reason='',awaiting_predecessor=false,updated_at=clock_timestamp() WHERE message_id=$1`, claim.Message.ID, state); err != nil {
 		return fmt.Errorf("complete conversation route: %w", err)
 	}
+	if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+		claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+		return err
+	}
 	if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 		return err
 	}
@@ -2911,6 +2919,9 @@ func (s *Store) FailConversationRoute(ctx context.Context, claim app.Conversatio
 		return domain.InvalidArgument("route_failure", "invalid conversation route failure")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
+			return err
+		}
 		var taskIDs []string
 		if claim.Input.ResultReviewID != "" {
 			var reviewState string
@@ -2942,6 +2953,10 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 				if _, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied' WHERE id=$1`, claim.Message.ID); err != nil {
 					return fmt.Errorf("finish superseded task result review trigger: %w", err)
 				}
+				if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+					claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+					return err
+				}
 				return recordTaskResultReviewChanges(ctx, tx, claim, taskIDs)
 			}
 		}
@@ -2957,6 +2972,10 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 		}
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
+		}
+		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+			return err
 		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err

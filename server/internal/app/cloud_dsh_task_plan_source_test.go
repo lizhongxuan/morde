@@ -182,6 +182,55 @@ func TestTaskPlanSubmissionResolvesUserSourceBeforeValidationAndPersistence(t *t
 	}
 }
 
+func TestTaskPlanRequirementManifestBindsTaskAttachmentRead(t *testing.T) {
+	attachmentID := "pa_0123456789abcdef0123456789abcdef"
+	page := 3
+	digest := sha256.Sum256([]byte("validated design image bytes"))
+	canonical := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+		AttachmentID: attachmentID, AttachmentPage: &page, ParentAttachmentID: "pca_1123456789abcdef0123456789abcdef",
+		ReadCallID: "read-design-page-3", ContentSHA256: hex.EncodeToString(digest[:])}
+	store, broker, current := newTaskPlanSourceTestBroker(t, func(source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+		if source.Kind != task.PlanVerificationRequirementTaskAttachment ||
+			source.Locator != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator ||
+			source.AttachmentID != attachmentID || source.AttachmentPage == nil || *source.AttachmentPage != page ||
+			source.ContentSHA256 != "" || source.ReadCallID != "" || source.ParentAttachmentID != "" {
+			return task.PlanVerificationRequirementSource{}, domain.NewError(domain.CodeInvalidState, "attachment source input is not an unresolved current Task read")
+		}
+		return canonical, nil
+	})
+	obligation := taskPlanManifestSourceObligation(task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+		Locator: task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: attachmentID, AttachmentPage: &page},
+		task.PlanVerificationScopeTargeted, []string{"clients/design"}, []string{"TestDesign"})
+	arguments := taskPlanManifestArguments(obligation, task.PlanVerificationScopeTargeted, []string{"clients/design"},
+		[]string{"TestDesign"}, []task.PlanVerificationRequirementID{task.PlanVerificationRequirementID(obligation.Ref)})
+	result, err := broker.Execute(context.Background(), current, briefPlanCall(current, "plan-task-attachment-source", arguments))
+	if err != nil || result.Status != AgentToolSucceeded || len(store.inputs) != 1 {
+		t.Fatalf("attachment source plan = %#v, %v; resolver inputs=%+v", result, err, store.inputs)
+	}
+	var output task.Plan
+	if err := json.Unmarshal([]byte(result.Output), &output); err != nil || output.ValidateSubmission() != nil {
+		t.Fatalf("decode canonical attachment source plan: plan=%+v err=%v", output, err)
+	}
+	if len(output.RequirementManifest.Obligations) != 1 || !sameTaskPlanAttachmentSource(output.RequirementManifest.Obligations[0].Source, canonical) {
+		t.Fatalf("task attachment source was not canonicalized: %+v", output.RequirementManifest)
+	}
+	for _, progress := range store.committedTaskProgress {
+		if progress.CloudDSHTaskPlan != nil {
+			if !sameTaskPlanAttachmentSource(progress.CloudDSHTaskPlan.Plan.RequirementManifest.Obligations[0].Source, canonical) {
+				t.Fatalf("persisted attachment source differs from the canonical receipt: %+v", progress.CloudDSHTaskPlan.Plan.RequirementManifest)
+			}
+			return
+		}
+	}
+	t.Fatal("canonical attachment source plan was not persisted")
+}
+
+func sameTaskPlanAttachmentSource(left, right task.PlanVerificationRequirementSource) bool {
+	return left.Kind == right.Kind && left.AttachmentID == right.AttachmentID &&
+		(left.AttachmentPage == nil && right.AttachmentPage == nil || left.AttachmentPage != nil && right.AttachmentPage != nil && *left.AttachmentPage == *right.AttachmentPage) &&
+		left.ParentAttachmentID == right.ParentAttachmentID && left.ReadCallID == right.ReadCallID && left.ContentSHA256 == right.ContentSHA256
+}
+
 func TestTaskPlanRequirementManifestServerCanonicalizesModelClaims(t *testing.T) {
 	store, broker, current := newTaskPlanSourceTestBroker(t, resolvedUserTaskPlanSource)
 	source := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
@@ -722,8 +771,8 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 	stepItem := steps["items"].(map[string]any)
 	check := stepItem["properties"].(map[string]any)["verification_check"].(map[string]any)
 	checkProperties := check["properties"].(map[string]any)
-	if _, ok := checkProperties["requirement_source"]; ok {
-		t.Fatal("check schema duplicates a source already stored in the requirement manifest")
+	if _, ok := checkProperties["requirement_source"]; !ok {
+		t.Fatal("legacy typed check schema does not expose server-resolved requirement sources")
 	}
 	if _, ok := checkProperties["scope_mode"]; !ok {
 		t.Fatal("check schema does not expose typed coverage scope")
@@ -750,7 +799,7 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 	if historyToken["minLength"] != float64(1) || historyToken["maxLength"] != float64(task.PlanVerificationRequirementHistoryResultTokenMaxBytes) {
 		t.Fatalf("history result token bounds = %+v", historyToken)
 	}
-	for _, untrusted := range []string{"message_id", "content_sha256", "complete", "verified"} {
+	for _, untrusted := range []string{"message_id", "content_sha256", "parent_attachment_id", "read_call_id", "complete", "verified"} {
 		if _, ok := sourceProperties[untrusted]; ok {
 			t.Fatalf("plan tool exposes model-controlled canonical field %q", untrusted)
 		}
@@ -761,11 +810,20 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		}
 	}
 	locator := sourceProperties["locator"].(map[string]any)
-	if values := locator["enum"].([]any); len(values) != 3 ||
+	if values := locator["enum"].([]any); len(values) != 4 ||
 		values[0] != task.PlanVerificationRequirementCurrentTaskInputLocator ||
 		values[1] != task.PlanVerificationRequirementCurrentTaskTurnInputLocator ||
-		values[2] != task.PlanVerificationRequirementHistorySearchResultLocator {
+		values[2] != task.PlanVerificationRequirementHistorySearchResultLocator ||
+		values[3] != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator {
 		t.Fatalf("server-resolved task input locator schema = %+v", locator)
+	}
+	kinds := sourceProperties["kind"].(map[string]any)["enum"].([]any)
+	if len(kinds) != 3 || kinds[2] != string(task.PlanVerificationRequirementTaskAttachment) {
+		t.Fatalf("requirement source kinds = %+v", kinds)
+	}
+	attachmentID := sourceProperties["attachment_id"].(map[string]any)
+	if attachmentID["pattern"] != "^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$" {
+		t.Fatalf("attachment source ID schema = %+v", attachmentID)
 	}
 }
 

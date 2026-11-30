@@ -158,15 +158,18 @@ const (
 type PlanVerificationRequirementSourceKind string
 
 const (
-	PlanVerificationRequirementUserMessage PlanVerificationRequirementSourceKind = "user_message"
-	PlanVerificationRequirementProjectFile PlanVerificationRequirementSourceKind = "project_file"
+	PlanVerificationRequirementUserMessage    PlanVerificationRequirementSourceKind = "user_message"
+	PlanVerificationRequirementProjectFile    PlanVerificationRequirementSourceKind = "project_file"
+	PlanVerificationRequirementTaskAttachment PlanVerificationRequirementSourceKind = "task_attachment"
 )
 
 const (
-	PlanVerificationRequirementCurrentTaskInputLocator     = "current_task_input"
-	PlanVerificationRequirementCurrentTaskTurnInputLocator = "current_task_turn_input"
-	PlanVerificationRequirementHistorySearchResultLocator  = "history_search_result"
-	PlanVerificationRequirementHistoryResultTokenMaxBytes  = 2048
+	PlanVerificationRequirementCurrentTaskInputLocator          = "current_task_input"
+	PlanVerificationRequirementCurrentTaskTurnInputLocator      = "current_task_turn_input"
+	PlanVerificationRequirementHistorySearchResultLocator       = "history_search_result"
+	PlanVerificationRequirementCurrentTaskAttachmentReadLocator = "current_task_attachment_read"
+	PlanVerificationRequirementHistoryResultTokenMaxBytes       = 2048
+	MaxPlanVerificationAttachmentPage                           = 100
 )
 
 // PlanVerificationRequirementSource identifies the source that makes a
@@ -186,6 +189,10 @@ type PlanVerificationRequirementSource struct {
 	MessageID          string `json:"message_id,omitempty"`
 	WorkspacePath      string `json:"workspace_path,omitempty"`
 	WorkspaceRevision  *int64 `json:"workspace_revision,omitempty"`
+	AttachmentID       string `json:"attachment_id,omitempty"`
+	AttachmentPage     *int   `json:"attachment_page,omitempty"`
+	ParentAttachmentID string `json:"parent_attachment_id,omitempty"`
+	ReadCallID         string `json:"read_call_id,omitempty"`
 	ContentSHA256      string `json:"content_sha256,omitempty"`
 }
 
@@ -406,6 +413,9 @@ func (p Plan) ValidateSubmissionInput() error {
 		if source.ContentSHA256 == "" {
 			source.ContentSHA256 = strings.Repeat("0", 64)
 		}
+		if source.Kind == PlanVerificationRequirementTaskAttachment {
+			source.ReadCallID = "read-input-placeholder"
+		}
 		checkCopy := *check
 		checkCopy.RequirementSource = &source
 		input.Steps[index].VerificationCheck = &checkCopy
@@ -455,10 +465,17 @@ func (source PlanVerificationRequirementSource) valid() bool {
 	}
 	switch source.Kind {
 	case PlanVerificationRequirementUserMessage:
-		return domain.ValidMessageID(source.MessageID) && source.WorkspacePath == "" && source.WorkspaceRevision == nil
+		return domain.ValidMessageID(source.MessageID) && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			source.AttachmentID == "" && source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
 	case PlanVerificationRequirementProjectFile:
 		return source.MessageID == "" && validPlanRelativePath(source.WorkspacePath, false) &&
-			source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0
+			source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0 && source.AttachmentID == "" &&
+			source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
+	case PlanVerificationRequirementTaskAttachment:
+		return source.MessageID == "" && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			validPlanTaskAttachmentID(source.AttachmentID) && validPlanAttachmentPage(source.AttachmentPage) &&
+			(source.ParentAttachmentID == "" || validPlanProjectAttachmentID(source.ParentAttachmentID)) &&
+			planText(source.ReadCallID, 1, 256)
 	default:
 		return false
 	}
@@ -488,10 +505,40 @@ func (source PlanVerificationRequirementSource) validSubmissionInput() bool {
 		return false
 	case PlanVerificationRequirementProjectFile:
 		return source.Locator == "" && source.HistoryResultToken == "" && source.MessageID == "" &&
-			validPlanRelativePath(source.WorkspacePath, false) && source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0
+			validPlanRelativePath(source.WorkspacePath, false) && source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0 &&
+			source.AttachmentID == "" && source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
+	case PlanVerificationRequirementTaskAttachment:
+		return source.Locator == PlanVerificationRequirementCurrentTaskAttachmentReadLocator && source.HistoryResultToken == "" &&
+			source.MessageID == "" && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			validPlanTaskAttachmentID(source.AttachmentID) && validPlanAttachmentPage(source.AttachmentPage) &&
+			source.ParentAttachmentID == "" && source.ReadCallID == "" && source.ContentSHA256 == ""
 	default:
 		return false
 	}
+}
+
+func validPlanAttachmentPage(value *int) bool {
+	return value == nil || (*value >= 1 && *value <= MaxPlanVerificationAttachmentPage)
+}
+
+func validPlanTaskAttachmentID(value string) bool {
+	return validPlanPersonalAttachmentID(value) || validPlanProjectAttachmentID(value)
+}
+
+func validPlanPersonalAttachmentID(value string) bool {
+	return validPlanAttachmentIDWithPrefix(value, "pa_")
+}
+
+func validPlanProjectAttachmentID(value string) bool {
+	return validPlanAttachmentIDWithPrefix(value, "pca_")
+}
+
+func validPlanAttachmentIDWithPrefix(value, prefix string) bool {
+	if len(value) != len(prefix)+32 || !strings.HasPrefix(value, prefix) || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value[len(prefix):])
+	return err == nil && len(decoded) == 16
 }
 
 func (p Plan) validateRequirementManifestInput(input Plan) error {
@@ -513,6 +560,9 @@ func (p Plan) validateRequirementManifestInput(input Plan) error {
 		canonical.Source.Locator = ""
 		canonical.Source.HistoryResultToken = ""
 		canonical.Source.ContentSHA256 = strings.Repeat("0", 64)
+		if canonical.Source.Kind == PlanVerificationRequirementTaskAttachment {
+			canonical.Source.ReadCallID = "read-input-placeholder"
+		}
 		if canonical.Source.Kind == PlanVerificationRequirementUserMessage && canonical.Source.MessageID == "" {
 			canonical.Source.MessageID = "m0000000"
 		}

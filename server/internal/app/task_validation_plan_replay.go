@@ -2,12 +2,202 @@ package app
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
+
+// TaskValidationRegressionSourceKind says which immutable source was tested.
+// A G13 baseline must point at an exact Git commit/tree; the candidate must
+// point at a verified final Workspace snapshot.
+type TaskValidationRegressionSourceKind string
+
+const (
+	TaskValidationRegressionGitCommit         TaskValidationRegressionSourceKind = "git_commit"
+	TaskValidationRegressionWorkspaceSnapshot TaskValidationRegressionSourceKind = "workspace_snapshot"
+)
+
+type TaskValidationRegressionSourceIdentity struct {
+	Kind                        TaskValidationRegressionSourceKind `json:"kind"`
+	CommitSHA                   string                             `json:"commit_sha,omitempty"`
+	RootTreeSHA                 string                             `json:"root_tree_sha,omitempty"`
+	WorkspaceID                 string                             `json:"workspace_id,omitempty"`
+	WorkspaceBindingVersion     int64                              `json:"workspace_binding_version,omitempty"`
+	WorkspaceCheckpointRevision int64                              `json:"workspace_checkpoint_revision,omitempty"`
+	WorkspaceViewID             string                             `json:"workspace_view_id,omitempty"`
+	WorkspaceSnapshotSHA256     string                             `json:"workspace_snapshot_sha256,omitempty"`
+	// ContentMatchesSource is Store-owned evidence that a materialized source
+	// matches its Git commit/tree or candidate snapshot. It is never model input.
+	ContentMatchesSource bool `json:"content_matches_source"`
+}
+
+// TaskValidationRegressionRunReceipt is a server-attested run of one exact
+// test definition. ReceiptSHA256 is the canonical hash of the remaining run
+// fields; database/API callers must still authorize and validate its source
+// and runner provenance before treating it as evidence.
+type TaskValidationRegressionRunReceipt struct {
+	ReceiptID                  string                                 `json:"receipt_id"`
+	ReceiptSHA256              string                                 `json:"receipt_sha256"`
+	TaskID                     string                                 `json:"task_id"`
+	TaskRevision               int64                                  `json:"task_revision"`
+	PlanRevision               int64                                  `json:"plan_revision"`
+	CheckID                    string                                 `json:"check_id"`
+	RequirementID              string                                 `json:"requirement_id"`
+	IssueBaselineReceiptSHA256 string                                 `json:"issue_baseline_receipt_sha256"`
+	TestDefinitionSHA256       string                                 `json:"test_definition_sha256"`
+	EnvironmentSHA256          string                                 `json:"environment_sha256"`
+	ToolchainSHA256            string                                 `json:"toolchain_sha256"`
+	Source                     TaskValidationRegressionSourceIdentity `json:"source"`
+	ExitCode                   int                                    `json:"exit_code"`
+	TimedOut                   bool                                   `json:"timed_out"`
+	DiscoveredTests            int                                    `json:"discovered_tests"`
+	ExecutedTests              int                                    `json:"executed_tests"`
+	PassedTests                int                                    `json:"passed_tests"`
+	FailedTests                int                                    `json:"failed_tests"`
+	SkippedTests               int                                    `json:"skipped_tests"`
+	FailureSignatureSHA256     string                                 `json:"failure_signature_sha256,omitempty"`
+}
+
+type TaskValidationRedGreenPairEvidence struct {
+	ExpectedTestCount              int                                `json:"expected_test_count"`
+	ExpectedFailureSignatureSHA256 string                             `json:"expected_failure_signature_sha256"`
+	FinalCandidateSnapshotSHA256   string                             `json:"final_candidate_snapshot_sha256"`
+	Baseline                       TaskValidationRegressionRunReceipt `json:"baseline"`
+	Candidate                      TaskValidationRegressionRunReceipt `json:"candidate"`
+}
+
+type TaskValidationRedGreenPairState string
+
+const (
+	TaskValidationRedGreenPairPending    TaskValidationRedGreenPairState = "pending"
+	TaskValidationRedGreenPairRedToGreen TaskValidationRedGreenPairState = "red_to_green"
+	TaskValidationRedGreenPairStillFails TaskValidationRedGreenPairState = "still_failing"
+)
+
+// TaskValidationRegressionRunReceiptSHA256 produces the receipt digest that
+// Store must persist alongside an authorized run. It is an integrity check,
+// not a substitute for Store authorization or source verification.
+func TaskValidationRegressionRunReceiptSHA256(receipt TaskValidationRegressionRunReceipt) (string, error) {
+	receipt.ReceiptSHA256 = ""
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+// EvaluateTaskValidationRedGreenPair returns red_to_green only when the same
+// nonempty test definition ran without skips on a verified exact baseline
+// source and on the final candidate snapshot, using matching toolchain and
+// environment identities. Missing provenance, timeouts, skips, zero tests,
+// mismatched snapshots, or malformed receipts stay pending. A reliable
+// candidate failure is still failing; it is not a green result.
+func EvaluateTaskValidationRedGreenPair(evidence TaskValidationRedGreenPairEvidence) TaskValidationRedGreenPairState {
+	baseline, candidate := evidence.Baseline, evidence.Candidate
+	if evidence.ExpectedTestCount < 1 || !validSyncDigest(evidence.ExpectedFailureSignatureSHA256) ||
+		!validSyncDigest(evidence.FinalCandidateSnapshotSHA256) || !validTaskValidationRegressionRunReceipt(baseline) ||
+		!validTaskValidationRegressionRunReceipt(candidate) || baseline.ReceiptID == candidate.ReceiptID ||
+		baseline.TaskID != candidate.TaskID || baseline.TaskRevision != candidate.TaskRevision ||
+		baseline.PlanRevision != candidate.PlanRevision || baseline.CheckID != candidate.CheckID ||
+		baseline.RequirementID != candidate.RequirementID ||
+		baseline.IssueBaselineReceiptSHA256 != candidate.IssueBaselineReceiptSHA256 ||
+		baseline.TestDefinitionSHA256 != candidate.TestDefinitionSHA256 ||
+		baseline.EnvironmentSHA256 != candidate.EnvironmentSHA256 || baseline.ToolchainSHA256 != candidate.ToolchainSHA256 ||
+		baseline.Source.Kind != TaskValidationRegressionGitCommit || candidate.Source.Kind != TaskValidationRegressionWorkspaceSnapshot ||
+		!baseline.Source.ContentMatchesSource || !candidate.Source.ContentMatchesSource ||
+		baseline.Source.WorkspaceID == candidate.Source.WorkspaceID ||
+		candidate.Source.WorkspaceSnapshotSHA256 != evidence.FinalCandidateSnapshotSHA256 ||
+		!taskValidationRegressionRunHasExactTestSet(baseline, evidence.ExpectedTestCount) ||
+		!taskValidationRegressionRunHasExactTestSet(candidate, evidence.ExpectedTestCount) {
+		return TaskValidationRedGreenPairPending
+	}
+	if !validTaskValidationRegressionBaselineFailure(baseline, evidence.ExpectedFailureSignatureSHA256) {
+		return TaskValidationRedGreenPairPending
+	}
+	if candidate.FailedTests > 0 && candidate.ExitCode != 0 && validSyncDigest(candidate.FailureSignatureSHA256) {
+		return TaskValidationRedGreenPairStillFails
+	}
+	if candidate.ExitCode == 0 && candidate.FailedTests == 0 && candidate.PassedTests == evidence.ExpectedTestCount &&
+		candidate.FailureSignatureSHA256 == "" {
+		return TaskValidationRedGreenPairRedToGreen
+	}
+	return TaskValidationRedGreenPairPending
+}
+
+func validTaskValidationRegressionRunReceipt(receipt TaskValidationRegressionRunReceipt) bool {
+	if !domain.ValidTaskID(receipt.TaskID) || receipt.TaskRevision < 0 || receipt.PlanRevision < 1 || receipt.ExitCode < 0 ||
+		!taskValidationRegressionIdentifier(receipt.ReceiptID, 256) || !taskValidationRegressionIdentifier(receipt.CheckID, 40) ||
+		!validTaskPlanRequirementID(receipt.RequirementID) || !validSyncDigest(receipt.IssueBaselineReceiptSHA256) ||
+		!validSyncDigest(receipt.TestDefinitionSHA256) || !validSyncDigest(receipt.EnvironmentSHA256) ||
+		!validSyncDigest(receipt.ToolchainSHA256) || !validTaskValidationRegressionSourceIdentity(receipt.Source) ||
+		!validSyncDigest(receipt.ReceiptSHA256) || !taskValidationRegressionCountsAreConsistent(receipt) {
+		return false
+	}
+	digest, err := TaskValidationRegressionRunReceiptSHA256(receipt)
+	return err == nil && digest == receipt.ReceiptSHA256
+}
+
+func validTaskPlanRequirementID(value string) bool {
+	return len(value) == 67 && strings.HasPrefix(value, "rq_") && validSyncDigest(value[3:])
+}
+
+func validTaskValidationRegressionSourceIdentity(source TaskValidationRegressionSourceIdentity) bool {
+	switch source.Kind {
+	case TaskValidationRegressionGitCommit:
+		return validTaskValidationGitSHA1(source.CommitSHA) && validTaskValidationGitSHA1(source.RootTreeSHA) &&
+			source.WorkspaceID != "" && validRuntimeWorkspaceID(source.WorkspaceID) && source.WorkspaceBindingVersion > 0 &&
+			source.WorkspaceCheckpointRevision >= 0 && taskWorkspaceViewIDPattern.MatchString(source.WorkspaceViewID) &&
+			validSyncDigest(source.WorkspaceSnapshotSHA256)
+	case TaskValidationRegressionWorkspaceSnapshot:
+		return source.CommitSHA == "" && source.RootTreeSHA == "" && source.WorkspaceID != "" &&
+			validRuntimeWorkspaceID(source.WorkspaceID) && source.WorkspaceBindingVersion > 0 &&
+			source.WorkspaceCheckpointRevision >= 0 && taskWorkspaceViewIDPattern.MatchString(source.WorkspaceViewID) &&
+			validSyncDigest(source.WorkspaceSnapshotSHA256)
+	default:
+		return false
+	}
+}
+
+func validTaskValidationGitSHA1(value string) bool {
+	if len(value) != 40 || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == 20
+}
+
+func taskValidationRegressionCountsAreConsistent(receipt TaskValidationRegressionRunReceipt) bool {
+	return !receipt.TimedOut && receipt.DiscoveredTests > 0 && receipt.ExecutedTests > 0 &&
+		receipt.SkippedTests == 0 && receipt.ExecutedTests == receipt.DiscoveredTests &&
+		receipt.PassedTests >= 0 && receipt.FailedTests >= 0 && receipt.PassedTests+receipt.FailedTests == receipt.ExecutedTests &&
+		((receipt.FailedTests == 0 && receipt.FailureSignatureSHA256 == "") ||
+			(receipt.FailedTests > 0 && validSyncDigest(receipt.FailureSignatureSHA256)))
+}
+
+func taskValidationRegressionRunHasExactTestSet(receipt TaskValidationRegressionRunReceipt, expected int) bool {
+	return taskValidationRegressionCountsAreConsistent(receipt) && receipt.DiscoveredTests == expected && receipt.ExecutedTests == expected
+}
+
+func validTaskValidationRegressionBaselineFailure(receipt TaskValidationRegressionRunReceipt, expectedFailureSHA256 string) bool {
+	return receipt.ExitCode != 0 && receipt.FailedTests > 0 && receipt.FailureSignatureSHA256 == expectedFailureSHA256
+}
+
+func taskValidationRegressionIdentifier(value string, maxBytes int) bool {
+	if value == "" || len(value) > maxBytes || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, character := range value {
+		if character < 0x21 || character > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 // PendingTaskValidationReplayEvidence creates an explicit pending packet for
 // a fix plan before durable check receipts are available. Missing check

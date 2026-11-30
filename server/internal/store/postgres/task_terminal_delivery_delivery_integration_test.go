@@ -493,44 +493,108 @@ WHERE id=$1 AND owner_id=$2`, f.principal.ClientInstallationID, f.principal.User
 	}
 }
 
-func TestPostgresTaskTerminalDeliveryInvalidatesAfterLaterConversationInput(t *testing.T) {
-	f := newAgentLifecycleFixture(t)
-	ctx := context.Background()
-	commitTaskTerminalDeliveryFailure(t, f)
-	claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-steer-fence", 30*time.Second, 1)
-	if err != nil || len(claims) != 1 {
-		t.Fatalf("claim terminal delivery source: claims=%+v err=%v", claims, err)
-	}
-	ready, changed, err := f.store.PersistTaskTerminalDeliveryReplyReady(ctx, claims[0], []byte("synthetic encrypted reply"))
-	if err != nil || !changed {
-		t.Fatalf("persist terminal reply-ready: changed=%t err=%v", changed, err)
-	}
-	messageID := mustID(t, domain.NewMessageID)
-	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		return insertMessage(ctx, tx, conversation.Message{ID: messageID, OwnerID: ready.OwnerID,
-			ActorID: ready.InitiatorID, ConversationID: ready.ConversationID, Role: conversation.RoleUser,
-			Content: "Please change the task direction.", SourceKind: "conversation",
-			DeliveryStatus: conversation.DeliveryPending})
-	}); err != nil {
-		t.Fatalf("insert later pending user input: %v", err)
-	}
-	if _, err := f.store.pool.Exec(ctx, `INSERT INTO conversation_message_routes
+func TestPostgresTaskTerminalDeliveryWaitsForLaterRouteClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		revision  bool
+		wantState string
+	}{
+		{name: "progress query resumes prepared reply", wantState: TaskTerminalDeliveryStatePublished},
+		{name: "revision invalidates prepared reply", revision: true, wantState: TaskTerminalDeliveryStateInvalidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgentLifecycleFixture(t)
+			ctx := context.Background()
+			commitTaskTerminalDeliveryFailure(t, f)
+			claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-route-fence", 30*time.Second, 1)
+			if err != nil || len(claims) != 1 {
+				t.Fatalf("claim terminal delivery source: claims=%+v err=%v", claims, err)
+			}
+			ready, changed, err := f.store.PersistTaskTerminalDeliveryReplyReady(ctx, claims[0], []byte("synthetic encrypted reply"))
+			if err != nil || !changed {
+				t.Fatalf("persist terminal reply-ready: changed=%t err=%v", changed, err)
+			}
+			messageID := mustID(t, domain.NewMessageID)
+			if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+				return insertMessage(ctx, tx, conversation.Message{ID: messageID, OwnerID: ready.OwnerID,
+					ActorID: ready.InitiatorID, ConversationID: ready.ConversationID, Role: conversation.RoleUser,
+					Content: "How is the task going?", SourceKind: "conversation",
+					DeliveryStatus: conversation.DeliveryPending})
+			}); err != nil {
+				t.Fatalf("insert later pending user input: %v", err)
+			}
+			if _, err := f.store.pool.Exec(ctx, `INSERT INTO conversation_message_routes
 (service_instance_id,owner_id,actor_id,conversation_id,message_id,client_message_id,request_hash,request_metadata,authorization_snapshot)
 SELECT instance_id,$1,$2,$3,$4,'later-input-0001',$5,'{}'::jsonb,'{}'::jsonb FROM service_identity WHERE singleton=true`,
-		ready.OwnerID, ready.InitiatorID, ready.ConversationID, messageID, bytes.Repeat([]byte{0x44}, 32)); err != nil {
-		t.Fatalf("insert pending conversation route: %v", err)
-	}
-	published, publishedID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready,
-		"An old terminal reply that must not be published.")
-	if err != nil || published || publishedID != "" {
-		t.Fatalf("stale reply published before later route was applied: published=%t message=%q err=%v", published, publishedID, err)
-	}
-	var state string
-	if err := f.store.pool.QueryRow(ctx, `SELECT state FROM task_terminal_delivery_outbox WHERE id=$1`, ready.DeliveryID).Scan(&state); err != nil {
-		t.Fatal(err)
-	}
-	if state != TaskTerminalDeliveryStateInvalidated {
-		t.Fatalf("source after later input state=%q, want invalidated", state)
+				ready.OwnerID, ready.InitiatorID, ready.ConversationID, messageID, bytes.Repeat([]byte{0x44}, 32)); err != nil {
+				t.Fatalf("insert pending conversation route: %v", err)
+			}
+			published, publishedID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready,
+				"The terminal reply waits until the later route is classified.")
+			if err != nil || published || publishedID != "" {
+				t.Fatalf("reply published before later route settled: published=%t message=%q err=%v", published, publishedID, err)
+			}
+			var state string
+			if err := f.store.pool.QueryRow(ctx, `SELECT state FROM task_terminal_delivery_outbox WHERE id=$1`, ready.DeliveryID).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if state != "pending" {
+				t.Fatalf("deferred source state=%q, want pending", state)
+			}
+			if readyItems, err := f.store.ListTaskTerminalDeliveryReplyReady(ctx, 1); err != nil || len(readyItems) != 0 {
+				t.Fatalf("deferred reply remained in ready scan: items=%+v err=%v", readyItems, err)
+			}
+
+			if tc.revision {
+				var sequence int64
+				if err := f.store.pool.QueryRow(ctx, `SELECT sequence FROM conversation_messages WHERE id=$1`, messageID).Scan(&sequence); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_revision_intents
+(message_id,task_id,owner_id,initiator_id,conversation_id,message_sequence,expected_revision,state)
+VALUES ($1,$2,$3,$4,$5,$6,0,'pending')`, messageID, ready.TaskID, ready.OwnerID,
+					ready.InitiatorID, ready.ConversationID, sequence); err != nil {
+					t.Fatalf("record later revision intent: %v", err)
+				}
+				if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET state='waiting_adjustment' WHERE message_id=$1`, messageID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied' WHERE id=$1`, messageID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_message_routes SET state='routed' WHERE message_id=$1`, messageID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+				return wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+					ready.OwnerID, ready.InitiatorID, ready.ConversationID)
+			}); err != nil {
+				t.Fatalf("reconcile deferred delivery after route settled: %v", err)
+			}
+			if err := f.store.pool.QueryRow(ctx, `SELECT state FROM task_terminal_delivery_outbox WHERE id=$1`, ready.DeliveryID).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if tc.revision {
+				if state != tc.wantState {
+					t.Fatalf("revision source state=%q, want %q", state, tc.wantState)
+				}
+				return
+			}
+			if state != "reply_ready" {
+				t.Fatalf("progress route did not resume prepared reply: state=%q", state)
+			}
+			readyAfterRoute, found, err := f.store.GetTaskTerminalDeliveryReplyReady(ctx, ready.DeliveryID)
+			if err != nil || !found {
+				t.Fatalf("load reply after progress route: found=%t err=%v", found, err)
+			}
+			published, publishedID, err = f.store.PublishTaskTerminalDeliveryReply(ctx, readyAfterRoute,
+				"The terminal outcome remains available after the progress query.")
+			if err != nil || !published || !domain.ValidMessageID(publishedID) {
+				t.Fatalf("publish resumed terminal reply: published=%t message=%q err=%v", published, publishedID, err)
+			}
+		})
 	}
 }
 

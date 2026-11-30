@@ -63,6 +63,146 @@ func TestEvaluateTaskValidationPlanReplayUsesTypedChecksAndWorkspaceSnapshot(t *
 	}
 }
 
+func TestEvaluateTaskValidationRedGreenPairRequiresBoundBaselineAndFinalCandidate(t *testing.T) {
+	pair := taskValidationRedGreenPairFixture(t)
+	if got := EvaluateTaskValidationRedGreenPair(pair); got != TaskValidationRedGreenPairRedToGreen {
+		t.Fatalf("verified fixed regression pair = %q, want red_to_green", got)
+	}
+
+	stillFailing := pair
+	stillFailing.Candidate.ExitCode = 1
+	stillFailing.Candidate.PassedTests = 1
+	stillFailing.Candidate.FailedTests = 1
+	stillFailing.Candidate.FailureSignatureSHA256 = strings.Repeat("e", 64)
+	sealTaskValidationRegressionRun(t, &stillFailing.Candidate)
+	if got := EvaluateTaskValidationRedGreenPair(stillFailing); got != TaskValidationRedGreenPairStillFails {
+		t.Fatalf("verified candidate failure = %q, want still_failing", got)
+	}
+}
+
+func TestEvaluateTaskValidationRedGreenPairKeepsUnboundOrAmbiguousRunsPending(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*TaskValidationRedGreenPairEvidence)
+		seal   bool
+	}{
+		{name: "different task revision", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.TaskRevision++
+		}, seal: true},
+		{name: "different check", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.CheckID = "other-check"
+		}, seal: true},
+		{name: "different requirement", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.RequirementID = "rq_" + strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "different Issue baseline receipt", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.IssueBaselineReceiptSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "different test definition", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.TestDefinitionSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "different environment", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.EnvironmentSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "different toolchain", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.ToolchainSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "unverified baseline checkout", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Baseline.Source.ContentMatchesSource = false
+		}, seal: true},
+		{name: "malformed baseline commit", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Baseline.Source.CommitSHA = "main"
+		}, seal: true},
+		{name: "candidate is not the final snapshot", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceSnapshotSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "duplicate run receipt", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.ReceiptID = pair.Baseline.ReceiptID
+		}, seal: true},
+		{name: "baseline did not fail expected assertion", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Baseline.FailureSignatureSHA256 = strings.Repeat("e", 64)
+		}, seal: true},
+		{name: "baseline test did not fail", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Baseline.ExitCode = 0
+			pair.Baseline.PassedTests++
+			pair.Baseline.FailedTests--
+			pair.Baseline.FailureSignatureSHA256 = ""
+		}, seal: true},
+		{name: "candidate skipped a test", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.ExecutedTests--
+			pair.Candidate.PassedTests--
+			pair.Candidate.SkippedTests++
+		}, seal: true},
+		{name: "candidate ran zero tests", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.DiscoveredTests = 0
+			pair.Candidate.ExecutedTests = 0
+			pair.Candidate.PassedTests = 0
+		}, seal: true},
+		{name: "candidate timed out", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.TimedOut = true
+		}, seal: true},
+		{name: "bad receipt digest", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.ReceiptSHA256 = strings.Repeat("e", 64)
+		}, seal: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pair := taskValidationRedGreenPairFixture(t)
+			test.mutate(&pair)
+			if test.seal {
+				sealTaskValidationRegressionRun(t, &pair.Baseline)
+				sealTaskValidationRegressionRun(t, &pair.Candidate)
+			}
+			if got := EvaluateTaskValidationRedGreenPair(pair); got != TaskValidationRedGreenPairPending {
+				t.Fatalf("ambiguous red/green pair = %q, want pending", got)
+			}
+		})
+	}
+}
+
+func taskValidationRedGreenPairFixture(t *testing.T) TaskValidationRedGreenPairEvidence {
+	t.Helper()
+	failureSignature := strings.Repeat("d", 64)
+	definition := strings.Repeat("a", 64)
+	environment := strings.Repeat("b", 64)
+	toolchain := strings.Repeat("c", 64)
+	finalSnapshot := strings.Repeat("f", 64)
+	baseline := TaskValidationRegressionRunReceipt{
+		ReceiptID: "baseline-run-1", TaskID: "q1234567", TaskRevision: 4, PlanRevision: 2, CheckID: "verify-regression",
+		RequirementID: "rq_" + strings.Repeat("9", 64), IssueBaselineReceiptSHA256: strings.Repeat("8", 64),
+		TestDefinitionSHA256: definition, EnvironmentSHA256: environment, ToolchainSHA256: toolchain,
+		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionGitCommit, CommitSHA: strings.Repeat("1", 40),
+			RootTreeSHA: strings.Repeat("2", 40), WorkspaceID: "w1234567", WorkspaceBindingVersion: 1,
+			WorkspaceCheckpointRevision: 7, WorkspaceViewID: "v" + strings.Repeat("3", 64),
+			WorkspaceSnapshotSHA256: strings.Repeat("4", 64), ContentMatchesSource: true},
+		ExitCode: 1, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 1, FailedTests: 1,
+		FailureSignatureSHA256: failureSignature,
+	}
+	candidate := TaskValidationRegressionRunReceipt{
+		ReceiptID: "candidate-run-1", TaskID: baseline.TaskID, TaskRevision: baseline.TaskRevision,
+		PlanRevision: baseline.PlanRevision, CheckID: baseline.CheckID, RequirementID: baseline.RequirementID,
+		IssueBaselineReceiptSHA256: baseline.IssueBaselineReceiptSHA256,
+		TestDefinitionSHA256:       definition, EnvironmentSHA256: environment, ToolchainSHA256: toolchain,
+		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionWorkspaceSnapshot, WorkspaceID: "w7654321",
+			WorkspaceBindingVersion: 2, WorkspaceCheckpointRevision: 9, WorkspaceViewID: "v" + strings.Repeat("5", 64),
+			WorkspaceSnapshotSHA256: finalSnapshot, ContentMatchesSource: true},
+		ExitCode: 0, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 2,
+	}
+	sealTaskValidationRegressionRun(t, &baseline)
+	sealTaskValidationRegressionRun(t, &candidate)
+	return TaskValidationRedGreenPairEvidence{ExpectedTestCount: 2, ExpectedFailureSignatureSHA256: failureSignature,
+		FinalCandidateSnapshotSHA256: finalSnapshot, Baseline: baseline, Candidate: candidate}
+}
+
+func sealTaskValidationRegressionRun(t *testing.T, receipt *TaskValidationRegressionRunReceipt) {
+	t.Helper()
+	digest, err := TaskValidationRegressionRunReceiptSHA256(*receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.ReceiptSHA256 = digest
+}
+
 func TestEvaluateTaskValidationPlanReplayKeepsOmittedRequiredCheckPending(t *testing.T) {
 	// The source identity and all declared check/Workspace facts are verified,
 	// but the plan declares only a focused check while the requirement asks for

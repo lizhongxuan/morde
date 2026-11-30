@@ -10182,18 +10182,22 @@ export interface components {
                 requirement_ids?: string[];
                 requirement_source?: {
                     /** @enum {string} */
-                    kind: "user_message" | "project_file";
+                    kind: "user_message" | "project_file" | "task_attachment";
                     message_id?: string;
                     workspace_path?: string;
                     /** Format: int64 */
                     workspace_revision?: number;
+                    attachment_id?: string;
+                    attachment_page?: number;
+                    parent_attachment_id?: string;
+                    read_call_id?: string;
                     /** @description Canonical digest stored in the plan; new plan-tool submissions have the server resolve the source and compute this value. */
                     content_sha256: string;
                 };
             };
         };
         /** @description Canonical persisted source identity. Submission-only locator/token fields are never stored in a Plan event. */
-        TaskPlanRequirementSource: components["schemas"]["TaskPlanUserMessageRequirementSource"] | components["schemas"]["TaskPlanProjectFileRequirementSource"];
+        TaskPlanRequirementSource: components["schemas"]["TaskPlanUserMessageRequirementSource"] | components["schemas"]["TaskPlanProjectFileRequirementSource"] | components["schemas"]["TaskPlanTaskAttachmentRequirementSource"];
         TaskPlanUserMessageRequirementSource: {
             /** @constant */
             kind: "user_message";
@@ -10206,6 +10210,15 @@ export interface components {
             workspace_path: string;
             /** Format: int64 */
             workspace_revision: number;
+            content_sha256: string;
+        };
+        TaskPlanTaskAttachmentRequirementSource: {
+            /** @constant */
+            kind: "task_attachment";
+            attachment_id: string;
+            attachment_page?: number;
+            parent_attachment_id?: string;
+            read_call_id: string;
             content_sha256: string;
         };
         TaskPlanRequirementObligation: {

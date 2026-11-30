@@ -299,3 +299,22 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 回归通过：`cd server && go test ./internal/app ./internal/api ./internal/worker -count=1`；`cd server && go test ./internal/domain/task ./internal/domain/notification ./internal/store/postgres -count=1`；`runtime/morde-cloud-runtime` 的 `npm test -- --run`（348/348）；`web/portal` 的 `npm run typecheck` 与 `npm test -- --run src/routes/Assistant.test.tsx`（379/379）；iOS Simulator `MIFApprovalViewsTests.testStepScopedApprovalAppearsInInboxOnlyWithCurrentGateEvidence` 和 `MIFTaskViewsTests.testParkedStepClarificationRequiresTheExactCurrentGate`（2/2）。`npx eslint src/routes/Assistant.tsx src/routes/Assistant.test.tsx` 无错误，报一条未改动的 `localFinalDeliveries` useEffect 依赖警告。
 - 在本地隔离 PostgreSQL 16 上应用迁移并通过 gate 集成组：`CH_TEST_DATABASE_URL=<隔离实例> go test -timeout=15m ./internal/store/postgres -run '^TestPostgres(RunningStep|ExpiredRunningStep|ParkTaskForPendingGate|ParkedStep|WholeTaskClarification)' -count=1`。覆盖运行中审批/澄清保留租约、审批到期写入拒绝回执、运行中回答经检查点确认、停放时只释放匹配租约、停放后的结构化澄清答复和审批答复只恢复一次，以及停放审批到期后恢复队列。迁移和测试只作用于本机一次性数据库，没有改测试服务器。
 - `make pc` 曾从源码构建并启动实际 `morde-pc`，随后在客户端查看现有会话与 Task 卡片；这些卡片不是可归因于 S07 的 gate 样例，故不记作 PC 步骤批准/澄清验收通过。未对测试服务器部署本次修改，未提交真实 DeepSeek 请求，也没有在实际 PC/iOS 会话中分别执行批准、拒绝、到期、停止和改要求组合；真实模型、跨端实操及隔夜交接仍待完成，S07 保持进行中。
+
+## A01a · 将成功读取的 Task 附件绑定到验收要求 · 2026-12-01
+
+- 计划来源增加 `task_attachment`。提交时仅接受 `locator=current_task_attachment_read` 与当前 Task 的附件 ID/可选页码；模型提供的 SHA、读取调用 ID 或父附件 ID 都会被拒绝。服务端从同一 Task、同一修订、同一 Agent Session 下已成功完成的 `morde_read_task_attachment` Step 和事件重读调用 ID、附件/页码、父附件和服务端计算的内容 SHA-256，并生成计划内 canonical source。失败读取、其他修订、其他 Task、页码不符或缺少 Step 回执均不能绑定。
+- 成功读取步骤事件现在保存 Task 修订、工具调用 ID、成功状态和实际读取字节摘要；失败读取不写入可绑定的内容摘要。附件计划要求的 OpenAPI 与 Portal/Workbench 类型已重生成；Portal 清单对附件来源显示附件 ID、页码和读取调用 ID。
+- 验证通过：`cd server && go test ./internal/domain/task ./internal/app -run 'Plan.*(Attachment|Source)|CloudDSH.*Attachment' -count=1`；本机隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run '^TestPostgresTaskPlanRequirementSourceRequiresSuccessfulCurrentTaskAttachmentRead$' -count=1`；`web/portal` 和 `web/workbench` 的 `npm run typecheck`；`web/portal` 的 `npm test -- --run src/routes/Assistant.test.tsx`（379/379）。两个前端均通过 `npm run generate:api`。
+- 此增量打通了附件到计划来源的证据链，未验证真实模型是否完整提取业务要求。未在 `make pc` 源码客户端中打开 C07 附件并核验计划清单，也未做实际页面交互与后置条件观察；A01/A02、PC 与真实模型签收仍待完成。
+
+## P01a · 未分类路由期间保留终稿来源 · 2026-12-01
+
+- 终端回告遇到后续未分类用户路由时会将已准备回复移出 reply-ready 扫描队列并保持加密响应和来源；路由收敛后按结果恢复 reply-ready 或使旧来源失效。进度查询允许终稿继续发布；改要求、steer 或明确引用原 Task 的新 Task 使旧终稿失效。终端发布先取原会话收件锁，再复核 Task/来源，降低与路由提交的交错窗口。独立新 Task（含同会话并存任务）仍允许旧 Task 终稿发布。
+- 本机隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run 'TestPostgresTaskTerminalDelivery' -count=1` 通过；覆盖等待路由分类、进度查询恢复、修订失效、独立新 Task、显式引用原 Task 的路由。
+- 仍没有让 `PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 争领同一个 `(task_id, task_revision)` 正式结果位置，也未覆盖两个 publisher 的并发竞态和响应丢失后共用消息 ID。P01 只完成路由等待/终端回复一侧，继续标记进行中。
+
+## B02a · 红绿运行收据配对规则 · 2026-12-01
+
+- App 层新增红绿配对收据与确定性评估。每份运行收据摘要绑定 Task/修订、计划/检查/要求、Issue 基线收据、精确测试定义、环境、工具链、来源身份、退出码及发现/执行/通过/失败/跳过计数和失败签名。只有两份收据匹配同一修订和检查、测试定义/环境/工具链一致，基线是内容已验证的固定 Git commit/tree、候选是内容已验证的最终 Workspace 快照，且基线目标断言按预期失败、候选无跳过完整通过时返回 `red_to_green`；可复验的失败返回 `still_failing`，其余均为 `pending`。
+- 定向验证通过：`cd server && go test ./internal/app -run 'TaskValidationRedGreenPair|TaskValidationRegressionRunReceipt|TaskValidationPlanReplay' -count=1`；`git diff --check` 无错误。
+- 本次只加入 App 评估类型与单元用例；未加入能够产生这些运行收据的可信 Runner，也未增加 Store 持久化、授权校验或 Review/API 展示。`ContentMatchesSource` 目前没有 Store 证据来源，不能当作已验证输入；B01 的精确 checkout、C07/G13 客户端流程及真实模型仍待接通，B02 保持进行中。

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/hub"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/store/postgres/sqlcgen"
 )
@@ -49,6 +51,9 @@ AND payload #>> '{detail,call_id}'=$2 ORDER BY sequence DESC LIMIT 1`, taskID, c
 // a model-supplied file digest is not accepted as a substitute.
 func (s *Store) ResolveCloudDSHTaskPlanRequirementSource(ctx context.Context, current task.Task,
 	source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+	if source.Kind == task.PlanVerificationRequirementTaskAttachment {
+		return s.resolveCloudDSHTaskPlanTaskAttachmentSource(ctx, current, source)
+	}
 	if source.Kind == task.PlanVerificationRequirementProjectFile {
 		return task.PlanVerificationRequirementSource{}, domain.NewError(domain.CodeUnsupported,
 			"project-file requirement source cannot be resolved from immutable Workspace bytes")
@@ -118,6 +123,93 @@ FOR SHARE`, source.MessageID, current.ID, current.OwnerID, current.ConversationI
 		return task.PlanVerificationRequirementSource{}, err
 	}
 	return resolved, nil
+}
+
+func (s *Store) resolveCloudDSHTaskPlanTaskAttachmentSource(ctx context.Context, current task.Task,
+	source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+	if ctx == nil || !domain.ValidTaskID(current.ID) || !domain.ValidUserID(current.OwnerID) ||
+		!domain.ValidConversationID(current.ConversationID) || current.CurrentRevision == nil || *current.CurrentRevision < 0 ||
+		current.AgentSessionID == "" || source.Locator != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator ||
+		source.HistoryResultToken != "" || source.MessageID != "" || source.WorkspacePath != "" || source.WorkspaceRevision != nil ||
+		source.ParentAttachmentID != "" || source.ReadCallID != "" || source.ContentSHA256 != "" ||
+		(source.AttachmentPage != nil && (*source.AttachmentPage < 1 || *source.AttachmentPage > task.MaxPlanVerificationAttachmentPage)) ||
+		(!personal.ValidPersonalAttachmentID(source.AttachmentID) && !app.ValidProjectConversationAttachmentID(source.AttachmentID)) {
+		return task.PlanVerificationRequirementSource{}, domain.InvalidArgument("task_plan.requirement_source", "Task attachment source locator is invalid")
+	}
+	var resolved task.PlanVerificationRequirementSource
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var ownerID, conversationID, status, agentSessionID string
+		var taskRevision int64
+		if err := tx.QueryRow(ctx, `SELECT owner_id,conversation_id,current_revision,status,agent_session_id
+FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeNotFound, "Task attachment source Task not found")
+			}
+			return fmt.Errorf("read Task attachment source Task: %w", err)
+		}
+		if ownerID != current.OwnerID || conversationID != current.ConversationID || taskRevision != *current.CurrentRevision ||
+			status != string(task.StatusRunning) || agentSessionID != current.AgentSessionID {
+			return domain.NewError(domain.CodeConflict, "Task attachment source Task changed")
+		}
+		page := ""
+		if source.AttachmentPage != nil {
+			page = fmt.Sprint(*source.AttachmentPage)
+		}
+		var payload []byte
+		err := tx.QueryRow(ctx, `SELECT e.payload
+FROM task_events e
+JOIN task_steps st ON st.task_id=e.task_id AND st.id=e.payload->>'step_id'
+WHERE e.task_id=$1 AND e.event_type='task.step' AND st.status='succeeded'
+ AND st.task_revision=$2 AND st.agent_session_id=$3 AND st.tool_name='morde_read_task_attachment'
+ AND e.payload->>'status'='succeeded' AND e.payload #>> '{detail,tool}'='morde_read_task_attachment'
+ AND e.payload #>> '{detail,task_revision}'=$2::text AND e.payload #>> '{detail,read_status}'='succeeded'
+ AND e.payload #>> '{detail,attachment_id}'=$4 AND COALESCE(e.payload #>> '{detail,pdf_page}','')=$5
+ AND e.payload #>> '{detail,call_id}'=st.tool_call_key AND st.tool_call_key<>''
+ AND COALESCE(e.payload #>> '{detail,attachment_sha256}','') ~ '^[a-f0-9]{64}$'
+ORDER BY e.sequence DESC LIMIT 1 FOR SHARE OF e,st`, current.ID, taskRevision, agentSessionID, source.AttachmentID, page).Scan(&payload)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeNotFound, "no successful current-revision read receipt exists for this Task attachment")
+		}
+		if err != nil {
+			return fmt.Errorf("resolve Task attachment read receipt: %w", err)
+		}
+		var receipt struct {
+			Status string `json:"status"`
+			Detail struct {
+				TaskRevision       int64  `json:"task_revision"`
+				AttachmentID       string `json:"attachment_id"`
+				AttachmentSHA256   string `json:"attachment_sha256"`
+				ParentAttachmentID string `json:"parent_attachment_id"`
+				CallID             string `json:"call_id"`
+				PDFPage            *int   `json:"pdf_page"`
+			} `json:"detail"`
+		}
+		if len(payload) == 0 || json.Unmarshal(payload, &receipt) != nil || receipt.Status != "succeeded" ||
+			receipt.Detail.TaskRevision != taskRevision || receipt.Detail.AttachmentID != source.AttachmentID ||
+			!validPlanDigest(receipt.Detail.AttachmentSHA256) || receipt.Detail.CallID == "" || len(receipt.Detail.CallID) > 256 ||
+			(source.AttachmentPage != nil && (receipt.Detail.PDFPage == nil || *receipt.Detail.PDFPage != *source.AttachmentPage)) ||
+			(receipt.Detail.ParentAttachmentID != "" && !app.ValidProjectConversationAttachmentID(receipt.Detail.ParentAttachmentID)) ||
+			(receipt.Detail.PDFPage != nil && (*receipt.Detail.PDFPage < 1 || *receipt.Detail.PDFPage > task.MaxPlanVerificationAttachmentPage)) {
+			return domain.NewError(domain.CodeInvalidState, "stored Task attachment read receipt is invalid")
+		}
+		resolved = task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+			AttachmentID: receipt.Detail.AttachmentID, AttachmentPage: receipt.Detail.PDFPage,
+			ParentAttachmentID: receipt.Detail.ParentAttachmentID, ReadCallID: receipt.Detail.CallID,
+			ContentSHA256: receipt.Detail.AttachmentSHA256}
+		return nil
+	})
+	if err != nil {
+		return task.PlanVerificationRequirementSource{}, err
+	}
+	return resolved, nil
+}
+
+func validPlanDigest(value string) bool {
+	if len(value) != sha256.Size*2 || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
 }
 
 func verifyTaskPlanInitialReceipt(ctx context.Context, tx pgx.Tx, current task.Task, messageID string, sequence int64) error {

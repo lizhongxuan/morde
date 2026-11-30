@@ -72,17 +72,19 @@ type CloudDSHTaskPlanRequirementSourceResolver interface {
 
 func cloudDSHTaskPlanDefinition() AgentToolDefinition {
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskPlanToolName,
-		Description: strings.TrimSpace(`For complex work, not simple questions. Provide goal, scope, method and acceptance criteria. Don't ask permission or expand scope; cost stays unknown unless verified. Revise when approach changes.
+		Description: strings.TrimSpace(`For complex tasks provide goal, scope, method and acceptance criteria. Don't ask permission or broaden scope. Keep costs unknown unless verified; revise the plan when approach changes.
 
-For fix plans classify every step's verification_applicability as check or not_applicable. Map each explicit user/project check to a source-backed required check and requirement_manifest obligation. Use bounded commands and Workspace-relative coverage; run required checks before completing their step. If a check fails or cannot run, leave it unmet and report it. Use risk_selected for risk-based checks; use full_suite only when requested or justified by risk, otherwise targeted. Server resolves sources, refs and digests. A plan is a candidate, never proof; do not claim completeness or verification.
+For fix plans classify every step's verification_applicability. Map explicit user/project checks to source-backed required checks and requirement_manifest obligations; use risk_selected for risk checks. Use bounded commands and Workspace-relative coverage; run required checks before completing their step. If a check fails or cannot run, leave it unmet and report it; use full_suite only when requested or justified by risk, otherwise targeted. The server resolves source refs and digests. A plan is a candidate; do not claim completeness or verification.
 
-For user_message use locator=current_task_input, locator=current_task_turn_input, or locator=history_search_result with the exact history_result_token from authorized morde_current_conversation_history_search results. Search uses the Task's fixed through_sequence and may omit later messages. Never infer or invent IDs or hashes.
+For user_message use locator=current_task_input, locator=current_task_turn_input or locator=history_search_result with the exact history_result_token from authorized morde_current_conversation_history_search results. Search uses the fixed through_sequence and may omit later messages. Never infer or invent IDs or hashes.
 
-For project_file use path/revision from an authorized immutable Workspace read. Server verifies and hashes it; unresolved source is not risk_selected. This metadata grants no permission. Old plans without typed checks keep unknown applicability.
+For project_file cite path/revision from an authorized immutable Workspace read; the server verifies bytes and hash. This metadata grants no access. Legacy plans keep unknown applicability.
 
-If prior_requirement_set.state is candidate, include requirement_rebase v1 and account for every prior ID exactly once. Preserve or reverify unchanged obligations, redo changed work/definitions, and remove only obligations explicitly withdrawn by this revision. Map active entries to current requirement_manifest refs. Old evidence never satisfies this revision; server checks the mapping against the stored plan.
+For task_attachment use locator=current_task_attachment_read and attachment_id from a successful morde_read_task_attachment call in this Task revision. The server binds the read receipt and digest; never supply a hash, call ID or parent ID.
 
-Optional fix_plan: up to 8 changed files, risks and alternatives; root_cause: summary, repro output, up to 8 Workspace-relative locations. Fix only in authorized scope. H07 evaluates checks; a failing baseline isn't universal.`),
+When rebasing a candidate, include requirement_rebase v1 and account for each prior ID once. Preserve or reverify unchanged items, redo changed items and remove only explicitly withdrawn items. Map active entries to manifest refs. Old evidence does not satisfy the new revision.
+
+Optional fix_plan lists up to 8 changed files, risks and alternatives; root_cause has summary, repro output and up to 8 Workspace-relative locations. Fix only in authorized scope. H07 checks a failing baseline without assuming universal failure.`),
 		Parameters: cloudDSHTaskPlanParameters()}, RequiredScope: identity.ScopeTaskRead}
 }
 
@@ -95,6 +97,34 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 	properties, ok := schema["properties"].(map[string]any)
 	if !ok {
 		panic("task plan tool schema has no properties")
+	}
+	steps, _ := properties["steps"].(map[string]any)
+	stepItems, _ := steps["items"].(map[string]any)
+	stepProperties, _ := stepItems["properties"].(map[string]any)
+	verificationCheck, _ := stepProperties["verification_check"].(map[string]any)
+	verificationProperties, _ := verificationCheck["properties"].(map[string]any)
+	if verificationProperties != nil {
+		verificationProperties["requirement_source"] = cloudDSHTaskPlanRequirementSourceToolSchema()
+	}
+	manifest, _ := properties["requirement_manifest"].(map[string]any)
+	manifestProperties, _ := manifest["properties"].(map[string]any)
+	obligations, _ := manifestProperties["obligations"].(map[string]any)
+	obligationItems, _ := obligations["items"].(map[string]any)
+	obligationProperties, _ := obligationItems["properties"].(map[string]any)
+	if source, ok := obligationProperties["source"].(map[string]any); ok {
+		sourceProperties, _ := source["properties"].(map[string]any)
+		if sourceProperties != nil {
+			sourceProperties["kind"] = map[string]any{"type": "string", "enum": []string{
+				string(task.PlanVerificationRequirementUserMessage), string(task.PlanVerificationRequirementProjectFile),
+				string(task.PlanVerificationRequirementTaskAttachment),
+			}}
+			sourceProperties["locator"] = map[string]any{"type": "string", "enum": []string{
+				task.PlanVerificationRequirementCurrentTaskInputLocator, task.PlanVerificationRequirementCurrentTaskTurnInputLocator,
+				task.PlanVerificationRequirementHistorySearchResultLocator, task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator,
+			}}
+			sourceProperties["attachment_id"] = map[string]any{"type": "string", "pattern": "^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$"}
+			sourceProperties["attachment_page"] = map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanVerificationAttachmentPage}
+		}
 	}
 	properties["requirement_rebase"] = map[string]any{
 		"type": "object",
@@ -118,6 +148,29 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 		panic("task plan tool schema could not be encoded")
 	}
 	return encoded
+}
+
+func cloudDSHTaskPlanRequirementSourceToolSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"kind": map[string]any{"type": "string", "enum": []string{
+				string(task.PlanVerificationRequirementUserMessage), string(task.PlanVerificationRequirementProjectFile),
+				string(task.PlanVerificationRequirementTaskAttachment),
+			}},
+			"locator": map[string]any{"type": "string", "enum": []string{
+				task.PlanVerificationRequirementCurrentTaskInputLocator, task.PlanVerificationRequirementCurrentTaskTurnInputLocator,
+				task.PlanVerificationRequirementHistorySearchResultLocator, task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator,
+			}},
+			"history_result_token": map[string]any{"type": "string", "minLength": 1, "maxLength": task.PlanVerificationRequirementHistoryResultTokenMaxBytes},
+			"workspace_path":       map[string]any{"type": "string", "maxLength": 512},
+			"workspace_revision":   map[string]any{"type": "integer", "minimum": 0},
+			"attachment_id":        map[string]any{"type": "string", "pattern": "^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$"},
+			"attachment_page":      map[string]any{"type": "integer", "minimum": 1, "maximum": task.MaxPlanVerificationAttachmentPage},
+		},
+		"required":             []string{"kind"},
+		"additionalProperties": false,
+	}
 }
 
 // requireCompleteTaskPlanBrief is the write gate (E01): a task that already
@@ -476,6 +529,12 @@ func (b *CloudDSHToolBroker) resolveTaskPlanRequirementSources(ctx context.Conte
 		source := check.RequirementSource
 		expectedMessageID := ""
 		expectedContentSHA256 := ""
+		expectedAttachmentID := ""
+		var expectedAttachmentPage *int
+		if source.Kind == task.PlanVerificationRequirementTaskAttachment {
+			expectedAttachmentID = source.AttachmentID
+			expectedAttachmentPage = source.AttachmentPage
+		}
 		if source.Kind == task.PlanVerificationRequirementUserMessage &&
 			source.Locator == task.PlanVerificationRequirementCurrentTaskTurnInputLocator {
 			if !domain.ValidMessageID(currentTaskTurnMessageID) {
@@ -534,7 +593,9 @@ func (b *CloudDSHToolBroker) resolveTaskPlanRequirementSources(ctx context.Conte
 		}
 		if resolved.Kind != source.Kind || resolved.Locator != "" || resolved.HistoryResultToken != "" ||
 			(expectedMessageID != "" && resolved.MessageID != expectedMessageID) ||
-			(expectedContentSHA256 != "" && resolved.ContentSHA256 != expectedContentSHA256) {
+			(expectedContentSHA256 != "" && resolved.ContentSHA256 != expectedContentSHA256) ||
+			(expectedAttachmentID != "" && resolved.AttachmentID != expectedAttachmentID) ||
+			(expectedAttachmentPage != nil && (resolved.AttachmentPage == nil || *resolved.AttachmentPage != *expectedAttachmentPage)) {
 			return domain.NewError(domain.CodeInvalidState, "task plan requirement source resolver returned a non-canonical source")
 		}
 		checkCopy := *check
@@ -556,6 +617,12 @@ func (b *CloudDSHToolBroker) resolveTaskPlanRequirementManifest(ctx context.Cont
 		ref := obligation.Ref
 		source := obligation.Source
 		expectedMessageID, expectedContentSHA256 := "", ""
+		expectedAttachmentID := ""
+		var expectedAttachmentPage *int
+		if source.Kind == task.PlanVerificationRequirementTaskAttachment {
+			expectedAttachmentID = source.AttachmentID
+			expectedAttachmentPage = source.AttachmentPage
+		}
 		if source.Kind == task.PlanVerificationRequirementUserMessage &&
 			source.Locator == task.PlanVerificationRequirementCurrentTaskTurnInputLocator {
 			if !domain.ValidMessageID(currentTaskTurnMessageID) {
@@ -601,7 +668,9 @@ func (b *CloudDSHToolBroker) resolveTaskPlanRequirementManifest(ctx context.Cont
 		}
 		if resolved.Kind != source.Kind || resolved.Locator != "" || resolved.HistoryResultToken != "" ||
 			(expectedMessageID != "" && resolved.MessageID != expectedMessageID) ||
-			(expectedContentSHA256 != "" && resolved.ContentSHA256 != expectedContentSHA256) {
+			(expectedContentSHA256 != "" && resolved.ContentSHA256 != expectedContentSHA256) ||
+			(expectedAttachmentID != "" && resolved.AttachmentID != expectedAttachmentID) ||
+			(expectedAttachmentPage != nil && (resolved.AttachmentPage == nil || *resolved.AttachmentPage != *expectedAttachmentPage)) {
 			return domain.NewError(domain.CodeInvalidState, "task plan requirement source resolver returned a non-canonical source")
 		}
 		obligation.Source = resolved

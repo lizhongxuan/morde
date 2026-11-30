@@ -181,6 +181,8 @@ func TestPlanSubmissionInputAllowsUnhashedRequirementLocators(t *testing.T) {
 		"history search result": {Kind: PlanVerificationRequirementUserMessage, Locator: PlanVerificationRequirementHistorySearchResultLocator,
 			HistoryResultToken: "signed.history.result.token"},
 		"project snapshot locator": {Kind: PlanVerificationRequirementProjectFile, WorkspacePath: "AGENTS.md", WorkspaceRevision: &workspaceRevision},
+		"successful task attachment read": {Kind: PlanVerificationRequirementTaskAttachment,
+			Locator: PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: "pa_0123456789abcdef0123456789abcdef"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			check := &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
@@ -259,6 +261,59 @@ func TestPlanSubmissionInputAllowsUnhashedRequirementLocators(t *testing.T) {
 			t.Fatalf("canonical server-resolved plan rejected: %v", err)
 		}
 	})
+}
+
+func TestPlanTaskAttachmentRequirementSourceValidation(t *testing.T) {
+	attachmentID := "pa_0123456789abcdef0123456789abcdef"
+	page := 3
+	input := PlanVerificationRequirementSource{Kind: PlanVerificationRequirementTaskAttachment,
+		Locator: PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: attachmentID, AttachmentPage: &page}
+	plan := Plan{TaskRevision: 1, Revision: 1, Goal: "Check design input", CostEstimateState: "unknown", FixPlan: &FixPlan{},
+		Steps: []PlanStep{{ID: "verify", Title: "Verify the design requirement", Status: PlanStepPending,
+			VerificationApplicability: PlanVerificationApplicabilityCheck,
+			VerificationCheck: &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
+				Command: "go test ./...", CoveragePaths: []string{"server"}, RequirementSource: &input}}}}
+	if err := plan.ValidateSubmissionInput(); err != nil {
+		t.Fatalf("valid attachment source locator rejected: %v", err)
+	}
+	if err := plan.ValidateSubmission(); err == nil {
+		t.Fatal("unresolved attachment locator was accepted as a persisted plan")
+	}
+
+	canonical := PlanVerificationRequirementSource{Kind: PlanVerificationRequirementTaskAttachment,
+		AttachmentID: attachmentID, AttachmentPage: &page, ParentAttachmentID: "pca_1123456789abcdef0123456789abcdef",
+		ReadCallID: "read-design-page-3", ContentSHA256: strings.Repeat("a", 64)}
+	check := *plan.Steps[0].VerificationCheck
+	check.RequirementSource = &canonical
+	plan.Steps[0].VerificationCheck = &check
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("valid canonical attachment source rejected: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*PlanVerificationRequirementSource){
+		"untrusted digest":  func(source *PlanVerificationRequirementSource) { source.ContentSHA256 = strings.Repeat("A", 64) },
+		"missing read call": func(source *PlanVerificationRequirementSource) { source.ReadCallID = "" },
+		"invalid parent ID": func(source *PlanVerificationRequirementSource) {
+			source.ParentAttachmentID = "pa_1123456789abcdef0123456789abcdef"
+		},
+		"page out of range": func(source *PlanVerificationRequirementSource) {
+			value := MaxPlanVerificationAttachmentPage + 1
+			source.AttachmentPage = &value
+		},
+	} {
+		t.Run("reject canonical "+name, func(t *testing.T) {
+			source := canonical
+			mutate(&source)
+			badPlan := plan
+			badPlan.Steps = append([]PlanStep(nil), plan.Steps...)
+			badCheck := *plan.Steps[0].VerificationCheck
+			badCheck.RequirementSource = &source
+			badPlan.Steps[0].VerificationCheck = &badCheck
+			if err := badPlan.Validate(); err == nil {
+				t.Fatal("invalid canonical attachment source was accepted")
+			}
+		})
+	}
 }
 
 func TestPlanRequirementManifestInputAndCanonicalDigest(t *testing.T) {

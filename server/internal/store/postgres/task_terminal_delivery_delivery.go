@@ -206,6 +206,20 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 	var published bool
 	var messageID string
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		// Read identity without a row lock, then take the same conversation receipt
+		// fence as user-message routing before locking the Task or delivery source.
+		// Route application and terminal publication therefore serialize on the
+		// original conversation before either can change the Task revision.
+		peeked, leaseActive, found, err := peekTaskTerminalDeliveryClaimInTx(ctx, tx, requested.ID)
+		if err != nil || !found {
+			return err
+		}
+		if !sameTaskTerminalDeliverySource(peeked, requested) {
+			return nil
+		}
+		if err := lockTaskTerminalDeliveryConversationScopeInTx(ctx, tx, peeked); err != nil {
+			return err
+		}
 		stored, leaseActive, found, err := loadTaskTerminalDeliveryClaimInTx(ctx, tx, requested.ID)
 		if err != nil || !found {
 			return err
@@ -235,14 +249,6 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 			!bytes.Equal(stored.ResponseSHA256, requested.ResponseSHA256) {
 			return nil
 		}
-		var conversationID string
-		if err := tx.QueryRow(ctx, `SELECT id FROM conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE`,
-			stored.ConversationID, stored.OwnerID).Scan(&conversationID); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return invalidateTaskTerminalDeliveryInTx(ctx, tx, stored)
-			}
-			return fmt.Errorf("lock conversation before Task terminal delivery: %w", err)
-		}
 		current, err := taskTerminalDeliveryCurrentAndAuthorizedInTx(ctx, tx, stored)
 		if err != nil {
 			return err
@@ -250,12 +256,29 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 		if !current {
 			return invalidateTaskTerminalDeliveryInTx(ctx, tx, stored)
 		}
-		steered, err := taskTerminalDeliveryHasLaterConversationInputInTx(ctx, tx, stored)
+		disposition, err := taskTerminalDeliveryLaterInputDispositionInTx(ctx, tx, stored)
 		if err != nil {
 			return err
 		}
-		if steered {
+		if disposition == taskTerminalDeliveryInputSupersedes {
 			return invalidateTaskTerminalDeliveryInTx(ctx, tx, stored)
+		}
+		if disposition == taskTerminalDeliveryInputUnresolved {
+			// Keep the encrypted, already prepared reply durable but out of the
+			// reply-ready scan until routing settles. The route finisher below
+			// restores reply_ready (or invalidates a superseded source) in its own
+			// transaction, so this row cannot starve other ready deliveries.
+			result, err := tx.Exec(ctx, `UPDATE task_terminal_delivery_outbox
+SET state='pending',updated_at=clock_timestamp()
+WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha256=$3`,
+				stored.ID, stored.ResponseCiphertext, stored.ResponseSHA256)
+			if err != nil {
+				return fmt.Errorf("defer Task terminal delivery for unresolved route: %w", err)
+			}
+			if result.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "Task terminal delivery changed while waiting for route classification")
+			}
+			return nil
 		}
 		messageID, err = domain.NewMessageID()
 		if err != nil {
@@ -286,6 +309,45 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 		return false, "", err
 	}
 	return published, messageID, nil
+}
+
+func peekTaskTerminalDeliveryClaimInTx(ctx context.Context, tx pgx.Tx, id int64) (
+	TaskTerminalDeliveryClaim, bool, bool, error) {
+	query := `SELECT ` + taskTerminalDeliverySelectColumns + `,COALESCE(delivery.lease_expires_at>clock_timestamp(),false)
+FROM task_terminal_delivery_outbox delivery WHERE delivery.id=$1`
+	claim, leaseActive, err := scanTaskTerminalDeliveryClaim(tx.QueryRow(ctx, query, id), true)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TaskTerminalDeliveryClaim{}, false, false, nil
+	}
+	if err != nil {
+		return TaskTerminalDeliveryClaim{}, false, false, fmt.Errorf("peek Task terminal delivery before receipt lock: %w", err)
+	}
+	return claim, leaseActive, true, nil
+}
+
+func lockTaskTerminalDeliveryConversationScopeInTx(ctx context.Context, tx pgx.Tx,
+	claim TaskTerminalDeliveryClaim) error {
+	var ownerID, initiatorID, conversationID, projectID string
+	err := tx.QueryRow(ctx, `SELECT task.owner_id,task.initiator_id,task.conversation_id,COALESCE(task.project_id,'')
+FROM tasks task WHERE task.id=$1`, claim.TaskID).Scan(&ownerID, &initiatorID, &conversationID, &projectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeNotFound, "Task terminal delivery conversation is unavailable")
+	}
+	if err != nil {
+		return fmt.Errorf("read Task terminal delivery conversation scope: %w", err)
+	}
+	if ownerID != claim.OwnerID || initiatorID != claim.InitiatorID || conversationID != claim.ConversationID {
+		return domain.NewError(domain.CodeConflict, "Task terminal delivery conversation identity changed")
+	}
+	var serviceInstanceID string
+	if err := tx.QueryRow(ctx, `SELECT instance_id::text FROM service_identity WHERE singleton=true`).Scan(&serviceInstanceID); err != nil {
+		return fmt.Errorf("read service instance for Task terminal delivery receipt: %w", err)
+	}
+	return lockConversationReceiptScopeInTx(ctx, tx, app.ConversationMessageReceipt{
+		Message:           conversation.Message{OwnerID: ownerID, ActorID: initiatorID, ConversationID: conversationID},
+		ServiceInstanceID: serviceInstanceID,
+		Input:             app.ConversationRoutingInput{ProjectID: projectID},
+	})
 }
 
 func appTaskTerminalDeliveryClaim(claim TaskTerminalDeliveryClaim) app.TaskTerminalDeliveryClaim {
@@ -428,7 +490,10 @@ FROM client_installations WHERE id=$1 AND owner_id=$2`+lock, installationID.Stri
 func invalidateTaskTerminalDeliveryInTx(ctx context.Context, tx pgx.Tx, claim TaskTerminalDeliveryClaim) error {
 	result, err := tx.Exec(ctx, `UPDATE task_terminal_delivery_outbox
 SET state='invalidated',lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
-WHERE id=$1 AND state IN ('claimed','reply_ready') AND claim_generation=$2`, claim.ID, claim.ClaimGeneration)
+WHERE id=$1 AND (
+  (state IN ('claimed','reply_ready') AND claim_generation=$2)
+  OR (state='pending' AND response_ciphertext=$3 AND response_sha256=$4)
+)`, claim.ID, claim.ClaimGeneration, claim.ResponseCiphertext, claim.ResponseSHA256)
 	if err != nil {
 		return fmt.Errorf("invalidate stale Task terminal delivery: %w", err)
 	}
@@ -631,36 +696,150 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	return taskTerminalDeliveryValidationFacts{State: validationState, Findings: findings}, nil
 }
 
-func taskTerminalDeliveryHasLaterConversationInputInTx(ctx context.Context, tx pgx.Tx, claim TaskTerminalDeliveryClaim) (bool, error) {
-	// Publication holds the conversation lock. Exempt only an applied route that
-	// started a distinct Task and did not explicitly reference the source Task.
-	// The new Task's initial context ends immediately before its starting message,
-	// not before a subsequent steer, stop, or other follow-up to that Task.
-	var found bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
- SELECT 1 FROM task_events source
- JOIN conversation_messages message ON message.owner_id=$2 AND message.actor_id=$5
-   AND message.conversation_id=$6 AND message.role='user'
- LEFT JOIN conversation_message_routes route ON route.message_id=message.id
- WHERE source.task_id=$1 AND source.sequence=$3 AND source.event_type=$4
-   AND GREATEST(message.created_at,COALESCE(route.updated_at,message.created_at))>source.created_at
-   AND NOT EXISTS (
-     SELECT 1 FROM tasks other
-     JOIN task_events initial ON initial.task_id=other.id AND initial.sequence=1
-     WHERE route.state='routed' AND route.owner_id=message.owner_id AND route.actor_id=message.actor_id
-       AND route.conversation_id=message.conversation_id AND route.duplicate_of_message_id IS NULL
-       AND COALESCE(route.reference_task_id,'')<>source.task_id
-       AND message.delivery_status='applied' AND other.id=message.task_id AND other.id<>source.task_id
-       AND other.owner_id=message.owner_id AND other.initiator_id=message.actor_id
-       AND other.conversation_id=message.conversation_id
-       AND initial.payload#>'{conversation_context,through_sequence}'=to_jsonb(message.sequence-1)
-   )
-)`, claim.TaskID, claim.OwnerID, claim.SourceEventSequence, claim.SourceEventType, claim.InitiatorID,
-		claim.ConversationID).Scan(&found)
+type taskTerminalDeliveryInputDisposition uint8
+
+const (
+	taskTerminalDeliveryInputAllows taskTerminalDeliveryInputDisposition = iota
+	taskTerminalDeliveryInputUnresolved
+	taskTerminalDeliveryInputSupersedes
+)
+
+// taskTerminalDeliveryLaterInputDispositionInTx classifies causal input only
+// after its route has settled. A progress/status reply is safe to coexist with
+// this terminal explanation; a steer or revision supersedes it. A route still
+// being classified pauses publication instead of discarding the prepared reply.
+func taskTerminalDeliveryLaterInputDispositionInTx(ctx context.Context, tx pgx.Tx,
+	claim TaskTerminalDeliveryClaim) (taskTerminalDeliveryInputDisposition, error) {
+	rows, err := tx.Query(ctx, `SELECT message.id,message.delivery_status,message.delivery_mode,COALESCE(message.task_id,''),
+COALESCE(route.state,''),COALESCE(route.duplicate_of_message_id,''),
+EXISTS (SELECT 1 FROM task_revision_intents revision WHERE revision.message_id=message.id AND revision.task_id=$1),
+EXISTS (
+  SELECT 1 FROM tasks other
+  JOIN task_events initial ON initial.task_id=other.id AND initial.sequence=1
+  WHERE route.state='routed' AND route.owner_id=message.owner_id AND route.actor_id=message.actor_id
+    AND route.conversation_id=message.conversation_id AND route.duplicate_of_message_id IS NULL
+    AND COALESCE(route.reference_task_id,'')<>$1
+    AND message.delivery_status='applied' AND other.id=message.task_id AND other.id<>$1
+    AND other.owner_id=message.owner_id AND other.initiator_id=message.actor_id
+    AND other.conversation_id=message.conversation_id
+    AND initial.payload#>'{conversation_context,through_sequence}'=to_jsonb(message.sequence-1)
+),
+EXISTS (
+  SELECT 1 FROM tasks other
+  JOIN task_events initial ON initial.task_id=other.id AND initial.sequence=1
+  WHERE route.state='routed' AND route.owner_id=message.owner_id AND route.actor_id=message.actor_id
+    AND route.conversation_id=message.conversation_id AND route.duplicate_of_message_id IS NULL
+    AND route.reference_task_id=$1 AND message.delivery_status='applied'
+    AND other.id=message.task_id AND other.id<>$1
+    AND other.owner_id=message.owner_id AND other.initiator_id=message.actor_id
+    AND other.conversation_id=message.conversation_id
+    AND initial.payload#>'{conversation_context,through_sequence}'=to_jsonb(message.sequence-1)
+)
+FROM task_events source
+JOIN conversation_messages message ON message.owner_id=$2 AND message.actor_id=$5
+  AND message.conversation_id=$6 AND message.role='user'
+LEFT JOIN conversation_message_routes route ON route.message_id=message.id
+WHERE source.task_id=$1 AND source.sequence=$3 AND source.event_type=$4
+  AND message.created_at>source.created_at
+ORDER BY message.sequence,message.id`, claim.TaskID, claim.OwnerID, claim.SourceEventSequence,
+		claim.SourceEventType, claim.InitiatorID, claim.ConversationID)
 	if err != nil {
-		return false, fmt.Errorf("check later conversation input before terminal delivery publish: %w", err)
+		return taskTerminalDeliveryInputAllows, fmt.Errorf("read later conversation routes before terminal delivery publish: %w", err)
 	}
-	return found, nil
+	defer rows.Close()
+	disposition := taskTerminalDeliveryInputAllows
+	for rows.Next() {
+		var messageID, deliveryStatus, deliveryMode, messageTaskID, routeState, duplicateOf string
+		var hasRevision, independentTask, explicitlyReferencedTask bool
+		if err := rows.Scan(&messageID, &deliveryStatus, &deliveryMode, &messageTaskID, &routeState,
+			&duplicateOf, &hasRevision, &independentTask, &explicitlyReferencedTask); err != nil {
+			return taskTerminalDeliveryInputAllows, fmt.Errorf("scan later conversation route before terminal delivery publish: %w", err)
+		}
+		if independentTask || duplicateOf != "" {
+			continue
+		}
+		if explicitlyReferencedTask || hasRevision || deliveryMode == "steer" && messageTaskID == claim.TaskID ||
+			messageTaskID == claim.TaskID && deliveryStatus == "pending" && routeState == "routed" {
+			return taskTerminalDeliveryInputSupersedes, nil
+		}
+		switch routeState {
+		case "routed", "failed":
+			if routeState == "routed" && deliveryStatus != "applied" {
+				if disposition != taskTerminalDeliveryInputSupersedes {
+					disposition = taskTerminalDeliveryInputUnresolved
+				}
+			}
+		case "pending", "processing", "waiting_user", "waiting_adjustment", "":
+			if disposition != taskTerminalDeliveryInputSupersedes {
+				disposition = taskTerminalDeliveryInputUnresolved
+			}
+		default:
+			if disposition != taskTerminalDeliveryInputSupersedes {
+				disposition = taskTerminalDeliveryInputUnresolved
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return taskTerminalDeliveryInputAllows, fmt.Errorf("iterate later conversation routes before terminal delivery publish: %w", err)
+	}
+	return disposition, nil
+}
+
+// wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx reconciles
+// reply-ready sources paused by an unresolved route. The route transaction
+// owns the conversation receipt lock, so a second publisher cannot observe a
+// half-classified message while these durable rows are resumed or invalidated.
+func wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx context.Context, tx pgx.Tx,
+	ownerID, initiatorID, conversationID string) error {
+	rows, err := tx.Query(ctx, `SELECT `+taskTerminalDeliverySelectColumns+`,false
+FROM task_terminal_delivery_outbox delivery
+WHERE delivery.owner_id=$1 AND delivery.initiator_id=$2 AND delivery.conversation_id=$3
+  AND delivery.state='pending' AND delivery.response_ciphertext IS NOT NULL AND delivery.response_sha256 IS NOT NULL
+ORDER BY delivery.created_at,delivery.id
+FOR UPDATE OF delivery`, ownerID, initiatorID, conversationID)
+	if err != nil {
+		return fmt.Errorf("read deferred Task terminal deliveries after route: %w", err)
+	}
+	var deferred []TaskTerminalDeliveryClaim
+	for rows.Next() {
+		claim, _, err := scanTaskTerminalDeliveryClaim(rows, true)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("scan deferred Task terminal delivery after route: %w", err)
+		}
+		deferred = append(deferred, claim)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate deferred Task terminal deliveries after route: %w", err)
+	}
+	rows.Close()
+	for _, claim := range deferred {
+		disposition, err := taskTerminalDeliveryLaterInputDispositionInTx(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		switch disposition {
+		case taskTerminalDeliveryInputSupersedes:
+			if err := invalidateTaskTerminalDeliveryInTx(ctx, tx, claim); err != nil {
+				return err
+			}
+		case taskTerminalDeliveryInputAllows:
+			result, err := tx.Exec(ctx, `UPDATE task_terminal_delivery_outbox SET state='reply_ready',updated_at=clock_timestamp()
+WHERE id=$1 AND state='pending' AND response_ciphertext=$2 AND response_sha256=$3`,
+				claim.ID, claim.ResponseCiphertext, claim.ResponseSHA256)
+			if err != nil {
+				return fmt.Errorf("resume Task terminal delivery after route classification: %w", err)
+			}
+			if result.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "deferred Task terminal delivery changed during route classification")
+			}
+		case taskTerminalDeliveryInputUnresolved:
+			// Another later input remains in flight; leave this source out of the
+			// ready scan until that route also settles.
+		}
+	}
+	return nil
 }
 
 func taskTerminalDeliveryPublishedMessageMatchesInTx(ctx context.Context, tx pgx.Tx,

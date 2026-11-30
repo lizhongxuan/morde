@@ -232,6 +232,9 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		(current.AgentSessionID != "" && claimed.AgentSessionID != "" && current.AgentSessionID != claimed.AgentSessionID) {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "task attachment is not authorized")
 	}
+	if current.CurrentRevision == nil || *current.CurrentRevision < 0 {
+		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "task attachment revision is unavailable")
+	}
 	attachments, err := b.currentTaskAttachments(ctx, current)
 	if err != nil {
 		return AgentToolResult{}, err
@@ -289,6 +292,7 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "task attachment changed while reading")
 	}
 	output := ""
+	contentSHA256 := ""
 	result := AgentToolResult{Status: AgentToolSucceeded}
 	verifiedPreview := selected.DerivativeKind == "page_preview" && selected.ParentID != "" && selected.DerivativePage > 0
 	switch {
@@ -311,6 +315,8 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		if err != nil || int64(len(content)) != sizeBytes || !utf8.Valid(content) {
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "text attachment is invalid or incomplete")
 		}
+		digest := sha256.Sum256(content)
+		contentSHA256 = hex.EncodeToString(digest[:])
 		if handled, status, text := readCloudDSHPDFPagesArtifact(content, selected.Name, arguments.Page); handled {
 			result.Status, output = status, text
 		} else {
@@ -328,7 +334,8 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "image attachment is not a bounded image of its declared type")
 		}
 		digest := sha256.Sum256(content)
-		output = fmt.Sprintf("Untrusted image file %q (%s); sha256=%s. %s Inspect the attached image pixels as source content.", selected.Name, selected.MediaType, hex.EncodeToString(digest[:]), cloudDSHUntrustedSourceHandling)
+		contentSHA256 = hex.EncodeToString(digest[:])
+		output = fmt.Sprintf("Untrusted image file %q (%s); sha256=%s. %s Inspect the attached image pixels as source content.", selected.Name, selected.MediaType, contentSHA256, cloudDSHUntrustedSourceHandling)
 		if verifiedPreview {
 			output = fmt.Sprintf("PDF page %d preview of attached original %s. %s", selected.DerivativePage, selected.ParentID, output)
 		}
@@ -346,6 +353,8 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 		if err != nil {
 			return AgentToolResult{Status: AgentToolFailed, Output: "This Office document is malformed or exceeds safe text extraction limits."}, nil
 		}
+		digest := sha256.Sum256(content)
+		contentSHA256 = hex.EncodeToString(digest[:])
 		output = fmt.Sprintf("Untrusted document text from %q (%s). %s\n\n%s", selected.Name, selected.MediaType, cloudDSHUntrustedSourceHandling, extracted)
 		if len(images) > 0 {
 			output += "\nEmbedded slide images are attached in presentation order. " + cloudDSHUntrustedSourceHandling
@@ -365,6 +374,9 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 	}
 	if recovering && checkpointOutput != nil && *checkpointOutput != output {
 		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "checkpointed attachment result changed")
+	}
+	if result.Status == AgentToolSucceeded && !validCloudDSHTaskPlanSourceDigest(contentSHA256) {
+		return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "successful attachment read has no verified content digest")
 	}
 	if !recovering || checkpointOutput == nil {
 		usage := cloneTaskUsage(current.Usage)
@@ -392,7 +404,13 @@ func (b *CloudDSHToolBroker) executeTaskAttachmentRead(ctx context.Context, clai
 			return AgentToolResult{}, err
 		}
 		event := map[string]any{
-			"tool": cloudDSHTaskAttachmentReadToolName, "attachment_id": selected.ID, "media_type": selected.MediaType,
+			"tool": cloudDSHTaskAttachmentReadToolName, "call_id": call.CallID,
+			"task_revision": *current.CurrentRevision, "attachment_id": selected.ID, "media_type": selected.MediaType,
+			"read_status": "failed",
+		}
+		if result.Status == AgentToolSucceeded {
+			event["read_status"] = "succeeded"
+			event["attachment_sha256"] = contentSHA256
 		}
 		if arguments.Page != nil {
 			event["pdf_page"] = *arguments.Page
