@@ -397,3 +397,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 再将复合入口收窄到精确 G13 命令并拒绝无 `-count=1` 的缓存路径后，验证通过：`cd server && go test ./internal/app -count=1`（39.128 秒）；本机 loopback PostgreSQL 16 下 `CH_TEST_DATABASE_URL=<本机 loopback PostgreSQL 16> go test -timeout=15m ./internal/store/postgres -run '^(TestPostgresTaskValidationPlanCheckReplayVerifiesReceiptAndSources|TestTaskValidationReplaySkipsBaselineViewWhenPairTrustFails)$' -count=1`（4.100 秒，覆盖 G13 配对、两侧退出码和 H07 隔离）；`cd runtime/morde-runtime && go test -count=1 ./...`（macOS arm64）。Linux Docker Runtime 全包用例通过，仅跳过既有 `TestValidXAuthorityAcceptsGemOwned0664FileAndRejectsUnsafePath`：该测试夹具的 `filepath.Join(root, "child", "..", "Xauthority")` 会先规范化为与有效路径相同的字符串，无法构造预期的非规范路径；本次未改该用例。Linux G13 配对解析、overlay 构建/拒绝冲突及双侧 post-snapshot helper 用例通过。`gofmt -d` 和 `git diff --check` 通过。
 - PostgreSQL 16 仅为本机 loopback 临时容器，集成 fixture 人工持久化 pair operation/runner 和 B01 identity；这验证 Store 重验与 fail-closed 规则，不代表真实 Git tree/Workspace 完整内容一致的正例或实际 G13 Task。Linux Docker 测试没有执行需要 delegated cgroup 与 bubblewrap 的真实 Trusted Go 配对操作。真实 GitHub grant/Issue、真实模型、独立留出、`morde-pc` / iOS、Review/API 双端呈现仍未验，B01 与 B02 继续进行中。本次未访问测试服务器、未部署或作远端写入；本机 PostgreSQL 容器在验证后已清理。
 - `make pc` 从源码完成 Portal/Workbench/Electron 构建并启动实际 `morde-pc`；AX 状态显示客户端已打开。现有会话中没有本轮 G13 Task，故这只记为客户端构建/启动 smoke，不计 PC 红绿流程验收；没有发送新消息或改动客户端数据。
+
+## B01e · 完整 Git tree 与 Workspace 内容比较正例 · 2026-12-01
+
+- 新增 App 层比较器回归：临时 Workspace 同时包含根文件和嵌套目录/文件；fixture 提供完整、非截断的 Git tree、每个 blob 的固定 SHA/长度/模式以及逐文件读取结果。比较器确认 Workspace 全文件与目录对应到同一完整来源，回传当前 manifest/revision。
+- 同一用例将 tree 标为 truncated，确认比较结果保持未观察/不匹配并返回 `source_tree_is_not_complete`。
+- 验证通过：`cd server && go test ./internal/app -run '^TestCompareGitHubIssueBaselineWorkspaceRequiresAndAcceptsCompleteSourceCopy$' -count=1`；`gofmt` 已应用。该测试使用本地临时文件与合成来源回执，不代表用户授权的 GitHub MCP 读取或真实 Task；真实连接器 grant、实际仓库全量比对和 PC/iOS 流程仍待验。
