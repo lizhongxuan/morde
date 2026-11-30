@@ -49,7 +49,7 @@
   - **可复用。** 租约 fencing、检查点和已有消费事务模式。业务调度不新建同样的 Task。
   - **验收。** 覆盖关端、双 Worker 抢领、漏回调后到期补领、错代回调、恢复已过截止。至少一个实际墙钟跨夜样本单独登记。等候不消耗工作轮次，活跃预算和已产生的外部费用按原账本结算。[执行事务](../../server/internal/store/postgres/task_execution.go) · [Worker 领取和续租](../../server/internal/worker/task_worker.go) · [检查点持久化](../../server/internal/worker/cloud_dsh_session_tree.go) · [状态转移](../../server/internal/domain/task/types.go)
 
-- [ ] **S04（未开始，依赖 S03）失败回到同一任务，未知操作先对账。**
+- [ ] **S04（进行中：同 Task、同连接器的已核实限流已在下次派发前强制遵守；同一 DSH 会话换路及未知结果组合仍待做，依赖 S03）失败回到同一任务，未知操作先对账。**
 
   - **改动。** 改 `runCloudDSH` 的 `AgentToolFailed / TerminalForAttempt` 分支和 `FailTerminalToolAttempt`。按工具与操作账本区分已证实失败、未派发、已派发但结果未知、待批准及暂不可用。限流要同时保留该次失败和最早复查时间，当前要求优先寻找同一目标的授权替代或独立工作。
   - **可复用。** 保留普通失败返回同一 DSH 会话的机制、`CloudDSHToolBroker.Reconcile`、`authorizeMCPCall` 的精确审批，以及 `TaskService.RetryStep` 到 `RequestTaskStepRetry` 的手动重试语义。重投先查操作状态。协议或 checkpoint 不可信时沿现有停机与对账处理。[重试入口](../../server/internal/app/task_service.go)

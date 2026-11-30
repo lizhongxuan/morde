@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -248,6 +249,66 @@ func TestPostgresMCPConnectorOperationDispatchedCompletionAndUnknownAreTerminal(
 	}
 	if err := store.MarkMCPConnectorOperationUnknown(ctx, unknownDispatched, fixture.leaseOwner, "different summary"); domain.CodeOf(err) != domain.CodeConflict {
 		t.Fatalf("unknown result was overwritten: %v", err)
+	}
+}
+
+func TestPostgresMCPConnectorRateLimitFencesNewDispatchUntilRetryTime(t *testing.T) {
+	store, _ := newTemporaryStore(t)
+	ctx := context.Background()
+	owner := createPreRetirementTestUser(t, store, 8, 20_000, 40_000)
+	fixture := newMCPConnectorOperationFixture(t, ctx, store, owner.ID, "mcp-operation-cooldown")
+	prepare := func(key string) app.MCPConnectorOperation {
+		t.Helper()
+		prepared, _, err := store.PrepareMCPConnectorOperation(ctx, fixture.operation(key, "search"), fixture.leaseOwner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	first, err := store.MarkMCPConnectorOperationDispatched(ctx, prepare("first-rate-limit"), fixture.leaseOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := store.CompleteMCPConnectorOperation(ctx, first, fixture.leaseOwner, task.OperationFailed,
+		`{"is_error":true,"structured_content":{"code":"connector_rate_limited","terminal_for_attempt":true,"retry_after_seconds":300}}`)
+	if err != nil || failed.Status != task.OperationFailed {
+		t.Fatalf("commit definitive connector failure: %s %v", failed.Status, err)
+	}
+	second := prepare("new-call-during-cooldown")
+	_, err = store.MarkMCPConnectorOperationDispatched(ctx, second, fixture.leaseOwner)
+	var retry *domain.Error
+	if !errors.As(err, &retry) || retry.Code != domain.CodeRateLimited || retry.RetryAfter < 280*time.Second || retry.RetryAfter > 300*time.Second {
+		t.Fatalf("new call must be blocked with remaining cooldown; got %v", err)
+	}
+	current, err := store.GetMCPConnectorOperation(ctx, owner.ID, fixture.running.ID, fixture.connectorID, second.Key)
+	if err != nil || current.Status != task.OperationPrepared {
+		t.Fatalf("blocked operation crossed the dispatch boundary: status=%s err=%v", current.Status, err)
+	}
+	alternate := fixture
+	alternate.connectorID = mustID(t, domain.NewMCPConnectorID)
+	if _, err := store.pool.Exec(ctx, `INSERT INTO mcp_connectors (id, owner_id, name, endpoint_url, enabled, credential_version, revision)
+VALUES ($1,$2,'alternate','https://other-connector.example.test/mcp',true,0,1)`, alternate.connectorID, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_grants
+(task_id, owner_id, connector_owner_id, connector_id, connector_revision, credential_version, grant_version)
+VALUES ($1,$2,$2,$3,1,0,1)`, fixture.running.ID, owner.ID, alternate.connectorID); err != nil {
+		t.Fatal(err)
+	}
+	unrelated, _, err := store.PrepareMCPConnectorOperation(ctx, alternate.operation("approved-alternate", "search"), alternate.leaseOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unrelated, err = store.MarkMCPConnectorOperationDispatched(ctx, unrelated, alternate.leaseOwner); err != nil ||
+		unrelated.Status != task.OperationDispatched {
+		t.Fatalf("approved independent connector inherited cooldown: status=%s err=%v", unrelated.Status, err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET updated_at=clock_timestamp()-interval '301 seconds' WHERE id=$1`, failed.ID); err != nil {
+		t.Fatal(err)
+	}
+	dispatched, err := store.MarkMCPConnectorOperationDispatched(ctx, second, fixture.leaseOwner)
+	if err != nil || dispatched.Status != task.OperationDispatched {
+		t.Fatalf("operation after cooldown: status=%s err=%v", dispatched.Status, err)
 	}
 }
 

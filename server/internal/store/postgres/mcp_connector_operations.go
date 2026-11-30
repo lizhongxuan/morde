@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"morde/server/internal/app"
@@ -207,6 +208,9 @@ func (s *Store) MarkMCPConnectorOperationDispatched(ctx context.Context, value a
 			inputPending = true
 			return nil
 		}
+		if err := requireMCPConnectorDispatchCooldownElapsed(ctx, tx, stored); err != nil {
+			return err
+		}
 		if _, err := admitMCPConnectorOperationTaskPlanStepInTx(ctx, tx, stored, value.PlanRevision, value.PlanStepID); err != nil {
 			return err
 		}
@@ -226,6 +230,49 @@ WHERE id=$1 AND task_id=$2 AND owner_id=$3 AND COALESCE(connector_id, 'builtin:'
 		return result, app.NewTaskInputPendingError(supersedingMessages)
 	}
 	return result, err
+}
+
+// requireMCPConnectorDispatchCooldownElapsed prevents a new operation key
+// from skipping a proven Retry-After. The Task lease row is locked by the
+// caller; completing a previous dispatch also takes that lock.
+func requireMCPConnectorDispatchCooldownElapsed(ctx context.Context, tx pgx.Tx, operation app.MCPConnectorOperation) error {
+	connectorID, builtinService := mcpOperationSourceColumns(operation.ConnectorID)
+	rows, err := tx.Query(ctx, `SELECT result,updated_at,statement_timestamp()
+FROM task_mcp_connector_operations
+WHERE task_id=$1 AND owner_id=$2 AND connector_id IS NOT DISTINCT FROM $3::text AND builtin_service IS NOT DISTINCT FROM $4::text
+  AND connector_revision=$5 AND credential_version=$6 AND grant_version=$7 AND task_revision=$8
+  AND status='failed' AND updated_at > statement_timestamp()-interval '24 hours'`,
+		operation.TaskID, operation.OwnerID, connectorID, builtinService, operation.ConnectorRevision,
+		operation.CredentialVersion, operation.GrantVersion, nullableMCPRevision(operation.TaskRevision))
+	if err != nil {
+		return fmt.Errorf("read MCP connector cooldown: %w", err)
+	}
+	defer rows.Close()
+	var latestUntil, observedAt time.Time
+	for rows.Next() {
+		var encoded string
+		var failedAt time.Time
+		if err := rows.Scan(&encoded, &failedAt, &observedAt); err != nil {
+			return fmt.Errorf("read MCP connector cooldown evidence: %w", err)
+		}
+		if seconds, ok := app.MCPConnectorTerminalRetryAfterSeconds(encoded); ok {
+			until := failedAt.Add(time.Duration(seconds) * time.Second)
+			if until.After(latestUntil) {
+				latestUntil = until
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate MCP connector cooldown evidence: %w", err)
+	}
+	if latestUntil.After(observedAt) {
+		err := domain.NewError(domain.CodeRateLimited, "the connector is still in its confirmed rate-limit cooldown")
+		err.RetryAfter = latestUntil.Sub(observedAt)
+		err.Details["reason"] = "connector_rate_limit_cooldown"
+		err.Details["retry_not_before"] = latestUntil.UTC().Format(time.RFC3339Nano)
+		return err
+	}
+	return nil
 }
 
 // admitMCPConnectorOperationTaskPlanStepInTx gates MCP dispatch using the
