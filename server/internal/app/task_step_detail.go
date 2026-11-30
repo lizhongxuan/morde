@@ -269,7 +269,7 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 		(name != cloudDSHWorkspaceReadToolName && name != cloudDSHWorkspaceReadRangeToolName && name != cloudDSHWorkspaceSearchToolName) {
 		return nil
 	}
-	arguments, err := validateAgentToolArguments(rawArguments)
+	_, err := validateAgentToolArguments(rawArguments)
 	if err != nil {
 		return nil
 	}
@@ -277,7 +277,7 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 	if planErr != nil {
 		return nil
 	}
-	arguments = planArguments.BusinessArgs
+	arguments := planArguments.BusinessArgs
 	var expectedRevision int64
 	var ok bool
 	if name == cloudDSHWorkspaceReadToolName {

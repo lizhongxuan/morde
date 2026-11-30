@@ -178,6 +178,11 @@
 
 - 回归：`go test ./internal/app -run 'TestGitHubScoped' -count=1` 定向组通过，之后 App 包全量通过。只读材料能力已接入；尚未把 Issue/commit/tree/source SHA 事务化绑定为 G13 baseline receipt，也未验证真实账号授权、工作区 checkout 身份或缺权回告，所以 B01 仍进行中。
 
+## B01b · 将已批准的只读 Issue 材料绑定为基线回执
+
+- 选中 MCP 的本地 `resolve_issue_baseline` 只处理同一 Task/修订内已有的 Issue、固定 commit、精确 SHA tree 和 source 文件只读调用。它重新核对每个 CallID 对应的原请求参数、请求哈希和批准摘要，并要求 Task revision、Workspace ID、输入/检查点 revision 与 ContextDigest 保持一致；输出包含输入与证据完整性摘要的回执。该工具本身不发起新 GitHub 请求、不新增写操作授权，也不宣称 GitHub 源码内容已与 Workspace 副本逐字相同（`matches_source_content=false`）。
+- 回归：`cd server && go test ./internal/app -run '^(TestGitHub|TestSelectedMCP)' -count=1` 通过；同时运行的 App 定向回归通过。回执只由本地受控 fixture 验证；没有真实 GitHub 授权调用、真实 Workspace checkout 身份或真实 DeepSeek 运行，因此 B01 仍进行中。
+
 ## S02d · 根 Agent 可按计划版本主动查询验证缺口
 
 在现有 Broker 只读工具目录加入 `morde_task_plan_verification`，供有 Host 的已授权根 Agent 交稿前查看实际落库检查。目前只读取带缺陷修复说明的当前计划。绑定任务修订、根会话、租约、计划版本和计划事件；读到待验项不是重试授权，观察成功也不代表最终候选完成覆盖。该工具不加入子 Agent 的可委派清单，在容量不足时不挤掉既有权限和结果证据。
@@ -262,3 +267,10 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - PostgreSQL 回归 `TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery` 验证并发普通/直接发布后 checkpoint 指向最新 revision、读取完整 manifest、旧键无法重放、新候选以新键成功发布；另验证未知 MCP 操作未结清时发布保持 busy 且 checkpoint/event 不前进，操作对账后同键冲突才推进 checkpoint 并记录一次事件。`TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart` 同批通过。
 - 应用层 `TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict` 与 `TestWorkspaceReadLatestCheckpointRecordsObservedRevision` 通过。定向命令：`cd server && go test ./internal/app -run 'TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict|TestWorkspaceReadLatestCheckpointRecordsObservedRevision' -count=1`；隔离 PostgreSQL 命令：`CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> go test ./internal/store/postgres -run '^(TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery|TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart)$' -count=1`；`gofmt -d` 与 `git diff --check` 无差异/错误。
 - 这是服务端受控 fixture 结果，不是实际 DSH 或 PC 任务验收；未使用真实模型。真实 PC 从原会话打开候选差异/已验证产物、确认候选绑定和实际验证回执仍待完成，S06 不签收。
+
+## S06j · 全量服务端集成回归与 lint 基线
+
+- 本轮以隔离 PostgreSQL 16 执行 `cd server && CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> make it`，全量 `go test -timeout=45m ./...` 通过；`internal/store/postgres` 用时 2405.210s，`internal/worker` 用时 586.121s。OpenSandbox 环境变量未配置，Makefile 明确报告该组跳过；因此该通过不包含真实 OpenSandbox 服务验证。编译器另外提示若干依赖对象面向较新 macOS SDK 的链接警告，未影响测试结果。
+- `go test ./internal/app -run '^(TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict|TestWorkspaceReadLatestCheckpointRecordsObservedRevision)$' -count=1` 在本轮小型赋值清理后通过。`git diff --check` 与 `gofmt -d server/internal/app/task_step_detail.go` 无差异。
+- `make lint` 当前仍因 27 项既有仓库诊断退出非零，涉及 `internal/model/responses.go`、`internal/push/apns.go`、既有 App/Store/Worker 文件中的 body close/errcheck、errorlint、gofmt、ineffassign、staticcheck 和 unused 问题；这些报告不在本轮新增逻辑中。首次 lint 还指向 `task_step_detail.go` 的旧参数赋值，本轮改为仅校验输入、使用 plan business arguments，定向回归通过，复跑后剩余 27 项。`golangci-lint run --new-from-rev=HEAD ./cmd/... ./internal/... ./migrations` 通过，0 个新增问题。
+- 这是服务端回归，不等于用户侧候选交付验收。S06 仍需在实际 `morde-pc` 的原会话中打开候选差异/已验证产物；真实模型、OpenSandbox 与 Linux `openat2` 仍未覆盖。
