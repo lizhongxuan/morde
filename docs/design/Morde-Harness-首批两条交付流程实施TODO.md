@@ -37,7 +37,7 @@
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。
   - **验收。** 在收到响应前断线，用原 ID 重发只建一项 Task；受理后关 PC 仍执行；两会话同名项目互不串用，纯问答仍走原快答。[收件](../../server/internal/app/conversation_message_routing.go) · [创建与应用路由](../../server/internal/store/postgres/conversation_route_actions.go) · [Task 领取](../../server/internal/store/postgres/task_execution.go)
 
-- [ ] **S02（进行中：工具清单上限及最终回告保留待验状态已回归，按缺口续做和权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
+- [ ] **S02（进行中：工具清单、待验回告及运行中读取修复验证回执已回归，按缺口续做和权限变化仍待做）让同一主 Agent 依据缺口选下一步。**
 
   - **改动。** 改 `CloudDSHExecutor.ExecuteTask`、`runCloudDSH` 与 Node `runAgent` 的工具回包、恢复及 `completed_candidate` 边界。在合法性过滤后，由 DSH 选继续、换路、对账、等待、提问或交付。把决定及预期观察关联到要求、候选和已处理输入水位，重复输入复用原决定。改 `Definitions`、`appendSelectedMCPDefinitionsWithinLimit`、`cloudDSHTaskProfileToolDefinitions`，每个修订只投影交付需要的受权能力。
   - **可复用。** `executeTaskPlan`、`resolveTaskPlanRequirementSources`、`AdmitAgentToolCall` 和网关预算准入，为验证和回告保留可用额度。

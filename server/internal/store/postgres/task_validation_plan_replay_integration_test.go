@@ -79,6 +79,14 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("digest required test manifest: %v", err)
 	}
 	current.Task = commitTaskPlanForStepBinding(t, fixture, plan, "call_h07_plan")
+	before, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task)
+	if err != nil || before == nil || before.TaskRevision != plan.TaskRevision || before.PlanRevision != plan.Revision ||
+		before.PlanEventSequence < 1 || before.WorkspaceCheckpointRevision == nil || *before.WorkspaceCheckpointRevision != inputRevision ||
+		before.RequirementSetConfirmed || len(before.Checks) != 1 || before.Checks[0].CheckID != "verify" ||
+		before.Checks[0].Observation != app.TaskValidationReplayPending || before.Checks[0].RunnerScopeProven ||
+		len(before.Checks[0].RequirementIDs) != 1 || before.Checks[0].RequirementIDs[0] != obligation.ID {
+		t.Fatalf("read live plan evidence before execution: evidence=%+v err=%v", before, err)
+	}
 
 	callID := "call_h07_shell_check"
 	requestDigest := taskPlanStepTestDigest("shell_exec:{\"command\":\"go test ./...\"}")
@@ -129,6 +137,22 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(runtimeResult)); err != nil {
 		t.Fatalf("store typed test operation result: %v", err)
+	}
+	after, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task)
+	if err != nil || after == nil || after.RequirementSetConfirmed || len(after.Checks) != 1 ||
+		after.Checks[0].Observation != app.TaskValidationReplayPass || after.Checks[0].RunnerScopeProven {
+		t.Fatalf("live historical PASS must not claim full scope or final candidate verification: evidence=%+v err=%v", after, err)
+	}
+	staleAgent := current.Task
+	staleAgent.AgentSessionID = "unrelated-session"
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, staleAgent); err == nil || got != nil {
+		t.Fatalf("unexpected observations for another Agent session: evidence=%+v err=%v", got, err)
+	}
+	stale := current.Task
+	next := plan.TaskRevision + 1
+	stale.CurrentRevision, stale.DesiredRevision = &next, &next
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, stale); err == nil || got != nil {
+		t.Fatalf("unexpected observation for a stale Task revision: evidence=%+v err=%v", got, err)
 	}
 	claim := app.TaskValidationReviewClaim{TaskID: current.Task.ID, OwnerID: current.Task.OwnerID,
 		InitiatorID: current.Task.InitiatorID, ConversationID: current.Task.ConversationID,
