@@ -251,7 +251,19 @@ func loadConversationResultPlanValidationFactsInTx(ctx context.Context, tx pgx.T
 	if err != nil {
 		return fmt.Errorf("read current fix plan for result receipt: %w", err)
 	}
-	if plan == nil || plan.FixPlan == nil {
+	if plan == nil {
+		return nil
+	}
+	if plan.FixPlan == nil {
+		// Product/design changes can declare checks without a bug-fix brief.
+		// They do not yet have typed replay for final acceptance. Preserve
+		// the declaration as pending instead of silently omitting it.
+		for _, step := range plan.Steps {
+			if step.VerificationCheck != nil {
+				facts.validationPlan = plan
+				break
+			}
+		}
 		return nil
 	}
 	resultDigest := sha256.Sum256([]byte(source.Content))

@@ -58,11 +58,23 @@ func TestConversationResultValidationFactsBindRequirementsAndChecksWithoutOverst
 }
 
 func TestConversationResultReceiptLoadsCurrentFixPlanReplay(t *testing.T) {
+	testConversationResultReceiptLoadsPlanChecks(t, true, true)
+}
+
+func TestConversationResultReceiptLabelsUnverifiedProductChangeChecks(t *testing.T) {
+	testConversationResultReceiptLoadsPlanChecks(t, false, true)
+}
+
+func TestConversationResultReceiptDoesNotRequireChecksForOrdinaryPlan(t *testing.T) {
+	testConversationResultReceiptLoadsPlanChecks(t, false, false)
+}
+
+func testConversationResultReceiptLoadsPlanChecks(t *testing.T, fix, checkDeclared bool) {
+	t.Helper()
 	fixture := newResultAggregationFixture(t)
-	value := fixture.createTask(t, fixture.ownerID, "fix a synthetic issue")
+	value := fixture.createTask(t, fixture.ownerID, "prepare a reviewable change for the empty list")
 	ctx := context.Background()
-	plan := task.Plan{TaskRevision: 0, Revision: 1, Goal: "Fix the synthetic issue", CostEstimateState: "unknown",
-		FixPlan:             &task.FixPlan{ChangedFiles: []string{"server/example.go"}, Risks: []string{"regression"}, Alternatives: []string{"revert"}},
+	plan := task.Plan{TaskRevision: 0, Revision: 1, Goal: "Prepare a reviewable change", CostEstimateState: "unknown",
 		RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{}},
 		Steps: []task.PlanStep{{ID: "focused-check", Title: "Run focused check", Status: task.PlanStepPending,
 			CompletionCriteria: []string{"check completes"}, VerificationApplicability: task.PlanVerificationApplicabilityCheck,
@@ -70,6 +82,13 @@ func TestConversationResultReceiptLoadsCurrentFixPlanReplay(t *testing.T) {
 				Basis: task.PlanVerificationCheckRiskSelected, Command: "go test -run=^TestFocused$ ./server",
 				ScopeMode: task.PlanVerificationScopeTargeted, CoveragePaths: []string{"server"},
 				Selectors: []string{"TestFocused"}}}}}
+	if !checkDeclared {
+		plan.Steps[0].VerificationCheck = nil
+		plan.Steps[0].VerificationApplicability = task.PlanVerificationApplicabilityNotApplicable
+	}
+	if fix {
+		plan.FixPlan = &task.FixPlan{ChangedFiles: []string{"server/example.go"}, Risks: []string{"regression"}, Alternatives: []string{"revert"}}
+	}
 	digest, err := plan.RequirementManifestDigest()
 	if err != nil {
 		t.Fatalf("digest empty requirement manifest: %v", err)
@@ -111,8 +130,8 @@ WHERE batch.owner_id=$1 AND batch.state='published' AND source.task_id=$2 AND me
 		fixture.ownerID, value.ID).Scan(&receipt); err != nil {
 		t.Fatalf("read published fix result receipt: %v", err)
 	}
-	if !strings.Contains(receipt, "检查是否覆盖全部要求尚未核实") {
-		t.Fatalf("the published reply omitted the unverified plan scope: %q", receipt)
+	if got := strings.Contains(receipt, "检查是否覆盖全部要求尚未核实"); got != checkDeclared {
+		t.Fatalf("coverage notice=%t want=%t in published receipt %q", got, checkDeclared, receipt)
 	}
 	if strings.Contains(receipt, value.ID) || strings.Contains(receipt, "focused-check") ||
 		strings.Contains(receipt, "TestFocused") {
