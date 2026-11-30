@@ -346,6 +346,8 @@ func (w *TaskTerminalDeliveryWorker) publishReadyWithLogger(ctx context.Context,
 		status := "already_published"
 		if published {
 			status = "published"
+		} else if messageID == "" {
+			status = "not_published"
 		}
 		logger.Info("task terminal assistant response publication completed", zap.String("stage", stage),
 			zap.String("status", status), zap.String("message_id", messageID))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -24,6 +25,11 @@ type conversationReviewSource struct {
 	TurnID        string
 	UserMessageID string
 	PayloadSHA256 []byte
+}
+
+type conversationReviewSourceIdentity struct {
+	TaskID       string
+	TaskRevision int64
 }
 
 // enqueueConversationResultReviewInTx turns a durable Task result batch into a
@@ -160,6 +166,14 @@ WHERE message_id=$1 AND state='pending' AND trigger_message_id IS NULL`, batch.M
 }
 
 func loadConversationTaskResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) (*app.ConversationTaskResultReview, error) {
+	if _, err := tx.Exec(ctx, `UPDATE conversation_result_sources source SET state='superseded'
+FROM task_outcome_publication_slots slot
+WHERE source.batch_message_id=$1 AND source.owner_id=$2 AND source.conversation_id=$3 AND source.actor_id=$4
+  AND source.state='pending' AND slot.task_id=source.task_id AND slot.owner_id=source.owner_id
+  AND slot.task_revision=source.task_revision AND slot.publication_kind='final' AND slot.source_key<>source.batch_message_id`,
+		claim.Input.ResultReviewID, claim.Message.OwnerID, claim.Message.ConversationID, claim.Message.ActorID); err != nil {
+		return nil, fmt.Errorf("supersede already published task result review sources: %w", err)
+	}
 	rows, err := tx.Query(ctx, `SELECT batch.retry_attempt,source.user_message_id,source.task_id,source.task_revision,source.event_sequence,
 source.authorization_version,source.turn_id,source.content,source.payload_sha256,task.objective,task.current_revision,
 task.desired_revision,task.status,task.result,COALESCE(task.current_step,''),task.auth_version,
@@ -172,6 +186,9 @@ NOT EXISTS (SELECT 1 FROM task_dependencies dependency JOIN tasks prerequisite
 FROM conversation_result_batches batch JOIN conversation_result_sources source ON source.batch_message_id=batch.message_id
 JOIN tasks task ON task.id=source.task_id AND task.owner_id=source.owner_id AND task.conversation_id=source.conversation_id
 WHERE batch.message_id=$1 AND batch.trigger_message_id=$2 AND batch.state='processing' AND source.state='pending'
+ AND NOT EXISTS (SELECT 1 FROM task_outcome_publication_slots slot WHERE slot.task_id=source.task_id
+   AND slot.owner_id=source.owner_id AND slot.task_revision=source.task_revision
+   AND slot.publication_kind='final' AND slot.source_key<>source.batch_message_id)
 ORDER BY source.source_order FOR SHARE OF batch,source,task`, claim.Input.ResultReviewID, claim.Message.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load task result review sources: %w", err)
@@ -448,27 +465,26 @@ WHERE message_id=$1 AND trigger_message_id=$2 FOR UPDATE`, claim.Input.ResultRev
 		Scan(&replyMessageID, &state); err != nil || state != "processing" {
 		return domain.NewError(domain.CodeConflict, "task result review is no longer pending")
 	}
-	validSources := make(map[string]struct{}, len(review.Sources))
+	validSources := make(map[conversationReviewSourceIdentity]struct{}, len(review.Sources))
 	for _, source := range review.Sources {
-		validSources[source.TaskID] = struct{}{}
+		validSources[conversationReviewSourceIdentity{TaskID: source.TaskID, TaskRevision: source.TaskRevision}] = struct{}{}
 	}
 	rows, err := tx.Query(ctx, `SELECT task_id,task_revision FROM conversation_result_sources
 WHERE batch_message_id=$1 AND state='pending' ORDER BY source_order FOR UPDATE`, replyMessageID)
 	if err != nil {
 		return fmt.Errorf("lock sources before publishing task result review: %w", err)
 	}
-	var sourceIDs []string
+	var sourceIdentities []conversationReviewSourceIdentity
 	for rows.Next() {
-		var taskID string
-		var revision int64
-		if err := rows.Scan(&taskID, &revision); err != nil {
+		var identity conversationReviewSourceIdentity
+		if err := rows.Scan(&identity.TaskID, &identity.TaskRevision); err != nil {
 			rows.Close()
 			return fmt.Errorf("read source before publishing task result review: %w", err)
 		}
-		if _, ok := validSources[taskID]; ok {
-			sourceIDs = append(sourceIDs, taskID)
+		if _, ok := validSources[identity]; ok {
+			sourceIdentities = append(sourceIdentities, identity)
 		} else if _, err := tx.Exec(ctx, `UPDATE conversation_result_sources SET state='superseded'
-WHERE batch_message_id=$1 AND task_id=$2 AND task_revision=$3 AND state='pending'`, replyMessageID, taskID, revision); err != nil {
+WHERE batch_message_id=$1 AND task_id=$2 AND task_revision=$3 AND state='pending'`, replyMessageID, identity.TaskID, identity.TaskRevision); err != nil {
 			rows.Close()
 			return fmt.Errorf("supersede stale task result review source: %w", err)
 		}
@@ -478,7 +494,7 @@ WHERE batch_message_id=$1 AND task_id=$2 AND task_revision=$3 AND state='pending
 	if err != nil {
 		return fmt.Errorf("iterate task result review sources before publish: %w", err)
 	}
-	if len(sourceIDs) == 0 {
+	if len(sourceIdentities) == 0 {
 		if _, err := tx.Exec(ctx, `UPDATE conversation_result_batches SET state='superseded',updated_at=clock_timestamp()
 WHERE message_id=$1 AND state='processing'`, replyMessageID); err != nil {
 			return fmt.Errorf("finish superseded task result review: %w", err)
@@ -513,6 +529,39 @@ WHERE message_id=$1 AND state='processing'`, replyMessageID); err != nil {
 	if !app.ValidConversationResultReviewReply(receipt) {
 		return domain.InvalidArgument("result_review", "task result review receipt is invalid")
 	}
+	validSourcesByIdentity := make(map[conversationReviewSourceIdentity]app.ConversationTaskResultSource, len(review.Sources))
+	for _, source := range review.Sources {
+		identity := conversationReviewSourceIdentity{TaskID: source.TaskID, TaskRevision: source.TaskRevision}
+		validSourcesByIdentity[identity] = source
+	}
+	publicationSources := append([]conversationReviewSourceIdentity(nil), sourceIdentities...)
+	sort.Slice(publicationSources, func(i, j int) bool {
+		if publicationSources[i].TaskID != publicationSources[j].TaskID {
+			return publicationSources[i].TaskID < publicationSources[j].TaskID
+		}
+		return publicationSources[i].TaskRevision < publicationSources[j].TaskRevision
+	})
+	replayedMessage := false
+	for _, identity := range publicationSources {
+		source, exists := validSourcesByIdentity[identity]
+		if !exists {
+			return domain.NewError(domain.CodeConflict, "task result review source changed before publication")
+		}
+		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, claim.Message.OwnerID, source.TaskID,
+			source.TaskRevision, taskOutcomePublicationFinal, "conversation_result_review", replyMessageID, replyMessageID, receipt)
+		if err != nil {
+			return err
+		}
+		switch publication.Disposition {
+		case taskOutcomePublicationClaimed:
+		case taskOutcomePublicationReplay:
+			replayedMessage = true
+		case taskOutcomePublicationSuperseded:
+			return domain.NewError(domain.CodeConflict, "a final Task outcome superseded this conversation result review")
+		default:
+			return domain.NewError(domain.CodeConflict, "Task outcome publication disposition is invalid")
+		}
+	}
 	for _, source := range review.Sources {
 		var interruptedMessageID string
 		err := tx.QueryRow(ctx, `UPDATE conversation_messages message SET output_status='interrupted'
@@ -539,12 +588,23 @@ WHERE task_id=$1 AND status='streaming' AND content<>''`, source.TaskID); err !=
 	message := conversation.Message{ID: replyMessageID, OwnerID: claim.Message.OwnerID, ActorID: claim.Message.ActorID,
 		ConversationID: claim.Message.ConversationID, Role: conversation.RoleAssistant, Content: receipt,
 		SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied}
-	if err := insertMessage(ctx, tx, message); err != nil {
+	if replayedMessage {
+		var matches bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_messages
+WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='assistant'
+  AND content=$5 AND source_kind='conversation' AND delivery_status='applied')`, replyMessageID,
+			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID, receipt).Scan(&matches); err != nil {
+			return fmt.Errorf("verify replayed task result review message: %w", err)
+		}
+		if !matches {
+			return domain.NewError(domain.CodeIdempotencyConflict, "Task outcome slot does not match its result review message")
+		}
+	} else if err := insertMessage(ctx, tx, message); err != nil {
 		return err
 	}
-	for _, taskID := range sourceIDs {
+	for _, identity := range sourceIdentities {
 		result, err := tx.Exec(ctx, `UPDATE conversation_result_sources SET state='published'
-WHERE batch_message_id=$1 AND task_id=$2 AND state='pending'`, replyMessageID, taskID)
+WHERE batch_message_id=$1 AND task_id=$2 AND task_revision=$3 AND state='pending'`, replyMessageID, identity.TaskID, identity.TaskRevision)
 		if err != nil || result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "task result review source changed before publish")
 		}
@@ -554,10 +614,12 @@ WHERE message_id=$1 AND trigger_message_id=$2 AND state='processing'`, replyMess
 	if err != nil || result.RowsAffected() != 1 {
 		return domain.NewError(domain.CodeConflict, "task result review changed before publish")
 	}
-	if err := recordAccountObjectChanges(ctx, tx,
-		accountObjectChange{OwnerID: claim.Message.OwnerID, ObjectType: "message", ObjectID: replyMessageID, Operation: "upsert"},
-		accountObjectChange{OwnerID: claim.Message.OwnerID, ObjectType: "conversation", ObjectID: claim.Message.ConversationID, Operation: "upsert"}); err != nil {
-		return err
+	if !replayedMessage {
+		if err := recordAccountObjectChanges(ctx, tx,
+			accountObjectChange{OwnerID: claim.Message.OwnerID, ObjectType: "message", ObjectID: replyMessageID, Operation: "upsert"},
+			accountObjectChange{OwnerID: claim.Message.OwnerID, ObjectType: "conversation", ObjectID: claim.Message.ConversationID, Operation: "upsert"}); err != nil {
+			return err
+		}
 	}
 	return finishConversationRoute(ctx, tx, claim, "routed", "", "", true)
 }

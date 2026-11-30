@@ -216,6 +216,65 @@ FROM conversation_messages WHERE owner_id=$2 AND role='assistant' AND (task_id=$
 	}
 }
 
+func TestPostgresTaskTerminalDeliveryCannotPublishAfterFinalOutcome(t *testing.T) {
+	f := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	commitTaskTerminalDeliveryFailure(t, f)
+	claims, err := f.store.ClaimTaskTerminalDeliverySources(ctx, "terminal-final-outcome-fence", 30*time.Second, 1)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim terminal delivery source: claims=%+v err=%v", claims, err)
+	}
+	reply := "系统状态说明：任务执行状态为失败。"
+	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x3b}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := app.SealTaskTerminalDeliveryReply(sealer, claims[0], app.TaskTerminalDeliveryReply{
+		Kind: app.TaskTerminalDeliveryReplySystemState, Text: reply,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, changed, err := f.store.PersistTaskTerminalDeliveryReplyReady(ctx, claims[0], ciphertext)
+	if err != nil || !changed {
+		t.Fatalf("persist terminal response: changed=%t err=%v", changed, err)
+	}
+	finalMessageID := mustID(t, domain.NewMessageID)
+	finalContent := "Task 修订的正式结果已经发布。"
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, ready.OwnerID, ready.TaskID, ready.TaskRevision,
+			taskOutcomePublicationFinal, "conversation_result_review", "prior-final-result", finalMessageID, finalContent)
+		if err != nil || publication.Disposition != taskOutcomePublicationClaimed {
+			return fmt.Errorf("seed final Task outcome slot: publication=%+v err=%w", publication, err)
+		}
+		return insertMessage(ctx, tx, conversation.Message{ID: finalMessageID, OwnerID: ready.OwnerID, ActorID: ready.InitiatorID,
+			ConversationID: ready.ConversationID, Role: conversation.RoleAssistant, Content: finalContent,
+			SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	published, messageID, err := f.store.PublishTaskTerminalDeliveryReply(ctx, ready, reply)
+	if err != nil || published || messageID != "" {
+		t.Fatalf("terminal response after final outcome = published:%t message:%q err:%v; want suppressed", published, messageID, err)
+	}
+	var deliveryState, slotKind, slotMessageID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT delivery.state,slot.publication_kind,slot.message_id
+FROM task_terminal_delivery_outbox delivery JOIN task_outcome_publication_slots slot
+ ON slot.task_id=delivery.task_id AND slot.task_revision=delivery.task_revision
+WHERE delivery.id=$1`, ready.DeliveryID).Scan(&deliveryState, &slotKind, &slotMessageID); err != nil {
+		t.Fatal(err)
+	}
+	if deliveryState != TaskTerminalDeliveryStateInvalidated || slotKind != string(taskOutcomePublicationFinal) ||
+		slotMessageID != finalMessageID {
+		t.Fatalf("terminal/final outcome state = delivery:%q slot:%q/%q", deliveryState, slotKind, slotMessageID)
+	}
+	var assistantMessageCount int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE owner_id=$1 AND conversation_id=$2 AND role='assistant'`,
+		ready.OwnerID, ready.ConversationID).Scan(&assistantMessageCount); err != nil || assistantMessageCount != 1 {
+		t.Fatalf("assistant messages after suppressed stage = %d err=%v; want the existing final only", assistantMessageCount, err)
+	}
+}
+
 func TestPostgresTaskTerminalDeliveryWaitingReplyPublishesOnceAfterTokenExpiry(t *testing.T) {
 	f := newAgentLifecycleFixture(t)
 	ctx := context.Background()

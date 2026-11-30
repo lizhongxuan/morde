@@ -305,6 +305,7 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 计划来源增加 `task_attachment`。提交时仅接受 `locator=current_task_attachment_read` 与当前 Task 的附件 ID/可选页码；模型提供的 SHA、读取调用 ID 或父附件 ID 都会被拒绝。服务端从同一 Task、同一修订、同一 Agent Session 下已成功完成的 `morde_read_task_attachment` Step 和事件重读调用 ID、附件/页码、父附件和服务端计算的内容 SHA-256，并生成计划内 canonical source。失败读取、其他修订、其他 Task、页码不符或缺少 Step 回执均不能绑定。
 - 成功读取步骤事件现在保存 Task 修订、工具调用 ID、成功状态和实际读取字节摘要；失败读取不写入可绑定的内容摘要。附件计划要求的 OpenAPI 与 Portal/Workbench 类型已重生成；Portal 清单对附件来源显示附件 ID、页码和读取调用 ID。
 - 验证通过：`cd server && go test ./internal/domain/task ./internal/app -run 'Plan.*(Attachment|Source)|CloudDSH.*Attachment' -count=1`；本机隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run '^TestPostgresTaskPlanRequirementSourceRequiresSuccessfulCurrentTaskAttachmentRead$' -count=1`；`web/portal` 和 `web/workbench` 的 `npm run typecheck`；`web/portal` 的 `npm test -- --run src/routes/Assistant.test.tsx`（379/379）。两个前端均通过 `npm run generate:api`。
+- `make pc` 从源码构建并启动本地客户端，AX 状态确认运行的是本次源码构建。当前历史会话没有可核验的附件计划来源样例；未发送新任务或上传附件，因此这只记录为客户端启动检查，不计作 A01 功能验收。
 - 此增量打通了附件到计划来源的证据链，未验证真实模型是否完整提取业务要求。未在 `make pc` 源码客户端中打开 C07 附件并核验计划清单，也未做实际页面交互与后置条件观察；A01/A02、PC 与真实模型签收仍待完成。
 
 ## P01a · 未分类路由期间保留终稿来源 · 2026-12-01
@@ -313,8 +314,15 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 本机隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run 'TestPostgresTaskTerminalDelivery' -count=1` 通过；覆盖等待路由分类、进度查询恢复、修订失效、独立新 Task、显式引用原 Task 的路由。
 - 仍没有让 `PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 争领同一个 `(task_id, task_revision)` 正式结果位置，也未覆盖两个 publisher 的并发竞态和响应丢失后共用消息 ID。P01 只完成路由等待/终端回复一侧，继续标记进行中。
 
+## P01b · 终端回告与结果复核共用正式结果槽 · 2026-12-01
+
+- 新迁移 `00298_task_outcome_publication_slots.sql` 按 `(task_id, task_revision)` 建立唯一正式结果槽。迁移前若两条历史发布路径为同一修订写出了不同消息，迁移显式失败，不猜测赢家；无冲突历史按“结果复核终稿优先、终端阶段回告次之”回填，并从已发布消息计算内容摘要。
+- 终端回告与会话结果复核已在各自原发布事务内共用槽位仲裁。终稿可以升级阶段回告，历史阶段消息仍留在原会话；终稿先发布时，待处理的结果复核来源会标记为 superseded，迟到阶段回告会失效且不插入重复助手消息。同一来源重放须匹配原消息 ID 与内容摘要；不同的同级来源冲突。槽位、助手消息和发布源状态在同一事务内提交。
+- 本机隔离 PostgreSQL 16 验证通过：`go test ./internal/store/postgres -run '^(TestPostgresTaskOutcomePublicationSlot|TestPostgresTaskTerminalDeliveryCannotPublishAfterFinalOutcome|TestConversationResultReviewUpgradesEarlierTaskOutcomeStage|TestConversationResultReviewSupersedesAlreadyPublishedFinalSource|TestPostgresTaskTerminalDelivery.*|TestConversationResultAggregationQueuesHiddenReviewAndReplaysOnce)$' -count=1`；共享槽测试包含阶段/终稿并发争抢、同源重放、内容或消息 ID 改变冲突；发布路径测试覆盖终稿升级阶段、现存终稿抑制迟到阶段、复核路径遇到旧终稿后不调用模型。`cd server && go test ./internal/worker -run 'TaskTerminalDelivery' -count=1` 通过。`gofmt` 与 `git diff --check` 通过。
+- 这验证的是 Store/Worker 的本地 PostgreSQL 事务与受控模型 fixture，没有部署或触碰测试服务器，也没有在真实 `morde-pc` 中产生/打开这两种竞争结果。缺少真实客户端联合竞争和实际会话验收，P01 与 P02 仍未签收。
+
 ## B02a · 红绿运行收据配对规则 · 2026-12-01
 
 - App 层新增红绿配对收据与确定性评估。每份运行收据摘要绑定 Task/修订、计划/检查/要求、Issue 基线收据、精确测试定义、环境、工具链、来源身份、退出码及发现/执行/通过/失败/跳过计数和失败签名。只有两份收据匹配同一修订和检查、测试定义/环境/工具链一致，基线是内容已验证的固定 Git commit/tree、候选是内容已验证的最终 Workspace 快照，且基线目标断言按预期失败、候选无跳过完整通过时返回 `red_to_green`；可复验的失败返回 `still_failing`，其余均为 `pending`。
 - 定向验证通过：`cd server && go test ./internal/app -run 'TaskValidationRedGreenPair|TaskValidationRegressionRunReceipt|TaskValidationPlanReplay' -count=1`；`git diff --check` 无错误。
-- 本次只加入 App 评估类型与单元用例；未加入能够产生这些运行收据的可信 Runner，也未增加 Store 持久化、授权校验或 Review/API 展示。`ContentMatchesSource` 目前没有 Store 证据来源，不能当作已验证输入；B01 的精确 checkout、C07/G13 客户端流程及真实模型仍待接通，B02 保持进行中。
+- 本次只加入 App 评估类型与单元用例；未加入能够产生这些运行收据的可信 Runner，也未增加 Store 持久化、授权校验或 Review/API 展示。收据 SHA-256 是完整性自检，不是来源认证；`ContentMatchesSource` 目前没有 Store 证据来源，不能当作已验证输入。B01 的精确 checkout、C07/G13 客户端流程及真实模型仍待接通，B02 保持进行中。

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -283,6 +284,48 @@ WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha2
 		messageID, err = domain.NewMessageID()
 		if err != nil {
 			return fmt.Errorf("generate Task terminal delivery message ID: %w", err)
+		}
+		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, stored.OwnerID, stored.TaskID,
+			stored.TaskRevision, taskOutcomePublicationStage, stored.SourceKind, strconv.FormatInt(stored.ID, 10), messageID, content)
+		if err != nil {
+			return err
+		}
+		switch publication.Disposition {
+		case taskOutcomePublicationSuperseded:
+			if err := invalidateTaskTerminalDeliveryInTx(ctx, tx, stored); err != nil {
+				return err
+			}
+			messageID = ""
+			return nil
+		case taskOutcomePublicationReplay:
+			stored.PublishedMessageID = publication.MessageID
+			matches, err := taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
+			if err != nil {
+				return err
+			}
+			if !matches {
+				return domain.NewError(domain.CodeIdempotencyConflict, "Task terminal outcome slot does not match its message")
+			}
+			messageID = publication.MessageID
+			if stored.State != TaskTerminalDeliveryStatePublished {
+				changed, err := s.MarkTaskTerminalDeliveryPublishedInTx(ctx, tx, stored, messageID)
+				if err != nil {
+					return err
+				}
+				if !changed {
+					return domain.NewError(domain.CodeConflict, "Task terminal delivery changed before outcome replay")
+				}
+				if err := recordAccountObjectChanges(ctx, tx,
+					accountObjectChange{OwnerID: stored.OwnerID, ObjectType: "message", ObjectID: messageID, Operation: "upsert"},
+					accountObjectChange{OwnerID: stored.OwnerID, ObjectType: "conversation", ObjectID: stored.ConversationID, Operation: "upsert"}); err != nil {
+					return err
+				}
+			}
+			return nil
+		case taskOutcomePublicationClaimed:
+			// The slot and message are committed together below.
+		default:
+			return domain.NewError(domain.CodeConflict, "Task outcome publication disposition is invalid")
 		}
 		message := conversation.Message{ID: messageID, OwnerID: stored.OwnerID, ActorID: stored.InitiatorID,
 			ConversationID: stored.ConversationID, Role: conversation.RoleAssistant, Content: content,

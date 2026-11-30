@@ -107,9 +107,9 @@
 
 ## 5. 回到原对话
 
-- [ ] **P01（进行中：终端回告在后续路由未决时会保留已准备回复并暂停发布；进度查询恢复回复，修订/steer/显式引用源 Task 的路由使旧回复失效；路由收敛事件和补扫已接入并经 PostgreSQL 用例验证。结果复核发布尚未与终端发布共用 `(task_id, task_revision)` 唯一正式结果位置，双发布者并发和响应丢失后的统一消息 ID 仍待实现，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
+- [ ] **P01（进行中：终端回告在后续路由未决时会保留已准备回复并暂停发布；进度查询恢复回复，修订/steer/显式引用源 Task 的路由使旧回复失效；路由收敛事件和补扫已接入。迁移 `00298` 已建立并回填共享的 `(task_id, task_revision)` 正式结果槽，终端回告与结果复核在各自发布事务内共用仲裁；终稿可升级先前阶段回告，已发布终稿会抑制迟到阶段回告，同来源重放校验消息 ID 和内容。隔离 PostgreSQL 覆盖槽位并发先后、路由审核升级/取代与终端发布抑制；真实双 Worker 联合竞争和 PC 原会话验收仍待做，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
 
-  - **改动。** 改 `ApplyConversationRoute / finishConversationRoute` 记录路由效果、目标与修订。将现有布尔函数 `taskTerminalDeliveryHasLaterConversationInputInTx` 的职责改为“可发布／待路由／已被取代”。让 `PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 共用拟增 `PublishTaskOutcome` 的事务内仲裁。路由未决时保留已准备内容和来源，派发路由收敛事件及到期补扫，避免反复领取正在等路由的行。按 `(task_id, task_revision)` 争领一个终稿位置，按来源类型分别记录阶段成果及迟到核验。
+  - **改动。** `ApplyConversationRoute / finishConversationRoute` 记录路由效果、目标与修订。现有布尔函数 `taskTerminalDeliveryHasLaterConversationInputInTx` 已扩展为可发布／待路由／已被取代判断。`PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 在各自的消息发布事务内调用 `claimTaskOutcomePublicationSlotInTx`；迁移 `00298` 按 `(task_id, task_revision)` 建立共享槽、检测冲突历史并回填已发布来源。路由未决时保留已准备内容和来源，派发路由收敛事件及到期补扫，避免反复领取正在等路由的行。阶段回告保留历史，后到终稿可升级当前槽；已有终稿抑制迟到阶段回告。
   - **可复用。** `PersistTaskTerminalDeliveryReplyReady`、`TaskTerminalDeliveryWorker.RunOnce`、原会话鉴权与可安全使用的确定性回告。沿用 `lockConversationReceiptScopeInTx` 中项目与原会话的锁定顺序，调整两路发布在取得 Task/来源锁前先与收件串行，再在锁内复核输入水位。[收件事务](../../server/internal/store/postgres/conversation_message_routing.go)
   - **验收。** 重排“模型整理完成／用户进度追问／修改要求／已经发布”的事务次序：追问后结果能恢复，改要求先落则旧稿不作为现行，先发布的旧稿保留历史。提交后确认响应丢失只返回原消息 ID，两个发布者不重复发消息。[接受路由](../../server/internal/store/postgres/conversation_route_actions.go) · [异常回告事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) · [结果批次](../../server/internal/store/postgres/conversation_result_review.go) · [发布恢复](../../server/internal/worker/task_terminal_delivery_worker.go)
 
