@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain"
 )
 
 const cloudDSHCompletionInputLimit = 12 << 20
@@ -95,27 +96,29 @@ type cloudDSHToolResultContentBlock struct {
 }
 
 type cloudDSHToolCall struct {
-	name              string
-	arguments         []byte
-	turn              int64
-	step              int64
-	callSeq           int64
-	callSeen          bool
-	historical        bool
-	status            app.AgentToolResultStatus
-	output            string
-	resultText        string
-	resultImages      []cloudDSHImageRef
-	runtimeImages     []cloudDSHImageRef
-	assistantSeq      int64
-	resultSeq         int64
-	surfaceResultSeq  int64
-	surfaceResultData json.RawMessage
-	resultSeen        bool
-	resultUnknown     bool
-	resultGuardDenied bool
-	reconciled        bool
-	outputRecorded    bool
+	name                     string
+	arguments                []byte
+	turn                     int64
+	step                     int64
+	callSeq                  int64
+	callSeen                 bool
+	historical               bool
+	status                   app.AgentToolResultStatus
+	output                   string
+	resultText               string
+	resultImages             []cloudDSHImageRef
+	runtimeImages            []cloudDSHImageRef
+	assistantSeq             int64
+	resultSeq                int64
+	surfaceResultSeq         int64
+	surfaceResultData        json.RawMessage
+	resultSeen               bool
+	resultUnknown            bool
+	resultGuardDenied        bool
+	deferredGate             *app.AgentToolDeferredGate
+	currentTaskTurnMessageID string
+	reconciled               bool
+	outputRecorded           bool
 }
 
 type cloudDSHMeasurementOutput struct {
@@ -142,6 +145,11 @@ func (h *cloudDSHCheckpointHistory) clone() *cloudDSHCheckpointHistory {
 		callCopy.surfaceResultData = append(json.RawMessage(nil), call.surfaceResultData...)
 		callCopy.resultImages = append([]cloudDSHImageRef(nil), call.resultImages...)
 		callCopy.runtimeImages = append([]cloudDSHImageRef(nil), call.runtimeImages...)
+		if call.deferredGate != nil {
+			gateCopy := *call.deferredGate
+			gateCopy.RequestHash = append([]byte(nil), call.deferredGate.RequestHash...)
+			callCopy.deferredGate = &gateCopy
+		}
 		clone.calls[id] = &callCopy
 	}
 	clone.fileWrites = make(map[string]struct{}, len(h.fileWrites))
@@ -714,7 +722,12 @@ func (h *cloudDSHCheckpointHistory) appendAssistantMessage(sequence int64, data 
 		Turn    int64 `json:"turn"`
 		Step    int64 `json:"step"`
 		Message struct {
-			Role    string `json:"role"`
+			Role   string `json:"role"`
+			Source struct {
+				ReplayState struct {
+					Response map[string]json.RawMessage `json:"response"`
+				} `json:"replayState"`
+			} `json:"source"`
 			Content []struct {
 				Type      string `json:"type"`
 				Text      string `json:"text"`
@@ -726,6 +739,13 @@ func (h *cloudDSHCheckpointHistory) appendAssistantMessage(sequence int64, data 
 	}
 	if json.Unmarshal(data, &event) != nil || event.Turn < 1 || event.Step < 1 || event.Message.Role != "assistant" || event.Message.Content == nil {
 		return errors.New("dsh assistant checkpoint is invalid")
+	}
+	currentTaskTurnMessageID := ""
+	if raw := event.Message.Source.ReplayState.Response["morde_task_turn_message_id"]; raw != nil {
+		if len(event.Message.Source.ReplayState.Response) != 1 || json.Unmarshal(raw, &currentTaskTurnMessageID) != nil ||
+			!domain.ValidMessageID(currentTaskTurnMessageID) {
+			return errors.New("dsh assistant Task turn source identity is invalid")
+		}
 	}
 	var text strings.Builder
 	var evidenceArguments []byte
@@ -757,7 +777,8 @@ func (h *cloudDSHCheckpointHistory) appendAssistantMessage(sequence int64, data 
 			evidenceArguments = canonical
 		}
 		call := &cloudDSHToolCall{name: block.Name, arguments: canonical, turn: event.Turn, step: event.Step,
-			callSeq: -1, resultSeq: -1, surfaceResultSeq: -1, assistantSeq: sequence, historical: h.restoring}
+			callSeq: -1, resultSeq: -1, surfaceResultSeq: -1, assistantSeq: sequence, historical: h.restoring,
+			currentTaskTurnMessageID: currentTaskTurnMessageID}
 		h.calls[block.ID] = call
 		if block.Name == "file_write" {
 			if len(canonical) > 32<<10 {
@@ -1006,6 +1027,22 @@ func (h *cloudDSHCheckpointHistory) appendToolResult(sequence int64, data json.R
 	if err != nil || !utf8.ValidString(output) || len(output) > 64<<10 {
 		return errors.New("dsh tool result checkpoint exceeds its limit")
 	}
+	var deferredGate *app.AgentToolDeferredGate
+	if strings.HasPrefix(output, cloudDSHDeferredGateMarkerPrefix) &&
+		(call.status == "" || call.status == app.AgentToolDeferred) {
+		deferredGate, _, err = parseCloudDSHDeferredGateMarker(output)
+		if err != nil || !cloudDSHDeferredGateMarkerMatchesCall(deferredGate, event.Message.ToolCallID, call.name, call.arguments) {
+			return errors.New("dsh deferred tool result does not match its durable call")
+		}
+		if call.status != "" && (call.status != app.AgentToolDeferred || !sameCloudDSHDeferredGate(call.deferredGate, deferredGate)) {
+			return errors.New("dsh deferred tool result differs from the runtime gate")
+		}
+		if call.status == "" {
+			call.status, call.output, call.deferredGate = app.AgentToolDeferred, output, deferredGate
+		}
+	} else if call.status == app.AgentToolDeferred {
+		return errors.New("dsh deferred tool result marker is missing")
+	}
 	if unknownOutcome && (call.status != "" || len(imageRefs) != 0 || output != cloudDSHUnknownToolResultText) {
 		return errors.New("dsh unknown tool result is invalid")
 	}
@@ -1029,7 +1066,9 @@ func (h *cloudDSHCheckpointHistory) appendToolResult(sequence int64, data json.R
 	call.surfaceResultData = append(json.RawMessage(nil), data...)
 	if call.status != "" {
 		call.reconciled = true
-		h.recordFileWriteOutput(event.Message.ToolCallID, output)
+		if call.status != app.AgentToolDeferred {
+			h.recordFileWriteOutput(event.Message.ToolCallID, output)
+		}
 	}
 	return nil
 }
@@ -1242,6 +1281,31 @@ func (h *cloudDSHCheckpointHistory) noteToolResult(callID, name string, argument
 		return errors.New("dsh file write history exceeds its limit")
 	}
 	return nil
+}
+
+func (h *cloudDSHCheckpointHistory) noteDeferredToolResult(callID, name string, arguments []byte, output string,
+	gate *app.AgentToolDeferredGate) error {
+	call := h.calls[callID]
+	canonical, ok := canonicalCloudDSHJSON(arguments)
+	parsedGate, _, markerErr := parseCloudDSHDeferredGateMarker(output)
+	if call == nil || !ok || call.name != name || !bytes.Equal(call.arguments, canonical) || call.status != "" ||
+		markerErr != nil || !cloudDSHDeferredGateMarkerMatchesCall(parsedGate, callID, name, canonical) ||
+		!sameCloudDSHDeferredGate(parsedGate, gate) {
+		return errors.New("dsh deferred runtime result does not match its durable gate")
+	}
+	call.status, call.output, call.deferredGate = app.AgentToolDeferred, output, parsedGate
+	h.bytes += len(output)
+	if h.bytes > cloudDSHCompletionInputLimit {
+		return errors.New("dsh deferred gate history exceeds its limit")
+	}
+	return nil
+}
+
+func sameCloudDSHDeferredGate(left, right *app.AgentToolDeferredGate) bool {
+	return left != nil && right != nil && left.RequestID == right.RequestID && left.RequestVersion == right.RequestVersion &&
+		left.RequestKind == right.RequestKind && left.TaskRevision == right.TaskRevision && left.StepID == right.StepID &&
+		left.CallID == right.CallID && left.ToolName == right.ToolName && bytes.Equal(left.RequestHash, right.RequestHash) &&
+		left.OperationKey == right.OperationKey && left.OperationID == right.OperationID
 }
 
 func (h *cloudDSHCheckpointHistory) allCallsReconciled() bool {

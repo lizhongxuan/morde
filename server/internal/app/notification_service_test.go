@@ -90,19 +90,22 @@ func TestNotificationServiceProcessesTaskEventsWithoutCopyingPayload(t *testing.
 	store := &notificationStoreFake{events: []notification.TaskEvent{
 		{OwnerID: "u1234567", TaskID: "q1234567", Sequence: 3, Type: "task.result", Payload: []byte(`{"result":"private result"}`), TaskStatus: task.StatusCompleted, NotificationEnabled: true, CreatedAt: created},
 		{OwnerID: "u1234567", TaskID: "q2234567", Sequence: 4, Type: "task.waiting_user", Payload: []byte(`{"detail":{"pending_request_id":"r1234567","pending_request_version":2,"pending_request_kind":"approval","approval":{"content":"private content"}}}`), TaskStatus: task.StatusWaitingUser, NotificationEnabled: true, CreatedAt: created},
-		{OwnerID: "u1234567", TaskID: "q3234567", Sequence: 5, Type: "task.response", Payload: []byte(`{"decision":"approve"}`), TaskStatus: task.StatusQueued, CreatedAt: created},
+		{OwnerID: "u1234567", TaskID: "q3234567", Sequence: 5, Type: "task.step_waiting_user", Payload: []byte(`{"detail":{"clarification_id":"r7654321","clarification_version":3}}`), TaskStatus: task.StatusRunning, NotificationEnabled: true, CreatedAt: created},
+		{OwnerID: "u1234567", TaskID: "q4234567", Sequence: 6, Type: "task.response", Payload: []byte(`{"decision":"approve"}`), TaskStatus: task.StatusQueued, CreatedAt: created},
 	}}
 	service, err := NewNotificationService(store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	processed, err := service.ProcessPending(context.Background(), 25)
-	if err != nil || processed != 3 || store.limit != 25 {
+	if err != nil || processed != 4 || store.limit != 25 {
 		t.Fatalf("ProcessPending() = %d, %v; limit=%d", processed, err, store.limit)
 	}
-	if len(store.effects) != 3 || store.effects[0].Notification == nil || store.effects[0].Notification.Kind != notification.KindCompleted ||
+	if len(store.effects) != 4 || store.effects[0].Notification == nil || store.effects[0].Notification.Kind != notification.KindCompleted ||
 		store.effects[1].Notification == nil || store.effects[1].Notification.Kind != notification.KindApprovalRequired ||
-		!store.effects[1].Notification.Actionable || store.effects[2].Notification != nil || !store.effects[2].ClosePending {
+		!store.effects[1].Notification.Actionable || store.effects[2].Notification == nil ||
+		store.effects[2].Notification.Kind != notification.KindClarification || !store.effects[2].Notification.Actionable ||
+		store.effects[3].Notification != nil || !store.effects[3].ClosePending {
 		t.Fatalf("processed effects = %#v", store.effects)
 	}
 	if got := store.effects[1].Notification.Summary; got == "" || got == "private content" || got == "private result" {

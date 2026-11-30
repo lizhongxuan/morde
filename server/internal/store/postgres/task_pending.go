@@ -10,6 +10,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
+	"morde/server/internal/store/postgres/sqlcgen"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -40,14 +41,19 @@ func (s *Store) RespondToPendingRequest(ctx context.Context, record app.Idempote
 		if err != nil {
 			return err
 		}
-		var status, workspaceID, initiatorID string
-		var leaseVersion, taskEpoch int64
+		var status, waitingReason, workspaceID, initiatorID, leaseOwner, agentSessionID string
+		var leaseVersion, taskEpoch, currentRevision, desiredRevision, agentGeneration int64
+		var leaseExpiresAt pgtype.Timestamptz
+		var leaseValid bool
 		taskOwnerID, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, true)
 		if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT status, lease_version, execution_epoch, COALESCE(workspace_id,''), initiator_id
-FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).Scan(&status, &leaseVersion, &taskEpoch, &workspaceID, &initiatorID); errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_version,execution_epoch,COALESCE(workspace_id,''),initiator_id,
+lease_owner,lease_expires_at,COALESCE(lease_expires_at>clock_timestamp(),false),current_revision,desired_revision,agent_session_id,agent_generation
+FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
+			Scan(&status, &waitingReason, &leaseVersion, &taskEpoch, &workspaceID, &initiatorID, &leaseOwner, &leaseExpiresAt,
+				&leaseValid, &currentRevision, &desiredRevision, &agentSessionID, &agentGeneration); errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		} else if err != nil {
 			return fmt.Errorf("lock task for pending response: %w", err)
@@ -63,25 +69,58 @@ FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).Scan(&s
 		} else if replayed {
 			return nil
 		}
-		if status != string(task.StatusWaitingUser) {
-			return domain.NewError(domain.CodeConflict, "task is no longer waiting for this response")
-		}
-		if leaseVersion == int64(^uint64(0)>>1) {
-			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
-		}
 		var storedVersion int64
-		var requestStatus, mediaPreviewOperationID string
+		var requestStatus, mediaPreviewOperationID, waitScope, blockedStepID, callID, toolName, operationKey, operationID string
+		var requestRevision pgtype.Int8
+		var requestHash []byte
 		var expired bool
-		if err := tx.QueryRow(ctx, `SELECT version, status, COALESCE(media_preview_operation_id,''),
-(expires_at IS NOT NULL AND expires_at <= clock_timestamp())
+		if err := tx.QueryRow(ctx, `SELECT version,status,COALESCE(media_preview_operation_id,''),
+(expires_at IS NOT NULL AND expires_at <= clock_timestamp()),wait_scope,COALESCE(blocked_step_id,''),task_revision,
+call_id,tool_name,operation_key,operation_id,request_hash
 FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, taskID).
-			Scan(&storedVersion, &requestStatus, &mediaPreviewOperationID, &expired); errors.Is(err, pgx.ErrNoRows) {
+			Scan(&storedVersion, &requestStatus, &mediaPreviewOperationID, &expired, &waitScope, &blockedStepID, &requestRevision,
+				&callID, &toolName, &operationKey, &operationID, &requestHash); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "pending request is no longer active")
 		} else if err != nil {
 			return fmt.Errorf("lock pending request: %w", err)
 		}
 		if storedVersion != version || requestStatus != string(task.PendingRequestPending) {
 			return domain.NewError(domain.CodeConflict, "pending request version is stale or already resolved")
+		}
+		if waitScope != task.WaitScopeWholeTask && waitScope != task.WaitScopeStep {
+			return domain.NewError(domain.CodeInvalidState, "pending request wait scope is invalid")
+		}
+		queueAfterResponse := status == string(task.StatusWaitingUser) && waitingReason == "approval_required" && leaseOwner == "" && !leaseExpiresAt.Valid
+		runningStepGate := waitScope == task.WaitScopeStep && status == string(task.StatusRunning) &&
+			currentRevision == desiredRevision && requestRevision.Valid && requestRevision.Int64 == currentRevision &&
+			leaseOwner != "" && leaseExpiresAt.Valid
+		if (!queueAfterResponse && !runningStepGate) || (waitScope == task.WaitScopeWholeTask && !queueAfterResponse) ||
+			(runningStepGate && !leaseValid && !expired) {
+			return domain.NewError(domain.CodeConflict, "task is no longer waiting for this response")
+		}
+		if queueAfterResponse && leaseVersion == int64(^uint64(0)>>1) {
+			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+		}
+		if waitScope == task.WaitScopeStep {
+			if currentRevision != desiredRevision || !requestRevision.Valid || requestRevision.Int64 != currentRevision ||
+				agentSessionID == "" || agentGeneration < 1 || len(requestHash) != 32 || operationKey != app.AgentOperationKey(callID) {
+				return domain.NewError(domain.CodeConflict, "step-scoped approval identity is stale")
+			}
+			if runningStepGate && !leaseValid && !expired {
+				return domain.NewError(domain.CodeConflict, "task lease expired before the approval response")
+			}
+			if err := verifyStepTaskGateBindingTx(ctx, tx, taskID, blockedStepID, callID, toolName, requestHash,
+				agentSessionID, currentRevision); err != nil {
+				return err
+			}
+			foundOperationID, err := findStepTaskGateOperationIDTx(ctx, tx, taskID, operationKey, callID, toolName,
+				requestHash, currentRevision, operationID)
+			if err != nil {
+				return err
+			}
+			if operationID == "" && foundOperationID != "" {
+				return domain.NewError(domain.CodeConflict, "step-scoped approval operation was prepared before the decision")
+			}
 		}
 		if expired {
 			if err := expirePendingRequestTx(ctx, tx, taskID, pendingID, version, leaseVersion); err != nil {
@@ -94,13 +133,30 @@ FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, ta
 		if decision == task.PendingDecisionReject {
 			requestStatus = string(task.PendingRequestRejected)
 		}
-		updated, err := tx.Exec(ctx, `UPDATE task_pending_requests SET status=$3, decision=$4, responded_at=clock_timestamp(), responded_by_user_id=$5
-WHERE id=$1 AND task_id=$2 AND status='pending' AND (expires_at IS NULL OR expires_at > clock_timestamp())`,
-			pendingID, taskID, requestStatus, string(decision), record.OwnerID)
-		if err != nil {
-			return fmt.Errorf("persist pending request decision: %w", err)
+		var decisionRows int64
+		if waitScope == task.WaitScopeStep {
+			updated, err := tx.Exec(ctx, `UPDATE task_pending_requests
+SET status=$4,decision=$5,responded_at=clock_timestamp(),responded_by_user_id=$6
+WHERE id=$1 AND task_id=$2 AND version=$3 AND wait_scope='step' AND status='pending'
+  AND task_revision=$7 AND blocked_step_id=$8 AND call_id=$9 AND tool_name=$10 AND operation_key=$11
+  AND operation_id=$12 AND request_hash=$13 AND (expires_at IS NULL OR expires_at>clock_timestamp())`,
+				pendingID, taskID, version, requestStatus, string(decision), record.OwnerID, requestRevision.Int64,
+				blockedStepID, callID, toolName, operationKey, operationID, requestHash)
+			if err != nil {
+				return fmt.Errorf("persist step-scoped pending request decision: %w", err)
+			}
+			decisionRows = updated.RowsAffected()
+		} else {
+			updated, err := tx.Exec(ctx, `UPDATE task_pending_requests SET status=$4,decision=$5,responded_at=clock_timestamp(),responded_by_user_id=$6
+WHERE id=$1 AND task_id=$2 AND version=$3 AND wait_scope='whole' AND status='pending'
+  AND (expires_at IS NULL OR expires_at>clock_timestamp())`,
+				pendingID, taskID, version, requestStatus, string(decision), record.OwnerID)
+			if err != nil {
+				return fmt.Errorf("persist pending request decision: %w", err)
+			}
+			decisionRows = updated.RowsAffected()
 		}
-		if updated.RowsAffected() != 1 {
+		if decisionRows != 1 {
 			if err := expirePendingRequestTx(ctx, tx, taskID, pendingID, version, leaseVersion); err != nil {
 				return err
 			}
@@ -133,17 +189,30 @@ WHERE task_id=$1 AND operation_id=$2 AND state='preview' AND cleanup_state='pend
 				return domain.NewError(domain.CodeConflict, "task media preview is expired or no longer available")
 			}
 		}
+		nextStatus := string(task.StatusQueued)
+		nextLeaseVersion := leaseVersion + 1
+		if runningStepGate {
+			nextStatus = string(task.StatusRunning)
+			nextLeaseVersion = leaseVersion
+		}
 		payload, err := json.Marshal(map[string]any{
 			"pending_id": pendingID, "pending_version": version, "decision": string(decision),
-			"idempotency_replayed": false, "status": string(task.StatusQueued), "lease_version": leaseVersion + 1,
+			"idempotency_replayed": false, "status": nextStatus, "lease_version": nextLeaseVersion,
 		})
 		if err != nil {
 			return fmt.Errorf("encode pending response event: %w", err)
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1, waiting_reason='', event_seq=event_seq+1, updated_at=clock_timestamp()
-WHERE id=$1 AND owner_id=$2 AND status='waiting_user' AND lease_owner='' AND lease_expires_at IS NULL
+		if runningStepGate {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='running' AND current_revision=$3 AND desired_revision=$3
+  AND lease_owner=$4 AND lease_version=$5 AND lease_expires_at>clock_timestamp()
+RETURNING event_seq`, taskID, taskOwnerID, currentRevision, leaseOwner, leaseVersion).Scan(&sequence)
+		} else {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued',lease_version=lease_version+1,waiting_reason='',event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='waiting_user' AND waiting_reason='approval_required' AND lease_owner='' AND lease_expires_at IS NULL
 RETURNING event_seq`, taskID, taskOwnerID).Scan(&sequence)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "task state changed while applying the response")
 		}
@@ -165,6 +234,208 @@ RETURNING event_seq`, taskID, taskOwnerID).Scan(&sequence)
 	return nil
 }
 
+// ParkTaskForPendingGate releases the current Task lease only while the exact
+// step gate remains pending under the caller's current Task and Agent fence.
+func (s *Store) ParkTaskForPendingGate(ctx context.Context, current task.Task, requestID string, requestVersion int64) error {
+	if !domain.ValidTaskID(current.ID) || !domain.ValidUserID(current.OwnerID) || !domain.ValidUserID(current.InitiatorID) ||
+		!domain.ValidPendingRequestID(requestID) || requestVersion < 1 || current.Status != task.StatusRunning ||
+		current.ExecutionLocation != "server" || current.CurrentRevision == nil || *current.CurrentRevision < 0 ||
+		current.AgentInstanceID == "" || current.AgentGeneration < 1 || current.AgentSessionID == "" ||
+		current.AgentEngineVersion == "" || current.AgentProfileVersion == "" || current.Authorization.Version < 1 ||
+		current.Lease.Owner == "" || current.Lease.Version < 1 {
+		return domain.InvalidArgument("task_gate", "task gate parking fence is invalid")
+	}
+	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		projectFence, err := lockProjectTaskWorkspaceFence(ctx, tx, current.ID, false)
+		if err != nil {
+			return err
+		}
+		taskOwnerID, err := taskOwnerIDForActor(ctx, tx, current.ID, current.InitiatorID, true, true)
+		if err != nil {
+			return err
+		}
+		if taskOwnerID != current.OwnerID {
+			return taskGateParkConflict("task_fence_changed", "task owner changed before the gate could be parked")
+		}
+		gate, err := requireOwnerExecutionEnabled(ctx, tx, current.InitiatorID, nil)
+		if err != nil {
+			return err
+		}
+		var status, waitingReason, leaseOwner, agentInstanceID, agentSessionID, engineVersion, profileVersion, executionLocation string
+		var workspaceID string
+		var leaseVersion, executionEpoch, authVersion, currentRevision, desiredRevision, agentGeneration int64
+		var leaseExpiresAt pgtype.Timestamptz
+		var leaseValid bool
+		if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_owner,lease_expires_at,COALESCE(lease_expires_at>clock_timestamp(),false),
+lease_version,execution_epoch,auth_version,agent_instance_id,agent_generation,agent_session_id,agent_engine_version,agent_profile_version,
+execution_location,COALESCE(workspace_id,''),current_revision,desired_revision
+FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, current.ID, current.OwnerID).
+			Scan(&status, &waitingReason, &leaseOwner, &leaseExpiresAt, &leaseValid, &leaseVersion, &executionEpoch, &authVersion,
+				&agentInstanceID, &agentGeneration, &agentSessionID, &engineVersion, &profileVersion, &executionLocation,
+				&workspaceID, &currentRevision, &desiredRevision); errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		} else if err != nil {
+			return fmt.Errorf("lock Task before parking pending gate: %w", err)
+		}
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, current.ID, projectFence); err != nil {
+			return err
+		}
+		if status != string(task.StatusRunning) || leaseOwner != current.Lease.Owner || leaseVersion != current.Lease.Version || !leaseValid ||
+			executionEpoch != gate.epoch || authVersion != current.Authorization.Version || agentInstanceID != current.AgentInstanceID ||
+			agentGeneration != current.AgentGeneration || agentSessionID != current.AgentSessionID || engineVersion != current.AgentEngineVersion ||
+			profileVersion != current.AgentProfileVersion || executionLocation != "server" || currentRevision != *current.CurrentRevision ||
+			currentRevision != desiredRevision {
+			return taskGateParkConflict("task_fence_changed", "task or lease fence changed before the gate could be parked")
+		}
+		if workspaceID != "" && current.ProjectID == "" {
+			if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, current.InitiatorID); err != nil {
+				return err
+			}
+		}
+		row, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: current.ID, OwnerID: current.OwnerID})
+		if err != nil {
+			return fmt.Errorf("read Task authorization before parking gate: %w", err)
+		}
+		authorized, err := requireCurrentTaskAuthorization(ctx, tx, row)
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			return taskGateParkConflict("task_fence_changed", "task authorization changed before the gate could be parked")
+		}
+		var activeInstanceID string
+		if err := tx.QueryRow(ctx, `SELECT agent_instance_id FROM task_agent_instances
+WHERE task_id=$1 AND owner_id=$2 AND agent_instance_id=$3 AND agent_generation=$4 AND agent_session_id=$5
+  AND engine_version=$6 AND profile_version=$7 AND lease_owner=$8 AND lease_version=$9 AND auth_version=$10
+  AND state='active' AND lease_expires_at>clock_timestamp() FOR UPDATE`, current.ID, current.OwnerID, current.AgentInstanceID,
+			current.AgentGeneration, current.AgentSessionID, current.AgentEngineVersion, current.AgentProfileVersion,
+			current.Lease.Owner, current.Lease.Version, current.Authorization.Version).Scan(&activeInstanceID); errors.Is(err, pgx.ErrNoRows) {
+			return taskGateParkConflict("task_fence_changed", "agent lease changed before the gate could be parked")
+		} else if err != nil {
+			return fmt.Errorf("lock active Agent lease before parking gate: %w", err)
+		}
+		var parentSessionID string
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(parent_session_id,'') FROM task_agent_sessions
+WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR UPDATE`, current.ID, current.OwnerID, current.AgentSessionID).
+			Scan(&parentSessionID); errors.Is(err, pgx.ErrNoRows) {
+			return taskGateParkConflict("task_fence_changed", "root Agent session changed before the gate could be parked")
+		} else if err != nil {
+			return fmt.Errorf("lock root Agent session before parking gate: %w", err)
+		}
+		if parentSessionID != "" {
+			return taskGateParkConflict("task_fence_changed", "only the root Agent session can park a Task gate")
+		}
+
+		var kind, gateWaitScope, gateStatus, blockedStepID, callID, toolName, operationKey, operationID string
+		var requestHash []byte
+		var gateRevision pgtype.Int8
+		var requestExpired bool
+		var approvalExists, clarificationExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3),
+EXISTS(SELECT 1 FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3)`,
+			current.ID, requestID, requestVersion).Scan(&approvalExists, &clarificationExists); err != nil {
+			return fmt.Errorf("find pending Task gate to park: %w", err)
+		}
+		if approvalExists == clarificationExists {
+			return taskGateParkConflict("gate_not_pending", "requested Task gate is missing or ambiguous")
+		}
+		if approvalExists {
+			kind = "approval"
+			err = tx.QueryRow(ctx, `SELECT wait_scope,status,task_revision,COALESCE(blocked_step_id,''),call_id,tool_name,
+request_hash,operation_key,operation_id,(expires_at IS NOT NULL AND expires_at<=clock_timestamp())
+FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR UPDATE`,
+				current.ID, requestID, requestVersion).Scan(&gateWaitScope, &gateStatus, &gateRevision, &blockedStepID, &callID,
+				&toolName, &requestHash, &operationKey, &operationID, &requestExpired)
+		} else {
+			kind = "clarification"
+			err = tx.QueryRow(ctx, `SELECT wait_scope,status,task_revision,COALESCE(blocked_step_id,''),call_id,tool_name,
+request_hash,operation_key,operation_id,false
+FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR UPDATE`,
+				current.ID, requestID, requestVersion).Scan(&gateWaitScope, &gateStatus, &gateRevision, &blockedStepID, &callID,
+				&toolName, &requestHash, &operationKey, &operationID, &requestExpired)
+		}
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return taskGateParkConflict("gate_not_pending", "requested Task gate changed before it could be parked")
+			}
+			return fmt.Errorf("lock pending Task gate before parking: %w", err)
+		}
+		if gateWaitScope != task.WaitScopeStep || gateStatus != "pending" || requestExpired || !gateRevision.Valid ||
+			gateRevision.Int64 != currentRevision || blockedStepID == "" || callID == "" || toolName == "" || len(requestHash) != 32 ||
+			operationKey != app.AgentOperationKey(callID) {
+			return taskGateParkConflict("gate_not_pending", "requested Task gate is no longer pending for this revision")
+		}
+		if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, blockedStepID, callID, toolName,
+			requestHash, current.AgentSessionID, currentRevision); err != nil {
+			return taskGateParkConflict("gate_not_pending", "requested Task gate no longer matches its blocked step")
+		}
+		preparedOperationID, err := findStepTaskGateOperationIDTx(ctx, tx, current.ID, operationKey, callID, toolName,
+			requestHash, currentRevision, operationID)
+		if err != nil || (operationID == "" && preparedOperationID != "") {
+			return taskGateParkConflict("gate_not_pending", "requested Task gate operation changed before parking")
+		}
+		waitingReason = "approval_required"
+		if kind == "clarification" {
+			waitingReason = "clarification_required"
+		}
+		payload, err := json.Marshal(map[string]any{
+			"status": string(task.StatusWaitingUser), "reason": waitingReason, "request_id": requestID,
+			"request_version": requestVersion, "blocked_step_id": blockedStepID, "lease_version": leaseVersion,
+		})
+		if err != nil {
+			return fmt.Errorf("encode Task gate parked event: %w", err)
+		}
+		var sequence int64
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',current_step=$4,waiting_reason=$5,lease_owner='',lease_expires_at=NULL,
+event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='running' AND current_revision=$3 AND desired_revision=$3
+  AND lease_owner=$6 AND lease_version=$7 AND lease_expires_at>clock_timestamp()
+RETURNING event_seq`, current.ID, current.OwnerID, currentRevision, blockedStepID, waitingReason,
+			current.Lease.Owner, current.Lease.Version).Scan(&sequence)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return taskGateParkConflict("task_fence_changed", "task or lease fence changed before the gate could be parked")
+		}
+		if err != nil {
+			return fmt.Errorf("park Task for pending gate: %w", err)
+		}
+		if err := insertTaskEvent(ctx, tx, task.Event{TaskID: current.ID, Sequence: sequence, Type: "task.waiting_user", Payload: payload}); err != nil {
+			return err
+		}
+		if err := enqueueTaskWaitingUnknownDeliveryInTx(ctx, tx, current.ID, sequence, "task.waiting_user"); err != nil {
+			return err
+		}
+		return interruptAssistantMessageSnapshot(ctx, tx, current.ID, "", true)
+	})
+}
+
+func taskGateParkConflict(reason, message string) error {
+	err := domain.NewError(domain.CodeConflict, message)
+	err.Details["reason"] = reason
+	return err
+}
+
+func validateStepGateResponseBindingTx(ctx context.Context, tx pgx.Tx, taskID, agentSessionID, blockedStepID, callID, toolName,
+	operationKey, operationID string, requestHash []byte, taskRevision int64) error {
+	if agentSessionID == "" || !domain.ValidStepID(blockedStepID) || callID == "" || toolName == "" || len(requestHash) != 32 ||
+		operationKey != app.AgentOperationKey(callID) {
+		return domain.NewError(domain.CodeConflict, "step-scoped gate identity is stale")
+	}
+	if err := verifyStepTaskGateBindingTx(ctx, tx, taskID, blockedStepID, callID, toolName, requestHash, agentSessionID, taskRevision); err != nil {
+		return err
+	}
+	foundOperationID, err := findStepTaskGateOperationIDTx(ctx, tx, taskID, operationKey, callID, toolName,
+		requestHash, taskRevision, operationID)
+	if err != nil {
+		return err
+	}
+	if operationID == "" && foundOperationID != "" {
+		return domain.NewError(domain.CodeConflict, "step-scoped gate operation was prepared before the decision")
+	}
+	return nil
+}
+
+var _ app.TaskPendingGateParkingStore = (*Store)(nil)
+
 // ExpirePendingRequest rejects an expired approval, records the Task event, and
 // requeues only the Task waiting on that exact request version. The database
 // clock is authoritative; a stale read or concurrent response is a no-op.
@@ -179,27 +450,27 @@ func (s *Store) ExpirePendingRequest(ctx context.Context, actorID, taskID, pendi
 			return err
 		}
 		var taskStatus, waitingReason, workspaceID, initiatorID, leaseOwner string
-		var leaseVersion int64
+		var leaseVersion, currentRevision, desiredRevision int64
 		var leaseExpiresAt pgtype.Timestamptz
-		if err := tx.QueryRow(ctx, `SELECT status, waiting_reason, lease_version, COALESCE(workspace_id,''), initiator_id,
-lease_owner, lease_expires_at FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
-			Scan(&taskStatus, &waitingReason, &leaseVersion, &workspaceID, &initiatorID, &leaseOwner, &leaseExpiresAt); errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_version,COALESCE(workspace_id,''),initiator_id,
+lease_owner,lease_expires_at,current_revision,desired_revision FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
+			Scan(&taskStatus, &waitingReason, &leaseVersion, &workspaceID, &initiatorID, &leaseOwner, &leaseExpiresAt,
+				&currentRevision, &desiredRevision); errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		} else if err != nil {
 			return fmt.Errorf("lock Task for pending approval expiry: %w", err)
-		}
-		if taskStatus != string(task.StatusWaitingUser) || waitingReason != "approval_required" || leaseOwner != "" || leaseExpiresAt.Valid {
-			return nil
 		}
 		if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
 			return err
 		}
 		var storedVersion int64
-		var requestStatus string
+		var requestStatus, waitScope string
+		var requestRevision pgtype.Int8
 		var due bool
-		if err := tx.QueryRow(ctx, `SELECT version, status, expires_at IS NOT NULL AND expires_at <= clock_timestamp()
+		if err := tx.QueryRow(ctx, `SELECT version,status,wait_scope,task_revision,
+expires_at IS NOT NULL AND expires_at<=clock_timestamp()
 FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, taskID).
-			Scan(&storedVersion, &requestStatus, &due); errors.Is(err, pgx.ErrNoRows) {
+			Scan(&storedVersion, &requestStatus, &waitScope, &requestRevision, &due); errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("lock pending approval for expiry: %w", err)
@@ -207,7 +478,13 @@ FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, ta
 		if storedVersion != version || requestStatus != string(task.PendingRequestPending) || !due {
 			return nil
 		}
-		if leaseVersion == int64(^uint64(0)>>1) {
+		parked := taskStatus == string(task.StatusWaitingUser) && waitingReason == "approval_required" && leaseOwner == "" && !leaseExpiresAt.Valid
+		runningStep := waitScope == task.WaitScopeStep && taskStatus == string(task.StatusRunning) && requestRevision.Valid &&
+			requestRevision.Int64 == currentRevision && currentRevision == desiredRevision
+		if !parked && !runningStep {
+			return nil
+		}
+		if parked && leaseVersion == int64(^uint64(0)>>1) {
 			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
 		}
 		if err := expirePendingRequestTx(ctx, tx, taskID, pendingID, version, leaseVersion); err != nil {
@@ -230,8 +507,12 @@ func (s *Store) ExpireNextPendingRequest(ctx context.Context) (bool, error) {
 		err := tx.QueryRow(ctx, `SELECT t.id,p.id,p.version,t.lease_version,COALESCE(t.workspace_id,''),t.initiator_id
 FROM task_pending_requests p JOIN tasks t ON t.id=p.task_id
 WHERE p.status='pending' AND p.expires_at IS NOT NULL AND p.expires_at<=clock_timestamp()
- AND t.status='waiting_user' AND t.waiting_reason='approval_required'
- AND t.lease_owner='' AND t.lease_expires_at IS NULL AND t.lease_version<9223372036854775807
+ AND ((p.wait_scope='whole' AND t.status='waiting_user' AND t.waiting_reason='approval_required'
+       AND t.lease_owner='' AND t.lease_expires_at IS NULL AND t.lease_version<9223372036854775807)
+   OR (p.wait_scope='step' AND (
+       (t.status='running' AND t.current_revision=p.task_revision AND t.desired_revision=p.task_revision)
+       OR (t.status='waiting_user' AND t.waiting_reason='approval_required' AND t.lease_owner='' AND t.lease_expires_at IS NULL
+           AND t.lease_version<9223372036854775807))))
  AND (t.workspace_id IS NULL OR EXISTS (
    SELECT 1 FROM workspaces w WHERE w.id=t.workspace_id AND w.owner_id=t.initiator_id
     AND NOT EXISTS (SELECT 1 FROM workspace_ownership_transfers transfer WHERE transfer.workspace_id=w.id
@@ -270,6 +551,31 @@ FROM task_pending_requests WHERE id=$1 AND task_id=$2 AND version=$3 FOR UPDATE`
 }
 
 func expirePendingRequestTx(ctx context.Context, tx pgx.Tx, taskID, pendingID string, version, leaseVersion int64) error {
+	var waitScope string
+	var requestRevision pgtype.Int8
+	if err := tx.QueryRow(ctx, `SELECT wait_scope,task_revision FROM task_pending_requests WHERE id=$1 AND task_id=$2 AND version=$3 FOR UPDATE`,
+		pendingID, taskID, version).Scan(&waitScope, &requestRevision); errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "pending request changed while expiring")
+	} else if err != nil {
+		return fmt.Errorf("read pending approval scope before expiry: %w", err)
+	}
+	var taskStatus, waitingReason, leaseOwner string
+	var currentRevision, desiredRevision, currentLeaseVersion int64
+	var leaseExpiresAt pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_owner,lease_expires_at,lease_version,current_revision,desired_revision
+FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&taskStatus, &waitingReason, &leaseOwner, &leaseExpiresAt, &currentLeaseVersion,
+		&currentRevision, &desiredRevision); err != nil {
+		return fmt.Errorf("lock Task before expiring pending approval: %w", err)
+	}
+	runningStepGate := waitScope == task.WaitScopeStep && taskStatus == string(task.StatusRunning) && requestRevision.Valid &&
+		requestRevision.Int64 == currentRevision && currentRevision == desiredRevision
+	parked := taskStatus == string(task.StatusWaitingUser) && waitingReason == "approval_required" && leaseOwner == "" && !leaseExpiresAt.Valid
+	if !runningStepGate && !parked {
+		return domain.NewError(domain.CodeConflict, "Task changed while expiring its approval")
+	}
+	if parked && currentLeaseVersion == int64(^uint64(0)>>1) {
+		return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+	}
 	updated, err := tx.Exec(ctx, `UPDATE task_pending_requests SET status='expired', decision='reject', responded_at=clock_timestamp()
 WHERE id=$1 AND task_id=$2 AND version=$3 AND status='pending' AND expires_at IS NOT NULL AND expires_at <= clock_timestamp()`,
 		pendingID, taskID, version)
@@ -279,11 +585,20 @@ WHERE id=$1 AND task_id=$2 AND version=$3 AND status='pending' AND expires_at IS
 	if updated.RowsAffected() != 1 {
 		return domain.NewError(domain.CodeConflict, "pending request changed while expiring")
 	}
+	nextStatus := string(task.StatusQueued)
+	nextLeaseVersion := leaseVersion + 1
 	var sequence int64
-	err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1,
-waiting_reason='', event_seq=event_seq+1, updated_at=clock_timestamp()
+	if runningStepGate {
+		nextStatus = string(task.StatusRunning)
+		nextLeaseVersion = currentLeaseVersion
+		err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND status='running' AND current_revision=$2 AND desired_revision=$2
+RETURNING event_seq`, taskID, currentRevision).Scan(&sequence)
+	} else {
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued',lease_version=lease_version+1,waiting_reason='',event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND status='waiting_user' AND waiting_reason='approval_required' AND lease_owner='' AND lease_expires_at IS NULL
 RETURNING event_seq`, taskID).Scan(&sequence)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.NewError(domain.CodeConflict, "Task changed while expiring its approval")
 	}
@@ -293,7 +608,7 @@ RETURNING event_seq`, taskID).Scan(&sequence)
 	payload, err := json.Marshal(map[string]any{
 		"pending_id": pendingID, "pending_version": version, "decision": string(task.PendingDecisionReject),
 		"reason": "approval_expired", "idempotency_replayed": false,
-		"status": string(task.StatusQueued), "lease_version": leaseVersion + 1,
+		"status": nextStatus, "lease_version": nextLeaseVersion,
 	})
 	if err != nil {
 		return fmt.Errorf("encode expired approval event: %w", err)
@@ -330,11 +645,15 @@ func (s *Store) AnswerStructuredClarificationRequest(ctx context.Context, record
 		if err != nil {
 			return err
 		}
-		var status, waitingReason, workspaceID, initiatorID string
-		var leaseVersion, taskEpoch int64
-		if err := tx.QueryRow(ctx, `SELECT status, waiting_reason, lease_version, execution_epoch,
-COALESCE(workspace_id, ''), initiator_id FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
-			Scan(&status, &waitingReason, &leaseVersion, &taskEpoch, &workspaceID, &initiatorID); errors.Is(err, pgx.ErrNoRows) {
+		var status, waitingReason, workspaceID, initiatorID, leaseOwner, agentSessionID string
+		var leaseVersion, taskEpoch, currentRevision, desiredRevision int64
+		var leaseExpiresAt pgtype.Timestamptz
+		var leaseValid bool
+		if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_version,execution_epoch,COALESCE(workspace_id,''),initiator_id,
+lease_owner,lease_expires_at,COALESCE(lease_expires_at>clock_timestamp(),false),current_revision,desired_revision,agent_session_id
+FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
+			Scan(&status, &waitingReason, &leaseVersion, &taskEpoch, &workspaceID, &initiatorID, &leaseOwner, &leaseExpiresAt,
+				&leaseValid, &currentRevision, &desiredRevision, &agentSessionID); errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		} else if err != nil {
 			return fmt.Errorf("lock task for structured clarification answer: %w", err)
@@ -351,13 +670,17 @@ COALESCE(workspace_id, ''), initiator_id FROM tasks WHERE id=$1 AND owner_id=$2 
 			return nil
 		}
 		var storedVersion int64
-		var requestStatus, callID string
+		var requestStatus, callID, waitScope, blockedStepID, toolName, operationKey, operationID string
+		var requestRevision pgtype.Int8
+		var requestHash []byte
 		var questionsJSON []byte
 		var batchItemID string
 		var batchAttempt int32
-		if err := tx.QueryRow(ctx, `SELECT version, status, call_id, questions, COALESCE(batch_item_id,''), COALESCE(batch_attempt,0)
+		if err := tx.QueryRow(ctx, `SELECT version,status,call_id,questions,COALESCE(batch_item_id,''),COALESCE(batch_attempt,0),
+wait_scope,task_revision,COALESCE(blocked_step_id,''),tool_name,request_hash,operation_key,operation_id
 FROM task_clarification_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, clarificationID, taskID).
-			Scan(&storedVersion, &requestStatus, &callID, &questionsJSON, &batchItemID, &batchAttempt); errors.Is(err, pgx.ErrNoRows) {
+			Scan(&storedVersion, &requestStatus, &callID, &questionsJSON, &batchItemID, &batchAttempt,
+				&waitScope, &requestRevision, &blockedStepID, &toolName, &requestHash, &operationKey, &operationID); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "clarification request is no longer active")
 		} else if err != nil {
 			return fmt.Errorf("lock structured clarification request: %w", err)
@@ -376,8 +699,26 @@ FROM task_clarification_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, clarifi
 		if err := task.ValidateClarificationAnswers(questions, answers); err != nil {
 			return domain.InvalidArgument("answers", "structured clarification answers do not match the active question group")
 		}
-		if status != string(task.StatusWaitingUser) || waitingReason != "clarification_required" || leaseVersion == int64(^uint64(0)>>1) {
+		queueAfterAnswer := status == string(task.StatusWaitingUser) && waitingReason == "clarification_required" && leaseOwner == "" && !leaseExpiresAt.Valid
+		runningStepGate := waitScope == task.WaitScopeStep && status == string(task.StatusRunning) && requestRevision.Valid &&
+			requestRevision.Int64 == currentRevision && currentRevision == desiredRevision && leaseOwner != "" && leaseExpiresAt.Valid
+		if (!queueAfterAnswer && !runningStepGate) || (waitScope == task.WaitScopeWholeTask && !queueAfterAnswer) ||
+			(runningStepGate && !leaseValid) {
 			return domain.NewError(domain.CodeConflict, "task is no longer waiting for this clarification")
+		}
+		if queueAfterAnswer && leaseVersion == int64(^uint64(0)>>1) {
+			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+		}
+		if waitScope == task.WaitScopeStep {
+			if !requestRevision.Valid || requestRevision.Int64 != currentRevision {
+				return domain.NewError(domain.CodeConflict, "step-scoped clarification revision is stale")
+			}
+			if err := validateStepGateResponseBindingTx(ctx, tx, taskID, agentSessionID, blockedStepID, callID,
+				toolName, operationKey, operationID, requestHash, currentRevision); err != nil {
+				return err
+			}
+		} else if waitScope != task.WaitScopeWholeTask {
+			return domain.NewError(domain.CodeInvalidState, "clarification wait scope is invalid")
 		}
 		answerPayload, err := json.Marshal(struct {
 			QuestionGroupID string                     `json:"question_group_id"`
@@ -391,22 +732,43 @@ FROM task_clarification_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, clarifi
 		if !validClarificationText(answer) {
 			return domain.InvalidArgument("answers", "structured clarification response is too large")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE task_clarification_requests SET status='answered', answer=$3,
-answer_format='structured', responded_at=clock_timestamp() WHERE id=$1 AND task_id=$2`, clarificationID, taskID, answer); err != nil {
+		updated, err := tx.Exec(ctx, `UPDATE task_clarification_requests SET status='answered',answer=$4,
+answer_format='structured',responded_at=clock_timestamp()
+WHERE id=$1 AND task_id=$2 AND version=$3 AND status='pending' AND wait_scope=$5
+  AND task_revision IS NOT DISTINCT FROM $6 AND blocked_step_id IS NOT DISTINCT FROM NULLIF($7,'')
+  AND call_id=$8 AND tool_name=$9 AND request_hash=$10 AND operation_key=$11 AND operation_id=$12`,
+			clarificationID, taskID, version, answer, waitScope, requestRevision, blockedStepID, callID, toolName, nonNullBytea(requestHash), operationKey, operationID)
+		if err != nil {
 			return fmt.Errorf("persist structured clarification answer: %w", err)
+		}
+		if updated.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "clarification changed while storing its answer")
+		}
+		nextStatus := string(task.StatusQueued)
+		nextLeaseVersion := leaseVersion + 1
+		if runningStepGate {
+			nextStatus = string(task.StatusRunning)
+			nextLeaseVersion = leaseVersion
 		}
 		payload, err := json.Marshal(map[string]any{
 			"clarification_id": clarificationID, "clarification_version": version, "answer_format": string(task.ClarificationAnswerStructured),
-			"answer": answer, "idempotency_replayed": false, "status": string(task.StatusQueued), "lease_version": leaseVersion + 1,
+			"answer": answer, "idempotency_replayed": false, "status": nextStatus, "lease_version": nextLeaseVersion,
 		})
 		if err != nil {
 			return fmt.Errorf("encode structured clarification response event: %w", err)
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1, waiting_reason='',
-event_seq=event_seq+1, updated_at=clock_timestamp()
+		if runningStepGate {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='running' AND current_revision=$3 AND desired_revision=$3
+  AND lease_owner=$4 AND lease_version=$5 AND lease_expires_at>clock_timestamp() RETURNING event_seq`,
+				taskID, taskOwnerID, currentRevision, leaseOwner, leaseVersion).Scan(&sequence)
+		} else {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued',lease_version=lease_version+1,waiting_reason='',
+event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='waiting_user' AND waiting_reason='clarification_required'
 AND lease_owner='' AND lease_expires_at IS NULL RETURNING event_seq`, taskID, taskOwnerID).Scan(&sequence)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "task state changed while applying the structured clarification")
 		}
@@ -443,16 +805,20 @@ func (s *Store) AnswerClarificationRequest(ctx context.Context, record app.Idemp
 		if err != nil {
 			return err
 		}
-		var status, waitingReason, storedFileIntent, workspaceID, initiatorID string
+		var status, waitingReason, storedFileIntent, workspaceID, initiatorID, leaseOwner, agentSessionID string
 		var leaseVersion, taskEpoch, currentRevision, desiredRevision int64
+		var leaseExpiresAt pgtype.Timestamptz
+		var leaseValid bool
 		taskOwnerID, err := taskOwnerIDForActor(ctx, tx, taskID, record.OwnerID, true, true)
 		if err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT status, waiting_reason, lease_version, execution_epoch, file_delivery_intent,
-COALESCE(workspace_id, ''), initiator_id, current_revision, desired_revision
+		if err := tx.QueryRow(ctx, `SELECT status,waiting_reason,lease_version,execution_epoch,file_delivery_intent,
+COALESCE(workspace_id,''),initiator_id,current_revision,desired_revision,lease_owner,lease_expires_at,
+COALESCE(lease_expires_at>clock_timestamp(),false),agent_session_id
 FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
-			Scan(&status, &waitingReason, &leaseVersion, &taskEpoch, &storedFileIntent, &workspaceID, &initiatorID, &currentRevision, &desiredRevision); errors.Is(err, pgx.ErrNoRows) {
+			Scan(&status, &waitingReason, &leaseVersion, &taskEpoch, &storedFileIntent, &workspaceID, &initiatorID,
+				&currentRevision, &desiredRevision, &leaseOwner, &leaseExpiresAt, &leaseValid, &agentSessionID); errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		} else if err != nil {
 			return fmt.Errorf("lock task for clarification answer: %w", err)
@@ -469,12 +835,16 @@ FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
 			return nil
 		}
 		var storedVersion int64
-		var requestStatus, callID, clarificationBatchItemID string
+		var requestStatus, callID, clarificationBatchItemID, waitScope, blockedStepID, toolName, operationKey, operationID string
+		var requestRevision pgtype.Int8
+		var requestHash []byte
 		var clarificationBatchAttempt int32
 		var questionCount int
-		if err := tx.QueryRow(ctx, `SELECT version, status, call_id, COALESCE(batch_item_id,''), COALESCE(batch_attempt,0), jsonb_array_length(questions)
+		if err := tx.QueryRow(ctx, `SELECT version,status,call_id,COALESCE(batch_item_id,''),COALESCE(batch_attempt,0),jsonb_array_length(questions),
+wait_scope,task_revision,COALESCE(blocked_step_id,''),tool_name,request_hash,operation_key,operation_id
 FROM task_clarification_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, clarificationID, taskID).
-			Scan(&storedVersion, &requestStatus, &callID, &clarificationBatchItemID, &clarificationBatchAttempt, &questionCount); errors.Is(err, pgx.ErrNoRows) {
+			Scan(&storedVersion, &requestStatus, &callID, &clarificationBatchItemID, &clarificationBatchAttempt, &questionCount,
+				&waitScope, &requestRevision, &blockedStepID, &toolName, &requestHash, &operationKey, &operationID); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "clarification request is no longer active")
 		} else if err != nil {
 			return fmt.Errorf("lock task clarification request: %w", err)
@@ -486,11 +856,33 @@ FROM task_clarification_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, clarifi
 			return domain.NewError(domain.CodeConflict, "structured clarification requires the versioned structured response endpoint")
 		}
 		if callID == task.RouteFileDeliveryIntentClarificationCallID {
+			if waitScope != task.WaitScopeWholeTask {
+				return domain.NewError(domain.CodeConflict, "file delivery clarification cannot use a step-scoped gate")
+			}
 			return answerConversationRouteFileDeliveryClarificationInTx(ctx, tx, record, taskID, clarificationID, version,
 				answer, fileIntent, objective, taskOwnerID, status, waitingReason, currentRevision, desiredRevision, workspaceID)
 		}
-		if status != string(task.StatusWaitingUser) || waitingReason != "clarification_required" || leaseVersion == int64(^uint64(0)>>1) {
+		queueAfterAnswer := status == string(task.StatusWaitingUser) && waitingReason == "clarification_required" && leaseOwner == "" && !leaseExpiresAt.Valid
+		runningStepGate := waitScope == task.WaitScopeStep && status == string(task.StatusRunning) && requestRevision.Valid &&
+			requestRevision.Int64 == currentRevision && currentRevision == desiredRevision && leaseOwner != "" && leaseExpiresAt.Valid
+		if (!queueAfterAnswer && !runningStepGate) || (waitScope == task.WaitScopeWholeTask && !queueAfterAnswer) ||
+			(runningStepGate && !leaseValid) {
 			return domain.NewError(domain.CodeConflict, "task is no longer waiting for this clarification")
+		}
+		if queueAfterAnswer && leaseVersion == int64(^uint64(0)>>1) {
+			return domain.NewError(domain.CodeInvalidState, "task lease version is exhausted")
+		}
+		if waitScope == task.WaitScopeStep {
+			if !requestRevision.Valid || requestRevision.Int64 != currentRevision || callID == app.FileDeliveryIntentClarificationCallID ||
+				clarificationBatchItemID != "" || clarificationBatchAttempt != 0 || fileIntent != "" || objective != "" {
+				return domain.NewError(domain.CodeConflict, "step-scoped clarification is stale or has file delivery side effects")
+			}
+			if err := validateStepGateResponseBindingTx(ctx, tx, taskID, agentSessionID, blockedStepID, callID,
+				toolName, operationKey, operationID, requestHash, currentRevision); err != nil {
+				return err
+			}
+		} else if waitScope != task.WaitScopeWholeTask {
+			return domain.NewError(domain.CodeInvalidState, "clarification wait scope is invalid")
 		}
 		resolvedTaskFileIntent := fileIntent
 		if callID == app.FileDeliveryIntentClarificationCallID {
@@ -540,13 +932,27 @@ WHERE task_id=$1 AND id=$2 AND attempt=$4 AND file_delivery_intent='unclear'`,
 		} else if clarificationBatchItemID != "" || clarificationBatchAttempt != 0 {
 			return domain.NewError(domain.CodeInvalidState, "non-file clarification has a batch item target")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE task_clarification_requests SET status='answered', answer=$3, responded_at=clock_timestamp()
-WHERE id=$1 AND task_id=$2`, clarificationID, taskID, answer); err != nil {
+		updated, err := tx.Exec(ctx, `UPDATE task_clarification_requests SET status='answered',answer=$4,responded_at=clock_timestamp()
+WHERE id=$1 AND task_id=$2 AND version=$3 AND status='pending' AND wait_scope=$5
+  AND task_revision IS NOT DISTINCT FROM $6 AND blocked_step_id IS NOT DISTINCT FROM NULLIF($7,'')
+  AND call_id=$8 AND tool_name=$9 AND request_hash=$10 AND operation_key=$11 AND operation_id=$12`,
+			clarificationID, taskID, version, answer, waitScope, requestRevision, blockedStepID, callID, toolName,
+			nonNullBytea(requestHash), operationKey, operationID)
+		if err != nil {
 			return fmt.Errorf("persist task clarification answer: %w", err)
+		}
+		if updated.RowsAffected() != 1 {
+			return domain.NewError(domain.CodeConflict, "clarification changed while storing its answer")
+		}
+		nextStatus := string(task.StatusQueued)
+		nextLeaseVersion := leaseVersion + 1
+		if runningStepGate {
+			nextStatus = string(task.StatusRunning)
+			nextLeaseVersion = leaseVersion
 		}
 		payloadValues := map[string]any{
 			"clarification_id": clarificationID, "clarification_version": version, "answer": answer,
-			"idempotency_replayed": false, "status": string(task.StatusQueued), "lease_version": leaseVersion + 1,
+			"idempotency_replayed": false, "status": nextStatus, "lease_version": nextLeaseVersion,
 		}
 		if fileIntent != "" {
 			payloadValues["file_delivery_intent"] = fileIntent
@@ -560,11 +966,18 @@ WHERE id=$1 AND task_id=$2`, clarificationID, taskID, answer); err != nil {
 			return fmt.Errorf("encode clarification answer event: %w", err)
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET objective=CASE WHEN $3='' THEN objective ELSE $3 END,
+		if runningStepGate {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET event_seq=event_seq+1,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status='running' AND current_revision=$3 AND desired_revision=$3
+  AND lease_owner=$4 AND lease_version=$5 AND lease_expires_at>clock_timestamp() RETURNING event_seq`,
+				taskID, taskOwnerID, currentRevision, leaseOwner, leaseVersion).Scan(&sequence)
+		} else {
+			err = tx.QueryRow(ctx, `UPDATE tasks SET objective=CASE WHEN $3='' THEN objective ELSE $3 END,
 file_delivery_intent=CASE WHEN $4='' THEN file_delivery_intent ELSE $4 END,
 status='queued', lease_version=lease_version+1, waiting_reason='', event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='waiting_user' AND waiting_reason='clarification_required' AND lease_owner='' AND lease_expires_at IS NULL
-RETURNING event_seq`, taskID, taskOwnerID, objective, string(resolvedTaskFileIntent)).Scan(&sequence)
+				RETURNING event_seq`, taskID, taskOwnerID, objective, string(resolvedTaskFileIntent)).Scan(&sequence)
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "task state changed while applying the clarification")
 		}

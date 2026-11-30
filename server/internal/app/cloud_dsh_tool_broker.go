@@ -185,6 +185,8 @@ func NewTaskInputPendingError(messages []AgentConversationMessage) error {
 
 const TaskAgentToolSupersededOperationResult = `{"morde_dispatch":"superseded","version":1}`
 
+var ErrTaskUserGateParked = errors.New("task was parked for an unresolved user gate")
+
 const AgentToolSuperseded AgentToolResultStatus = "superseded"
 
 func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Task, call ModelToolCall,
@@ -995,6 +997,30 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 // Complete only commits a dsh result after the worker has confirmed its
 // process tree stopped. Host tasks must also prove file writes through the
 // operation ledger, Host runtime, and committed Morde Workspace.
+type taskUserGateState struct {
+	RequestID              string
+	RequestVersion         int64
+	WaitScope              string
+	Status                 string
+	Pending                bool
+	ResolutionAcknowledged bool
+}
+
+func taskUserGateStates(details TaskDetails) []taskUserGateState {
+	var gates []taskUserGateState
+	if pending := details.PendingRequest; pending != nil {
+		gates = append(gates, taskUserGateState{RequestID: pending.ID, RequestVersion: pending.Version,
+			WaitScope: pending.WaitScope, Status: string(pending.Status), Pending: pending.Status == task.PendingRequestPending,
+			ResolutionAcknowledged: pending.ResolutionAckAt != nil})
+	}
+	for _, clarification := range details.ClarificationRequests {
+		gates = append(gates, taskUserGateState{RequestID: clarification.ID, RequestVersion: clarification.Version,
+			WaitScope: clarification.WaitScope, Status: string(clarification.Status), Pending: clarification.Status == task.ClarificationPending,
+			ResolutionAcknowledged: clarification.ResolutionAckAt != nil})
+	}
+	return gates
+}
+
 func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, completion CloudDSHTaskCompletion) error {
 	if ctx == nil || len(completion.CheckpointDigest) != 32 || completion.CheckpointThroughSequence < 0 ||
 		len(completion.Inputs) > int(task.MaxToolCalls)*2 || len(completion.Result) > agentUserVisibleResultBytes ||
@@ -1032,6 +1058,28 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		current.Authorization.Version != completion.AuthorizationVersion || current.AgentSessionID != completion.AgentSessionID ||
 		current.AgentSessionID == "" {
 		return domain.NewError(domain.CodeInvalidState, "cloud dsh completion checkpoint changed")
+	}
+	for _, gate := range taskUserGateStates(details) {
+		if gate.WaitScope != "step" || gate.Status == "cancelled" {
+			continue
+		}
+		if gate.Pending {
+			parker, ok := b.store.(interface {
+				ParkTaskForPendingGate(context.Context, task.Task, string, int64) error
+			})
+			if !ok {
+				return ErrTaskCompletionPending
+			}
+			if err := parker.ParkTaskForPendingGate(ctx, current, gate.RequestID, gate.RequestVersion); err != nil {
+				return err
+			}
+			return ErrTaskUserGateParked
+		}
+		if !gate.ResolutionAcknowledged {
+			// The decision is durable but its same-session followup is not yet
+			// checkpointed. Let lease recovery deliver it before finalization.
+			return ErrTaskCompletionPending
+		}
 	}
 	if cloudDSHTaskPlanRequirementRebasePending(details) {
 		// Keep this session resumable so it can persist the missing rebase or
@@ -1979,6 +2027,13 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if approvalCall && pendingApproval.Status == task.PendingRequestPending {
 		step.Status, step.Title, step.Summary = task.StepWaitingUser, "Approval required: "+call.Name, pendingApproval.Content
+		if pendingApproval.WaitScope == "step" {
+			return AgentToolResult{Status: AgentToolNeedsUser, Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+				DeferredGate: &AgentToolDeferredGate{RequestID: pendingApproval.ID, RequestVersion: pendingApproval.Version,
+					RequestKind: "approval", TaskRevision: *pendingApproval.TaskRevision, StepID: request.StepID,
+					CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), pendingApproval.RequestHash...),
+					OperationKey: pendingApproval.OperationKey, OperationID: pendingApproval.OperationID}}, nil
+		}
 		if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "approval_required", "task.waiting_user", AgentApprovalRequest{
 			Object: pendingApproval.Object, Content: pendingApproval.Content, Impact: pendingApproval.Impact,
 			RejectionConsequence: pendingApproval.RejectionConsequence,
@@ -2561,6 +2616,10 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	if err != nil || !utf8.ValidString(call.CallID) {
 		return AgentToolResult{}, domain.InvalidArgument("clarification_request", "dsh clarification call is invalid")
 	}
+	requestHash, err := agentOperationHash(call.Name, json.RawMessage(call.Arguments))
+	if err != nil {
+		return AgentToolResult{}, domain.InvalidArgument("clarification_request", "dsh clarification call is invalid")
+	}
 	details, err := b.store.GetTask(ctx, claimed.ID, claimed.OwnerID)
 	if err != nil {
 		return AgentToolResult{}, err
@@ -2591,6 +2650,18 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		case task.ClarificationPending:
 			if matched.Answer != "" || matched.RespondedAt != nil {
 				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+			if matched.WaitScope == "step" {
+				if matched.TaskRevision == nil || current.CurrentRevision == nil || *matched.TaskRevision != *current.CurrentRevision ||
+					matched.BlockedStepID == "" || !bytes.Equal(matched.RequestHash, requestHash[:]) {
+					return AgentToolResult{Status: AgentToolUnknown}, nil
+				}
+				return AgentToolResult{Status: AgentToolNeedsUser,
+					Output: "This clarification is waiting for your response. Continue only with independent authorized work.",
+					DeferredGate: &AgentToolDeferredGate{RequestID: matched.ID, RequestVersion: matched.Version,
+						RequestKind: "clarification", TaskRevision: *matched.TaskRevision, StepID: matched.BlockedStepID,
+						CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), matched.RequestHash...),
+						OperationKey: matched.OperationKey, OperationID: matched.OperationID}}, nil
 			}
 			return AgentToolResult{Status: AgentToolNeedsUser}, nil
 		case task.ClarificationAnswered:
@@ -2654,12 +2725,25 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		ID: id, TaskID: current.ID, Version: version, ModelStepID: modelStep.ID,
 		CallID: call.CallID, Question: input.Question, Questions: input.Questions,
 		AnswerFormat: task.ClarificationAnswerStructured, Status: task.ClarificationPending,
+		RequestHash: append([]byte(nil), requestHash[:]...), OperationKey: agentOperationKey(call.CallID),
 	}
 	if len(input.Questions) == 0 {
 		request.AnswerFormat = task.ClarificationAnswerFreeText
 	}
+	if current.CurrentRevision != nil {
+		revision := *current.CurrentRevision
+		request.WaitScope, request.BlockedStepID, request.TaskRevision = "step", step.ID, &revision
+	}
 	usage := cloneTaskUsage(current.Usage)
 	usage.ToolCalls++
+	var toolCallProgress *TaskToolCallProgress
+	if request.WaitScope == task.WaitScopeStep {
+		progress, progressErr := cloudDSHToolCallProgress(ctx, current, call)
+		if progressErr != nil {
+			return AgentToolResult{}, progressErr
+		}
+		toolCallProgress = &progress
+	}
 	payload, err := agentStepEvent(step, usage, map[string]any{
 		"clarification_id": request.ID, "clarification_version": request.Version,
 		"call_id": call.CallID, "source": "cloud_dsh",
@@ -2667,17 +2751,29 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	status, waitingReason, eventType := task.StatusWaitingUser, "clarification_required", "task.waiting_user"
+	if request.WaitScope == "step" {
+		status, waitingReason, eventType = task.StatusRunning, "", "task.step_waiting_user"
+	}
 	_, err = b.store.CommitTaskProgress(ctx, TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
-		Status: task.StatusWaitingUser, CurrentStep: step.ID, Result: current.Result,
-		WaitingReason: "clarification_required", Usage: usage,
-		Steps: []task.Step{modelStep, step}, Event: task.Event{TaskID: current.ID, Type: "task.waiting_user", Payload: payload},
+		Status: status, CurrentStep: step.ID, Result: current.Result,
+		WaitingReason: waitingReason, Usage: usage, ToolCall: toolCallProgress,
+		Steps: []task.Step{modelStep, step}, Event: task.Event{TaskID: current.ID, Type: eventType, Payload: payload},
 		ClarificationRequest: request,
 	})
 	if err != nil {
 		return AgentToolResult{}, err
 	}
-	return AgentToolResult{Status: AgentToolNeedsUser}, nil
+	result := AgentToolResult{Status: AgentToolNeedsUser}
+	if request.WaitScope == "step" && request.TaskRevision != nil {
+		result.Output = "This clarification is waiting for your response. Continue only with independent authorized work."
+		result.DeferredGate = &AgentToolDeferredGate{RequestID: request.ID, RequestVersion: request.Version,
+			RequestKind: "clarification", TaskRevision: *request.TaskRevision, StepID: request.BlockedStepID,
+			CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), request.RequestHash...),
+			OperationKey: request.OperationKey, OperationID: request.OperationID}
+	}
+	return result, nil
 }
 
 // reconcileCheckpointedCall resolves an operation already present in the
@@ -3425,14 +3521,26 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	pending.TotalCostMicros = totalCostMicros
 	revision := *current.CurrentRevision
 	pending.TaskRevision = &revision
+	pending.WaitScope = "step"
+	pending.BlockedStepID = step.ID
+	pending.OperationKey = request.OperationKey
+	pending.OperationID = request.OperationID
 	step.Status, step.Summary = task.StepWaitingUser, preparation.Approval.Content
 	if !strings.HasPrefix(step.Title, "Run cloud dsh MCP tool: ") {
 		step.Title = "Approval required: " + request.Call.Name
 	}
-	if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "approval_required", "task.waiting_user", preparation.Approval, pending); err != nil {
+	approvalDetail := map[string]any{
+		"pending_request_id": pending.ID, "pending_request_version": pending.Version,
+		"pending_request_kind": "approval", "approval": preparation.Approval,
+	}
+	if err := b.commitProgress(ctx, current, step, usage, task.StatusRunning, "", "task.step_waiting_user", approvalDetail, pending); err != nil {
 		return AgentToolResult{}, err
 	}
-	return AgentToolResult{Status: AgentToolNeedsUser}, nil
+	return AgentToolResult{Status: AgentToolNeedsUser,
+		Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+		DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
+			TaskRevision: revision, StepID: step.ID, CallID: request.Call.CallID, ToolName: request.Call.Name,
+			RequestHash: append([]byte(nil), hash...), OperationKey: request.OperationKey, OperationID: request.OperationID}}, nil
 }
 
 func (b *CloudDSHToolBroker) commitApprovalMismatch(ctx context.Context, current task.Task, name string, steps []task.Step) (AgentToolResult, error) {

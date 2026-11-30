@@ -32,6 +32,165 @@ func validPendingText(value string) bool {
 	return strings.TrimSpace(value) != "" && utf8.ValidString(value) && utf8.RuneCountInString(value) <= 512
 }
 
+func normalizeTaskGateWaitScope(scope string) (string, error) {
+	if scope == "" {
+		return task.WaitScopeWholeTask, nil
+	}
+	if scope != task.WaitScopeWholeTask && scope != task.WaitScopeStep {
+		return "", domain.InvalidArgument("wait_scope", "task gate wait scope is invalid")
+	}
+	return scope, nil
+}
+
+func nonNullBytea(value []byte) []byte {
+	if value == nil {
+		return []byte{}
+	}
+	return value
+}
+
+func validateStepTaskGateProgress(progress app.TaskProgress, requestID, waitScope, blockedStepID, callID, toolName string,
+	requestHash []byte, revision *int64, operationKey, operationID string) error {
+	if waitScope != task.WaitScopeStep {
+		if blockedStepID != "" {
+			return domain.InvalidArgument("blocked_step_id", "whole-task waits cannot name a blocked step")
+		}
+		return nil
+	}
+	if !domain.ValidPendingRequestID(requestID) || !domain.ValidStepID(blockedStepID) || revision == nil || *revision < 0 ||
+		callID == "" || len(callID) > 256 || toolName == "" || len(toolName) > 128 || len(requestHash) != sha256.Size ||
+		operationKey != app.AgentOperationKey(callID) || (operationID != "" && !domain.ValidOperationID(operationID)) ||
+		progress.Status != task.StatusRunning || progress.WaitingReason != "" || progress.Event.Type == "task.waiting_user" ||
+		!hasSingleBlockedGateStep(progress.Steps, blockedStepID) {
+		return domain.InvalidArgument("task_gate", "step-scoped gate is not bound to the exact blocked Task Step and tool call")
+	}
+	if call := progress.ToolCall; call != nil && (call.TaskRevision != *revision || call.CallKey != callID ||
+		call.ToolName != toolName || !bytes.Equal(call.RequestDigest, requestHash)) {
+		return domain.InvalidArgument("task_gate", "step-scoped gate does not match the persisted tool call")
+	}
+	for _, step := range progress.Steps {
+		if step.ID != blockedStepID {
+			continue
+		}
+		if step.TaskRevision != nil && *step.TaskRevision != *revision ||
+			step.ToolCallKey != "" && step.ToolCallKey != callID ||
+			step.ToolName != "" && step.ToolName != toolName ||
+			len(step.RequestDigest) != 0 && !bytes.Equal(step.RequestDigest, requestHash) {
+			return domain.InvalidArgument("task_gate", "blocked Task Step has a different call identity")
+		}
+	}
+	return nil
+}
+
+func hasSingleBlockedGateStep(steps []task.Step, blockedStepID string) bool {
+	matches := 0
+	for _, step := range steps {
+		if step.ID == blockedStepID {
+			matches++
+			if step.Status != task.StepWaitingUser {
+				return false
+			}
+		}
+	}
+	return matches == 1
+}
+
+// bindStepTaskGateStep gives a clarification's blocked Task Step the same
+// durable call identity that an ordinary TaskToolCallProgress would attach.
+// It runs inside CommitTaskProgress after the live Task/Agent fence is locked.
+func bindStepTaskGateStep(progress *app.TaskProgress, blockedStepID, callID, toolName string, requestHash []byte,
+	agentSessionID string, taskRevision int64) error {
+	if progress == nil || agentSessionID == "" || taskRevision < 0 {
+		return domain.NewError(domain.CodeConflict, "step-scoped gate Task session is unavailable")
+	}
+	found := false
+	for index := range progress.Steps {
+		step := &progress.Steps[index]
+		if step.ID != blockedStepID {
+			continue
+		}
+		if found || step.Status != task.StepWaitingUser ||
+			(step.AgentSessionID != "" && step.AgentSessionID != agentSessionID) ||
+			(step.TaskRevision != nil && *step.TaskRevision != taskRevision) ||
+			(step.ToolCallKey != "" && step.ToolCallKey != callID) ||
+			(step.ToolName != "" && step.ToolName != toolName) ||
+			(len(step.RequestDigest) != 0 && !bytes.Equal(step.RequestDigest, requestHash)) {
+			return domain.NewError(domain.CodeConflict, "blocked Task Step identity changed")
+		}
+		revision := taskRevision
+		step.AgentSessionID = agentSessionID
+		step.TaskRevision = &revision
+		step.ToolCallKey = callID
+		step.ToolName = toolName
+		step.RequestDigest = append([]byte(nil), requestHash...)
+		if step.Attempt < 1 {
+			step.Attempt = 1
+		}
+		found = true
+	}
+	if !found {
+		return domain.NewError(domain.CodeConflict, "blocked Task Step is unavailable")
+	}
+	return nil
+}
+
+func verifyStepTaskGateBindingTx(ctx context.Context, tx pgx.Tx, taskID, stepID, callID, toolName string,
+	requestHash []byte, agentSessionID string, taskRevision int64) error {
+	var storedRevision pgtype.Int8
+	var storedSession, storedCallID, storedToolName, storedStatus string
+	var storedHash []byte
+	err := tx.QueryRow(ctx, `SELECT task_revision,COALESCE(agent_session_id,''),COALESCE(tool_call_key,''),COALESCE(tool_name,''),
+COALESCE(request_digest,''::bytea),status FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`, taskID, stepID).
+		Scan(&storedRevision, &storedSession, &storedCallID, &storedToolName, &storedHash, &storedStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "blocked Task Step is unavailable")
+	}
+	if err != nil {
+		return fmt.Errorf("lock blocked Task Step for gate: %w", err)
+	}
+	if !storedRevision.Valid || storedRevision.Int64 != taskRevision || storedSession != agentSessionID || storedCallID != callID ||
+		storedToolName != toolName || !bytes.Equal(storedHash, requestHash) || storedStatus != string(task.StepWaitingUser) {
+		return domain.NewError(domain.CodeConflict, "blocked Task Step identity changed")
+	}
+	return nil
+}
+
+func findStepTaskGateOperationIDTx(ctx context.Context, tx pgx.Tx, taskID, operationKey, callID, toolName string,
+	requestHash []byte, taskRevision int64, requestedOperationID string) (string, error) {
+	rows, err := tx.Query(ctx, `
+SELECT id,operation_key,request_hash,COALESCE(task_revision,-1),COALESCE(call_id,''),COALESCE(tool_name,'') FROM task_operations
+WHERE task_id=$1 AND operation_key=$2
+UNION ALL
+SELECT id,operation_key,request_hash,COALESCE(task_revision,-1),COALESCE(call_id,''),tool_name FROM task_mcp_connector_operations
+WHERE task_id=$1 AND operation_key=$2`, taskID, operationKey)
+	if err != nil {
+		return "", fmt.Errorf("read step gate operation binding: %w", err)
+	}
+	defer rows.Close()
+	operationID := ""
+	for rows.Next() {
+		var id, storedKey, storedCallID, storedToolName string
+		var storedHash []byte
+		var storedRevision int64
+		if err := rows.Scan(&id, &storedKey, &storedHash, &storedRevision, &storedCallID, &storedToolName); err != nil {
+			return "", fmt.Errorf("scan step gate operation binding: %w", err)
+		}
+		if operationID != "" || !domain.ValidOperationID(id) || storedKey != operationKey || storedRevision != taskRevision ||
+			storedCallID != callID || storedToolName != toolName || !bytes.Equal(storedHash, requestHash) ||
+			(requestedOperationID != "" && requestedOperationID != id) {
+			return "", domain.NewError(domain.CodeConflict, "step gate operation identity changed")
+		}
+		operationID = id
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate step gate operation binding: %w", err)
+	}
+	if requestedOperationID != "" && operationID != requestedOperationID {
+		return "", domain.NewError(domain.CodeConflict, "step gate operation is unavailable")
+	}
+	return operationID, nil
+}
+
 func validClarificationText(value string) bool {
 	return strings.TrimSpace(value) != "" && !strings.ContainsRune(value, '\x00') && utf8.ValidString(value) && utf8.RuneCountInString(value) <= 16384
 }
@@ -185,23 +344,27 @@ func (s *Store) GetTask(ctx context.Context, id, ownerID string) (app.TaskDetail
 		var pending task.PendingRequest
 		var requestHash []byte
 		var pendingRevision pgtype.Int8
-		var expiresAt, respondedAt pgtype.Timestamptz
+		var expiresAt, respondedAt, resolutionAckAt pgtype.Timestamptz
 		var evidencePointer, triggerRule, rejectionConsequence string
+		var blockedStepID string
 		var thisCostMicros, totalCostMicros pgtype.Int8
-		err = tx.QueryRow(ctx, `SELECT id, task_id, version, kind, title, object, content, impact, call_id, COALESCE(media_preview_operation_id,''), tool_name,
-task_revision, request_hash, runtime_generation, runtime_instance_id, control_version, status, decision, created_at, expires_at, responded_at,
+		err = tx.QueryRow(ctx, `SELECT id, task_id, version, wait_scope, COALESCE(blocked_step_id,''), operation_key, operation_id,
+kind, title, object, content, impact, call_id, COALESCE(media_preview_operation_id,''), tool_name,
+task_revision, request_hash, runtime_generation, runtime_instance_id, control_version, status, decision, created_at, expires_at, responded_at, resolution_ack_at,
 COALESCE(evidence_pointer,''), this_cost_micros, total_cost_micros, COALESCE(trigger_rule,''), COALESCE(rejection_consequence,'')
 FROM task_pending_requests WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, id).Scan(
-			&pending.ID, &pending.TaskID, &pending.Version, &pending.Kind, &pending.Title, &pending.Object, &pending.Content,
+			&pending.ID, &pending.TaskID, &pending.Version, &pending.WaitScope, &blockedStepID, &pending.OperationKey, &pending.OperationID,
+			&pending.Kind, &pending.Title, &pending.Object, &pending.Content,
 			&pending.Impact, &pending.CallID, &pending.MediaPreviewOperationID, &pending.ToolName, &pendingRevision, &requestHash, &pending.RuntimeGeneration,
 			&pending.RuntimeInstanceID, &pending.ControlVersion, &pending.Status, &pending.Decision, &pending.CreatedAt, &expiresAt, &respondedAt,
-			&evidencePointer, &thisCostMicros, &totalCostMicros, &triggerRule, &rejectionConsequence)
+			&resolutionAckAt, &evidencePointer, &thisCostMicros, &totalCostMicros, &triggerRule, &rejectionConsequence)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read latest task pending request: %w", err)
 		}
 		var pendingRequest *task.PendingRequest
 		if err == nil {
 			pending.RequestHash = append([]byte(nil), requestHash...)
+			pending.BlockedStepID = blockedStepID
 			pending.EvidencePointer = evidencePointer
 			if thisCostMicros.Valid {
 				value := thisCostMicros.Int64
@@ -225,9 +388,14 @@ FROM task_pending_requests WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, id).
 				responded := respondedAt.Time
 				pending.RespondedAt = &responded
 			}
+			if resolutionAckAt.Valid {
+				acknowledged := resolutionAckAt.Time
+				pending.ResolutionAckAt = &acknowledged
+			}
 			pendingRequest = &pending
 		}
-		clarificationRows, err := tx.Query(ctx, `SELECT id, task_id, version, model_step_id, call_id, question, questions, status, answer, answer_format, created_at, responded_at
+		clarificationRows, err := tx.Query(ctx, `SELECT id, task_id, version, model_step_id, wait_scope, task_revision, COALESCE(blocked_step_id,''),
+call_id, tool_name, request_hash, operation_key, operation_id, question, questions, status, answer, answer_format, created_at, responded_at, resolution_ack_at
 FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		if err != nil {
 			return fmt.Errorf("list task clarification requests: %w", err)
@@ -235,11 +403,14 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		clarifications := make([]task.ClarificationRequest, 0)
 		for clarificationRows.Next() {
 			var clarification task.ClarificationRequest
-			var respondedAt pgtype.Timestamptz
+			var respondedAt, resolutionAckAt pgtype.Timestamptz
+			var clarificationRevision pgtype.Int8
 			var questionsJSON []byte
 			if err := clarificationRows.Scan(&clarification.ID, &clarification.TaskID, &clarification.Version,
-				&clarification.ModelStepID, &clarification.CallID, &clarification.Question, &questionsJSON, &clarification.Status, &clarification.Answer,
-				&clarification.AnswerFormat, &clarification.CreatedAt, &respondedAt); err != nil {
+				&clarification.ModelStepID, &clarification.WaitScope, &clarificationRevision, &clarification.BlockedStepID,
+				&clarification.CallID, &clarification.ToolName, &clarification.RequestHash, &clarification.OperationKey, &clarification.OperationID,
+				&clarification.Question, &questionsJSON, &clarification.Status, &clarification.Answer,
+				&clarification.AnswerFormat, &clarification.CreatedAt, &respondedAt, &resolutionAckAt); err != nil {
 				clarificationRows.Close()
 				return fmt.Errorf("scan task clarification request: %w", err)
 			}
@@ -250,6 +421,14 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			if respondedAt.Valid {
 				responded := respondedAt.Time
 				clarification.RespondedAt = &responded
+			}
+			if resolutionAckAt.Valid {
+				acknowledged := resolutionAckAt.Time
+				clarification.ResolutionAckAt = &acknowledged
+			}
+			if clarificationRevision.Valid {
+				revision := clarificationRevision.Int64
+				clarification.TaskRevision = &revision
 			}
 			clarifications = append(clarifications, clarification)
 		}
@@ -2393,14 +2572,27 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		return task.Event{}, domain.InvalidArgument("personal_history_read", "personal history read commit is invalid")
 	}
 	if pending := progress.PendingRequest; pending != nil {
+		waitScope, scopeErr := normalizeTaskGateWaitScope(pending.WaitScope)
+		if scopeErr != nil {
+			return task.Event{}, scopeErr
+		}
+		pending.WaitScope = waitScope
 		hostlessWorkspaceApproval := app.IsHostlessWorkspaceWriteApproval(*pending)
 		if !domain.ValidPendingRequestID(pending.ID) || pending.TaskID != progress.TaskID || pending.Version < 1 || pending.Kind != "approval" ||
 			pending.Status != task.PendingRequestPending || pending.Decision != "" || len(pending.RequestHash) != 32 ||
 			(pending.TaskRevision != nil && *pending.TaskRevision < 0) ||
 			pending.RuntimeGeneration < 0 || (!hostlessWorkspaceApproval && pending.RuntimeInstanceID == "") || pending.ControlVersion < 0 || pending.CallID == "" || len(pending.CallID) > 256 ||
 			pending.ToolName == "" || len(pending.ToolName) > 128 || !validPendingText(pending.Title) || !validPendingText(pending.Object) ||
-			!validPendingText(pending.Content) || !validPendingText(pending.Impact) || progress.Status != task.StatusWaitingUser || progress.WaitingReason != "approval_required" {
+			!validPendingText(pending.Content) || !validPendingText(pending.Impact) {
 			return task.Event{}, domain.InvalidArgument("pending_request", "pending approval request fields are invalid")
+		}
+		if pending.WaitScope == task.WaitScopeStep {
+			if err := validateStepTaskGateProgress(progress, pending.ID, pending.WaitScope, pending.BlockedStepID, pending.CallID,
+				pending.ToolName, pending.RequestHash, pending.TaskRevision, pending.OperationKey, pending.OperationID); err != nil {
+				return task.Event{}, err
+			}
+		} else if progress.Status != task.StatusWaitingUser || progress.WaitingReason != "approval_required" {
+			return task.Event{}, domain.InvalidArgument("pending_request", "whole-task approval must wait for the user")
 		}
 	}
 	if media := progress.TaskMediaApproval; media != nil {
@@ -2419,12 +2611,29 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		return task.Event{}, domain.InvalidArgument("task_media_approval", "media approval requires its staged object commit")
 	}
 	if clarification := progress.ClarificationRequest; clarification != nil {
+		waitScope, scopeErr := normalizeTaskGateWaitScope(clarification.WaitScope)
+		if scopeErr != nil {
+			return task.Event{}, scopeErr
+		}
+		clarification.WaitScope = waitScope
 		if progress.PendingRequest != nil || !domain.ValidPendingRequestID(clarification.ID) || clarification.TaskID != progress.TaskID ||
 			clarification.Version < 1 || !domain.ValidStepID(clarification.ModelStepID) || clarification.CallID == "" || len(clarification.CallID) > 256 ||
 			!validClarificationQuestion(clarification.Question) || clarification.Status != task.ClarificationPending ||
-			clarification.Answer != "" || clarification.RespondedAt != nil || progress.Status != task.StatusWaitingUser ||
-			progress.WaitingReason != "clarification_required" {
+			clarification.Answer != "" || clarification.RespondedAt != nil {
 			return task.Event{}, domain.InvalidArgument("clarification_request", "task clarification request fields are invalid")
+		}
+		if clarification.WaitScope == task.WaitScopeStep {
+			if clarification.ToolName != "ask_user" || clarification.CallID == task.RouteFileDeliveryIntentClarificationCallID ||
+				clarification.CallID == app.FileDeliveryIntentClarificationCallID || clarification.BatchItemID != "" || clarification.BatchAttempt != 0 {
+				return task.Event{}, domain.InvalidArgument("clarification_request", "step-scoped clarification must use ask_user")
+			}
+			if err := validateStepTaskGateProgress(progress, clarification.ID, clarification.WaitScope, clarification.BlockedStepID,
+				clarification.CallID, clarification.ToolName, clarification.RequestHash, clarification.TaskRevision,
+				clarification.OperationKey, clarification.OperationID); err != nil {
+				return task.Event{}, err
+			}
+		} else if progress.Status != task.StatusWaitingUser || progress.WaitingReason != "clarification_required" || clarification.BlockedStepID != "" {
+			return task.Event{}, domain.InvalidArgument("clarification_request", "whole-task clarification must wait for the user")
 		}
 		if len(clarification.Questions) > 0 {
 			if clarification.CallID == task.RouteFileDeliveryIntentClarificationCallID || clarification.CallID == app.FileDeliveryIntentClarificationCallID {
@@ -2606,6 +2815,11 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 				return domain.NewError(domain.CodeConflict, "Task revision changed while creating its approval")
 			}
 			pending.TaskRevision = &currentRevision
+		}
+		if clarification := progress.ClarificationRequest; clarification != nil && clarification.WaitScope == task.WaitScopeStep {
+			if clarification.TaskRevision == nil || *clarification.TaskRevision != currentRevision {
+				return domain.NewError(domain.CodeConflict, "Task revision changed while creating its clarification")
+			}
 		}
 		currentTask := rowTaskDomain(current)
 		if fence := progress.AgentCompletionFence; fence != nil {
@@ -2974,6 +3188,31 @@ WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, current.HostID.String, current.
 				return err
 			}
 		}
+		if pending := progress.PendingRequest; pending != nil && pending.WaitScope == task.WaitScopeStep {
+			if current.ExecutionLocation != "server" || current.AgentSessionID == "" || pending.TaskRevision == nil || *pending.TaskRevision != currentRevision {
+				return domain.NewError(domain.CodeConflict, "step-scoped approval is outside the current server Agent revision")
+			}
+			if progress.ToolCall != nil && progress.ToolCall.AgentSessionID != current.AgentSessionID {
+				return domain.NewError(domain.CodeConflict, "step-scoped approval is outside the Task Agent session")
+			}
+			if err := bindStepTaskGateStep(&progress, pending.BlockedStepID, pending.CallID, pending.ToolName,
+				pending.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+				return err
+			}
+		}
+		if clarification := progress.ClarificationRequest; clarification != nil && clarification.WaitScope == task.WaitScopeStep {
+			if current.ExecutionLocation != "server" || current.AgentSessionID == "" || clarification.TaskRevision == nil ||
+				*clarification.TaskRevision != currentRevision {
+				return domain.NewError(domain.CodeConflict, "step-scoped clarification is outside the current server Agent revision")
+			}
+			if progress.ToolCall != nil && progress.ToolCall.AgentSessionID != current.AgentSessionID {
+				return domain.NewError(domain.CodeConflict, "step-scoped clarification is outside the Task Agent session")
+			}
+			if err := bindStepTaskGateStep(&progress, clarification.BlockedStepID, clarification.CallID, clarification.ToolName,
+				clarification.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+				return err
+			}
+		}
 		if personalMutation := progress.CloudDSHPersonalMutation; personalMutation != nil {
 			if err := applyCloudDSHPersonalMutationInTx(ctx, tx, currentTask, *personalMutation, eventPayload); err != nil {
 				return err
@@ -3187,6 +3426,24 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND state=
 			}
 		}
 		if pending := progress.PendingRequest; pending != nil {
+			blockedStepID := pgtype.Text{}
+			operationID := pending.OperationID
+			if pending.WaitScope == task.WaitScopeStep {
+				if current.ExecutionLocation != "server" || current.AgentSessionID == "" || pending.TaskRevision == nil || *pending.TaskRevision != currentRevision {
+					return domain.NewError(domain.CodeConflict, "step-scoped approval is outside the current server Agent revision")
+				}
+				if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, pending.BlockedStepID, pending.CallID,
+					pending.ToolName, pending.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+					return err
+				}
+				operationID, err = findStepTaskGateOperationIDTx(ctx, tx, current.ID, pending.OperationKey, pending.CallID,
+					pending.ToolName, pending.RequestHash, currentRevision, pending.OperationID)
+				if err != nil {
+					return err
+				}
+				pending.OperationID = operationID
+				blockedStepID = pgtype.Text{String: pending.BlockedStepID, Valid: true}
+			}
 			mediaOperationID := pgtype.Text{}
 			if pending.MediaPreviewOperationID != "" {
 				mediaOperationID = pgtype.Text{String: pending.MediaPreviewOperationID, Valid: true}
@@ -3212,18 +3469,50 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND state=
 				rejectionConsequence = pgtype.Text{String: pending.RejectionConsequence, Valid: true}
 			}
 			_, err = tx.Exec(ctx, `INSERT INTO task_pending_requests
-(id, task_id, version, task_revision, kind, title, object, content, impact, call_id, media_preview_operation_id, tool_name, request_hash,
+(id, task_id, version, task_revision, wait_scope, blocked_step_id, operation_key, operation_id,
+ kind, title, object, content, impact, call_id, media_preview_operation_id, tool_name, request_hash,
  runtime_generation, runtime_instance_id, control_version, status, expires_at,
  evidence_pointer, this_cost_micros, total_cost_micros, trigger_rule, rejection_consequence)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17,$18,$19,$20,$21,$22)`,
-				pending.ID, pending.TaskID, pending.Version, pending.TaskRevision, pending.Kind, pending.Title, pending.Object, pending.Content, pending.Impact,
-				pending.CallID, mediaOperationID, pending.ToolName, pending.RequestHash, pending.RuntimeGeneration, pending.RuntimeInstanceID, pending.ControlVersion, pending.ExpiresAt,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'pending',$21,$22,$23,$24,$25,$26)`,
+				pending.ID, pending.TaskID, pending.Version, pending.TaskRevision, pending.WaitScope, blockedStepID, pending.OperationKey, operationID,
+				pending.Kind, pending.Title, pending.Object, pending.Content, pending.Impact, pending.CallID, mediaOperationID, pending.ToolName,
+				pending.RequestHash, pending.RuntimeGeneration, pending.RuntimeInstanceID, pending.ControlVersion, pending.ExpiresAt,
 				evidencePointer, thisCostMicros, totalCostMicros, triggerRule, rejectionConsequence)
 			if err != nil {
 				return fmt.Errorf("persist task pending request: %w", err)
 			}
 		}
 		if clarification := progress.ClarificationRequest; clarification != nil {
+			blockedStepID := pgtype.Text{}
+			operationID := clarification.OperationID
+			var taskRevision pgtype.Int8
+			if clarification.TaskRevision != nil {
+				taskRevision = pgtype.Int8{Int64: *clarification.TaskRevision, Valid: true}
+			}
+			if clarification.WaitScope == task.WaitScopeStep {
+				if current.ExecutionLocation != "server" || current.AgentSessionID == "" || clarification.TaskRevision == nil || *clarification.TaskRevision != currentRevision {
+					return domain.NewError(domain.CodeConflict, "step-scoped clarification is outside the current server Agent revision")
+				}
+				var modelStepRevision pgtype.Int8
+				if err := tx.QueryRow(ctx, `SELECT task_revision FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`,
+					current.ID, clarification.ModelStepID).Scan(&modelStepRevision); err != nil {
+					return domain.NewError(domain.CodeConflict, "clarification model step is unavailable")
+				}
+				if !modelStepRevision.Valid || modelStepRevision.Int64 != currentRevision {
+					return domain.NewError(domain.CodeConflict, "clarification model step revision changed")
+				}
+				if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, clarification.BlockedStepID, clarification.CallID,
+					clarification.ToolName, clarification.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+					return err
+				}
+				operationID, err = findStepTaskGateOperationIDTx(ctx, tx, current.ID, clarification.OperationKey, clarification.CallID,
+					clarification.ToolName, clarification.RequestHash, currentRevision, clarification.OperationID)
+				if err != nil {
+					return err
+				}
+				clarification.OperationID = operationID
+				blockedStepID = pgtype.Text{String: clarification.BlockedStepID, Valid: true}
+			}
 			questions := clarification.Questions
 			if questions == nil {
 				questions = []task.ClarificationQuestion{}
@@ -3241,9 +3530,12 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17,$18
 				}
 			}
 			_, err = tx.Exec(ctx, `INSERT INTO task_clarification_requests
-(id, task_id, version, model_step_id, call_id, question, questions, answer_format, status)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')`, clarification.ID, clarification.TaskID, clarification.Version,
-				clarification.ModelStepID, clarification.CallID, clarification.Question, questionsJSON, answerFormat)
+(id, task_id, version, model_step_id, wait_scope, task_revision, blocked_step_id, call_id, tool_name, request_hash,
+ operation_key, operation_id, question, questions, answer_format, status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')`, clarification.ID, clarification.TaskID,
+				clarification.Version, clarification.ModelStepID, clarification.WaitScope, taskRevision, blockedStepID,
+				clarification.CallID, clarification.ToolName, nonNullBytea(clarification.RequestHash), clarification.OperationKey,
+				operationID, clarification.Question, questionsJSON, answerFormat)
 			if err != nil {
 				return fmt.Errorf("persist task clarification request: %w", err)
 			}

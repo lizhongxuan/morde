@@ -250,7 +250,7 @@ struct MIFApprovalInboxRoom: View {
                             .foregroundStyle(NanoMuseTones.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 14)
-                    } else if !pending.canRespond(taskStatus: task.status, at: timeline.date) {
+                    } else if !pending.canRespond(task: task, at: timeline.date) {
                         Text(AppLocalized("Approval status is unknown; refresh task details before acting."))
                             .font(.footnote)
                             .foregroundStyle(NanoMuseTones.secondaryText)
@@ -285,7 +285,7 @@ struct MIFApprovalInboxRoom: View {
                         }
                         .padding(.top, 10)
                         .disabled(isSubmitting || store.actionInFlight ||
-                                  !MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: task.status, at: timeline.date))
+                                  !MIFApprovalInboxPolicy.canRespond(pending: pending, task: task, at: timeline.date))
                     }
                 }
                 .onChange(of: pending.deadlineHasPassed(at: timeline.date)) { passed in
@@ -392,7 +392,7 @@ struct MIFApprovalInboxRoom: View {
                             .foregroundStyle(NanoMuseTones.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if pending.canRespond(taskStatus: task.status) {
+                    if pending.canRespond(task: task) {
                         Text(MIFApprovalDecisionPresentation.scopeNotice)
                             .font(.system(size: 14))
                             .foregroundStyle(NanoMuseTones.secondaryText)
@@ -522,34 +522,36 @@ struct MIFApprovalInboxRoom: View {
             if generation == loadGeneration { isLoading = false }
         }
 
-        var cursor: String?
-        var seenCursors = Set<String>()
         var seenTaskIDs = Set<String>()
         var collectedTaskIDs: [String] = []
         var listFailed = false
 
-        while true {
-            do {
-                let page = try await store.taskPage(status: "waiting_user", cursor: cursor)
-                guard isCurrent(scopeKey, generation: generation) else { return }
-                for task in page.items {
-                    if MIFApprovalInboxSummary.isPendingPageStatus(task.status) {
-                        if seenTaskIDs.insert(task.id).inserted { collectedTaskIDs.append(task.id) }
-                    } else {
-                        // A filtered list returning another state cannot confirm the pending count.
-                        listFailed = true
+        for status in ["waiting_user", "running"] {
+            var cursor: String?
+            var seenCursors = Set<String>()
+            while true {
+                do {
+                    let page = try await store.taskPage(status: status, cursor: cursor)
+                    guard isCurrent(scopeKey, generation: generation) else { return }
+                    for task in page.items {
+                        if MIFApprovalInboxSummary.isPendingPageStatus(task.status) {
+                            if seenTaskIDs.insert(task.id).inserted { collectedTaskIDs.append(task.id) }
+                        } else {
+                            // A filtered list returning another state cannot confirm the pending count.
+                            listFailed = true
+                        }
                     }
-                }
-                guard let next = page.next_cursor, !next.isEmpty else { break }
-                guard seenCursors.insert(next).inserted else {
+                    guard let next = page.next_cursor, !next.isEmpty else { break }
+                    guard seenCursors.insert(next).inserted else {
+                        listFailed = true
+                        break
+                    }
+                    cursor = next
+                } catch {
+                    guard isCurrent(scopeKey, generation: generation) else { return }
                     listFailed = true
                     break
                 }
-                cursor = next
-            } catch {
-                guard isCurrent(scopeKey, generation: generation) else { return }
-                listFailed = true
-                break
             }
         }
 
@@ -579,7 +581,7 @@ struct MIFApprovalInboxRoom: View {
 
     @MainActor
     private func respond(to approval: MIFApprovalEntry, decision: String) async {
-        guard MIFApprovalInboxPolicy.canRespond(pending: approval.pending, taskStatus: approval.task.status) else { return }
+        guard MIFApprovalInboxPolicy.canRespond(pending: approval.pending, task: approval.task) else { return }
         guard let decisionValue = MIFApprovalDecision(rawValue: decision) else { return }
         guard !isSubmitting, let scopeKey = store.scopeKey else { return }
         isSubmitting = true
@@ -642,11 +644,10 @@ struct MIFApprovalInboxRoom: View {
     }
 
     private func taskStillHasPendingRequest(_ task: MordeTask, matching approval: MIFApprovalEntry) -> Bool {
-        guard task.status == "waiting_user",
-              let pending = task.pending_request,
+        guard let pending = task.pending_request,
               pending.id == approval.pending.id,
               pending.version == approval.pending.version,
-              pending.isPendingStatus else { return false }
+              pending.canRespond(task: task) else { return false }
         return pending.kind == nil || pending.kind == "approval"
     }
 
@@ -663,8 +664,8 @@ struct MIFApprovalEntry: Identifiable {
 }
 
 enum MIFApprovalInboxPolicy {
-    static func canRespond(pending: MordeTask.Pending, taskStatus: String, at now: Date = Date()) -> Bool {
-        pending.canRespond(taskStatus: taskStatus, at: now) && pending.media_preview_operation_id == nil
+    static func canRespond(pending: MordeTask.Pending, task: MordeTask, at now: Date = Date()) -> Bool {
+        pending.canRespond(task: task, at: now) && pending.media_preview_operation_id == nil
     }
 }
 
@@ -676,11 +677,11 @@ struct MIFApprovalInboxSummary {
     var eventChainApprovalID: String? { approvals.first?.id }
     var isPartial: Bool { unresolvedCount > 0 }
     var isConfirmedEmpty: Bool { approvals.isEmpty && !isPartial }
-    var pendingCount: Int { approvals.filter { $0.pending.canRespond(taskStatus: $0.task.status, at: evaluatedAt) }.count }
+    var pendingCount: Int { approvals.filter { $0.pending.canRespond(task: $0.task, at: evaluatedAt) }.count }
     var confirmedCount: MIFApprovalCountSnapshot {
         guard !isPartial else { return .unknown }
         let deadline = approvals.compactMap { entry -> Date? in
-            guard entry.pending.canRespond(taskStatus: entry.task.status, at: evaluatedAt) else { return nil }
+            guard entry.pending.canRespond(task: entry.task, at: evaluatedAt) else { return nil }
             return entry.pending.expirationDate
         }.min()
         return MIFApprovalCountSnapshot(count: pendingCount, validUntil: deadline)
@@ -691,7 +692,7 @@ struct MIFApprovalInboxSummary {
     ]
 
     static func isPendingPageStatus(_ status: String) -> Bool {
-        status == "waiting_user"
+        status == "waiting_user" || status == "running"
     }
 
     static func isKnownTaskStatus(_ status: String) -> Bool {
@@ -723,7 +724,7 @@ struct MIFApprovalInboxSummary {
                     unresolvedCount += 1
                     continue
                 }
-                guard task.status == "waiting_user" else {
+                guard MIFApprovalInboxPolicy.canRespond(pending: pending, task: task, at: now) else {
                     unresolvedCount += 1
                     continue
                 }

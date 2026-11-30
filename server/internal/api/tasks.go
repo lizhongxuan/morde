@@ -343,6 +343,9 @@ type taskPendingRequestResponse struct {
 	ID                      string                          `json:"id"`
 	Version                 int64                           `json:"version"`
 	Status                  string                          `json:"status"`
+	WaitScope               string                          `json:"wait_scope,omitempty"`
+	BlockedStepID           string                          `json:"blocked_step_id,omitempty"`
+	TaskRevision            *int64                          `json:"task_revision,omitempty"`
 	Kind                    string                          `json:"kind"`
 	Title                   string                          `json:"title"`
 	Object                  string                          `json:"object"`
@@ -467,6 +470,9 @@ type taskClarificationRequestResponse struct {
 	Version       int64                                   `json:"version"`
 	Question      string                                  `json:"question"`
 	CallID        string                                  `json:"call_id"`
+	WaitScope     string                                  `json:"wait_scope,omitempty"`
+	BlockedStepID string                                  `json:"blocked_step_id,omitempty"`
+	TaskRevision  *int64                                  `json:"task_revision,omitempty"`
 	QuestionGroup *taskClarificationQuestionGroupResponse `json:"question_group,omitempty"`
 }
 
@@ -1900,9 +1906,15 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		} else {
 			active := pendingStatus == "pending"
 			disclosures := unknownTaskApprovalDisclosures()
-			if (active && value.Task.Status != task.StatusWaitingUser) ||
+			wholeTaskGate := active && value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "approval_required" &&
+				pending.WaitScope != task.WaitScopeStep
+			stepGate := active && pending.WaitScope == task.WaitScopeStep &&
+				(value.Task.Status == task.StatusRunning && currentAPIStepGate(value.Task, value.Steps, pending.BlockedStepID, pending.TaskRevision, "tool") ||
+					currentAPIParkedStepGate(value.Task, value.Steps, pending.BlockedStepID, pending.TaskRevision, "approval_required", "tool"))
+			if (active && !wholeTaskGate && !stepGate) ||
 				!domain.ValidPendingRequestID(pending.ID) || pending.TaskID != value.Task.ID || pending.Version < 1 || pending.Kind != "approval" ||
 				(pending.ExpiresAt != nil && pending.ExpiresAt.IsZero()) ||
+				(stepGate && (pending.CallID == "" || pending.ToolName == "" || pending.OperationKey == "" || len(pending.RequestHash) != 32)) ||
 				(pending.MediaPreviewOperationID != "" && !domain.ValidOperationID(pending.MediaPreviewOperationID)) ||
 				!validTaskText(pending.Title, 512) || !validTaskText(pending.Object, 512) || !validTaskText(pending.Content, 512) || !validTaskText(pending.Impact, 512) ||
 				!validTaskApprovalEvidenceFields(pending) ||
@@ -1910,7 +1922,8 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 				return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 			}
 			response.PendingRequest = &taskPendingRequestResponse{
-				ID: pending.ID, Version: pending.Version, Status: pendingStatus, Kind: pending.Kind, Title: pending.Title,
+				ID: pending.ID, Version: pending.Version, Status: pendingStatus, WaitScope: pending.WaitScope,
+				BlockedStepID: pending.BlockedStepID, TaskRevision: pending.TaskRevision, Kind: pending.Kind, Title: pending.Title,
 				Object: pending.Object, Content: pending.Content, Impact: pending.Impact,
 				Disclosures: disclosures, ExpiresAt: pending.ExpiresAt, MediaPreviewOperationID: pending.MediaPreviewOperationID,
 				EvidencePointer: pending.EvidencePointer, ThisCostMicros: pending.ThisCostMicros,
@@ -1924,13 +1937,20 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			continue
 		}
 		routeFileDeliveryClarification := clarification.CallID == task.RouteFileDeliveryIntentClarificationCallID
-		waitingStatusValid := value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "clarification_required"
+		waitingStatusValid := value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "clarification_required" &&
+			clarification.WaitScope != task.WaitScopeStep
+		stepStatusValid := value.Task.Status == task.StatusRunning && clarification.WaitScope == task.WaitScopeStep &&
+			currentAPIStepGate(value.Task, value.Steps, clarification.BlockedStepID, clarification.TaskRevision, "clarification")
+		parkedStepStatusValid := clarification.WaitScope == task.WaitScopeStep &&
+			currentAPIParkedStepGate(value.Task, value.Steps, clarification.BlockedStepID, clarification.TaskRevision, "clarification_required", "clarification")
 		routeStatusValid := routeFileDeliveryClarification && (value.Task.Status == task.StatusPausing || value.Task.Status == task.StatusPaused) &&
 			value.Task.WaitingReason == ""
-		if (!waitingStatusValid && !routeStatusValid) ||
+		if (!waitingStatusValid && !stepStatusValid && !parkedStepStatusValid && !routeStatusValid) ||
 			!domain.ValidPendingRequestID(clarification.ID) || clarification.TaskID != value.Task.ID || clarification.Version < 1 ||
 			!domain.ValidStepID(clarification.ModelStepID) || clarification.CallID == "" || len(clarification.CallID) > 256 ||
-			!validTaskText(clarification.Question, 4096) || clarification.Answer != "" || clarification.RespondedAt != nil {
+			!validTaskText(clarification.Question, 4096) || clarification.Answer != "" || clarification.RespondedAt != nil ||
+			((stepStatusValid || parkedStepStatusValid) && (clarification.CallID == app.FileDeliveryIntentClarificationCallID || routeFileDeliveryClarification ||
+				clarification.ToolName == "" || clarification.OperationKey == "" || len(clarification.RequestHash) != 32)) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 		}
 		if len(clarification.Questions) > 0 {
@@ -1954,7 +1974,8 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			}
 			response.ClarificationRequest = &taskClarificationRequestResponse{
 				ID: clarification.ID, Version: clarification.Version, Question: clarification.Question,
-				CallID: clarification.CallID, QuestionGroup: group,
+				CallID: clarification.CallID, WaitScope: clarification.WaitScope,
+				BlockedStepID: clarification.BlockedStepID, TaskRevision: clarification.TaskRevision, QuestionGroup: group,
 			}
 			continue
 		}
@@ -1963,6 +1984,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		}
 		response.ClarificationRequest = &taskClarificationRequestResponse{
 			ID: clarification.ID, Version: clarification.Version, Question: clarification.Question, CallID: clarification.CallID,
+			WaitScope: clarification.WaitScope, BlockedStepID: clarification.BlockedStepID, TaskRevision: clarification.TaskRevision,
 		}
 	}
 	if stop := value.StopRequest; stop != nil {
@@ -2101,6 +2123,25 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		})
 	}
 	return response, nil
+}
+
+func currentAPIStepGate(value task.Task, steps []task.Step, stepID string, revision *int64, kind string) bool {
+	if stepID == "" || revision == nil || value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*revision != *value.CurrentRevision || *value.CurrentRevision != *value.DesiredRevision {
+		return false
+	}
+	for _, step := range steps {
+		if step.ID == stepID && step.TaskID == value.ID && step.Kind == kind && step.Status == task.StepWaitingUser &&
+			step.TaskRevision != nil && *step.TaskRevision == *revision {
+			return true
+		}
+	}
+	return false
+}
+
+func currentAPIParkedStepGate(value task.Task, steps []task.Step, stepID string, revision *int64, waitingReason, kind string) bool {
+	return value.Status == task.StatusWaitingUser && value.WaitingReason == waitingReason && value.CurrentStep == stepID &&
+		value.Lease.Owner == "" && value.Lease.ExpiresAt == nil && currentAPIStepGate(value, steps, stepID, revision, kind)
 }
 
 func toTaskExternalWaitOutcomeResponse(value *app.TaskExternalWaitOutcome, current task.Task) (*taskExternalWaitOutcomeResponse, error) {

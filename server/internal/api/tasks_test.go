@@ -742,6 +742,66 @@ func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing
 	}
 }
 
+func TestTaskResponseProjectsRunningStepScopedApprovalAndClarification(t *testing.T) {
+	revision := int64(4)
+	now := time.Now().UTC()
+	current := apiTestTask()
+	current.Status = task.StatusRunning
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	action := app.TaskAttentionActionApprove
+	steps := []task.Step{{ID: "s2345678", TaskID: current.ID, Sequence: 2, Kind: "tool", Status: task.StepWaitingUser,
+		Title: "Wait for approval", Summary: "Approve the exact action.", TaskRevision: &revision, CreatedAt: now}}
+	pending := &task.PendingRequest{ID: "r1234567", TaskID: current.ID, Version: 3, WaitScope: task.WaitScopeStep,
+		BlockedStepID: "s2345678", TaskRevision: &revision, Kind: "approval", Title: "Write file", Object: "report.txt",
+		Content: "Create report.txt", Impact: "The authorized workspace will change.", CallID: "call-1", ToolName: "workspace_write",
+		OperationKey: "op:call-1", RequestHash: make([]byte, 32), Status: task.PendingRequestPending,
+		CreatedAt: now}
+	view, err := toTaskResponse(app.TaskDetails{Task: current, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: current.EventSequence}})
+	if err != nil || view.Status != task.StatusRunning || view.PendingRequest == nil || view.PendingRequest.WaitScope != task.WaitScopeStep ||
+		view.PendingRequest.BlockedStepID != "s2345678" || view.PendingRequest.TaskRevision == nil || *view.PendingRequest.TaskRevision != revision {
+		t.Fatalf("running step approval response = %#v err=%v", view.PendingRequest, err)
+	}
+	parkedTask := current
+	parkedTask.Status, parkedTask.WaitingReason, parkedTask.CurrentStep = task.StatusWaitingUser, "approval_required", "s2345678"
+	view, err = toTaskResponse(app.TaskDetails{Task: parkedTask, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: parkedTask.EventSequence}})
+	if err != nil || view.Status != task.StatusWaitingUser || view.PendingRequest == nil || view.PendingRequest.WaitScope != task.WaitScopeStep {
+		t.Fatalf("parked step approval response = %#v err=%v", view.PendingRequest, err)
+	}
+	parkedTask.CurrentStep = "s8765432"
+	if _, err := toTaskResponse(app.TaskDetails{Task: parkedTask, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: parkedTask.EventSequence}}); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("parked approval bound to another step was accepted: %v", err)
+	}
+
+	clarifyAction := app.TaskAttentionActionClarify
+	clarificationSteps := []task.Step{
+		{ID: "s1234567", TaskID: current.ID, Sequence: 1, Kind: "model", Status: task.StepSucceeded, TaskRevision: &revision, CreatedAt: now},
+		{ID: "s2345678", TaskID: current.ID, Sequence: 2, Kind: "clarification", Status: task.StepWaitingUser,
+			Title: "Wait for answer", Summary: "Which source should I use?", TaskRevision: &revision, CreatedAt: now},
+	}
+	clarification := task.ClarificationRequest{ID: "r7654321", TaskID: current.ID, Version: 2, ModelStepID: "s1234567",
+		WaitScope: task.WaitScopeStep, BlockedStepID: "s2345678", TaskRevision: &revision, CallID: "call-2", ToolName: "ask_user",
+		RequestHash: make([]byte, 32), OperationKey: "op:call-2",
+		Question: "Which source should I use?", Status: task.ClarificationPending, CreatedAt: now}
+	view, err = toTaskResponse(app.TaskDetails{Task: current, Steps: clarificationSteps, ClarificationRequests: []task.ClarificationRequest{clarification},
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &clarifyAction, EventSequence: current.EventSequence}})
+	if err != nil || view.Status != task.StatusRunning || view.ClarificationRequest == nil ||
+		view.ClarificationRequest.WaitScope != task.WaitScopeStep || view.ClarificationRequest.BlockedStepID != "s2345678" ||
+		view.ClarificationRequest.TaskRevision == nil || *view.ClarificationRequest.TaskRevision != revision {
+		t.Fatalf("running step clarification response = %#v err=%v", view.ClarificationRequest, err)
+	}
+	parkedClarificationTask := current
+	parkedClarificationTask.Status, parkedClarificationTask.WaitingReason, parkedClarificationTask.CurrentStep = task.StatusWaitingUser, "clarification_required", "s2345678"
+	view, err = toTaskResponse(app.TaskDetails{Task: parkedClarificationTask, Steps: clarificationSteps,
+		ClarificationRequests: []task.ClarificationRequest{clarification},
+		Attention:             &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &clarifyAction, EventSequence: parkedClarificationTask.EventSequence}})
+	if err != nil || view.Status != task.StatusWaitingUser || view.ClarificationRequest == nil || view.ClarificationRequest.WaitScope != task.WaitScopeStep {
+		t.Fatalf("parked step clarification response = %#v err=%v", view.ClarificationRequest, err)
+	}
+}
+
 func TestTaskResponseIncludesFencedExternalWaitOutcomeWithoutInternalIDs(t *testing.T) {
 	revision := int64(2)
 	current := apiTestTask()
@@ -1023,7 +1083,11 @@ func TestTaskResponseIncludesResultRevisionEvidence(t *testing.T) {
 func TestTaskResponseIncludesOnlyActivePendingApproval(t *testing.T) {
 	now := time.Now().UTC()
 	value := app.TaskDetails{
-		Task: func() task.Task { result := apiTestTask(); result.Status = task.StatusWaitingUser; return result }(),
+		Task: func() task.Task {
+			result := apiTestTask()
+			result.Status, result.WaitingReason = task.StatusWaitingUser, "approval_required"
+			return result
+		}(),
 		PendingRequest: &task.PendingRequest{
 			ID: "r1234567", TaskID: "q1234567", Version: 2, Kind: "approval", Title: "Approve file upload",
 			Object: "report.txt", Content: "Upload this report?", Impact: "The file will leave this Host.",
@@ -1061,7 +1125,11 @@ func TestTaskResponseIncludesPendingApprovalEvidenceFields(t *testing.T) {
 	now := time.Now().UTC()
 	totalCost := int64(12345)
 	value := app.TaskDetails{
-		Task: func() task.Task { result := apiTestTask(); result.Status = task.StatusWaitingUser; return result }(),
+		Task: func() task.Task {
+			result := apiTestTask()
+			result.Status, result.WaitingReason = task.StatusWaitingUser, "approval_required"
+			return result
+		}(),
 		PendingRequest: &task.PendingRequest{
 			ID: "r1234567", TaskID: "q1234567", Version: 2, Kind: "approval", Title: "Approve file upload",
 			Object: "report.txt", Content: "Upload this report?", Impact: "The file will leave this Host.",
@@ -1243,9 +1311,26 @@ func TestTaskPendingRequestOpenAPIIncludesDisclosureAvailability(t *testing.T) {
 		"required: [id, version, status, kind, title, object, content, impact, disclosures, expires_at]",
 		"disclosures: { $ref: '#/components/schemas/TaskApprovalDisclosures' }",
 		"expires_at: { type: [string, 'null']",
+		"wait_scope: { type: string, enum: [whole, step]",
+		"blocked_step_id: { $ref: '#/components/schemas/StepId'",
+		"task_revision: { type: integer, format: int64, minimum: 0",
 	} {
 		if !strings.Contains(pending, required) {
 			t.Fatalf("Portal OpenAPI TaskPendingRequest omits %q", required)
+		}
+	}
+	clarificationStart := strings.Index(contract, "    TaskClarificationRequest:\n")
+	if clarificationStart < 0 {
+		t.Fatal("Portal OpenAPI TaskClarificationRequest schema is missing")
+	}
+	clarificationEnd := strings.Index(contract[clarificationStart+1:], "\n    TaskClarificationQuestionGroup:\n")
+	if clarificationEnd < 0 {
+		t.Fatal("Portal OpenAPI TaskClarificationRequest schema is missing or unbounded")
+	}
+	clarification := contract[clarificationStart : clarificationStart+1+clarificationEnd]
+	for _, required := range []string{"wait_scope: { type: string, enum: [whole, step]", "blocked_step_id:", "task_revision:"} {
+		if !strings.Contains(clarification, required) {
+			t.Fatalf("Portal OpenAPI TaskClarificationRequest omits %q", required)
 		}
 	}
 	for _, required := range []string{

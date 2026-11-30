@@ -43,6 +43,19 @@ type cloudDSHBrokerTaskStore struct {
 	planReadSettledDigests  map[string][]byte
 }
 
+func bindCloudDSHStepGateTestCall(current *task.Task, call *ModelToolCall) {
+	if current == nil || call == nil || current.CurrentRevision == nil {
+		return
+	}
+	current.AgentInstanceID, current.AgentGeneration, current.AgentSessionID = "agent-gate-test", 1, "session-gate-test"
+	current.Authorization.Version = 1
+	call.TaskFence = &ModelTaskFence{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID,
+		TaskRevision: *current.CurrentRevision, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		AgentInstanceID: current.AgentInstanceID, AgentGeneration: current.AgentGeneration,
+		AgentSessionID: current.AgentSessionID, AgentRootSessionID: current.AgentSessionID,
+		AuthorizationVersion: current.Authorization.Version}
+}
+
 type cloudDSHPlanReadRecord struct {
 	PlanRevision int64
 	StepID       string
@@ -1784,13 +1797,15 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	claimed := store.details.Task
 	call := ModelToolCall{CallID: "call_dsh_clarify", Name: agentAskUserToolName,
 		Arguments: `{"question":"Which environment should I use?"}`}
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	first, err := broker.Execute(context.Background(), claimed, call)
-	if err != nil || first.Status != AgentToolNeedsUser {
+	if err != nil || first.Status != AgentToolNeedsUser || first.DeferredGate == nil {
 		t.Fatalf("clarification result = %#v, err=%v; want waiting user", first, err)
 	}
 	details, err := store.GetTask(context.Background(), claimed.ID, claimed.OwnerID)
-	if err != nil || details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" ||
-		details.Task.Lease.Owner != "" || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 || len(details.Steps) != 2 {
+	if err != nil || details.Task.Status != task.StatusRunning || details.Task.WaitingReason != "" ||
+		details.Task.Lease.Owner != claimed.Lease.Owner || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 || len(details.Steps) != 2 {
 		t.Fatalf("persisted clarification state = %#v, err=%v", details, err)
 	}
 	for _, step := range details.Steps {
@@ -1802,11 +1817,12 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	if request.TaskID != claimed.ID || request.CallID != call.CallID || request.Question != "Which environment should I use?" ||
 		request.Status != task.ClarificationPending || request.ModelStepID != details.Steps[0].ID ||
 		details.Steps[0].Kind != "model" || details.Steps[1].Kind != "clarification" || details.Steps[1].Status != task.StepWaitingUser ||
-		len(store.events) != 1 || store.events[0].Type != "task.waiting_user" {
+		request.WaitScope != task.WaitScopeStep || request.BlockedStepID != details.Steps[1].ID ||
+		len(store.events) != 1 || store.events[0].Type != "task.step_waiting_user" || len(store.toolCalls) != 1 {
 		t.Fatalf("clarification request/steps/event = %#v / %#v / %#v", request, details.Steps, store.events)
 	}
 	pending, err := broker.Reconcile(context.Background(), claimed, call, nil)
-	if err != nil || pending.Status != AgentToolNeedsUser || len(store.operations) != 0 {
+	if err != nil || pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || len(store.operations) != 0 {
 		t.Fatalf("pending clarification reconcile = %#v, err=%v; operations=%#v", pending, err, store.operations)
 	}
 	store.mu.Lock()
@@ -1820,6 +1836,8 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	store.details.Task.Lease = task.Lease{Owner: "worker-2", Version: claimed.Lease.Version + 1, ExpiresAt: &expires}
 	resumed := store.details.Task
 	store.mu.Unlock()
+	bindCloudDSHStepGateTestCall(&resumed, &call)
+	store.details.Task = resumed
 	answer, err := broker.Reconcile(context.Background(), resumed, call, nil)
 	if err != nil || answer.Status != AgentToolSucceeded || answer.Output != "Use staging." ||
 		store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
@@ -1840,24 +1858,27 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesStructuredClarification(t *testi
 	}
 	call := ModelToolCall{CallID: "call_dsh_group", Name: agentAskUserToolName, Arguments: `{"question":null,"questions":[{"id":"environment","prompt":"Which environment should I use?","type":"single_choice","required":true,"allow_skip":false,"options":[{"id":"staging","label":"Staging"},{"id":"production","label":"Production"}]},{"id":"notes","prompt":"Any other constraints?","type":"free_text","required":false,"allow_skip":true,"options":[]}]}`}
 	claimed := store.details.Task
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	first, err := broker.Execute(context.Background(), claimed, call)
-	if err != nil || first.Status != AgentToolNeedsUser {
+	if err != nil || first.Status != AgentToolNeedsUser || first.DeferredGate == nil {
 		t.Fatalf("structured clarification result = %#v, err=%v; want waiting user", first, err)
 	}
 	details, err := store.GetTask(context.Background(), claimed.ID, claimed.OwnerID)
-	if err != nil || details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" ||
-		details.Task.Lease.Owner != "" || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 {
+	if err != nil || details.Task.Status != task.StatusRunning || details.Task.WaitingReason != "" ||
+		details.Task.Lease.Owner != claimed.Lease.Owner || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 {
 		t.Fatalf("persisted structured clarification state = %#v, err=%v", details, err)
 	}
 	request := details.ClarificationRequests[0]
 	if request.TaskID != claimed.ID || request.CallID != call.CallID || request.Version != 1 ||
 		request.Question != "Which environment should I use?" || request.AnswerFormat != task.ClarificationAnswerStructured ||
 		request.Status != task.ClarificationPending || len(request.Questions) != 2 || request.Questions[0].ID != "environment" ||
-		request.Questions[1].ID != "notes" || request.Questions[1].Options == nil || len(details.ClarificationRequests) != 1 {
+		request.Questions[1].ID != "notes" || request.Questions[1].Options == nil || request.WaitScope != task.WaitScopeStep ||
+		len(details.ClarificationRequests) != 1 {
 		t.Fatalf("structured clarification request = %#v", request)
 	}
 	pending, err := broker.Reconcile(context.Background(), claimed, call, nil)
-	if err != nil || pending.Status != AgentToolNeedsUser || store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
+	if err != nil || pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
 		t.Fatalf("pending structured clarification reconcile = %#v, err=%v; task=%#v operations=%#v",
 			pending, err, store.details.Task, store.operations)
 	}
@@ -1885,6 +1906,8 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesStructuredClarification(t *testi
 	store.details.Task.Lease = task.Lease{Owner: "worker-2", Version: claimed.Lease.Version + 1, ExpiresAt: &expires}
 	resumed := store.details.Task
 	store.mu.Unlock()
+	bindCloudDSHStepGateTestCall(&resumed, &call)
+	store.details.Task = resumed
 	for range 2 {
 		answerResult, err := broker.Reconcile(context.Background(), resumed, call, nil)
 		if err != nil || answerResult.Status != AgentToolSucceeded || answerResult.Output != string(answerBytes) {
@@ -2573,11 +2596,16 @@ func TestCloudDSHToolBrokerClarificationDoesNotRunHostTool(t *testing.T) {
 	if !foundClarification {
 		t.Fatal("Host task did not expose ask_user")
 	}
-	result, err := broker.Execute(context.Background(), store.details.Task, ModelToolCall{
+	current := store.details.Task
+	call := ModelToolCall{
 		CallID: "call_dsh_host_clarify", Name: agentAskUserToolName,
 		Arguments: `{"question":"Which environment should I use?"}`,
-	})
-	if err != nil || result.Status != AgentToolNeedsUser || fixture.handlers["window.list"].calls.Load() != 0 || len(store.operations) != 0 {
+	}
+	bindCloudDSHStepGateTestCall(&current, &call)
+	store.details.Task = current
+	result, err := broker.Execute(context.Background(), current, call)
+	if err != nil || result.Status != AgentToolNeedsUser || result.DeferredGate == nil ||
+		fixture.handlers["window.list"].calls.Load() != 0 || len(store.operations) != 0 || store.details.Task.Status != task.StatusRunning {
 		t.Fatalf("Host clarification = %#v, err=%v; host calls=%d operations=%#v",
 			result, err, fixture.handlers["window.list"].calls.Load(), store.operations)
 	}

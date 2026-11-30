@@ -2705,7 +2705,7 @@ struct MIFTaskDetailView: View {
                                 .font(.footnote)
                                 .foregroundStyle(NanoMuseTones.secondaryText)
                                 .accessibilityIdentifier("morde.task.approval.deadline.\(pending.id)")
-                        } else if !pending.canRespond(taskStatus: task.status, at: timeline.date) {
+                        } else if !pending.canRespond(task: task, at: timeline.date) {
                             Text(AppLocalized("Approval status is unknown; refresh task details before acting."))
                                 .font(.footnote)
                                 .foregroundStyle(NanoMuseTones.secondaryText)
@@ -2729,7 +2729,7 @@ struct MIFTaskDetailView: View {
                                     .accessibilityIdentifier("morde.task.approval.approve.\(pending.id)")
                                 }
                                 .disabled(store.actionInFlight || isLoadingDetail || detailError != nil ||
-                                          !MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: task.status, at: timeline.date))
+                                          !MIFApprovalInboxPolicy.canRespond(pending: pending, task: task, at: timeline.date))
                             }
                         }
                     }
@@ -2836,7 +2836,7 @@ struct MIFTaskDetailView: View {
         guard let scope = loadedScopeKey, scope == store.scopeKey, taskID == self.taskID,
               !store.actionInFlight, !isLoadingDetail, detailError == nil,
               let task = store.details[taskID],
-              MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: task.status),
+              MIFApprovalInboxPolicy.canRespond(pending: pending, task: task),
               let decisionValue = MIFApprovalDecision(rawValue: decision) else { return }
         approvalActionID = pending.id
         approvalActionMessage = nil

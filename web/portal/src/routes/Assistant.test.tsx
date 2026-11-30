@@ -7054,6 +7054,101 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText('需要你操作')).not.toBeInTheDocument();
   });
 
+  it('lets the user approve the exact step gate while independent task work keeps running', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const approval = { id: 'k1234567', version: 4, kind: 'approval' as const, status: 'pending' as const,
+      wait_scope: 'step' as const, blocked_step_id: 's2345678', task_revision: 1,
+      title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件',
+      disclosures: unknownApprovalDisclosures, expires_at: null };
+    const runningTask = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 1, desired_revision: 1, pending_request: approval,
+      steps: [{ id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'waiting_user',
+        title: '等待本次操作批准', summary: '准备创建报告。', summary_truncated: false, created_at: timestamp, task_revision: 1 }],
+      attention: { kind: 'needs_user_action', reason: 'approval_required', action: 'approve', event_sequence: 8 } } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [runningTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(runningTask);
+    const respond = vi.spyOn(portalApi, 'respondToTaskApproval').mockResolvedValue({ task_id: task.id,
+      action: 'respond', status: 'running', unsettled_operation_ids: [] });
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要批准的操作' });
+    await submitTaskApprovalMcpAppDecision(within(card).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(task.id, approval.id,
+      { version: approval.version, decision: 'approve' }, expect.any(String)));
+  });
+
+  it('lets the user approve the exact step gate after the task parks for user input', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const approval = { id: 'k1234567', version: 4, kind: 'approval' as const, status: 'pending' as const,
+      wait_scope: 'step' as const, blocked_step_id: 's2345678', task_revision: 1,
+      title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件',
+      disclosures: unknownApprovalDisclosures, expires_at: null };
+    const parkedTask = { ...task, status: 'waiting_user' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 1, desired_revision: 1, current_step: 's2345678', waiting_reason: 'approval_required', pending_request: approval,
+      steps: [{ id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'waiting_user',
+        title: '等待本次操作批准', summary: '准备创建报告。', summary_truncated: false, created_at: timestamp, task_revision: 1 }],
+      attention: { kind: 'needs_user_action', reason: 'approval_required', action: 'approve', event_sequence: 8 } } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [parkedTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(parkedTask);
+    const respond = vi.spyOn(portalApi, 'respondToTaskApproval').mockResolvedValue({ task_id: task.id,
+      action: 'respond', status: 'queued', unsettled_operation_ids: [] });
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '需要批准的操作' });
+    await submitTaskApprovalMcpAppDecision(within(card).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
+    await waitFor(() => expect(respond).toHaveBeenCalledWith(task.id, approval.id,
+      { version: approval.version, decision: 'approve' }, expect.any(String)));
+  });
+
+  it('lets the user answer the exact step clarification while independent task work keeps running', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const clarification = { id: 'k7654321', version: 2, call_id: 'ask-user', question: 'Which source should I use?',
+      wait_scope: 'step' as const, blocked_step_id: 's2345678', task_revision: 1 };
+    const runningTask = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 1, desired_revision: 1, clarification_request: clarification,
+      steps: [{ id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'clarification', status: 'waiting_user',
+        title: '等待补充信息', summary: clarification.question, summary_truncated: false, created_at: timestamp, task_revision: 1 }],
+      attention: { kind: 'needs_user_action', reason: 'clarification_required', action: 'clarify', event_sequence: 8 } } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [runningTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(runningTask);
+    const answer = vi.spyOn(portalApi, 'answerTaskInput').mockResolvedValue({ task_id: task.id,
+      action: 'answer_input', status: 'running', unsettled_operation_ids: [] });
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '对话中的澄清请求' });
+    await user.type(within(card).getByRole('textbox', { name: '澄清问题答复' }), 'Use the current release notes.');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    await waitFor(() => expect(answer).toHaveBeenCalledWith(task.id, {
+      clarification_id: clarification.id, clarification_version: clarification.version, answer: 'Use the current release notes.',
+    }, expect.any(String)));
+  });
+
+  it('lets the user answer the exact step clarification after the task parks for user input', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const clarification = { id: 'k7654321', version: 2, call_id: 'ask-user', question: 'Which source should I use?',
+      wait_scope: 'step' as const, blocked_step_id: 's2345678', task_revision: 1 };
+    const parkedTask = { ...task, status: 'waiting_user' as const, result: null, finished_at: null, event_sequence: 8,
+      current_revision: 1, desired_revision: 1, current_step: 's2345678', waiting_reason: 'clarification_required',
+      clarification_request: clarification,
+      steps: [{ id: 's2345678', sequence: 2, attempt: 1, retryable: false, kind: 'clarification', status: 'waiting_user',
+        title: '等待补充信息', summary: clarification.question, summary_truncated: false, created_at: timestamp, task_revision: 1 }],
+      attention: { kind: 'needs_user_action', reason: 'clarification_required', action: 'clarify', event_sequence: 8 } } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [parkedTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(parkedTask);
+    const answer = vi.spyOn(portalApi, 'answerTaskInput').mockResolvedValue({ task_id: task.id,
+      action: 'answer_input', status: 'queued', unsettled_operation_ids: [] });
+    const user = userEvent.setup();
+    renderPage();
+
+    const card = await screen.findByRole('region', { name: '对话中的澄清请求' });
+    await user.type(within(card).getByRole('textbox', { name: '澄清问题答复' }), 'Use the current release notes.');
+    await user.click(within(card).getByRole('button', { name: '提交并继续' }));
+    await waitFor(() => expect(answer).toHaveBeenCalledWith(task.id, {
+      clarification_id: clarification.id, clarification_version: clarification.version, answer: 'Use the current release notes.',
+    }, expect.any(String)));
+  });
+
   it('does not show a clarification action when the Task has no active clarification request', async () => {
     const waitingTask = {
       ...task, status: 'waiting_user' as const, result: null, finished_at: null, event_sequence: 8,

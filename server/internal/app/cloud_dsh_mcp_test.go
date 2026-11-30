@@ -319,13 +319,18 @@ func TestCloudDSHMCPBrokerPinsGrantAndReplaysDurableResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	call.Arguments = string(callBytes)
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	approval, err := broker.Execute(context.Background(), claimed, call)
 	if err != nil || approval.Status != AgentToolNeedsUser || client.callCalls != 0 || len(store.operations) != 0 ||
-		store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusWaitingUser {
+		approval.DeferredGate == nil || store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusRunning ||
+		store.details.Task.Lease.Owner != claimed.Lease.Owner || len(store.events) == 0 || store.events[0].Type != "task.step_waiting_user" {
 		t.Fatalf("MCP call before approval = %#v err=%v calls=%d operations=%d task=%#v", approval, err, client.callCalls, len(store.operations), store.details.Task)
 	}
 	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
 	claimed = store.details.Task
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	planRevision := int64(3)
 	for name, invalidCall := range map[string]ModelToolCall{
 		"missing metadata": setCloudDSHPlanStepMetadataForTest(t, call, "", nil),

@@ -62,6 +62,7 @@ type AssistantTaskAttention = {
 type AssistantTaskStatusInput = {
   status: string;
   event_sequence?: number;
+  current_step?: string | null;
   current_revision?: number | null;
   desired_revision?: number | null;
   result_message_published?: boolean;
@@ -71,6 +72,7 @@ type AssistantTaskStatusInput = {
   waiting_reason?: string | null;
   external_wait?: Task['external_wait'];
   initiator_id?: string;
+  steps?: Task['steps'];
   pending_request?: Task['pending_request'] | null;
   clarification_request?: Task['clarification_request'] | null;
   attention?: unknown;
@@ -274,21 +276,42 @@ function isFileDeliveryIntentClarification(callID: string | null | undefined): b
 function taskAttentionActionIsAvailable(task: AssistantTaskStatusInput, action: AssistantTaskAttention['action'], actorID?: string,
   requireInitiator = true): boolean {
   if (!actorID || (requireInitiator && (!task.initiator_id || actorID !== task.initiator_id))) return false;
+  const rawAttention = task.attention;
+  const attention = rawAttention && typeof rawAttention === 'object' && !Array.isArray(rawAttention)
+    ? rawAttention as Partial<AssistantTaskAttention> : null;
+  const trustedCurrentAction = !requireInitiator && attention?.kind === 'needs_user_action' && attention.action === action &&
+    Number.isSafeInteger(task.event_sequence) && Number.isSafeInteger(attention.event_sequence) &&
+    attention.event_sequence === task.event_sequence &&
+    (action === 'approve' ? attention.reason === 'approval_required' : attention.reason === 'clarification_required');
+  const currentStepGate = (stepID: string | undefined, revision: number | undefined, kind: 'tool' | 'clarification') => {
+    const parkedReason = kind === 'tool' ? 'approval_required' : 'clarification_required';
+    const activeTaskState = task.status === 'running' || (task.status === 'waiting_user' &&
+      task.waiting_reason === parkedReason && task.current_step === stepID);
+    if (!trustedCurrentAction || !activeTaskState || !stepID || !Number.isSafeInteger(revision) ||
+        !Number.isSafeInteger(task.current_revision) || task.current_revision !== task.desired_revision ||
+        revision !== task.current_revision) return false;
+    return task.steps?.some((step) => step.id === stepID && step.kind === kind && step.status === 'waiting_user' &&
+      step.task_revision === revision) === true;
+  };
   if (action === 'approve') {
-    if (task.status !== 'waiting_user' ||
-        (requireInitiator && !['approval', 'approval_required'].includes(task.waiting_reason ?? ''))) return false;
     const approval = task.pending_request;
+    const stepGate = approval?.wait_scope === 'step' && currentStepGate(approval.blocked_step_id, approval.task_revision, 'tool');
+    const wholeTaskGate = task.status === 'waiting_user' && approval?.wait_scope !== 'step' &&
+      (!requireInitiator || ['approval', 'approval_required'].includes(task.waiting_reason ?? ''));
+    if (!wholeTaskGate && !stepGate) return false;
     if (!approval || approval.status !== 'pending') return false;
     const expiresAt = approval.expires_at === null ? null : Date.parse(approval.expires_at);
     return expiresAt === null || (Number.isFinite(expiresAt) && expiresAt > Date.now());
   }
   if (action === 'clarify') {
     const clarification = task.clarification_request;
+    const stepGate = clarification?.wait_scope === 'step' &&
+      currentStepGate(clarification.blocked_step_id, clarification.task_revision, 'clarification');
     const waitingForClarification = task.status === 'waiting_user' &&
-      (!requireInitiator || task.waiting_reason === 'clarification_required');
+      clarification?.wait_scope !== 'step' && (!requireInitiator || task.waiting_reason === 'clarification_required');
     const activeFileDeliveryChoice = clarification?.call_id === routeFileDeliveryIntentClarificationCallID &&
       (task.status === 'running' || task.status === 'pausing' || task.status === 'paused');
-    return Boolean(clarification?.question && (waitingForClarification || activeFileDeliveryChoice));
+    return Boolean(clarification?.question && (waitingForClarification || activeFileDeliveryChoice || stepGate));
   }
   return false;
 }

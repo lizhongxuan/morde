@@ -60,9 +60,20 @@ type cloudDSHSessionState struct {
 	agentRequests           map[string]cloudDSHAgentRequest
 	timedOutAgentRequests   map[string]struct{}
 	verifiedAgentRequests   map[string]struct{}
+	gateMu                  sync.Mutex
+	deferredGateCalls       map[string]cloudDSHDeferredGateCall
+	gateResolutions         map[string]app.AgentTaskGateResolution
+	gateResolutionSent      map[string]struct{}
+	gateResolutionAcks      map[string]app.AgentTaskGateResolutionAck
 	toolSelectionVerified   bool
 	modelResponseObserved   bool
 	settled                 bool
+}
+
+type cloudDSHDeferredGateCall struct {
+	Gate                     app.AgentToolDeferredGate
+	Arguments                []byte
+	CurrentTaskTurnMessageID string
 }
 
 type cloudDSHAgentRequest struct {
@@ -73,6 +84,12 @@ type cloudDSHAgentRequest struct {
 }
 
 type cloudDSHAgentRequestRunner func(*cloudDSHSessionState, cloudDSHAgentRequest, func() (any, error)) (any, error)
+
+type cloudDSHTaskGateCheckpointStore interface {
+	PendingTaskGateResolutions(context.Context, app.AgentCheckpointFence) ([]app.AgentTaskGateResolution, error)
+	AcknowledgeTaskGateResolution(context.Context, app.AgentCheckpointFence, app.AgentTaskGateResolutionAck) error
+	ParkTaskForPendingGate(context.Context, app.AgentCheckpointFence, task.Task, string, int64) error
+}
 
 func (request cloudDSHAgentRequest) key() string {
 	return request.phase + "\x00" + request.kind + "\x00" + request.activityID + "\x00" + request.digest
@@ -341,7 +358,109 @@ func newCloudDSHSessionState(fence app.AgentInstanceFence, identity cloudDSHIden
 		history: history, images: newCloudDSHImageRegistry(cloudDSHModelFence(fence, identity.SessionID, through, 0)),
 		activeActivities: make(map[string]string), agentRequests: make(map[string]cloudDSHAgentRequest),
 		timedOutAgentRequests: make(map[string]struct{}), verifiedAgentRequests: make(map[string]struct{}),
+		deferredGateCalls: make(map[string]cloudDSHDeferredGateCall), gateResolutions: make(map[string]app.AgentTaskGateResolution),
+		gateResolutionSent: make(map[string]struct{}), gateResolutionAcks: make(map[string]app.AgentTaskGateResolutionAck),
 		recoveryInputDelivered: &atomic.Bool{}, recoverySteerDelivered: &atomic.Bool{}}
+}
+
+func (state *cloudDSHSessionState) refreshDeferredGateCalls() {
+	if state == nil || state.history == nil {
+		return
+	}
+	calls := make(map[string]cloudDSHDeferredGateCall)
+	for _, call := range state.history.calls {
+		if call == nil || call.deferredGate == nil {
+			continue
+		}
+		gate := *call.deferredGate
+		gate.RequestHash = append([]byte(nil), gate.RequestHash...)
+		calls[gate.RequestID] = cloudDSHDeferredGateCall{Gate: gate, Arguments: append([]byte(nil), call.arguments...),
+			CurrentTaskTurnMessageID: call.currentTaskTurnMessageID}
+	}
+	state.gateMu.Lock()
+	state.deferredGateCalls = calls
+	state.gateMu.Unlock()
+}
+
+func (state *cloudDSHSessionState) deferredGateCall(requestID string) (cloudDSHDeferredGateCall, bool) {
+	if state == nil {
+		return cloudDSHDeferredGateCall{}, false
+	}
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	call, ok := state.deferredGateCalls[requestID]
+	call.Arguments = append([]byte(nil), call.Arguments...)
+	call.Gate.RequestHash = append([]byte(nil), call.Gate.RequestHash...)
+	return call, ok
+}
+
+func (state *cloudDSHSessionState) deferredGateCallsSnapshot() []cloudDSHDeferredGateCall {
+	if state == nil {
+		return nil
+	}
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	calls := make([]cloudDSHDeferredGateCall, 0, len(state.deferredGateCalls))
+	for _, call := range state.deferredGateCalls {
+		call.Arguments = append([]byte(nil), call.Arguments...)
+		call.Gate.RequestHash = append([]byte(nil), call.Gate.RequestHash...)
+		calls = append(calls, call)
+	}
+	sort.Slice(calls, func(left, right int) bool { return calls[left].Gate.RequestID < calls[right].Gate.RequestID })
+	return calls
+}
+
+func (state *cloudDSHSessionState) gateResolution(requestID string) (app.AgentTaskGateResolution, bool) {
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	resolution, ok := state.gateResolutions[requestID]
+	resolution.RequestHash = append([]byte(nil), resolution.RequestHash...)
+	resolution.StructuredAnswer = append(json.RawMessage(nil), resolution.StructuredAnswer...)
+	return resolution, ok
+}
+
+func (state *cloudDSHSessionState) gateResolutionAck(requestID string) (app.AgentTaskGateResolutionAck, bool) {
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	ack, ok := state.gateResolutionAcks[requestID]
+	ack.CheckpointDigest = append([]byte(nil), ack.CheckpointDigest...)
+	return ack, ok
+}
+
+func (state *cloudDSHSessionState) rememberGateResolution(resolution app.AgentTaskGateResolution) error {
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	if previous, ok := state.gateResolutions[resolution.RequestID]; ok {
+		if previous.RequestVersion != resolution.RequestVersion || previous.Decision != resolution.Decision ||
+			previous.TaskRevision != resolution.TaskRevision || previous.CallID != resolution.CallID ||
+			!bytes.Equal(previous.RequestHash, resolution.RequestHash) {
+			return errors.New("dsh gate resolution changed during one runtime lease")
+		}
+		return nil
+	}
+	resolution.RequestHash = append([]byte(nil), resolution.RequestHash...)
+	resolution.StructuredAnswer = append(json.RawMessage(nil), resolution.StructuredAnswer...)
+	state.gateResolutions[resolution.RequestID] = resolution
+	return nil
+}
+
+func (state *cloudDSHSessionState) markGateResolutionSent(requestID string) bool {
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	if _, exists := state.gateResolutionSent[requestID]; exists {
+		return false
+	}
+	state.gateResolutionSent[requestID] = struct{}{}
+	return true
+}
+
+func (state *cloudDSHSessionState) markGateResolutionAcknowledged(ack app.AgentTaskGateResolutionAck) {
+	state.gateMu.Lock()
+	defer state.gateMu.Unlock()
+	ack.CheckpointDigest = append([]byte(nil), ack.CheckpointDigest...)
+	state.gateResolutionAcks[ack.RequestID] = ack
+	delete(state.gateResolutions, ack.RequestID)
+	delete(state.gateResolutionSent, ack.RequestID)
 }
 
 func (state *cloudDSHSessionState) noteRecoveryInput(mode app.AgentMessageDeliveryMode) {
@@ -2746,6 +2865,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	}
 	deferredFrames := make([]cloudDSHRead, 0)
 	deferredFrameBytes := 0
+	gateResolutionTicker := time.NewTicker(time.Second)
+	defer gateResolutionTicker.Stop()
+	queuedGateResolutions := make([]app.AgentTaskGateResolution, 0)
+	queuedGateVersions := make(map[string]int64)
 	type cloudDSHAgentOperationResult struct {
 		value any
 		err   error
@@ -2754,6 +2877,153 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	deferFrame := func(item cloudDSHRead) {
 		deferredFrames = append(deferredFrames, item)
 		deferredFrameBytes += len(item.frame)
+	}
+	gateStore := func() (cloudDSHTaskGateCheckpointStore, bool) {
+		store, ok := e.options.Checkpoints.(cloudDSHTaskGateCheckpointStore)
+		return store, ok
+	}
+	queuePendingGateResolutions := func(queueCtx context.Context) error {
+		if len(rootState.deferredGateCallsSnapshot()) == 0 {
+			return nil
+		}
+		store, ok := gateStore()
+		if !ok {
+			return errors.New("dsh pending gate resolution store is unavailable")
+		}
+		resolutions, err := store.PendingTaskGateResolutions(queueCtx, checkpointFence(fence))
+		if err != nil {
+			return errors.New("dsh pending gate resolutions are unavailable")
+		}
+		for _, resolution := range resolutions {
+			if resolution.TaskID != value.ID || resolution.OwnerID != value.OwnerID ||
+				resolution.TaskRevision != cloudDSHTaskRevision(value) || resolution.AuthorizationVersion != fence.AuthorizationVersion ||
+				!domain.ValidPendingRequestID(resolution.RequestID) || resolution.RequestVersion < 1 ||
+				(resolution.Kind != "approval" && resolution.Kind != "clarification") || resolution.TaskRevision < 0 ||
+				!cloudDSHID.MatchString(resolution.CallID) || !cloudDSHDeferredGateToolName.MatchString(resolution.ToolName) ||
+				len(resolution.RequestHash) != sha256.Size || resolution.OperationKey != app.AgentOperationKey(resolution.CallID) ||
+				(resolution.OperationID != "" && !domain.ValidOperationID(resolution.OperationID)) {
+				return errors.New("dsh pending gate resolution identity is invalid")
+			}
+			if _, ok := cloudDSHGateDecision(resolution.Decision); !ok {
+				return errors.New("dsh pending gate decision is invalid")
+			}
+			if previous, exists := queuedGateVersions[resolution.RequestID]; exists {
+				if previous != resolution.RequestVersion {
+					return errors.New("dsh pending gate request version changed")
+				}
+				continue
+			}
+			if _, exists := rootState.gateResolutionAck(resolution.RequestID); exists {
+				continue
+			}
+			if previous, exists := rootState.gateResolution(resolution.RequestID); exists {
+				if previous.RequestVersion != resolution.RequestVersion || previous.Decision != resolution.Decision ||
+					!bytes.Equal(previous.RequestHash, resolution.RequestHash) {
+					return errors.New("dsh pending gate decision changed")
+				}
+				continue
+			}
+			queuedGateVersions[resolution.RequestID] = resolution.RequestVersion
+			queuedGateResolutions = append(queuedGateResolutions, resolution)
+		}
+		return nil
+	}
+	validateGateResolutionCall := func(resolution app.AgentTaskGateResolution, call cloudDSHDeferredGateCall) error {
+		gate := &call.Gate
+		if gate.RequestID != resolution.RequestID || gate.RequestVersion != resolution.RequestVersion || gate.RequestKind != resolution.Kind ||
+			gate.TaskRevision != resolution.TaskRevision || gate.StepID != resolution.StepID || gate.CallID != resolution.CallID ||
+			gate.ToolName != resolution.ToolName || !bytes.Equal(gate.RequestHash, resolution.RequestHash) ||
+			gate.OperationKey != resolution.OperationKey || gate.OperationID != resolution.OperationID ||
+			!cloudDSHDeferredGateMarkerMatchesCall(gate, gate.CallID, gate.ToolName, call.Arguments) {
+			return errors.New("dsh gate resolution does not match its checkpointed deferred call")
+		}
+		return nil
+	}
+	processPendingGateResolution := func(resolveCtx context.Context) (bool, error) {
+		if len(queuedGateResolutions) == 0 || rootState.history.restoring {
+			return false, nil
+		}
+		resolution := queuedGateResolutions[0]
+		queuedGateResolutions[0] = app.AgentTaskGateResolution{}
+		queuedGateResolutions = queuedGateResolutions[1:]
+		delete(queuedGateVersions, resolution.RequestID)
+		callSnapshot, ok := rootState.deferredGateCall(resolution.RequestID)
+		if !ok {
+			return true, errors.New("dsh gate resolution has no checkpointed deferred call")
+		}
+		if err := validateGateResolutionCall(resolution, callSnapshot); err != nil {
+			return true, err
+		}
+		if err := rootState.rememberGateResolution(resolution); err != nil {
+			return true, err
+		}
+		if !rootState.markGateResolutionSent(resolution.RequestID) {
+			return true, nil
+		}
+		recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools)
+		if !ok {
+			return true, errors.New("dsh gate resolution broker is unavailable")
+		}
+		call := app.ModelToolCall{Name: callSnapshot.Gate.ToolName, CallID: callSnapshot.Gate.CallID,
+			Arguments: string(callSnapshot.Arguments), CurrentTaskTurnMessageID: callSnapshot.CurrentTaskTurnMessageID,
+			TaskFence: cloudDSHModelFencePointer(fence, rootState.identity.SessionID, rootState.through, resolution.TaskRevision)}
+		admission, err := e.admitToolCall(resolveCtx, value, call, fence, true)
+		if err != nil || admission.Status != app.AgentToolCallAdmitted {
+			return true, errors.New("dsh gate resolution call admission could not be confirmed")
+		}
+		toolCtx, span := e.startToolCallTrace(resolveCtx, value, rootState, call.Name, call.CallID, rootState.through)
+		// A response may be retried after the broker committed the operation but
+		// before Runtime checkpointed the resolution. Reconcile the operation
+		// ledger first so an approved side effect is never dispatched twice.
+		result, executeErr := recoveryTools.Reconcile(toolCtx, value, call, nil)
+		cloudDSHEndSpan(span, string(result.Status), executeErr)
+		if executeErr != nil {
+			return true, errors.New("dsh gate resolution broker execution failed")
+		}
+		frame, err := cloudDSHGateResolutionFrame(rootState.identity, resolution, result)
+		if err != nil {
+			return true, err
+		}
+		if err := writeCloudDSHFrame(resolveCtx, input, frame); err != nil {
+			return true, errors.New("dsh gate resolution could not be delivered to Runtime")
+		}
+		return true, nil
+	}
+	handleGateResolutionAck := func(ackCtx context.Context, frame cloudDSHFrame) error {
+		if frame.cloudDSHIdentity != rootIdentity || frame.Through == nil || !cloudDSHID.MatchString(frame.RequestID) || frame.StateVersion < 1 {
+			return errors.New("dsh gate resolution acknowledgment identity is invalid")
+		}
+		digest, validDigest := cloudDSHDigestBytes(frame.CheckpointDigest)
+		if !validDigest {
+			return errors.New("dsh gate resolution acknowledgment digest is invalid")
+		}
+		ack := app.AgentTaskGateResolutionAck{TaskID: value.ID, RequestID: frame.RequestID,
+			CheckpointThrough: *frame.Through, CheckpointDigest: digest}
+		if ack.CheckpointThrough > rootState.through || ack.CheckpointThrough < 0 || len(ack.CheckpointDigest) != sha256.Size ||
+			ack.CheckpointThrough == rootState.through && !bytes.Equal(ack.CheckpointDigest, rootState.checkpointDigest) {
+			return errors.New("dsh gate resolution acknowledgment checkpoint is not current")
+		}
+		if previous, exists := rootState.gateResolutionAck(frame.RequestID); exists {
+			if previous.CheckpointThrough != ack.CheckpointThrough || !bytes.Equal(previous.CheckpointDigest, ack.CheckpointDigest) ||
+				previous.RequestVersion != frame.StateVersion {
+				return errors.New("dsh gate resolution acknowledgment changed")
+			}
+			return nil
+		}
+		resolution, exists := rootState.gateResolution(frame.RequestID)
+		if !exists || resolution.RequestVersion != frame.StateVersion || resolution.TaskRevision != cloudDSHTaskRevision(value) {
+			return errors.New("dsh gate resolution acknowledgment has no pending decision")
+		}
+		ack.RequestVersion, ack.TaskRevision = resolution.RequestVersion, resolution.TaskRevision
+		store, ok := gateStore()
+		if !ok {
+			return errors.New("dsh gate resolution acknowledgment store is unavailable")
+		}
+		if err := store.AcknowledgeTaskGateResolution(ackCtx, checkpointFence(fence), ack); err != nil {
+			return errors.New("dsh gate resolution checkpoint acknowledgment could not be persisted")
+		}
+		rootState.markGateResolutionAcknowledged(ack)
+		return nil
 	}
 	runAgentRequest := func(state *cloudDSHSessionState, request cloudDSHAgentRequest, execute func() (any, error)) (any, error) {
 		if state == nil || state.agentRequests[request.key()] != request {
@@ -2777,6 +3047,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			select {
 			case result := <-results:
 				return result.value, result.err
+			case <-gateResolutionTicker.C:
+				if err := queuePendingGateResolutions(ctx); err != nil {
+					result := <-results
+					return result.value, err
+				}
 			case item := <-frames:
 				if item.err != nil {
 					deferFrame(item)
@@ -2788,6 +3063,14 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					deferFrame(item)
 					result := <-results
 					return result.value, result.err
+				}
+				if frame.Type == "tool_gate_resolution_ack" {
+					if err := handleGateResolutionAck(ctx, frame); err != nil {
+						deferFrame(item)
+						result := <-results
+						return result.value, err
+					}
+					continue
 				}
 				handled, err := e.recordCloudDSHAgentObservation(ctx, value, fence, rootIdentity, states, frame)
 				if !handled {
@@ -2827,6 +3110,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	for {
 		// An asynchronous context cause is not necessarily an IPC failure.
 		failureStage = ""
+		if len(queuedGateResolutions) > 0 && !rootState.history.restoring {
+			processed, err := processPendingGateResolution(ctx)
+			if err != nil {
+				return err
+			}
+			if processed {
+				continue
+			}
+		}
 		var item cloudDSHRead
 		if len(deferredFrames) > 0 {
 			item = deferredFrames[0]
@@ -2838,6 +3130,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			case item = <-frames:
+			case <-gateResolutionTicker.C:
+				if err := queuePendingGateResolutions(ctx); err != nil {
+					return err
+				}
+				continue
 			default:
 				startNextModel()
 				continue
@@ -2846,6 +3143,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			select {
 			case <-ctx.Done():
 				return context.Cause(ctx)
+			case <-gateResolutionTicker.C:
+				if err := queuePendingGateResolutions(ctx); err != nil {
+					return err
+				}
+				continue
 			case result := <-modelResults:
 				pending, exists := pendingModels[result.id]
 				_, active := activeModelIDs[result.id]
@@ -3327,6 +3629,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			return errors.New("dsh reported an unavailable runtime")
 		}
+		if frame.Type == "tool_gate_resolution_ack" {
+			if err := handleGateResolutionAck(ctx, frame); err != nil {
+				return err
+			}
+			continue
+		}
 		if frame.Type == "child_create" {
 			if protectsMemory {
 				versions, err := cloudDSHMemoryWritesWithReceipts(states, false, recoveredPersonalWrites)
@@ -3417,6 +3725,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err := state.history.append(page.Payload, page.From, page.Through); err != nil {
 				return err
 			}
+			state.refreshDeferredGateCalls()
 			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 				return err
 			}
@@ -3495,6 +3804,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			state.history = history
 			state.through = *frame.Through
 			state.checkpointDigest = append(state.checkpointDigest[:0], digest...)
+			state.refreshDeferredGateCalls()
 			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 				return err
 			}
@@ -3720,6 +4030,39 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 			}
 		case "settled":
+			if frame.cloudDSHIdentity != rootIdentity || frame.Through == nil || *frame.Through != rootState.through || rootState.through < 0 {
+				return errors.New("dsh settlement checkpoint identity is invalid")
+			}
+			if frame.State == "recovery_pending" {
+				return errCloudDSHGateRecoveryPending
+			}
+			if frame.State == "waiting_user" {
+				if err := queuePendingGateResolutions(ctx); err != nil {
+					return err
+				}
+				if len(queuedGateResolutions) != 0 {
+					return errCloudDSHGateRecoveryPending
+				}
+				store, ok := gateStore()
+				if !ok {
+					return errors.New("dsh pending gate parking store is unavailable")
+				}
+				for _, deferred := range rootState.deferredGateCallsSnapshot() {
+					if err := store.ParkTaskForPendingGate(ctx, checkpointFence(fence), value,
+						deferred.Gate.RequestID, deferred.Gate.RequestVersion); err == nil {
+						return ErrCloudDSHWaitingForUser
+					} else if !cloudDSHTaskGateNotPending(err) {
+						return err
+					}
+				}
+				if err := queuePendingGateResolutions(ctx); err != nil {
+					return err
+				}
+				if len(queuedGateResolutions) != 0 {
+					return errCloudDSHGateRecoveryPending
+				}
+				return errCloudDSHGateRecoveryPending
+			}
 			if state.identity.SessionID != rootIdentity.SessionID || frame.Through == nil || *frame.Through != state.through ||
 				state.through < 0 || frame.State != "completed_candidate" ||
 				(value.StepRetry != nil && state.stepRetryResult == nil) ||
@@ -3951,6 +4294,14 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil || state.beginAgentRequest(request) != nil {
 				return errors.New("dsh tool request could not be tracked")
 			}
+			if checkpointCall := state.history.calls[frame.CallID]; checkpointCall != nil {
+				if checkpointCall.currentTaskTurnMessageID != "" && frame.CurrentTaskTurnMessageID != checkpointCall.currentTaskTurnMessageID {
+					return errors.New("dsh tool call Task turn source changed")
+				}
+				if frame.CurrentTaskTurnMessageID != "" {
+					checkpointCall.currentTaskTurnMessageID = frame.CurrentTaskTurnMessageID
+				}
+			}
 			toolCallID := frame.CallID
 			if state.identity.SessionID != rootIdentity.SessionID {
 				toolCallID = cloudDSHNamespacedToolCallID(value.ID, state.identity.SessionID, frame.CallID)
@@ -4145,7 +4496,26 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 				continue
 			}
-			if result.Status == app.AgentToolUnknown || result.Status == app.AgentToolNeedsUser {
+			deferredGateResult := result.Status == app.AgentToolNeedsUser && result.DeferredGate != nil
+			var deferredGateMarker cloudDSHDeferredGateMarker
+			if deferredGateResult {
+				gate := result.DeferredGate
+				if state.identity.SessionID != rootIdentity.SessionID || gate.TaskRevision != cloudDSHTaskRevision(value) ||
+					gate.CallID != frame.CallID || gate.ToolName != frame.Name || gate.OperationKey != app.AgentOperationKey(frame.CallID) ||
+					!cloudDSHDeferredGateMarkerMatchesCall(gate, frame.CallID, frame.Name, arguments) {
+					return cloudDSHToolExecutionFailureFor(frame, "deferred_gate_identity_invalid", nil)
+				}
+				result.Output, err = cloudDSHDeferredGateMarkerOutput(gate, result.Output)
+				if err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "deferred_gate_output_invalid", err)
+				}
+				deferredGateMarker, err = cloudDSHDeferredGateMarkerFor(gate)
+				if err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "deferred_gate_metadata_invalid", err)
+				}
+				result.Status = app.AgentToolDeferred
+				result.Images = nil
+			} else if result.Status == app.AgentToolUnknown || result.Status == app.AgentToolNeedsUser {
 				if result.Status == app.AgentToolNeedsUser {
 					if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 						return err
@@ -4155,7 +4525,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return cloudDSHToolExecutionFailureFor(frame, "operation_outcome_unknown", nil)
 			}
 			terminalChildFailure := ""
-			if !recoveredPersonalResult {
+			if !recoveredPersonalResult && !deferredGateResult {
 				resultAdmission, err := e.admitToolCall(ctx, value, call, fence, true)
 				if err != nil {
 					return cloudDSHToolExecutionFailureFor(frame, "result_admission_error", err)
@@ -4173,7 +4543,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					return cloudDSHToolExecutionFailureFor(frame, "result_admission_unsupported", nil)
 				}
 			}
-			if result.Status != app.AgentToolSucceeded && result.Status != app.AgentToolFailed {
+			if result.Status != app.AgentToolSucceeded && result.Status != app.AgentToolFailed &&
+				!(deferredGateResult && result.Status == app.AgentToolDeferred) {
 				return cloudDSHToolExecutionFailureFor(frame, "result_status_unsupported", nil)
 			}
 			if !validCloudDSHToolImageResult(frame.Name, result) {
@@ -4224,7 +4595,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil {
 				return cloudDSHToolExecutionFailureFor(frame, "result_image_invalid", err)
 			}
-			if retryCall {
+			if deferredGateResult {
+				if err := state.history.noteDeferredToolResult(frame.CallID, frame.Name, arguments, result.Output, result.DeferredGate); err != nil {
+					return err
+				}
+				state.refreshDeferredGateCalls()
+			} else if retryCall {
 				settled := result
 				settled.Images = append([]app.ModelImage(nil), result.Images...)
 				state.stepRetryResult = &settled
@@ -4234,10 +4610,23 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 				return err
 			}
-			if err := writeCloudDSHFrame(ctx, input, map[string]any{"type": "tool_result", "id": frame.ID,
+			toolResultFrame := map[string]any{"type": "tool_result", "id": frame.ID,
 				"task_id": state.identity.TaskID, "owner_id": state.identity.OwnerID, "agent_id": state.identity.AgentID,
 				"generation": state.identity.Generation, "authorization_version": state.identity.AuthorizationVersion,
-				"session_id": state.identity.SessionID, "call_id": frame.CallID, "status": result.Status, "output": result.Output, "images": toolImages}); err != nil {
+				"session_id": state.identity.SessionID, "call_id": frame.CallID, "status": result.Status, "output": result.Output, "images": toolImages}
+			if deferredGateResult {
+				toolResultFrame["request_id"] = deferredGateMarker.RequestID
+				toolResultFrame["request_version"] = deferredGateMarker.RequestVersion
+				toolResultFrame["request_kind"] = deferredGateMarker.RequestKind
+				toolResultFrame["task_revision"] = deferredGateMarker.TaskRevision
+				toolResultFrame["step_id"] = deferredGateMarker.StepID
+				toolResultFrame["call_id"] = deferredGateMarker.CallID
+				toolResultFrame["tool_name"] = deferredGateMarker.ToolName
+				toolResultFrame["request_hash"] = deferredGateMarker.RequestHash
+				toolResultFrame["operation_key"] = deferredGateMarker.OperationKey
+				toolResultFrame["operation_id"] = deferredGateMarker.OperationID
+			}
+			if err := writeCloudDSHFrame(ctx, input, toolResultFrame); err != nil {
 				return err
 			}
 			if terminalChildFailure != "" {

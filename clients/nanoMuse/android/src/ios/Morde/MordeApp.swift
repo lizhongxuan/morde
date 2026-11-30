@@ -5553,6 +5553,18 @@ enum MordeTaskApprovalDisclosurePresentation {
 }
 
 struct MordeTask: Decodable, Identifiable {
+    struct Attention: Decodable {
+        let kind: String
+        let reason: String
+        let action: String?
+        let event_sequence: Int64
+
+        func authorizes(_ action: String, for task: MordeTask) -> Bool {
+            let expectedReason = action == "approve" ? "approval_required" : action == "clarify" ? "clarification_required" : ""
+            return !expectedReason.isEmpty && kind == "needs_user_action" && reason == expectedReason && self.action == action &&
+                task.event_sequence == event_sequence
+        }
+    }
     struct ExternalWait: Decodable {
         let task_revision: Int64?
         let wait_sequence: Int64?
@@ -5568,6 +5580,7 @@ struct MordeTask: Decodable, Identifiable {
         let kind: String?; let object: String?; let media_preview_operation_id: String?
         let status: String?; let expires_at: String?
         let disclosures: MordeTaskApprovalDisclosures?
+        let wait_scope: String?; let blocked_step_id: String?; let task_revision: Int64?
 
         var isExpired: Bool { status == "expired" }
         var isPendingStatus: Bool { status == nil || status == "pending" }
@@ -5584,9 +5597,18 @@ struct MordeTask: Decodable, Identifiable {
             guard let expirationDate else { return false }
             return expirationDate > now
         }
-        func canRespond(taskStatus: String, at now: Date = Date()) -> Bool {
-            taskStatus == "waiting_user" && (kind == nil || kind == "approval") && version > 0 &&
-                MordeTaskResponsePolicy.hasValidRequestID(id) && isPending(at: now)
+        func canRespond(task: MordeTask, at now: Date = Date()) -> Bool {
+            guard (kind == nil || kind == "approval") && version > 0 &&
+                    MordeTaskResponsePolicy.hasValidRequestID(id) && isPending(at: now) else { return false }
+            if wait_scope != "step" { return task.status == "waiting_user" }
+            guard let blocked_step_id,
+                  let revision = task_revision, task.current_revision == revision, task.desired_revision == revision,
+                  (task.status == "running" || task.status == "waiting_user" &&
+                    task.waiting_reason == "approval_required" && task.current_step == blocked_step_id),
+                  task.attention?.authorizes("approve", for: task) == true else { return false }
+            return task.steps?.contains(where: { step in
+                step.id == blocked_step_id && step.kind == "tool" && step.status == "waiting_user" && step.task_revision == revision
+            }) == true
         }
         func deadlineHasPassed(at now: Date = Date()) -> Bool {
             guard let expirationDate else { return false }
@@ -5636,6 +5658,7 @@ struct MordeTask: Decodable, Identifiable {
         }
 
         let id: String; let version: Int; let question: String; let call_id: String?
+        let wait_scope: String?; let blocked_step_id: String?; let task_revision: Int64?
         let question_group: QuestionGroup?
 
         var validQuestionGroup: QuestionGroup? {
@@ -5746,6 +5769,7 @@ struct MordeTask: Decodable, Identifiable {
     let owner_id: String?; let initiator_id: String?
     let id: String; let conversation_id: String; let host_id: String?; let execution_location: String?
     let model_id: String?; let queue_priority: String?
+    let attention: Attention?
     let workspace_id: String?; let input_revision: Int64?
     let objective: String; let display_title: String?; let status: String
     let conversation_target: MordeTaskConversationTarget?
@@ -5768,7 +5792,15 @@ struct MordeTask: Decodable, Identifiable {
         guard let actorID, let conversationID, initiator_id == actorID, conversation_id == conversationID,
               let request = clarification_request, request.version > 0,
               MordeTaskResponsePolicy.hasValidRequestID(request.id) else { return nil }
-        if status == "waiting_user", waiting_reason == "clarification_required" { return request }
+        if request.wait_scope != "step", status == "waiting_user", waiting_reason == "clarification_required" { return request }
+        if request.wait_scope == "step", let blockedStepID = request.blocked_step_id,
+           let revision = request.task_revision, current_revision == revision, desired_revision == revision,
+           (status == "running" || status == "waiting_user" &&
+             waiting_reason == "clarification_required" && current_step == blockedStepID),
+           attention?.authorizes("clarify", for: self) == true,
+           steps?.contains(where: { step in
+               step.id == blockedStepID && step.kind == "clarification" && step.status == "waiting_user" && step.task_revision == revision
+           }) == true { return request }
         if request.isRouteFileDeliveryIntent, ["running", "pausing", "paused"].contains(status) { return request }
         return nil
     }
@@ -6244,7 +6276,7 @@ private struct MordeTaskMediaPreviewControls: View {
     }
 
     private func loadPreview() async {
-        guard canRespond, pending.canRespond(taskStatus: task.status), isPendingCurrent(), !busy, !loadingPreview, !responding,
+        guard canRespond, pending.canRespond(task: task), isPendingCurrent(), !busy, !loadingPreview, !responding,
               let operationID = pending.media_preview_operation_id,
               MordeTaskResponsePolicy.mediaPreviewPath(taskID: task.id, operationID: operationID) != nil else { return }
         loadingPreview = true
@@ -6252,7 +6284,7 @@ private struct MordeTaskMediaPreviewControls: View {
         defer { loadingPreview = false }
         do {
             let file = try await client.downloadTaskMediaPreview(taskID: task.id, operationID: operationID)
-            guard client.signedIn, pending.canRespond(taskStatus: task.status), isPendingCurrent() else {
+            guard client.signedIn, pending.canRespond(task: task), isPendingCurrent() else {
                 try? FileManager.default.removeItem(at: file.fileURL)
                 return
             }
@@ -6264,7 +6296,7 @@ private struct MordeTaskMediaPreviewControls: View {
     }
 
     private func decide(_ decision: String) async {
-        guard canRespond, pending.canRespond(taskStatus: task.status), isPendingCurrent(), !busy, !responding,
+        guard canRespond, pending.canRespond(task: task), isPendingCurrent(), !busy, !responding,
               decision == "reject" || client.taskMediaGenerationAvailable == true else { return }
         responding = true
         defer { responding = false }
@@ -8206,7 +8238,7 @@ private struct MordeIndependentSendTarget {
                                    decision: String) async -> Bool {
         guard let task = taskPageDetails[taskID],
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID),
               ["approve", "reject"].contains(decision) else {
             taskPageActionErrors[taskID] = "审批请求已失效，请刷新 Task 后重试。"
@@ -12089,7 +12121,7 @@ private struct MordeIndependentSendTarget {
                                               version: Int, decision: String) async -> Bool {
         guard let task = projectConversationTask, task.id == taskID,
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               ["approve", "reject"].contains(decision),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID) else {
             projectConversationError = "审批请求已变化，请刷新 Task 后重试。"
@@ -14624,7 +14656,7 @@ private struct MordeIndependentSendTarget {
                                               decision: String) async -> Bool {
         guard let task = currentTask, taskID == task.id,
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID), version > 0,
               ["approve", "reject"].contains(decision) else {
             error = "审批请求已失效，请刷新 Task 后重试。"
@@ -15733,7 +15765,7 @@ private struct MordeIndependentSendTarget {
             isPendingCurrent: {
                 guard let currentTask = self.client.taskPageDetails[task.id], currentTask.id == task.id,
                       let current = currentTask.pending_request else { return false }
-                return current.canRespond(taskStatus: currentTask.status) && current.id == pending.id && current.version == pending.version &&
+                return current.canRespond(task: currentTask) && current.id == pending.id && current.version == pending.version &&
                     current.media_preview_operation_id == pending.media_preview_operation_id
             },
             onDecision: { decision in
@@ -23892,7 +23924,7 @@ private struct MordeProjectsRoom: View {
                     Text(AppLocalized("Approval deadline passed; refresh to confirm its status."))
                         .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
                         .accessibilityIdentifier("morde.projectConversation.approval.deadline.\(pending.id)")
-                } else if !pending.canRespond(taskStatus: task.status, at: timeline.date) {
+                } else if !pending.canRespond(task: task, at: timeline.date) {
                     Text(AppLocalized("Approval status is unknown; refresh task details before acting."))
                         .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
                         .accessibilityIdentifier("morde.projectConversation.approval.unknown.\(pending.id)")
@@ -23903,7 +23935,7 @@ private struct MordeProjectsRoom: View {
                         isPendingCurrent: {
                             guard let currentTask = client.projectConversationTasks.first(where: { $0.id == task.id }),
                                   let current = currentTask.pending_request else { return false }
-                            return current.canRespond(taskStatus: currentTask.status) && current.id == pending.id &&
+                            return current.canRespond(task: currentTask) && current.id == pending.id &&
                                 current.version == pending.version &&
                                 current.media_preview_operation_id == pending.media_preview_operation_id
                         },
@@ -23951,7 +23983,7 @@ private struct MordeProjectsRoom: View {
                         }
                         .accessibilityIdentifier("morde.projectConversation.approval.reject.\(pending.id)")
                     }
-                    .disabled(client.projectActionInFlight || !pending.canRespond(taskStatus: task.status, at: timeline.date))
+                    .disabled(client.projectActionInFlight || !pending.canRespond(task: task, at: timeline.date))
                 }
             }
         }

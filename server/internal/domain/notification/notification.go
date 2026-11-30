@@ -141,7 +141,7 @@ func DeriveEventEffect(event TaskEvent, id string) (EventEffect, error) {
 		effect := newNotification(event, id, kind, kind.summary(), "", 0)
 		effect.ClosePending = true
 		return effect, nil
-	case "task.waiting_user":
+	case "task.waiting_user", "task.step_waiting_user":
 		if !event.NotificationEnabled {
 			return EventEffect{}, nil
 		}
@@ -173,10 +173,12 @@ func DeriveEventEffect(event TaskEvent, id string) (EventEffect, error) {
 }
 
 func newNotification(event TaskEvent, id string, kind Kind, summary, requestID string, requestVersion int64) EventEffect {
+	actionable := event.TaskStatus == task.StatusWaitingUser ||
+		event.Type == "task.step_waiting_user" && event.TaskStatus == task.StatusRunning
 	return EventEffect{Notification: &Notification{
 		ID: id, OwnerID: event.OwnerID, TaskID: event.TaskID, EventSequence: event.Sequence,
 		Kind: kind, Summary: summary, RequestID: requestID, RequestVersion: requestVersion,
-		Actionable: event.TaskStatus == task.StatusWaitingUser && requestID != "", CreatedAt: event.CreatedAt,
+		Actionable: actionable && requestID != "", CreatedAt: event.CreatedAt,
 	}}
 }
 

@@ -19,6 +19,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/personal"
+	"morde/server/internal/domain/task"
 )
 
 const maxAgentCheckpointBytes = 1 << 20
@@ -177,12 +178,51 @@ type AgentInboxSplice struct {
 	Messages []AgentConversationMessage
 }
 
+// AgentTaskGateResolution is a user decision for a deferred approval or
+// clarification. It contains only the exact call identity and answer needed
+// to resume that call in the same durable DSH session.
+type AgentTaskGateResolution struct {
+	TaskID               string
+	OwnerID              string
+	TaskRevision         int64
+	AuthorizationVersion int64
+	RequestID            string
+	RequestVersion       int64
+	Kind                 string
+	Decision             string
+	StepID               string
+	CallID               string
+	ToolName             string
+	RequestHash          []byte
+	OperationKey         string
+	OperationID          string
+	Answer               string
+	StructuredAnswer     json.RawMessage
+}
+
+// AgentTaskGateResolutionAck binds delivery of a decision to the checkpoint
+// that persisted its runtime followup. The Store keeps the resolution
+// available until this receipt is committed.
+type AgentTaskGateResolutionAck struct {
+	TaskID            string
+	RequestID         string
+	RequestVersion    int64
+	TaskRevision      int64
+	CheckpointThrough int64
+	CheckpointDigest  []byte
+}
+
 const checkpointAttachmentMarkerPrefix = "[MORDE_TASK_ATTACHMENT_IDS_V1:"
 
 type AgentCheckpointStore interface {
 	SaveAgentCheckpoint(context.Context, StoredAgentCheckpoint) (bool, error)
 	ReadAgentCheckpointPage(context.Context, AgentCheckpointPageRequest) (StoredAgentCheckpoint, error)
 	PendingMessages(context.Context, AgentCheckpointFence) ([]AgentConversationMessage, error)
+}
+
+type AgentTaskGateResolutionStore interface {
+	PendingTaskGateResolutions(context.Context, AgentCheckpointFence) ([]AgentTaskGateResolution, error)
+	AcknowledgeTaskGateResolution(context.Context, AgentCheckpointFence, AgentTaskGateResolutionAck) error
 }
 
 // AgentMessageSourceStore exposes only authorized, individually receipted
@@ -279,6 +319,53 @@ func (s *AgentCheckpointService) PendingMessages(ctx context.Context, fence Agen
 		return nil, domain.InvalidArgument("checkpoint", "pending message identity is invalid")
 	}
 	return s.store.PendingMessages(ctx, fence)
+}
+
+func (s *AgentCheckpointService) PendingTaskGateResolutions(ctx context.Context, fence AgentCheckpointFence) ([]AgentTaskGateResolution, error) {
+	if fence.AgentRootSessionID == "" {
+		fence.AgentRootSessionID = fence.AgentSessionID
+	}
+	if !validAgentCheckpointFence(fence) || fence.AgentRootSessionID != fence.AgentSessionID {
+		return nil, domain.InvalidArgument("checkpoint", "pending task gate identity is invalid")
+	}
+	store, ok := s.store.(AgentTaskGateResolutionStore)
+	if !ok {
+		return nil, domain.NewError(domain.CodeInvalidState, "task gate resolution store is unavailable")
+	}
+	return store.PendingTaskGateResolutions(ctx, fence)
+}
+
+func (s *AgentCheckpointService) AcknowledgeTaskGateResolution(ctx context.Context, fence AgentCheckpointFence,
+	ack AgentTaskGateResolutionAck) error {
+	if fence.AgentRootSessionID == "" {
+		fence.AgentRootSessionID = fence.AgentSessionID
+	}
+	if !validAgentCheckpointFence(fence) || fence.AgentRootSessionID != fence.AgentSessionID ||
+		ack.TaskID != fence.TaskID || !domain.ValidPendingRequestID(ack.RequestID) || ack.RequestVersion < 1 ||
+		ack.TaskRevision < 0 || ack.CheckpointThrough < 0 || len(ack.CheckpointDigest) != sha256.Size {
+		return domain.InvalidArgument("checkpoint", "task gate acknowledgement is invalid")
+	}
+	store, ok := s.store.(AgentTaskGateResolutionStore)
+	if !ok {
+		return domain.NewError(domain.CodeInvalidState, "task gate resolution store is unavailable")
+	}
+	return store.AcknowledgeTaskGateResolution(ctx, fence, ack)
+}
+
+func (s *AgentCheckpointService) ParkTaskForPendingGate(ctx context.Context, fence AgentCheckpointFence,
+	claimed task.Task, requestID string, requestVersion int64) error {
+	if ctx == nil || !validAgentCheckpointFence(fence) || fence.TaskID != claimed.ID || fence.OwnerID != claimed.OwnerID ||
+		fence.AgentInstanceID != claimed.AgentInstanceID || fence.AgentGeneration != claimed.AgentGeneration ||
+		fence.AgentSessionID != claimed.AgentSessionID || fence.AuthorizationVersion != claimed.Authorization.Version ||
+		fence.LeaseOwner != claimed.Lease.Owner || fence.LeaseVersion != claimed.Lease.Version ||
+		!domain.ValidPendingRequestID(requestID) || requestVersion < 1 {
+		return domain.InvalidArgument("task_gate", "pending gate parking identity is invalid")
+	}
+	store, ok := s.store.(TaskPendingGateParkingStore)
+	if !ok {
+		return domain.NewError(domain.CodeInvalidState, "pending task gate parking store is unavailable")
+	}
+	return store.ParkTaskForPendingGate(ctx, claimed, requestID, requestVersion)
 }
 
 // ReadMessageSourceReference returns only the verified R21 receipt metadata

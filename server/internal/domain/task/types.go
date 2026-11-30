@@ -30,6 +30,11 @@ const WaitingReasonWorkspaceHostSync = "workspace_host_sync"
 const WaitingReasonExternalConditions = "external_conditions"
 const WaitingReasonExternalConditionsExpired = "external_conditions_expired"
 
+const (
+	WaitScopeWholeTask = "whole"
+	WaitScopeStep      = "step"
+)
+
 type WaitState string
 
 const (
@@ -843,20 +848,30 @@ func validClarificationText(value string, maxRunes int) bool {
 // requests contain only Question; structured requests also contain Questions.
 // It is separate from PendingRequest, which represents an exact tool approval.
 type ClarificationRequest struct {
-	ID           string
-	TaskID       string
-	Version      int64
-	ModelStepID  string
-	CallID       string
-	Question     string
-	Questions    []ClarificationQuestion
-	AnswerFormat ClarificationAnswerFormat
-	BatchItemID  string
-	BatchAttempt int32
-	Status       ClarificationStatus
-	Answer       string
-	CreatedAt    time.Time
-	RespondedAt  *time.Time
+	ID          string
+	TaskID      string
+	Version     int64
+	ModelStepID string
+	// WaitScope defaults to whole-task for legacy requests. Step-scoped
+	// clarifications are durable gates for BlockedStepID within TaskRevision.
+	WaitScope       string
+	BlockedStepID   string
+	TaskRevision    *int64
+	CallID          string
+	ToolName        string
+	RequestHash     []byte
+	OperationKey    string
+	OperationID     string
+	Question        string
+	Questions       []ClarificationQuestion
+	AnswerFormat    ClarificationAnswerFormat
+	BatchItemID     string
+	BatchAttempt    int32
+	Status          ClarificationStatus
+	Answer          string
+	CreatedAt       time.Time
+	RespondedAt     *time.Time
+	ResolutionAckAt *time.Time
 }
 
 // PendingRequest is an immutable, versioned user approval bound to one exact
@@ -873,6 +888,13 @@ type PendingRequest struct {
 	ID      string
 	TaskID  string
 	Version int64
+	// WaitScope defaults to whole-task for legacy requests. A step-scoped
+	// approval is tied to BlockedStepID and the exact operation identity below;
+	// the operation may only execute after this approval is answered.
+	WaitScope     string
+	BlockedStepID string
+	OperationKey  string
+	OperationID   string
 	// TaskRevision is the Task revision whose exact tool call this approval
 	// covers. A nil value is retained only for legacy rows or non-bound paths.
 	TaskRevision            *int64
@@ -893,6 +915,7 @@ type PendingRequest struct {
 	CreatedAt               time.Time
 	ExpiresAt               *time.Time
 	RespondedAt             *time.Time
+	ResolutionAckAt         *time.Time
 	// EvidencePointer is "step:<step-id>" of the step whose evidence justifies
 	// the action, or "" when no step is attached (legacy rows).
 	EvidencePointer string

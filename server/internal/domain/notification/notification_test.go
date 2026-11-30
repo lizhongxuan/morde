@@ -31,11 +31,14 @@ func TestDeriveEventEffectUsesFixedSummaryAndOpaqueReference(t *testing.T) {
 		payload string
 		kind    Kind
 		ref     string
+		actionable bool
 	}{
 		{name: "completed", type_: "task.result", status: task.StatusCompleted, payload: `{"result":"private task text"}`, kind: KindCompleted},
 		{name: "failed", type_: "task.result", status: task.StatusFailed, payload: `{"detail":"private task text"}`, kind: KindFailed},
-		{name: "approval", type_: "task.waiting_user", status: task.StatusWaitingUser, payload: `{"detail":{"pending_request_id":"r1234567","pending_request_version":2,"pending_request_kind":"approval","approval":{"content":"private approval"}}}`, kind: KindApprovalRequired, ref: "r1234567"},
-		{name: "clarification", type_: "task.waiting_user", status: task.StatusWaitingUser, payload: `{"detail":{"clarification_id":"r7654321","clarification_version":3,"question":"private question"}}`, kind: KindClarification, ref: "r7654321"},
+		{name: "approval", type_: "task.waiting_user", status: task.StatusWaitingUser, payload: `{"detail":{"pending_request_id":"r1234567","pending_request_version":2,"pending_request_kind":"approval","approval":{"content":"private approval"}}}`, kind: KindApprovalRequired, ref: "r1234567", actionable: true},
+		{name: "step approval while independent work continues", type_: "task.step_waiting_user", status: task.StatusRunning, payload: `{"detail":{"pending_request_id":"r1234567","pending_request_version":2,"pending_request_kind":"approval"}}`, kind: KindApprovalRequired, ref: "r1234567", actionable: true},
+		{name: "step clarification while independent work continues", type_: "task.step_waiting_user", status: task.StatusRunning, payload: `{"detail":{"clarification_id":"r7654321","clarification_version":3}}`, kind: KindClarification, ref: "r7654321", actionable: true},
+		{name: "clarification", type_: "task.waiting_user", status: task.StatusWaitingUser, payload: `{"detail":{"clarification_id":"r7654321","clarification_version":3,"question":"private question"}}`, kind: KindClarification, ref: "r7654321", actionable: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -49,6 +52,9 @@ func TestDeriveEventEffectUsesFixedSummaryAndOpaqueReference(t *testing.T) {
 			value := effect.Notification
 			if value.Kind != test.kind || value.RequestID != test.ref || value.EventSequence != 8 || value.OwnerID != "u1234567" {
 				t.Fatalf("notification = %#v", value)
+			}
+			if value.Actionable != test.actionable {
+				t.Fatalf("notification actionable = %t, want %t", value.Actionable, test.actionable)
 			}
 			if strings.Contains(value.Summary, "private") || strings.Contains(value.Summary, "question") || strings.Contains(value.Summary, "approval") {
 				t.Fatalf("summary exposes event content: %q", value.Summary)

@@ -207,16 +207,33 @@ const (
 	AgentToolFailed    AgentToolResultStatus = "failed"
 	AgentToolUnknown   AgentToolResultStatus = "unknown"
 	AgentToolNeedsUser AgentToolResultStatus = "needs_user"
+	// AgentToolDeferred records a durable approval or clarification gate while
+	// allowing DSH to continue with independent authorized work.
+	AgentToolDeferred AgentToolResultStatus = "deferred"
 	// AgentToolNotFound means an exact fenced runtime query confirmed that the
 	// persisted operation ID has no runtime journal row. The caller may rearm
 	// only that same Morde operation ID before dispatching it again.
 	AgentToolNotFound AgentToolResultStatus = "not_found"
 )
 
+type AgentToolDeferredGate struct {
+	RequestID      string
+	RequestVersion int64
+	RequestKind    string
+	TaskRevision   int64
+	StepID         string
+	CallID         string
+	ToolName       string
+	RequestHash    []byte
+	OperationKey   string
+	OperationID    string
+}
+
 type AgentToolResult struct {
 	Status              AgentToolResultStatus
 	TerminalForAttempt  bool
 	WaitingReason       string
+	DeferredGate        *AgentToolDeferredGate
 	ExternalID          string
 	Output              string
 	Images              []ModelImage

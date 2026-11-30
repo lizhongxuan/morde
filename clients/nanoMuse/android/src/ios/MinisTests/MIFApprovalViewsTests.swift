@@ -139,8 +139,35 @@ final class MIFApprovalViewsTests: XCTestCase {
 
     func testFilteredApprovalPageRequiresWaitingUserStatus() {
         XCTAssertTrue(MIFApprovalInboxSummary.isPendingPageStatus("waiting_user"))
+        XCTAssertTrue(MIFApprovalInboxSummary.isPendingPageStatus("running"))
         XCTAssertFalse(MIFApprovalInboxSummary.isPendingPageStatus("completed"))
         XCTAssertFalse(MIFApprovalInboxSummary.isPendingPageStatus("unknown"))
+    }
+
+    func testStepScopedApprovalAppearsInInboxOnlyWithCurrentGateEvidence() throws {
+        let task = try stepGateApprovalTask()
+        let pending = try XCTUnwrap(task.pending_request)
+        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: pending, task: task))
+
+        let summary = MIFApprovalInboxSummary.make(
+            taskIDs: [task.id], details: [task.id: task], failedTaskIDs: [], pageReadFailed: false
+        )
+        XCTAssertEqual(summary.approvals.map(\.task.id), [task.id])
+        XCTAssertEqual(summary.pendingCount, 1)
+        XCTAssertFalse(summary.isPartial)
+
+        let staleEvent = try stepGateApprovalTask(eventSequence: 8)
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(
+            pending: try XCTUnwrap(staleEvent.pending_request), task: staleEvent))
+        let missingStep = try stepGateApprovalTask(stepID: "s7654321")
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(
+            pending: try XCTUnwrap(missingStep.pending_request), task: missingStep))
+        let parked = try stepGateApprovalTask(status: "waiting_user", waitingReason: "approval_required")
+        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(
+            pending: try XCTUnwrap(parked.pending_request), task: parked))
+        let parkedWrongStep = try stepGateApprovalTask(status: "waiting_user", waitingReason: "approval_required", currentStep: "s7654321")
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(
+            pending: try XCTUnwrap(parkedWrongStep.pending_request), task: parkedWrongStep))
     }
 
     func testApprovalWithoutKindMatchesTaskPageResponseContract() throws {
@@ -220,8 +247,8 @@ final class MIFApprovalViewsTests: XCTestCase {
             clarification: "null"
         )
 
-        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(ordinary.pending_request), taskStatus: ordinary.status))
-        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(media.pending_request), taskStatus: media.status))
+        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(ordinary.pending_request), task: ordinary))
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(media.pending_request), task: media))
     }
 
     func testExpiredApprovalIsReadOnlyInInboxAndNotCountedAsPending() throws {
@@ -241,7 +268,7 @@ final class MIFApprovalViewsTests: XCTestCase {
         XCTAssertFalse(summary.isPartial)
         XCTAssertEqual(summary.confirmedCount, MIFApprovalCountSnapshot(count: 0, validUntil: nil))
         XCTAssertTrue(pending.isExpired)
-        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: expired.status))
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: pending, task: expired))
     }
 
     func testApprovalDeadlinePreventsActionsAndLegacyPendingRemainsCompatible() throws {
@@ -256,11 +283,11 @@ final class MIFApprovalViewsTests: XCTestCase {
             clarification: "null"
         )
 
-        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(passed.pending_request), taskStatus: passed.status))
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: try XCTUnwrap(passed.pending_request), task: passed))
         let legacyPending = try XCTUnwrap(legacy.pending_request)
         XCTAssertNil(legacyPending.status)
         XCTAssertNil(legacyPending.expires_at)
-        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: legacyPending, taskStatus: legacy.status))
+        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: legacyPending, task: legacy))
     }
 
     func testFractionalExpiryParsesAndMalformedExpiryFailsClosed() throws {
@@ -278,10 +305,10 @@ final class MIFApprovalViewsTests: XCTestCase {
         let fractionalPending = try XCTUnwrap(fractional.pending_request)
         let malformedPending = try XCTUnwrap(malformed.pending_request)
         XCTAssertNotNil(fractionalPending.expirationDate)
-        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: fractionalPending, taskStatus: fractional.status,
+        XCTAssertTrue(MIFApprovalInboxPolicy.canRespond(pending: fractionalPending, task: fractional,
                                                         at: Date(timeIntervalSince1970: 2_000_000_000)))
         XCTAssertTrue(malformedPending.hasInvalidExpiration)
-        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: malformedPending, taskStatus: malformed.status))
+        XCTAssertFalse(MIFApprovalInboxPolicy.canRespond(pending: malformedPending, task: malformed))
         let summary = MIFApprovalInboxSummary.make(taskIDs: [malformed.id], details: [malformed.id: malformed],
                                                    failedTaskIDs: [], pageReadFailed: false)
         XCTAssertTrue(summary.isPartial)
@@ -307,7 +334,7 @@ final class MIFApprovalViewsTests: XCTestCase {
         XCTAssertFalse(atDeadline.isConfirmedEmpty)
         XCTAssertEqual(atDeadline.confirmedCount, .unknown)
         XCTAssertFalse(pending.isExpired)
-        XCTAssertFalse(pending.canRespond(taskStatus: task.status, at: deadline))
+        XCTAssertFalse(pending.canRespond(task: task, at: deadline))
     }
 
     @MainActor
@@ -339,14 +366,19 @@ final class MIFApprovalViewsTests: XCTestCase {
             clarification: "null"
         )
         let pending = try XCTUnwrap(approval.pending_request)
-        XCTAssertTrue(pending.canRespond(taskStatus: "waiting_user"))
-        XCTAssertFalse(pending.canRespond(taskStatus: "running"))
+        XCTAssertTrue(pending.canRespond(task: approval))
+        let running = try task(
+            id: "q8765432", status: "running",
+            pending: #"{"id":"r8765432","version":1,"kind":"approval","title":"Review","content":"Proceed?","impact":"A change"}"#,
+            clarification: "null"
+        )
+        XCTAssertFalse(try XCTUnwrap(running.pending_request).canRespond(task: running))
         let invalid = try task(
             id: "q2345678",
             pending: #"{"id":"invalid","version":0,"kind":"approval","title":"Review","content":"Proceed?","impact":"A change"}"#,
             clarification: "null"
         )
-        XCTAssertFalse(try XCTUnwrap(invalid.pending_request).canRespond(taskStatus: invalid.status))
+        XCTAssertFalse(try XCTUnwrap(invalid.pending_request).canRespond(task: invalid))
         let summary = MIFApprovalInboxSummary.make(taskIDs: [invalid.id], details: [invalid.id: invalid],
                                                    failedTaskIDs: [], pageReadFailed: false)
         XCTAssertTrue(summary.isPartial)
@@ -391,6 +423,14 @@ final class MIFApprovalViewsTests: XCTestCase {
     private func task(id: String, status: String = "waiting_user", pending: String,
                       clarification: String) throws -> MordeTask {
         let json = #"{"id":"\#(id)","conversation_id":"c1234567","objective":"Review the requested change","status":"\#(status)","step_count":0,"completed_step_count":0,"updated_at":"2026-11-04T00:00:00Z","pending_request":\#(pending),"clarification_request":\#(clarification)}"#
+        return try JSONDecoder().decode(MordeTask.self, from: Data(json.utf8))
+    }
+
+    private func stepGateApprovalTask(eventSequence: Int64 = 9, stepID: String = "s1234567", status: String = "running",
+                                     waitingReason: String? = nil, currentStep: String? = nil) throws -> MordeTask {
+        let reasonJSON = waitingReason.map { "\"\($0)\"" } ?? "null"
+        let currentStepJSON = currentStep.map { "\"\($0)\"" } ?? (status == "waiting_user" ? #""s1234567""# : "null")
+        let json = #"{"id":"q1234567","conversation_id":"c1234567","objective":"Review the requested change","status":"\#(status)","event_sequence":\#(eventSequence),"current_revision":2,"desired_revision":2,"current_step":\#(currentStepJSON),"waiting_reason":\#(reasonJSON),"attention":{"kind":"needs_user_action","reason":"approval_required","action":"approve","event_sequence":9},"step_count":1,"completed_step_count":0,"updated_at":"2026-11-04T00:00:00Z","pending_request":{"id":"r1234567","version":2,"kind":"approval","title":"Approve change","content":"Proceed?","impact":"A change","status":"pending","wait_scope":"step","blocked_step_id":"s1234567","task_revision":2},"clarification_request":null,"steps":[{"id":"\#(stepID)","sequence":1,"kind":"tool","status":"waiting_user","title":"Approve change","summary":"Approval is required.","created_at":"2026-11-04T00:00:00Z","task_revision":2}]}"#
         return try JSONDecoder().decode(MordeTask.self, from: Data(json.utf8))
     }
 }

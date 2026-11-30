@@ -48,6 +48,13 @@ final class MIFTaskViewsTests: XCTestCase {
         XCTAssertNil(MordeTaskResponsePolicy.structuredInputPath(taskID: "q1234567", clarificationID: "../response"))
     }
 
+    func testParkedStepClarificationRequiresTheExactCurrentGate() throws {
+        let parked = try decodeParkedStepClarificationTask()
+        XCTAssertNotNil(parked.actionablePersonalClarification(actorID: "u1234567", conversationID: "c1234567"))
+        let wrongStep = try decodeParkedStepClarificationTask(currentStep: "s7654321")
+        XCTAssertNil(wrongStep.actionablePersonalClarification(actorID: "u1234567", conversationID: "c1234567"))
+    }
+
     func testPersonalChatStructuredClarificationUsesExactlyOfferedChoicesAndExplicitSkip() throws {
         let request = try XCTUnwrap(try decodeChatClarificationTask().clarification_request)
         var draft: [String: MordeTask.Clarification.AnswerDraft] = [
@@ -91,6 +98,25 @@ final class MIFTaskViewsTests: XCTestCase {
             "initiator_id": "u1234567", "objective": "Write a report", "step_count": 0,
             "completed_step_count": 0, "updated_at": "2026-11-04T00:00:00Z",
             "waiting_reason": "clarification_required", "clarification_request": request,
+        ]
+        return try JSONDecoder().decode(MordeTask.self, from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private func decodeParkedStepClarificationTask(currentStep: String = "s2345678") throws -> MordeTask {
+        let payload: [String: Any] = [
+            "id": "q1234567", "conversation_id": "c1234567", "status": "waiting_user", "initiator_id": "u1234567",
+            "objective": "Write a report", "step_count": 2, "completed_step_count": 1, "updated_at": "2026-11-04T00:00:00Z",
+            "event_sequence": 9, "current_revision": 2, "desired_revision": 2, "current_step": currentStep,
+            "waiting_reason": "clarification_required",
+            "attention": ["kind": "needs_user_action", "reason": "clarification_required", "action": "clarify", "event_sequence": 9],
+            "clarification_request": ["id": "r1234567", "version": 2, "question": "Which report?", "call_id": "ask_user",
+                                     "wait_scope": "step", "blocked_step_id": "s2345678", "task_revision": 2],
+            "steps": [
+                ["id": "s1234567", "sequence": 1, "kind": "model", "status": "succeeded", "title": "Plan", "summary": "Asked",
+                 "created_at": "2026-11-04T00:00:00Z", "task_revision": 2],
+                ["id": "s2345678", "sequence": 2, "kind": "clarification", "status": "waiting_user", "title": "Question",
+                 "summary": "Need user input", "created_at": "2026-11-04T00:00:01Z", "task_revision": 2],
+            ],
         ]
         return try JSONDecoder().decode(MordeTask.self, from: JSONSerialization.data(withJSONObject: payload))
     }
@@ -743,13 +769,13 @@ final class MIFTaskViewsTests: XCTestCase {
                           waitingReason: String? = nil, steps: [MordeTask.Step]? = nil) -> MordeTask {
         // nanoMuse: model_id has no memberwise default, so fixture tasks provide nil explicitly.
         MordeTask(owner_id: nil, initiator_id: nil, id: id, conversation_id: "c1234567", host_id: nil,
-                  execution_location: "server", model_id: nil, queue_priority: nil,
+                  execution_location: "server", model_id: nil, queue_priority: nil, attention: nil,
                   workspace_id: nil, input_revision: nil,
                   objective: objective, display_title: nil, status: status, conversation_target: nil, event_sequence: 1,
                   current_revision: nil, desired_revision: nil, current_revision_started: nil,
                   result: result, result_message_pending: nil,
                   result_message_published: nil,
-                  current_step: currentStep, waiting_reason: waitingReason, stop_request: nil,
+                  current_step: currentStep, waiting_reason: waitingReason, stop_request: nil, external_wait: nil,
                   step_count: stepCount, completed_step_count: completedStepCount,
                   budget: nil, usage: nil, billing: nil, pending_request: nil,
                   clarification_request: nil, batch_items: batchItems, dependencies: nil,

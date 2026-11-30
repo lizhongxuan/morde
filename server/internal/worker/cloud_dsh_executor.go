@@ -54,6 +54,7 @@ var ErrCloudDSHCompletionPending = errors.New("dsh completion requires output ve
 // Task before returning a tool result, so the DSH process must stop cleanly.
 var ErrCloudDSHWaitingForUser = errors.New("dsh task is waiting for user input")
 var errCloudDSHModelBudgetCapacityWaiting = errors.New("dsh task is waiting for model capacity")
+var errCloudDSHGateRecoveryPending = errors.New("dsh user gate resolution requires checkpoint recovery")
 
 func cloudDSHModelBudgetPlanDenialError(planErr, denialWriteErr error) error {
 	if errors.Is(planErr, app.ErrTaskModelBudgetCapacityWaiting) {
@@ -1066,6 +1067,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			completeCtx, cancelComplete := context.WithTimeout(ctx, 30*time.Second)
 			defer cancelComplete()
 			if err := e.options.Completion.Complete(completeCtx, value, completion); err != nil {
+				if errors.Is(err, app.ErrTaskUserGateParked) {
+					retErr = nil
+					return
+				}
 				if errors.Is(err, app.ErrTaskInputPending) || errors.Is(err, app.ErrTaskCompletionPending) {
 					// A finalization gate found accepted input or an unresolved
 					// requirement review. Keep the Task running so lease recovery can
@@ -1135,6 +1140,11 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		}
 	}
 	if errors.Is(err, ErrCloudDSHWaitingForUser) || errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) {
+		return nil
+	}
+	if errors.Is(err, errCloudDSHGateRecoveryPending) {
+		// Runtime closed after an unacknowledged gate resolution. Leave the Task
+		// nonterminal so lease recovery can restore the same checkpoint and retry.
 		return nil
 	}
 	return err
@@ -1260,6 +1270,18 @@ type cloudDSHFrame struct {
 	BudgetPlanID             string          `json:"budget_plan_id,omitempty"`
 	CurrentTaskTurnMessageID string          `json:"current_task_turn_message_id,omitempty"`
 	RequestKind              string          `json:"request_kind,omitempty"`
+	RequestID                string          `json:"request_id,omitempty"`
+	RequestVersion           int64           `json:"request_version,omitempty"`
+	RequestHash              string          `json:"request_hash,omitempty"`
+	OperationKey             string          `json:"operation_key,omitempty"`
+	OperationID              string          `json:"operation_id,omitempty"`
+	StepID                   string          `json:"step_id,omitempty"`
+	ToolName                 string          `json:"tool_name,omitempty"`
+	Decision                 string          `json:"decision,omitempty"`
+	ResultStatus             string          `json:"result_status,omitempty"`
+	Output                   string          `json:"output,omitempty"`
+	StateVersion             int64           `json:"state_version,omitempty"`
+	CheckpointDigest         string          `json:"checkpoint_digest,omitempty"`
 	RequestDigest            string          `json:"request_digest,omitempty"`
 	Name                     string          `json:"name,omitempty"`
 	Arguments                json.RawMessage `json:"arguments,omitempty"`
@@ -1345,22 +1367,23 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		return cloudDSHFrame{}, errors.New("invalid dsh frame fields")
 	}
 	fields := map[string][]string{
-		"ready":                 {"type", "version", "engine", "engine_version"},
-		"agent_status":          {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "status", "observation_sequence"},
-		"agent_activity":        {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "state", "activity_id"},
-		"agent_heartbeat":       {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "activity_id"},
-		"agent_request_timeout": {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "request_kind", "activity_id", "request_digest"},
-		"checkpoint":            {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq", "through_seq", "payload", "sha256"},
-		"checkpoint_read":       {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq"},
-		"model":                 {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "request", "sha256"},
-		"model_budget_prepare":  {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
-		"tool_call":             {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
-		"child_create":          {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
-		"child_settle":          {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},
-		"job_cancel_result":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "job_id", "status"},
-		"model_cancel":          {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
-		"settled":               {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "state", "through_seq"},
-		"failed":                {"type", "code", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
+		"ready":                    {"type", "version", "engine", "engine_version"},
+		"agent_status":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "status", "observation_sequence"},
+		"agent_activity":           {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "state", "activity_id"},
+		"agent_heartbeat":          {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "activity_id"},
+		"agent_request_timeout":    {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "task_revision", "observation_sequence", "phase", "request_kind", "activity_id", "request_digest"},
+		"checkpoint":               {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq", "through_seq", "payload", "sha256"},
+		"checkpoint_read":          {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq"},
+		"model":                    {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "request", "sha256"},
+		"model_budget_prepare":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
+		"tool_call":                {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
+		"child_create":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
+		"child_settle":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},
+		"job_cancel_result":        {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "job_id", "status"},
+		"model_cancel":             {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
+		"settled":                  {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "state", "through_seq"},
+		"tool_gate_resolution_ack": {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "request_id", "state_version", "through_seq", "checkpoint_digest"},
+		"failed":                   {"type", "code", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
 	}
 	required, ok := fields[frame.Type]
 	if !ok {
@@ -1405,6 +1428,15 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		if _, exists := keys["current_task_turn_message_id"]; exists &&
 			(!validCloudDSHJSONStringField(keys, "current_task_turn_message_id") || !domain.ValidMessageID(frame.CurrentTaskTurnMessageID)) {
 			return cloudDSHFrame{}, errors.New("invalid dsh current Task turn message identity")
+		}
+	}
+	if frame.Type == "tool_gate_resolution_ack" {
+		if !domain.ValidPendingRequestID(frame.RequestID) || frame.StateVersion < 1 || frame.Through == nil || *frame.Through < 0 ||
+			len(frame.CheckpointDigest) != sha256.Size*2 || frame.CheckpointDigest != strings.ToLower(frame.CheckpointDigest) {
+			return cloudDSHFrame{}, errors.New("invalid dsh gate resolution acknowledgment")
+		}
+		if _, err := hex.DecodeString(frame.CheckpointDigest); err != nil {
+			return cloudDSHFrame{}, errors.New("invalid dsh gate resolution checkpoint digest")
 		}
 	}
 	if frame.Type == "model" {

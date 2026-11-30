@@ -13827,6 +13827,9 @@ components:
         id: { $ref: '#/components/schemas/ClarificationId' }
         version: { type: integer, minimum: 1 }
         status: { type: string, enum: [pending, approved, rejected, cancelled, expired] }
+        wait_scope: { type: string, enum: [whole, step], description: Step-scoped approvals are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests. }
+        blocked_step_id: { $ref: '#/components/schemas/StepId', description: Exact Task step blocked on this approval. Present for step-scoped requests. }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision this exact gate belongs to. Present for step-scoped requests. }
         kind: { const: approval }
         title: { type: string }
         object: { type: string }
@@ -13888,6 +13891,9 @@ components:
           minLength: 1
           maxLength: 256
           description: Opaque clarification identity used by clients to select any structured answer fields. Clients must not infer clarification type from question text.
+        wait_scope: { type: string, enum: [whole, step], description: Step-scoped clarifications are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests. }
+        blocked_step_id: { $ref: '#/components/schemas/StepId', description: Exact Task step blocked on this clarification. Present for step-scoped requests. }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision this exact gate belongs to. Present for step-scoped requests. }
         question_group:
           oneOf:
             - { $ref: '#/components/schemas/TaskClarificationQuestionGroup' }

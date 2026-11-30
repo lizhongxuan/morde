@@ -418,6 +418,13 @@ type TaskStepRetryIntentConsumer interface {
 	ConsumeTaskStepRetryIntent(context.Context, task.StepRetryIntent, AgentInstanceFence) error
 }
 
+// TaskPendingGateParkingStore optionally parks a still-running Task when the
+// runtime has no independent work left beside one exact pending step gate.
+// Implementations must recheck the complete Task and lease fence atomically.
+type TaskPendingGateParkingStore interface {
+	ParkTaskForPendingGate(context.Context, task.Task, string, int64) error
+}
+
 type TaskToolCallProgress struct {
 	AgentSessionID        string
 	AgentInstanceID       string
@@ -517,21 +524,24 @@ type TaskSubmissionResult struct {
 }
 
 type TaskProgress struct {
-	TaskID                      string
-	LeaseOwner                  string
-	LeaseVersion                int64
-	Status                      task.Status
-	CurrentStep                 string
-	Result                      string
-	WaitingReason               string
-	Usage                       task.Usage
-	ObservationFingerprint      string
-	ObservationISODate          string
-	Steps                       []task.Step
-	ToolCall                    *TaskToolCallProgress
-	AgentCompletionFence        *TaskAgentCompletionFence
-	Artifacts                   []task.Artifact
-	Event                       task.Event
+	TaskID                 string
+	LeaseOwner             string
+	LeaseVersion           int64
+	Status                 task.Status
+	CurrentStep            string
+	Result                 string
+	WaitingReason          string
+	Usage                  task.Usage
+	ObservationFingerprint string
+	ObservationISODate     string
+	Steps                  []task.Step
+	ToolCall               *TaskToolCallProgress
+	AgentCompletionFence   *TaskAgentCompletionFence
+	Artifacts              []task.Artifact
+	Event                  task.Event
+	// PendingRequest and ClarificationRequest default to whole-task waits for
+	// legacy callers. A request with WaitScope=step is persisted beside its
+	// blocked Task Step while the Task keeps its active lease.
 	PendingRequest              *task.PendingRequest
 	TaskMediaApproval           *TaskMediaApprovalCommit
 	ClarificationRequest        *task.ClarificationRequest

@@ -10548,6 +10548,18 @@ export interface components {
             version: number;
             /** @enum {string} */
             status: "pending" | "approved" | "rejected" | "cancelled" | "expired";
+            /**
+             * @description Step-scoped approvals are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests.
+             * @enum {string}
+             */
+            wait_scope?: "whole" | "step";
+            /** @description Exact Task step blocked on this approval. Present for step-scoped requests. */
+            blocked_step_id?: components["schemas"]["StepId"];
+            /**
+             * Format: int64
+             * @description Task revision this exact gate belongs to. Present for step-scoped requests.
+             */
+            task_revision?: number;
             /** @constant */
             kind: "approval";
             title: string;
@@ -10617,6 +10629,18 @@ export interface components {
             question: string;
             /** @description Opaque clarification identity used by clients to select any structured answer fields. Clients must not infer clarification type from question text. */
             call_id: string;
+            /**
+             * @description Step-scoped clarifications are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests.
+             * @enum {string}
+             */
+            wait_scope?: "whole" | "step";
+            /** @description Exact Task step blocked on this clarification. Present for step-scoped requests. */
+            blocked_step_id?: components["schemas"]["StepId"];
+            /**
+             * Format: int64
+             * @description Task revision this exact gate belongs to. Present for step-scoped requests.
+             */
+            task_revision?: number;
             /** @description Present only for structured clarifications. Its id and version equal the enclosing clarification id and version. Clients must use the v2 response route for the whole group. */
             question_group?: components["schemas"]["TaskClarificationQuestionGroup"] | null;
         };
