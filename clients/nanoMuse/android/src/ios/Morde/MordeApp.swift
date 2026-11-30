@@ -5880,7 +5880,7 @@ enum MordeTaskExternalWaitPresentation {
     static func statusLabel(for display: Display) -> String {
         switch display.state {
         case .active: localized("Waiting for external conditions", "等待外部条件")
-        case .ready: localized("Wake event received; checking conditions", "已收到唤醒事件，正在检查条件")
+        case .ready: localized("Waiting for the server to recheck", "等待服务端复查")
         case .expired: localized("External wait expired", "外部等待已超时")
         }
     }
@@ -5898,7 +5898,7 @@ enum MordeTaskExternalWaitPresentation {
     static func title(for display: Display) -> String {
         switch display.state {
         case .active: localized("Waiting for an external condition", "等待外部条件")
-        case .ready: localized("A wake event arrived; conditions are being checked", "已收到唤醒事件，正在检查条件")
+        case .ready: localized("Recheck scheduled; the conditions are not yet verified", "服务端已安排复查，条件是否满足仍待核实")
         case .expired:
             display.expiryAction == .resume
                 ? localized("The wait expired; the task will resume", "等待期限已到，任务将继续")

@@ -143,9 +143,12 @@
 
 - Task 详情现在投影当前修订的外部等待 outcome：active、ready 或 expired 状态、当前已确认计划中的要求文本、允许公开的唤醒事件、复查/到期时间及到期动作。投影要求当前/期望修订一致、等待归属当前 Task、当前授权快照仍有效且计划要求已经用户确认；受限详情省略该字段。CallID、OperationKey、要求内部 ID 和资源 ID 不进入响应。
 - PC Assistant 显示等待要求、唤醒条件、复查时间与到期动作；隐藏旧修订详情。`npm test -- src/routes/Assistant.test.tsx --reporter=dot` 通过，371/371；`npm run typecheck` 通过。测试日志有既有 MSW unhandled-request 警告。
-- iOS 对话/项目 Task 状态卡已接入同一 `external_wait` 字段和修订检查；客户端现在要求 current/desired revision 都存在且一致，并校验状态与等待原因。Requirements 数量/文本长度与 OpenAPI 的 64/2048 上限一致。原生 Debug build 通过。模拟器 UI 验收未通过：iPhone 18 Pro 上两条用例失败，专用 `Morde C20 T3 Local UI` simulator 上复跑中文单测 1 条失败；均在 `launchLocalChat` 登录 fixture 阶段报 `NSURLErrorDomain -3003`、未进入已认证路由，因此没有执行新等待卡片断言。该失败定位为 UI 测试 fixture/登录前置，不能记作卡片通过，也不能据此判定卡片断言本身失败。
-- 验证：`go test ./... -count=1` 通过；独立 PostgreSQL 16 容器下 `TestPostgresTaskWaitOutcomeResolvesCurrentPlanAndOmitsInternalIDs` 通过；API/App 等待投影定向测试通过。`make pc` 成功启动 `morde-pc`，已在实际客户端打开现有对话并查看任务状态；当前连接的会话没有返回 `external_wait` 数据，因此无法在 PC 内观察新等待卡片及其重连刷新。本次没有部署服务端，也未运行真实供应商模型等待或墙钟跨夜恢复。
+- iOS 对话/项目 Task 状态卡已接入同一 `external_wait` 字段和修订检查；客户端现在要求 current/desired revision 都存在且一致，并校验状态与等待原因。Requirements 数量/文本长度与 OpenAPI 的 64/2048 上限一致。最新合并后的原生 Debug simulator build 通过。模拟器 UI 验收未通过：iPhone 18 Pro 上两条用例失败，专用 `Morde C20 T3 Local UI` simulator 上复跑中文单测 1 条失败；均在 `launchLocalChat` 登录 fixture 阶段报 `NSURLErrorDomain -3003`、未进入已认证路由，因此没有执行新等待卡片断言。该失败定位为 UI 测试 fixture/登录前置，不能记作卡片通过，也不能据此判定卡片断言本身失败。
+- 验证：合并后的 `go test ./... -count=1` 通过；隔离 PostgreSQL 16 下等待及连接器限流/重试组 `go test ./internal/store/postgres -run 'TestPostgresTaskWait|TestPostgresMCPConnector.*|TestPostgresConnector.*' -count=1` 通过；API/App 等待投影定向测试通过。`Assistant.test.tsx` 定向测试 371/371、类型检查与 portal build 通过；合并提交记录的 PC 对话/任务刷新回归为 375/375，4 个等待专项也通过。`make pc` 成功启动 `morde-pc`，已在实际客户端打开现有对话并查看任务状态；当前连接的会话没有返回 `external_wait` 数据，因此无法在 PC 内观察新等待卡片及其重连刷新。本次没有部署服务端，也未运行真实供应商模型等待或墙钟跨夜恢复。
 - 因 iOS 卡片 UI 断言、真实 Task 从 PC 发起后的等待卡片/重连端到端、模型产生等待和跨夜恢复未验收，S03 保持进行中。
+
+- 定时复查同样会使等待进入 `ready`，它不证明外部条件已满足。PC/iOS 对该状态提示等待服务端复查；PC 还覆盖等待更新到运行后移除等待卡片，以及该状态不要求审批/重试。与上游同步后的 PC 对话/任务刷新回归为 375/375，4 个等待专项通过，PC Web bundle 构建通过。首次实现的本地 PC 定向用例另为 371/371，`npm run typecheck` 通过。
+- 授权读取复查还发现：若没有当前确认计划，等待 outcome 必须省略，但 Task 状态本身仍应可读；当前查询按授权版本过滤等待记录，避免因旧等待数据让整条 Task 详情读取失败。该路径和当前状态/复查语义的隔离 PostgreSQL、App 投影及 API 定向回归通过。
 
 ## S06c · 合并范围读取并持久化源码位置
 
@@ -176,3 +179,10 @@
 - 未在真实 PC/iOS、真实供应商模型或实际获准的替代目标上跑过；不等同完整 S02 签收，也没有扩大模型任何工具权限。
 
 - 运行时全量 `npm test`：340/340 通过，零跳过，包含已有恢复、取消、预算、工具权限与子任务路径；通过的是本地 DSH 测试，不是发布验收。
+
+## S04a · 尊重已核实的连接器复查时间
+
+- 已落库的限流结果以该次失败的保存时间和经过验证的 Retry-After 计算最早派发时间。数据库仍在原 Task 租约锁内，并复验既有批准、授权和 Workspace 后才检查：同一任务修订及同一连接器授权在期限内换新调用键也不能派发；没有取消标记或伪造成功。其他已经受权的连接器不受该条记录影响，过期后仍走原授权与派发检查。
+- 独立 PostgreSQL 复现 300 秒红例：旧版允许第二次操作越过派发边界；新版返回剩余等待和最早时间，操作仍为 prepared。单测夹具推进账本时钟后可正常派发，独立且受权的连接器可以继续。操作/限流隔离 PostgreSQL 7 个顶层用例及邻近重试/停止 3 个顶层用例通过（1 项重叠），无跳过。未启用自动重试，不改变不确定结果的对账和人工审批。
+- 本增量只保护下一次派发；首个限流结果回到同一 DSH 会话选择替代，以及与真实客户端、未知写回和隔夜回放的联合验收仍未完成。S04 保持进行中。
+- 合并后的复验：服务端 `go test ./... -count=1` 通过；隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run 'TestPostgresTaskWait|TestPostgresMCPConnector.*|TestPostgresConnector.*' -count=1` 通过。

@@ -411,8 +411,8 @@ function taskExternalWaitPresentation(task: AssistantTaskStatusInput): TaskExter
 
   if (task.status === 'queued' && task.waiting_reason === 'external_conditions' && (wait.state === 'active' || wait.state === 'ready')) {
     return {
-      label: wait.state === 'ready' ? '外部条件已触发，正在恢复' : '等待外部条件',
-      detail: wait.state === 'ready' ? '已收到匹配信号，任务正在等待服务端恢复处理。' : '满足下列条件后，系统会自动恢复任务。',
+      label: wait.state === 'ready' ? '等待服务端复查' : '等待外部条件',
+      detail: wait.state === 'ready' ? '服务端已安排复查，外部条件是否满足仍待核实。' : '收到相关变化或到达复查时间后，服务端会核实下列条件。',
       requirements: wait.requirements,
       wakeEvents: wait.wake_event_types.map((eventType) => taskExternalWaitEventLabels[eventType]),
       recheckAt: wait.recheck_at,

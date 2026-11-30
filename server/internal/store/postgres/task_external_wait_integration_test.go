@@ -330,7 +330,8 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRe
 			t.Fatalf("expire external wait: handled=%t err=%v", handled, err)
 		}
 		details, err := f.store.GetTask(f.ctx, wait.TaskID, wait.OwnerID)
-		if err != nil || details.Task.Status != task.StatusPaused || details.Task.WaitingReason != task.WaitingReasonExternalConditionsExpired {
+		if err != nil || details.Task.Status != task.StatusPaused || details.Task.WaitingReason != task.WaitingReasonExternalConditionsExpired ||
+			details.ExternalWait != nil {
 			t.Fatalf("expired wait Task status=%s reason=%s err=%v", details.Task.Status, details.Task.WaitingReason, err)
 		}
 		if _, found, err := f.store.ClaimNextTask(f.ctx, "expired-wait-worker", 25*time.Second); err != nil || found {
@@ -412,5 +413,14 @@ root_checkpoint_through_seq=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$
 		projected.ExternalWait.WakeEventTypes[0] != "workspace_changed" || projected.ExternalWait.RecheckAt == nil ||
 		projected.ExternalWait.WaitSequence != wait.WaitSequence {
 		t.Fatalf("Task external wait outcome = %+v err=%v", projected.ExternalWait, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_external_waits SET authorization_version=authorization_version+1
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+		t.Fatalf("set a nonmatching wait authorization version: %v", err)
+	}
+	projected, err = fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil || projected.Task.Status != task.StatusQueued || projected.ExternalWait != nil {
+		t.Fatalf("a mismatched wait authorization version must not expose details or hide Task status: status=%s wait=%+v err=%v",
+			projected.Task.Status, projected.ExternalWait, err)
 	}
 }
