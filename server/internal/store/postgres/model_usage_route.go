@@ -1159,6 +1159,7 @@ func validStoredRouteDecision(value app.ConversationRouteDecision, context app.C
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 &&
 			value.Question == "" && value.Reply == "" && len(value.DependencyTaskIDs) == 0 && len(value.AggregateMessageIDs) == 0 &&
 			app.ConversationRouteDirectToolContextEligible(context) &&
+			!app.ConversationRouteDirectToolRequiresTask(value.ToolName, json.RawMessage(value.ToolArguments)) &&
 			app.ValidConversationRouteDirectToolCall(value.ToolName, json.RawMessage(value.ToolArguments))
 	case app.ConversationRouteClarify:
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 && value.Reply == "" && len(value.DependencyTaskIDs) == 0 &&

@@ -383,6 +383,14 @@ type ConversationCoordinatorCheckpointPage struct {
 	ContextDigest     []byte             `json:"context_digest"`
 }
 
+type ConversationDeliveryReceipt struct {
+	TaskID       string             `json:"task_id"`
+	Surface      string             `json:"surface"`
+	TaskRevision int64              `json:"task_revision"`
+	MessageID    string             `json:"message_id"`
+	AppliedAt    pgtype.Timestamptz `json:"applied_at"`
+}
+
 type ConversationMessage struct {
 	ID                        string             `json:"id"`
 	ConversationID            string             `json:"conversation_id"`
@@ -920,6 +928,21 @@ type IdempotencyKey struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+type IosPushDevice struct {
+	InstallationID       string             `json:"installation_id"`
+	OwnerID              string             `json:"owner_id"`
+	Environment          string             `json:"environment"`
+	TokenSha256          []byte             `json:"token_sha256"`
+	TokenCiphertext      []byte             `json:"token_ciphertext"`
+	AcknowledgedSequence int64              `json:"acknowledged_sequence"`
+	AttemptSequence      int64              `json:"attempt_sequence"`
+	Attempts             int32              `json:"attempts"`
+	NextAttemptAt        pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseUntil           pgtype.Timestamptz `json:"lease_until"`
+	LeaseVersion         int64              `json:"lease_version"`
+	RegisteredAt         pgtype.Timestamptz `json:"registered_at"`
+}
+
 type McpConnector struct {
 	ID                string             `json:"id"`
 	OwnerID           string             `json:"owner_id"`
@@ -942,6 +965,11 @@ type McpConnectorOauthFlow struct {
 	PayloadCipher     []byte             `json:"payload_cipher"`
 	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+type McpGithubRepositoryScope struct {
+	ConnectorID string `json:"connector_id"`
+	Repository  string `json:"repository"`
 }
 
 type McpRuntimeOperation struct {
@@ -1845,6 +1873,13 @@ type Schedule struct {
 	ExecutionPolicy          string             `json:"execution_policy"`
 	FileDeliveryIntent       string             `json:"file_delivery_intent"`
 	PersonalRuleBinding      []byte             `json:"personal_rule_binding"`
+	OriginConversationID     string             `json:"origin_conversation_id"`
+}
+
+type ScheduleOriginDeliveryReceipt struct {
+	RunID           string             `json:"run_id"`
+	OriginMessageID pgtype.Text        `json:"origin_message_id"`
+	RecordedAt      pgtype.Timestamptz `json:"recorded_at"`
 }
 
 type ScheduleRun struct {
@@ -1870,6 +1905,8 @@ type ScheduleRun struct {
 	PersonalRuleValidationStatus string             `json:"personal_rule_validation_status"`
 	PersonalRuleValidatedAt      pgtype.Timestamptz `json:"personal_rule_validated_at"`
 	PersonalRuleRevokedAt        pgtype.Timestamptz `json:"personal_rule_revoked_at"`
+	ObservationIsoDate           string             `json:"observation_iso_date"`
+	ObservationPreviousIsoDate   string             `json:"observation_previous_iso_date"`
 }
 
 type ServiceIdentity struct {
@@ -2109,6 +2146,9 @@ type TaskAgentSession struct {
 	ActivityHeartbeatAt         pgtype.Timestamptz `json:"activity_heartbeat_at"`
 	RootCheckpointThroughSeq    int64              `json:"root_checkpoint_through_seq"`
 	RootCheckpointBaselineKnown bool               `json:"root_checkpoint_baseline_known"`
+	DisplayName                 string             `json:"display_name"`
+	ResultBytes                 pgtype.Int8        `json:"result_bytes"`
+	ResultSha256                []byte             `json:"result_sha256"`
 }
 
 type TaskAgentStallNotice struct {
@@ -2226,6 +2266,55 @@ type TaskEvent struct {
 	ResultContentSha256 []byte             `json:"result_content_sha256"`
 }
 
+type TaskExperienceShadow struct {
+	TaskID         string             `json:"task_id"`
+	MessageID      string             `json:"message_id"`
+	ClaimID        string             `json:"claim_id"`
+	TaskRevision   int64              `json:"task_revision"`
+	ResultSequence int64              `json:"result_sequence"`
+	ResultSha256   string             `json:"result_sha256"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	Version        int64              `json:"version"`
+	State          string             `json:"state"`
+}
+
+type TaskExternalWait struct {
+	TaskID                    string             `json:"task_id"`
+	OwnerID                   string             `json:"owner_id"`
+	TaskRevision              int64              `json:"task_revision"`
+	WaitSeq                   int64              `json:"wait_seq"`
+	OperationKey              string             `json:"operation_key"`
+	RequestDigest             []byte             `json:"request_digest"`
+	LeaseOwner                string             `json:"lease_owner"`
+	LeaseVersion              int64              `json:"lease_version"`
+	AuthorizationVersion      int64              `json:"authorization_version"`
+	AgentInstanceID           string             `json:"agent_instance_id"`
+	AgentGeneration           int64              `json:"agent_generation"`
+	AgentSessionID            string             `json:"agent_session_id"`
+	CheckpointThroughSequence int64              `json:"checkpoint_through_sequence"`
+	CheckpointDigest          []byte             `json:"checkpoint_digest"`
+	BlockedRequirementIds     []string           `json:"blocked_requirement_ids"`
+	ResourceIds               []string           `json:"resource_ids"`
+	WakeEventTypes            []string           `json:"wake_event_types"`
+	RecheckAt                 pgtype.Timestamptz `json:"recheck_at"`
+	ExpiresAt                 pgtype.Timestamptz `json:"expires_at"`
+	ExpiryAction              string             `json:"expiry_action"`
+	State                     string             `json:"state"`
+	ReadyAt                   pgtype.Timestamptz `json:"ready_at"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
+	CallID                    pgtype.Text        `json:"call_id"`
+}
+
+type TaskExternalWaitEvent struct {
+	TaskID       string             `json:"task_id"`
+	TaskRevision int64              `json:"task_revision"`
+	WaitSeq      int64              `json:"wait_seq"`
+	EventID      string             `json:"event_id"`
+	EventType    string             `json:"event_type"`
+	ReceivedAt   pgtype.Timestamptz `json:"received_at"`
+}
+
 type TaskFileFetch struct {
 	FetchID                  string             `json:"fetch_id"`
 	TaskID                   string             `json:"task_id"`
@@ -2267,6 +2356,16 @@ type TaskFileFetchChunk struct {
 	Content       []byte             `json:"content"`
 	ContentSha256 []byte             `json:"content_sha256"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskFollowupLink struct {
+	SourceMessageID string             `json:"source_message_id"`
+	OwnerID         string             `json:"owner_id"`
+	InitiatorID     string             `json:"initiator_id"`
+	ConversationID  string             `json:"conversation_id"`
+	PreviousTaskID  string             `json:"previous_task_id"`
+	FollowupTaskID  string             `json:"followup_task_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
 
 type TaskHubOperation struct {
@@ -2593,6 +2692,7 @@ type TaskRevisionIntent struct {
 	InterruptedLeaseVersion    int64              `json:"interrupted_lease_version"`
 	InterruptedAgentInstanceID string             `json:"interrupted_agent_instance_id"`
 	InterruptedAgentGeneration int64              `json:"interrupted_agent_generation"`
+	SourceContentSha256        []byte             `json:"source_content_sha256"`
 }
 
 type TaskRevisionStart struct {
@@ -2660,25 +2760,26 @@ type TaskSandboxLifecycle struct {
 }
 
 type TaskStep struct {
-	ID             string             `json:"id"`
-	TaskID         string             `json:"task_id"`
-	Sequence       int64              `json:"sequence"`
-	Kind           string             `json:"kind"`
-	Status         string             `json:"status"`
-	Title          string             `json:"title"`
-	Summary        string             `json:"summary"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	AgentSessionID pgtype.Text        `json:"agent_session_id"`
-	TaskRevision   pgtype.Int8        `json:"task_revision"`
-	ToolCallKey    pgtype.Text        `json:"tool_call_key"`
-	ToolName       pgtype.Text        `json:"tool_name"`
-	RequestDigest  []byte             `json:"request_digest"`
-	Phase          pgtype.Text        `json:"phase"`
-	DetailState    string             `json:"detail_state"`
-	AttemptNo      int64              `json:"attempt_no"`
-	RetryOfStepID  pgtype.Text        `json:"retry_of_step_id"`
-	FailureReason  pgtype.Text        `json:"failure_reason"`
-	Retryable      bool               `json:"retryable"`
+	ID               string             `json:"id"`
+	TaskID           string             `json:"task_id"`
+	Sequence         int64              `json:"sequence"`
+	Kind             string             `json:"kind"`
+	Status           string             `json:"status"`
+	Title            string             `json:"title"`
+	Summary          string             `json:"summary"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	AgentSessionID   pgtype.Text        `json:"agent_session_id"`
+	TaskRevision     pgtype.Int8        `json:"task_revision"`
+	ToolCallKey      pgtype.Text        `json:"tool_call_key"`
+	ToolName         pgtype.Text        `json:"tool_name"`
+	RequestDigest    []byte             `json:"request_digest"`
+	Phase            pgtype.Text        `json:"phase"`
+	DetailState      string             `json:"detail_state"`
+	AttemptNo        int64              `json:"attempt_no"`
+	RetryOfStepID    pgtype.Text        `json:"retry_of_step_id"`
+	FailureReason    pgtype.Text        `json:"failure_reason"`
+	Retryable        bool               `json:"retryable"`
+	SummaryTruncated bool               `json:"summary_truncated"`
 }
 
 type TaskStepDetail struct {

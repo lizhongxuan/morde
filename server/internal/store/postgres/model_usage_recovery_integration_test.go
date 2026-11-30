@@ -111,12 +111,15 @@ func TestPostgresStaleProjectTaskRecoveryUsesInitiator(t *testing.T) {
 		wantQuotaError bool
 	}{name: "stale project Task", accountTokens: 100, reservedInput: 100, reservedOutput: 100, reservedMicros: 200})
 	ctx := context.Background()
+	staleAgeSeconds := staleTaskModelCallAge.Seconds() + 1
 	if _, err := store.pool.Exec(ctx, `UPDATE model_call_ledger SET state='dispatched',settled_at=NULL,
-	created_at=clock_timestamp()-interval '13 minutes' WHERE owner_id=$1 AND source='task' AND call_id=$2`, actor.UserID, callID); err != nil {
+created_at=clock_timestamp()-$3::double precision*interval '1 second' WHERE owner_id=$1 AND source='task' AND call_id=$2`,
+		actor.UserID, callID, staleAgeSeconds); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.pool.Exec(ctx, `UPDATE project_budget_ledger SET status='reserved',settled_at=NULL,
-created_at=clock_timestamp()-interval '3 minutes' WHERE source='task' AND call_id=$1`, callID); err != nil {
+created_at=clock_timestamp()-$2::double precision*interval '1 second' WHERE source='task' AND call_id=$1`,
+		callID, staleAgeSeconds); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET usage_model_tokens=99 WHERE id=$1`, taskID); err != nil {

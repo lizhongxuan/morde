@@ -651,7 +651,7 @@ func (q *Queries) ListTaskEvents(ctx context.Context, arg ListTaskEventsParams) 
 }
 
 const listTaskSteps = `-- name: ListTaskSteps :many
-SELECT id, task_id, sequence, kind, status, title, summary, created_at, agent_session_id, task_revision, tool_call_key, tool_name, request_digest, phase, detail_state, attempt_no, retry_of_step_id, failure_reason, retryable FROM task_steps WHERE task_id = $1 ORDER BY sequence
+SELECT id, task_id, sequence, kind, status, title, summary, created_at, agent_session_id, task_revision, tool_call_key, tool_name, request_digest, phase, detail_state, attempt_no, retry_of_step_id, failure_reason, retryable, summary_truncated FROM task_steps WHERE task_id = $1 ORDER BY sequence
 `
 
 func (q *Queries) ListTaskSteps(ctx context.Context, taskID string) ([]TaskStep, error) {
@@ -683,6 +683,7 @@ func (q *Queries) ListTaskSteps(ctx context.Context, taskID string) ([]TaskStep,
 			&i.RetryOfStepID,
 			&i.FailureReason,
 			&i.Retryable,
+			&i.SummaryTruncated,
 		); err != nil {
 			return nil, err
 		}

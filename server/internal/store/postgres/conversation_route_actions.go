@@ -972,7 +972,8 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if decision.Action == app.ConversationRouteTool {
 			if decision.Acknowledge || decision.TaskID != "" || decision.TargetMessageID != "" || decision.ExplicitNew ||
 				decision.ExpectedRevision != 0 || decision.Question != "" || len(decision.DependencyTaskIDs) != 0 ||
-				len(decision.AggregateMessageIDs) != 0 || !app.ValidConversationRouteDirectToolCall(decision.ToolName, []byte(decision.ToolArguments)) {
+				len(decision.AggregateMessageIDs) != 0 || !app.ValidConversationRouteDirectToolCall(decision.ToolName, []byte(decision.ToolArguments)) ||
+				app.ConversationRouteDirectToolRequiresTask(decision.ToolName, []byte(decision.ToolArguments)) {
 				return domain.InvalidArgument("route_decision", "direct route tool call is invalid")
 			}
 		} else if decision.ToolName != "" || decision.ToolArguments != "" {

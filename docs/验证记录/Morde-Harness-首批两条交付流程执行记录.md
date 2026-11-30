@@ -235,3 +235,11 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 前一计划存在但没有结构化 manifest 时，不把它当成“没有旧要求”：只有当前修订计划和清单摘要与现行 Task 授权版本、计划事件完全匹配的用户完整性确认，才能解除写入和结稿栅栏。修订应用还清空 Task 当前结果投影；历史 `task.result` 事件保留。
 - 定向回归：App `TestPendingTaskPlanRequirementRebaseBlocksSideEffectsAndAllowsReads`、`TestPendingTaskPlanRequirementRebaseRequiresAttestationForLegacyPlan` 通过；隔离 PostgreSQL `TestPostgresTaskCompletionRequiresAttestationAfterLegacyPlan`、`TestPostgresCloudDSHTaskPlanPersistsAndReplaysRequirementRebase` 与 `TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent` 通过。`go test ./internal/worker -run '^$' -count=1` 编译通过，`git diff --check` 通过。
 - 仍未完成逐项 `redo/remove` 的执行/撤回确认、旧派生产物历史投影、连续修订/重放与 PC/iOS 原会话端到端。合并 S06 后 `cd server && go test ./... -count=1` 全量通过；首轮曾发现旧单文件 `./path` 审批被过早规范化，已修复并由定向及重跑全量回归通过。没有调用真实模型、登录 Portal 或部署服务。
+
+## S06f · 路由门禁与全量集成复核
+
+- 新的路由决策不再允许 `morde_web_search` / `morde_web_read` 以隐藏内部工具 Task 直接执行；必须提升为 DSH `web_research` Task。已保存的历史内部工具记录仍按固定只读工具结构读取。PostgreSQL 旧消息活动投影用例改为明确种入历史记录，另由新路由回归确认原始直调被拒绝且不创建隐藏 Task。
+- 修正四组测试夹具：旧计划移除其新格式验收引用以真实模拟历史计划；迁移 249 测试在降级到 248 前创建 Task 锚点，避免现代 `SubmitTask` 写入后续迁移才有的 `message_kind`；项目 Workspace 成员授权在收件快照捕获前存在，并在测试中撤销/重授；陈旧模型账本的两个额度账本同时越过同一回收阈值。模型回归 fixture 对齐对应 Gateway endpoint。`make generate` 同步了 sqlc 生成模型和 Task step scanner。
+- 定向 PostgreSQL 回归 21 项通过，覆盖路由直调门禁、历史活动投影、迁移修复、旧计划结稿门、Workspace 权限钉住、模型账本与 DSH 修订/流式路径。`go test -json ./internal/worker -count=1` 全量通过（475.654s）；真实 DeepSeek 测试因 `MORDE_TEST_DEEPSEEK_KEY` 未设置而跳过。
+- 最终 `CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> make it` 通过；`internal/app` 35.356s、`internal/store/postgres` 1194.178s，Worker 全量结果命中刚通过的缓存。`make it` 未运行 OpenSandbox（未配置 `CH_OSB_URL` / `CH_OSB_API_KEY`）；需要 Linux `openat2` 的 Worker 集成在 macOS 被跳过。`golangci-lint --new-from-rev=HEAD` 为 0 issues；`make generate`、`git diff --check` 通过。
+- S06 仍进行中：live-directory 批量 patch 继续安全拒绝；尚未完成基线并发冲突与原键崩溃恢复、从原会话打开固定差异/已验证产物的实际 morde-pc 功能验收。先前 `make pc` 只验证了本机客户端能启动并显示对话入口，没有发送消息或运行 Task，不能抵扣这些验收。

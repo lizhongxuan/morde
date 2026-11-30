@@ -24,26 +24,44 @@ func toolActivityMessage(t *testing.T, page app.MessagePage, id string) conversa
 	return conversation.Message{}
 }
 
-func TestPostgresConversationToolActivityStaysWithOriginalMessage(t *testing.T) {
-	f := newRouteActionsTestFixture(t)
+func seedLegacyConversationRouteToolTask(t *testing.T, f routeActionsTestFixture, claim app.ConversationRouteClaim,
+	toolName, arguments string) (string, string) {
+	t.Helper()
 	ctx := context.Background()
-	claim := f.receive(t, "tool-activity-original-001", "请搜索公开网站的资料", app.ConversationRoutingInput{})
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Context.ModelID = "p1234567"
-	decision := app.ConversationRouteDecision{Action: app.ConversationRouteTool, ToolName: "morde_web_search",
-		ToolArguments: `{"query":"synthetic query"}`,
-		ModelOutput:   `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"synthetic query"}}`}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	decision := app.ParseConversationRouteDecisionForContext(
+		`{"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}`, snapshot.Context)
+	if decision.InvalidOutput || decision.Action != app.ConversationRouteNew ||
+		decision.AgentToolProfile != task.AgentToolProfileWebResearch {
+		t.Fatalf("prepare legacy route tool Task fixture: %+v", decision)
+	}
 	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, decision); err != nil {
+		t.Fatalf("create Task fixture for historical route tool call: %v", err)
+	}
+	var taskID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT task_id FROM conversation_messages WHERE id=$1`, claim.Message.ID).Scan(&taskID); err != nil {
 		t.Fatal(err)
 	}
-	var internalTaskID, internalCallID string
-	if err := f.store.pool.QueryRow(ctx, `SELECT task_id,call_id FROM conversation_route_internal_tool_calls WHERE message_id=$1`, claim.Message.ID).
-		Scan(&internalTaskID, &internalCallID); err != nil {
-		t.Fatal(err)
+	replyMessageID := mustID(t, domain.NewMessageID)
+	callID := "morde_route_tool_" + claim.Message.ID
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO conversation_route_internal_tool_calls
+(task_id,owner_id,message_id,call_id,tool_name,arguments,reply_message_id)
+VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`, taskID, claim.Message.OwnerID, claim.Message.ID, callID,
+		toolName, arguments, replyMessageID); err != nil {
+		t.Fatalf("seed historical route tool call: %v", err)
 	}
+	return taskID, callID
+}
+
+func TestPostgresConversationToolActivityStaysWithOriginalMessage(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	claim := f.receive(t, "tool-activity-original-001", "请搜索公开网站的资料", app.ConversationRoutingInput{})
+	internalTaskID, internalCallID := seedLegacyConversationRouteToolTask(t, f, claim, "morde_web_search", `{"query":"synthetic query"}`)
 	ordinary := f.receive(t, "tool-activity-ordinary-001", "ordinary message", app.ConversationRoutingInput{})
 	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_messages SET task_id=$2 WHERE id=$1`, claim.Message.ID, internalTaskID); err != nil {
 		t.Fatal(err)
@@ -202,22 +220,9 @@ VALUES ('p1234567',NULL,'synthetic','http://127.0.0.1','test',decode(repeat('01'
 	if err != nil || !found || claim.Message.ID != message.ID {
 		t.Fatalf("claim project route: found=%t err=%v", found, err)
 	}
-	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot.Context.ModelID = "p1234567"
-	decision := app.ConversationRouteDecision{Action: app.ConversationRouteTool, ToolName: "morde_web_read",
-		ToolArguments: `{"url":"https://example.org/"}`,
-		ModelOutput:   `{"action":"tool","tool_name":"morde_web_read","tool_arguments":{"url":"https://example.org/"}}`}
-	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, decision); err != nil {
-		t.Fatal(err)
-	}
-	var internalTaskID string
-	if err := f.store.pool.QueryRow(ctx, `SELECT task_id FROM conversation_route_internal_tool_calls WHERE message_id=$1`, message.ID).
-		Scan(&internalTaskID); err != nil {
-		t.Fatal(err)
-	}
+	internalTaskID, _ := seedLegacyConversationRouteToolTask(t, routeActionsTestFixture{store: f.store, ownerID: f.owner.UserID,
+		projectID: f.projectID, conversation: conversation.Conversation{ID: f.conversationID}, instanceID: f.instanceID},
+		claim, "morde_web_read", `{"url":"https://example.org/"}`)
 	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_messages SET task_id=$2 WHERE id=$1`, message.ID, internalTaskID); err != nil {
 		t.Fatal(err)
 	}

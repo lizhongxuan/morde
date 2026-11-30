@@ -187,6 +187,8 @@ func TestPostgresTaskCompletionRequiresAttestationAfterLegacyPlan(t *testing.T) 
 	legacy := postgresRebasePlan(t, *initial.Task.CurrentRevision, 1, "m1234567", "The required regression test passes.")
 	legacy.RequirementManifest = nil
 	legacy.RequirementRebase = nil
+	legacy.Steps[0].VerificationApplicability = ""
+	legacy.Steps[0].VerificationCheck = nil
 	legacyProgress := postgresCloudDSHTaskPlanProgress(t, initial.Task, lease.Fence, legacy,
 		"legacy-plan", mustID(t, domain.NewStepID), 1)
 	if _, err := f.store.CommitTaskProgress(ctx, legacyProgress); err != nil {

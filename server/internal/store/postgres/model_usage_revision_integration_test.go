@@ -282,6 +282,9 @@ func TestTaskModelRevisionAfterProviderDispatchFencesDelivery(t *testing.T) {
 func TestTaskModelRevisionRealDSHSettlesDispatchedUsage(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
+	if _, err := f.store.pool.Exec(ctx, `UPDATE model_connections SET base_url='https://model.example/v1' WHERE id='p1234567'`); err != nil {
+		t.Fatal(err)
+	}
 	initial := f.receive(t, "revision-gateway-node-original", "Summarize the report", app.ConversationRoutingInput{})
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, initial)
 	if err != nil {
