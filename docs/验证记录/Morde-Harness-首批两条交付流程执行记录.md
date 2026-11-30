@@ -403,3 +403,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 新增 App 层比较器回归：临时 Workspace 同时包含根文件和嵌套目录/文件；fixture 提供完整、非截断的 Git tree、每个 blob 的固定 SHA/长度/模式以及逐文件读取结果。比较器确认 Workspace 全文件与目录对应到同一完整来源，回传当前 manifest/revision。
 - 同一用例将 tree 标为 truncated，确认比较结果保持未观察/不匹配并返回 `source_tree_is_not_complete`。
 - 验证通过：`cd server && go test ./internal/app -run '^TestCompareGitHubIssueBaselineWorkspaceRequiresAndAcceptsCompleteSourceCopy$' -count=1`；`gofmt` 已应用。该测试使用本地临时文件与合成来源回执，不代表用户授权的 GitHub MCP 读取或真实 Task；真实连接器 grant、实际仓库全量比对和 PC/iOS 流程仍待验。
+
+## S06 · 测试机 Host restore_failed 只读诊断 · 2026-12-01
+
+- 通过已配置 SSH 公钥只读检查测试机；Portal、PostgreSQL 和 OpenSandbox 服务当前均在运行，数据库健康。数据库有一个 `stopped/restore_failed` Host（runtime generation 6，最后更新于 2026-11-25 13:05 UTC）；generation 6 没有 Host Runtime ledger 事件。
+- OpenSandbox 在相同时间窗的日志记录了 sandbox 容器创建、启动及两次 endpoint HTTP 200；约 3 秒后清理时容器已经停止，kill 返回 409 `container is not running`，随后被删除。对应内核日志窗口没有 OOM、runsc 或拒绝访问记录。该时间窗的 exit code 与容器内部错误日志不可用，因此能确认故障发生在容器启动后很快退出，但不能确定退出根因。日志使用的 Host 镜像标记为 `morde-20261120-runtimefix3-amd64`。
+- 本次仅查询服务状态、日志和数据库；没有改数据库、启动/停止容器、重启服务或部署。Host 恢复、隔离 Workspace 候选及原会话 PC 验收仍未完成。
