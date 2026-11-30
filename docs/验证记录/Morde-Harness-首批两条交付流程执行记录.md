@@ -281,6 +281,11 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 按用户授权只读检查测试机：默认 Host 数据记录为 `stopped / restore_failed`、runtime generation 6、当前无 sandbox，最后状态更新时间为 2026-11-25 13:05 UTC；generation 5 最后心跳为 08:22 UTC。OpenSandbox 在 13:05:34–13:05:39 UTC 为该 Host 检查镜像、创建并启动 sandbox，返回 8080 endpoint；随后清理时报告目标容器已不在运行，并删除 sandbox。该记录只能确认恢复后容器已退出，现存日志未保留 Host readiness/Runtime handshake 的确切失败原因。
 - 只读检查未修改数据库、Host、容器或服务配置；未重试恢复、未切换电脑、未提交真实模型任务。S06 的实际 PC 原会话差异/产物打开验收仍待默认云端电脑由管理员核实原因并恢复后进行。
 
+## S06l · Docker 与系统日志补充核查
+
+- 第二轮只读复查 sandbox `70062cf7-3ce2-494b-879b-ef8ff26c2348` 对应的容器和同一时间窗日志。Docker/systemd 记录 secure-container scope 启动约 1 秒后结束、峰值内存约 76.7 MiB；containerd 仅记录 shim 断开和 task-delete，没有 exit code 或运行时错误，未找到 `runsc` 日志。该证据不能区分应用启动失败、运行时退出或外部停止。
+- 本轮没有改数据库、恢复 Host、重启/创建/删除容器或调整配置，也没有提交模型任务。默认云端电脑 `restore_failed` 的根因仍未确认，PC 候选验收仍受阻。
+
 ## S07a · 部分等待协议基线审计
 
 - Store/App/Worker/Runtime 只读审计确认：审批和澄清写入时把 Task 置为 `waiting_user` 并释放租约；回答与到期会把 Task 转为 queued 并推进 lease version。DSH 对 `AgentToolNeedsUser` 不写工具结果，保留未完成的调用 checkpoint 后干净退出。现协议没有在活租约下消费用户答复并精确恢复该步骤的运行时消息，也没有能让同一模型回合跳过该阻塞步骤继续独立工作的延迟调用结果。
