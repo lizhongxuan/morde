@@ -5,9 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,143 +13,29 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
 const terminalBudgetOutboxTaskModelID = "p1234567"
 
-type terminalBudgetOutboxModelResolver struct {
-	ownerID  string
-	modelID  string
-	endpoint app.ModelGatewayEndpoint
-}
-
-func (r terminalBudgetOutboxModelResolver) ResolveGatewayEndpoint(_ context.Context, ownerID, modelID string,
-	needsTools, needsVision bool) (app.ModelGatewayEndpoint, error) {
-	if ownerID != r.ownerID || modelID != r.modelID || needsTools || needsVision {
-		return app.ModelGatewayEndpoint{}, errors.New("unexpected terminal budget model resolution")
-	}
-	return r.endpoint, nil
-}
-
-func (r terminalBudgetOutboxModelResolver) ResolveProbeEndpoint(context.Context, identity.Principal, string) (app.ModelGatewayEndpoint, error) {
-	return r.endpoint, nil
-}
-
-func (terminalBudgetOutboxModelResolver) SaveProbeCapabilities(_ context.Context, _ identity.Principal, _ string,
-	_ time.Time, capabilities app.ModelCapabilities) (app.ModelCapabilities, error) {
-	return capabilities, nil
-}
-
-type terminalBudgetOutboxPromptFacts struct {
-	TaskStatus            string `json:"task_status"`
-	SafeNextStep          string `json:"safe_next_step"`
-	RecoveryDiagnosis     string `json:"recovery_diagnosis"`
-	WaitingExplanation    string `json:"waiting_explanation"`
-	ReadOnlyToolExecution struct {
-		SuccessfulWebSearchCalls int64 `json:"successful_web_search_calls"`
-		SuccessfulWebReadCalls   int64 `json:"successful_web_read_calls"`
-	} `json:"read_only_tool_execution"`
-}
-
-type terminalBudgetOutboxModelClient struct {
-	mu         sync.Mutex
-	calls      int
-	requestErr error
-	lastFacts  terminalBudgetOutboxPromptFacts
-}
-
-type terminalBudgetOutboxGateway struct {
-	TaskTerminalDeliveryModelGateway
-	mu          sync.Mutex
-	disposition app.TaskTerminalDeliveryModelCallDisposition
-	callErr     error
-}
-
-func (g *terminalBudgetOutboxGateway) CompleteTaskTerminalDeliveryDSHModel(ctx context.Context,
-	fence app.TaskTerminalDeliveryModelFence, modelID string, raw json.RawMessage) (app.ModelResponse,
-	app.TaskTerminalDeliveryModelCallDisposition, error) {
-	response, disposition, err := g.TaskTerminalDeliveryModelGateway.CompleteTaskTerminalDeliveryDSHModel(ctx, fence, modelID, raw)
-	g.mu.Lock()
-	g.disposition, g.callErr = disposition, err
-	g.mu.Unlock()
-	return response, disposition, err
-}
-
-func (g *terminalBudgetOutboxGateway) outcome() (app.TaskTerminalDeliveryModelCallDisposition, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.disposition, g.callErr
-}
-
-func (c *terminalBudgetOutboxModelClient) Complete(ctx context.Context, request app.ModelRequest) (app.ModelResponse, error) {
-	if err := ctx.Err(); err != nil {
-		return app.ModelResponse{}, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.calls++
-	if len(request.Tools) != 0 {
-		c.requestErr = errors.New("terminal explanation request unexpectedly included tools")
-		return app.ModelResponse{}, c.requestErr
-	}
-	var userFactsJSON string
-	for _, input := range request.Input {
-		if input.Type != "message" || input.Role != "user" {
-			continue
-		}
-		for _, part := range input.Parts {
-			if part.Type == "text" {
-				userFactsJSON += part.Text
-			}
-		}
-	}
-	if userFactsJSON == "" {
-		c.requestErr = errors.New("terminal explanation request omitted user facts")
-		return app.ModelResponse{}, c.requestErr
-	}
-	if err := json.Unmarshal([]byte(userFactsJSON), &c.lastFacts); err != nil {
-		c.requestErr = fmt.Errorf("decode terminal explanation facts: %w", err)
-		return app.ModelResponse{}, c.requestErr
-	}
-	if c.lastFacts.TaskStatus != string(task.StatusWaitingUser) || c.lastFacts.SafeNextStep != "" ||
-		c.lastFacts.ReadOnlyToolExecution.SuccessfulWebSearchCalls != 1 ||
-		c.lastFacts.ReadOnlyToolExecution.SuccessfulWebReadCalls != 0 ||
-		!strings.Contains(c.lastFacts.RecoveryDiagnosis, "此前有1 次网页搜索调用记录为成功") ||
-		!strings.Contains(c.lastFacts.RecoveryDiagnosis, "不能证明网页信息已核实或答复已完成") ||
-		!strings.Contains(c.lastFacts.RecoveryDiagnosis, "模型请求在派发前被任务预算检查拦截") {
-		c.requestErr = fmt.Errorf("terminal explanation did not receive the expected whitelist facts: %+v", c.lastFacts)
-		return app.ModelResponse{}, c.requestErr
-	}
-	// No query, URL, or search output is part of the terminal model's facts. The
-	// deterministic local provider can only explain the budget refusal; it has
-	// no source material from which it could fabricate a news result.
-	for _, forbidden := range []string{"https://", "synthetic-search-result-must-not-leak", "private.example"} {
-		if strings.Contains(userFactsJSON, forbidden) {
-			c.requestErr = fmt.Errorf("terminal explanation facts leaked search material %q", forbidden)
-			return app.ModelResponse{}, c.requestErr
-		}
-	}
-	return app.ModelResponse{
-		Text:       "这次没有形成可核实的新闻摘要。记录显示一次网页搜索已完成，但没有核实可引用的来源或结论；后续整理模型请求在派发前因任务预算不足被拦截。当前没有待批准或待补充的问题，无需你操作；系统不会自动重跑搜索或重试这次整理请求。",
-		StopReason: "stop", ProviderReportedModel: request.Endpoint.ModelID,
-		Usage: app.ModelUsage{Known: true, InputTokens: 80, OutputTokens: 54},
-	}, nil
-}
-
-func (*terminalBudgetOutboxModelClient) Check(context.Context, app.ModelEndpoint) (app.ModelCapabilities, error) {
-	return app.ModelCapabilities{}, errors.New("terminal budget integration must not probe the model")
-}
-
-func (c *terminalBudgetOutboxModelClient) snapshot() (int, terminalBudgetOutboxPromptFacts, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.calls, c.lastFacts, c.requestErr
-}
-
-func TestTaskTerminalDeliveryBudgetOutboxPublishesOneWhitelistReply(t *testing.T) {
+func TestTaskTerminalDeliveryKnownBudgetRefusalPublishesWithoutModel(t *testing.T) {
 	requireT07LocalPostgres(t)
+	for _, tc := range []struct {
+		name, category, reason, explanation string
+	}{
+		{"hard_reservation", "task_budget_exhausted", "task_budget_reservation_exceeded", "派发前被任务预算检查拦截"},
+		{"stage_minimum_after_tool", "quota_exhausted", app.TaskModelBudgetStageMinimumReason, "发送前被拦截：可用额度不足"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testKnownBudgetRefusalPublishesWithoutModel(t, tc.category, tc.reason, tc.explanation)
+		})
+	}
+}
+
+func testKnownBudgetRefusalPublishesWithoutModel(t *testing.T, category, reason, explanation string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -215,7 +99,14 @@ VALUES ($1,$2,$3)`, claimed.ID, owner.ID, agentSessionID); err != nil {
 		Title: "Local synthetic web search", Summary: "Synthetic search call recorded as successful; no source was verified.",
 		AgentSessionID: agentSessionID, TaskRevision: &revision, ToolCallKey: "terminal_budget_search_1",
 		ToolName: "morde_web_search", RequestDigest: searchCallDigest[:], Phase: "execute", DetailState: "not_recorded"}
-	budgetRefusal := []byte(`{"reason":"dsh_recovery_unresolved","detail":{"phase":"recovery","failure_stage":"model_call_reservation","failure_category":"task_budget_exhausted","failure_reason":"task_budget_reservation_exceeded"}}`)
+	budgetRefusal, err := json.Marshal(map[string]any{
+		"reason": "dsh_recovery_unresolved",
+		"detail": map[string]string{"phase": "recovery", "failure_stage": "model_call_reservation",
+			"failure_category": category, "failure_reason": reason},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.CommitTaskProgress(ctx, app.TaskProgress{
 		TaskID: claimed.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
 		Status: task.StatusWaitingUser, CurrentStep: stepID, WaitingReason: "dsh_recovery_unresolved", Usage: claimed.Usage,
@@ -235,40 +126,17 @@ WHERE task_id=$1 AND task_revision=$2 AND kind='tool' AND status='succeeded' AND
 	if err != nil {
 		t.Fatal(err)
 	}
-	const providerModel = "terminal-budget-fixture-v1"
-	modelKey, err := sealer.Seal([]byte("synthetic-local-only"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	modelConnection, err := store.CreateModelConnection(ctx, app.ModelConnectionRecord{
-		ID: terminalBudgetOutboxTaskModelID, OwnerID: owner.ID, Name: "Synthetic terminal explanation",
-		BaseURL: "https://models.example.invalid/v1", ModelName: providerModel, APIKeyCipher: modelKey,
-	})
-	if err != nil {
-		t.Fatalf("create local synthetic explanation model: %v", err)
-	}
-	checkedAt := time.Now().UTC()
-	modelConnection.Capabilities = app.ModelCapabilities{Text: true, ModelID: providerModel}
-	modelConnection.CheckedAt = &checkedAt
-	modelConnection, err = store.UpdateModelConnection(ctx, modelConnection)
-	if err != nil {
-		t.Fatalf("enable local synthetic explanation model: %v", err)
-	}
-	client := &terminalBudgetOutboxModelClient{}
-	resolver := terminalBudgetOutboxModelResolver{ownerID: owner.ID, modelID: terminalBudgetOutboxTaskModelID,
-		endpoint: app.ModelGatewayEndpoint{Endpoint: app.ModelEndpoint{
-			BaseURL: "https://models.example.invalid/v1", APIKey: "synthetic-local-only", ModelID: providerModel,
-		}, Version: modelConnection.UpdatedAt, Personal: true}}
-	gateway, err := app.NewModelGatewayService(store, resolver, client)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gateway.SetModelResponseSealer(sealer); err != nil {
-		t.Fatal(err)
-	}
-	observedGateway := &terminalBudgetOutboxGateway{TaskTerminalDeliveryModelGateway: gateway}
+	// A known refusal needs no explanation model. A missing recovery service
+	// must not strand this already verified source or cause another model call.
+	modelErr := errors.New("synthetic terminal model recovery unavailable")
+	gateway := &taskTerminalDeliveryGatewayStub{resolveErr: modelErr, completeErr: modelErr}
+	gateway.recoveries = append(gateway.recoveries, struct {
+		response app.ModelResponse
+		found    bool
+		err      error
+	}{err: modelErr})
 	worker, err := NewTaskTerminalDeliveryWorker(TaskTerminalDeliveryWorkerOptions{
-		Store: store, Models: observedGateway, ReplySealer: sealer, WorkerID: "terminal-budget-outbox-delivery-worker",
+		Store: store, Models: gateway, ReplySealer: sealer, WorkerID: "terminal-budget-outbox-delivery-worker",
 		LeaseDuration: 30 * time.Second, PollInterval: time.Second, Logger: zap.NewNop(),
 	})
 	if err != nil {
@@ -279,12 +147,9 @@ WHERE task_id=$1 AND task_revision=$2 AND kind='tool' AND status='succeeded' AND
 	if !worked || err != nil {
 		t.Fatalf("run terminal delivery Worker: worked=%t err=%v", worked, err)
 	}
-	calls, promptFacts, requestErr := client.snapshot()
-	disposition, callErr := observedGateway.outcome()
-	if calls != 1 || requestErr != nil || disposition != app.TaskTerminalDeliveryModelReplyReady || callErr != nil || promptFacts.SafeNextStep != "" ||
-		promptFacts.ReadOnlyToolExecution.SuccessfulWebSearchCalls != 1 || promptFacts.ReadOnlyToolExecution.SuccessfulWebReadCalls != 0 {
-		t.Fatalf("terminal explanation model calls=%d facts=%+v request_err=%v disposition=%q call_error_code=%q",
-			calls, promptFacts, requestErr, disposition, domain.CodeOf(callErr))
+	if gateway.recoverCalls != 0 || gateway.resolveCalls != 0 || gateway.completeCalls != 0 {
+		t.Fatalf("budget outcome depended on a model: recover=%d resolve=%d complete=%d",
+			gateway.recoverCalls, gateway.resolveCalls, gateway.completeCalls)
 	}
 
 	var assistantMessageID, ownerID, actorID, conversationID, role, sourceKind, deliveryStatus, content, taskID string
@@ -301,7 +166,7 @@ FROM conversation_messages WHERE task_id=$1 AND role='assistant' AND delivery_st
 			ownerID == owner.ID, actorID == owner.ID, conversationID == submitted.Conversation.ID, role, sourceKind,
 			deliveryStatus, taskID == claimed.ID)
 	}
-	for _, required := range []string{"没有形成可核实的新闻摘要", "一次网页搜索已完成", "派发前", "没有待批准或待补充", "无需你操作", "不会自动重跑搜索或重试"} {
+	for _, required := range []string{"未完成最终交付", "可在任务详情查看已记录的执行进度", "1 次网页搜索调用记录为成功", "不能证明网页信息已核实", explanation, "无需你补充信息或批准操作", "不会自动重试"} {
 		if !strings.Contains(content, required) {
 			t.Fatalf("terminal reply omitted required fact/action status %q: %q", required, content)
 		}
@@ -316,7 +181,7 @@ FROM conversation_messages WHERE task_id=$1 AND role='assistant' AND delivery_st
 	if err := pool.QueryRow(ctx, `SELECT
   (SELECT count(*) FROM task_pending_requests WHERE task_id=$1 AND status='pending'),
   (SELECT count(*) FROM task_clarification_requests WHERE task_id=$1 AND status='pending'),
-  (SELECT count(*) FROM task_terminal_delivery_outbox WHERE task_id=$1 AND state='published' AND published_message_id=$2),
+  (SELECT count(*) FROM task_terminal_delivery_outbox WHERE task_id=$1 AND state='published' AND response_kind='system_state' AND published_message_id=$2),
   (SELECT count(*) FROM conversation_messages WHERE task_id=$1 AND conversation_id=$3 AND role='assistant' AND delivery_status='applied')`,
 		claimed.ID, assistantMessageID, submitted.Conversation.ID).Scan(
 		&activeApprovals, &activeClarifications, &publishedSources, &matchingMessages); err != nil {
@@ -331,14 +196,29 @@ FROM conversation_messages WHERE task_id=$1 AND role='assistant' AND delivery_st
 	if worked || err != nil {
 		t.Fatalf("second Worker pass replayed a published source: worked=%t err=%v", worked, err)
 	}
-	callsAfterReplay, _, requestErrAfterReplay := client.snapshot()
-	if callsAfterReplay != 1 || requestErrAfterReplay != nil {
-		t.Fatalf("second Worker pass repeated the explanation model call: calls=%d err=%v", callsAfterReplay, requestErrAfterReplay)
+	if gateway.recoverCalls != 0 || gateway.resolveCalls != 0 || gateway.completeCalls != 0 {
+		t.Fatal("second Worker pass made an explanation model call")
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages
 WHERE task_id=$1 AND conversation_id=$2 AND role='assistant' AND delivery_status='applied'`, claimed.ID, submitted.Conversation.ID).
 		Scan(&matchingMessages); err != nil || matchingMessages != 1 {
 		t.Fatalf("second Worker pass duplicated the original-conversation reply: messages=%d err=%v", matchingMessages, err)
+	}
+	page, err := store.ListMessages(ctx, owner.ID, submitted.Conversation.ID, app.PageRequest{Limit: 25})
+	if err != nil {
+		t.Fatalf("read original conversation after delivery: %v", err)
+	}
+	visible := 0
+	for _, message := range page.Items {
+		if message.Role == conversation.RoleAssistant && message.TaskID == claimed.ID {
+			visible++
+			if message.ID != assistantMessageID || message.Content != content {
+				t.Fatalf("original conversation showed a different terminal message")
+			}
+		}
+	}
+	if visible != 1 {
+		t.Fatalf("original conversation has %d visible Task replies, want 1", visible)
 	}
 	var finalStatus, finalWaitingReason string
 	if err := pool.QueryRow(ctx, `SELECT status,waiting_reason FROM tasks WHERE id=$1`, claimed.ID).Scan(&finalStatus, &finalWaitingReason); err != nil ||

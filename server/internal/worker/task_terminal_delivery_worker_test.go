@@ -327,7 +327,8 @@ func TestTerminalDeliveryBudgetFallbackStatesNoUserInputOrApprovalNeeded(t *test
 		RecoveryDiagnosis: diagnosis,
 	}
 	fallback := terminalDeliverySystemStateReply(facts)
-	if !strings.Contains(fallback, "没有形成可核实的答复") || !strings.Contains(fallback, "无需你补充信息或批准操作") ||
+	if !strings.Contains(fallback, "未完成最终交付") || !strings.Contains(fallback, "可在任务详情查看已记录的执行进度") ||
+		!strings.Contains(fallback, "无需你补充信息或批准操作") ||
 		!strings.Contains(fallback, "系统不会自动重试") {
 		t.Fatalf("pre-dispatch budget fallback omitted the verified wait state: %q", fallback)
 	}

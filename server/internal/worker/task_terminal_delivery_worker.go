@@ -132,6 +132,14 @@ func (w *TaskTerminalDeliveryWorker) deliverClaim(ctx context.Context, claim app
 		return errors.New("verified Task terminal delivery source facts are invalid")
 	}
 	logger.Info("task terminal delivery source facts loaded", zap.String("stage", stage), zap.String("status", "verified"))
+	if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		// The ledger already establishes why this Task stopped. Do not make
+		// notifying the user depend on a model binding, budget, or recovery.
+		// A reply-ready source (including any from the previous path) is
+		// still handled by RunOnce before any new source can be claimed.
+		stage = "persist_verified_budget_refusal"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
 	// Recovery uses the Task's persisted model ID so a settled call can be
 	// reconstructed even if current model configuration has changed.
 	stage = "build_model_request"
@@ -387,7 +395,8 @@ func terminalDeliverySystemStateReply(facts app.TaskTerminalDeliverySourceFacts)
 			diagnosis = app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason)
 		}
 		if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
-			return "这次任务没有形成可核实的答复。" + diagnosis + "本次无需你补充信息或批准操作；系统不会自动重试。"
+			return "这次任务未完成最终交付。" + diagnosis +
+				"可在任务详情查看已记录的执行进度。本次无需你补充信息或批准操作；系统不会自动重试。"
 		}
 		return "这次任务没有形成可核实的答复。" + diagnosis +
 			"执行进度保留在任务详情中。"

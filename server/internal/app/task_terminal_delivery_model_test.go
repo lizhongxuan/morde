@@ -301,8 +301,18 @@ func TestTaskTerminalDeliveryBudgetRefusalWasNotDispatchedRequiresVerifiedReserv
 	}
 	facts.RecoveryDiagnosis = terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution) + "后续" + diagnosis
 	facts.WaitingReason = "reconciliation_required"
+	if !TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("the persisted DSH wait category hid a verified reservation refusal")
+	}
+	verified := facts.RecoveryDiagnosis
+	facts.RecoveryDiagnosis = terminalDeliveryReadOnlyToolExecutionPrefix(facts.ReadOnlyToolExecution) + "连接模型服务时发生网络错误。"
 	if TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
-		t.Fatal("non-budget waiting reason was treated as not requiring user action")
+		t.Fatal("an unrelated recovery wait bypassed model handling")
+	}
+	facts.RecoveryDiagnosis = verified
+	facts.WaitingReason = "unknown_outcome"
+	if TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
+		t.Fatal("a potentially side-effecting unknown operation was treated as a model budget refusal")
 	}
 }
 

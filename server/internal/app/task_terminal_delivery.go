@@ -518,11 +518,11 @@ func taskTerminalDeliveryRecoveryDiagnosisWithExecution(diagnosis string,
 // TaskTerminalDeliveryBudgetRefusalWasNotDispatched identifies verified
 // budget refusals that happen before a model request is dispatched.
 // The diagnosis is generated from a bounded event allowlist and is included
-// here only to decide whether a deterministic fallback can say that no user
-// input or approval is currently needed.
+// here only to allow deterministic original-conversation delivery without a
+// new model call. Unknown external operation outcomes are not eligible.
 func TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts TaskTerminalDeliverySourceFacts) bool {
 	if facts.Identity.SourceKind != TaskTerminalDeliverySourceWaiting || facts.TaskStatus != "waiting_user" ||
-		facts.WaitingReason != "external_dependency" {
+		(facts.WaitingReason != "external_dependency" && facts.WaitingReason != "reconciliation_required") {
 		return false
 	}
 	diagnosis := facts.RecoveryDiagnosis
