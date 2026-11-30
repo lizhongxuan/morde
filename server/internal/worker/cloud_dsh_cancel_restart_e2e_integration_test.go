@@ -1333,7 +1333,8 @@ func (checkpoints *f07ObservedCheckpoints) rootHistory(sessionID string, through
 
 func f07ReadPersistedChildren(ctx context.Context, pool *pgxpool.Pool, taskID, ownerID, rootSessionID string) ([]app.AgentChildSession, error) {
 	rows, err := pool.Query(ctx, `SELECT s.task_id,s.session_id,s.parent_session_id,s.root_checkpoint_through_seq,s.spawn_key,s.checkpoint_through_seq,s.checkpoint_digest,s.allowed_tools,
-s.is_background,s.cancel_requested_at IS NOT NULL,st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,s.result_bytes,s.result_sha256
+s.is_background,s.cancel_requested_at IS NOT NULL,st.id,st.sequence,st.kind,st.status,st.title,st.summary,st.created_at,
+COALESCE(s.result_bytes,0),COALESCE(s.result_sha256,''::bytea)
 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
 WHERE s.task_id=$1 AND s.owner_id=$2 AND s.parent_session_id=$3 ORDER BY st.sequence`, taskID, ownerID, rootSessionID)
 	if err != nil {

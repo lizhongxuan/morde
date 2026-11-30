@@ -146,7 +146,7 @@ func (t *cloudDSHWorkspaceTools) readRangeLive(ctx context.Context, current task
 		count := int64(min(int64(len(buffer)), info.Size()-offset))
 		chunk := buffer[:count]
 		read, readErr := file.ReadAt(chunk, offset)
-		if readErr != nil && !(errors.Is(readErr, io.EOF) && read == len(chunk)) || read != len(chunk) {
+		if read != len(chunk) || readErr != nil && !errors.Is(readErr, io.EOF) {
 			return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file changed while reading its range")
 		}
 		_, _ = fileHasher.Write(chunk)

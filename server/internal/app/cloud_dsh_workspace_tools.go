@@ -461,11 +461,12 @@ func (t *cloudDSHWorkspaceTools) execute(ctx context.Context, current task.Task,
 			}
 			result, err = t.search(operationCtx, current, value)
 		case cloudDSHWorkspaceWriteToolName:
-			var value cloudDSHWorkspaceWriteArguments
-			if decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < 0 {
-				return domain.InvalidArgument("tool_call.arguments", "Workspace write arguments are invalid")
+			value, operations, patchMode, parseErr := parseCloudDSHWorkspaceWriteRequest(arguments)
+			if parseErr != nil {
+				result = cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace write arguments are invalid"))
+				return nil
 			}
-			result, err = t.write(operationCtx, current, call, arguments, value, approval)
+			result, err = t.write(operationCtx, current, call, arguments, value, operations, patchMode, approval)
 		default:
 			return domain.NewError(domain.CodeForbidden, "Workspace tool is not available")
 		}
@@ -780,12 +781,8 @@ func truncateWorkspaceSearchSnippet(value string, maxRunes int) string {
 }
 
 func (t *cloudDSHWorkspaceTools) write(ctx context.Context, current task.Task, call ModelToolCall, rawArguments json.RawMessage,
-	arguments cloudDSHWorkspaceWriteArguments, approval *task.PendingRequest) (AgentToolResult, error) {
-	parsed, operations, patchMode, parseErr := parseCloudDSHWorkspaceWriteRequest(rawArguments)
-	if parseErr != nil {
-		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace write arguments are invalid")), nil
-	}
-	arguments = parsed
+	arguments cloudDSHWorkspaceWriteArguments, operations []cloudDSHWorkspacePatchOperation, patchMode bool,
+	approval *task.PendingRequest) (AgentToolResult, error) {
 	if patchMode {
 		return t.publishWorkspacePatch(ctx, current, call, rawArguments, arguments, operations, approval)
 	}

@@ -162,6 +162,12 @@ func TestConversationRouteFailureExplanationUsesSeparateMeteredPhase(t *testing.
 		t.Fatalf("repair route decision = %+v err=%v", second, err)
 	}
 	diagnosis := app.ConversationRouteFailureDiagnosis{Code: "invalid_model_output", OutputCategory: second.InvalidOutputCategory}
+	wrongDiagnosis := app.ConversationRouteFailureDiagnosis{Code: "invalid_model_output", OutputCategory: "action_fields_invalid"}
+	wrongContext := repairValue.Context
+	wrongContext.FailureDiagnosis = &wrongDiagnosis
+	if _, err := gateway.ClassifyConversationRoute(ctx, repairClaim, wrongContext); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("failure explanation with an unrelated diagnosis was accepted: %v", err)
+	}
 	repairValue.Context.FailureDiagnosis = &diagnosis
 	explanation, err := gateway.ClassifyConversationRoute(ctx, repairClaim, repairValue.Context)
 	if err != nil || explanation.InvalidOutput || explanation.Action != app.ConversationRouteReply {

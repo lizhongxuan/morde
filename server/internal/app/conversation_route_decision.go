@@ -848,15 +848,12 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 	return request, nil
 }
 
-// ValidConversationRouteDirectToolCall limits route-level execution to the
-// fixed, read-only built-in web tools already guarded by CloudDSHToolBroker.
+// ValidConversationRouteDirectToolCall validates the fixed, read-only built-in
+// web tool shape used by persisted internal calls. New model decisions still
+// pass through ConversationRouteDirectToolRequiresTask and are promoted to a
+// DSH Task so results are verified and synthesized before delivery.
 func ValidConversationRouteDirectToolCall(name string, arguments json.RawMessage) bool {
 	if name != cloudDSHWebSearchToolName && name != cloudDSHWebReadToolName || len(arguments) == 0 || len(arguments) > 4096 {
-		return false
-	}
-	// A direct search is returned without DSH synthesis. News/time-ranged
-	// requests require a Task Agent to read publisher pages and verify dates.
-	if ConversationRouteDirectToolRequiresTask(name, arguments) {
 		return false
 	}
 	_, _, err := builtinSearchArguments(name, string(arguments))

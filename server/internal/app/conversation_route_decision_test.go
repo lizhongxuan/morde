@@ -1223,9 +1223,10 @@ func TestConversationRouteWebLookupUsesTaskAgentAndSynthesis(t *testing.T) {
 		strings.Contains(request.Instructions, `one-call search`) {
 		t.Fatalf("DSH lookup handoff contract missing or direct shortcut still advertised: err=%v instructions=%s", err, request.Instructions)
 	}
-	if ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName,
-		json.RawMessage(`{"query":"AI news","category":"news","time_range":"day"}`)) {
-		t.Fatal("news search was allowed onto the one-call path that cannot read and verify source pages")
+	newsLookupArgs := json.RawMessage(`{"query":"AI news","category":"news","time_range":"day"}`)
+	if !ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, newsLookupArgs) ||
+		!ConversationRouteDirectToolRequiresTask(cloudDSHWebSearchToolName, newsLookupArgs) {
+		t.Fatal("valid news lookup arguments must be recoverable but require a DSH Task Agent")
 	}
 	newsAsDirectTool := ParseConversationRouteDecisionForContext(
 		`{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"AI news","category":"news","time_range":"day"}}`,
@@ -1234,8 +1235,9 @@ func TestConversationRouteWebLookupUsesTaskAgentAndSynthesis(t *testing.T) {
 		t.Fatalf("structured news search was not promoted to a source-verifying Task: %+v", newsAsDirectTool)
 	}
 	publisherLookupArgs := json.RawMessage(`{"query":"\"Example article\" Publisher","lookup_purpose":"publisher_verification"}`)
-	if ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, publisherLookupArgs) {
-		t.Fatal("publisher verification was allowed onto the one-call path without a Task Agent")
+	if !ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, publisherLookupArgs) ||
+		!ConversationRouteDirectToolRequiresTask(cloudDSHWebSearchToolName, publisherLookupArgs) {
+		t.Fatal("publisher lookup arguments must be recoverable but require a DSH Task Agent")
 	}
 	publisherLookup := ParseConversationRouteDecisionForContext(
 		`{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"\"Example article\" Publisher","lookup_purpose":"publisher_verification"}}`,
