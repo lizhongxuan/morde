@@ -255,12 +255,6 @@ const (
 	AgentRecoveryReasonRuntimeStartFailedBeforeDispatch = "runtime_start_failed_before_dispatch"
 )
 
-// AgentToolTerminalAttemptFinisher durably closes a Task after the worker has
-// resolved the DSH request that produced a terminal tool result.
-type AgentToolTerminalAttemptFinisher interface {
-	FailTerminalToolAttempt(context.Context, task.Task, ModelToolCall) error
-}
-
 type AgentVerificationRequest struct {
 	Task                task.Task
 	StepID              string

@@ -382,7 +382,7 @@ func TestCloudDSHMCPBrokerPinsGrantAndReplaysDurableResult(t *testing.T) {
 	}
 }
 
-func TestCloudDSHMCPTerminalRateLimitFailsTaskAndReplaysLedgerResult(t *testing.T) {
+func TestCloudDSHMCPTerminalRateLimitKeepsTaskRunningAndReplaysLedgerResult(t *testing.T) {
 	fixture := newRuntimeToolExecutorFixture(t, nil)
 	fixture.store.details.Task.HostID = ""
 	fixture.store.details.Task.WorkspaceID = ""
@@ -453,25 +453,16 @@ func TestCloudDSHMCPTerminalRateLimitFailsTaskAndReplaysLedgerResult(t *testing.
 		store.details.Task.Status != task.StatusRunning || store.details.Task.WaitingReason != "" {
 		t.Fatalf("reconciled terminal result=%+v err=%v connector calls=%d task=%+v", result, err, client.callCalls, store.details.Task)
 	}
-	if err := broker.FailTerminalToolAttempt(context.Background(), claimed, call); err != nil {
-		t.Fatalf("persist terminal Task failure: %v", err)
-	}
-	if store.details.Task.Status != task.StatusFailed || store.details.Task.Result != "The selected connector rate limited this attempt." {
-		t.Fatalf("terminal Task state = %+v", store.details.Task)
+	if store.details.Task.Status != task.StatusRunning || len(store.events) == 0 || store.events[len(store.events)-1].Type != "task.step" {
+		t.Fatalf("terminal connector failure should remain a failed step in the running Task: task=%+v events=%+v",
+			store.details.Task, store.events)
 	}
 	if len(store.details.Steps) == 0 || store.details.Steps[len(store.details.Steps)-1].Status != task.StepFailed ||
 		store.details.Steps[len(store.details.Steps)-1].Summary != "The connector rate limited this attempt; it was not retried." {
 		t.Fatalf("terminal rate-limit step=%+v", store.details.Steps)
 	}
-	var event map[string]json.RawMessage
-	if err := json.Unmarshal(store.events[len(store.events)-1].Payload, &event); err != nil {
-		t.Fatal(err)
-	}
-	var status, reason string
-	if json.Unmarshal(event["status"], &status) != nil || json.Unmarshal(event["reason"], &reason) != nil ||
-		status != string(task.StatusFailed) || reason != "connector_rate_limited" ||
-		bytes.Contains(store.events[len(store.events)-1].Payload, []byte("synthetic provider detail")) {
-		t.Fatalf("terminal task result event=%s", store.events[len(store.events)-1].Payload)
+	if bytes.Contains(store.events[len(store.events)-1].Payload, []byte("synthetic provider detail")) {
+		t.Fatalf("terminal rate-limit event included provider detail: %s", store.events[len(store.events)-1].Payload)
 	}
 }
 

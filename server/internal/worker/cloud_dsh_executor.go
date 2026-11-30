@@ -89,8 +89,6 @@ func cloudDSHModelBudgetPlanDenialReason(planErr error) string {
 	return ""
 }
 
-var errCloudDSHTerminalToolAttempt = errors.New("dsh tool attempt was durably terminated")
-
 var errCloudDSHModelResultUnavailable = errors.New("dsh model result is unavailable or contains an unauthorized tool")
 
 var errCloudDSHConnectionInterrupted = errors.New("dsh connection ended before a verified result")
@@ -1120,7 +1118,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
 	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
 		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, errCloudDSHModelResultUnavailable) &&
-		!errors.Is(err, errCloudDSHPersonalMemoryChanged) && !errors.Is(err, errCloudDSHTerminalToolAttempt) &&
+		!errors.Is(err, errCloudDSHPersonalMemoryChanged) &&
 		!errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) && recoveringAgent && ctx.Err() == nil {
 		if recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools); ok {
 			pauseCtx, cancelPause := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -1137,9 +1135,6 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		}
 	}
 	if errors.Is(err, ErrCloudDSHWaitingForUser) || errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) {
-		return nil
-	}
-	if errors.Is(err, errCloudDSHTerminalToolAttempt) {
 		return nil
 	}
 	return err

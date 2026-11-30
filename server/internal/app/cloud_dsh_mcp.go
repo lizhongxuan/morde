@@ -1322,6 +1322,11 @@ func (b *CloudDSHToolBroker) commitMCPResult(ctx context.Context, current task.T
 	return result, nil
 }
 
+// FailTerminalToolAttempt records a Task-level failure when the durable DSH
+// attempt cannot continue after a connector rate limit. The normal worker
+// path now returns the safe failure to the same DSH session so it can choose
+// authorized alternatives first; this remains available for an explicitly
+// finalized attempt and its user-initiated retry path.
 func (b *CloudDSHToolBroker) FailTerminalToolAttempt(ctx context.Context, claimed task.Task, call ModelToolCall) error {
 	if call.Name != cloudDSHMCPCallToolName || call.TaskFence == nil {
 		return domain.InvalidArgument("terminal_tool_attempt", "terminal MCP result is not bound to a DSH tool call")
@@ -1355,9 +1360,6 @@ func (b *CloudDSHToolBroker) FailTerminalToolAttempt(ctx context.Context, claime
 	if failedStep == nil {
 		return domain.NewError(domain.CodeInvalidState, "terminal MCP result has no matching failed Task step")
 	}
-	// Task step reads suppress Retryable until the Agent stop receipt is
-	// confirmed. This terminal Task transition commits the already-verified
-	// failure evidence, then the stop receipt can make retry available.
 	failedStep.Retryable = true
 	payload, err := json.Marshal(map[string]any{"status": task.StatusFailed, "reason": "connector_rate_limited"})
 	if err != nil {

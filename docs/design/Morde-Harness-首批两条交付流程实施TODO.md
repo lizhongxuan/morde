@@ -49,11 +49,11 @@
   - **可复用。** 租约 fencing、检查点和已有消费事务模式。业务调度不新建同样的 Task。
   - **验收。** 覆盖关端、双 Worker 抢领、漏回调后到期补领、错代回调、恢复已过截止。至少一个实际墙钟跨夜样本单独登记。等候不消耗工作轮次，活跃预算和已产生的外部费用按原账本结算。[执行事务](../../server/internal/store/postgres/task_execution.go) · [Worker 领取和续租](../../server/internal/worker/task_worker.go) · [检查点持久化](../../server/internal/worker/cloud_dsh_session_tree.go) · [状态转移](../../server/internal/domain/task/types.go)
 
-- [ ] **S04（进行中：同 Task、同连接器的已核实限流已在下次派发前强制遵守；同一 DSH 会话换路及未知结果组合仍待做，依赖 S03）失败回到同一任务，未知操作先对账。**
+- [ ] **S04（进行中：同 Task、同连接器的已核实限流已在派发前强制遵守；已将限流回执送回原 DSH 会话，并有受控模型选择授权替代工具的回归；未知结果组合与真实任务仍待验，依赖 S03）失败回到同一任务，未知操作先对账。**
 
-  - **改动。** 改 `runCloudDSH` 的 `AgentToolFailed / TerminalForAttempt` 分支和 `FailTerminalToolAttempt`。按工具与操作账本区分已证实失败、未派发、已派发但结果未知、待批准及暂不可用。限流要同时保留该次失败和最早复查时间，当前要求优先寻找同一目标的授权替代或独立工作。
+  - **改动。** 改 `runCloudDSH` 的 `AgentToolFailed / TerminalForAttempt` 分支：已核实限流不再结束当前 DSH 回合，返回安全失败回执、Retry-After 与换路指引；失败结果及最早复查证据仍保存在操作账本/Task Step。`FailTerminalToolAttempt` 保留给明确结束尝试后的用户重试路径。按工具与操作账本区分已证实失败、未派发、已派发但结果未知、待批准及暂不可用。当前要求优先寻找同一目标的授权替代或独立工作。
   - **可复用。** 保留普通失败返回同一 DSH 会话的机制、`CloudDSHToolBroker.Reconcile`、`authorizeMCPCall` 的精确审批，以及 `TaskService.RetryStep` 到 `RequestTaskStepRetry` 的手动重试语义。重投先查操作状态。协议或 checkpoint 不可信时沿现有停机与对账处理。[重试入口](../../server/internal/app/task_service.go)
-  - **验收。** 注入 300 秒限流、冲突导致的确定读取失败、已执行的候选写回包丢失。换路后必须得到与原目标相符的新证据；对账查到已执行就复用回执，仍未知就交已核实的部分。重复唤醒不增加该次写的外部效果。[限流分支](../../server/internal/app/cloud_dsh_mcp.go) · [Worker 工具回包](../../server/internal/worker/cloud_dsh_session_tree.go) · [Broker 对账](../../server/internal/app/cloud_dsh_tool_broker.go) · [精确步骤重试](../../server/internal/store/postgres/task_step_retry.go)
+  - **验收。** 注入 300 秒限流、冲突导致的确定读取失败、已执行的候选写回包丢失。已有受控 Worker 回归验证同一 DSH session 收到安全限流指引后选择另一已授权工具，并得到匹配来源结果；PostgreSQL 回归验证同 Task 同连接器冷却阻止新派发，其他已授权连接器不受影响。Workspace 候选写回包丢失的对账用例验证先保持未知，收据可读后复用原结果且只提交一次。真实供应商/实机 Task、冲突换路的真实证据、未知 MCP 写状态仍待验；没有连接器状态查询协议时继续安全暂停。重复唤醒不增加该次写的外部效果。[限流分支](../../server/internal/app/cloud_dsh_mcp.go) · [Worker 工具回包](../../server/internal/worker/cloud_dsh_session_tree.go) · [Broker 对账](../../server/internal/app/cloud_dsh_tool_broker.go) · [精确步骤重试](../../server/internal/store/postgres/task_step_retry.go)
 
 - [ ] **S05（未开始，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
 

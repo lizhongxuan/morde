@@ -186,3 +186,9 @@
 - 独立 PostgreSQL 复现 300 秒红例：旧版允许第二次操作越过派发边界；新版返回剩余等待和最早时间，操作仍为 prepared。单测夹具推进账本时钟后可正常派发，独立且受权的连接器可以继续。操作/限流隔离 PostgreSQL 7 个顶层用例及邻近重试/停止 3 个顶层用例通过（1 项重叠），无跳过。未启用自动重试，不改变不确定结果的对账和人工审批。
 - 本增量只保护下一次派发；首个限流结果回到同一 DSH 会话选择替代，以及与真实客户端、未知写回和隔夜回放的联合验收仍未完成。S04 保持进行中。
 - 合并后的复验：服务端 `go test ./... -count=1` 通过；隔离 PostgreSQL 16 下 `go test ./internal/store/postgres -run 'TestPostgresTaskWait|TestPostgresMCPConnector.*|TestPostgresConnector.*' -count=1` 通过。
+
+## S04b · 限流后在同一 DSH 会话换路
+
+- 已核实的 MCP Retry-After 仍以失败 operation 和 Task Step 元数据持久保存；正常 Worker 不再因此直接结束当前 DSH 回合。它把固定的安全失败说明、经验证的 Retry-After 秒数和换路指引回传同一会话，不含连接器响应体或内部字段。模型可在原授权目录中选择其他连接器或继续独立工作；冷却时间内再次调用同一 Task/连接器仍由 PostgreSQL 派发栅栏拒绝。明确结束尝试后的 Task 级失败/用户重试入口保留。
+- 新 Worker 回归使用受控模型脚本：第一调用收到 300 秒限流，下一回合调用另一已授权连接器并得到与 `target-123` 对应的来源结果，最终回执来自同一 Agent Session。断言第二回合只收到安全指引，没有结构化内部响应。定向 Worker/App 用例通过；本次修改后服务端全量 `go test ./... -count=1` 通过。
+- 候选 Workspace 写入失去回包仍走既有对账：`TestCloudDSHWorkspaceWriteCommitResponseAndReceiptLookupFailureStaysUnknown` 验证收据读取暂不可用时维持 unknown，恢复后复用原回执且提交次数仍为 1。若连接器本身没有 operation-status 查询协议，未知 MCP 写不能被证明完成，仍暂停而不重放。真实供应商模型、实机端到端和隔夜组合未做，本项不代表 S04 签收。

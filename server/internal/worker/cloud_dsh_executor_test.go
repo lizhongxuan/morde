@@ -705,6 +705,7 @@ func (m *cloudDSHTestModels) Complete(ctx context.Context, call app.ModelCall) (
 type cloudDSHTestTools struct {
 	definitions       []app.AgentToolDefinition
 	result            app.AgentToolResult
+	results           map[string]app.AgentToolResult
 	admissionStatus   app.AgentToolCallAdmissionStatus
 	admissionMessages []app.AgentConversationMessage
 	admissionCalls    []app.ModelToolCall
@@ -718,16 +719,6 @@ type cloudDSHTestTools struct {
 	pauseRecoveryCall int
 	afterExecute      func()
 	afterPause        func()
-}
-
-type cloudDSHTerminalTestTools struct {
-	*cloudDSHTestTools
-	finisherCalls int
-}
-
-func (t *cloudDSHTerminalTestTools) FailTerminalToolAttempt(context.Context, task.Task, app.ModelToolCall) error {
-	t.finisherCalls++
-	return nil
 }
 
 type cloudDSHTestToolsWithContext struct {
@@ -893,6 +884,9 @@ func (t *cloudDSHTestTools) Execute(_ context.Context, claimed task.Task, call a
 	t.claimed = append(t.claimed, claimed)
 	if t.afterExecute != nil {
 		t.afterExecute()
+	}
+	if result, ok := t.results[call.CallID]; ok {
+		return result, nil
 	}
 	return t.result, nil
 }
@@ -3188,7 +3182,7 @@ func TestCloudDSHExecutorReturnsDefinitiveToolFailureToSameAgent(t *testing.T) {
 	}
 }
 
-func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
+func TestCloudDSHExecutorUsesAuthorizedAlternativeAfterConnectorRateLimit(t *testing.T) {
 	executor, _, store, _, models, value := cloudDSHFixture(t)
 	logCore, logs := observer.New(zap.WarnLevel)
 	executor.options.Logger = zap.New(logCore)
@@ -3204,22 +3198,44 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 			RequestID: "request_terminal_1", MessageID: "m1234567",
 		},
 	}
-	tool := cloudDSHReadTool()
-	tools := &cloudDSHTerminalTestTools{cloudDSHTestTools: &cloudDSHTestTools{definitions: []app.AgentToolDefinition{tool}, result: app.AgentToolResult{
-		Status: app.AgentToolFailed, TerminalForAttempt: true,
-		Output: `{"is_error":true,"structured_content":{"code":"connector_rate_limited","terminal_for_attempt":true,"retry_after_seconds":300}}`,
-	}}}
+	limitedTool := app.AgentToolDefinition{ModelTool: app.ModelTool{
+		Name: "mcp_k1234567_lookup", Description: "Look up a record in the first authorized connector.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
+	}}
+	alternativeTool := app.AgentToolDefinition{ModelTool: app.ModelTool{
+		Name: "mcp_k7654321_lookup", Description: "Look up the same record in another authorized connector.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
+	}}
+	tools := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{limitedTool, alternativeTool}, results: map[string]app.AgentToolResult{
+		"call_terminal_1": {Status: app.AgentToolFailed, TerminalForAttempt: true,
+			Output: `{"is_error":true,"structured_content":{"code":"connector_rate_limited","terminal_for_attempt":true,"retry_after_seconds":300}}`},
+		"call_alternative_1": {Status: app.AgentToolSucceeded, Output: `{"source":"matching evidence from the second authorized connector"}`},
+	}}
 	executor.options.Tools = tools
-	models.responses = []app.ModelResponse{{ToolCalls: []app.ModelToolCall{{CallID: "call_terminal_1", Name: tool.Name,
-		Arguments: `{"workspace_id":"w1234567","path":"README.md"}`}}, StopReason: "tool_calls",
-		Usage: app.ModelUsage{Known: true, InputTokens: 4, OutputTokens: 2}}}
-
-	if err := executor.ExecuteTask(context.Background(), value); err != nil {
-		t.Fatalf("durably terminated tool attempt returned error: %v", err)
+	models.responses = []app.ModelResponse{
+		{ToolCalls: []app.ModelToolCall{{CallID: "call_terminal_1", Name: limitedTool.Name, Arguments: `{"query":"target-123"}`}},
+			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 4, OutputTokens: 2}},
+		{ToolCalls: []app.ModelToolCall{{CallID: "call_alternative_1", Name: alternativeTool.Name, Arguments: `{"query":"target-123"}`}},
+			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 7, OutputTokens: 3}},
+		{Text: "The first connector was rate-limited. The second authorized connector returned matching evidence for target-123.",
+			StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}},
 	}
-	if len(tools.calls) != 1 || len(models.calls) != 1 || len(tools.admissionCalls) != 2 || tools.finisherCalls != 1 || store.stopped != 1 {
-		t.Fatalf("tool calls=%d model calls=%d admissions=%d finisher=%d stopped=%d; want one dispatched tool, no follow-up model turn, and a stopped runtime",
-			len(tools.calls), len(models.calls), len(tools.admissionCalls), tools.finisherCalls, store.stopped)
+
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
+		t.Fatalf("rate-limit reroute completion = %v; want normal verified-completion handoff", err)
+	}
+	if len(tools.calls) != 2 || len(models.calls) != 3 || len(tools.admissionCalls) != 4 || store.stopped != 1 {
+		t.Fatalf("tool calls=%v model calls=%d admissions=%d stopped=%d; want same-session alternative execution and normal stop",
+			len(tools.calls), len(models.calls), len(tools.admissionCalls), store.stopped)
+	}
+	if tools.calls[0].Name != limitedTool.Name || tools.calls[1].Name != alternativeTool.Name {
+		t.Fatalf("DSH did not select the authorized alternative: first=%q second=%q",
+			tools.calls[0].Name, tools.calls[1].Name)
+	}
+	for index, call := range models.calls {
+		if call.Task == nil || call.Task.AgentSessionID == "" || index > 0 && call.Task.AgentSessionID != models.calls[0].Task.AgentSessionID {
+			t.Fatalf("model call %d left the original DSH session: %+v", index, call.Task)
+		}
 	}
 	entries := logs.FilterMessage("DSH connector returned a terminal failure result").All()
 	if len(entries) != 1 {
@@ -3227,13 +3243,38 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 	}
 	fields := entries[0].ContextMap()
 	if fields["task_id"] != value.ID || fields["failure_stage"] != "tool_execution" ||
-		fields["failure_reason"] != "connector_rate_limited" || fields["tool_name"] != tool.Name ||
+		fields["failure_reason"] != "connector_rate_limited" || fields["tool_name"] != limitedTool.Name ||
 		fields["tool_call_id"] != "call_terminal_1" || fields["tool_dispatch_status"] != "result_received" ||
 		fields["retry_after_seconds"] != int64(300) {
 		t.Fatalf("terminal connector diagnostic fields = %+v", fields)
 	}
 	if strings.Contains(fmt.Sprint(fields), "structured_content") {
 		t.Fatalf("terminal connector diagnostic log included raw output: %+v", fields)
+	}
+	var second struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"toolCallId"`
+			Content    []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(models.calls[1].RawRequest, &second); err != nil {
+		t.Fatal(err)
+	}
+	foundSafeFailure := false
+	for _, message := range second.Messages {
+		if message.Role == "tool" && message.ToolCallID == "call_terminal_1" && len(message.Content) == 1 {
+			text := message.Content[0].Text
+			foundSafeFailure = strings.Contains(text, "Retry-After of 300 seconds") &&
+				strings.Contains(text, "Do not call this same connector again") &&
+				strings.Contains(text, "another connector already authorized") &&
+				!strings.Contains(text, "structured_content")
+		}
+	}
+	if !foundSafeFailure {
+		t.Fatalf("same DSH session did not receive a safe rerouting instruction: %s", models.calls[1].RawRequest)
 	}
 	var session, toolLinked bool
 	var exported []string

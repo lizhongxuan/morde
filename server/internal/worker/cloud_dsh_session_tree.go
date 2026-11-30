@@ -2255,6 +2255,14 @@ func (e *CloudDSHExecutor) resolveCloudDSHAgentRequestForSession(ctx context.Con
 	return nil
 }
 
+func cloudDSHTerminalToolFailureMessage(retryAfterSeconds int64, retryAfterKnown bool) string {
+	message := "The selected MCP connector returned a confirmed rate limit. Do not call this same connector again under the current Task authorization. Continue with another connector already authorized for this Task or independent work. If the original requirement still lacks evidence, keep it pending and report the limitation."
+	if retryAfterKnown {
+		return fmt.Sprintf("The selected MCP connector returned a confirmed Retry-After of %d seconds. Do not call this same connector again under the current Task authorization. Continue with another connector already authorized for this Task or independent work. If the original requirement still lacks evidence, keep it pending and report the limitation.", retryAfterSeconds)
+	}
+	return message
+}
+
 func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fence app.AgentInstanceFence,
 	input io.WriteCloser, output io.ReadCloser, resume, toolsAllowed, streamAllowed bool, completion *app.CloudDSHTaskCompletion, onStart func()) (runErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -4209,17 +4217,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					fields = append(fields, zap.Int64("retry_after_seconds", retryAfterSeconds))
 				}
 				e.cloudDSHDiagnosticLogger(ctx, value, state).Warn("DSH connector returned a terminal failure result", fields...)
-				if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
-					return err
-				}
-				finisher, ok := e.options.Tools.(app.AgentToolTerminalAttemptFinisher)
-				if !ok {
-					return cloudDSHToolExecutionFailureFor(frame, "terminal_finisher_unavailable", nil)
-				}
-				if err := finisher.FailTerminalToolAttempt(ctx, value, call); err != nil {
-					return cloudDSHToolExecutionFailureFor(frame, "terminal_result_persist_error", err)
-				}
-				return errCloudDSHTerminalToolAttempt
+				result.Output = cloudDSHTerminalToolFailureMessage(retryAfterSeconds, retryAfterKnown)
+				result.TerminalForAttempt = false
 			}
 			toolImages, err := state.images.add(result.Images)
 			if err != nil {
