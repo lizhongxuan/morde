@@ -480,6 +480,8 @@ DSH 在工具回包后、候选准备结束时、检查点接管后共用一个�
 
 **Runner 第一版范围。** 保留已支持的精确 Go 检查。为 G04 所需的无缓存全量、race、vet、格式和 diff 分别定义检查类别及可接受证据。测试类必须记录实际发现/执行/跳过的清单和工作区摘要。vet/格式/diff 记录对应工具版本、目标、退出码和检查范围。独立 grader 的命令和隐藏用例保留在隔离审查器。对于非 Go 项目，先按受权命令提供真实退出、范围和日志。只有某一 runner 经等价夹具校验，才开放该语言的“覆盖已核实”。当前 Gate 对要求全集的确认还依赖已认证用户对该 manifest 完整、准确的显式证明。因此“本候选列出的检查已通过”可以独立交付，正式整体验收没有该证明时保持 pending，普通仓库问答无需用户签核。[Go 执行适配](../../runtime/morde-runtime/runtimeactions/shell_linux.go) · [真实范围校验](../../server/internal/app/task_validation_plan_replay.go) · [要求集合确认事务](../../server/internal/store/postgres/task_validation_plan_replay.go)
 
+G13 新写的同一条根测试可通过受限 `regression_test_pair` 执行：App 仅在当前必需 typed check、候选 checkpoint 高于输入、且当前 B01 回执能提供唯一固定只读 baseline view 时发起；Runtime 把候选包内经校验的 `_test.go` 清单以只读 overlay 加到 baseline，并在 baseline 与当前候选两个只读 view 上运行同一窄化命令、环境和工具链。复合回执同时绑定两侧 view/checkpoint/snapshot、overlay 文件与 chunk 摘要、独立退出码及 runner 事实；Store 重新核验 B01 来源和候选 manifest 后才把配对事实交给 Review replay。配对证据失败或不完整时保持 pending，baseline 事实不改变候选 H07 状态。[复合 G13 runner](../../runtime/morde-runtime/runtimeactions/shell_linux.go) · [App 配对请求](../../server/internal/app/task_validation_regression_pair.go) · [Store 回放](../../server/internal/store/postgres/task_validation_plan_replay.go)
+
 ### 8.2 把自然语言结论接到现有证据模型
 
 保留 `TaskResultClaim{claim_id,start_byte,end_byte,evidence_refs}` 和 `TaskValidationEvidenceRecord` 作为存储与审核合同。为需要取证的任务，在既有根会话证据工具上增加版本协商的完成输入。模型提交有顺序的短段 `blocks[{id, text, claim_kind, references[]}]`，其中引用只能选择当前任务中模型实际可见的调用/来源 ID。推断段关联依据及限定条件，未能核实的要求列明原因。旧版本继续支持原来的精确文本和偏移。

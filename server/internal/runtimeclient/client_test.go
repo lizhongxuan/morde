@@ -445,6 +445,46 @@ func TestSetTaskWorkspaceViewEchoesTheExactTaskCheckpoint(t *testing.T) {
 	}
 }
 
+func TestExecuteCarriesRegressionTestPairIdentity(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	pair := RegressionTestPairRequest{BaselineViewID: "v" + strings.Repeat("b", 64),
+		BaselineSnapshotSHA256: strings.Repeat("c", 64), PairingReceiptSHA256: strings.Repeat("d", 64),
+		CandidateViewID: "v" + strings.Repeat("a", 64), CandidateCheckpointRevision: 4,
+		CandidateSnapshotSHA256: strings.Repeat("e", 64)}
+	request := ExecuteRequest{HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1,
+		WorkspaceViewID: pair.CandidateViewID, WorkspaceCheckpointRevision: pair.CandidateCheckpointRevision,
+		OperationID: operationID, LeaseVersion: 3, Capability: "shell.exec", Action: "run",
+		Arguments: json.RawMessage(`{"command":"go test -run=^TestExample$ ./pkg"}`), RegressionTestPair: &pair}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/runtime/v1/operations" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var got ExecuteRequest
+		readJSON(t, r, &got)
+		if got.RegressionTestPair == nil || *got.RegressionTestPair != pair || got.WorkspaceViewID != pair.CandidateViewID {
+			t.Errorf("Execute pair = %#v view=%s", got.RegressionTestPair, got.WorkspaceViewID)
+		}
+		writeJSON(t, w, OperationResponse{ProtocolVersion: ProtocolVersion, RequestFence: fence, Operation: Operation{
+			HostID: hostID, RuntimeGeneration: fence.RuntimeGeneration, RuntimeInstanceID: fence.RuntimeInstanceID,
+			ControlVersion: fence.ControlVersion, TaskID: taskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+			WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, OperationID: operationID,
+			LeaseVersion: request.LeaseVersion, Capability: request.Capability, Action: request.Action,
+			Status: OperationSucceeded, Result: json.RawMessage(`{}`),
+		}})
+	}))
+	defer server.Close()
+	client, err := New(server.URL, runtimeCredential, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Execute(context.Background(), request); err != nil {
+		t.Fatalf("Execute() = %v", err)
+	}
+}
+
 func TestPinTaskWorkspaceBaselineViewRequiresExactReadOnlySourceIdentity(t *testing.T) {
 	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
 	request := PinTaskWorkspaceBaselineViewRequest{
@@ -839,6 +879,28 @@ func TestValidationHelpersCoverRuntimeFencesAndEnums(t *testing.T) {
 	validOperationRequest := ExecuteRequest{HostFence: validFence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1, WorkspaceViewID: "v" + strings.Repeat("a", 64), WorkspaceCheckpointRevision: 0, OperationID: operationID, LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"workspace_id":"w1234567"}`)}
 	if err := validateExecute(validOperationRequest); err != nil {
 		t.Fatalf("valid execute request: %v", err)
+	}
+	pairViewID := "v" + strings.Repeat("b", 64)
+	validPair := RegressionTestPairRequest{BaselineViewID: pairViewID, BaselineSnapshotSHA256: strings.Repeat("c", 64),
+		PairingReceiptSHA256: strings.Repeat("d", 64), CandidateViewID: validOperationRequest.WorkspaceViewID,
+		CandidateCheckpointRevision: 2, CandidateSnapshotSHA256: strings.Repeat("e", 64)}
+	pairedRequest := validOperationRequest
+	pairedRequest.WorkspaceCheckpointRevision = validPair.CandidateCheckpointRevision
+	pairedRequest.RegressionTestPair = &validPair
+	if err := validateExecute(pairedRequest); err != nil {
+		t.Fatalf("valid regression pair execute request: %v", err)
+	}
+	badPair := validPair
+	badPair.CandidateCheckpointRevision++
+	pairedRequest.RegressionTestPair = &badPair
+	if err := validateExecute(pairedRequest); err == nil {
+		t.Fatal("execute request with candidate checkpoint mismatch was accepted")
+	}
+	badPair = validPair
+	badPair.BaselineViewID = badPair.CandidateViewID
+	pairedRequest.RegressionTestPair = &badPair
+	if err := validateExecute(pairedRequest); err == nil {
+		t.Fatal("execute request with identical baseline/candidate view was accepted")
 	}
 	for _, request := range []ExecuteRequest{
 		{HostFence: validFence, TaskID: taskID, OperationID: operationID, LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"workspace_id":"w1234567"}`)},

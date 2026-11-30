@@ -350,10 +350,17 @@ func boundedRuntimeLeaseExpiry(now, taskExpiry time.Time) time.Time {
 
 func (s *RuntimeSession) Execute(ctx context.Context, taskID, operationID string, leaseVersion int64, capability, action string, arguments json.RawMessage, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64) (runtimeclient.Operation, error) {
 	return s.execute(ctx, taskID, operationID, leaseVersion, capability, action, arguments, workspaceID,
-		bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil)
+		bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, nil)
 }
 
-func (s *RuntimeSession) execute(ctx context.Context, taskID, operationID string, leaseVersion int64, capability, action string, arguments json.RawMessage, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64, outputCapture *runtimeclient.SupplementalOutputCaptureIdentity) (runtimeclient.Operation, error) {
+func (s *RuntimeSession) ExecuteWithRegressionTestPair(ctx context.Context, taskID, operationID string, leaseVersion int64,
+	capability, action string, arguments json.RawMessage, workspaceID string, bindingVersion int64, workspaceViewID string,
+	workspaceCheckpointRevision int64, inputRevision *int64, pair runtimeclient.RegressionTestPairRequest) (runtimeclient.Operation, error) {
+	return s.execute(ctx, taskID, operationID, leaseVersion, capability, action, arguments, workspaceID,
+		bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, &pair)
+}
+
+func (s *RuntimeSession) execute(ctx context.Context, taskID, operationID string, leaseVersion int64, capability, action string, arguments json.RawMessage, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64, outputCapture *runtimeclient.SupplementalOutputCaptureIdentity, regressionTestPair *runtimeclient.RegressionTestPairRequest) (runtimeclient.Operation, error) {
 	if s == nil || s.client == nil {
 		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidState, "runtime session is unavailable")
 	}
@@ -362,6 +369,11 @@ func (s *RuntimeSession) execute(ctx context.Context, taskID, operationID string
 		outputCapture.WorkspaceViewID != workspaceViewID || outputCapture.WorkspaceCheckpointRevision != workspaceCheckpointRevision ||
 		!runtimeclient.ValidSupplementalOutputCaptureIdentity(*outputCapture)) {
 		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidArgument, "supplemental output capture identity is invalid")
+	}
+	if regressionTestPair != nil && (capability != "shell.exec" || action != "run" ||
+		!runtimeclient.ValidRegressionTestPairRequest(*regressionTestPair) || regressionTestPair.CandidateViewID != workspaceViewID ||
+		regressionTestPair.CandidateCheckpointRevision != workspaceCheckpointRevision) {
+		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidArgument, "regression test pair identity is invalid")
 	}
 	if runtimeclient.WorkspaceScopedCapability(capability) {
 		if inputRevision == nil || *inputRevision < 0 || workspaceCheckpointRevision < *inputRevision {
@@ -382,7 +394,7 @@ func (s *RuntimeSession) execute(ctx context.Context, taskID, operationID string
 		WorkspaceID: workspaceID, BindingVersion: bindingVersion,
 		WorkspaceViewID: workspaceViewID, WorkspaceCheckpointRevision: workspaceCheckpointRevision,
 		LeaseVersion: leaseVersion, Capability: capability, Action: action, Arguments: arguments,
-		OutputCapture: outputCapture,
+		OutputCapture: outputCapture, RegressionTestPair: regressionTestPair,
 	})
 }
 

@@ -1315,6 +1315,10 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 			return contract.Operation{}, ErrFenceRejected
 		}
 		if baseline, baselineOK := m.taskWorkspaceBaselineViews[request.TaskID]; baselineOK && request.WorkspaceViewID == baseline.viewID {
+			if request.RegressionTestPair != nil {
+				m.mu.Unlock()
+				return contract.Operation{}, ErrFenceRejected
+			}
 			runner, trustedBaselineRunner := m.handlers[handlerKey(request.Capability, request.Action)].(readOnlyTaskWorkspaceBaselineRunner)
 			if request.Capability != "shell.exec" || request.Action != "run" ||
 				!trustedBaselineRunner || !runner.SupportsReadOnlyTaskWorkspaceBaseline() ||
@@ -1327,12 +1331,39 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 			}
 			request.WorkspaceViewRole = contract.WorkspaceViewRoleBaseline
 			request.WorkspaceViewSnapshotSHA256 = baseline.snapshotSHA
-		} else if view.checkpointRevision != request.WorkspaceCheckpointRevision || view.viewID != request.WorkspaceViewID {
-			m.mu.Unlock()
-			return contract.Operation{}, ErrFenceRejected
+		} else {
+			if view.checkpointRevision != request.WorkspaceCheckpointRevision || view.viewID != request.WorkspaceViewID {
+				m.mu.Unlock()
+				return contract.Operation{}, ErrFenceRejected
+			}
+			if request.RegressionTestPair != nil {
+				baseline, baselineOK := m.taskWorkspaceBaselineViews[request.TaskID]
+				runner, trustedBaselineRunner := m.handlers[handlerKey(request.Capability, request.Action)].(readOnlyTaskWorkspaceBaselineRunner)
+				pair := request.RegressionTestPair
+				if request.Capability != "shell.exec" || request.Action != "run" || !trustedBaselineRunner ||
+					!runner.SupportsReadOnlyTaskWorkspaceBaseline() || !contract.ValidRegressionTestPairRequest(*pair) || !baselineOK ||
+					pair.BaselineViewID != baseline.viewID || pair.BaselineSnapshotSHA256 != baseline.snapshotSHA ||
+					pair.PairingReceiptSHA256 != baseline.pairingReceiptSHA || pair.CandidateViewID != view.viewID ||
+					pair.CandidateCheckpointRevision != view.checkpointRevision || pair.CandidateSnapshotSHA256 == "" ||
+					baseline.workspaceID != request.WorkspaceID || baseline.bindingVersion != request.BindingVersion ||
+					baseline.inputRevision != view.inputRevision || baseline.inputManifestSHA != view.manifestSHA256 ||
+					baseline.sourceViewID != view.viewID || baseline.checkpointRevision >= view.checkpointRevision ||
+					!validLowerSHA256(baseline.snapshotSHA) || !validLowerSHA256(baseline.pairingReceiptSHA) ||
+					!validLowerSHA256(pair.CandidateSnapshotSHA256) {
+					m.mu.Unlock()
+					return contract.Operation{}, ErrFenceRejected
+				}
+				request.WorkspaceViewSnapshotSHA256 = pair.CandidateSnapshotSHA256
+				request.RegressionTestPairIdentity = &contract.RegressionTestPairIdentity{
+					BaselineViewID: baseline.viewID, BaselineSnapshotSHA256: baseline.snapshotSHA,
+					PairingReceiptSHA256: baseline.pairingReceiptSHA, BaselineCheckpointRevision: baseline.checkpointRevision,
+					CandidateViewID: view.viewID, CandidateCheckpointRevision: view.checkpointRevision,
+					CandidateSnapshotSHA256: pair.CandidateSnapshotSHA256,
+				}
+			}
 		}
 		request.WorkspaceDirectory = request.TaskID + "/" + request.WorkspaceViewID
-	} else if request.WorkspaceID != "" || request.BindingVersion != 0 || request.WorkspaceViewID != "" || request.WorkspaceCheckpointRevision != 0 {
+	} else if request.WorkspaceID != "" || request.BindingVersion != 0 || request.WorkspaceViewID != "" || request.WorkspaceCheckpointRevision != 0 || request.RegressionTestPair != nil {
 		m.mu.Unlock()
 		return contract.Operation{}, ErrInvalidRequest
 	}
@@ -1940,7 +1971,14 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 	if len(request.Arguments) == 0 || len(request.Arguments) > MaxRequestBytes || !isJSONObject(request.Arguments) {
 		return nil, "", ErrInvalidRequest
 	}
+	if request.RegressionTestPairIdentity != nil {
+		return nil, "", ErrInvalidRequest
+	}
 	if request.OutputCapture != nil && !validExecuteOutputCapture(request) {
+		return nil, "", ErrInvalidRequest
+	}
+	if request.RegressionTestPair != nil && (!contract.ValidRegressionTestPairRequest(*request.RegressionTestPair) ||
+		request.Capability != "shell.exec" || request.Action != "run" || !contract.WorkspaceScopedCapability(request.Capability)) {
 		return nil, "", ErrInvalidRequest
 	}
 	decoder := json.NewDecoder(bytes.NewReader(request.Arguments))
@@ -1973,6 +2011,7 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 		Action             string                                      `json:"action"`
 		Arguments          json.RawMessage                             `json:"arguments"`
 		OutputCapture      *contract.SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
+		RegressionTestPair *contract.RegressionTestPairRequest         `json:"regression_test_pair,omitempty"`
 	}{
 		ProtocolVersion: request.ProtocolVersion, HostID: request.HostID,
 		Generation: request.RuntimeGeneration, InstanceID: request.RuntimeInstanceID,
@@ -1981,6 +2020,7 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 		WorkspaceViewID: request.WorkspaceViewID, CheckpointRevision: request.WorkspaceCheckpointRevision,
 		OperationID: request.OperationID, LeaseVersion: request.LeaseVersion,
 		Capability: request.Capability, Action: request.Action, Arguments: arguments, OutputCapture: request.OutputCapture,
+		RegressionTestPair: request.RegressionTestPair,
 	}
 	encoded, err := json.Marshal(stable)
 	if err != nil {
@@ -2179,6 +2219,14 @@ func cloneRequest(request *contract.ExecuteRequest) *contract.ExecuteRequest {
 	if request.OutputCapture != nil {
 		identity := *request.OutputCapture
 		copyOfRequest.OutputCapture = &identity
+	}
+	if request.RegressionTestPair != nil {
+		pair := *request.RegressionTestPair
+		copyOfRequest.RegressionTestPair = &pair
+	}
+	if request.RegressionTestPairIdentity != nil {
+		identity := *request.RegressionTestPairIdentity
+		copyOfRequest.RegressionTestPairIdentity = &identity
 	}
 	return &copyOfRequest
 }

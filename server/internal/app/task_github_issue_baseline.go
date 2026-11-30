@@ -103,9 +103,9 @@ type TaskGitHubIssueBaselineStore interface {
 }
 
 // TaskGitHubIssueBaselineCurrentReader returns the unique current authorized
-// receipt for a running Task. Runtime uses it only to select the pinned
-// read-only view for the first typed regression test at the unchanged input
-// checkpoint.
+// receipt for a running Task. Runtime uses the pinned read-only view for the
+// first typed regression test and for a later candidate overlay pair after the
+// candidate advances.
 type TaskGitHubIssueBaselineCurrentReader interface {
 	ReadCurrentTaskGitHubIssueBaseline(context.Context, string, string, int64) (StoredTaskGitHubIssueBaseline, error)
 }

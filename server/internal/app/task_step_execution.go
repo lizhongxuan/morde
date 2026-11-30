@@ -35,6 +35,7 @@ type taskStepShellOutput struct {
 	WorkspaceSnapshotSHA256After  string                               `json:"workspace_snapshot_sha256_after,omitempty"`
 	VerificationCheck             *TaskValidationCheckExecutionReceipt `json:"verification_check,omitempty"`
 	CoverageReceipt               *TaskValidationRunnerCoverageReceipt `json:"coverage_receipt,omitempty"`
+	RegressionTestPairReceipt     *TaskValidationRegressionPairReceipt `json:"regression_test_pair_receipt,omitempty"`
 }
 
 // TaskValidationCheckExecutionReceipt is written by the server-side tool
@@ -75,6 +76,7 @@ type TaskValidationRunnerCoverageReceipt struct {
 	PackageSelector                  string `json:"package_selector"`
 	TestSelector                     string `json:"test_selector"`
 	ExactCommandSHA256               string `json:"exact_command_sha256"`
+	ExitCode                         int    `json:"exit_code"`
 	TaskID                           string `json:"task_id"`
 	WorkspaceID                      string `json:"workspace_id"`
 	WorkspaceDirectory               string `json:"workspace_directory"`
@@ -102,6 +104,43 @@ type TaskValidationRunnerCoverageReceipt struct {
 	SkippedTestRootCount             int    `json:"skipped_test_root_count,omitempty"`
 	FailureSignatureSHA256           string `json:"failure_signature_sha256,omitempty"`
 	ParserComplete                   bool   `json:"parser_complete"`
+}
+
+// TaskValidationRegressionPairReceipt binds the Runtime's one-operation
+// baseline overlay and candidate run. Store still rebuilds trusted pair
+// evidence from the durable operation and B01 source records.
+type TaskValidationRegressionPairReceipt struct {
+	Version                     int                                   `json:"version"`
+	PairingReceiptSHA256        string                                `json:"pairing_receipt_sha256"`
+	PackageSelector             string                                `json:"package_selector"`
+	TestSelector                string                                `json:"test_selector"`
+	TargetTestName              string                                `json:"target_test_name"`
+	TestDefinitionSHA256        string                                `json:"test_definition_sha256"`
+	OverlaySHA256               string                                `json:"overlay_sha256"`
+	OverlayFiles                []TaskValidationRegressionOverlayFile `json:"overlay_files"`
+	BaselineViewID              string                                `json:"baseline_view_id"`
+	BaselineCheckpointRevision  int64                                 `json:"baseline_checkpoint_revision"`
+	BaselineSnapshotSHA256      string                                `json:"baseline_snapshot_sha256"`
+	BaselineRunner              *TaskValidationRunnerCoverageReceipt  `json:"baseline_runner"`
+	CandidateViewID             string                                `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64                                 `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string                                `json:"candidate_snapshot_sha256"`
+	CandidateRunner             *TaskValidationRunnerCoverageReceipt  `json:"candidate_runner"`
+}
+
+type TaskValidationRegressionOverlayFile struct {
+	Path      string                                 `json:"path"`
+	Package   string                                 `json:"package"`
+	Kind      string                                 `json:"kind"`
+	SizeBytes int64                                  `json:"size_bytes"`
+	Mode      uint32                                 `json:"mode"`
+	SHA256    string                                 `json:"sha256"`
+	Chunks    []TaskValidationRegressionOverlayChunk `json:"chunks"`
+}
+
+type TaskValidationRegressionOverlayChunk struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 var taskStepSecretAssignment = regexp.MustCompile("(?i)((?:--)?(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|authorization|credential|client[_-]?secret|private[_-]?key|access[_-]?key|refresh[_-]?token)[\"']?\\s*(?:=|:|\\s)\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}&]+)")

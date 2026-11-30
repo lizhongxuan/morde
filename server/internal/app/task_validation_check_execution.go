@@ -110,11 +110,20 @@ func attestReconciledTaskValidationShellResult(ctx context.Context, request Agen
 
 func validTaskPlanVerificationCommand(check task.PlanVerificationCheck) bool {
 	command := check.Command
-	if command == "" || strings.TrimSpace(command) != command || strings.ContainsAny(command, "&|;\n\r<>$`\\\"'()#!") {
+	if command == "" || strings.TrimSpace(command) != command {
 		return false
 	}
 	if check.Kind == task.PlanVerificationCheckTest {
+		if taskValidationTargetedGoTestCommand(command) {
+			return true
+		}
+		if strings.ContainsAny(command, "&|;\n\r<>$`\\\"'()#!") {
+			return false
+		}
 		return isDirectTestCommand(command)
+	}
+	if strings.ContainsAny(command, "&|;\n\r<>$`\\\"'()#!") {
+		return false
 	}
 	fields := strings.Fields(command)
 	if len(fields) == 0 || fields[0] == "env" || fields[0] == "sudo" || strings.Contains(fields[0], "=") {

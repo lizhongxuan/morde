@@ -5,6 +5,7 @@ package runtimeactions
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -368,6 +369,154 @@ func TestTrustedGoRunnerEnvironmentAndToolchainDigestsAreStable(t *testing.T) {
 		environment != trustedGoEnvironmentSHA256() || toolchain != trustedGoToolchainSHA256(version) ||
 		toolchain == trustedGoToolchainSHA256("go version go1.25.4 linux/amd64") {
 		t.Fatalf("runner identities are not stable or distinct: env=%q toolchain=%q", environment, toolchain)
+	}
+	var workEnvFound bool
+	for _, entry := range trustedGoEnvironmentContract {
+		if entry.name == "GOWORK" && entry.value == "off" {
+			workEnvFound = true
+		}
+	}
+	if !workEnvFound {
+		t.Fatal("Trusted Go environment does not disable ambient go.work files")
+	}
+}
+
+func TestParseRegressionTestPairCommandUsesNarrowTargetedWhitelist(t *testing.T) {
+	for _, test := range []struct {
+		command string
+		valid   bool
+	}{
+		{command: "go test -vet=off -run '^TestG13PublicLiteralBracketValue$' -count=1 -v .", valid: true},
+		{command: "go test -vet=off -run '^TestPairCase$' -count=1 -v ./internal/app", valid: true},
+		{command: "go test -run=^TestPairCase$ .", valid: true},
+		{command: "go test ./..."},
+		{command: "go test -run '^TestPairCase$' ."},
+		{command: "go test -vet=all -run '^TestPairCase$' -count=1 -v ."},
+		{command: "go test -vet=off -run 'TestPairCase' -count=1 -v ."},
+		{command: "go test -vet=off -run '^TestPairCase$' -count=2 -v ."},
+		{command: "go test -vet=off -run '^TestPairCase$' -count=1 -v .; echo unsafe"},
+	} {
+		got, ok := parseRegressionTestPairCommand(test.command)
+		if ok != test.valid {
+			t.Fatalf("parseRegressionTestPairCommand(%q)=(%+v,%v), want valid=%v", test.command, got, ok, test.valid)
+		}
+		if ok && (got.spec.ScopeMode != "targeted" || got.spec.TestSelector == "" || got.spec.PackageSelector == "./..." ||
+			got.vetOff != strings.Contains(test.command, "-vet=off") || got.countOne != strings.Contains(test.command, "-count=1") ||
+			got.verbose != strings.Contains(test.command, " -v ")) {
+			t.Fatalf("pair command parsed to unexpected scope/options: %+v", got)
+		}
+	}
+}
+
+func TestBuildRegressionTestOverlayIsCandidateTestOnlyAndDigestStable(t *testing.T) {
+	candidatePath, baselinePath := t.TempDir(), t.TempDir()
+	for _, path := range []string{filepath.Join(candidatePath, "pkg"), filepath.Join(baselinePath, "pkg")} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidateBytes := []byte("package pkg\nfunc TestPairCase() {}\n")
+	if err := os.WriteFile(filepath.Join(candidatePath, "pkg", "candidate_test.go"), candidateBytes, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baselinePath, "pkg", "baseline_test.go"), []byte("package pkg\nfunc TestOld() {}\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	candidateRoot, err := os.OpenRoot(candidatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidateRoot.Close()
+	baselineRoot, err := os.OpenRoot(baselinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer baselineRoot.Close()
+	candidate := goSourceInventory{
+		all:         map[string]goPackageInventory{"example.invalid/pkg": {importPath: "example.invalid/pkg", relativeDir: "pkg", goFiles: []string{"prod.go"}, testGoFiles: []string{"candidate_test.go"}}},
+		testBearing: map[string]bool{"example.invalid/pkg": true},
+	}
+	baseline := goSourceInventory{
+		all:         map[string]goPackageInventory{"example.invalid/pkg": {importPath: "example.invalid/pkg", relativeDir: "pkg", goFiles: []string{"prod.go"}, testGoFiles: []string{"baseline_test.go"}}},
+		testBearing: map[string]bool{"example.invalid/pkg": true},
+	}
+	build, ok := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidate, baseline, "/home/gem/workspace/wabc1234")
+	if !ok || len(build.files) != 1 || len(build.files[0].Chunks) != 1 {
+		t.Fatalf("buildRegressionTestOverlay=(%+v,%v), want one candidate test source", build, ok)
+	}
+	if build.files[0].Path != "pkg/candidate_test.go" || build.files[0].Package != "example.invalid/pkg" ||
+		build.files[0].Kind != "test" || build.files[0].SizeBytes != int64(len(candidateBytes)) ||
+		build.files[0].Chunks[0].SHA256 != build.files[0].SHA256 || build.files[0].Chunks[0].SizeBytes != build.files[0].SizeBytes {
+		t.Fatalf("overlay source metadata mismatch: %+v", build.files[0])
+	}
+	if build.manifest.Replace["/home/gem/workspace/wabc1234/pkg/candidate_test.go"] != "/tmp/morde-regression-candidate/pkg/candidate_test.go" ||
+		build.manifest.Replace["/home/gem/workspace/wabc1234/pkg/baseline_test.go"] != "" {
+		t.Fatalf("overlay map does not replace candidate and remove baseline test files: %+v", build.manifest.Replace)
+	}
+	digestFiles := []regressionTestOverlayDigestFile{{
+		Path: build.files[0].Path, Package: build.files[0].Package, Kind: build.files[0].Kind,
+		SizeBytes: build.files[0].SizeBytes, Mode: build.files[0].Mode, SHA256: build.files[0].SHA256,
+	}}
+	digestJSON, err := json.Marshal(digestFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(digestJSON)
+	if build.digest != hex.EncodeToString(digest[:]) {
+		t.Fatalf("overlay digest=%q, want canonical digest %x", build.digest, digest)
+	}
+}
+
+func TestBuildRegressionTestOverlayRejectsUnlistedPathConflicts(t *testing.T) {
+	candidatePath, baselinePath := t.TempDir(), t.TempDir()
+	for _, path := range []string{filepath.Join(candidatePath, "pkg"), filepath.Join(baselinePath, "pkg")} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(candidatePath, "pkg", "new_test.go"), []byte("package pkg\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baselinePath, "pkg", "new_test.go"), []byte("package pkg\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	candidateRoot, err := os.OpenRoot(candidatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidateRoot.Close()
+	baselineRoot, err := os.OpenRoot(baselinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer baselineRoot.Close()
+	candidate := goSourceInventory{
+		all:         map[string]goPackageInventory{"example.invalid/pkg": {importPath: "example.invalid/pkg", relativeDir: "pkg", testGoFiles: []string{"new_test.go"}}},
+		testBearing: map[string]bool{"example.invalid/pkg": true},
+	}
+	baseline := goSourceInventory{
+		all:         map[string]goPackageInventory{"example.invalid/pkg": {importPath: "example.invalid/pkg", relativeDir: "pkg"}},
+		testBearing: map[string]bool{"example.invalid/pkg": true},
+	}
+	if build, ok := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidate, baseline, "/home/gem/workspace/wabc1234"); ok || build.digest != "" {
+		t.Fatalf("unlisted baseline path conflict produced an overlay: build=%+v ok=%v", build, ok)
+	}
+}
+
+func TestRegressionPairRunnerReceiptsBindPostSnapshotsToBothViews(t *testing.T) {
+	baselineSnapshot := strings.Repeat("a", 64)
+	candidateSnapshot := strings.Repeat("b", 64)
+	baseline := &shellRunnerCoverageReceipt{WorkspaceSnapshotSHA256Before: baselineSnapshot}
+	candidate := &shellRunnerCoverageReceipt{WorkspaceSnapshotSHA256Before: candidateSnapshot}
+	if !setRegressionTestPairRunnerPostSnapshots(candidate, baseline, candidateSnapshot, baselineSnapshot) {
+		t.Fatal("valid post-run snapshots were not attached to both runner receipts")
+	}
+	if candidate.WorkspaceSnapshotSHA256After != candidateSnapshot || baseline.WorkspaceSnapshotSHA256After != baselineSnapshot {
+		t.Fatalf("post-run identities candidate=%q baseline=%q; want %q and %q",
+			candidate.WorkspaceSnapshotSHA256After, baseline.WorkspaceSnapshotSHA256After, candidateSnapshot, baselineSnapshot)
+	}
+	if setRegressionTestPairRunnerPostSnapshots(candidate, baseline, strings.Repeat("c", 64), baselineSnapshot) {
+		t.Fatal("changed candidate snapshot was accepted as a complete pair receipt")
 	}
 }
 

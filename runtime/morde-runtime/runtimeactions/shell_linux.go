@@ -210,6 +210,46 @@ func (h *ShellHandler) SupportsSupplementalOutputCapture() bool { return true }
 
 func (h *ShellHandler) SupportsReadOnlyTaskWorkspaceBaseline() bool { return h.goPath != "" }
 
+type regressionTestPairCommand struct {
+	spec     shellGoTestSpec
+	vetOff   bool
+	countOne bool
+	verbose  bool
+}
+
+// parseRegressionTestPairCommand keeps pair execution on the typed Go test
+// path while allowing only the exact bounded flags used by the G13 replay.
+// The quoted -run form is parsed as data; it is never passed through a shell.
+func parseRegressionTestPairCommand(command string) (regressionTestPairCommand, bool) {
+	fields := strings.Fields(command)
+	if strings.Join(fields, " ") != command || len(fields) < 4 || fields[0] != "go" || fields[1] != "test" {
+		return regressionTestPairCommand{}, false
+	}
+
+	vetOff, countOne, verbose := false, false, false
+	var selector, packageSelector string
+	switch {
+	case len(fields) == 4 && strings.HasPrefix(fields[2], "-run="):
+		selector, packageSelector = strings.TrimPrefix(fields[2], "-run="), fields[3]
+	case len(fields) == 5 && fields[2] == "-vet=off" && strings.HasPrefix(fields[3], "-run="):
+		vetOff = true
+		selector, packageSelector = strings.TrimPrefix(fields[3], "-run="), fields[4]
+	case len(fields) == 8 && fields[2] == "-vet=off" && fields[3] == "-run" &&
+		strings.HasPrefix(fields[4], "'^") && strings.HasSuffix(fields[4], "$'") &&
+		fields[5] == "-count=1" && fields[6] == "-v":
+		vetOff, countOne, verbose = true, true, true
+		selector, packageSelector = strings.TrimSuffix(strings.TrimPrefix(fields[4], "'"), "'"), fields[7]
+	default:
+		return regressionTestPairCommand{}, false
+	}
+	canonical := "go test -run=" + selector + " " + packageSelector
+	spec, ok := parseShellGoTestSpec(canonical)
+	if !ok || spec.ScopeMode != "targeted" || spec.TestSelector != selector {
+		return regressionTestPairCommand{}, false
+	}
+	return regressionTestPairCommand{spec: spec, vetOff: vetOff, countOne: countOne, verbose: verbose}, true
+}
+
 func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequest) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -232,7 +272,24 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	}
 	baselineRole := request.WorkspaceViewRole == contract.WorkspaceViewRoleBaseline
 	trustedSpec, trustedCommand := parseShellGoTestSpec(args.Command)
+	var pairCommand regressionTestPairCommand
+	if request.RegressionTestPair != nil {
+		var pairCommandOK bool
+		pairCommand, pairCommandOK = parseRegressionTestPairCommand(args.Command)
+		if !pairCommandOK {
+			return nil, ErrInvalidShellRequest
+		}
+		trustedSpec, trustedCommand = pairCommand.spec, true
+	}
+	if request.RegressionTestPair == nil && request.RegressionTestPairIdentity != nil {
+		return nil, ErrInvalidShellRequest
+	}
 	if baselineRole && (!trustedCommand || h.goPath == "" || request.WorkspaceViewID == "" || !validShellSHA256(request.WorkspaceViewSnapshotSHA256)) {
+		return nil, ErrInvalidShellRequest
+	}
+	if request.RegressionTestPair != nil && (baselineRole || h.goPath == "" || request.WorkspaceViewID == "" ||
+		request.RegressionTestPairIdentity == nil || !validRegressionTestPairRequestIdentity(request) ||
+		!validShellSHA256(request.WorkspaceViewSnapshotSHA256)) {
 		return nil, ErrInvalidShellRequest
 	}
 	var workspaceRoot *os.Root
@@ -277,6 +334,9 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	if baselineRole && relativeCWD != "." {
 		return nil, ErrInvalidShellRequest
 	}
+	if request.RegressionTestPair != nil && (relativeCWD != "." || request.Capability != shellCapability || request.Action != shellAction) {
+		return nil, ErrInvalidShellRequest
+	}
 	jailWorkspace := filepath.Join("/home/gem/workspace", request.WorkspaceID)
 	jailCWD := filepath.Join(jailWorkspace, relativeCWD)
 	operationContext, cancel := context.WithTimeout(ctx, timeout)
@@ -306,6 +366,10 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 		request.WorkspaceViewID != "" && relativeCWD == "." {
 		if captureSink != nil {
 			captureSink.MarkSupplementalOutputUnsupported("trusted_go_runner")
+		}
+		if request.RegressionTestPair != nil {
+			return h.executeRegressionTestPair(operationContext, request, args.Command, pairCommand, workspaceRoot, workspaceDir,
+				workspaceSnapshotBefore, jailWorkspace, jailCWD)
 		}
 		result, receipt, runErr := h.executeTrustedGoTest(operationContext, request, args.Command, spec,
 			workspaceRoot, workspaceDir, jailWorkspace, jailCWD, workspaceSnapshotBefore)
@@ -878,6 +942,7 @@ var trustedGoEnvironmentContract = []struct{ name, value string }{
 	{name: "TMPDIR", value: "/tmp"},
 	{name: "PWD", value: "<workspace-cwd>"},
 	{name: "GOENV", value: "off"},
+	{name: "GOWORK", value: "off"},
 	{name: "GOTOOLCHAIN", value: "local"},
 	{name: "GOPROXY", value: "off"},
 	{name: "GOSUMDB", value: "off"},
@@ -939,6 +1004,7 @@ type goListPackage struct {
 	ImportPath   string
 	Dir          string
 	Name         string
+	GoFiles      []string
 	TestGoFiles  []string
 	XTestGoFiles []string
 	Incomplete   bool
@@ -949,6 +1015,7 @@ type goListPackage struct {
 type goPackageInventory struct {
 	importPath   string
 	relativeDir  string
+	goFiles      []string
 	testGoFiles  []string
 	xTestGoFiles []string
 }
@@ -956,6 +1023,71 @@ type goPackageInventory struct {
 type goSourceInventory struct {
 	all         map[string]goPackageInventory
 	testBearing map[string]bool
+}
+
+type regressionTestOverlayFile struct {
+	Path      string                       `json:"path"`
+	Package   string                       `json:"package"`
+	Kind      string                       `json:"kind"`
+	SizeBytes int64                        `json:"size_bytes"`
+	Mode      uint32                       `json:"mode"`
+	SHA256    string                       `json:"sha256"`
+	Chunks    []regressionTestOverlayChunk `json:"chunks"`
+}
+
+type regressionTestOverlayChunk struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+type regressionTestOverlayDigestFile struct {
+	Path      string `json:"path"`
+	Package   string `json:"package"`
+	Kind      string `json:"kind"`
+	SizeBytes int64  `json:"size_bytes"`
+	Mode      uint32 `json:"mode"`
+	SHA256    string `json:"sha256"`
+}
+
+type regressionTestPairReceipt struct {
+	Version                     int                         `json:"version"`
+	PairingReceiptSHA256        string                      `json:"pairing_receipt_sha256"`
+	PackageSelector             string                      `json:"package_selector"`
+	TestSelector                string                      `json:"test_selector"`
+	TargetTestName              string                      `json:"target_test_name"`
+	TestDefinitionSHA256        string                      `json:"test_definition_sha256"`
+	OverlaySHA256               string                      `json:"overlay_sha256"`
+	OverlayFiles                []regressionTestOverlayFile `json:"overlay_files"`
+	BaselineViewID              string                      `json:"baseline_view_id"`
+	BaselineCheckpointRevision  int64                       `json:"baseline_checkpoint_revision"`
+	BaselineSnapshotSHA256      string                      `json:"baseline_snapshot_sha256"`
+	BaselineRunner              *shellRunnerCoverageReceipt `json:"baseline_runner"`
+	CandidateViewID             string                      `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64                       `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string                      `json:"candidate_snapshot_sha256"`
+	CandidateRunner             *shellRunnerCoverageReceipt `json:"candidate_runner"`
+}
+
+type regressionTestOverlayMount struct {
+	candidateDir *os.File
+	overlayDir   *os.File
+	manifestPath string
+}
+
+type regressionTestOverlayManifest struct {
+	Replace map[string]string `json:"Replace"`
+}
+
+type regressionTestOverlayBuild struct {
+	manifest regressionTestOverlayManifest
+	files    []regressionTestOverlayFile
+	digest   string
+	bytes    []byte
+}
+
+type regressionTestPairWorkspaceResult struct {
+	shellTaskWorkspaceResult
+	RegressionTestPairReceipt *regressionTestPairReceipt `json:"regression_test_pair_receipt,omitempty"`
 }
 
 type goTestEvent struct {
@@ -1030,18 +1162,23 @@ func parseGoSourceInventory(output, jailWorkspace, jailCWD string) (goSourceInve
 			!pathWithinRoot(jailWorkspace, cleanDir) {
 			return goSourceInventory{}, "", 0, false
 		}
+		if err := validGoListFiles(listed.GoFiles); err != nil {
+			return goSourceInventory{}, "", 0, false
+		}
 		if err := validGoListFiles(listed.TestGoFiles); err != nil {
 			return goSourceInventory{}, "", 0, false
 		}
 		if err := validGoListFiles(listed.XTestGoFiles); err != nil {
 			return goSourceInventory{}, "", 0, false
 		}
+		listed.GoFiles = append([]string(nil), listed.GoFiles...)
 		listed.TestGoFiles = append([]string(nil), listed.TestGoFiles...)
 		listed.XTestGoFiles = append([]string(nil), listed.XTestGoFiles...)
+		sort.Strings(listed.GoFiles)
 		sort.Strings(listed.TestGoFiles)
 		sort.Strings(listed.XTestGoFiles)
 		packageInventory := goPackageInventory{importPath: listed.ImportPath, relativeDir: filepath.ToSlash(relativeDir),
-			testGoFiles: listed.TestGoFiles, xTestGoFiles: listed.XTestGoFiles}
+			goFiles: listed.GoFiles, testGoFiles: listed.TestGoFiles, xTestGoFiles: listed.XTestGoFiles}
 		inventory.all[listed.ImportPath] = packageInventory
 		if len(listed.TestGoFiles)+len(listed.XTestGoFiles) > 0 {
 			inventory.testBearing[listed.ImportPath] = true
@@ -1527,6 +1664,11 @@ func hashStringInventory(items []string) string {
 // goCommand runs verification against a read-only Task view so tests cannot
 // mutate the source whose identity the runner reports.
 func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorkspace, jailCWD string) *exec.Cmd {
+	return h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, nil)
+}
+
+func (h *ShellHandler) goCommandWithRegressionOverlay(argv []string, workspaceDir *os.File, jailWorkspace, jailCWD string,
+	overlay *regressionTestOverlayMount) *exec.Cmd {
 	commandArgs := append([]string(nil), h.bwrapBase...)
 	commandArgs = append(commandArgs,
 		"--dir", "/dev", "--dev", "/dev",
@@ -1538,6 +1680,13 @@ func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorks
 		"--clearenv",
 	)
 	commandArgs = appendTrustedGoEnvironment(commandArgs, jailCWD)
+	if overlay != nil {
+		commandArgs = append(commandArgs,
+			"--dir", "/tmp/morde-regression-candidate",
+			"--ro-bind", "/proc/self/fd/4", "/tmp/morde-regression-candidate",
+			"--dir", "/tmp/morde-regression-overlay",
+			"--ro-bind", "/proc/self/fd/5", "/tmp/morde-regression-overlay")
+	}
 	relativeJail, _ := filepath.Rel("/home/gem/workspace", jailWorkspace)
 	parent := "/home/gem/workspace"
 	for _, component := range strings.Split(relativeJail, string(filepath.Separator)) {
@@ -1549,11 +1698,22 @@ func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorks
 	commandArgs = append(commandArgs, argv...)
 	command := exec.Command(h.bwrapPath, commandArgs...)
 	command.ExtraFiles = []*os.File{workspaceDir}
+	if overlay != nil {
+		command.ExtraFiles = append(command.ExtraFiles, overlay.candidateDir, overlay.overlayDir)
+	}
 	return command
 }
 
 func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
-	spec shellGoTestSpec, workspaceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string) (shellResult, *shellRunnerCoverageReceipt, error) {
+	spec shellGoTestSpec, sourceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string) (shellResult, *shellRunnerCoverageReceipt, error) {
+	return h.executeTrustedGoTestConfigured(ctx, request, exactCommand, spec, sourceRoot, workspaceDir,
+		jailWorkspace, jailCWD, snapshotBefore, nil, "", nil, false, false, false)
+}
+
+func (h *ShellHandler) executeTrustedGoTestConfigured(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
+	spec shellGoTestSpec, sourceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string,
+	overlay *regressionTestOverlayMount, stagePrefix string, expectedInventory *goSourceInventory,
+	vetOff, countOne, verbose bool) (shellResult, *shellRunnerCoverageReceipt, error) {
 	noReceipt := func(stage shellGoStageResult) (shellResult, *shellRunnerCoverageReceipt, error) {
 		return shellResult{ExitCode: stage.exitCode, Stdout: stage.visibleStdout.String(), Stderr: stage.visibleStderr.String(),
 			StdoutTruncated: stage.visibleStdout.truncated, StderrTruncated: stage.visibleStderr.truncated, TimedOut: stage.timedOut}, nil, nil
@@ -1561,7 +1721,29 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	run := func(name string, argv []string) (shellGoStageResult, error) {
 		// Trusted verification may inspect an immutable candidate or baseline,
 		// but it must not mutate either source while collecting evidence.
-		return h.runTrustedGoStage(ctx, request.OperationID, name, argv, workspaceDir, jailWorkspace, jailCWD)
+		return h.runTrustedGoStage(ctx, request.OperationID, stagePrefix+name, argv, workspaceDir, jailWorkspace, jailCWD, overlay)
+	}
+	buildTestArgs := func(withJSON bool) []string {
+		argv := []string{"test"}
+		if withJSON {
+			argv = append(argv, "-json")
+		}
+		if vetOff {
+			argv = append(argv, "-vet=off")
+		}
+		if countOne {
+			argv = append(argv, "-count=1")
+		}
+		if verbose {
+			argv = append(argv, "-v")
+		}
+		if overlay != nil {
+			argv = append(argv, "-overlay="+overlay.manifestPath)
+		}
+		if spec.TestSelector != "" {
+			argv = append(argv, "-run="+spec.TestSelector)
+		}
+		return append(argv, spec.PackageSelector)
 	}
 	runWithoutReceipt := func() (shellResult, *shellRunnerCoverageReceipt, error) {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1570,12 +1752,7 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		if ctx.Err() != nil {
 			return shellResult{}, nil, ErrShellOperationCancelled
 		}
-		argv := []string{"test", "-json"}
-		if spec.TestSelector != "" {
-			argv = append(argv, "-run="+spec.TestSelector)
-		}
-		argv = append(argv, spec.PackageSelector)
-		stage, err := run("execute-tests", argv)
+		stage, err := run("execute-tests", buildTestArgs(true))
 		if err != nil {
 			return shellResult{}, nil, err
 		}
@@ -1590,7 +1767,12 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if !versionOK {
 		return runWithoutReceipt()
 	}
-	listStage, err := run("packages", []string{"list", "-json", spec.PackageSelector})
+	listArgs := []string{"list", "-json"}
+	if overlay != nil {
+		listArgs = append(listArgs, "-overlay="+overlay.manifestPath)
+	}
+	listArgs = append(listArgs, spec.PackageSelector)
+	listStage, err := run("packages", listArgs)
 	if err != nil {
 		return shellResult{}, nil, err
 	}
@@ -1598,10 +1780,11 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		return runWithoutReceipt()
 	}
 	sourceInventory, _, _, inventoryOK := parseGoSourceInventory(listStage.stdout.String(), jailWorkspace, jailCWD)
-	if !inventoryOK || len(sourceInventory.testBearing) == 0 || spec.ScopeMode == "targeted" && len(sourceInventory.all) != 1 {
+	if !inventoryOK || len(sourceInventory.testBearing) == 0 || spec.ScopeMode == "targeted" && len(sourceInventory.all) != 1 ||
+		expectedInventory != nil && !sameGoTestFileInventory(*expectedInventory, sourceInventory) {
 		return runWithoutReceipt()
 	}
-	discoveredTests, sourceSHA, sourceCount, sourceFilesOK := scanGoTestSourceFiles(workspaceRoot, sourceInventory)
+	discoveredTests, sourceSHA, sourceCount, sourceFilesOK := scanGoTestSourceFiles(sourceRoot, sourceInventory)
 	if !sourceFilesOK || len(sourceInventory.testBearing) == 0 {
 		return runWithoutReceipt()
 	}
@@ -1619,12 +1802,7 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if len(discoveredTestIDs) == 0 {
 		return runWithoutReceipt()
 	}
-	runArgs := []string{"test", "-json"}
-	if spec.TestSelector != "" {
-		runArgs = append(runArgs, "-run="+spec.TestSelector)
-	}
-	runArgs = append(runArgs, spec.PackageSelector)
-	testStage, err := run("execute-tests", runArgs)
+	testStage, err := run("execute-tests", buildTestArgs(true))
 	if err != nil {
 		return shellResult{}, nil, err
 	}
@@ -1645,7 +1823,7 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if !sameStringSet(discoveredTestIDs, executedTestIDs) || !sameStringSet(discoveredPackageIDs, executedPackageIDs) {
 		return result, nil, nil
 	}
-	postTests, postSourceSHA, postSourceCount, postSourcesOK := scanGoTestSourceFiles(workspaceRoot, sourceInventory)
+	postTests, postSourceSHA, postSourceCount, postSourcesOK := scanGoTestSourceFiles(sourceRoot, sourceInventory)
 	if !postSourcesOK || postSourceSHA != sourceSHA || postSourceCount != sourceCount ||
 		!sameStringSet(discoveredTestIDs, flattenGoTestInventory(postTests)) {
 		return result, nil, nil
@@ -1662,7 +1840,7 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		EnvironmentSHA256:    trustedGoEnvironmentSHA256(), ToolchainSHA256: toolchainDigest,
 		ScopeContract:   "go_test_test_functions_only; examples/benchmarks/fuzz-target unsupported",
 		PackageSelector: spec.PackageSelector, TestSelector: spec.TestSelector,
-		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), OperationID: request.OperationID,
+		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), ExitCode: testStage.exitCode, OperationID: request.OperationID,
 		TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
 		WorkspaceDirectory: request.WorkspaceDirectory, BindingVersion: request.BindingVersion,
 		WorkspaceViewID: request.WorkspaceViewID, WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision,
@@ -1680,8 +1858,444 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	return result, receipt, nil
 }
 
+const (
+	maxRegressionTestOverlayFiles               = 4096
+	maxRegressionTestOverlayBytes         int64 = 64 << 20
+	maxRegressionTestOverlayFileBytes     int64 = 4 << 20
+	maxRegressionTestOverlayManifestBytes       = 1 << 20
+)
+
+func validRegressionTestPairRequestIdentity(request contract.ExecuteRequest) bool {
+	pair, identity := request.RegressionTestPair, request.RegressionTestPairIdentity
+	return pair != nil && identity != nil && contract.ValidRegressionTestPairRequest(*pair) &&
+		identity.BaselineViewID == pair.BaselineViewID && identity.BaselineSnapshotSHA256 == pair.BaselineSnapshotSHA256 &&
+		identity.PairingReceiptSHA256 == pair.PairingReceiptSHA256 && identity.CandidateViewID == pair.CandidateViewID &&
+		identity.CandidateCheckpointRevision == pair.CandidateCheckpointRevision && identity.CandidateSnapshotSHA256 == pair.CandidateSnapshotSHA256 &&
+		identity.BaselineViewID != identity.CandidateViewID && identity.BaselineCheckpointRevision >= 0 &&
+		identity.BaselineCheckpointRevision < identity.CandidateCheckpointRevision &&
+		request.WorkspaceViewID == identity.CandidateViewID && request.WorkspaceCheckpointRevision == identity.CandidateCheckpointRevision &&
+		request.WorkspaceViewSnapshotSHA256 == identity.CandidateSnapshotSHA256 &&
+		validShellSHA256(identity.BaselineSnapshotSHA256) && validShellSHA256(identity.PairingReceiptSHA256) &&
+		validShellSHA256(identity.CandidateSnapshotSHA256)
+}
+
+func (h *ShellHandler) executeRegressionTestPair(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
+	commandSpec regressionTestPairCommand, candidateRoot *os.Root, candidateDir *os.File, candidateSnapshotBefore, jailWorkspace, jailCWD string) (json.RawMessage, error) {
+	identity := request.RegressionTestPairIdentity
+	if !validRegressionTestPairRequestIdentity(request) || commandSpec.spec.ScopeMode != "targeted" || commandSpec.spec.TestSelector == "" ||
+		strings.TrimSuffix(strings.TrimPrefix(commandSpec.spec.TestSelector, "^"), "$") == "" {
+		return nil, ErrInvalidShellRequest
+	}
+	if candidateSnapshotBefore != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	baselineRoot, err := h.ensureTaskWorkspaceDirectoryRole(request.TaskID, identity.BaselineViewID, true)
+	if err != nil {
+		return nil, ErrInvalidShellRequest
+	}
+	defer baselineRoot.Close()
+	baselineDir, err := baselineRoot.Open(".")
+	if err != nil {
+		return nil, ErrInvalidShellRequest
+	}
+	defer baselineDir.Close()
+	baselineSnapshotBefore, err := taskWorkspaceSnapshotSHA256(ctx, baselineRoot)
+	if err != nil || baselineSnapshotBefore != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+
+	baselineRequest := request
+	baselineRequest.WorkspaceViewID = identity.BaselineViewID
+	baselineRequest.WorkspaceCheckpointRevision = identity.BaselineCheckpointRevision
+	baselineRequest.WorkspaceViewSnapshotSHA256 = identity.BaselineSnapshotSHA256
+	baselineRequest.WorkspaceDirectory = request.TaskID + "/" + identity.BaselineViewID
+	baselineRequest.WorkspaceViewRole = contract.WorkspaceViewRoleBaseline
+
+	candidateInventory, candidateOK, err := h.trustedGoListInventory(ctx, request, "pair-preflight-candidate", candidateDir, jailWorkspace, jailCWD, nil, commandSpec.spec.PackageSelector)
+	if err != nil {
+		return nil, err
+	}
+	baselineInventory, baselineOK, err := h.trustedGoListInventory(ctx, baselineRequest, "pair-preflight-baseline", baselineDir, jailWorkspace, jailCWD, nil, commandSpec.spec.PackageSelector)
+	if err != nil {
+		return nil, err
+	}
+	if !candidateOK || !baselineOK || len(candidateInventory.all) != 1 || len(baselineInventory.all) != 1 ||
+		len(candidateInventory.testBearing) != 1 || len(baselineInventory.testBearing) != 1 {
+		return nil, ErrInvalidShellRequest
+	}
+	testName := strings.TrimSuffix(strings.TrimPrefix(commandSpec.spec.TestSelector, "^"), "$")
+	candidateTests, candidateDefinitionSHA, candidateTestCount, candidateTestsOK := scanGoTestSourceFiles(candidateRoot, candidateInventory)
+	if !candidateTestsOK || candidateTestCount == 0 {
+		return nil, ErrInvalidShellRequest
+	}
+	targets := flattenGoTestInventory(selectGoTestRoot(candidateTests, testName))
+	if len(targets) != 1 || targets[0] != onlyInventoryTestID(candidateInventory, testName) {
+		return nil, ErrInvalidShellRequest
+	}
+	overlayBuild, overlayOK := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidateInventory, baselineInventory, jailWorkspace)
+	if !overlayOK || len(overlayBuild.files) != candidateTestCount {
+		return nil, ErrInvalidShellRequest
+	}
+	if candidateSnapshot, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, candidateRoot); snapshotErr != nil || candidateSnapshot != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	if baselineSnapshot, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, baselineRoot); snapshotErr != nil || baselineSnapshot != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+
+	overlayHostDir, err := os.MkdirTemp("", "morde-regression-overlay-")
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	defer os.RemoveAll(overlayHostDir)
+	if err := os.Chmod(overlayHostDir, 0o755); err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	overlayManifestHostPath := filepath.Join(overlayHostDir, "overlay.json")
+	manifestFile, err := os.OpenFile(overlayManifestHostPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	_, writeErr := manifestFile.Write(overlayBuild.bytes)
+	closeErr := manifestFile.Close()
+	if writeErr != nil || closeErr != nil || os.Chmod(overlayManifestHostPath, 0o444) != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	overlayDir, err := os.Open(overlayHostDir)
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	defer overlayDir.Close()
+	overlay := &regressionTestOverlayMount{
+		candidateDir: candidateDir, overlayDir: overlayDir,
+		manifestPath: "/tmp/morde-regression-overlay/overlay.json",
+	}
+
+	candidateResult, candidateReceipt, err := h.executeTrustedGoTestConfigured(ctx, request, exactCommand, commandSpec.spec,
+		candidateRoot, candidateDir, jailWorkspace, jailCWD, identity.CandidateSnapshotSHA256, nil,
+		"pair-candidate-", &candidateInventory, commandSpec.vetOff, commandSpec.countOne, commandSpec.verbose)
+	if err != nil {
+		return nil, err
+	}
+	baselineResult, baselineReceipt, err := h.executeTrustedGoTestConfigured(ctx, baselineRequest, exactCommand, commandSpec.spec,
+		candidateRoot, baselineDir, jailWorkspace, jailCWD, identity.BaselineSnapshotSHA256, overlay,
+		"pair-baseline-", &candidateInventory, commandSpec.vetOff, commandSpec.countOne, commandSpec.verbose)
+	if err != nil {
+		return nil, err
+	}
+	candidateSnapshotAfter, err := taskWorkspaceSnapshotSHA256(ctx, candidateRoot)
+	if err != nil || candidateSnapshotAfter != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	baselineSnapshotAfter, err := taskWorkspaceSnapshotSHA256(ctx, baselineRoot)
+	if err != nil || baselineSnapshotAfter != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	if !setRegressionTestPairRunnerPostSnapshots(candidateReceipt, baselineReceipt, candidateSnapshotAfter, baselineSnapshotAfter) ||
+		!validRegressionTestPairRunnerReceipt(candidateReceipt, commandSpec.spec, targets[0], candidateDefinitionSHA) ||
+		!validRegressionTestPairRunnerReceipt(baselineReceipt, commandSpec.spec, targets[0], candidateDefinitionSHA) ||
+		candidateReceipt.TestDefinitionSHA256 != baselineReceipt.TestDefinitionSHA256 ||
+		candidateReceipt.EnvironmentSHA256 != baselineReceipt.EnvironmentSHA256 || candidateReceipt.ToolchainSHA256 != baselineReceipt.ToolchainSHA256 ||
+		candidateReceipt.ExactCommandSHA256 != baselineReceipt.ExactCommandSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	postOverlayBuild, postOverlayOK := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidateInventory, baselineInventory, jailWorkspace)
+	if !postOverlayOK || postOverlayBuild.digest != overlayBuild.digest || !sameRegressionOverlayFiles(postOverlayBuild.files, overlayBuild.files) {
+		return nil, ErrInvalidShellRequest
+	}
+	manifestAfter, err := os.ReadFile(overlayManifestHostPath)
+	if err != nil || string(manifestAfter) != string(overlayBuild.bytes) {
+		return nil, ErrInvalidShellRequest
+	}
+
+	revision := request.WorkspaceCheckpointRevision
+	encoded, err := json.Marshal(regressionTestPairWorkspaceResult{
+		shellTaskWorkspaceResult: shellTaskWorkspaceResult{
+			ExitCode: candidateResult.ExitCode, Stdout: candidateResult.Stdout, Stderr: candidateResult.Stderr,
+			StdoutTruncated: candidateResult.StdoutTruncated, StderrTruncated: candidateResult.StderrTruncated,
+			TimedOut: candidateResult.TimedOut, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+			WorkspaceCheckpointRevision: &revision, WorkspaceSnapshotSHA256Before: candidateSnapshotBefore,
+			WorkspaceSnapshotSHA256After: candidateSnapshotAfter, CoverageReceipt: candidateReceipt,
+		},
+		RegressionTestPairReceipt: &regressionTestPairReceipt{
+			Version: 1, PairingReceiptSHA256: identity.PairingReceiptSHA256,
+			PackageSelector: commandSpec.spec.PackageSelector, TestSelector: commandSpec.spec.TestSelector,
+			TargetTestName: testName, TestDefinitionSHA256: overlayBuild.digest,
+			OverlaySHA256: overlayBuild.digest, OverlayFiles: overlayBuild.files,
+			BaselineViewID: identity.BaselineViewID, BaselineCheckpointRevision: identity.BaselineCheckpointRevision,
+			BaselineSnapshotSHA256: identity.BaselineSnapshotSHA256, BaselineRunner: baselineReceipt,
+			CandidateViewID: identity.CandidateViewID, CandidateCheckpointRevision: identity.CandidateCheckpointRevision,
+			CandidateSnapshotSHA256: identity.CandidateSnapshotSHA256, CandidateRunner: candidateReceipt,
+		},
+	})
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	_ = baselineResult // The baseline outcome is represented by its structured runner receipt.
+	return encoded, nil
+}
+
+func (h *ShellHandler) trustedGoListInventory(ctx context.Context, request contract.ExecuteRequest, stageName string,
+	workspaceDir *os.File, jailWorkspace, jailCWD string, overlay *regressionTestOverlayMount, packageSelector string) (goSourceInventory, bool, error) {
+	stage, err := h.runTrustedGoStage(ctx, request.OperationID, stageName, []string{"list", "-json", packageSelector},
+		workspaceDir, jailWorkspace, jailCWD, overlay)
+	if err != nil {
+		return goSourceInventory{}, false, err
+	}
+	if !successfulTrustedGoStage(stage) {
+		return goSourceInventory{}, false, nil
+	}
+	inventory, _, _, ok := parseGoSourceInventory(stage.stdout.String(), jailWorkspace, jailCWD)
+	return inventory, ok, nil
+}
+
+func validRegressionTestPairRunnerReceipt(receipt *shellRunnerCoverageReceipt, spec shellGoTestSpec, testID, definitionSHA string) bool {
+	return receipt != nil && receipt.Version == 1 && receipt.Runner == "go" && receipt.ScopeMode == "targeted" &&
+		receipt.PackageSelector == spec.PackageSelector && receipt.TestSelector == spec.TestSelector &&
+		receipt.TestDefinitionSHA256 == definitionSHA && receipt.ParserComplete &&
+		validShellSHA256(receipt.WorkspaceSnapshotSHA256Before) &&
+		receipt.WorkspaceSnapshotSHA256After == receipt.WorkspaceSnapshotSHA256Before &&
+		receipt.DiscoveredTestInventoryCount == 1 && receipt.ExecutedTestInventoryCount == 1 &&
+		receipt.DiscoveredTestInventorySHA256 == hashStringInventory([]string{testID}) &&
+		receipt.DiscoveredTestInventorySHA256 == receipt.ExecutedTestInventorySHA256 &&
+		receipt.PassedTestRootCount+receipt.FailedTestRootCount == 1 && receipt.SkippedTestCount == 0 && receipt.SkippedTestRootCount == 0 &&
+		validShellSHA256(receipt.DiscoveredTestInventorySHA256) && validShellSHA256(receipt.EnvironmentSHA256) &&
+		validShellSHA256(receipt.ToolchainSHA256) && validShellSHA256(receipt.ExactCommandSHA256)
+}
+
+func setRegressionTestPairRunnerPostSnapshots(candidate, baseline *shellRunnerCoverageReceipt, candidateSnapshot, baselineSnapshot string) bool {
+	if candidate == nil || baseline == nil || !validShellSHA256(candidateSnapshot) || !validShellSHA256(baselineSnapshot) ||
+		candidate.WorkspaceSnapshotSHA256Before != candidateSnapshot || baseline.WorkspaceSnapshotSHA256Before != baselineSnapshot {
+		return false
+	}
+	candidate.WorkspaceSnapshotSHA256After = candidateSnapshot
+	baseline.WorkspaceSnapshotSHA256After = baselineSnapshot
+	return true
+}
+
+func onlyInventoryTestID(inventory goSourceInventory, testName string) string {
+	ids := make([]string, 0, len(inventory.all))
+	for packagePath := range inventory.testBearing {
+		ids = append(ids, packagePath+"\x00"+testName)
+	}
+	if len(ids) != 1 {
+		return ""
+	}
+	return ids[0]
+}
+
+func sameGoTestFileInventory(expected, actual goSourceInventory) bool {
+	if len(expected.all) != len(actual.all) || len(expected.testBearing) != len(actual.testBearing) {
+		return false
+	}
+	for importPath, left := range expected.all {
+		right, ok := actual.all[importPath]
+		if !ok || left.relativeDir != right.relativeDir || !sameStringSet(left.testGoFiles, right.testGoFiles) ||
+			!sameStringSet(left.xTestGoFiles, right.xTestGoFiles) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildRegressionTestOverlay(candidateRoot, baselineRoot *os.Root, candidate, baseline goSourceInventory, jailWorkspace string) (regressionTestOverlayBuild, bool) {
+	if candidateRoot == nil || baselineRoot == nil || len(candidate.all) != 1 || len(baseline.all) != 1 ||
+		len(candidate.testBearing) != 1 || len(baseline.testBearing) != 1 || !filepath.IsAbs(jailWorkspace) ||
+		!pathWithinRoot("/home/gem/workspace", jailWorkspace) {
+		return regressionTestOverlayBuild{}, false
+	}
+	var candidatePackage, baselinePackage goPackageInventory
+	for _, item := range candidate.all {
+		candidatePackage = item
+	}
+	for _, item := range baseline.all {
+		baselinePackage = item
+	}
+	if candidatePackage.importPath == "" || candidatePackage.importPath != baselinePackage.importPath || candidatePackage.relativeDir != baselinePackage.relativeDir {
+		return regressionTestOverlayBuild{}, false
+	}
+	candidateFiles := make(map[string]string)
+	candidateKinds := make(map[string]string)
+	for _, item := range []struct {
+		kind  string
+		files []string
+	}{{kind: "test", files: candidatePackage.testGoFiles}, {kind: "xtest", files: candidatePackage.xTestGoFiles}} {
+		for _, name := range item.files {
+			if !validRegressionTestFilename(name) {
+				return regressionTestOverlayBuild{}, false
+			}
+			if _, duplicate := candidateFiles[name]; duplicate {
+				return regressionTestOverlayBuild{}, false
+			}
+			candidateFiles[name] = filepath.Join(candidatePackage.relativeDir, name)
+			candidateKinds[name] = item.kind
+		}
+	}
+	baselineTests := make(map[string]bool)
+	for _, name := range append(append([]string(nil), baselinePackage.testGoFiles...), baselinePackage.xTestGoFiles...) {
+		if !validRegressionTestFilename(name) {
+			return regressionTestOverlayBuild{}, false
+		}
+		baselineTests[name] = true
+	}
+	baselineRegular := make(map[string]bool, len(baselinePackage.goFiles))
+	for _, name := range baselinePackage.goFiles {
+		baselineRegular[filepath.Join(baselinePackage.relativeDir, name)] = true
+	}
+	manifest := regressionTestOverlayManifest{Replace: make(map[string]string)}
+	for name := range baselineTests {
+		if _, replaced := candidateFiles[name]; !replaced {
+			baseRel := filepath.Join(baselinePackage.relativeDir, name)
+			if _, ok := regularTaskWorkspaceFile(baselineRoot, baseRel); !ok {
+				return regressionTestOverlayBuild{}, false
+			}
+			manifest.Replace[filepath.Join(jailWorkspace, baseRel)] = ""
+		}
+	}
+	files := make([]regressionTestOverlayFile, 0, len(candidateFiles))
+	var totalBytes int64
+	names := make([]string, 0, len(candidateFiles))
+	for name := range candidateFiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		relative := candidateFiles[name]
+		if !validRegressionTestRelativePath(relative) || baselineRegular[relative] {
+			return regressionTestOverlayBuild{}, false
+		}
+		if baselineTests[name] {
+			baselineRel := filepath.Join(baselinePackage.relativeDir, name)
+			if _, ok := regularTaskWorkspaceFile(baselineRoot, baselineRel); !ok {
+				return regressionTestOverlayBuild{}, false
+			}
+		} else if !taskWorkspacePathAbsent(baselineRoot, relative) {
+			return regressionTestOverlayBuild{}, false
+		}
+		fileInfo, fileOK := regularTaskWorkspaceFile(candidateRoot, relative)
+		if !fileOK || fileInfo.Size() <= 0 || fileInfo.Size() > maxRegressionTestOverlayFileBytes {
+			return regressionTestOverlayBuild{}, false
+		}
+		file, err := candidateRoot.Open(relative)
+		if err != nil {
+			return regressionTestOverlayBuild{}, false
+		}
+		openedInfo, statErr := file.Stat()
+		if statErr != nil || !sameTaskWorkspaceManifestStat(fileInfo, openedInfo) {
+			_ = file.Close()
+			return regressionTestOverlayBuild{}, false
+		}
+		hasher := sha256.New()
+		readSize, copyErr := io.CopyN(hasher, file, fileInfo.Size()+1)
+		readInfo, readStatErr := file.Stat()
+		closeErr := file.Close()
+		pathInfo, pathOK := regularTaskWorkspaceFile(candidateRoot, relative)
+		if copyErr != nil && !errors.Is(copyErr, io.EOF) || closeErr != nil || readStatErr != nil || !pathOK ||
+			readSize != fileInfo.Size() || !sameTaskWorkspaceManifestStat(fileInfo, readInfo) || !sameTaskWorkspaceManifestStat(fileInfo, pathInfo) {
+			return regressionTestOverlayBuild{}, false
+		}
+		totalBytes += readSize
+		if totalBytes > maxRegressionTestOverlayBytes {
+			return regressionTestOverlayBuild{}, false
+		}
+		digest := hex.EncodeToString(hasher.Sum(nil))
+		kind := candidateKinds[name]
+		files = append(files, regressionTestOverlayFile{
+			Path: filepath.ToSlash(relative), Package: candidatePackage.importPath, Kind: kind,
+			SizeBytes: readSize, Mode: uint32(fileInfo.Mode().Perm()), SHA256: digest,
+			Chunks: []regressionTestOverlayChunk{{SHA256: digest, SizeBytes: readSize}},
+		})
+		baseKey := filepath.Join(jailWorkspace, baselinePackage.relativeDir, name)
+		candidateValue := filepath.ToSlash(filepath.Join("/tmp/morde-regression-candidate", relative))
+		manifest.Replace[baseKey] = candidateValue
+	}
+	if len(files) == 0 || len(files) > maxRegressionTestOverlayFiles {
+		return regressionTestOverlayBuild{}, false
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	digestFiles := make([]regressionTestOverlayDigestFile, len(files))
+	for index, file := range files {
+		digestFiles[index] = regressionTestOverlayDigestFile{Path: file.Path, Package: file.Package, Kind: file.Kind,
+			SizeBytes: file.SizeBytes, Mode: file.Mode, SHA256: file.SHA256}
+	}
+	digestJSON, err := json.Marshal(digestFiles)
+	if err != nil {
+		return regressionTestOverlayBuild{}, false
+	}
+	digest := sha256.Sum256(digestJSON)
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil || len(manifestJSON) > maxRegressionTestOverlayManifestBytes {
+		return regressionTestOverlayBuild{}, false
+	}
+	return regressionTestOverlayBuild{manifest: manifest, files: files, digest: hex.EncodeToString(digest[:]), bytes: manifestJSON}, true
+}
+
+func validRegressionTestFilename(value string) bool {
+	return value != "" && filepath.Base(value) == value && strings.HasSuffix(value, "_test.go") &&
+		!strings.ContainsAny(value, "/\\\x00") && value != "." && value != ".."
+}
+
+func validRegressionTestRelativePath(value string) bool {
+	clean := filepath.Clean(value)
+	return value != "" && !filepath.IsAbs(value) && clean != "." && clean != ".." &&
+		!strings.HasPrefix(clean, ".."+string(filepath.Separator)) && !strings.ContainsAny(value, "\\\x00")
+}
+
+func regularTaskWorkspaceFile(root *os.Root, relative string) (os.FileInfo, bool) {
+	if root == nil || !validRegressionTestRelativePath(relative) {
+		return nil, false
+	}
+	clean := filepath.Clean(relative)
+	components := strings.Split(clean, string(filepath.Separator))
+	for index := range components {
+		current := filepath.Join(components[:index+1]...)
+		info, err := root.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil, false
+		}
+		if index < len(components)-1 && !info.IsDir() {
+			return nil, false
+		}
+		if index == len(components)-1 && !info.Mode().IsRegular() {
+			return nil, false
+		}
+		if index == len(components)-1 {
+			return info, true
+		}
+	}
+	return nil, false
+}
+
+func taskWorkspacePathAbsent(root *os.Root, relative string) bool {
+	if root == nil || !validRegressionTestRelativePath(relative) {
+		return false
+	}
+	components := strings.Split(filepath.Clean(relative), string(filepath.Separator))
+	for index := range components {
+		current := filepath.Join(components[:index+1]...)
+		info, err := root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return index == len(components)-1
+		}
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || index < len(components)-1 && !info.IsDir() {
+			return false
+		}
+		if index == len(components)-1 {
+			return false
+		}
+	}
+	return false
+}
+
+func sameRegressionOverlayFiles(left, right []regressionTestOverlayFile) bool {
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
+}
+
 func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stageName string, argv []string,
-	workspaceDir *os.File, jailWorkspace, jailCWD string) (shellGoStageResult, error) {
+	workspaceDir *os.File, jailWorkspace, jailCWD string, overlay *regressionTestOverlayMount) (shellGoStageResult, error) {
 	stage := newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes)
 	if ctx.Err() != nil {
 		return stage, ErrShellOperationCancelled
@@ -1701,7 +2315,7 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 		h.mu.Unlock()
 		return stage, ErrProcessDomainUnavailable
 	}
-	command := h.goCommand(argv, workspaceDir, jailWorkspace, jailCWD)
+	command := h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, overlay)
 	command.Dir = string(filepath.Separator)
 	command.Env = []string{"PATH=/usr/bin:/bin"}
 	command.Stdout = stage.stdoutWriter()

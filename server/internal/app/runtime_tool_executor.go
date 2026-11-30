@@ -577,7 +577,20 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 	captureExecution := taskStepOutputCaptureExecutionFromContext(ctx)
 	var runtimeCaptureIdentity *runtimeclient.SupplementalOutputCaptureIdentity
 	var appCaptureIdentity TaskStepOutputCaptureIdentity
-	if captureExecution != nil && mapping.name == runtimeToolShellExec && preparation.WorkspaceID != "" {
+	var regressionTestPair *runtimeclient.RegressionTestPairRequest
+	if mapping.name == runtimeToolShellExec && preparation.WorkspaceID != "" &&
+		workspaceViewID != "" && workspaceCheckpointRevision > 0 {
+		regressionTestPair = e.candidateRegressionTestPairRequest(ctx, current, request, preparation, session,
+			workspaceViewID, workspaceCheckpointRevision)
+	}
+	if regressionTestPair != nil {
+		// Trusted Go pairing does not support supplemental output capture. The
+		// structured runner receipt carries the test facts; keep this opt-in
+		// capture explicitly unrecorded instead of suppressing the pair path.
+		if captureExecution != nil {
+			captureExecution.setStatus(TaskStepOutputCaptureStateNotRecorded)
+		}
+	} else if captureExecution != nil && mapping.name == runtimeToolShellExec && preparation.WorkspaceID != "" {
 		runtimeIdentity, appIdentity, identityErr := e.prepareTaskStepOutputCaptureIdentity(
 			ctx, session, current, request, preparation, workspaceViewID, workspaceCheckpointRevision)
 		if identityErr != nil {
@@ -632,6 +645,10 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 		operation, err = e.operations.ExecuteWithSupplementalOutputCapture(operationCtx, session, current.ID, request.OperationID,
 			current.Lease.Version, mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,
 			workspaceViewID, workspaceCheckpointRevision, inputRevision, *runtimeCaptureIdentity)
+	} else if regressionTestPair != nil {
+		operation, err = e.operations.ExecuteWithRegressionTestPair(operationCtx, session, current.ID, request.OperationID,
+			current.Lease.Version, mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,
+			workspaceViewID, workspaceCheckpointRevision, inputRevision, *regressionTestPair)
 	} else {
 		operation, err = e.operations.Execute(operationCtx, session, current.ID, request.OperationID, current.Lease.Version,
 			mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,

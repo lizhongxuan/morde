@@ -760,6 +760,39 @@ const (
 	WorkspaceViewRoleBaseline  WorkspaceViewRole = "baseline"
 )
 
+// RegressionTestPairRequest asks Runtime to execute one typed Go regression
+// test against the current candidate and the current B01-pinned Git baseline,
+// using only the candidate's Go test sources as a read-only baseline overlay.
+// App constructs this request only after it has revalidated the Store-owned
+// Issue baseline receipt and current Task Workspace identity.
+type RegressionTestPairRequest struct {
+	BaselineViewID              string `json:"baseline_view_id"`
+	BaselineSnapshotSHA256      string `json:"baseline_snapshot_sha256"`
+	PairingReceiptSHA256        string `json:"pairing_receipt_sha256"`
+	CandidateViewID             string `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64  `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string `json:"candidate_snapshot_sha256"`
+}
+
+// RegressionTestPairIdentity is set only by runtimecore after checking the
+// wire request against the current candidate view and cached B01 pin.
+type RegressionTestPairIdentity struct {
+	BaselineViewID              string
+	BaselineSnapshotSHA256      string
+	PairingReceiptSHA256        string
+	BaselineCheckpointRevision  int64
+	CandidateViewID             string
+	CandidateCheckpointRevision int64
+	CandidateSnapshotSHA256     string
+}
+
+func ValidRegressionTestPairRequest(request RegressionTestPairRequest) bool {
+	return validTaskWorkspaceViewID(request.BaselineViewID) && validTaskWorkspaceViewID(request.CandidateViewID) &&
+		request.BaselineViewID != request.CandidateViewID && isLowerSHA256(request.BaselineSnapshotSHA256) &&
+		isLowerSHA256(request.PairingReceiptSHA256) && request.CandidateCheckpointRevision > 0 &&
+		isLowerSHA256(request.CandidateSnapshotSHA256)
+}
+
 type ExecuteRequest struct {
 	ProtocolVersion string `json:"protocol_version"`
 	HostFence
@@ -779,6 +812,8 @@ type ExecuteRequest struct {
 	Action                      string                             `json:"action"`
 	Arguments                   json.RawMessage                    `json:"arguments"`
 	OutputCapture               *SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
+	RegressionTestPair          *RegressionTestPairRequest         `json:"regression_test_pair,omitempty"`
+	RegressionTestPairIdentity  *RegressionTestPairIdentity        `json:"-"`
 }
 
 type Operation struct {

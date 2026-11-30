@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
@@ -108,9 +111,11 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("read exact user requirement source: %v", err)
 	}
 	sourceDigest := sha256.Sum256([]byte(sourceContent))
-	obligation := task.PlanVerificationObligation{Statement: "Run the full test suite",
-		Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeFullSuite,
-		CoveragePaths: []string{"server"}, Source: task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+	const testName = "TestPairRegression"
+	const targetedCommand = "go test -vet=off -run '^TestPairRegression$' -count=1 -v ."
+	obligation := task.PlanVerificationObligation{Statement: "Run the targeted regression test",
+		Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeTargeted,
+		CoveragePaths: []string{"."}, Selectors: []string{testName}, Source: task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
 			MessageID: sourceMessageID, ContentSHA256: hex.EncodeToString(sourceDigest[:])}}
 	obligationID, err := obligation.CanonicalID()
 	if err != nil {
@@ -118,7 +123,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	obligation.ID = task.PlanVerificationRequirementID(obligationID)
 	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRequired,
-		Command: "go test ./...", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"},
+		Command: targetedCommand, ScopeMode: task.PlanVerificationScopeTargeted, CoveragePaths: []string{"."}, Selectors: []string{testName},
 		RequirementIDs: []task.PlanVerificationRequirementID{obligation.ID}}
 	plan := task.Plan{TaskRevision: *current.Task.CurrentRevision, Revision: 1, Goal: "Fix the requested issue",
 		Scope: "server implementation", VerificationMethod: "run the declared test check", CostEstimateState: "unknown",
@@ -141,7 +146,11 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("read live plan evidence before execution: evidence=%+v err=%v", before, err)
 	}
 
-	requestDigest := taskPlanStepTestDigest("shell_exec:{\"command\":\"go test ./...\"}")
+	shellArguments, err := json.Marshal(map[string]string{"command": targetedCommand})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDigest := taskPlanStepTestDigest("shell_exec:" + string(shellArguments))
 	baselineSnapshotSHA := hex.EncodeToString(inputDigest)
 	baselineViewID := "v" + strings.Repeat("b", 64)
 	baselineFailureSHA := hex.EncodeToString(hashBytes("baseline test failure signature"))
@@ -190,6 +199,24 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("store conflicting baseline failure signature: %v", err)
 	}
 	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
+	const overlayPath = "pair_test.go"
+	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestPairRegression(t *testing.T) {}\n")
+	overlaySHA := sha256.Sum256(overlaySource)
+	overlayChunk := workspace.Chunk{SHA256: hex.EncodeToString(overlaySHA[:]), SizeBytes: int64(len(overlaySource))}
+	overlayChunks, err := json.Marshal([]workspace.Chunk{overlayChunk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `INSERT INTO workspace_revision_files
+(workspace_id,valid_from_revision,file_path,folded_path,size_bytes,sha256,mode,kind,chunks,metadata_known)
+VALUES ($1,$2,$3,$3,$4,$5,420,'file',$6::jsonb,true)`, workspaceValue.ID, inputRevision+1,
+		overlayPath, len(overlaySource), hex.EncodeToString(overlaySHA[:]), overlayChunks); err != nil {
+		t.Fatalf("add one candidate-only Go test overlay source: %v", err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE workspace_revisions SET file_count=2,total_bytes=$3
+WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(overlaySource)); err != nil {
+		t.Fatalf("update candidate Workspace revision totals for overlay source: %v", err)
+	}
 	currentDetails, err := fixture.route.store.GetTask(ctx, current.Task.ID, current.Task.OwnerID)
 	if err != nil || currentDetails.Task.WorkspaceCheckpointRevision == nil || *currentDetails.Task.WorkspaceCheckpointRevision <= inputRevision {
 		t.Fatalf("advance candidate checkpoint after B01 baseline test: task=%+v err=%v", currentDetails.Task, err)
@@ -224,9 +251,8 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	coverageSHA := sha256.Sum256(coverageBytes)
 	checkpointRevision := *current.Task.WorkspaceCheckpointRevision
-	manifestDigest := hex.EncodeToString(make([]byte, sha256.Size))
-	viewDigest := hex.EncodeToString(make([]byte, sha256.Size))
-	viewID := "v" + viewDigest
+	manifestDigest := taskValidationWorkspaceManifestSHA256(t, ctx, fixture.route.store.pool, workspaceValue.ID, checkpointRevision)
+	viewID := "v" + strings.Repeat("0", 64)
 	receipt := app.TaskValidationCheckExecutionReceipt{Version: 2, TaskRevision: plan.TaskRevision, PlanRevision: plan.Revision,
 		CheckID: "verify", Kind: string(check.Kind), Basis: string(check.Basis),
 		CommandSHA256: hex.EncodeToString(commandSHA[:]), CheckSHA256: hex.EncodeToString(checkSHA[:]),
@@ -366,7 +392,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	confirmed := loadReplay(finalProof)
 	if confirmed.State != app.TaskValidationReplayPending || !confirmed.RequirementSetVerified ||
 		!confirmed.FinalWorkspaceSnapshotVerified || confirmed.FinalWorkspaceSnapshotProof == nil || len(confirmed.Checks) != 1 ||
-		confirmed.Checks[0].ScopeMode != task.PlanVerificationScopeFullSuite || len(confirmed.Checks[0].RequirementIDs) != 1 ||
+		confirmed.Checks[0].ScopeMode != task.PlanVerificationScopeTargeted || len(confirmed.Checks[0].RequirementIDs) != 1 ||
 		confirmed.Checks[0].RequirementIDs[0] != obligation.ID || confirmed.Checks[0].ActualCoverageVerified {
 		t.Fatalf("explicit requirement completeness attestation must verify the requirement set without proving runner coverage = %+v", confirmed)
 	}
@@ -378,8 +404,8 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		TestDefinitionSHA256: coverageInventoryDigest("go source inventory"),
 		EnvironmentSHA256:    coverageInventoryDigest("fixed trusted Go runner environment"),
 		ToolchainSHA256:      taskValidationGoToolchainSHA256("go version go1.25.3 linux/amd64"),
-		ScopeMode:            string(task.PlanVerificationScopeFullSuite), ScopeContract: taskValidationRunnerCoverageScopeContract,
-		PackageSelector: "./...", ExactCommandSHA256: hex.EncodeToString(commandSHA[:]),
+		ScopeMode:            string(task.PlanVerificationScopeTargeted), ScopeContract: taskValidationRunnerCoverageScopeContract,
+		PackageSelector: ".", TestSelector: "^" + testName + "$", ExactCommandSHA256: hex.EncodeToString(commandSHA[:]),
 		TaskID: current.Task.ID, WorkspaceID: workspaceValue.ID,
 		WorkspaceDirectory: current.Task.ID + "/" + viewID, BindingVersion: bindingVersion,
 		WorkspaceViewID: viewID, WorkspaceCheckpointRevision: &checkpointRevision, WorkspaceCWD: ".",
@@ -387,13 +413,41 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		DiscoveredSourceInventorySHA256:  coverageInventoryDigest("go source inventory"),
 		DiscoveredSourceInventoryCount:   1,
 		DiscoveredPackageInventorySHA256: coverageInventoryDigest("discovered Go test packages"),
-		DiscoveredPackageInventoryCount:  2,
+		DiscoveredPackageInventoryCount:  1,
 		ExecutedPackageInventorySHA256:   coverageInventoryDigest("discovered Go test packages"),
-		ExecutedPackageInventoryCount:    2,
+		ExecutedPackageInventoryCount:    1,
 		DiscoveredTestInventorySHA256:    coverageInventoryDigest("discovered Go test roots"),
-		DiscoveredTestInventoryCount:     2,
+		DiscoveredTestInventoryCount:     1,
 		ExecutedTestInventorySHA256:      coverageInventoryDigest("discovered Go test roots"),
-		ExecutedTestInventoryCount:       2, PassedTestCount: 3, PassedTestRootCount: 2, ParserComplete: true,
+		ExecutedTestInventoryCount:       1, PassedTestCount: 1, PassedTestRootCount: 1, ParserComplete: true,
+	}
+	baselineRunner := coverageReceipt
+	baselineCheckpoint := inputRevision
+	baselineRunner.WorkspaceDirectory = current.Task.ID + "/" + baselineViewID
+	baselineRunner.WorkspaceViewID = baselineViewID
+	baselineRunner.WorkspaceCheckpointRevision = &baselineCheckpoint
+	baselineRunner.WorkspaceSnapshotSHA256Before = baselineSnapshotSHA
+	baselineRunner.WorkspaceSnapshotSHA256After = baselineSnapshotSHA
+	baselineRunner.PassedTestCount, baselineRunner.PassedTestRootCount = 0, 0
+	baselineRunner.FailedTestCount, baselineRunner.FailedTestRootCount = 1, 1
+	baselineRunner.ExitCode = 1
+	baselineRunner.FailureSignatureSHA256 = baselineFailureSHA
+	overlayDigestFiles := []taskValidationRegressionOverlayDigestFile{{Path: overlayPath, Package: "postgres", Kind: "test",
+		SizeBytes: int64(len(overlaySource)), Mode: 420, SHA256: hex.EncodeToString(overlaySHA[:])}}
+	overlayDigestJSON, err := json.Marshal(overlayDigestFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayDigest := sha256.Sum256(overlayDigestJSON)
+	pairReceipt := taskValidationRegressionTestPairReceipt{
+		Version: 1, PairingReceiptSHA256: issueBaseline.BaselineView.PairingReceiptSHA256,
+		PackageSelector: ".", TestSelector: "^" + testName + "$", TargetTestName: testName,
+		TestDefinitionSHA256: hex.EncodeToString(overlayDigest[:]), OverlaySHA256: hex.EncodeToString(overlayDigest[:]),
+		OverlayFiles: []taskValidationRegressionOverlayFile{{Path: overlayPath, Package: "postgres", Kind: "test",
+			SizeBytes: int64(len(overlaySource)), Mode: 420, SHA256: hex.EncodeToString(overlaySHA[:]), Chunks: []workspace.Chunk{overlayChunk}}},
+		BaselineViewID: baselineViewID, BaselineCheckpointRevision: inputRevision, BaselineSnapshotSHA256: baselineSnapshotSHA,
+		BaselineRunner: &baselineRunner, CandidateViewID: viewID, CandidateCheckpointRevision: checkpointRevision,
+		CandidateSnapshotSHA256: manifestDigest, CandidateRunner: &coverageReceipt,
 	}
 	var coverageResultFields map[string]json.RawMessage
 	if err := json.Unmarshal(runtimeResult, &coverageResultFields); err != nil {
@@ -404,6 +458,11 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		t.Fatalf("marshal runner coverage receipt: %v", err)
 	}
 	coverageResultFields["coverage_receipt"] = coverageReceiptJSON
+	pairReceiptJSON, err := json.Marshal(pairReceipt)
+	if err != nil {
+		t.Fatalf("marshal composite regression pair receipt: %v", err)
+	}
+	coverageResultFields["regression_test_pair_receipt"] = pairReceiptJSON
 	coverageResult, err := json.Marshal(coverageResultFields)
 	if err != nil {
 		t.Fatalf("marshal operation result with runner coverage: %v", err)
@@ -421,19 +480,10 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		verifiedCoverage.Checks[0].RegressionRunnerEvidence.PassedTestRootCount != coverageReceipt.PassedTestRootCount {
 		t.Fatalf("explicit completeness attestation, valid runner receipt, and final snapshot should pass replay: %+v", verifiedCoverage)
 	}
-	if verifiedCoverage.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending ||
-		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence != nil {
-		t.Fatalf("two pinned baseline runs with conflicting failure signatures must not be selected: %+v", verifiedCoverage.Checks[0])
-	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result='' WHERE id=$1`, duplicateCreated.ID); err != nil {
-		t.Fatalf("remove duplicate baseline runner result for uniqueness case: %v", err)
-	}
-	paired := loadReplay(finalProof)
-	if paired.State != app.TaskValidationReplayPass || len(paired.Checks) != 1 ||
-		paired.Checks[0].Status != app.TaskValidationReplayPass || paired.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen ||
-		paired.Checks[0].RegressionBaselineRunnerEvidence == nil ||
-		paired.Checks[0].RegressionBaselineRunnerEvidence.FailureSignatureSHA256 != baselineFailureSHA {
-		t.Fatalf("unique source-identical pinned baseline plus final candidate should form red-to-green pair without replacing H07 proof: %+v", paired)
+	if verifiedCoverage.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen ||
+		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence == nil ||
+		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence.FailureSignatureSHA256 != baselineFailureSHA {
+		t.Fatalf("one composite candidate operation should verify a red-to-green pair despite unrelated historical baseline operations: %+v", verifiedCoverage.Checks[0])
 	}
 	var sameCheckpointFields map[string]json.RawMessage
 	if err := json.Unmarshal(coverageResult, &sameCheckpointFields); err != nil {
@@ -480,17 +530,26 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		created.ID, checkpointRevision, string(coverageResult)); err != nil {
 		t.Fatalf("restore candidate runner result after same-checkpoint case: %v", err)
 	}
-	var changedBaselineResult map[string]json.RawMessage
-	if err := json.Unmarshal(baselineResult, &changedBaselineResult); err != nil {
+	var wrongViewFields map[string]json.RawMessage
+	if err := json.Unmarshal(coverageResult, &wrongViewFields); err != nil {
 		t.Fatal(err)
 	}
-	changedBaselineResult["workspace_view_id"], _ = json.Marshal("v" + strings.Repeat("c", 64))
-	changedBaselineJSON, err := json.Marshal(changedBaselineResult)
+	var wrongViewPair taskValidationRegressionTestPairReceipt
+	if err := json.Unmarshal(wrongViewFields["regression_test_pair_receipt"], &wrongViewPair); err != nil {
+		t.Fatal(err)
+	}
+	wrongViewPair.BaselineViewID = "v" + strings.Repeat("c", 64)
+	wrongViewPairJSON, err := json.Marshal(wrongViewPair)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(changedBaselineJSON)); err != nil {
-		t.Fatalf("set a non-pinned view on the baseline runner: %v", err)
+	wrongViewFields["regression_test_pair_receipt"] = wrongViewPairJSON
+	wrongViewJSON, err := json.Marshal(wrongViewFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(wrongViewJSON)); err != nil {
+		t.Fatalf("set a non-pinned view on the composite pair receipt: %v", err)
 	}
 	wrongView := loadReplay(finalProof)
 	if wrongView.State != app.TaskValidationReplayPass || len(wrongView.Checks) != 1 ||
@@ -498,8 +557,49 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		wrongView.Checks[0].Status != app.TaskValidationReplayPass {
 		t.Fatalf("wrong baseline view must leave pair pending and preserve candidate H07 proof: %+v", wrongView)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(baselineResult)); err != nil {
-		t.Fatalf("restore pinned baseline runner result: %v", err)
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+		t.Fatalf("restore valid composite pair receipt: %v", err)
+	}
+	for name, mutate := range map[string]func(*taskValidationRegressionTestPairReceipt){
+		"baseline exit code must match its failed runner facts": func(pair *taskValidationRegressionTestPairReceipt) {
+			pair.BaselineRunner.ExitCode = 0
+		},
+		"candidate exit code must match top-level operation": func(pair *taskValidationRegressionTestPairReceipt) {
+			pair.CandidateRunner.ExitCode = 1
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var changedFields map[string]json.RawMessage
+			if err := json.Unmarshal(coverageResult, &changedFields); err != nil {
+				t.Fatal(err)
+			}
+			var changedPair taskValidationRegressionTestPairReceipt
+			if err := json.Unmarshal(changedFields["regression_test_pair_receipt"], &changedPair); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&changedPair)
+			changedPairJSON, err := json.Marshal(changedPair)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changedFields["regression_test_pair_receipt"] = changedPairJSON
+			changedResult, err := json.Marshal(changedFields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(changedResult)); err != nil {
+				t.Fatalf("store pair with changed exit code: %v", err)
+			}
+			got := loadReplay(finalProof)
+			if got.State != app.TaskValidationReplayPass || len(got.Checks) != 1 ||
+				got.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending ||
+				got.Checks[0].Status != app.TaskValidationReplayPass {
+				t.Fatalf("changed %s must leave pair pending and preserve candidate H07 proof: %+v", name, got)
+			}
+		})
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+		t.Fatalf("restore pair result after exit code mismatch cases: %v", err)
 	}
 	var baselineRowID int64
 	var baselineReceiptBytes []byte
@@ -543,6 +643,38 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	}
 	if got := loadReplay(finalProof); got.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen {
 		t.Fatalf("restored unique pinned baseline did not restore pair: %+v", got.Checks[0])
+	}
+	lateBaselineCallID := "call_h07_late_baseline_shell_check"
+	lateBaselineToolCall, lateBaselineOperation := taskPlanStepOperationFixture(t, fixture, current.Task,
+		lateBaselineCallID, "shell_exec", requestDigest)
+	lateBaselineOperation.WorkspaceID, lateBaselineOperation.BindingVersion = workspaceValue.ID, bindingVersion
+	lateBaselineOperation.InputRevision = current.Task.InputRevision
+	lateBaselineOperation.WorkspaceCheckpointRevision = current.Task.WorkspaceCheckpointRevision
+	lateBaselineCreated, replayed, err := fixture.route.store.CreateOperation(ctx, lateBaselineOperation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create later baseline-view operation: operation=%+v replayed=%t err=%v", lateBaselineCreated, replayed, err)
+	}
+	commitToolCallStepForPlanBindingWithStatus(t, fixture, current.Task, lateBaselineToolCall,
+		"h07-late-baseline-check-result", task.StepFailed, "")
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, lateBaselineCreated,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatalf("bind later baseline-view operation: %v", err)
+	}
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, lateBaselineCreated,
+		0, "", task.OperationFailed)); err != nil {
+		t.Fatalf("settle later baseline-view operation: %v", err)
+	}
+	lateBaselineResult := append([]byte(nil), baselineResult...)
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
+		lateBaselineCreated.ID, inputRevision, string(lateBaselineResult)); err != nil {
+		t.Fatalf("persist later historical run on the pinned baseline checkpoint: %v", err)
+	}
+	lateBaselineReplay := loadReplay(finalProof)
+	if lateBaselineReplay.State != app.TaskValidationReplayPass || len(lateBaselineReplay.Checks) != 1 ||
+		lateBaselineReplay.Checks[0].Status != app.TaskValidationReplayPass ||
+		lateBaselineReplay.Checks[0].OperationID != created.ID ||
+		lateBaselineReplay.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairRedToGreen {
+		t.Fatalf("later baseline-view operation must not replace current candidate H07 proof or composite pair: %+v", lateBaselineReplay)
 	}
 	for name, mutate := range map[string]func(*app.TaskValidationRunnerCoverageReceipt){
 		"package inventory differs": func(receipt *app.TaskValidationRunnerCoverageReceipt) {
@@ -614,6 +746,43 @@ WHERE id=$1`, sourceMessageID); err != nil {
 	}
 	if got := loadReplay(); got.State != app.TaskValidationReplayPending || got.Checks[0].RequirementSourceVerified {
 		t.Fatalf("changed required-message source replay = %+v; want pending", got)
+	}
+}
+
+func TestTaskValidationReplaySkipsBaselineViewWhenPairTrustFails(t *testing.T) {
+	taskID, err := domain.NewTaskID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceID, err := domain.NewWorkspaceID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineViewID := "v" + strings.Repeat("b", 64)
+	baseline := &app.TaskValidationIssueBaselineReplayEvidence{
+		State: app.TaskValidationIssueBaselineReplayIncomplete, StoreCurrent: false,
+		SourceContentVerified: false, BaselineViewPinned: false, ReceiptCount: 1,
+		WorkspaceID: workspaceID, WorkspaceBindingVersion: 7, InputRevision: 3, CheckpointRevision: 3,
+		BaselineViewID: baselineViewID,
+	}
+	current := taskValidationReplayTask{workspaceID: workspaceID, currentRevision: 9,
+		inputRevision: pgtype.Int8{Int64: 3, Valid: true}, checkpointRevision: pgtype.Int8{Int64: 4, Valid: true}}
+	identity, err := json.Marshal(map[string]any{
+		"task_id": taskID, "workspace_id": workspaceID, "binding_version": int64(7),
+		"workspace_view_id": baselineViewID, "workspace_checkpoint_revision": int64(3),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := taskValidationReplayBinding{executionKind: "operation", operationTaskRevision: 9,
+		operationWorkspaceID: workspaceID, operationBindingVersion: 7, operationInputRevision: 3,
+		operationCheckpoint: 3, operationResult: string(identity)}
+	if !taskValidationReplayResultIsPinnedBaselineView(row, baseline, current, taskID) {
+		t.Fatal("baseline-view operation should stay excluded from H07 latest selection even when pair/source trust is incomplete")
+	}
+	row.operationBindingVersion++
+	if taskValidationReplayResultIsPinnedBaselineView(row, baseline, current, taskID) {
+		t.Fatal("operation with a different Workspace binding must not be treated as the pinned baseline operation")
 	}
 }
 
@@ -710,6 +879,25 @@ func recordPinnedTaskValidationIssueBaseline(t *testing.T, fixture mcpConnectorO
 	evidence.MatchesSourceContent = true
 	evidence.BaselineView = view
 	return evidence
+}
+
+func taskValidationWorkspaceManifestSHA256(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
+	workspaceID string, revision int64) string {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin candidate Workspace manifest read: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	files, emptyDirectories, directories, err := loadWorkspaceRestoreSnapshot(ctx, tx, workspaceID, revision)
+	if err != nil {
+		t.Fatalf("load candidate Workspace manifest: %v", err)
+	}
+	digest, err := workspace.ManifestTreeWithMetadataSHA256(files, emptyDirectories, directories)
+	if err != nil {
+		t.Fatalf("hash candidate Workspace manifest: %v", err)
+	}
+	return digest
 }
 
 func taskValidationPlanRunnerResult(t *testing.T, check task.PlanVerificationCheck, plan task.Plan, current task.Task,

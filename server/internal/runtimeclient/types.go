@@ -96,6 +96,8 @@ type SetTaskWorkspaceViewRequest = contract.SetTaskWorkspaceViewRequest
 type SetTaskWorkspaceViewResponse = contract.SetTaskWorkspaceViewResponse
 type PinTaskWorkspaceBaselineViewRequest = contract.PinTaskWorkspaceBaselineViewRequest
 type PinTaskWorkspaceBaselineViewResponse = contract.PinTaskWorkspaceBaselineViewResponse
+type RegressionTestPairRequest = contract.RegressionTestPairRequest
+type RegressionTestPairIdentity = contract.RegressionTestPairIdentity
 type TaskWorkspaceManifestRequest = contract.TaskWorkspaceManifestRequest
 type TaskWorkspaceManifestResponse = contract.TaskWorkspaceManifestResponse
 type TaskWorkspaceBlockRequest = contract.TaskWorkspaceBlockRequest
@@ -109,6 +111,11 @@ type SupplementalOutputCapturePageRequest = contract.SupplementalOutputCapturePa
 type SupplementalOutputCapturePage = contract.SupplementalOutputCapturePage
 type SupplementalOutputCaptureReleaseRequest = contract.SupplementalOutputCaptureReleaseRequest
 type SupplementalOutputCaptureReleaseResponse = contract.SupplementalOutputCaptureReleaseResponse
+
+func ValidRegressionTestPairRequest(value RegressionTestPairRequest) bool {
+	return contract.ValidRegressionTestPairRequest(value)
+}
+
 type SupplementalOutputCaptureStream = contract.SupplementalOutputCaptureStream
 
 func ValidSupplementalOutputCaptureIdentity(value SupplementalOutputCaptureIdentity) bool {

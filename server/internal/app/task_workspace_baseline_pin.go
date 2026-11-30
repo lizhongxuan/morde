@@ -65,6 +65,9 @@ func taskValidationGoRunnerCommand(command string) bool {
 	if command == "go test ./..." {
 		return true
 	}
+	if _, _, ok := taskValidationTargetedGoTestCommandIdentity(command); ok {
+		return true
+	}
 	fields := strings.Fields(command)
 	if len(fields) != 4 || strings.Join(fields, " ") != command || fields[0] != "go" || fields[1] != "test" ||
 		!strings.HasPrefix(fields[2], "-run=^") || !strings.HasSuffix(fields[2], "$") || !isDirectTestCommand(command) {

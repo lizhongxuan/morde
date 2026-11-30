@@ -1226,6 +1226,8 @@ components:
             binding_version: { type: integer, format: int64, minimum: 1, description: Required with workspace_id for file.* and shell.exec; checked against the current active Host binding on every operation. }
             workspace_view_id: { type: string, pattern: '^v[0-9a-f]{64}$', description: Required for file.* and shell.exec; must match the Task's registered private view. }
             workspace_checkpoint_revision: { type: integer, format: int64, minimum: 0, description: Required for file.* and shell.exec; must match the registered view's checkpoint. }
+            regression_test_pair:
+              $ref: '#/components/schemas/RegressionTestPairRequest'
             operation_id: { $ref: '#/components/schemas/OperationID' }
             lease_version: { type: integer, minimum: 1 }
             capability: { $ref: '#/components/schemas/Capability' }
@@ -1242,6 +1244,17 @@ components:
                 dimensions and rejects expired, replayed, cross-Task/fence/lease tokens or
                 a changed display/window state before input. Any Task's desktop input or
                 window activation invalidates all pending screenshot tokens on that Host.
+    RegressionTestPairRequest:
+      type: object
+      additionalProperties: false
+      required: [baseline_view_id, baseline_snapshot_sha256, pairing_receipt_sha256, candidate_view_id, candidate_checkpoint_revision, candidate_snapshot_sha256]
+      properties:
+        baseline_view_id: { type: string, pattern: '^v[0-9a-f]{64}$' }
+        baseline_snapshot_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        pairing_receipt_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        candidate_view_id: { type: string, pattern: '^v[0-9a-f]{64}$' }
+        candidate_checkpoint_revision: { type: integer, format: int64, minimum: 1 }
+        candidate_snapshot_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     Operation:
       type: object
       required: [host_id, runtime_generation, runtime_instance_id, control_version, task_id, operation_id, lease_version, status]
