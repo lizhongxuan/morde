@@ -5994,7 +5994,97 @@ describe('Assistant durable tasks', () => {
 
     const detail = await findTaskActivity(task.id);
     expect(detail.querySelector('.task-activity-status')).toHaveTextContent('已回复');
-    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(document.getElementById(`conversation-message-${encodeURIComponent(terminalReply.id)}`)).toHaveTextContent(terminalReply.content);
+  });
+
+  it('summarizes the exact current formal reply and opens its revision-bound evidence', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      result: terminalReply.content, validation: { state: 'PASS' },
+      validation_detail: { task_revision: 0, event_sequence: task.event_sequence, result_sha256: 'a'.repeat(64),
+        claims: [{ claim_id: 'claim-final', start_byte: 0, end_byte: 3, evidence_refs: [],
+          source_location_state: 'no_locator', source_location_ids: [] }], source_locations: [] },
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finished);
+    const user = userEvent.setup();
+    renderPage();
+
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    expect(summary).toHaveTextContent('最终回复');
+    expect(summary).toHaveTextContent('Task 修订 0');
+    expect(summary).toHaveTextContent('交付内容');
+    expect(summary).toHaveTextContent('通过回归。');
+    expect(summary).toHaveTextContent('当前修订验证状态：通过');
+    expect(within(summary).getByRole('link', { name: '查看正式回复' })).toHaveAttribute('href',
+      `#conversation-message-${encodeURIComponent(terminalReply.id)}`);
+
+    await user.click(within(summary).getByRole('button', { name: '查看当前修订验证依据' }));
+    const evidence = await screen.findByRole('region', { name: '验证依据与候选' });
+    await waitFor(() => expect(evidence).toHaveFocus());
+    expect(evidence).toHaveTextContent('当前修订的服务端验证状态：通过');
+    expect(within(evidence).getByRole('region', { name: '结论与来源位置' })).toHaveTextContent('结论 通');
+  });
+
+  it('shows pending validation without converting a client observation into a pass', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '我记录了你的界面观察。' };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      validation: { state: 'pending' },
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finished);
+    renderPage();
+
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    expect(summary).toHaveTextContent('当前修订验证状态：待验证');
+    expect(summary).not.toHaveTextContent('当前修订验证状态：通过');
+  });
+
+  it.each([
+    ['older Task revision', { current_revision: 0, desired_revision: 1, outcomeRevision: 0, outcomeMessageID: reply.id }],
+    ['different formal message ID', { current_revision: 0, desired_revision: 0, outcomeRevision: 0, outcomeMessageID: 'm2345678' }],
+  ])('does not summarize a formal outcome with an invalid %s binding', async (_label, binding) => {
+    const finished: Task = { ...task, status: 'completed', current_revision: binding.current_revision,
+      desired_revision: binding.desired_revision,
+      outcome: { version: 1, state: 'published', task_revision: binding.outcomeRevision, kind: 'final', message_id: binding.outcomeMessageID } };
+    mockCommon({ conversations: [conversation], messages: [message, reply], tasks: [finished] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finished);
+    renderPage();
+
+    await screen.findByText(reply.content);
+    expect(screen.queryByRole('region', { name: '当前修订正式交付摘要' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['approval', 'k7654321', 2],
+    ['clarification', 'k2345678', 3],
+  ] as const)('links the current formal outcome to its exact %s card', async (kind, requestID, version) => {
+    const actionTask: Task = kind === 'approval'
+      ? { ...task, status: 'waiting_user', waiting_reason: 'approval', current_revision: 1, desired_revision: 1, event_sequence: 8,
+        pending_request: { id: requestID, version, kind: 'approval', status: 'pending', title: '确认工作区操作', object: '工作区',
+          content: '写入候选文件', impact: '会修改候选文件', disclosures: unknownApprovalDisclosures, expires_at: null },
+        clarification_request: null, attention: { kind: 'needs_user_action', reason: 'approval_required', action: 'approve', event_sequence: 8 },
+        outcome: { version: 1, state: 'published', task_revision: 1, kind: 'stage', message_id: reply.id } }
+      : { ...task, status: 'waiting_user', waiting_reason: 'clarification_required', current_revision: 1, desired_revision: 1, event_sequence: 8,
+        pending_request: null, clarification_request: { id: requestID, version, call_id: 'call-clarify', question: '补充当前验收情况。' },
+        attention: { kind: 'needs_user_action', reason: 'clarification_required', action: 'clarify', event_sequence: 8 },
+        outcome: { version: 1, state: 'published', task_revision: 1, kind: 'stage', message_id: reply.id } };
+    const anchorID = kind === 'approval'
+      ? `task-approval-${encodeURIComponent(actionTask.id)}-${encodeURIComponent(requestID)}-${version}`
+      : `task-clarification-${encodeURIComponent(actionTask.id)}-${encodeURIComponent(requestID)}-${version}`;
+    mockCommon({ conversations: [conversation], messages: [message, reply], tasks: [actionTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(actionTask);
+    renderPage();
+
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    const actionLink = kind === 'approval'
+      ? within(summary).getByRole('link', { name: /查看待确认操作/u })
+      : within(summary).getByRole('link', { name: '查看待补充信息' });
+    expect(actionLink).toHaveAttribute('href', `#${anchorID}`);
+    const actionCard = document.getElementById(anchorID);
+    expect(actionCard).toHaveAttribute('tabindex', '-1');
+    if (kind === 'approval') expect(actionCard?.querySelector('.task-approval-card')).toBeInTheDocument();
+    else expect(actionCard).toHaveAttribute('aria-label', '对话中的澄清请求');
   });
 
   it('does not display a verified completion for an older task revision', async () => {

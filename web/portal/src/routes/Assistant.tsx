@@ -802,6 +802,29 @@ function taskHasPendingRevision(task?: { current_revision?: number | null; desir
   return task?.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision;
 }
 
+function taskDeliveryEvidenceAnchorID(taskID: string): string {
+  return `task-delivery-evidence-${encodeURIComponent(taskID)}`;
+}
+
+function taskApprovalCardAnchorID(taskID: string, approvalID: string, version: number): string {
+  return `task-approval-${encodeURIComponent(taskID)}-${encodeURIComponent(approvalID)}-${version}`;
+}
+
+function taskClarificationCardAnchorID(taskID: string, clarificationID: string, version: number): string {
+  return `task-clarification-${encodeURIComponent(taskID)}-${encodeURIComponent(clarificationID)}-${version}`;
+}
+
+function taskValidationStateText(task: Pick<Task, 'current_revision' | 'desired_revision' | 'validation'>): string {
+  if (!Number.isSafeInteger(task.current_revision) || taskHasPendingRevision(task)) return '当前修订待确认';
+  switch (task.validation?.state) {
+    case 'PASS': return '通过';
+    case 'PASS+NOTES': return '通过，有说明';
+    case 'FAIL': return '未通过';
+    case 'pending': return '待验证';
+    default: return '未记录';
+  }
+}
+
 function isTaskStartPlanMessage(message: { role: string; message_kind?: string }): boolean {
   return message.message_kind === 'task_start_plan';
 }
@@ -1838,6 +1861,48 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
+function FormalTaskDeliverySummary({ task, message, afterSequence, actorID, onOpenEvidence }: {
+  task: Task;
+  message: AssistantDisplayMessage;
+  afterSequence: number;
+  actorID?: string;
+  onOpenEvidence: (taskID: string) => void;
+}) {
+  const outcome = task.outcome;
+  if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
+      task.current_revision !== task.desired_revision || outcome.version !== 1 || outcome.state !== 'published' ||
+      outcome.task_revision !== task.current_revision || outcome.message_id !== message.id ||
+      (message.snapshotStatus !== undefined && message.snapshotStatus !== 'completed') ||
+      !isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, outcome)) return null;
+
+  const approval = task.pending_request && taskAttentionActionIsAvailableForCurrentUser(task, 'approve', actorID)
+    ? task.pending_request : null;
+  const clarification = task.clarification_request && taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', actorID)
+    ? task.clarification_request : null;
+  const content = safeTaskActivityText(message.content.replace(/\s+/gu, ' ').trim(), 360);
+  const replyKind = outcome.kind === 'final' ? '最终回复' : '阶段回复';
+  return <section className="task-activity-k2 task-delivery-summary" data-task-delivery-summary={task.id} aria-label="当前修订正式交付摘要">
+    <header><strong>{replyKind}</strong><span>Task 修订 {outcome.task_revision}</span></header>
+    <div className="task-delivery-summary-content">
+      <strong>交付内容</strong>
+      <p>{content.value || '正式回复内容为空。'}{content.truncated ? '…' : ''}</p>
+      <a href={`#conversation-message-${encodeURIComponent(message.id)}`}>查看正式回复</a>
+    </div>
+    <div className="task-delivery-summary-evidence">
+      <p><strong>当前修订验证状态：</strong>{taskValidationStateText(task)}</p>
+      <button type="button" className="button button-small button-secondary"
+        aria-label="查看当前修订验证依据" onClick={() => onOpenEvidence(task.id)}>查看验证依据与候选</button>
+    </div>
+    {(approval || clarification) && <div className="task-delivery-summary-actions">
+      <strong>当前待决动作</strong>
+      <ul>
+        {approval && <li><a href={`#${taskApprovalCardAnchorID(task.id, approval.id, approval.version)}`}>查看待确认操作：{safeTaskActivityText(approval.title, 120).value}</a></li>}
+        {clarification && <li><a href={`#${taskClarificationCardAnchorID(task.id, clarification.id, clarification.version)}`}>查看待补充信息</a></li>}
+      </ul>
+    </div>}
+  </section>;
+}
+
 function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
   const [diffOpen, setDiffOpen] = useState(false);
   const workspaceID = task.workspace_id;
@@ -1872,10 +1937,7 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
   const diff = diffQuery.data;
   const diffMatchesIdentity = Boolean(diff && candidateIdentityReady && diff.workspace_id === workspaceID &&
     diff.from_revision === fromRevision && diff.to_revision === toRevision);
-  const validationLabel = task.validation?.state === 'PASS' ? '通过'
-    : task.validation?.state === 'PASS+NOTES' ? '通过，有说明'
-      : task.validation?.state === 'FAIL' ? '未通过'
-        : task.validation?.state === 'pending' ? '待验证' : '未记录';
+  const validationLabel = taskValidationStateText(task);
   const changeActionLabel: Record<string, string> = { added: '新增', removed: '删除', changed: '修改', renamed: '重命名' };
   const displayStatusLabel: Record<string, string> = {
     text: '文本内容', binary: '二进制文件', too_large: '文件过大，未展示文本', metadata_only: '仅元数据', not_applicable: '无文本预览',
@@ -2505,6 +2567,7 @@ export function Assistant() {
     taskID: string; record: TaskActivityRecord; actorID: string; serviceInstanceID: string;
   } | null>(null);
   const taskDetailActivityScrollTop = useRef<number | null>(null);
+  const pendingTaskEvidenceFocus = useRef<string | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
@@ -3717,10 +3780,14 @@ export function Assistant() {
   const latestUserMessageByTaskID = new Map<string, string>();
   const relatedUserMessageByTaskID = new Map<string, string>();
   const latestSourceUserMessageByTaskID = new Map<string, string>();
+  const latestUserMessageSequenceByTaskID = new Map<string, number>();
   for (const message of displayMessages) {
     if (message.role !== 'user') continue;
     if (message.task_id) latestSourceUserMessageByTaskID.set(message.task_id, message.id);
     else if (message.related_task_id) relatedUserMessageByTaskID.set(message.related_task_id, message.id);
+    for (const taskID of new Set([message.task_id, message.related_task_id].filter((id): id is string => Boolean(id)))) {
+      latestUserMessageSequenceByTaskID.set(taskID, Math.max(latestUserMessageSequenceByTaskID.get(taskID) ?? -1, message.sequence));
+    }
   }
   for (const [taskID, messageID] of relatedUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
   for (const [taskID, messageID] of latestSourceUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
@@ -5004,7 +5071,8 @@ export function Assistant() {
     return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的澄清回复">
         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
         <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
-          <section className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
+          <section id={taskClarificationCardAnchorID(messageTaskID, clarificationDisplay.id, clarificationDisplay.version)} tabIndex={-1}
+            className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
             <header className="task-approval-card-heading">
               <h3>需要补充信息</h3>
               <span>{clarificationInteractionLabel}</span>
@@ -5168,6 +5236,10 @@ export function Assistant() {
           source.task_revision === review.source_task_revision && source.event_sequence === review.source_event_sequence))));
     const verifiedArtifacts = task.artifacts.filter(hasCompleteVerifiedArtifactProof);
     const hasUnverifiedArtifacts = verifiedArtifacts.length < task.artifacts.length;
+    const validationDetail = task.validation_detail;
+    const validationDetailIsCurrent = Boolean(validationDetail && Number.isSafeInteger(task.current_revision) &&
+      task.current_revision === task.desired_revision && validationDetail.task_revision === task.current_revision &&
+      Number.isSafeInteger(validationDetail.event_sequence) && validationDetail.event_sequence <= task.event_sequence);
     return <section className="task-activity" data-task-id={task.id} aria-label={`任务详情：${title}`}>
       <header className="task-activity-heading">
         <div><strong>{title}</strong><small>更新于 {formatDate(task.updated_at)}</small></div>
@@ -5202,7 +5274,13 @@ export function Assistant() {
       </section>}
       {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
         task.current_revision === task.desired_revision) && <p role="status">有检查未通过，可查看相关工作项。</p>}
-      <TaskCandidateWorkspaceReview task={task} actorID={user?.id ?? ''} />
+      <section id={taskDeliveryEvidenceAnchorID(task.id)} className="task-activity-k2 task-delivery-evidence-target" tabIndex={-1} aria-label="验证依据与候选">
+        <h3>验证依据与候选</h3>
+        <p><strong>当前修订的服务端验证状态：</strong>{taskValidationStateText(task)}</p>
+        {validationDetailIsCurrent ? <TaskResultSources task={task} />
+          : <p role="status">当前修订没有可展示的结论与来源映射。</p>}
+        <TaskCandidateWorkspaceReview task={task} actorID={user?.id ?? ''} />
+      </section>
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
         <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
           <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
@@ -5211,7 +5289,6 @@ export function Assistant() {
         </li>)}</ul>}
         {hasUnverifiedArtifacts && <p role="status">有成果尚未通过完整核验，当前不提供下载。可查看相关工作项。</p>}
       </section>}
-      <TaskResultSources task={task} />
       <section className="task-detail-work" aria-label="任务工作项">
         {groups.map((group) => <TaskAgentActivityScope key={`${group.id}:${user?.id ?? ''}:${capabilities.data?.service_instance_id ?? ''}`}
           task={task} group={group} actorID={user?.id ?? ''}
@@ -5258,6 +5335,23 @@ export function Assistant() {
   };
   const selectedTaskSummary = taskDetailTaskID ? taskPanelTasks.find((item) => item.id === taskDetailTaskID) ?? null : null;
   const selectedTaskQuery = taskDetailTaskID ? taskQueries[taskIDs.indexOf(taskDetailTaskID)] : undefined;
+  const openTaskDeliveryEvidence = (taskID: string) => {
+    pendingTaskEvidenceFocus.current = taskID;
+    setTaskDetailActivityRecord(null);
+    setTaskDetailStepID(null);
+    setTaskPanelTab('tasks');
+    setTaskPanelOpen(true);
+    setTaskDetailTaskID(taskID);
+  };
+  useLayoutEffect(() => {
+    const taskID = pendingTaskEvidenceFocus.current;
+    if (!taskID || taskID !== taskDetailTaskID || !taskPanelOpen || taskPanelTab !== 'tasks') return;
+    const evidence = document.getElementById(taskDeliveryEvidenceAnchorID(taskID));
+    if (!evidence) return;
+    evidence.scrollIntoView?.({ block: 'start' });
+    evidence.focus({ preventScroll: true });
+    pendingTaskEvidenceFocus.current = null;
+  }, [selectedTaskQuery?.data?.event_sequence, taskDetailTaskID, taskPanelOpen, taskPanelTab]);
   const mainConversationNeedsSelection = mainConversation.data?.status === 'selection_required';
   const selectedConversationTitle = selected && !isPlaceholderConversationTitle(selected.title) ? selected.title
     : conversationTitleFromMessages(conversationMessageItems) ?? (conversationID ? conversationPreviewTitles.get(conversationID) : null)
@@ -5521,6 +5615,7 @@ export function Assistant() {
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
                   const messageTask = tasksByID.get(messageTaskID);
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
+                  const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
                     Boolean(user?.id) && messageActorID === user?.id &&
@@ -5588,6 +5683,8 @@ export function Assistant() {
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
+                    {message.role === 'assistant' && messageTask && <FormalTaskDeliverySummary task={messageTask} message={message}
+                      afterSequence={messageTaskSourceSequence} actorID={user?.id} onOpenEvidence={openTaskDeliveryEvidence} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
@@ -5687,8 +5784,11 @@ export function Assistant() {
                       <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的审批请求">
                         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
                         <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
-                          <TaskApprovalCard taskID={messageTask.id} approval={messageTask.pending_request} submitting={respondToApproval.isPending}
-                            onDecision={(decision) => submitApprovalDecision(messageTask, decision)} />
+                          <div id={taskApprovalCardAnchorID(messageTask.id, messageTask.pending_request.id, messageTask.pending_request.version)}
+                            className="task-action-anchor" tabIndex={-1}>
+                            <TaskApprovalCard taskID={messageTask.id} approval={messageTask.pending_request} submitting={respondToApproval.isPending}
+                              onDecision={(decision) => submitApprovalDecision(messageTask, decision)} />
+                          </div>
                         </div>
                       </div>}
                   </Fragment>;

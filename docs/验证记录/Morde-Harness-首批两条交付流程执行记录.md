@@ -409,3 +409,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 通过已配置 SSH 公钥只读检查测试机；Portal、PostgreSQL 和 OpenSandbox 服务当前均在运行，数据库健康。数据库有一个 `stopped/restore_failed` Host（runtime generation 6，最后更新于 2026-11-25 13:05 UTC）；generation 6 没有 Host Runtime ledger 事件。
 - OpenSandbox 在相同时间窗的日志记录了 sandbox 容器创建、启动及两次 endpoint HTTP 200；约 3 秒后清理时容器已经停止，kill 返回 409 `container is not running`，随后被删除。对应内核日志窗口没有 OOM、runsc 或拒绝访问记录。该时间窗的 exit code 与容器内部错误日志不可用，因此能确认故障发生在容器启动后很快退出，但不能确定退出根因。日志使用的 Host 镜像标记为 `morde-20261120-runtimefix3-amd64`。
 - 本次仅查询服务状态、日志和数据库；没有改数据库、启动/停止容器、重启服务或部署。Host 恢复、隔离 Workspace 候选及原会话 PC 验收仍未完成。
+
+## P02 · 正式交付摘要与待决动作入口 · 2026-12-01
+
+- PC Portal 的原会话现在会在唯一匹配的已发布 outcome 消息下显示正式回复预览、Task 修订和服务端 `Task.validation` 状态，并提供打开任务详情验证依据/候选的入口。摘要要求 outcome 仍属于当前稳定修订、消息 ID 精确匹配、消息已 applied 且 stream/snapshot 已完成；验证来源只取当前 Task 详情，不把客户端自述观察升级为 PASS。有效审批/澄清请求使用 task/request/version 稳定锚点，摘要仅在当前用户授权及 Task 状态仍允许动作时提供跳转。
+- Portal 验证通过：`Assistant.test.tsx` 386/386，新增摘要/锚点及候选差异定向用例 7/7，`npm run typecheck`，`git diff --check`。目标文件 ESLint 无错误，仅报告既有 `localFinalDeliveries` 依赖警告；全量 lint 被既有 `AccountSettings.tsx:38` 错误拦截。`make pc` 完成 Portal、Workbench、同步/语音 helper 与 Electron 源码构建，随后实际 `morde-pc` 打开。Vite 有已有大 chunk advisory。
+- PC 当前会话的 Task 列表中没有本轮可核验的正式 G13 outcome 样例，因此本次只算源码构建/启动 smoke，未验证真实 outcome 摘要、待决卡片跳转或 iOS 同帐号续接；没有发送消息或修改服务器数据。
