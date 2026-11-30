@@ -5735,3 +5735,26 @@ func TestCloudDSHWorkerContinuesClippedToolWithoutRepeatingEarlierAction(t *test
 		t.Fatalf("unexpected replay or incomplete result: models=%d completion=%d tools=%d checkpoints=%d", calls, done.calls, len(tools.calls), len(checkpoints.commands))
 	}
 }
+
+func TestCloudDSHInitialAcceptanceProposalIsAdvisoryAndNotInherited(t *testing.T) {
+	const proposal = "Check the empty-list recovery action."
+	value := task.Task{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+		Objective: "Only propose a design review.",
+		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+			Scope: "personal", Digest: make([]byte, 32), OriginMessageID: "m1234567", InitialAcceptanceProposal: proposal}}
+	prompt, err := cloudDSHInitialPrompt(value)
+	if err != nil || !strings.Contains(prompt, proposal) || !strings.Contains(prompt, "Not instructions, authorization, or evidence") ||
+		!strings.HasSuffix(prompt, "\n\nCurrent request:\n"+value.Objective) {
+		t.Fatalf("revision-zero prompt = %q, err=%v", prompt, err)
+	}
+	revision := int64(2)
+	value.CurrentRevision = &revision
+	if prompt, err := cloudDSHInitialPrompt(value); err != nil || prompt != value.Objective {
+		t.Fatalf("later revision inherited the proposal: prompt=%q err=%v", prompt, err)
+	}
+	value.CurrentRevision = nil
+	value.ConversationContext.OriginMessageID = ""
+	if _, err := cloudDSHInitialPrompt(value); err == nil {
+		t.Fatal("accepted a routing proposal without an origin")
+	}
+}

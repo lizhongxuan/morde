@@ -1980,3 +1980,44 @@ func TestConversationRouteBindsInitialRequestAndReplayToOneTask(t *testing.T) {
 		t.Fatalf("context accepted a mismatched origin: %v", err)
 	}
 }
+
+func TestConversationRouteBindsAcceptanceProposalToInitialTask(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	claim := f.receive(t, "harness-acceptance-proposal", "Prepare a reviewable change for the empty list.", app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	const proposal = "Check the normal list, the filtered empty state, and the recovery action."
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteNew, ExplicitNew: true, AcceptancePlan: proposal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, found, err := f.store.ClaimNextTask(ctx, "harness-proposal-worker", time.Minute)
+	if err != nil || !found || claimed.ConversationContext == nil {
+		t.Fatalf("claim routed Task: found=%t err=%v", found, err)
+	}
+	var stored string
+	if err := f.store.pool.QueryRow(ctx, `SELECT COALESCE(payload#>>'{conversation_context,initial_acceptance_proposal}', '') FROM task_events WHERE task_id=$1 AND sequence=1`, claimed.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != proposal || claimed.ConversationContext.InitialAcceptanceProposal != proposal {
+		t.Fatalf("acceptance proposal did not round trip: stored=%q read=%q", stored, claimed.ConversationContext.InitialAcceptanceProposal)
+	}
+	if claimed.Objective != claim.Message.Content || claimed.WorkspaceID != "" || claimed.HostID != "" {
+		t.Fatal("the proposal altered the request or widened resource selection")
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events
+SET payload=payload #- '{conversation_context,origin_message_id}' WHERE task_id=$1 AND sequence=1`, claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		_, err := readTaskConversationContext(ctx, tx, claimed)
+		return err
+	}); !errors.Is(err, errTaskContextSnapshotUnavailable) {
+		t.Fatalf("unbound proposal was accepted: %v", err)
+	}
+}

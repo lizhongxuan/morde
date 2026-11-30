@@ -1672,7 +1672,7 @@ func TestCloudDSHProjectSkillUsesTaskInitiatorForHostAuthorization(t *testing.T)
 
 func TestCloudDSHSkillCatalogEmbedsEveryBuiltinWithFixedMetadata(t *testing.T) {
 	definition := cloudDSHSkillReadDefinition(true)
-	if len(cloudDSHSkillCatalog) != 29 || len(definition.Description) > 2048 ||
+	if len(cloudDSHSkillCatalog) != 30 || len(definition.Description) > 2048 ||
 		!strings.Contains(definition.Description, "Morde skill by ID") ||
 		strings.Contains(definition.Description, "Legacy Muse") || strings.Contains(definition.Description, "nanoMuse skill") {
 		t.Fatalf("skill catalog does not expose all built-ins: count=%d descriptionBytes=%d hasSkillByID=%v hasLegacy=%v hasNanoMuse=%v",

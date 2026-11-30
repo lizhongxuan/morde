@@ -2,7 +2,7 @@
 
 2026-11-30 · 开工评审稿 · 基线 `release@f5d2e93960a8a1ef8568c607101854b59404566e`
 
-本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；当前启动 S00 与 S01 的初始来源子项，完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
+本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01 和 A01 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
 ## 1. 执行顺序与接口约定
 
@@ -31,7 +31,7 @@
   - **可复用。** 既有发布测评的记录格式，按适用范围复用 `ValidateRun`、`ComparisonKey`。
   - **验收。** 另一名验收者能在同样资源上还原起点，并说明什么结果会判失败。G13 无合格样本单列阻塞，C07 可以继续。[评测约定](Morde-Harness-完整测评与发布验收.md) · [评测记录与比较键](../../server/internal/evaluation/suite.go)
 
-- [ ] **S01（进行中：初始来源子项，依赖 S00 的正式基线）将一次交办持久绑定到原会话。**
+- [ ] **S01（进行中：首条消息与初始验收建议已验证，资源和正式验收项的修订绑定待做）将一次交办持久绑定到原会话。**
 
   - **改动。** 改 `ApplyConversationRoute`、`createConversationRouteTask`，在同一事务关联来源消息、目标 Task、初始修订、允许读写的资源、成品与验收要求。拟增绑定记录按 `(task_id, task_revision)` 唯一，解析/外部读取在事务外，回写前 CAS。
   - **可复用。** `TaskService.AcceptConversationMessage / AcceptProjectMessage`、`ConversationReceiptHash` 和原 client message ID 去重。接管成功以 Worker/DSH 的真实接管记录为准。
@@ -77,7 +77,7 @@
 
 ## 3. 路径 A · 含糊需求变成可评审改动
 
-- [ ] **A01（未开始，依赖 S02）将含糊交办转成可观察的验收项。**
+- [ ] **A01（进行中：内置只读方法已验证，真实绑定与用法仍依赖 S02）将含糊交办转成可观察的验收项。**
 
   - **改动。** 在 `cloudDSHSkillCatalog` 加入拟建的 Morde 产品改动方法，在 `executeTaskPlan` 绑定原消息、设计标注、项目约定与各条验收。主 Agent 从实际入口区分加载、错误、原始空表、筛选无结果，登记可逆假设和一个确会改变交付的决策。
   - **可复用。** `currentTaskAttachments`、`executeSkillRead`、`resolveTaskPlanRequirementSources` 和 `PlanVerificationRequirementManifest` 的来源标识。

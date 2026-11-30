@@ -96,19 +96,20 @@ func taskContextSnapshotError(message string) error {
 }
 
 type taskConversationContextManifest struct {
-	OwnerID              string                           `json:"owner_id"`
-	ProjectID            string                           `json:"project_id,omitempty"`
-	InitiatorID          string                           `json:"initiator_id,omitempty"`
-	ConversationID       string                           `json:"conversation_id"`
-	Scope                string                           `json:"scope"`
-	ThroughSequence      int64                            `json:"through_sequence"`
-	OriginMessageID      string                           `json:"origin_message_id,omitempty"`
-	MessageCount         int                              `json:"message_count"`
-	MessageIDs           []string                         `json:"message_ids"`
-	DigestSHA256         string                           `json:"digest_sha256"`
-	AgentToolProfile     task.AgentToolProfile            `json:"agent_tool_profile,omitempty"`
-	Summary              *task.ConversationContextSummary `json:"summary,omitempty"`
-	CurrentMessageSource *task.ConversationMessageSource  `json:"current_message_source,omitempty"`
+	OwnerID                   string                           `json:"owner_id"`
+	ProjectID                 string                           `json:"project_id,omitempty"`
+	InitiatorID               string                           `json:"initiator_id,omitempty"`
+	ConversationID            string                           `json:"conversation_id"`
+	Scope                     string                           `json:"scope"`
+	ThroughSequence           int64                            `json:"through_sequence"`
+	OriginMessageID           string                           `json:"origin_message_id,omitempty"`
+	InitialAcceptanceProposal string                           `json:"initial_acceptance_proposal,omitempty"`
+	MessageCount              int                              `json:"message_count"`
+	MessageIDs                []string                         `json:"message_ids"`
+	DigestSHA256              string                           `json:"digest_sha256"`
+	AgentToolProfile          task.AgentToolProfile            `json:"agent_tool_profile,omitempty"`
+	Summary                   *task.ConversationContextSummary `json:"summary,omitempty"`
+	CurrentMessageSource      *task.ConversationMessageSource  `json:"current_message_source,omitempty"`
 }
 
 func captureTaskConversationContext(ctx context.Context, tx pgx.Tx, ownerID, conversationID string) (task.ConversationContext, taskConversationContextManifest, error) {
@@ -310,6 +311,7 @@ func readTaskConversationContextWithProjectLock(ctx context.Context, tx pgx.Tx, 
 		manifest.ThroughSequence, messages, summary)
 	contextValue.AgentToolProfile = manifest.AgentToolProfile
 	contextValue.OriginMessageID = manifest.OriginMessageID
+	contextValue.InitialAcceptanceProposal = manifest.InitialAcceptanceProposal
 	if manifest.MessageCount != len(contextValue.Messages) || !bytes.Equal(expectedDigest, contextValue.Digest) {
 		return nil, taskContextSnapshotError("Task conversation history no longer matches its fixed boundary")
 	}
@@ -349,6 +351,10 @@ WHERE m.id=$1 AND m.owner_id=$2 AND m.actor_id=$3 AND m.conversation_id=$4 AND m
 // without this optional reference retain their historical context contract.
 func verifyTaskConversationOriginMessage(ctx context.Context, tx pgx.Tx, value task.Task,
 	manifest taskConversationContextManifest, firstMessageSequence int64) error {
+	if manifest.InitialAcceptanceProposal != "" && (manifest.OriginMessageID == "" ||
+		!app.ValidConversationRouteAcceptancePlan(manifest.InitialAcceptanceProposal)) {
+		return taskContextSnapshotError("Task initial acceptance proposal is invalid")
+	}
 	if manifest.OriginMessageID == "" {
 		return nil
 	}

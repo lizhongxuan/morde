@@ -237,12 +237,15 @@ type ConversationContext struct {
 	Scope           string
 	ThroughSequence int64
 	// OriginMessageID pins the initial routed request, not a later steer or revision.
-	OriginMessageID      string `json:"-"`
-	Digest               []byte
-	AgentToolProfile     AgentToolProfile `json:"-"`
-	Summary              *ConversationContextSummary
-	CurrentMessageSource *ConversationMessageSource `json:"-"`
-	Messages             []ConversationContextMessage
+	OriginMessageID string `json:"-"`
+	// InitialAcceptanceProposal is an advisory route interpretation for revision zero.
+	// It must never be treated as user authorization or as a verification receipt.
+	InitialAcceptanceProposal string `json:"-"`
+	Digest                    []byte
+	AgentToolProfile          AgentToolProfile `json:"-"`
+	Summary                   *ConversationContextSummary
+	CurrentMessageSource      *ConversationMessageSource `json:"-"`
+	Messages                  []ConversationContextMessage
 }
 
 // AgentToolProfile is a server-validated, least-privilege hint for the first
