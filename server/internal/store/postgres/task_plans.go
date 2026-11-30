@@ -66,10 +66,10 @@ func (s *Store) ResolveCloudDSHTaskPlanRequirementSource(ctx context.Context, cu
 	}
 	var resolved task.PlanVerificationRequirementSource
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		var ownerID, conversationID, status, agentSessionID string
+		var ownerID, initiatorID, conversationID, status, agentSessionID string
 		var taskRevision int64
-		if err := tx.QueryRow(ctx, `SELECT owner_id,conversation_id,current_revision,status,agent_session_id
-FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT owner_id,initiator_id,conversation_id,current_revision,status,agent_session_id
+FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &initiatorID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeNotFound, "task plan requirement source Task not found")
 			}
@@ -81,14 +81,22 @@ FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &
 		}
 		var messageID, content string
 		if source.Locator == task.PlanVerificationRequirementCurrentTaskInputLocator {
-			err := tx.QueryRow(ctx, `SELECT id,content FROM conversation_messages
+			var sequence int64
+			err := tx.QueryRow(ctx, `SELECT id,content,sequence FROM conversation_messages
 WHERE task_id=$1 AND owner_id=$2 AND conversation_id=$3 AND role='user' AND source_kind IN ('task','conversation') AND delivery_status='applied'
-ORDER BY sequence ASC,id ASC LIMIT 1 FOR SHARE`, current.ID, current.OwnerID, current.ConversationID).Scan(&messageID, &content)
+ORDER BY sequence ASC,id ASC LIMIT 1 FOR SHARE`, current.ID, current.OwnerID, current.ConversationID).Scan(&messageID, &content, &sequence)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeNotFound, "current Task input source is unavailable")
 			}
 			if err != nil {
 				return fmt.Errorf("resolve current Task input source: %w", err)
+			}
+			// Validate the original routed receipt within the same Task-locked
+			// transaction. Only older tasks or direct submissions may rely on
+			// message ordering alone.
+			current.InitiatorID = initiatorID
+			if err := verifyTaskPlanInitialReceipt(ctx, tx, current, messageID, sequence); err != nil {
+				return err
 			}
 		} else {
 			err := tx.QueryRow(ctx, `SELECT id,content FROM conversation_messages
@@ -110,6 +118,28 @@ FOR SHARE`, source.MessageID, current.ID, current.OwnerID, current.ConversationI
 		return task.PlanVerificationRequirementSource{}, err
 	}
 	return resolved, nil
+}
+
+func verifyTaskPlanInitialReceipt(ctx context.Context, tx pgx.Tx, current task.Task, messageID string, sequence int64) error {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT payload->'conversation_context'
+FROM task_events WHERE task_id=$1 AND sequence=1`, current.ID).Scan(&raw)
+	if err != nil {
+		return fmt.Errorf("read Task plan initial receipt: %w", err)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var manifest taskConversationContextManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return taskContextSnapshotError("Task plan initial receipt is invalid")
+	}
+	if manifest.OriginMessageID != "" && (manifest.OriginMessageID != messageID ||
+		manifest.OwnerID != current.OwnerID || manifest.InitiatorID != current.InitiatorID ||
+		manifest.ConversationID != current.ConversationID) {
+		return taskContextSnapshotError("Task plan source does not match its initial receipt")
+	}
+	return verifyTaskConversationOriginMessage(ctx, tx, current, manifest, sequence)
 }
 
 func latestTaskPlan(ctx context.Context, tx pgx.Tx, taskID string, taskRevision int64) (*task.Plan, error) {

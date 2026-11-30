@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
+
+	"morde/server/internal/app"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
@@ -110,5 +113,59 @@ ORDER BY sequence ASC,id ASC LIMIT 1`, current.ID, current.OwnerID, current.Conv
 		task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementProjectFile,
 			WorkspacePath: "AGENTS.md", WorkspaceRevision: &revision, ContentSHA256: strings.Repeat("1", 64)}); domain.CodeOf(err) != domain.CodeUnsupported {
 		t.Fatalf("unreadable immutable project source error = %v; want unsupported/fail-closed", err)
+	}
+}
+
+// The formal plan resolver must agree with the persisted initial receipt, not
+// silently infer a different source when the routed receipt cannot be verified.
+func TestRoutedTaskPlanRequiresCanonicalInitialReceipt(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const content = "Verify the project list restores after clearing the filter."
+	claim := f.receive(t, "plan-source-original-receipt", content, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteNew, ExplicitNew: true,
+		AcceptancePlan: "Check the empty state first.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, found, err := f.store.ClaimNextTask(ctx, "plan-source-worker", 25*time.Second)
+	if err != nil || !found {
+		t.Fatalf("claim task: found=%t err=%v", found, err)
+	}
+	nonce := make([]byte, 32)
+	nonce[0] = 1
+	lease, _, err := f.store.StartAgentInstance(ctx, app.AgentInstanceStart{
+		Fence: app.AgentInstanceFence{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID,
+			AgentInstanceID: "plan-source-agent", AgentSessionID: "plan-source-session", SupervisorID: "plan-source-supervisor",
+			LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version, AuthorizationVersion: current.Authorization.Version,
+			EngineVersion: "0.2.0-rc.2", ProfileVersion: "v1"}, SupervisorNonce: nonce, LeaseDuration: 25 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locator := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		Locator: task.PlanVerificationRequirementCurrentTaskInputLocator}
+	got, err := f.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, details.Task, locator)
+	digest := sha256.Sum256([]byte(content))
+	if err != nil || got.MessageID != claim.Message.ID || got.ContentSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("resolve canonical request: source=%+v err=%v", got, err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events SET payload=jsonb_set(payload,
+'{conversation_context,origin_message_id}',to_jsonb($2::text)) WHERE task_id=$1 AND sequence=1`,
+		current.ID, mustID(t, domain.NewMessageID)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, details.Task, locator); err == nil {
+		t.Fatalf("formal plan accepted an origin that disagrees with the stored receipt: %+v", got)
 	}
 }
