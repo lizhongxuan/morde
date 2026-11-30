@@ -328,12 +328,26 @@ func conversationTaskResultReceipt(reply string, sources []app.ConversationTaskR
 	return conversationTaskResultReceiptWithDeliveryFacts(reply, sources, states, nil)
 }
 
+func conversationResultIndependentReviewPendingInTx(ctx context.Context, tx pgx.Tx, ownerID string, source app.ConversationTaskResultSource) (bool, error) {
+	digest := sha256.Sum256([]byte(source.Content))
+	var pending bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_validation_reviews
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=$4 AND result_sha256=$5
+ AND (state='processing' OR (state='pending' AND execution_model_call_id IS NOT NULL)))`,
+		source.TaskID, ownerID, source.TaskRevision, source.EventSequence, digest[:]).Scan(&pending)
+	if err != nil {
+		return false, fmt.Errorf("read pending independent validation for result receipt: %w", err)
+	}
+	return pending, nil
+}
+
 // Chat gets the reviewed answer and short notices from authoritative facts.
 // The source mapping, precise revisions and operation/check records remain in
 // their existing Task detail and audit stores, not in the assistant message.
 func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.ConversationTaskResultSource,
 	states []app.TaskValidationState, deliveryFacts []conversationResultDeliveryFacts) string {
-	var failed, hasNotes bool
+	var failed, hasNotes, reviewPending bool
 	for index := range sources {
 		state := app.TaskValidationPending
 		if index < len(states) && app.ValidTaskValidationState(states[index]) {
@@ -341,6 +355,8 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 		}
 		failed = failed || state == app.TaskValidationFail
 		hasNotes = hasNotes || state == app.TaskValidationPassNotes
+		reviewPending = reviewPending || (state == app.TaskValidationPending && index < len(deliveryFacts) &&
+			deliveryFacts[index].independentReviewPending)
 	}
 
 	var notices []string
@@ -349,6 +365,9 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 		notices = append(notices, "有结果未通过核验，请查看任务详情。")
 	case hasNotes:
 		notices = append(notices, "结果已核验，有注意事项，请查看任务详情。")
+	}
+	if reviewPending {
+		notices = append(notices, "有结果尚未完成核验，请查看任务详情。")
 	}
 
 	var unresolved, unsuccessful, approvedWithoutReceipt, approvedSuccess, deniedApproval, artifacts, coverageGap, checksFailed bool
@@ -477,6 +496,12 @@ WHERE message_id=$1 AND state='processing'`, replyMessageID); err != nil {
 		facts, err := conversationResultDeliveryFactsInTx(ctx, tx, claim.Message.OwnerID, source)
 		if err != nil {
 			return err
+		}
+		if state == app.TaskValidationPending {
+			facts.independentReviewPending, err = conversationResultIndependentReviewPendingInTx(ctx, tx, claim.Message.OwnerID, source)
+			if err != nil {
+				return err
+			}
 		}
 		deliveryFacts = append(deliveryFacts, facts)
 	}

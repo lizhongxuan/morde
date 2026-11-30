@@ -93,7 +93,7 @@ WHERE task_id=$1 AND role='user' AND delivery_status='applied' ORDER BY sequence
 	completion.ReviewerModel, completion.ResponseText = settleTaskValidationReviewModelResponse(t, f.store, claims[0], completion.ReviewerModel, completion.Report)
 	if publishFirst {
 		receipt := publishTaskResultReviewBeforeValidationCompletion(t, f.store, completion)
-		if !bytes.Contains([]byte(receipt), []byte("pending")) {
+		if !bytes.Contains([]byte(receipt), []byte("有结果尚未完成核验，请查看任务详情。")) || bytes.Contains([]byte(receipt), []byte("pending")) {
 			t.Fatalf("first receipt should preserve the pre-review pending state, got %q", receipt)
 		}
 		var outboxCount int

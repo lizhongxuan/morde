@@ -24,14 +24,15 @@ const (
 )
 
 type conversationResultDeliveryFacts struct {
-	approvals             []conversationResultApprovalFact
-	pendingOperations     int
-	unknownOperations     int
-	nonSuccessOperations  int
-	unversionedOperations int
-	hasArtifacts          bool
-	validationPlan        *task.Plan
-	validationReplay      *app.TaskValidationReplayEvidence
+	approvals                []conversationResultApprovalFact
+	pendingOperations        int
+	unknownOperations        int
+	nonSuccessOperations     int
+	unversionedOperations    int
+	hasArtifacts             bool
+	independentReviewPending bool
+	validationPlan           *task.Plan
+	validationReplay         *app.TaskValidationReplayEvidence
 }
 
 type conversationResultApprovalFact struct {

@@ -231,6 +231,33 @@ func TestConversationTaskResultReceiptLabelsValidationAndBoundsSummary(t *testin
 	}
 }
 
+func TestConversationTaskResultReceiptLabelsOnlyApplicablePendingIndependentReview(t *testing.T) {
+	const notice = "有结果尚未完成核验，请查看任务详情。"
+	sources := make([]app.ConversationTaskResultSource, 2)
+	for _, test := range []struct {
+		name          string
+		states        []app.TaskValidationState
+		activeReviews [2]bool
+		want          bool
+	}{
+		{"active", []app.TaskValidationState{app.TaskValidationPending, app.TaskValidationPending}, [2]bool{true, true}, true},
+		{"no bound review", []app.TaskValidationState{app.TaskValidationPending, app.TaskValidationPending}, [2]bool{}, false},
+		{"mixed fail and active", []app.TaskValidationState{app.TaskValidationFail, app.TaskValidationPending}, [2]bool{false, true}, true},
+		{"passed", []app.TaskValidationState{app.TaskValidationPass, app.TaskValidationPending}, [2]bool{true, false}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			facts := []conversationResultDeliveryFacts{
+				{independentReviewPending: test.activeReviews[0]}, {independentReviewPending: test.activeReviews[1]},
+			}
+			receipt := conversationTaskResultReceiptWithDeliveryFacts(resultReviewTestReply, sources, test.states, facts)
+			got := strings.Count(receipt, notice)
+			if got > 1 || (got == 1) != test.want || strings.Contains(receipt, "pending") {
+				t.Fatalf("unexpected independent review notice: %q", receipt)
+			}
+		})
+	}
+}
+
 func TestConversationResultReviewUsesLatestSourceTaskModel(t *testing.T) {
 	f := newResultAggregationFixture(t)
 	ctx := context.Background()
