@@ -533,6 +533,11 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	}
 	definitions = appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
 	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
+	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
+		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
+		len(definitions)+2 < maxCloudDSHToolDefinitions && b.authorizeSkillTask(ctx, claimed) == nil {
+		definitions = append(definitions, cloudDSHPlanVerificationToolDefinition())
+	}
 	if !goalFollowupReadOnly && len(definitions)+1 > maxCloudDSHToolDefinitions {
 		return nil, domain.NewError(domain.CodeResultTooLarge, "the task has more tools than the model can accept")
 	}
@@ -1634,6 +1639,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == cloudDSHTaskPlanToolName {
 		return b.executeTaskPlan(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if call.Name == CloudDSHPlanVerificationToolName {
+		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	claimed, target, routed, err := b.refreshDeferredTask(ctx, claimed)
 	if err != nil {

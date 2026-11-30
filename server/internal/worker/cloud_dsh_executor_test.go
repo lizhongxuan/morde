@@ -5839,3 +5839,19 @@ func TestCloudDSHRootToolCatalogRestoresOldCapacityCheckpoint(t *testing.T) {
 		t.Fatal("restored child tools after their current policy stopped allowing them")
 	}
 }
+
+func TestCloudDSHPlanVerificationToolIsRootOnly(t *testing.T) {
+	rootOnly := cloudDSHReadTool()
+	rootOnly.Name = app.CloudDSHPlanVerificationToolName
+	base := []app.AgentToolDefinition{cloudDSHReadTool(), rootOnly}
+	if bytes.Contains(cloudDSHDelegateTool(base).Parameters, []byte(rootOnly.Name)) {
+		t.Fatal("the model-visible delegate schema offered a root-only plan read")
+	}
+	if _, _, err := validateCloudDSHDelegateArguments([]byte(`{"title":"Review","objective":"Map the answer","tool_names":["morde_task_plan_verification"]}`), base); err == nil {
+		t.Fatal("child Agent selected the root-only plan read")
+	}
+	root, _, err := cloudDSHRootToolDefinitions(base, true, true)
+	if err != nil || !cloudDSHToolAllowed(root, rootOnly.Name) {
+		t.Fatalf("root lost its authorized verification tool: %v", err)
+	}
+}
