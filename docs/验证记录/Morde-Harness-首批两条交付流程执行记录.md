@@ -321,6 +321,12 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 本机隔离 PostgreSQL 16 验证通过：`go test ./internal/store/postgres -run '^(TestPostgresTaskOutcomePublicationSlot|TestPostgresTaskTerminalDeliveryCannotPublishAfterFinalOutcome|TestConversationResultReviewUpgradesEarlierTaskOutcomeStage|TestConversationResultReviewSupersedesAlreadyPublishedFinalSource|TestPostgresTaskTerminalDelivery.*|TestConversationResultAggregationQueuesHiddenReviewAndReplaysOnce)$' -count=1`；共享槽测试包含阶段/终稿并发争抢、同源重放、内容或消息 ID 改变冲突；发布路径测试覆盖终稿升级阶段、现存终稿抑制迟到阶段、复核路径遇到旧终稿后不调用模型。`cd server && go test ./internal/worker -run 'TaskTerminalDelivery' -count=1` 通过。`gofmt` 与 `git diff --check` 通过。
 - 这验证的是 Store/Worker 的本地 PostgreSQL 事务与受控模型 fixture，没有部署或触碰测试服务器，也没有在真实 `morde-pc` 中产生/打开这两种竞争结果。缺少真实客户端联合竞争和实际会话验收，P01 与 P02 仍未签收。
 
+## P01c · 发布来源的有效状态互斥 · 2026-12-01
+
+- 只读核对两个真实 Store 发布入口及其源记录条件后，确认 `terminal_failure`、`terminal_cancellation` 与 `waiting_unknown` 要求 Task 为对应终态/等待状态；结果复核只能对 `completed` Task 发布。唯一可关联已完成 Task 的 `late_validation`，其插入条件要求结果复核 source/batch 已发布。因此，当前合法流程不能让终端回告和待发布结果复核在同 Task、同修订发布前同时有效；不伪造数据库状态来制造双 publisher 竞争。
+- 隔离 PostgreSQL 回归通过：`go test ./internal/store/postgres -run 'TestPostgresTaskValidationLateConclusionOutbox|TestPostgresTaskTerminalDeliveryCannotPublishAfterFinalOutcome' -count=1`；`go test ./internal/store/postgres -run 'TestPostgresTaskTerminalDeliveryMessageAndPublishedMarkerAreAtomicAndIdempotent|TestConversationResultReviewUpgradesEarlierTaskOutcomeStage|TestPostgresTaskValidationLateConclusionOutbox' -count=1`。前者覆盖可达的结果复核发布与迟到验证完成事务竞争及终稿对终端回告的抑制；P01b 已覆盖共享槽 stage/final 竞争与同源重放。
+- P01 的存储仲裁已按合法状态转移验证；实际 PC 原会话回执与结果打开验收仍未做。若今后业务状态允许两种来源同修订并存，再增加真实双 publisher 竞争场景。
+
 ## B02a · 红绿运行收据配对规则 · 2026-12-01
 
 - App 层新增红绿配对收据与确定性评估。每份运行收据摘要绑定 Task/修订、计划/检查/要求、Issue 基线收据、精确测试定义、环境、工具链、来源身份、退出码及发现/执行/通过/失败/跳过计数和失败签名。只有两份收据匹配同一修订和检查、测试定义/环境/工具链一致，基线是内容已验证的固定 Git commit/tree、候选是内容已验证的最终 Workspace 快照，且基线目标断言按预期失败、候选无跳过完整通过时返回 `red_to_green`；可复验的失败返回 `still_failing`，其余均为 `pending`。

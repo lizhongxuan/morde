@@ -107,11 +107,11 @@
 
 ## 5. 回到原对话
 
-- [ ] **P01（进行中：终端回告在后续路由未决时会保留已准备回复并暂停发布；进度查询恢复回复，修订/steer/显式引用源 Task 的路由使旧回复失效；路由收敛事件和补扫已接入。迁移 `00298` 已建立并回填共享的 `(task_id, task_revision)` 正式结果槽，终端回告与结果复核在各自发布事务内共用仲裁；终稿可升级先前阶段回告，已发布终稿会抑制迟到阶段回告，同来源重放校验消息 ID 和内容。隔离 PostgreSQL 覆盖槽位并发先后、路由审核升级/取代与终端发布抑制；真实双 Worker 联合竞争和 PC 原会话验收仍待做，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
+- [ ] **P01（进行中：终端回告在后续路由未决时会保留已准备回复并暂停发布；进度查询恢复回复，修订/steer/显式引用源 Task 的路由使旧回复失效；路由收敛事件和补扫已接入。迁移 `00298` 已建立并回填共享的 `(task_id, task_revision)` 正式结果槽，终端回告与结果复核在各自发布事务内共用仲裁；终稿可升级先前阶段回告，已发布终稿会抑制迟到阶段回告，同来源重放校验消息 ID 和内容。隔离 PostgreSQL 覆盖槽位竞争、路由审核升级/取代、发布抑制及可达的结果发布/迟到验证回执竞争。已核实 Task 状态条件不允许终端回告与待发布结果复核在同一 Task 修订合法并存，不构造伪造的双 publisher 场景；真实 PC 原会话验收仍待做，依赖 S02、S05）让终稿与中途消息按实际因果仲裁。**
 
   - **改动。** `ApplyConversationRoute / finishConversationRoute` 记录路由效果、目标与修订。现有布尔函数 `taskTerminalDeliveryHasLaterConversationInputInTx` 已扩展为可发布／待路由／已被取代判断。`PublishTaskTerminalDeliveryReply` 和 `publishConversationResultReviewInTx` 在各自的消息发布事务内调用 `claimTaskOutcomePublicationSlotInTx`；迁移 `00298` 按 `(task_id, task_revision)` 建立共享槽、检测冲突历史并回填已发布来源。路由未决时保留已准备内容和来源，派发路由收敛事件及到期补扫，避免反复领取正在等路由的行。阶段回告保留历史，后到终稿可升级当前槽；已有终稿抑制迟到阶段回告。
   - **可复用。** `PersistTaskTerminalDeliveryReplyReady`、`TaskTerminalDeliveryWorker.RunOnce`、原会话鉴权与可安全使用的确定性回告。沿用 `lockConversationReceiptScopeInTx` 中项目与原会话的锁定顺序，调整两路发布在取得 Task/来源锁前先与收件串行，再在锁内复核输入水位。[收件事务](../../server/internal/store/postgres/conversation_message_routing.go)
-  - **验收。** 重排“模型整理完成／用户进度追问／修改要求／已经发布”的事务次序：追问后结果能恢复，改要求先落则旧稿不作为现行，先发布的旧稿保留历史。提交后确认响应丢失只返回原消息 ID，两个发布者不重复发消息。[接受路由](../../server/internal/store/postgres/conversation_route_actions.go) · [异常回告事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) · [结果批次](../../server/internal/store/postgres/conversation_result_review.go) · [发布恢复](../../server/internal/worker/task_terminal_delivery_worker.go)
+  - **验收。** 重排“模型整理完成／用户进度追问／修改要求／已经发布”的事务次序：追问后结果能恢复，改要求先落则旧稿不作为现行，先发布的旧稿保留历史。提交后确认响应丢失只返回原消息 ID；共享结果槽的竞争测试验证原子仲裁。当前 Task 状态门使两类发布来源不能在同一有效 Task 修订同时待发布，因此不伪造终端 publisher 与结果复核 publisher 的不可能竞争；持续覆盖可达的结果复核发布/迟到验证完成竞争及终态发布抑制。[接受路由](../../server/internal/store/postgres/conversation_route_actions.go) · [异常回告事务](../../server/internal/store/postgres/task_terminal_delivery_delivery.go) · [结果批次](../../server/internal/store/postgres/conversation_result_review.go) · [发布恢复](../../server/internal/worker/task_terminal_delivery_worker.go)
 
 - [ ] **P02（进行中：Task 详情已验证 P01 共享槽中的当前修订正式消息，并返回版本化 outcome 引用；PC 按修订、正式状态和精确 message ID 匹配回复，iOS final-receipt 仅接受同一条件下的 outcome；Portal/Workbench API 类型与定向测试通过，源码 `morde-pc` 已启动并检查原会话。当前会话没有本轮 outcome 样例，尚未验证同帐号跨端打开同一正式结果；交付内容/验证依据/待决动作的完整首屏呈现和链接仍需完成，依赖 P01、S06）原聊天打开成品，PC/iOS 接续同一结果。**
 
