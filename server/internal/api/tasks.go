@@ -245,6 +245,7 @@ type taskResponse struct {
 	PendingRequest                  *taskPendingRequestResponse            `json:"pending_request"`
 	ClarificationRequest            *taskClarificationRequestResponse      `json:"clarification_request"`
 	StopRequest                     *taskStopRequestResponse               `json:"stop_request"`
+	ExternalWait                    *taskExternalWaitOutcomeResponse       `json:"external_wait,omitempty"`
 	AssistantMessage                *taskAssistantMessageResponse          `json:"assistant_message"`
 	FinishedAt                      *time.Time                             `json:"finished_at"`
 	Plan                            *task.Plan                             `json:"plan,omitempty"`
@@ -257,6 +258,17 @@ type taskRequirementManifestStatusResponse struct {
 	ManifestDigest               string     `json:"manifest_digest"`
 	RequirementsCompleteAttested bool       `json:"requirements_complete_attested"`
 	AttestedAt                   *time.Time `json:"attested_at,omitempty"`
+}
+
+type taskExternalWaitOutcomeResponse struct {
+	TaskRevision   int64                 `json:"task_revision"`
+	WaitSequence   int64                 `json:"wait_sequence"`
+	State          task.WaitState        `json:"state"`
+	Requirements   []string              `json:"requirements"`
+	WakeEventTypes []string              `json:"wake_event_types"`
+	RecheckAt      *time.Time            `json:"recheck_at"`
+	ExpiresAt      time.Time             `json:"expires_at"`
+	ExpiryAction   task.WaitExpiryAction `json:"expiry_action"`
 }
 
 type taskFileFetchResponse struct {
@@ -1821,13 +1833,17 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 	if err != nil {
 		return taskResponse{}, err
 	}
+	externalWait, err := toTaskExternalWaitOutcomeResponse(value.ExternalWait, value.Task)
+	if err != nil {
+		return taskResponse{}, err
+	}
 	response := taskResponse{
 		taskSummaryResponse: summary, EventSequence: value.Task.EventSequence, Attention: value.Attention,
 		Result: stringPointer(value.Task.Result), CurrentRevisionStarted: value.CurrentRevisionStarted, ResultMessagePending: value.ResultMessagePending,
 		ResultMessagePublished: value.ResultMessagePublished, WaitingReason: stringPointer(value.Task.WaitingReason),
 		Steps: make([]taskStepResponse, 0, len(value.Steps)), Agents: make([]taskAgentResponse, 0, len(value.Agents)), BatchItems: make([]taskBatchItemResponse, 0, len(value.BatchItems)),
 		Artifacts: make([]taskArtifactResponse, 0, len(value.Artifacts)), FinishedAt: value.Task.FinishedAt, Plan: value.Plan,
-		PlanEventSequence: value.PlanEventSequence, Billing: billing,
+		PlanEventSequence: value.PlanEventSequence, Billing: billing, ExternalWait: externalWait,
 	}
 	if value.RequirementManifestConfirmation != nil {
 		if value.Plan == nil || value.Plan.RequirementManifest == nil || !value.RequirementManifestConfirmation.RequirementsCompleteAttested ||
@@ -2082,6 +2098,52 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		})
 	}
 	return response, nil
+}
+
+func toTaskExternalWaitOutcomeResponse(value *app.TaskExternalWaitOutcome, current task.Task) (*taskExternalWaitOutcomeResponse, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *current.DesiredRevision ||
+		value.TaskRevision != *current.CurrentRevision || value.WaitSequence < 1 || value.ExpiresAt.IsZero() ||
+		len(value.Requirements) == 0 || len(value.Requirements) > 64 || len(value.WakeEventTypes) == 0 || len(value.WakeEventTypes) > 5 ||
+		(value.RecheckAt != nil && value.RecheckAt.After(value.ExpiresAt)) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	switch current.WaitingReason {
+	case task.WaitingReasonExternalConditions:
+		if current.Status != task.StatusQueued || (value.State != task.WaitStateActive && value.State != task.WaitStateReady) {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	case task.WaitingReasonExternalConditionsExpired:
+		if current.Status != task.StatusPaused || value.State != task.WaitStateExpired || value.ExpiryAction != task.WaitExpiryPause {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	default:
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	for _, requirement := range value.Requirements {
+		if strings.TrimSpace(requirement) == "" || !utf8.ValidString(requirement) || utf8.RuneCountInString(requirement) > 2048 || strings.ContainsRune(requirement, '\x00') {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	}
+	allowedEventTypes := map[string]struct{}{
+		"connector_state_changed": {}, "device_online": {}, "external_confirmation": {},
+		"resource_changed": {}, "workspace_changed": {},
+	}
+	for _, eventType := range value.WakeEventTypes {
+		if _, ok := allowedEventTypes[eventType]; !ok {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	}
+	if value.ExpiryAction != task.WaitExpiryResume && value.ExpiryAction != task.WaitExpiryPause {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	return &taskExternalWaitOutcomeResponse{
+		TaskRevision: value.TaskRevision, WaitSequence: value.WaitSequence, State: value.State,
+		Requirements: append([]string(nil), value.Requirements...), WakeEventTypes: append([]string(nil), value.WakeEventTypes...),
+		RecheckAt: value.RecheckAt, ExpiresAt: value.ExpiresAt, ExpiryAction: value.ExpiryAction,
+	}, nil
 }
 
 func requestBudget(c *gin.Context, request *taskBudgetRequest) (task.Budget, bool) {

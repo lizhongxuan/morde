@@ -1102,6 +1102,12 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .chat-message-author { min-height: 26px; margin: 0; color: #607089; font-size: 11px; }
 .assistant-page .chat-message-user .chat-message-author { display: none; }
 .assistant-page .chat-message-status { margin: 4px 10px 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: #68778d; font-size: 11px; line-height: 1.4; }
+.assistant-page .chat-message-task-wait { margin-top: 8px; padding: 11px 13px; border: 1px solid #cfe0f5; border-radius: 12px; color: #344052; background: #f5f9ff; font-size: 12px; line-height: 1.5; }
+.assistant-page .chat-message-task-wait > strong { display: block; margin-bottom: 4px; color: #245c9e; font-size: 13px; }
+.assistant-page .chat-message-task-wait p { margin: 4px 0; overflow-wrap: anywhere; }
+.assistant-page .chat-message-task-wait span { color: #536780; font-weight: 650; }
+.assistant-page .chat-message-task-wait ul { margin: 4px 0 6px; padding-left: 20px; display: grid; gap: 3px; }
+.assistant-page .chat-message-task-wait li { overflow-wrap: anywhere; }
 .assistant-page .message-variant-controls:empty { display: none; }
 .assistant-page .chat-message-user .message-variant-controls { margin-top: 6px; padding-top: 0; border-top: 0; }
 .project-agent-processing { margin-top: 10px; }

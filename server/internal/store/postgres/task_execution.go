@@ -338,6 +338,21 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		if err != nil {
 			return err
 		}
+		var externalWait *app.TaskExternalWaitOutcome
+		if projected[0].WaitingReason == task.WaitingReasonExternalConditions ||
+			projected[0].WaitingReason == task.WaitingReasonExternalConditionsExpired {
+			wait, waitErr := currentTaskExternalWaitForOutcome(ctx, tx, projected[0])
+			if waitErr != nil {
+				return waitErr
+			}
+			if wait != nil && requirementManifestConfirmation == nil {
+				return domain.NewError(domain.CodeInvalidState, "stored Task external wait has no current user-confirmed plan")
+			}
+			externalWait, waitErr = app.ProjectTaskExternalWaitOutcome(projected[0], plan, wait)
+			if waitErr != nil {
+				return domain.NewError(domain.CodeInvalidState, "stored Task external wait is invalid")
+			}
+		}
 		result = app.TaskDetails{
 			Task: projected[0], AssistantMessage: assistantMessage, CurrentRevisionStarted: &currentRevisionStarted,
 			Dependencies: dependencies, ChildJobs: childJobs, ResultReview: resultReview,
@@ -347,11 +362,30 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			BatchItems: mapRows(items, taskBatchItemDomain), Artifacts: mapRows(artifacts, taskArtifactDomain),
 			PendingRequest: pendingRequest, ClarificationRequests: clarifications,
 			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PlanEventSequence: planEventSequencePointer,
-			RequirementManifestConfirmation: requirementManifestConfirmation, Billing: &billing,
+			RequirementManifestConfirmation: requirementManifestConfirmation, ExternalWait: externalWait, Billing: &billing,
 		}
 		return nil
 	})
 	return result, err
+}
+
+func currentTaskExternalWaitForOutcome(ctx context.Context, tx pgx.Tx, current task.Task) (*task.TaskWait, error) {
+	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *current.DesiredRevision {
+		return nil, nil
+	}
+	if current.Status != task.StatusQueued && current.Status != task.StatusPaused {
+		return nil, nil
+	}
+	wait, err := scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+` FROM task_external_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND state IN ('active','ready','expired')
+ORDER BY wait_seq DESC LIMIT 1`, current.ID, current.OwnerID, *current.CurrentRevision))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read current Task external wait outcome: %w", err)
+	}
+	return &wait, nil
 }
 
 func listTaskStepsWithActivity(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Step, error) {

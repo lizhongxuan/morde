@@ -338,3 +338,79 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRe
 		}
 	})
 }
+
+func TestPostgresTaskWaitOutcomeResolvesCurrentPlanAndOmitsInternalIDs(t *testing.T) {
+	ctx := context.Background()
+	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "task-wait-outcome-read", false)
+	current, planEventSequence, manifestDigest := commitRequirementManifestPlan(t, fixture, 1, "wait-outcome-plan-call")
+	if current.CurrentRevision == nil {
+		t.Fatal("Task fixture has no current revision")
+	}
+	if _, err := fixture.route.store.ConfirmTaskRequirementManifest(ctx, taskRequirementConfirmationCommand(
+		current.ID, current.OwnerID, *current.CurrentRevision, 1, planEventSequence, manifestDigest, "confirm-wait-outcome-plan")); err != nil {
+		t.Fatalf("confirm wait outcome requirement plan: %v", err)
+	}
+	details, err := fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil || details.Plan == nil || details.Plan.RequirementManifest == nil || len(details.Plan.RequirementManifest.Obligations) != 1 {
+		t.Fatalf("load confirmed wait plan: plan=%+v err=%v", details.Plan, err)
+	}
+
+	checkpoint := sha256.Sum256([]byte("checkpoint before waiting outcome"))
+	const checkpointThrough = int64(11)
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3 WHERE id=$1`,
+		current.ID, checkpointThrough, checkpoint[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$3,checkpoint_digest=$4,
+root_checkpoint_through_seq=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$5 AND parent_session_id IS NULL`,
+		current.ID, current.OwnerID, checkpointThrough, checkpoint[:], fixture.fence.AgentSessionID); err != nil {
+		t.Fatal(err)
+	}
+	details, err = fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil {
+		t.Fatalf("reload Task checkpoint: %v", err)
+	}
+	op, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	planRequirementID := string(details.Plan.RequirementManifest.Obligations[0].ID)
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	recheckAt := time.Now().UTC().Add(30 * time.Minute)
+	wait, err := fixture.route.store.RegisterTaskWait(ctx, task.TaskWaitRegistration{
+		TaskID: current.ID, OwnerID: current.OwnerID, TaskRevision: *current.CurrentRevision, CallID: "wait_outcome_call_01",
+		OperationKey: op, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+		AuthorizationVersion: fixture.fence.AuthorizationVersion, AgentInstanceID: fixture.fence.AgentInstanceID,
+		AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
+		CheckpointThroughSequence: checkpointThrough, CheckpointDigest: checkpoint[:],
+		BlockedRequirementIDs: []string{planRequirementID}, ResourceIDs: []string{"workspace/project"},
+		WakeEventTypes: []string{"workspace_changed"}, RecheckAt: &recheckAt, ExpiresAt: expiresAt,
+		ExpiryAction: task.WaitExpiryResume,
+	})
+	if err != nil || wait.State != task.WaitStatePrepared {
+		t.Fatalf("prepare wait outcome: wait=%+v err=%v", wait, err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"status": string(task.StatusQueued), "reason": task.WaitingReasonExternalConditions,
+		"task_revision": wait.TaskRevision, "wait_seq": wait.WaitSequence, "operation_key": wait.OperationKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.CommitTaskProgress(ctx, app.TaskProgress{
+		TaskID: current.ID, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+		Status: task.StatusQueued, WaitingReason: task.WaitingReasonExternalConditions, CurrentStep: details.Task.CurrentStep,
+		Result: details.Task.Result, Usage: details.Task.Usage,
+		Event: task.Event{TaskID: current.ID, Type: "task.status", Payload: payload},
+	}); err != nil {
+		t.Fatalf("commit wait outcome status: %v", err)
+	}
+	projected, err := fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil || projected.ExternalWait == nil || projected.ExternalWait.TaskRevision != *current.CurrentRevision ||
+		projected.ExternalWait.State != task.WaitStateActive || len(projected.ExternalWait.Requirements) != 1 ||
+		projected.ExternalWait.Requirements[0] != details.Plan.RequirementManifest.Obligations[0].Statement ||
+		projected.ExternalWait.WakeEventTypes[0] != "workspace_changed" || projected.ExternalWait.RecheckAt == nil ||
+		projected.ExternalWait.WaitSequence != wait.WaitSequence {
+		t.Fatalf("Task external wait outcome = %+v err=%v", projected.ExternalWait, err)
+	}
+}

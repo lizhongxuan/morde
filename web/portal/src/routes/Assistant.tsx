@@ -52,6 +52,7 @@ type ConversationResponseMode = 'short' | 'long_form';
 type ConversationMessageRequest = components['schemas']['AcceptConversationMessageRequest'] & { response_mode?: ConversationResponseMode };
 type TaskSummary = Awaited<ReturnType<typeof portalApi.tasks>>['items'][number];
 type Task = Awaited<ReturnType<typeof portalApi.task>>;
+type TaskExternalWait = NonNullable<Task['external_wait']>;
 type AssistantTaskAttention = {
   kind: 'needs_user_action' | 'recovering' | 'paused_retryable' | 'interrupted' | 'result_unverified';
   reason: string;
@@ -68,6 +69,7 @@ type AssistantTaskStatusInput = {
   result_review?: TaskSummary['result_review'];
   validation?: TaskSummary['validation'];
   waiting_reason?: string | null;
+  external_wait?: Task['external_wait'];
   initiator_id?: string;
   pending_request?: Task['pending_request'] | null;
   clarification_request?: Task['clarification_request'] | null;
@@ -373,6 +375,62 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
     return { kind: 'result_unverified', label: '未能确认结果', detail: '我还不能确认这次操作是否生效，先不重复执行。', action: null };
   }
   return { kind: 'interrupted', label: '已中断', detail: '这次任务已暂停，当前没有可用的继续操作。', action: null };
+}
+
+const taskExternalWaitEventLabels: Record<TaskExternalWait['wake_event_types'][number], string> = {
+  connector_state_changed: '连接器状态变化',
+  device_online: '电脑重新上线',
+  external_confirmation: '收到外部确认',
+  resource_changed: '关联资源变化',
+  workspace_changed: '工作区内容变化',
+};
+
+type TaskExternalWaitPresentation = {
+  label: string;
+  detail: string;
+  requirements: string[];
+  wakeEvents: string[];
+  recheckAt: string | null;
+  expiryDetail: string;
+};
+
+function taskExternalWaitPresentation(task: AssistantTaskStatusInput): TaskExternalWaitPresentation | null {
+  const wait = task.external_wait;
+  if (!wait || !Number.isSafeInteger(task.current_revision) || !Number.isSafeInteger(task.desired_revision) ||
+      task.current_revision !== task.desired_revision || wait.task_revision !== task.current_revision ||
+      !Number.isSafeInteger(wait.wait_sequence) || wait.wait_sequence < 1 || wait.requirements.length === 0 ||
+      wait.requirements.length > 64 || wait.requirements.some((requirement) =>
+        typeof requirement !== 'string' || requirement.trim().length === 0 || requirement.length > 2048 || requirement.includes('\0')) ||
+      wait.wake_event_types.length === 0 || wait.wake_event_types.length > 5 ||
+      wait.wake_event_types.some((eventType) => !Object.hasOwn(taskExternalWaitEventLabels, eventType)) ||
+      !Number.isFinite(Date.parse(wait.expires_at))) return null;
+  const expiresAt = Date.parse(wait.expires_at);
+  const recheckAt = wait.recheck_at === null ? null : Date.parse(wait.recheck_at);
+  if ((wait.recheck_at !== null && (recheckAt === null || !Number.isFinite(recheckAt) || recheckAt > expiresAt)) ||
+      (new Set(wait.wake_event_types).size !== wait.wake_event_types.length)) return null;
+
+  if (task.status === 'queued' && task.waiting_reason === 'external_conditions' && (wait.state === 'active' || wait.state === 'ready')) {
+    return {
+      label: wait.state === 'ready' ? '外部条件已触发，正在恢复' : '等待外部条件',
+      detail: wait.state === 'ready' ? '已收到匹配信号，任务正在等待服务端恢复处理。' : '满足下列条件后，系统会自动恢复任务。',
+      requirements: wait.requirements,
+      wakeEvents: wait.wake_event_types.map((eventType) => taskExternalWaitEventLabels[eventType]),
+      recheckAt: wait.recheck_at,
+      expiryDetail: `等待期限：${formatDate(wait.expires_at)}。${wait.expiry_action === 'pause' ? '到期后，任务会暂停。' : '到期后，系统会再次检查并继续。'}`,
+    };
+  }
+  if (task.status === 'paused' && task.waiting_reason === 'external_conditions_expired' &&
+      wait.state === 'expired' && wait.expiry_action === 'pause') {
+    return {
+      label: '等待已到期，任务已暂停',
+      detail: '等待期限已到；任务保留了已完成的工作，尚未核实的条件仍待处理。',
+      requirements: wait.requirements,
+      wakeEvents: wait.wake_event_types.map((eventType) => taskExternalWaitEventLabels[eventType]),
+      recheckAt: null,
+      expiryDetail: `到期时间：${formatDate(wait.expires_at)}。`,
+    };
+  }
+  return null;
 }
 
 function UserMessageContent({ content, attachmentIDs = [] }: { content: string; attachmentIDs?: string[] }) {
@@ -5290,11 +5348,17 @@ export function Assistant() {
                     (!messageTask || messageTask.initiator_id === messageActorID);
                   const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
+                  const taskExternalWait = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                    ? taskExternalWaitPresentation(messageTaskAttentionSource) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
                     isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message, messageTask?.current_revision)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
+                    !taskExternalWait &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
                     !taskHasTerminalReply &&
+                    (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
+                  const showTaskExternalWait = Boolean(message.role === 'user' && messageTaskAttentionSource && taskExternalWait &&
+                    !ambiguousAcknowledgementTaskIDs.has(messageTaskID) && !taskHasTerminalReply &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
                   const messageTaskQuery = messageTask ? taskQueries[taskIDs.indexOf(messageTask.id)] : undefined;
                   // A claimed Task can be "running" before the Agent has
@@ -5347,6 +5411,18 @@ export function Assistant() {
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
                       && Number.isSafeInteger(message.output_task_revision) && typeof message.output_result_event_sequence === 'number'
                       && <PCDeliveryVisibilityObservation taskID={message.task_id} messageID={message.id} taskRevision={message.output_task_revision} />}
+                    {showTaskExternalWait && taskExternalWait && <section className="chat-message-task-wait" role="status"
+                      aria-label={`任务状态：${taskExternalWait.label}`}>
+                      <strong>{taskExternalWait.label}</strong>
+                      <p>{taskExternalWait.detail}</p>
+                      <div>
+                        <span>等待事项</span>
+                        <ul>{taskExternalWait.requirements.map((requirement, requirementIndex) => <li key={`${requirementIndex}:${requirement}`}>{requirement}</li>)}</ul>
+                      </div>
+                      <p><span>匹配条件：</span>{taskExternalWait.wakeEvents.join('、')}</p>
+                      {taskExternalWait.recheckAt && <p><span>下次复查：</span>{formatDate(taskExternalWait.recheckAt)}</p>}
+                      <p>{taskExternalWait.expiryDetail}</p>
+                    </section>}
                     <div className="chat-message-meta">
                       <time className="chat-message-time" dateTime={message.created_at}
                         aria-label={`${message.role === 'assistant' ? '回复' : '消息'}时间：${formatDate(message.created_at)}`}>{formatDate(message.created_at)}</time>

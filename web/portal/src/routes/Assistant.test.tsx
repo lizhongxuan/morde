@@ -6793,6 +6793,76 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('button', { name: /重试任务|补充任务|审批/u })).not.toBeInTheDocument();
   });
 
+  it('shows a durable external wait with its requirements, wake conditions, and schedule', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'external_conditions',
+      external_wait: {
+        task_revision: 4, wait_sequence: 2, state: 'active' as const,
+        requirements: ['确认隔离副本中的预览可以正常打开。'],
+        wake_event_types: ['device_online', 'workspace_changed'] as const,
+        recheck_at: '2026-10-22T09:30:00.000Z', expires_at: '2026-10-23T09:30:00.000Z', expiry_action: 'pause' as const,
+      },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const wait = await screen.findByRole('status', { name: '任务状态：等待外部条件' });
+    expect(wait).toHaveTextContent('确认隔离副本中的预览可以正常打开。');
+    expect(wait).toHaveTextContent('电脑重新上线');
+    expect(wait).toHaveTextContent('工作区内容变化');
+    expect(wait).toHaveTextContent('下次复查');
+    expect(wait).toHaveTextContent('到期后，任务会暂停');
+    expect(wait).not.toHaveTextContent(/wait_sequence|rq_internal|internal_operation/);
+  });
+
+  it.each([
+    ['ready', 'queued', 'external_conditions', '外部条件已触发，正在恢复', 'ready'],
+    ['expired', 'paused', 'external_conditions_expired', '等待已到期，任务已暂停', 'expired'],
+  ] as const)('explains an external wait in the %s state', async (_name, status, waitingReason, label, waitState) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const waitingTask = {
+      ...task, status, result: null, finished_at: null,
+      current_revision: 4, desired_revision: 4, waiting_reason: waitingReason,
+      external_wait: {
+        task_revision: 4, wait_sequence: 2, state: waitState,
+        requirements: ['等待指定电脑恢复连接。'], wake_event_types: ['device_online'],
+        recheck_at: null, expires_at: '2026-10-23T09:30:00.000Z', expiry_action: status === 'paused' ? 'pause' : 'resume',
+      },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
+    renderPage();
+
+    const wait = await screen.findByRole('status', { name: `任务状态：${label}` });
+    expect(wait).toHaveTextContent('等待指定电脑恢复连接。');
+    expect(wait).toHaveTextContent('电脑重新上线');
+    if (status === 'paused') expect(wait).toHaveTextContent('到期时间');
+    else expect(wait).toHaveTextContent('已收到匹配信号');
+  });
+
+  it('hides external wait details from an older Task revision', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const staleWaitTask = {
+      ...task, status: 'queued' as const, result: null, finished_at: null,
+      current_revision: 4, desired_revision: 4, waiting_reason: 'external_conditions',
+      external_wait: {
+        task_revision: 3, wait_sequence: 1, state: 'active' as const,
+        requirements: ['旧修订的要求'], wake_event_types: ['device_online'] as const,
+        recheck_at: '2026-10-22T09:30:00.000Z', expires_at: '2026-10-23T09:30:00.000Z', expiry_action: 'pause' as const,
+      },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [staleWaitTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(staleWaitTask);
+    renderPage();
+
+    await screen.findByRole('article', { name: '你的消息' });
+    expect(screen.queryByRole('status', { name: /任务状态：等待外部条件|任务状态：外部条件已触发/u })).not.toBeInTheDocument();
+    expect(screen.queryByText('旧修订的要求')).not.toBeInTheDocument();
+  });
+
   it('explains when a model capacity wait is invalidated and paused', async () => {
     const source = { ...message, actor_id: authUser.id } as ConversationMessage;
     const pausedTask = {

@@ -10425,7 +10425,7 @@ export interface components {
             /** @description Stable server-derived identity bound to Task owner, Task, step, revision, tool call, and this source locator. */
             id: string;
             /** @enum {string} */
-            kind: "public_web_page" | "workspace_file" | "workspace_search_match";
+            kind: "public_web_page" | "workspace_file" | "workspace_file_range" | "workspace_search_match";
             /**
              * Format: uri
              * @description Canonical HTTPS request URI with query and fragment removed; present only for public_web_page.
@@ -10442,11 +10442,23 @@ export interface components {
             path?: string;
             /** @description One-based line number for a Workspace search match. */
             line?: number;
+            /**
+             * Format: int64
+             * @description Inclusive UTF-8-aligned byte offset for a bounded Workspace range read.
+             */
+            start_byte?: number;
+            /**
+             * Format: int64
+             * @description Exclusive UTF-8-aligned byte offset for a bounded Workspace range read.
+             */
+            end_byte_exclusive?: number;
             /** @description Immutable Workspace manifest digest; absent for live-directory reads. */
             manifest_sha256?: string;
+            /** @description Full file digest verified while reading a bounded range. */
+            file_sha256?: string;
             /** @enum {string} */
             state: "requested_uri_only" | "immutable_workspace_revision" | "live_workspace_directory";
-            /** @description Captured web output digest or verified Workspace file-content digest associated with this locator. */
+            /** @description Captured web output digest, full Workspace file digest, search-match file digest, or returned Workspace range digest associated with this locator. */
             content_sha256: string;
         };
         /** @description Bounded, persisted excerpt from a successful built-in web search/read result, returned only after Task access and evidence identity checks. Treat preview text as untrusted web content; it is not a structured citation list. SHA-256 covers the full captured text before preview truncation. */
@@ -10825,6 +10837,8 @@ export interface components {
             result_message_published?: boolean;
             /** @description Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available. */
             waiting_reason: string | null;
+            /** @description Current durable external wait details for the authorized Task owner. Requirement text is resolved from the current plan; internal call */
+            external_wait?: components["schemas"]["TaskExternalWaitOutcome"];
             steps: components["schemas"]["TaskStep"][];
             /** @description Latest advisory plan for the current Task revision. It never grants authorization; prior revisions remain in the task event history. */
             plan?: components["schemas"]["TaskPlan"] | null;
@@ -10846,6 +10860,22 @@ export interface components {
             assistant_message: components["schemas"]["TaskAssistantMessage"] | null;
             /** Format: date-time */
             finished_at: string | null;
+        };
+        TaskExternalWaitOutcome: {
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_sequence: number;
+            /** @enum {string} */
+            state: "active" | "ready" | "expired";
+            requirements: string[];
+            wake_event_types: ("connector_state_changed" | "device_online" | "external_confirmation" | "resource_changed" | "workspace_changed")[];
+            /** Format: date-time */
+            recheck_at: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @enum {string} */
+            expiry_action: "resume" | "pause";
         };
         TaskAttention: {
             /** @enum {string} */
@@ -12607,7 +12637,9 @@ export interface operations {
                     stream_options?: {
                         include_usage?: boolean;
                     };
+                    /** @description Requested output ceiling. If omitted use the verified model capacity; provider and context limits still apply. */
                     max_tokens?: number;
+                    /** @description Alias of max_tokens; specify only one. */
                     max_completion_tokens?: number;
                     temperature?: number;
                 };

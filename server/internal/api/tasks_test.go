@@ -742,6 +742,46 @@ func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing
 	}
 }
 
+func TestTaskResponseIncludesFencedExternalWaitOutcomeWithoutInternalIDs(t *testing.T) {
+	revision := int64(2)
+	current := apiTestTask()
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	current.Status, current.WaitingReason = task.StatusQueued, task.WaitingReasonExternalConditions
+	recheckAt := time.Now().UTC().Add(30 * time.Minute)
+	view, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: &app.TaskExternalWaitOutcome{
+		TaskRevision: revision, WaitSequence: 3, State: task.WaitStateActive,
+		Requirements: []string{"Confirm the preview is usable."}, WakeEventTypes: []string{"device_online"},
+		RecheckAt: &recheckAt, ExpiresAt: recheckAt.Add(time.Hour), ExpiryAction: task.WaitExpiryResume,
+	}})
+	if err != nil || view.ExternalWait == nil || view.ExternalWait.TaskRevision != revision ||
+		view.ExternalWait.Requirements[0] != "Confirm the preview is usable." || view.ExternalWait.State != task.WaitStateActive {
+		t.Fatalf("external wait response = %#v err=%v", view.ExternalWait, err)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil || !strings.Contains(string(encoded), `"external_wait":{"task_revision":2`) ||
+		!strings.Contains(string(encoded), `"recheck_at":`) || !strings.Contains(string(encoded), `"expiry_action":"resume"`) ||
+		strings.Contains(string(encoded), "internal_call") || strings.Contains(string(encoded), "internal_operation") ||
+		strings.Contains(string(encoded), "rq_internal") {
+		t.Fatalf("external wait API contract = %s err=%v", encoded, err)
+	}
+
+	current.Status, current.WaitingReason = task.StatusPaused, task.WaitingReasonExternalConditionsExpired
+	expiredOutcome := &app.TaskExternalWaitOutcome{
+		TaskRevision: revision, WaitSequence: 3, State: task.WaitStateExpired,
+		Requirements: []string{"Confirm the preview is usable."}, WakeEventTypes: []string{"device_online"},
+		ExpiresAt: recheckAt.Add(time.Hour), ExpiryAction: task.WaitExpiryPause,
+	}
+	view, err = toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome})
+	if err != nil || view.ExternalWait == nil || view.ExternalWait.State != task.WaitStateExpired {
+		t.Fatalf("expired external wait API response = %#v err=%v", view.ExternalWait, err)
+	}
+
+	current.Status, current.WaitingReason = task.StatusRunning, ""
+	if _, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome}); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("stale external wait API response error = %v, want internal", err)
+	}
+}
+
 func TestTaskModelRecoveryRetryReturnsUpdatedTaskAndUsesRevisionFence(t *testing.T) {
 	updated := apiTestTask()
 	updated.Status = task.StatusQueued

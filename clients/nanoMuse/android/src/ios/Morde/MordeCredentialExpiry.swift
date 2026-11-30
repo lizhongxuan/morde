@@ -2772,6 +2772,8 @@ enum MordeTaskStatusPresentation {
         case "所需云端电脑暂不可用": return "Required cloud computer is unavailable"
         case "所需电脑文件暂不可用": return "Required workspace is unavailable"
         case "电脑操作结果待核对": return "Computer operation result needs review"
+        case "等待外部条件": return "Waiting for external conditions"
+        case "外部等待已超时": return "External wait expired"
         case "任务已绑定其他云端电脑，无法安全切换；请为新目标另发起任务。":
             return "Task is bound to another cloud computer; start a new task for the new target."
         case "任务所用电脑文件已变化，无法安全切换；请为新目标另发起任务。":
@@ -2804,7 +2806,7 @@ enum MordeTaskStatusPresentation {
 
     static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil) -> String {
         switch status {
-        case "queued": return "排队中"
+        case "queued": return waitingReason == "external_conditions" ? "等待外部条件" : "排队中"
         case "running": return "运行中"
         case "waiting_user":
             if waitingReason == "approval_required" { return "等你审批" }
@@ -2831,7 +2833,7 @@ enum MordeTaskStatusPresentation {
             if waitingReason?.localizedCaseInsensitiveContains("unknown") == true { return "操作结果待核对" }
             return "等待你处理"
         case "pausing": return "正在暂停"
-        case "paused": return "已暂停"
+        case "paused": return waitingReason == "external_conditions_expired" ? "外部等待已超时" : "已暂停"
         case "cancelling":
             if stopRequestStatus == "pending" { return "正在停止，等待服务端确认" }
             if stopRequestStatus == "completed" { return "停止请求已处理，等待任务状态更新" }

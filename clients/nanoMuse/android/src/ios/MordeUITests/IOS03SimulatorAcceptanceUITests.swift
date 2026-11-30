@@ -2402,6 +2402,61 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "C20 task detail with K2 relationships")
     }
 
+    func testMordeChatShowsExternalWaitOutcomeInChinese() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ])
+
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait.q0000201"]
+        XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
+                      "The current-revision external wait should be shown in the conversation Task card.")
+        for expected in [
+            "等待外部条件", "待满足条件：", "Connector authorization is restored",
+            "The demo workspace is available", "下次检查：", "连接器状态变化", "电脑重新上线",
+            "收到外部确认", "关联资源变化", "工作区变化", "等待期限：", "任务会暂停，由你决定是否继续。",
+        ] {
+            let text = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
+            XCTAssertTrue(text.waitForExistence(timeout: 10), "Expected external-wait detail: \(expected)")
+        }
+        let visibleLabels = app.staticTexts.allElementsBoundByIndex.map(\.label)
+        XCTAssertFalse(visibleLabels.contains("MISMATCHED REVISION MUST STAY HIDDEN"),
+                       "A stale external_wait revision must be omitted from the Task card.")
+        XCTAssertFalse(visibleLabels.contains(where: {
+            $0.contains("q0000201") || $0.contains("connector_state_changed") ||
+                $0.contains("wait_sequence") || $0.contains("task_revision")
+        }), "Internal task and event identifiers must not be presented to the user.")
+    }
+
+    func testMordeChatShowsExternalWaitOutcomeInEnglish() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+        ])
+
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait.q0000201"]
+        XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
+                      "The current-revision external wait should be shown in the conversation Task card.")
+        for expected in [
+            "Waiting for an external condition", "Blocked requirements:", "Connector authorization is restored",
+            "The demo workspace is available", "Next recheck:", "Connector status changed",
+            "Computer back online", "External confirmation received", "Related resource changed",
+            "Workspace changed", "Wait expires:", "you decide whether it continues.",
+        ] {
+            let text = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
+            XCTAssertTrue(text.waitForExistence(timeout: 10), "Expected external-wait detail: \(expected)")
+        }
+        let visibleLabels = app.staticTexts.allElementsBoundByIndex.map(\.label)
+        XCTAssertFalse(visibleLabels.contains("MISMATCHED REVISION MUST STAY HIDDEN"),
+                       "A stale external_wait revision must be omitted from the Task card.")
+        XCTAssertFalse(visibleLabels.contains(where: {
+            $0.contains("q0000201") || $0.contains("connector_state_changed") ||
+                $0.contains("wait_sequence") || $0.contains("task_revision")
+        }), "Internal task and event identifiers must not be presented to the user.")
+    }
+
     func testMordeStoppingTaskBLeavesTaskARunning() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [

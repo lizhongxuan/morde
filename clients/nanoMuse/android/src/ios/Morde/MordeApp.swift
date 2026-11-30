@@ -63,6 +63,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskActivityRestrictedContentFixtureLaunchArgument = "-morde.localTaskActivityRestrictedContentFixture"
     static let taskActivityAccountFixtureLaunchArgument = "-morde.localTaskActivityAccountIsolationFixture"
     static let taskK2FixtureLaunchArgument = "-morde.localTaskK2Fixture"
+    static let taskExternalWaitFixtureLaunchArgument = "-morde.localTaskExternalWaitFixture"
     static let approvalPollingFixtureLaunchArgument = "-morde.localApprovalPollingFixture"
     static let taskPagesStepCountsFixtureLaunchArgument = "-morde.localTaskPagesStepCountsFixture"
     static let taskPagesDesignRowsFixtureLaunchArgument = "-morde.localTaskPagesDesignRowsFixture"
@@ -1695,6 +1696,22 @@ private final class MordeAuthURLProtocol: URLProtocol {
                                   "reply_message_id": NSNull()]
         first["result_message_pending"] = true
         first["result_message_published"] = false
+        if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
+            first["status"] = "queued"
+            first["current_step"] = "Waiting for the connector and workspace conditions"
+            first["waiting_reason"] = "external_conditions"
+            first["external_wait"] = [
+                "task_revision": 2,
+                "wait_sequence": 17,
+                "state": "active",
+                "requirements": ["Connector authorization is restored", "The demo workspace is available"],
+                "wake_event_types": ["connector_state_changed", "device_online", "external_confirmation",
+                                     "resource_changed", "workspace_changed"],
+                "recheck_at": "2030-04-05T06:07:08Z",
+                "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "pause",
+            ]
+        }
         first["steps"] = [[
             "id": "s0000201", "sequence": 1, "kind": "agent", "status": "running",
             "title": "Synthetic hidden task step", "summary": "Visible only in task details.",
@@ -1716,6 +1733,20 @@ private final class MordeAuthURLProtocol: URLProtocol {
         second["validation"] = ["state": "PASS"]
         second["steps"] = []
         second["artifacts"] = []
+        if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
+            second["status"] = "queued"
+            second["waiting_reason"] = "external_conditions"
+            second["external_wait"] = [
+                "task_revision": 0,
+                "wait_sequence": 99,
+                "state": "active",
+                "requirements": ["MISMATCHED REVISION MUST STAY HIDDEN"],
+                "wake_event_types": ["external_confirmation"],
+                "recheck_at": NSNull(),
+                "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "resume",
+            ]
+        }
         return [first, second]
     }
 
@@ -5522,6 +5553,16 @@ enum MordeTaskApprovalDisclosurePresentation {
 }
 
 struct MordeTask: Decodable, Identifiable {
+    struct ExternalWait: Decodable {
+        let task_revision: Int64?
+        let wait_sequence: Int64?
+        let state: String?
+        let requirements: [String]?
+        let wake_event_types: [String]?
+        let recheck_at: String?
+        let expires_at: String?
+        let expiry_action: String?
+    }
     struct Pending: Decodable {
         let id: String; let version: Int; let title: String; let content: String; let impact: String
         let kind: String?; let object: String?; let media_preview_operation_id: String?
@@ -5712,6 +5753,7 @@ struct MordeTask: Decodable, Identifiable {
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
     let current_step: String?; let waiting_reason: String?; let stop_request: StopRequest?
+    let external_wait: ExternalWait?
     let step_count: Int64; let completed_step_count: Int64
     let budget: Budget?; let usage: Usage?; let billing: Billing?
     let pending_request: Pending?
@@ -5749,11 +5791,176 @@ struct MordeTask: Decodable, Identifiable {
         isWaitingForRevisionStart ? AppLocalized("Waiting to start") : current_step.map(MordeTaskStepPresentation.title)
     }
 
+    var currentExternalWait: MordeTaskExternalWaitPresentation.Display? {
+        MordeTaskExternalWaitPresentation.display(for: self)
+    }
+
     var statusLabel: String {
+        if let currentExternalWait {
+            return MordeTaskExternalWaitPresentation.statusLabel(for: currentExternalWait)
+        }
         if isWaitingForRevisionStart { return AppLocalized("Waiting to start") }
         let key = MordeTaskStatusPresentation.localizationKey(
             status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status)
         return NSLocalizedString(key, comment: "Task status shown in the conversation")
+    }
+}
+
+enum MordeTaskExternalWaitPresentation {
+    enum State: String, Equatable {
+        case active, ready, expired
+    }
+
+    enum ExpiryAction: String, Equatable {
+        case resume, pause
+    }
+
+    enum WakeEvent: String, CaseIterable, Equatable {
+        case connector_state_changed
+        case device_online
+        case external_confirmation
+        case resource_changed
+        case workspace_changed
+    }
+
+    struct Display: Equatable {
+        let state: State
+        let requirements: [String]
+        let wakeEvents: [WakeEvent]
+        let recheckAt: Date?
+        let expiresAt: Date
+        let expiryAction: ExpiryAction
+    }
+
+    static func display(for task: MordeTask) -> Display? {
+        guard let wait = task.external_wait,
+              let currentRevision = task.current_revision,
+              let taskRevision = wait.task_revision,
+              taskRevision == currentRevision,
+              task.desired_revision == nil || task.desired_revision == taskRevision,
+              let sequence = wait.wait_sequence, sequence > 0,
+              let state = wait.state.flatMap(State.init(rawValue:)),
+              let requirements = wait.requirements,
+              (1...8).contains(requirements.count),
+              requirements.allSatisfy(validRequirement),
+              let rawEvents = wait.wake_event_types,
+              !rawEvents.isEmpty,
+              rawEvents.count <= WakeEvent.allCases.count,
+              Set(rawEvents).count == rawEvents.count,
+              let wakeEvents = Optional(rawEvents.compactMap(WakeEvent.init(rawValue:))),
+              wakeEvents.count == rawEvents.count,
+              let expiryAction = wait.expiry_action.flatMap(ExpiryAction.init(rawValue:)),
+              let rawExpiry = wait.expires_at,
+              let expiresAt = date(from: rawExpiry) else { return nil }
+
+        let recheckAt: Date?
+        if let rawRecheck = wait.recheck_at {
+            guard let parsed = date(from: rawRecheck) else { return nil }
+            recheckAt = parsed
+        } else {
+            recheckAt = nil
+        }
+        return Display(state: state, requirements: requirements, wakeEvents: wakeEvents,
+                       recheckAt: recheckAt, expiresAt: expiresAt, expiryAction: expiryAction)
+    }
+
+    static func localized(_ english: String, _ chinese: String) -> String {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true ? chinese : english
+    }
+
+    static func statusLabel(for display: Display) -> String {
+        switch display.state {
+        case .active: localized("Waiting for external conditions", "等待外部条件")
+        case .ready: localized("Wake event received; checking conditions", "已收到唤醒事件，正在检查条件")
+        case .expired: localized("External wait expired", "外部等待已超时")
+        }
+    }
+
+    static func wakeEventLabel(_ event: WakeEvent) -> String {
+        switch event {
+        case .connector_state_changed: localized("Connector status changed", "连接器状态变化")
+        case .device_online: localized("Computer back online", "电脑重新上线")
+        case .external_confirmation: localized("External confirmation received", "收到外部确认")
+        case .resource_changed: localized("Related resource changed", "关联资源变化")
+        case .workspace_changed: localized("Workspace changed", "工作区变化")
+        }
+    }
+
+    static func title(for display: Display) -> String {
+        switch display.state {
+        case .active: localized("Waiting for an external condition", "等待外部条件")
+        case .ready: localized("A wake event arrived; conditions are being checked", "已收到唤醒事件，正在检查条件")
+        case .expired:
+            display.expiryAction == .resume
+                ? localized("The wait expired; the task will resume", "等待期限已到，任务将继续")
+                : localized("The wait expired; the task is paused", "等待期限已到，任务已暂停")
+        }
+    }
+
+    static func nextCheckLabel(for display: Display) -> String {
+        if let recheckAt = display.recheckAt {
+            return localized("Next recheck: %@", "下次检查：%@")
+                .replacingOccurrences(of: "%@", with: formatted(recheckAt))
+        }
+        return localized("Rechecks after one of these events:", "收到以下事件后重新检查：")
+    }
+
+    static func expiryLabel(for display: Display) -> String {
+        let date = formatted(display.expiresAt)
+        let deadline = localized("Wait expires: %@", "等待期限：%@")
+            .replacingOccurrences(of: "%@", with: date)
+        let action = display.expiryAction == .resume
+            ? localized("The task resumes automatically when the wait expires.", "等待期限届满后，任务会自动继续。")
+            : localized("The task pauses when the wait expires; you decide whether it continues.", "等待期限届满后，任务会暂停，由你决定是否继续。")
+        return "\(deadline) · \(action)"
+    }
+
+    private static func validRequirement(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.contains("\0") && trimmed.unicodeScalars.count <= 1_024
+    }
+
+    private static func date(from value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private static func formatted(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+private struct MordeTaskExternalWaitCard: View {
+    let taskID: String
+    let display: MordeTaskExternalWaitPresentation.Display
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(MordeTaskExternalWaitPresentation.title(for: display))
+                .font(.footnote.weight(.semibold))
+            Text(MordeTaskExternalWaitPresentation.localized("Blocked requirements:", "待满足条件："))
+                .font(.caption.weight(.semibold))
+            ForEach(Array(display.requirements.enumerated()), id: \.offset) { _, requirement in
+                Text("• \(requirement)")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(MordeTaskExternalWaitPresentation.nextCheckLabel(for: display))
+                .font(.caption.weight(.semibold))
+                .padding(.top, 2)
+            ForEach(Array(display.wakeEvents.enumerated()), id: \.offset) { _, event in
+                Text("• \(MordeTaskExternalWaitPresentation.wakeEventLabel(event))")
+                    .font(.caption)
+            }
+            Text(MordeTaskExternalWaitPresentation.expiryLabel(for: display))
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+        }
+        .foregroundStyle(NanoMuseTones.secondaryText)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.chat.task.externalWait.\(taskID)")
     }
 }
 
@@ -20139,6 +20346,9 @@ private struct MordeRoot: View {
                  (conversationResultAlreadyDisplayed(task) ? nil : task.result) ?? task.displayTitle)
                 .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
+            if let externalWait = task.currentExternalWait {
+                MordeTaskExternalWaitCard(taskID: task.id, display: externalWait)
+            }
             NavigationLink {
                 MIFTaskDetailView(taskID: task.id)
             } label: {
@@ -23603,6 +23813,9 @@ private struct MordeProjectsRoom: View {
             Text("Task：\(task.statusLabel)").font(.footnote)
             if let step = task.displayedCurrentStep, !step.isEmpty, step != task.statusLabel {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            if let externalWait = task.currentExternalWait {
+                MordeTaskExternalWaitCard(taskID: task.id, display: externalWait)
             }
             if let result = task.result, !result.isEmpty, !projectResultAlreadyDisplayed(task) {
                 Text(result).font(.footnote)
