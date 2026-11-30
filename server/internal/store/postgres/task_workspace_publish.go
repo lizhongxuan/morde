@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -597,6 +598,11 @@ FROM hosts WHERE id=$1`+hostLock, value.HostID).Scan(&hostOwner, &hostState, &ho
 			return err
 		}
 		if currentRevision != value.BaseRevision {
+			if err := refreshHostlessTaskWorkspaceCheckpointAfterPublishConflict(ctx, tx, value, ownerID, hostID,
+				status, leaseOwner, leaseVersion, leaseActive, executionEpoch, gate.epoch, workspaceID, inputRevision,
+				checkpointRevision, currentTaskRevision, desiredTaskRevision, currentRevision); err != nil {
+				return err
+			}
 			return markTaskWorkspacePublishRejected(ctx, tx, value, &receipt, &rejected,
 				domain.NewError(domain.CodeWorkspaceConflict, "Workspace changed after this task checkpoint was confirmed"), app.TaskWorkspacePublishConflict)
 		}
@@ -677,6 +683,68 @@ WHERE task_id=$1 AND operation_key=$2 AND state='pending'`, value.TaskID, value.
 		return receipt, rejected
 	}
 	return receipt, nil
+}
+
+func refreshHostlessTaskWorkspaceCheckpointAfterPublishConflict(ctx context.Context, tx pgx.Tx, value app.TaskWorkspacePublishCommand,
+	ownerID string, hostID pgtype.Text, status, leaseOwner string, leaseVersion int64, leaseActive bool, executionEpoch, taskEpoch int64,
+	workspaceID pgtype.Text, inputRevision, checkpointRevision pgtype.Int8, currentTaskRevision, desiredTaskRevision, currentWorkspaceRevision int64) error {
+	if value.DirectDirectorySource || value.HostID != "" || hostID.Valid || status != string(task.StatusRunning) ||
+		leaseOwner != value.LeaseOwner || leaseVersion != value.LeaseVersion || !leaseActive || executionEpoch != taskEpoch ||
+		ownerID != value.OwnerID || !workspaceID.Valid || workspaceID.String != value.WorkspaceID ||
+		!inputRevision.Valid || inputRevision.Int64 != value.InputRevision || !checkpointRevision.Valid ||
+		checkpointRevision.Int64 != value.BaseRevision || currentWorkspaceRevision <= value.BaseRevision ||
+		currentWorkspaceRevision < inputRevision.Int64 || currentTaskRevision != desiredTaskRevision {
+		return nil
+	}
+	row, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: value.TaskID, OwnerID: value.OwnerID})
+	if err != nil {
+		return storeError("read Task authorization before Workspace checkpoint refresh", "task", err)
+	}
+	authorized, err := requireCurrentTaskAuthorization(ctx, tx, row)
+	if err != nil {
+		return err
+	}
+	if !authorized {
+		return domain.NewError(domain.CodeUnauthenticated, "Task authorization changed before Workspace checkpoint refresh")
+	}
+	if row.ProjectID.Valid && !projectWorkspaceAuthorizationPermit(ctx, row) {
+		return domain.NewError(domain.CodeForbidden, "project Workspace authorization changed before checkpoint refresh")
+	}
+	var pendingPublish bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_workspace_publish_receipts
+WHERE task_id=$1 AND state='pending' AND operation_key<>$2)`, value.TaskID, value.OperationKey).Scan(&pendingPublish); err != nil {
+		return fmt.Errorf("check pending Workspace publish before checkpoint refresh: %w", err)
+	}
+	if pendingPublish {
+		return domain.NewError(domain.CodeWorkspaceBusy, "an unresolved Workspace publish prevents checkpoint refresh")
+	}
+	if err := ensureNoPendingTaskWorkspacePublishOperation(ctx, tx, value.TaskID); err != nil {
+		if domain.CodeOf(err) == domain.CodeWorkspaceBusy {
+			return nil
+		}
+		return err
+	}
+	update, err := tx.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2, updated_at=clock_timestamp()
+WHERE id=$1 AND workspace_checkpoint_revision=$3`, value.TaskID, currentWorkspaceRevision, value.BaseRevision)
+	if err != nil {
+		return fmt.Errorf("advance Task Workspace checkpoint after publish conflict: %w", err)
+	}
+	if update.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "Task Workspace checkpoint changed before concurrent publish recovery")
+	}
+	sequence, err := incrementTaskEventSequence(ctx, tx, value.TaskID)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]int64{"previous_revision": value.BaseRevision, "current_revision": currentWorkspaceRevision})
+	if err != nil {
+		return fmt.Errorf("encode Workspace checkpoint refresh event: %w", err)
+	}
+	if err := insertTaskEvent(ctx, tx, task.Event{TaskID: value.TaskID, Sequence: sequence,
+		Type: "task.workspace_checkpoint_refreshed", Payload: payload}); err != nil {
+		return err
+	}
+	return nil
 }
 
 func requireProjectWorkspacePublishCommand(value app.TaskWorkspacePublishCommand, fence projectTaskWorkspaceFence) error {

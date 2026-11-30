@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
+	"morde/server/internal/domain/workspace"
 )
 
 func TestGitHubScopedConnectorRejectsOutsideSelectedRepository(t *testing.T) {
@@ -265,4 +268,119 @@ func TestGitHubScopedMCPBrokerReadsIssueAndPinnedSource(t *testing.T) {
 		t.Fatalf("approved fixed source read did not use the pinned commit argument: %+v err=%v calls=%d arguments=%s",
 			result, err, client.callCalls, client.lastRequest)
 	}
+}
+
+func TestGitHubIssueBaselineBindsApprovedReadsToTaskWorkspaceSnapshot(t *testing.T) {
+	const (
+		commitSHA = "2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab"
+		treeSHA   = "aa9d26c8c37aae03e3f9d4e90b7116f5accb7cab"
+	)
+	client := &recordingSelectedMCPClient{cloudDSHMCPClientStub: &cloudDSHMCPClientStub{tools: []MCPConnectorToolDefinition{
+		{Name: "issue_read", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "get_commit", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "get_repository_tree", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "get_file_contents", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}}}
+	broker, store, claimed := selectedMCPTestFixture(t, client)
+	workspaceID := "w1234567"
+	inputRevision, taskRevision := int64(0), int64(0)
+	contextDigest := sha256.Sum256([]byte("task input workspace manifest"))
+	claimed.WorkspaceID, claimed.InputRevision, claimed.WorkspaceCheckpointRevision = workspaceID, &inputRevision, &inputRevision
+	claimed.ContextDigest = contextDigest[:]
+	claimed.CurrentRevision, claimed.DesiredRevision = &taskRevision, &taskRevision
+	store.details.Task = claimed
+	store.binding = &workspace.Binding{OwnerID: claimed.OwnerID, Workspace: workspace.Workspace{ID: workspaceID, OwnerID: claimed.OwnerID}, BindingVersion: 1}
+	connector := store.values["k1234567"]
+	connector.EndpointURL, connector.GitHubRepository = githubMCPScopedEndpoint, "acme/demo"
+	store.values["k1234567"] = connector
+	discoverSelectedMCPForTest(t, broker, claimed, connector.ID)
+
+	issueArgs := json.RawMessage(`{"owner":"acme","repo":"demo","method":"get","issue_number":42}`)
+	issueCall := selectedMCPCallForTest(t, "baseline-issue-read", connector.ID, "issue_read", string(issueArgs))
+	client.result = MCPConnectorToolResult{StructuredContent: json.RawMessage(`{"number":42,"html_url":"https://github.com/acme/demo/issues/42","title":"Fix example"}`)}
+	claimed = executeApprovedGitHubMCPRead(t, broker, store, claimed, issueCall)
+
+	commitArgs := json.RawMessage(`{"owner":"acme","repo":"demo","sha":"` + commitSHA + `","include_diff":false}`)
+	commitCall := selectedMCPCallForTest(t, "baseline-commit-read", connector.ID, "get_commit", string(commitArgs))
+	client.result = MCPConnectorToolResult{StructuredContent: json.RawMessage(`{"sha":"` + commitSHA + `","commit":{"tree":{"sha":"` + treeSHA + `"}}}`)}
+	claimed = executeApprovedGitHubMCPRead(t, broker, store, claimed, commitCall)
+
+	treeArgs := json.RawMessage(`{"owner":"acme","repo":"demo","tree_sha":"` + treeSHA + `"}`)
+	treeCall := selectedMCPCallForTest(t, "baseline-tree-read", connector.ID, "get_repository_tree", string(treeArgs))
+	client.result = MCPConnectorToolResult{StructuredContent: json.RawMessage(`{"sha":"` + treeSHA + `","tree":[],"truncated":false}`)}
+	claimed = executeApprovedGitHubMCPRead(t, broker, store, claimed, treeCall)
+
+	fileArgs := json.RawMessage(`{"owner":"acme","repo":"demo","path":"go.mod","ref":"` + commitSHA + `"}`)
+	fileCall := selectedMCPCallForTest(t, "baseline-source-read", connector.ID, "get_file_contents", string(fileArgs))
+	client.result = MCPConnectorToolResult{StructuredContent: json.RawMessage(`{"path":"go.mod","sha":"bb9d26c8c37aae03e3f9d4e90b7116f5accb7cab","content":"module acme/demo"}`)}
+	claimed = executeApprovedGitHubMCPRead(t, broker, store, claimed, fileCall)
+	remoteCalls := client.callCalls
+
+	baselineArguments, err := json.Marshal(githubIssueBaselineInput{
+		Issue:       githubIssueBaselineReadRef{CallID: issueCall.CallID, Arguments: issueArgs},
+		Commit:      githubIssueBaselineReadRef{CallID: commitCall.CallID, Arguments: commitArgs},
+		Tree:        githubIssueBaselineReadRef{CallID: treeCall.CallID, Arguments: treeArgs},
+		SourceReads: []githubIssueBaselineReadRef{{CallID: fileCall.CallID, Arguments: fileArgs}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolCallsBeforeResolve := claimed.Usage.ToolCalls
+	baselineCall := selectedMCPCallForTest(t, "baseline-resolve", connector.ID, cloudDSHMCPResolveIssueBaselineToolName, string(baselineArguments))
+	result, err := broker.Execute(context.Background(), claimed, baselineCall)
+	if err != nil || result.Status != AgentToolSucceeded || client.callCalls != remoteCalls ||
+		store.details.Task.Usage.ToolCalls != toolCallsBeforeResolve+1 {
+		t.Fatalf("resolve approved GitHub baseline = %+v err=%v remote_calls=%d/%d tool_calls=%d want=%d", result, err,
+			client.callCalls, remoteCalls, store.details.Task.Usage.ToolCalls, toolCallsBeforeResolve+1)
+	}
+	var receipt githubIssueBaselineReceipt
+	if err := json.Unmarshal([]byte(result.Output), &receipt); err != nil {
+		t.Fatalf("decode baseline receipt: %v; output=%q", err, result.Output)
+	}
+	expectedReceiptSHA256, err := githubIssueBaselineReceiptSHA256(receipt)
+	if err != nil || expectedReceiptSHA256 != receipt.ReceiptSHA256 {
+		t.Fatalf("baseline receipt digest = %q err=%v, want %q", receipt.ReceiptSHA256, err, expectedReceiptSHA256)
+	}
+	if receipt.Version != "morde.github.issue-baseline.v1" || receipt.ReceiptSHA256 == "" || receipt.TaskID != claimed.ID ||
+		receipt.TaskRevision != taskRevision || receipt.ConnectorID != connector.ID || receipt.Repository != "acme/demo" ||
+		receipt.Issue.Number != 42 || receipt.Issue.URL != "https://github.com/acme/demo/issues/42" ||
+		receipt.Issue.Evidence.ApprovalRequestSHA256 == "" || receipt.Source.CommitEvidence.ApprovalRequestSHA256 == "" ||
+		receipt.Source.CommitSHA != commitSHA || receipt.Source.RootTreeSHA != treeSHA || len(receipt.Source.Reads) != 1 ||
+		receipt.Source.Reads[0].Path != "go.mod" || receipt.Source.Reads[0].Commit != commitSHA ||
+		receipt.WorkspaceCopy.WorkspaceID != workspaceID || receipt.WorkspaceCopy.InputRevision != inputRevision ||
+		receipt.WorkspaceCopy.CheckpointRevision != inputRevision || receipt.WorkspaceCopy.InputContextSHA256 != hex.EncodeToString(contextDigest[:]) ||
+		receipt.WorkspaceCopy.MatchesSourceContent {
+		t.Fatalf("baseline receipt did not bind the approved reads and input snapshot: %+v", receipt)
+	}
+
+	var tampered githubIssueBaselineInput
+	if err := json.Unmarshal(baselineArguments, &tampered); err != nil {
+		t.Fatal(err)
+	}
+	tampered.Issue.Arguments = json.RawMessage(`{"owner":"acme","repo":"demo","method":"get","issue_number":43}`)
+	tamperedArguments, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, err := broker.Execute(context.Background(), claimed, selectedMCPCallForTest(t, "baseline-resolve-tampered", connector.ID,
+		cloudDSHMCPResolveIssueBaselineToolName, string(tamperedArguments)))
+	if err != nil || refused.Status != AgentToolFailed || client.callCalls != remoteCalls {
+		t.Fatalf("tampered Issue read reference was accepted or contacted GitHub: %+v err=%v calls=%d", refused, err, client.callCalls)
+	}
+}
+
+func executeApprovedGitHubMCPRead(t *testing.T, broker *CloudDSHToolBroker, store *cloudDSHMCPStoreStub,
+	claimed task.Task, call ModelToolCall) task.Task {
+	t.Helper()
+	pending, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || pending.Status != AgentToolNeedsUser {
+		t.Fatalf("GitHub read bypassed exact-call approval: result=%+v err=%v", pending, err)
+	}
+	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
+	claimed = store.details.Task
+	result, err := broker.Execute(context.Background(), claimed, call)
+	if err != nil || result.Status != AgentToolSucceeded {
+		t.Fatalf("approved GitHub read failed: result=%+v err=%v", result, err)
+	}
+	return store.details.Task
 }

@@ -255,3 +255,10 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 新增 PostgreSQL 集成回归 `TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart`。它预留候选回执，在内容块已写入持久块存储后取消提交上下文，确认 Workspace 仍在基线修订、回执仍为 pending；随后关闭并重建 PostgreSQL 连接池与发布服务，用原操作键完成发布。重放成功回执时不再读取候选块，Workspace 修订保持只前进一步，Task checkpoint 与成功回执一致。
 - 定向验证：`cd server && CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> go test ./internal/store/postgres -run '^TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart$' -count=1` 通过（2.598s）；`gofmt` 已执行。
 - 该测试模拟了应用连接中断和服务重建，没有杀死独立进程或重启 PostgreSQL 服务。基线并发变化后的重新读取仍未接通；PC 上的候选差异/产物打开也仍待实际验收，S06 不签收。
+
+## S06i · Hostless 并发发布冲突后重读当前 checkpoint
+
+- 当 Hostless immutable Workspace 已被并发发布推进、当前 Task 仍运行且租约/授权/项目 Workspace 围栏仍有效时，旧候选提交事务会把 checkpoint 原子推进到当前 Workspace revision，并写入 `task.workspace_checkpoint_refreshed` 事件；旧 publish receipt 仍记为 conflict，不复用旧候选或旧审批。只读/list/search/range 工具接受 `expected_revision=-1` 表示读取 Task 当前 checkpoint，回执及来源定位记录实际观测 revision。DSH 冲突回执要求重新读取、重建候选，并使用新 operation key 与新审批。Host/live-directory 路径不套用此自动刷新。
+- PostgreSQL 回归 `TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery` 验证并发普通/直接发布后 checkpoint 指向最新 revision、读取完整 manifest、旧键无法重放、新候选以新键成功发布；另验证未知 MCP 操作未结清时发布保持 busy 且 checkpoint/event 不前进，操作对账后同键冲突才推进 checkpoint 并记录一次事件。`TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart` 同批通过。
+- 应用层 `TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict` 与 `TestWorkspaceReadLatestCheckpointRecordsObservedRevision` 通过。定向命令：`cd server && go test ./internal/app -run 'TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict|TestWorkspaceReadLatestCheckpointRecordsObservedRevision' -count=1`；隔离 PostgreSQL 命令：`CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> go test ./internal/store/postgres -run '^(TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery|TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart)$' -count=1`；`gofmt -d` 与 `git diff --check` 无差异/错误。
+- 这是服务端受控 fixture 结果，不是实际 DSH 或 PC 任务验收；未使用真实模型。真实 PC 从原会话打开候选差异/已验证产物、确认候选绑定和实际验证回执仍待完成，S06 不签收。

@@ -184,6 +184,18 @@ func TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery(t *testing.T) {
 	if err != nil || !found || secondClaimed.ID != secondCreated.Task.ID || secondClaimed.WorkspaceID != workspaceValue.ID {
 		t.Fatalf("claim second Hostless Workspace task = %#v found=%t err=%v", secondClaimed, found, err)
 	}
+	thirdSubmission := newTestTaskSubmission(t, owner.ID, "", "hostless-workspace-third-submit", "write one more workspace report")
+	thirdSubmission.Task.WorkspaceID = workspaceValue.ID
+	thirdSubmission.Task.InputRevision = &inputRevision
+	thirdSubmission.Task.ContextDigest = append([]byte(nil), contextDigest...)
+	thirdCreated, err := store.SubmitTask(ctx, thirdSubmission)
+	if err != nil {
+		t.Fatalf("submit third Hostless Workspace task: %v", err)
+	}
+	thirdClaimed, found, err := store.ClaimNextTask(ctx, "hostless-workspace-worker-3", time.Minute)
+	if err != nil || !found || thirdClaimed.ID != thirdCreated.Task.ID {
+		t.Fatalf("claim third Hostless Workspace task = %#v found=%t err=%v", thirdClaimed, found, err)
+	}
 	if claimed.WorkspaceCheckpointRevision == nil || *claimed.WorkspaceCheckpointRevision != inputRevision {
 		t.Fatalf("claimed task checkpoint = %#v, want %d", claimed.WorkspaceCheckpointRevision, inputRevision)
 	}
@@ -317,6 +329,119 @@ func TestHostlessWorkspaceTaskSubmitPublishReceiptAndRecovery(t *testing.T) {
 	conflictReceipt, err := store.FindTaskWorkspacePublishReceipt(ctx, owner.ID, secondClaimed.ID, workspaceValue.ID, secondCommand.OperationKey)
 	if err != nil || conflictReceipt.State != app.TaskWorkspacePublishConflict || conflictReceipt.PublishedRevision != 0 {
 		t.Fatalf("stale publish receipt = %#v, %v; want durable conflict", conflictReceipt, err)
+	}
+	refreshedTask, err := store.GetTask(ctx, secondClaimed.ID, owner.ID)
+	if err != nil || refreshedTask.Task.WorkspaceCheckpointRevision == nil || *refreshedTask.Task.WorkspaceCheckpointRevision != directCommitted.PublishedRevision {
+		t.Fatalf("Task checkpoint after concurrent publish conflict = %#v, %v; want latest Workspace revision %d",
+			refreshedTask.Task.WorkspaceCheckpointRevision, err, directCommitted.PublishedRevision)
+	}
+	var secondRefreshEvents int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1 AND event_type='task.workspace_checkpoint_refreshed'`, secondClaimed.ID).
+		Scan(&secondRefreshEvents); err != nil || secondRefreshEvents != 1 {
+		t.Fatalf("concurrent conflict checkpoint events = %d, err=%v; want one durable event", secondRefreshEvents, err)
+	}
+	latestPage, err := store.GetWorkspaceManifestPageForOwner(ctx, owner.ID, workspaceValue.ID,
+		*refreshedTask.Task.WorkspaceCheckpointRevision, "", "", 100)
+	latestFiles := make(map[string]string, len(latestPage.Files))
+	for _, file := range latestPage.Files {
+		latestFiles[file.Path] = file.SHA256
+	}
+	if err != nil || len(latestFiles) != 2 || latestFiles["report.txt"] != fileSHA || latestFiles["shared.txt"] != directSHA {
+		t.Fatalf("Workspace snapshot available after conflict refresh = %#v, %v", latestPage, err)
+	}
+	newContent := []byte("rebuilt against the refreshed Workspace snapshot")
+	newFileDigest := sha256.Sum256(newContent)
+	newFileSHA := hex.EncodeToString(newFileDigest[:])
+	newFile := workspace.File{Kind: workspace.FileKindRegular, Path: "report-after-refresh.txt", SizeBytes: int64(len(newContent)),
+		SHA256: newFileSHA, Mode: 0644, MetadataKnown: true,
+		Chunks: []workspace.Chunk{{SHA256: newFileSHA, SizeBytes: int64(len(newContent))}}}
+	newFiles := append(append([]workspace.File(nil), latestPage.Files...), newFile)
+	newFiles, newDirectories, newManifestSHA := taskWorkspacePublishSnapshot(t, newFiles, latestPage.EmptyDirectories)
+	newRequestHash := sha256.Sum256([]byte("fresh candidate after Workspace conflict"))
+	newCommand := secondCommand
+	newCommand.BaseRevision = *refreshedTask.Task.WorkspaceCheckpointRevision
+	newCommand.OperationKey = "agent:hostless-write-002-rebased"
+	newCommand.RequestHash = newRequestHash[:]
+	if _, err := service.ReserveTaskWorkspacePublish(ctx, newCommand); err != nil {
+		t.Fatalf("reserve rebuilt candidate at refreshed checkpoint: %v", err)
+	}
+	rebuilt, err := service.CommitTaskWorkspacePublish(ctx, newCommand, newFiles, latestPage.EmptyDirectories, newDirectories, newManifestSHA,
+		func(_ context.Context, digest string) ([]byte, error) {
+			if digest != newFileSHA {
+				return nil, domain.NewError(domain.CodeNotFound, "unexpected rebuilt Workspace block")
+			}
+			return append([]byte(nil), newContent...), nil
+		})
+	if err != nil || rebuilt.State != app.TaskWorkspacePublishSucceeded || rebuilt.BaseRevision != directCommitted.PublishedRevision ||
+		rebuilt.PublishedRevision != directCommitted.PublishedRevision+1 {
+		t.Fatalf("publish rebuilt candidate after rereading revision %d = %#v, %v", directCommitted.PublishedRevision, rebuilt, err)
+	}
+	oldReceipt, err := service.ReserveTaskWorkspacePublish(ctx, secondCommand)
+	if err != nil || oldReceipt.State != app.TaskWorkspacePublishConflict {
+		t.Fatalf("old conflicted operation key after refresh = %#v, %v; want durable conflict", oldReceipt, err)
+	}
+	if _, err := service.CommitTaskWorkspacePublish(ctx, secondCommand, files, initialPage.EmptyDirectories, copyDirectories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			t.Fatal("replay of the old conflict receipt requested candidate bytes")
+			return nil, nil
+		}); domain.CodeOf(err) != domain.CodeWorkspaceConflict {
+		t.Fatalf("old candidate replay after refresh = %v; want conflict", err)
+	}
+	thirdHash := sha256.Sum256([]byte("third task stale Workspace candidate"))
+	thirdCommand := app.TaskWorkspacePublishCommand{OwnerID: owner.ID, TaskID: thirdClaimed.ID, WorkspaceID: workspaceValue.ID,
+		LeaseOwner: thirdClaimed.Lease.Owner, LeaseVersion: thirdClaimed.Lease.Version, InputRevision: inputRevision,
+		BaseRevision: inputRevision, InputManifestSHA256: inputDigest, OperationKey: "agent:hostless-write-003", RequestHash: thirdHash[:]}
+	if _, err := service.ReserveTaskWorkspacePublish(ctx, thirdCommand); err != nil {
+		t.Fatalf("reserve third stale Workspace candidate: %v", err)
+	}
+	unknownOperationID := mustID(t, domain.NewOperationID)
+	unknownOperationHash := sha256.Sum256([]byte("unresolved Task MCP operation"))
+	if _, err := store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
+(id,task_id,owner_id,connector_id,connector_revision,credential_version,grant_version,lease_version,
+ operation_key,tool_name,request_hash,status)
+VALUES ($1,$2,$3,'k1234567',1,0,1,$4,'unknown-workspace-mutation','file.put',$5,'unknown')`,
+		unknownOperationID, thirdClaimed.ID, owner.ID, thirdClaimed.Lease.Version, unknownOperationHash[:]); err != nil {
+		t.Fatalf("seed unresolved Task MCP operation: %v", err)
+	}
+	if _, err := service.CommitTaskWorkspacePublish(ctx, thirdCommand, files, initialPage.EmptyDirectories, copyDirectories, manifestSHA,
+		func(_ context.Context, digest string) ([]byte, error) {
+			if digest != fileSHA {
+				return nil, domain.NewError(domain.CodeNotFound, "unexpected third Workspace block")
+			}
+			return append([]byte(nil), content...), nil
+		}); domain.CodeOf(err) != domain.CodeWorkspaceBusy {
+		t.Fatalf("third task stale publish with unknown operation error = %v; want workspace busy", err)
+	}
+	thirdAfterConflict, err := store.GetTask(ctx, thirdClaimed.ID, owner.ID)
+	if err != nil || thirdAfterConflict.Task.WorkspaceCheckpointRevision == nil || *thirdAfterConflict.Task.WorkspaceCheckpointRevision != inputRevision {
+		t.Fatalf("unresolved operation advanced Task Workspace checkpoint = %#v, %v; want %d",
+			thirdAfterConflict.Task.WorkspaceCheckpointRevision, err, inputRevision)
+	}
+	var thirdRefreshEvents int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1 AND event_type='task.workspace_checkpoint_refreshed'`, thirdClaimed.ID).
+		Scan(&thirdRefreshEvents); err != nil || thirdRefreshEvents != 0 {
+		t.Fatalf("unresolved operation checkpoint events = %d, err=%v; want none", thirdRefreshEvents, err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='failed', updated_at=clock_timestamp() WHERE id=$1`, unknownOperationID); err != nil {
+		t.Fatalf("mark Task MCP operation reconciled for retry: %v", err)
+	}
+	if _, err := service.CommitTaskWorkspacePublish(ctx, thirdCommand, files, initialPage.EmptyDirectories, copyDirectories, manifestSHA,
+		func(_ context.Context, digest string) ([]byte, error) {
+			if digest != fileSHA {
+				return nil, domain.NewError(domain.CodeNotFound, "unexpected reconciled third Workspace block")
+			}
+			return append([]byte(nil), content...), nil
+		}); domain.CodeOf(err) != domain.CodeWorkspaceConflict {
+		t.Fatalf("third task stale publish after operation reconciliation error = %v; want workspace conflict", err)
+	}
+	thirdAfterReconcile, err := store.GetTask(ctx, thirdClaimed.ID, owner.ID)
+	if err != nil || thirdAfterReconcile.Task.WorkspaceCheckpointRevision == nil || *thirdAfterReconcile.Task.WorkspaceCheckpointRevision != rebuilt.PublishedRevision {
+		t.Fatalf("reconciled conflict Task checkpoint = %#v, %v; want latest Workspace revision %d",
+			thirdAfterReconcile.Task.WorkspaceCheckpointRevision, err, rebuilt.PublishedRevision)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_events WHERE task_id=$1 AND event_type='task.workspace_checkpoint_refreshed'`, thirdClaimed.ID).
+		Scan(&thirdRefreshEvents); err != nil || thirdRefreshEvents != 1 {
+		t.Fatalf("reconciled conflict checkpoint events = %d, err=%v; want one durable event", thirdRefreshEvents, err)
 	}
 	differentRequest := command
 	differentRequest.RequestHash = hostlessWorkspaceSHA256Bytes("different content under same operation key")

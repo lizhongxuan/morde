@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -262,6 +264,26 @@ func TestWorkspaceRangeReadExecutionParametersRecordOnlySafeOffsets(t *testing.T
 		if json.Unmarshal([]byte(got), &projected) != nil || strings.Contains(got, "synthetic-secret") {
 			t.Errorf("range execution summary was invalid or exposed an extra field: %s -> %q", raw, got)
 		}
+	}
+}
+
+func TestWorkspaceReadLatestCheckpointRecordsObservedRevision(t *testing.T) {
+	content := "read from the refreshed Workspace"
+	digest := sha256.Sum256([]byte(content))
+	inputRevision, checkpointRevision := int64(0), int64(1)
+	current := task.Task{WorkspaceID: "w1234567", InputRevision: &inputRevision, WorkspaceCheckpointRevision: &checkpointRevision}
+	output, err := json.Marshal(cloudDSHWorkspaceReadOutput{WorkspaceID: current.WorkspaceID, Revision: checkpointRevision,
+		SourceMode: cloudDSHWorkspaceSourceModeImmutableRevision, ManifestSHA256: strings.Repeat("a", 64),
+		Path: "reports/concurrent.txt", SizeBytes: int64(len(content)), SHA256: hex.EncodeToString(digest[:]), Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	locations := taskToolWorkspaceSourceLocations(cloudDSHWorkspaceReadToolName,
+		`{"expected_revision":-1,"path":"reports/concurrent.txt"}`,
+		AgentToolResult{Status: AgentToolSucceeded, Output: string(output)}, current)
+	if len(locations) != 1 || locations[0].Revision == nil || *locations[0].Revision != checkpointRevision ||
+		locations[0].Path != "reports/concurrent.txt" {
+		t.Fatalf("source location from latest-checkpoint read = %+v", locations)
 	}
 }
 

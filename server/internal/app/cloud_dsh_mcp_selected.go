@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	cloudDSHMCPDiscoverToolName = "mcp_discover"
-	cloudDSHMCPCallToolName     = "mcp_call"
-	githubMCPRemoteHostname     = "api.githubcopilot.com"
-	githubMCPReadonlyHeader     = "X-Mcp-Readonly"
-	githubMCPToolsHeader        = "X-Mcp-Tools"
-	githubMCPReadonlyTools      = "get_me,get_file_contents,issue_read,pull_request_read,search_code,search_commits,search_issues,search_pull_requests,search_repositories"
+	cloudDSHMCPDiscoverToolName             = "mcp_discover"
+	cloudDSHMCPCallToolName                 = "mcp_call"
+	cloudDSHMCPResolveIssueBaselineToolName = "resolve_issue_baseline"
+	githubMCPRemoteHostname                 = "api.githubcopilot.com"
+	githubMCPReadonlyHeader                 = "X-Mcp-Readonly"
+	githubMCPToolsHeader                    = "X-Mcp-Tools"
+	githubMCPReadonlyTools                  = "get_me,get_file_contents,issue_read,pull_request_read,search_code,search_commits,search_issues,search_pull_requests,search_repositories"
 )
 
 // TaskMCPSelectionStore resolves user selections only under the current Task
@@ -50,7 +51,7 @@ func (b *CloudDSHToolBroker) selectedMCPDefinitions(claimed task.Task) []AgentTo
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"}},"additionalProperties":false}`)},
 			RequiredScope: identity.ScopeMCPControl},
 		{ModelTool: ModelTool{Name: cloudDSHMCPCallToolName,
-			Description: "Call a previously discovered tool on a selected MCP connector using its published input schema.",
+			Description: "Call a previously discovered tool on a selected MCP connector using its published input schema. For repository-scoped GitHub, resolve_issue_baseline may bind prior approved Issue, exact commit/tree, and source-file reads to this Task's unchanged Workspace snapshot.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"},"tool_name":{"type":"string"},"arguments":{"type":"object"}},"required":["connector_id","tool_name","arguments"],"additionalProperties":false}`)},
 			RequiredScope: identity.ScopeMCPControl},
 	}
@@ -118,6 +119,9 @@ func (b *CloudDSHToolBroker) executeSelectedMCP(ctx context.Context, claimed tas
 	if err != nil {
 		return selectedMCPFailure(ctx, err)
 	}
+	if call.Name == cloudDSHMCPCallToolName && request.ToolName == cloudDSHMCPResolveIssueBaselineToolName {
+		return b.executeSelectedGitHubIssueBaseline(ctx, details, call, grant, request.Arguments, recovering, checkpointOutput)
+	}
 	if call.Name == cloudDSHMCPDiscoverToolName {
 		return b.discoverSelectedMCP(ctx, details.Task, selections, grant)
 	}
@@ -157,6 +161,42 @@ func (b *CloudDSHToolBroker) executeSelectedMCP(ctx context.Context, claimed tas
 		}
 	}
 	return result, err
+}
+
+func (b *CloudDSHToolBroker) executeSelectedGitHubIssueBaseline(ctx context.Context, details TaskDetails, call ModelToolCall,
+	grant TaskMCPConnectorGrant, raw json.RawMessage, recovering bool, checkpointOutput *string) (AgentToolResult, error) {
+	current := details.Task
+	step, err := newMCPToolTaskStep(details, call, task.StepRunning,
+		"Resolve approved GitHub Issue baseline", "Checking exact read receipts and the unchanged Task Workspace snapshot.")
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	usage := cloneTaskUsage(current.Usage)
+	if usage.ToolCalls < 0 || usage.ToolCalls > current.Budget.ToolCalls {
+		return AgentToolResult{}, domain.NewError(domain.CodeQuotaExceeded, "task tool call usage is invalid")
+	}
+	if usage.ToolCalls >= current.Budget.ToolCalls {
+		step.Status, step.Summary = task.StepWaitingUser, "The task tool call budget is exhausted."
+		if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "tool_call_budget", "task.waiting_user", nil); err != nil {
+			return AgentToolResult{}, err
+		}
+		return AgentToolResult{Status: AgentToolNeedsUser}, nil
+	}
+	usage.ToolCalls++
+	if err := b.commitProgress(ctx, current, step, usage, task.StatusRunning, "", "task.step", map[string]any{
+		"tool": cloudDSHMCPResolveIssueBaselineToolName, "operation_key": agentOperationKey(call.CallID), "phase": "prepare",
+	}); err != nil {
+		return AgentToolResult{}, err
+	}
+	current.Usage = usage
+	result, err := b.resolveSelectedGitHubIssueBaseline(ctx, current, grant, raw)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	if recovering && checkpointOutput != nil && *checkpointOutput != dshToolResultText(result) {
+		result = AgentToolResult{Status: AgentToolFailed, Output: "已有 Issue 基线回执与当前已批准读取不一致，不能复用旧结果。"}
+	}
+	return b.commitMCPResult(ctx, current, step, usage, cloudDSHMCPResolveIssueBaselineToolName, result)
 }
 
 func (b *CloudDSHToolBroker) discoverSelectedMCP(ctx context.Context, value task.Task, selections TaskMCPSelectionStore,

@@ -495,6 +495,54 @@ func TestCloudDSHWorkspaceReadRangePaginatesLargeSnapshotAndBindsDigests(t *test
 	}
 }
 
+func TestCloudDSHWorkspaceReadUsesCurrentCheckpointSentinelAfterConflict(t *testing.T) {
+	tools, store, blocks, current := newCloudDSHT08WorkspaceTools(t, nil, nil, nil)
+	content := []byte("concurrent Workspace update")
+	digest := sha256.Sum256(content)
+	fileSHA := hex.EncodeToString(digest[:])
+	file := workspace.File{Path: "reports/concurrent.txt", SizeBytes: int64(len(content)), SHA256: fileSHA, Mode: 0644,
+		MetadataKnown: true, Chunks: []workspace.Chunk{{SHA256: fileSHA, SizeBytes: int64(len(content))}}}
+	store.workspace.Revision = 1
+	store.snapshots[1] = []workspace.File{file}
+	directoryMode, directoryModTime := uint32(0o755), int64(1)
+	directories := []workspace.Directory{
+		{Path: ".", Mode: &directoryMode, ModTimeNS: &directoryModTime, MetadataKnown: true},
+		{Path: "reports", Mode: &directoryMode, ModTimeNS: &directoryModTime, MetadataKnown: true},
+	}
+	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256([]workspace.File{file}, nil, directories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.directorySnapshots[1] = directories
+	blocks.data[fileSHA] = append([]byte(nil), content...)
+	current.WorkspaceCheckpointRevision = int64PointerForWorkspaceTools(1)
+
+	call := workspaceToolCall(t, cloudDSHWorkspaceReadToolName, "read-current-checkpoint", cloudDSHWorkspaceReadArguments{
+		ExpectedRevision: cloudDSHWorkspaceLatestRevision, Path: file.Path,
+	})
+	result, err := tools.execute(context.Background(), current, call, nil, false, nil)
+	var output cloudDSHWorkspaceReadOutput
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &output) != nil ||
+		output.WorkspaceID != current.WorkspaceID || output.Revision != 1 || output.ManifestSHA256 != manifestSHA ||
+		output.Path != file.Path || output.Content != string(content) {
+		t.Fatalf("read using current-checkpoint sentinel = %#v, output=%+v, err=%v", result, output, err)
+	}
+}
+
+func TestCloudDSHWorkspaceConflictReceiptDoesNotPromiseCheckpointRefresh(t *testing.T) {
+	immutable := cloudDSHWorkspaceReceiptResult(TaskWorkspacePublishReceipt{State: TaskWorkspacePublishConflict}, "operation")
+	if immutable.Status != AgentToolFailed ||
+		!strings.Contains(immutable.Output, "If it does, rebuild") ||
+		!strings.Contains(immutable.Output, "If it does not, stop") ||
+		!strings.Contains(immutable.Output, "do not reuse this operation key") {
+		t.Fatalf("immutable conflict instructions = %#v", immutable)
+	}
+	live := cloudDSHWorkspaceReceiptResult(TaskWorkspacePublishReceipt{State: TaskWorkspacePublishConflict, DirectDirectorySource: true}, "operation")
+	if live.Status != AgentToolFailed || !strings.Contains(live.Output, "result must be reconciled") || strings.Contains(live.Output, "expected_revision=-1") {
+		t.Fatalf("live-directory conflict instructions = %#v", live)
+	}
+}
+
 func TestCloudDSHWorkspaceReadRangeAlignsUTF8AndRejectsUnsafeRanges(t *testing.T) {
 	content := []byte("é🙂abc")
 	file := syncServiceFile("src/unicode.go", content)

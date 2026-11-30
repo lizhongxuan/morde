@@ -279,12 +279,16 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 	}
 	arguments = planArguments.BusinessArgs
 	var expectedRevision int64
+	var ok bool
 	if name == cloudDSHWorkspaceReadToolName {
 		var request cloudDSHWorkspaceReadArguments
 		if decodeStrictRuntimeResult(arguments, &request) != nil {
 			return nil
 		}
-		expectedRevision = request.ExpectedRevision
+		expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+		if !ok {
+			return nil
+		}
 		if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
 			return nil
 		}
@@ -317,7 +321,10 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 		if decodeStrictRuntimeResult(arguments, &request) != nil {
 			return nil
 		}
-		expectedRevision = request.ExpectedRevision
+		expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+		if !ok {
+			return nil
+		}
 		if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
 			return nil
 		}
@@ -358,7 +365,10 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 	if decodeStrictRuntimeResult(arguments, &request) != nil {
 		return nil
 	}
-	expectedRevision = request.ExpectedRevision
+	expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+	if !ok {
+		return nil
+	}
 	if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
 		return nil
 	}
@@ -396,6 +406,16 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 		locations = append(locations, location)
 	}
 	return locations
+}
+
+func taskToolWorkspaceObservationRevision(requested int64, current task.Task) (int64, bool) {
+	if requested == cloudDSHWorkspaceLatestRevision {
+		if current.WorkspaceCheckpointRevision == nil || *current.WorkspaceCheckpointRevision < 0 {
+			return 0, false
+		}
+		return *current.WorkspaceCheckpointRevision, true
+	}
+	return requested, requested >= 0
 }
 
 func taskStepWorkspaceSourceState(sourceMode, manifestSHA256 string) string {

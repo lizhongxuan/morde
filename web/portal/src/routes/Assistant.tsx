@@ -1807,6 +1807,95 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
+function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
+  const [diffOpen, setDiffOpen] = useState(false);
+  const workspaceID = task.workspace_id;
+  const fromRevision = task.input_revision;
+  const toRevision = task.workspace_checkpoint_revision;
+  const taskRevisionStable = Number.isSafeInteger(task.current_revision) && task.current_revision! >= 0 &&
+    Number.isSafeInteger(task.desired_revision) && task.current_revision === task.desired_revision;
+  const revisionsValid = Number.isSafeInteger(fromRevision) && (fromRevision ?? -1) >= 0 &&
+    Number.isSafeInteger(toRevision) && (toRevision ?? -1) >= 0 && (toRevision ?? -1) >= (fromRevision ?? 0);
+  const candidateIdentityReady = Boolean(workspaceID && taskRevisionStable && revisionsValid);
+  const canReadWorkspaceDiff = Boolean(actorID && task.owner_id === actorID);
+  const hasChangesToCompare = candidateIdentityReady && toRevision! > fromRevision!;
+  const diffQuery = useQuery({
+    queryKey: ['task-candidate-workspace-diff', task.id, task.owner_id, actorID, workspaceID ?? '', fromRevision ?? -1,
+      toRevision ?? -1, task.current_revision ?? -1, task.desired_revision ?? -1],
+    queryFn: () => {
+      if (!workspaceID || !Number.isSafeInteger(fromRevision) || !Number.isSafeInteger(toRevision) ||
+          fromRevision! < 0 || toRevision! < fromRevision! || !taskRevisionStable || !canReadWorkspaceDiff) {
+        throw new Error('Candidate Workspace identity is unavailable.');
+      }
+      return portalApi.workspaceDiff(workspaceID, fromRevision!, toRevision!);
+    },
+    enabled: diffOpen && hasChangesToCompare && canReadWorkspaceDiff,
+    retry: false,
+  });
+
+  if (!workspaceID) return null;
+  const candidateArtifacts = candidateIdentityReady
+    ? task.artifacts.filter((artifact) => hasCompleteVerifiedArtifactProof(artifact) &&
+      artifact.workspace_id === workspaceID && artifact.workspace_revision === toRevision)
+    : [];
+  const diff = diffQuery.data;
+  const diffMatchesIdentity = Boolean(diff && candidateIdentityReady && diff.workspace_id === workspaceID &&
+    diff.from_revision === fromRevision && diff.to_revision === toRevision);
+  const validationLabel = task.validation?.state === 'PASS' ? '通过'
+    : task.validation?.state === 'PASS+NOTES' ? '通过，有说明'
+      : task.validation?.state === 'FAIL' ? '未通过'
+        : task.validation?.state === 'pending' ? '待验证' : '未记录';
+  const changeActionLabel: Record<string, string> = { added: '新增', removed: '删除', changed: '修改', renamed: '重命名' };
+  const displayStatusLabel: Record<string, string> = {
+    text: '文本内容', binary: '二进制文件', too_large: '文件过大，未展示文本', metadata_only: '仅元数据', not_applicable: '无文本预览',
+  };
+
+  return <section className="task-activity-k2 task-candidate-workspace" aria-label="候选差异与已核验产物">
+    <h3>候选差异与已核验产物</h3>
+    <p>任务核验摘要：{validationLabel}。核验状态与文件差异分别展示；差异本身不代表检查通过。</p>
+    {!taskRevisionStable && <p role="status">任务修订正在更新，候选身份尚未稳定，暂不能打开差异。</p>}
+    {taskRevisionStable && !revisionsValid && <p role="status">起始或候选 Workspace 修订身份暂不可用，差异未开放。</p>}
+    {candidateIdentityReady && <p>Workspace 修订 {fromRevision} → {toRevision} · Task 修订 {task.current_revision}</p>}
+    {candidateIdentityReady && toRevision === fromRevision && <p role="status">候选与任务起始修订相同，当前没有 Workspace 文件差异。</p>}
+    {candidateIdentityReady && toRevision! > fromRevision! && canReadWorkspaceDiff && <button type="button"
+      className="button button-small button-secondary" onClick={() => setDiffOpen((open) => !open)}>
+      {diffOpen ? '收起候选差异' : '查看候选差异'}
+    </button>}
+    {candidateIdentityReady && toRevision! > fromRevision! && !canReadWorkspaceDiff &&
+      <p role="status">当前账号没有 Workspace 差异读取入口；已核验的任务成果仍按任务授权提供。</p>}
+    {diffOpen && hasChangesToCompare && canReadWorkspaceDiff && <div className="task-candidate-diff" aria-label="候选文件差异">
+      {diffQuery.isFetching && <p role="status">正在读取固定修订差异…</p>}
+      {diffQuery.isError && <p role="alert">候选差异暂不可读取。请确认任务和 Workspace 仍对当前账号开放后重试。
+        <button type="button" className="button button-small button-secondary" onClick={() => void diffQuery.refetch()}>重试</button>
+      </p>}
+      {diff && !diffMatchesIdentity && <p role="alert">差异响应与请求的 Workspace 修订不一致，已隐藏差异内容。</p>}
+      {diffMatchesIdentity && diff && (diff.changes.length > 0
+        ? <ol>{diff.changes.map((change, index) => <li key={`${index}:${change.path}`}>
+          <strong>{changeActionLabel[change.action] ?? '变更'} · <code>{change.path}</code></strong>
+          <p>{displayStatusLabel[change.display_status] ?? '内容预览不可用'}</p>
+          {change.display_status === 'text' && (change.before_text !== null || change.after_text !== null)
+            ? <details><summary>查看文本范围</summary>
+              {change.before_text !== null && <div><h4>修改前</h4><pre>{change.before_text}</pre></div>}
+              {change.after_text !== null && <div><h4>修改后</h4><pre>{change.after_text}</pre></div>}
+            </details>
+            : null}
+        </li>)}</ol>
+        : <p role="status">此候选修订没有文件差异。</p>)}
+    </div>}
+    <section className="task-candidate-artifacts" aria-label="当前候选的已核验产物">
+      <h4>当前候选的已核验产物</h4>
+      {candidateArtifacts.length > 0
+        ? <ul>{candidateArtifacts.map((artifact) => <li key={artifact.id}>
+          <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · Workspace 修订 {artifact.workspace_revision}</small>
+          <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
+            aria-label={`下载当前候选成果 ${artifact.label}`}>打开已核验成果 ↓</a>
+        </li>)}</ul>
+        : <p role="status">当前候选没有可打开的完整核验成果。</p>}
+      <p className="muted">成果仅在完整核验且属于当前候选修订时显示。</p>
+    </section>
+  </section>;
+}
+
 function TaskRequirementManifestReview({ task }: { task: Task }) {
   const queryClient = useQueryClient();
   const [attested, setAttested] = useState(false);
@@ -5075,6 +5164,7 @@ export function Assistant() {
       </section>}
       {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
         task.current_revision === task.desired_revision) && <p role="status">有检查未通过，可查看相关工作项。</p>}
+      <TaskCandidateWorkspaceReview task={task} actorID={user?.id ?? ''} />
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
         <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
           <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>

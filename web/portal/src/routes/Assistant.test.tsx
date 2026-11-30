@@ -4618,6 +4618,91 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText('未核验文件')).not.toBeInTheDocument();
   });
 
+  it('opens the exact Task candidate diff and exposes only verified artifacts from that candidate revision', async () => {
+    const candidateArtifact = { id: 'a7654391', step_id: 's7654321', label: '候选报告.md', path: 'reports/candidate.md',
+      media_type: 'text/markdown', workspace_id: 'w1234567', workspace_revision: 5, size_bytes: 24,
+      sha256: 'b'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp };
+    const earlierArtifact = { ...candidateArtifact, id: 'a7654392', label: '旧版本报告.md', workspace_revision: 4 };
+    const incompleteCandidateArtifact = { ...candidateArtifact, id: 'a7654393', label: '未核验候选报告.md', verified: false };
+    const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
+      current_revision: 1, desired_revision: 1, validation: { state: 'PASS' as const },
+      artifacts: [candidateArtifact, earlierArtifact, incompleteCandidateArtifact] } satisfies Task;
+    const candidateDiff = { workspace_id: 'w1234567', from_revision: 3, to_revision: 5, changes: [
+      { path: 'src/report.md', action: 'changed' as const, display_status: 'text' as const,
+        before: { kind: 'file' as const, path: 'src/report.md', size_bytes: 6, sha256: 'c'.repeat(64) },
+        after: { kind: 'file' as const, path: 'src/report.md', size_bytes: 6, sha256: 'd'.repeat(64) },
+        before_text: '原始内容', after_text: '候选内容' },
+    ] };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
+    const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue(candidateDiff);
+    vi.spyOn(portalApi, 'taskArtifactContentURL').mockReturnValue('/api/tasks/q1234567/artifacts/a7654391/content');
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    expect(candidate).toHaveTextContent('任务核验摘要：通过');
+    expect(candidate).toHaveTextContent('差异本身不代表检查通过');
+    const candidateArtifacts = within(candidate).getByRole('region', { name: '当前候选的已核验产物' });
+    expect(within(candidateArtifacts).getByText('候选报告.md')).toBeInTheDocument();
+    expect(within(candidateArtifacts).queryByText('旧版本报告.md')).not.toBeInTheDocument();
+    expect(within(candidateArtifacts).queryByText('未核验候选报告.md')).not.toBeInTheDocument();
+    expect(within(candidateArtifacts).getByRole('link', { name: '下载当前候选成果 候选报告.md' })).toHaveAttribute(
+      'href', '/api/tasks/q1234567/artifacts/a7654391/content');
+
+    await user.click(within(candidate).getByRole('button', { name: '查看候选差异' }));
+    expect(await within(candidate).findByText('候选内容')).toBeInTheDocument();
+    expect(within(candidate).getByText('原始内容')).toBeInTheDocument();
+    expect(diffRequest).toHaveBeenCalledWith('w1234567', 3, 5);
+  });
+
+  it('does not request a candidate diff for a non-owner or an unstable Task revision', async () => {
+    const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
+      current_revision: 2, desired_revision: 3 } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
+    const diffRequest = vi.spyOn(portalApi, 'workspaceDiff');
+    renderPage();
+
+    let activity = await findTaskActivity(task.id);
+    let candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    expect(candidate).toHaveTextContent('任务修订正在更新');
+    expect(within(candidate).queryByRole('button', { name: '查看候选差异' })).not.toBeInTheDocument();
+    expect(diffRequest).not.toHaveBeenCalled();
+
+    cleanup();
+    authUser.id = 'u7654321';
+    const stableTask = { ...candidateTask, current_revision: 3, desired_revision: 3 } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.task).mockResolvedValue(stableTask);
+    renderPage();
+    activity = await findTaskActivity(task.id);
+    candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    expect(candidate).toHaveTextContent('当前账号没有 Workspace 差异读取入口');
+    expect(within(candidate).queryByRole('button', { name: '查看候选差异' })).not.toBeInTheDocument();
+    expect(diffRequest).not.toHaveBeenCalled();
+  });
+
+  it('hides candidate diff content when the Workspace API responds for different revisions', async () => {
+    const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
+      current_revision: 1, desired_revision: 1 } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
+    const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue({ workspace_id: 'w1234567',
+      from_revision: 2, to_revision: 5, changes: [{ path: 'private.md', action: 'changed', display_status: 'text',
+        before: null, after: null, before_text: '不应展示的内容', after_text: '不应展示的内容' }] });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    await user.click(within(candidate).getByRole('button', { name: '查看候选差异' }));
+    expect(await within(candidate).findByText('差异响应与请求的 Workspace 修订不一致，已隐藏差异内容。')).toBeInTheDocument();
+    expect(within(candidate).queryByText('不应展示的内容')).not.toBeInTheDocument();
+    expect(diffRequest).toHaveBeenCalledWith('w1234567', 3, 5);
+  });
+
   it('explains when task artifacts have no complete verification proof without revealing their metadata', async () => {
     const artifacts = [
       { id: 'a7654322', step_id: 's7654321', label: '受限成果名称', path: 'private/secret.md',
