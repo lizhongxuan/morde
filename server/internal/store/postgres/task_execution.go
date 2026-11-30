@@ -339,26 +339,18 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			return err
 		}
 		var externalWait *app.TaskExternalWaitOutcome
-		if projected[0].WaitingReason == task.WaitingReasonExternalConditions ||
-			projected[0].WaitingReason == task.WaitingReasonExternalConditionsExpired {
-		// A wait receipt is only presented while the current Task authorization
-		// snapshot and its matching user-confirmed plan remain valid.
-		authorized, authErr := requireCurrentTaskAuthorizationSnapshot(ctx, tx, row)
-		if authErr != nil {
-			return authErr
-		}
-		if authorized {
-			wait, waitErr := currentTaskExternalWaitForOutcome(ctx, tx, projected[0])
+		// A wait receipt is supplementary to Task status. Without a current
+		// authorized, confirmed plan, expose status but not the old wait details.
+		if requirementManifestConfirmation != nil &&
+			(projected[0].WaitingReason == task.WaitingReasonExternalConditions ||
+				projected[0].WaitingReason == task.WaitingReasonExternalConditionsExpired) {
+			wait, waitErr := currentTaskExternalWaitForOutcome(ctx, tx, projected[0], row.AuthVersion)
 			if waitErr != nil {
 				return waitErr
-			}
-			if wait != nil && requirementManifestConfirmation == nil {
-				return domain.NewError(domain.CodeInvalidState, "stored Task external wait has no current user-confirmed plan")
 			}
 			externalWait, waitErr = app.ProjectTaskExternalWaitOutcome(projected[0], plan, wait)
 			if waitErr != nil {
 				return domain.NewError(domain.CodeInvalidState, "stored Task external wait is invalid")
-			}
 			}
 		}
 		result = app.TaskDetails{
@@ -377,7 +369,7 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 	return result, err
 }
 
-func currentTaskExternalWaitForOutcome(ctx context.Context, tx pgx.Tx, current task.Task) (*task.TaskWait, error) {
+func currentTaskExternalWaitForOutcome(ctx context.Context, tx pgx.Tx, current task.Task, authorizationVersion int64) (*task.TaskWait, error) {
 	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *current.DesiredRevision {
 		return nil, nil
 	}
@@ -385,8 +377,8 @@ func currentTaskExternalWaitForOutcome(ctx context.Context, tx pgx.Tx, current t
 		return nil, nil
 	}
 	wait, err := scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+` FROM task_external_waits
-WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND state IN ('active','ready','expired')
-ORDER BY wait_seq DESC LIMIT 1`, current.ID, current.OwnerID, *current.CurrentRevision))
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND authorization_version=$4 AND state IN ('active','ready','expired')
+ORDER BY wait_seq DESC LIMIT 1`, current.ID, current.OwnerID, *current.CurrentRevision, authorizationVersion))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

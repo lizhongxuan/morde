@@ -6807,7 +6807,7 @@ describe('Assistant durable tasks', () => {
     } as unknown as Task;
     mockCommon({ conversations: [conversation], messages: [source], tasks: [waitingTask] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(waitingTask);
-    renderPage();
+    const { client } = renderPage();
 
     const wait = await screen.findByRole('status', { name: '任务状态：等待外部条件' });
     expect(wait).toHaveTextContent('确认隔离副本中的预览可以正常打开。');
@@ -6816,10 +6816,19 @@ describe('Assistant durable tasks', () => {
     expect(wait).toHaveTextContent('下次复查');
     expect(wait).toHaveTextContent('到期后，任务会暂停');
     expect(wait).not.toHaveTextContent(/wait_sequence|rq_internal|internal_operation/);
+    expect(within(wait).queryByRole('button', { name: /重试任务|补充任务|审批/u })).not.toBeInTheDocument();
+
+    await act(async () => {
+      client.setQueryData<Task>(['task', task.id], {
+        ...waitingTask, status: 'running', event_sequence: (waitingTask.event_sequence ?? 0) + 1,
+        waiting_reason: null, external_wait: undefined,
+      });
+    });
+    await waitFor(() => expect(screen.queryByRole('status', { name: '任务状态：等待外部条件' })).not.toBeInTheDocument());
   });
 
   it.each([
-    ['ready', 'queued', 'external_conditions', '外部条件已触发，正在恢复', 'ready'],
+    ['ready', 'queued', 'external_conditions', '等待服务端复查', 'ready'],
     ['expired', 'paused', 'external_conditions_expired', '等待已到期，任务已暂停', 'expired'],
   ] as const)('explains an external wait in the %s state', async (_name, status, waitingReason, label, waitState) => {
     const source = { ...message, actor_id: authUser.id } as ConversationMessage;
@@ -6840,7 +6849,10 @@ describe('Assistant durable tasks', () => {
     expect(wait).toHaveTextContent('等待指定电脑恢复连接。');
     expect(wait).toHaveTextContent('电脑重新上线');
     if (status === 'paused') expect(wait).toHaveTextContent('到期时间');
-    else expect(wait).toHaveTextContent('已收到匹配信号');
+    else {
+      expect(wait).toHaveTextContent('外部条件是否满足仍待核实');
+      expect(wait).not.toHaveTextContent(/匹配信号|确认满足/u);
+    }
   });
 
   it('hides external wait details from an older Task revision', async () => {
@@ -6859,7 +6871,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     await screen.findByRole('article', { name: '你的消息' });
-    expect(screen.queryByRole('status', { name: /任务状态：等待外部条件|任务状态：外部条件已触发/u })).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: /任务状态：等待外部条件|任务状态：等待服务端复查/u })).not.toBeInTheDocument();
     expect(screen.queryByText('旧修订的要求')).not.toBeInTheDocument();
   });
 
