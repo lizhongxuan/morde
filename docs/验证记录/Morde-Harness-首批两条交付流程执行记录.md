@@ -280,3 +280,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - `make pc` 成功构建并启动本地 `morde-pc`。从 PC 的“文件与产物”页进入文件同步管理，界面显示默认云端电脑已停止、上次恢复失败、现有项目为 0，文件同步暂停且不会自动重试或切换电脑；因此本轮无法从 PC 创建隔离项目来产生 Workspace-bound Task 候选。
 - 按用户授权只读检查测试机：默认 Host 数据记录为 `stopped / restore_failed`、runtime generation 6、当前无 sandbox，最后状态更新时间为 2026-11-25 13:05 UTC；generation 5 最后心跳为 08:22 UTC。OpenSandbox 在 13:05:34–13:05:39 UTC 为该 Host 检查镜像、创建并启动 sandbox，返回 8080 endpoint；随后清理时报告目标容器已不在运行，并删除 sandbox。该记录只能确认恢复后容器已退出，现存日志未保留 Host readiness/Runtime handshake 的确切失败原因。
 - 只读检查未修改数据库、Host、容器或服务配置；未重试恢复、未切换电脑、未提交真实模型任务。S06 的实际 PC 原会话差异/产物打开验收仍待默认云端电脑由管理员核实原因并恢复后进行。
+
+## S07a · 部分等待协议基线审计
+
+- Store/App/Worker/Runtime 只读审计确认：审批和澄清写入时把 Task 置为 `waiting_user` 并释放租约；回答与到期会把 Task 转为 queued 并推进 lease version。DSH 对 `AgentToolNeedsUser` 不写工具结果，保留未完成的调用 checkpoint 后干净退出。现协议没有在活租约下消费用户答复并精确恢复该步骤的运行时消息，也没有能让同一模型回合跳过该阻塞步骤继续独立工作的延迟调用结果。
+- 扩展 `TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait`，检查干净停止时 checkpoint 仍包含未决澄清调用、没有结果、DSH 回合未完成。验证：`cd server && go test ./internal/worker -run '^TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait$' -count=1` 通过。
+- 因为单独保留 Task 的 running 状态会在现 Worker 已退出时造成无执行者持租约，且当前 Runtime 工具结果协议只接受 succeeded/failed，本次不改变审批/回答状态行为。S07 后续实现必须贯通带请求 ID、步骤/修订/参数指纹的持久 deferred outcome、活动租约内的幂等答复/到期唤醒、DSH 的部分回合续跑及崩溃恢复，再覆盖拒绝/过期/停止/改要求和 PC/iOS。当前只有基线回归通过，不代表部分等待功能已实现。

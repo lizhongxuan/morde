@@ -4254,7 +4254,7 @@ func TestCloudDSHExecutorCarriesScreenshotAcrossNodeIPCWithoutCheckpointBytes(t 
 }
 
 func TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait(t *testing.T) {
-	executor, _, store, _, models, value := cloudDSHFixture(t)
+	executor, _, store, checkpoints, models, value := cloudDSHFixture(t)
 	clarification := app.AgentToolDefinition{ModelTool: app.ModelTool{
 		Name: "ask_user", Description: "Ask the user for one missing detail.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":4096}},"required":["question"],"additionalProperties":false}`),
@@ -4269,6 +4269,28 @@ func TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait(t *testing.T) {
 	}
 	if len(tools.calls) != 1 || tools.calls[0].CallID != "clarify_call_1" || store.stopped != 1 {
 		t.Fatalf("tool calls=%#v stopped=%d, want one clarification and a confirmed process stop", tools.calls, store.stopped)
+	}
+	if len(models.calls) != 1 {
+		t.Fatalf("model calls=%d, want the DSH turn to stop at the durable user wait", len(models.calls))
+	}
+	sessionID := store.active.AgentSessionID
+	if sessionID == "" {
+		t.Fatal("clarification did not start a durable DSH session")
+	}
+	history := newCloudDSHCheckpointHistory(sessionID)
+	history.beginRestore()
+	for _, command := range checkpoints.commands {
+		if command.Fence.AgentSessionID != sessionID {
+			continue
+		}
+		if err := history.append(command.Payload, command.From, command.Through); err != nil {
+			t.Fatalf("restore clarification checkpoint: %v", err)
+		}
+	}
+	call := history.calls["clarify_call_1"]
+	if call == nil || call.resultSeen || history.lastTurnCompleted || history.completedTurn != 0 {
+		t.Fatalf("clarification checkpoint call=%+v active_turn=%d completed_turn=%d last_turn_completed=%t, want an open call without a settled DSH turn",
+			call, history.activeTurn, history.completedTurn, history.lastTurnCompleted)
 	}
 }
 
