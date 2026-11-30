@@ -1,3 +1,4 @@
+-- +goose Up
 -- Preserve an explicit causal link when a routed message creates a new Task
 -- after its immediately preceding Task has already reached a terminal state.
 ALTER TABLE tasks

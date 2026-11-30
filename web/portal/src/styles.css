@@ -1083,6 +1083,20 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .chat-message-body { min-width: 0; }
 .chat-message-row-user .chat-message-body { max-width: min(82%, 540px); }
 .chat-message-row-assistant .chat-message-body { flex: 1; max-width: 620px; }
+.task-agent-conversation { min-width: 0; display: grid; gap: 9px; }
+.task-agent-conversation .chat-message-row { width: 100%; min-width: 0; }
+.task-agent-conversation .chat-message-body { min-width: 0; max-width: 100%; }
+.task-agent-conversation .chat-message-row-user .chat-message-body { max-width: 88%; }
+.task-agent-conversation .chat-message { min-width: 0; overflow-wrap: anywhere; }
+.task-agent-conversation-preview { width: 100%; display: block; font: inherit; text-align: left; cursor: pointer; }
+.task-agent-conversation-preview > span { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 8; }
+.task-agent-conversation-preview small { margin-top: 8px; display: block; color: #68778d; text-align: right; font-size: 11px; }
+.task-agent-conversation-detail { gap: 12px; }
+.task-agent-conversation-detail .chat-message-row-user .chat-message-body { max-width: 92%; }
+.task-agent-conversation-detail .chat-message-body { flex: 1; }
+.task-agent-message-meta { min-width: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 5px 12px; color: var(--muted); font-size: 11px; }
+.task-agent-message-meta > div { min-width: 0; display: flex; gap: 4px; }
+.task-agent-message-meta dd { margin: 0; overflow-wrap: anywhere; }
 .assistant-page .chat-message { max-width: none; padding: 11px 16px; border: 0; color: #344052; font-size: 14px; line-height: 1.7; }
 .assistant-page .chat-message-user { position: relative; border-radius: 17px 17px 5px 17px; background: #dcecff; color: #263b55; }
 .assistant-page .chat-message-user-collapsed { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 14; overflow: hidden; }
@@ -1345,11 +1359,8 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-file-fetch-state { min-height: 32px; display: flex; align-items: flex-start; }
 .assistant-page .task-file-fetch-state > p { margin: 0; color: #8794a8; font-size: 12px; line-height: 1.5; }
 .assistant-page .task-file-fetch-state .task-file-fetch-error { padding: 5px 8px; font-size: 11px; line-height: 1.35; }
-.assistant-page .task-detail-more { padding-top: 10px; border-top: 1px solid #edf0f4; }
-.assistant-page .task-detail-more > summary { color: #536780; font-size: 13px; font-weight: 650; cursor: pointer; }
-.assistant-page .task-detail-more[open] { display: grid; gap: 10px; }
-.assistant-page .task-detail-more[open] > summary { margin-bottom: 2px; }
-.assistant-page .task-detail-more[open] .task-activity-k2 { margin-top: 0; }
+.assistant-page .task-detail-more { min-width: 0; padding-top: 10px; display: grid; gap: 10px; border-top: 1px solid #edf0f4; }
+.assistant-page .task-detail-more-heading { margin: 0 0 2px; color: #536780; font-size: 13px; font-weight: 650; }
 .assistant-page .task-panel-detail .task-activity-k2 { padding: 0; border: 0; background: transparent; }
 .assistant-page .task-panel-detail .task-activity-artifacts li { gap: 3px; }
 .assistant-page .task-panel-detail .task-activity-artifacts li strong { font-size: 13px; }
@@ -1370,9 +1381,13 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-dynamics-status { max-width: none !important; padding: 5px 9px; border-radius: 999px; text-align: center !important; font-size: 12px !important; }
 .assistant-page .task-dynamics-status.is-running { color: #0969e6; background: #e9f2ff; }
 .assistant-page .task-dynamics-status.is-stopped { color: #657892; background: #eef2f7; }
-.assistant-page .task-panel-detail { gap: 14px; }
-.assistant-page .task-panel-detail { overflow-y: auto; overscroll-behavior: contain; }
+.assistant-page .task-panel-detail { min-width: 0; min-height: 0; gap: 14px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .assistant-page .task-panel-list:not(.task-panel-detail) { overflow-y: auto; overscroll-behavior: contain; }
+.assistant-page .task-step-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.assistant-page .task-step-detail > pre { min-width: 0; max-width: 100%; box-sizing: border-box; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.assistant-page .task-step-detail .chat-message-row { min-width: 0; max-width: 100%; }
+.assistant-page .task-step-detail .chat-message-body { min-width: 0; max-width: 100%; }
+.assistant-page .task-step-detail .chat-message { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .assistant-page .task-panel-detail .task-activity-heading { align-items: center; }
 .assistant-page .task-detail-work { min-width: 0; display: grid; gap: 8px; }
 .assistant-page .task-agent-group { min-width: 0; padding: 6px 0 0; border-top: 0; }

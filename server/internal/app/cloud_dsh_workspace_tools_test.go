@@ -773,8 +773,13 @@ func TestCloudDSHWorkspaceSearchIsRegisteredForHostlessTasks(t *testing.T) {
 		if definition.Name == cloudDSHWorkspaceSearchToolName && !definition.Strict {
 			t.Errorf("Hostless Workspace search tool must use strict arguments: %#v", definition)
 		}
-		if definition.Name == cloudDSHWorkspaceWriteToolName && (!definition.Strict || !bytes.Contains(definition.Parameters, []byte(`"operations"`))) {
+		if definition.Name == cloudDSHWorkspaceWriteToolName && (!definition.Strict || !bytes.Contains(definition.Parameters, []byte(`"operations"`)) ||
+			!bytes.Contains(definition.Parameters, []byte(`"hunks"`))) {
 			t.Errorf("Hostless Workspace write tool must expose the strict atomic patch arguments: %#v", definition)
+		}
+		if definition.Name == cloudDSHWorkspaceReadRangeToolName && (!definition.Strict ||
+			!bytes.Contains(definition.Parameters, []byte(fmt.Sprintf(`"maximum":%d`, workspace.MaxSyncFileBytes)))) {
+			t.Errorf("Workspace range read tool must expose the full manifest file size bound: %#v", definition)
 		}
 	}
 	if !seen[cloudDSHWorkspaceListToolName] || !seen[cloudDSHWorkspaceReadToolName] ||
@@ -981,6 +986,120 @@ func TestCloudDSHWorkspacePatchRejectsStaleFileDigestBeforeApproval(t *testing.T
 		workspaceStore.commits != 0 || workspaceStore.workspace.Revision != 0 {
 		t.Fatalf("patch with stale file digest = %#v, err=%v; pending=%+v commits=%d revision=%d",
 			result, err, store.details.PendingRequest, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+}
+
+func TestCloudDSHWorkspaceRangePatchEditsLargeFileAcrossBlocks(t *testing.T) {
+	prefix := bytes.Repeat([]byte("a"), (2 << 20))
+	oldRange := []byte("before")
+	suffix := []byte("\nfooter\n")
+	original := append(append(append([]byte(nil), prefix...), oldRange...), suffix...)
+	split := len(prefix) + 3
+	chunks := make([]workspace.Chunk, 0, 2)
+	for _, data := range [][]byte{original[:split], original[split:]} {
+		digest := sha256Hex(data)
+		chunks = append(chunks, workspace.Chunk{SHA256: digest, SizeBytes: int64(len(data))})
+	}
+	file := workspace.File{Kind: workspace.FileKindRegular, Path: "src/large.go", SizeBytes: int64(len(original)),
+		SHA256: sha256Hex(original), Mode: 0o644, Chunks: chunks}
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	workspaceStore.snapshots[0] = []workspace.File{file}
+	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(workspaceStore.snapshots[0], nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.ContextDigest, err = hex.DecodeString(manifestSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.details.Task.ContextDigest = current.ContextDigest
+	blocks := broker.workspaceTools.workspaces.blocks.(*syncBlockMemory)
+	blocks.data[chunks[0].SHA256] = append([]byte(nil), original[:split]...)
+	blocks.data[chunks[1].SHA256] = append([]byte(nil), original[split:]...)
+
+	readResult, err := broker.workspaceTools.readRange(context.Background(), current, cloudDSHWorkspaceReadRangeArguments{
+		ExpectedRevision: 0, Path: file.Path, StartByte: int64(len(prefix)), MaxBytes: 32, ExpectedFileSHA256: file.SHA256,
+	})
+	var rangeOutput cloudDSHWorkspaceReadRangeOutput
+	if err != nil || readResult.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(readResult.Output), &rangeOutput) != nil ||
+		rangeOutput.SizeBytes <= 2<<20 || rangeOutput.FileSHA256 != file.SHA256 || !strings.Contains(rangeOutput.Content, "before") {
+		t.Fatalf("large-file range read = %#v, %#v, %v", readResult, rangeOutput, err)
+	}
+
+	content := "after"
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "patch-large-file-range", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations: []cloudDSHWorkspacePatchOperation{{Action: "patch", Path: file.Path, ExpectedSHA256: file.SHA256,
+			Hunks: []cloudDSHWorkspacePatchHunk{{StartByte: int64(len(prefix)), EndByteExclusive: int64(len(prefix) + len(oldRange)),
+				ExpectedRangeSHA256: sha256Hex(oldRange), Content: content}}}},
+	})
+	approvalResult, err := broker.Execute(context.Background(), current, call)
+	if err != nil || approvalResult.Status != AgentToolNeedsUser || store.details.PendingRequest == nil ||
+		!strings.Contains(store.details.PendingRequest.Content, "prior range SHA-256") || !strings.Contains(store.details.PendingRequest.Content, "Candidate SHA-256:") ||
+		workspaceStore.commits != 0 {
+		t.Fatalf("large-file patch approval = %#v, err=%v; pending=%+v commits=%d", approvalResult, err,
+			store.details.PendingRequest, workspaceStore.commits)
+	}
+
+	resumed := resumeCloudDSHT08WorkspaceApproval(store, task.PendingRequestApproved, task.PendingDecisionApprove)
+	result, err := broker.Reconcile(context.Background(), resumed, call, nil)
+	var receipt cloudDSHWorkspaceWriteReceiptOutput
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &receipt) != nil ||
+		receipt.PublishedRevision != 1 || workspaceStore.commits != 1 || len(workspaceStore.snapshots[1]) != 1 {
+		t.Fatalf("approved large-file patch = %#v, err=%v, receipt=%#v commits=%d files=%#v",
+			result, err, receipt, workspaceStore.commits, workspaceStore.snapshots[1])
+	}
+	updated := workspaceStore.snapshots[1][0]
+	var actual []byte
+	for _, chunk := range updated.Chunks {
+		data, ok := blocks.data[chunk.SHA256]
+		if !ok || int64(len(data)) != chunk.SizeBytes {
+			t.Fatalf("published block %s is missing or has the wrong size", chunk.SHA256)
+		}
+		actual = append(actual, data...)
+	}
+	expected := append(append(append([]byte(nil), prefix...), []byte(content)...), suffix...)
+	if !bytes.Equal(actual, expected) || updated.SizeBytes != int64(len(expected)) || updated.SHA256 != sha256Hex(expected) {
+		t.Fatalf("published large-file content mismatch: size=%d digest=%s chunks=%d", updated.SizeBytes, updated.SHA256, len(updated.Chunks))
+	}
+}
+
+func TestCloudDSHWorkspaceRangePatchRejectsStaleRangeAndSplitUTF8Rune(t *testing.T) {
+	content := []byte("café plus text")
+	file := syncServiceFile("src/unicode.txt", content)
+	for _, test := range []struct {
+		name string
+		hunk cloudDSHWorkspacePatchHunk
+	}{
+		{name: "stale range digest", hunk: cloudDSHWorkspacePatchHunk{StartByte: 0, EndByteExclusive: 4,
+			ExpectedRangeSHA256: strings.Repeat("0", 64), Content: "x"}},
+		{name: "split rune boundary", hunk: cloudDSHWorkspacePatchHunk{StartByte: 4, EndByteExclusive: 4,
+			ExpectedRangeSHA256: sha256Hex(nil), Content: "x"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+			workspaceStore.snapshots[0] = []workspace.File{file}
+			manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(workspaceStore.snapshots[0], nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current.ContextDigest, err = hex.DecodeString(manifestSHA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.details.Task.ContextDigest = current.ContextDigest
+			broker.workspaceTools.workspaces.blocks.(*syncBlockMemory).data[file.SHA256] = append([]byte(nil), content...)
+			call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "invalid-range-"+strings.ReplaceAll(test.name, " ", "-"), cloudDSHWorkspaceWriteArguments{
+				ExpectedRevision: 0, Operations: []cloudDSHWorkspacePatchOperation{{Action: "patch", Path: file.Path,
+					ExpectedSHA256: file.SHA256, Hunks: []cloudDSHWorkspacePatchHunk{test.hunk}}},
+			})
+			result, err := broker.Execute(context.Background(), current, call)
+			if err != nil || result.Status != AgentToolFailed || store.details.PendingRequest != nil || workspaceStore.commits != 0 ||
+				workspaceStore.workspace.Revision != 0 {
+				t.Fatalf("invalid patch hunk = %#v, err=%v; pending=%+v commits=%d revision=%d",
+					result, err, store.details.PendingRequest, workspaceStore.commits, workspaceStore.workspace.Revision)
+			}
+		})
 	}
 }
 

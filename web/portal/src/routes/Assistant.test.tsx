@@ -1106,6 +1106,47 @@ describe('Assistant durable tasks', () => {
     expect(panel.scrollTop).toBe(123);
   });
 
+  it('shows MAIN replies as a chat and opens the full reply with the original task prompt', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const objective = '请检查仓库结构，并说明当前能确认的结论。';
+    const firstReply = taskActivityRecord('main-reply-first', { agent_id: mainAgentID, display_name: 'MAIN',
+      type: 'assistant_message', title: 'Assistant message', preview: '我先检查仓库结构。', event_sequence: 1 });
+    const secondReply = taskActivityRecord('main-reply-second', { agent_id: mainAgentID, display_name: 'MAIN',
+      type: 'assistant_message', title: 'Assistant message', preview: '目前只能确认仓库首页可读。', event_sequence: 2 });
+    const currentTask: Task = { ...task, objective, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    const fullReply = `已核对到完整结果：\n${'仓库路径可见。'.repeat(40)}`;
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope) => ({
+      task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+      scope: 'agentID' in scope ? 'agent' : 'unassigned',
+      items: 'agentID' in scope && scope.agentID === mainAgentID ? [firstReply, secondReply] : [], watermarks: [],
+      watermark_cursor: 'main-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null,
+    }));
+    vi.spyOn(portalApi, 'taskActivityContentPage').mockResolvedValue({ id: secondReply.id, source: 'dsh_checkpoint',
+      completeness: 'complete', content: fullReply, next_cursor: null });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const conversationView = within(activity).getByRole('region', { name: '主 Agent 对话' });
+    expect(within(conversationView).getByRole('article', { name: '你的消息' })).toHaveTextContent(objective);
+    expect(within(conversationView).getAllByRole('button', { name: '查看主 Agent 消息：Assistant message' })).toHaveLength(2);
+    expect(within(conversationView).getByText('我先检查仓库结构。')).toBeInTheDocument();
+
+    await user.click(within(conversationView).getAllByRole('button', { name: '查看主 Agent 消息：Assistant message' })[1]!);
+    const detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
+    expect(within(detail).getByRole('article', { name: '你的消息' })).toHaveTextContent(objective);
+    const assistantReply = within(detail).getByRole('article', { name: 'Morde 的回复' });
+    expect(assistantReply.textContent?.replace(/\s+/gu, ' ').trim()).toBe(fullReply.replace(/\s+/gu, ' ').trim());
+    expect(detail.querySelector('.task-agent-conversation-detail')).not.toBeNull();
+    expect(detail.querySelector('pre')).toBeNull();
+    expect(portalApi.taskActivityContentPage).toHaveBeenCalledWith(task.id, secondReply.id, undefined, expect.anything());
+  });
+
   it('keeps MAIN plan versions as separate activity records with their task versions', async () => {
     const mainAgentID = 'dsh-main-session-private';
     const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp, steps: [], agents: [
@@ -2771,7 +2812,8 @@ describe('Assistant durable tasks', () => {
 
     const voiceButton = await screen.findByRole('button', { name: '开始语音输入' });
     expect(voiceButton).toHaveAttribute('aria-pressed', 'false');
-    expect(voiceButton).toHaveAttribute('title', '语音识别优先使用本机处理，可能回退到浏览器在线服务。');
+    expect(voiceButton).not.toHaveAttribute('title');
+    expect(screen.getByLabelText('语音输入状态').textContent?.trim()).toBe('');
     expect(voiceButton).toBeEnabled();
   });
 
@@ -4703,7 +4745,7 @@ describe('Assistant durable tasks', () => {
     expect(within(panel).queryByText('更多信息')).not.toBeInTheDocument();
   });
 
-  it('collapses consecutive successful tool activity and keeps exceptions visible without loading details', async () => {
+  it('shows consecutive successful tool activity without collapsing it and keeps exceptions visible without loading details', async () => {
     const mainAgentID = 'main-agent';
     const groupedSteps = Array.from({ length: 12 }, (_, index) => taskToolStep(
       `s${String(index + 1).padStart(7, '0')}`, index + 1, { agent_id: mainAgentID },
@@ -4726,10 +4768,11 @@ describe('Assistant durable tasks', () => {
 
     const activity = await findTaskActivity(task.id);
     const batchSummary = within(activity).getByText('12 项工具操作 · 已完成');
-    const batch = batchSummary.closest('details');
+    const batch = batchSummary.closest<HTMLElement>('.task-detail-more');
     expect(batch).not.toBeNull();
     expect(batch).not.toHaveAttribute('open');
-    expect(within(activity).getAllByRole('button', { name: /查看工作项：/u })).toHaveLength(3);
+    expect(within(activity).getAllByRole('button', { name: /查看工作项：/u })).toHaveLength(15);
+    expect(within(batch!).getAllByRole('button', { name: /查看工作项：/u })).toHaveLength(12);
     for (const step of exceptionalSteps) {
       const row = activity.querySelector(`[data-task-step-id="${step.id}"]`);
       expect(row).not.toBeNull();
@@ -4737,11 +4780,8 @@ describe('Assistant durable tasks', () => {
     }
     expect(readDetail).not.toHaveBeenCalled();
 
-    await user.click(batchSummary);
-    expect(within(batch!).getAllByRole('button', { name: /查看工作项：/u })).toHaveLength(12);
     expect([...batch!.querySelectorAll<HTMLElement>('[data-task-step-id]')].map((element) => element.dataset.taskStepId))
       .toEqual(groupedSteps.map((step) => step.id));
-    expect(readDetail).not.toHaveBeenCalled();
 
     await user.click(batch!.querySelector<HTMLButtonElement>('[data-task-step-id="s0000001"]')!);
     await waitFor(() => expect(readDetail).toHaveBeenCalledOnce());
@@ -4772,7 +4812,6 @@ describe('Assistant durable tasks', () => {
       ] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithAgentBoundaries);
-    const user = userEvent.setup();
     renderPage();
 
     const activity = await findTaskActivity(task.id);
@@ -4782,16 +4821,14 @@ describe('Assistant durable tasks', () => {
     const subagentGroup = within(activity).getByText('SUBAGENT 01').closest('section');
     expect(mainGroup).not.toBeNull();
     expect(subagentGroup).not.toBeNull();
-    const mainBatches = [...mainGroup!.querySelectorAll('details')];
+    const mainBatches = [...mainGroup!.querySelectorAll('.task-detail-more')];
     expect(mainBatches).toHaveLength(2);
-    await user.click(mainBatches[0]!.querySelector('summary')!);
     expect([...mainBatches[0]!.querySelectorAll<HTMLElement>('[data-task-step-id]')].map((element) => element.dataset.taskStepId))
       .toEqual(['s0000001', 's0000002']);
-    await user.click(mainBatches[1]!.querySelector('summary')!);
     expect([...mainBatches[1]!.querySelectorAll<HTMLElement>('[data-task-step-id]')].map((element) => element.dataset.taskStepId))
       .toEqual(['s0000007', 's0000008']);
-    const subagentBatch = subagentGroup!.querySelector('details');
-    await user.click(subagentBatch!.querySelector('summary')!);
+    const subagentBatch = subagentGroup!.querySelector('.task-detail-more');
+    expect(subagentBatch).not.toBeNull();
     expect([...subagentBatch!.querySelectorAll<HTMLElement>('[data-task-step-id]')].map((element) => element.dataset.taskStepId))
       .toEqual(['s0000009', 's000000a']);
     for (const id of ['s0000004', 's0000006', 's000000d', 's000000e']) {
@@ -4808,7 +4845,6 @@ describe('Assistant durable tasks', () => {
       steps: [...initial.steps, taskToolStep('s0000003', 3, { agent_id: mainAgentID })] };
     mockCommon({ conversations: [conversation], messages: [message] });
     const readTask = vi.spyOn(portalApi, 'task').mockResolvedValue(initial);
-    const user = userEvent.setup();
     renderPage();
 
     const activity = await findTaskActivity(task.id);
@@ -4833,8 +4869,7 @@ describe('Assistant durable tasks', () => {
     });
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
     expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=3`);
-    const batch = within(activity).getByText('3 项工具操作 · 已完成').closest('details');
-    await user.click(batch!.querySelector('summary')!);
+    const batch = within(activity).getByText('3 项工具操作 · 已完成').closest('.task-detail-more');
     expect([...batch!.querySelectorAll<HTMLElement>('[data-task-step-id]')].map((element) => element.dataset.taskStepId))
       .toEqual(['s0000001', 's0000002', 's0000003']);
   });

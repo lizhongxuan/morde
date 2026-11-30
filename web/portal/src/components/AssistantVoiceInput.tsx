@@ -692,11 +692,11 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
         aria-label="语音输入状态"
         aria-live="polite"
         aria-atomic="true"
-        title={status || undefined}
+        title={compact ? undefined : status || undefined}
         style={{ display: 'inline-block', flex: '0 1 172px', width: 172, height: '1.2em', minWidth: 0, maxWidth: 172, overflow: 'hidden',
           lineHeight: 1.2, whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}
       >
-        {status || '\u00a0'}
+        {compact ? '\u00a0' : status || '\u00a0'}
       </span>
       <span id={disclosureID} className="sr-only">{desktopVoice
         ? 'Morde PC 在受支持的 macOS 上使用本机语音模型识别；音频不会上传。首次可能从 Apple 下载系统语音模型。仅在点击按钮后开始。'

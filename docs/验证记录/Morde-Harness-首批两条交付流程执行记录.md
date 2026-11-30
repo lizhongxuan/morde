@@ -119,6 +119,15 @@
 - 定向验证：`cd server && go test ./internal/app -run '^(TestCloudDSHWorkspace|TestPendingTaskPlanRequirementRebase)' -count=1` 通过，包含 add/replace/delete 单 revision、逐项审批预览、旧摘要错配、无效/重叠路径、operation key 重放与提交失败后的同键重试；`cd server && go test ./internal/store/postgres -run '^(TestPostgresTaskCompletionRequiresAttestationAfterLegacyPlan|TestPostgresCloudDSHTaskPlanPersistsAndReplaysRequirementRebase|TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent|TestTaskWorkspacePublish)' -count=1` 通过，覆盖 PostgreSQL rebase 及既有持久发布收据/提交回归。`cd server && go test ./... -count=1` 全量通过；`git diff --check` 通过。
 - 尚未把新 patch App 路径直接跑进真实 PostgreSQL、未做分块 hunk 写入/大文件候选，也未从原生 PC 打开候选差异。没有调用真实模型、Portal 或部署服务。
 
+## S06e · 大文件范围补丁与候选发布回滚
+
+- `morde_workspace_read_range` 现在允许定位至 300 MiB 文件中的最多 16 KiB 范围。不可变 Workspace 的 `morde_workspace_write` 增加 `patch` 操作；最多 16 个不重叠 hunk，各自绑定旧范围 SHA-256，文件还绑定原始 SHA-256。服务端逐块校验原文件与 UTF-8 边界，重建完整候选 manifest；审批预览列出变更路径、文件摘要、范围偏移及替换内容摘要。多文件/多 hunk 获批后仍只发布一个修订，live-directory 批量 patch 明确拒绝。
+- `cd server && go test ./internal/app -run '^TestCloudDSHWorkspace' -count=1` 通过；`cd server && go test ./internal/app -count=1` 通过。覆盖大于 2 MiB 文件跨块范围读取与 patch、文件和范围摘要失配、UTF-8 rune 边界、候选审批/提交和原有 Workspace 写入行为。
+- 使用本地临时 PostgreSQL 16 执行 `cd server && go test ./internal/store/postgres -run '^TestTaskWorkspacePublish' -count=1` 通过；其中注入 `workspace_changes` 约束失败后确认事务完整回滚，同一操作键重试后成功发布分块候选。`git diff --check` 通过。
+- Goose 首轮测试发现既有迁移 `00296_task_followup_links.sql` 缺少 `-- +goose Up` 标记，迁移加载器无法解析。补入该解析标记，SQL 正文及 schema 语义未改。
+- 本轮随后运行 `CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> go test ./... -count=1`；应用包及已完成的其他包通过，但全量命令以 `internal/worker` 失败退出（包耗时 505.503 秒）。该次工具输出在 3,331 行日志截断，未保留具体失败用例；目前不能记为全量通过，需在最终集成后单独重跑并捕获失败详情。
+- PC 用 `make pc` 成功构建并启动实际 `morde-pc`，从原生窗口观察到对话入口和输入框；没有提交消息、运行 Task 或打开候选，因此这只证明客户端可启动，不计作 S06 功能验收。差异/产物从原会话打开、PC 实机功能验收、基线并发冲突和崩溃恢复仍待完成；没有调用真实模型、Portal、部署服务或外部数据库。
+
 ## S01g · 当前 Harness 绑定进入 DSH Task 会话
 
 服务端从当前运行的 Task、授权、目标和同修订计划构造 `harness_binding`，不把它当授权或验证证据。Worker 仅在使用服务端 Broker 解析器时，将该绑定放进 DSH Task start 帧，并校验 Task/所有者/发起者/修订/授权版本、精确能力名和帧大小。Node Account Runtime 对身份、权限范围、能力名、清单状态和大小再次校验；system prompt 明确要求把绑定数据视为不可信内容，不得从绑定本身宣称操作或验证已完成。

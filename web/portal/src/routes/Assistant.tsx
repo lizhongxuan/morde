@@ -1138,7 +1138,7 @@ function stepDetailObject(step: TaskStep, object: string | null): string | null 
 }
 
 type TaskAgent = NonNullable<Task['agents']>[number];
-type TaskAgentActivityGroup = { id: string; title: string; agentID: string | null; currentActivity: string | null; steps: TaskStep[] };
+type TaskAgentActivityGroup = { id: string; title: string; agentID: string | null; isMain: boolean; currentActivity: string | null; steps: TaskStep[] };
 type TaskAgentActivityItem = { kind: 'step'; step: TaskStep } | { kind: 'tool_group'; id: string; steps: TaskStep[] };
 
 const taskActivityHistoryPageLimit = 32;
@@ -1342,6 +1342,9 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   const groupTitle = stableRecordName ? safeTaskActivityText(stableRecordName, 80).value : group.title;
   const transientFailure = (history.isError && isTransientNetworkError(history.error)) ||
     (updates.isError && isTransientNetworkError(updates.error));
+  const conversationRecords = group.isMain ? visibleRecords.filter((item) => item.type === 'assistant_message') : [];
+  const workRecords = conversationRecords.length
+    ? visibleRecords.filter((item) => item.type !== 'assistant_message') : visibleRecords;
   useEffect(() => {
     if (!revoked) return;
     void queryClient.cancelQueries({ queryKey: historyKey });
@@ -1357,7 +1360,31 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
     {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
     {group.steps.length > 0 && taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderStep(item.step) :
       <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />)}
-    {visibleRecords.map((record) => {
+    {conversationRecords.length > 0 && <section className="task-agent-conversation" aria-label="主 Agent 对话">
+      <div className="chat-message-row chat-message-row-user">
+        <div className="chat-message-body">
+          <article className="chat-message chat-message-user" aria-label="你的消息">
+            <p>{safeTaskActivityText(task.objective, 32_768).value}</p>
+          </article>
+        </div>
+      </div>
+      {conversationRecords.map((record) => {
+        const preview = record.preview ? taskActivitySnippet(record.preview, 600) : null;
+        return <div className="chat-message-row chat-message-row-assistant" key={record.id}>
+          <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+          <div className="chat-message-body">
+            <strong className="chat-message-author">Morde</strong>
+            <button type="button" className="chat-message chat-message-assistant task-agent-conversation-preview"
+              aria-label={`查看主 Agent 消息：${safeTaskActivityText(record.title || 'Agent 回复', 120).value}`}
+              onClick={() => onOpenRecord(task.id, record)}>
+              <span>{preview || '打开查看完整回复'}</span>
+              <small>查看完整消息</small>
+            </button>
+          </div>
+        </div>;
+      })}
+    </section>}
+    {workRecords.map((record) => {
       const title = safeTaskActivityText(record.title || taskActivityTypeLabel(record.type), 120).value;
       const preview = record.preview ? taskActivitySnippet(record.preview, 120) : null;
       const state = taskActivityStatusPresentation(record);
@@ -1393,12 +1420,14 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   </section>;
 }
 
-function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID, conversationID }: {
+function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID, conversationID, taskObjective, isMainAssistantMessage }: {
   taskID: string;
   record: TaskActivityRecord;
   actorID: string;
   serviceInstanceID: string;
   conversationID: string;
+  taskObjective: string;
+  isMainAssistantMessage: boolean;
 }) {
   const queryClient = useQueryClient();
   const queryKey = useMemo(() => ['task-activity-content', actorID, serviceInstanceID, conversationID, taskID, record.id] as const,
@@ -1428,24 +1457,53 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
   const completeness = pages[0]?.completeness ?? record.content_state;
   const source = pages[0]?.source;
   const detailUnavailable = inaccessible;
-  return <section className="task-step-detail" aria-label="Agent 记录详情">
-    <p><strong>类型</strong> {taskActivityTypeLabel(record.type)}</p>
-    <p><strong>状态</strong> {taskActivityStatusPresentation(record).label}</p>
-    <p><strong>内容状态</strong> {taskActivityCompletenessText(completeness)}</p>
-    {source && <p><strong>来源</strong> {taskActivitySourceText(source)}</p>}
-    {record.display_name && <p><strong>Agent</strong> {safeTaskActivityText(record.display_name, 80).value}</p>}
-    {record.task_version === null ? <p><strong>任务版本</strong> 未确认</p>
-      : <p><strong>任务版本</strong> {record.task_version}</p>}
-    {detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
-      : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
-        : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
-          <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
-          : <>
-            {hasContent ? <pre>{safeTaskActivityText(content, 1_048_576).value}</pre>
-              : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
-            {detail.isError && <p className="task-step-detail-message" role="status">后续内容暂不可用，已保留当前已读取部分。
-              <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
-          </>}
+  const recordContent = safeTaskActivityText(content, 1_048_576);
+  const recordMessage = detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
+    : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
+      : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
+        <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
+        : <>
+          {hasContent ? isMainAssistantMessage ? <ChatMarkdown content={recordContent.value} /> : <pre>{recordContent.value}</pre>
+            : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
+          {recordContent.truncated && <p className="task-step-detail-message" role="status">此消息过长，超过当前显示上限的部分已省略。</p>}
+          {detail.isError && <p className="task-step-detail-message" role="status">后续内容暂不可用，已保留当前已读取部分。
+            <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
+        </>;
+  return <section className={`task-step-detail${isMainAssistantMessage ? ' task-agent-message-detail' : ''}`} aria-label="Agent 记录详情">
+    {isMainAssistantMessage ? <>
+      <div className="task-agent-conversation task-agent-conversation-detail" aria-label="主 Agent 对话">
+        <div className="chat-message-row chat-message-row-user">
+          <div className="chat-message-body">
+            <article className="chat-message chat-message-user" aria-label="你的消息">
+              <p>{safeTaskActivityText(taskObjective, 32_768).value}</p>
+            </article>
+          </div>
+        </div>
+        <div className="chat-message-row chat-message-row-assistant">
+          <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+          <div className="chat-message-body">
+            <strong className="chat-message-author">Morde</strong>
+            <article className="chat-message chat-message-assistant" aria-label="Morde 的回复">{recordMessage}</article>
+          </div>
+        </div>
+      </div>
+      <dl className="task-agent-message-meta">
+        <div><dt>状态</dt><dd>{taskActivityStatusPresentation(record).label}</dd></div>
+        <div><dt>内容</dt><dd>{taskActivityCompletenessText(completeness)}</dd></div>
+        {source && <div><dt>来源</dt><dd>{taskActivitySourceText(source)}</dd></div>}
+        {record.task_version === null ? <div><dt>任务版本</dt><dd>未确认</dd></div>
+          : <div><dt>任务版本</dt><dd>{record.task_version}</dd></div>}
+      </dl>
+    </> : <>
+      <p><strong>类型</strong> {taskActivityTypeLabel(record.type)}</p>
+      <p><strong>状态</strong> {taskActivityStatusPresentation(record).label}</p>
+      <p><strong>内容状态</strong> {taskActivityCompletenessText(completeness)}</p>
+      {source && <p><strong>来源</strong> {taskActivitySourceText(source)}</p>}
+      {record.display_name && <p><strong>Agent</strong> {safeTaskActivityText(record.display_name, 80).value}</p>}
+      {record.task_version === null ? <p><strong>任务版本</strong> 未确认</p>
+        : <p><strong>任务版本</strong> {record.task_version}</p>}
+      {recordMessage}
+    </>}
     {!detailUnavailable && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
       disabled={detail.isFetchingNextPage} onClick={() => void detail.fetchNextPage()}>
       {detail.isFetchingNextPage ? '正在读取…' : '读取更多内容'}
@@ -2018,10 +2076,10 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
     step.title !== '开始处理')
     .sort((left, right) => left.sequence - right.sequence);
   const unassigned = (items: TaskStep[] = []): TaskAgentActivityGroup[] => [
-    { id: 'unassigned', title: '归属未确认', agentID: null, currentActivity: null, steps: items },
+    { id: 'unassigned', title: '归属未确认', agentID: null, isMain: false, currentActivity: null, steps: items },
   ];
   const main = (items: TaskStep[]): TaskAgentActivityGroup[] => items.length
-    ? [{ id: 'main', title: 'MAIN', agentID: null, currentActivity: null, steps: items }] : [];
+    ? [{ id: 'main', title: 'MAIN', agentID: null, isMain: true, currentActivity: null, steps: items }] : [];
   const fallback = (items: TaskStep[]): TaskAgentActivityGroup[] => [
     ...main(items.filter((step) => !step.agent_id)),
     ...unassigned(items.filter((step) => Boolean(step.agent_id))),
@@ -2053,7 +2111,7 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
     const displayName = (agent as TaskAgent & { display_name?: unknown }).display_name;
     const stableTitle = typeof displayName === 'string' && displayName.trim() && displayName.length <= 120 && displayName !== agent.id
       ? safeTaskActivityText(displayName, 80).value : fallbackTitle;
-    groups.push({ id: agent.id, title: stableTitle, agentID: agent.id, currentActivity, steps: ownSteps });
+    groups.push({ id: agent.id, title: stableTitle, agentID: agent.id, isMain: agent.role === 'main', currentActivity, steps: ownSteps });
     children.filter((item) => item.parent_id === agent.id).forEach((child, index) => append(child, [...path, index + 1]));
   };
   append(roots[0]!, []);
@@ -2092,12 +2150,10 @@ function taskAgentActivityItems(steps: TaskStep[]): TaskAgentActivityItem[] {
 }
 
 function TaskAgentToolBatch({ steps, renderStep }: { steps: TaskStep[]; renderStep: (step: TaskStep) => ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return <details className="task-detail-more" aria-label={`${steps.length} 项工具操作`}
-    onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{steps.length} 项工具操作 · 已完成</summary>
-    {open && steps.map(renderStep)}
-  </details>;
+  return <div className="task-detail-more" role="group" aria-label={`${steps.length} 项工具操作`}>
+    <p className="task-detail-more-heading">{steps.length} 项工具操作 · 已完成</p>
+    {steps.map(renderStep)}
+  </div>;
 }
 
 type TaskFeedState = 'connected' | 'disconnected' | 'resyncing';
@@ -4934,10 +4990,16 @@ export function Assistant() {
       </div>;
     }
 
-    if (selectedTaskActivityRecord?.taskID === task.id) return <TaskActivityRecordDetails
-      key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id, task.id, selectedTaskActivityRecord.record.id])}
-      taskID={task.id} record={selectedTaskActivityRecord.record} actorID={user?.id ?? ''}
-      serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id} />;
+    if (selectedTaskActivityRecord?.taskID === task.id) {
+      const mainAgentID = task.agents?.find((agent) => agent.parent_id === null && agent.role === 'main')?.id;
+      const isMainAssistantMessage = selectedTaskActivityRecord.record.type === 'assistant_message' &&
+        selectedTaskActivityRecord.record.agent_id !== null && selectedTaskActivityRecord.record.agent_id === mainAgentID;
+      return <TaskActivityRecordDetails
+        key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id, task.id, selectedTaskActivityRecord.record.id])}
+        taskID={task.id} record={selectedTaskActivityRecord.record} actorID={user?.id ?? ''}
+        serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+        taskObjective={task.objective} isMainAssistantMessage={isMainAssistantMessage} />;
+    }
 
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {

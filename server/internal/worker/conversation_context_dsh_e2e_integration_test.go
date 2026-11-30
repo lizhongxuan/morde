@@ -205,6 +205,14 @@ func (c *conversationContextCompletionGate) Complete(ctx context.Context, value 
 
 type conversationContextSteerRouteClassifier struct{}
 
+func (conversationContextSteerRouteClassifier) ResolveConversationRouteContextWindow(context.Context,
+	app.ConversationRouteClaim, string) (int, bool, error) {
+	// This synthetic classifier accepts the pinned route request regardless of
+	// size; use an explicit test window so the race test is independent of the
+	// production fallback used when a provider cannot report its capacity.
+	return 16_384, true, nil
+}
+
 func (conversationContextSteerRouteClassifier) ResolveConversationRouteModel(_ context.Context,
 	claim app.ConversationRouteClaim) (string, error) {
 	if claim.Input.ResultReviewID != "" {
@@ -511,10 +519,12 @@ LEFT JOIN tasks task ON task.id=message.task_id WHERE message.id=$1`,
 	if found, err := routeWorker.RunOnce(ctx); err != nil || !found {
 		t.Fatalf("route completion-race steer: found=%t err=%v", found, err)
 	}
-	var deliveryStatus, deliveryMode string
-	if err := pool.QueryRow(ctx, `SELECT delivery_status,delivery_mode FROM conversation_messages WHERE id=$1`, steer.ID).
-		Scan(&deliveryStatus, &deliveryMode); err != nil || deliveryStatus != "pending" || deliveryMode != string(app.AgentMessageDeliverySteer) {
-		t.Fatalf("steer was not pending at completion gate: status=%q mode=%q err=%v", deliveryStatus, deliveryMode, err)
+	var deliveryStatus, deliveryMode, routedTaskID, steerRouteState, steerRouteFailure string
+	if err := pool.QueryRow(ctx, `SELECT message.delivery_status,message.delivery_mode,COALESCE(message.task_id,''),route.state,route.failure_reason
+FROM conversation_messages message JOIN conversation_message_routes route ON route.message_id=message.id WHERE message.id=$1`, steer.ID).
+		Scan(&deliveryStatus, &deliveryMode, &routedTaskID, &steerRouteState, &steerRouteFailure); err != nil || deliveryStatus != "pending" || deliveryMode != string(app.AgentMessageDeliverySteer) {
+		t.Fatalf("steer was not pending at completion gate: status=%q mode=%q task=%q route=%q failure=%q err=%v",
+			deliveryStatus, deliveryMode, routedTaskID, steerRouteState, steerRouteFailure, err)
 	}
 	close(completionGate.release)
 

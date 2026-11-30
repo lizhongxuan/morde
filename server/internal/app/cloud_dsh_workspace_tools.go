@@ -28,8 +28,12 @@ const (
 	cloudDSHWorkspaceWriteToolName         = CloudDSHWorkspaceWriteToolName
 	cloudDSHWorkspaceReadMaxBytes          = 48 << 10
 	cloudDSHWorkspaceReadRangeMaxBytes     = 16 << 10
-	cloudDSHWorkspaceReadRangeMaxFileBytes = 2 << 20
+	cloudDSHWorkspaceReadRangeMaxFileBytes = workspace.MaxSyncFileBytes
 	cloudDSHWorkspaceWriteMaxBytes         = 24 << 10
+	cloudDSHWorkspacePatchMaxHunks         = 16
+	cloudDSHWorkspacePatchMaxHunkBytes     = 16 << 10
+	cloudDSHWorkspacePatchMaxReplacement   = 8 << 10
+	cloudDSHWorkspacePatchMaxTotalReplace  = 16 << 10
 	cloudDSHWorkspaceListMaxItems          = 100
 	cloudDSHWorkspaceSearchMaxFiles        = 100
 	cloudDSHWorkspaceSearchMaxBytes        = 2 << 20
@@ -108,10 +112,18 @@ type cloudDSHWorkspaceWriteArguments struct {
 }
 
 type cloudDSHWorkspacePatchOperation struct {
-	Action         string  `json:"action"`
-	Path           string  `json:"path"`
-	ExpectedSHA256 string  `json:"expected_sha256,omitempty"`
-	Content        *string `json:"content,omitempty"`
+	Action         string                       `json:"action"`
+	Path           string                       `json:"path"`
+	ExpectedSHA256 string                       `json:"expected_sha256,omitempty"`
+	Content        *string                      `json:"content,omitempty"`
+	Hunks          []cloudDSHWorkspacePatchHunk `json:"hunks,omitempty"`
+}
+
+type cloudDSHWorkspacePatchHunk struct {
+	StartByte           int64  `json:"start_byte"`
+	EndByteExclusive    int64  `json:"end_byte_exclusive"`
+	ExpectedRangeSHA256 string `json:"expected_range_sha256"`
+	Content             string `json:"content"`
 }
 
 func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArguments, []cloudDSHWorkspacePatchOperation, bool, error) {
@@ -153,6 +165,26 @@ func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArgum
 				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || hasContent || operation.Content != nil {
 					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace delete operation must not include content")
 				}
+			case "patch":
+				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || hasContent || operation.Content != nil ||
+					len(operation.Hunks) == 0 || len(operation.Hunks) > cloudDSHWorkspacePatchMaxHunks {
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch hunks are invalid")
+				}
+				var totalReplacementBytes int
+				for hunkIndex, hunk := range operation.Hunks {
+					if hunk.StartByte < 0 || hunk.EndByteExclusive < hunk.StartByte ||
+						hunk.EndByteExclusive-hunk.StartByte > cloudDSHWorkspacePatchMaxHunkBytes ||
+						!validSyncDigest(hunk.ExpectedRangeSHA256) || !utf8.ValidString(hunk.Content) ||
+						len(hunk.Content) > cloudDSHWorkspacePatchMaxReplacement || hunk.StartByte == hunk.EndByteExclusive && hunk.Content == "" ||
+						hunkIndex > 0 && (hunk.StartByte < operation.Hunks[hunkIndex-1].EndByteExclusive ||
+							hunk.StartByte == operation.Hunks[hunkIndex-1].StartByte) {
+						return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch hunk is invalid")
+					}
+					totalReplacementBytes += len(hunk.Content)
+				}
+				if totalReplacementBytes > cloudDSHWorkspacePatchMaxTotalReplace {
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch replacement is too large")
+				}
 			default:
 				return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch action is invalid")
 			}
@@ -178,7 +210,7 @@ func validateCloudDSHWorkspacePatchOperations(operations []cloudDSHWorkspacePatc
 	paths := make([]string, 0, len(operations))
 	for _, operation := range operations {
 		switch operation.Action {
-		case "add", "replace", "delete", "upsert":
+		case "add", "replace", "delete", "patch", "upsert":
 		default:
 			return domain.InvalidArgument("operations.action", "Workspace patch action is invalid")
 		}
@@ -192,7 +224,7 @@ func validateCloudDSHWorkspacePatchOperations(operations []cloudDSHWorkspacePatc
 		} else if operation.Path == "" {
 			return domain.InvalidArgument("operations.path", "Workspace write path is invalid")
 		}
-		if (operation.Action == "replace" || operation.Action == "delete") && !validSyncDigest(operation.ExpectedSHA256) ||
+		if (operation.Action == "replace" || operation.Action == "delete" || operation.Action == "patch") && !validSyncDigest(operation.ExpectedSHA256) ||
 			(operation.Action == "add" || operation.Action == "upsert") && operation.ExpectedSHA256 != "" {
 			return domain.InvalidArgument("operations.expected_sha256", "Workspace patch prior file digest is invalid")
 		}
@@ -347,8 +379,8 @@ func cloudDSHWorkspaceToolDefinitions(revision int64, liveDirectory bool) []Agen
 		searchDescription = "Search for a literal, case-insensitive text string in regular UTF-8 files from this Hostless Task's live Workspace directory."
 		writeDescription = "A successful write records a durable receipt and historical snapshot without replacing the live directory."
 	} else {
-		writeDescription += " For one atomic multi-file change, provide operations with add, replace, or delete actions; replace and delete must include the old file's expected_sha256 from this revision. The entire patch uses one expected_revision and is published as one revision."
-		writeParameters = json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":24576},"operations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","delete"]},"path":{"type":"string","minLength":1,"maxLength":4096},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},"content":{"type":"string","maxLength":24576}},"required":["action","path"],"additionalProperties":false}}},"required":["expected_revision"],"additionalProperties":false}`)
+		writeDescription += " For one atomic multi-file change, provide operations with add, replace, delete, or patch actions; replace, delete, and patch must include the old file's expected_sha256 from this revision. A patch replaces exact UTF-8 byte ranges read from this same revision and each hunk must include its expected_range_sha256. The entire set uses one expected_revision and is published as one revision."
+		writeParameters = json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":24576},"operations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","delete","patch"]},"path":{"type":"string","minLength":1,"maxLength":4096},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},"content":{"type":"string","maxLength":24576},"hunks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"start_byte":{"type":"integer","minimum":0},"end_byte_exclusive":{"type":"integer","minimum":0},"expected_range_sha256":{"type":"string","minLength":64,"maxLength":64},"content":{"type":"string","maxLength":8192}},"required":["start_byte","end_byte_exclusive","expected_range_sha256","content"],"additionalProperties":false}}},"required":["action","path"],"additionalProperties":false}}},"required":["expected_revision"],"additionalProperties":false}`)
 	}
 	definitions := []AgentToolDefinition{
 		{
@@ -1034,6 +1066,26 @@ func (t *cloudDSHWorkspaceTools) buildWorkspacePatchCandidate(ctx context.Contex
 				workspace.CanonicalFileKind(oldFile.Kind) != workspace.FileKindRegular || oldFile.HardlinkTo != "" {
 				return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace replace target is not a regular file")
 			}
+		case "patch":
+			if !exact || oldFile.SHA256 != operation.ExpectedSHA256 ||
+				workspace.CanonicalFileKind(oldFile.Kind) != workspace.FileKindRegular || oldFile.HardlinkTo != "" ||
+				workspacePathHasSymlinkAncestor(files, operation.Path, true) {
+				return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch target is not a regular file at the expected digest")
+			}
+			newFile, patchBlocks, patchErr := t.patchWorkspaceFile(snapshot.workspaceID, oldFile, operation.Hunks)
+			if patchErr != nil {
+				return cloudDSHWorkspacePatchCandidate{}, patchErr
+			}
+			for i, file := range files {
+				if file.Path == newFile.Path {
+					files[i] = newFile
+					break
+				}
+			}
+			for digest, data := range patchBlocks {
+				contentBlocks[digest] = data
+			}
+			continue
 		case "delete":
 			if !exact || oldFile.SHA256 != operation.ExpectedSHA256 ||
 				workspace.CanonicalFileKind(oldFile.Kind) != workspace.FileKindRegular || oldFile.HardlinkTo != "" ||
@@ -1097,6 +1149,216 @@ func (t *cloudDSHWorkspaceTools) buildWorkspacePatchCandidate(ctx context.Contex
 	}
 	return cloudDSHWorkspacePatchCandidate{files: files, emptyDirectories: emptyDirectories,
 		directories: directories, contentBlocks: contentBlocks, manifestSHA256: manifestSHA, changes: changes}, nil
+}
+
+func (t *cloudDSHWorkspaceTools) patchWorkspaceFile(workspaceID string, file workspace.File,
+	hunks []cloudDSHWorkspacePatchHunk) (workspace.File, map[string][]byte, error) {
+	if file.SizeBytes < 0 || file.SizeBytes > workspace.MaxSyncFileBytes || len(hunks) == 0 || len(hunks) > cloudDSHWorkspacePatchMaxHunks {
+		return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch target exceeds the supported file limit")
+	}
+	for index, hunk := range hunks {
+		if hunk.StartByte < 0 || hunk.EndByteExclusive < hunk.StartByte || hunk.EndByteExclusive > file.SizeBytes ||
+			hunk.EndByteExclusive-hunk.StartByte > cloudDSHWorkspacePatchMaxHunkBytes ||
+			!validSyncDigest(hunk.ExpectedRangeSHA256) || !utf8.ValidString(hunk.Content) ||
+			len(hunk.Content) > cloudDSHWorkspacePatchMaxReplacement || hunk.StartByte == hunk.EndByteExclusive && hunk.Content == "" ||
+			index > 0 && (hunk.StartByte < hunks[index-1].EndByteExclusive || hunk.StartByte == hunks[index-1].StartByte) {
+			return workspace.File{}, nil, domain.InvalidArgument("operations.hunks", "Workspace patch hunk is invalid")
+		}
+		oldRange, err := readWorkspaceFileRange(t.workspaces.blocks, workspaceID, file, hunk.StartByte, hunk.EndByteExclusive)
+		if err != nil {
+			return workspace.File{}, nil, err
+		}
+		if sha256Hex(oldRange) != hunk.ExpectedRangeSHA256 || !utf8.Valid(oldRange) ||
+			!workspaceFilePatchBoundaryValid(t.workspaces.blocks, workspaceID, file, hunk.StartByte) ||
+			!workspaceFilePatchBoundaryValid(t.workspaces.blocks, workspaceID, file, hunk.EndByteExclusive) {
+			return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch range no longer matches its UTF-8 digest")
+		}
+	}
+	if len(file.Chunks) == 0 && file.SizeBytes != 0 || len(file.Chunks) > 0 && file.SizeBytes == 0 {
+		return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk sizes do not match its manifest")
+	}
+
+	originalHash := sha256.New()
+	patchedHash := sha256.New()
+	patchedChunks := make([]workspace.Chunk, 0, len(file.Chunks)+len(hunks)*2)
+	contentBlocks := make(map[string][]byte)
+	existingBlockDigests := make(map[string]struct{}, len(file.Chunks))
+	for _, chunk := range file.Chunks {
+		existingBlockDigests[chunk.SHA256] = struct{}{}
+	}
+	var patchedSize int64
+	emit := func(content []byte) error {
+		if len(content) == 0 {
+			return nil
+		}
+		if int64(len(content)) > workspace.MaxSyncBlockBytes {
+			return domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch produced an oversized block")
+		}
+		digest := sha256Hex(content)
+		patchedChunks = append(patchedChunks, workspace.Chunk{SHA256: digest, SizeBytes: int64(len(content))})
+		_, _ = patchedHash.Write(content)
+		patchedSize += int64(len(content))
+		if _, exists := existingBlockDigests[digest]; !exists {
+			contentBlocks[digest] = append([]byte(nil), content...)
+		}
+		return nil
+	}
+
+	var fileOffset int64
+	hunkIndex := 0
+	for _, chunk := range file.Chunks {
+		data, err := readVerifiedBlock(t.workspaces.blocks, workspaceID, chunk)
+		if err != nil {
+			return workspace.File{}, nil, err
+		}
+		if int64(len(data)) != chunk.SizeBytes {
+			return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file block size does not match its manifest")
+		}
+		_, _ = originalHash.Write(data)
+		chunkEnd := fileOffset + int64(len(data))
+		if chunkEnd < fileOffset {
+			return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk offsets are invalid")
+		}
+		cursor := 0
+		for hunkIndex < len(hunks) {
+			hunk := hunks[hunkIndex]
+			if hunk.StartByte == hunk.EndByteExclusive {
+				if hunk.StartByte < fileOffset {
+					return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch hunk order is invalid")
+				}
+				if hunk.StartByte > chunkEnd || hunk.StartByte == chunkEnd && chunkEnd < file.SizeBytes {
+					break
+				}
+				localStart := int(hunk.StartByte - fileOffset)
+				if localStart < cursor || localStart > len(data) {
+					return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch hunk offset is invalid")
+				}
+				if err := emit(data[cursor:localStart]); err != nil {
+					return workspace.File{}, nil, err
+				}
+				if err := emit([]byte(hunk.Content)); err != nil {
+					return workspace.File{}, nil, err
+				}
+				cursor = localStart
+				hunkIndex++
+				continue
+			}
+			if hunk.StartByte >= chunkEnd {
+				break
+			}
+			if hunk.EndByteExclusive <= fileOffset {
+				return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch hunk order is invalid")
+			}
+			localStart := int(max(hunk.StartByte, fileOffset) - fileOffset)
+			localEnd := int(min(hunk.EndByteExclusive, chunkEnd) - fileOffset)
+			if localStart < cursor || localEnd < localStart || localEnd > len(data) {
+				return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch hunk offsets overlap")
+			}
+			if err := emit(data[cursor:localStart]); err != nil {
+				return workspace.File{}, nil, err
+			}
+			cursor = localEnd
+			if hunk.EndByteExclusive <= chunkEnd {
+				if err := emit([]byte(hunk.Content)); err != nil {
+					return workspace.File{}, nil, err
+				}
+				hunkIndex++
+				continue
+			}
+			break
+		}
+		if err := emit(data[cursor:]); err != nil {
+			return workspace.File{}, nil, err
+		}
+		fileOffset = chunkEnd
+	}
+	if fileOffset != file.SizeBytes || hex.EncodeToString(originalHash.Sum(nil)) != file.SHA256 {
+		return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file failed integrity validation")
+	}
+	for hunkIndex < len(hunks) {
+		hunk := hunks[hunkIndex]
+		if hunk.StartByte != file.SizeBytes || hunk.EndByteExclusive != file.SizeBytes {
+			return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch hunk is outside the file")
+		}
+		if err := emit([]byte(hunk.Content)); err != nil {
+			return workspace.File{}, nil, err
+		}
+		hunkIndex++
+	}
+	if patchedSize > workspace.MaxSyncFileBytes {
+		return workspace.File{}, nil, domain.NewError(domain.CodeResultTooLarge, "Workspace patch result exceeds the file limit")
+	}
+	patchedDigest := hex.EncodeToString(patchedHash.Sum(nil))
+	if patchedDigest == file.SHA256 && patchedSize == file.SizeBytes {
+		return workspace.File{}, nil, domain.NewError(domain.CodeInvalidArgument, "Workspace patch does not change the file")
+	}
+	updated := file
+	updated.SizeBytes = patchedSize
+	updated.SHA256 = patchedDigest
+	updated.Chunks = patchedChunks
+	if err := workspace.ValidateFile(updated); err != nil {
+		return workspace.File{}, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch output manifest is invalid")
+	}
+	return updated, contentBlocks, nil
+}
+
+func readWorkspaceFileRange(blocks WorkspaceBlockReader, workspaceID string, file workspace.File, start, end int64) ([]byte, error) {
+	if start < 0 || end < start || end > file.SizeBytes || end-start > cloudDSHWorkspaceReadRangeMaxBytes {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "Workspace file range is invalid")
+	}
+	result := make([]byte, 0, end-start)
+	var offset int64
+	for _, chunk := range file.Chunks {
+		chunkEnd := offset + chunk.SizeBytes
+		if chunkEnd < offset {
+			return nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk offsets are invalid")
+		}
+		copyStart, copyEnd := max(offset, start), min(chunkEnd, end)
+		if copyStart < copyEnd {
+			data, err := readVerifiedBlock(blocks, workspaceID, chunk)
+			if err != nil {
+				return nil, err
+			}
+			if int64(len(data)) != chunk.SizeBytes {
+				return nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file block size does not match its manifest")
+			}
+			result = append(result, data[copyStart-offset:copyEnd-offset]...)
+		}
+		offset = chunkEnd
+	}
+	if offset != file.SizeBytes || int64(len(result)) != end-start {
+		return nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace file chunk sizes do not match its manifest")
+	}
+	return result, nil
+}
+
+func workspaceFilePatchBoundaryValid(blocks WorkspaceBlockReader, workspaceID string, file workspace.File, offset int64) bool {
+	if offset < 0 || offset > file.SizeBytes {
+		return false
+	}
+	if offset > 0 {
+		start := max(int64(0), offset-utf8.UTFMax)
+		left, err := readWorkspaceFileRange(blocks, workspaceID, file, start, offset)
+		if err != nil {
+			return false
+		}
+		r, size := utf8.DecodeLastRune(left)
+		if size == 0 || r == utf8.RuneError && size == 1 {
+			return false
+		}
+	}
+	if offset < file.SizeBytes {
+		end := min(file.SizeBytes, offset+utf8.UTFMax)
+		right, err := readWorkspaceFileRange(blocks, workspaceID, file, offset, end)
+		if err != nil {
+			return false
+		}
+		r, size := utf8.DecodeRune(right)
+		if size == 0 || r == utf8.RuneError && size == 1 {
+			return false
+		}
+	}
+	return true
 }
 
 func filterWorkspacePatchPopulatedDirectories(directories []string, filePath string) []string {
@@ -1720,6 +1982,10 @@ func cloudDSHWorkspacePatchApproval(arguments cloudDSHWorkspaceWriteArguments, o
 		fmt.Fprintf(&preview, "%s %s\n", operation.Action, operation.Path)
 		if operation.ExpectedSHA256 != "" {
 			fmt.Fprintf(&preview, "  prior SHA-256: %s\n", operation.ExpectedSHA256)
+		}
+		for _, hunk := range operation.Hunks {
+			fmt.Fprintf(&preview, "  bytes [%d,%d) · prior range SHA-256: %s · replacement: %d bytes, SHA-256: %s\n",
+				hunk.StartByte, hunk.EndByteExclusive, hunk.ExpectedRangeSHA256, len(hunk.Content), sha256Hex([]byte(hunk.Content)))
 		}
 	}
 	for _, change := range candidate.changes {
