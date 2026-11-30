@@ -720,9 +720,10 @@ function validMordeMCPCallParameters(schema) {
 
 function validToolDefinition(tool) {
   if (!tool || typeof tool !== 'object' || Array.isArray(tool) ||
-      Object.keys(tool).sort().join(',') !== 'description,name,parameters' ||
+      !['description,name,parameters', 'description,name,parameters,wait_capable'].includes(Object.keys(tool).sort().join(',')) ||
       typeof tool.name !== 'string' || !TOOL_NAME.test(tool.name) ||
       typeof tool.description !== 'string' || !tool.description.trim() || Buffer.byteLength(tool.description) > 2048) return false
+  if (Object.hasOwn(tool, 'wait_capable') && typeof tool.wait_capable !== 'boolean') return false
   const parametersValid = tool.name === 'mcp_call' ? validMordeMCPCallParameters(tool.parameters) : validParameterSchema(tool.parameters)
   return parametersValid && Buffer.byteLength(JSON.stringify(tool.parameters)) <= 64 * 1024
 }
@@ -2564,6 +2565,12 @@ export async function runAgent(ipc, frame) {
         } else if (exec.name === WEB_RESEARCH_SEARCH_TOOL) {
           const reason = repeatedPublicSearchGuardReason(events, exec.callId, exec.name, exec.arguments)
           if (reason) return { kind: 'deny', reason, info: WEB_RESEARCH_GUARD_ERROR }
+        }
+        if (sessionDurable === durable && !coordinator && !taskValidationReview &&
+            sessionDurable.start.tools?.some(tool => tool.name === exec.name && tool.wait_capable === true)) {
+          // External waits release the Task lease, so their exact open DSH call
+          // must be durable before the broker can register and commit the wait.
+          await sessionDurable.flush(agent.session)
         }
         return { kind: 'allow' }
       })

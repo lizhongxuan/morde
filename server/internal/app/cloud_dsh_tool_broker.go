@@ -428,6 +428,11 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 			definitions = append(definitions, cloudDSHTaskPlanDefinition())
 		}
 		if details.Plan != nil {
+			if !goalFollowupReadOnly && cloudDSHTaskWaitPlanConfirmed(details) && len(details.Plan.RequirementManifest.Obligations) > 0 {
+				if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
+					definitions = append(definitions, cloudDSHTaskWaitDefinition())
+				}
+			}
 			definitions, err = addPlanStepArgumentToHostTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -1586,6 +1591,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == agentAskUserQuestionToolName {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "upstream clarification tools are not available through Morde tasks")
+	}
+	if call.Name == CloudDSHTaskWaitToolName {
+		return b.executeTaskWait(ctx, claimed, call)
 	}
 	originalCall := call
 	var planStepMetadata cloudDSHPlanStepArguments

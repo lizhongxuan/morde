@@ -60,7 +60,8 @@ func (fixture taskExternalWaitFixture) registration(t *testing.T, operationKey s
 	}
 	return task.TaskWaitRegistration{
 		TaskID: fixture.taskValue.ID, OwnerID: fixture.taskValue.OwnerID, TaskRevision: *fixture.taskValue.CurrentRevision,
-		OperationKey: operationKey, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+		CallID: "wait_call_01", OperationKey: operationKey,
+		LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
 		AuthorizationVersion: fixture.fence.AuthorizationVersion, AgentInstanceID: fixture.fence.AgentInstanceID,
 		AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
 		CheckpointThroughSequence: fixture.checkpointN, CheckpointDigest: append([]byte(nil), fixture.checkpoint...),
@@ -103,6 +104,46 @@ func TestPostgresTaskWaitRegistrationIsIdempotentAndCheckpointBound(t *testing.T
 	replayed, err := f.store.RegisterTaskWait(f.ctx, registration)
 	if err != nil || replayed.WaitSequence != first.WaitSequence || replayed.State != first.State {
 		t.Fatalf("idempotent wait registration: replay=%+v err=%v", replayed, err)
+	}
+	replayOperationKey, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newAgentID := "agent_restarted"
+	newGeneration := registration.AgentGeneration + 1
+	newLeaseOwner := "worker-restarted"
+	newLeaseVersion := registration.LeaseVersion + 1
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_agent_instances SET agent_instance_id=$3,agent_generation=$4,
+lease_owner=$5,lease_version=$6,lease_expires_at=clock_timestamp()+interval '1 minute',updated_at=clock_timestamp()
+WHERE task_id=$1 AND owner_id=$2 AND agent_generation=$7 AND state='active'`, registration.TaskID, registration.OwnerID,
+		newAgentID, newGeneration, newLeaseOwner, newLeaseVersion, registration.AgentGeneration); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE tasks SET agent_instance_id=$2,agent_generation=$3,
+lease_owner=$4,lease_version=$5,lease_expires_at=clock_timestamp()+interval '1 minute'
+WHERE id=$1`, registration.TaskID, newAgentID, newGeneration, newLeaseOwner, newLeaseVersion); err != nil {
+		t.Fatal(err)
+	}
+	registration.LeaseOwner = newLeaseOwner
+	registration.LeaseVersion = newLeaseVersion
+	registration.AgentInstanceID = newAgentID
+	registration.AgentGeneration = newGeneration
+	replayedWithFreshOperationKey := registration
+	replayedWithFreshOperationKey.OperationKey = replayOperationKey
+	replayedByCallID, err := f.store.RegisterTaskWait(f.ctx, replayedWithFreshOperationKey)
+	if err != nil || replayedByCallID.WaitSequence != first.WaitSequence || replayedByCallID.OperationKey != first.OperationKey ||
+		replayedByCallID.CallID != registration.CallID || !domain.ValidOperationID(replayedByCallID.OperationKey) ||
+		replayedByCallID.LeaseVersion != newLeaseVersion || replayedByCallID.AgentInstanceID != newAgentID ||
+		replayedByCallID.AgentGeneration != newGeneration {
+		t.Fatalf("stable call ID did not recover original wait and random DB operation key: wait=%+v err=%v", replayedByCallID, err)
+	}
+	loaded, eventTypes, found, err := f.store.GetTaskWaitByCall(f.ctx, registration.TaskID, registration.OwnerID,
+		registration.TaskRevision, registration.CallID)
+	if err != nil || !found || loaded.CallID != registration.CallID || loaded.OperationKey != first.OperationKey || len(eventTypes) != 0 {
+		t.Fatalf("load prepared wait by stable call ID: wait=%+v eventTypes=%v found=%t err=%v", loaded, eventTypes, found, err)
+	}
+	if _, _, found, err := f.store.GetTaskWaitByCall(f.ctx, registration.TaskID, "u7654321", registration.TaskRevision, registration.CallID); err != nil || found {
+		t.Fatalf("wait call lookup crossed owner scope: found=%t err=%v", found, err)
 	}
 	changed := registration
 	changed.BlockedRequirementIDs = []string{"req_other"}
@@ -188,11 +229,13 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 		t.Fatalf("concurrent due wait claim: %v", err)
 	}
 	claimedCount := 0
+	var claimedTask task.Task
 	for claimed := range claims {
 		claimedCount++
 		if claimed.ID != wait.TaskID || claimed.Status != task.StatusRunning {
 			t.Fatalf("claimed wait Task = %+v", claimed)
 		}
+		claimedTask = claimed
 	}
 	if claimedCount != 1 {
 		t.Fatalf("concurrent worker claims = %d, want exactly one", claimedCount)
@@ -201,6 +244,41 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	if err := f.store.pool.QueryRow(f.ctx, `SELECT state FROM task_external_waits
 WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence).Scan(&state); err != nil || state != string(task.WaitStateConsumed) {
 		t.Fatalf("wait state after claim = %q err=%v", state, err)
+	}
+	loaded, eventTypes, found, err := f.store.GetTaskWaitByCall(f.ctx, wait.TaskID, wait.OwnerID, wait.TaskRevision, wait.CallID)
+	if err != nil || !found || len(eventTypes) != 1 || eventTypes[0] != "source_ready" || loaded.State != task.WaitStateConsumed {
+		t.Fatalf("load consumed wait and persisted event types: wait=%+v eventTypes=%v found=%t err=%v", loaded, eventTypes, found, err)
+	}
+	// Exercise ready→consumed at the API boundary as well. Production claims
+	// may consume the wait in their own transaction before this call runs.
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_external_waits SET state='ready'
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='consumed'`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+		t.Fatal(err)
+	}
+	consumption := task.TaskWaitConsumption{
+		TaskID: claimedTask.ID, OwnerID: claimedTask.OwnerID, TaskRevision: *claimedTask.CurrentRevision,
+		CallID: wait.CallID, LeaseOwner: claimedTask.Lease.Owner, LeaseVersion: claimedTask.Lease.Version,
+		AuthorizationVersion: claimedTask.Authorization.Version, RootSessionID: claimedTask.AgentSessionID,
+		CheckpointThroughSequence: claimedTask.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), claimedTask.CheckpointDigest...),
+	}
+	consumed, observed, err := f.store.ConsumeTaskWait(f.ctx, consumption)
+	if err != nil || consumed.State != task.WaitStateConsumed || consumed.CallID != wait.CallID ||
+		len(observed) != 1 || observed[0] != "source_ready" || consumed.ReadyAt == nil || loaded.ReadyAt == nil ||
+		!consumed.ReadyAt.Equal(*loaded.ReadyAt) || !consumed.ExpiresAt.Equal(loaded.ExpiresAt) ||
+		consumed.ExpiryAction != loaded.ExpiryAction || consumed.OperationKey != loaded.OperationKey {
+		t.Fatalf("consume ready wait snapshot: wait=%+v eventTypes=%v err=%v", consumed, observed, err)
+	}
+	replayedConsumed, replayedEvents, err := f.store.ConsumeTaskWait(f.ctx, consumption)
+	if err != nil || replayedConsumed.State != task.WaitStateConsumed || replayedConsumed.CallID != consumed.CallID ||
+		!replayedConsumed.ReadyAt.Equal(*consumed.ReadyAt) || !replayedConsumed.ExpiresAt.Equal(consumed.ExpiresAt) ||
+		replayedConsumed.OperationKey != consumed.OperationKey || len(replayedEvents) != 1 || replayedEvents[0] != observed[0] {
+		t.Fatalf("replay consumed wait snapshot: wait=%+v eventTypes=%v err=%v", replayedConsumed, replayedEvents, err)
+	}
+	wrongCheckpoint := consumption
+	wrongCheckpoint.CheckpointDigest = append([]byte(nil), consumption.CheckpointDigest...)
+	wrongCheckpoint.CheckpointDigest[0] ^= 0xff
+	if _, _, err := f.store.ConsumeTaskWait(f.ctx, wrongCheckpoint); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("wait consumed with a changed checkpoint fence: %v", err)
 	}
 }
 

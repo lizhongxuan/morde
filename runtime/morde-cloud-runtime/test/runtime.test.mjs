@@ -2801,6 +2801,90 @@ test('refuses a model-requested tool until its gate is available', async () => {
   assert.equal(frames.filter(frame => frame.type === 'model').length, 1)
 })
 
+test('wait-capable root tool checkpoints its open call before broker dispatch and fails closed', async t => {
+  const ordinaryTool = {
+    name: 'wait_for_condition', description: 'Wait for the requested external condition.',
+    parameters: { type: 'object', properties: { requirement_id: { type: 'string' } },
+      required: ['requirement_id'], additionalProperties: false },
+  }
+  const waitTool = { ...ordinaryTool, wait_capable: true }
+  const expectedModelTool = { name: ordinaryTool.name, description: ordinaryTool.description, parameters: ordinaryTool.parameters }
+  assert.equal(validStart({ ...start, tools: [waitTool] }), true)
+  assert.equal(validStart({ ...start, tools: [{ ...waitTool, wait_capable: 'true' }] }), false)
+  const modelResponse = (frame, proc) => {
+    const chunks = [
+      { type: 'tool-call-delta', index: 0, id: 'call_wait_1', name: waitTool.name,
+        argumentsDelta: '{"requirement_id":"req_external_1"}' },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    chunks.forEach((chunk, index) => send(proc, { type: 'model_chunk', id: frame.id, index, chunk }))
+    send(proc, { type: 'model_end', id: frame.id, ok: true })
+  }
+
+  await t.test('checkpoint ACK precedes broker dispatch', async t => {
+    let modelCalls = 0
+    let checkpointedOpenCall = false
+    let brokerCalls = 0
+    const { child, frames } = launch((frame, proc) => {
+      if (frame.type === 'ready') send(proc, { ...start, tools: [waitTool] })
+      if (frame.type === 'checkpoint') {
+        const events = JSON.parse(frame.payload).events
+        if (events.some(event => event.type === 'tool/call' && event.data.callId === 'call_wait_1')) {
+          checkpointedOpenCall = true
+          assert.ok(events.some(event => event.type === 'assistant/message' &&
+            event.data.message.content.some(block => block.type === 'tool-call' && block.id === 'call_wait_1')))
+        }
+        send(proc, { type: 'checkpoint_ack', id: frame.id, ok: true,
+          through_seq: frame.through_seq, sha256: frame.sha256 })
+      }
+      if (frame.type === 'model') {
+        modelCalls++
+        assert.deepEqual(frame.request.tools, [expectedModelTool], 'wait metadata stays out of the model tool schema')
+        if (modelCalls === 1) modelResponse(frame, proc)
+        else replyWithText(proc, frame, 'The condition is ready.')
+      }
+      if (frame.type === 'tool_call') {
+        brokerCalls++
+        assert.equal(checkpointedOpenCall, true, 'the precise open call must be checkpointed before dispatch')
+        send(proc, { type: 'tool_result', id: frame.id, ...taskFence(frame), call_id: frame.call_id,
+          status: 'succeeded', output: 'condition ready' })
+      }
+    })
+    t.after(() => { if (child.exitCode === null) child.kill() })
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
+    assert.equal(brokerCalls, 1)
+    assert.equal(checkpointedOpenCall, true)
+  })
+
+  await t.test('refused open-call checkpoint prevents broker dispatch', async t => {
+    let modelCalls = 0
+    let refusedOpenCallCheckpoint = false
+    let brokerCalls = 0
+    const { child, frames } = launch((frame, proc) => {
+      if (frame.type === 'ready') send(proc, { ...start, tools: [waitTool] })
+      if (frame.type === 'checkpoint') {
+        const events = JSON.parse(frame.payload).events
+        const containsOpenCall = events.some(event => event.type === 'tool/call' && event.data.callId === 'call_wait_1')
+        if (containsOpenCall) refusedOpenCallCheckpoint = true
+        send(proc, { type: 'checkpoint_ack', id: frame.id, ok: !containsOpenCall,
+          through_seq: frame.through_seq, sha256: frame.sha256 })
+      }
+      if (frame.type === 'model') {
+        modelCalls++
+        if (modelCalls === 1) modelResponse(frame, proc)
+      }
+      if (frame.type === 'tool_call') brokerCalls++
+    })
+    t.after(() => { if (child.exitCode === null) child.kill() })
+    const [code] = await once(child, 'close')
+    assert.equal(code, 1, `frames: ${frames.map(frame => frame.type).join(', ')}`)
+    assert.equal(refusedOpenCallCheckpoint, true)
+    assert.equal(brokerCalls, 0, 'a wait-capable broker call must not run without its checkpoint ACK')
+    assert.equal(frames.some(frame => frame.type === 'failed' && frame.code === 'runtime_unavailable'), true)
+  })
+})
+
 test('nudges the Agent after three identical tool calls without blocking authorized dispatch', { timeout: 15_000 }, async t => {
   const tool = {
     name: 'file_read', description: 'Read a file in the authorized workspace.',

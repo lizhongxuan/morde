@@ -2,6 +2,7 @@ package task
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,7 +81,7 @@ func TestTaskWaitRegistrationNormalizeCanonicalizesAndCopiesInputs(t *testing.T)
 	checkpoint := bytes.Repeat([]byte{7}, 32)
 	recheckAt := time.Date(2026, 11, 30, 8, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
 	registration := TaskWaitRegistration{
-		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 3, OperationKey: "o1234567",
+		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 3, CallID: "wake_01", OperationKey: "o1234567",
 		LeaseOwner: "worker-1", LeaseVersion: 8, AuthorizationVersion: 2, AgentInstanceID: "agent_2",
 		AgentGeneration: 4, AgentSessionID: "session_4", CheckpointThroughSequence: 21,
 		CheckpointDigest: checkpoint, BlockedRequirementIDs: []string{"req_b", "req_a"},
@@ -95,6 +96,11 @@ func TestTaskWaitRegistrationNormalizeCanonicalizesAndCopiesInputs(t *testing.T)
 		normalized.WakeEventTypes[0] != "approval_resolved" || normalized.RecheckAt.Location() != time.UTC {
 		t.Fatalf("registration was not canonicalized: %#v", normalized)
 	}
+	maximumCallID := registration
+	maximumCallID.CallID = strings.Repeat("A", 256)
+	if _, err := maximumCallID.Normalize(); err != nil {
+		t.Fatalf("256-character ASCII CallID rejected: %v", err)
+	}
 	checkpoint[0] = 1
 	if normalized.CheckpointDigest[0] != 7 {
 		t.Fatal("normalized registration retained caller-owned checkpoint bytes")
@@ -106,7 +112,7 @@ func TestTaskWaitRegistrationNormalizeCanonicalizesAndCopiesInputs(t *testing.T)
 
 func TestTaskWaitRegistrationNormalizeRejectsUnsafeOrAmbiguousInputs(t *testing.T) {
 	base := TaskWaitRegistration{
-		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 1, OperationKey: "o1234567",
+		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 1, CallID: "wake_01", OperationKey: "o1234567",
 		LeaseOwner: "worker-1", LeaseVersion: 1, AuthorizationVersion: 1, AgentInstanceID: "agent_1",
 		AgentGeneration: 1, AgentSessionID: "session_1", CheckpointThroughSequence: 1,
 		CheckpointDigest: bytes.Repeat([]byte{1}, 32), BlockedRequirementIDs: []string{"req_a"},
@@ -114,6 +120,10 @@ func TestTaskWaitRegistrationNormalizeRejectsUnsafeOrAmbiguousInputs(t *testing.
 		ExpiresAt: time.Now().Add(time.Hour), ExpiryAction: WaitExpiryResume,
 	}
 	for name, mutate := range map[string]func(*TaskWaitRegistration){
+		"missing call ID":        func(value *TaskWaitRegistration) { value.CallID = "" },
+		"invalid call ID":        func(value *TaskWaitRegistration) { value.CallID = "wake/01" },
+		"unicode call ID":        func(value *TaskWaitRegistration) { value.CallID = "wake_é" },
+		"overlong call ID":       func(value *TaskWaitRegistration) { value.CallID = strings.Repeat("a", 257) },
 		"missing wake events":    func(value *TaskWaitRegistration) { value.WakeEventTypes = nil },
 		"duplicate requirements": func(value *TaskWaitRegistration) { value.BlockedRequirementIDs = []string{"req_a", "req_a"} },
 		"unsafe resource":        func(value *TaskWaitRegistration) { value.ResourceIDs = []string{"../outside"} },
@@ -133,6 +143,33 @@ func TestTaskWaitRegistrationNormalizeRejectsUnsafeOrAmbiguousInputs(t *testing.
 			mutate(&value)
 			if _, err := value.Normalize(); err == nil {
 				t.Fatal("invalid wait registration was accepted")
+			}
+		})
+	}
+}
+
+func TestTaskWaitConsumptionValidatesStableIdentityAndFence(t *testing.T) {
+	valid := TaskWaitConsumption{
+		TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 2, CallID: "wait_01",
+		LeaseOwner: "worker-1", LeaseVersion: 4, AuthorizationVersion: 3,
+		RootSessionID: "session_1", CheckpointThroughSequence: 12, CheckpointDigest: bytes.Repeat([]byte{9}, 32),
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid consumption rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*TaskWaitConsumption){
+		"empty call ID":             func(value *TaskWaitConsumption) { value.CallID = "" },
+		"invalid call ID":           func(value *TaskWaitConsumption) { value.CallID = "call/1" },
+		"invalid root session":      func(value *TaskWaitConsumption) { value.RootSessionID = "session/1" },
+		"missing checkpoint digest": func(value *TaskWaitConsumption) { value.CheckpointDigest = nil },
+		"invalid lease version":     func(value *TaskWaitConsumption) { value.LeaseVersion = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := valid
+			value.CheckpointDigest = append([]byte(nil), valid.CheckpointDigest...)
+			mutate(&value)
+			if err := value.Validate(); err == nil {
+				t.Fatal("invalid consumption was accepted")
 			}
 		})
 	}

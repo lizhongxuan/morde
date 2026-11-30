@@ -3773,7 +3773,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			call := app.ModelToolCall{Name: cloudDSHJobCancelToolName, CallID: cancelCallID,
 				Arguments: string(pending.arguments), TaskFence: cloudDSHModelFencePointer(pending.fence, pending.identity.SessionID,
-					*pending.frame.Through)}
+					*pending.frame.Through, cloudDSHTaskRevision(value))}
 			admission, err := e.admitToolCall(ctx, value, call, pending.fence, true)
 			if err != nil {
 				return errors.New("dsh job cancel result admission could not be confirmed")
@@ -3948,7 +3948,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			call := app.ModelToolCall{CallID: toolCallID, Name: frame.Name, Arguments: string(arguments),
 				CurrentTaskTurnMessageID: frame.CurrentTaskTurnMessageID,
-				TaskFence:                cloudDSHModelFencePointer(fence, state.identity.SessionID, state.through)}
+				TaskFence:                cloudDSHModelFencePointer(fence, state.identity.SessionID, state.through, cloudDSHTaskRevision(value))}
 			var result app.AgentToolResult
 			recoveredPersonalResult := false
 			if recoveryCall {
@@ -4299,7 +4299,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 		callID = cloudDSHNamespacedToolCallID(value.ID, parent.identity.SessionID, frame.CallID)
 	}
 	call := app.ModelToolCall{Name: cloudDSHDelegateToolName, CallID: callID, Arguments: string(canonical),
-		TaskFence: cloudDSHModelFencePointer(fence, parent.identity.SessionID, parent.through)}
+		TaskFence: cloudDSHModelFencePointer(fence, parent.identity.SessionID, parent.through, cloudDSHTaskRevision(value))}
 	admission, err := e.admitToolCall(ctx, value, call, fence, recoveryCall)
 	if err != nil {
 		return false, errors.New("dsh child Agent call admission could not be confirmed")

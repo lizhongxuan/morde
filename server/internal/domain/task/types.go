@@ -60,6 +60,9 @@ const (
 var taskWaitIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 var taskWaitRuntimeIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 var taskWaitEventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+var taskWaitCallIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+
+func ValidTaskWaitCallID(callID string) bool { return taskWaitCallIDPattern.MatchString(callID) }
 
 // TaskWaitRegistration records a proposed suspension under the current worker
 // lease. CommitTaskProgress activates it in the same transaction that releases
@@ -68,6 +71,7 @@ type TaskWaitRegistration struct {
 	TaskID                    string
 	OwnerID                   string
 	TaskRevision              int64
+	CallID                    string
 	OperationKey              string
 	LeaseOwner                string
 	LeaseVersion              int64
@@ -88,7 +92,7 @@ type TaskWaitRegistration struct {
 // Normalize validates and canonicalizes fields used in an idempotency digest.
 func (registration TaskWaitRegistration) Normalize() (TaskWaitRegistration, error) {
 	if !domain.ValidTaskID(registration.TaskID) || !domain.ValidUserID(registration.OwnerID) || registration.TaskRevision < 0 ||
-		!domain.ValidOperationID(registration.OperationKey) || strings.TrimSpace(registration.LeaseOwner) == "" ||
+		!ValidTaskWaitCallID(registration.CallID) || !domain.ValidOperationID(registration.OperationKey) || strings.TrimSpace(registration.LeaseOwner) == "" ||
 		registration.LeaseOwner != strings.TrimSpace(registration.LeaseOwner) || len(registration.LeaseOwner) > 255 ||
 		!utf8.ValidString(registration.LeaseOwner) || strings.ContainsRune(registration.LeaseOwner, '\x00') ||
 		registration.LeaseVersion < 1 || registration.AuthorizationVersion < 1 ||
@@ -158,6 +162,34 @@ type TaskWait struct {
 	ReadyAt      *time.Time
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+}
+
+// TaskWaitConsumption binds a caller to the current Task lease and the root
+// checkpoint that was pinned when the wait was registered.
+type TaskWaitConsumption struct {
+	TaskID                    string
+	OwnerID                   string
+	TaskRevision              int64
+	CallID                    string
+	LeaseOwner                string
+	LeaseVersion              int64
+	AuthorizationVersion      int64
+	RootSessionID             string
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
+}
+
+func (consumption TaskWaitConsumption) Validate() error {
+	if !domain.ValidTaskID(consumption.TaskID) || !domain.ValidUserID(consumption.OwnerID) || consumption.TaskRevision < 0 ||
+		!ValidTaskWaitCallID(consumption.CallID) || strings.TrimSpace(consumption.LeaseOwner) == "" ||
+		consumption.LeaseOwner != strings.TrimSpace(consumption.LeaseOwner) || len(consumption.LeaseOwner) > 255 ||
+		!utf8.ValidString(consumption.LeaseOwner) || strings.ContainsRune(consumption.LeaseOwner, '\x00') ||
+		consumption.LeaseVersion < 1 || consumption.AuthorizationVersion < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(consumption.RootSessionID) || consumption.CheckpointThroughSequence < 0 ||
+		len(consumption.CheckpointDigest) != 32 {
+		return errors.New("task wait consumption is invalid")
+	}
+	return nil
 }
 
 type TaskWaitEvent struct {

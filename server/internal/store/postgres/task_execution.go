@@ -906,7 +906,7 @@ func (s *Store) ClaimNextTaskWithOwnerLimit(ctx context.Context, worker string, 
 	return s.claimNextTask(ctx, worker, leaseDuration, maxActivePerOwner)
 }
 
-const taskExternalWaitColumns = `task_id, owner_id, task_revision, wait_seq, operation_key,
+const taskExternalWaitColumns = `task_id, owner_id, task_revision, call_id, wait_seq, operation_key,
 lease_owner, lease_version, authorization_version, agent_instance_id, agent_generation, agent_session_id,
 checkpoint_through_sequence, checkpoint_digest, blocked_requirement_ids, resource_ids, wake_event_types,
 recheck_at, expires_at, expiry_action, state, ready_at, created_at, updated_at`
@@ -914,7 +914,7 @@ recheck_at, expires_at, expiry_action, state, ready_at, created_at, updated_at`
 func scanTaskExternalWait(row pgx.Row) (task.TaskWait, error) {
 	var value task.TaskWait
 	var recheckAt, readyAt pgtype.Timestamptz
-	err := row.Scan(&value.TaskID, &value.OwnerID, &value.TaskRevision, &value.WaitSequence, &value.OperationKey,
+	err := row.Scan(&value.TaskID, &value.OwnerID, &value.TaskRevision, &value.CallID, &value.WaitSequence, &value.OperationKey,
 		&value.LeaseOwner, &value.LeaseVersion, &value.AuthorizationVersion, &value.AgentInstanceID, &value.AgentGeneration,
 		&value.AgentSessionID, &value.CheckpointThroughSequence, &value.CheckpointDigest, &value.BlockedRequirementIDs,
 		&value.ResourceIDs, &value.WakeEventTypes, &recheckAt, &value.ExpiresAt, &value.ExpiryAction, &value.State,
@@ -945,9 +945,8 @@ func taskExternalWaitRequestDigest(registration task.TaskWaitRegistration) ([32]
 		TaskID                    string
 		OwnerID                   string
 		TaskRevision              int64
+		CallID                    string
 		AuthorizationVersion      int64
-		AgentInstanceID           string
-		AgentGeneration           int64
 		AgentSessionID            string
 		CheckpointThroughSequence int64
 		CheckpointDigest          []byte
@@ -958,9 +957,8 @@ func taskExternalWaitRequestDigest(registration task.TaskWaitRegistration) ([32]
 		ExpiresAt                 string
 		ExpiryAction              task.WaitExpiryAction
 	}{
-		TaskID: registration.TaskID, OwnerID: registration.OwnerID, TaskRevision: registration.TaskRevision,
-		AuthorizationVersion: registration.AuthorizationVersion, AgentInstanceID: registration.AgentInstanceID,
-		AgentGeneration: registration.AgentGeneration, AgentSessionID: registration.AgentSessionID,
+		TaskID: registration.TaskID, OwnerID: registration.OwnerID, TaskRevision: registration.TaskRevision, CallID: registration.CallID,
+		AuthorizationVersion: registration.AuthorizationVersion, AgentSessionID: registration.AgentSessionID,
 		CheckpointThroughSequence: registration.CheckpointThroughSequence,
 		CheckpointDigest:          registration.CheckpointDigest, BlockedRequirementIDs: registration.BlockedRequirementIDs,
 		ResourceIDs: registration.ResourceIDs, WakeEventTypes: registration.WakeEventTypes,
@@ -1049,28 +1047,45 @@ SELECT 1 FROM task_agent_instances WHERE task_id=$1 AND owner_id=$2 AND agent_in
 		var existingDigest []byte
 		var existingState task.WaitState
 		err = tx.QueryRow(ctx, `SELECT request_digest,state FROM task_external_waits
-WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3 FOR UPDATE`, registration.TaskID, registration.TaskRevision,
-			registration.OperationKey).Scan(&existingDigest, &existingState)
+WHERE task_id=$1 AND task_revision=$2 AND call_id=$3 FOR UPDATE`, registration.TaskID, registration.TaskRevision,
+			registration.CallID).Scan(&existingDigest, &existingState)
 		if err == nil {
 			if !bytes.Equal(existingDigest, digest[:]) {
-				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait operation key was reused with different conditions")
+				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait call ID was reused with different conditions")
 			}
 			if existingState == task.WaitStatePrepared {
-				if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET lease_owner=$4,lease_version=$5,updated_at=clock_timestamp()
-WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3 AND state='prepared'`, registration.TaskID,
-					registration.TaskRevision, registration.OperationKey, registration.LeaseOwner, registration.LeaseVersion); err != nil {
+				tag, err := tx.Exec(ctx, `UPDATE task_external_waits SET lease_owner=$4,lease_version=$5,
+agent_instance_id=$6,agent_generation=$7,updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND call_id=$3 AND state='prepared'
+  AND authorization_version=$8 AND agent_session_id=$9 AND checkpoint_through_sequence=$10 AND checkpoint_digest=$11`, registration.TaskID,
+					registration.TaskRevision, registration.CallID, registration.LeaseOwner, registration.LeaseVersion,
+					registration.AgentInstanceID, registration.AgentGeneration, registration.AuthorizationVersion,
+					registration.AgentSessionID, registration.CheckpointThroughSequence, registration.CheckpointDigest)
+				if err != nil {
 					return fmt.Errorf("refresh prepared Task wait lease: %w", err)
+				}
+				if tag.RowsAffected() != 1 {
+					return domain.NewError(domain.CodeConflict, "prepared Task wait fence changed during replay")
 				}
 			}
 			result, err = scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+` FROM task_external_waits
-WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3`, registration.TaskID, registration.TaskRevision, registration.OperationKey))
+WHERE task_id=$1 AND task_revision=$2 AND call_id=$3`, registration.TaskID, registration.TaskRevision, registration.CallID))
 			if err != nil {
 				return fmt.Errorf("read idempotent Task wait registration: %w", err)
 			}
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("read existing Task wait registration: %w", err)
+			return fmt.Errorf("read existing Task wait call identity: %w", err)
+		}
+		var operationKeyExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_external_waits
+WHERE task_id=$1 AND task_revision=$2 AND operation_key=$3)`, registration.TaskID, registration.TaskRevision,
+			registration.OperationKey).Scan(&operationKeyExists); err != nil {
+			return fmt.Errorf("check existing Task wait operation key: %w", err)
+		}
+		if operationKeyExists {
+			return domain.NewError(domain.CodeIdempotencyConflict, "Task wait operation key was reused with different call identity")
 		}
 		var expiresInFuture bool
 		if err := tx.QueryRow(ctx, `SELECT $1::timestamptz>clock_timestamp()`, registration.ExpiresAt).Scan(&expiresInFuture); err != nil {
@@ -1105,13 +1120,13 @@ WHERE task_id=$1 AND task_revision=$2 AND state='prepared' AND lease_version=$3)
 		_, err = tx.Exec(ctx, `INSERT INTO task_external_waits (
 task_id,owner_id,task_revision,wait_seq,operation_key,request_digest,lease_owner,lease_version,authorization_version,
 agent_instance_id,agent_generation,agent_session_id,checkpoint_through_sequence,checkpoint_digest,
-blocked_requirement_ids,resource_ids,wake_event_types,recheck_at,expires_at,expiry_action,state)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'prepared')`,
+blocked_requirement_ids,resource_ids,wake_event_types,recheck_at,expires_at,expiry_action,state,call_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'prepared',$21)`,
 			registration.TaskID, registration.OwnerID, registration.TaskRevision, waitSequence, registration.OperationKey, digest[:],
 			registration.LeaseOwner, registration.LeaseVersion, registration.AuthorizationVersion, registration.AgentInstanceID,
 			registration.AgentGeneration, registration.AgentSessionID, registration.CheckpointThroughSequence,
 			registration.CheckpointDigest, registration.BlockedRequirementIDs, registration.ResourceIDs, registration.WakeEventTypes,
-			registration.RecheckAt, registration.ExpiresAt, string(registration.ExpiryAction))
+			registration.RecheckAt, registration.ExpiresAt, string(registration.ExpiryAction), registration.CallID)
 		if err != nil {
 			return fmt.Errorf("persist Task wait registration: %w", err)
 		}
@@ -1123,6 +1138,143 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, registration.TaskID, reg
 		return nil
 	})
 	return result, err
+}
+
+func taskWaitRecordedEventTypes(ctx context.Context, tx pgx.Tx, wait task.TaskWait) ([]string, error) {
+	var eventTypes []string
+	err := tx.QueryRow(ctx, `SELECT COALESCE(array_agg(DISTINCT event_type ORDER BY event_type), ARRAY[]::text[])
+FROM task_external_wait_events WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`,
+		wait.TaskID, wait.TaskRevision, wait.WaitSequence).Scan(&eventTypes)
+	if err != nil {
+		return nil, fmt.Errorf("read persisted Task wait event types: %w", err)
+	}
+	if eventTypes == nil {
+		eventTypes = []string{}
+	}
+	return eventTypes, nil
+}
+
+// GetTaskWaitByCall retrieves a stable wait identity and the event types that
+// were durably recorded for it. Legacy rows without a call ID are not visible
+// through this recovery lookup.
+func (s *Store) GetTaskWaitByCall(ctx context.Context, taskID, ownerID string, taskRevision int64, callID string) (task.TaskWait, []string, bool, error) {
+	if !domain.ValidTaskID(taskID) || !domain.ValidUserID(ownerID) || taskRevision < 0 || !task.ValidTaskWaitCallID(callID) {
+		return task.TaskWait{}, nil, false, domain.InvalidArgument("task_wait.call", "Task wait identity is invalid")
+	}
+	var result task.TaskWait
+	var eventTypes []string
+	var found bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		value, err := scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+`
+FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND call_id=$4`,
+			taskID, ownerID, taskRevision, callID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Task wait by call identity: %w", err)
+		}
+		eventTypes, err = taskWaitRecordedEventTypes(ctx, tx, value)
+		if err != nil {
+			return err
+		}
+		result = value
+		found = true
+		return nil
+	})
+	return result, eventTypes, found, err
+}
+
+// ConsumeTaskWait returns the pinned wait facts under the current running Task
+// lease. A ready wait is consumed atomically; retries return the same persisted
+// event and timer facts after the state is already consumed.
+func (s *Store) ConsumeTaskWait(ctx context.Context, input task.TaskWaitConsumption) (task.TaskWait, []string, error) {
+	if err := input.Validate(); err != nil {
+		return task.TaskWait{}, nil, domain.InvalidArgument("task_wait.consume", "Task wait consumption fence is invalid")
+	}
+	var result task.TaskWait
+	var eventTypes []string
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var ownerID, status, executionLocation, leaseOwner, agentSessionID string
+		var currentRevision, desiredRevision, leaseVersion, authorizationVersion, checkpointThroughSequence int64
+		var leaseActive, authorizationActive bool
+		var checkpointDigest []byte
+		err := tx.QueryRow(ctx, `SELECT owner_id,status,execution_location,lease_owner,lease_version,
+lease_expires_at>clock_timestamp(),current_revision,desired_revision,auth_version,agent_session_id,
+checkpoint_through_seq,checkpoint_digest,auth_kind='schedule_task' OR auth_expires_at>clock_timestamp()
+FROM tasks WHERE id=$1 FOR UPDATE`, input.TaskID).Scan(&ownerID, &status, &executionLocation, &leaseOwner, &leaseVersion,
+			&leaseActive, &currentRevision, &desiredRevision, &authorizationVersion, &agentSessionID,
+			&checkpointThroughSequence, &checkpointDigest, &authorizationActive)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		}
+		if err != nil {
+			return fmt.Errorf("read Task fence before wait consumption: %w", err)
+		}
+		if ownerID != input.OwnerID || status != string(task.StatusRunning) || executionLocation != "server" ||
+			leaseOwner != input.LeaseOwner || leaseVersion != input.LeaseVersion || !leaseActive ||
+			currentRevision != input.TaskRevision || desiredRevision != input.TaskRevision ||
+			authorizationVersion != input.AuthorizationVersion || agentSessionID != input.RootSessionID {
+			return taskLeaseConflict()
+		}
+		if checkpointThroughSequence != input.CheckpointThroughSequence || !bytes.Equal(checkpointDigest, input.CheckpointDigest) {
+			return domain.NewError(domain.CodeConflict, "Task checkpoint changed before wait consumption")
+		}
+		if !authorizationActive {
+			return domain.NewError(domain.CodeUnauthenticated, "Task authorization expired before wait consumption")
+		}
+
+		var isRoot bool
+		var rootCheckpointThroughSequence int64
+		var rootCheckpointDigest []byte
+		err = tx.QueryRow(ctx, `SELECT parent_session_id IS NULL,checkpoint_through_seq,checkpoint_digest
+FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR SHARE`,
+			input.TaskID, input.OwnerID, input.RootSessionID).Scan(&isRoot, &rootCheckpointThroughSequence, &rootCheckpointDigest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeConflict, "Task root session is unavailable for wait consumption")
+		}
+		if err != nil {
+			return fmt.Errorf("read Task root checkpoint before wait consumption: %w", err)
+		}
+		if !isRoot || rootCheckpointThroughSequence != input.CheckpointThroughSequence ||
+			!bytes.Equal(rootCheckpointDigest, input.CheckpointDigest) {
+			return domain.NewError(domain.CodeConflict, "Task root checkpoint changed before wait consumption")
+		}
+
+		value, err := scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+`
+FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND call_id=$4 FOR UPDATE`,
+			input.TaskID, input.OwnerID, input.TaskRevision, input.CallID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeNotFound, "Task wait call identity not found")
+		}
+		if err != nil {
+			return fmt.Errorf("read Task wait before consumption: %w", err)
+		}
+		if value.AuthorizationVersion != input.AuthorizationVersion || value.AgentSessionID != input.RootSessionID ||
+			value.CheckpointThroughSequence != input.CheckpointThroughSequence ||
+			!bytes.Equal(value.CheckpointDigest, input.CheckpointDigest) {
+			return domain.NewError(domain.CodeConflict, "Task wait authorization or pinned checkpoint changed")
+		}
+		if value.State != task.WaitStateReady && value.State != task.WaitStateConsumed {
+			return domain.NewError(domain.CodeInvalidState, "Task wait is not ready for consumption")
+		}
+		if value.State == task.WaitStateReady {
+			if _, err := tx.Exec(ctx, `UPDATE task_external_waits SET state='consumed',updated_at=clock_timestamp()
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND call_id=$4 AND state='ready'`,
+				input.TaskID, input.OwnerID, input.TaskRevision, input.CallID); err != nil {
+				return fmt.Errorf("consume ready Task wait: %w", err)
+			}
+		}
+		result, err = scanTaskExternalWait(tx.QueryRow(ctx, `SELECT `+taskExternalWaitColumns+`
+FROM task_external_waits WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND call_id=$4`,
+			input.TaskID, input.OwnerID, input.TaskRevision, input.CallID))
+		if err != nil {
+			return fmt.Errorf("read consumed Task wait snapshot: %w", err)
+		}
+		eventTypes, err = taskWaitRecordedEventTypes(ctx, tx, result)
+		return err
+	})
+	return result, eventTypes, err
 }
 
 // RecordTaskWaitEvent durably deduplicates a wake event. It promotes an active

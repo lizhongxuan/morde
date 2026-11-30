@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,10 +24,30 @@ import (
 // new revision has started: the existing stop worker must first verify every
 // operation and the whole Agent process tree has stopped.
 func beginConversationTaskRevision(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, candidate app.ConversationRouteCandidate) error {
+	var sourceContent string
+	err := tx.QueryRow(ctx, `SELECT m.content FROM conversation_messages m
+JOIN conversation_message_routes r ON r.message_id=m.id AND r.owner_id=m.owner_id AND r.actor_id=m.actor_id
+ AND r.conversation_id=m.conversation_id
+WHERE r.service_instance_id=$1::uuid AND r.message_id=$2 AND r.owner_id=$3 AND r.actor_id=$4 AND r.conversation_id=$5
+ AND r.state='processing' AND r.lease_owner=$6 AND r.lease_version=$7 AND r.lease_expires_at>clock_timestamp()
+ AND m.role='user' AND m.sequence=$8 AND (m.task_id IS NULL OR m.task_id=$9)
+FOR SHARE OF m`, claim.ServiceInstanceID, claim.Message.ID, claim.Message.OwnerID, claim.Message.ActorID,
+		claim.Message.ConversationID, claim.LeaseOwner, claim.LeaseVersion, claim.Message.Sequence, candidate.TaskID).Scan(&sourceContent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "revision source message changed before acceptance")
+	}
+	if err != nil {
+		return fmt.Errorf("lock revision source message: %w", err)
+	}
+	if sourceContent != claim.Message.Content {
+		return domain.NewError(domain.CodeConflict, "revision source message changed before acceptance")
+	}
+	sourceDigest := sha256.Sum256([]byte(sourceContent))
+
 	var status, waitingReason, interruptedOwner, interruptedAgent, stopID string
 	var desired, leaseVersion, interruptedVersion, interruptedGeneration int64
 	var safeAfter time.Time
-	err := tx.QueryRow(ctx, `SELECT status,waiting_reason,desired_revision,lease_version,lease_owner,agent_instance_id,agent_generation,
+	err = tx.QueryRow(ctx, `SELECT status,waiting_reason,desired_revision,lease_version,lease_owner,agent_instance_id,agent_generation,
 GREATEST(COALESCE(runtime_lease_safe_after,'-infinity'::timestamptz),
 COALESCE(lease_expires_at,'-infinity'::timestamptz),clock_timestamp())
 FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4 FOR UPDATE`,
@@ -143,10 +164,10 @@ ORDER BY dependent.id FOR UPDATE OF dependent`, candidate.TaskID)
 		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO task_revision_intents
-(message_id,task_id,owner_id,initiator_id,conversation_id,message_sequence,expected_revision,state,stop_request_id,
+(message_id,task_id,owner_id,initiator_id,conversation_id,message_sequence,expected_revision,source_content_sha256,state,stop_request_id,
 interrupted_lease_owner,interrupted_lease_version,interrupted_agent_instance_id,interrupted_agent_generation)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'stopping',NULLIF($8,''),$9,$10,$11,$12)`, claim.Message.ID, candidate.TaskID, claim.Message.OwnerID,
-		claim.Message.ActorID, claim.Message.ConversationID, claim.Message.Sequence, desired, stopID, interruptedOwner, interruptedVersion, interruptedAgent, interruptedGeneration); err != nil {
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'stopping',NULLIF($9,''),$10,$11,$12,$13)`, claim.Message.ID, candidate.TaskID, claim.Message.OwnerID,
+		claim.Message.ActorID, claim.Message.ConversationID, claim.Message.Sequence, desired, sourceDigest[:], stopID, interruptedOwner, interruptedVersion, interruptedAgent, interruptedGeneration); err != nil {
 		return fmt.Errorf("persist task revision intent: %w", err)
 	}
 	return nil
@@ -242,13 +263,15 @@ WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4 AND proje
 			claim      app.ConversationRouteClaim
 			expected   int64
 			fileIntent task.FileDeliveryIntent
+			sourceHash []byte
 		}
-		rows, err := tx.Query(ctx, `SELECT i.message_id,i.message_sequence,i.expected_revision,m.content,r.request_metadata,r.authorization_snapshot,r.state,
+		rows, err := tx.Query(ctx, `SELECT i.message_id,i.message_sequence,i.expected_revision,m.content,i.source_content_sha256,r.request_metadata,r.authorization_snapshot,r.state,
 COALESCE(c.state,''),c.decision,
 EXISTS(SELECT 1 FROM conversation_route_model_calls any_call WHERE any_call.message_id=i.message_id AND any_call.phase='normal'),
 CASE WHEN clarification.id IS NOT NULL THEN COALESCE(route_clarification.file_delivery_intent,'') ELSE '' END
 FROM task_revision_intents i JOIN conversation_message_routes r ON r.message_id=i.message_id
 JOIN conversation_messages m ON m.id=i.message_id AND m.owner_id=i.owner_id AND m.actor_id=i.initiator_id AND m.conversation_id=i.conversation_id
+ AND m.sequence=i.message_sequence AND m.role='user'
 LEFT JOIN conversation_route_model_calls c ON c.message_id=i.message_id AND c.service_instance_id=r.service_instance_id
  AND c.owner_id=i.owner_id AND c.actor_id=i.initiator_id AND c.conversation_id=i.conversation_id
  AND c.phase='normal' AND c.attempt=r.route_attempt
@@ -276,12 +299,14 @@ ORDER BY i.expected_revision FOR UPDATE OF i,r,m`, taskID, ownerID, initiatorID,
 			var resolvedRouteFileIntent string
 			item.claim.ServiceInstanceID = instanceID
 			item.claim.Message.OwnerID, item.claim.Message.ActorID, item.claim.Message.ConversationID = ownerID, initiatorID, conversationID
-			if err := rows.Scan(&item.claim.Message.ID, &item.claim.Message.Sequence, &item.expected, &item.claim.Message.Content,
+			if err := rows.Scan(&item.claim.Message.ID, &item.claim.Message.Sequence, &item.expected, &item.claim.Message.Content, &item.sourceHash,
 				&metadata, &authorization, &routeState, &callState, &decisionJSON, &hasNormalCall, &resolvedRouteFileIntent); err != nil {
 				rows.Close()
 				return fmt.Errorf("scan pending task revision: %w", err)
 			}
-			if json.Unmarshal(metadata, &item.claim.Input) != nil || json.Unmarshal(authorization, &item.claim.Authorization) != nil ||
+			sourceDigest := sha256.Sum256([]byte(item.claim.Message.Content))
+			if len(item.sourceHash) != sha256.Size || string(item.sourceHash) != string(sourceDigest[:]) ||
+				json.Unmarshal(metadata, &item.claim.Input) != nil || json.Unmarshal(authorization, &item.claim.Authorization) != nil ||
 				item.claim.Input.ProjectID != projectID || routeState != "waiting_adjustment" || item.expected != current+int64(len(revisions)) {
 				rows.Close()
 				return deferRetry()

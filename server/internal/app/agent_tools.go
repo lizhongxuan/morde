@@ -166,6 +166,9 @@ type AgentToolDefinition struct {
 	RequiredScope     identity.Scope
 	MCPConnectorID    string
 	MCPRemoteToolName string
+	// WaitCapable marks tools whose call must be checkpointed before dispatch
+	// because they may durably release the Task lease while waiting.
+	WaitCapable bool
 }
 
 type AgentToolPreparationStatus string

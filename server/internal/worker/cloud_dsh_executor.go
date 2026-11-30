@@ -50,8 +50,8 @@ const cloudDSHResultEvidenceToolName = "morde_task_result_evidence"
 // have not been independently verified and committed.
 var ErrCloudDSHCompletionPending = errors.New("dsh completion requires output verification")
 
-// ErrCloudDSHWaitingForUser means the broker durably paused the task before
-// returning a tool result, so the dsh process must stop without failing it.
+// ErrCloudDSHWaitingForUser means the broker durably paused or scheduled the
+// Task before returning a tool result, so the DSH process must stop cleanly.
 var ErrCloudDSHWaitingForUser = errors.New("dsh task is waiting for user input")
 var errCloudDSHModelBudgetCapacityWaiting = errors.New("dsh task is waiting for model capacity")
 
@@ -760,7 +760,7 @@ func openCloudDSHTaskSummary(value task.Task, contextValue *task.ConversationCon
 func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
 	toolNames := make([]string, 0, len(available))
 	for _, tool := range available {
-		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" {
+		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" && !tool.WaitCapable {
 			toolNames = append(toolNames, tool.Name)
 		}
 	}
@@ -1737,9 +1737,13 @@ func cloudDSHCanonicalJSNumber(value json.Number) (string, bool) {
 func cloudDSHToolPayload(definitions []app.AgentToolDefinition) []map[string]any {
 	tools := make([]map[string]any, 0, len(definitions))
 	for _, definition := range definitions {
-		tools = append(tools, map[string]any{
+		tool := map[string]any{
 			"name": definition.Name, "description": definition.Description, "parameters": definition.Parameters,
-		})
+		}
+		if definition.WaitCapable {
+			tool["wait_capable"] = true
+		}
+		tools = append(tools, tool)
 	}
 	return tools
 }
@@ -1753,6 +1757,9 @@ func validCloudDSHToolDefinitions(definitions []app.AgentToolDefinition) bool {
 		if !cloudDSHID.MatchString(definition.Name) || !utf8.ValidString(definition.Description) ||
 			strings.TrimSpace(definition.Description) == "" || len(definition.Description) > 2048 ||
 			len(definition.Parameters) == 0 || len(definition.Parameters) > 64<<10 || !uniqueCloudDSHJSON(definition.Parameters) {
+			return false
+		}
+		if definition.WaitCapable != (definition.Name == app.CloudDSHTaskWaitToolName) {
 			return false
 		}
 		var schema struct {
