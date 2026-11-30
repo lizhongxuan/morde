@@ -243,3 +243,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 定向 PostgreSQL 回归 21 项通过，覆盖路由直调门禁、历史活动投影、迁移修复、旧计划结稿门、Workspace 权限钉住、模型账本与 DSH 修订/流式路径。`go test -json ./internal/worker -count=1` 全量通过（475.654s）；真实 DeepSeek 测试因 `MORDE_TEST_DEEPSEEK_KEY` 未设置而跳过。
 - 最终 `CH_TEST_DATABASE_URL=<本地隔离 PostgreSQL 16> make it` 通过；`internal/app` 35.356s、`internal/store/postgres` 1194.178s，Worker 全量结果命中刚通过的缓存。`make it` 未运行 OpenSandbox（未配置 `CH_OSB_URL` / `CH_OSB_API_KEY`）；需要 Linux `openat2` 的 Worker 集成在 macOS 被跳过。`golangci-lint --new-from-rev=HEAD` 为 0 issues；`make generate`、`git diff --check` 通过。
 - S06 仍进行中：live-directory 批量 patch 继续安全拒绝；尚未完成基线并发冲突与原键崩溃恢复、从原会话打开固定差异/已验证产物的实际 morde-pc 功能验收。先前 `make pc` 只验证了本机客户端能启动并显示对话入口，没有发送消息或运行 Task，不能抵扣这些验收。
+
+## S06g · 实际 PC 对话与只读网页读取 smoke
+
+- 使用 `make pc` 启动的本地 `morde-pc` 原生客户端，在现有会话中发送“请只回复：测试通过”，观察到客户端收到“测试通过。”，证明本轮实际客户端消息/回复往返可用。一个使用键盘模拟输入的尝试只发出了“PC ”并触发了澄清；随后通过客户端粘贴完整请求完成对话。该误发内容属于本地测试会话记录。
+- 随后从同一实际客户端发起对 `https://example.org/` 的只读读取请求。原生窗口显示回复说明示例页面正文不含标题、`Example Domain` 仅见于元数据，附有页面正文摘录和 `https://example.org/` 来源链接，并说明本次未做写操作。
+- 这两项仅是客户端基础对话和只读网页读取 smoke；未观察或核实对应的服务端 Task、工具调用 ID、候选修订、验证回执，也没有从原会话打开 Workspace 差异或产物。它们不抵扣 S06 的候选交付验收，S06 仍进行中。
