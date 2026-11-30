@@ -356,3 +356,99 @@ WHERE id=$1`, sourceMessageID); err != nil {
 		t.Fatalf("changed required-message source replay = %+v; want pending", got)
 	}
 }
+
+// Provenance authenticates the user message, not the model's interpretation of
+// it. A newer candidate must not reuse an earlier candidate's attestation.
+func TestPostgresTaskValidationRequirementSetUsesLatestPlanAttestation(t *testing.T) {
+	ctx := context.Background()
+	const genuineA = "Verify the list restores after clearing filters."
+	const genuineB = "Verify the existing sort order is preserved."
+	const advisory = "Verify the table loads in under one second."
+	const request = genuineA + "\n" + genuineB
+	fixture := createS03RunningAgentTaskForRequest(t, newRouteActionsTestFixture(t),
+		"h07-acceptance-supersession", false, request, advisory)
+	store := fixture.route.store
+	locator := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		Locator: task.PlanVerificationRequirementCurrentTaskInputLocator}
+	source, err := store.ResolveCloudDSHTaskPlanRequirementSource(ctx, fixture.task, locator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(request))
+	if source.ContentSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("requirement source did not resolve to the accepted user input: %+v", source)
+	}
+	build := func(revision int64, second string) task.Plan {
+		t.Helper()
+		plan := task.Plan{TaskRevision: *fixture.task.CurrentRevision, Revision: revision, Goal: "Fix the filter reset",
+			CostEstimateState: "unknown", FixPlan: &task.FixPlan{ChangedFiles: []string{"project/table.go"}},
+			RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1}}
+		for i, statement := range []string{genuineA, second} {
+			stepID := []string{"restore", "adjacent"}[i]
+			obligation := task.PlanVerificationObligation{Statement: statement, Kind: task.PlanVerificationCheckTest,
+				ScopeMode: task.PlanVerificationScopeTargeted, CoveragePaths: []string{"project"},
+				Selectors: []string{stepID}, Source: source}
+			id, err := obligation.CanonicalID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			obligation.ID = task.PlanVerificationRequirementID(id)
+			plan.RequirementManifest.Obligations = append(plan.RequirementManifest.Obligations, obligation)
+			plan.Steps = append(plan.Steps, task.PlanStep{ID: stepID, Title: statement, Status: task.PlanStepPending,
+				VerificationApplicability: task.PlanVerificationApplicabilityCheck,
+				VerificationCheck: &task.PlanVerificationCheck{Kind: obligation.Kind, Basis: task.PlanVerificationCheckRequired,
+					Command: "go test ./project", ScopeMode: obligation.ScopeMode, CoveragePaths: obligation.CoveragePaths,
+					Selectors: obligation.Selectors, RequirementIDs: []task.PlanVerificationRequirementID{obligation.ID}}})
+		}
+		plan.RequirementManifest.Digest, err = plan.RequirementManifestDigest()
+		if err != nil || plan.Validate() != nil {
+			t.Fatalf("test requires a canonical plan: digest error=%v validation error=%v", err, plan.Validate())
+		}
+		return plan
+	}
+	good := build(1, genuineB)
+	current := commitTaskPlanForStepBinding(t, fixture, good, "call_h07_confirmed_plan")
+	claim := app.TaskValidationReviewClaim{TaskID: current.ID, OwnerID: current.OwnerID,
+		InitiatorID: current.InitiatorID, ConversationID: current.ConversationID, TaskRevision: good.TaskRevision}
+	read := func(plan task.Plan) *app.TaskValidationReplayEvidence {
+		t.Helper()
+		tx, err := store.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		taskFacts, err := readTaskValidationReplayTask(ctx, tx, claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence, err := loadTaskValidationPlanCheckReplay(ctx, tx, claim, plan, taskFacts)
+		if err != nil || evidence == nil {
+			t.Fatalf("load requirement replay: evidence=%+v err=%v", evidence, err)
+		}
+		return evidence
+	}
+	if read(good).RequirementSetVerified {
+		t.Fatal("source identity alone verified the requirement set")
+	}
+	var sequence int64
+	if err := store.pool.QueryRow(ctx, `SELECT sequence FROM task_events
+WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, current.ID).Scan(&sequence); err != nil {
+		t.Fatal(err)
+	}
+	command := taskRequirementConfirmationCommand(current.ID, current.OwnerID, good.TaskRevision,
+		good.Revision, sequence, good.RequirementManifest.Digest, "confirm-h07-correct-requirements")
+	if _, err := store.ConfirmTaskRequirementManifest(ctx, command); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(good); !got.RequirementSetVerified || got.State != app.TaskValidationReplayPending {
+		t.Fatalf("current user confirmation must cover requirements only, not passing tests: %+v", got)
+	}
+	bad := build(2, advisory)
+	commitTaskPlanForStepBinding(t, fixture, bad, "call_h07_incomplete_plan")
+	if got := read(bad); got.RequirementSetVerified || got.State != app.TaskValidationReplayPending {
+		t.Fatalf("the new candidate omitted a real requirement and promoted a suggestion: %+v", got)
+	}
+	if got := read(good); got.RequirementSetVerified {
+		t.Fatalf("a stale reviewer can still verify the superseded plan's requirement set: %+v", got)
+	}
+}

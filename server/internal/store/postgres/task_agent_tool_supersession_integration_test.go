@@ -54,6 +54,13 @@ type s03AgentTaskFixture struct {
 func createS03RunningAgentTask(t *testing.T, fixture routeActionsTestFixture, clientID string, hostBound bool,
 	connectorIDs ...string) s03AgentTaskFixture {
 	t.Helper()
+	return createS03RunningAgentTaskForRequest(t, fixture, clientID, hostBound,
+		"Prepare the requested work", "", connectorIDs...)
+}
+
+func createS03RunningAgentTaskForRequest(t *testing.T, fixture routeActionsTestFixture, clientID string, hostBound bool,
+	content, proposal string, connectorIDs ...string) s03AgentTaskFixture {
+	t.Helper()
 	ctx := context.Background()
 	var target host.Host
 	var targetID string
@@ -63,13 +70,13 @@ func createS03RunningAgentTask(t *testing.T, fixture routeActionsTestFixture, cl
 		targetID = target.ID
 	}
 	input := app.ConversationRoutingInput{HostID: targetID, MCPConnectorIDs: append([]string(nil), connectorIDs...)}
-	initial := fixture.receive(t, clientID, "Prepare the requested work", input)
+	initial := fixture.receive(t, clientID, content, input)
 	snapshot, err := fixture.store.LoadConversationRouteSnapshot(ctx, initial)
 	if err != nil {
 		t.Fatalf("load initial agent route snapshot: %v", err)
 	}
 	snapshot.Context.ModelID = "p1234567"
-	if err := fixture.store.ApplyConversationRoute(ctx, initial, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew}); err != nil {
+	if err := fixture.store.ApplyConversationRoute(ctx, initial, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew, AcceptancePlan: proposal}); err != nil {
 		t.Fatalf("create initial agent Task: %v", err)
 	}
 	claimed, found, err := fixture.store.ClaimNextTask(ctx, "s03-agent-task-worker", time.Minute)

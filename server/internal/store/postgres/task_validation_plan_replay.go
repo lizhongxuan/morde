@@ -257,16 +257,16 @@ func taskValidationRequirementSetVerified(ctx context.Context, tx pgx.Tx, claim 
 	if err != nil || !validTaskRequirementConfirmationDigest(digest) || digest != manifest.Digest {
 		return false, nil
 	}
-	var eventSequence int64
-	err = tx.QueryRow(ctx, `SELECT sequence FROM task_events
-WHERE task_id=$1 AND event_type='task.plan' AND payload #>> '{plan,task_revision}'=$2
-  AND payload #>> '{plan,revision}'=$3 ORDER BY sequence DESC LIMIT 1`, claim.TaskID,
-		fmt.Sprint(claim.TaskRevision), fmt.Sprint(plan.Revision)).Scan(&eventSequence)
+	// A reviewer may have loaded the old plan before a newer plan commit.
+	// Find the latest event first; selecting by the reviewer's revision would
+	// let its old attestation count as a current requirement-set fact.
+	latest, eventSequence, err := latestTaskPlanWithSequence(ctx, tx, claim.TaskID, claim.TaskRevision)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read current H07 plan event sequence: %w", err)
+		return false, err
+	}
+	if latest == nil || latest.Revision != plan.Revision || latest.RequirementManifest == nil ||
+		latest.RequirementManifest.Digest != digest {
+		return false, nil
 	}
 	taskRow, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: claim.TaskID, OwnerID: claim.OwnerID})
 	if errors.Is(err, pgx.ErrNoRows) {
