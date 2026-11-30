@@ -112,6 +112,13 @@
 
 - 回归：应用层 27 组、Worker 3 组各三轮，90 次顶层执行全部通过，无跳过。覆盖授权、快照、旧会话重放、工具容量和相邻读工具。未做部署、真实模型或实际客户端验收。
 
+## S06d · 同一基线上的多文件候选补丁
+
+- `morde_workspace_write` 在 immutable revision source 下接受最多 64 项 add/replace/delete，所有路径共享一个 `expected_revision`；replace/delete 还必须提供该基线文件的 `expected_sha256`。服务器重建完整候选 manifest，拒绝重复/重叠/敏感/越界路径及旧摘要不符，并在批准内容中列出每项动作、路径、旧摘要和候选清单 SHA-256。
+- 批次复用既有 Task Workspace publish operation key 和 receipt；完整候选通过一次 `CommitTaskWorkspacePublish` 发布为单一 revision。E06 对每个路径执行 allowlist 检查，结果恢复从 receipt 为新增/替换文件登记 artifact、删除对应旧路径。live-directory 多文件调用明确拒绝，不会逐项部分执行。
+- 定向验证：`cd server && go test ./internal/app -run '^(TestCloudDSHWorkspace|TestPendingTaskPlanRequirementRebase)' -count=1` 通过，包含 add/replace/delete 单 revision、逐项审批预览、旧摘要错配、无效/重叠路径、operation key 重放与提交失败后的同键重试；`cd server && go test ./internal/store/postgres -run '^(TestPostgresTaskCompletionRequiresAttestationAfterLegacyPlan|TestPostgresCloudDSHTaskPlanPersistsAndReplaysRequirementRebase|TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent|TestTaskWorkspacePublish)' -count=1` 通过，覆盖 PostgreSQL rebase 及既有持久发布收据/提交回归。`cd server && go test ./... -count=1` 全量通过；`git diff --check` 通过。
+- 尚未把新 patch App 路径直接跑进真实 PostgreSQL、未做分块 hunk 写入/大文件候选，也未从原生 PC 打开候选差异。没有调用真实模型、Portal 或部署服务。
+
 ## S01g · 当前 Harness 绑定进入 DSH Task 会话
 
 服务端从当前运行的 Task、授权、目标和同修订计划构造 `harness_binding`，不把它当授权或验证证据。Worker 仅在使用服务端 Broker 解析器时，将该绑定放进 DSH Task start 帧，并校验 Task/所有者/发起者/修订/授权版本、精确能力名和帧大小。Node Account Runtime 对身份、权限范围、能力名、清单状态和大小再次校验；system prompt 明确要求把绑定数据视为不可信内容，不得从绑定本身宣称操作或验证已完成。
@@ -212,3 +219,10 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 路由应用事务仅在新消息明确选择新 Task、其紧邻前序消息已成功路由且对应 Task 在锁内确认已终态时创建 `task_followup_links`；来源消息是主键，且复合外键约束来源消息、用户、会话、父 Task 和新 Task 的一致性。活动任务、非显式新交办和没有 Task 的前序消息不会建立关系。
 - 后续 Task 使用自身新 ID 和输入。旧 Task 的终态结果及 `unknown` 连接器操作不迁移、不重置、不重放。原客户端消息 ID 重放返回原消息，唯一来源约束保持一条关系。
 - PostgreSQL 定向回归 `cd server && go test ./internal/store/postgres -run 'TestConversationRoute(CreatesIdempotentFollowupForTerminalTask|DoesNotLinkActiveOrNonExplicitNewTask)$' -count=1` 通过，覆盖上述正反条件、消息重放和旧 Task unknown 保留。完整服务端回归 `cd server && go test ./... -count=1` 通过；新增迁移在集成测试数据库启动并应用成功。尚未验证 PC/iOS 展示或完整端到端；S05 的证据/审批失效映射、无旧清单恢复、连续改要求重放仍待实现，S05 保持进行中。本次没有调用真实模型、登录 Portal 或部署服务。
+
+## S05d · 终稿要求门与旧清单恢复确认
+
+- DSH 结稿前先经 App 检查当前修订的 rebase；未完成时保持同一会话可恢复。PostgreSQL 在提交完成结果的事务中再次读取当前与前一修订计划，核对完整旧 manifest rebase；它拒绝 App 之外或并发绕过的早结稿。
+- 前一计划存在但没有结构化 manifest 时，不把它当成“没有旧要求”：只有当前修订计划和清单摘要与现行 Task 授权版本、计划事件完全匹配的用户完整性确认，才能解除写入和结稿栅栏。修订应用还清空 Task 当前结果投影；历史 `task.result` 事件保留。
+- 定向回归：App `TestPendingTaskPlanRequirementRebaseBlocksSideEffectsAndAllowsReads`、`TestPendingTaskPlanRequirementRebaseRequiresAttestationForLegacyPlan` 通过；隔离 PostgreSQL `TestPostgresTaskCompletionRequiresAttestationAfterLegacyPlan`、`TestPostgresCloudDSHTaskPlanPersistsAndReplaysRequirementRebase` 与 `TestConversationRouteCreatesOneHostlessTaskAndRecordsRevisionIntent` 通过。`go test ./internal/worker -run '^$' -count=1` 编译通过，`git diff --check` 通过。
+- 仍未完成逐项 `redo/remove` 的执行/撤回确认、旧派生产物历史投影、连续修订/重放与 PC/iOS 原会话端到端。合并 S06 后 `cd server && go test ./... -count=1` 全量通过；首轮曾发现旧单文件 `./path` 审批被过早规范化，已修复并由定向及重跑全量回归通过。没有调用真实模型、登录 Portal 或部署服务。

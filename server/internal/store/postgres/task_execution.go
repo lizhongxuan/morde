@@ -3103,6 +3103,10 @@ ON CONFLICT (task_id,step_id) DO UPDATE SET task_revision=EXCLUDED.task_revision
 			}
 		}
 		if progress.Status == task.StatusCompleted {
+			if err := validateTaskRequirementRebaseForCompletion(ctx, tx, current.ID, current.OwnerID,
+				currentRevision, current.AuthVersion); err != nil {
+				return err
+			}
 			var unsettledChild bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
 SELECT 1 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id

@@ -414,6 +414,7 @@ WHERE id=$1 AND (task_id IS NULL OR task_id=$2) AND owner_id=$3 AND actor_id=$4 
 		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued',current_revision=desired_revision,lease_version=lease_version+1,file_delivery_intent=$5,
+result='',
 lease_owner='',lease_expires_at=NULL,waiting_reason='',event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='paused' AND current_revision=$3 AND desired_revision=$4 RETURNING event_seq`,
 			taskID, ownerID, current, desired, string(fileIntent)).Scan(&sequence)

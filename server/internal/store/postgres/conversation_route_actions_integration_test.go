@@ -493,17 +493,25 @@ WHERE owner_id=$1 AND source='task' AND call_id='revision-unknown-call'`, f.owne
 	if _, err := f.store.pool.Exec(ctx, `UPDATE task_revision_intents SET available_after=clock_timestamp() WHERE task_id=$1`, taskID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET result='stale result from an earlier revision' WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
 	if applied, err := f.store.ApplyNextConversationTaskRevision(ctx); err != nil || !applied {
 		t.Fatalf("confirmed revision was not queued: applied=%t err=%v", applied, err)
 	}
 	var pending, waiting int
+	var currentResult string
 	if err := f.store.pool.QueryRow(ctx, `SELECT t.status,t.current_revision,t.desired_revision,
  (SELECT count(*) FROM conversation_messages m WHERE m.task_id=t.id AND m.id=ANY($2::text[]) AND m.delivery_status='pending'),
- (SELECT count(*) FROM conversation_message_routes r WHERE r.message_id=ANY($2::text[]) AND r.state='waiting_adjustment')
+	 (SELECT count(*) FROM conversation_message_routes r WHERE r.message_id=ANY($2::text[]) AND r.state='waiting_adjustment'),t.result
 FROM tasks t WHERE t.id=$1`, taskID, []string{second.Message.ID, third.Message.ID}).
-		Scan(&taskStatus, &currentRevision, &desiredRevision, &pending, &waiting); err != nil ||
+		Scan(&taskStatus, &currentRevision, &desiredRevision, &pending, &waiting, &currentResult); err != nil ||
 		taskStatus != string(task.StatusQueued) || currentRevision != 2 || desiredRevision != 2 || pending != 2 || waiting != 2 {
-		t.Fatalf("revision queued or acknowledged incorrectly: status=%s current=%d desired=%d pending=%d waiting=%d err=%v", taskStatus, currentRevision, desiredRevision, pending, waiting, err)
+		t.Fatalf("revision queued or acknowledged incorrectly: status=%s current=%d desired=%d pending=%d waiting=%d result=%q err=%v",
+			taskStatus, currentRevision, desiredRevision, pending, waiting, currentResult, err)
+	}
+	if currentResult != "" {
+		t.Fatalf("new revision retained a prior candidate as its current result: %q", currentResult)
 	}
 }
 

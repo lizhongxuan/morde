@@ -165,6 +165,10 @@ type AgentToolCallAdmissionStore interface {
 // terminal zero-dispatch marker because a steer was accepted first.
 var ErrTaskInputPending = errors.New("task input superseded the tool call")
 
+// ErrTaskCompletionPending keeps a completed DSH session resumable when a
+// required revision manifest rebase or user attestation is still missing.
+var ErrTaskCompletionPending = errors.New("task completion is waiting for requirement review")
+
 type TaskInputPendingError struct {
 	PendingMessages []AgentConversationMessage
 }
@@ -1028,6 +1032,11 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		current.Authorization.Version != completion.AuthorizationVersion || current.AgentSessionID != completion.AgentSessionID ||
 		current.AgentSessionID == "" {
 		return domain.NewError(domain.CodeInvalidState, "cloud dsh completion checkpoint changed")
+	}
+	if cloudDSHTaskPlanRequirementRebasePending(details) {
+		// Keep this session resumable so it can persist the missing rebase or
+		// consume the user's explicit completeness attestation before retrying.
+		return ErrTaskCompletionPending
 	}
 	// The persisted intent comes from the task's routing or submission
 	// contract. A missing or invalid value cannot be reconstructed safely

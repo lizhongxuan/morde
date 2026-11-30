@@ -137,12 +137,29 @@ func requireCompleteTaskPlanBrief(details TaskDetails) error {
 
 func cloudDSHTaskPlanRequirementRebasePending(details TaskDetails) bool {
 	previous := details.PreviousRevisionPlan
-	if previous == nil || previous.RequirementManifest == nil {
+	if previous == nil {
 		return false
 	}
 	current := details.Plan
-	if details.Task.CurrentRevision == nil || current == nil || current.TaskRevision != *details.Task.CurrentRevision ||
-		current.Validate() != nil || current.RequirementRebase == nil {
+	if details.Task.CurrentRevision == nil || current == nil || current.TaskRevision != *details.Task.CurrentRevision || current.Validate() != nil {
+		return true
+	}
+	if previous.RequirementManifest == nil {
+		// Legacy plans cannot provide a trustworthy item-by-item rebase. Require
+		// the user to attest the complete current manifest before any operation
+		// can proceed; the Store repeats this check in the completion transaction.
+		if current.RequirementManifest == nil || details.PlanEventSequence == nil || details.RequirementManifestConfirmation == nil {
+			return true
+		}
+		digest, err := current.RequirementManifestDigest()
+		confirmation := details.RequirementManifestConfirmation
+		return err != nil || digest != current.RequirementManifest.Digest ||
+			*details.PlanEventSequence < 1 || confirmation.TaskID != details.Task.ID || confirmation.TaskRevision != current.TaskRevision ||
+			confirmation.PlanRevision != current.Revision || confirmation.PlanEventSequence != *details.PlanEventSequence ||
+			confirmation.ManifestDigest != digest || confirmation.TaskAuthorizationVersion != details.Task.Authorization.Version ||
+			!confirmation.RequirementsCompleteAttested || confirmation.AttestedAt == nil
+	}
+	if current.RequirementRebase == nil {
 		return true
 	}
 	digest, err := previous.RequirementManifestDigest()

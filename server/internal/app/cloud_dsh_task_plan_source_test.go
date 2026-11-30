@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
@@ -897,6 +898,44 @@ func TestPendingTaskPlanRequirementRebaseBlocksSideEffectsAndAllowsReads(t *test
 	if err != nil || result.Status != AgentToolFailed || !strings.Contains(result.Output, "requirement_rebase") ||
 		len(store.committedTaskProgress) != 0 {
 		t.Fatalf("side effect crossed the missing rebase gate: result=%#v err=%v progress=%d", result, err, len(store.committedTaskProgress))
+	}
+}
+
+func TestPendingTaskPlanRequirementRebaseRequiresAttestationForLegacyPlan(t *testing.T) {
+	_, _, current := newBriefPlanBroker(t)
+	revision := int64(1)
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	details := TaskDetails{Task: current}
+	previous := harnessBindingPlan(t)
+	previous.TaskRevision = 0
+	previous.RequirementManifest = nil
+	previous.RequirementRebase = nil
+	details.PreviousRevisionPlan = &previous
+	if !cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("legacy prior plan without a manifest must block writes until recovery is confirmed")
+	}
+
+	plan := harnessBindingPlan(t)
+	plan.TaskRevision = revision
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.RequirementManifest.Digest = digest
+	eventSequence := int64(42)
+	details.Plan, details.PlanEventSequence = &plan, &eventSequence
+	attestedAt := time.Now()
+	confirmation := &TaskRequirementManifestConfirmation{TaskID: current.ID, TaskRevision: revision,
+		PlanRevision: plan.Revision, PlanEventSequence: eventSequence, ManifestDigest: digest,
+		TaskAuthorizationVersion: current.Authorization.Version, RequirementsCompleteAttested: true, AttestedAt: &attestedAt}
+	details.RequirementManifestConfirmation = confirmation
+	confirmation.ManifestDigest = strings.Repeat("0", 64)
+	if !cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("attestation for a different manifest was accepted")
+	}
+	confirmation.ManifestDigest = digest
+	if cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("exact current plan attestation did not clear the legacy recovery gate")
 	}
 }
 

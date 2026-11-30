@@ -35,6 +35,7 @@ const (
 	cloudDSHWorkspaceSearchMaxBytes        = 2 << 20
 	cloudDSHWorkspaceSearchMaxResults      = 30
 	cloudDSHWorkspaceSearchMaxSnippetRunes = 240
+	cloudDSHWorkspacePatchMaxOperations    = 64
 )
 
 const (
@@ -61,6 +62,15 @@ type cloudDSHWorkspaceSnapshot struct {
 	emptyDirectories []string
 	directories      []workspace.Directory
 	manifestSHA256   string
+}
+
+type cloudDSHWorkspacePatchCandidate struct {
+	files            []workspace.File
+	emptyDirectories []string
+	directories      []workspace.Directory
+	contentBlocks    map[string][]byte
+	manifestSHA256   string
+	changes          []WorkspaceDiffChange
 }
 
 type cloudDSHWorkspaceListArguments struct {
@@ -91,9 +101,111 @@ type cloudDSHWorkspaceSearchArguments struct {
 }
 
 type cloudDSHWorkspaceWriteArguments struct {
-	ExpectedRevision int64  `json:"expected_revision"`
-	Path             string `json:"path"`
-	Content          string `json:"content"`
+	ExpectedRevision int64                             `json:"expected_revision"`
+	Path             string                            `json:"path"`
+	Content          string                            `json:"content"`
+	Operations       []cloudDSHWorkspacePatchOperation `json:"operations,omitempty"`
+}
+
+type cloudDSHWorkspacePatchOperation struct {
+	Action         string  `json:"action"`
+	Path           string  `json:"path"`
+	ExpectedSHA256 string  `json:"expected_sha256,omitempty"`
+	Content        *string `json:"content,omitempty"`
+}
+
+func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArguments, []cloudDSHWorkspacePatchOperation, bool, error) {
+	if !validAgentJSONObject(raw, maxAgentToolArgsBytes) {
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields["expected_revision"]) == 0 || strings.TrimSpace(string(fields["expected_revision"])) == "null" {
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace expected revision is required")
+	}
+	var arguments cloudDSHWorkspaceWriteArguments
+	if decodeStrictRuntimeResult(raw, &arguments) != nil || arguments.ExpectedRevision < 0 {
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+	}
+	operationsRaw, patchMode := fields["operations"]
+	if patchMode {
+		if len(arguments.Operations) == 0 || len(arguments.Operations) > cloudDSHWorkspacePatchMaxOperations ||
+			arguments.Path != "" || arguments.Content != "" {
+			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch arguments are invalid")
+		}
+		var rawOperations []map[string]json.RawMessage
+		if err := json.Unmarshal(operationsRaw, &rawOperations); err != nil || len(rawOperations) != len(arguments.Operations) {
+			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch operations are invalid")
+		}
+		for i, operation := range arguments.Operations {
+			_, hasContent := rawOperations[i]["content"]
+			_, hasExpectedSHA256 := rawOperations[i]["expected_sha256"]
+			switch operation.Action {
+			case "add":
+				if hasExpectedSHA256 || !hasContent || operation.Content == nil || !utf8.ValidString(*operation.Content) || len(*operation.Content) > cloudDSHWorkspaceWriteMaxBytes {
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch add content is invalid")
+				}
+			case "replace":
+				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || !hasContent || operation.Content == nil ||
+					!utf8.ValidString(*operation.Content) || len(*operation.Content) > cloudDSHWorkspaceWriteMaxBytes {
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch replacement is invalid")
+				}
+			case "delete":
+				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || hasContent || operation.Content != nil {
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace delete operation must not include content")
+				}
+			default:
+				return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch action is invalid")
+			}
+		}
+	} else {
+		if len(fields["path"]) == 0 || len(fields["content"]) == 0 || arguments.Path == "" ||
+			!utf8.ValidString(arguments.Content) || len(arguments.Content) > cloudDSHWorkspaceWriteMaxBytes {
+			return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+		}
+		content := arguments.Content
+		arguments.Operations = []cloudDSHWorkspacePatchOperation{{Action: "upsert", Path: arguments.Path, Content: &content}}
+	}
+	if err := validateCloudDSHWorkspacePatchOperations(arguments.Operations); err != nil {
+		return cloudDSHWorkspaceWriteArguments{}, nil, patchMode, err
+	}
+	return arguments, arguments.Operations, patchMode, nil
+}
+
+func validateCloudDSHWorkspacePatchOperations(operations []cloudDSHWorkspacePatchOperation) error {
+	if len(operations) == 0 || len(operations) > cloudDSHWorkspacePatchMaxOperations {
+		return domain.InvalidArgument("operations", "Workspace patch operation count is invalid")
+	}
+	paths := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		switch operation.Action {
+		case "add", "replace", "delete", "upsert":
+		default:
+			return domain.InvalidArgument("operations.action", "Workspace patch action is invalid")
+		}
+		// Preserve the original single-file authorization path, which normalizes
+		// its target only after approval. Multi-file patches require canonical
+		// paths before preview so the approved set cannot change shape.
+		if operation.Action != "upsert" {
+			if err := validateCloudDSHWorkspacePath(operation.Path); err != nil || cloudDSHWorkspacePathIsSensitive(operation.Path) {
+				return domain.InvalidArgument("operations.path", "Workspace patch path is invalid or restricted")
+			}
+		} else if operation.Path == "" {
+			return domain.InvalidArgument("operations.path", "Workspace write path is invalid")
+		}
+		if (operation.Action == "replace" || operation.Action == "delete") && !validSyncDigest(operation.ExpectedSHA256) ||
+			(operation.Action == "add" || operation.Action == "upsert") && operation.ExpectedSHA256 != "" {
+			return domain.InvalidArgument("operations.expected_sha256", "Workspace patch prior file digest is invalid")
+		}
+		folded := strings.ToLower(operation.Path)
+		for _, previous := range paths {
+			previous = strings.ToLower(previous)
+			if previous == folded || strings.HasPrefix(folded, previous+"/") || strings.HasPrefix(previous, folded+"/") {
+				return domain.InvalidArgument("operations.path", "Workspace patch paths must be unique and non-overlapping")
+			}
+		}
+		paths = append(paths, operation.Path)
+	}
+	return nil
 }
 
 type cloudDSHWorkspaceListEntry struct {
@@ -227,12 +339,16 @@ func cloudDSHWorkspaceToolDefinitions(revision int64, liveDirectory bool) []Agen
 	readDescription := "Read a small UTF-8 regular file from this Hostless Task's bound Workspace at an explicit revision."
 	searchDescription := "Search for a literal, case-insensitive text string in regular UTF-8 files from this Hostless Task's bound Workspace revision."
 	writeDescription := "A successful write commits a new immutable Workspace revision and returns its manifest digest and durable receipt."
+	writeParameters := json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":24576}},"required":["expected_revision"],"additionalProperties":false}`)
 	if liveDirectory {
 		revisionNote = fmt.Sprintf(" The task checkpoint revision is %d. Workspace calls read the live directory; expected_revision identifies the task checkpoint and does not freeze Host changes.", revision)
 		listDescription = "List files and directories from this Hostless Task's live Workspace directory."
 		readDescription = "Read a small UTF-8 regular file from this Hostless Task's live Workspace directory."
 		searchDescription = "Search for a literal, case-insensitive text string in regular UTF-8 files from this Hostless Task's live Workspace directory."
 		writeDescription = "A successful write records a durable receipt and historical snapshot without replacing the live directory."
+	} else {
+		writeDescription += " For one atomic multi-file change, provide operations with add, replace, or delete actions; replace and delete must include the old file's expected_sha256 from this revision. The entire patch uses one expected_revision and is published as one revision."
+		writeParameters = json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":24576},"operations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","delete"]},"path":{"type":"string","minLength":1,"maxLength":4096},"expected_sha256":{"type":"string","minLength":64,"maxLength":64},"content":{"type":"string","maxLength":24576}},"required":["action","path"],"additionalProperties":false}}},"required":["expected_revision"],"additionalProperties":false}`)
 	}
 	definitions := []AgentToolDefinition{
 		{
@@ -256,7 +372,7 @@ func cloudDSHWorkspaceToolDefinitions(revision int64, liveDirectory bool) []Agen
 		{
 			ModelTool: ModelTool{Name: cloudDSHWorkspaceWriteToolName,
 				Description: "Create or replace a small UTF-8 regular file in this Hostless Task's bound Workspace. expected_revision must equal the task checkpoint." + revisionNote + " " + writeDescription + " Credential paths, symbolic links, and stale revisions are rejected.",
-				Parameters:  json.RawMessage(`{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"path":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":24576}},"required":["expected_revision","path","content"],"additionalProperties":false}`), Strict: true},
+				Parameters:  writeParameters, Strict: true},
 			RequiredScope: identity.ScopeTaskSubmit,
 		},
 	}
@@ -314,7 +430,7 @@ func (t *cloudDSHWorkspaceTools) execute(ctx context.Context, current task.Task,
 			result, err = t.search(operationCtx, current, value)
 		case cloudDSHWorkspaceWriteToolName:
 			var value cloudDSHWorkspaceWriteArguments
-			if decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < 0 || !utf8.ValidString(value.Content) || len(value.Content) > cloudDSHWorkspaceWriteMaxBytes {
+			if decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < 0 {
 				return domain.InvalidArgument("tool_call.arguments", "Workspace write arguments are invalid")
 			}
 			result, err = t.write(operationCtx, current, call, arguments, value, approval)
@@ -633,6 +749,14 @@ func truncateWorkspaceSearchSnippet(value string, maxRunes int) string {
 
 func (t *cloudDSHWorkspaceTools) write(ctx context.Context, current task.Task, call ModelToolCall, rawArguments json.RawMessage,
 	arguments cloudDSHWorkspaceWriteArguments, approval *task.PendingRequest) (AgentToolResult, error) {
+	parsed, operations, patchMode, parseErr := parseCloudDSHWorkspaceWriteRequest(rawArguments)
+	if parseErr != nil {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace write arguments are invalid")), nil
+	}
+	arguments = parsed
+	if patchMode {
+		return t.publishWorkspacePatch(ctx, current, call, rawArguments, arguments, operations, approval)
+	}
 	if err := validateCloudDSHWorkspacePath(arguments.Path); err != nil {
 		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidArgument, "Workspace path is invalid")), nil
 	}
@@ -774,6 +898,218 @@ func (t *cloudDSHWorkspaceTools) write(ctx context.Context, current task.Task, c
 		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeConflict, "Workspace publish receipt approval binding changed")), nil
 	}
 	return cloudDSHWorkspaceReceiptResult(receipt, operationKey), nil
+}
+
+func (t *cloudDSHWorkspaceTools) publishWorkspacePatch(ctx context.Context, current task.Task, call ModelToolCall, rawArguments json.RawMessage,
+	arguments cloudDSHWorkspaceWriteArguments, operations []cloudDSHWorkspacePatchOperation, approval *task.PendingRequest) (AgentToolResult, error) {
+	requestHash, err := agentOperationHash(call.Name, rawArguments)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	if !hostlessWorkspaceWriteApprovalMatches(current, call, requestHash[:], approval) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeForbidden, "Workspace patch approval does not match the current Task revision and tool call")), nil
+	}
+	liveDirectory, err := t.workspaces.UsesLiveDirectorySource(ctx, taskWorkspaceOwner(current), current.WorkspaceID)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
+	if liveDirectory {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidState, "multi-file Workspace patches require an immutable revision source")), nil
+	}
+	operationKey := agentOperationKey(call.CallID)
+	findReceipt := func() (TaskWorkspacePublishReceipt, bool, error) {
+		receipt, err := t.workspaces.FindTaskWorkspacePublishReceipt(ctx, current.OwnerID, current.ID, current.WorkspaceID, operationKey)
+		if domain.CodeOf(err) == domain.CodeNotFound {
+			return TaskWorkspacePublishReceipt{}, false, nil
+		}
+		if err != nil {
+			return TaskWorkspacePublishReceipt{}, false, err
+		}
+		if receipt.WorkspaceID != current.WorkspaceID || receipt.RequestHash != hex.EncodeToString(requestHash[:]) ||
+			!taskWorkspacePublishReceiptMatchesApproval(receipt, call, approval) {
+			return TaskWorkspacePublishReceipt{}, false, domain.NewError(domain.CodeConflict, "Workspace operation key was reused with a different request")
+		}
+		if receipt.BaseRevision != arguments.ExpectedRevision {
+			return TaskWorkspacePublishReceipt{}, false, domain.NewError(domain.CodeInvalidState, "Workspace receipt base revision differs from the request")
+		}
+		return receipt, true, nil
+	}
+	if receipt, found, err := findReceipt(); err != nil {
+		return cloudDSHWorkspacePublishFailure(err), nil
+	} else if found && receipt.State != TaskWorkspacePublishPending {
+		return cloudDSHWorkspaceReceiptResult(receipt, operationKey), nil
+	}
+	if current.WorkspaceCheckpointRevision == nil || arguments.ExpectedRevision != *current.WorkspaceCheckpointRevision {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch revision is stale")), nil
+	}
+	candidate, err := t.buildWorkspacePatchCandidate(ctx, current, arguments.ExpectedRevision, operations)
+	if err != nil {
+		return cloudDSHWorkspaceFailure(err), nil
+	}
+	command := TaskWorkspacePublishCommand{
+		OwnerID: current.OwnerID, TaskID: current.ID, WorkspaceID: current.WorkspaceID, LeaseOwner: current.Lease.Owner,
+		ProjectID: current.ProjectID, InitiatorID: current.InitiatorID, WorkspaceOwnerID: taskWorkspaceOwner(current),
+		LeaseVersion: current.Lease.Version, InputRevision: *current.InputRevision, BaseRevision: arguments.ExpectedRevision,
+		InputManifestSHA256: hex.EncodeToString(current.ContextDigest), OperationKey: operationKey, RequestHash: requestHash[:],
+		TaskRevision: *approval.TaskRevision, CallID: approval.CallID, ToolName: approval.ToolName,
+		ApprovalID: approval.ID, ApprovalVersion: approval.Version, ApprovalRequestHash: append([]byte(nil), approval.RequestHash...),
+	}
+	receipt, err := t.workspaces.ReserveTaskWorkspacePublish(ctx, command)
+	if err != nil {
+		if found, ok, findErr := findReceipt(); findErr == nil && ok && found.State != TaskWorkspacePublishPending {
+			return cloudDSHWorkspaceReceiptResult(found, operationKey), nil
+		}
+		return cloudDSHWorkspaceFailure(err), nil
+	}
+	if !taskWorkspacePublishReceiptMatchesApproval(receipt, call, approval) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeConflict, "Workspace publish receipt approval binding changed")), nil
+	}
+	if receipt.State != TaskWorkspacePublishPending {
+		return cloudDSHWorkspaceReceiptResult(receipt, operationKey), nil
+	}
+	receipt, err = t.workspaces.CommitTaskWorkspacePublish(ctx, command, candidate.files, candidate.emptyDirectories,
+		candidate.directories, candidate.manifestSHA256, func(_ context.Context, digest string) ([]byte, error) {
+			data, exists := candidate.contentBlocks[digest]
+			if !exists {
+				return nil, domain.NewError(domain.CodeNotFound, "Workspace patch output block is missing")
+			}
+			return append([]byte(nil), data...), nil
+		})
+	if err != nil {
+		foundReceipt, found, findErr := findReceipt()
+		if findErr != nil || (found && (foundReceipt.State == TaskWorkspacePublishPending ||
+			foundReceipt.State == TaskWorkspacePublishSucceeded && foundReceipt.ManifestSHA256 != candidate.manifestSHA256)) {
+			return AgentToolResult{Status: AgentToolUnknown}, nil
+		}
+		if found {
+			return cloudDSHWorkspaceReceiptResult(foundReceipt, operationKey), nil
+		}
+		return cloudDSHWorkspacePublishFailure(err), nil
+	}
+	if !taskWorkspacePublishReceiptMatchesApproval(receipt, call, approval) {
+		return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeConflict, "Workspace publish receipt approval binding changed")), nil
+	}
+	return cloudDSHWorkspaceReceiptResult(receipt, operationKey), nil
+}
+
+func (t *cloudDSHWorkspaceTools) buildWorkspacePatchCandidate(ctx context.Context, current task.Task, expectedRevision int64,
+	operations []cloudDSHWorkspacePatchOperation) (cloudDSHWorkspacePatchCandidate, error) {
+	if current.WorkspaceCheckpointRevision == nil || expectedRevision != *current.WorkspaceCheckpointRevision {
+		return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch revision is stale")
+	}
+	snapshot, err := t.readSnapshot(ctx, current, expectedRevision)
+	if err != nil {
+		return cloudDSHWorkspacePatchCandidate{}, err
+	}
+	workspaceValue, err := t.workspaces.store.GetWorkspace(ctx, current.WorkspaceID)
+	if err != nil {
+		return cloudDSHWorkspacePatchCandidate{}, err
+	}
+	if workspaceValue.OwnerID != taskWorkspaceOwner(current) || workspaceValue.State != workspace.StateReady || workspaceValue.DeletedAt != nil ||
+		workspaceValue.Revision != expectedRevision {
+		return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace changed since the task checkpoint")
+	}
+	files := append([]workspace.File(nil), snapshot.files...)
+	emptyDirectories := append([]string(nil), snapshot.emptyDirectories...)
+	directories := append([]workspace.Directory(nil), snapshot.directories...)
+	contentBlocks := make(map[string][]byte)
+	for _, operation := range operations {
+		working := snapshot
+		working.files, working.emptyDirectories, working.directories = files, emptyDirectories, directories
+		oldFile, exact := workspaceFileByPath(files, operation.Path)
+		caseFoldExists := false
+		for _, file := range files {
+			if strings.EqualFold(file.Path, operation.Path) {
+				caseFoldExists = true
+				break
+			}
+		}
+		switch operation.Action {
+		case "add":
+			if caseFoldExists {
+				return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace add target already exists")
+			}
+		case "replace":
+			if !exact || oldFile.SHA256 != operation.ExpectedSHA256 ||
+				workspace.CanonicalFileKind(oldFile.Kind) != workspace.FileKindRegular || oldFile.HardlinkTo != "" {
+				return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace replace target is not a regular file")
+			}
+		case "delete":
+			if !exact || oldFile.SHA256 != operation.ExpectedSHA256 ||
+				workspace.CanonicalFileKind(oldFile.Kind) != workspace.FileKindRegular || oldFile.HardlinkTo != "" ||
+				workspacePathHasSymlinkAncestor(files, operation.Path, true) {
+				return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace delete target is not a regular file")
+			}
+			for _, file := range files {
+				if file.HardlinkTo == operation.Path {
+					return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace hard-link targets cannot be deleted")
+				}
+			}
+			filtered := make([]workspace.File, 0, len(files)-1)
+			for _, file := range files {
+				if file.Path != operation.Path {
+					filtered = append(filtered, file)
+				}
+			}
+			files = filtered
+			continue
+		case "upsert":
+		default:
+			return cloudDSHWorkspacePatchCandidate{}, domain.InvalidArgument("operations.action", "Workspace patch action is invalid")
+		}
+		if operation.Content == nil {
+			return cloudDSHWorkspacePatchCandidate{}, domain.InvalidArgument("operations.content", "Workspace patch file content is required")
+		}
+		newFile, err := workspaceSnapshotWriteFile(working, operation.Path, []byte(*operation.Content))
+		if err != nil {
+			return cloudDSHWorkspacePatchCandidate{}, err
+		}
+		replaced := false
+		updated := make([]workspace.File, 0, len(files)+1)
+		for _, file := range files {
+			if file.Path == newFile.Path {
+				updated = append(updated, newFile)
+				replaced = true
+				continue
+			}
+			updated = append(updated, file)
+		}
+		if !replaced {
+			updated = append(updated, newFile)
+		}
+		files = updated
+		contentBlocks[newFile.SHA256] = []byte(*operation.Content)
+		emptyDirectories = filterWorkspacePatchPopulatedDirectories(emptyDirectories, operation.Path)
+		working.files, working.emptyDirectories, working.directories = files, emptyDirectories, directories
+		directories = cloudDSHWorkspaceWriteDirectories(working, operation.Path)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	sort.Strings(emptyDirectories)
+	sort.Slice(directories, func(i, j int) bool { return directories[i].Path < directories[j].Path })
+	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(files, emptyDirectories, directories)
+	if err != nil {
+		return cloudDSHWorkspacePatchCandidate{}, domain.NewError(domain.CodeWorkspaceConflict, "Workspace patch manifest is invalid")
+	}
+	changes, err := diffWorkspaceSnapshots(snapshot.files, snapshot.emptyDirectories, snapshot.directories,
+		files, emptyDirectories, directories)
+	if err != nil {
+		return cloudDSHWorkspacePatchCandidate{}, err
+	}
+	return cloudDSHWorkspacePatchCandidate{files: files, emptyDirectories: emptyDirectories,
+		directories: directories, contentBlocks: contentBlocks, manifestSHA256: manifestSHA, changes: changes}, nil
+}
+
+func filterWorkspacePatchPopulatedDirectories(directories []string, filePath string) []string {
+	result := make([]string, 0, len(directories))
+	foldedPath := strings.ToLower(filePath)
+	for _, directory := range directories {
+		foldedDirectory := strings.ToLower(directory)
+		if foldedDirectory == foldedPath || strings.HasPrefix(foldedPath, foldedDirectory+"/") {
+			continue
+		}
+		result = append(result, directory)
+	}
+	return result
 }
 
 func (t *cloudDSHWorkspaceTools) readSnapshot(ctx context.Context, current task.Task, revision int64) (cloudDSHWorkspaceSnapshot, error) {
@@ -1125,20 +1461,19 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 			}
 			return AgentToolResult{}, err
 		}
-		// The minimal-diff gate (E06) does run here, unlike the failing-test
-		// gate (E03): it only compares the written path against the fix
-		// plan's changed_files allow set, so it needs no shell and cannot
-		// deadlock a hostless fix task.
-		var writeArguments cloudDSHWorkspaceWriteArguments
-		if decodeStrictRuntimeResult([]byte(call.Arguments), &writeArguments) != nil || writeArguments.Path == "" {
+		// The minimal-diff gate checks every path in an atomic Workspace patch.
+		_, operations, _, parseErr := parseCloudDSHWorkspaceWriteRequest([]byte(call.Arguments))
+		if parseErr != nil {
 			return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "Workspace write arguments are invalid")
 		}
-		if err := requireMinimalDiffWrite(details, writeArguments.Path); err != nil {
-			if result, handled, gateErr := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput,
-				"File is outside the fix plan; no action was executed."); handled {
-				return result, gateErr
+		for _, operation := range operations {
+			if err := requireMinimalDiffWrite(details, operation.Path); err != nil {
+				if result, handled, gateErr := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput,
+					"File is outside the fix plan; no action was executed."); handled {
+					return result, gateErr
+				}
+				return AgentToolResult{}, err
 			}
-			return AgentToolResult{}, err
 		}
 		// The failing-test gate (E03) deliberately does not run here: this
 		// hostless path has no shell tool, so a failing test can never be
@@ -1211,13 +1546,8 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 
 func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, details TaskDetails, current task.Task, step task.Step,
 	usage task.Usage, call ModelToolCall, checkpointOutput *string) (AgentToolResult, bool, error) {
-	arguments, err := validateAgentToolArguments(call.Arguments)
+	arguments, operations, patchMode, err := parseCloudDSHWorkspaceWriteRequest([]byte(call.Arguments))
 	if err != nil {
-		return AgentToolResult{}, true, domain.InvalidArgument("tool_call.arguments", "Workspace write arguments are invalid")
-	}
-	var write cloudDSHWorkspaceWriteArguments
-	if decodeStrictRuntimeResult(arguments, &write) != nil || write.ExpectedRevision < 0 || !utf8.ValidString(write.Content) ||
-		len(write.Content) > cloudDSHWorkspaceWriteMaxBytes {
 		return AgentToolResult{}, true, domain.InvalidArgument("tool_call.arguments", "Workspace write arguments are invalid")
 	}
 	requestHash, err := agentOperationHash(call.Name, json.RawMessage(call.Arguments))
@@ -1245,7 +1575,7 @@ func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, detail
 				result, err := b.commitApprovalMismatch(ctx, current, call.Name, details.Steps)
 				return result, true, err
 			}
-			request := AgentToolRequest{Task: current, Call: call, Arguments: arguments, OperationKey: agentOperationKey(call.CallID)}
+			request := AgentToolRequest{Task: current, Call: call, Arguments: json.RawMessage(call.Arguments), OperationKey: agentOperationKey(call.CallID)}
 			result, err := b.rejectApprovedToolCall(ctx, current, step, usage, request)
 			return result, true, err
 		case task.PendingRequestExpired:
@@ -1264,7 +1594,7 @@ func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, detail
 					"The expired Workspace approval has a prior or checkpointed result that cannot be replayed safely.")
 				return result, true, err
 			}
-			request := AgentToolRequest{Task: current, Call: call, Arguments: arguments, OperationKey: operationKey}
+			request := AgentToolRequest{Task: current, Call: call, Arguments: json.RawMessage(call.Arguments), OperationKey: operationKey}
 			result, err := b.expireApprovedToolCall(ctx, current, step, usage, request)
 			return result, true, err
 		default:
@@ -1279,7 +1609,26 @@ func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, detail
 		}
 		version = pending.Version + 1
 	}
-	approval := cloudDSHWorkspaceWriteApproval(write, current.WorkspaceID)
+	var approval AgentApprovalRequest
+	if patchMode {
+		liveDirectory, liveErr := b.workspaceTools.workspaces.UsesLiveDirectorySource(ctx, taskWorkspaceOwner(current), current.WorkspaceID)
+		if liveErr != nil {
+			return AgentToolResult{}, true, liveErr
+		}
+		if liveDirectory {
+			return cloudDSHWorkspaceFailure(domain.NewError(domain.CodeInvalidState, "multi-file Workspace patches require an immutable revision source")), true, nil
+		}
+		candidate, candidateErr := b.workspaceTools.buildWorkspacePatchCandidate(ctx, current, arguments.ExpectedRevision, operations)
+		if candidateErr != nil {
+			return cloudDSHWorkspaceFailure(candidateErr), true, nil
+		}
+		approval, err = cloudDSHWorkspacePatchApproval(arguments, operations, candidate, current.WorkspaceID)
+		if err != nil {
+			return cloudDSHWorkspaceFailure(err), true, nil
+		}
+	} else {
+		approval = cloudDSHWorkspaceWriteApproval(arguments, current.WorkspaceID)
+	}
 	newPending, err := newHostlessWorkspaceApproval(current, call, requestHash[:], approval, version, task.ApprovalTriggerWorkspaceLiveWrite)
 	if err != nil {
 		return AgentToolResult{}, true, err
@@ -1294,6 +1643,9 @@ func (b *CloudDSHToolBroker) authorizeWorkspaceWrite(ctx context.Context, detail
 	newPending.EvidencePointer = pointer
 	newPending.TotalCostMicros = TaskBillingTotalActualMicros(details.Billing)
 	step.Status, step.Title, step.Summary = task.StepWaitingUser, "Save Workspace file", approval.Content
+	if patchMode {
+		step.Title = "Review Workspace patch"
+	}
 	if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "approval_required", "task.waiting_user", approval, newPending); err != nil {
 		return AgentToolResult{}, true, err
 	}
@@ -1357,6 +1709,40 @@ func cloudDSHWorkspaceWriteApproval(write cloudDSHWorkspaceWriteArguments, works
 	}
 }
 
+func cloudDSHWorkspacePatchApproval(arguments cloudDSHWorkspaceWriteArguments, operations []cloudDSHWorkspacePatchOperation,
+	candidate cloudDSHWorkspacePatchCandidate, workspaceID string) (AgentApprovalRequest, error) {
+	var preview strings.Builder
+	fmt.Fprintf(&preview, "Workspace: %s · base revision %d\nCandidate SHA-256: %s\n", workspaceID, arguments.ExpectedRevision, candidate.manifestSHA256)
+	explicitPaths := make(map[string]struct{}, len(operations))
+	for _, operation := range operations {
+		foldedPath := strings.ToLower(operation.Path)
+		explicitPaths[foldedPath] = struct{}{}
+		fmt.Fprintf(&preview, "%s %s\n", operation.Action, operation.Path)
+		if operation.ExpectedSHA256 != "" {
+			fmt.Fprintf(&preview, "  prior SHA-256: %s\n", operation.ExpectedSHA256)
+		}
+	}
+	for _, change := range candidate.changes {
+		if _, exists := explicitPaths[strings.ToLower(change.Path)]; exists {
+			continue
+		}
+		isDirectory := change.Before != nil && change.Before.Kind == "directory" || change.After != nil && change.After.Kind == "directory"
+		if isDirectory {
+			fmt.Fprintf(&preview, "directory %s %s\n", change.Action, change.Path)
+		}
+	}
+	approval := AgentApprovalRequest{
+		Object:               "Apply a multi-file patch to your Workspace",
+		Content:              preview.String(),
+		Impact:               "This applies every listed Workspace path together as one saved revision, only after you approve.",
+		RejectionConsequence: "If you reject, none of the listed Workspace changes are saved.",
+	}
+	if _, ok := boundedApproval(approval); !ok {
+		return AgentApprovalRequest{}, domain.NewError(domain.CodeResultTooLarge, "Workspace patch preview exceeds the approval limit")
+	}
+	return approval, nil
+}
+
 func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Context, current task.Task, inputs []ModelInput) ([]AgentVerifiedArtifact, error) {
 	if !cloudDSHWorkspaceToolsEligible(current) || b.workspaceTools == nil {
 		for _, input := range inputs {
@@ -1406,9 +1792,10 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 		if len(input.Arguments) == 0 || len(input.Arguments) > maxAgentToolArgsBytes || !validAgentJSONObject([]byte(input.Arguments), maxAgentToolArgsBytes) {
 			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history arguments are invalid")
 		}
-		var arguments cloudDSHWorkspaceWriteArguments
-		if decodeStrictRuntimeResult([]byte(input.Arguments), &arguments) != nil || arguments.ExpectedRevision < *current.InputRevision ||
-			current.WorkspaceCheckpointRevision == nil || arguments.ExpectedRevision > *current.WorkspaceCheckpointRevision {
+		arguments, operations, patchMode, parseErr := parseCloudDSHWorkspaceWriteRequest([]byte(input.Arguments))
+		if parseErr != nil || arguments.ExpectedRevision < *current.InputRevision ||
+			current.WorkspaceCheckpointRevision == nil || arguments.ExpectedRevision > *current.WorkspaceCheckpointRevision ||
+			(liveDirectory && patchMode) {
 			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history revision is invalid")
 		}
 		requestHash, err := agentOperationHash(input.Name, json.RawMessage(input.Arguments))
@@ -1437,10 +1824,16 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 			if result.Status != AgentToolSucceeded || output.Output != result.Output {
 				return nil, domain.NewError(domain.CodeInvalidState, "Workspace write output does not match its durable receipt")
 			}
-			if existing, ok := latestByPath[arguments.Path]; !ok || receipt.PublishedRevision > existing.Revision {
-				latestByPath[arguments.Path] = AgentVerifiedArtifact{
-					Label: path.Base(arguments.Path), Path: arguments.Path, SourceCallID: SafeTaskValidationCallID(input.CallID), WorkspaceID: current.WorkspaceID,
-					Revision: receipt.PublishedRevision,
+			for _, operation := range operations {
+				if operation.Action == "delete" {
+					delete(latestByPath, operation.Path)
+					continue
+				}
+				if existing, ok := latestByPath[operation.Path]; !ok || receipt.PublishedRevision > existing.Revision {
+					latestByPath[operation.Path] = AgentVerifiedArtifact{
+						Label: path.Base(operation.Path), Path: operation.Path, SourceCallID: SafeTaskValidationCallID(input.CallID), WorkspaceID: current.WorkspaceID,
+						Revision: receipt.PublishedRevision,
+					}
 				}
 			}
 		case TaskWorkspacePublishConflict, TaskWorkspacePublishQuotaRejected:

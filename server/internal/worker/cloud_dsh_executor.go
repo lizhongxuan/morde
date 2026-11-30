@@ -1066,10 +1066,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			completeCtx, cancelComplete := context.WithTimeout(ctx, 30*time.Second)
 			defer cancelComplete()
 			if err := e.options.Completion.Complete(completeCtx, value, completion); err != nil {
-				if errors.Is(err, app.ErrTaskInputPending) {
-					// The Task-lock completion gate proved that user input won the
-					// finalization race. Keep the Task running so lease recovery can
-					// resume this same Session and consume its pending inbox.
+				if errors.Is(err, app.ErrTaskInputPending) || errors.Is(err, app.ErrTaskCompletionPending) {
+					// A finalization gate found accepted input or an unresolved
+					// requirement review. Keep the Task running so lease recovery can
+					// resume this same session instead of publishing a stale result.
 					retErr = ErrCloudDSHCompletionPending
 					return
 				}

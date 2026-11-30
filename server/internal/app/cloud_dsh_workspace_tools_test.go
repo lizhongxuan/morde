@@ -773,6 +773,9 @@ func TestCloudDSHWorkspaceSearchIsRegisteredForHostlessTasks(t *testing.T) {
 		if definition.Name == cloudDSHWorkspaceSearchToolName && !definition.Strict {
 			t.Errorf("Hostless Workspace search tool must use strict arguments: %#v", definition)
 		}
+		if definition.Name == cloudDSHWorkspaceWriteToolName && (!definition.Strict || !bytes.Contains(definition.Parameters, []byte(`"operations"`))) {
+			t.Errorf("Hostless Workspace write tool must expose the strict atomic patch arguments: %#v", definition)
+		}
 	}
 	if !seen[cloudDSHWorkspaceListToolName] || !seen[cloudDSHWorkspaceReadToolName] ||
 		!seen[cloudDSHWorkspaceSearchToolName] || !seen[cloudDSHWorkspaceWriteToolName] {
@@ -829,6 +832,198 @@ func TestCloudDSHWorkspaceWriteRequiresApprovalAndCommitsOnlyTheApprovedCall(t *
 	replayed, err := broker.Reconcile(context.Background(), resumed, call, &checkpoint)
 	if err != nil || replayed.Status != result.Status || replayed.Output != result.Output || workspaceStore.commits != 1 {
 		t.Fatalf("approved Workspace write replay = %#v, err=%v; commits=%d", replayed, err, workspaceStore.commits)
+	}
+}
+
+func TestCloudDSHWorkspacePatchApprovalPreviewsAndCommitsOneAtomicRevision(t *testing.T) {
+	replaced := syncServiceFile("src/replace.txt", []byte("before"))
+	deleted := syncServiceFile("src/delete.txt", []byte("remove me"))
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	workspaceStore.snapshots[0] = []workspace.File{replaced, deleted}
+	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(workspaceStore.snapshots[0], nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.ContextDigest, err = hex.DecodeString(manifestSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.details.Task.ContextDigest = current.ContextDigest
+	blocks := broker.workspaceTools.workspaces.blocks.(*syncBlockMemory)
+	blocks.data[replaced.SHA256] = []byte("before")
+	blocks.data[deleted.SHA256] = []byte("remove me")
+	replacement := "after"
+	added := "new file"
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "patch-three-paths", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations: []cloudDSHWorkspacePatchOperation{
+			{Action: "replace", Path: "src/replace.txt", ExpectedSHA256: replaced.SHA256, Content: &replacement},
+			{Action: "add", Path: "docs/added.txt", Content: &added},
+			{Action: "delete", Path: "src/delete.txt", ExpectedSHA256: deleted.SHA256},
+		},
+	})
+	first, err := broker.Execute(context.Background(), current, call)
+	pending := store.details.PendingRequest
+	if err != nil || first.Status != AgentToolNeedsUser || pending == nil || workspaceStore.commits != 0 || workspaceStore.workspace.Revision != 0 {
+		t.Fatalf("initial Workspace patch = %#v, err=%v; pending=%#v commits=%d revision=%d",
+			first, err, pending, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+	for _, path := range []string{"src/replace.txt", "docs/added.txt", "src/delete.txt"} {
+		if !strings.Contains(pending.Content, path) {
+			t.Errorf("approval preview omitted patched path %q: %s", path, pending.Content)
+		}
+	}
+	if !strings.Contains(pending.Content, replaced.SHA256) || !strings.Contains(pending.Content, deleted.SHA256) {
+		t.Fatalf("approval preview omitted prior file digests: %s", pending.Content)
+	}
+	if !strings.Contains(pending.Content, "Candidate SHA-256:") || !strings.Contains(pending.Content, "replace") ||
+		!strings.Contains(pending.Content, "add") || !strings.Contains(pending.Content, "delete") {
+		t.Fatalf("approval preview is missing candidate identity or actions: %s", pending.Content)
+	}
+
+	resumed := resumeCloudDSHT08WorkspaceApproval(store, task.PendingRequestApproved, task.PendingDecisionApprove)
+	result, err := broker.Reconcile(context.Background(), resumed, call, nil)
+	var receipt cloudDSHWorkspaceWriteReceiptOutput
+	if err != nil || result.Status != AgentToolSucceeded || decodeStrictRuntimeResult([]byte(result.Output), &receipt) != nil ||
+		receipt.BaseRevision != 0 || receipt.PublishedRevision != 1 || workspaceStore.commits != 1 || workspaceStore.workspace.Revision != 1 {
+		t.Fatalf("approved Workspace patch = %#v, err=%v, receipt=%#v commits=%d revision=%d",
+			result, err, receipt, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+	if len(workspaceStore.snapshots[1]) != 2 {
+		t.Fatalf("atomic patch snapshot has %d files, want replace + add only: %#v", len(workspaceStore.snapshots[1]), workspaceStore.snapshots[1])
+	}
+	if file, ok := workspaceFileByPath(workspaceStore.snapshots[1], "src/replace.txt"); !ok || file.SHA256 != sha256Hex([]byte(replacement)) {
+		t.Fatalf("replacement was not published: %+v, found=%v", file, ok)
+	}
+	if file, ok := workspaceFileByPath(workspaceStore.snapshots[1], "docs/added.txt"); !ok || file.SHA256 != sha256Hex([]byte(added)) {
+		t.Fatalf("addition was not published: %+v, found=%v", file, ok)
+	}
+	if _, ok := workspaceFileByPath(workspaceStore.snapshots[1], "src/delete.txt"); ok {
+		t.Fatal("deleted file is still present in the committed revision")
+	}
+
+	replayed, err := broker.workspaceTools.execute(context.Background(), current, call, pending, true, nil)
+	if err != nil || replayed.Status != AgentToolSucceeded || replayed.Output != result.Output || workspaceStore.commits != 1 {
+		t.Fatalf("exact Workspace patch replay = %#v, err=%v; commits=%d", replayed, err, workspaceStore.commits)
+	}
+	changedContent := "different after"
+	changedCall := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, call.CallID, cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations: []cloudDSHWorkspacePatchOperation{
+			{Action: "replace", Path: "src/replace.txt", ExpectedSHA256: replaced.SHA256, Content: &changedContent},
+			{Action: "add", Path: "docs/added.txt", Content: &added},
+			{Action: "delete", Path: "src/delete.txt", ExpectedSHA256: deleted.SHA256},
+		},
+	})
+	changedResult, err := broker.workspaceTools.execute(context.Background(), current, changedCall,
+		approvedWorkspaceWriteForTest(t, current, changedCall), false, nil)
+	if err != nil || changedResult.Status != AgentToolFailed || workspaceStore.commits != 1 || workspaceStore.workspace.Revision != 1 {
+		t.Fatalf("changed content reused patch operation key = %#v, err=%v; commits=%d revision=%d",
+			changedResult, err, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+}
+
+func TestCloudDSHWorkspacePatchRejectsTraversalDuplicateAndOverlappingPaths(t *testing.T) {
+	tools, store, _, current := newCloudDSHT08WorkspaceTools(t, nil, nil, nil)
+	content := "body"
+	tests := []struct {
+		name       string
+		operations []cloudDSHWorkspacePatchOperation
+	}{
+		{name: "traversal", operations: []cloudDSHWorkspacePatchOperation{{Action: "add", Path: "../outside.txt", Content: &content}}},
+		{name: "sensitive", operations: []cloudDSHWorkspacePatchOperation{{Action: "add", Path: ".env", Content: &content}}},
+		{name: "case-fold duplicate", operations: []cloudDSHWorkspacePatchOperation{
+			{Action: "add", Path: "src/A.txt", Content: &content}, {Action: "add", Path: "src/a.txt", Content: &content},
+		}},
+		{name: "overlapping file paths", operations: []cloudDSHWorkspacePatchOperation{
+			{Action: "add", Path: "src", Content: &content}, {Action: "add", Path: "src/child.txt", Content: &content},
+		}},
+		{name: "replace without prior digest", operations: []cloudDSHWorkspacePatchOperation{{Action: "replace", Path: "src/file.txt", Content: &content}}},
+		{name: "delete without prior digest", operations: []cloudDSHWorkspacePatchOperation{{Action: "delete", Path: "src/file.txt"}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "invalid-patch-"+strings.ReplaceAll(test.name, " ", "-"), cloudDSHWorkspaceWriteArguments{
+				ExpectedRevision: 0, Operations: test.operations,
+			})
+			result, err := tools.execute(context.Background(), current, call, approvedWorkspaceWriteForTest(t, current, call), false, nil)
+			if err != nil || result.Status != AgentToolFailed || store.commits != 0 || store.workspace.Revision != 0 || len(store.taskWorkspacePublishReceipts) != 0 {
+				t.Fatalf("invalid patch = %#v, err=%v; commits=%d revision=%d receipts=%d",
+					result, err, store.commits, store.workspace.Revision, len(store.taskWorkspacePublishReceipts))
+			}
+		})
+	}
+}
+
+func TestCloudDSHWorkspacePatchRejectsStaleFileDigestBeforeApproval(t *testing.T) {
+	file := syncServiceFile("src/current.txt", []byte("current content"))
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	workspaceStore.snapshots[0] = []workspace.File{file}
+	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(workspaceStore.snapshots[0], nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.ContextDigest, err = hex.DecodeString(manifestSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.details.Task.ContextDigest = current.ContextDigest
+	blocks := broker.workspaceTools.workspaces.blocks.(*syncBlockMemory)
+	blocks.data[file.SHA256] = []byte("current content")
+	content := "replacement"
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "patch-stale-file-digest", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations: []cloudDSHWorkspacePatchOperation{{Action: "replace", Path: file.Path,
+			ExpectedSHA256: strings.Repeat("0", 64), Content: &content}},
+	})
+	result, err := broker.Execute(context.Background(), current, call)
+	if err != nil || result.Status != AgentToolFailed || store.details.PendingRequest != nil ||
+		workspaceStore.commits != 0 || workspaceStore.workspace.Revision != 0 {
+		t.Fatalf("patch with stale file digest = %#v, err=%v; pending=%+v commits=%d revision=%d",
+			result, err, store.details.PendingRequest, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+}
+
+func TestCloudDSHWorkspacePatchRejectsStaleBaseWithoutPartialPublish(t *testing.T) {
+	tools, store, _, current := newCloudDSHT08WorkspaceTools(t, nil, nil, nil)
+	store.workspace.Revision = 1
+	content := "body"
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "stale-patch", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations:       []cloudDSHWorkspacePatchOperation{{Action: "add", Path: "src/new.txt", Content: &content}},
+	})
+	result, err := tools.execute(context.Background(), current, call, approvedWorkspaceWriteForTest(t, current, call), false, nil)
+	if err != nil || result.Status != AgentToolFailed || store.commits != 0 || store.workspace.Revision != 1 || len(store.taskWorkspacePublishReceipts) != 0 {
+		t.Fatalf("stale patch = %#v, err=%v; commits=%d revision=%d receipts=%d",
+			result, err, store.commits, store.workspace.Revision, len(store.taskWorkspacePublishReceipts))
+	}
+}
+
+func TestCloudDSHWorkspacePatchCommitFailureLeavesBaseVisibleAndSameKeyCanRetry(t *testing.T) {
+	tools, store, _, current := newCloudDSHT08WorkspaceTools(t, nil, nil, nil)
+	firstContent, secondContent := "first", "second"
+	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "retry-atomic-patch", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0,
+		Operations: []cloudDSHWorkspacePatchOperation{
+			{Action: "add", Path: "src/first.txt", Content: &firstContent},
+			{Action: "add", Path: "src/second.txt", Content: &secondContent},
+		},
+	})
+	approval := approvedWorkspaceWriteForTest(t, current, call)
+	store.commitReturnError = errors.New("temporary store failure")
+	failed, err := tools.execute(context.Background(), current, call, approval, false, nil)
+	key := taskWorkspacePublishReceiptKey(current.ID, agentOperationKey(call.CallID))
+	if err != nil || failed.Status != AgentToolUnknown || store.commits != 0 || store.workspace.Revision != 0 ||
+		len(store.snapshots[0]) != 0 || store.taskWorkspacePublishReceipts[key].State != TaskWorkspacePublishPending {
+		t.Fatalf("failed patch commit exposed a partial revision: result=%#v err=%v commits=%d revision=%d files=%#v receipt=%+v",
+			failed, err, store.commits, store.workspace.Revision, store.snapshots[0], store.taskWorkspacePublishReceipts[key])
+	}
+
+	store.commitReturnError = nil
+	retried, err := tools.execute(context.Background(), current, call, approval, true, nil)
+	if err != nil || retried.Status != AgentToolSucceeded || store.commits != 1 || store.workspace.Revision != 1 || len(store.snapshots[1]) != 2 {
+		t.Fatalf("retry of the same patch operation = %#v, err=%v; commits=%d revision=%d files=%#v",
+			retried, err, store.commits, store.workspace.Revision, store.snapshots[1])
 	}
 }
 

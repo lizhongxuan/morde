@@ -375,6 +375,51 @@ func validateCloudDSHTaskPlanRebaseAgainstPrevious(current task.Plan, previous *
 	return nil
 }
 
+// validateTaskRequirementRebaseForCompletion is the transactional counterpart
+// to the Broker's write gate. A revised Task cannot publish a result until its
+// current plan accounts for the prior manifest. When the prior plan predates
+// manifests, the authenticated user must attest that the replacement manifest
+// is complete before the Task can continue to side effects or completion.
+func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, taskID, ownerID string,
+	taskRevision, authorizationVersion int64) error {
+	previous, _, err := latestTaskPlanBeforeRevision(ctx, tx, taskID, taskRevision)
+	if err != nil {
+		return err
+	}
+	if previous == nil {
+		return nil
+	}
+	current, eventSequence, err := latestTaskPlanWithSequence(ctx, tx, taskID, taskRevision)
+	if err != nil {
+		return err
+	}
+	if current == nil || eventSequence < 1 || current.TaskRevision != taskRevision || current.Validate() != nil {
+		return domain.NewError(domain.CodeInvalidState, "current Task requirement plan is unavailable")
+	}
+	if previous.RequirementManifest != nil {
+		if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(*current, previous); err != nil {
+			return domain.NewError(domain.CodeInvalidState, "Task requirements have not been rebased from the prior plan")
+		}
+		return nil
+	}
+	if current.RequirementManifest == nil {
+		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements need a confirmed current manifest")
+	}
+	digest, err := current.RequirementManifestDigest()
+	if err != nil || digest != current.RequirementManifest.Digest {
+		return domain.NewError(domain.CodeInvalidState, "current Task requirement manifest is invalid")
+	}
+	confirmation, found, err := readTaskRequirementManifestConfirmationForPlan(ctx, tx, ownerID, taskID,
+		taskRevision, current.Revision, eventSequence, authorizationVersion, digest)
+	if err != nil {
+		return err
+	}
+	if !found || !confirmation.RequirementsCompleteAttested || confirmation.AttestedAt == nil {
+		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements need an explicit completeness confirmation")
+	}
+	return nil
+}
+
 func sameCloudDSHTaskPlanRequirementDefinition(left, right task.PlanVerificationObligation) bool {
 	return left.Statement == right.Statement && left.Kind == right.Kind && left.ScopeMode == right.ScopeMode &&
 		sameCloudDSHTaskPlanStringSet(left.CoveragePaths, right.CoveragePaths) && sameCloudDSHTaskPlanStringSet(left.Selectors, right.Selectors)

@@ -55,13 +55,13 @@
   - **可复用。** 保留普通失败返回同一 DSH 会话的机制、`CloudDSHToolBroker.Reconcile`、`authorizeMCPCall` 的精确审批，以及 `TaskService.RetryStep` 到 `RequestTaskStepRetry` 的手动重试语义。重投先查操作状态。协议或 checkpoint 不可信时沿现有停机与对账处理。[重试入口](../../server/internal/app/task_service.go)
   - **验收。** 注入 300 秒限流、冲突导致的确定读取失败、已执行的候选写回包丢失。已有受控 Worker 回归验证同一 DSH session 收到安全限流指引后选择另一已授权工具，并得到匹配来源结果；PostgreSQL 回归验证同 Task 同连接器冷却阻止新派发，其他已授权连接器不受影响。Workspace 候选写回包丢失的对账用例验证先保持未知，收据可读后复用原结果且只提交一次。真实供应商/实机 Task、冲突换路的真实证据、未知 MCP 写状态仍待验；没有连接器状态查询协议时继续安全暂停。重复唤醒不增加该次写的外部效果。[限流分支](../../server/internal/app/cloud_dsh_mcp.go) · [Worker 工具回包](../../server/internal/worker/cloud_dsh_session_tree.go) · [Broker 对账](../../server/internal/app/cloud_dsh_tool_broker.go) · [精确步骤重试](../../server/internal/store/postgres/task_step_retry.go)
 
-- [ ] **S05（进行中：有序接收、消息摘要绑定、旧代停止栅栏与未知操作对账已实现；前一修订验收项只读投影到 DSH start/resume；新增逐项保留/重取证/重做/移除的持久 rebase 映射、前后清单摘要与事务内旧计划核对，并在映射落库前阻止写/操作类工具；本次为终态 Task 的显式新交办增加按来源消息幂等的后续 Task 关联，原结果和未知操作仍归属旧 Task；证据失效派生物、无旧清单时的恢复、连续修订重放与完整端到端仍待实现或验收，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
+- [ ] **S05（进行中：有序接收、消息摘要绑定、旧代停止栅栏与未知操作对账已实现；前一修订验收项只读投影到 DSH start/resume；新增逐项 rebase 映射、前后清单摘要与事务内旧计划核对，并在映射落库前阻止写/操作类工具；终稿写入前增加 App 与 PostgreSQL 事务双层完成门，旧计划缺 manifest 时须对当前清单作匹配授权版本的用户完整性确认；应用新修订时清空当前结果投影但保留历史事件；终态 Task 明确新交办已有按来源消息幂等的后续 Task 关联；服务端全量回归通过；逐项 redo/remove 的执行/撤回确认、旧派生产物历史投影、连续修订重放与完整端到端仍待实现或验收，依赖 S01、S03）有序接收新要求，阻断迟到动作。**
 
-  - **改动。** 改 `beginConversationTaskRevision / ApplyNextConversationTaskRevision` 的绑定、等待失效和摘要投影。拟增 `RebaseRequirements`，按顺序合并用户修正，每项标保留、重取证、重做或移除。活动期间改同一 Task。若旧任务先提交终态，再接到明确的新交办，则用来源消息幂等建关联后续任务，原终稿和未知操作保留原归属。
+  - **改动。** 改 `beginConversationTaskRevision / ApplyNextConversationTaskRevision` 的绑定、等待失效和摘要投影。拟增 `RebaseRequirements`，按顺序合并用户修正，每项标保留、重取证、重做或移除；终稿必须通过当前修订的完整 rebase 栅栏。旧计划缺少 manifest 时，按当前清单作匹配授权与计划版本的显式用户完整性确认，不能静默视作无要求。活动期间改同一 Task。若旧任务先提交终态，再接到明确的新交办，则用来源消息幂等建关联后续任务，旧终稿事件和未知操作保留原归属。
   - **可复用。** 原路由的 status/steer/update/stop 语义、旧代停止证明、PG 的操作栅栏和 `AdmitAgentToolCall`。旧操作未知时保留“修改已收、尚未生效”；只有旧代和操作结清后才让新修订取得执行权。
   - **验收。** 连续发两次修改并重放第二条，对照生效要求、旧审批/子结果/测试归属，再测仅停止其中一项 Task。再测试先终态后改目标，按同一 client message ID 补发仅建一个关联后续。独立任务照常，截止时只交仍符合新边界的材料。[修订事务](../../server/internal/store/postgres/conversation_route_revisions.go) · [旧代停止证明](../../server/internal/store/postgres/conversation_route_revision_cause.go) · [停止与对账](../../server/internal/worker/task_stop_worker.go)
 
-- [ ] **S06（进行中：不可变与 live Workspace 的有界范围读取、摘要校验及 Task 来源定位已回归；候选补丁/操作账本、多文件原子发布和实机验收仍待做）生成可复核的隔离候选。**
+- [ ] **S06（进行中：不可变/live Workspace 有界读取及来源定位已回归；不可变 Workspace 已接入受单一基线修订约束的多文件 add/replace/delete、旧文件 SHA-256 校验、全路径审批预览和一次完整 manifest 发布，并复用操作回执；应用层及服务端全量回归通过；live-directory 批量写安全拒绝；范围/hunk 补丁、大文件候选、PostgreSQL 候选发布故障注入、差异/产物端上打开与实机验收仍待做）生成可复核的隔离候选。**
 
   - **改动。** 在 `cloudDSHWorkspaceTools.execute/read/write` 与受权 Host 工具接入有界范围读、按实际文件摘要的局部补丁和候选引用。拟增 `ApplyCandidatePatch`，入目标、期望基线、路径、旧摘要和修改，返回操作键、修改前后摘要与候选 ID。
   - **可复用。** 使用现有 `PrepareTaskWorkspaceView` 创建/恢复绑定的 Task 视图，按实际 Workspace 类型复用 `CommitTaskWorkspacePublishDirect`、`GetDiff`、`VerifyCommittedArtifact`。候选产出在授权隔离副本。产物发布函数只指向任务私有目标。若现有发布配置指向共享工作区，先建立受权私有目标或导出到任务产物，禁止把评审候选提交到原共享目录。
