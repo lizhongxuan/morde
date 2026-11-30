@@ -775,6 +775,10 @@ func TestTaskResponseIncludesFencedExternalWaitOutcomeWithoutInternalIDs(t *test
 	if err != nil || view.ExternalWait == nil || view.ExternalWait.State != task.WaitStateExpired {
 		t.Fatalf("expired external wait API response = %#v err=%v", view.ExternalWait, err)
 	}
+	restricted, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome, ReadRestricted: true})
+	if err != nil || restricted.ExternalWait != nil {
+		t.Fatalf("restricted Task response exposed external wait = %#v err=%v", restricted.ExternalWait, err)
+	}
 
 	current.Status, current.WaitingReason = task.StatusRunning, ""
 	if _, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome}); domain.CodeOf(err) != domain.CodeInternal {

@@ -1571,6 +1571,7 @@ func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
 	value.ResultMessagePending = false
 	value.ResultMessagePublished = false
 	value.ScheduleObservation = nil
+	value.ExternalWait = nil
 	value.Steps = nil
 	value.Agents = nil
 	value.BatchItems = nil

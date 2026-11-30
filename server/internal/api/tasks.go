@@ -1837,6 +1837,9 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 	if err != nil {
 		return taskResponse{}, err
 	}
+	if value.ReadRestricted {
+		externalWait = nil
+	}
 	response := taskResponse{
 		taskSummaryResponse: summary, EventSequence: value.Task.EventSequence, Attention: value.Attention,
 		Result: stringPointer(value.Task.Result), CurrentRevisionStarted: value.CurrentRevisionStarted, ResultMessagePending: value.ResultMessagePending,

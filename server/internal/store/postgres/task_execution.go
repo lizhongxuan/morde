@@ -341,6 +341,13 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		var externalWait *app.TaskExternalWaitOutcome
 		if projected[0].WaitingReason == task.WaitingReasonExternalConditions ||
 			projected[0].WaitingReason == task.WaitingReasonExternalConditionsExpired {
+		// A wait receipt is only presented while the current Task authorization
+		// snapshot and its matching user-confirmed plan remain valid.
+		authorized, authErr := requireCurrentTaskAuthorizationSnapshot(ctx, tx, row)
+		if authErr != nil {
+			return authErr
+		}
+		if authorized {
 			wait, waitErr := currentTaskExternalWaitForOutcome(ctx, tx, projected[0])
 			if waitErr != nil {
 				return waitErr
@@ -351,6 +358,7 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 			externalWait, waitErr = app.ProjectTaskExternalWaitOutcome(projected[0], plan, wait)
 			if waitErr != nil {
 				return domain.NewError(domain.CodeInvalidState, "stored Task external wait is invalid")
+			}
 			}
 		}
 		result = app.TaskDetails{
