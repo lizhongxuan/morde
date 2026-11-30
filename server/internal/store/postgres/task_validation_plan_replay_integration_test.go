@@ -269,7 +269,10 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	}
 	coverageReceipt := app.TaskValidationRunnerCoverageReceipt{
 		Version: 1, OperationID: created.ID, Runner: "go", RunnerVersion: "go version go1.25.3 linux/amd64",
-		ScopeMode: string(task.PlanVerificationScopeFullSuite), ScopeContract: taskValidationRunnerCoverageScopeContract,
+		TestDefinitionSHA256: coverageInventoryDigest("go source inventory"),
+		EnvironmentSHA256:    coverageInventoryDigest("fixed trusted Go runner environment"),
+		ToolchainSHA256:      taskValidationGoToolchainSHA256("go version go1.25.3 linux/amd64"),
+		ScopeMode:            string(task.PlanVerificationScopeFullSuite), ScopeContract: taskValidationRunnerCoverageScopeContract,
 		PackageSelector: "./...", ExactCommandSHA256: hex.EncodeToString(commandSHA[:]),
 		TaskID: current.Task.ID, WorkspaceID: workspaceValue.ID,
 		WorkspaceDirectory: current.Task.ID + "/" + viewID, BindingVersion: bindingVersion,
@@ -284,7 +287,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		DiscoveredTestInventorySHA256:    coverageInventoryDigest("discovered Go test roots"),
 		DiscoveredTestInventoryCount:     2,
 		ExecutedTestInventorySHA256:      coverageInventoryDigest("discovered Go test roots"),
-		ExecutedTestInventoryCount:       2, PassedTestCount: 3, ParserComplete: true,
+		ExecutedTestInventoryCount:       2, PassedTestCount: 3, PassedTestRootCount: 2, ParserComplete: true,
 	}
 	var coverageResultFields map[string]json.RawMessage
 	if err := json.Unmarshal(runtimeResult, &coverageResultFields); err != nil {
@@ -305,7 +308,11 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	verifiedCoverage := loadReplay(finalProof)
 	if verifiedCoverage.State != app.TaskValidationReplayPass || !verifiedCoverage.RequirementSetVerified ||
 		!verifiedCoverage.FinalWorkspaceSnapshotVerified || len(verifiedCoverage.Checks) != 1 ||
-		!verifiedCoverage.Checks[0].ActualCoverageVerified {
+		!verifiedCoverage.Checks[0].ActualCoverageVerified || verifiedCoverage.Checks[0].RegressionRunnerEvidence == nil ||
+		!verifiedCoverage.Checks[0].RegressionRunnerEvidence.FinalCandidateSnapshotVerified ||
+		verifiedCoverage.Checks[0].RegressionRunnerEvidence.TestDefinitionSHA256 != coverageReceipt.TestDefinitionSHA256 ||
+		verifiedCoverage.Checks[0].RegressionRunnerEvidence.PassedTestEventCount != coverageReceipt.PassedTestCount ||
+		verifiedCoverage.Checks[0].RegressionRunnerEvidence.PassedTestRootCount != coverageReceipt.PassedTestRootCount {
 		t.Fatalf("explicit completeness attestation, valid runner receipt, and final snapshot should pass replay: %+v", verifiedCoverage)
 	}
 	for name, mutate := range map[string]func(*app.TaskValidationRunnerCoverageReceipt){

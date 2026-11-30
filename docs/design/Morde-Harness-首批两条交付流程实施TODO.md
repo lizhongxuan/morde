@@ -99,7 +99,7 @@
   - **可复用。** 优先复用现有受权且实际发现的只读操作、`ListTools / CallTool`、`PinSelectedTaskMCPSchema`、`authorizeMCPCall`。
   - **验收。** 用授权的真实只读工具核对 Issue 和修前提交，检查副本身份。选中连接器和精确批准分别验，同属一个仓库不能授权任意新调用。无相关权限继续做已授权材料的分析，G13 标受阻；同名仓、浮动分支、PR 列表或 G04 均不能抵扣。[发现与调用](../../server/internal/app/cloud_dsh_mcp_selected.go) · [仓库作用域](../../server/internal/app/mcp_github_readonly.go) · [钉住 schema](../../server/internal/store/postgres/task_mcp_selected.go) · [传输](../../server/internal/mcpconnector/client.go)
 
-- [ ] **B02（进行中：App 层现可严格比较同 Task/修订/计划/要求、同基线回执、测试定义、环境和工具链的红绿运行收据；仅在基线为精确 Git commit/tree 且内容对应已核验、候选为最终 Workspace 快照且无跳过/超时/零测试时才判红转绿。收据仍未由可信 Runtime runner 产生、Store 持久化或接入 Review/API，B01 的 Workspace 副本身份也未证明，依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
+- [ ] **B02（进行中：可信 Go Runner 已对完整、无截断的通过/失败运行输出结构化测试源、固定环境契约、Go 工具链、测试事件及 root/subtest pass/fail/skip 计数与失败签名；Task Step 将失败收据经安全脱敏持久化，Store 按授权 operation/plan/check binding 复核，并只在当前最终 Workspace 快照匹配时把事实加入 Review replay。App 的 red/green evaluator 加了不可序列化 Store 信任门，自哈希/模型输入不能得到信任标记；同 Task Workspace 的 baseline 与 final candidate 需是不同不可变 view 和 snapshot。定向 App/Store 测试、隔离 PostgreSQL replay 和 Linux Runner 交叉编译通过。尚未由 B01 产生精确 Git commit/tree 与 Workspace 全量内容对应的持久可信基线，也没有 baseline/candidate 角色绑定及可重放配对，因此 evaluator 仍安全保持 pending、未接 Review/API；依赖 B01、S02）保存可比较的红绿证据，回放最终候选。**
 
   - **改动。** 加入拟建的 Morde 缺陷修复方法。改 `taskToolExecutionDetails` 与回放证据组装，将修前版本、回归定义摘要、运行环境、期望失败原因、修后候选及相邻检查逐项关联。对冻结样本实际需要且现有 runner 不支持的检查，扩充对应的可信执行/范围证据。新写的回归用同一测试定义分别施于旧源码和候选，记录两边的实际快照；不能拿“旧版没有这个测试”的成功退出冒充红例。
   - **可复用。** 对适用的 Go 检查直接复用 `parseShellGoTestSpec`、`executeTrustedGoTest`、`ReadTaskValidationFinalWorkspaceSnapshot` 和已有回放验证。沿用 `taskValidationRequirementSetVerified` 的完整性证明。未取得有效证明时，交付已独立验证的具体检查并展示整体验收待定。若交办明确要求正式签核，才将其列为用户待决项。

@@ -113,6 +113,96 @@ func TestTaskValidationRunnerCoverageReceiptFailsClosedOnIncompleteFacts(t *test
 	}
 }
 
+func TestTaskValidationRegressionRunnerReceiptVerifiesBoundFailureFacts(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeFullSuite,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	claim, current, row, shell, receipt := taskValidationRunnerCoverageFixture(check)
+	receipt.TestDefinitionSHA256 = receipt.DiscoveredSourceInventorySHA256
+	receipt.EnvironmentSHA256 = hashTextDigest("fixed Go runner environment")
+	receipt.ToolchainSHA256 = taskValidationGoToolchainSHA256(receipt.RunnerVersion)
+	receipt.PassedTestCount = 0
+	receipt.FailedTestCount = 1
+	receipt.PassedTestRootCount = 0
+	receipt.FailedTestRootCount = 1
+	receipt.FailureSignatureSHA256 = hashTextDigest("assertion failure")
+	shell.ExitCode = 1
+	// Broker failure redaction marks the omitted stdout as truncated. The
+	// Runtime parser receipt, not model-visible shell text, carries completeness.
+	shell.StdoutTruncated = true
+	if !validTaskValidationRegressionRunnerReceipt(&receipt, check, claim, current, row, shell) {
+		t.Fatal("complete bound failed-test runner facts were rejected")
+	}
+	for name, mutate := range map[string]func(*app.TaskValidationRunnerCoverageReceipt, *taskValidationReplayShellResult){
+		"test definition differs from scanned source": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.TestDefinitionSHA256 = hashTextDigest("other regression test")
+		},
+		"environment digest missing": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.EnvironmentSHA256 = ""
+		},
+		"toolchain digest mismatch": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.ToolchainSHA256 = hashTextDigest("different toolchain")
+		},
+		"failure signature missing": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.FailureSignatureSHA256 = ""
+		},
+		"zero executed tests": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.ExecutedTestInventoryCount = 0
+		},
+		"skipped root": func(value *app.TaskValidationRunnerCoverageReceipt, _ *taskValidationReplayShellResult) {
+			value.FailedTestRootCount = 0
+			value.SkippedTestRootCount = 1
+			value.FailedTestCount = 0
+			value.SkippedTestCount = 1
+			value.FailureSignatureSHA256 = ""
+		},
+		"failed subtest events without failed root": func(value *app.TaskValidationRunnerCoverageReceipt, result *taskValidationReplayShellResult) {
+			value.FailedTestRootCount = 0
+			value.PassedTestRootCount = 1
+			value.FailedTestCount = 1
+			value.PassedTestCount = 1
+			value.FailureSignatureSHA256 = ""
+			result.ExitCode = 0
+		},
+		"timeout": func(_ *app.TaskValidationRunnerCoverageReceipt, result *taskValidationReplayShellResult) {
+			result.TimedOut = true
+		},
+		"snapshot changed": func(_ *app.TaskValidationRunnerCoverageReceipt, result *taskValidationReplayShellResult) {
+			result.WorkspaceSnapshotSHA256After = hashTextDigest("mutated Workspace")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changedReceipt, changedShell := receipt, shell
+			checkpoint := int64(7)
+			changedReceipt.WorkspaceCheckpointRevision = &checkpoint
+			mutate(&changedReceipt, &changedShell)
+			if validTaskValidationRegressionRunnerReceipt(&changedReceipt, check, claim, current, row, changedShell) {
+				t.Fatal("incomplete or mismatched regression runner facts were accepted")
+			}
+		})
+	}
+}
+
+func TestTaskValidationReplayCoverageReceiptAcceptsOnlyAnUnambiguousSource(t *testing.T) {
+	receipt := &app.TaskValidationRunnerCoverageReceipt{OperationID: "o12345678"}
+	nested := &app.TaskValidationRunnerCoverageReceipt{OperationID: "o12345678"}
+	if got := taskValidationReplayCoverageReceipt(taskValidationReplayShellResult{
+		VerificationCheck: &app.TaskValidationCheckExecutionReceipt{RunnerCoverage: nested},
+	}); got != nested {
+		t.Fatal("verified nested runner receipt was not preserved through failure redaction")
+	}
+	if got := taskValidationReplayCoverageReceipt(taskValidationReplayShellResult{CoverageReceipt: receipt,
+		VerificationCheck: &app.TaskValidationCheckExecutionReceipt{RunnerCoverage: nested}}); got == nil {
+		t.Fatal("identical top-level and nested receipts should be unambiguous")
+	} else if got.OperationID != receipt.OperationID {
+		t.Fatalf("selected receipt = %+v", got)
+	}
+	nested.OperationID = "o87654321"
+	if got := taskValidationReplayCoverageReceipt(taskValidationReplayShellResult{CoverageReceipt: receipt,
+		VerificationCheck: &app.TaskValidationCheckExecutionReceipt{RunnerCoverage: nested}}); got != nil {
+		t.Fatal("conflicting top-level and nested runner receipts were accepted")
+	}
+}
+
 func taskValidationRunnerCoverageFixture(check task.PlanVerificationCheck) (app.TaskValidationReviewClaim,
 	taskValidationReplayTask, taskValidationReplayBinding, taskValidationReplayShellResult,
 	app.TaskValidationRunnerCoverageReceipt) {

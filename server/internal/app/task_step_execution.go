@@ -52,6 +52,10 @@ type TaskValidationCheckExecutionReceipt struct {
 	CheckSHA256    string `json:"check_sha256"`
 	CoverageSHA256 string `json:"coverage_sha256"`
 	RequestSHA256  string `json:"request_sha256"`
+	// RunnerCoverage carries the Runtime-produced receipt through the broker's
+	// failure redaction path. Store still authenticates it against the durable
+	// operation and plan-check bindings before exposing any regression facts.
+	RunnerCoverage *TaskValidationRunnerCoverageReceipt `json:"runner_coverage,omitempty"`
 }
 
 // TaskValidationRunnerCoverageReceipt carries the structured inventory and
@@ -63,6 +67,9 @@ type TaskValidationRunnerCoverageReceipt struct {
 	OperationID                      string `json:"operation_id"`
 	Runner                           string `json:"runner"`
 	RunnerVersion                    string `json:"runner_version"`
+	TestDefinitionSHA256             string `json:"test_definition_sha256,omitempty"`
+	EnvironmentSHA256                string `json:"environment_sha256,omitempty"`
+	ToolchainSHA256                  string `json:"toolchain_sha256,omitempty"`
 	ScopeMode                        string `json:"scope_mode"`
 	ScopeContract                    string `json:"scope_contract"`
 	PackageSelector                  string `json:"package_selector"`
@@ -90,6 +97,10 @@ type TaskValidationRunnerCoverageReceipt struct {
 	PassedTestCount                  int    `json:"passed_test_count"`
 	FailedTestCount                  int    `json:"failed_test_count"`
 	SkippedTestCount                 int    `json:"skipped_test_count"`
+	PassedTestRootCount              int    `json:"passed_test_root_count,omitempty"`
+	FailedTestRootCount              int    `json:"failed_test_root_count,omitempty"`
+	SkippedTestRootCount             int    `json:"skipped_test_root_count,omitempty"`
+	FailureSignatureSHA256           string `json:"failure_signature_sha256,omitempty"`
 	ParserComplete                   bool   `json:"parser_complete"`
 }
 

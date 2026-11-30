@@ -76,6 +76,7 @@ func attestTaskValidationShellResult(current task.Task, planRevision int64, chec
 		Version: 2, TaskRevision: *current.CurrentRevision, PlanRevision: planRevision, CheckID: checkID,
 		Kind: string(check.Kind), Basis: string(check.Basis), CommandSHA256: commandDigest,
 		CheckSHA256: checkDigest, CoverageSHA256: coverageDigest, RequestSHA256: hex.EncodeToString(requestDigest),
+		RunnerCoverage: shell.CoverageReceipt,
 	}
 	encoded, err := json.Marshal(shell)
 	if err != nil || len(encoded) > maxAgentToolOutputBytes {

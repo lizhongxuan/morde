@@ -89,6 +89,9 @@ type shellRunnerCoverageReceipt struct {
 	Version                          int    `json:"version"`
 	Runner                           string `json:"runner"`
 	RunnerVersion                    string `json:"runner_version"`
+	TestDefinitionSHA256             string `json:"test_definition_sha256"`
+	EnvironmentSHA256                string `json:"environment_sha256"`
+	ToolchainSHA256                  string `json:"toolchain_sha256"`
 	ScopeMode                        string `json:"scope_mode"`
 	ScopeContract                    string `json:"scope_contract"`
 	PackageSelector                  string `json:"package_selector"`
@@ -117,6 +120,10 @@ type shellRunnerCoverageReceipt struct {
 	PassedTestCount                  int    `json:"passed_test_count"`
 	FailedTestCount                  int    `json:"failed_test_count"`
 	SkippedTestCount                 int    `json:"skipped_test_count"`
+	PassedTestRootCount              int    `json:"passed_test_root_count"`
+	FailedTestRootCount              int    `json:"failed_test_root_count"`
+	SkippedTestRootCount             int    `json:"skipped_test_root_count"`
+	FailureSignatureSHA256           string `json:"failure_signature_sha256,omitempty"`
 	ParserComplete                   bool   `json:"parser_complete"`
 }
 

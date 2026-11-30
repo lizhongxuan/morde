@@ -4,6 +4,7 @@ package runtimeactions
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -211,7 +212,9 @@ func TestGoTestASTInventoryMatchesOneStructuredExecutionWithoutListingSideEffect
 		{Action: "skip", Package: noTestPackagePath},
 	}
 	executed, executedPackages, stats, ok := parseGoTestRun(encodeGoTestEvents(t, runEvents), discovered, source)
-	if !ok || stats.passed != 3 || stats.failed != 0 || stats.skipped != 0 || len(executedPackages) != 1 || !executedPackages[packagePath] {
+	if !ok || stats.passed != 3 || stats.failed != 0 || stats.skipped != 0 ||
+		stats.passedRoots != 2 || stats.failedRoots != 0 || stats.skippedRoots != 0 ||
+		len(executedPackages) != 1 || !executedPackages[packagePath] {
 		t.Fatalf("execution inventory=(%v,%v,%+v,%v)", executed, executedPackages, stats, ok)
 	}
 	if !sameStringSet(flattenGoTestInventory(discovered), flattenGoTestInventory(executed)) {
@@ -299,6 +302,72 @@ func TestGoTestRunParserFailsClosedOnIncompleteOrSkippedEvents(t *testing.T) {
 	_, _, stats, valid := parseGoTestRun(encodeGoTestEvents(t, skipEvents), discovered, source)
 	if !valid || stats.skipped != 1 {
 		t.Fatalf("skip event parse=(%+v,%v), want one recorded skip", stats, valid)
+	}
+	subtestSkipEvents := []goTestEvent{
+		{Action: "start", Package: packagePath},
+		{Action: "run", Package: packagePath, Test: "TestAlpha"},
+		{Action: "run", Package: packagePath, Test: "TestAlpha/subtest"},
+		{Action: "skip", Package: packagePath, Test: "TestAlpha/subtest"},
+		{Action: "pass", Package: packagePath, Test: "TestAlpha"},
+		{Action: "output", Package: packagePath, Output: "PASS\n"},
+		{Action: "pass", Package: packagePath},
+	}
+	_, _, stats, valid = parseGoTestRun(encodeGoTestEvents(t, subtestSkipEvents), discovered, source)
+	if !valid || stats.skipped != 1 || stats.skippedRoots != 0 || stats.passed != 1 || stats.passedRoots != 1 {
+		t.Fatalf("subtest skip parse=(%+v,%v), want skip event counted without a skipped root", stats, valid)
+	}
+}
+
+func TestGoTestRunParserReturnsExactFailureRootsAndSignature(t *testing.T) {
+	packagePath := "example.test/pkg"
+	source := goSourceInventory{
+		all: map[string]goPackageInventory{packagePath: {
+			importPath: packagePath, relativeDir: ".", testGoFiles: []string{"pkg_test.go"},
+		}},
+		testBearing: map[string]bool{packagePath: true},
+	}
+	discovered := map[string]map[string]bool{packagePath: {"TestAlpha": true}}
+	events := []goTestEvent{
+		{Action: "start", Package: packagePath},
+		{Action: "run", Package: packagePath, Test: "TestAlpha"},
+		{Action: "output", Package: packagePath, Test: "TestAlpha", Output: "expected 1, got 2\n"},
+		{Action: "fail", Package: packagePath, Test: "TestAlpha"},
+		{Action: "output", Package: packagePath, Output: "FAIL\n"},
+		{Action: "fail", Package: packagePath},
+	}
+	output := encodeGoTestEvents(t, events)
+	executed, packages, stats, valid := parseGoTestRun(output, discovered, source)
+	if !valid || len(packages) != 1 || !packages[packagePath] ||
+		!sameStringSet(flattenGoTestInventory(discovered), flattenGoTestInventory(executed)) ||
+		stats.failedRoots != 1 || stats.passedRoots != 0 || stats.skippedRoots != 0 ||
+		stats.failed != 1 || stats.passed != 0 || stats.skipped != 0 ||
+		stats.failureSignatureSHA256 == "" || len(stats.failureSignatureSHA256) != sha256.Size*2 {
+		t.Fatalf("failed test parse=(%v,%v,%+v,%v)", executed, packages, stats, valid)
+	}
+	_, _, replayed, valid := parseGoTestRun(output, discovered, source)
+	if !valid || replayed.failureSignatureSHA256 != stats.failureSignatureSHA256 {
+		t.Fatalf("identical failure output changed its signature: first=%+v replay=%+v valid=%v", stats, replayed, valid)
+	}
+	changed := encodeGoTestEvents(t, []goTestEvent{
+		{Action: "start", Package: packagePath}, {Action: "run", Package: packagePath, Test: "TestAlpha"},
+		{Action: "output", Package: packagePath, Test: "TestAlpha", Output: "expected 1, got 3\n"},
+		{Action: "fail", Package: packagePath, Test: "TestAlpha"}, {Action: "output", Package: packagePath, Output: "FAIL\n"},
+		{Action: "fail", Package: packagePath},
+	})
+	_, _, changedStats, valid := parseGoTestRun(changed, discovered, source)
+	if !valid || changedStats.failureSignatureSHA256 == stats.failureSignatureSHA256 {
+		t.Fatalf("changed assertion output did not change failure signature: first=%+v changed=%+v valid=%v", stats, changedStats, valid)
+	}
+}
+
+func TestTrustedGoRunnerEnvironmentAndToolchainDigestsAreStable(t *testing.T) {
+	version := "go version go1.25.3 linux/amd64"
+	environment := trustedGoEnvironmentSHA256()
+	toolchain := trustedGoToolchainSHA256(version)
+	if len(environment) != sha256.Size*2 || len(toolchain) != sha256.Size*2 ||
+		environment != trustedGoEnvironmentSHA256() || toolchain != trustedGoToolchainSHA256(version) ||
+		toolchain == trustedGoToolchainSHA256("go version go1.25.4 linux/amd64") {
+		t.Fatalf("runner identities are not stable or distinct: env=%q toolchain=%q", environment, toolchain)
 	}
 }
 

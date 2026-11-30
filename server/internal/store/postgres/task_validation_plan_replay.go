@@ -241,6 +241,13 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 		if app.TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, baseline, evidence.Checks, finalProof) {
 			evidence.FinalWorkspaceSnapshotVerified = true
 			evidence.FinalWorkspaceSnapshotProof = finalProof
+			for index := range evidence.Checks {
+				runner := evidence.Checks[index].RegressionRunnerEvidence
+				if runner != nil && evidence.Checks[index].Status == app.TaskValidationReplayPass &&
+					runner.WorkspaceSnapshotSHA256 == finalProof.SnapshotSHA256 {
+					runner.FinalCandidateSnapshotVerified = true
+				}
+			}
 		}
 	}
 	evidence.State = app.EvaluateTaskValidationPlanReplay(plan, evidence)
@@ -415,12 +422,96 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 		fact.ActualCoverageVerified = validTaskValidationRunnerCoverageReceipt(
 			shell.CoverageReceipt, *check, claim, current, row, shell)
 	}
+	coverageReceipt := taskValidationReplayCoverageReceipt(shell)
+	if validTaskValidationRegressionRunnerReceipt(coverageReceipt, *check, claim, current, row, shell) {
+		fact.RegressionRunnerEvidence = &app.TaskValidationRegressionRunnerEvidence{
+			OperationID: coverageReceipt.OperationID, TestDefinitionSHA256: coverageReceipt.TestDefinitionSHA256,
+			EnvironmentSHA256: coverageReceipt.EnvironmentSHA256, ToolchainSHA256: coverageReceipt.ToolchainSHA256,
+			WorkspaceID: coverageReceipt.WorkspaceID, WorkspaceBindingVersion: coverageReceipt.BindingVersion,
+			WorkspaceCheckpointRevision: *coverageReceipt.WorkspaceCheckpointRevision,
+			WorkspaceViewID:             coverageReceipt.WorkspaceViewID,
+			WorkspaceSnapshotSHA256:     coverageReceipt.WorkspaceSnapshotSHA256After,
+			DiscoveredTestCount:         coverageReceipt.DiscoveredTestInventoryCount,
+			ExecutedTestCount:           coverageReceipt.ExecutedTestInventoryCount,
+			PassedTestEventCount:        coverageReceipt.PassedTestCount,
+			FailedTestEventCount:        coverageReceipt.FailedTestCount,
+			SkippedTestEventCount:       coverageReceipt.SkippedTestCount,
+			PassedTestRootCount:         coverageReceipt.PassedTestRootCount,
+			FailedTestRootCount:         coverageReceipt.FailedTestRootCount,
+			SkippedTestRootCount:        coverageReceipt.SkippedTestRootCount,
+			FailureSignatureSHA256:      coverageReceipt.FailureSignatureSHA256,
+			ExitCode:                    shell.ExitCode, ParserComplete: coverageReceipt.ParserComplete,
+		}
+	}
 	return fact
+}
+
+func taskValidationReplayCoverageReceipt(shell taskValidationReplayShellResult) *app.TaskValidationRunnerCoverageReceipt {
+	topLevel, nested := shell.CoverageReceipt, (*app.TaskValidationRunnerCoverageReceipt)(nil)
+	if shell.VerificationCheck != nil {
+		nested = shell.VerificationCheck.RunnerCoverage
+	}
+	if topLevel != nil && nested != nil {
+		topBytes, topErr := json.Marshal(topLevel)
+		nestedBytes, nestedErr := json.Marshal(nested)
+		if topErr != nil || nestedErr != nil || !bytes.Equal(topBytes, nestedBytes) {
+			return nil
+		}
+	}
+	if topLevel != nil {
+		return topLevel
+	}
+	return nested
 }
 
 const taskValidationRunnerCoverageScopeContract = "go_test_test_functions_only; examples/benchmarks/fuzz-target unsupported"
 
 func validTaskValidationRunnerCoverageReceipt(receipt *app.TaskValidationRunnerCoverageReceipt,
+	check task.PlanVerificationCheck, claim app.TaskValidationReviewClaim, current taskValidationReplayTask,
+	row taskValidationReplayBinding, shell taskValidationReplayShellResult) bool {
+	if !validTaskValidationRunnerReceiptIdentity(receipt, check, claim, current, row, shell) ||
+		receipt.PassedTestCount < receipt.ExecutedTestInventoryCount || receipt.FailedTestCount != 0 ||
+		receipt.SkippedTestCount != 0 || shell.ExitCode != 0 || shell.TimedOut || shell.StdoutTruncated || shell.StderrTruncated {
+		return false
+	}
+	return true
+}
+
+const maxTaskValidationRegressionTestEvents = 1 << 20
+
+func validTaskValidationRegressionRunnerReceipt(receipt *app.TaskValidationRunnerCoverageReceipt,
+	check task.PlanVerificationCheck, claim app.TaskValidationReviewClaim, current taskValidationReplayTask,
+	row taskValidationReplayBinding, shell taskValidationReplayShellResult) bool {
+	if !validTaskValidationRunnerReceiptIdentity(receipt, check, claim, current, row, shell) ||
+		!validReplayDigest(receipt.TestDefinitionSHA256) ||
+		receipt.TestDefinitionSHA256 != receipt.DiscoveredSourceInventorySHA256 ||
+		!validReplayDigest(receipt.EnvironmentSHA256) || !validReplayDigest(receipt.ToolchainSHA256) ||
+		receipt.ToolchainSHA256 != taskValidationGoToolchainSHA256(receipt.RunnerVersion) ||
+		receipt.ExecutedTestInventoryCount > maxTaskValidationRegressionTestEvents ||
+		receipt.DiscoveredTestInventoryCount > maxTaskValidationRegressionTestEvents ||
+		receipt.PassedTestRootCount > maxTaskValidationRegressionTestEvents ||
+		receipt.FailedTestRootCount > maxTaskValidationRegressionTestEvents ||
+		receipt.SkippedTestRootCount > maxTaskValidationRegressionTestEvents ||
+		receipt.PassedTestRootCount < 0 || receipt.FailedTestRootCount < 0 || receipt.SkippedTestRootCount < 0 ||
+		receipt.PassedTestRootCount+receipt.FailedTestRootCount+receipt.SkippedTestRootCount != receipt.ExecutedTestInventoryCount ||
+		receipt.PassedTestCount < receipt.PassedTestRootCount || receipt.FailedTestCount < receipt.FailedTestRootCount ||
+		receipt.SkippedTestCount < receipt.SkippedTestRootCount ||
+		receipt.PassedTestCount < 0 || receipt.FailedTestCount < 0 || receipt.SkippedTestCount < 0 ||
+		receipt.PassedTestCount > maxTaskValidationRegressionTestEvents*4 ||
+		receipt.FailedTestCount > maxTaskValidationRegressionTestEvents*4 ||
+		receipt.SkippedTestCount > maxTaskValidationRegressionTestEvents*4 ||
+		receipt.PassedTestCount+receipt.FailedTestCount+receipt.SkippedTestCount > maxTaskValidationRegressionTestEvents*4 ||
+		(receipt.FailedTestRootCount > 0) != (receipt.FailedTestCount > 0) ||
+		(receipt.FailedTestRootCount > 0) != (shell.ExitCode != 0) || shell.TimedOut {
+		return false
+	}
+	if receipt.FailedTestRootCount == 0 {
+		return receipt.FailureSignatureSHA256 == ""
+	}
+	return validReplayDigest(receipt.FailureSignatureSHA256)
+}
+
+func validTaskValidationRunnerReceiptIdentity(receipt *app.TaskValidationRunnerCoverageReceipt,
 	check task.PlanVerificationCheck, claim app.TaskValidationReviewClaim, current taskValidationReplayTask,
 	row taskValidationReplayBinding, shell taskValidationReplayShellResult) bool {
 	if receipt == nil || check.Kind != task.PlanVerificationCheckTest || receipt.Version != 1 ||
@@ -444,9 +535,7 @@ func validTaskValidationRunnerCoverageReceipt(receipt *app.TaskValidationRunnerC
 		!validReplayDigest(receipt.DiscoveredTestInventorySHA256) || receipt.DiscoveredTestInventoryCount < 1 ||
 		!validReplayDigest(receipt.ExecutedTestInventorySHA256) || receipt.ExecutedTestInventoryCount < 1 ||
 		receipt.DiscoveredTestInventorySHA256 != receipt.ExecutedTestInventorySHA256 ||
-		receipt.DiscoveredTestInventoryCount != receipt.ExecutedTestInventoryCount ||
-		receipt.PassedTestCount < receipt.ExecutedTestInventoryCount || receipt.FailedTestCount != 0 ||
-		receipt.SkippedTestCount != 0 || shell.ExitCode != 0 || shell.TimedOut || shell.StdoutTruncated || shell.StderrTruncated {
+		receipt.DiscoveredTestInventoryCount != receipt.ExecutedTestInventoryCount {
 		return false
 	}
 	commandDigest := sha256.Sum256([]byte(check.Command))
@@ -478,6 +567,11 @@ func validTaskValidationRunnerCoverageReceipt(receipt *app.TaskValidationRunnerC
 	default:
 		return false
 	}
+}
+
+func taskValidationGoToolchainSHA256(version string) string {
+	digest := sha256.Sum256([]byte("morde.trusted-go-toolchain.v1\x00" + version))
+	return hex.EncodeToString(digest[:])
 }
 
 func validGoRunnerVersion(value string) bool {

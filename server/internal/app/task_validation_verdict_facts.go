@@ -270,27 +270,31 @@ type TaskValidationReplayCheckEvidence struct {
 	// discovered/executed inventories, operation fence and stable snapshot.
 	// Missing, unsupported or inconsistent receipts leave this false even when
 	// the shell command exits successfully.
-	ActualCoverageVerified        bool                      `json:"actual_coverage_verified"`
-	Status                        TaskValidationReplayState `json:"status"`
-	TaskRevision                  int64                     `json:"task_revision,omitempty"`
-	PlanRevision                  int64                     `json:"plan_revision,omitempty"`
-	OperationID                   string                    `json:"operation_id,omitempty"`
-	CallID                        string                    `json:"call_id,omitempty"`
-	RequestSHA256                 string                    `json:"request_sha256,omitempty"`
-	CommandSHA256                 string                    `json:"command_sha256,omitempty"`
-	CheckSHA256                   string                    `json:"check_sha256,omitempty"`
-	CoverageSHA256                string                    `json:"coverage_sha256,omitempty"`
-	RunSequence                   int64                     `json:"run_sequence,omitempty"`
-	ExitCode                      int                       `json:"exit_code,omitempty"`
-	TimedOut                      bool                      `json:"timed_out,omitempty"`
-	WorkspaceID                   string                    `json:"workspace_id,omitempty"`
-	WorkspaceBindingVersion       int64                     `json:"workspace_binding_version,omitempty"`
-	WorkspaceCheckpointRevision   int64                     `json:"workspace_checkpoint_revision,omitempty"`
-	WorkspaceViewID               string                    `json:"workspace_view_id,omitempty"`
-	WorkspaceManifestSHA256Before string                    `json:"workspace_manifest_sha256_before,omitempty"`
-	WorkspaceManifestSHA256After  string                    `json:"workspace_manifest_sha256_after,omitempty"`
-	WorkspaceSnapshotSHA256Before string                    `json:"-"`
-	WorkspaceSnapshotSHA256After  string                    `json:"-"`
+	ActualCoverageVerified bool `json:"actual_coverage_verified"`
+	// RegressionRunnerEvidence is constructed only by Store after it checks
+	// the Runtime result against the durable operation and plan binding. It is
+	// descriptive evidence for review; model-returned copies never affect H07.
+	RegressionRunnerEvidence      *TaskValidationRegressionRunnerEvidence `json:"regression_runner_evidence,omitempty"`
+	Status                        TaskValidationReplayState               `json:"status"`
+	TaskRevision                  int64                                   `json:"task_revision,omitempty"`
+	PlanRevision                  int64                                   `json:"plan_revision,omitempty"`
+	OperationID                   string                                  `json:"operation_id,omitempty"`
+	CallID                        string                                  `json:"call_id,omitempty"`
+	RequestSHA256                 string                                  `json:"request_sha256,omitempty"`
+	CommandSHA256                 string                                  `json:"command_sha256,omitempty"`
+	CheckSHA256                   string                                  `json:"check_sha256,omitempty"`
+	CoverageSHA256                string                                  `json:"coverage_sha256,omitempty"`
+	RunSequence                   int64                                   `json:"run_sequence,omitempty"`
+	ExitCode                      int                                     `json:"exit_code,omitempty"`
+	TimedOut                      bool                                    `json:"timed_out,omitempty"`
+	WorkspaceID                   string                                  `json:"workspace_id,omitempty"`
+	WorkspaceBindingVersion       int64                                   `json:"workspace_binding_version,omitempty"`
+	WorkspaceCheckpointRevision   int64                                   `json:"workspace_checkpoint_revision,omitempty"`
+	WorkspaceViewID               string                                  `json:"workspace_view_id,omitempty"`
+	WorkspaceManifestSHA256Before string                                  `json:"workspace_manifest_sha256_before,omitempty"`
+	WorkspaceManifestSHA256After  string                                  `json:"workspace_manifest_sha256_after,omitempty"`
+	WorkspaceSnapshotSHA256Before string                                  `json:"-"`
+	WorkspaceSnapshotSHA256After  string                                  `json:"-"`
 	// Runtime and input identity fields are server-only ledger baselines. The
 	// reviewer model does not need these values to assess the declared checks.
 	HostID                string `json:"-"`
@@ -299,6 +303,34 @@ type TaskValidationReplayCheckEvidence struct {
 	HostControlVersion    int64  `json:"-"`
 	InputRevision         int64  `json:"-"`
 	InputManifestSHA256   string `json:"-"`
+}
+
+// TaskValidationRegressionRunnerEvidence exposes the bounded facts from a
+// Store-verified trusted runner result. It deliberately carries no claim that
+// the source is an Issue baseline; that identity requires a separately
+// persisted and verified B01 receipt.
+type TaskValidationRegressionRunnerEvidence struct {
+	OperationID                    string `json:"operation_id"`
+	TestDefinitionSHA256           string `json:"test_definition_sha256"`
+	EnvironmentSHA256              string `json:"environment_sha256"`
+	ToolchainSHA256                string `json:"toolchain_sha256"`
+	WorkspaceID                    string `json:"workspace_id"`
+	WorkspaceBindingVersion        int64  `json:"workspace_binding_version"`
+	WorkspaceCheckpointRevision    int64  `json:"workspace_checkpoint_revision"`
+	WorkspaceViewID                string `json:"workspace_view_id"`
+	WorkspaceSnapshotSHA256        string `json:"workspace_snapshot_sha256"`
+	DiscoveredTestCount            int    `json:"discovered_test_count"`
+	ExecutedTestCount              int    `json:"executed_test_count"`
+	PassedTestEventCount           int    `json:"passed_test_event_count"`
+	FailedTestEventCount           int    `json:"failed_test_event_count"`
+	SkippedTestEventCount          int    `json:"skipped_test_event_count"`
+	PassedTestRootCount            int    `json:"passed_test_root_count"`
+	FailedTestRootCount            int    `json:"failed_test_root_count"`
+	SkippedTestRootCount           int    `json:"skipped_test_root_count"`
+	FailureSignatureSHA256         string `json:"failure_signature_sha256,omitempty"`
+	ExitCode                       int    `json:"exit_code"`
+	ParserComplete                 bool   `json:"parser_complete"`
+	FinalCandidateSnapshotVerified bool   `json:"final_candidate_snapshot_verified"`
 }
 
 // TaskValidationFinalWorkspaceSnapshotProof carries a review-time read of the

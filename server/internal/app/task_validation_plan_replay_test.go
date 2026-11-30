@@ -73,6 +73,8 @@ func TestEvaluateTaskValidationRedGreenPairRequiresBoundBaselineAndFinalCandidat
 	stillFailing.Candidate.ExitCode = 1
 	stillFailing.Candidate.PassedTests = 1
 	stillFailing.Candidate.FailedTests = 1
+	stillFailing.Candidate.PassedTestEvents = 1
+	stillFailing.Candidate.FailedTestEvents = 1
 	stillFailing.Candidate.FailureSignatureSHA256 = strings.Repeat("e", 64)
 	sealTaskValidationRegressionRun(t, &stillFailing.Candidate)
 	if got := EvaluateTaskValidationRedGreenPair(stillFailing); got != TaskValidationRedGreenPairStillFails {
@@ -116,6 +118,15 @@ func TestEvaluateTaskValidationRedGreenPairKeepsUnboundOrAmbiguousRunsPending(t 
 		{name: "candidate is not the final snapshot", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
 			pair.Candidate.Source.WorkspaceSnapshotSHA256 = strings.Repeat("e", 64)
 		}, seal: true},
+		{name: "baseline uses another Task Workspace", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceID = "w7654321"
+		}, seal: true},
+		{name: "baseline and candidate use the same view", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceViewID = pair.Baseline.Source.WorkspaceViewID
+		}, seal: true},
+		{name: "baseline and candidate have the same snapshot", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.Source.WorkspaceSnapshotSHA256 = pair.Baseline.Source.WorkspaceSnapshotSHA256
+		}, seal: true},
 		{name: "duplicate run receipt", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
 			pair.Candidate.ReceiptID = pair.Baseline.ReceiptID
 		}, seal: true},
@@ -132,6 +143,9 @@ func TestEvaluateTaskValidationRedGreenPairKeepsUnboundOrAmbiguousRunsPending(t 
 			pair.Candidate.ExecutedTests--
 			pair.Candidate.PassedTests--
 			pair.Candidate.SkippedTests++
+		}, seal: true},
+		{name: "candidate skipped a subtest", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
+			pair.Candidate.SkippedTestEvents = 1
 		}, seal: true},
 		{name: "candidate ran zero tests", mutate: func(pair *TaskValidationRedGreenPairEvidence) {
 			pair.Candidate.DiscoveredTests = 0
@@ -168,29 +182,32 @@ func taskValidationRedGreenPairFixture(t *testing.T) TaskValidationRedGreenPairE
 	toolchain := strings.Repeat("c", 64)
 	finalSnapshot := strings.Repeat("f", 64)
 	baseline := TaskValidationRegressionRunReceipt{
-		ReceiptID: "baseline-run-1", TaskID: "q1234567", TaskRevision: 4, PlanRevision: 2, CheckID: "verify-regression",
+		StoreVerified: true,
+		ReceiptID:     "baseline-run-1", TaskID: "q1234567", TaskRevision: 4, PlanRevision: 2, CheckID: "verify-regression",
 		RequirementID: "rq_" + strings.Repeat("9", 64), IssueBaselineReceiptSHA256: strings.Repeat("8", 64),
 		TestDefinitionSHA256: definition, EnvironmentSHA256: environment, ToolchainSHA256: toolchain,
 		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionGitCommit, CommitSHA: strings.Repeat("1", 40),
-			RootTreeSHA: strings.Repeat("2", 40), WorkspaceID: "w1234567", WorkspaceBindingVersion: 1,
-			WorkspaceCheckpointRevision: 7, WorkspaceViewID: "v" + strings.Repeat("3", 64),
+			RootTreeSHA: strings.Repeat("2", 40), WorkspaceID: "w1234567", WorkspaceBindingVersion: 2,
+			WorkspaceCheckpointRevision: 9, WorkspaceViewID: "v" + strings.Repeat("3", 64),
 			WorkspaceSnapshotSHA256: strings.Repeat("4", 64), ContentMatchesSource: true},
 		ExitCode: 1, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 1, FailedTests: 1,
+		PassedTestEvents: 1, FailedTestEvents: 1,
 		FailureSignatureSHA256: failureSignature,
 	}
 	candidate := TaskValidationRegressionRunReceipt{
-		ReceiptID: "candidate-run-1", TaskID: baseline.TaskID, TaskRevision: baseline.TaskRevision,
+		StoreVerified: true,
+		ReceiptID:     "candidate-run-1", TaskID: baseline.TaskID, TaskRevision: baseline.TaskRevision,
 		PlanRevision: baseline.PlanRevision, CheckID: baseline.CheckID, RequirementID: baseline.RequirementID,
 		IssueBaselineReceiptSHA256: baseline.IssueBaselineReceiptSHA256,
 		TestDefinitionSHA256:       definition, EnvironmentSHA256: environment, ToolchainSHA256: toolchain,
-		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionWorkspaceSnapshot, WorkspaceID: "w7654321",
+		Source: TaskValidationRegressionSourceIdentity{Kind: TaskValidationRegressionWorkspaceSnapshot, WorkspaceID: baseline.Source.WorkspaceID,
 			WorkspaceBindingVersion: 2, WorkspaceCheckpointRevision: 9, WorkspaceViewID: "v" + strings.Repeat("5", 64),
 			WorkspaceSnapshotSHA256: finalSnapshot, ContentMatchesSource: true},
-		ExitCode: 0, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 2,
+		ExitCode: 0, DiscoveredTests: 2, ExecutedTests: 2, PassedTests: 2, PassedTestEvents: 2,
 	}
 	sealTaskValidationRegressionRun(t, &baseline)
 	sealTaskValidationRegressionRun(t, &candidate)
-	return TaskValidationRedGreenPairEvidence{ExpectedTestCount: 2, ExpectedFailureSignatureSHA256: failureSignature,
+	return TaskValidationRedGreenPairEvidence{StoreVerified: true, ExpectedTestCount: 2, ExpectedFailureSignatureSHA256: failureSignature,
 		FinalCandidateSnapshotSHA256: finalSnapshot, Baseline: baseline, Candidate: candidate}
 }
 
@@ -478,6 +495,59 @@ func TestAttestTaskValidationShellResultBindsExactWorkspaceAndRequest(t *testing
 			VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check}}},
 		&TaskValidationReplayEvidence{PlanRevision: 2, Checks: []TaskValidationReplayCheckEvidence{fact}}); got != TaskValidationReplayPending {
 		t.Fatalf("replay with a changed Workspace manifest state = %q, want pending", got)
+	}
+}
+
+func TestFailedValidationRunKeepsRunnerFactsBehindBrokerRedaction(t *testing.T) {
+	revision, checkpoint := int64(4), int64(9)
+	current := task.Task{ID: "q1234567", WorkspaceID: "w1234567", CurrentRevision: &revision,
+		WorkspaceCheckpointRevision: &checkpoint}
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	requestDigest := sha256.Sum256([]byte("typed failing test request"))
+	coverage := &TaskValidationRunnerCoverageReceipt{Version: 1, OperationID: "o12345678", Runner: "go",
+		RunnerVersion: "go version go1.25.3 linux/amd64", TestDefinitionSHA256: strings.Repeat("a", 64),
+		EnvironmentSHA256: strings.Repeat("b", 64), ToolchainSHA256: strings.Repeat("c", 64),
+		WorkspaceSnapshotSHA256Before: strings.Repeat("d", 64), WorkspaceSnapshotSHA256After: strings.Repeat("d", 64),
+		FailedTestRootCount: 1, FailureSignatureSHA256: strings.Repeat("e", 64), ParserComplete: true}
+	runtimeResult, err := json.Marshal(taskStepShellOutput{ExitCode: 1, TaskID: current.ID, WorkspaceID: current.WorkspaceID,
+		BindingVersion: 3, WorkspaceViewID: "v" + strings.Repeat("f", 64), WorkspaceCheckpointRevision: &checkpoint,
+		WorkspaceSnapshotSHA256Before: strings.Repeat("d", 64), WorkspaceSnapshotSHA256After: strings.Repeat("d", 64),
+		CoverageReceipt: coverage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attested, ok := attestTaskValidationShellResult(current, 2, "verify", check, 3, requestDigest[:], string(runtimeResult))
+	if !ok {
+		t.Fatal("complete failed Runtime result did not receive its plan-check attestation")
+	}
+	redacted := safeCloudDSHToolFailureResult(runtimeToolShellExec, AgentToolResult{Status: AgentToolFailed, Output: attested})
+	var saved taskStepShellOutput
+	if err := decodeStrictRuntimeResult([]byte(redacted.Output), &saved); err != nil {
+		t.Fatalf("decode redacted durable result: %v", err)
+	}
+	if saved.CoverageReceipt != nil || saved.VerificationCheck == nil || saved.VerificationCheck.RunnerCoverage == nil ||
+		saved.VerificationCheck.RunnerCoverage.OperationID != coverage.OperationID ||
+		saved.VerificationCheck.RunnerCoverage.FailureSignatureSHA256 != coverage.FailureSignatureSHA256 {
+		t.Fatalf("failure redaction did not preserve the server-bound runner facts: %+v", saved)
+	}
+}
+
+func TestSelfHashedRegressionPairIsNotStoreVerified(t *testing.T) {
+	pair := taskValidationRedGreenPairFixture(t)
+	encoded, err := json.Marshal(pair)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelRoundTrip TaskValidationRedGreenPairEvidence
+	if err := json.Unmarshal(encoded, &modelRoundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if modelRoundTrip.StoreVerified || modelRoundTrip.Baseline.StoreVerified || modelRoundTrip.Candidate.StoreVerified {
+		t.Fatal("non-serialized Store verification markers survived a JSON round-trip")
+	}
+	if got := EvaluateTaskValidationRedGreenPair(modelRoundTrip); got != TaskValidationRedGreenPairPending {
+		t.Fatalf("self-hashed caller-provided pair state = %q, want pending", got)
 	}
 }
 

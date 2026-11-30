@@ -833,6 +833,52 @@ const maxTrustedGoPackages = 256
 const maxTrustedGoTestSources = 4096
 const maxTrustedGoCaptureBytes = 8 << 20
 
+var trustedGoEnvironmentContract = []struct{ name, value string }{
+	{name: "HOME", value: "/home/gem"},
+	{name: "USER", value: "gem"},
+	{name: "LOGNAME", value: "gem"},
+	{name: "SHELL", value: "/bin/bash"},
+	{name: "PATH", value: "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"},
+	{name: "LANG", value: "C.UTF-8"},
+	{name: "TERM", value: "xterm-256color"},
+	{name: "TZ", value: "Asia/Shanghai"},
+	{name: "TMPDIR", value: "/tmp"},
+	{name: "PWD", value: "<workspace-cwd>"},
+	{name: "GOENV", value: "off"},
+	{name: "GOTOOLCHAIN", value: "local"},
+	{name: "GOPROXY", value: "off"},
+	{name: "GOSUMDB", value: "off"},
+	{name: "GOCACHE", value: "/tmp/morde-go-build-cache"},
+	{name: "GOPATH", value: "/tmp/morde-go-path"},
+	{name: "GOMODCACHE", value: "/tmp/morde-go-path/pkg/mod"},
+}
+
+func trustedGoEnvironmentSHA256() string {
+	digest := sha256.New()
+	writeTaskWorkspaceManifestField(digest, 'v', []byte("morde.trusted-go-environment.v1"))
+	for _, entry := range trustedGoEnvironmentContract {
+		writeTaskWorkspaceManifestField(digest, 'n', []byte(entry.name))
+		writeTaskWorkspaceManifestField(digest, 'v', []byte(entry.value))
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+func trustedGoToolchainSHA256(version string) string {
+	digest := sha256.Sum256([]byte("morde.trusted-go-toolchain.v1\x00" + version))
+	return hex.EncodeToString(digest[:])
+}
+
+func appendTrustedGoEnvironment(args []string, cwd string) []string {
+	for _, entry := range trustedGoEnvironmentContract {
+		value := entry.value
+		if entry.name == "PWD" {
+			value = cwd
+		}
+		args = append(args, "--setenv", entry.name, value)
+	}
+	return args
+}
+
 func newShellGoStageResult(visibleLimit, captureLimit int) shellGoStageResult {
 	captureBudget := &outputBudget{limit: captureLimit}
 	visibleBudget := &outputBudget{limit: visibleLimit}
@@ -887,13 +933,21 @@ type goTestEvent struct {
 }
 
 type goTestEventStats struct {
-	passed  int
-	failed  int
-	skipped int
+	passed                 int
+	failed                 int
+	skipped                int
+	passedRoots            int
+	failedRoots            int
+	skippedRoots           int
+	failureSignatureSHA256 string
 }
 
 func successfulTrustedGoStage(stage shellGoStageResult) bool {
-	return stage.exitCode == 0 && !stage.timedOut && stage.clean &&
+	return stage.exitCode == 0 && completeTrustedGoStage(stage)
+}
+
+func completeTrustedGoStage(stage shellGoStageResult) bool {
+	return !stage.timedOut && stage.clean &&
 		!stage.stdoutTruncated && !stage.stderrTruncated && !stage.stdout.truncated && !stage.stderr.truncated
 }
 
@@ -1147,6 +1201,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 	packageTerminal := make(map[string]string)
 	packageStarted := make(map[string]bool)
 	testState := make(map[string]string)
+	testOutput := make(map[string][]string)
 	stats := goTestEventStats{}
 	decoder := json.NewDecoder(strings.NewReader(output))
 	for {
@@ -1179,7 +1234,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			case "output":
 				line := strings.TrimSuffix(event.Output, "\n")
 				if !strings.HasSuffix(event.Output, "\n") || strings.Count(event.Output, "\n") != 1 || strings.Contains(event.Output, "\r") ||
-					!(line == "PASS" || isGoTestSummaryLine(line, event.Package, true)) {
+					!(line == "PASS" || line == "FAIL" || isGoTestSummaryLine(line, event.Package, true)) {
 					return nil, nil, stats, false
 				}
 			case "pass":
@@ -1193,7 +1248,10 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 				}
 				packageTerminal[event.Package] = "skip"
 			case "fail":
-				return nil, nil, stats, false
+				if packageTerminal[event.Package] != "" {
+					return nil, nil, stats, false
+				}
+				packageTerminal[event.Package] = "fail"
 			default:
 				return nil, nil, stats, false
 			}
@@ -1236,6 +1294,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			if testState[key] != "running" && testState[key] != "paused" {
 				return nil, nil, stats, false
 			}
+			testOutput[key] = append(testOutput[key], event.Output)
 		case "pass":
 			if testState[key] != "running" && testState[key] != "paused" {
 				return nil, nil, stats, false
@@ -1263,10 +1322,31 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			return nil, nil, stats, false
 		}
 	}
+	failedRootsByPackage := make(map[string]int)
+	for key, state := range testState {
+		packagePath, testName, found := strings.Cut(key, "\x00")
+		if !found || strings.Contains(testName, "/") {
+			continue
+		}
+		switch state {
+		case "pass":
+			stats.passedRoots++
+		case "fail":
+			stats.failedRoots++
+			failedRootsByPackage[packagePath]++
+		case "skip":
+			stats.skippedRoots++
+		default:
+			return nil, nil, stats, false
+		}
+	}
 	for packagePath := range source.all {
 		terminal := packageTerminal[packagePath]
 		if source.testBearing[packagePath] {
-			if terminal != "pass" || !sameStringSet(mapKeysBool(discovered[packagePath]), mapKeysBool(executed[packagePath])) {
+			if (terminal != "pass" && terminal != "skip" && terminal != "fail") ||
+				terminal == "fail" && failedRootsByPackage[packagePath] == 0 ||
+				terminal != "fail" && failedRootsByPackage[packagePath] > 0 ||
+				!sameStringSet(mapKeysBool(discovered[packagePath]), mapKeysBool(executed[packagePath])) {
 				return nil, nil, stats, false
 			}
 		} else if terminal != "pass" && terminal != "skip" {
@@ -1284,6 +1364,13 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 	if !sameStringSet(packageTerminalIDs, sourcePackageIDs) {
 		return nil, nil, stats, false
 	}
+	if stats.failedRoots > 0 {
+		failureSignature, complete := goTestFailureSignature(testState, testOutput)
+		if !complete {
+			return nil, nil, stats, false
+		}
+		stats.failureSignatureSHA256 = failureSignature
+	}
 	observedTestPackages := make(map[string]bool)
 	for packagePath := range packageTerminal {
 		if source.testBearing[packagePath] {
@@ -1291,6 +1378,34 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 		}
 	}
 	return executed, observedTestPackages, stats, true
+}
+
+func goTestFailureSignature(testState map[string]string, testOutput map[string][]string) (string, bool) {
+	failedKeys := make([]string, 0)
+	for key, state := range testState {
+		if state == "fail" {
+			failedKeys = append(failedKeys, key)
+		}
+	}
+	if len(failedKeys) == 0 {
+		return "", false
+	}
+	sort.Strings(failedKeys)
+	digest := sha256.New()
+	writeTaskWorkspaceManifestField(digest, 'v', []byte("morde.go.test.failure.v1"))
+	for _, key := range failedKeys {
+		packagePath, testName, found := strings.Cut(key, "\x00")
+		outputs := testOutput[key]
+		if !found || len(outputs) == 0 {
+			return "", false
+		}
+		writeTaskWorkspaceManifestField(digest, 'p', []byte(packagePath))
+		writeTaskWorkspaceManifestField(digest, 't', []byte(testName))
+		for _, output := range outputs {
+			writeTaskWorkspaceManifestField(digest, 'o', []byte(output))
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil)), true
 }
 
 func selectGoTestRoot(discovered map[string]map[string]bool, testName string) map[string]map[string]bool {
@@ -1386,24 +1501,8 @@ func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorks
 		"--dir", "/var", "--dir", "/var/tmp", "--tmpfs", "/var/tmp",
 		"--dir", "/home", "--dir", "/home/gem", "--dir", "/home/gem/workspace",
 		"--clearenv",
-		"--setenv", "HOME", "/home/gem",
-		"--setenv", "USER", "gem",
-		"--setenv", "LOGNAME", "gem",
-		"--setenv", "SHELL", "/bin/bash",
-		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-		"--setenv", "LANG", "C.UTF-8",
-		"--setenv", "TERM", "xterm-256color",
-		"--setenv", "TZ", "Asia/Shanghai",
-		"--setenv", "TMPDIR", "/tmp",
-		"--setenv", "PWD", jailCWD,
-		"--setenv", "GOENV", "off",
-		"--setenv", "GOTOOLCHAIN", "local",
-		"--setenv", "GOPROXY", "off",
-		"--setenv", "GOSUMDB", "off",
-		"--setenv", "GOCACHE", "/tmp/morde-go-build-cache",
-		"--setenv", "GOPATH", "/tmp/morde-go-path",
-		"--setenv", "GOMODCACHE", "/tmp/morde-go-path/pkg/mod",
 	)
+	commandArgs = appendTrustedGoEnvironment(commandArgs, jailCWD)
 	relativeJail, _ := filepath.Rel("/home/gem/workspace", jailWorkspace)
 	parent := "/home/gem/workspace"
 	for _, component := range strings.Split(relativeJail, string(filepath.Separator)) {
@@ -1494,11 +1593,13 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	}
 	result := shellResult{ExitCode: testStage.exitCode, Stdout: testStage.visibleStdout.String(), Stderr: testStage.visibleStderr.String(),
 		StdoutTruncated: testStage.visibleStdout.truncated, StderrTruncated: testStage.visibleStderr.truncated, TimedOut: testStage.timedOut}
-	if !successfulTrustedGoStage(testStage) {
+	if !completeTrustedGoStage(testStage) {
 		return result, nil, nil
 	}
 	executedTests, executedPackages, testStats, runOK := parseGoTestRun(testStage.stdout.String(), discoveredTests, sourceInventory)
-	if !runOK || len(executedTests) == 0 || len(executedPackages) == 0 || testStats.failed != 0 || testStats.skipped != 0 {
+	if !runOK || len(executedTests) == 0 || len(executedPackages) == 0 ||
+		(testStats.failedRoots > 0) != (testStage.exitCode != 0) ||
+		testStats.failedRoots > 0 && testStats.failureSignatureSHA256 == "" {
 		return result, nil, nil
 	}
 	executedTestIDs := flattenGoTestInventory(executedTests)
@@ -1513,8 +1614,15 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		return result, nil, nil
 	}
 	commandDigest := sha256.Sum256([]byte(exactCommand))
+	testDefinitionDigest, err := hex.DecodeString(sourceSHA)
+	if err != nil || len(testDefinitionDigest) != sha256.Size {
+		return result, nil, nil
+	}
+	toolchainDigest := trustedGoToolchainSHA256(version)
 	receipt := &shellRunnerCoverageReceipt{
 		Version: 1, Runner: "go", RunnerVersion: version, ScopeMode: spec.ScopeMode,
+		TestDefinitionSHA256: hex.EncodeToString(testDefinitionDigest),
+		EnvironmentSHA256:    trustedGoEnvironmentSHA256(), ToolchainSHA256: toolchainDigest,
 		ScopeContract:   "go_test_test_functions_only; examples/benchmarks/fuzz-target unsupported",
 		PackageSelector: spec.PackageSelector, TestSelector: spec.TestSelector,
 		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), OperationID: request.OperationID,
@@ -1528,6 +1636,8 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		DiscoveredTestInventorySHA256: hashStringInventory(discoveredTestIDs), DiscoveredTestInventoryCount: len(discoveredTestIDs),
 		ExecutedTestInventorySHA256: hashStringInventory(executedTestIDs), ExecutedTestInventoryCount: len(executedTestIDs),
 		PassedTestCount: testStats.passed, FailedTestCount: testStats.failed, SkippedTestCount: testStats.skipped,
+		PassedTestRootCount: testStats.passedRoots, FailedTestRootCount: testStats.failedRoots,
+		SkippedTestRootCount: testStats.skippedRoots, FailureSignatureSHA256: testStats.failureSignatureSHA256,
 		ParserComplete: true,
 	}
 	return result, receipt, nil
