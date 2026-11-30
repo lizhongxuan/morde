@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 
 private final class IOS03NoRedirectURLSessionDelegate: NSObject, URLSessionTaskDelegate {
@@ -30,7 +31,229 @@ private func ios03HTTPResponseMatchesOrigin(_ response: HTTPURLResponse, origin:
         actual.user == nil && actual.password == nil
 }
 
+private final class IOS03LocalPortalStartup {
+    private let lock = NSLock()
+    private var resolvedPort: UInt16?
+    private var failure: String?
+
+    func resolve(_ port: NWEndpoint.Port?) {
+        lock.lock(); defer { lock.unlock() }
+        resolvedPort = port?.rawValue
+    }
+
+    func fail(_ error: NWError) {
+        lock.lock(); defer { lock.unlock() }
+        failure = String(describing: error)
+    }
+
+    func result() -> (UInt16?, String?) {
+        lock.lock(); defer { lock.unlock() }
+        return (resolvedPort, failure)
+    }
+}
+
+/// A simulator-local HTTP Portal fixture. The app's HTTPS URLProtocol fixture
+/// is not consistently consulted by the native login URLSession on current
+/// simulator runtimes, so these focused tests serve the same deterministic
+/// responses over the simulator's loopback interface instead.
+private final class IOS03ExternalWaitPortalFixture {
+    private struct Response {
+        let status: Int
+        let body: Data
+        let headers: [String: String]
+    }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "morde.ios03.external-wait-portal-fixture")
+    private(set) var origin = ""
+
+    init() throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        self.listener = listener
+        let started = DispatchSemaphore(value: 0)
+        let startup = IOS03LocalPortalStartup()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                startup.resolve(listener.port)
+                started.signal()
+            case .failed(let error):
+                startup.fail(error)
+                started.signal()
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.serve(connection)
+        }
+        listener.start(queue: queue)
+        guard started.wait(timeout: .now() + 5) == .success else {
+            listener.cancel()
+            throw NSError(domain: "MordeUITests.ExternalWaitFixture", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Timed out starting the simulator-local Portal fixture."])
+        }
+        let (port, failure) = startup.result()
+        guard let port, failure == nil else {
+            listener.cancel()
+            throw NSError(domain: "MordeUITests.ExternalWaitFixture", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not bind the simulator-local Portal fixture: \(failure ?? "no port")"])
+        }
+        origin = "http://127.0.0.1:\(port)"
+    }
+
+    func stop() { listener.cancel() }
+
+    private func serve(_ connection: NWConnection) {
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard case .ready = state, let self, let connection else { return }
+            self.receiveRequest(on: connection)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func receiveRequest(on connection: NWConnection, buffered: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self, weak connection] data, _, isComplete, error in
+            guard let self, let connection else { return }
+            var accumulated = buffered
+            if let data { accumulated.append(data) }
+            if let request = Self.parseRequest(accumulated) {
+                self.respond(to: request, on: connection)
+            } else if error != nil || isComplete || accumulated.count > 256 * 1024 {
+                connection.cancel()
+            } else {
+                self.receiveRequest(on: connection, buffered: accumulated)
+            }
+        }
+    }
+
+    private func respond(to request: (method: String, path: String), on connection: NWConnection) {
+        let response = Self.response(method: request.method, path: request.path)
+        let reason = response.status == 200 ? "OK" : "Not Found"
+        var headers = response.headers
+        headers["Content-Type"] = headers["Content-Type"] ?? "application/json"
+        headers["Content-Length"] = String(response.body.count)
+        headers["Connection"] = "close"
+        let headerText = (["HTTP/1.1 \(response.status) \(reason)"] +
+            headers.map { "\($0.key): \($0.value)" } + ["", ""]).joined(separator: "\r\n")
+        var bytes = Data(headerText.utf8)
+        bytes.append(response.body)
+        connection.send(content: bytes, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    private static func parseRequest(_ data: Data) -> (method: String, path: String)? {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let boundary = data.range(of: separator),
+              let headerText = String(data: data[..<boundary.lowerBound], encoding: .utf8),
+              let requestLine = headerText.components(separatedBy: "\r\n").first else { return nil }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        let contentLength = headerText.components(separatedBy: "\r\n").dropFirst().first { line in
+            line.lowercased().hasPrefix("content-length:")
+        }.flatMap { Int($0.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)) } ?? 0
+        guard data.count >= boundary.upperBound + contentLength else { return nil }
+        return (String(parts[0]), String(parts[1].split(separator: "?", maxSplits: 1).first ?? ""))
+    }
+
+    private static func json(_ value: Any) -> Data {
+        (try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8)
+    }
+
+    private static func page(_ items: [[String: Any]]) -> Data {
+        json(["items": items, "next_cursor": NSNull()])
+    }
+
+    private static func response(method: String, path: String) -> Response {
+        let emptyPage = page([])
+        if method == "GET", path == "/api/capabilities" {
+            return Response(status: 200, body: Data(#"{"service_instance_id":"00000000-0000-0000-0000-000000000001","api_version":"1","supported_features":["password_login","client_installations","ordered_client_login","task_api","cloud_tasks","workspace_sync"]}"#.utf8), headers: [:])
+        }
+        if method == "POST", path == "/api/auth/login" {
+            let body = Data(#"{"user":{"id":"u_localtest1","name":"morde-test-user"}}"#.utf8)
+            return Response(status: 200, body: body, headers: [
+                "Set-Cookie": "ch_portal=chs_t7654321_\(String(repeating: "A", count: 43)); Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT; HttpOnly; SameSite=Strict",
+            ])
+        }
+        if method == "POST", path == "/api/auth/client-login" {
+            let body = Data(#"{"installation_id":"i0000001","client_credential":"local-client-credential","client_expires_at":"2100-01-01T00:00:00Z","user":{"id":"u_localtest1","name":"morde-test-user"}}"#.utf8)
+            return Response(status: 200, body: body, headers: [:])
+        }
+        if method == "GET", path == "/api/me" {
+            return Response(status: 200, body: Data(#"{"id":"u_localtest1","name":"morde-test-user"}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/me/preferences" {
+            return Response(status: 200, body: Data(#"{"assistant_name":"morde","selected_model_id":null,"default_host_id":null,"updated_at":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/model-connections" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"p1234567","shared":true,"checked_at":"2026-11-04T00:00:00Z"}]}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/models" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"p1234567","name":"Local fixture model","capabilities":{"text":true,"tools":true}}],"default_model_configured":true,"default_model_id":"p1234567","configuration_status":"ready"}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"c1234567","host_id":null,"title":"Local external wait fixture","is_main":true}],"next_cursor":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations/c1234567/messages" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Wait for the connector and demo workspace.","status":"completed","created_at":"2026-11-04T00:00:00Z"}],"next_cursor":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations/c1234567/tasks" || path == "/api/tasks" {
+            return Response(status: 200, body: page(tasks), headers: [:])
+        }
+        if method == "GET", path == "/api/hosts" || path == "/api/shared-hosts" ||
+            path == "/api/workspaces" || path == "/api/notifications" || path == "/api/projects" {
+            return Response(status: 200, body: emptyPage, headers: [:])
+        }
+        if method == "POST" {
+            return Response(status: 202, body: Data("{}".utf8), headers: [:])
+        }
+        return Response(status: 200, body: emptyPage, headers: [:])
+    }
+
+    private static let tasks: [[String: Any]] = {
+        let active: [String: Any] = [
+            "id": "q0000201", "conversation_id": "c1234567", "host_id": NSNull(),
+            "execution_location": "server", "workspace_id": NSNull(), "input_revision": NSNull(),
+            "objective": "Task A coordinator", "status": "queued", "event_sequence": 4,
+            "current_revision": 2, "desired_revision": 2, "current_revision_started": true,
+            "current_step": "Waiting for the connector and workspace conditions",
+            "waiting_reason": "external_conditions", "step_count": 0, "completed_step_count": 0,
+            "external_wait": [
+                "task_revision": 2, "wait_sequence": 17, "state": "active",
+                "requirements": ["Connector authorization is restored", "The demo workspace is available"],
+                "wake_event_types": ["connector_state_changed", "device_online", "external_confirmation",
+                                     "resource_changed", "workspace_changed"],
+                "recheck_at": "2030-04-05T06:07:08Z", "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "pause",
+            ],
+            "updated_at": "2026-11-04T00:00:00Z",
+        ]
+        let stale: [String: Any] = [
+            "id": "q0000202", "conversation_id": "c1234567", "host_id": NSNull(),
+            "execution_location": "server", "workspace_id": NSNull(), "input_revision": NSNull(),
+            "objective": "Task B research", "status": "queued", "event_sequence": 7,
+            "current_revision": 1, "desired_revision": 1, "current_revision_started": true,
+            "waiting_reason": "external_conditions", "step_count": 0, "completed_step_count": 0,
+            "external_wait": [
+                "task_revision": 0, "wait_sequence": 99, "state": "active",
+                "requirements": ["MISMATCHED REVISION MUST STAY HIDDEN"],
+                "wake_event_types": ["external_confirmation"], "recheck_at": NSNull(),
+                "expires_at": "2030-04-06T06:07:08Z", "expiry_action": "resume",
+            ],
+            "updated_at": "2026-11-04T00:00:00Z",
+        ]
+        return [active, stale]
+    }()
+}
+
 final class IOS03SimulatorAcceptanceUITests: XCTestCase {
+    private var externalWaitFixtureServer: IOS03ExternalWaitPortalFixture?
+
+    override func tearDown() {
+        externalWaitFixtureServer?.stop()
+        externalWaitFixtureServer = nil
+        super.tearDown()
+    }
+
     private struct TaskActivityConfiguration {
         let origin: URL
         let username: String
@@ -2407,7 +2630,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
             "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-        ])
+        ], useExternalWaitHTTPFixture: true)
 
         let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
         XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
@@ -2434,7 +2657,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
-        ])
+        ], useExternalWaitHTTPFixture: true)
 
         let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
         XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
@@ -6711,9 +6934,23 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     private func launchLocalChat(_ app: XCUIApplication, additionalArguments: [String] = [],
                                  loginName: String = "morde-design-test",
-                                 resetExistingAccount: Bool = false) {
-        // Keep fixture requests on loopback so a URLProtocol regression cannot reach a real Portal.
-        app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",
+                                 resetExistingAccount: Bool = false,
+                                 useExternalWaitHTTPFixture: Bool = false) {
+        let localOrigin: String
+        if useExternalWaitHTTPFixture {
+            do {
+                let fixture = try IOS03ExternalWaitPortalFixture()
+                externalWaitFixtureServer = fixture
+                localOrigin = fixture.origin
+            } catch {
+                XCTFail("Could not start the simulator-local Portal fixture: \(error.localizedDescription)")
+                return
+            }
+        } else {
+            localOrigin = "https://127.0.0.1:49713"
+        }
+        // Keep fixture requests on loopback so synthetic test credentials never reach a real Portal.
+        app.launchArguments = ["-morde.server", localOrigin, "-morde.localRegistrationStub",
                                "-morde.localRegistrationApproved", "-morde.localMainChatFixture"] + additionalArguments
         app.launch()
         if resetExistingAccount {

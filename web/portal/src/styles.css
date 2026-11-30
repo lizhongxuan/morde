@@ -1137,17 +1137,17 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .assistant-voice-status-idle { position: absolute; width: 1px !important; height: 1px !important; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 .assistant-page .assistant-selectors { flex: 1 1 220px; min-width: 0; align-items: center; gap: 4px 8px; }
 .assistant-page .assistant-selector, .assistant-page .assistant-target-row label { flex: 0 1 auto; min-width: 0; gap: 4px; color: #8190a5; }
+.assistant-page .assistant-model-selector { gap: 0; }
 .assistant-selector .morde-icon { width: 14px; height: 14px; }
-.assistant-page .assistant-selector select { width: auto; min-width: 0; max-width: 150px; min-height: 32px; padding: 5px 20px 5px 0; border: 0; background-color: transparent; color: #6f7e94; font-size: 11px; text-overflow: ellipsis; }
+.assistant-page .assistant-selector select { width: auto; min-width: 0; max-width: 132px; min-height: 30px; padding: 4px 14px 4px 8px; border: 1px solid var(--brand-tint); border-radius: 9px; background-color: #f8fbff; color: var(--brand-ink); font-size: 11px; text-overflow: ellipsis; }
+.assistant-page .assistant-connector-error { flex-basis: 100%; }
+.assistant-page .assistant-connector-error a { color: var(--brand-ink); font-weight: 650; white-space: nowrap; }
 .assistant-page .assistant-target-row { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 4px 8px; margin: 0; padding: 0; border: 0; background: transparent; }
 .assistant-tool-menu { position: relative; }
 .assistant-tool-menu > summary { display: flex; align-items: center; gap: 4px; padding: 6px; border-radius: 6px; color: #8491a5; font-size: 11px; list-style: none; cursor: pointer; }
 .assistant-tool-menu > summary::-webkit-details-marker { display: none; }
 .assistant-tool-menu > summary .morde-icon { width: 14px; height: 14px; }
 .assistant-tool-menu .assistant-tool-connectors { position: absolute; z-index: 5; bottom: calc(100% + 8px); left: 0; min-width: 210px; padding: 12px; border: 1px solid #e7ebf2; border-radius: 11px; background: #fff; box-shadow: 0 12px 32px rgb(38 52 77 / 10%); }
-.assistant-tool-connectors .assistant-budget-field { display: grid; gap: 6px; color: var(--ink); }
-.assistant-tool-connectors .assistant-budget-field input { width: 100%; min-height: 32px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink); }
-.assistant-budget-menu .assistant-tool-connectors { width: min(320px, calc(100vw - 32px)); }
 .assistant-page .assistant-task-actions { flex: 0 0 auto; }
 .assistant-page .assistant-task-actions .button { min-height: 30px; padding: 5px 10px; border-radius: 8px; font-size: 11px; }
 .assistant-page .assistant-send { min-height: 30px; padding: 0 11px; border-radius: 8px; background: #0874f9; font-size: 11px; }
@@ -2002,9 +2002,9 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
   width: calc(100% - var(--pc-app-rail-width) - var(--pc-network-sidebar-width) - var(--pc-network-panel-width));
   display: flex; align-items: center; justify-content: center; pointer-events: none;
 }
-.morde-network-connecting { min-width: max-content; min-height: 30px; padding: 0 13px; display: inline-flex; align-items: center; gap: 8px; border: 1px solid #bfdbfe; border-radius: 999px; color: #2563eb; background: #eff6ff; font-size: 12px; font-weight: 650; }
-.morde-network-connecting > span { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #3b82f6; animation: morde-network-breathe 1.6s ease-in-out infinite; }
-.morde-network-connecting-label { display: inline-block; animation: morde-network-label-breathe 1.25s ease-in-out infinite; }
+.morde-network-connecting { min-width: max-content; min-height: 30px; padding: 0 13px; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; border: 1px solid #bfdbfe; border-radius: 999px; color: #2563eb; background: #eff6ff; font-size: 12px; font-weight: 650; }
+.morde-network-connecting > span:first-child { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #3b82f6; animation: morde-network-breathe 1.6s ease-in-out infinite; }
+.morde-network-connecting-label { display: inline-block; flex: 0 0 auto; white-space: nowrap; animation: morde-network-label-breathe 1.25s ease-in-out infinite; }
 @keyframes morde-network-breathe { 0%, 100% { opacity: .55; transform: scale(.82); } 50% { opacity: 1; transform: scale(1.18); } }
 @keyframes morde-network-label-breathe { 0%, 100% { opacity: .62; transform: translateY(0); } 50% { opacity: 1; transform: translateY(-1px); } }
 @media (prefers-reduced-motion: reduce) { .morde-network-connecting > span, .morde-network-connecting-label { animation: none; } }

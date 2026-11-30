@@ -676,19 +676,19 @@ export function AssistantVoiceInput({ onTranscript, disabled = false, language =
         aria-label={phase === 'finalizing' ? '正在转写语音' : phase !== 'idle' ? '停止语音输入' : unavailable ? '语音输入不可用' : '开始语音输入'}
         aria-describedby={disclosureID}
         aria-pressed={phase === 'preparing' || phase === 'recording'}
-        title={phase === 'preparing' || phase === 'recording' ? '停止录音并转写。' : unavailable ? undefined : desktopVoice ? 'Morde PC 语音只在本机处理。' : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
+        title={compact ? undefined : phase === 'preparing' || phase === 'recording' ? '停止录音并转写。' : unavailable ? undefined : desktopVoice ? 'Morde PC 语音只在本机处理。' : '语音识别优先使用本机处理，可能回退到浏览器在线服务。'}
         disabled={disabled || phase === 'finalizing'}
         onClick={toggleRecognition}
         style={compact ? undefined : { minWidth: 76, justifyContent: 'center' }}
       >
         {compact ? <MordeIcon name={phase === 'idle' ? 'microphone' : 'stop'} /> : phase === 'finalizing' ? '正在转写' : phase !== 'idle' ? '停止语音' : '语音输入'}
       </button>
-      {phase === 'recording' && <span className="assistant-voice-elapsed" role="timer" aria-label="录音时长">{elapsedLabel(elapsed)}</span>}
+      {phase === 'recording' && !compact && <span className="assistant-voice-elapsed" role="timer" aria-label="录音时长">{elapsedLabel(elapsed)}</span>}
       {waveformVisible && <span className="assistant-voice-waveform" aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', gap: 2, height: 18 }}>
         {[0.38, 0.64, 0.9, 0.64, 0.38].map((weight, index) => <span key={index} style={{ display: 'block', width: 2, height: `${Math.max(2, waveformLevel * 16 * weight)}px`, borderRadius: 2, background: 'currentColor' }} />)}
       </span>}
       <span
-        className={`assistant-voice-status${(unavailable || (compact && (!status || phase === 'recording'))) ? ' assistant-voice-status-idle' : ''}`}
+        className={`assistant-voice-status${(compact || unavailable) ? ' assistant-voice-status-idle' : ''}`}
         aria-label="语音输入状态"
         aria-live="polite"
         aria-atomic="true"

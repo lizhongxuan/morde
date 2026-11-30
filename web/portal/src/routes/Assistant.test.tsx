@@ -1835,8 +1835,10 @@ describe('Assistant durable tasks', () => {
     vi.spyOn(portalApi, 'mcpConnectors').mockRejectedValue(new TypeError('Failed to fetch'));
     renderPage(null, true);
 
-    const connectorError = await screen.findByText('工具连接暂不可用');
-    expect(connectorError).toBeVisible();
+    const connectorError = await screen.findByRole('alert');
+    expect(connectorError).toHaveTextContent('工具连接列表读取失败：网络连接失败，请检查网络后重试。');
+    expect(within(connectorError).getByRole('link', { name: '打开 MCP 工具连接' })).toHaveAttribute('href', '/connections?area=mcp');
+    expect(within(connectorError).getByRole('button', { name: '重试' })).toBeEnabled();
     expect(screen.queryByText('网络异常，部分对话数据暂时无法读取。')).not.toBeInTheDocument();
     expect(await findReadyComposer()).toHaveValue('');
   });
@@ -2303,22 +2305,19 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('article', { name: '你的消息' })).toHaveTextContent('Task 执行状态：completed');
   });
 
-  it('sends an explicitly selected cumulative Task token budget', async () => {
+  it('does not expose a Task budget control or send a budget override', async () => {
     mockCommon({ conversations: [conversation] });
     const accept = vi.spyOn(portalApi, 'acceptConversationMessage').mockImplementation(async (conversationID, body) => acceptedReceipt(conversationID, body));
     const user = userEvent.setup();
     renderPage();
     const composer = await findReadyComposer();
+    expect(screen.queryByText('Task 预算')).not.toBeInTheDocument();
+    expect(screen.queryByRole('spinbutton', { name: 'Task 累计模型 Token 上限' })).not.toBeInTheDocument();
     await user.type(composer, '分析这个较大的项目');
-    await user.click(screen.getByText('Task 预算'));
-    const budget = screen.getByRole('spinbutton', { name: 'Task 累计模型 Token 上限' });
-    await user.clear(budget);
-    await user.type(budget, '120000');
     await user.click(screen.getByRole('button', { name: '发送' }));
     await waitFor(() => expect(accept).toHaveBeenCalledOnce());
-    expect(accept.mock.calls[0]?.[1]).toMatchObject({
-      content: '分析这个较大的项目', budget: { active_seconds: 1800, tool_calls: 100, model_tokens: 120000 },
-    });
+    expect(accept.mock.calls[0]?.[1]).toMatchObject({ content: '分析这个较大的项目' });
+    expect(accept.mock.calls[0]?.[1]).not.toHaveProperty('budget');
   });
 
   it('reuses the first creation request while two messages in a new side conversation send independently', async () => {

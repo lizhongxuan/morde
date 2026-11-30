@@ -2309,7 +2309,6 @@ export function Assistant() {
   const [modelID, setModelID] = useState('');
   const [mcpConnectorIDs, setMcpConnectorIDs] = useState<string[]>([]);
   const [content, setContent] = useState(() => hasNavigationIdea ? ideaPrompt : '');
-  const [taskModelTokenBudget, setTaskModelTokenBudget] = useState(String(50000));
   const [savingMessage, setSavingMessage] = useState(false);
   const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
   const [composerAttachmentPreviewURLs, setComposerAttachmentPreviewURLs] = useState<Record<string, string>>({});
@@ -4290,11 +4289,6 @@ export function Assistant() {
     const text = content;
     if (!text.trim() && !composerAttachments.length) return;
     const effectiveText = text.trim() ? text : '请阅读并处理我附加的文件。';
-    const selectedTaskModelTokens = Number(taskModelTokenBudget);
-    if (!Number.isSafeInteger(selectedTaskModelTokens) || selectedTaskModelTokens < 1 || selectedTaskModelTokens > 2147483647) {
-      notify('Task 累计 Token 上限必须是 1–2,147,483,647 之间的整数。', 'error');
-      return;
-    }
     const timeZone = browserIanaTimeZone();
     if (new TextEncoder().encode(effectiveText).length > maxMessageBytes) {
       notify('单条消息不能超过 8 MiB；完整内容仍保留在输入框中。', 'error');
@@ -4321,9 +4315,6 @@ export function Assistant() {
         ...(preferredHostID ? { host_id: preferredHostID } : {}),
         ...(mcpConnectorIDs.length ? { mcp_connector_ids: [...mcpConnectorIDs] } : {}),
         ...(attachments.length ? { client_attachment_ids: attachments.map((item) => item.id) } : {}),
-        ...(selectedTaskModelTokens !== 50000 ? {
-          budget: { active_seconds: 1800, tool_calls: 100, model_tokens: selectedTaskModelTokens },
-        } : {}),
       };
       const message: PendingConversationMessage = {
         actorID: user?.id ?? '',
@@ -5630,7 +5621,7 @@ export function Assistant() {
                 </label>
               </div>
               <div className="assistant-selectors">
-                <label className="assistant-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
+                <label className="assistant-selector assistant-model-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
                   value={composerDraftReady ? effectiveModelID : ''} onChange={(event) => { composerEditRevision.current += 1; updateComposerDraftSnapshot({ modelID: event.target.value }); setModelID(event.target.value); }} disabled={!composerDraftReady || models.isPending}>
                   <option value="">自动选择模型</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
                   {unavailableModels.map((item) => <option key={item.id} value={item.id} disabled>{item.name} · {item.checked_at ? '文字能力未验证或不可用' : '请先检查连接'}</option>)}
@@ -5652,19 +5643,11 @@ export function Assistant() {
                     </label>)}</div>
                   </fieldset>
                 </details>}
-                {mcpConnectors.isError && <FloatingError className="error-inline assistant-connector-error" role="alert">工具连接暂不可用<button type="button" className="button button-small button-secondary" onClick={() => void mcpConnectors.refetch()}>重试</button></FloatingError>}
-                <details className="assistant-tool-menu assistant-budget-menu">
-                  <summary><MordeIcon name="sliders" />Task 预算</summary>
-                  <fieldset className="assistant-tool-connectors">
-                    <legend>累计模型 Token 上限</legend>
-                    <label className="assistant-budget-field">每个 Task 的输入与输出总 Token
-                      <input aria-label="Task 累计模型 Token 上限" type="number" inputMode="numeric" min={1} max={2147483647} step={1}
-                        value={taskModelTokenBudget} disabled={!composerDraftReady || savingMessage}
-                        onChange={(event) => setTaskModelTokenBudget(event.target.value)} />
-                    </label>
-                    <small>默认 50,000。仅在消息创建后台 Task 时生效；较高额度可能增加耗时或费用，账户、项目、执行时长和工具次数限制仍生效。</small>
-                  </fieldset>
-                </details>
+                {mcpConnectors.isError && <FloatingError inline className="error-inline assistant-connector-error" role="alert">
+                  工具连接列表读取失败：{errorDetails(mcpConnectors.error).message}。如问题仍存在，请在“模型与工具 → MCP 工具”检查连接器配置。
+                  <Link to="/connections?area=mcp">打开 MCP 工具连接</Link>
+                  <button type="button" className="button button-small button-secondary" onClick={() => void mcpConnectors.refetch()}>重试</button>
+                </FloatingError>}
               </div>
               <div className="assistant-task-actions" role="group" aria-label="发送操作">
                 <AssistantVoiceInput key={composerDraftIdentity ?? 'composer'} compact onTranscript={(transcript) => {

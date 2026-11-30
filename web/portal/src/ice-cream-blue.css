@@ -233,7 +233,7 @@
 .morde-pc-theme .morde-page textarea::placeholder { color: var(--muted); opacity: 1; }
 .morde-pc-theme .morde-page input:disabled,
 .morde-pc-theme .morde-page select:disabled { background: var(--side); }
-.morde-pc-theme .morde-page .assistant-selector select { min-height: 32px; border: 0; border-radius: 0; background: transparent; }
+.morde-pc-theme .morde-page .assistant-selector select { min-height: 30px; border: 1px solid var(--brand-tint); border-radius: 9px; background: #f8fbff; }
 .morde-pc-theme .morde-page input[type=checkbox],
 .morde-pc-theme .morde-page input[type=radio] { accent-color: var(--brand); }
 .morde-pc-theme .morde-page input[type=checkbox] { width: 20px; height: 20px; border-radius: 7px; }

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
+import { useSearchParams } from 'react-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseMutationResult } from '@tanstack/react-query';
 import { isTransientNetworkError, modelCheckErrorMessage, modelConnectionSaveErrorMessage } from '../api/errors';
@@ -69,7 +70,14 @@ export function Connections() {
   const { notify } = useToast();
   const models = useQuery({ queryKey: ['model-connections'], queryFn: api.modelConnections });
   useNetworkReadNotice([{ failed: models.isError, error: models.error, retry: models.refetch }], '模型连接状态读取失败，已保留当前内容。');
-  const [activeArea, setActiveArea] = useState<ConnectionArea>('personal');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeArea: ConnectionArea = searchParams.get('area') === 'mcp' ? 'mcp' : 'personal';
+  const setActiveArea = (area: ConnectionArea) => {
+    const next = new URLSearchParams(searchParams);
+    if (area === 'mcp') next.set('area', 'mcp');
+    else next.delete('area');
+    setSearchParams(next, { replace: true });
+  };
   const [formOpen, setFormOpen] = useState(false);
   const [editingID, setEditingID] = useState<string | null>(null);
   const [draft, setDraft] = useState<PersonalModelDraft>(emptyDraft);
