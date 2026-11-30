@@ -6,15 +6,32 @@
 
 <div align="center">
 
-**A real place for AI to work.**
+**Give Morde the complex work. Save your attention for the decisions that matter.**
 
 Backend · iOS · PC · Administration Web
 
 </div>
 
-Morde is a cloud workspace built around AI agents, with four product endpoints: the backend, iOS, PC, and Administration Web. Users work with AI in `morde-pc` or the iOS client, while administrators use Administration Web. There is no separate web or mobile-web user client.
+## What Morde is
 
-Morde draws on Muse's interaction principles: **start with a conversation, use tools and computers when needed, and give work a visible process, a result, and clear authorization boundaries.** The project brings the user experience together with server, runtime, and administration infrastructure to build a complete product that can evolve over time.
+**Morde is an AI colleague that sees complex product and engineering work through to delivery.** Product managers, designers, and engineers describe the outcome they want and the boundaries Morde must respect. It learns the project, questions faulty assumptions, and works within its permissions to deliver results you can verify. Work continues when you go offline. When a decision is yours to make, Morde brings you the question and a recommendation.
+
+### What working with Morde should feel like
+
+1. **It understands the brief and speaks up.** Morde uses project context, past decisions, and your preferences. For low-risk, reversible details, it states its assumption and proceeds. If requirements conflict, a premise is wrong, or an ambiguity could change the outcome, it explains why and asks only the question that matters.
+2. **You can step away and still know where things stand.** Morde breaks down the work, picks it up after an interruption, and handles related problems within scope. You can see what is done and what remains. It reports meaningful progress and flags major risks immediately. A decision brief tells you what happened, who is affected, the options, its recommendation, and what happens if you take no action.
+3. **An idea can become a change the team can review.** Product managers and designers can start with a requirement, a prototype, or acceptance criteria. The resulting code change has a clear scope, follows project conventions, and comes with tests the team can repeat. Engineers retain the decisions on key architecture, merges, and releases.
+4. **You repeat less as you work together.** Confirmed conventions, common commands, and acceptance procedures become workflows you can inspect and edit. Morde reuses them when they fit, flags stale or conflicting rules, and keeps one-off instructions scoped to the task.
+
+### How Morde earns trust
+
+- **Skills capture how the team works.** A bug-fixing skill can record how to reproduce a defect, make the smallest fix, and run the regression checks.
+- **Architecture enforces the boundaries.** Workspaces have clear limits, tools return receipts for well-defined inputs, tests are repeatable, and interrupted work can resume. High-risk actions wait for approval before execution.
+- **The harness supplies the proof.** Test evidence identifies the final candidate. The result comes back to the original conversation and distinguishes what changed, what was verified, and what remains unverified. If blocked, Morde delivers the usable work and explains the cause and next step.
+
+**If you hand Morde a task at night, can you open the same conversation the next morning and tell what it delivered, why you can trust it, and what you still need to decide, without reading the logs?**
+
+The first two scenarios are turning an ambiguous request into a change with testable acceptance criteria and taking a real defect from reproduction through verification. More scenarios follow those two.
 
 > **Project status: in development.** The cloud computer, workbench, and core services have local Linux validation records. Multi-device conversations, DSH sub-agents, task recovery, and manual folder synchronization have implementations and local tests. First-milestone acceptance is still incomplete for real models, the designated cloud computer, PC/iOS continuity, and actual file transfers. Project upload is disabled by default. See the [first-milestone requirements](AGENTS.md) and [acceptance record](docs/实施/Morde第一里程碑收口三会话并行实施/A-云端Agent与公共合同实施任务todo清单文档.md).
 

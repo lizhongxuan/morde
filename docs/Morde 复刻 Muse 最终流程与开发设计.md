@@ -28,6 +28,8 @@
 
 ## Morde Harness 总览 · 收件到交付
 
+**首批交付流程开工评审（2026-11-30）。** 图中的 03、04/05、06、07 分别承担任务恢复、工具执行、候选核验与原会话回告。首批用“含糊需求变成可评审改动”和“真实缺陷从复现到验证”检验这条链。新增设计约定了离线等待何时唤醒、失败后怎样选下一步、改要求何时生效，以及进度追问与终稿同时到达时怎样交付。两条流程均待实施与真实客户端签收。[决策顺序](design/Morde-Harness-能力设计与开工评审.md#decision-on-resume) · [原会话发布](design/Morde-Harness-能力设计与开工评审.md#publication-race) · [首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)
+
 ```mermaid
 flowchart TD
   subgraph client[用户端]
