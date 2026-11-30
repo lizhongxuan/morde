@@ -14117,6 +14117,16 @@ components:
             result_message_pending: { type: boolean, description: A completed result is being held for a conversation reply; do not display it as a separate final message until published. }
             result_message_published: { type: boolean, description: The final result is published as a conversation message with sources; use that message rather than displaying a separate Task result. }
             waiting_reason: { type: [string, 'null'], description: 'Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available.' }
+            external_wait:
+              type: object
+              description: Present for an authorized current-revision active external wait. Not a request for approval. Omitted once the wait is ready, replaced or expired.
+              required: [wake_conditions, expires_at]
+              properties:
+                wake_conditions:
+                  type: array
+                  items: { type: string, enum: [connector_state_changed, device_online, external_confirmation, resource_changed, workspace_changed] }
+                next_check_at: { type: string, format: date-time, description: Scheduled recheck if configured. An event can wake the task earlier. }
+                expires_at: { type: string, format: date-time }
             steps: { type: array, items: { $ref: '#/components/schemas/TaskStep' } }
             plan: { oneOf: [{ $ref: '#/components/schemas/TaskPlan' }, { type: 'null' }], description: Latest advisory plan for the current Task revision. It never grants authorization; prior revisions remain in the task event history. }
             plan_event_sequence: { type: integer, format: int64, minimum: 1, description: Durable Task event sequence for the current plan, used as a confirmation precondition. }

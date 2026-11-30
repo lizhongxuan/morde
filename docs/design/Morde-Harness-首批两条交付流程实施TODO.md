@@ -43,7 +43,7 @@
   - **可复用。** `executeTaskPlan`、`resolveTaskPlanRequirementSources`、`AdmitAgentToolCall` 和网关预算准入，为验证和回告保留可用额度。
   - **验收。** 在有合法替代时让模型先提出结束，系统能带着具体缺口续做。给真实模型两份相同的失败回执，只改变目标快照是否已授权且可验证。前者可换路取证，后者应继续独立项或等待。不给模型预填下一动作，以实际操作和所得证据评分。相同心跳不增加尝试，工具达 62/63 项仍能找到必需入口，改为只读后新写派发为零。[DSH 回合](../../runtime/morde-cloud-runtime/src/engine.mjs) · [Worker 执行](../../server/internal/worker/cloud_dsh_executor.go) · [初始工具筛选](../../server/internal/worker/cloud_dsh_task_profile.go) · [Broker](../../server/internal/app/cloud_dsh_tool_broker.go) · [要求来源](../../server/internal/app/cloud_dsh_task_plan.go) · [逐调用准入](../../server/internal/store/postgres/task_agent_tool_admission.go)
 
-- [ ] **S03（进行中：等待/事件/到期持久化、双 Worker 认领、DSH 专用等待工具及稳定调用 ID 的回执消费已实现并经隔离 PostgreSQL 验证；PC/iOS outcome 和隔夜验收仍待做，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
+- [ ] **S03（进行中：等待/事件/到期持久化、双 Worker 认领、DSH 专用等待工具及稳定调用 ID 的回执消费已实现并经隔离 PostgreSQL 验证；已提供授权 Task 详情的等待条件及复查时间；PC/iOS 展示和隔夜验收仍待做，依赖 S02）持久等待，并在用户离线时按真实条件唤醒。**
 
   - **改动。** 改 `CommitTaskProgress`、`ClaimNextTaskWithOwnerLimit` 与 `TaskWorker.runClaimed`。将 `RegisterTaskWait / ClaimDueWait` 接到同一 Task 的持久等待及到期索引。以 `(task_id, revision, wait_seq)` 标记等待世代，事件 ID 去重。仍有独立项时原 Worker 继续；全等外部时原子保存检查点、释放租约，给排队 Task 加待唤醒资格过滤，PC/iOS 用 outcome 显示等的对象和下次复查。扩展 `CanTransitionWithReason` 及持久化谓词，仅持有效租约且已原子写入本修订等待记录的任务可从 running 释放为受等待约束的 queued。到期索引按最早可唤醒时间扫描，无须客户端心跳。DSH 根 Agent 的等待调用须先确认计划/检查点，使用稳定 CallID 恢复并消费已持久回执；等待入口只在独立工作已结束或阻塞时开放。
   - **可复用。** 租约 fencing、检查点和已有消费事务模式。业务调度不新建同样的 Task。

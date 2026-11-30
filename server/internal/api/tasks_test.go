@@ -722,6 +722,27 @@ func TestTaskResponseIncludesBatchAttemptAndArtifactAssociation(t *testing.T) {
 	}
 }
 
+func TestTaskResponseExternalWaitDoesNotExposeRestrictedDetail(t *testing.T) {
+	current := apiTestTask()
+	current.Status = task.StatusQueued
+	current.WaitingReason = task.WaitingReasonExternalConditions
+	details := app.TaskDetails{Task: current, ExternalWait: &app.TaskExternalWaitStatus{
+		WakeConditions: []string{"device_online"}, ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}}
+	for _, restricted := range []bool{false, true} {
+		details.ReadRestricted = restricted
+		view, err := toTaskResponse(details)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := json.Marshal(view)
+		if err != nil || strings.Contains(string(encoded), `"external_wait"`) == restricted ||
+			strings.Contains(string(encoded), `"device_online"`) == restricted {
+			t.Fatalf("restricted=%t: unexpected external wait disclosure, err=%v", restricted, err)
+		}
+	}
+}
+
 func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing.T) {
 	current := apiTestTask()
 	current.EventSequence = 7

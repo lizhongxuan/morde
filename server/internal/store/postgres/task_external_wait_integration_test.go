@@ -170,6 +170,45 @@ WHERE id=$1`, registration.TaskID, newAgentID, newGeneration, newLeaseOwner, new
 	}
 }
 
+func TestPostgresTaskWaitReadModelShowsOnlyActiveCurrentWait(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	op, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration := f.registration(t, op, time.Now().Add(time.Hour).Truncate(time.Second))
+	nextCheck := time.Now().Add(30 * time.Minute).UTC().Truncate(time.Second)
+	registration.RecheckAt = &nextCheck
+	registration.WakeEventTypes = []string{"device_online", "private_adapter_label"}
+	wait, err := f.store.RegisterTaskWait(f.ctx, registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(active bool) {
+		t.Helper()
+		details, err := f.store.GetTask(f.ctx, wait.TaskID, wait.OwnerID)
+		if err != nil || (details.ExternalWait != nil) != active {
+			t.Fatalf("active=%t: external wait=%+v err=%v", active, details.ExternalWait, err)
+		}
+		if active {
+			got := details.ExternalWait
+			if len(got.WakeConditions) != 1 || got.WakeConditions[0] != "device_online" ||
+				got.NextCheckAt == nil || !got.NextCheckAt.Equal(nextCheck) || !got.ExpiresAt.Equal(registration.ExpiresAt) {
+				t.Fatalf("invalid public wait projection: %+v", got)
+			}
+		}
+	}
+	check(false)
+	commitTaskExternalWait(t, f, wait)
+	check(true)
+	event := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+		EventID: "o0000001", EventType: "device_online"}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, event); err != nil || !accepted {
+		t.Fatalf("wake: accepted=%t err=%v", accepted, err)
+	}
+	check(false)
+}
+
 func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	f := newTaskExternalWaitFixture(t)
 	op, err := domain.NewOperationID()

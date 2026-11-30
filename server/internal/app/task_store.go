@@ -113,7 +113,15 @@ type TaskK2Projection struct {
 	Validation   TaskValidationSummary
 }
 
+// TaskExternalWaitStatus is an authorized presentation view, not a wake or approval receipt.
+type TaskExternalWaitStatus struct {
+	WakeConditions []string   `json:"wake_conditions"`
+	NextCheckAt    *time.Time `json:"next_check_at,omitempty"`
+	ExpiresAt      time.Time  `json:"expires_at"`
+}
+
 type TaskDetails struct {
+	ExternalWait                    *TaskExternalWaitStatus
 	Task                            task.Task
 	ReadRestricted                  bool // Status remains readable, but operational details and chat navigation are withheld.
 	Attention                       *TaskAttention

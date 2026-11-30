@@ -334,12 +334,39 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 				}
 			}
 		}
+		var externalWait *app.TaskExternalWaitStatus
+		if row.Status == string(task.StatusQueued) && row.WaitingReason == task.WaitingReasonExternalConditions &&
+			row.CurrentRevision == row.DesiredRevision {
+			authorized, err := requireCurrentTaskAuthorizationSnapshot(ctx, tx, row)
+			if err != nil {
+				return err
+			}
+			if authorized {
+				var conditions []string
+				var nextCheck pgtype.Timestamptz
+				var expiry time.Time
+				err := tx.QueryRow(ctx, `SELECT wake_event_types,recheck_at,expires_at FROM task_external_waits
+WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND authorization_version=$4 AND state='active'`,
+					row.ID, row.OwnerID, row.CurrentRevision, row.AuthVersion).Scan(&conditions, &nextCheck, &expiry)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("read active Task wait: %w", err)
+				}
+				if err == nil {
+					externalWait = &app.TaskExternalWaitStatus{
+						WakeConditions: app.TaskExternalWaitPublicConditions(conditions), ExpiresAt: expiry,
+					}
+					if nextCheck.Valid {
+						externalWait.NextCheckAt = &nextCheck.Time
+					}
+				}
+			}
+		}
 		billing, err := s.taskBilling(ctx, tx, row.ID, projected[0].InitiatorID, projected[0].ProjectID)
 		if err != nil {
 			return err
 		}
 		result = app.TaskDetails{
-			Task: projected[0], AssistantMessage: assistantMessage, CurrentRevisionStarted: &currentRevisionStarted,
+			Task: projected[0], ExternalWait: externalWait, AssistantMessage: assistantMessage, CurrentRevisionStarted: &currentRevisionStarted,
 			Dependencies: dependencies, ChildJobs: childJobs, ResultReview: resultReview,
 			ValidationEvidence: validationEvidence, Validation: validation,
 			ResultMessagePending: resultMessagePending, ResultMessagePublished: resultMessagePublished,

@@ -26,6 +26,17 @@ var cloudDSHTaskWaitEventTypes = map[string]struct{}{
 	"workspace_changed":       {},
 }
 
+// TaskExternalWaitPublicConditions omits provider-specific labels from the Task read model.
+func TaskExternalWaitPublicConditions(eventTypes []string) []string {
+	conditions := make([]string, 0, len(eventTypes))
+	for _, eventType := range eventTypes {
+		if _, ok := cloudDSHTaskWaitEventTypes[eventType]; ok {
+			conditions = append(conditions, eventType)
+		}
+	}
+	return conditions
+}
+
 // CloudDSHTaskWaitStore is the durable store contract used only by the
 // checkpointed root-session wait tool. Child Agents cannot release the Task.
 type CloudDSHTaskWaitStore interface {

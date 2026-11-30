@@ -236,6 +236,7 @@ type taskResponse struct {
 	ValidationDetail                *app.TaskValidationEvidenceRecord      `json:"validation_detail,omitempty"`
 	CurrentRevisionStarted          *bool                                  `json:"current_revision_started,omitempty"`
 	ResultMessagePending            bool                                   `json:"result_message_pending,omitempty"`
+	ExternalWait                    *app.TaskExternalWaitStatus            `json:"external_wait,omitempty"`
 	ResultMessagePublished          bool                                   `json:"result_message_published,omitempty"`
 	WaitingReason                   *string                                `json:"waiting_reason"`
 	Steps                           []taskStepResponse                     `json:"steps"`
@@ -1828,6 +1829,9 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		Steps: make([]taskStepResponse, 0, len(value.Steps)), Agents: make([]taskAgentResponse, 0, len(value.Agents)), BatchItems: make([]taskBatchItemResponse, 0, len(value.BatchItems)),
 		Artifacts: make([]taskArtifactResponse, 0, len(value.Artifacts)), FinishedAt: value.Task.FinishedAt, Plan: value.Plan,
 		PlanEventSequence: value.PlanEventSequence, Billing: billing,
+	}
+	if !value.ReadRestricted {
+		response.ExternalWait = value.ExternalWait
 	}
 	if value.RequirementManifestConfirmation != nil {
 		if value.Plan == nil || value.Plan.RequirementManifest == nil || !value.RequirementManifestConfirmation.RequirementsCompleteAttested ||
