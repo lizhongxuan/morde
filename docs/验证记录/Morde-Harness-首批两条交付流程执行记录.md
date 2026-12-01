@@ -506,3 +506,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 
 - 在本机 Docker Desktop 的 Linux/arm64 环境使用真实 Guardian、cgroup v2、Docker 和临时 PostgreSQL 运行 `TestRealDockerAccountRuntimeTaskIsolationAndGuardianCrashRestart`。测试先因旧 fixture 的 `task_start` 缺少必填 `task_revision` 而返回 `protocol_error`；补齐该字段后，以当前仓库源码直接重编译重跑，主测试及 `postgres-manager`、`portal-task-worker` 子测试均通过（18.49 秒）。验证了账户容器 PID/cgroup 绑定、两个 Task 进程隔离与停止、Guardian 崩溃重启和停止回执。
 - DSH 源码只读挂载自当前本机树，底座使用已有本地镜像 `morde-cloud-runtime@sha256:025b7c93dd045b1e0a5f2f577fc8389a796bd8c1428df4deefc866310369e2a0`；测试容器和临时数据库没有外部网络，结束后已清理。模型、Task 输入和业务结果均为合成，未运行 C07/G13，也未验证真实模型 Review。记录保存在本机临时日志 `/private/tmp/morde-harness-guardian-lRAK7PGp/guardian-current.log`。
+
+## 本机模型工具调用探测 · 2026-12-01
+
+- 新增仅用于测试的 `harnessLocalModelClient`：只连接固定 `127.0.0.1` 地址及本地模型目录，禁用代理、重定向和 API key 发送，保留模型实际响应的模型名和用量。它不更改生产网关或 Review 身份目录，不声称支持图片；文本、工具调用和结果往返及拒绝非回环/重定向等三项合成 HTTP 测试通过，race 测试通过。
+- 使用本机下载并核验摘要的公开 `Qwen2.5-Coder-0.5B-Instruct-4bit` 和 MLX-LM，模型服务仅监听回环，并用 macOS 沙箱拒绝该进程主动外连；另以监听/连接探针核实沙箱拒绝出站连接且允许本机访问。运行 `TestHarnessLocalModelRealToolRoundTrip` 时，模型返回 `finish_reason=stop`、零结构化工具调用，尽管正文包含类似工具请求的 JSON；因此真实工具往返**失败**。没有把普通文本伪装成工具调用，也没有将该模型用于任务。较大模型权重下载未完成，不能据此宣称已有可用工具模型。
+- 此测试不包含真实 DSH 交办、Workspace 或正式 Review。后续须提供经真实工具调用探测通过的本机模型，完成 PC、真实 Gateway/Broker、授权 Workspace 和隔离 Runtime 的装配；生产模型传输及独立 Review 家族校验仍需符合现有安全和身份规则。未向模型提供项目文件或评审留出。
