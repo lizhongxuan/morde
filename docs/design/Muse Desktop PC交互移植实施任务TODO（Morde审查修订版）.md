@@ -14,6 +14,8 @@
 
 ## PR A · 先交付两个纯交互收益
 
+2026-12-01 PC 任务详情增量：移除结果整理、验证依据和验证要求清单表单；Agent 发言以可展开的“对话”工作项与步骤合并展示，详情可滚动。验证要求确认保留在原会话的按需展开入口，候选差异保留在会话文件入口；不同来源只能按保存时间近似排列。此增量不改变 M01 等原验收项的未完成状态，验证范围见[执行记录](../验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
+
 - [ ] **待 PC 实测 · M01 折叠工具活动。** `Assistant.tsx`：保留 MAIN / SUBAGENT 和现有 `TaskStepDetails`，二级分组按 Task、Agent、修订、相邻原序号；保守拆开身份缺失、修订不同或原日志有断点的项。同一失败步骤仍有详情入口，等候/失败/待核对不被默认折叠遮住。**验收：**12 条同组成功步骤折叠时只见 1 项，展开是原 12 个 ID；0 个提前详情请求；失败最多一次展开可达；覆盖序号断点、修订变化、主/子 Agent、重复事件与断线重连（基线 E1）。2026-11-28 定向测试复跑 2/2、Portal 类型检查通过；当前候选尚未在实际 PC 中找到并操作包含 12 条同组成功步骤的活动。
 - [ ] **代码与自动化验证完成，PC 拖放验收未完成 · M08 附件拖放。** `Assistant.tsx`、`assistant-drafts.ts`：仅拦截输入区文件拖放并阻止导航；复用 `addComposerFiles` 的 staging、16 项上限和既有校验。Finder 在部分拖放路径上会提供 `DataTransferItem(kind=file)`，但 `DataTransfer.files` 为空；现回退到 `getAsFile()` 后仍走同一 staging。预览对象 URL 生命周期跟随草稿；保留原文件选择、移除和错误恢复。**验收：**用合成文件对同一组执行「点击选文件」与「拖入」得到相同接受/拒绝结果；慢准备期间切会话仍进原草稿。拖入、移除和开草稿不触发附件发送或 Office POST；显式点既有 Office 预览才走受提示的服务端解析（E2）。联测用替身，不上传个人文件。2026-11-28 `npm test -- src/routes/Assistant.test.tsx` 332/332、Portal 类型检查通过；覆盖 items-only Finder drop、16 项上限和不触发隐式发送/Office 请求。第一次本机候选包观察停在登录页；此后用户已提供测试凭据并授权验收。后续在 `morde-pc` 实测合成文件经系统选择器进入草稿并可移除，未发送或打开 Office 预览；一次 Finder 拖动尝试曾因 CUA 目标落点返回 `windowNotFoundAtPosition` 而未确认 drop。本轮又在实际 `morde-pc` 窗口中用本地合成文件调用 CUA Finder→composer 拖动；调用返回，但 PC composer AX/截图都无变化、没有附件预览，也未发送，无法确认 OS drop 事件是否触发。临时文件已清理，Finder 返回原 Desktop。Finder 拖入等价、慢准备切会话和网络请求检查仍待做，不能将 staging/移除记作 M08 通过。
 

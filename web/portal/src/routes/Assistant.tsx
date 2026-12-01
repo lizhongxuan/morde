@@ -10,7 +10,6 @@ import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketReques
   TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
-import type { K2ResultReview } from '../app/k2-task-projection';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import { useMessageOutbox } from '../app/use-message-outbox';
 import { useMessageVariantOutbox } from '../app/use-message-variant-outbox';
@@ -817,10 +816,6 @@ function taskHasPendingRevision(task?: { current_revision?: number | null; desir
   return task?.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision;
 }
 
-function taskDeliveryEvidenceAnchorID(taskID: string): string {
-  return `task-delivery-evidence-${encodeURIComponent(taskID)}`;
-}
-
 function taskApprovalCardAnchorID(taskID: string, approvalID: string, version: number): string {
   return `task-approval-${encodeURIComponent(taskID)}-${encodeURIComponent(approvalID)}-${version}`;
 }
@@ -1208,7 +1203,8 @@ function stepDetailObject(step: TaskStep, object: string | null): string | null 
 
 type TaskAgent = NonNullable<Task['agents']>[number];
 type TaskAgentActivityGroup = { id: string; title: string; agentID: string | null; isMain: boolean; currentActivity: string | null; steps: TaskStep[] };
-type TaskAgentActivityItem = { kind: 'step'; step: TaskStep } | { kind: 'tool_group'; id: string; steps: TaskStep[] };
+type TaskAgentActivityItem = { kind: 'step'; step: TaskStep } | { kind: 'tool_group'; id: string; steps: TaskStep[] }
+  | { kind: 'record'; record: TaskActivityRecord };
 
 const taskActivityHistoryPageLimit = 32;
 const taskActivityAfterPageLimit = 16;
@@ -1411,9 +1407,6 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   const groupTitle = stableRecordName ? safeTaskActivityText(stableRecordName, 80).value : group.title;
   const transientFailure = (history.isError && isTransientNetworkError(history.error)) ||
     (updates.isError && isTransientNetworkError(updates.error));
-  const conversationRecords = group.isMain ? visibleRecords.filter((item) => item.type === 'assistant_message') : [];
-  const workRecords = conversationRecords.length
-    ? visibleRecords.filter((item) => item.type !== 'assistant_message') : visibleRecords;
   useEffect(() => {
     if (!revoked) return;
     void queryClient.cancelQueries({ queryKey: historyKey });
@@ -1427,43 +1420,21 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   return <section className="task-agent-group" key={group.id}>
     <h4><strong>{groupTitle}</strong><span aria-hidden="true" /></h4>
     {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
-    {group.steps.length > 0 && taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderStep(item.step) :
-      <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />)}
-    {conversationRecords.length > 0 && <section className="task-agent-conversation" aria-label="主 Agent 对话">
-      <div className="chat-message-row chat-message-row-user">
-        <div className="chat-message-body">
-          <article className="chat-message chat-message-user" aria-label="你的消息">
-            <p>{safeTaskActivityText(task.objective, 32_768).value}</p>
-          </article>
-        </div>
-      </div>
-      {conversationRecords.map((record) => {
-        const preview = record.preview ? taskActivitySnippet(record.preview, 600) : null;
-        return <div className="chat-message-row chat-message-row-assistant" key={record.id}>
-          <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-          <div className="chat-message-body">
-            <strong className="chat-message-author">Morde</strong>
-            <button type="button" className="chat-message chat-message-assistant task-agent-conversation-preview"
-              aria-label={`查看主 Agent 消息：${safeTaskActivityText(record.title || 'Agent 回复', 120).value}`}
-              onClick={() => onOpenRecord(task.id, record)}>
-              <span>{preview || '打开查看完整回复'}</span>
-              <small>查看完整消息</small>
-            </button>
-          </div>
-        </div>;
-      })}
-    </section>}
-    {workRecords.map((record) => {
+    {taskAgentActivityItems(group.steps, visibleRecords).map((item) => {
+      if (item.kind === 'step') return renderStep(item.step);
+      if (item.kind === 'tool_group') return <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />;
+      const record = item.record;
+      const isConversation = ['assistant_message', 'assistant', 'conversation'].includes(record.type);
       const title = safeTaskActivityText(record.title || taskActivityTypeLabel(record.type), 120).value;
-      const preview = record.preview ? taskActivitySnippet(record.preview, 120) : null;
+      const preview = !isConversation && record.preview ? taskActivitySnippet(record.preview, 120) : null;
       const state = taskActivityStatusPresentation(record);
       const statusID = `task-activity-record-status-${task.id}-${record.id}`;
       return <button key={record.id} data-task-activity-id={record.id} type="button"
         className="task-activity-step-button task-work-item"
-        aria-label={`查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
+        aria-label={isConversation ? '查看对话工作项' : `查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
         aria-describedby={statusID} onClick={() => onOpenRecord(task.id, record)}>
         <span className={`task-step-icon status-${state.style}`} aria-hidden="true" />
-        <span className="task-work-copy"><strong>{taskActivityTypeLabel(record.type)} · {title}</strong>
+        <span className="task-work-copy"><strong>{isConversation ? '对话' : `${taskActivityTypeLabel(record.type)} · ${title}`}</strong>
           {preview && <small>{preview}</small>}
         </span>
         <span className="task-work-status" id={statusID}>{state.label}</span>
@@ -1471,7 +1442,7 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
       </button>;
     })}
     {group.steps.length > 0 && visibleRecords.length > 0 &&
-      <p className="muted task-agent-current-activity" role="note">Agent 会话记录按其事件顺序显示；与任务步骤之间的先后关系未确认。</p>}
+      <p className="muted task-agent-current-activity" role="note">不同来源的工作项按记录保存时间大致排列。</p>}
     {history.isPending && hasActivityScope && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
     {revoked && <p className="task-step-detail-message" role="status">当前账号已不能读取此 Agent 的过程记录。</p>}
     {!revoked && history.isError && <p className="task-step-detail-message" role={transientFailure ? 'status' : 'alert'}>
@@ -1543,7 +1514,8 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
       <div className="task-agent-conversation task-agent-conversation-detail" aria-label="主 Agent 对话">
         <div className="chat-message-row chat-message-row-user">
           <div className="chat-message-body">
-            <article className="chat-message chat-message-user" aria-label="你的消息">
+            <strong className="chat-message-author">任务原始请求</strong>
+            <article className="chat-message chat-message-user" aria-label="任务原始请求">
               <p>{safeTaskActivityText(taskObjective, 32_768).value}</p>
             </article>
           </div>
@@ -1876,12 +1848,11 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
-function FormalTaskDeliverySummary({ task, message, afterSequence, actorID, onOpenEvidence }: {
+function FormalTaskDeliverySummary({ task, message, afterSequence, actorID }: {
   task: Task;
   message: AssistantDisplayMessage;
   afterSequence: number;
   actorID?: string;
-  onOpenEvidence: (taskID: string) => void;
 }) {
   const outcome = task.outcome;
   if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
@@ -1896,6 +1867,10 @@ function FormalTaskDeliverySummary({ task, message, afterSequence, actorID, onOp
     ? task.clarification_request : null;
   const content = safeTaskActivityText(message.content.replace(/\s+/gu, ' ').trim(), 360);
   const replyKind = outcome.kind === 'final' ? '最终回复' : '阶段回复';
+  const evidence = task.validation_detail;
+  const evidenceIsCurrent = Boolean(evidence && Number.isSafeInteger(task.current_revision) &&
+    task.current_revision === task.desired_revision && evidence.task_revision === task.current_revision &&
+    Number.isSafeInteger(evidence.event_sequence) && evidence.event_sequence <= task.event_sequence);
   return <section className="task-activity-k2 task-delivery-summary" data-task-delivery-summary={task.id} aria-label="当前修订正式交付摘要">
     <header><strong>{replyKind}</strong><span>Task 修订 {outcome.task_revision}</span></header>
     <div className="task-delivery-summary-content">
@@ -1905,8 +1880,14 @@ function FormalTaskDeliverySummary({ task, message, afterSequence, actorID, onOp
     </div>
     <div className="task-delivery-summary-evidence">
       <p><strong>当前修订验证状态：</strong>{taskValidationStateText(task)}</p>
-      <button type="button" className="button button-small button-secondary"
-        aria-label="查看当前修订验证依据" onClick={() => onOpenEvidence(task.id)}>查看验证依据与候选</button>
+      <details>
+        <summary>查看验证依据与候选</summary>
+        <section aria-label="验证依据与候选">
+          {evidenceIsCurrent ? <TaskResultSources task={task} />
+            : <p role="status">当前修订没有可展示的结论与来源映射。</p>}
+          <TaskCandidateWorkspaceReview task={task} actorID={actorID ?? ''} />
+        </section>
+      </details>
     </div>
     {(approval || clarification) && <div className="task-delivery-summary-actions">
       <strong>当前待决动作</strong>
@@ -2294,15 +2275,6 @@ function taskStatusClass(status: string): string {
   }
 }
 
-function resultReviewStatusText(review: K2ResultReview, replyVisible: boolean): string {
-  switch (review.state) {
-    case 'pending': return '正在准备回复。';
-    case 'processing': return '正在整理回复。';
-    case 'published': return replyVisible ? '已在原对话回复。' : '已回复，正在加载。';
-    case 'failed': return '我没能把结果整理成回复。工作记录仍保留。';
-  }
-}
-
 function childJobStatusText(status: string): string {
   if (status === 'queued') return '等待执行';
   if (status === 'running') return '进行中';
@@ -2457,9 +2429,40 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
   return [...groups, ...unassigned(steps.filter((step) => Boolean(step.agent_id) && !assignedStepIDs.has(step.id)))];
 }
 
-function taskAgentActivityItems(steps: TaskStep[]): TaskAgentActivityItem[] {
+function taskAgentActivityItems(steps: TaskStep[], records: TaskActivityRecord[]): TaskAgentActivityItem[] {
   const idCounts = new Map<string, number>();
   for (const step of steps) idCounts.set(step.id, (idCounts.get(step.id) ?? 0) + 1);
+  const timeOf = (value: string | null | undefined) => {
+    const parsed = value ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+  };
+  type Entry = { item: TaskAgentActivityItem; time: number; order: number };
+  const stepsBySequence: Entry[] = steps.map((step, order) => ({ item: { kind: 'step', step }, time: timeOf(step.created_at), order }));
+  const checkpoint: Array<{ record: TaskActivityRecord; order: number }> = [];
+  const plans: Array<{ record: TaskActivityRecord; order: number }> = [];
+  const other: Array<{ record: TaskActivityRecord; order: number }> = [];
+  records.forEach((record, order) => {
+    const entry = { record, order: steps.length + order };
+    if (record.event_sequence != null && ['assistant_message', 'reasoning', 'reasoning_summary', 'return'].includes(record.type)) checkpoint.push(entry);
+    else if (record.event_sequence != null && record.type === 'plan') plans.push(entry);
+    else other.push(entry);
+  });
+  const bySequence = (left: typeof checkpoint[number], right: typeof checkpoint[number]) =>
+    left.record.event_sequence! - right.record.event_sequence! ||
+    (left.record.event_index ?? 0) - (right.record.event_index ?? 0) || left.order - right.order;
+  const toEntry = ({ record, order }: typeof checkpoint[number]): Entry =>
+    ({ item: { kind: 'record', record }, time: timeOf(record.created_at), order });
+  const byTime = (left: Entry, right: Entry) =>
+    left.time === right.time ? left.order - right.order : left.time < right.time ? -1 : 1;
+  // Step, checkpoint and task-event sequences are independent. Preserve each
+  // source's order, then merge their heads by the available save timestamps.
+  const streams = [stepsBySequence, checkpoint.sort(bySequence).map(toEntry), plans.sort(bySequence).map(toEntry),
+    other.map(toEntry).sort(byTime)];
+  const entries: Entry[] = [];
+  while (streams.some((stream) => stream.length)) {
+    const next = streams.filter((stream) => stream.length).sort((left, right) => byTime(left[0]!, right[0]!))[0]!;
+    entries.push(next.shift()!);
+  }
   const items: TaskAgentActivityItem[] = [];
   let run: TaskStep[] = [];
   const flush = () => {
@@ -2471,7 +2474,14 @@ function taskAgentActivityItems(steps: TaskStep[]): TaskAgentActivityItem[] {
     typeof step.agent_id === 'string' && step.agent_id.length > 0 && Number.isSafeInteger(step.task_revision) &&
     step.task_revision! >= 0 && Number.isSafeInteger(step.sequence) && step.sequence > 0 && idCounts.get(step.id) === 1;
 
-  for (const step of steps) {
+  for (const entry of entries) {
+    if (entry.item.kind === 'record') {
+      flush();
+      items.push(entry.item);
+      continue;
+    }
+    if (entry.item.kind !== 'step') continue;
+    const step = entry.item.step;
     if (!canGroup(step)) {
       flush();
       items.push({ kind: 'step', step });
@@ -2719,7 +2729,6 @@ export function Assistant() {
     taskID: string; record: TaskActivityRecord; actorID: string; serviceInstanceID: string;
   } | null>(null);
   const taskDetailActivityScrollTop = useRef<number | null>(null);
-  const pendingTaskEvidenceFocus = useRef<string | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
@@ -5339,6 +5348,15 @@ export function Assistant() {
         </div>
       </div>;
   };
+  const openActivityRecord = (taskID: string, record: TaskActivityRecord) => {
+    const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
+    taskDetailActivityScrollTop.current = panel?.scrollTop ?? null;
+    setTaskDetailStepID(null);
+    setTaskDetailActivityRecord({ taskID, record, actorID: user?.id ?? '',
+      serviceInstanceID: capabilities.data?.service_instance_id ?? '' });
+    window.requestAnimationFrame(() => { if (panel) panel.scrollTop = 0; });
+  };
+
   const renderTaskDetail = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
     const taskQuery = taskQueries[taskIDs.indexOf(summary.id)];
@@ -5391,13 +5409,6 @@ export function Assistant() {
         <span className="task-work-arrow" aria-hidden="true">›</span>
       </button>;
     };
-    const openActivityRecord = (taskID: string, record: TaskActivityRecord) => {
-      const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
-      taskDetailActivityScrollTop.current = panel?.scrollTop ?? null;
-      setTaskDetailStepID(null);
-      setTaskDetailActivityRecord({ taskID, record, actorID: user?.id ?? '',
-        serviceInstanceID: capabilities.data?.service_instance_id ?? '' });
-    };
     const isRunning = taskActivityIsExecuting(task.status);
     const title = taskActivityTitle(task.objective, task.display_title);
     const taskStatus = taskStatusText(task, user?.id);
@@ -5409,20 +5420,11 @@ export function Assistant() {
       (task.status === 'completed' && (task.result_message_pending || ['pending', 'processing'].includes(task.result_review?.state ?? '')));
     const projectionRead = readK2TaskProjection(task);
     const projection = projectionRead.kind === 'available' ? projectionRead.projection : null;
-    const review = projection?.result_review ?? null;
-    const publishedReplyVisible = Boolean(review?.state === 'published' && review.source_task_id === task.id && review.reply_message_id &&
-      (task.conversation_id !== conversationID || displayMessages.some((message) => message.id === review.reply_message_id && message.role === 'assistant' &&
-        message.sources?.some((source) => source.task_id === review.source_task_id &&
-          source.task_revision === review.source_task_revision && source.event_sequence === review.source_event_sequence))));
     const verifiedArtifacts = task.artifacts.filter(hasCompleteVerifiedArtifactProof);
     const currentRevisionArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'current');
     const historicalArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'history');
     const unclassifiedRevisionArtifacts = verifiedArtifacts.filter((artifact) => taskArtifactRevisionStatus(task, artifact) === 'unknown');
     const hasUnverifiedArtifacts = verifiedArtifacts.length < task.artifacts.length;
-    const validationDetail = task.validation_detail;
-    const validationDetailIsCurrent = Boolean(validationDetail && Number.isSafeInteger(task.current_revision) &&
-      task.current_revision === task.desired_revision && validationDetail.task_revision === task.current_revision &&
-      Number.isSafeInteger(validationDetail.event_sequence) && validationDetail.event_sequence <= task.event_sequence);
     return <section className="task-activity" data-task-id={task.id} aria-label={`任务详情：${title}`}>
       <header className="task-activity-heading">
         <div><strong>{title}</strong><small>更新于 {formatDate(task.updated_at)}</small></div>
@@ -5435,7 +5437,6 @@ export function Assistant() {
         <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
       </button>}
       <TaskRequirementRebaseReview task={task} />
-      <TaskRequirementManifestReview task={task} />
       {projection && (projection.dependencies.length > 0 || projection.child_jobs.length > 0) && <section className="task-activity-k2" aria-label="任务依赖与子任务">
         <h3>任务依赖与子任务</h3>
         {projection.dependencies.map((dependency) => <p key={`${dependency.task_id}:${dependency.required_revision}`}>
@@ -5451,20 +5452,8 @@ export function Assistant() {
         <p>{safeTaskActivityText(task.clarification_request.question, 1_000).value}</p>
         <p className="muted">请直接在对话中回复，Morde 会按当前任务继续处理。</p>
       </section>}
-      {review && <section className="task-activity-k2 task-activity-review" aria-label="结果整理">
-        <h3>结果整理</h3>
-        <p role={review.state === 'failed' ? 'alert' : 'status'}>{resultReviewStatusText(review, publishedReplyVisible)}</p>
-        {publishedReplyVisible && review.reply_message_id && <a href={`#conversation-message-${encodeURIComponent(review.reply_message_id)}`}>查看最终回复</a>}
-      </section>}
       {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
         task.current_revision === task.desired_revision) && <p role="status">有检查未通过，可查看相关工作项。</p>}
-      <section id={taskDeliveryEvidenceAnchorID(task.id)} className="task-activity-k2 task-delivery-evidence-target" tabIndex={-1} aria-label="验证依据与候选">
-        <h3>验证依据与候选</h3>
-        <p><strong>当前修订的服务端验证状态：</strong>{taskValidationStateText(task)}</p>
-        {validationDetailIsCurrent ? <TaskResultSources task={task} />
-          : <p role="status">当前修订没有可展示的结论与来源映射。</p>}
-        <TaskCandidateWorkspaceReview task={task} actorID={user?.id ?? ''} />
-      </section>
       {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
         <h3>任务成果</h3>
         {currentRevisionArtifacts.length > 0 && <section aria-label="当前修订任务成果"><h4>当前修订任务成果</h4><ul>{currentRevisionArtifacts.map((artifact) => <li key={artifact.id}>
@@ -5530,23 +5519,6 @@ export function Assistant() {
   };
   const selectedTaskSummary = taskDetailTaskID ? taskPanelTasks.find((item) => item.id === taskDetailTaskID) ?? null : null;
   const selectedTaskQuery = taskDetailTaskID ? taskQueries[taskIDs.indexOf(taskDetailTaskID)] : undefined;
-  const openTaskDeliveryEvidence = (taskID: string) => {
-    pendingTaskEvidenceFocus.current = taskID;
-    setTaskDetailActivityRecord(null);
-    setTaskDetailStepID(null);
-    setTaskPanelTab('tasks');
-    setTaskPanelOpen(true);
-    setTaskDetailTaskID(taskID);
-  };
-  useLayoutEffect(() => {
-    const taskID = pendingTaskEvidenceFocus.current;
-    if (!taskID || taskID !== taskDetailTaskID || !taskPanelOpen || taskPanelTab !== 'tasks') return;
-    const evidence = document.getElementById(taskDeliveryEvidenceAnchorID(taskID));
-    if (!evidence) return;
-    evidence.scrollIntoView?.({ block: 'start' });
-    evidence.focus({ preventScroll: true });
-    pendingTaskEvidenceFocus.current = null;
-  }, [selectedTaskQuery?.data?.event_sequence, taskDetailTaskID, taskPanelOpen, taskPanelTab]);
   const mainConversationNeedsSelection = mainConversation.data?.status === 'selection_required';
   const selectedConversationTitle = selected && !isPlaceholderConversationTitle(selected.title) ? selected.title
     : conversationTitleFromMessages(conversationMessageItems) ?? (conversationID ? conversationPreviewTitles.get(conversationID) : null)
@@ -5878,8 +5850,14 @@ export function Assistant() {
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
+                    {message.role === 'user' && messageTask?.plan?.requirement_manifest &&
+                      messageTask.conversation_id === conversationID && latestUserMessageByTaskID.get(messageTask.id) === message.id &&
+                      <details className="task-requirement-manifest-disclosure">
+                        <summary>查看任务验证要求</summary>
+                        <TaskRequirementManifestReview task={messageTask} />
+                      </details>}
                     {message.role === 'assistant' && messageTask && <FormalTaskDeliverySummary task={messageTask} message={message}
-                      afterSequence={messageTaskSourceSequence} actorID={user?.id} onOpenEvidence={openTaskDeliveryEvidence} />}
+                      afterSequence={messageTaskSourceSequence} actorID={user?.id} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
@@ -6237,6 +6215,10 @@ export function Assistant() {
         {!conversationContentAccessRevoked && taskPanelTab === 'files' && <div className="task-panel-list task-panel-files">
           <Link className="button button-secondary button-small" to="/hosts?sync=1">管理本机项目</Link>
           {conversationID === mainConversationID && <AgentWorkspaceBrowser active={taskPanelOpen && taskPanelTab === 'files'} />}
+          {tasks.filter((item) => item.workspace_id).map((item) => <details className="task-file-candidate" key={item.id}>
+            <summary>查看任务改动：{taskActivityTitle(item.objective, item.display_title)}</summary>
+            <TaskCandidateWorkspaceReview task={item} actorID={user?.id ?? ''} />
+          </details>)}
           {messages.hasNextPage && <button type="button" className="button button-small button-secondary" disabled={messages.isFetchingNextPage}
             onClick={() => void loadOlderMessages()}>{messages.isFetchingNextPage ? '正在加载更早消息…' : '加载更早消息中的附件'}</button>}
           {!conversationFiles.length ? <p className="muted">此会话还没有附件或任务成果。</p> : <ScreenPagination items={conversationFiles}

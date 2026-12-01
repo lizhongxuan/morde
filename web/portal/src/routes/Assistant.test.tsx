@@ -1025,6 +1025,32 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('button', { name: /Workbench/ })).not.toBeInTheDocument();
   });
 
+  it('keeps the requirement confirmation in the original conversation instead of the task sidebar', async () => {
+    const plannedTask = taskWithRequirementRebase([]);
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(plannedTask);
+    const confirm = vi.spyOn(portalApi, 'confirmTaskRequirementManifest').mockResolvedValue({
+      task_id: task.id, task_revision: 4, plan_revision: 3, plan_event_sequence: 10,
+      manifest_digest: 'b'.repeat(64), requirements_complete_attested: true, attested_at: timestamp, confirmed_at: timestamp,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    expect(within(activity).queryByRole('region', { name: '验证要求清单审阅' })).not.toBeInTheDocument();
+    const disclosure = screen.getByText('查看任务验证要求', { selector: 'summary' });
+    expect(disclosure.closest('.message-list')).not.toBeNull();
+    await user.click(disclosure);
+    const review = screen.getByRole('region', { name: '验证要求清单审阅' });
+    const button = within(review).getByRole('button', { name: '确认要求完整且准确' });
+    expect(button).toBeDisabled();
+    await user.click(within(review).getByRole('checkbox', { name: /我已逐条核对/ }));
+    await user.click(button);
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(task.id, {
+      expected_task_revision: 4, expected_plan_revision: 3, expected_plan_event_sequence: 10, requirements_complete_attested: true,
+    }, 'b'.repeat(64), expect.any(String)));
+  });
+
   it('confirms one redo requirement against its exact plan fence and refreshes the Task', async () => {
     const redo: TaskRequirementRebaseDisposition = {
       prior_requirement_id: 'req-old-redo', prior_statement: '旧要求：保留导出文件名。', action: 'redo',
@@ -1183,7 +1209,7 @@ describe('Assistant durable tasks', () => {
     const activity = await findTaskActivity(task.id);
     expect(await within(activity).findByRole('button', { name: '查看思考工作项：核对用户目标' })).toBeInTheDocument();
     expect(within(activity).getByRole('button', { name: '查看对话工作项：委派页面核对' })).toBeInTheDocument();
-    expect(within(activity).getByRole('button', { name: '查看对话工作项：核对页面入口' })).toBeInTheDocument();
+    expect(within(activity).getByRole('button', { name: '查看对话工作项' })).toBeInTheDocument();
     expect(within(activity).getByRole('button', { name: '查看思考工作项：历史归属待确认' })).toBeInTheDocument();
     expect(activity.querySelector('[data-task-activity-id="activity-linked-tool"]')).toBeNull();
     expect(activity.querySelector('summary')?.textContent).not.toBe('工作记录');
@@ -1206,17 +1232,20 @@ describe('Assistant durable tasks', () => {
     await user.click(within(panel).getByRole('button', { name: /返回任务详情/ }));
     expect(await within(activity).findByRole('button', { name: '查看思考工作项：核对用户目标' })).toBeInTheDocument();
     expect(within(activity).getByRole('button', { name: '查看思考工作项：较早记录' })).toBeInTheDocument();
-    expect(panel.scrollTop).toBe(123);
+    await waitFor(() => expect(panel.scrollTop).toBe(123));
   });
 
-  it('shows MAIN replies as a chat and opens the full reply with the original task prompt', async () => {
+  it('places MAIN conversations among work items and opens their full scrollable details', async () => {
     const mainAgentID = 'dsh-main-session-private';
     const objective = '请检查仓库结构，并说明当前能确认的结论。';
     const firstReply = taskActivityRecord('main-reply-first', { agent_id: mainAgentID, display_name: 'MAIN',
-      type: 'assistant_message', title: 'Assistant message', preview: '我先检查仓库结构。', event_sequence: 1 });
+      type: 'assistant_message', title: 'Assistant message', preview: '我先检查仓库结构。', event_sequence: 1,
+      created_at: '2026-10-22T08:00:01.000Z' });
     const secondReply = taskActivityRecord('main-reply-second', { agent_id: mainAgentID, display_name: 'MAIN',
-      type: 'assistant_message', title: 'Assistant message', preview: '目前只能确认仓库首页可读。', event_sequence: 2 });
-    const currentTask: Task = { ...task, objective, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      type: 'assistant_message', title: 'Assistant message', preview: '目前只能确认仓库首页可读。', event_sequence: 2,
+      created_at: '2026-10-22T08:00:03.000Z' });
+    const currentTask: Task = { ...task, objective, status: 'completed', finished_at: timestamp,
+      steps: [taskToolStep('s0000001', 1, { agent_id: mainAgentID, title: '读取项目文件', created_at: '2026-10-22T08:00:02.000Z' })], agents: [
       { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
         display_name: 'MAIN' },
     ] };
@@ -1235,19 +1264,57 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     const activity = await findTaskActivity(task.id);
-    const conversationView = within(activity).getByRole('region', { name: '主 Agent 对话' });
-    expect(within(conversationView).getByRole('article', { name: '你的消息' })).toHaveTextContent(objective);
-    expect(within(conversationView).getAllByRole('button', { name: '查看主 Agent 消息：Assistant message' })).toHaveLength(2);
-    expect(within(conversationView).getByText('我先检查仓库结构。')).toBeInTheDocument();
+    const work = within(activity).getByRole('region', { name: '任务工作项' });
+    const conversations = await within(work).findAllByRole('button', { name: '查看对话工作项' });
+    expect(conversations).toHaveLength(2);
+    expect(work).not.toHaveTextContent(objective);
+    expect(work).not.toHaveTextContent('我先检查仓库结构。');
+    expect(Array.from(work.querySelectorAll('[data-task-activity-id], [data-task-step-id]')).map((item) =>
+      item.getAttribute('data-task-activity-id') ?? item.getAttribute('data-task-step-id')))
+      .toEqual([firstReply.id, 's0000001', secondReply.id]);
+    expect(within(activity).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
+    expect(within(activity).queryByRole('region', { name: '验证依据与候选' })).not.toBeInTheDocument();
 
-    await user.click(within(conversationView).getAllByRole('button', { name: '查看主 Agent 消息：Assistant message' })[1]!);
+    const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
+    panel.scrollTop = 123;
+    await user.click(conversations[1]!);
     const detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
-    expect(within(detail).getByRole('article', { name: '你的消息' })).toHaveTextContent(objective);
+    await waitFor(() => expect(panel.scrollTop).toBe(0));
+    expect(within(detail).getByRole('article', { name: '任务原始请求' })).toHaveTextContent(objective);
     const assistantReply = within(detail).getByRole('article', { name: 'Morde 的回复' });
     expect(assistantReply.textContent?.replace(/\s+/gu, ' ').trim()).toBe(fullReply.replace(/\s+/gu, ' ').trim());
     expect(detail.querySelector('.task-agent-conversation-detail')).not.toBeNull();
     expect(detail.querySelector('pre')).toBeNull();
     expect(portalApi.taskActivityContentPage).toHaveBeenCalledWith(task.id, secondReply.id, undefined, expect.anything());
+    await user.click(within(panel).getByRole('button', { name: /返回任务详情/ }));
+    await waitFor(() => expect(panel.scrollTop).toBe(123));
+  });
+
+  it('keeps checkpoint order when different sources have unrelated sequences and save times', async () => {
+    const mainAgentID = 'dsh-main-session-private';
+    const first = taskActivityRecord('checkpoint-first', { agent_id: mainAgentID, type: 'assistant_message', event_sequence: 1,
+      created_at: '2026-10-22T08:00:03.000Z' });
+    const second = taskActivityRecord('checkpoint-second', { agent_id: mainAgentID, type: 'assistant_message', event_sequence: 2,
+      created_at: '2026-10-22T08:00:01.000Z' });
+    const plan = taskActivityRecord('task-plan', { agent_id: mainAgentID, type: 'plan', event_sequence: 99,
+      created_at: '2026-10-22T08:00:02.000Z' });
+    const currentTask: Task = { ...task, status: 'completed', finished_at: timestamp, steps: [], agents: [
+      { id: mainAgentID, parent_id: null, step_id: null, task_revision: 1, role: 'main', status: 'idle', observed_at: timestamp,
+        display_name: 'MAIN' },
+    ] };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(currentTask);
+    vi.spyOn(portalApi, 'taskActivityPage').mockImplementation(async (taskID, scope) => ({
+      task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+      scope: 'agentID' in scope ? 'agent' : 'unassigned',
+      items: 'agentID' in scope && scope.agentID === mainAgentID ? [second, plan, first] : [], watermarks: [],
+      watermark_cursor: 'main-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null,
+    }));
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    await within(activity).findAllByRole('button', { name: '查看对话工作项' });
+    expect(Array.from(activity.querySelectorAll('[data-task-activity-id]')).map((item) => item.getAttribute('data-task-activity-id')))
+      .toEqual([plan.id, first.id, second.id]);
   });
 
   it('keeps MAIN plan versions as separate activity records with their task versions', async () => {
@@ -4394,8 +4461,8 @@ describe('Assistant durable tasks', () => {
     const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
     renderPage();
     const detail = await findTaskActivity(task.id);
-    expect(within(detail).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('我没能把结果整理成回复。工作记录仍保留。');
+    expect(detail.querySelector('.task-activity-status')).toHaveTextContent('未能回复');
+    expect(within(detail).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     expect(within(detail).queryByRole('button', { name: '重试结果整理' })).not.toBeInTheDocument();
     expect(retry).not.toHaveBeenCalled();
   });
@@ -4537,13 +4604,11 @@ describe('Assistant durable tasks', () => {
 
     const firstPanel = await findTaskActivity(firstTask.id);
     expect(firstPanel.querySelector('.task-activity-status')).toHaveTextContent('未能回复');
-    expect(within(firstPanel).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('我没能把结果整理成回复。工作记录仍保留。');
+    expect(within(firstPanel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     expect(within(firstPanel).queryByRole('button', { name: '重试结果整理' })).not.toBeInTheDocument();
     expect(retryResultReview).not.toHaveBeenCalled();
     const secondPanel = await findTaskActivity(secondTask.id);
-    expect(within(secondPanel).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('正在整理回复。');
+    expect(within(secondPanel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     expect(within(secondPanel).queryByRole('button', { name: '重试结果整理' })).not.toBeInTheDocument();
     const thirdPanel = await findTaskActivity(thirdTask.id);
     expect(within(thirdPanel).getByRole('region', { name: '任务依赖与子任务' })).toHaveTextContent('依赖任务未就绪');
@@ -4586,7 +4651,7 @@ describe('Assistant durable tasks', () => {
     expect(document.querySelector('.chat-message-assistant')).toHaveTextContent('主助手整理后的最终回复');
     expect(document.querySelector('.chat-message-assistant')).not.toHaveTextContent('Task A 原始结果');
     const activity = await findTaskActivity(task.id);
-    expect(within(activity).getByRole('region', { name: '结果整理' })).toHaveTextContent('已在原对话回复。');
+    expect(within(activity).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
   });
 
   it('shows the second parallel Task result while the first Task is still being reviewed', async () => {
@@ -4610,11 +4675,9 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     const firstPanel = await findTaskActivity(firstTask.id);
-    expect(within(firstPanel).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('正在整理回复。');
+    expect(within(firstPanel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     const secondPanel = await findTaskActivity(secondTask.id);
-    expect(within(secondPanel).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('已在原对话回复。');
+    expect(within(secondPanel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     expect(await screen.findByText('任务 B 的汇总回复')).toBeInTheDocument();
     const assistantReplies = Array.from(document.querySelectorAll('.chat-message-assistant')).map((element) => element.textContent ?? '');
     expect(assistantReplies.some((content) => content.includes('任务 A 的原始结果') || content.includes('任务 B 的原始结果'))).toBe(false);
@@ -4634,14 +4697,11 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     const panel = await findTaskActivity(task.id);
-    expect(within(panel).getByRole('region', { name: '结果整理' }))
-      .toHaveTextContent('已回复，正在加载。');
+    expect(within(panel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
+    expect(panel).not.toHaveTextContent('Task 原始结果');
   });
 
-  it.each([
-    ['pending', '正在准备回复。'],
-    ['published', '已回复，正在加载。'],
-  ] as const)('does not present a %s K2 review result as a final assistant reply', async (state, reviewText) => {
+  it.each(['pending', 'published'] as const)('does not present a %s K2 review result as a final assistant reply', async (state) => {
     const reviewTask = {
       ...task, current_revision: 1, desired_revision: 1, result: '仅属于 Task 的原始结果',
       dependencies: [], child_jobs: [],
@@ -4656,7 +4716,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     const panel = await findTaskActivity(task.id);
-    expect(within(panel).getByRole('region', { name: '结果整理' })).toHaveTextContent(reviewText);
+    expect(within(panel).queryByRole('region', { name: '结果整理' })).not.toBeInTheDocument();
     expect(mergeTaskAssistantMessage([], reviewTask)).toHaveLength(0);
     if (state === 'published') {
       const publishedReply = { ...reply, id: 'mfinal001', sources: [{ user_message_id: message.id, task_id: task.id,
@@ -4826,6 +4886,7 @@ describe('Assistant durable tasks', () => {
     const incompleteCandidateArtifact = { ...candidateArtifact, id: 'a7654393', label: '未核验候选报告.md', verified: false };
     const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
       current_revision: 1, desired_revision: 1, validation: { state: 'PASS' as const },
+      outcome: { version: 1 as const, state: 'published' as const, task_revision: 1, kind: 'final' as const, message_id: reply.id },
       artifacts: [candidateArtifact, earlierArtifact, incompleteCandidateArtifact] } satisfies Task;
     const candidateDiff = { workspace_id: 'w1234567', from_revision: 3, to_revision: 5, changes: [
       { path: 'src/report.md', action: 'changed' as const, display_status: 'text' as const,
@@ -4833,7 +4894,7 @@ describe('Assistant durable tasks', () => {
         after: { kind: 'file' as const, path: 'src/report.md', size_bytes: 6, sha256: 'd'.repeat(64) },
         before_text: '原始内容', after_text: '候选内容' },
     ] };
-    mockCommon({ conversations: [conversation], messages: [message] });
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
     vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
     const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue(candidateDiff);
     const contentURL = vi.spyOn(portalApi, 'taskArtifactContentURL').mockImplementation((taskID, artifactID) =>
@@ -4841,10 +4902,13 @@ describe('Assistant durable tasks', () => {
     const user = userEvent.setup();
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    const candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    await user.click(within(summary).getByText('查看验证依据与候选', { selector: 'summary' }));
+    const candidate = within(summary).getByRole('region', { name: '候选差异与已核验产物' });
     expect(candidate).toHaveTextContent('任务核验摘要：通过');
     expect(candidate).toHaveTextContent('差异本身不代表检查通过');
+    const activity = await findTaskActivity(task.id);
+    expect(within(activity).queryByRole('region', { name: '验证依据与候选' })).not.toBeInTheDocument();
     expect(within(activity).queryByRole('region', { name: '客户端候选观察' })).not.toBeInTheDocument();
     const candidateArtifacts = within(candidate).getByRole('region', { name: '当前候选的已核验产物' });
     expect(within(candidateArtifacts).getByText('候选报告.md')).toBeInTheDocument();
@@ -4865,28 +4929,49 @@ describe('Assistant durable tasks', () => {
     expect(diffRequest).toHaveBeenCalledWith('w1234567', 3, 5);
   });
 
+  it('keeps an unpublished Task candidate diff available from the conversation files', async () => {
+    const candidateTask = { ...task, status: 'running' as const, workspace_id: 'w1234567', input_revision: 3,
+      workspace_checkpoint_revision: 5, current_revision: 1, desired_revision: 1, outcome: undefined } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
+    const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue({ workspace_id: 'w1234567',
+      from_revision: 3, to_revision: 5, changes: [] });
+    const user = userEvent.setup();
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    expect(within(activity).queryByRole('region', { name: '验证依据与候选' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '文件' }));
+    const filePanel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-files')!;
+    await user.click(within(filePanel).getByText(/查看任务改动：/, { selector: 'summary' }));
+    const candidate = within(filePanel).getByRole('region', { name: '候选差异与已核验产物' });
+    expect(diffRequest).not.toHaveBeenCalled();
+    await user.click(within(candidate).getByRole('button', { name: '查看候选差异' }));
+    await waitFor(() => expect(diffRequest).toHaveBeenCalledWith('w1234567', 3, 5));
+  });
+
   it('does not request a candidate diff for a non-owner or an unstable Task revision', async () => {
     const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
-      current_revision: 2, desired_revision: 3 } satisfies Task;
-    mockCommon({ conversations: [conversation], messages: [message] });
+      current_revision: 2, desired_revision: 3,
+      outcome: { version: 1 as const, state: 'published' as const, task_revision: 2, kind: 'final' as const, message_id: reply.id } } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
     vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
     const diffRequest = vi.spyOn(portalApi, 'workspaceDiff');
     renderPage();
 
-    let activity = await findTaskActivity(task.id);
-    let candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
-    expect(candidate).toHaveTextContent('任务修订正在更新');
-    expect(within(candidate).queryByRole('button', { name: '查看候选差异' })).not.toBeInTheDocument();
+    await findTaskActivity(task.id);
+    expect(screen.queryByRole('region', { name: '当前修订正式交付摘要' })).not.toBeInTheDocument();
     expect(diffRequest).not.toHaveBeenCalled();
 
     cleanup();
     authUser.id = 'u7654321';
-    const stableTask = { ...candidateTask, current_revision: 3, desired_revision: 3 } satisfies Task;
-    mockCommon({ conversations: [conversation], messages: [message] });
+    const stableTask = { ...candidateTask, current_revision: 3, desired_revision: 3,
+      outcome: { ...candidateTask.outcome, task_revision: 3 } } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
     vi.mocked(portalApi.task).mockResolvedValue(stableTask);
     renderPage();
-    activity = await findTaskActivity(task.id);
-    candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    await userEvent.setup().click(within(summary).getByText('查看验证依据与候选', { selector: 'summary' }));
+    const candidate = within(summary).getByRole('region', { name: '候选差异与已核验产物' });
     expect(candidate).toHaveTextContent('当前账号没有 Workspace 差异读取入口');
     expect(within(candidate).queryByRole('button', { name: '查看候选差异' })).not.toBeInTheDocument();
     expect(diffRequest).not.toHaveBeenCalled();
@@ -4894,8 +4979,9 @@ describe('Assistant durable tasks', () => {
 
   it('hides candidate diff content when the Workspace API responds for different revisions', async () => {
     const candidateTask = { ...task, workspace_id: 'w1234567', input_revision: 3, workspace_checkpoint_revision: 5,
-      current_revision: 1, desired_revision: 1 } satisfies Task;
-    mockCommon({ conversations: [conversation], messages: [message] });
+      current_revision: 1, desired_revision: 1,
+      outcome: { version: 1 as const, state: 'published' as const, task_revision: 1, kind: 'final' as const, message_id: reply.id } } satisfies Task;
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
     vi.mocked(portalApi.task).mockResolvedValue(candidateTask);
     const diffRequest = vi.spyOn(portalApi, 'workspaceDiff').mockResolvedValue({ workspace_id: 'w1234567',
       from_revision: 2, to_revision: 5, changes: [{ path: 'private.md', action: 'changed', display_status: 'text',
@@ -4903,8 +4989,9 @@ describe('Assistant durable tasks', () => {
     const user = userEvent.setup();
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    const candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    await user.click(within(summary).getByText('查看验证依据与候选', { selector: 'summary' }));
+    const candidate = within(summary).getByRole('region', { name: '候选差异与已核验产物' });
     await user.click(within(candidate).getByRole('button', { name: '查看候选差异' }));
     expect(await within(candidate).findByText('差异响应与请求的 Workspace 修订不一致，已隐藏差异内容。')).toBeInTheDocument();
     expect(within(candidate).queryByText('不应展示的内容')).not.toBeInTheDocument();
@@ -5502,6 +5589,7 @@ describe('Assistant durable tasks', () => {
       current_revision: revision,
       desired_revision: revision,
       event_sequence: 8,
+      outcome: { version: 1, state: 'published', task_revision: revision, kind: 'final', message_id: reply.id },
       steps: [{ summary_truncated: false, id: stepID, sequence: 2, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
         title: 'Run Hostless Workspace tool: morde_workspace_search', summary: '文件搜索完成', created_at: timestamp }],
       validation_detail: {
@@ -5524,12 +5612,13 @@ describe('Assistant durable tasks', () => {
         ],
       },
     };
-    mockCommon({ conversations: [conversation], messages: [message] });
+    mockCommon({ conversations: [conversation], messages: [message, { ...reply, content: result }] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(completedTask);
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    const sourceSection = within(activity).getByRole('region', { name: '结论与来源位置' });
+    const summary = await screen.findByRole('region', { name: '当前修订正式交付摘要' });
+    await userEvent.setup().click(within(summary).getByText('查看验证依据与候选', { selector: 'summary' }));
+    const sourceSection = within(summary).getByRole('region', { name: '结论与来源位置' });
     const claims = Array.from(sourceSection.querySelectorAll(':scope > ol > li'));
     expect(claims).toHaveLength(2);
     expect(claims[0]).toHaveTextContent(firstClaim);
@@ -6227,10 +6316,9 @@ describe('Assistant durable tasks', () => {
     expect(within(summary).getByRole('link', { name: '查看正式回复' })).toHaveAttribute('href',
       `#conversation-message-${encodeURIComponent(terminalReply.id)}`);
 
-    await user.click(within(summary).getByRole('button', { name: '查看当前修订验证依据' }));
-    const evidence = await screen.findByRole('region', { name: '验证依据与候选' });
-    await waitFor(() => expect(evidence).toHaveFocus());
-    expect(evidence).toHaveTextContent('当前修订的服务端验证状态：通过');
+    await user.click(within(summary).getByText('查看验证依据与候选', { selector: 'summary' }));
+    const evidence = within(summary).getByRole('region', { name: '验证依据与候选' });
+    expect(evidence.closest('.message-list')).not.toBeNull();
     expect(within(evidence).getByRole('region', { name: '结论与来源位置' })).toHaveTextContent('结论 通');
   });
 

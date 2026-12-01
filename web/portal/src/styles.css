@@ -460,9 +460,6 @@ tbody tr:last-child td { border-bottom: 0; }
 .task-requirement-attestation input { flex: 0 0 auto; margin-top: 3px; accent-color: var(--brand); }
 .task-activity-requirements .task-requirement-confirmed { color: var(--success); font-weight: 650; }
 .task-activity-requirements > .button { margin-top: 2px; }
-.task-activity-review p { margin: 7px 0 4px; font-size: .88rem; }
-.task-activity-review details { margin-top: 8px; }
-.task-activity-review details > :last-child { margin-top: 6px; }
 .task-activity-artifact { margin: 10px 0 0; color: var(--muted); font-size: .84rem; }
 .task-activity-link { display: inline-flex; margin-top: 11px; font-size: .84rem; font-weight: 650; text-decoration: none; }
 .task-activity-error, .error-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: #8b211a; }
@@ -1088,9 +1085,6 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .task-agent-conversation .chat-message-body { min-width: 0; max-width: 100%; }
 .task-agent-conversation .chat-message-row-user .chat-message-body { max-width: 88%; }
 .task-agent-conversation .chat-message { min-width: 0; overflow-wrap: anywhere; }
-.task-agent-conversation-preview { width: 100%; display: block; font: inherit; text-align: left; cursor: pointer; }
-.task-agent-conversation-preview > span { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 8; }
-.task-agent-conversation-preview small { margin-top: 8px; display: block; color: #68778d; text-align: right; font-size: 11px; }
 .task-agent-conversation-detail { gap: 12px; }
 .task-agent-conversation-detail .chat-message-row-user .chat-message-body { max-width: 92%; }
 .task-agent-conversation-detail .chat-message-body { flex: 1; }
@@ -1381,6 +1375,14 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-dynamics-status.is-stopped { color: #657892; background: #eef2f7; }
 .assistant-page .task-panel-detail { min-width: 0; min-height: 0; gap: 14px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .assistant-page .task-panel-list:not(.task-panel-detail) { overflow-y: auto; overscroll-behavior: contain; }
+.assistant-page .task-file-candidate > summary,
+.assistant-page .task-requirement-manifest-disclosure > summary,
+.assistant-page .task-delivery-summary-evidence > details > summary { color: #0969e6; cursor: pointer; }
+.assistant-page .task-file-candidate > summary:focus-visible,
+.assistant-page .task-requirement-manifest-disclosure > summary:focus-visible,
+.assistant-page .task-delivery-summary-evidence > details > summary:focus-visible { outline: 2px solid #8eb5ff; outline-offset: 2px; }
+.assistant-page .task-file-candidate > .task-candidate-workspace { margin-top: 8px; }
+.assistant-page .task-requirement-manifest-disclosure { margin-top: 8px; }
 .assistant-page .task-step-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .assistant-page .task-step-detail > pre { min-width: 0; max-width: 100%; box-sizing: border-box; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .assistant-page .task-step-detail .chat-message-row { min-width: 0; max-width: 100%; }

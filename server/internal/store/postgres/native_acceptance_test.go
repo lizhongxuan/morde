@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,11 +139,14 @@ func TestNativeDesktopAcceptance(t *testing.T) {
 	var candidateObservations api.TaskCandidateObservationService
 	var a02Candidate nativeA02CandidateFixture
 	if a02CandidateAcceptance {
+		if err := tasks.SetTaskAgentActivitySealer(sealer); err != nil {
+			t.Fatal(err)
+		}
 		candidateObservations, err = app.NewTaskCandidateObservationService(store)
 		if err != nil {
 			t.Fatal(err)
 		}
-		a02Candidate = seedNativeA02Candidate(t, ctx, store, conversations, principal)
+		a02Candidate = seedNativeA02Candidate(t, ctx, store, conversations, principal, sealer)
 	}
 	serviceInstanceID, err := store.ServiceInstanceID(ctx)
 	if err != nil {
@@ -239,7 +243,7 @@ func TestNativeDesktopAcceptance(t *testing.T) {
 		t.Logf("A02_PC_LOCAL_PORTAL=%s TEST_USER=%s TEST_PASSWORD=client-password-123 CONVERSATION_ID=%s TASK_ID=%s TASK_REVISION=%d PLAN_REVISION=%d REQUIREMENT_ID=%s STEP_ID=%s STOP_FILE=%s",
 			"http://"+listener.Addr().String(), owner.Name, a02Candidate.ConversationID, a02Candidate.TaskID,
 			a02Candidate.TaskRevision, a02Candidate.PlanRevision, a02Candidate.RequirementID, a02Candidate.StepID, stop)
-		t.Log("请在实际 morde-pc 登录本机服务，打开合成候选 Task，检查候选与验证状态可见且没有客户端观察表单；工具列表服务在此夹具中不可用，检查普通聊天不自动报错、选择工具后才提示。完成手工检查后创建 STOP_FILE。合成步骤不是可信 Runner 或 C07 验收证据。")
+		t.Log("请在实际 morde-pc 登录本机服务，打开合成候选 Task，检查工作项中的对话入口与长对话滚动，确认没有技术验收表单、结果整理或验证依据模块。完成手工检查后创建 STOP_FILE。合成记录不是可信 Runner 或 C07 验收证据。")
 		waitForNativeA02CandidateInspection(t, stop, 15*time.Minute)
 		assertNativeA02CandidateUnchanged(t, ctx, store, a02Candidate)
 		return
@@ -299,7 +303,7 @@ type nativeA02CandidateFixture struct {
 }
 
 func seedNativeA02Candidate(t *testing.T, ctx context.Context, store *Store,
-	conversations *app.ConversationService, principal identity.Principal) nativeA02CandidateFixture {
+	conversations *app.ConversationService, principal identity.Principal, sealer *app.Sealer) nativeA02CandidateFixture {
 	t.Helper()
 	if principal.Role != identity.RoleUser {
 		t.Fatalf("A02 candidate observation acceptance requires a regular user principal, got role=%q", principal.Role)
@@ -383,6 +387,33 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, fixture.task.ID).Sc
 	}
 	plan, requirementID := taskCandidateObservationPlan(t, current.Task, messageID, messageContent)
 	current.Task = commitTaskPlanForStepBinding(t, fixture, plan, "call_native_a02_candidate_plan")
+	checkpoints, err := app.NewAgentCheckpointService(store, sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := app.AgentCheckpointFence{TaskID: fixture.task.ID, OwnerID: fixture.task.OwnerID, InitiatorID: fixture.task.InitiatorID,
+		AgentInstanceID: fixture.fence.AgentInstanceID, AgentGeneration: fixture.fence.AgentGeneration,
+		AgentSessionID: fixture.fence.AgentSessionID, AgentRootSessionID: fixture.fence.AgentSessionID,
+		AuthorizationVersion: fixture.fence.AuthorizationVersion, LeaseOwner: fixture.fence.LeaseOwner,
+		LeaseVersion: fixture.fence.LeaseVersion, EngineVersion: fixture.fence.EngineVersion, ProfileVersion: fixture.fence.ProfileVersion}
+	if _, err := checkpoints.PendingMessages(ctx, fence); err != nil {
+		t.Fatalf("bind native activity checkpoint messages: %v", err)
+	}
+	saveConversation := func(sequence int64, content string) {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"header": map[string]string{"id": fence.AgentSessionID}, "from_seq": sequence,
+			"events": []any{map[string]any{"seq": sequence, "type": "assistant/message", "data": map[string]any{
+				"turn": sequence + 1, "message": map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": content}}}}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(payload)
+		if _, err := checkpoints.Save(ctx, app.AgentCheckpointCommand{Fence: fence, From: sequence, Through: sequence,
+			Digest: digest[:], Payload: payload}); err != nil {
+			t.Fatalf("save native synthetic activity checkpoint %d: %v", sequence, err)
+		}
+	}
+	saveConversation(0, "本地合成对话：先核对任务。")
 	callID := "call_native_a02_candidate_check"
 	requestDigest := taskPlanStepTestDigest(`shell_exec:{"command":"go test native candidate outcome"}`)
 	toolCall, operation := taskPlanStepOperationFixture(t, fixture, current.Task, callID, "shell_exec", requestDigest)
@@ -402,6 +433,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, fixture.task.ID).Sc
 		0, "", task.OperationSucceeded)); err != nil {
 		t.Fatalf("settle A02 candidate verification operation: %v", err)
 	}
+	saveConversation(1, "本地长对话开始。\n\n"+strings.Repeat("这是用于验证滚动的本地合成内容。\n\n", 45)+"本地长对话结束标记。")
 	current, err = store.GetTask(ctx, fixture.task.ID, principal.UserID)
 	if err != nil {
 		t.Fatalf("reload A02 Task before completing its candidate outcome: %v", err)
