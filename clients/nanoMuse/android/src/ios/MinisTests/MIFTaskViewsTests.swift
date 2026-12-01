@@ -255,6 +255,8 @@ final class MIFTaskViewsTests: XCTestCase {
 
         let priorPaymentID = rebaseRequirementID("1")
         let priorLegacyID = rebaseRequirementID("2")
+        XCTAssertEqual(MIFTaskRequirementRebasePresentation.pendingDispositions(for: task).map(\.id),
+                       [priorPaymentID, priorLegacyID])
         let request = try XCTUnwrap(MIFTaskRequirementRebasePresentation.confirmationRequest(
             task: task, priorRequirementID: priorPaymentID))
         XCTAssertEqual(request.path, "/api/tasks/q1234567/requirement-rebase/confirm")
@@ -296,10 +298,13 @@ final class MIFTaskViewsTests: XCTestCase {
         var stale = stalePayload
         stale["plan_event_sequence"] = 19
         let staleTask = try decodeTaskPayload(stale)
+        XCTAssertTrue(MIFTaskRequirementRebasePresentation.pendingDispositions(for: staleTask).isEmpty)
         XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
             task: staleTask, priorRequirementID: priorPaymentID))
 
         let settled = try decodeRequirementRebaseTask(confirmed: true)
+        XCTAssertEqual(MIFTaskRequirementRebasePresentation.pendingDispositions(for: settled).map(\.id),
+                       [rebaseRequirementID("2")])
         XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
             task: settled, priorRequirementID: priorPaymentID))
         XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
@@ -307,6 +312,13 @@ final class MIFTaskViewsTests: XCTestCase {
         XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
             task: try decodeRequirementRebaseTask(digest: "not-a-sha256-etag"),
             priorRequirementID: priorPaymentID))
+        let displayedETag = try XCTUnwrap(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: fixture, priorRequirementID: priorPaymentID)?.headers["If-Match"])
+        XCTAssertNotNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: fixture, priorRequirementID: priorPaymentID, expectedIfMatch: displayedETag))
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: try decodeRequirementRebaseTask(digest: String(repeating: "e", count: 64)),
+            priorRequirementID: priorPaymentID, expectedIfMatch: displayedETag))
 
         var malformedIDPayload = requirementRebasePayload()
         var malformedReview = try XCTUnwrap(malformedIDPayload["requirement_rebase_review"] as? [String: Any])
@@ -534,6 +546,8 @@ final class MIFTaskViewsTests: XCTestCase {
                        AppLocalized("Operation result needs review"))
         XCTAssertEqual(MIFTaskDynamicsPresentation.statusLabel("waiting_user", waitingReason: "dsh_recovery_unresolved"),
                        AppLocalized("Operation result needs review"))
+        XCTAssertEqual(MIFTaskDynamicsPresentation.statusLabel("waiting_user", waitingReason: "legacy_requirements_unresolved"),
+                       AppLocalized("Paused"))
         XCTAssertEqual(MIFTaskDynamicsPresentation.statusLabel("waiting_user"), AppLocalized("Waiting for you"))
         XCTAssertEqual(MIFTaskDynamicsPresentation.statusLabel("paused"), AppLocalized("Paused"))
         XCTAssertEqual(MIFTaskDynamicsPresentation.statusLabel("completed"), AppLocalized("Completed"))

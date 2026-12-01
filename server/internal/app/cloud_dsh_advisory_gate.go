@@ -17,6 +17,8 @@ func advisoryGateOutput(summary string) string {
 		return "The task plan needs a complete brief: fill in the scope, verification method and step acceptance criteria from context, then resubmit."
 	case "Task plan is invalid; no action was executed.":
 		return "The task plan is invalid or has a dependency cycle. Correct the plan and resubmit."
+	case cloudDSHTaskWaitPlanRejection:
+		return "Continue any work that can proceed. To wait, save the current plan with the exact blocked requirements and their external dependency. No user confirmation is required to wait."
 	case "Reproduction test is missing; no action was executed.":
 		return "Run a failing reproduction test before changing code, then retry."
 	case "Keep design_review_only enabled for this Task revision and carry the current product_change summary into the next plan revision.":
@@ -70,6 +72,16 @@ func (b *CloudDSHToolBroker) advisoryGateResult(ctx context.Context, current tas
 	// A record or an uncertain lookup means the operation may already have
 	// happened; never turn that situation into permission to retry.
 	switch call.Name {
+	case CloudDSHTaskWaitToolName:
+		store, available := b.store.(CloudDSHTaskWaitStore)
+		if !available {
+			return AgentToolResult{}, true, domain.NewError(domain.CodeInvalidState, "Task wait receipt storage is unavailable")
+		}
+		_, _, found, waitErr := store.GetTaskWaitByCall(ctx, current.ID, current.OwnerID, *current.CurrentRevision, call.CallID)
+		if waitErr == nil && !found {
+			waitErr = domain.NewError(domain.CodeNotFound, "Task wait receipt not found")
+		}
+		err = waitErr
 	case cloudDSHTaskPlanToolName:
 		reader, available := b.store.(CloudDSHTaskPlanReceiptReader)
 		if !available {

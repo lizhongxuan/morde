@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -22,6 +23,8 @@ const (
 	MaxPlanRequirementIDsPerCheck    = 32
 	MaxPlanRequirementRebaseItems    = 32
 )
+
+const WaitingReasonLegacyRequirementsUnresolved = "legacy_requirements_unresolved"
 
 type PlanStepStatus string
 
@@ -218,6 +221,70 @@ type PlanRequirementRebaseDisposition struct {
 	PriorRequirementID    PlanVerificationRequirementID   `json:"prior_requirement_id"`
 	Action                PlanRequirementRebaseAction     `json:"action"`
 	CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
+}
+
+// KeepsLegacyVerification compares recorded constraints. Callers must still
+// verify the old sources and current authorization; it proves no test result.
+func (p Plan) KeepsLegacyVerification(previous Plan) bool {
+	if previous.RequirementManifest != nil || p.RequirementManifest == nil || p.RequirementRebase != nil ||
+		previous.TaskRevision >= p.TaskRevision || previous.Validate() != nil || p.Validate() != nil ||
+		previous.Scope == "" || p.Goal != previous.Goal || p.Scope != previous.Scope ||
+		p.VerificationMethod != previous.VerificationMethod {
+		return false
+	}
+	if previous.FixPlan != nil && (p.FixPlan == nil || !samePlanStringSet(previous.FixPlan.ChangedFiles, p.FixPlan.ChangedFiles)) {
+		return false
+	}
+	if previous.ProductChange != nil && *previous.ProductChange.DesignReviewOnly &&
+		(p.ProductChange == nil || !*p.ProductChange.DesignReviewOnly) {
+		return false
+	}
+	steps := make(map[string]PlanStep, len(p.Steps))
+	for _, step := range p.Steps {
+		steps[step.ID] = step
+	}
+	sources := make(map[PlanVerificationRequirementID]PlanVerificationRequirementSource, len(p.RequirementManifest.Obligations))
+	for _, obligation := range p.RequirementManifest.Obligations {
+		sources[obligation.ID] = obligation.Source
+	}
+	hasKnownRequirement := false
+	for _, old := range previous.Steps {
+		step, ok := steps[old.ID]
+		if !ok || old.Title != step.Title || old.Description != step.Description ||
+			!samePlanStringSet(old.DependsOn, step.DependsOn) || !samePlanStringSet(old.Outputs, step.Outputs) ||
+			!samePlanStringSet(old.CompletionCriteria, step.CompletionCriteria) {
+			return false
+		}
+		check := old.VerificationCheck
+		if check == nil || check.Basis != PlanVerificationCheckRequired {
+			continue
+		}
+		current := step.VerificationCheck
+		if current == nil || current.Basis != PlanVerificationCheckRequired || current.Kind != check.Kind ||
+			current.Command != check.Command || len(current.Selectors) != 0 ||
+			!samePlanStringSet(current.CoveragePaths, check.CoveragePaths) {
+			return false
+		}
+		found := false
+		for _, id := range current.RequirementIDs {
+			if reflect.DeepEqual(sources[id], *check.RequirementSource) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+		hasKnownRequirement = true
+	}
+	return hasKnownRequirement
+}
+
+// NeedsConfirmation covers a change of obligation, not a new run of the exact
+// same obligation. Canonical requirement IDs include both scope and source.
+func (d PlanRequirementRebaseDisposition) NeedsConfirmation() bool {
+	return d.Action == PlanRequirementRebaseRemove || d.Action == PlanRequirementRebaseRedo &&
+		(len(d.CurrentRequirementIDs) != 1 || d.CurrentRequirementIDs[0] != d.PriorRequirementID)
 }
 
 // PlanRequirementRebaseConfirmationFence binds a user's per-item approval to

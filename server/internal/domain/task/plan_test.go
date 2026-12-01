@@ -553,6 +553,16 @@ func TestPlanRequirementRebaseValidatesAllActions(t *testing.T) {
 	}
 }
 
+func TestPlanRequirementRedoOfSameObligationNeedsNoConfirmation(t *testing.T) {
+	base, _, currentID := planWithRequirementRebaseFixture(t)
+	disposition := PlanRequirementRebaseDisposition{PriorRequirementID: currentID, Action: PlanRequirementRebaseRedo,
+		CurrentRequirementIDs: []PlanVerificationRequirementID{currentID}}
+	base.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{disposition}
+	if err := base.Validate(); err != nil || disposition.NeedsConfirmation() {
+		t.Fatalf("redo of the identical canonical obligation must remain valid without confirmation: %v", err)
+	}
+}
+
 func TestPlanRequirementRebaseRejectsInvalidMappings(t *testing.T) {
 	base, priorID, currentID := planWithRequirementRebaseFixture(t)
 	mutations := map[string]func(*Plan){

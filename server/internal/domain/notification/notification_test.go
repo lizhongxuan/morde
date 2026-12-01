@@ -25,12 +25,12 @@ func TestDeriveEventEffectUsesFixedSummaryAndOpaqueReference(t *testing.T) {
 	created := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
 	id := "n1234567"
 	tests := []struct {
-		name    string
-		type_   string
-		status  task.Status
-		payload string
-		kind    Kind
-		ref     string
+		name       string
+		type_      string
+		status     task.Status
+		payload    string
+		kind       Kind
+		ref        string
 		actionable bool
 	}{
 		{name: "completed", type_: "task.result", status: task.StatusCompleted, payload: `{"result":"private task text"}`, kind: KindCompleted},
@@ -95,6 +95,12 @@ func TestDeriveEventEffectClosesPendingAndSkipsNonTerminalResult(t *testing.T) {
 	effect, err = DeriveEventEffect(base, "")
 	if err != nil || effect.ClosePending || effect.Notification != nil {
 		t.Fatalf("unsubscribed waiting event effect = %#v, %v", effect, err)
+	}
+	base.NotificationEnabled = true
+	base.Payload = []byte(`{"reason":"` + task.WaitingReasonLegacyRequirementsUnresolved + `"}`)
+	effect, err = DeriveEventEffect(base, "n1234567")
+	if err != nil || effect.Notification != nil {
+		t.Fatalf("legacy pause must not ask the user to act: %#v, %v", effect, err)
 	}
 }
 

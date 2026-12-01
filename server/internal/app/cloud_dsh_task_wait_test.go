@@ -2,13 +2,15 @@ package app
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"morde/server/internal/domain/task"
 )
 
 func TestCloudDSHTaskWaitDefinitionIsExplicitlyWaitCapable(t *testing.T) {
-	definition := cloudDSHTaskWaitDefinition()
+	definition := CloudDSHTaskWaitDefinition()
 	if definition.Name != CloudDSHTaskWaitToolName || !definition.WaitCapable || len(definition.Parameters) == 0 {
 		t.Fatalf("unexpected wait tool definition: %+v", definition)
 	}
@@ -36,70 +38,44 @@ func TestParseCloudDSHTaskWaitArgumentsBoundsAndAllowlistedEvents(t *testing.T) 
 	}
 }
 
-func TestCloudDSHTaskWaitRequiresCurrentCompleteConfirmation(t *testing.T) {
-	plan := harnessBindingPlan(t)
-	revision := int64(0)
-	planEvent := int64(41)
-	details := TaskDetails{
-		Task: task.Task{ID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", Authorization: task.Authorization{Version: 5},
-			CurrentRevision: &revision, DesiredRevision: &revision},
-		Plan: &plan, PlanEventSequence: &planEvent,
-		RequirementManifestConfirmation: &TaskRequirementManifestConfirmation{
-			TaskID: "q1234567", TaskRevision: revision, PlanRevision: plan.Revision, PlanEventSequence: planEvent,
-			ManifestDigest: plan.RequirementManifest.Digest, ConfirmedByUserID: "u1234567",
-			TaskAuthorizationVersion: 5, RequirementsCompleteAttested: true,
-		},
-	}
-	if !cloudDSHTaskWaitPlanConfirmed(details) {
-		t.Fatal("matching complete requirement confirmation was rejected")
-	}
-	details.RequirementManifestConfirmation.RequirementsCompleteAttested = false
-	if cloudDSHTaskWaitPlanConfirmed(details) {
-		t.Fatal("incomplete requirements were accepted for an external wait")
-	}
-	details.RequirementManifestConfirmation.RequirementsCompleteAttested = true
-	details.RequirementManifestConfirmation.TaskAuthorizationVersion++
-	if cloudDSHTaskWaitPlanConfirmed(details) {
-		t.Fatal("confirmation from another authorization version was accepted")
-	}
-	details.RequirementManifestConfirmation.TaskAuthorizationVersion--
-	newRevision := int64(1)
-	details.Task.DesiredRevision = &newRevision
-	if cloudDSHTaskWaitPlanConfirmed(details) {
-		t.Fatal("confirmation for a superseded Task revision was accepted")
-	}
-}
-
-func TestCloudDSHTaskWaitRequirementsMustBelongToCurrentPlan(t *testing.T) {
+func TestCloudDSHTaskWaitNeedsBlockedCurrentRequirementsAndNoIndependentPlanWork(t *testing.T) {
 	plan := harnessBindingPlan(t)
 	known := string(plan.RequirementManifest.Obligations[0].ID)
-	if !cloudDSHTaskWaitRequirementsExist(&plan, []string{known}) {
-		t.Fatal("current requirement was rejected")
+	if CloudDSHTaskWaitPlanBlocksRequirements(&plan, []string{known}) {
+		t.Fatal("outstanding plan work was treated as externally blocked")
 	}
-	if cloudDSHTaskWaitRequirementsExist(&plan, []string{"req_unknown"}) {
+	plan.Steps[0].Status, plan.Steps[1].Status = task.PlanStepCompleted, task.PlanStepBlocked
+	if !CloudDSHTaskWaitPlanBlocksRequirements(&plan, []string{known}) {
+		t.Fatal("a blocked current requirement must be eligible without a user declaration")
+	}
+	if CloudDSHTaskWaitPlanBlocksRequirements(&plan, []string{"req_unknown"}) {
 		t.Fatal("unknown requirement was accepted")
+	}
+	plan.Steps[1].Status = task.PlanStepCompleted
+	if CloudDSHTaskWaitPlanBlocksRequirements(&plan, []string{known}) {
+		t.Fatal("completed check was treated as an external dependency")
 	}
 }
 
-func TestCloudDSHTaskWaitRefusesWhileIndependentPlanOrChildWorkRemains(t *testing.T) {
-	plan := harnessBindingPlan(t)
-	details := TaskDetails{Plan: &plan}
-	if !cloudDSHTaskWaitHasIndependentWork(details) {
-		t.Fatal("pending plan steps were treated as externally blocked")
-	}
-	for index := range plan.Steps {
-		plan.Steps[index].Status = task.PlanStepBlocked
-	}
-	details.Plan = &plan
-	if cloudDSHTaskWaitHasIndependentWork(details) {
-		t.Fatal("fully blocked plan steps were treated as independent work")
-	}
-	details.ChildJobs = []ChildJob{{Status: task.StepRunning}}
-	if !cloudDSHTaskWaitHasIndependentWork(details) {
+func TestCloudDSHTaskWaitRefusesWhileIndependentChildWorkRemains(t *testing.T) {
+	children := []ChildJob{{Status: task.StepRunning}}
+	if !cloudDSHTaskWaitHasIndependentChildWork(children) {
 		t.Fatal("running child Agent was ignored before releasing the Task lease")
 	}
-	details.ChildJobs[0].Status = task.StepSucceeded
-	if cloudDSHTaskWaitHasIndependentWork(details) {
+	children[0].Status = task.StepSucceeded
+	if cloudDSHTaskWaitHasIndependentChildWork(children) {
 		t.Fatal("settled child Agent was treated as remaining independent work")
+	}
+}
+
+func TestCloudDSHTaskWaitOutputUsesPersistedWakeTime(t *testing.T) {
+	ready := time.Now().Add(-2 * time.Hour)
+	wait := task.TaskWait{TaskWaitRegistration: task.TaskWaitRegistration{ExpiresAt: ready.Add(time.Hour)}, ReadyAt: &ready}
+	if output := cloudDSHTaskWaitOutput(wait, nil); !strings.Contains(output, "scheduled recheck") {
+		t.Fatalf("replaying a timely wake after expiry changed its meaning: %s", output)
+	}
+	ready = wait.ExpiresAt
+	if output := cloudDSHTaskWaitOutput(wait, nil); !strings.Contains(output, "wait expired") {
+		t.Fatalf("expected an expiry wake, got: %s", output)
 	}
 }

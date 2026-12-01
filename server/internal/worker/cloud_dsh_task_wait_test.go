@@ -33,3 +33,19 @@ func TestCloudDSHTaskWaitToolIsMarkedForCheckpointAndHiddenFromChildren(t *testi
 		t.Fatal("wait tool without its checkpoint marker was accepted")
 	}
 }
+
+func TestCloudDSHWaitRestoresThePinnedCatalogAfterUpdatingOfflineGuidance(t *testing.T) {
+	legacy := app.CloudDSHLegacyTaskWaitToolDefinition()
+	current := app.CloudDSHTaskWaitDefinition()
+	if legacy.Description == current.Description {
+		t.Fatal("fixture must distinguish the corrected wait description")
+	}
+	payload, err := json.Marshal(cloudDSHToolPayload([]app.AgentToolDefinition{legacy})[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := cloudDSHDefinitionsFromCheckpointToolPayload([]app.AgentToolDefinition{current}, []json.RawMessage{payload}, false, false)
+	if err != nil || len(selected) != 1 || selected[0].Description != legacy.Description || !selected[0].WaitCapable {
+		t.Fatalf("pinned wait catalog did not restore: %v", err)
+	}
+}

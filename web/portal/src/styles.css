@@ -450,16 +450,6 @@ tbody tr:last-child td { border-bottom: 0; }
 .task-result-sources > ol > li { padding-left: 2px; }
 .task-result-sources > ol > li > p { margin: 2px 0; overflow-wrap: anywhere; }
 .task-result-sources > ol > li > ul { margin-top: 6px; }
-.task-activity-requirements > p { margin: 0 0 8px; color: var(--muted); font-size: .84rem; line-height: 1.5; }
-.task-activity-requirements ol { margin: 8px 0 12px; padding-left: 22px; display: grid; gap: 10px; }
-.task-activity-requirements li { min-width: 0; padding: 0 0 9px; border-bottom: 1px solid var(--line); }
-.task-activity-requirements li strong { line-height: 1.45; overflow-wrap: anywhere; }
-.task-activity-requirements li > span,
-.task-activity-requirements li > small { display: block; color: var(--muted); font-size: .78rem; line-height: 1.45; }
-.task-requirement-attestation { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0; font-size: .84rem; line-height: 1.5; }
-.task-requirement-attestation input { flex: 0 0 auto; margin-top: 3px; accent-color: var(--brand); }
-.task-activity-requirements .task-requirement-confirmed { color: var(--success); font-weight: 650; }
-.task-activity-requirements > .button { margin-top: 2px; }
 .task-activity-artifact { margin: 10px 0 0; color: var(--muted); font-size: .84rem; }
 .task-activity-link { display: inline-flex; margin-top: 11px; font-size: .84rem; font-weight: 650; text-decoration: none; }
 .task-activity-error, .error-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: #8b211a; }
@@ -1376,13 +1366,10 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-panel-detail { min-width: 0; min-height: 0; gap: 14px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .assistant-page .task-panel-list:not(.task-panel-detail) { overflow-y: auto; overscroll-behavior: contain; }
 .assistant-page .task-file-candidate > summary,
-.assistant-page .task-requirement-manifest-disclosure > summary,
 .assistant-page .task-reply-sources > summary { color: #0969e6; cursor: pointer; }
 .assistant-page .task-file-candidate > summary:focus-visible,
-.assistant-page .task-requirement-manifest-disclosure > summary:focus-visible,
 .assistant-page .task-reply-sources > summary:focus-visible { outline: 2px solid #8eb5ff; outline-offset: 2px; }
 .assistant-page .task-file-candidate > .task-candidate-workspace { margin-top: 8px; }
-.assistant-page .task-requirement-manifest-disclosure,
 .assistant-page .task-reply-sources { margin-top: 8px; }
 .assistant-page .task-step-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .assistant-page .task-step-detail > pre { min-width: 0; max-width: 100%; box-sizing: border-box; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
@@ -2372,6 +2359,7 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .task-approval-card-heading > span, .review-item-heading > span { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
 .chat-approval p { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .chat-approval .task-approval-card-object { color: var(--ink); font-weight: 650; }
+.chat-requirement-change + .chat-requirement-change { margin-top: 12px; padding-top: 4px; border-top: 1px solid var(--line); }
 .task-approval-disclosures { margin: 9px 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 10px; font-size: 12px; line-height: 1.5; }
 .task-approval-disclosures dt { color: var(--muted); }
 .task-approval-disclosures dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }

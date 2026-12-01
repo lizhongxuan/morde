@@ -388,6 +388,7 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 	}
 
 	var unresolved, unsuccessful, approvedWithoutReceipt, approvedSuccess, deniedApproval, artifacts, coverageGap, checksFailed bool
+	passedChecks, finalSnapshotGap := 0, false
 	for _, facts := range deliveryFacts {
 		unresolved = unresolved || facts.pendingOperations > 0 || facts.unknownOperations > 0
 		unsuccessful = unsuccessful || facts.nonSuccessOperations > 0
@@ -396,6 +397,14 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 		coverageGap = coverageGap || (facts.validationPlan != nil && (replay == nil ||
 			replay.State == app.TaskValidationReplayPending || !replay.RequirementSetVerified || !replay.FinalWorkspaceSnapshotVerified))
 		checksFailed = checksFailed || (replay != nil && replay.State == app.TaskValidationReplayFail)
+		if replay != nil {
+			for _, check := range replay.Checks {
+				if check.Status == app.TaskValidationReplayPass && check.ActualCoverageVerified && check.RequirementSourceVerified {
+					passedChecks++
+					finalSnapshotGap = finalSnapshotGap || !replay.FinalWorkspaceSnapshotVerified
+				}
+			}
+		}
 		for _, approval := range facts.approvals {
 			deniedApproval = deniedApproval || approval.decision == "拒绝" || approval.decision == "过期"
 			switch approval.operation {
@@ -412,6 +421,13 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 	}
 	if checksFailed {
 		notices = append(notices, "有检查未通过，可在任务详情查看。")
+	}
+	if coverageGap && passedChecks > 0 {
+		if finalSnapshotGap {
+			notices = append(notices, fmt.Sprintf("有 %d 项检查的通过记录，尚未核对这些记录是否对应最终成果。", passedChecks))
+		} else {
+			notices = append(notices, fmt.Sprintf("已核实最终成果通过了 %d 项检查。", passedChecks))
+		}
 	}
 	if coverageGap {
 		notices = append(notices, "检查是否覆盖全部要求尚未核实。")

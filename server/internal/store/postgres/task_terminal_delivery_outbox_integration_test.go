@@ -149,6 +149,7 @@ func TestPostgresTaskTerminalDeliveryOutboxRecordsOnlyEligibleUnknownWaits(t *te
 		{reason: "hub_action_unknown", publicReason: "unknown_outcome"},
 		{reason: "tool_result_unknown", publicReason: "unknown_outcome"},
 		{reason: "target_result_unknown", publicReason: "unknown_outcome"},
+		{reason: task.WaitingReasonLegacyRequirementsUnresolved, publicReason: task.WaitingReasonLegacyRequirementsUnresolved},
 	} {
 		t.Run("eligible/"+test.reason, func(t *testing.T) {
 			f := newAgentLifecycleFixture(t)

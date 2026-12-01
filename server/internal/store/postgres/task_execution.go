@@ -520,6 +520,8 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 		var planEventSequencePointer *int64
 		var requirementManifestConfirmation *app.TaskRequirementManifestConfirmation
 		var requirementRebaseReview *app.TaskRequirementRebaseReview
+		var legacyVerificationPlanPreserved bool
+		var currentPlanAuthorized bool
 		if plan != nil {
 			sequence := planEventSequence
 			planEventSequencePointer = &sequence
@@ -530,7 +532,14 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 				if authErr != nil {
 					return authErr
 				}
+				currentPlanAuthorized = authorized
 				if authorized {
+					if previousRevisionPlan != nil && previousRevisionPlan.RequirementManifest == nil {
+						legacyVerificationPlanPreserved, err = taskKeepsLegacyVerification(ctx, tx, projected[0], plan, previousRevisionPlan)
+						if err != nil {
+							return err
+						}
+					}
 					if plan.RequirementManifest != nil {
 						digest, digestErr := plan.RequirementManifestDigest()
 						if digestErr != nil {
@@ -566,9 +575,9 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 			return err
 		}
 		var externalWait *app.TaskExternalWaitOutcome
-		// A wait receipt is supplementary to Task status. Without a current
-		// authorized, confirmed plan, expose status but not the old wait details.
-		if requirementManifestConfirmation != nil &&
+		// Resolve wait details from the current authorized plan, independently of
+		// any assertion about the overall completeness of its requirements.
+		if currentPlanAuthorized && plan.RequirementManifest != nil &&
 			(projected[0].WaitingReason == task.WaitingReasonExternalConditions ||
 				projected[0].WaitingReason == task.WaitingReasonExternalConditionsExpired) {
 			wait, waitErr := currentTaskExternalWaitForOutcome(ctx, tx, projected[0], row.AuthVersion)
@@ -591,7 +600,8 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PreviousRevisionPlan: previousRevisionPlan,
 			PlanEventSequence:               planEventSequencePointer,
 			RequirementManifestConfirmation: requirementManifestConfirmation, RequirementRebaseReview: requirementRebaseReview,
-			ExternalWait: externalWait, Billing: &billing,
+			LegacyVerificationPlanPreserved: legacyVerificationPlanPreserved,
+			ExternalWait:                    externalWait, Billing: &billing,
 		}
 		return nil
 	})
@@ -1234,6 +1244,35 @@ func taskExternalWaitRequestDigest(registration task.TaskWaitRegistration) ([32]
 	return sha256.Sum256(encoded), nil
 }
 
+func taskExternalWaitAuthorizationCurrent(ctx context.Context, tx pgx.Tx, taskID, ownerID string) (bool, error) {
+	value, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+	if err != nil {
+		return false, fmt.Errorf("read Task authorization for external wait: %w", err)
+	}
+	return requireCurrentTaskAuthorizationSnapshot(ctx, tx, value)
+}
+
+func validateTaskExternalWaitPlan(ctx context.Context, tx pgx.Tx, taskID string, taskRevision int64, requirementIDs []string) error {
+	plan, err := latestTaskPlan(ctx, tx, taskID, taskRevision)
+	if err != nil {
+		return err
+	}
+	if !app.CloudDSHTaskWaitPlanBlocksRequirements(plan, requirementIDs) {
+		return domain.NewError(domain.CodeConflict, "Task wait does not match the blocked requirements in the current plan")
+	}
+	var unsettledChild bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_sessions s JOIN task_steps st ON st.task_id=s.task_id AND st.id=s.step_id
+WHERE s.task_id=$1 AND s.task_revision=$2 AND s.parent_session_id IS NOT NULL AND st.status<>'succeeded'
+)`, taskID, taskRevision).Scan(&unsettledChild); err != nil {
+		return fmt.Errorf("check child Agent Sessions before Task wait: %w", err)
+	}
+	if unsettledChild {
+		return domain.NewError(domain.CodeConflict, "Task has unsettled child Agent Sessions")
+	}
+	return nil
+}
+
 // RegisterTaskWait persists a staged wait under the current Task/Agent lease.
 // CommitTaskProgress activates it atomically with lease release; a crash before
 // that commit leaves the Task running and therefore still recoverable normally.
@@ -1272,12 +1311,12 @@ FROM tasks WHERE id=$1 FOR UPDATE`, registration.TaskID).Scan(&ownerID, &executi
 			checkpointThroughSequence != registration.CheckpointThroughSequence || !bytes.Equal(checkpointDigest, registration.CheckpointDigest) {
 			return taskLeaseConflict()
 		}
-		var authorized bool
-		if err := tx.QueryRow(ctx, `SELECT auth_kind='schedule_task' OR auth_expires_at>clock_timestamp() FROM tasks WHERE id=$1`, registration.TaskID).Scan(&authorized); err != nil {
-			return fmt.Errorf("check Task authorization for wait registration: %w", err)
+		authorized, err := taskExternalWaitAuthorizationCurrent(ctx, tx, registration.TaskID, registration.OwnerID)
+		if err != nil {
+			return err
 		}
 		if !authorized {
-			return domain.NewError(domain.CodeUnauthenticated, "Task authorization expired before wait registration")
+			return domain.NewError(domain.CodeUnauthenticated, "Task authorization is unavailable for wait registration")
 		}
 		var rootThroughSequence int64
 		var rootCheckpointDigest []byte
@@ -1317,6 +1356,9 @@ WHERE task_id=$1 AND task_revision=$2 AND call_id=$3 FOR UPDATE`, registration.T
 				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait call ID was reused with different conditions")
 			}
 			if existingState == task.WaitStatePrepared {
+				if err := validateTaskExternalWaitPlan(ctx, tx, registration.TaskID, registration.TaskRevision, registration.BlockedRequirementIDs); err != nil {
+					return err
+				}
 				tag, err := tx.Exec(ctx, `UPDATE task_external_waits SET lease_owner=$4,lease_version=$5,
 agent_instance_id=$6,agent_generation=$7,updated_at=clock_timestamp()
 WHERE task_id=$1 AND task_revision=$2 AND call_id=$3 AND state='prepared'
@@ -1340,6 +1382,9 @@ WHERE task_id=$1 AND task_revision=$2 AND call_id=$3`, registration.TaskID, regi
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read existing Task wait call identity: %w", err)
+		}
+		if err := validateTaskExternalWaitPlan(ctx, tx, registration.TaskID, registration.TaskRevision, registration.BlockedRequirementIDs); err != nil {
+			return err
 		}
 		var operationKeyExists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_external_waits
@@ -1460,14 +1505,14 @@ func (s *Store) ConsumeTaskWait(ctx context.Context, input task.TaskWaitConsumpt
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
 		var ownerID, status, executionLocation, leaseOwner, agentSessionID string
 		var currentRevision, desiredRevision, leaseVersion, authorizationVersion, checkpointThroughSequence int64
-		var leaseActive, authorizationActive bool
+		var leaseActive bool
 		var checkpointDigest []byte
 		err := tx.QueryRow(ctx, `SELECT owner_id,status,execution_location,lease_owner,lease_version,
 lease_expires_at>clock_timestamp(),current_revision,desired_revision,auth_version,agent_session_id,
-checkpoint_through_seq,checkpoint_digest,auth_kind='schedule_task' OR auth_expires_at>clock_timestamp()
+checkpoint_through_seq,checkpoint_digest
 FROM tasks WHERE id=$1 FOR UPDATE`, input.TaskID).Scan(&ownerID, &status, &executionLocation, &leaseOwner, &leaseVersion,
 			&leaseActive, &currentRevision, &desiredRevision, &authorizationVersion, &agentSessionID,
-			&checkpointThroughSequence, &checkpointDigest, &authorizationActive)
+			&checkpointThroughSequence, &checkpointDigest)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -1483,8 +1528,12 @@ FROM tasks WHERE id=$1 FOR UPDATE`, input.TaskID).Scan(&ownerID, &status, &execu
 		if checkpointThroughSequence != input.CheckpointThroughSequence || !bytes.Equal(checkpointDigest, input.CheckpointDigest) {
 			return domain.NewError(domain.CodeConflict, "Task checkpoint changed before wait consumption")
 		}
-		if !authorizationActive {
-			return domain.NewError(domain.CodeUnauthenticated, "Task authorization expired before wait consumption")
+		authorized, err := taskExternalWaitAuthorizationCurrent(ctx, tx, input.TaskID, input.OwnerID)
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			return domain.NewError(domain.CodeUnauthenticated, "Task authorization is unavailable for wait consumption")
 		}
 
 		var isRoot bool
@@ -3162,15 +3211,15 @@ WHERE t.id=$1 AND t.owner_id=$2 AND ec.state='enabled' AND ec.epoch=t.execution_
 				eventFields.TaskRevision != currentRevision || eventFields.WaitSeq < 1 || !domain.ValidOperationID(eventFields.OperationKey) {
 				return domain.InvalidArgument("task_wait", "external wait status event is invalid")
 			}
-			var preparedOperationKey string
-			err := tx.QueryRow(ctx, `SELECT operation_key FROM task_external_waits
+			var blockedRequirementIDs []string
+			err := tx.QueryRow(ctx, `SELECT blocked_requirement_ids FROM task_external_waits
 WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND operation_key=$5 AND state='prepared'
   AND lease_owner=$6 AND lease_version=$7 AND authorization_version=$8 AND agent_instance_id=$9
   AND agent_generation=$10 AND agent_session_id=$11 AND checkpoint_through_sequence=$12 AND checkpoint_digest=$13
 
 		FOR UPDATE`, current.ID, current.OwnerID, currentRevision, eventFields.WaitSeq, eventFields.OperationKey,
 				progress.LeaseOwner, progress.LeaseVersion, current.AuthVersion, current.AgentInstanceID,
-				current.AgentGeneration, current.AgentSessionID, current.CheckpointThroughSeq, current.CheckpointDigest).Scan(&preparedOperationKey)
+				current.AgentGeneration, current.AgentSessionID, current.CheckpointThroughSeq, current.CheckpointDigest).Scan(&blockedRequirementIDs)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeInvalidState, "current Task wait registration or checkpoint is unavailable")
 			}
@@ -3193,6 +3242,9 @@ SELECT 1 FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_i
 			}
 			if !activeAgent || !matchingRootCheckpoint {
 				return domain.NewError(domain.CodeConflict, "Task Agent or root checkpoint changed before wait commit")
+			}
+			if err := validateTaskExternalWaitPlan(ctx, tx, current.ID, currentRevision, blockedRequirementIDs); err != nil {
+				return err
 			}
 			externalWaitSequence = eventFields.WaitSeq
 		} else if progress.Status == task.StatusQueued && progress.WaitingReason == task.WaitingReasonExternalConditionsExpired {

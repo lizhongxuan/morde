@@ -467,11 +467,46 @@ func validateCloudDSHTaskPlanRebaseAgainstPrevious(current task.Plan, previous *
 	return nil
 }
 
-// validateTaskRequirementRebaseForCompletion is the transactional counterpart
-// to the Broker's write gate. A revised Task cannot publish a result until its
-// current plan accounts for the prior manifest. When the prior plan predates
-// manifests, the authenticated user must attest that the replacement manifest
-// is complete before the Task can continue to side effects or completion.
+// A pre-manifest plan can carry forward recorded checks with authenticated
+// sources. Unknown earlier requirements still cannot be treated as empty.
+func taskKeepsLegacyVerification(ctx context.Context, tx pgx.Tx, value task.Task, current, previous *task.Plan) (bool, error) {
+	if current == nil || previous == nil || value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*value.CurrentRevision != current.TaskRevision || *value.DesiredRevision != current.TaskRevision ||
+		!current.KeepsLegacyVerification(*previous) {
+		return false, nil
+	}
+	claim := app.TaskValidationReviewClaim{TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
+		ConversationID: value.ConversationID, TaskRevision: current.TaskRevision}
+	facts, err := readTaskValidationReplayTask(ctx, tx, claim)
+	if err != nil || facts.authVersion != value.Authorization.Version {
+		return false, err
+	}
+	for _, step := range previous.Steps {
+		check := step.VerificationCheck
+		if check == nil || check.Basis != task.PlanVerificationCheckRequired {
+			continue
+		}
+		source := *check.RequirementSource
+		verified, err := taskValidationRequirementSourceVerified(ctx, tx, claim, facts, source)
+		if err != nil || !verified {
+			return false, err
+		}
+		if source.Kind == task.PlanVerificationRequirementProjectFile {
+			// A changed project rule cannot be carried from an older snapshot.
+			if !facts.inputRevision.Valid {
+				return false, nil
+			}
+			source.WorkspaceRevision = &facts.inputRevision.Int64
+			verified, err = taskValidationRequirementSourceVerified(ctx, tx, claim, facts, source)
+			if err != nil || !verified {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+// Recheck prior requirements inside the same transaction that saves a result.
 func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, taskID, ownerID string,
 	taskRevision, authorizationVersion int64) error {
 	previous, _, err := latestTaskPlanBeforeRevision(ctx, tx, taskID, taskRevision)
@@ -509,6 +544,13 @@ func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, 
 		}
 		return nil
 	}
+	row, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+	if err != nil {
+		return fmt.Errorf("read current Task for legacy verification: %w", err)
+	}
+	if carries, err := taskKeepsLegacyVerification(ctx, tx, taskDomain(row), current, previous); err != nil || carries {
+		return err
+	}
 	if current.RequirementManifest == nil {
 		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements need a confirmed current manifest")
 	}
@@ -522,7 +564,7 @@ func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, 
 		return err
 	}
 	if !found || !confirmation.RequirementsCompleteAttested || confirmation.AttestedAt == nil {
-		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements need an explicit completeness confirmation")
+		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements could not be recovered from known sources")
 	}
 	return nil
 }

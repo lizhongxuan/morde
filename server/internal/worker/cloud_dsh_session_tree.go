@@ -672,6 +672,8 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		candidates := []app.AgentToolDefinition{definition}
 		if named.Name == "ask_user" {
 			candidates = append(candidates, app.CloudDSHLegacyAskUserToolDefinition())
+		} else if named.Name == app.CloudDSHTaskWaitToolName {
+			candidates = append(candidates, app.CloudDSHLegacyTaskWaitToolDefinition())
 		}
 		matched := false
 		for _, candidate := range candidates {

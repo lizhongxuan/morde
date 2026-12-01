@@ -16,6 +16,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 type taskTerminalDeliveryStoreStub struct {
@@ -223,6 +224,30 @@ func TestTaskTerminalDeliveryWorkerRecoversReadyModelReplyWithoutRedispatch(t *t
 		store.publishedText != response.Text || gateway.lastFence.LeaseOwner != "" {
 		t.Fatalf("reply-ready response recovery: found=%t err=%v published=%d persisted=%d completes=%d content=%q fence=%+v",
 			found, err, store.published, store.persisted, gateway.completeCalls, store.publishedText, gateway.lastFence)
+	}
+}
+
+func TestTaskTerminalDeliveryWorkerExplainsLegacyPauseWithoutModelCall(t *testing.T) {
+	store, claim := taskTerminalDeliveryTestStore(t, app.TaskTerminalDeliveryStateClaimed)
+	claim.SourceKind, claim.SourceEventType = app.TaskTerminalDeliverySourceWaiting, "task.waiting_user"
+	store.claimed[0] = claim
+	store.facts.Identity = claim.TaskTerminalDeliveryIdentity
+	store.facts.TaskStatus, store.facts.FailureCode = string(task.StatusWaitingUser), ""
+	store.facts.WaitingReason = task.WaitingReasonLegacyRequirementsUnresolved
+	digest, err := app.TaskTerminalDeliveryFactsDigest(store.facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.facts.FactsSHA256 = digest
+	gateway := &taskTerminalDeliveryGatewayStub{}
+	worker := newTaskTerminalDeliveryTestWorker(t, store, gateway)
+	worked, err := worker.RunOnce(context.Background())
+	if err != nil || !worked || store.persisted != 1 || store.published != 1 ||
+		gateway.recoverCalls != 0 || gateway.completeCalls != 0 ||
+		!strings.Contains(store.publishedText, "现有记录不足以核对哪些旧要求仍适用") ||
+		strings.Contains(store.publishedText, store.facts.WaitingReason) {
+		t.Fatalf("legacy requirement pause: worked=%t persisted=%d published=%d model recover=%d complete=%d text=%q err=%v",
+			worked, store.persisted, store.published, gateway.recoverCalls, gateway.completeCalls, store.publishedText, err)
 	}
 }
 

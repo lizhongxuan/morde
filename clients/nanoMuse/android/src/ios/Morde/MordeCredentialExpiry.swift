@@ -2830,6 +2830,7 @@ enum MordeTaskStatusPresentation {
             case "workspace_input_changed": return "电脑文件已变化，等待确认"
             case "desktop_focus_changed": return "电脑焦点已变化，等待确认"
             case "mcp_result_unknown", "dsh_recovery_unresolved": return "操作结果待核对"
+            case "legacy_requirements_unresolved": return "已暂停"
             case "mcp_result_unsupported": return "当前操作不受支持，等待处理"
             case "mcp_connector_revoked": return "连接器已撤销，等待处理"
             case "host_fence_changed": return "电脑状态已变化，等待处理"

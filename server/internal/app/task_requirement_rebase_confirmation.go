@@ -143,7 +143,7 @@ func BuildTaskRequirementRebaseReview(taskID, actorUserID string, authorizationV
 			}
 			item.CurrentRequirements = append(item.CurrentRequirements, TaskRequirementRebaseTargetReview{ID: targetID, Statement: target.Statement})
 		}
-		if disposition.Action == task.PlanRequirementRebaseRedo || disposition.Action == task.PlanRequirementRebaseRemove {
+		if disposition.NeedsConfirmation() {
 			item.RequiresConfirmation = true
 			fence := task.PlanRequirementRebaseConfirmationFence{TaskID: taskID, TaskRevision: current.TaskRevision,
 				PlanRevision: current.Revision, PlanEventSequence: planEventSequence,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"time"
 
@@ -268,10 +269,15 @@ func readTaskRequirementRebaseConfirmationsForPlan(ctx context.Context, tx pgx.T
 	for _, disposition := range current.RequirementRebase.Dispositions {
 		known[disposition.PriorRequirementID] = disposition
 	}
-	rows, err := tx.Query(ctx, `SELECT task_id,owner_id,task_revision,plan_revision,plan_event_sequence,prior_task_revision,prior_plan_revision,
-prior_manifest_digest,current_manifest_digest,prior_requirement_id,action,current_requirement_ids,disposition_digest,
-confirmed_by_user_id,confirmed_by_principal_kind,task_authorization_version,idempotency_key,confirmed_at
-FROM task_requirement_rebase_confirmations WHERE task_id=$1 AND plan_event_sequence=$2`, taskID, eventSequence)
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (r.prior_requirement_id)
+r.task_id,r.owner_id,r.task_revision,r.plan_revision,r.plan_event_sequence,r.prior_task_revision,r.prior_plan_revision,
+r.prior_manifest_digest,r.current_manifest_digest,r.prior_requirement_id,r.action,r.current_requirement_ids,r.disposition_digest,
+r.confirmed_by_user_id,r.confirmed_by_principal_kind,r.task_authorization_version,r.idempotency_key,r.confirmed_at,
+CASE WHEN r.plan_event_sequence=$2 THEN NULL ELSE e.payload END
+FROM task_requirement_rebase_confirmations r
+JOIN task_events e ON e.task_id=r.task_id AND e.sequence=r.plan_event_sequence AND e.event_type='task.plan'
+WHERE r.task_id=$1 AND r.plan_event_sequence<=$2 AND r.task_revision=$3 AND r.task_authorization_version=$4
+ORDER BY r.prior_requirement_id,r.plan_event_sequence DESC`, taskID, eventSequence, current.TaskRevision, authorizationVersion)
 	if err != nil {
 		return nil, fmt.Errorf("read task requirement rebase confirmation receipts: %w", err)
 	}
@@ -279,30 +285,44 @@ FROM task_requirement_rebase_confirmations WHERE task_id=$1 AND plan_event_seque
 	confirmed := make(map[task.PlanVerificationRequirementID]time.Time)
 	for rows.Next() {
 		var value app.TaskRequirementRebaseConfirmation
-		var oldDigest, newDigest, dispositionDigest, targetBytes []byte
+		var oldDigest, newDigest, dispositionDigest, targetBytes, approvedPayload []byte
 		if err := rows.Scan(&value.TaskID, &value.OwnerID, &value.TaskRevision, &value.PlanRevision,
 			&value.PlanEventSequence, &value.PriorTaskRevision, &value.PriorPlanRevision,
 			&oldDigest, &newDigest, &value.PriorRequirementID, &value.Action, &targetBytes,
 			&dispositionDigest, &value.ConfirmedByUserID, &value.ConfirmedByPrincipalKind,
-			&value.TaskAuthorizationVersion, &value.IdempotencyKey, &value.ConfirmedAt); err != nil {
+			&value.TaskAuthorizationVersion, &value.IdempotencyKey, &value.ConfirmedAt, &approvedPayload); err != nil {
 			return nil, fmt.Errorf("scan task requirement rebase confirmation receipt: %w", err)
 		}
 		if err := decodeTaskRequirementRebaseConfirmation(&value, oldDigest, newDigest, targetBytes, dispositionDigest); err != nil {
 			return nil, err
 		}
 		expected, exists := known[value.PriorRequirementID]
+		approvedDigest, approvedRevision := currentDigest, current.Revision
+		if value.PlanEventSequence != eventSequence {
+			var event appTaskPlanEvent
+			if len(approvedPayload) == 0 || len(approvedPayload) > 64<<10 || json.Unmarshal(approvedPayload, &event) != nil ||
+				event.Plan.Validate() != nil || event.Plan.TaskRevision != current.TaskRevision ||
+				event.TaskRevision != event.Plan.TaskRevision || event.PlanRevision != event.Plan.Revision ||
+				event.Detail.AuthorizationVersion != authorizationVersion || event.Plan.RequirementManifest == nil {
+				return nil, domain.NewError(domain.CodeInvalidState, "stored plan for task requirement decision is invalid")
+			}
+			if !samePlanForRequirementDecision(*current, event.Plan) {
+				continue
+			}
+			approvedDigest, approvedRevision = event.Plan.RequirementManifest.Digest, event.Plan.Revision
+		}
 		if !exists || value.TaskID != taskID || value.OwnerID != ownerID || value.TaskRevision != current.TaskRevision ||
-			value.PlanRevision != current.Revision || value.PlanEventSequence != eventSequence ||
+			value.PlanRevision != approvedRevision ||
 			value.PriorTaskRevision != previous.TaskRevision || value.PriorPlanRevision != previous.Revision ||
-			value.PriorManifestDigest != priorDigest || value.CurrentManifestDigest != currentDigest ||
+			value.PriorManifestDigest != priorDigest || value.CurrentManifestDigest != approvedDigest ||
 			value.Action != expected.Action || !sameTaskRequirementRebaseTargetIDs(value.CurrentRequirementIDs, expected.CurrentRequirementIDs) ||
 			value.ConfirmedAt.IsZero() {
 			return nil, domain.NewError(domain.CodeInvalidState, "stored task requirement rebase receipt does not match its plan")
 		}
 		fence := task.PlanRequirementRebaseConfirmationFence{TaskID: taskID, TaskRevision: value.TaskRevision,
-			PlanRevision: value.PlanRevision, PlanEventSequence: eventSequence,
+			PlanRevision: value.PlanRevision, PlanEventSequence: value.PlanEventSequence,
 			PriorTaskRevision: value.PriorTaskRevision, PriorPlanRevision: value.PriorPlanRevision,
-			PriorManifestSHA256: priorDigest, CurrentManifestSHA256: currentDigest,
+			PriorManifestSHA256: priorDigest, CurrentManifestSHA256: approvedDigest,
 			PriorRequirementID: value.PriorRequirementID, Action: value.Action,
 			CurrentRequirementIDs: value.CurrentRequirementIDs,
 			AuthorizationVersion:  value.TaskAuthorizationVersion, ActorUserID: value.ConfirmedByUserID}
@@ -324,6 +344,30 @@ FROM task_requirement_rebase_confirmations WHERE task_id=$1 AND plan_event_seque
 	return confirmed, nil
 }
 
+func samePlanForRequirementDecision(current, approved task.Plan) bool {
+	// Plan counters, step order/status and the test command cannot change the
+	// obligation the user approved. Its source, scope and typed coverage can.
+	decision := func(p task.Plan) task.Plan {
+		p.Revision = 0
+		manifest := *p.RequirementManifest
+		manifest.Digest = ""
+		p.RequirementManifest = &manifest
+		p.Steps = append([]task.PlanStep(nil), p.Steps...)
+		sort.Slice(p.Steps, func(i, j int) bool { return p.Steps[i].ID < p.Steps[j].ID })
+		for index := range p.Steps {
+			step := &p.Steps[index]
+			step.Status = ""
+			if step.VerificationCheck != nil {
+				check := *step.VerificationCheck
+				check.Command = ""
+				step.VerificationCheck = &check
+			}
+		}
+		return p
+	}
+	return reflect.DeepEqual(decision(current), decision(approved))
+}
+
 func requireTaskRequirementRebaseConfirmationsForDispatch(ctx context.Context, tx pgx.Tx, current task.Task) error {
 	if current.CurrentRevision == nil || current.Authorization.Version < 1 {
 		return domain.NewError(domain.CodeConflict, "current Task requirement rebase fence is unavailable")
@@ -343,6 +387,9 @@ func requireTaskRequirementRebaseConfirmationsForDispatch(ctx context.Context, t
 		return domain.NewError(domain.CodeConflict, "current Task requirement plan is unavailable")
 	}
 	if previous.RequirementManifest == nil {
+		if carries, err := taskKeepsLegacyVerification(ctx, tx, current, plan, previous); err != nil || carries {
+			return err
+		}
 		if plan.RequirementManifest == nil {
 			return domain.NewError(domain.CodeConflict, "legacy Task requirements need a confirmed current manifest")
 		}
@@ -356,7 +403,7 @@ func requireTaskRequirementRebaseConfirmationsForDispatch(ctx context.Context, t
 			return err
 		}
 		if !found || !confirmation.RequirementsCompleteAttested || confirmation.AttestedAt == nil {
-			return domain.NewError(domain.CodeConflict, "legacy Task requirements need an explicit completeness confirmation")
+			return domain.NewError(domain.CodeConflict, "legacy Task requirements could not be recovered from known sources")
 		}
 		return nil
 	}

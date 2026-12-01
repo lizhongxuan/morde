@@ -2017,7 +2017,7 @@ func toTaskRequirementRebaseReviewResponse(value app.TaskDetails) (*taskRequirem
 			len(item.CurrentRequirements) != len(disposition.CurrentRequirementIDs) {
 			return nil, domain.NewError(domain.CodeInternal, "internal error")
 		}
-		requiresConfirmation := item.Action == task.PlanRequirementRebaseRedo || item.Action == task.PlanRequirementRebaseRemove
+		requiresConfirmation := disposition.NeedsConfirmation()
 		if item.RequiresConfirmation != requiresConfirmation || item.Confirmed && (!requiresConfirmation || item.ConfirmedAt == nil || item.ConfirmedAt.IsZero()) ||
 			!item.Confirmed && item.ConfirmedAt != nil || requiresConfirmation && !validTaskSHA256Digest(item.DispositionDigest) ||
 			!requiresConfirmation && item.DispositionDigest != "" {

@@ -10406,7 +10406,9 @@ export interface components {
             /** @enum {string} */
             action: "preserve" | "reverify" | "redo" | "remove";
             current_requirements: components["schemas"]["TaskRequirementRebaseTargetReview"][];
+            /** @description True for a material change or withdrawal of an obligation. Running the exact same obligation again does not require confirmation. */
             requires_confirmation: boolean;
+            /** @description True when an authenticated decision covers this obligation change in the current task and authorization revision. A plan-only update that preserves the decision can retain it. */
             confirmed: boolean;
             /** Format: date-time */
             confirmed_at?: string;

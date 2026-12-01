@@ -216,7 +216,8 @@ function taskWithRequirementRebase(dispositions: TaskRequirementRebaseDispositio
     task_revision: 4, revision: 3, goal: '按当前需求更新计划', cost_estimate_state: 'unknown', steps: [],
     requirement_manifest: { version: 1, obligations: [], digest: currentManifestDigest },
   };
-  return { ...task, current_revision: 4, desired_revision: 4, plan_event_sequence: 10, plan,
+  return { ...task, status: 'running', finished_at: null, result: null,
+    current_revision: 4, desired_revision: 4, plan_event_sequence: 10, plan,
     requirement_rebase_review: { version: 1, current_task_revision: 4, current_plan_revision: 3, plan_event_sequence: 10,
       prior_task_revision: 3, prior_plan_revision: 2, prior_manifest_digest: 'a'.repeat(64),
       current_manifest_digest: currentManifestDigest, dispositions } };
@@ -1035,36 +1036,23 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('button', { name: /Workbench/ })).not.toBeInTheDocument();
   });
 
-  it('keeps the requirement confirmation in the original conversation instead of the task sidebar', async () => {
-    const plannedTask = taskWithRequirementRebase([]);
-    mockCommon({ conversations: [conversation], messages: [message] });
+  it('shows the task reply without exposing its internal verification checklist', async () => {
+    const plannedTask: Task = { ...taskWithRequirementRebase([]), status: task.status, result: task.result,
+      finished_at: task.finished_at, requirement_rebase_review: undefined };
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(plannedTask);
-    const confirm = vi.spyOn(portalApi, 'confirmTaskRequirementManifest').mockResolvedValue({
-      task_id: task.id, task_revision: 4, plan_revision: 3, plan_event_sequence: 10,
-      manifest_digest: 'b'.repeat(64), requirements_complete_attested: true, attested_at: timestamp, confirmed_at: timestamp,
-    });
-    const user = userEvent.setup();
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    expect(within(activity).queryByRole('region', { name: '验证要求清单审阅' })).not.toBeInTheDocument();
-    const disclosure = screen.getByText('查看任务验证要求', { selector: 'summary' });
-    expect(disclosure.closest('.message-list')).not.toBeNull();
-    await user.click(disclosure);
-    const review = screen.getByRole('region', { name: '验证要求清单审阅' });
-    const button = within(review).getByRole('button', { name: '确认要求完整且准确' });
-    expect(button).toBeDisabled();
-    await user.click(within(review).getByRole('checkbox', { name: /我已逐条核对/ }));
-    await user.click(button);
-    await waitFor(() => expect(confirm).toHaveBeenCalledWith(task.id, {
-      expected_task_revision: 4, expected_plan_revision: 3, expected_plan_event_sequence: 10, requirements_complete_attested: true,
-    }, 'b'.repeat(64), expect.any(String)));
+    await findTaskActivity(task.id);
+    expect(screen.getByRole('article', { name: 'Morde 的回复' })).toHaveTextContent(reply.content);
+    expect(screen.queryByText('查看任务验证要求')).not.toBeInTheDocument();
+    expect(screen.queryByText('确认要求完整且准确')).not.toBeInTheDocument();
   });
 
-  it('confirms one redo requirement against its exact plan fence and refreshes the Task', async () => {
+  it('confirms one proposed change in the original conversation against its exact plan fence', async () => {
     const redo: TaskRequirementRebaseDisposition = {
-      prior_requirement_id: 'req-old-redo', prior_statement: '旧要求：保留导出文件名。', action: 'redo',
-      current_requirements: [{ id: 'req-current-redo', statement: '当前要求：重新执行并验证导出文件名。' }],
+      prior_requirement_id: 'req-old-redo', prior_statement: '保留导出文件名。', action: 'redo',
+      current_requirements: [{ id: 'req-current-redo', statement: '在导出文件名中加上日期。' }],
       requires_confirmation: true, confirmed: false, disposition_digest: 'c'.repeat(64),
     };
     const unchanged: TaskRequirementRebaseDisposition = {
@@ -1087,17 +1075,17 @@ describe('Assistant durable tasks', () => {
     const user = userEvent.setup();
     renderPage();
 
+    const decision = await screen.findByRole('region', { name: '确认任务变更' });
+    expect(decision.closest('.message-list')).not.toBeNull();
+    expect(decision).toHaveTextContent('保留导出文件名。');
+    expect(decision).toHaveTextContent('在导出文件名中加上日期。');
+    expect(decision).not.toHaveTextContent(/req-old|req-current|计划修订|保留配置入口/);
+    expect(within(decision).queryByRole('checkbox')).not.toBeInTheDocument();
     const activity = await findTaskActivity(task.id);
-    const rebase = within(activity).getByRole('region', { name: '旧要求修订确认' });
-    expect(rebase).toHaveTextContent('旧要求：保留导出文件名。');
-    expect(rebase).toHaveTextContent('当前要求：重新执行并验证导出文件名。');
-    expect(rebase).toHaveTextContent('写操作待确认');
-    expect(within(rebase).getAllByRole('checkbox')).toHaveLength(1);
-    const consent = within(rebase).getByRole('checkbox', { name: /我确认以上旧要求映射准确/ });
-    await user.click(consent);
-    await user.click(within(rebase).getByRole('button', { name: '确认重新执行此要求' }));
+    expect(within(activity).queryByText('保留导出文件名。')).not.toBeInTheDocument();
+    await user.click(within(decision).getByRole('button', { name: '确认按新要求重做' }));
 
-    expect(await within(rebase).findByText(/已确认重新执行此项/)).toBeInTheDocument();
+    await waitFor(() => expect(decision).not.toBeInTheDocument());
     expect(request).toEqual({
       id: task.id,
       idempotencyKey: expect.any(String),
@@ -1123,13 +1111,11 @@ describe('Assistant durable tasks', () => {
     const user = userEvent.setup();
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    const rebase = within(activity).getByRole('region', { name: '旧要求修订确认' });
-    expect(rebase).toHaveTextContent('撤回内容：旧要求：移除临时调试开关。');
-    await user.click(within(rebase).getByRole('checkbox', { name: /我确认撤回以上旧要求/ }));
-    await user.click(within(rebase).getByRole('button', { name: '确认撤回此要求' }));
+    const decision = await screen.findByRole('region', { name: '确认任务变更' });
+    expect(decision).toHaveTextContent('移除临时调试开关。');
+    await user.click(within(decision).getByRole('button', { name: '确认撤回这项要求' }));
 
-    expect(await within(rebase).findByText(/已确认撤回此项/)).toBeInTheDocument();
+    await waitFor(() => expect(decision).not.toBeInTheDocument());
     expect(confirm).toHaveBeenCalledWith(task.id, { expected_task_revision: 4, expected_plan_revision: 3,
       expected_plan_event_sequence: 10, prior_requirement_id: removed.prior_requirement_id }, removed.disposition_digest, expect.any(String));
   });
@@ -1146,9 +1132,28 @@ describe('Assistant durable tasks', () => {
     vi.spyOn(portalApi, 'task').mockResolvedValue(updatedTask);
     renderPage();
 
-    const activity = await findTaskActivity(task.id);
-    expect(within(activity).queryByRole('region', { name: '旧要求修订确认' })).not.toBeInTheDocument();
-    expect(within(activity).queryByText('不能在新计划中确认的旧要求。')).not.toBeInTheDocument();
+    await findTaskActivity(task.id);
+    expect(screen.queryByRole('region', { name: '确认任务变更' })).not.toBeInTheDocument();
+    expect(screen.queryByText('不能在新计划中确认的旧要求。')).not.toBeInTheDocument();
+  });
+
+  it('keeps technical-only and settled task changes out of the conversation and sidebar', async () => {
+    const snapshot = taskWithRequirementRebase([{
+      prior_requirement_id: 'req-old-verify', prior_statement: '已有记录的技术检查。', action: 'reverify',
+      current_requirements: [{ id: 'req-current-verify', statement: '采用新的检查命令。' }],
+      requires_confirmation: false, confirmed: false,
+    }, {
+      prior_requirement_id: 'req-old-confirmed', prior_statement: '已处理的要求。', action: 'remove',
+      current_requirements: [], requires_confirmation: true, confirmed: true,
+      disposition_digest: 'a'.repeat(64), confirmed_at: timestamp,
+    }]);
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(snapshot);
+    renderPage();
+
+    await findTaskActivity(task.id);
+    expect(screen.queryByRole('region', { name: '确认任务变更' })).not.toBeInTheDocument();
+    expect(screen.queryAllByText(/已有记录的技术检查|已处理的要求/)).toHaveLength(0);
   });
 
   it('shows current model and tool activity for agents that have no recorded work items yet', async () => {
@@ -7465,13 +7470,16 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('status', { name: '任务状态：未能确认结果' })).not.toBeInTheDocument();
   });
 
-  it('refreshes the open conversation when terminal delivery publishes after the Task event stream ends', async () => {
+  it.each([
+    { status: 'failed', reason: 'model_call_failed', text: '任务失败原因已整理并送达。' },
+    { status: 'waiting_user', reason: 'legacy_requirements_unresolved', text: '现有记录不足以核对哪些旧要求仍适用，范围不明确的工作已暂停。' },
+  ] as const)('refreshes the open conversation after terminal delivery for $reason', async ({ status, reason, text }) => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
-    const terminalTask = { ...task, status: 'failed' as const, result: null, waiting_reason: 'model_call_failed',
+    const terminalTask = { ...task, status, result: null, waiting_reason: reason,
       finished_at: timestamp, event_sequence: 9, assistant_message: null,
       result_message_pending: false, result_message_published: false } as unknown as Task;
     const terminalReply: ConversationMessage = { ...reply, id: 'm7654335', sequence: 3,
-      content: '任务失败原因已整理并送达。', task_id: task.id, delivery_status: 'applied' };
+      content: text, task_id: task.id, delivery_status: 'applied' };
     mockCommon({ conversations: [conversation], messages: [source] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(terminalTask);
     let messageFetches = 0;
@@ -7484,7 +7492,7 @@ describe('Assistant durable tasks', () => {
     renderPage();
 
     expect(await screen.findByRole('article', { name: '你的消息' })).toBeInTheDocument();
-    expect(await screen.findByText('任务失败原因已整理并送达。', {}, { timeout: 5_000 })).toBeInTheDocument();
+    expect(await screen.findByText(text, {}, { timeout: 5_000 })).toBeInTheDocument();
     expect(messageFetches).toBe(3);
   });
 

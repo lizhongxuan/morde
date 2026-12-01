@@ -17,40 +17,66 @@ type taskExternalWaitFixture struct {
 	store       *Store
 	ctx         context.Context
 	fence       app.AgentInstanceFence
+	modelFence  app.ModelTaskFence
 	taskValue   task.Task
 	checkpoint  []byte
 	checkpointN int64
+	requirement string
 }
 
 func newTaskExternalWaitFixture(t *testing.T) taskExternalWaitFixture {
 	t.Helper()
-	f := newAgentLifecycleFixture(t)
+	f := createS03RunningAgentTaskForRequest(t, newRouteActionsTestFixture(t), "task-wait-request", false,
+		"Run the full test suite when the Workspace is available.", "")
 	ctx := context.Background()
-	lease, replayed, err := f.service.Start(ctx, f.request)
-	if err != nil || replayed {
-		t.Fatalf("start Agent for external wait: replayed=%t err=%v", replayed, err)
-	}
-	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
-	if err != nil || details.Task.CurrentRevision == nil {
-		t.Fatalf("load Task for external wait: current revision=%v err=%v", details.Task.CurrentRevision, err)
-	}
+	current, _, _ := commitRequirementManifestPlan(t, f, 1, "wait-initial-plan")
+	store := f.route.store
 	checkpoint := sha256.Sum256([]byte("persisted checkpoint before external wait"))
 	const through = int64(11)
-	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3 WHERE id=$1`,
-		lease.Fence.TaskID, through, checkpoint[:]); err != nil {
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3 WHERE id=$1`,
+		current.ID, through, checkpoint[:]); err != nil {
 		t.Fatalf("set Task checkpoint fixture: %v", err)
 	}
-	if _, err := f.store.pool.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$3,checkpoint_digest=$4,
+	if _, err := store.pool.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$3,checkpoint_digest=$4,
 root_checkpoint_through_seq=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$5 AND parent_session_id IS NULL`,
-		lease.Fence.TaskID, lease.Fence.OwnerID, through, checkpoint[:], lease.Fence.AgentSessionID); err != nil {
+		current.ID, current.OwnerID, through, checkpoint[:], f.fence.AgentSessionID); err != nil {
 		t.Fatalf("set root Agent checkpoint fixture: %v", err)
 	}
-	details, err = f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
-	if err != nil {
-		t.Fatalf("reload Task checkpoint fixture: %v", err)
-	}
-	return taskExternalWaitFixture{store: f.store, ctx: ctx, fence: lease.Fence, taskValue: details.Task,
+	modelFence := f.modelFence
+	modelFence.ThroughSequence = through
+	fixture := taskExternalWaitFixture{store: store, ctx: ctx, fence: f.fence, modelFence: modelFence, taskValue: current,
 		checkpoint: checkpoint[:], checkpointN: through}
+	details := fixture.setPlanStepStatus(t, task.PlanStepBlocked)
+	fixture.taskValue = details.Task
+	fixture.requirement = string(details.Plan.RequirementManifest.Obligations[0].ID)
+	return fixture
+}
+
+func (fixture taskExternalWaitFixture) setPlanStepStatus(t *testing.T, status task.PlanStepStatus) app.TaskDetails {
+	t.Helper()
+	details, err := fixture.store.GetTask(fixture.ctx, fixture.taskValue.ID, fixture.taskValue.OwnerID)
+	if err != nil || details.Plan == nil || len(details.Steps) < 1 {
+		t.Fatalf("load Task plan: %+v err=%v", details.Plan, err)
+	}
+	plan := *details.Plan
+	plan.Revision++
+	plan.Steps[0].Status = status
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.RequirementManifest.Digest = digest
+	stepID := mustID(t, domain.NewStepID)
+	progress := postgresCloudDSHTaskPlanProgress(t, details.Task, fixture.fence, plan, "wait_plan_"+stepID,
+		stepID, details.Steps[len(details.Steps)-1].Sequence+1)
+	if _, err := fixture.store.CommitTaskProgress(fixture.ctx, progress); err != nil {
+		t.Fatalf("set wait plan step status: %v", err)
+	}
+	details, err = fixture.store.GetTask(fixture.ctx, fixture.taskValue.ID, fixture.taskValue.OwnerID)
+	if err != nil {
+		t.Fatalf("reload wait plan: %v", err)
+	}
+	return details
 }
 
 func (fixture taskExternalWaitFixture) registration(t *testing.T, operationKey string, expiresAt time.Time) task.TaskWaitRegistration {
@@ -65,12 +91,32 @@ func (fixture taskExternalWaitFixture) registration(t *testing.T, operationKey s
 		AuthorizationVersion: fixture.fence.AuthorizationVersion, AgentInstanceID: fixture.fence.AgentInstanceID,
 		AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
 		CheckpointThroughSequence: fixture.checkpointN, CheckpointDigest: append([]byte(nil), fixture.checkpoint...),
-		BlockedRequirementIDs: []string{"req_validation"}, ResourceIDs: []string{"workspace/project"},
-		WakeEventTypes: []string{"source_ready"}, ExpiresAt: expiresAt.UTC(), ExpiryAction: task.WaitExpiryPause,
+		BlockedRequirementIDs: []string{fixture.requirement}, ResourceIDs: []string{"workspace/project"},
+		WakeEventTypes: []string{"workspace_changed"}, ExpiresAt: expiresAt.UTC(), ExpiryAction: task.WaitExpiryPause,
 	}
 }
 
+func (fixture taskExternalWaitFixture) call(t *testing.T, callID string) app.ModelToolCall {
+	t.Helper()
+	arguments, err := json.Marshal(map[string]any{"blocked_requirement_ids": []string{fixture.requirement},
+		"resource_ids": []string{"workspace/project"}, "wake_event_types": []string{"workspace_changed"},
+		"recheck_after_seconds": 1800, "expires_after_seconds": 3600, "expiry_action": "resume"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app.ModelToolCall{CallID: callID, Name: app.CloudDSHTaskWaitToolName, Arguments: string(arguments), TaskFence: &fixture.modelFence}
+}
+
 func commitTaskExternalWait(t *testing.T, fixture taskExternalWaitFixture, wait task.TaskWait) task.Event {
+	t.Helper()
+	event, err := fixture.store.CommitTaskProgress(fixture.ctx, externalWaitProgress(t, fixture, wait))
+	if err != nil {
+		t.Fatalf("commit external wait: %v", err)
+	}
+	return event
+}
+
+func externalWaitProgress(t *testing.T, fixture taskExternalWaitFixture, wait task.TaskWait) app.TaskProgress {
 	t.Helper()
 	payload, err := json.Marshal(map[string]any{
 		"status": string(task.StatusQueued), "reason": task.WaitingReasonExternalConditions,
@@ -79,15 +125,12 @@ func commitTaskExternalWait(t *testing.T, fixture taskExternalWaitFixture, wait 
 	if err != nil {
 		t.Fatal(err)
 	}
-	event, err := fixture.store.CommitTaskProgress(fixture.ctx, app.TaskProgress{
+	return app.TaskProgress{
 		TaskID: fixture.taskValue.ID, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
 		Status: task.StatusQueued, WaitingReason: task.WaitingReasonExternalConditions,
+		CurrentStep: fixture.taskValue.CurrentStep, Result: fixture.taskValue.Result, Usage: fixture.taskValue.Usage,
 		Event: task.Event{Type: "task.status", Payload: payload},
-	})
-	if err != nil {
-		t.Fatalf("commit external wait: %v", err)
 	}
-	return event
 }
 
 func TestPostgresTaskWaitRegistrationIsIdempotentAndCheckpointBound(t *testing.T) {
@@ -170,6 +213,51 @@ WHERE id=$1`, registration.TaskID, newAgentID, newGeneration, newLeaseOwner, new
 	}
 }
 
+func TestPostgresTaskWaitRevalidatesBlockedPlanBeforeReleasingLease(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	registration := f.registration(t, mustID(t, domain.NewOperationID), time.Now().Add(time.Hour))
+	unknown := registration
+	unknown.BlockedRequirementIDs = []string{"unknown_requirement"}
+	if _, err := f.store.RegisterTaskWait(f.ctx, unknown); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("unknown plan requirement was eligible for waiting: %v", err)
+	}
+	wait, err := f.store.RegisterTaskWait(f.ctx, registration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setPlanStepStatus(t, task.PlanStepPending)
+	if _, err := f.store.CommitTaskProgress(f.ctx, externalWaitProgress(t, f, wait)); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("obsolete blocked plan could release the running lease: %v", err)
+	}
+	details, err := f.store.GetTask(f.ctx, wait.TaskID, wait.OwnerID)
+	if err != nil || details.Task.Status != task.StatusRunning || details.Task.Lease.Version != f.fence.LeaseVersion {
+		t.Fatalf("rejected wait changed the active Task lease: status=%s lease=%+v err=%v", details.Task.Status, details.Task.Lease, err)
+	}
+}
+
+func TestPostgresTaskWaitEarlyCallCanContinueAndReplayWithoutParking(t *testing.T) {
+	f := newTaskExternalWaitFixture(t)
+	broker, err := app.NewCloudDSHToolBroker(f.store, &app.RuntimeToolExecutor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := f.setPlanStepStatus(t, task.PlanStepPending).Task
+	call := f.call(t, "too_early_wait")
+	rejected, err := broker.Execute(f.ctx, current, call)
+	if err != nil || rejected.Status != app.AgentToolFailed || rejected.Output == "" {
+		t.Fatalf("early wait was not a recoverable tool rejection: result=%+v err=%v", rejected, err)
+	}
+	current = f.setPlanStepStatus(t, task.PlanStepBlocked).Task
+	checkpointOutput := "Tool failed: " + rejected.Output
+	replayed, err := broker.Reconcile(f.ctx, current, call, &checkpointOutput)
+	if err != nil || replayed.Status != rejected.Status || replayed.Output != rejected.Output {
+		t.Fatalf("retrying an early wait changed its checkpointed rejection: result=%+v err=%v", replayed, err)
+	}
+	if _, _, found, err := f.store.GetTaskWaitByCall(f.ctx, current.ID, current.OwnerID, *current.CurrentRevision, call.CallID); err != nil || found {
+		t.Fatalf("replayed rejection registered a wait: found=%t err=%v", found, err)
+	}
+}
+
 func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	f := newTaskExternalWaitFixture(t)
 	op, err := domain.NewOperationID()
@@ -194,7 +282,7 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
-		EventID: eventID, EventType: "source_ready"}
+		EventID: eventID, EventType: "workspace_changed"}
 	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, event); err != nil || !accepted {
 		t.Fatalf("record wake event: accepted=%t err=%v", accepted, err)
 	}
@@ -246,7 +334,7 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRe
 		t.Fatalf("wait state after claim = %q err=%v", state, err)
 	}
 	loaded, eventTypes, found, err := f.store.GetTaskWaitByCall(f.ctx, wait.TaskID, wait.OwnerID, wait.TaskRevision, wait.CallID)
-	if err != nil || !found || len(eventTypes) != 1 || eventTypes[0] != "source_ready" || loaded.State != task.WaitStateConsumed {
+	if err != nil || !found || len(eventTypes) != 1 || eventTypes[0] != "workspace_changed" || loaded.State != task.WaitStateConsumed {
 		t.Fatalf("load consumed wait and persisted event types: wait=%+v eventTypes=%v found=%t err=%v", loaded, eventTypes, found, err)
 	}
 	// Exercise ready→consumed at the API boundary as well. Production claims
@@ -263,7 +351,7 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='consumed'`, wai
 	}
 	consumed, observed, err := f.store.ConsumeTaskWait(f.ctx, consumption)
 	if err != nil || consumed.State != task.WaitStateConsumed || consumed.CallID != wait.CallID ||
-		len(observed) != 1 || observed[0] != "source_ready" || consumed.ReadyAt == nil || loaded.ReadyAt == nil ||
+		len(observed) != 1 || observed[0] != "workspace_changed" || consumed.ReadyAt == nil || loaded.ReadyAt == nil ||
 		!consumed.ReadyAt.Equal(*loaded.ReadyAt) || !consumed.ExpiresAt.Equal(loaded.ExpiresAt) ||
 		consumed.ExpiryAction != loaded.ExpiryAction || consumed.OperationKey != loaded.OperationKey {
 		t.Fatalf("consume ready wait snapshot: wait=%+v eventTypes=%v err=%v", consumed, observed, err)
@@ -331,7 +419,7 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRe
 		}
 		details, err := f.store.GetTask(f.ctx, wait.TaskID, wait.OwnerID)
 		if err != nil || details.Task.Status != task.StatusPaused || details.Task.WaitingReason != task.WaitingReasonExternalConditionsExpired ||
-			details.ExternalWait != nil {
+			details.ExternalWait == nil || details.ExternalWait.State != task.WaitStateExpired {
 			t.Fatalf("expired wait Task status=%s reason=%s err=%v", details.Task.Status, details.Task.WaitingReason, err)
 		}
 		if _, found, err := f.store.ClaimNextTask(f.ctx, "expired-wait-worker", 25*time.Second); err != nil || found {
@@ -340,85 +428,30 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRe
 	})
 }
 
-func TestPostgresTaskWaitOutcomeResolvesCurrentPlanAndOmitsInternalIDs(t *testing.T) {
-	ctx := context.Background()
-	fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "task-wait-outcome-read", false)
-	current, planEventSequence, manifestDigest := commitRequirementManifestPlan(t, fixture, 1, "wait-outcome-plan-call")
-	if current.CurrentRevision == nil {
-		t.Fatal("Task fixture has no current revision")
-	}
-	if _, err := fixture.route.store.ConfirmTaskRequirementManifest(ctx, taskRequirementConfirmationCommand(
-		current.ID, current.OwnerID, *current.CurrentRevision, 1, planEventSequence, manifestDigest, "confirm-wait-outcome-plan")); err != nil {
-		t.Fatalf("confirm wait outcome requirement plan: %v", err)
-	}
-	details, err := fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
-	if err != nil || details.Plan == nil || details.Plan.RequirementManifest == nil || len(details.Plan.RequirementManifest.Obligations) != 1 {
-		t.Fatalf("load confirmed wait plan: plan=%+v err=%v", details.Plan, err)
-	}
-
-	checkpoint := sha256.Sum256([]byte("checkpoint before waiting outcome"))
-	const checkpointThrough = int64(11)
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=$2,checkpoint_digest=$3 WHERE id=$1`,
-		current.ID, checkpointThrough, checkpoint[:]); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_agent_sessions SET checkpoint_through_seq=$3,checkpoint_digest=$4,
-root_checkpoint_through_seq=$3 WHERE task_id=$1 AND owner_id=$2 AND session_id=$5 AND parent_session_id IS NULL`,
-		current.ID, current.OwnerID, checkpointThrough, checkpoint[:], fixture.fence.AgentSessionID); err != nil {
-		t.Fatal(err)
-	}
-	details, err = fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
-	if err != nil {
-		t.Fatalf("reload Task checkpoint: %v", err)
-	}
-	op, err := domain.NewOperationID()
+func TestPostgresTaskWaitWithoutUserConfirmationProjectsCurrentOutcome(t *testing.T) {
+	fixture := newTaskExternalWaitFixture(t)
+	ctx, current := fixture.ctx, fixture.taskValue
+	broker, err := app.NewCloudDSHToolBroker(fixture.store, &app.RuntimeToolExecutor{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	planRequirementID := string(details.Plan.RequirementManifest.Obligations[0].ID)
-	expiresAt := time.Now().UTC().Add(time.Hour)
-	recheckAt := time.Now().UTC().Add(30 * time.Minute)
-	wait, err := fixture.route.store.RegisterTaskWait(ctx, task.TaskWaitRegistration{
-		TaskID: current.ID, OwnerID: current.OwnerID, TaskRevision: *current.CurrentRevision, CallID: "wait_outcome_call_01",
-		OperationKey: op, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
-		AuthorizationVersion: fixture.fence.AuthorizationVersion, AgentInstanceID: fixture.fence.AgentInstanceID,
-		AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
-		CheckpointThroughSequence: checkpointThrough, CheckpointDigest: checkpoint[:],
-		BlockedRequirementIDs: []string{planRequirementID}, ResourceIDs: []string{"workspace/project"},
-		WakeEventTypes: []string{"workspace_changed"}, RecheckAt: &recheckAt, ExpiresAt: expiresAt,
-		ExpiryAction: task.WaitExpiryResume,
-	})
-	if err != nil || wait.State != task.WaitStatePrepared {
-		t.Fatalf("prepare wait outcome: wait=%+v err=%v", wait, err)
+	call := fixture.call(t, "wait_outcome_call_01")
+	result, err := broker.Execute(ctx, current, call)
+	if err != nil || result.Status != app.AgentToolNeedsUser || result.WaitingReason != task.WaitingReasonExternalConditions {
+		t.Fatalf("wait without confirmation was not registered: result=%+v err=%v", result, err)
 	}
-	payload, err := json.Marshal(map[string]any{
-		"status": string(task.StatusQueued), "reason": task.WaitingReasonExternalConditions,
-		"task_revision": wait.TaskRevision, "wait_seq": wait.WaitSequence, "operation_key": wait.OperationKey,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.route.store.CommitTaskProgress(ctx, app.TaskProgress{
-		TaskID: current.ID, LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
-		Status: task.StatusQueued, WaitingReason: task.WaitingReasonExternalConditions, CurrentStep: details.Task.CurrentStep,
-		Result: details.Task.Result, Usage: details.Task.Usage,
-		Event: task.Event{TaskID: current.ID, Type: "task.status", Payload: payload},
-	}); err != nil {
-		t.Fatalf("commit wait outcome status: %v", err)
-	}
-	projected, err := fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
-	if err != nil || projected.ExternalWait == nil || projected.ExternalWait.TaskRevision != *current.CurrentRevision ||
-		projected.ExternalWait.State != task.WaitStateActive || len(projected.ExternalWait.Requirements) != 1 ||
-		projected.ExternalWait.Requirements[0] != details.Plan.RequirementManifest.Obligations[0].Statement ||
-		projected.ExternalWait.WakeEventTypes[0] != "workspace_changed" || projected.ExternalWait.RecheckAt == nil ||
-		projected.ExternalWait.WaitSequence != wait.WaitSequence {
+	projected, err := fixture.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil || projected.RequirementManifestConfirmation != nil || projected.ExternalWait == nil ||
+		projected.ExternalWait.TaskRevision != *current.CurrentRevision || projected.ExternalWait.State != task.WaitStateActive ||
+		len(projected.ExternalWait.Requirements) != 1 || projected.ExternalWait.Requirements[0] != "Run the full test suite" ||
+		projected.ExternalWait.WakeEventTypes[0] != "workspace_changed" || projected.ExternalWait.RecheckAt == nil {
 		t.Fatalf("Task external wait outcome = %+v err=%v", projected.ExternalWait, err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_external_waits SET authorization_version=authorization_version+1
-WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, wait.TaskID, wait.TaskRevision, wait.WaitSequence); err != nil {
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE task_external_waits SET authorization_version=authorization_version+1
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, current.ID, *current.CurrentRevision, projected.ExternalWait.WaitSequence); err != nil {
 		t.Fatalf("set a nonmatching wait authorization version: %v", err)
 	}
-	projected, err = fixture.route.store.GetTask(ctx, current.ID, current.OwnerID)
+	projected, err = fixture.store.GetTask(ctx, current.ID, current.OwnerID)
 	if err != nil || projected.Task.Status != task.StatusQueued || projected.ExternalWait != nil {
 		t.Fatalf("a mismatched wait authorization version must not expose details or hide Task status: status=%s wait=%+v err=%v",
 			projected.Task.Status, projected.ExternalWait, err)

@@ -13,6 +13,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 type TaskTerminalDeliveryModelGateway interface {
@@ -142,6 +143,11 @@ func (w *TaskTerminalDeliveryWorker) deliverClaim(ctx context.Context, claim app
 		// The stopped-Agent receipt authorizes this conservative explanation;
 		// the previous operation's outcome remains unknown and is not retried.
 		stage = "persist_stopped_recovery_mismatch"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
+	if facts.Identity.SourceKind == app.TaskTerminalDeliverySourceWaiting &&
+		facts.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+		stage = "persist_legacy_requirements_notice"
 		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
 	}
 	if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
@@ -404,6 +410,9 @@ func terminalDeliverySystemStateReply(facts app.TaskTerminalDeliverySourceFacts)
 	case app.TaskTerminalDeliverySourceCancellation:
 		return "任务已停止；未完成的部分没有交付。可以查看任务详情。"
 	case app.TaskTerminalDeliverySourceWaiting:
+		if facts.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+			return app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason) + "已有工作记录仍可在任务详情查看。"
+		}
 		diagnosis := facts.RecoveryDiagnosis
 		if diagnosis == "" {
 			diagnosis = app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason)

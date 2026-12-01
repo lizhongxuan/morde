@@ -18,6 +18,8 @@ import (
 
 const CloudDSHTaskWaitToolName = "morde_task_wait"
 
+const cloudDSHTaskWaitPlanRejection = "The current plan is not ready to wait for external conditions."
+
 var cloudDSHTaskWaitEventTypes = map[string]struct{}{
 	"connector_state_changed": {},
 	"device_online":           {},
@@ -43,13 +45,20 @@ type cloudDSHTaskWaitArguments struct {
 	ExpiryAction          string   `json:"expiry_action"`
 }
 
-func cloudDSHTaskWaitDefinition() AgentToolDefinition {
+func CloudDSHTaskWaitDefinition() AgentToolDefinition {
 	parameters := json.RawMessage(`{"type":"object","properties":{"blocked_requirement_ids":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128},"uniqueItems":true},"resource_ids":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":128},"uniqueItems":true},"wake_event_types":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","enum":["connector_state_changed","device_online","external_confirmation","resource_changed","workspace_changed"]},"uniqueItems":true},"recheck_after_seconds":{"type":"integer","minimum":0,"maximum":604800},"expires_after_seconds":{"type":"integer","minimum":60,"maximum":604800},"expiry_action":{"type":"string","enum":["resume","pause"]}},"required":["blocked_requirement_ids","wake_event_types","expires_after_seconds","expiry_action"],"additionalProperties":false}`)
 	return AgentToolDefinition{ModelTool: ModelTool{
 		Name:        CloudDSHTaskWaitToolName,
-		Description: "Wait only when every remaining requirement is blocked by an external condition and no independent work can continue. Bind the wait to the exact blocked requirement IDs and relevant resources. The task resumes on a matching event or scheduled recheck; it never runs while the user is offline.",
+		Description: "Wait only when every remaining requirement is blocked by an external condition and no independent work can continue. Bind the wait to the exact blocked requirement IDs and relevant resources. The task can resume on a matching event or scheduled recheck while the user is offline.",
 		Parameters:  parameters,
 	}, WaitCapable: true}
+}
+
+// CloudDSHLegacyTaskWaitToolDefinition reproduces the catalog pinned by older checkpoints.
+func CloudDSHLegacyTaskWaitToolDefinition() AgentToolDefinition {
+	definition := CloudDSHTaskWaitDefinition()
+	definition.Description = "Wait only when every remaining requirement is blocked by an external condition and no independent work can continue. Bind the wait to the exact blocked requirement IDs and relevant resources. The task resumes on a matching event or scheduled recheck; it never runs while the user is offline."
+	return definition
 }
 
 func parseCloudDSHTaskWaitArguments(raw string) (cloudDSHTaskWaitArguments, error) {
@@ -89,45 +98,33 @@ func parseCloudDSHTaskWaitArguments(raw string) (cloudDSHTaskWaitArguments, erro
 	return result, nil
 }
 
-func cloudDSHTaskWaitRequirementsExist(plan *task.Plan, requirementIDs []string) bool {
-	if plan == nil || plan.RequirementManifest == nil || len(plan.RequirementManifest.Obligations) == 0 {
+// CloudDSHTaskWaitPlanBlocksRequirements checks the plan criteria for releasing
+// the Task lease. The Store repeats this against the latest plan under lock.
+func CloudDSHTaskWaitPlanBlocksRequirements(plan *task.Plan, requirementIDs []string) bool {
+	if plan == nil || plan.RequirementManifest == nil || len(requirementIDs) == 0 || plan.Validate() != nil {
 		return false
 	}
-	known := make(map[string]struct{}, len(plan.RequirementManifest.Obligations))
-	for _, obligation := range plan.RequirementManifest.Obligations {
-		known[string(obligation.ID)] = struct{}{}
+	blocked := make(map[string]struct{}, len(plan.RequirementManifest.Obligations))
+	for _, step := range plan.Steps {
+		if step.Status != task.PlanStepCompleted && step.Status != task.PlanStepBlocked {
+			return false
+		}
+		if step.Status == task.PlanStepBlocked && step.VerificationCheck != nil {
+			for _, id := range step.VerificationCheck.RequirementIDs {
+				blocked[string(id)] = struct{}{}
+			}
+		}
 	}
 	for _, requirementID := range requirementIDs {
-		if _, ok := known[requirementID]; !ok {
+		if _, ok := blocked[requirementID]; !ok {
 			return false
 		}
 	}
 	return true
 }
 
-func cloudDSHTaskWaitPlanConfirmed(details TaskDetails) bool {
-	plan, confirmation := details.Plan, details.RequirementManifestConfirmation
-	if plan == nil || plan.RequirementManifest == nil || confirmation == nil || details.Task.CurrentRevision == nil ||
-		details.Task.DesiredRevision == nil || *details.Task.CurrentRevision != *details.Task.DesiredRevision ||
-		confirmation.TaskID != details.Task.ID || confirmation.TaskRevision != *details.Task.CurrentRevision ||
-		confirmation.PlanRevision != plan.Revision || confirmation.TaskAuthorizationVersion != details.Task.Authorization.Version ||
-		!confirmation.RequirementsCompleteAttested || confirmation.ConfirmedByUserID == "" ||
-		details.PlanEventSequence == nil || confirmation.PlanEventSequence != *details.PlanEventSequence {
-		return false
-	}
-	digest, err := plan.RequirementManifestDigest()
-	return err == nil && confirmation.ManifestDigest == digest
-}
-
-func cloudDSHTaskWaitHasIndependentWork(details TaskDetails) bool {
-	if details.Plan != nil {
-		for _, step := range details.Plan.Steps {
-			if step.Status != task.PlanStepCompleted && step.Status != task.PlanStepBlocked {
-				return true
-			}
-		}
-	}
-	for _, child := range details.ChildJobs {
+func cloudDSHTaskWaitHasIndependentChildWork(children []ChildJob) bool {
+	for _, child := range children {
 		if child.Status != task.StepSucceeded {
 			return true
 		}
@@ -176,7 +173,8 @@ func validCloudDSHTaskWaitReceipt(wait task.TaskWait, eventTypes []string, callI
 	return nil
 }
 
-func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.Task, call ModelToolCall) (AgentToolResult, error) {
+func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.Task, call ModelToolCall,
+	recovering bool, checkpointOutput *string) (AgentToolResult, error) {
 	args, err := parseCloudDSHTaskWaitArguments(call.Arguments)
 	if err != nil {
 		return AgentToolResult{}, err
@@ -194,9 +192,11 @@ func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.T
 	}
 	current := details.Task
 	if !cloudDSHTaskWaitCheckpointMatches(current, call.TaskFence) || current.Status != task.StatusRunning ||
-		current.Lease.Owner == "" || current.Lease.Version < 1 || !cloudDSHTaskWaitPlanConfirmed(details) ||
-		!cloudDSHTaskWaitRequirementsExist(details.Plan, args.BlockedRequirementIDs) || cloudDSHTaskWaitHasIndependentWork(details) {
-		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "Task wait does not match the current revision, plan, Agent, or checkpoint")
+		current.Lease.Owner == "" || current.Lease.Version < 1 {
+		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "Task wait does not match the current revision, Agent, or checkpoint")
+	}
+	if result, handled, err := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput, ""); handled {
+		return result, err
 	}
 	wait, eventTypes, found, err := store.GetTaskWaitByCall(ctx, current.ID, current.OwnerID, call.TaskFence.TaskRevision, call.CallID)
 	if err != nil {
@@ -230,6 +230,17 @@ func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.T
 		if wait.State != task.WaitStatePrepared {
 			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "Task wait is not eligible for this call")
 		}
+	}
+	if details.Plan == nil || details.Plan.TaskRevision != call.TaskFence.TaskRevision ||
+		details.PlanEventSequence == nil || *details.PlanEventSequence < 1 ||
+		!CloudDSHTaskWaitPlanBlocksRequirements(details.Plan, args.BlockedRequirementIDs) ||
+		cloudDSHTaskWaitHasIndependentChildWork(details.ChildJobs) {
+		if result, handled, err := b.advisoryGateResult(ctx, current, details, call, recovering, checkpointOutput, cloudDSHTaskWaitPlanRejection); handled {
+			return result, err
+		}
+		return AgentToolResult{}, domain.NewError(domain.CodeConflict, "Task wait does not match the blocked requirements in the current plan")
+	}
+	if found {
 		registration := wait.TaskWaitRegistration
 		registration.LeaseOwner, registration.LeaseVersion = current.Lease.Owner, current.Lease.Version
 		registration.AuthorizationVersion = current.Authorization.Version
@@ -246,7 +257,7 @@ func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.T
 		if err != nil {
 			return AgentToolResult{}, err
 		}
-		now := time.Now().UTC()
+		now := time.Now().UTC().Truncate(time.Microsecond)
 		recheckAt, expiresAt := cloudDSHTaskWaitExpiry(now, args)
 		wait, err = store.RegisterTaskWait(ctx, task.TaskWaitRegistration{
 			TaskID: current.ID, OwnerID: current.OwnerID, TaskRevision: call.TaskFence.TaskRevision,
@@ -309,7 +320,7 @@ func cloudDSHTaskWaitOutput(wait task.TaskWait, eventTypes []string) string {
 		eventTypes = append([]string(nil), eventTypes...)
 		sort.Strings(eventTypes)
 		message = "External condition event(s) arrived: " + strings.Join(eventTypes, ", ") + ". Re-check the listed requirements before reporting; the event itself is not evidence."
-	} else if !wait.ExpiresAt.After(time.Now()) {
+	} else if wait.ReadyAt != nil && !wait.ExpiresAt.After(*wait.ReadyAt) {
 		message = "The external wait expired. Re-check the listed requirements and report any condition that remains blocked; expiry is not evidence."
 	}
 	return message + " Blocked requirement IDs: " + strings.Join(wait.BlockedRequirementIDs, ", ") + "."

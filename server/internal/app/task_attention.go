@@ -100,6 +100,10 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 		attention.Kind, attention.Reason = TaskAttentionRecovering, TaskModelBudgetCapacityWaitReason
 		return attention
 	}
+	if value.Status == task.StatusWaitingUser && value.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+		attention.Kind, attention.Reason = TaskAttentionInterrupted, "unknown"
+		return attention
+	}
 	if budgetPaused {
 		attention.Kind, attention.Reason = TaskAttentionInterrupted, value.WaitingReason
 		return attention

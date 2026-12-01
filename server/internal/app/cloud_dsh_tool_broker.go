@@ -414,6 +414,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	}
 	var selectedMCP []AgentToolDefinition
 	var optionalRange *AgentToolDefinition
+	var addWaitWhenAvailable bool
 	if !goalFollowupReadOnly {
 		selectedMCP = b.selectedMCPDefinitions(claimed)
 	}
@@ -432,13 +433,17 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly {
 			definitions = append(definitions, cloudDSHTaskPlanDefinition())
-		}
-		if details.Plan != nil {
-			if !goalFollowupReadOnly && cloudDSHTaskWaitPlanConfirmed(details) && len(details.Plan.RequirementManifest.Obligations) > 0 {
-				if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
-					definitions = append(definitions, cloudDSHTaskWaitDefinition())
+			if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
+				// Preserve the old catalog layout when wait was already present in a pinned session.
+				if details.RequirementManifestConfirmation != nil && details.Plan != nil &&
+					details.Plan.RequirementManifest != nil && len(details.Plan.RequirementManifest.Obligations) > 0 {
+					definitions = append(definitions, CloudDSHTaskWaitDefinition())
+				} else {
+					addWaitWhenAvailable = true
 				}
 			}
+		}
+		if details.Plan != nil {
 			definitions, err = addPlanStepArgumentToHostTools(definitions, details.Plan.Revision)
 			if err != nil {
 				return nil, err
@@ -548,6 +553,9 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
 		len(definitions)+2 < maxCloudDSHToolDefinitions && b.authorizeSkillTask(ctx, claimed) == nil {
 		definitions = append(definitions, cloudDSHPlanVerificationToolDefinition())
+	}
+	if addWaitWhenAvailable && len(definitions)+2 < maxCloudDSHToolDefinitions {
+		definitions = append(definitions, CloudDSHTaskWaitDefinition())
 	}
 	if !goalFollowupReadOnly && len(definitions)+1 > maxCloudDSHToolDefinitions {
 		return nil, domain.NewError(domain.CodeResultTooLarge, "the task has more tools than the model can accept")
@@ -1082,8 +1090,17 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		}
 	}
 	if cloudDSHTaskPlanRequirementRebasePending(details) {
-		// Keep this session resumable so it can persist the missing rebase or
-		// consume the user's explicit completeness attestation before retrying.
+		if previous := details.PreviousRevisionPlan; previous != nil && previous.RequirementManifest == nil &&
+			current.CheckpointThroughSequence == completion.CheckpointThroughSequence && bytes.Equal(current.CheckpointDigest, completion.CheckpointDigest) {
+			reason := task.WaitingReasonLegacyRequirementsUnresolved
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+				"核对原有要求", TaskTerminalDeliveryWaitingExplanation(reason))
+			if err != nil {
+				return err
+			}
+			return b.pauseCompletion(ctx, current, step, reason, step.Summary)
+		}
+		// A current requirement change can still have a real user decision pending.
 		return ErrTaskCompletionPending
 	}
 	// The persisted intent comes from the task's routing or submission
@@ -1751,7 +1768,7 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
 			return AgentToolResult{}, err
 		}
-		return b.executeTaskWait(ctx, claimed, call)
+		return b.executeTaskWait(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	originalCall := call
 	var planStepMetadata cloudDSHPlanStepArguments
@@ -1807,12 +1824,15 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, planStepMetadata); err != nil {
 		return AgentToolResult{}, err
 	}
-	if !cloudDSHRequirementRebaseReadOnlyTool(call.Name) {
+	if call.Name != agentAskUserToolName && !cloudDSHRequirementRebaseReadOnlyTool(call.Name) {
 		details, err := b.currentTaskDetails(ctx, claimed)
 		if err != nil {
 			return AgentToolResult{}, err
 		}
 		if cloudDSHTaskPlanRequirementRebasePending(details) {
+			if previous := details.PreviousRevisionPlan; previous != nil && previous.RequirementManifest == nil {
+				return AgentToolResult{Status: AgentToolFailed, Output: legacyVerificationRecoveryInstructions(previous)}, nil
+			}
 			return AgentToolResult{Status: AgentToolFailed,
 				Output: "Reconcile every prior verification requirement in requirement_rebase before executing this operation."}, nil
 		}
@@ -3921,7 +3941,7 @@ func (b *CloudDSHToolBroker) commitProgressWithPersonalHistoryReadFence(ctx cont
 	if err != nil {
 		return err
 	}
-	if eventType == "task.waiting_user" && waitingReason == "dsh_recovery_unresolved" {
+	if eventType == "task.waiting_user" && (waitingReason == "dsh_recovery_unresolved" || waitingReason == task.WaitingReasonLegacyRequirementsUnresolved) {
 		var event map[string]any
 		if err := json.Unmarshal(payload, &event); err != nil {
 			return err

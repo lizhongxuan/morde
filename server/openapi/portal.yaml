@@ -13796,8 +13796,8 @@ components:
         prior_statement: { type: string, minLength: 1, maxLength: 512 }
         action: { type: string, enum: [preserve, reverify, redo, remove] }
         current_requirements: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/TaskRequirementRebaseTargetReview' } }
-        requires_confirmation: { type: boolean }
-        confirmed: { type: boolean }
+        requires_confirmation: { type: boolean, description: True for a material change or withdrawal of an obligation. Running the exact same obligation again does not require confirmation. }
+        confirmed: { type: boolean, description: True when an authenticated decision covers this obligation change in the current task and authorization revision. A plan-only update that preserves the decision can retain it. }
         confirmed_at: { type: string, format: date-time }
         disposition_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
     TaskRequirementRebaseReview:

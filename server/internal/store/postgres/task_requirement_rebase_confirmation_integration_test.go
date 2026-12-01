@@ -16,7 +16,7 @@ import (
 	"morde/server/internal/domain/task"
 )
 
-func TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanChange(t *testing.T) {
+func TestPostgresTaskRequirementRebaseConfirmationFollowsTheBusinessDecision(t *testing.T) {
 	f := newAgentLifecycleFixture(t)
 	ctx := context.Background()
 	lease, replayed, err := f.service.Start(ctx, f.request)
@@ -110,10 +110,14 @@ func TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanC
 		t.Fatalf("completion fence after only one confirmation: %v", err)
 	}
 
-	// A later plan event changes the strong disposition fence; the old receipt
-	// remains historical and cannot confirm the new event.
+	// The earlier click stays fenced to its event, but changing only how the
+	// same check runs does not ask the user to make the same decision twice.
 	updated := current
 	updated.Revision = 2
+	updated.Steps = append([]task.PlanStep(nil), current.Steps...)
+	updatedCheck := *current.Steps[0].VerificationCheck
+	updatedCheck.Command = "go test -count=1 ./server"
+	updated.Steps[0].VerificationCheck = &updatedCheck
 	updated.RequirementManifest = &task.PlanVerificationRequirementManifest{Version: 1,
 		Obligations: append([]task.PlanVerificationObligation(nil), current.RequirementManifest.Obligations...)}
 	updatedDigest, err := updated.RequirementManifestDigest()
@@ -135,11 +139,10 @@ func TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanC
 		t.Fatalf("load new plan event review: review=%+v err=%v", projected.RequirementRebaseReview, err)
 	}
 	firstReview, secondReview = projected.RequirementRebaseReview.Dispositions[0], projected.RequirementRebaseReview.Dispositions[1]
-	firstCommand = taskRequirementRebaseConfirmationCommand(projected, firstReview, "rebase-item-confirm-new-first")
-	secondCommand := taskRequirementRebaseConfirmationCommand(projected, secondReview, "rebase-item-confirm-new-second")
-	if _, err := f.store.ConfirmTaskRequirementRebaseDisposition(ctx, firstCommand); err != nil {
-		t.Fatalf("confirm first item on new event: %v", err)
+	if !firstReview.Confirmed || secondReview.Confirmed || firstReview.ConfirmedAt == nil || !firstReview.ConfirmedAt.Equal(confirmedFirst.ConfirmedAt) {
+		t.Fatalf("technical changes must retain only the original decision: first=%+v second=%+v", firstReview, secondReview)
 	}
+	secondCommand := taskRequirementRebaseConfirmationCommand(projected, secondReview, "rebase-item-confirm-new-second")
 	if _, err := f.store.ConfirmTaskRequirementRebaseDisposition(ctx, secondCommand); err != nil {
 		t.Fatalf("confirm second item on new event: %v", err)
 	}
@@ -148,6 +151,21 @@ func TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanC
 	}
 	if err := assertTaskRequirementRebaseCompletionBlocked(ctx, f.store, projected.Task, ""); err != nil {
 		t.Fatalf("completion fence after current confirmations: %v", err)
+	}
+	changed := updated
+	changed.Revision, changed.Scope = 3, "server package and published results"
+	changedManifest := *updated.RequirementManifest
+	changed.RequirementManifest = &changedManifest
+	changed.RequirementManifest.Digest, err = changed.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CommitTaskProgress(ctx, postgresCloudDSHTaskPlanProgress(t, projected.Task, lease.Fence, changed,
+		"rebase-business-scope-change", mustID(t, domain.NewStepID), 4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertTaskRequirementRebaseDispatchBlocked(ctx, f.store, projected.Task, domain.CodeConflict); err != nil {
+		t.Fatalf("approval carried across a business scope change: %v", err)
 	}
 }
 
@@ -207,6 +225,108 @@ func TestPostgresTaskRequirementRebaseDispatchRequiresLegacyManifestAttestation(
 	if err := assertTaskRequirementRebaseDispatchBlocked(ctx, f.store, projected.Task, ""); err != nil {
 		t.Fatalf("legacy completeness dispatch fence after attestation: %v", err)
 	}
+}
+
+func TestPostgresLegacyTaskCarriesSourceBoundRequirementsWithoutUserConfirmation(t *testing.T) {
+	f := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	lease, _, err := f.service.Start(ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messageID, messageText string
+	if err := f.store.pool.QueryRow(ctx, `SELECT id,content FROM conversation_messages
+WHERE task_id=$1 AND owner_id=$2 AND role='user' AND delivery_status='applied' ORDER BY sequence LIMIT 1`,
+		lease.Fence.TaskID, lease.Fence.OwnerID).Scan(&messageID, &messageText); err != nil {
+		t.Fatal(err)
+	}
+	current := postgresRebasePlan(t, 1, 1, messageID, "Run the existing required tests.")
+	obligation := &current.RequirementManifest.Obligations[0]
+	messageDigest := sha256.Sum256([]byte(messageText))
+	obligation.Source.ContentSHA256, obligation.Selectors = hex.EncodeToString(messageDigest[:]), nil
+	id, err := obligation.CanonicalID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obligation.ID = task.PlanVerificationRequirementID(id)
+	current.Steps[0].VerificationCheck.Selectors = nil
+	current.Steps[0].VerificationCheck.RequirementIDs = []task.PlanVerificationRequirementID{obligation.ID}
+	current.RequirementManifest.Digest, err = current.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := current
+	legacy.TaskRevision, legacy.RequirementManifest = 0, nil
+	legacy.Steps = append([]task.PlanStep(nil), current.Steps...)
+	legacyCheck, source := *current.Steps[0].VerificationCheck, obligation.Source
+	legacyCheck.ScopeMode, legacyCheck.RequirementIDs, legacyCheck.RequirementSource = "", nil, &source
+	legacy.Steps[0].VerificationCheck = &legacyCheck
+	if _, err := f.store.CommitTaskProgress(ctx, postgresCloudDSHTaskPlanProgress(t, initial.Task, lease.Fence, legacy,
+		"source-bound-old-plan", mustID(t, domain.NewStepID), 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET current_revision=1,desired_revision=1 WHERE id=$1`,
+		lease.Fence.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CommitTaskProgress(ctx, postgresCloudDSHTaskPlanProgress(t, details.Task, lease.Fence, current,
+		"source-bound-new-plan", mustID(t, domain.NewStepID), 2)); err != nil {
+		t.Fatal(err)
+	}
+	details, err = f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || !details.LegacyVerificationPlanPreserved || details.RequirementManifestConfirmation != nil {
+		t.Fatalf("expected a current server proof without a user attestation, got preserved=%t err=%v", details.LegacyVerificationPlanPreserved, err)
+	}
+	if err := assertTaskRequirementRebaseDispatchBlocked(ctx, f.store, details.Task, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertTaskRequirementRebaseCompletionBlocked(ctx, f.store, details.Task, ""); err != nil {
+		t.Fatal(err)
+	}
+	// If the original record is unavailable or no longer matches, the same
+	// plan shape alone may not open either gate.
+	if _, err := f.store.pool.Exec(ctx, `UPDATE conversation_messages SET content='superseded fixture text' WHERE id=$1`, messageID); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertTaskRequirementRebaseDispatchBlocked(ctx, f.store, details.Task, domain.CodeConflict); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertTaskRequirementRebaseCompletionBlocked(ctx, f.store, details.Task, domain.CodeInvalidState); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := sha256.Sum256([]byte("current legacy task checkpoint"))
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET checkpoint_through_seq=3,checkpoint_digest=$2 WHERE id=$1`,
+		lease.Fence.TaskID, checkpoint[:]); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := app.NewCloudDSHToolBroker(f.store, &app.RuntimeToolExecutor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = broker.Complete(ctx, details.Task, app.CloudDSHTaskCompletion{
+		AgentInstanceID: lease.Fence.AgentInstanceID, AgentGeneration: lease.Fence.AgentGeneration,
+		AgentSessionID: lease.Fence.AgentSessionID, AuthorizationVersion: lease.Fence.AuthorizationVersion,
+		CheckpointThroughSequence: 3, CheckpointDigest: checkpoint[:], Result: "Unverified candidate that must not be published.",
+	})
+	if err != nil {
+		t.Fatalf("pause unverifiable legacy completion: %v", err)
+	}
+	paused, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || paused.Task.Status != task.StatusWaitingUser ||
+		paused.Task.WaitingReason != task.WaitingReasonLegacyRequirementsUnresolved || paused.Task.Result != "" ||
+		paused.PendingRequest != nil || paused.RequirementManifestConfirmation != nil {
+		t.Fatalf("unverifiable legacy task did not pause without a confirmation request: status=%s reason=%q err=%v",
+			paused.Task.Status, paused.Task.WaitingReason, err)
+	}
+	assertTaskTerminalDeliverySource(t, ctx, f.store, paused.Task.ID, paused.Task.EventSequence, "task.waiting_user", "waiting_unknown")
 }
 
 func taskRequirementRebaseConfirmationCommand(details app.TaskDetails, item app.TaskRequirementRebaseDispositionReview,

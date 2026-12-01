@@ -8377,11 +8377,12 @@ private struct MordeIndependentSendTarget {
     }
 
     @discardableResult
-    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String) async -> Bool {
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String,
+                                             expectedIfMatch: String) async -> Bool {
         guard let task = taskPageDetails[taskID], task.id == taskID,
               let request = MIFTaskRequirementRebasePresentation.confirmationRequest(
-                task: task, priorRequirementID: priorRequirementID) else {
-            taskPageActionErrors[taskID] = AppLocalized("Requirement review changed. Refresh the Task before confirming.")
+                task: task, priorRequirementID: priorRequirementID, expectedIfMatch: expectedIfMatch) else {
+            taskPageActionErrors[taskID] = AppLocalized("The proposal has changed. Review it again.")
             return false
         }
         return await submitTaskAction(
@@ -8392,7 +8393,7 @@ private struct MordeIndependentSendTarget {
             headers: request.headers,
             retryFingerprintBody: request.retryFingerprintBody,
             storeActionErrorOnTaskPage: true,
-            conflictMessage: AppLocalized("Requirement review changed. The latest Task was refreshed; review the mapping again."))
+            conflictMessage: AppLocalized("The proposal has changed. Review it again."))
     }
 
     // nanoMuse: Task pages can answer requests even when the task is not selected in chat.
@@ -15906,9 +15907,10 @@ private struct MordeIndependentSendTarget {
         await client.respondToTaskPageApproval(taskID: taskID, approvalID: approvalID,
                                                version: version, decision: decision)
     }
-    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String) async -> Bool {
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String,
+                                             expectedIfMatch: String) async -> Bool {
         await client.confirmRequirementRebaseDisposition(taskID: taskID,
-                                                         priorRequirementID: priorRequirementID)
+            priorRequirementID: priorRequirementID, expectedIfMatch: expectedIfMatch)
     }
     func answerClarification(taskID: String, clarificationID: String, version: Int,
                              answer: String, fileDeliveryIntent: String? = nil) async -> Bool {

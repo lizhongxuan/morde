@@ -44,6 +44,16 @@ func TestConversationResultValidationFactsBindRequirementsAndChecksWithoutOverst
 	if !strings.Contains(receipt, "检查是否覆盖全部要求尚未核实") {
 		t.Fatalf("partial check must not be overstated as complete: %q", receipt)
 	}
+	if strings.Contains(receipt, "通过记录") {
+		t.Fatalf("an unverified runner result was described as a passing run: %q", receipt)
+	}
+	replay.Checks[0].ActualCoverageVerified = true
+	receipt = conversationTaskResultReceiptWithDeliveryFacts("已运行针对性检查。", sources,
+		[]app.TaskValidationState{app.TaskValidationPending}, []conversationResultDeliveryFacts{facts})
+	if !strings.Contains(receipt, "有 1 项检查的通过记录") || !strings.Contains(receipt, "尚未核对这些记录是否对应最终成果") ||
+		!strings.Contains(receipt, "检查是否覆盖全部要求尚未核实") {
+		t.Fatalf("the verified run and its outstanding limitations should be reported together: %q", receipt)
+	}
 	for _, internal := range []string{"q1234567", "op1234567", "req-test", "AGENTS.md", "H07", "pending"} {
 		if strings.Contains(receipt, internal) {
 			t.Errorf("summary exposed internal verification detail %q: %q", internal, receipt)

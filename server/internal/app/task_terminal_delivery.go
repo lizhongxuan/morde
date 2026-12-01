@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 const (
@@ -405,7 +406,7 @@ func TaskTerminalDeliveryFailureExplanation(code string) string {
 
 func validTerminalDeliveryWaitingReason(value string) bool {
 	switch value {
-	case "unknown_outcome", "reconciliation_required", "external_dependency":
+	case "unknown_outcome", "reconciliation_required", "external_dependency", task.WaitingReasonLegacyRequirementsUnresolved:
 		return true
 	default:
 		return false
@@ -419,6 +420,8 @@ func validTerminalDeliveryWaitingReason(value string) bool {
 // codes fail closed to reconciliation_required.
 func SafeTaskTerminalDeliveryWaitingReason(reason string) string {
 	switch reason {
+	case task.WaitingReasonLegacyRequirementsUnresolved:
+		return reason
 	case "tool_result_unknown", "mcp_result_unknown", "hub_action_unknown", "target_result_unknown", "unknown_outcome":
 		return "unknown_outcome"
 	case "reconciliation_required", "workspace_publish_pending", "dsh_recovery_unresolved", "mcp_connector_revoked":
@@ -440,6 +443,8 @@ func TaskTerminalDeliveryWaitingExplanation(reason string) string {
 		return ""
 	}
 	switch reason {
+	case task.WaitingReasonLegacyRequirementsUnresolved:
+		return "现有记录不足以核对哪些旧要求仍适用，范围不明确的工作已暂停。"
 	case "unknown_outcome":
 		return "系统无法确认上一步操作是否完成。"
 	case "reconciliation_required":

@@ -146,6 +146,7 @@ func DeriveEventEffect(event TaskEvent, id string) (EventEffect, error) {
 			return EventEffect{}, nil
 		}
 		var payload struct {
+			Reason string `json:"reason"`
 			Detail struct {
 				PendingRequestID      string `json:"pending_request_id"`
 				PendingRequestVersion int64  `json:"pending_request_version"`
@@ -156,6 +157,9 @@ func DeriveEventEffect(event TaskEvent, id string) (EventEffect, error) {
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return EventEffect{}, domain.InvalidArgument("event.payload", "task event payload is invalid")
+		}
+		if payload.Reason == task.WaitingReasonLegacyRequirementsUnresolved {
+			return EventEffect{}, nil
 		}
 		kind, requestID, requestVersion := KindAttentionRequired, "", int64(0)
 		switch {

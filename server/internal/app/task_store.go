@@ -159,6 +159,7 @@ type TaskDetails struct {
 	PlanEventSequence               *int64
 	RequirementManifestConfirmation *TaskRequirementManifestConfirmation
 	RequirementRebaseReview         *TaskRequirementRebaseReview
+	LegacyVerificationPlanPreserved bool `json:"-"`
 	ExternalWait                    *TaskExternalWaitOutcome
 	ValidationReplayEvidence        *TaskValidationReplayEvidence `json:"-"`
 	Billing                         *TaskBilling

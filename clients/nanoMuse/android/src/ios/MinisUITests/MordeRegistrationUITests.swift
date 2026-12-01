@@ -454,21 +454,19 @@ final class MordeRegistrationUITests: XCTestCase {
         let review = app.descendants(matching: .any)
             .matching(identifier: "morde.task.requirementRebaseReview").firstMatch
         let priorRequirementID = "rq_" + String(repeating: "1", count: 64)
-        let waitingStatus = app.staticTexts["morde.task.requirementRebase.status.\(priorRequirementID)"]
         let confirm = app.buttons["morde.task.requirementRebase.confirm.\(priorRequirementID)"]
         XCTAssertTrue(review.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["The previous flow accepts a card payment."].exists)
         XCTAssertTrue(app.staticTexts["The revised flow accepts a card or wallet payment."].exists)
-        XCTAssertTrue(waitingStatus.waitForExistence(timeout: 10))
-        let initialStatus = waitingStatus.label
+        XCTAssertFalse(app.staticTexts["rq_" + String(repeating: "2", count: 64)].exists)
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertEqual(confirm.label, "按新要求执行")
         confirm.tap()
 
-        let statusChanged = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label != %@", initialStatus), object: waitingStatus)
-        XCTAssertEqual(XCTWaiter.wait(for: [statusChanged], timeout: 15), .completed,
-                       "A successful confirmation should refresh the Task and show its confirmed state.")
-        XCTAssertFalse(confirm.exists, "A confirmed disposition must no longer offer the pending confirmation action.")
+        let reviewDismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: review)
+        XCTAssertEqual(XCTWaiter.wait(for: [reviewDismissed], timeout: 15), .completed,
+                       "The task should no longer show any requirement decisions after confirmation.")
         app.terminate()
     }
 
