@@ -364,6 +364,13 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 只读检查确认：候选观察 POST 和 Task 完成各自在 Store 事务中锁定同一 Task 行。观察先提交时，完成事务随后入队 Review，Review 可读到该观察；完成先提交后，观察仍可在 Review 处理或已完成时写入。Review Worker claim 后读取 replay 快照，而 `RecordCandidateObservation` 不锁定或更新 `task_validation_reviews`，因此 replay 读取之后到达的观察不会使当前 claim 失效，正在运行的 Review 仍可完成旧摘要。当前实现始终将该观察标为 `client_reported_unverified`，不会变成 Runner receipt 或 H07 PASS。
 - 未自动重置 `reviewed` 行：数据库结果字段有状态约束，且 late-validation delivery 绑定 claim generation。已发布消息无法撤回；重开并重新 Review 可能产生第二条正式回告，需先明确历史报告保留与重复投递语义。活动 Review 重排也需处理 pending 行与 `SKIP LOCKED` claim 的锁竞争、generation 栅栏及重排不耗尽失败次数。审计未改代码、未运行测试；这些竞态用例与最终观察/Review 产品语义仍待实现/验收，A02 保持进行中。
 
+## A02c · 活动 Review 失效与候选观察重放 · 2026-12-01
+
+- 在 `RecordCandidateObservation` 的 PostgreSQL 事务中，只有新插入的观察才会锁定对应的 `task_validation_reviews` 行；幂等重放直接返回原观察，不改变 Review generation。即使 Review 仍为 pending 也会取得行锁，使 POST 与使用 `SKIP LOCKED` 的 claim 串行化。Review 为 processing 时，事务将其退回 pending、递增 `claim_generation`、清除 lease 并立即可重领；旧 claim 的完成栅栏失效。`attempts` 不在失效时额外递增，后续真实 claim 仍按现有 8 次上限计数。
+- 只对活动 Review 重新排队。已 reviewed 的结果和正式回告保持终态；之后到达的候选观察仍可读取，但保持独立的 `client_reported_unverified` 陈述，不改写历史报告、不创建第二条正式回告。Review 模型调用若已派发，失效不会撤销上游调用或其费用；旧 generation 的响应不能完成 Review。
+- PostgreSQL 集成测试扩展 `TestPostgresTaskCandidateObservationBindsCurrentCandidateAndInstallation`：锁住 pending Review 行，确认观察 POST 在数据库中等待而 claim 因 `SKIP LOCKED` 返回 0；释放后成功 claim 且 replay 含观察。另覆盖 processing→pending、generation/lease 与 attempts、旧 completion 被拒、相同 client event 重放不再次失效，以及 reviewed 终态后仍可保留独立未验证观察。验证通过：在本机临时 PostgreSQL 16（loopback 端口 65108）执行 `CH_TEST_DATABASE_URL=<本机临时 PostgreSQL 16> go test ./internal/store/postgres -run '^TestPostgresTaskCandidateObservationBindsCurrentCandidateAndInstallation$' -count=5`；`gofmt -d` 与 `git diff --check` 通过。
+- 这是隔离数据库的队列与 fencing 回归，不代表真实模型 Review、有效候选 PC 交互、C07 完整流程或 PC/iOS 同账号验收。测试机只读核对显示主库迁移最新为 292，缺少本地观察 API 所需 migration `00299`；未迁移、改库或部署。A02 继续进行中。
+
 ## 测试机 · 只读服务状态核对 · 2026-12-01
 
 - SSH 只读检查确认 `morde-portal` 服务运行中，主数据库 `cloudhost` 的 Goose 迁移最新为 `292`。`task_validation_reviews` 表存在，但 `task_candidate_observations`、逐项 rebase migration `00302` 对应表均不存在；该测试机不能验证本地 A02/S05 新端点。没有迁移、改库、部署或上传文件。

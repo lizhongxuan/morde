@@ -39,6 +39,16 @@ WHERE host_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1`, fixture.host
 			t.Fatalf("activate Task Host Workspace binding: %v", err)
 		}
 	}
+	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=desired_revision,
+sync_state='healthy',sync_conflicts=ARRAY[]::text[] WHERE host_id=$1 AND workspace_id=$2`, fixture.host.ID, workspaceID); err != nil {
+		t.Fatalf("mark Task Host Workspace checkpoint applied for result fixture: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO host_runtime_heartbeats(host_id,runtime_generation,last_seen_at)
+SELECT id,runtime_generation,clock_timestamp() FROM hosts WHERE id=$1
+ON CONFLICT (host_id) DO UPDATE SET runtime_generation=EXCLUDED.runtime_generation,last_seen_at=EXCLUDED.last_seen_at`,
+		fixture.host.ID); err != nil {
+		t.Fatalf("refresh Task Host runtime heartbeat for result fixture: %v", err)
+	}
 	bindingVersion = binding.BindingVersion
 	if _, err := store.pool.Exec(ctx, `UPDATE tasks
 SET workspace_id=$2,workspace_owner_id=$3,input_revision=$4,workspace_checkpoint_revision=$4,context_digest=$5
@@ -161,6 +171,190 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, fixture.task.ID).Sc
 			replay.ClientObservations, replay.State)
 	}
 
+	resultStepID := mustID(t, domain.NewStepID)
+	var resultStepSequence int64
+	if err := store.pool.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0)+1 FROM task_steps WHERE task_id=$1`, fixture.task.ID).
+		Scan(&resultStepSequence); err != nil {
+		t.Fatalf("allocate final result step sequence: %v", err)
+	}
+	resultText := "The saved candidate result is visible."
+	resultEvent, err := store.CommitTaskProgress(ctx, app.TaskProgress{
+		TaskID: current.Task.ID, LeaseOwner: current.Task.Lease.Owner, LeaseVersion: current.Task.Lease.Version,
+		Status: task.StatusCompleted, CurrentStep: resultStepID, Result: resultText, Usage: current.Task.Usage,
+		Steps: []task.Step{{ID: resultStepID, TaskID: current.Task.ID, Sequence: resultStepSequence,
+			Kind: "result", Status: task.StepSucceeded, Title: "Complete candidate outcome", Summary: resultText}},
+		Event: task.Event{TaskID: current.Task.ID, Type: "task.result", Payload: []byte(`{"status":"completed"}`)},
+	})
+	if err != nil {
+		t.Fatalf("complete current candidate Task and enqueue validation review: %v", err)
+	}
+	var reviewState string
+	var reviewGeneration int64
+	if err := store.pool.QueryRow(ctx, `SELECT state,claim_generation FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, request.TaskRevision).Scan(&reviewState, &reviewGeneration); err != nil ||
+		reviewState != "pending" || reviewGeneration != 0 {
+		var taskStatus, executionLocation, result, eventType string
+		var currentRevision, desiredRevision int64
+		var internalTool bool
+		_ = store.pool.QueryRow(ctx, `SELECT status,execution_location,result,current_revision,desired_revision FROM tasks WHERE id=$1`,
+			fixture.task.ID).Scan(&taskStatus, &executionLocation, &result, &currentRevision, &desiredRevision)
+		_ = store.pool.QueryRow(ctx, `SELECT event_type FROM task_events WHERE task_id=$1 AND sequence=$2`,
+			fixture.task.ID, resultEvent.Sequence).Scan(&eventType)
+		_ = store.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls WHERE task_id=$1)`,
+			fixture.task.ID).Scan(&internalTool)
+		t.Fatalf("initial validation review = state:%q generation:%d err=%v; result_event=%d/%q task=%q/%q rev=%d/%d internal_tool=%t result=%q; want pending generation 0",
+			reviewState, reviewGeneration, err, resultEvent.Sequence, eventType, taskStatus, executionLocation,
+			currentRevision, desiredRevision, internalTool, result)
+	}
+
+	// Race a new observation against the pending Review claim. Locking the
+	// pending row must serialize the POST with the queue's SKIP LOCKED claim:
+	// either the claim follows the observation, or the POST sees processing and
+	// invalidates that claim before it can persist a stale replay.
+	pendingReviewLock, err := store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin pending-review claim race: %v", err)
+	}
+	defer func() { _ = pendingReviewLock.Rollback(ctx) }()
+	if err := pendingReviewLock.QueryRow(ctx, `SELECT state FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2 FOR UPDATE`, fixture.task.ID, request.TaskRevision).Scan(&reviewState); err != nil ||
+		reviewState != "pending" {
+		t.Fatalf("lock pending validation review: state=%q err=%v", reviewState, err)
+	}
+	secondCommand := command
+	secondCommand.Request.ClientEventID = "candidate-ui-event-002"
+	secondCommand.Request.ObservedResult = app.TaskCandidateObservationInconclusive
+	postCtx, cancelPost := context.WithCancel(ctx)
+	defer cancelPost()
+	type candidateObservationWriteResult struct {
+		created bool
+		err     error
+	}
+	postDone := make(chan candidateObservationWriteResult, 1)
+	go func() {
+		_, created, err := store.RecordCandidateObservation(postCtx, secondCommand)
+		postDone <- candidateObservationWriteResult{created: created, err: err}
+	}()
+	// Wait until PostgreSQL confirms the POST is blocked on this row. The claim
+	// query uses SKIP LOCKED, so it should finish without claiming the locked row.
+	waitForCandidateObservationReviewLockWaiters(t, store, 1)
+	claimsWhilePOSTBlocked, err := store.ClaimTaskValidationReviews(ctx, "candidate-observation-review-race", time.Minute, 1)
+	if err != nil || len(claimsWhilePOSTBlocked) != 0 {
+		t.Fatalf("claim validation review while candidate observation holds pending row: claims=%d err=%v; want skipped row",
+			len(claimsWhilePOSTBlocked), err)
+	}
+	if err := pendingReviewLock.Commit(ctx); err != nil {
+		t.Fatalf("release pending-review race lock: %v", err)
+	}
+	select {
+	case outcome := <-postDone:
+		if outcome.err != nil || !outcome.created {
+			t.Fatalf("record candidate observation during pending claim race: created=%t err=%v", outcome.created, outcome.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("candidate observation POST did not finish after pending-review lock release")
+	}
+	claimsAfterPOST, err := store.ClaimTaskValidationReviews(ctx, "candidate-observation-review-after-race", time.Minute, 1)
+	if err != nil || len(claimsAfterPOST) != 1 {
+		t.Fatalf("claim review after pending observation race: claims=%d err=%v; want one current claim",
+			len(claimsAfterPOST), err)
+	}
+	activeClaim := claimsAfterPOST[0]
+	assertCandidateObservationReviewReplay(t, store, activeClaim, plan,
+		[]app.TaskCandidateObservationResult{app.TaskCandidateObservationPass, app.TaskCandidateObservationInconclusive})
+	var attemptsBeforeInvalidation int64
+	if err := store.pool.QueryRow(ctx, `SELECT attempts FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2 AND state='processing'`, fixture.task.ID, request.TaskRevision).Scan(&attemptsBeforeInvalidation); err != nil {
+		t.Fatalf("read processing review attempts before invalidation: %v", err)
+	}
+
+	thirdCommand := command
+	thirdCommand.Request.ClientEventID = "candidate-ui-event-003"
+	thirdCommand.Request.ObservedResult = app.TaskCandidateObservationFail
+	thirdObservation, wasCreated, err := store.RecordCandidateObservation(ctx, thirdCommand)
+	if err != nil || !wasCreated {
+		t.Fatalf("record candidate observation during processing Review: created=%t err=%v", wasCreated, err)
+	}
+	var attempts, invalidatedGeneration int64
+	var invalidatedLease bool
+	if err := store.pool.QueryRow(ctx, `SELECT state,attempts,claim_generation,lease_owner IS NOT NULL
+FROM task_validation_reviews WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, request.TaskRevision).
+		Scan(&reviewState, &attempts, &invalidatedGeneration, &invalidatedLease); err != nil ||
+		reviewState != "pending" || attempts != attemptsBeforeInvalidation ||
+		invalidatedGeneration <= activeClaim.ClaimGeneration || invalidatedLease {
+		t.Fatalf("Review after new observation = state:%q attempts:%d generation:%d lease:%t err=%v; want pending with attempts=%d, newer generation, and cleared lease",
+			reviewState, attempts, invalidatedGeneration, invalidatedLease, err, attemptsBeforeInvalidation)
+	}
+	currentClaim, err := store.IsCurrentTaskValidationReviewClaim(ctx, activeClaim)
+	if err != nil || currentClaim {
+		t.Fatalf("processing claim remained current after candidate observation: current=%t err=%v", currentClaim, err)
+	}
+	staleCompletion, err := store.CompleteTaskValidationReview(ctx, app.TaskValidationReviewCompletion{Claim: activeClaim})
+	if err != nil || staleCompletion {
+		t.Fatalf("stale validation Review completion = completed:%t err=%v; want fenced out", staleCompletion, err)
+	}
+	reviewGenerationBeforeReplay := invalidatedGeneration
+	thirdReplay, wasCreated, err := store.RecordCandidateObservation(ctx, thirdCommand)
+	if err != nil || wasCreated || thirdReplay.ID != thirdObservation.ID {
+		t.Fatalf("idempotent replay of observation during Review: id=%d created=%t err=%v; want same event",
+			thirdReplay.ID, wasCreated, err)
+	}
+	if err := store.pool.QueryRow(ctx, `SELECT claim_generation FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, request.TaskRevision).Scan(&reviewGeneration); err != nil ||
+		reviewGeneration != reviewGenerationBeforeReplay {
+		t.Fatalf("idempotent observation replay changed Review generation to %d from %d: err=%v",
+			reviewGeneration, reviewGenerationBeforeReplay, err)
+	}
+	newClaims, err := store.ClaimTaskValidationReviews(ctx, "candidate-observation-review-refreshed", time.Minute, 1)
+	if err != nil || len(newClaims) != 1 || newClaims[0].ClaimGeneration <= activeClaim.ClaimGeneration {
+		t.Fatalf("claim refreshed validation Review: claims=%d err=%v; want one new generation",
+			len(newClaims), err)
+	}
+	assertCandidateObservationReviewReplay(t, store, newClaims[0], plan,
+		[]app.TaskCandidateObservationResult{app.TaskCandidateObservationPass, app.TaskCandidateObservationInconclusive,
+			app.TaskCandidateObservationFail})
+	if _, err := store.pool.Exec(ctx, `UPDATE task_validation_reviews SET state='reviewed',lease_owner=NULL,lease_expires_at=NULL,
+reviewer_session_id='fixture_reviewed_candidate_001',execution_model_call_id='fixture_execution_call_001',
+execution_model_id='p1234567',execution_connection_version=clock_timestamp(),
+execution_endpoint='https://example.test/v1',execution_configured_model='execution-fixture',execution_reported_model='execution-fixture',
+execution_model_family='fixture-execution',execution_catalog_version='fixture-v1',reviewer_model_id='p2234567',
+reviewer_connection_version=clock_timestamp(),reviewer_endpoint='https://example.test/v1',reviewer_configured_model='reviewer-fixture',
+reviewer_reported_model='reviewer-fixture',reviewer_model_family='fixture-reviewer',reviewer_catalog_version='fixture-v1',
+review_report='{"summary":"Formal review was already published."}'::jsonb,reviewed_at=clock_timestamp(),validation_state='PASS'
+WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, request.TaskRevision); err != nil {
+		t.Fatalf("seed terminal published validation review: %v", err)
+	}
+	var reviewedGeneration int64
+	if err := store.pool.QueryRow(ctx, `SELECT claim_generation FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2 AND state='reviewed'`, fixture.task.ID, request.TaskRevision).Scan(&reviewedGeneration); err != nil {
+		t.Fatalf("read terminal published validation review generation: %v", err)
+	}
+	fourthCommand := command
+	fourthCommand.Request.ClientEventID = "candidate-ui-event-004"
+	fourthCommand.Request.ObservedResult = app.TaskCandidateObservationPass
+	fourthObservation, wasCreated, err := store.RecordCandidateObservation(ctx, fourthCommand)
+	if err != nil || !wasCreated || fourthObservation.Source != app.TaskCandidateObservationSourceClient ||
+		fourthObservation.ClientBuildIdentityStatus != app.TaskCandidateObservationBuildUnverified {
+		t.Fatalf("record independent observation after published review: observation=%+v created=%t err=%v",
+			fourthObservation, wasCreated, err)
+	}
+	var reviewedState string
+	var generationAfterReviewedObservation int64
+	if err := store.pool.QueryRow(ctx, `SELECT state,claim_generation FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, request.TaskRevision).
+		Scan(&reviewedState, &generationAfterReviewedObservation); err != nil ||
+		reviewedState != "reviewed" || generationAfterReviewedObservation != reviewedGeneration {
+		t.Fatalf("published Review after new observation = state:%q generation:%d err=%v; want unchanged reviewed generation %d",
+			reviewedState, generationAfterReviewedObservation, err, reviewedGeneration)
+	}
+	observationsAfterReviewed, err := store.ReadCurrentCandidateObservations(ctx, fixture.task.OwnerID, installationID, tokenID,
+		fixture.task.ID, request.TaskRevision, request.PlanRevision)
+	if err != nil || len(observationsAfterReviewed) != 4 || observationsAfterReviewed[0].ID != fourthObservation.ID ||
+		observationsAfterReviewed[0].ClientBuildIdentityStatus != app.TaskCandidateObservationBuildUnverified {
+		t.Fatalf("independent observation after published Review = %+v err=%v; want retained unverified observation",
+			observationsAfterReviewed, err)
+	}
+
 	otherUser := createTestUser(t, store, 1, 2000, 4096)
 	otherInstallationID, otherTokenID := createTaskCandidateObservationInstallation(t, store, otherUser.ID, "other user PC")
 	if _, _, err := store.RecordCandidateObservation(ctx, app.TaskCandidateObservationCommand{Request: request,
@@ -197,6 +391,65 @@ SET desired_revision=$2,applied_revision=$2 WHERE workspace_id=$1`, workspaceID,
 	oldStepEvidence.Request.ClientBuildIdentity = "commit:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	if _, _, err := store.RecordCandidateObservation(ctx, oldStepEvidence); domain.CodeOf(err) != domain.CodeNotFound {
 		t.Fatalf("old candidate successful step evidence error=%v; want not found", err)
+	}
+}
+
+func assertCandidateObservationReviewReplay(t *testing.T, store *Store, claim app.TaskValidationReviewClaim,
+	plan task.Plan, wantResults []app.TaskCandidateObservationResult) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin current candidate Review replay read: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	current, err := readTaskValidationReplayTask(ctx, tx, claim)
+	if err != nil {
+		t.Fatalf("read current Task for candidate Review replay: %v", err)
+	}
+	replay := &app.TaskValidationReplayEvidence{State: app.TaskValidationReplayPending, PlanRevision: plan.Revision}
+	if err := appendTaskValidationClientObservations(ctx, tx, claim, current, plan, replay); err != nil {
+		t.Fatalf("append candidate observations to Review replay: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit current candidate Review replay read: %v", err)
+	}
+	if replay.State != app.TaskValidationReplayPending || len(replay.ClientObservations) != len(wantResults) {
+		t.Fatalf("candidate Review replay = state:%q observations:%+v; want pending and %d unverified observations",
+			replay.State, replay.ClientObservations, len(wantResults))
+	}
+	seen := make(map[app.TaskCandidateObservationResult]bool, len(replay.ClientObservations))
+	for _, observation := range replay.ClientObservations {
+		seen[observation.ObservedResult] = observation.Source == app.TaskCandidateObservationSourceClient &&
+			observation.ClientBuildIdentityStatus == app.TaskCandidateObservationBuildUnverified &&
+			observation.ObservedResult != ""
+	}
+	for _, result := range wantResults {
+		if !seen[result] {
+			t.Fatalf("candidate Review replay is missing unverified observation result %q: %+v", result, replay.ClientObservations)
+		}
+	}
+}
+
+func waitForCandidateObservationReviewLockWaiters(t *testing.T, store *Store, want int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		var count int
+		if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock'
+  AND query ILIKE '%task_validation_reviews%'`).Scan(&count); err != nil {
+			t.Fatalf("read PostgreSQL Review lock waiters: %v", err)
+		}
+		if count >= want {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("Review row lock waiters = %d; want at least %d before releasing the race gate", count, want)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

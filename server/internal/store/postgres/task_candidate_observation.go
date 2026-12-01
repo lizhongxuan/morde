@@ -118,6 +118,9 @@ RETURNING id,observed_at`, request.TaskID, candidate.ownerID, command.ObserverID
 	if err != nil {
 		return app.TaskCandidateObservation{}, false, fmt.Errorf("append Task candidate observation: %w", err)
 	}
+	if err := invalidateActiveTaskValidationReviewForObservation(ctx, tx, request.TaskID, request.TaskRevision); err != nil {
+		return app.TaskCandidateObservation{}, false, err
+	}
 	result.TaskID = request.TaskID
 	result.OwnerID = candidate.ownerID
 	result.ObserverID = command.ObserverID
@@ -143,6 +146,45 @@ RETURNING id,observed_at`, request.TaskID, candidate.ownerID, command.ObserverID
 		return app.TaskCandidateObservation{}, false, fmt.Errorf("commit Task candidate observation: %w", err)
 	}
 	return result, true, nil
+}
+
+// invalidateActiveTaskValidationReviewForObservation serializes a newly
+// persisted client observation with review claiming and completion. The Task
+// row is already locked by lockCurrentTaskCandidateObservationCandidate, so
+// this keeps the same Task -> review lock order as review completion. Locking
+// pending rows matters: ClaimTaskValidationReviews uses SKIP LOCKED and must
+// either claim after this observation commits or leave the row for a later
+// claim.
+func invalidateActiveTaskValidationReviewForObservation(ctx context.Context, tx pgx.Tx, taskID string,
+	taskRevision int64) error {
+	var state string
+	err := tx.QueryRow(ctx, `SELECT state FROM task_validation_reviews
+WHERE task_id=$1 AND task_revision=$2 FOR UPDATE`, taskID, taskRevision).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The Task may still be running. Its completion transaction will enqueue
+		// the review after this Task-locked observation commits.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock Task validation review after candidate observation: %w", err)
+	}
+	if state != "processing" {
+		// Pending is protected by the row lock above. Reviewed is intentionally
+		// terminal: its historical result and any published reply are immutable,
+		// while the new client assertion is available through the observation API.
+		return nil
+	}
+	result, err := tx.Exec(ctx, `UPDATE task_validation_reviews
+SET state='pending',claim_generation=claim_generation+1,available_at=clock_timestamp(),
+    lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND state='processing'`, taskID, taskRevision)
+	if err != nil {
+		return fmt.Errorf("invalidate active Task validation review after candidate observation: %w", err)
+	}
+	if result.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "Task validation review changed while recording candidate observation")
+	}
+	return nil
 }
 
 func (s *Store) ReadCurrentCandidateObservations(ctx context.Context, observerID, installationID, tokenID, taskID string,

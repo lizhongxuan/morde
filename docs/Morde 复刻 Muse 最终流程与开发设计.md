@@ -30,7 +30,7 @@
 
 **首批交付流程开工评审（2026-11-30）。** 图中的 03、04/05、06、07 分别承担任务恢复、工具执行、候选核验与原会话回告。首批用“含糊需求变成可评审改动”和“真实缺陷从复现到验证”检验这条链。新增设计约定了离线等待何时唤醒、失败后怎样选下一步、改要求何时生效，以及进度追问与终稿同时到达时怎样交付。[决策顺序](design/Morde-Harness-能力设计与开工评审.md#decision-on-resume) · [原会话发布](design/Morde-Harness-能力设计与开工评审.md#publication-race) · [首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)
 
-**首批交付实现进展（2026-12-01）。** A01 的 Task plan/Brief 已可保存入口、四类 UI 状态和证据等级、可逆假设/回退方案及影响交付的决定；同一 Task 修订中的 `design_review_only` 会在 Broker 拦住写操作。它们仍是模型提交且可省略的计划字段，不证明原话或实际界面观察。A02 已接入当前候选的桌面用户观察、证据引用与 Review replay；这些观察明确属于未验证的客户端陈述，不能替代可信 Runner。B01 已将已批准的仓库限定 Issue/commit/tree/source 读取持久化为可重验基线回执；只有完整未截断源码树与完整 Workspace 内容逐文件匹配时才认定源副本一致，匹配后 Runtime 可固定独立只读 baseline view。B02 的 Store Review replay 已接入唯一当前 B01 回执、固定 baseline view 的必需 typed-test 失败及最终候选快照 Runner 结果；隔离 PostgreSQL fixture 验证了唯一配对和重复、错误 view、无 pin 时保持 pending，候选 H07 事实不会被 baseline 取代。该 fixture 是合成 operation 事实，不是实际 Runtime 红绿运行。当前还不能把候选新增的同一回归测试安全注入旧 pin：baseline 路由仍要求初始 checkpoint，Runner 定义摘要绑定完整测试源码 inventory；因此真实 G13 新测试仍保持 pending。A02 的真实 PC 候选交互、B01 的真实 GitHub 授权任务及完整源码匹配、B02 的同一新测试红绿/独立留出/Review/API 呈现和两条流程签收仍待做，见[首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)与[执行记录](验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
+**首批交付实现进展（2026-12-01）。** A01 的 Task plan/Brief 已可保存入口、四类 UI 状态和证据等级、可逆假设/回退方案及影响交付的决定；同一 Task 修订中的 `design_review_only` 会在 Broker 拦住写操作。它们仍是模型提交且可省略的计划字段，不证明原话或实际界面观察。A02 已接入当前候选的桌面用户观察、证据引用与 Review replay；新观察会在同一 Store 事务锁定对应 Review，失效活动 generation 并排回 pending，使新 claim 的 replay 包含观察；已 reviewed 的正式结果保持终态，后到的客户端观察仍是独立未验证陈述，不能替代可信 Runner 或更新正式回告。隔离 PostgreSQL 回归覆盖 pending/processing 竞态、旧 claim fencing、幂等重放和 reviewed 终态，但真实 PC 候选交互仍待验。B01 已将已批准的仓库限定 Issue/commit/tree/source 读取持久化为可重验基线回执；只有完整未截断源码树与完整 Workspace 内容逐文件匹配时才认定源副本一致，匹配后 Runtime 可固定独立只读 baseline view。B02 的 Store Review replay 已接入唯一当前 B01 回执、固定 baseline view 的必需 typed-test 失败及最终候选快照 Runner 结果；隔离 PostgreSQL fixture 验证了唯一配对和重复、错误 view、无 pin 时保持 pending，候选 H07 事实不会被 baseline 取代。该 fixture 是合成 operation 事实，不是实际 Runtime 红绿运行。当前还不能把候选新增的同一回归测试安全注入旧 pin：baseline 路由仍要求初始 checkpoint，Runner 定义摘要绑定完整测试源码 inventory；因此真实 G13 新测试仍保持 pending。B01 的真实 GitHub 授权任务及完整源码匹配、B02 的同一新测试红绿/独立留出/Review/API 呈现和两条流程签收仍待做，见[首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)与[执行记录](验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
 
 ```mermaid
 flowchart TD
@@ -50,7 +50,7 @@ flowchart TD
   end
 
   subgraph finish[验证与交付]
-    V["06 验证复核<br/>A02 客户端观察是未验证陈述；B01 Issue 回执与只读基线可重验<br/>B02 Store 配对门已接入；同一新测试 overlay 与真实 runner/覆盖仍待验"]
+    V["06 验证复核<br/>A02 新观察会失效活动 Review；已 reviewed 结果保持终态<br/>客户端陈述仍未验证；B01/B02 真实来源、配对与 runner 仍待验"]
     Q["07 / 09 原会话交付<br/>直接回复、进度、结果、失败/取消或待对账<br/>回执重连补报；iOS 可选系统提醒，原生双端待验"]
   end
 
