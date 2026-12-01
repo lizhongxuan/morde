@@ -2788,6 +2788,27 @@ type TaskRequirementManifestConfirmation struct {
 	ConfirmedAt              pgtype.Timestamptz `json:"confirmed_at"`
 }
 
+type TaskRequirementRebaseConfirmation struct {
+	TaskID                   string             `json:"task_id"`
+	OwnerID                  string             `json:"owner_id"`
+	TaskRevision             int64              `json:"task_revision"`
+	PlanRevision             int64              `json:"plan_revision"`
+	PlanEventSequence        int64              `json:"plan_event_sequence"`
+	PriorTaskRevision        int64              `json:"prior_task_revision"`
+	PriorPlanRevision        int64              `json:"prior_plan_revision"`
+	PriorManifestDigest      []byte             `json:"prior_manifest_digest"`
+	CurrentManifestDigest    []byte             `json:"current_manifest_digest"`
+	PriorRequirementID       string             `json:"prior_requirement_id"`
+	Action                   string             `json:"action"`
+	CurrentRequirementIds    []byte             `json:"current_requirement_ids"`
+	DispositionDigest        []byte             `json:"disposition_digest"`
+	ConfirmedByUserID        string             `json:"confirmed_by_user_id"`
+	ConfirmedByPrincipalKind string             `json:"confirmed_by_principal_kind"`
+	TaskAuthorizationVersion int64              `json:"task_authorization_version"`
+	IdempotencyKey           string             `json:"idempotency_key"`
+	ConfirmedAt              pgtype.Timestamptz `json:"confirmed_at"`
+}
+
 type TaskRevisionIntent struct {
 	MessageID                  string             `json:"message_id"`
 	TaskID                     string             `json:"task_id"`
