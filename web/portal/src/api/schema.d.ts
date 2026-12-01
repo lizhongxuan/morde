@@ -4067,6 +4067,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/requirement-rebase/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm one exact redo or remove disposition
+         * @description Requires an authenticated Task reader and an Idempotency-Key. The action and target IDs are always derived from the current persisted plan; the client selects only one prior requirement ID. The server rechecks the current Task and plan revisions, plan event sequence, prior and current manifest digests, actor, authorization version, and disposition digest in the write transaction. Any Task revision, plan event, authorization, action, or target change invalidates the confirmation.
+         */
+        post: operations["confirmTaskRequirementRebaseDisposition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/artifacts/{artifact_id}/content": {
         parameters: {
             query?: never;
@@ -10293,8 +10315,25 @@ export interface components {
             cost_estimate_state: "unknown";
             steps: components["schemas"]["TaskPlanStep"][];
             requirement_manifest?: components["schemas"]["TaskPlanRequirementManifest"];
+            requirement_rebase?: components["schemas"]["TaskPlanRequirementRebase"];
             /** Format: date-time */
             created_at?: string;
+        };
+        TaskPlanRequirementRebase: {
+            /** @constant */
+            version: 1;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_sha256: string;
+            dispositions: components["schemas"]["TaskPlanRequirementRebaseDisposition"][];
+        };
+        TaskPlanRequirementRebaseDisposition: {
+            prior_requirement_id: string;
+            /** @enum {string} */
+            action: "preserve" | "reverify" | "redo" | "remove";
+            current_requirement_ids: string[];
         };
         TaskRequirementManifestConfirmationRequest: {
             /** Format: int64 */
@@ -10324,6 +10363,71 @@ export interface components {
             attested_at: string;
             /** Format: date-time */
             confirmed_at: string;
+        };
+        TaskRequirementRebaseConfirmationRequest: {
+            /** Format: int64 */
+            expected_task_revision: number;
+            /** Format: int64 */
+            expected_plan_revision: number;
+            /** Format: int64 */
+            expected_plan_event_sequence: number;
+            /** @description Selects one prior item. Action and target IDs are reloaded from the current plan. */
+            prior_requirement_id: string;
+        };
+        TaskRequirementRebaseConfirmation: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            /** Format: int64 */
+            plan_event_sequence: number;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_digest: string;
+            current_manifest_digest: string;
+            prior_requirement_id: string;
+            /** @enum {string} */
+            action: "redo" | "remove";
+            current_requirement_ids: string[];
+            disposition_digest: string;
+            /** Format: date-time */
+            confirmed_at: string;
+        };
+        TaskRequirementRebaseTargetReview: {
+            id: string;
+            statement: string;
+        };
+        TaskRequirementRebaseDispositionReview: {
+            prior_requirement_id: string;
+            prior_statement: string;
+            /** @enum {string} */
+            action: "preserve" | "reverify" | "redo" | "remove";
+            current_requirements: components["schemas"]["TaskRequirementRebaseTargetReview"][];
+            requires_confirmation: boolean;
+            confirmed: boolean;
+            /** Format: date-time */
+            confirmed_at?: string;
+            disposition_digest?: string;
+        };
+        TaskRequirementRebaseReview: {
+            /** @constant */
+            version: 1;
+            /** Format: int64 */
+            current_task_revision: number;
+            /** Format: int64 */
+            current_plan_revision: number;
+            /** Format: int64 */
+            plan_event_sequence: number;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_digest: string;
+            current_manifest_digest: string;
+            dispositions: components["schemas"]["TaskRequirementRebaseDispositionReview"][];
         };
         TaskStepRetryRequest: {
             /** Format: int64 */
@@ -11005,6 +11109,8 @@ export interface components {
             plan_event_sequence?: number;
             /** @description Present only for a current plan manifest with a matching authenticated user completeness attestation. */
             requirement_manifest_confirmation?: components["schemas"]["TaskRequirementManifestStatus"];
+            /** @description Present for an authorized current plan rebased from a prior manifest. redo/remove entries expose the exact prior-to-current mapping and per-item user confirmation status. */
+            requirement_rebase_review?: components["schemas"]["TaskRequirementRebaseReview"];
             /** @description Task-scoped model call totals from the authorized account/project usage ledger. Costs retain currency and rate snapshot versions; unknown */
             billing?: components["schemas"]["TaskBilling"];
             agents?: components["schemas"]["TaskAgentExecution"][];
@@ -19242,6 +19348,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskRequirementManifestConfirmation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    confirmTaskRequirementRebaseDisposition: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Strong quoted lowercase SHA-256 ETag of this actor's exact current disposition, returned in Task.requirement_rebase_review.dispositions[].disposition_digest. */
+                "If-Match": string;
+            };
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskRequirementRebaseConfirmationRequest"];
+            };
+        };
+        responses: {
+            /** @description Persisted user confirmation for one exact redo/remove item. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskRequirementRebaseConfirmation"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -540,6 +540,18 @@ export const portalApi = {
     }
     return confirmation;
   },
+  confirmTaskRequirementRebase: async (id: string,
+    body: components['schemas']['TaskRequirementRebaseConfirmationRequest'], dispositionDigest: string, idempotencyKey: string): Promise<void> => {
+    if (!/^[0-9a-f]{64}$/u.test(dispositionDigest)) throw new Error('要求修订确认摘要无效。');
+    if (!idempotencyKey.trim()) throw new Error('要求修订确认缺少幂等键。');
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/requirement-rebase/confirm`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey, 'If-Match': `"${dispositionDigest}"` },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) await throwResponseError(response);
+    await response.arrayBuffer();
+  },
   taskApprovals: async (options: { conversationID?: string; cursor?: string } = {}): Promise<components['schemas']['TaskApprovalPage']> =>
     unwrapApiResponse(await api.GET('/api/me/task-approvals', { params: { query: {
       limit: 100, ...(options.conversationID ? { conversation_id: options.conversationID } : {}),

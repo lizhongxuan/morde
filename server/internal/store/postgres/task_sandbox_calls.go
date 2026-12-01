@@ -112,7 +112,8 @@ func (s *Store) MarkTaskSandboxCallDispatched(ctx context.Context, value app.Tas
 	}
 	var result app.TaskSandboxCall
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if _, err := lockTaskSandboxCallLease(ctx, tx, value); err != nil {
+		taskRow, err := lockTaskSandboxCallLease(ctx, tx, value)
+		if err != nil {
 			return err
 		}
 		stored, err := getTaskSandboxCallForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.CallID)
@@ -122,6 +123,9 @@ func (s *Store) MarkTaskSandboxCallDispatched(ctx context.Context, value app.Tas
 		if !sameTaskSandboxCallRequest(stored, value) || stored.Status != task.OperationPrepared ||
 			stored.LeaseVersion != value.LeaseVersion || stored.LeaseOwner != value.LeaseOwner || !sameTaskSandboxCallAgent(stored, value) {
 			return domain.NewError(domain.CodeConflict, "Task Sandbox call is no longer prepared under this lease")
+		}
+		if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, taskDomain(taskRow)); err != nil {
+			return err
 		}
 		if err := tx.QueryRow(ctx, `UPDATE task_sandbox_call_receipts
 SET status='dispatched',sandbox_id=$2,sandbox_generation=$3,updated_at=clock_timestamp()

@@ -519,29 +519,44 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 		}
 		var planEventSequencePointer *int64
 		var requirementManifestConfirmation *app.TaskRequirementManifestConfirmation
+		var requirementRebaseReview *app.TaskRequirementRebaseReview
 		if plan != nil {
 			sequence := planEventSequence
 			planEventSequencePointer = &sequence
 			// The old plan may remain available while its Agent is stopping,
 			// but its confirmation is not current after a user revision is accepted.
-			if plan.RequirementManifest != nil && row.CurrentRevision == row.DesiredRevision {
-				digest, digestErr := plan.RequirementManifestDigest()
-				if digestErr != nil {
-					return domain.NewError(domain.CodeInvalidState, "stored task requirement manifest is invalid")
-				}
+			if row.CurrentRevision == row.DesiredRevision {
 				authorized, authErr := requireCurrentTaskAuthorizationSnapshot(ctx, tx, row)
 				if authErr != nil {
 					return authErr
 				}
 				if authorized {
-					confirmation, found, confirmationErr := readTaskRequirementManifestConfirmationForPlan(ctx, tx,
-						row.OwnerID, row.ID, *projected[0].CurrentRevision, plan.Revision, planEventSequence,
-						row.AuthVersion, digest)
-					if confirmationErr != nil {
-						return confirmationErr
+					if plan.RequirementManifest != nil {
+						digest, digestErr := plan.RequirementManifestDigest()
+						if digestErr != nil {
+							return domain.NewError(domain.CodeInvalidState, "stored task requirement manifest is invalid")
+						}
+						confirmation, found, confirmationErr := readTaskRequirementManifestConfirmationForPlan(ctx, tx,
+							row.OwnerID, row.ID, *projected[0].CurrentRevision, plan.Revision, planEventSequence,
+							row.AuthVersion, digest)
+						if confirmationErr != nil {
+							return confirmationErr
+						}
+						if found {
+							requirementManifestConfirmation = &confirmation
+						}
 					}
-					if found {
-						requirementManifestConfirmation = &confirmation
+					if previousRevisionPlan != nil && previousRevisionPlan.RequirementManifest != nil && plan.RequirementRebase != nil {
+						confirmed, confirmationErr := readTaskRequirementRebaseConfirmationsForPlan(ctx, tx, row.OwnerID, row.ID,
+							row.AuthVersion, plan, previousRevisionPlan, planEventSequence)
+						if confirmationErr != nil {
+							return confirmationErr
+						}
+						requirementRebaseReview, confirmationErr = app.BuildTaskRequirementRebaseReview(row.ID, ownerID,
+							row.AuthVersion, plan, previousRevisionPlan, planEventSequence, confirmed)
+						if confirmationErr != nil {
+							return confirmationErr
+						}
 					}
 				}
 			}
@@ -575,7 +590,8 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 			PendingRequest: pendingRequest, ClarificationRequests: clarifications,
 			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PreviousRevisionPlan: previousRevisionPlan,
 			PlanEventSequence:               planEventSequencePointer,
-			RequirementManifestConfirmation: requirementManifestConfirmation, ExternalWait: externalWait, Billing: &billing,
+			RequirementManifestConfirmation: requirementManifestConfirmation, RequirementRebaseReview: requirementRebaseReview,
+			ExternalWait: externalWait, Billing: &billing,
 		}
 		return nil
 	})

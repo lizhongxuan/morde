@@ -199,6 +199,19 @@ function taskWithStepEvidence(value: Task): Task {
         evidence_refs: [{ kind: 'action', id: step.id, task_revision: revision, sequence: step.sequence }] }] } };
 }
 
+type TaskRequirementRebaseDisposition = NonNullable<Task['requirement_rebase_review']>['dispositions'][number];
+function taskWithRequirementRebase(dispositions: TaskRequirementRebaseDisposition[]): Task {
+  const currentManifestDigest = 'b'.repeat(64);
+  const plan: NonNullable<Task['plan']> = {
+    task_revision: 4, revision: 3, goal: '按当前需求更新计划', cost_estimate_state: 'unknown', steps: [],
+    requirement_manifest: { version: 1, obligations: [], digest: currentManifestDigest },
+  };
+  return { ...task, current_revision: 4, desired_revision: 4, plan_event_sequence: 10, plan,
+    requirement_rebase_review: { version: 1, current_task_revision: 4, current_plan_revision: 3, plan_event_sequence: 10,
+      prior_task_revision: 3, prior_plan_revision: 2, prior_manifest_digest: 'a'.repeat(64),
+      current_manifest_digest: currentManifestDigest, dispositions } };
+}
+
 function taskToolStep(id: string, sequence: number, overrides: Partial<Task['steps'][number]> = {}): Task['steps'][number] {
   return { summary_truncated: false, id, sequence, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
     title: 'Run cloud dsh MCP tool: morde_web_search',
@@ -1010,6 +1023,96 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByRole('region', { name: '结果与证据对应关系' })).not.toBeInTheDocument();
     expect(within(activity).queryByRole('button', { name: '停止此任务' })).not.toBeInTheDocument();
     expect(within(activity).queryByRole('button', { name: /Workbench/ })).not.toBeInTheDocument();
+  });
+
+  it('confirms one redo requirement against its exact plan fence and refreshes the Task', async () => {
+    const redo: TaskRequirementRebaseDisposition = {
+      prior_requirement_id: 'req-old-redo', prior_statement: '旧要求：保留导出文件名。', action: 'redo',
+      current_requirements: [{ id: 'req-current-redo', statement: '当前要求：重新执行并验证导出文件名。' }],
+      requires_confirmation: true, confirmed: false, disposition_digest: 'c'.repeat(64),
+    };
+    const unchanged: TaskRequirementRebaseDisposition = {
+      prior_requirement_id: 'req-old-keep', prior_statement: '旧要求：保留配置入口。', action: 'preserve',
+      current_requirements: [{ id: 'req-current-keep', statement: '当前要求：保留配置入口。' }],
+      requires_confirmation: false, confirmed: false, disposition_digest: 'd'.repeat(64),
+    };
+    let snapshot = taskWithRequirementRebase([redo, unchanged]);
+    let request: { id: string; idempotencyKey: string | null; ifMatch: string | null; body: unknown } | undefined;
+    server.use(http.post('*/api/tasks/:id/requirement-rebase/confirm', async ({ request: incoming, params }) => {
+      request = { id: String(params.id), idempotencyKey: incoming.headers.get('Idempotency-Key'),
+        ifMatch: incoming.headers.get('If-Match'), body: await incoming.json() };
+      const review = snapshot.requirement_rebase_review!;
+      snapshot = { ...snapshot, requirement_rebase_review: { ...review, dispositions: review.dispositions.map((item) =>
+        item.prior_requirement_id === redo.prior_requirement_id ? { ...item, confirmed: true, confirmed_at: timestamp } : item) } };
+      return new HttpResponse(null, { status: 204 });
+    }));
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockImplementation(async () => snapshot);
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const rebase = within(activity).getByRole('region', { name: '旧要求修订确认' });
+    expect(rebase).toHaveTextContent('旧要求：保留导出文件名。');
+    expect(rebase).toHaveTextContent('当前要求：重新执行并验证导出文件名。');
+    expect(rebase).toHaveTextContent('写操作待确认');
+    expect(within(rebase).getAllByRole('checkbox')).toHaveLength(1);
+    const consent = within(rebase).getByRole('checkbox', { name: /我确认以上旧要求映射准确/ });
+    await user.click(consent);
+    await user.click(within(rebase).getByRole('button', { name: '确认重新执行此要求' }));
+
+    expect(await within(rebase).findByText(/已确认重新执行此项/)).toBeInTheDocument();
+    expect(request).toEqual({
+      id: task.id,
+      idempotencyKey: expect.any(String),
+      ifMatch: `"${redo.disposition_digest}"`,
+      body: { expected_task_revision: 4, expected_plan_revision: 3, expected_plan_event_sequence: 10,
+        prior_requirement_id: redo.prior_requirement_id },
+    });
+  });
+
+  it('requires an explicit withdrawal confirmation for a removed requirement', async () => {
+    const removed: TaskRequirementRebaseDisposition = {
+      prior_requirement_id: 'req-old-remove', prior_statement: '旧要求：移除临时调试开关。', action: 'remove',
+      current_requirements: [], requires_confirmation: true, confirmed: false, disposition_digest: 'e'.repeat(64),
+    };
+    let snapshot = taskWithRequirementRebase([removed]);
+    const confirm = vi.spyOn(portalApi, 'confirmTaskRequirementRebase').mockImplementation(async () => {
+      const review = snapshot.requirement_rebase_review!;
+      snapshot = { ...snapshot, requirement_rebase_review: { ...review, dispositions: review.dispositions.map((item) =>
+        item.prior_requirement_id === removed.prior_requirement_id ? { ...item, confirmed: true, confirmed_at: timestamp } : item) } };
+    });
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockImplementation(async () => snapshot);
+    const user = userEvent.setup();
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const rebase = within(activity).getByRole('region', { name: '旧要求修订确认' });
+    expect(rebase).toHaveTextContent('撤回内容：旧要求：移除临时调试开关。');
+    await user.click(within(rebase).getByRole('checkbox', { name: /我确认撤回以上旧要求/ }));
+    await user.click(within(rebase).getByRole('button', { name: '确认撤回此要求' }));
+
+    expect(await within(rebase).findByText(/已确认撤回此项/)).toBeInTheDocument();
+    expect(confirm).toHaveBeenCalledWith(task.id, { expected_task_revision: 4, expected_plan_revision: 3,
+      expected_plan_event_sequence: 10, prior_requirement_id: removed.prior_requirement_id }, removed.disposition_digest, expect.any(String));
+  });
+
+  it('hides a rebase review after its plan event fence changes', async () => {
+    const staleTask = taskWithRequirementRebase([{
+      prior_requirement_id: 'req-old-stale', prior_statement: '不能在新计划中确认的旧要求。', action: 'redo',
+      current_requirements: [{ id: 'req-current-stale', statement: '新计划要求。' }],
+      requires_confirmation: true, confirmed: false, disposition_digest: 'f'.repeat(64),
+    }]);
+    const updatedTask: Task = { ...staleTask, plan_event_sequence: 11,
+      plan: { ...staleTask.plan!, revision: staleTask.plan!.revision + 1 } };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(updatedTask);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    expect(within(activity).queryByRole('region', { name: '旧要求修订确认' })).not.toBeInTheDocument();
+    expect(within(activity).queryByText('不能在新计划中确认的旧要求。')).not.toBeInTheDocument();
   });
 
   it('shows current model and tool activity for agents that have no recorded work items yet', async () => {

@@ -35,6 +35,7 @@ CREATE UNIQUE INDEX task_artifacts_batch_revision_attempt_path_unique
 DROP INDEX task_artifacts_batch_revision_attempt_path_unique;
 DROP INDEX task_artifacts_task_revision_path_unique;
 
+-- +goose StatementBegin
 DO $$
 BEGIN
   IF EXISTS (
@@ -51,6 +52,7 @@ BEGIN
     RAISE EXCEPTION 'cannot roll back task artifact revisions while duplicate historical paths exist';
   END IF;
 END $$;
+-- +goose StatementEnd
 
 CREATE UNIQUE INDEX task_artifacts_task_path_unique
   ON task_artifacts (task_id, path)

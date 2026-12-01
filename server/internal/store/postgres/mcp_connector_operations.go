@@ -298,6 +298,11 @@ func admitMCPConnectorOperationTaskPlanStepInTx(ctx context.Context, tx pgx.Tx, 
 		return false, fmt.Errorf("read MCP Task desired revision: %w", err)
 	}
 	current.DesiredRevision = &desiredRevision
+	if operation.Status == task.OperationPrepared && !app.CloudDSHRequirementRebaseReadOnlyTool(operation.ToolName) {
+		if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, current); err != nil {
+			return false, err
+		}
+	}
 	plan, err := latestTaskPlan(ctx, tx, current.ID, *current.CurrentRevision)
 	if err != nil {
 		return false, err

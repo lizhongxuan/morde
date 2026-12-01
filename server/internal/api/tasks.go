@@ -57,6 +57,10 @@ type TaskRequirementConfirmationService interface {
 	ConfirmTaskRequirementManifest(context.Context, identity.Principal, string, app.TaskRequirementManifestConfirmationInput) (app.TaskRequirementManifestConfirmation, error)
 }
 
+type TaskRequirementRebaseConfirmationService interface {
+	ConfirmTaskRequirementRebaseDisposition(context.Context, identity.Principal, string, app.TaskRequirementRebaseConfirmationInput) (app.TaskRequirementRebaseConfirmation, error)
+}
+
 type TaskFileFetchQueryService interface {
 	GetTaskFileFetch(context.Context, identity.Principal, string, string) (app.TaskFileFetch, error)
 }
@@ -260,6 +264,7 @@ type taskResponse struct {
 	Plan                            *task.Plan                             `json:"plan,omitempty"`
 	PlanEventSequence               *int64                                 `json:"plan_event_sequence,omitempty"`
 	RequirementManifestConfirmation *taskRequirementManifestStatusResponse `json:"requirement_manifest_confirmation,omitempty"`
+	RequirementRebaseReview         *taskRequirementRebaseReviewResponse   `json:"requirement_rebase_review,omitempty"`
 	Billing                         *taskBillingResponse                   `json:"billing,omitempty"`
 }
 
@@ -267,6 +272,34 @@ type taskRequirementManifestStatusResponse struct {
 	ManifestDigest               string     `json:"manifest_digest"`
 	RequirementsCompleteAttested bool       `json:"requirements_complete_attested"`
 	AttestedAt                   *time.Time `json:"attested_at,omitempty"`
+}
+
+type taskRequirementRebaseTargetReviewResponse struct {
+	ID        task.PlanVerificationRequirementID `json:"id"`
+	Statement string                             `json:"statement"`
+}
+
+type taskRequirementRebaseDispositionReviewResponse struct {
+	PriorRequirementID   task.PlanVerificationRequirementID          `json:"prior_requirement_id"`
+	PriorStatement       string                                      `json:"prior_statement"`
+	Action               task.PlanRequirementRebaseAction            `json:"action"`
+	CurrentRequirements  []taskRequirementRebaseTargetReviewResponse `json:"current_requirements"`
+	RequiresConfirmation bool                                        `json:"requires_confirmation"`
+	Confirmed            bool                                        `json:"confirmed"`
+	ConfirmedAt          *time.Time                                  `json:"confirmed_at,omitempty"`
+	DispositionDigest    string                                      `json:"disposition_digest,omitempty"`
+}
+
+type taskRequirementRebaseReviewResponse struct {
+	Version               int                                              `json:"version"`
+	CurrentTaskRevision   int64                                            `json:"current_task_revision"`
+	CurrentPlanRevision   int64                                            `json:"current_plan_revision"`
+	PlanEventSequence     int64                                            `json:"plan_event_sequence"`
+	PriorTaskRevision     int64                                            `json:"prior_task_revision"`
+	PriorPlanRevision     int64                                            `json:"prior_plan_revision"`
+	PriorManifestDigest   string                                           `json:"prior_manifest_digest"`
+	CurrentManifestDigest string                                           `json:"current_manifest_digest"`
+	Dispositions          []taskRequirementRebaseDispositionReviewResponse `json:"dispositions"`
 }
 
 type taskExternalWaitOutcomeResponse struct {
@@ -772,6 +805,29 @@ type taskRequirementManifestConfirmationResponse struct {
 	ConfirmedAt                  time.Time  `json:"confirmed_at"`
 }
 
+type taskRequirementRebaseConfirmationRequest struct {
+	TaskRevision       int64                              `json:"expected_task_revision"`
+	PlanRevision       int64                              `json:"expected_plan_revision"`
+	PlanEventSequence  int64                              `json:"expected_plan_event_sequence"`
+	PriorRequirementID task.PlanVerificationRequirementID `json:"prior_requirement_id"`
+}
+
+type taskRequirementRebaseConfirmationResponse struct {
+	TaskID                string                               `json:"task_id"`
+	TaskRevision          int64                                `json:"task_revision"`
+	PlanRevision          int64                                `json:"plan_revision"`
+	PlanEventSequence     int64                                `json:"plan_event_sequence"`
+	PriorTaskRevision     int64                                `json:"prior_task_revision"`
+	PriorPlanRevision     int64                                `json:"prior_plan_revision"`
+	PriorManifestDigest   string                               `json:"prior_manifest_digest"`
+	CurrentManifestDigest string                               `json:"current_manifest_digest"`
+	PriorRequirementID    task.PlanVerificationRequirementID   `json:"prior_requirement_id"`
+	Action                task.PlanRequirementRebaseAction     `json:"action"`
+	CurrentRequirementIDs []task.PlanVerificationRequirementID `json:"current_requirement_ids"`
+	DispositionDigest     string                               `json:"disposition_digest"`
+	ConfirmedAt           time.Time                            `json:"confirmed_at"`
+}
+
 func (h *api) registerTasks(group *gin.RouterGroup, service TaskService) {
 	if service == nil {
 		return
@@ -785,6 +841,9 @@ func (h *api) registerTasks(group *gin.RouterGroup, service TaskService) {
 	group.GET("/tasks/:id", h.getTask(service))
 	if confirmationService, ok := service.(TaskRequirementConfirmationService); ok {
 		group.POST("/tasks/:id/requirement-manifest/confirm", h.confirmTaskRequirementManifest(confirmationService))
+	}
+	if rebaseConfirmationService, ok := service.(TaskRequirementRebaseConfirmationService); ok {
+		group.POST("/tasks/:id/requirement-rebase/confirm", h.confirmTaskRequirementRebaseDisposition(rebaseConfirmationService))
 	}
 	if detailService, ok := service.(TaskStepDetailService); ok {
 		group.GET("/tasks/:id/steps/:step_id", h.getTaskStepDetail(detailService))
@@ -873,7 +932,7 @@ func (h *api) confirmTaskRequirementManifest(service TaskRequirementConfirmation
 		ifMatchValues := c.Request.Header.Values("If-Match")
 		manifestDigest, validIfMatch := "", false
 		if len(ifMatchValues) == 1 {
-			manifestDigest, validIfMatch = taskRequirementManifestDigestIfMatch(ifMatchValues[0])
+			manifestDigest, validIfMatch = taskSHA256IfMatch(ifMatchValues[0])
 		}
 		if !validIfMatch {
 			writeError(c, domain.InvalidArgument("If-Match", "a strong quoted manifest SHA-256 precondition is required"))
@@ -912,7 +971,70 @@ func (h *api) confirmTaskRequirementManifest(service TaskRequirementConfirmation
 	}
 }
 
-func taskRequirementManifestDigestIfMatch(value string) (string, bool) {
+func (h *api) confirmTaskRequirementRebaseDisposition(service TaskRequirementRebaseConfirmationService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.RawQuery != "" {
+			writeError(c, domain.InvalidArgument("request", "task requirement rebase confirmation does not accept a query string"))
+			return
+		}
+		principal, ok := principalFrom(c)
+		if !ok {
+			unauthenticated(c)
+			return
+		}
+		taskID, ok := safeID(c, "id", domain.ValidTaskID)
+		if !ok {
+			return
+		}
+		var request taskRequirementRebaseConfirmationRequest
+		if !decodeStrictJSON(c, &request) {
+			return
+		}
+		ifMatchValues := c.Request.Header.Values("If-Match")
+		dispositionDigest, validIfMatch := "", false
+		if len(ifMatchValues) == 1 {
+			dispositionDigest, validIfMatch = taskSHA256IfMatch(ifMatchValues[0])
+		}
+		if !validIfMatch {
+			writeError(c, domain.InvalidArgument("If-Match", "a strong quoted disposition SHA-256 precondition is required"))
+			return
+		}
+		idempotencyKey := c.GetHeader("Idempotency-Key")
+		if idempotencyKey == "" {
+			writeError(c, domain.InvalidArgument("Idempotency-Key", "an idempotency key is required"))
+			return
+		}
+		confirmation, err := service.ConfirmTaskRequirementRebaseDisposition(c.Request.Context(), principal, taskID,
+			app.TaskRequirementRebaseConfirmationInput{TaskRevision: request.TaskRevision, PlanRevision: request.PlanRevision,
+				PlanEventSequence: request.PlanEventSequence, PriorRequirementID: request.PriorRequirementID,
+				DispositionDigest: dispositionDigest, IdempotencyKey: idempotencyKey})
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if confirmation.TaskID != taskID || confirmation.TaskRevision != request.TaskRevision ||
+			confirmation.PlanRevision != request.PlanRevision || confirmation.PlanEventSequence != request.PlanEventSequence ||
+			confirmation.PriorRequirementID != request.PriorRequirementID || confirmation.DispositionDigest != dispositionDigest ||
+			(confirmation.Action != task.PlanRequirementRebaseRedo && confirmation.Action != task.PlanRequirementRebaseRemove) ||
+			confirmation.ConfirmedAt.IsZero() || !validTaskRequirementRebaseResponseIDs(confirmation.CurrentRequirementIDs, confirmation.Action) {
+			writeError(c, domain.NewError(domain.CodeInternal, "task requirement rebase confirmation is invalid"))
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("Pragma", "no-cache")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("ETag", `"`+confirmation.DispositionDigest+`"`)
+		c.JSON(http.StatusOK, taskRequirementRebaseConfirmationResponse{TaskID: confirmation.TaskID,
+			TaskRevision: confirmation.TaskRevision, PlanRevision: confirmation.PlanRevision,
+			PlanEventSequence: confirmation.PlanEventSequence, PriorTaskRevision: confirmation.PriorTaskRevision,
+			PriorPlanRevision: confirmation.PriorPlanRevision, PriorManifestDigest: confirmation.PriorManifestDigest,
+			CurrentManifestDigest: confirmation.CurrentManifestDigest, PriorRequirementID: confirmation.PriorRequirementID,
+			Action: confirmation.Action, CurrentRequirementIDs: confirmation.CurrentRequirementIDs,
+			DispositionDigest: confirmation.DispositionDigest, ConfirmedAt: confirmation.ConfirmedAt})
+	}
+}
+
+func taskSHA256IfMatch(value string) (string, bool) {
 	if len(value) != 66 || value[0] != '"' || value[len(value)-1] != '"' {
 		return "", false
 	}
@@ -922,6 +1044,31 @@ func taskRequirementManifestDigestIfMatch(value string) (string, bool) {
 		return "", false
 	}
 	return digest, true
+}
+
+func validTaskRequirementRebaseResponseIDs(values []task.PlanVerificationRequirementID, action task.PlanRequirementRebaseAction) bool {
+	if len(values) > task.MaxPlanRequirementRebaseItems ||
+		(action == task.PlanRequirementRebaseRemove && len(values) != 0) ||
+		((action == task.PlanRequirementRebasePreserve || action == task.PlanRequirementRebaseReverify || action == task.PlanRequirementRebaseRedo) && len(values) == 0) ||
+		(action != task.PlanRequirementRebasePreserve && action != task.PlanRequirementRebaseReverify &&
+			action != task.PlanRequirementRebaseRedo && action != task.PlanRequirementRebaseRemove) {
+		return false
+	}
+	seen := make(map[task.PlanVerificationRequirementID]struct{}, len(values))
+	for _, value := range values {
+		raw := string(value)
+		if len(raw) != 67 || raw[:3] != "rq_" {
+			return false
+		}
+		if _, err := hex.DecodeString(raw[3:]); err != nil {
+			return false
+		}
+		if _, exists := seen[value]; exists {
+			return false
+		}
+		seen[value] = struct{}{}
+	}
+	return true
 }
 
 func (h *api) getTaskStepDetail(service TaskStepDetailService) gin.HandlerFunc {
@@ -1829,6 +1976,73 @@ func toTaskBillingResponse(value *app.TaskBilling) (*taskBillingResponse, error)
 	return result, nil
 }
 
+func toTaskRequirementRebaseReviewResponse(value app.TaskDetails) (*taskRequirementRebaseReviewResponse, error) {
+	review := value.RequirementRebaseReview
+	if review == nil || value.Task.CurrentRevision == nil || value.Plan == nil || value.PlanEventSequence == nil ||
+		value.PreviousRevisionPlan == nil || value.PreviousRevisionPlan.RequirementManifest == nil ||
+		value.Plan.RequirementManifest == nil || value.Plan.RequirementRebase == nil ||
+		review.Version != 1 || review.CurrentTaskRevision != *value.Task.CurrentRevision ||
+		review.CurrentPlanRevision != value.Plan.Revision || review.PlanEventSequence != *value.PlanEventSequence ||
+		review.PriorTaskRevision != value.PreviousRevisionPlan.TaskRevision || review.PriorPlanRevision != value.PreviousRevisionPlan.Revision ||
+		len(review.Dispositions) != len(value.Plan.RequirementRebase.Dispositions) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	priorDigest, priorErr := value.PreviousRevisionPlan.RequirementManifestDigest()
+	currentDigest, currentErr := value.Plan.RequirementManifestDigest()
+	if priorErr != nil || currentErr != nil || priorDigest != review.PriorManifestDigest || currentDigest != review.CurrentManifestDigest ||
+		!validTaskSHA256Digest(review.PriorManifestDigest) || !validTaskSHA256Digest(review.CurrentManifestDigest) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	priorByID := make(map[task.PlanVerificationRequirementID]string, len(value.PreviousRevisionPlan.RequirementManifest.Obligations))
+	currentByID := make(map[task.PlanVerificationRequirementID]string, len(value.Plan.RequirementManifest.Obligations))
+	for _, item := range value.PreviousRevisionPlan.RequirementManifest.Obligations {
+		priorByID[item.ID] = item.Statement
+	}
+	for _, item := range value.Plan.RequirementManifest.Obligations {
+		currentByID[item.ID] = item.Statement
+	}
+	dispositionByID := make(map[task.PlanVerificationRequirementID]task.PlanRequirementRebaseDisposition, len(value.Plan.RequirementRebase.Dispositions))
+	for _, disposition := range value.Plan.RequirementRebase.Dispositions {
+		dispositionByID[disposition.PriorRequirementID] = disposition
+	}
+	result := &taskRequirementRebaseReviewResponse{Version: review.Version, CurrentTaskRevision: review.CurrentTaskRevision,
+		CurrentPlanRevision: review.CurrentPlanRevision, PlanEventSequence: review.PlanEventSequence,
+		PriorTaskRevision: review.PriorTaskRevision, PriorPlanRevision: review.PriorPlanRevision,
+		PriorManifestDigest: review.PriorManifestDigest, CurrentManifestDigest: review.CurrentManifestDigest,
+		Dispositions: make([]taskRequirementRebaseDispositionReviewResponse, 0, len(review.Dispositions))}
+	for _, item := range review.Dispositions {
+		disposition, exists := dispositionByID[item.PriorRequirementID]
+		if !exists || item.PriorStatement != priorByID[item.PriorRequirementID] || item.Action != disposition.Action ||
+			!validTaskRequirementRebaseResponseIDs(disposition.CurrentRequirementIDs, disposition.Action) ||
+			len(item.CurrentRequirements) != len(disposition.CurrentRequirementIDs) {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		requiresConfirmation := item.Action == task.PlanRequirementRebaseRedo || item.Action == task.PlanRequirementRebaseRemove
+		if item.RequiresConfirmation != requiresConfirmation || item.Confirmed && (!requiresConfirmation || item.ConfirmedAt == nil || item.ConfirmedAt.IsZero()) ||
+			!item.Confirmed && item.ConfirmedAt != nil || requiresConfirmation && !validTaskSHA256Digest(item.DispositionDigest) ||
+			!requiresConfirmation && item.DispositionDigest != "" {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		entry := taskRequirementRebaseDispositionReviewResponse{PriorRequirementID: item.PriorRequirementID,
+			PriorStatement: item.PriorStatement, Action: item.Action, CurrentRequirements: make([]taskRequirementRebaseTargetReviewResponse, 0, len(item.CurrentRequirements)),
+			RequiresConfirmation: item.RequiresConfirmation, Confirmed: item.Confirmed, ConfirmedAt: item.ConfirmedAt,
+			DispositionDigest: item.DispositionDigest}
+		for index, target := range item.CurrentRequirements {
+			if target.ID != disposition.CurrentRequirementIDs[index] || target.Statement != currentByID[target.ID] {
+				return nil, domain.NewError(domain.CodeInternal, "internal error")
+			}
+			entry.CurrentRequirements = append(entry.CurrentRequirements, taskRequirementRebaseTargetReviewResponse{ID: target.ID, Statement: target.Statement})
+		}
+		result.Dispositions = append(result.Dispositions, entry)
+	}
+	return result, nil
+}
+
+func validTaskSHA256Digest(value string) bool {
+	_, ok := taskSHA256IfMatch(`"` + value + `"`)
+	return ok
+}
+
 func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 	taskSummary := value.Task
 	taskSummary.StepCount, taskSummary.CompletedStepCount = task.StepCounts(value.Steps)
@@ -1882,6 +2096,13 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			ManifestDigest:               value.RequirementManifestConfirmation.ManifestDigest,
 			RequirementsCompleteAttested: true, AttestedAt: value.RequirementManifestConfirmation.AttestedAt,
 		}
+	}
+	if value.RequirementRebaseReview != nil && !value.ReadRestricted {
+		review, reviewErr := toTaskRequirementRebaseReviewResponse(value)
+		if reviewErr != nil {
+			return taskResponse{}, reviewErr
+		}
+		response.RequirementRebaseReview = review
 	}
 	if evidence := value.ValidationEvidence; evidence != nil {
 		if value.Task.CurrentRevision == nil || evidence.TaskRevision != *value.Task.CurrentRevision || evidence.EventSequence > value.Task.EventSequence ||

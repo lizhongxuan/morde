@@ -2007,6 +2007,139 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
   </section>;
 }
 
+function taskRequirementRebaseReviewIsCurrent(task: Task,
+  review: Task['requirement_rebase_review']): review is NonNullable<Task['requirement_rebase_review']> {
+  const plan = task.plan;
+  const currentManifestDigest = plan?.requirement_manifest?.digest;
+  return Boolean(review && plan && Number.isSafeInteger(task.current_revision) &&
+    task.current_revision === task.desired_revision && task.current_revision === review.current_task_revision &&
+    plan.task_revision === review.current_task_revision && plan.revision === review.current_plan_revision &&
+    Number.isSafeInteger(task.plan_event_sequence) && task.plan_event_sequence === review.plan_event_sequence &&
+    Number.isSafeInteger(review.version) && review.version > 0 &&
+    Number.isSafeInteger(review.prior_task_revision) && review.prior_task_revision >= 0 &&
+    Number.isSafeInteger(review.prior_plan_revision) && review.prior_plan_revision >= 0 &&
+    /^[0-9a-f]{64}$/u.test(review.prior_manifest_digest) && /^[0-9a-f]{64}$/u.test(review.current_manifest_digest) &&
+    /^[0-9a-f]{64}$/u.test(currentManifestDigest ?? '') && review.current_manifest_digest === currentManifestDigest);
+}
+
+function requirementRebaseReviewFence(taskID: string, review: NonNullable<Task['requirement_rebase_review']>): string {
+  return JSON.stringify([taskID, review.version, review.current_task_revision, review.current_plan_revision,
+    review.plan_event_sequence, review.prior_task_revision, review.prior_plan_revision,
+    review.prior_manifest_digest, review.current_manifest_digest]);
+}
+
+function TaskRequirementRebaseReview({ task }: { task: Task }) {
+  const queryClient = useQueryClient();
+  const [confirmedChecks, setConfirmedChecks] = useState<Record<string, string>>({});
+  const idempotency = useRef(new Map<string, { fence: string; key: string }>());
+  const review = task.requirement_rebase_review;
+  const reviewIsCurrent = taskRequirementRebaseReviewIsCurrent(task, review);
+  const reviewFence = reviewIsCurrent ? requirementRebaseReviewFence(task.id, review) : '';
+  const mutation = useMutation({
+    mutationFn: async (input: {
+      priorRequirementID: string;
+      dispositionDigest: string;
+      fence: string;
+      idempotencyKey: string;
+      body: components['schemas']['TaskRequirementRebaseConfirmationRequest'];
+    }) => {
+      const latestReview = task.requirement_rebase_review;
+      const disposition = latestReview?.dispositions.find((item) => item.prior_requirement_id === input.priorRequirementID);
+      if (!taskRequirementRebaseReviewIsCurrent(task, latestReview) || requirementRebaseReviewFence(task.id, latestReview) !== input.fence ||
+        !disposition || disposition.disposition_digest !== input.dispositionDigest ||
+        !['redo', 'remove'].includes(disposition.action) || !disposition.requires_confirmation || disposition.confirmed) {
+        throw new Error('要求修订评审已过期或不能确认，请刷新任务状态。');
+      }
+      await portalApi.confirmTaskRequirementRebase(task.id, input.body, input.dispositionDigest, input.idempotencyKey);
+      return input;
+    },
+    onSuccess: async (_result, input) => {
+      idempotency.current.delete(input.priorRequirementID);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['task', task.id], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['assistant-account-tasks'] }),
+        queryClient.invalidateQueries({ queryKey: ['conversation-tasks', task.conversation_id] }),
+      ]);
+    },
+    onError: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['task', task.id], exact: true });
+    },
+  });
+  if (!reviewIsCurrent || !review) return null;
+  const duplicateRequirementIDs = new Set(review.dispositions.map((item) => item.prior_requirement_id)).size !== review.dispositions.length;
+  const pendingWrites = review.dispositions.filter((item) =>
+    ['redo', 'remove'].includes(item.action) && item.requires_confirmation && !item.confirmed);
+  const actionLabel = (action: string) => action === 'redo' ? '重新执行'
+    : action === 'remove' ? '撤回'
+      : action === 'preserve' ? '保留原要求'
+        : action === 'reverify' ? '重新核验' : '计划变更';
+  const currentMutationError = mutation.isError && mutation.variables?.fence === reviewFence;
+
+  return <section className="task-activity-k2 task-activity-requirement-rebase" aria-label="旧要求修订确认">
+    <h3>旧要求修订确认</h3>
+    <p>Task 修订 {review.prior_task_revision} / 计划修订 {review.prior_plan_revision} → Task 修订 {review.current_task_revision} / 计划修订 {review.current_plan_revision}</p>
+    {pendingWrites.length > 0 && <p role="status">写操作待确认：未确认的要求变更尚未提交。</p>}
+    {duplicateRequirementIDs && <p role="alert">旧要求 ID 重复，无法安全提交逐项确认。</p>}
+    {currentMutationError && <p role="alert">确认未完成：{errorDetails(mutation.error).message}</p>}
+    {review.dispositions.length > 0 ? <ol>{review.dispositions.map((item) => {
+      const priorID = safeTaskActivityText(item.prior_requirement_id, 128).value;
+      const priorStatement = safeTaskActivityText(item.prior_statement, 1_024).value;
+      const action = item.action;
+      const dispositionDigest = item.disposition_digest ?? '';
+      const isExplicitAction = action === 'redo' || action === 'remove';
+      const canConfirm = isExplicitAction && item.requires_confirmation && !item.confirmed && !duplicateRequirementIDs &&
+        /^[0-9a-f]{64}$/u.test(dispositionDigest) && (action !== 'redo' || item.current_requirements.length > 0);
+      const checkboxKey = `${reviewFence}:${priorID}`;
+      const checked = confirmedChecks[priorID] === checkboxKey;
+      const idempotencyFence = `${reviewFence}:${priorID}:${dispositionDigest}`;
+      const checkboxID = `requirement-rebase-confirm-${encodeURIComponent(task.id)}-${encodeURIComponent(priorID)}`;
+      return <li key={`${priorID}:${dispositionDigest}`}>
+        <strong>{actionLabel(action)}</strong>
+        <p><span>旧要求 · {priorID}：</span>{priorStatement}</p>
+        {action === 'remove'
+          ? <p><strong>撤回内容：</strong>{priorStatement}</p>
+          : <div><strong>当前要求映射：</strong>{item.current_requirements.length > 0
+            ? <ul>{item.current_requirements.map((requirement) => <li key={requirement.id}>
+              <code>{safeTaskActivityText(requirement.id, 128).value}</code> · {safeTaskActivityText(requirement.statement, 1_024).value}
+            </li>)}</ul>
+            : <p role="status">当前计划没有可展示的新要求映射。</p>}</div>}
+        {action === 'remove' && item.current_requirements.length > 0 && <div><strong>相关当前要求：</strong><ul>{item.current_requirements.map((requirement) => <li key={requirement.id}>
+          <code>{safeTaskActivityText(requirement.id, 128).value}</code> · {safeTaskActivityText(requirement.statement, 1_024).value}
+        </li>)}</ul></div>}
+        {isExplicitAction && item.confirmed && <p role="status">已确认{actionLabel(action)}此项{item.confirmed_at && Number.isFinite(Date.parse(item.confirmed_at))
+          ? ` · ${formatDate(item.confirmed_at)}` : ''}</p>}
+        {canConfirm && <div role="group" aria-label={`确认${actionLabel(action)}要求 ${priorID}`}>
+          <p role="status">{mutation.isPending && mutation.variables?.priorRequirementID === item.prior_requirement_id
+            ? '正在提交写操作确认…' : '写操作待确认：确认后服务端才会应用此项变更。'}</p>
+          <label htmlFor={checkboxID}>
+            <input id={checkboxID} type="checkbox" checked={checked} disabled={mutation.isPending}
+              onChange={(event) => setConfirmedChecks((current) => ({ ...current,
+                [priorID]: event.currentTarget.checked ? checkboxKey : '' }))} />
+            {action === 'redo' ? '我确认以上旧要求映射准确，并同意按当前要求重新执行。' : '我确认撤回以上旧要求，当前计划不再保留它。'}
+          </label>
+          {!/^[0-9a-f]{64}$/u.test(dispositionDigest) && <p role="alert">确认摘要无效，暂不能提交。</p>}
+          {action === 'redo' && item.current_requirements.length === 0 && <p role="alert">缺少当前要求映射，暂不能确认重新执行。</p>}
+          <button type="button" className="button button-small button-primary" disabled={!canConfirm || !checked || mutation.isPending}
+            onClick={() => {
+              const existing = idempotency.current.get(item.prior_requirement_id);
+              const idempotencyKey = existing?.fence === idempotencyFence ? existing.key : newIdempotencyKey();
+              idempotency.current.set(item.prior_requirement_id, { fence: idempotencyFence, key: idempotencyKey });
+              mutation.mutate({ priorRequirementID: item.prior_requirement_id, dispositionDigest,
+                fence: reviewFence, idempotencyKey, body: { expected_task_revision: review.current_task_revision,
+                  expected_plan_revision: review.current_plan_revision, expected_plan_event_sequence: review.plan_event_sequence,
+                  prior_requirement_id: item.prior_requirement_id } });
+            }}>
+            {mutation.isPending && mutation.variables?.priorRequirementID === item.prior_requirement_id
+              ? '正在确认…' : action === 'redo' ? '确认重新执行此要求' : '确认撤回此要求'}
+          </button>
+        </div>}
+        {item.requires_confirmation && !item.confirmed && !isExplicitAction && <p role="status">此变更需要确认，但当前操作类型不支持逐项提交。</p>}
+        {!item.requires_confirmation && <p role="status">此项不要求额外确认。</p>}
+      </li>;
+    })}</ol> : <p role="status">当前计划没有旧要求变更。</p>}
+  </section>;
+}
+
 function TaskRequirementManifestReview({ task }: { task: Task }) {
   const queryClient = useQueryClient();
   const [attested, setAttested] = useState(false);
@@ -5272,6 +5405,7 @@ export function Assistant() {
         aria-label="重试任务" disabled={retryingModelRecovery} onClick={createTaskModelRecoveryRetryHandler(task)}>
         <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
       </button>}
+      <TaskRequirementRebaseReview task={task} />
       <TaskRequirementManifestReview task={task} />
       {projection && (projection.dependencies.length > 0 || projection.child_jobs.length > 0) && <section className="task-activity-k2" aria-label="任务依赖与子任务">
         <h3>任务依赖与子任务</h3>

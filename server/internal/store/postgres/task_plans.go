@@ -492,6 +492,21 @@ func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, 
 		if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(*current, previous); err != nil {
 			return domain.NewError(domain.CodeInvalidState, "Task requirements have not been rebased from the prior plan")
 		}
+		confirmed, err := readTaskRequirementRebaseConfirmationsForPlan(ctx, tx, ownerID, taskID,
+			authorizationVersion, current, previous, eventSequence)
+		if err != nil {
+			return err
+		}
+		review, err := app.BuildTaskRequirementRebaseReview(taskID, ownerID, authorizationVersion,
+			current, previous, eventSequence, confirmed)
+		if err != nil {
+			return err
+		}
+		for _, disposition := range review.Dispositions {
+			if disposition.RequiresConfirmation && !disposition.Confirmed {
+				return domain.NewError(domain.CodeInvalidState, "Task requirements need per-item user confirmation before completion")
+			}
+		}
 		return nil
 	}
 	if current.RequirementManifest == nil {
@@ -921,6 +936,11 @@ func admitCloudDSHTaskPlanStepOperationDispatchInTx(ctx context.Context, tx pgx.
 	if current.CurrentRevision == nil || *current.CurrentRevision < 0 || current.DesiredRevision == nil ||
 		*current.DesiredRevision != *current.CurrentRevision {
 		return taskPlanStepBindingConflict(planStepReadinessTaskRevisionStale)
+	}
+	if operation.Status == task.OperationPrepared && !app.CloudDSHRequirementRebaseReadOnlyTool(operation.ToolName) {
+		if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, current); err != nil {
+			return err
+		}
 	}
 	if (planRevision == 0) != (planStepID == "") {
 		return domain.InvalidArgument("task_plan_step", "task plan step metadata is incomplete")

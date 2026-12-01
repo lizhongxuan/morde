@@ -434,3 +434,11 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 
 - PC Task 详情将所有已核验产物按 `task_revision` 分为当前、历史与修订待确认；当前候选差异与当前成果证据只读取当前 Task 修订，历史产物保留打开入口，不会冒充新候选证据。PC 文件面板显示产物来源修订。
 - Portal `Assistant.test.tsx` 全部 386 项通过，包含产物/候选定向用例；`npm run typecheck`、按 OpenAPI 重新生成 `schema.d.ts` 和 `git diff --check` 通过。`make pc` 从源码完成 PC 构建并打开原生客户端；只读查看现有 Task 页面，没有同一 Task 多修订产物样例可验证历史读取权限。iOS 与正式结果的跨端接续仍待实机验收。
+
+## S05c · 逐项 redo/remove 用户确认 · 2026-12-01
+
+- 新增 `task_requirement_rebase_confirmations`（migration `00302`），每条旧要求的 `redo/remove` receipt 绑定当前 Task/plan 修订、当前计划事件序号、前后 manifest 摘要、动作与目标 ID、当前授权版本、确认用户/凭据类型和幂等键。确认请求只选择旧要求 ID，动作与目标始终从当前持久计划读取；强 `If-Match` 使用该用户、映射和授权版本的精确 disposition SHA-256。
+- Task 详情仅在当前授权且计划 fence 匹配时投影旧要求原文、动作、新要求映射和逐项确认状态。PC 卡片对 redo/remove 分别显示执行或撤回内容、要求单项勾选并逐项提交；无效或变化后的 fence 不显示为有效确认。
+- 未确认的 redo/remove 同时受 App Broker 和 PostgreSQL completion 事务栅栏约束。PostgreSQL 在 Host、MCP connector、Hub command/file.put、Hostless Sandbox prepared→dispatched 事务中复核每个待确认项；没有在通用 plan binding fence 上误挡只读 admission。
+- 验证通过：`cd server && go test ./internal/domain/task ./internal/app ./internal/api -count=1`；App 定向确认/工具门用例；API 强 If-Match、严格请求、幂等键与身份传递用例。隔离本机 PostgreSQL 16 实际应用 migration 00302 后，`TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanChange` 与 `TestPostgresTaskRequirementRebaseDispatchRequiresLegacyManifestAttestation` 通过，分别覆盖逐项隔离/幂等/计划事件变化/dispatch/completion，以及旧计划缺 manifest 时“无当前清单确认则拒绝派发、确认为完整后放行”。Host/MCP/Hub/Sandbox/file-fetch 相关 Store 派发回归及 migration rollback 受影响组共 15 项通过。`cd server && go test ./... -count=1` 通过；因未设置 `CH_TEST_DATABASE_URL`，其中 PostgreSQL 集成测试按项目约定跳过，另由前述一次性 PostgreSQL 组实测。Portal `npm run generate:api`、`npm run typecheck`、`npm test -- src/routes/Assistant.test.tsx`（389/389）及 `git diff --check` 通过；`gofmt -d` 无输出。`make pc` 从源码构建并启动实际 `morde-pc`，客户端显示原对话、任务详情和发送区；现有任务无 redo/remove 待确认数据，故此为启动与页面可用 smoke，不计作 S05 逐项确认的 PC 交互验收。构建有既有 Vite 大 chunk advisory。
+- 本次完整 `go test -timeout=30m ./internal/store/postgres -count=1` 未通过：运行到 30 分钟时，迁移回滚夹具触发了 `00301_task_artifact_task_revision.sql` 的 Down `DO $$` 未被 Goose StatementBegin/End 包围问题，并超时。已补齐 Down 块分段标记；之前失败的六类迁移回滚用例加新 S05 回归重新通过，派发定向组也通过；完整 Store 套件未在修复后重跑。未访问测试机、未修改远端数据或部署。

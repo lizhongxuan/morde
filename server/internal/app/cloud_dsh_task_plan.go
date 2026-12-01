@@ -256,7 +256,69 @@ func cloudDSHTaskPlanRequirementRebasePending(details TaskDetails) bool {
 		}
 		delete(priorIDs, disposition.PriorRequirementID)
 	}
-	return len(priorIDs) != 0
+	if len(priorIDs) != 0 {
+		return true
+	}
+	hasConfirmableDisposition := false
+	for _, disposition := range rebase.Dispositions {
+		if disposition.Action == task.PlanRequirementRebaseRedo || disposition.Action == task.PlanRequirementRebaseRemove {
+			hasConfirmableDisposition = true
+			break
+		}
+	}
+	if !hasConfirmableDisposition {
+		return false
+	}
+	review := details.RequirementRebaseReview
+	if review == nil || review.Version != 1 || review.CurrentTaskRevision != current.TaskRevision ||
+		review.CurrentPlanRevision != current.Revision || details.PlanEventSequence == nil ||
+		review.PlanEventSequence != *details.PlanEventSequence || review.PriorTaskRevision != previous.TaskRevision ||
+		review.PriorPlanRevision != previous.Revision || review.PriorManifestDigest != digest ||
+		review.CurrentManifestDigest != current.RequirementManifest.Digest || len(review.Dispositions) != len(rebase.Dispositions) {
+		return true
+	}
+	reviewByID := make(map[task.PlanVerificationRequirementID]TaskRequirementRebaseDispositionReview, len(review.Dispositions))
+	for _, item := range review.Dispositions {
+		reviewByID[item.PriorRequirementID] = item
+	}
+	for _, disposition := range rebase.Dispositions {
+		if disposition.Action != task.PlanRequirementRebaseRedo && disposition.Action != task.PlanRequirementRebaseRemove {
+			continue
+		}
+		item, exists := reviewByID[disposition.PriorRequirementID]
+		expectedDigest, digestErr := task.RequirementRebaseDispositionDigest(task.PlanRequirementRebaseConfirmationFence{
+			TaskID: details.Task.ID, TaskRevision: current.TaskRevision, PlanRevision: current.Revision,
+			PlanEventSequence: *details.PlanEventSequence, PriorTaskRevision: previous.TaskRevision,
+			PriorPlanRevision: previous.Revision, PriorManifestSHA256: digest,
+			CurrentManifestSHA256: current.RequirementManifest.Digest,
+			PriorRequirementID:    disposition.PriorRequirementID, Action: disposition.Action,
+			CurrentRequirementIDs: disposition.CurrentRequirementIDs,
+			AuthorizationVersion:  details.Task.Authorization.Version, ActorUserID: details.Task.OwnerID,
+		})
+		if !exists || !item.RequiresConfirmation || !item.Confirmed || item.Action != disposition.Action ||
+			digestErr != nil || item.DispositionDigest != expectedDigest ||
+			!sameTaskRequirementRebaseReviewTargets(item.CurrentRequirements, current, disposition.CurrentRequirementIDs) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameTaskRequirementRebaseReviewTargets(review []TaskRequirementRebaseTargetReview, current *task.Plan,
+	targetIDs []task.PlanVerificationRequirementID) bool {
+	if current == nil || current.RequirementManifest == nil || len(review) != len(targetIDs) {
+		return false
+	}
+	byID := make(map[task.PlanVerificationRequirementID]string, len(current.RequirementManifest.Obligations))
+	for _, obligation := range current.RequirementManifest.Obligations {
+		byID[obligation.ID] = obligation.Statement
+	}
+	for index, id := range targetIDs {
+		if review[index].ID != id || review[index].Statement != byID[id] {
+			return false
+		}
+	}
+	return true
 }
 
 func cloudDSHRequirementRebaseReadOnlyTool(name string) bool {
@@ -271,6 +333,13 @@ func cloudDSHRequirementRebaseReadOnlyTool(name string) bool {
 		}
 	}
 	return false
+}
+
+// CloudDSHRequirementRebaseReadOnlyTool classifies tools that may continue
+// while per-item redo/remove confirmations are pending. Store dispatch fences
+// reuse this policy at their transactional side-effect boundary.
+func CloudDSHRequirementRebaseReadOnlyTool(name string) bool {
+	return cloudDSHRequirementRebaseReadOnlyTool(name)
 }
 
 func (b *CloudDSHToolBroker) executeTaskPlan(ctx context.Context, claimed task.Task, call ModelToolCall, recovering bool, checkpointOutput *string) (AgentToolResult, error) {

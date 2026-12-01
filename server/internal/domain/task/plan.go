@@ -220,6 +220,70 @@ type PlanRequirementRebaseDisposition struct {
 	CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
 }
 
+// PlanRequirementRebaseConfirmationFence binds a user's per-item approval to
+// the exact current plan event and both requirement manifests.
+type PlanRequirementRebaseConfirmationFence struct {
+	TaskID                string
+	TaskRevision          int64
+	PlanRevision          int64
+	PlanEventSequence     int64
+	PriorTaskRevision     int64
+	PriorPlanRevision     int64
+	PriorManifestSHA256   string
+	CurrentManifestSHA256 string
+	PriorRequirementID    PlanVerificationRequirementID
+	Action                PlanRequirementRebaseAction
+	CurrentRequirementIDs []PlanVerificationRequirementID
+	AuthorizationVersion  int64
+	ActorUserID           string
+}
+
+// RequirementRebaseDispositionDigest returns the canonical SHA-256 digest
+// used as the strong If-Match fence for one redo/remove confirmation.
+func RequirementRebaseDispositionDigest(fence PlanRequirementRebaseConfirmationFence) (string, error) {
+	if !domain.ValidTaskID(fence.TaskID) || fence.TaskRevision < 0 || fence.PlanRevision < 1 || fence.PlanEventSequence < 1 ||
+		fence.PriorTaskRevision < 0 || fence.PriorTaskRevision >= fence.TaskRevision || fence.PriorPlanRevision < 1 ||
+		!validPlanSHA256(fence.PriorManifestSHA256) || !validPlanSHA256(fence.CurrentManifestSHA256) ||
+		!validPlanRequirementID(fence.PriorRequirementID) || !domain.ValidUserID(fence.ActorUserID) || fence.AuthorizationVersion < 1 ||
+		(fence.Action != PlanRequirementRebaseRedo && fence.Action != PlanRequirementRebaseRemove) ||
+		len(fence.CurrentRequirementIDs) > MaxPlanRequirementRebaseItems ||
+		(fence.Action == PlanRequirementRebaseRemove && len(fence.CurrentRequirementIDs) != 0) ||
+		(fence.Action == PlanRequirementRebaseRedo && len(fence.CurrentRequirementIDs) == 0) {
+		return "", errors.New("task requirement rebase confirmation fence is invalid")
+	}
+	targets := append([]PlanVerificationRequirementID(nil), fence.CurrentRequirementIDs...)
+	sort.Slice(targets, func(i, j int) bool { return targets[i] < targets[j] })
+	for i, id := range targets {
+		if !validPlanRequirementID(id) || i > 0 && targets[i-1] == id {
+			return "", errors.New("task requirement rebase confirmation targets are invalid")
+		}
+	}
+	payload := struct {
+		Version               int                             `json:"version"`
+		TaskID                string                          `json:"task_id"`
+		TaskRevision          int64                           `json:"task_revision"`
+		PlanRevision          int64                           `json:"plan_revision"`
+		PlanEventSequence     int64                           `json:"plan_event_sequence"`
+		PriorTaskRevision     int64                           `json:"prior_task_revision"`
+		PriorPlanRevision     int64                           `json:"prior_plan_revision"`
+		PriorManifestSHA256   string                          `json:"prior_manifest_sha256"`
+		CurrentManifestSHA256 string                          `json:"current_manifest_sha256"`
+		PriorRequirementID    PlanVerificationRequirementID   `json:"prior_requirement_id"`
+		Action                PlanRequirementRebaseAction     `json:"action"`
+		CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
+		AuthorizationVersion  int64                           `json:"authorization_version"`
+		ActorUserID           string                          `json:"actor_user_id"`
+	}{1, fence.TaskID, fence.TaskRevision, fence.PlanRevision, fence.PlanEventSequence,
+		fence.PriorTaskRevision, fence.PriorPlanRevision, fence.PriorManifestSHA256, fence.CurrentManifestSHA256,
+		fence.PriorRequirementID, fence.Action, targets, fence.AuthorizationVersion, fence.ActorUserID}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
+}
+
 // PlanVerificationObligation is one candidate explicit verification request.
 // Ref only links items within a tool call; the App replaces it with a
 // deterministic ID after resolving Source. Neither Ref nor ID proves that the
