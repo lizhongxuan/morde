@@ -93,6 +93,7 @@ type taskValidationRegressionTestPairReceipt struct {
 	PackageSelector             string                                   `json:"package_selector"`
 	TestSelector                string                                   `json:"test_selector"`
 	TargetTestName              string                                   `json:"target_test_name"`
+	TargetTestPath              string                                   `json:"target_test_path"`
 	TestDefinitionSHA256        string                                   `json:"test_definition_sha256"`
 	OverlaySHA256               string                                   `json:"overlay_sha256"`
 	OverlayFiles                []taskValidationRegressionOverlayFile    `json:"overlay_files"`
@@ -894,7 +895,7 @@ func taskValidationPairOverlayMatchesCandidate(pair *taskValidationRegressionTes
 	}
 	seenPaths := make(map[string]struct{}, len(pair.OverlayFiles))
 	packageName := ""
-	changed := false
+	targetChanged := false
 	digestFiles := make([]taskValidationRegressionOverlayDigestFile, 0, len(pair.OverlayFiles))
 	for _, overlay := range pair.OverlayFiles {
 		if workspace.ValidateRelativePath(overlay.Path) != nil || !strings.HasSuffix(overlay.Path, "_test.go") ||
@@ -925,8 +926,10 @@ func taskValidationPairOverlayMatchesCandidate(pair *taskValidationRegressionTes
 			file.Chunks[0].SHA256 != file.SHA256 {
 			return false
 		}
-		if sourceSHA, exists := baselineSources[overlay.Path]; !exists || sourceSHA != overlay.SHA256 {
-			changed = true
+		if overlay.Path == pair.TargetTestPath {
+			if sourceSHA, exists := baselineSources[overlay.Path]; !exists || sourceSHA != overlay.SHA256 {
+				targetChanged = true
+			}
 		}
 		digestFiles = append(digestFiles, taskValidationRegressionOverlayDigestFile{
 			Path: overlay.Path, Package: overlay.Package, Kind: overlay.Kind, SizeBytes: overlay.SizeBytes,
@@ -940,7 +943,7 @@ func taskValidationPairOverlayMatchesCandidate(pair *taskValidationRegressionTes
 	}
 	digest := sha256.Sum256(encoded)
 	recomputed := hex.EncodeToString(digest[:])
-	return changed && recomputed == pair.OverlaySHA256 && pair.TestDefinitionSHA256 == recomputed
+	return targetChanged && recomputed == pair.OverlaySHA256 && pair.TestDefinitionSHA256 == recomputed
 }
 
 type taskValidationRegressionOverlayDigestFile struct {
@@ -1053,7 +1056,7 @@ func taskValidationRegressionPairReplay(ctx context.Context, tx pgx.Tx, claim ap
 	}
 	checkStep, check := replayPlanStep(plan, candidateFact.CheckID)
 	testName, packageSelector, targetOK := taskValidationPlanTargetedGoTestIdentity(check)
-	if checkStep.ID != candidateFact.CheckID || !targetOK || check.Command != app.TaskValidationRegressionPairG13Command ||
+	if checkStep.ID != candidateFact.CheckID || !targetOK ||
 		len(check.RequirementIDs) != 1 ||
 		check.RequirementIDs[0] != requirementID || requirementID == "" || operation.row.executionKind != "operation" ||
 		operation.row.operationTaskRevision != claim.TaskRevision || operation.row.operationWorkspaceID != baseline.WorkspaceID ||
@@ -1288,22 +1291,8 @@ func taskValidationPlanTargetedGoTestIdentity(check *task.PlanVerificationCheck)
 		len(check.CoveragePaths) != 1 {
 		return "", "", false
 	}
-	fields := strings.Fields(check.Command)
-	var testName, packageSelector string
-	switch {
-	case len(fields) == 4 && fields[0] == "go" && fields[1] == "test" &&
-		strings.HasPrefix(fields[2], "-run=^") && strings.HasSuffix(fields[2], "$"):
-		testName = strings.TrimSuffix(strings.TrimPrefix(fields[2], "-run=^"), "$")
-		packageSelector = fields[3]
-	case len(fields) == 8 && fields[0] == "go" && fields[1] == "test" && fields[2] == "-vet=off" &&
-		fields[3] == "-run" && strings.HasPrefix(fields[4], "'^Test") && strings.HasSuffix(fields[4], "$'") &&
-		fields[5] == "-count=1" && fields[6] == "-v" && fields[7] == "." && strings.Join(fields, " ") == check.Command:
-		testName = strings.TrimSuffix(strings.TrimPrefix(fields[4], "'^"), "$'")
-		packageSelector = fields[7]
-	default:
-		return "", "", false
-	}
-	if !validExactGoTestName(testName) || check.Selectors[0] != testName {
+	testName, packageSelector, parsed := app.ParseTaskValidationRegressionGoTestCommand(check.Command)
+	if !parsed || !validExactGoTestName(testName) || check.Selectors[0] != testName {
 		return "", "", false
 	}
 	coveragePath := strings.TrimPrefix(packageSelector, "./")

@@ -44,6 +44,13 @@ func TestInitialIssueBaselineGoTestViewRequiresExactCurrentPinnedSource(t *testi
 	if err != nil || view == nil || view.ViewID != evidence.BaselineView.ViewID {
 		t.Fatalf("verified initial Go test did not select its pinned baseline: view=%+v err=%v", view, err)
 	}
+	timedCall := call
+	timedCall.Arguments = `{"workspace_id":"w1234567","command":"go test ./...","timeout":120}`
+	timedView, err := executor.initialIssueBaselineGoTestView(ctx, current,
+		AgentToolRequest{Call: timedCall, Arguments: json.RawMessage(timedCall.Arguments)}, current.WorkspaceID)
+	if err != nil || timedView == nil || timedView.ViewID != evidence.BaselineView.ViewID {
+		t.Fatalf("valid shell timeout prevented the pinned baseline selection: view=%+v err=%v", timedView, err)
+	}
 
 	for name, mutate := range map[string]func(*task.Task, *TaskGitHubIssueBaselineEvidence, *ModelToolCall){
 		"candidate checkpoint advanced": func(value *task.Task, _ *TaskGitHubIssueBaselineEvidence, _ *ModelToolCall) {

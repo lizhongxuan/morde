@@ -229,6 +229,65 @@ func TestTaskWorkspaceManifestResponseValidatesDirectoryOnlyPages(t *testing.T) 
 	}
 }
 
+func TestTaskWorkspaceManifestResponsePaginatesEntriesWithAncestorMetadata(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	viewID := "v" + strings.Repeat("a", 64)
+	modTime := int64(100)
+	request := TaskWorkspaceManifestRequest{HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1,
+		InputManifestSHA256: strings.Repeat("b", 64), ViewID: viewID, Limit: 1}
+	file := func(name string) contract.TaskWorkspaceManifestFile {
+		return contract.TaskWorkspaceManifestFile{Path: name, SizeBytes: 5,
+			SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", Mode: 0o600,
+			MetadataKnown: true, Chunks: []contract.TaskWorkspaceManifestChunk{{
+				SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", SizeBytes: 5}}}
+	}
+	response := func(name, cursor string) TaskWorkspaceManifestResponse {
+		return TaskWorkspaceManifestResponse{ProtocolVersion: ProtocolVersion, HostFence: fence, TaskID: taskID,
+			WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputManifestSHA256: request.InputManifestSHA256,
+			ViewID: viewID, ManifestSHA256: strings.Repeat("c", 64), Files: []contract.TaskWorkspaceManifestFile{file(name)},
+			EmptyDirectories: []string{}, Directories: []contract.TaskWorkspaceManifestDirectory{
+				{Path: ".", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true}, {Path: "src", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true}}, NextCursor: cursor}
+	}
+	first := response("src/a.go", "src/a.go")
+	if !taskWorkspaceManifestResponseMatches(first, taskID, request) {
+		t.Fatal("first page rejected its root and ancestor metadata")
+	}
+	request.AfterPath = first.NextCursor
+	second := response("src/b.go", "src/b.go")
+	if !taskWorkspaceManifestResponseMatches(second, taskID, request) {
+		t.Fatal("second page rejected repeated ancestor metadata")
+	}
+	request.AfterPath = second.NextCursor
+	third := response("src/c.go", "")
+	if !taskWorkspaceManifestResponseMatches(third, taskID, request) {
+		t.Fatal("last page rejected a valid nested file")
+	}
+	for name, mutate := range map[string]func(*TaskWorkspaceManifestResponse){
+		"invented directory": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories = append(page.Directories, contract.TaskWorkspaceManifestDirectory{Path: "unrelated", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true})
+		},
+		"missing ancestor": func(page *TaskWorkspaceManifestResponse) { page.Directories = page.Directories[:1] },
+		"duplicate directory": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories = append(page.Directories, page.Directories[1])
+		},
+		"unsorted directory metadata": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories[0], page.Directories[1] = page.Directories[1], page.Directories[0]
+		},
+		"directory cursor":         func(page *TaskWorkspaceManifestResponse) { page.NextCursor = "src" },
+		"replayed entry":           func(page *TaskWorkspaceManifestResponse) { page.Files[0] = file("src/b.go") },
+		"too many entries":         func(page *TaskWorkspaceManifestResponse) { page.Files = append(page.Files, file("src/d.go")) },
+		"case-mismatched ancestor": func(page *TaskWorkspaceManifestResponse) { page.Directories[1].Path = "Src" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			page := response("src/c.go", "")
+			mutate(&page)
+			if taskWorkspaceManifestResponseMatches(page, taskID, request) {
+				t.Fatal("invalid page was accepted")
+			}
+		})
+	}
+}
+
 func TestTaskWorkspaceManifestResponseValidatesSymlinkMetadataWithoutBlocks(t *testing.T) {
 	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
 	viewID := "v" + strings.Repeat("a", 64)

@@ -115,6 +115,7 @@ type TaskValidationRegressionPairReceipt struct {
 	PackageSelector             string                                `json:"package_selector"`
 	TestSelector                string                                `json:"test_selector"`
 	TargetTestName              string                                `json:"target_test_name"`
+	TargetTestPath              string                                `json:"target_test_path"`
 	TestDefinitionSHA256        string                                `json:"test_definition_sha256"`
 	OverlaySHA256               string                                `json:"overlay_sha256"`
 	OverlayFiles                []TaskValidationRegressionOverlayFile `json:"overlay_files"`

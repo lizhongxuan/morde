@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,50 @@ func TestCgroupPopulated(t *testing.T) {
 				t.Fatalf("cgroupPopulated()=(%v,%v), want (%v,error=%v)", got, err, test.populated, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestTrustedGoWaitsOnlyForNaturallyEmptyCgroup(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "events")
+	next := filepath.Join(dir, "next")
+	if err := os.WriteFile(events, []byte("populated 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("populated 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed := make(chan error, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		changed <- os.Rename(next, events)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !waitForNaturalCgroupExit(ctx, events, time.Millisecond) {
+		t.Fatal("a naturally emptied cgroup was not observed")
+	}
+	if err := <-changed; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(events, []byte("populated 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	timed, cancelTimed := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelTimed()
+	if waitForNaturalCgroupExit(timed, events, time.Millisecond) {
+		t.Fatal("a still populated cgroup was treated as clean after timeout")
+	}
+	if waitForNaturalCgroupExit(ctx, filepath.Join(dir, "missing"), time.Millisecond) {
+		t.Fatal("unreadable cgroup events were treated as clean")
+	}
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := os.WriteFile(events, []byte("populated 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if waitForNaturalCgroupExit(cancelled, events, time.Millisecond) {
+		t.Fatal("cancelled work was treated as clean")
 	}
 }
 
@@ -286,6 +331,30 @@ func TestGoTestRunParserFailsClosedOnIncompleteOrSkippedEvents(t *testing.T) {
 		{name: "duplicate package start", output: encodeGoTestEvents(t, []goTestEvent{
 			{Action: "start", Package: packagePath}, {Action: "start", Package: packagePath},
 		})},
+		{name: "build failure has no executed failing test", output: encodeGoTestEvents(t, []goTestEvent{
+			{Action: "start", Package: packagePath},
+			{Action: "output", Package: packagePath, Output: "FAIL\t" + packagePath + "\t[build failed]\n"},
+			{Action: "fail", Package: packagePath},
+		})},
+		{name: "failure summary cannot replace a test run", output: encodeGoTestEvents(t, []goTestEvent{
+			{Action: "start", Package: packagePath},
+			{Action: "output", Package: packagePath, Output: "FAIL\t" + packagePath + "\t0.001s\n"},
+			{Action: "fail", Package: packagePath},
+		})},
+		{name: "failure summary for another package", output: encodeGoTestEvents(t, []goTestEvent{
+			{Action: "start", Package: packagePath}, {Action: "run", Package: packagePath, Test: "TestAlpha"},
+			{Action: "output", Package: packagePath, Test: "TestAlpha", Output: "assertion failed\n"},
+			{Action: "fail", Package: packagePath, Test: "TestAlpha"},
+			{Action: "output", Package: packagePath, Output: "FAIL\texample.test/other\t0.001s\n"},
+			{Action: "fail", Package: packagePath},
+		})},
+		{name: "failure summary without duration", output: encodeGoTestEvents(t, []goTestEvent{
+			{Action: "start", Package: packagePath}, {Action: "run", Package: packagePath, Test: "TestAlpha"},
+			{Action: "output", Package: packagePath, Test: "TestAlpha", Output: "assertion failed\n"},
+			{Action: "fail", Package: packagePath, Test: "TestAlpha"},
+			{Action: "output", Package: packagePath, Output: "FAIL\t" + packagePath + "\tno-duration\n"},
+			{Action: "fail", Package: packagePath},
+		})},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, _, _, valid := parseGoTestRun(test.output, discovered, source); valid {
@@ -334,6 +403,7 @@ func TestGoTestRunParserReturnsExactFailureRootsAndSignature(t *testing.T) {
 		{Action: "output", Package: packagePath, Test: "TestAlpha", Output: "expected 1, got 2\n"},
 		{Action: "fail", Package: packagePath, Test: "TestAlpha"},
 		{Action: "output", Package: packagePath, Output: "FAIL\n"},
+		{Action: "output", Package: packagePath, Output: "FAIL\t" + packagePath + "\t0.001s\n"},
 		{Action: "fail", Package: packagePath},
 	}
 	output := encodeGoTestEvents(t, events)
@@ -388,23 +458,181 @@ func TestParseRegressionTestPairCommandUsesNarrowTargetedWhitelist(t *testing.T)
 	}{
 		{command: "go test -vet=off -run '^TestG13PublicLiteralBracketValue$' -count=1 -v .", valid: true},
 		{command: "go test -vet=off -run '^TestPairCase$' -count=1 -v ./internal/app", valid: true},
-		{command: "go test -run=^TestPairCase$ ."},
+		{command: "go test -run=^TestPairCase$ .", valid: true},
+		{command: "go test ./pkg -run TestAgentFix", valid: true},
+		{command: "go test -run TestAgentFix", valid: true},
+		{command: `go test -run "^TestDoubleQuoted$" ./pkg`, valid: true},
+		{command: `go test -run="^TestDoubleQuoted$" ./pkg`, valid: true},
+		{command: "go test -count 1 -run=TestOtherFix -v ./internal/app", valid: true},
 		{command: "go test ./..."},
-		{command: "go test -run '^TestPairCase$' ."},
+		{command: "go test -run '^TestPairCase$' .", valid: true},
 		{command: "go test -vet=all -run '^TestPairCase$' -count=1 -v ."},
-		{command: "go test -vet=off -run 'TestPairCase' -count=1 -v ."},
+		{command: "go test -vet=off -run 'TestPairCase' -count=1 -v .", valid: true},
 		{command: "go test -vet=off -run '^TestPairCase$' -count=2 -v ."},
 		{command: "go test -vet=off -run '^TestPairCase$' -count=1 -v .; echo unsafe"},
+		{command: "go test -run TestPairCase ./../outside"},
+		{command: "go test -run TestPairCase ./pkg;id"},
+		{command: "go test -run TestPairCase -run TestOther ."},
+		{command: "go test -run 'TestPairCase.*' ."},
+		{command: `go test -run "^TestDoubleQuoted$|id$" .`},
 	} {
 		got, ok := parseRegressionTestPairCommand(test.command)
 		if ok != test.valid {
 			t.Fatalf("parseRegressionTestPairCommand(%q)=(%+v,%v), want valid=%v", test.command, got, ok, test.valid)
 		}
 		if ok && (got.spec.ScopeMode != "targeted" || got.spec.TestSelector == "" || got.spec.PackageSelector == "./..." ||
-			got.vetOff != strings.Contains(test.command, "-vet=off") || got.countOne != strings.Contains(test.command, "-count=1") ||
+			got.vetOff != strings.Contains(test.command, "-vet=off") || !got.countOne ||
 			got.verbose != strings.Contains(test.command, " -v ")) {
 			t.Fatalf("pair command parsed to unexpected scope/options: %+v", got)
 		}
+	}
+}
+
+func TestRegressionPairRejectsAmbiguousUnanchoredTestSelection(t *testing.T) {
+	tests := map[string]map[string]bool{"example/pkg": {"TestAgentFix": true, "TestAgentFixExtra": true, "TestOther": true}}
+	if regressionPairSelectorMatchesOnlyTarget(tests, "TestAgentFix", "TestAgentFix") {
+		t.Fatal("unanchored selector also matches a second test")
+	}
+	if !regressionPairSelectorMatchesOnlyTarget(tests, "^TestAgentFix$", "TestAgentFix") ||
+		!regressionPairSelectorMatchesOnlyTarget(tests, "TestOther", "TestOther") ||
+		regressionPairSelectorMatchesOnlyTarget(tests, "TestMissing", "TestMissing") {
+		t.Fatal("pair selector did not bind exactly one discovered target")
+	}
+	selected := []string{"example/pkg\x00TestAgentFix"}
+	if !sameGoTestSelectionAfterScan(selected, tests, "^TestAgentFix$") ||
+		sameGoTestSelectionAfterScan(selected, tests, "^TestOther$") ||
+		sameGoTestSelectionAfterScan(selected, tests, "") {
+		t.Fatal("post-run inventory must compare only the selected test, without hiding actual inventory drift")
+	}
+}
+
+func TestRegressionPairPreflightFallbackHonorsStop(t *testing.T) {
+	handler := &ShellHandler{operations: map[string]operationRecord{
+		"ready": {phase: operationRunning}, "stopped": {phase: operationStopRequested},
+		"active": {phase: operationRunning, groupPath: "/active"},
+	}}
+	if !handler.prepareAfterRegressionPairPreflight("ready") || handler.operations["ready"].phase != operationPreparing {
+		t.Fatal("completed preflight did not restore ordinary launch state")
+	}
+	if handler.prepareAfterRegressionPairPreflight("stopped") || handler.prepareAfterRegressionPairPreflight("active") ||
+		handler.prepareAfterRegressionPairPreflight("missing") || handler.operations["stopped"].phase != operationStopRequested {
+		t.Fatal("preflight fallback ignored a stop, active cgroup, or missing operation")
+	}
+}
+
+func TestRegressionPairUsesBoundedDefaultTimeoutOnlyWhenOmitted(t *testing.T) {
+	for _, entry := range []struct {
+		name, arguments string
+		max             time.Duration
+		paired          bool
+		want            time.Duration
+	}{
+		{name: "ordinary command keeps 30 seconds", arguments: `{"command":"go test -run TestFix"}`, max: maxShellTimeout, want: 30 * time.Second},
+		{name: "authorized pair defaults to configured maximum", arguments: `{"command":"go test -run TestFix"}`, max: maxShellTimeout, paired: true, want: 5 * time.Minute},
+		{name: "lower configured maximum bounds pair", arguments: `{"command":"go test -run TestFix"}`, max: 90 * time.Second, paired: true, want: 90 * time.Second},
+		{name: "maximum below ordinary default is respected", arguments: `{"command":"go test -run TestFix"}`, max: 10 * time.Second, paired: true, want: 10 * time.Second},
+		{name: "explicit short timeout is respected", arguments: `{"command":"go test -run TestFix","timeout":7}`, max: maxShellTimeout, paired: true, want: 7 * time.Second},
+		{name: "explicit long timeout is respected", arguments: `{"command":"go test -run TestFix","timeout":60}`, max: maxShellTimeout, paired: true, want: 60 * time.Second},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			args, ordinary, err := parseShellArguments(json.RawMessage(entry.arguments), entry.max)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := shellOperationTimeout(args, ordinary, entry.max, entry.paired); got != entry.want {
+				t.Fatalf("effective timeout = %s, want %s", got, entry.want)
+			}
+		})
+	}
+	if _, _, err := parseShellArguments(json.RawMessage(`{"command":"go test -run TestFix","timeout":91}`), 90*time.Second); err == nil {
+		t.Fatal("explicit timeout above the handler cap was accepted")
+	}
+}
+
+func TestRegressionPairFallbackRetainsOriginalDeadline(t *testing.T) {
+	started := time.Now().Add(-10 * time.Second)
+	ctx, cancel := shellFallbackContext(context.Background(), started, 30*time.Second)
+	deadline, ok := ctx.Deadline()
+	cancel()
+	if !ok || !deadline.Equal(started.Add(30*time.Second)) {
+		t.Fatalf("fallback deadline = %v, want original start plus 30 seconds", deadline)
+	}
+	expired, cancelExpired := shellFallbackContext(context.Background(), time.Now().Add(-31*time.Second), 30*time.Second)
+	defer cancelExpired()
+	if !errors.Is(expired.Err(), context.DeadlineExceeded) {
+		t.Fatal("expired preflight incorrectly reset the ordinary command timeout")
+	}
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	stopped, cancelStopped := shellFallbackContext(parent, time.Now(), 30*time.Second)
+	defer cancelStopped()
+	if !errors.Is(stopped.Err(), context.Canceled) {
+		t.Fatal("fallback ignored cancellation of the original operation")
+	}
+}
+
+func TestRegressionPairTimeoutDoesNotReturnPartialReceipts(t *testing.T) {
+	// Model a timeout after a candidate succeeded but baseline work or the
+	// following snapshot check has exhausted the shared deadline.
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	partial := json.RawMessage(`{"exit_code":0,"regression_test_pair_receipt":{"version":1}}`)
+	encoded, err := regressionPairExecutionResult(expired, partial, ErrInvalidShellRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		ExitCode int             `json:"exit_code"`
+		TimedOut bool            `json:"timed_out"`
+		Pair     json.RawMessage `json:"regression_test_pair_receipt"`
+	}
+	if err := json.Unmarshal(encoded, &result); err != nil || result.ExitCode != 124 || !result.TimedOut || len(result.Pair) != 0 {
+		t.Fatalf("timed-out pair returned an invalid or partial result: %s, %v", encoded, err)
+	}
+	stopped, cancelStopped := context.WithCancel(context.Background())
+	cancelStopped()
+	if encoded, err := regressionPairExecutionResult(stopped, partial, nil); !errors.Is(err, ErrShellOperationCancelled) || encoded != nil {
+		t.Fatalf("cancelled pair returned a result: %s, %v", encoded, err)
+	}
+	if encoded, err := regressionPairExecutionResult(context.Background(), nil, errRegressionPairUnavailable); !errors.Is(err, errRegressionPairUnavailable) || encoded != nil {
+		t.Fatalf("preflight failure was not preserved for ordinary fallback: %s, %v", encoded, err)
+	}
+}
+
+func TestRegressionPairFindsActualChangedTestDeclaration(t *testing.T) {
+	candidatePath, baselinePath := t.TempDir(), t.TempDir()
+	candidateBytes := []byte("package pkg\nimport \"testing\"\nfunc TestAgentFix(t *testing.T) { t.Error(\"new assertion\") }\nfunc TestOther(t *testing.T) {}\n")
+	baselineBytes := []byte("package pkg\nimport \"testing\"\nfunc TestAgentFix(t *testing.T) { t.Error(\"old assertion\") }\n")
+	if err := os.WriteFile(filepath.Join(candidatePath, "fix_test.go"), candidateBytes, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baselinePath, "old_test.go"), baselineBytes, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	candidateRoot, err := os.OpenRoot(candidatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidateRoot.Close()
+	baselineRoot, err := os.OpenRoot(baselinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer baselineRoot.Close()
+	candidate := goSourceInventory{all: map[string]goPackageInventory{"example/pkg": {importPath: "example/pkg", relativeDir: ".", testGoFiles: []string{"fix_test.go"}}}}
+	baseline := goSourceInventory{all: map[string]goPackageInventory{"example/pkg": {importPath: "example/pkg", relativeDir: ".", testGoFiles: []string{"old_test.go"}}}}
+	path, candidateDigest, found, ok := regressionPairTestDeclaration(candidateRoot, candidate, "TestAgentFix")
+	_, baselineDigest, baselineFound, baselineOK := regressionPairTestDeclaration(baselineRoot, baseline, "TestAgentFix")
+	if !ok || !found || !baselineOK || !baselineFound || path != "fix_test.go" || candidateDigest == baselineDigest {
+		t.Fatalf("target test declaration identity invalid: path=%q candidate=%q baseline=%q found=%t/%t valid=%t/%t",
+			path, candidateDigest, baselineDigest, found, baselineFound, ok, baselineOK)
+	}
+	_, _, missing, valid := regressionPairTestDeclaration(baselineRoot, baseline, "TestNewTarget")
+	if !valid || missing {
+		t.Fatal("new test was not identified as absent from the baseline")
+	}
+	if _, _, _, valid := regressionPairTestDeclaration(candidateRoot, candidate, "TestAgentFix;touch"); valid {
+		t.Fatal("invalid target produced a test declaration identity")
 	}
 }
 
@@ -624,16 +852,116 @@ func TestBubblewrapWorkspaceBindUsesInheritedDirectoryDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer workspace.Close()
-	command := (&ShellHandler{bwrapPath: "/usr/bin/bwrap"}).command(shellArguments{Command: "true"}, workspace, "/workspace", "/workspace")
+	command := (&ShellHandler{bwrapPath: "/usr/bin/bwrap"}).command(shellArguments{Command: "true"}, workspace, "/workspace", "/workspace/nested")
 	if len(command.ExtraFiles) != 1 || command.ExtraFiles[0] != workspace {
 		t.Fatalf("inherited descriptors=%v, want the verified Workspace directory", command.ExtraFiles)
 	}
+	bound, cwdSet := false, false
 	for index, argument := range command.Args {
 		if argument == "--bind" && index+2 < len(command.Args) && command.Args[index+1] == "/proc/self/fd/3" && command.Args[index+2] == "/workspace" {
-			return
+			bound = true
+		}
+		if argument == "--chdir" && index+1 < len(command.Args) && command.Args[index+1] == "/workspace/nested" {
+			cwdSet = true
 		}
 	}
-	t.Fatalf("bubblewrap did not bind from the inherited directory descriptor: %v", command.Args)
+	if !bound || !cwdSet {
+		t.Fatalf("bubblewrap did not bind and chdir into the verified Workspace: %v", command.Args)
+	}
+}
+
+func TestTrustedGoJailKeepsTempAndMemoryBounded(t *testing.T) {
+	workspace, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	handler := &ShellHandler{bwrapPath: "/usr/bin/bwrap"}
+	goArgs := handler.goCommand([]string{"test", "-count=1", "."}, workspace,
+		"/home/gem/workspace/wabc1234", "/home/gem/workspace/wabc1234").Args
+	shellArgs := handler.command(shellArguments{Command: "true"}, workspace,
+		"/home/gem/workspace/wabc1234", "/home/gem/workspace/wabc1234").Args
+	hasTmpSize := func(args []string, size int) bool {
+		for index := 0; index+3 < len(args); index++ {
+			if args[index] == "--size" && args[index+1] == strconv.Itoa(size) && args[index+2] == "--tmpfs" && args[index+3] == "/tmp" {
+				return true
+			}
+		}
+		return false
+	}
+	if maxTrustedGoTempBytes > maxMemoryPerAction || !hasTmpSize(goArgs, maxTrustedGoTempBytes) || !hasTmpSize(shellArgs, maxTempBytes) {
+		t.Fatalf("unexpected bounded temporary storage: go=%v shell=%v", goArgs, shellArgs)
+	}
+}
+
+func TestShellPathIncludesVerifiedGoToolchainForFallback(t *testing.T) {
+	workspace, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	for _, entry := range []struct {
+		goPath  string
+		include bool
+	}{
+		{goPath: "/usr/local/go/bin/go", include: true},
+		{goPath: "/usr/bin/go", include: false},
+		{include: false},
+	} {
+		handler := &ShellHandler{bwrapPath: "/usr/bin/bwrap", goPath: entry.goPath}
+		command := handler.command(shellArguments{Command: "go version"}, workspace,
+			"/home/gem/workspace/wabc1234", "/home/gem/workspace/wabc1234")
+		found := false
+		for i := 0; i+2 < len(command.Args); i++ {
+			if command.Args[i] == "--setenv" && command.Args[i+1] == "PATH" {
+				found = strings.HasPrefix(command.Args[i+2], "/usr/local/go/bin:")
+			}
+		}
+		if found != entry.include {
+			t.Fatalf("Go path %q included in shell PATH=%t, want %t", entry.goPath, found, entry.include)
+		}
+	}
+}
+
+func TestTrustedGoJailUsesPrivateReadOnlyTelemetryOffMode(t *testing.T) {
+	workspace, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	mode, err := openTrustedGoTelemetryMode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mode.Close()
+	handler := &ShellHandler{bwrapPath: "/usr/bin/bwrap"}
+	for _, entry := range []struct {
+		name    string
+		overlay *regressionTestOverlayMount
+		wantFD  string
+	}{
+		{name: "candidate", wantFD: "4"},
+		{name: "baseline overlay", overlay: &regressionTestOverlayMount{candidateDir: workspace, overlayDir: workspace}, wantFD: "6"},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			command := handler.goCommandWithRegressionOverlay([]string{"env", "GOTELEMETRY"}, workspace,
+				"/home/gem/workspace/wabc1234", "/home/gem/workspace/wabc1234", entry.overlay, mode)
+			foundMode, foundPrivateConfig := false, false
+			for i := 0; i+2 < len(command.Args); i++ {
+				foundMode = foundMode || command.Args[i] == "--ro-bind-data" && command.Args[i+1] == entry.wantFD &&
+					command.Args[i+2] == "/home/gem/.config/go/telemetry/mode"
+				foundPrivateConfig = foundPrivateConfig || command.Args[i] == "--setenv" && command.Args[i+1] == "XDG_CONFIG_HOME" &&
+					command.Args[i+2] == "/home/gem/.config"
+			}
+			if !foundMode || !foundPrivateConfig || command.ExtraFiles[len(command.ExtraFiles)-1] != mode {
+				t.Fatalf("Go jail is missing its fixed read-only telemetry configuration: %v", command.Args)
+			}
+		})
+	}
+	contents, err := io.ReadAll(mode)
+	if err != nil || string(contents) != "off\n" {
+		t.Fatalf("Go telemetry mode contents = %q, %v", contents, err)
+	}
 }
 
 func TestTrustedGoBaselineUsesReadOnlyBindAndRejectsWrites(t *testing.T) {

@@ -482,3 +482,17 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - Task 步骤、计划事件和 Agent checkpoint 使用各自序号，PC 在各来源内保序后按保存时间近似合并；checkpoint 保存时间不等于实际发生时间，不能据此签收跨来源精确时序。
 - Portal `Assistant.test.tsx` 396/396、类型检查和修改文件 ESLint 通过（仍有既有 `localFinalDeliveries` Hook 依赖警告）。覆盖对话与步骤混排、来源序号独立、详情/返回滚动位置、清单确认 fence、原会话依据、未发布任务的候选差异及授权拒绝。
 - `make pc` 从源码构建，随后使用同一构建的本地隔离 Electron bundle、独立 profile、回环 Portal 和临时 PostgreSQL 16 实测：原会话的验证要求可展开，未提交确认；任务详情没有上述模块，两条合成 checkpoint 对话分列在合成工具步骤前后，点开长对话后能滚至结束标记并返回列表。`TestNativeDesktopAcceptance` 在手工结束后检查观察未写入、Review 仍为 pending。夹具对话、步骤与模型均为合成数据，只证明此 PC 交互，不是 C07/G13 真实闭环、跨端或隔夜验收。
+
+## S05 · 重复确认复审 · 2026-12-01
+
+- 当前 redo/remove 一律逐项确认，与“用户已明确且低风险的修改不重复确认”的产品要求存在差距。旧计划中的单一来源与原消息摘要只能证明消息身份，不能证明该要求没有同时来自 Workspace 强制规则；仅凭模型映射、关键词或用户消息摘要放行不安全。
+- 曾试验只对个人 Task 的特殊双句式和要求字段不变的 redo 免确认，并以 App/API、本地 PostgreSQL 和 iOS 模型测试检查过期、撤权及投影；独立复核发现正常计划对未改变要求应使用原本无需确认的 reverify，真实普通交办不会依赖该 redo 特例。该试验代码已撤回，测试通过不代表 S05 产品问题已解决。当前确认与工具审批逻辑保持原状。
+- 后续需要可核实的用户修改、要求多来源和当前授权绑定，区分强制规则、范围变化及实际需审批操作；还须验证普通中文交办、项目任务、撤权、跨端及实际 DSH 流程。S05 保持未完成。
+
+## B02g · 按计划生成配对与本地 Linux 实跑 · 2026-12-01
+
+- 移除精确 G13 命令白名单。仅当当前必需计划检查绑定单个字面 Go 根测试和本地包、候选已推进且有当前 B01 授权基线 pin 时，才申请复合配对；目标测试声明须相对基线新增或修改。Runner 从候选建立有界只读测试 overlay，基线与候选使用相同环境和工具链，强制 `-count=1`；未锚定名称会命中其他测试时不产配对。Store 继续复核当前授权、来源、候选 manifest、两侧快照和 Runner 收据。不支持的命令仍可按普通工具路径执行，不因缺配对而假称验证通过。旧配对收据若缺少本次新增的目标测试路径，会保持 pending，需要重跑才能生成可复核收据。
+- 修复 Runtime manifest 分页误把重复父目录计入游标限额、Shell 实际工作目录未切换，以及 Go 可信运行的冷编译临时空间和遥测子进程问题。可信 Go 的临时目录上限为 512 MiB、受原 cgroup 内存上限约束；配置文件为私有只读的 telemetry=off。短暂残留进程最多等待 500 ms 自然退出，只有实际观察到空 cgroup 且未停止/超时才出收据。Go 失败汇总行需与已执行失败测试及包匹配，构建失败或零测试不算红例。
+- 本机隔离 Ubuntu ARM64 VM 使用 bubblewrap、cgroup v2 和 Go 1.27.1 实跑 `TestShellJailIntegration` 及 `TestRegressionPairRealRunnerIntegration`，均通过。合成基线返回 0，候选返回 1；候选新增测试与无关测试同时存在，实际收到所选测试的基线失败、候选通过以及匹配的环境、工具链和前后快照收据。该用例还检查 telemetry 配置不可写及普通 Shell 可找到 Go。首次配对耗时 50.68 秒，超过普通 Shell 未指定超时时的 30 秒默认值；修复后仅授权配对在未指定 timeout 时采用不超过运行器配置上限的预算，显式 timeout 不变、回退普通 Shell 时按原始开始时间恢复原预算。以不填写 timeout 的同一合成场景再次实跑通过，耗时 58.46 秒；超时返回失败且不产生配对收据。
+- `cd server && go test ./internal/app ./internal/runtimeclient -count=1` 通过；本机 loopback PostgreSQL 16 的 `TestPostgresTaskValidationPlanCheckReplayVerifiesReceiptAndSources` 和 `TestTaskValidationReplaySkipsBaselineViewWhenPairTrustFails` 通过；`cd runtime/morde-runtime && go test ./... -count=1` 通过。VM、数据库均为本机隔离测试，未向外发送文件。
+- 这是合成样本和分层组件验证，不代表真实 GitHub Issue、真实 DSH 交办、G13 留出或 PC/iOS 闭环；测试红绿也不单独证明测试覆盖业务要求。B01/B02、V01–V03 继续保持未完成。

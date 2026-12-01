@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -493,8 +494,10 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 	}
 	pathsByFolded := make(map[string]string, len(response.Files)+len(response.EmptyDirectories)+len(response.Directories))
 	filePaths := make(map[string]struct{}, len(response.Files))
+	entryPaths := make([]string, 0, len(response.Files)+len(response.EmptyDirectories))
 	files := make([]workspace.File, 0, len(response.Files))
 	hasHardlinks := false
+	previousFile := ""
 	for _, file := range response.Files {
 		chunks := make([]workspace.Chunk, len(file.Chunks))
 		for index, chunk := range file.Chunks {
@@ -506,9 +509,10 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 			SizeBytes: file.SizeBytes, SHA256: file.SHA256, Mode: file.Mode, ModTimeNS: file.ModTimeNS,
 			MetadataKnown: file.MetadataKnown, Xattrs: xattrs, ACL: acl, Chunks: chunks,
 		}
-		if workspace.ValidateFile(converted) != nil {
+		if workspace.ValidateFile(converted) != nil || file.Path <= previousFile {
 			return false
 		}
+		previousFile = file.Path
 		hasHardlinks = hasHardlinks || converted.HardlinkTo != ""
 		key := strings.ToLower(file.Path)
 		if _, exists := pathsByFolded[key]; exists {
@@ -516,22 +520,63 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 		}
 		pathsByFolded[key] = file.Path
 		filePaths[key] = struct{}{}
+		entryPaths = append(entryPaths, file.Path)
 		files = append(files, converted)
 	}
+	previousEmptyDirectory := ""
 	for _, directory := range response.EmptyDirectories {
-		if workspace.ValidateRelativePath(directory) != nil {
+		if workspace.ValidateRelativePath(directory) != nil || directory <= previousEmptyDirectory {
 			return false
 		}
+		previousEmptyDirectory = directory
 		key := strings.ToLower(directory)
-		if _, exists := filePaths[key]; exists {
-			return false
-		}
-		if previous, exists := pathsByFolded[key]; exists && previous != directory {
+		if _, exists := pathsByFolded[key]; exists {
 			return false
 		}
 		pathsByFolded[key] = directory
+		entryPaths = append(entryPaths, directory)
+	}
+	if len(entryPaths) > request.Limit || response.NextCursor != "" && len(entryPaths) == 0 {
+		return false
+	}
+	sort.Strings(entryPaths)
+	previous := request.AfterPath
+	for _, entry := range entryPaths {
+		if entry <= previous {
+			return false
+		}
+		previous = entry
+	}
+	if response.NextCursor != "" && response.NextCursor != entryPaths[len(entryPaths)-1] {
+		return false
+	}
+
+	// Runtime returns metadata for the root and the ancestors of the page's
+	// entries. Those directories are not cursor entries and may also appear on
+	// later pages. Legacy peers can omit directory metadata entirely.
+	wantedDirectories := make(map[string]struct{})
+	addParents := func(value string) {
+		for {
+			value = path.Dir(value)
+			wantedDirectories[value] = struct{}{}
+			if value == "." {
+				break
+			}
+		}
+	}
+	if request.AfterPath == "" {
+		wantedDirectories["."] = struct{}{}
+	}
+	for _, file := range response.Files {
+		addParents(file.Path)
+	}
+	for _, directory := range response.EmptyDirectories {
+		wantedDirectories[directory] = struct{}{}
+		addParents(directory)
 	}
 	directories := make([]workspace.Directory, 0, len(response.Directories))
+	seenDirectories := make(map[string]struct{}, len(response.Directories))
+	previousDirectory := ""
 	for _, directory := range response.Directories {
 		mode := directory.Mode
 		xattrs, acl := workspaceNativeMetadataFromContract(directory.Xattrs, directory.ACL)
@@ -539,10 +584,18 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 			Path: directory.Path, Mode: &mode, ModTimeNS: directory.ModTimeNS,
 			MetadataKnown: directory.MetadataKnown, Xattrs: xattrs, ACL: acl,
 		}
-		if workspace.ValidateDirectory(converted, true) != nil {
+		if workspace.ValidateDirectory(converted, true) != nil || directory.Path <= previousDirectory {
+			return false
+		}
+		previousDirectory = directory.Path
+		if _, expected := wantedDirectories[directory.Path]; !expected {
 			return false
 		}
 		key := strings.ToLower(directory.Path)
+		if _, duplicate := seenDirectories[key]; duplicate {
+			return false
+		}
+		seenDirectories[key] = struct{}{}
 		if _, exists := filePaths[key]; exists {
 			return false
 		}
@@ -552,20 +605,8 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 		pathsByFolded[key] = directory.Path
 		directories = append(directories, converted)
 	}
-	if len(pathsByFolded) > request.Limit || response.NextCursor != "" && len(pathsByFolded) == 0 {
+	if len(response.Directories) > 0 && len(response.Directories) != len(wantedDirectories) {
 		return false
-	}
-	paths := make([]string, 0, len(pathsByFolded))
-	for _, path := range pathsByFolded {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	previous := request.AfterPath
-	for _, path := range paths {
-		if path <= previous {
-			return false
-		}
-		previous = path
 	}
 	if !hasHardlinks {
 		if _, err := workspace.ManifestTreeSHA256(files, response.EmptyDirectories); err != nil {
@@ -579,7 +620,7 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 	if workspace.ValidateNoSymlinkDescendants(files, manifestDirectories) != nil {
 		return false
 	}
-	return response.NextCursor == "" || len(paths) > 0 && response.NextCursor == paths[len(paths)-1]
+	return true
 }
 
 func workspaceNativeMetadataFromContract(xattrs []contract.WorkspaceExtendedAttribute, acl *contract.WorkspaceNativeACL) ([]workspace.ExtendedAttribute, *workspace.NativeACL) {

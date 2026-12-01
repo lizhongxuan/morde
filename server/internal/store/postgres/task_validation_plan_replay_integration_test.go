@@ -111,8 +111,8 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 		t.Fatalf("read exact user requirement source: %v", err)
 	}
 	sourceDigest := sha256.Sum256([]byte(sourceContent))
-	const testName = "TestG13PublicLiteralBracketValue"
-	const targetedCommand = app.TaskValidationRegressionPairG13Command
+	const testName = "TestAgentAuthoredRegression"
+	const targetedCommand = "go test -run TestAgentAuthoredRegression ."
 	obligation := task.PlanVerificationObligation{Statement: "Run the targeted regression test",
 		Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeTargeted,
 		CoveragePaths: []string{"."}, Selectors: []string{testName}, Source: task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
@@ -200,7 +200,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
 	const overlayPath = "pair_test.go"
-	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestG13PublicLiteralBracketValue(t *testing.T) {}\n")
+	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestAgentAuthoredRegression(t *testing.T) {}\n")
 	overlaySHA := sha256.Sum256(overlaySource)
 	overlayChunk := workspace.Chunk{SHA256: hex.EncodeToString(overlaySHA[:]), SizeBytes: int64(len(overlaySource))}
 	overlayChunks, err := json.Marshal([]workspace.Chunk{overlayChunk})
@@ -441,7 +441,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	overlayDigest := sha256.Sum256(overlayDigestJSON)
 	pairReceipt := taskValidationRegressionTestPairReceipt{
 		Version: 1, PairingReceiptSHA256: issueBaseline.BaselineView.PairingReceiptSHA256,
-		PackageSelector: ".", TestSelector: "^" + testName + "$", TargetTestName: testName,
+		PackageSelector: ".", TestSelector: "^" + testName + "$", TargetTestName: testName, TargetTestPath: overlayPath,
 		TestDefinitionSHA256: hex.EncodeToString(overlayDigest[:]), OverlaySHA256: hex.EncodeToString(overlayDigest[:]),
 		OverlayFiles: []taskValidationRegressionOverlayFile{{Path: overlayPath, Package: "postgres", Kind: "test",
 			SizeBytes: int64(len(overlaySource)), Mode: 420, SHA256: hex.EncodeToString(overlaySHA[:]), Chunks: []workspace.Chunk{overlayChunk}}},
@@ -566,6 +566,9 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		},
 		"candidate exit code must match top-level operation": func(pair *taskValidationRegressionTestPairReceipt) {
 			pair.CandidateRunner.ExitCode = 1
+		},
+		"selected test source must be part of the candidate overlay": func(pair *taskValidationRegressionTestPairReceipt) {
+			pair.TargetTestPath = "another_test.go"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -30,6 +30,7 @@ func (e *RuntimeToolExecutor) initialIssueBaselineGoTestView(ctx context.Context
 		WorkspaceID string `json:"workspace_id"`
 		Command     string `json:"command"`
 		CWD         string `json:"cwd"`
+		Timeout     int64  `json:"timeout"`
 	}
 	if decodeStrictRuntimeResult([]byte(request.Arguments), &shell) != nil || shell.WorkspaceID != workspaceID ||
 		shell.Command != activity.verificationCheck.Command || shell.CWD != "" || !taskValidationGoRunnerCommand(shell.Command) {
