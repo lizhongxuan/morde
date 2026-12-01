@@ -2580,7 +2580,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-        ])
+        ], resetExistingAccount: true)
 
         let composer = app.textFields["morde.chat.composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 15))
@@ -2684,7 +2684,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-        ], resetExistingAccount: true)
+        ])
         XCTAssertTrue(app.staticTexts["Task A coordinator"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["Task B research"].exists)
 
@@ -3053,13 +3053,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(approvalTask.waitForExistence(timeout: 15))
         approvalTask.tap()
 
-        let approvalStatus = app.staticTexts["morde.task.status"]
+        let approvalStatus = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(approvalStatus.waitForExistence(timeout: 15))
         XCTAssertTrue(approvalStatus.label.contains("等你审批"))
         XCTAssertTrue(app.staticTexts["Review local change"].exists)
         XCTAssertTrue(app.buttons["morde.task.approval.reject.r0000001"].exists)
         XCTAssertTrue(app.buttons["morde.task.approval.approve.r0000001"].exists)
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.clarification.submit"].exists)
         attachScreen(app, named: "MDA-04 waiting approval task detail")
 
@@ -3068,7 +3067,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(clarificationTask.waitForExistence(timeout: 10))
         clarificationTask.tap()
 
-        let clarificationStatus = app.staticTexts["morde.task.status"]
+        let clarificationStatus = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(clarificationStatus.waitForExistence(timeout: 15))
         XCTAssertTrue(clarificationStatus.label.contains("等待你补充信息"))
         let question = app.staticTexts["morde.task.clarification.question"]
@@ -3081,7 +3080,6 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent"].exists,
                        "An ordinary clarification must remain text-only.")
         XCTAssertFalse(submit.isEnabled, "An empty answer must not be submitted.")
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
         answer.tap()
@@ -3089,7 +3087,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(submit.isEnabled, "A nonempty answer should enable the existing submit action.")
         attachScreen(app, named: "MDA-04 waiting clarification task detail")
         submit.tap()
-        let answeredStatus = app.staticTexts["morde.task.status"]
+        let answeredStatus = app.staticTexts["morde.taskDynamics.status"]
         let completed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
                                                   object: answeredStatus)
         XCTAssertEqual(XCTWaiter.wait(for: [completed], timeout: 15), .completed,
@@ -3307,18 +3305,16 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskDetailRequestsFixture",
             "-morde.localTaskPagesOtherWaitReasonFixture",
-        ])
+        ], resetExistingAccount: true)
         app.buttons["morde.nav.tab.tasks"].tap()
 
         let task = app.buttons["morde.tasks.row.q0000101"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
-        let status = app.staticTexts["morde.task.status"]
+        let status = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(status.waitForExistence(timeout: 15))
         XCTAssertTrue(status.label.contains("操作结果待核对"))
-        XCTAssertTrue(status.label.contains("Review operation result"))
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.clarification.submit"].exists)

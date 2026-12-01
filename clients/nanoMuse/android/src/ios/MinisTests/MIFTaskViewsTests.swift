@@ -238,6 +238,142 @@ final class MIFTaskViewsTests: XCTestCase {
         XCTAssertNil(MIFTaskPresentation.currentPlan(stale))
     }
 
+    func testRequirementRebaseReviewDecodesAndConfirmationCarriesExactFenceAndHeaders() throws {
+        let task = try decodeRequirementRebaseTask()
+        let review = try XCTUnwrap(task.requirement_rebase_review)
+        XCTAssertEqual(review.version, 1)
+        XCTAssertEqual(review.prior_task_revision, 3)
+        XCTAssertEqual(review.current_task_revision, 4)
+        XCTAssertEqual(review.current_plan_revision, 6)
+        XCTAssertEqual(review.plan_event_sequence, 18)
+        XCTAssertEqual(review.dispositions.count, 3)
+        XCTAssertEqual(review.dispositions[0].prior_statement, "Payment retries remain bounded.")
+        XCTAssertEqual(review.dispositions[0].action, "redo")
+        XCTAssertEqual(review.dispositions[0].current_requirements.first?.statement,
+                       "Verify the new bounded retry behavior.")
+        XCTAssertFalse(review.dispositions[0].confirmed)
+
+        let priorPaymentID = rebaseRequirementID("1")
+        let priorLegacyID = rebaseRequirementID("2")
+        let request = try XCTUnwrap(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: task, priorRequirementID: priorPaymentID))
+        XCTAssertEqual(request.path, "/api/tasks/q1234567/requirement-rebase/confirm")
+        XCTAssertEqual(request.headers["If-Match"], "\"\(String(repeating: "a", count: 64))\"")
+        XCTAssertEqual(request.body["expected_task_revision"] as? Int64, 4)
+        XCTAssertEqual(request.body["expected_plan_revision"] as? Int64, 6)
+        XCTAssertEqual(request.body["expected_plan_event_sequence"] as? Int64, 18)
+        XCTAssertEqual(request.body["prior_requirement_id"] as? String, priorPaymentID)
+        XCTAssertEqual(Set(request.body.keys), Set([
+            "expected_task_revision", "expected_plan_revision", "expected_plan_event_sequence", "prior_requirement_id",
+        ]), "The API body must not contain the action, target IDs, or If-Match digest.")
+        XCTAssertEqual(request.retryFingerprintBody["_if_match_fence"] as? String,
+                       request.headers["If-Match"])
+
+        let removal = try XCTUnwrap(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: task, priorRequirementID: priorLegacyID))
+        XCTAssertEqual(removal.body["prior_requirement_id"] as? String, priorLegacyID)
+        XCTAssertEqual(review.dispositions[1].current_requirements, [])
+        XCTAssertEqual(review.dispositions[1].action, "remove")
+    }
+
+    func testRequirementRebaseConfirmationRejectsStaleOrAlreadySettledItems() throws {
+        let fixture = try decodeRequirementRebaseTask()
+        let priorPaymentID = rebaseRequirementID("1")
+        XCTAssertTrue(MIFTaskRequirementRebasePresentation.isCurrent(
+            try XCTUnwrap(fixture.requirement_rebase_review), for: fixture))
+        XCTAssertNotNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: fixture, priorRequirementID: priorPaymentID))
+
+        var missingDesiredRevisionPayload = requirementRebasePayload()
+        missingDesiredRevisionPayload.removeValue(forKey: "desired_revision")
+        let missingDesiredRevision = try decodeTaskPayload(missingDesiredRevisionPayload)
+        XCTAssertFalse(MIFTaskRequirementRebasePresentation.isCurrent(
+            try XCTUnwrap(missingDesiredRevision.requirement_rebase_review), for: missingDesiredRevision))
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: missingDesiredRevision, priorRequirementID: priorPaymentID))
+
+        let stalePayload = try JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: requirementRebasePayload())) as! [String: Any]
+        var stale = stalePayload
+        stale["plan_event_sequence"] = 19
+        let staleTask = try decodeTaskPayload(stale)
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: staleTask, priorRequirementID: priorPaymentID))
+
+        let settled = try decodeRequirementRebaseTask(confirmed: true)
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: settled, priorRequirementID: priorPaymentID))
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: fixture, priorRequirementID: rebaseRequirementID("3")))
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: try decodeRequirementRebaseTask(digest: "not-a-sha256-etag"),
+            priorRequirementID: priorPaymentID))
+
+        var malformedIDPayload = requirementRebasePayload()
+        var malformedReview = try XCTUnwrap(malformedIDPayload["requirement_rebase_review"] as? [String: Any])
+        var malformedDispositions = try XCTUnwrap(malformedReview["dispositions"] as? [[String: Any]])
+        malformedDispositions[0]["prior_requirement_id"] = "prior-payment"
+        malformedReview["dispositions"] = malformedDispositions
+        malformedIDPayload["requirement_rebase_review"] = malformedReview
+        let malformedIDTask = try decodeTaskPayload(malformedIDPayload)
+        XCTAssertNil(MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: malformedIDTask, priorRequirementID: "prior-payment"))
+    }
+
+    private func decodeRequirementRebaseTask(confirmed: Bool = false,
+                                             digest: String = String(repeating: "a", count: 64)) throws -> MordeTask {
+        try decodeTaskPayload(requirementRebasePayload(confirmed: confirmed, digest: digest))
+    }
+
+    private func decodeTaskPayload(_ payload: [String: Any]) throws -> MordeTask {
+        try JSONDecoder().decode(MordeTask.self,
+            from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private func requirementRebasePayload(confirmed: Bool = false,
+                                          digest: String = String(repeating: "a", count: 64)) -> [String: Any] {
+        [
+            "id": "q1234567", "conversation_id": "c1234567", "objective": "Update payment verification",
+            "status": "running", "current_revision": 4, "desired_revision": 4,
+            "plan_event_sequence": 18, "step_count": 1, "completed_step_count": 0,
+            "updated_at": "2026-11-04T00:00:00Z",
+            "plan": [
+                "task_revision": 4, "revision": 6, "goal": "Verify the updated payment flow",
+                "cost_estimate_state": "unknown", "steps": [],
+            ],
+            "requirement_rebase_review": [
+                "version": 1, "current_task_revision": 4, "current_plan_revision": 6,
+                "plan_event_sequence": 18, "prior_task_revision": 3, "prior_plan_revision": 5,
+                "prior_manifest_digest": String(repeating: "b", count: 64),
+                "current_manifest_digest": String(repeating: "c", count: 64),
+                "dispositions": [
+                    [
+                        "prior_requirement_id": rebaseRequirementID("1"),
+                        "prior_statement": "Payment retries remain bounded.", "action": "redo",
+                        "current_requirements": [["id": rebaseRequirementID("4"), "statement": "Verify the new bounded retry behavior."]],
+                        "requires_confirmation": true, "confirmed": confirmed,
+                        "disposition_digest": digest,
+                    ],
+                    [
+                        "prior_requirement_id": rebaseRequirementID("2"),
+                        "prior_statement": "Support the retired legacy endpoint.", "action": "remove",
+                        "current_requirements": [], "requires_confirmation": true, "confirmed": false,
+                        "disposition_digest": String(repeating: "d", count: 64),
+                    ],
+                    [
+                        "prior_requirement_id": rebaseRequirementID("3"),
+                        "prior_statement": "Preserve the existing login behavior.", "action": "preserve",
+                        "current_requirements": [], "requires_confirmation": false, "confirmed": false,
+                        "disposition_digest": NSNull(),
+                    ],
+                ],
+            ],
+        ]
+    }
+
+    private func rebaseRequirementID(_ hexDigit: String) -> String {
+        "rq_" + String(repeating: hexDigit, count: 64)
+    }
+
     func testTaskBillingSeparatesSettledEstimateUnknownAndBYOK() throws {
         let json = #"{"id":"q1234567","conversation_id":"c1234567","objective":"demo","status":"completed","step_count":0,"completed_step_count":0,"updated_at":"2026-11-04T00:00:00Z","budget":{"active_seconds":600,"tool_calls":10,"model_tokens":1000},"usage":{"active_seconds":30,"tool_calls":2,"model_tokens":120},"billing":{"model_calls":4,"costs":[{"state":"settled","currency":"USD","calls":1,"rate_versions":[2],"reserved_micros":1000000,"actual_micros":750000},{"state":"estimated","currency":"USD","calls":1,"rate_versions":[3],"reserved_micros":250000,"actual_micros":null},{"state":"unknown","calls":1,"rate_versions":[],"reserved_micros":0,"actual_micros":null},{"state":"byok","calls":1,"rate_versions":[],"reserved_micros":0,"actual_micros":null}]}}"#
         let task = try JSONDecoder().decode(MordeTask.self, from: Data(json.utf8))
@@ -772,14 +908,17 @@ final class MIFTaskViewsTests: XCTestCase {
                   execution_location: "server", model_id: nil, queue_priority: nil, attention: nil,
                   workspace_id: nil, input_revision: nil,
                   objective: objective, display_title: nil, status: status, conversation_target: nil, event_sequence: 1,
+                  plan_event_sequence: nil,
                   current_revision: nil, desired_revision: nil, current_revision_started: nil,
                   result: result, result_message_pending: nil,
                   result_message_published: nil,
+                  outcome: nil,
                   current_step: currentStep, waiting_reason: waitingReason, stop_request: nil, external_wait: nil,
                   step_count: stepCount, completed_step_count: completedStepCount,
                   budget: nil, usage: nil, billing: nil, pending_request: nil,
                   clarification_request: nil, batch_items: batchItems, dependencies: nil,
                   child_jobs: nil, result_review: nil, validation: nil, plan: nil,
+                  requirement_rebase_review: nil,
                   steps: steps, agents: nil, artifacts: nil,
                   updated_at: "2026-11-04T00:00:00Z", assistant_message: nil)
     }

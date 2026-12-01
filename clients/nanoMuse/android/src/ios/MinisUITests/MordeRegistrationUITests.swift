@@ -444,6 +444,34 @@ final class MordeRegistrationUITests: XCTestCase {
         app.terminate()
     }
 
+    func testTaskRequirementRebaseRequiresPerItemConfirmation() throws {
+        let app = try launchTaskActionFixture(extraArguments: ["-morde.localTaskRequirementRebaseFixture"])
+        openTasksRootTab(app)
+        let taskRow = app.buttons["morde.tasks.row.q0000103"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 10))
+        taskRow.tap()
+
+        let review = app.descendants(matching: .any)
+            .matching(identifier: "morde.task.requirementRebaseReview").firstMatch
+        let priorRequirementID = "rq_" + String(repeating: "1", count: 64)
+        let waitingStatus = app.staticTexts["morde.task.requirementRebase.status.\(priorRequirementID)"]
+        let confirm = app.buttons["morde.task.requirementRebase.confirm.\(priorRequirementID)"]
+        XCTAssertTrue(review.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["The previous flow accepts a card payment."].exists)
+        XCTAssertTrue(app.staticTexts["The revised flow accepts a card or wallet payment."].exists)
+        XCTAssertTrue(waitingStatus.waitForExistence(timeout: 10))
+        let initialStatus = waitingStatus.label
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        confirm.tap()
+
+        let statusChanged = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label != %@", initialStatus), object: waitingStatus)
+        XCTAssertEqual(XCTWaiter.wait(for: [statusChanged], timeout: 15), .completed,
+                       "A successful confirmation should refresh the Task and show its confirmed state.")
+        XCTAssertFalse(confirm.exists, "A confirmed disposition must no longer offer the pending confirmation action.")
+        app.terminate()
+    }
+
     func testAnswersStructuredQuestionInOriginalPersonalChat() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",

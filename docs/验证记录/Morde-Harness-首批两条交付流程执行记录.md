@@ -166,6 +166,11 @@
 - 定时复查同样会使等待进入 `ready`，它不证明外部条件已满足。PC/iOS 对该状态提示等待服务端复查；PC 还覆盖等待更新到运行后移除等待卡片，以及该状态不要求审批/重试。与上游同步后的 PC 对话/任务刷新回归为 375/375，4 个等待专项通过，PC Web bundle 构建通过。首次实现的本地 PC 定向用例另为 371/371，`npm run typecheck` 通过。
 - 授权读取复查还发现：若没有当前确认计划，等待 outcome 必须省略，但 Task 状态本身仍应可读；当前查询按授权版本过滤等待记录，避免因旧等待数据让整条 Task 详情读取失败。该路径和当前状态/复查语义的隔离 PostgreSQL、App 投影及 API 定向回归通过。
 
+## S03d · 原生等待卡片 XCTest 对齐 · 2026-12-01
+
+- 修正 iOS 模拟器测试对任务详情状态 accessibility ID 的查询，答复后的状态等待器也读取同一 ID。测试保留审批/拒绝按钮、澄清问题与文本提交、答复后完成状态，以及其他等待原因不显示审批/澄清控件的断言；移除动态详情模式未提供的任务取消页脚断言和错误地把 `current_step` 当作状态标签的断言。未改生产 UI。
+- 验证：iPhone 18 Pro iOS 27.2 Simulator 上 `xcodebuild test -quiet -project clients/nanoMuse/android/src/ios/Morde.xcodeproj -scheme Morde-C20 -destination 'platform=iOS Simulator,id=ED1D3DA1-5FCE-4B3B-9589-551F3A7DDE06' -derivedDataPath /tmp/morde-ios03-wait-fixture-derived -resultBundlePath /tmp/morde-ios03-wait-fixture-verified.xcresult -only-testing:MordeUITests/IOS03SimulatorAcceptanceUITests/testMordeTaskWaitingDetailsShowApprovalAndClarificationControls -only-testing:MordeUITests/IOS03SimulatorAcceptanceUITests/testMordeTaskWaitingOtherReasonDoesNotShowApprovalControls` 通过，xcresult 为 2 passed、0 failed、0 skipped；`git diff --check` 通过。运行日志有既有 `MordeStandaloneApp.swift` invalid frame runtime warning。用例走本地 URLProtocol fixture，未验证真实服务端等待数据、模型等待或 PC/iOS 跨端任务。
+
 ## S06c · 合并范围读取并持久化源码位置
 
 基于 S06b 的只读范围工具统一快照与 live Workspace 行为，最多单次 16 KiB、文件 2 MiB，按工具预期修订和可选全文件摘要读取；快照只验证所需及 UTF-8 边界附近的内容块，回执携带文件摘要、范围摘要和准确偏移。成功的 Task Workspace 读/搜索步骤可持久化来源位置；授权读者在 Task Step 详情看位置与摘要，不向普通结果页泄露源码正文。
@@ -441,4 +446,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - Task 详情仅在当前授权且计划 fence 匹配时投影旧要求原文、动作、新要求映射和逐项确认状态。PC 卡片对 redo/remove 分别显示执行或撤回内容、要求单项勾选并逐项提交；无效或变化后的 fence 不显示为有效确认。
 - 未确认的 redo/remove 同时受 App Broker 和 PostgreSQL completion 事务栅栏约束。PostgreSQL 在 Host、MCP connector、Hub command/file.put、Hostless Sandbox prepared→dispatched 事务中复核每个待确认项；没有在通用 plan binding fence 上误挡只读 admission。
 - 验证通过：`cd server && go test ./internal/domain/task ./internal/app ./internal/api -count=1`；App 定向确认/工具门用例；API 强 If-Match、严格请求、幂等键与身份传递用例。隔离本机 PostgreSQL 16 实际应用 migration 00302 后，`TestPostgresTaskRequirementRebaseConfirmationIsPerItemAndInvalidatesOnPlanChange` 与 `TestPostgresTaskRequirementRebaseDispatchRequiresLegacyManifestAttestation` 通过，分别覆盖逐项隔离/幂等/计划事件变化/dispatch/completion，以及旧计划缺 manifest 时“无当前清单确认则拒绝派发、确认为完整后放行”。Host/MCP/Hub/Sandbox/file-fetch 相关 Store 派发回归及 migration rollback 受影响组共 15 项通过。`cd server && go test ./... -count=1` 通过；因未设置 `CH_TEST_DATABASE_URL`，其中 PostgreSQL 集成测试按项目约定跳过，另由前述一次性 PostgreSQL 组实测。Portal `npm run generate:api`、`npm run typecheck`、`npm test -- src/routes/Assistant.test.tsx`（389/389）及 `git diff --check` 通过；`gofmt -d` 无输出。`make pc` 从源码构建并启动实际 `morde-pc`，客户端显示原对话、任务详情和发送区；现有任务无 redo/remove 待确认数据，故此为启动与页面可用 smoke，不计作 S05 逐项确认的 PC 交互验收。构建有既有 Vite 大 chunk advisory。
-- 本次完整 `go test -timeout=30m ./internal/store/postgres -count=1` 未通过：运行到 30 分钟时，迁移回滚夹具触发了 `00301_task_artifact_task_revision.sql` 的 Down `DO $$` 未被 Goose StatementBegin/End 包围问题，并超时。已补齐 Down 块分段标记；之前失败的六类迁移回滚用例加新 S05 回归重新通过，派发定向组也通过；完整 Store 套件未在修复后重跑。未访问测试机、未修改远端数据或部署。
+- 完整 `go test -timeout=30m ./internal/store/postgres -count=1` 第一次运行在迁移回滚夹具触发 `00301_task_artifact_task_revision.sql` 的 Down `DO $$` 缺少 Goose `StatementBegin/StatementEnd` 分段标记后超时；已补齐标记，之前失败的迁移回滚组与 Store 派发定向组均通过。修复后再次在隔离本机 PostgreSQL 16 上运行完整 Store 套件，仍在 30 分钟时限退出失败（`FAIL ... 1801.606s`）；超时堆栈当时位于 `TestPostgresApprovalResponseBeforeDeadlineSurvivesExpiryScan` 的隔离 Store/迁移初始化，不能据此说这是测试断言失败或全量通过。逐项 redo/remove 的两个定向 PostgreSQL 回归均通过；`cd server && go test -timeout=20m ./... -count=1` 在未设置 `CH_TEST_DATABASE_URL` 时全包通过，其中 PostgreSQL 数据库集成用例按约定跳过。无远端数据修改或部署。
+
+## S05d · 原生 iOS 逐项 rebase 确认 · 2026-12-01
+
+- iOS Task 详情显示旧要求、redo/remove 动作、当前映射/撤回目标和确认状态；只对当前 Task 修订、desired revision、Plan revision/event fence 完整匹配且有合法强 ETag 的待确认项显示按钮。请求包含强 `If-Match`、当前 Task/Plan/event fence 和服务端要求的旧要求 ID；冲突后重新读取 Task 并提示用户复核。UI 使用现有 NanoMuseTones/task-section 样式；本 checkout 中未找到 AGENTS 指定的 ice-cream-blue HTML 规范文件。
+- 验证通过：`xcodebuild test -quiet -project clients/nanoMuse/android/src/ios/Minis.xcodeproj -scheme morde -destination 'platform=iOS Simulator,id=F44292B7-921C-4528-A589-9A83E5CA980A' -only-testing:MinisTests/MIFTaskViewsTests -only-testing:MinisUITests/MordeRegistrationUITests/testTaskRequirementRebaseRequiresPerItemConfirmation`（退出码 0；MIFTaskViewsTests 与新增本地 fixture 确认 UI 测试通过），`git diff --check`。验证使用 iPhone 17 模拟器和本地 URLProtocol fixture，没有连接真实服务端 Task，也未在真实设备或 PC/iOS 同账号场景验收。

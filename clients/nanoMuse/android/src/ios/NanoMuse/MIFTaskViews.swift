@@ -2405,6 +2405,8 @@ struct MIFTaskDetailView: View {
                 }
                 MIFTaskBillingSection(task: task)
                 MIFTaskPlanSection(task: task)
+                MIFTaskRequirementRebaseReviewSection(task: task,
+                    busy: isLoadingDetail || detailError != nil)
                 taskSteps(task)
                 taskRelationships(task)
                 taskPendingRequest(task)
@@ -2499,6 +2501,8 @@ struct MIFTaskDetailView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("morde.taskDynamics.process")
 
+        MIFTaskRequirementRebaseReviewSection(task: task,
+            busy: isLoadingDetail || detailError != nil)
         taskPendingRequest(task)
         taskClarification(task)
     }
@@ -3890,6 +3894,205 @@ struct MIFTaskQueuePrioritySection: View {
         case "background": AppLocalized("Background")
         default: AppLocalized("Unknown")
         }
+    }
+}
+
+struct MIFTaskRequirementRebaseConfirmationRequest {
+    let path: String
+    let body: [String: Any]
+    let headers: [String: String]
+    let retryFingerprintBody: [String: Any]
+}
+
+enum MIFTaskRequirementRebasePresentation {
+    static func isCurrent(_ review: MordeTask.RequirementRebaseReview, for task: MordeTask) -> Bool {
+        guard review.version == 1,
+              let taskRevision = task.current_revision,
+              review.current_task_revision == taskRevision,
+              let desiredRevision = task.desired_revision,
+              desiredRevision == taskRevision,
+              let planEventSequence = task.plan_event_sequence,
+              review.plan_event_sequence == planEventSequence,
+              let plan = MIFTaskPresentation.currentPlan(task),
+              plan.task_revision == taskRevision,
+              plan.revision == review.current_plan_revision else { return false }
+        return true
+    }
+
+    static func confirmationRequest(task: MordeTask,
+                                    priorRequirementID: String) -> MIFTaskRequirementRebaseConfirmationRequest? {
+        guard MordeTaskResponsePolicy.hasValidTaskID(task.id),
+              let review = task.requirement_rebase_review,
+              isCurrent(review, for: task),
+              let disposition = review.dispositions.first(where: { $0.prior_requirement_id == priorRequirementID }),
+              disposition.requires_confirmation, !disposition.confirmed,
+              disposition.action == "redo" || disposition.action == "remove",
+              validRequirementID(disposition.prior_requirement_id),
+              let digest = disposition.disposition_digest,
+              let ifMatch = strongIfMatchETag(digest),
+              let path = requirementRebaseConfirmationPath(taskID: task.id) else { return nil }
+
+        let body: [String: Any] = [
+            "expected_task_revision": review.current_task_revision,
+            "expected_plan_revision": review.current_plan_revision,
+            "expected_plan_event_sequence": review.plan_event_sequence,
+            "prior_requirement_id": disposition.prior_requirement_id,
+        ]
+        var retryFingerprintBody = body
+        // The request header participates in exact retry identity, but is not part of the API JSON body.
+        retryFingerprintBody["_if_match_fence"] = ifMatch
+        return MIFTaskRequirementRebaseConfirmationRequest(
+            path: path,
+            body: body,
+            headers: ["If-Match": ifMatch],
+            retryFingerprintBody: retryFingerprintBody)
+    }
+
+    static func actionLabel(_ action: String) -> String {
+        switch action {
+        case "redo": AppLocalized("Re-run requirement")
+        case "remove": AppLocalized("Remove requirement")
+        case "preserve": AppLocalized("Keep requirement")
+        case "reverify": AppLocalized("Verify requirement again")
+        default: AppLocalized("Action unknown")
+        }
+    }
+
+    static func confirmationLabel(for disposition: MordeTask.RequirementRebaseDisposition) -> String {
+        guard disposition.requires_confirmation else { return AppLocalized("No confirmation required") }
+        return disposition.confirmed ? AppLocalized("Confirmed") : AppLocalized("Waiting for confirmation")
+    }
+
+    private static func requirementRebaseConfirmationPath(taskID: String) -> String? {
+        guard MordeTaskResponsePolicy.hasValidTaskID(taskID) else { return nil }
+        return "/api/tasks/\(taskID)/requirement-rebase/confirm"
+    }
+
+    private static func validRequirementID(_ value: String) -> Bool {
+        value.range(of: #"^rq_[0-9a-f]{64}$"#, options: .regularExpression) != nil
+    }
+
+    private static func strongIfMatchETag(_ value: String) -> String? {
+        let digest: String
+        if value.hasPrefix("\""), value.hasSuffix("\""), value.count == 66 {
+            digest = String(value.dropFirst().dropLast())
+        } else {
+            digest = value
+        }
+        guard digest.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else { return nil }
+        return "\"\(digest)\""
+    }
+}
+
+struct MIFTaskRequirementRebaseReviewSection: View {
+    let task: MordeTask
+    let busy: Bool
+    @ObservedObject private var store = MIFTaskPageStore.shared
+
+    var body: some View {
+        if let review = task.requirement_rebase_review {
+            MIFTaskSection(title: AppLocalized("Review requirement changes")) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(String(format: AppLocalized("Prior Task revision %lld · Plan revision %lld"),
+                                review.prior_task_revision, review.prior_plan_revision))
+                        .font(.caption)
+                        .foregroundStyle(NanoMuseTones.secondaryText)
+                    if !MIFTaskRequirementRebasePresentation.isCurrent(review, for: task) {
+                        Text(AppLocalized("This review no longer matches the current Task and plan. Refresh before confirming."))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(NanoMuseTones.warning)
+                            .accessibilityIdentifier("morde.task.requirementRebase.stale")
+                    }
+                    if review.dispositions.isEmpty {
+                        Text(AppLocalized("No requirement changes need review."))
+                            .font(.footnote)
+                            .foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    ForEach(review.dispositions) { disposition in
+                        dispositionView(disposition, review: review)
+                    }
+                    if let error = store.actionErrors[task.id] {
+                        MIFTaskInlineError(message: error)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NanoMuseTones.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("morde.task.requirementRebaseReview")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dispositionView(_ disposition: MordeTask.RequirementRebaseDisposition,
+                                 review: MordeTask.RequirementRebaseReview) -> some View {
+        let canConfirm = MIFTaskRequirementRebasePresentation.confirmationRequest(
+            task: task, priorRequirementID: disposition.prior_requirement_id) != nil
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(MIFTaskRequirementRebasePresentation.actionLabel(disposition.action))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(MIFTaskRequirementRebasePresentation.confirmationLabel(for: disposition))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(disposition.confirmed ? NanoMuseTones.actionText : NanoMuseTones.secondaryText)
+                    .accessibilityIdentifier("morde.task.requirementRebase.status.\(disposition.prior_requirement_id)")
+            }
+            Text(AppLocalized("Previous requirement"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            Text(MIFTaskDynamicsSafeText.make(disposition.prior_statement).value)
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+            if disposition.current_requirements.isEmpty {
+                Text(disposition.action == "remove"
+                     ? AppLocalized("Withdrawal target: the previous requirement above; it is absent from the current manifest.")
+                     : AppLocalized("No current requirement mapping is recorded."))
+                    .font(.footnote)
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(disposition.action == "remove"
+                     ? AppLocalized("Current requirements to withdraw")
+                     : AppLocalized("Current requirement mapping"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                ForEach(disposition.current_requirements) { requirement in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(requirement.id)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(NanoMuseTones.actionText)
+                        Text(MIFTaskDynamicsSafeText.make(requirement.statement).value)
+                            .font(.footnote)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if disposition.requires_confirmation && !disposition.confirmed {
+                if canConfirm && MIFTaskRequirementRebasePresentation.isCurrent(review, for: task) {
+                    Button {
+                        Task {
+                            await store.confirmRequirementRebaseDisposition(
+                                taskID: task.id, priorRequirementID: disposition.prior_requirement_id)
+                        }
+                    } label: {
+                        Label(AppLocalized("Confirm this item"), systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(NanoMuseTones.action)
+                    .disabled(busy || store.actionInFlight)
+                    .accessibilityIdentifier("morde.task.requirementRebase.confirm.\(disposition.prior_requirement_id)")
+                } else {
+                    Text(AppLocalized("This item cannot be confirmed from the current snapshot. Refresh the Task."))
+                        .font(.footnote)
+                        .foregroundStyle(NanoMuseTones.warning)
+                }
+            }
+        }
+        .padding(.top, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.task.requirementRebase.disposition.\(disposition.prior_requirement_id)")
     }
 }
 

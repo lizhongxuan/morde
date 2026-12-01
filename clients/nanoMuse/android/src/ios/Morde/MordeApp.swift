@@ -84,6 +84,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskPagesApprovalLoadFailureFixtureLaunchArgument = "-morde.localTaskPagesApprovalLoadFailureFixture"
     static let taskPagesTaskDetailRequestsFixtureLaunchArgument = "-morde.localTaskPagesTaskDetailRequestsFixture"
     static let taskPagesRouteClarificationFixtureLaunchArgument = "-morde.localTaskPagesRouteClarificationFixture"
+    static let taskPagesRequirementRebaseFixtureLaunchArgument = "-morde.localTaskRequirementRebaseFixture"
     static let personalChatStructuredClarificationFixtureArgument = "-morde.localChatStructuredClarificationFixture"
     static let taskPagesPermissionRecoveryFixtureLaunchArgument = "-morde.localTaskPagesPermissionRecoveryFixture"
     static let conversationFailureFixtureLaunchArgument = "-morde.localConversationFailureFixture"
@@ -219,6 +220,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static var taskPagesTimelineUnconfirmedDetailRequestCount = 0
     private static var taskPagesPermissionRecoveryFailed = false
     private static var taskPagesClarificationAnswered = false
+    private static var taskPagesRequirementRebaseConfirmed = false
     private static var taskPagesRouteClarificationIntents: [String: String] = [:]
     private static var taskPagesApprovalRetryIdempotencyKey: String?
     private static var taskPagesTaskActionStatus = "running"
@@ -343,6 +345,16 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static func setTaskPagesApprovalDecision(_ decision: String?) {
         taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
         taskPagesApprovalDecision = decision
+    }
+
+    private static var taskPagesRequirementRebaseConfirmedSnapshot: Bool {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        return taskPagesRequirementRebaseConfirmed
+    }
+
+    private static func setTaskPagesRequirementRebaseConfirmed(_ confirmed: Bool) {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        taskPagesRequirementRebaseConfirmed = confirmed
     }
 
     private static func resetTaskFileFetchFixture() {
@@ -932,6 +944,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         taskPagesTimelineUnconfirmedDetailRequestCount = 0
         taskPagesPermissionRecoveryFailed = false
         taskPagesClarificationAnswered = false
+        taskPagesRequirementRebaseConfirmed = false
         taskPagesRouteClarificationIntents = [:]
         taskPagesApprovalRetryIdempotencyKey = nil
         taskPagesTaskActionStatus = "running"
@@ -1786,6 +1799,55 @@ private final class MordeAuthURLProtocol: URLProtocol {
     }
 
     private static func taskPagesDetail(id: String) -> [String: Any]? {
+        if id == "q0000103",
+           ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let confirmed = taskPagesRequirementRebaseConfirmedSnapshot
+            let digest = String(repeating: "a", count: 64)
+            let priorRequirementID = "rq_" + String(repeating: "1", count: 64)
+            var task = taskPagesSummary(id: id, status: "running", objective: "Requirement rebase review fixture")
+            task["event_sequence"] = 18
+            task["plan_event_sequence"] = 18
+            task["current_revision"] = 4
+            task["desired_revision"] = 4
+            task["current_revision_started"] = true
+            task["result"] = NSNull()
+            task["current_step"] = "Review requirement mapping"
+            task["waiting_reason"] = NSNull()
+            task["stop_request"] = NSNull()
+            task["pending_request"] = NSNull()
+            task["clarification_request"] = NSNull()
+            task["batch_items"] = []
+            task["plan"] = [
+                "task_revision": 4, "revision": 6, "goal": "Rebase the current requirements",
+                "cost_estimate_state": "unknown", "steps": [[String: Any]](),
+            ]
+            task["requirement_rebase_review"] = [
+                "version": 1,
+                "current_task_revision": 4,
+                "current_plan_revision": 6,
+                "plan_event_sequence": 18,
+                "prior_task_revision": 3,
+                "prior_plan_revision": 5,
+                "prior_manifest_digest": digest,
+                "current_manifest_digest": digest,
+                "dispositions": [[
+                    "prior_requirement_id": priorRequirementID,
+                    "prior_statement": "The previous flow accepts a card payment.",
+                    "action": "redo",
+                    "current_requirements": [[
+                        "id": "rq_" + String(repeating: "2", count: 64),
+                        "statement": "The revised flow accepts a card or wallet payment.",
+                    ]],
+                    "requires_confirmation": true,
+                    "confirmed": confirmed,
+                    "confirmed_at": confirmed ? "2026-12-01T00:00:00Z" : NSNull(),
+                    "disposition_digest": digest,
+                ]],
+            ]
+            task["steps"] = []
+            task["artifacts"] = []
+            return task
+        }
         if id == "q7654321",
            ProcessInfo.processInfo.arguments.contains(Self.taskAgentActivityFixtureLaunchArgument) {
             var task = taskPagesSummary(id: id, status: "running", objective: "Local agent activity fixture")
@@ -3936,6 +3998,34 @@ private final class MordeAuthURLProtocol: URLProtocol {
             ]
             statusCode = 200
             body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+        } else if isFixtureOrigin,
+                  request.url?.path == "/api/tasks/q0000103/requirement-rebase/confirm",
+                  request.httpMethod == "POST",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let payload = Self.jsonPayload(request)
+            let expectedBody: [String: Any] = [
+                "expected_task_revision": 4,
+                "expected_plan_revision": 6,
+                "expected_plan_event_sequence": 18,
+                "prior_requirement_id": "rq_" + String(repeating: "1", count: 64),
+            ]
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ifMatch = request.value(forHTTPHeaderField: "If-Match")
+            let bodyMatches = payload.map { payload in
+                Set(payload.keys) == Set(expectedBody.keys) &&
+                    payload["expected_task_revision"] as? Int == 4 &&
+                    payload["expected_plan_revision"] as? Int == 6 &&
+                    payload["expected_plan_event_sequence"] as? Int == 18 &&
+                    payload["prior_requirement_id"] as? String == expectedBody["prior_requirement_id"] as? String
+            } ?? false
+            if key?.isEmpty != false || ifMatch != "\"\(String(repeating: "a", count: 64))\"" || !bodyMatches {
+                statusCode = 409
+                body = Data(#"{"error":{"code":"conflict","message":"Invalid local requirement confirmation fence"}}"#.utf8)
+            } else {
+                Self.setTaskPagesRequirementRebaseConfirmed(true)
+                statusCode = 200
+                body = Self.fixtureJSON(["task_id": "q0000103"])
+            }
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000102/inputs", request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) {
             // nanoMuse: Validate the local clarification fixture exactly like the task input contract.
@@ -3992,6 +4082,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
                   request.url?.path == "/api/tasks/\(taskID)", request.httpMethod == "GET",
                   (ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskPagesTaskDetailRequestsFixtureLaunchArgument) ||
+                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskPagesStatusFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskK2FixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.approvalPollingFixtureLaunchArgument)) {
@@ -4698,6 +4789,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesEmptyFixtureLaunchArgument) {
             statusCode = 200
             body = Data(#"{"items":[],"next_cursor":null}"#.utf8)
+        } else if isFixtureOrigin, request.url?.path == "/api/tasks", request.httpMethod == "GET",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let item = Self.taskPagesSummary(id: "q0000103", status: "running",
+                                             objective: "Requirement rebase review fixture")
+            statusCode = 200
+            body = (try? JSONSerialization.data(withJSONObject: ["items": [item], "next_cursor": NSNull()])) ?? Data()
         } else if isFixtureOrigin, request.url?.path == "/api/tasks", request.httpMethod == "GET",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesTaskDetailRequestsFixtureLaunchArgument) {
             let items = [
@@ -5756,6 +5853,33 @@ struct MordeTask: Decodable, Identifiable {
         let task_revision: Int64; let revision: Int64; let goal: String
         let cost_estimate_state: String; let steps: [Step]
     }
+    struct RequirementRebaseTarget: Decodable, Equatable, Identifiable {
+        let id: String
+        let statement: String
+    }
+    struct RequirementRebaseDisposition: Decodable, Equatable, Identifiable {
+        let prior_requirement_id: String
+        let prior_statement: String
+        let action: String
+        let current_requirements: [RequirementRebaseTarget]
+        let requires_confirmation: Bool
+        let confirmed: Bool
+        let confirmed_at: String?
+        let disposition_digest: String?
+
+        var id: String { prior_requirement_id }
+    }
+    struct RequirementRebaseReview: Decodable, Equatable {
+        let version: Int
+        let current_task_revision: Int64
+        let current_plan_revision: Int64
+        let plan_event_sequence: Int64
+        let prior_task_revision: Int64
+        let prior_plan_revision: Int64
+        let prior_manifest_digest: String
+        let current_manifest_digest: String
+        let dispositions: [RequirementRebaseDisposition]
+    }
     struct Budget: Decodable { let active_seconds: Int64; let tool_calls: Int64; let model_tokens: Int64 }
     struct Usage: Decodable { let active_seconds: Int64; let tool_calls: Int64; let model_tokens: Int64? }
     struct Billing: Decodable {
@@ -5774,6 +5898,7 @@ struct MordeTask: Decodable, Identifiable {
     let objective: String; let display_title: String?; let status: String
     let conversation_target: MordeTaskConversationTarget?
     let event_sequence: Int64?
+    let plan_event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
     let outcome: MordeTaskOutcomeProjection?
@@ -5786,6 +5911,7 @@ struct MordeTask: Decodable, Identifiable {
     let dependencies: [Dependency]?; let child_jobs: [ChildJob]?; let result_review: ResultReview?
     let validation: Validation?
     let plan: Plan?
+    let requirement_rebase_review: RequirementRebaseReview?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
 
@@ -8248,6 +8374,25 @@ private struct MordeIndependentSendTarget {
         return await submitTaskAction(taskID: taskID, path: path,
                                       body: ["version": version, "decision": decision],
                                       updateCurrentTask: currentTask?.id == taskID)
+    }
+
+    @discardableResult
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String) async -> Bool {
+        guard let task = taskPageDetails[taskID], task.id == taskID,
+              let request = MIFTaskRequirementRebasePresentation.confirmationRequest(
+                task: task, priorRequirementID: priorRequirementID) else {
+            taskPageActionErrors[taskID] = AppLocalized("Requirement review changed. Refresh the Task before confirming.")
+            return false
+        }
+        return await submitTaskAction(
+            taskID: taskID,
+            path: request.path,
+            body: request.body,
+            updateCurrentTask: currentTask?.id == taskID,
+            headers: request.headers,
+            retryFingerprintBody: request.retryFingerprintBody,
+            storeActionErrorOnTaskPage: true,
+            conflictMessage: AppLocalized("Requirement review changed. The latest Task was refreshed; review the mapping again."))
     }
 
     // nanoMuse: Task pages can answer requests even when the task is not selected in chat.
@@ -14735,7 +14880,11 @@ private struct MordeIndependentSendTarget {
                                                       body: [String: Any],
                                                       updateCurrentTask: Bool = true,
                                                       expectedStepRetry: (sourceStepID: String, sourceAttempt: Int)? = nil,
-                                                      personalClarification: (conversationID: String, id: String)? = nil) async -> Bool {
+                                                      personalClarification: (conversationID: String, id: String)? = nil,
+                                                      headers: [String: String] = [:],
+                                                      retryFingerprintBody: [String: Any]? = nil,
+                                                      storeActionErrorOnTaskPage: Bool = false,
+                                                      conflictMessage: String = "任务状态已变化，已刷新最新状态。请核对后再操作。") async -> Bool {
         let selectedConversationID = updateCurrentTask ? currentConversation : nil
         func selectedTaskIsCurrent() -> Bool {
             guard updateCurrentTask, let selectedConversationID else { return false }
@@ -14748,6 +14897,8 @@ private struct MordeIndependentSendTarget {
                 }
             } else if let expectedStepRetry {
                 reportTaskStepRetryError(message, taskID: taskID, stepID: expectedStepRetry.sourceStepID)
+            } else if storeActionErrorOnTaskPage {
+                taskPageActionErrors[taskID] = message
             } else {
                 reportTaskPageActionError(message, taskID: taskID,
                                           updateCurrentTask: selectedTaskIsCurrent())
@@ -14770,7 +14921,8 @@ private struct MordeIndependentSendTarget {
             retryAction = nil
             retryActionScopeKey = nil
         }
-        guard let fingerprint = MordeActionRetryAttempt.fingerprint(taskID: taskID, endpoint: path, body: body) else {
+        guard let fingerprint = MordeActionRetryAttempt.fingerprint(
+            taskID: taskID, endpoint: path, body: retryFingerprintBody ?? body) else {
             report("操作请求无法编码，请检查内容后重试。")
             return false
         }
@@ -14792,7 +14944,7 @@ private struct MordeIndependentSendTarget {
                 let replayed: Bool?
             }
             let response: Response = try await call(path, method: "POST", body: body,
-                                                    key: retryAction?.idempotencyKey)
+                                                    key: retryAction?.idempotencyKey, headers: headers)
             guard actionScope == currentDataScope else { return false }
             guard response.task_id == taskID else { throw URLError(.cannotParseResponse) }
             if let expectedStepRetry,
@@ -14827,6 +14979,8 @@ private struct MordeIndependentSendTarget {
                 retryActionScopeKey = nil
                 if let expectedStepRetry {
                     taskStepRetryErrors.remove(taskID: taskID, stepID: expectedStepRetry.sourceStepID)
+                } else if storeActionErrorOnTaskPage {
+                    taskPageActionErrors.removeValue(forKey: taskID)
                 } else if selectedTaskIsCurrent() {
                     error = nil
                 } else {
@@ -14855,7 +15009,7 @@ private struct MordeIndependentSendTarget {
                         setResourceState(.loaded, for: .taskDetail)
                         applyCurrentTaskAssistantSnapshot(refreshed)
                     }
-                    report("任务状态已变化，已刷新最新状态。请核对后再操作。")
+                    report(conflictMessage)
                 } catch {
                     guard actionScope == currentDataScope else { return false }
                     if selectedTaskIsCurrent() { setResourceState(.failed(error.localizedDescription), for: .taskDetail) }
@@ -15751,6 +15905,10 @@ private struct MordeIndependentSendTarget {
     func respondToApproval(taskID: String, approvalID: String, version: Int, decision: String) async -> Bool {
         await client.respondToTaskPageApproval(taskID: taskID, approvalID: approvalID,
                                                version: version, decision: decision)
+    }
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String) async -> Bool {
+        await client.confirmRequirementRebaseDisposition(taskID: taskID,
+                                                         priorRequirementID: priorRequirementID)
     }
     func answerClarification(taskID: String, clarificationID: String, version: Int,
                              answer: String, fileDeliveryIntent: String? = nil) async -> Bool {
