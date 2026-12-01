@@ -364,6 +364,11 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 只读检查确认：候选观察 POST 和 Task 完成各自在 Store 事务中锁定同一 Task 行。观察先提交时，完成事务随后入队 Review，Review 可读到该观察；完成先提交后，观察仍可在 Review 处理或已完成时写入。Review Worker claim 后读取 replay 快照，而 `RecordCandidateObservation` 不锁定或更新 `task_validation_reviews`，因此 replay 读取之后到达的观察不会使当前 claim 失效，正在运行的 Review 仍可完成旧摘要。当前实现始终将该观察标为 `client_reported_unverified`，不会变成 Runner receipt 或 H07 PASS。
 - 未自动重置 `reviewed` 行：数据库结果字段有状态约束，且 late-validation delivery 绑定 claim generation。已发布消息无法撤回；重开并重新 Review 可能产生第二条正式回告，需先明确历史报告保留与重复投递语义。活动 Review 重排也需处理 pending 行与 `SKIP LOCKED` claim 的锁竞争、generation 栅栏及重排不耗尽失败次数。审计未改代码、未运行测试；这些竞态用例与最终观察/Review 产品语义仍待实现/验收，A02 保持进行中。
 
+## 测试机 · 只读服务状态核对 · 2026-12-01
+
+- SSH 只读检查确认 `morde-portal` 服务运行中，主数据库 `cloudhost` 的 Goose 迁移最新为 `292`。`task_validation_reviews` 表存在，但 `task_candidate_observations`、逐项 rebase migration `00302` 对应表均不存在；该测试机不能验证本地 A02/S05 新端点。没有迁移、改库、部署或上传文件。
+- 主库有 11 条 Task validation review 处于 `failed`，最大 `attempts=8`、最大 `claim_generation=8`；未发现 `model_call_ledger.source='review'` 的计费调用记录。过去 24 小时日志包含 8 次 `Task validation review iteration failed` 告警，但该日志只写 job 名，没有错误细节，故无法从现有记录判定失败根因。
+
 ## B01c · 已批准 GitHub 读取的持久 Issue 基线回执 · 2026-12-01
 
 - `resolve_issue_baseline` 从同 Task/修订下已批准成功的 `issue_read`、固定 SHA `get_commit`、该 commit root `get_repository_tree` 与逐文件 `get_file_contents` operation 重建回执，不创建新连接器调用或写权限。回执持久绑定 Task 身份/修订/`auth_version`、连接器 owner、当前选中状态、项目授权版本、connector/credential/grant/schema 版本与 SHA、固定仓库/Issue/commit/tree、Workspace owner/resource/binding 版本、未修改输入 revision/context digest，以及每个 MCP operation 的精确参数、审批和结果摘要。
