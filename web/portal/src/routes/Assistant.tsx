@@ -1425,16 +1425,10 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
     queryClient.removeQueries({ queryKey: updatesKey });
   }, [historyKey, queryClient, revoked, updatesKey]);
 
-  const hasVisibleData = group.steps.length > 0 || group.currentActivity !== null || visibleRecords.length > 0;
-  if (!hasVisibleData && (!hasActivityScope || (!history.isPending && !history.isError))) {
-    if (group.isMain || (group.id === 'unassigned' && !(task.agents?.length))) {
-      const text = task.status === 'queued' ? '任务已收到，等待开始处理。' : taskActivityIsExecuting(task.status)
-        ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。' : '暂时还没有工作记录，任务状态会在这里更新。'
-        : '暂时没有可展示的工作记录。';
-      return <p className="muted task-work-empty" role="status">{text}</p>;
-    }
-    return null;
-  }
+  const hasVisibleData = group.steps.length > 0 || group.currentActivity !== null || visibleRecords.length > 0 ||
+    history.hasNextPage || Boolean(updates.data?.hasMore);
+  const loadingRecords = hasActivityScope && (history.isPending || (Boolean(history.data) && updates.isPending));
+  if (!hasVisibleData && (!hasActivityScope || (!loadingRecords && !history.isError && !updates.isError))) return null;
   return <section className="task-agent-group" key={group.id}>
     <h4><strong>{groupTitle}</strong><span aria-hidden="true" /></h4>
     {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
@@ -1460,7 +1454,7 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
     })}
     {group.steps.length > 0 && visibleRecords.length > 0 &&
       <p className="muted task-agent-current-activity" role="note">不同来源的工作项按记录保存时间大致排列。</p>}
-    {history.isPending && hasActivityScope && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
+    {loadingRecords && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
     {revoked && <p className="task-step-detail-message" role="status">当前账号已不能读取此 Agent 的过程记录。</p>}
     {!revoked && history.isError && <p className="task-step-detail-message" role={transientFailure ? 'status' : 'alert'}>
       Agent 过程记录暂不可用。{!transientFailure && <button type="button" className="button button-small button-secondary"
@@ -2307,7 +2301,7 @@ function taskActivityStepTitle(step: TaskStep): string {
   if (/^the task (?:failed|was interrupted)\b/iu.test(title)) return '任务未完成';
   if (/^(?:internal|runtime) error\b|^traceback\b/iu.test(title)) return '运行步骤失败';
   const toolNameTitle = step.kind === 'tool' ? taskToolNameLabel(step.tool_name) : undefined;
-  if (toolNameTitle && title !== step.title && title !== '使用工具' && title !== '使用 MCP 工具' && title !== toolNameTitle) {
+  if (toolNameTitle && title !== step.title && title !== '使用工具' && title !== toolNameTitle) {
     return '使用工具';
   }
   if (toolNameTitle) return toolNameTitle;
@@ -5541,6 +5535,9 @@ export function Assistant() {
           task={task} group={group} actorID={user?.id ?? ''}
           serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
           onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />)}
+        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? '任务已收到，等待开始处理。'
+          : taskActivityIsExecuting(task.status) ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。'
+            : '暂时还没有工作记录，任务状态会在这里更新。' : '暂时没有可展示的工作记录。'}</p>
       </section>
     </section>;
   };

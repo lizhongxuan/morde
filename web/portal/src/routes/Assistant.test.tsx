@@ -190,6 +190,16 @@ async function findTaskActivity(taskID: string) {
   return document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail')!;
 }
 
+function installTaskWorkEmptyStyle(): () => void {
+  const stylesheet = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8');
+  const rule = stylesheet.match(/\.assistant-page \.task-detail-work > \.task-work-empty:not\(:only-child\)\s*\{[^}]+\}/u)?.[0];
+  if (!rule) throw new Error('task work empty-state rule not found');
+  const style = document.createElement('style');
+  style.textContent = rule;
+  document.head.append(style);
+  return () => style.remove();
+}
+
 function taskWithStepEvidence(value: Task): Task {
   const step = value.steps[0]!;
   const revision = value.current_revision ?? 1;
@@ -6850,6 +6860,123 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).queryByText(/已完成|已读取|已搜索/u)).not.toBeInTheDocument();
   });
 
+  it('does not show an empty state when another agent group has work items', async () => {
+    const removeStyle = installTaskWorkEmptyStyle();
+    try {
+      const currentTask: Task = { ...task, status: 'failed', result: null, steps: [{
+        summary_truncated: false, id: 's2222222', sequence: 1, attempt: 1, retryable: false,
+        kind: 'verification', status: 'failed', title: '任务启动失败', agent_id: 'unknown-agent',
+        summary: '服务端和任务执行环境的版本不匹配，任务未能开始；请联系管理员更新并核对执行环境。', created_at: timestamp,
+      }], agents: [{ id: 'main-agent', parent_id: null, step_id: null, task_revision: 0, role: 'main',
+        status: 'idle', observed_at: timestamp, display_name: 'MAIN' }] };
+      mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
+      vi.mocked(portalApi.task).mockResolvedValue(currentTask);
+      renderPage();
+
+      const activity = await findTaskActivity(task.id);
+      expect(within(activity).getByRole('button', { name: '查看工作项：任务启动失败' })).toBeVisible();
+      await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalled());
+      await waitFor(() => expect(within(activity).queryByText('正在读取已提交的 Agent 记录…')).not.toBeInTheDocument());
+      const empty = within(activity).queryByText('暂时没有可展示的工作记录。');
+      if (empty) expect(empty).not.toBeVisible();
+    } finally {
+      removeStyle();
+    }
+  });
+
+  it.each(['another conversation', 'unavailable records', 'no records'] as const)(
+    'decides the task empty state after checking all groups: %s', async (scenario) => {
+      const removeStyle = installTaskWorkEmptyStyle();
+      try {
+        const mainID = 'main-agent';
+        const childID = 'child-agent';
+        const currentTask: Task = { ...task, status: 'completed', steps: [], agents: [
+          { id: mainID, parent_id: null, step_id: null, task_revision: 0, role: 'main', status: 'idle', observed_at: timestamp,
+            display_name: 'MAIN' },
+          { id: childID, parent_id: mainID, step_id: null, task_revision: 0, role: 'subagent', status: 'idle', observed_at: timestamp,
+            display_name: 'SUBAGENT 01' },
+        ] };
+        const conversationRecord = taskActivityRecord('child-conversation', { agent_id: childID,
+          type: 'assistant_message', status: 'completed' });
+        mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
+        vi.mocked(portalApi.task).mockResolvedValue(currentTask);
+        vi.mocked(portalApi.taskActivityPage).mockImplementation(async (taskID, scope) => {
+          const isChild = 'agentID' in scope && scope.agentID === childID;
+          if (isChild && scenario === 'unavailable records') throw new ApiError({ message: 'unavailable', code: 'unavailable', status: 503 });
+          return { task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+            scope: 'agentID' in scope ? 'agent' : 'unassigned',
+            items: isChild && scenario === 'another conversation' ? [conversationRecord] : [], watermarks: [],
+            watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null };
+        });
+        renderPage();
+
+        const activity = await findTaskActivity(task.id);
+        if (scenario === 'another conversation') {
+          expect(await within(activity).findByRole('button', { name: '查看对话工作项' })).toBeVisible();
+        } else if (scenario === 'unavailable records') {
+          expect(await within(activity).findByText(/Agent 过程记录暂不可用/)).toBeVisible();
+        }
+        await waitFor(() => expect(within(activity).queryAllByText('正在读取已提交的 Agent 记录…')).toHaveLength(0));
+        const empty = within(activity).getByText('暂时没有可展示的工作记录。');
+        if (scenario === 'no records') expect(empty).toBeVisible();
+        else expect(empty).not.toBeVisible();
+      } finally {
+        removeStyle();
+      }
+    });
+
+  it('does not claim the task is empty while earlier work records can still be loaded', async () => {
+    const removeStyle = installTaskWorkEmptyStyle();
+    try {
+      const currentTask: Task = { ...task, status: 'completed', steps: [], agents: [] };
+      mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
+      vi.mocked(portalApi.task).mockResolvedValue(currentTask);
+      vi.mocked(portalApi.taskActivityPage).mockImplementation(async (taskID, scope) => ({
+        task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+        scope: 'agentID' in scope ? 'agent' : 'unassigned', items: [], watermarks: [],
+        watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: 'older-page',
+      }));
+      renderPage();
+
+      const activity = await findTaskActivity(task.id);
+      expect(await within(activity).findByRole('button', { name: '读取更早记录' })).toBeVisible();
+      expect(within(activity).getByText('暂时没有可展示的工作记录。')).not.toBeVisible();
+    } finally {
+      removeStyle();
+    }
+  });
+
+  it('waits for the initial activity catch-up before reporting an empty task', async () => {
+    const removeStyle = installTaskWorkEmptyStyle();
+    try {
+      const currentTask: Task = { ...task, status: 'completed', steps: [], agents: [] };
+      const savedConversation = taskActivityRecord('later-record', { agent_id: null,
+        type: 'assistant_message', status: 'completed' });
+      mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
+      vi.mocked(portalApi.task).mockResolvedValue(currentTask);
+      let finishCatchUp: ((value: Awaited<ReturnType<typeof portalApi.taskActivityPage>>) => void) | undefined;
+      vi.mocked(portalApi.taskActivityPage).mockImplementation(async (taskID, scope, options = {}) => {
+        if (options.afterCursor) return new Promise((resolvePage) => { finishCatchUp = resolvePage; });
+        return { task_id: taskID, agent_id: 'agentID' in scope ? scope.agentID : null,
+          scope: 'agentID' in scope ? 'agent' : 'unassigned', items: [], watermarks: [],
+          watermark_cursor: 'synthetic-watermark', next_after_cursor: null, has_more_after: false, next_cursor: null };
+      });
+      renderPage();
+
+      const activity = await findTaskActivity(task.id);
+      await waitFor(() => expect(finishCatchUp).toBeDefined());
+      expect(within(activity).getByText('正在读取已提交的 Agent 记录…')).toBeVisible();
+      expect(within(activity).getByText('暂时没有可展示的工作记录。')).not.toBeVisible();
+      await act(async () => finishCatchUp?.({ task_id: task.id, agent_id: null, scope: 'unassigned',
+        items: [savedConversation], watermarks: [], watermark_cursor: 'next-watermark',
+        next_after_cursor: null, has_more_after: false, next_cursor: null }));
+      expect(await within(activity).findByRole('button', { name: '查看对话工作项' })).toBeVisible();
+      expect(within(activity).getByText('暂时没有可展示的工作记录。')).not.toBeVisible();
+    } finally {
+      removeStyle();
+    }
+  });
+
   it('names known tool actions from their recorded identity without exposing unknown or restricted details', async () => {
     const baseStep = { summary_truncated: false, attempt: 1, retryable: false, kind: 'tool' as const,
       status: 'succeeded' as const, summary: 'internal_arguments: do-not-show', created_at: timestamp,
@@ -6861,6 +6988,7 @@ describe('Assistant durable tasks', () => {
       { ...baseStep, id: 's4444444', sequence: 4, title: 'Run cloud dsh tool: morde_web_read', tool_name: 'shell_exec',
         summary: 'The cloud dsh tool completed and its result was saved.' },
       { ...baseStep, id: 's5555555', sequence: 5, title: 'Workspace action', tool_name: 'morde_workspace_read', detail_state: 'restricted' },
+      { ...baseStep, id: 's6666666', sequence: 6, title: 'Run cloud dsh MCP tool: lookup', tool_name: 'shell_exec' },
     ] };
     mockCommon({ conversations: [conversation], messages: [message], tasks: [currentTask] });
     vi.mocked(portalApi.task).mockResolvedValue(currentTask);
@@ -6875,7 +7003,7 @@ describe('Assistant durable tasks', () => {
     const activity = await findTaskActivity(task.id);
     expect(within(activity).getByRole('button', { name: '查看工作项：更新工作计划' })).toBeInTheDocument();
     const command = within(activity).getByRole('button', { name: '查看工作项：运行命令' });
-    expect(activity.querySelectorAll('[aria-label="查看工作项：使用工具"]')).toHaveLength(3);
+    expect(activity.querySelectorAll('[aria-label="查看工作项：使用工具"]')).toHaveLength(4);
     expect(activity.querySelector('[data-task-step-id="s4444444"]')).not.toHaveTextContent('网页已读取');
     expect(activity).not.toHaveTextContent(/Run dependency tool|private_tool_name|internal raw title|internal_arguments/u);
     await user.click(command);

@@ -1409,6 +1409,7 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-step-icon.status-waiting_user,
 .assistant-page .task-step-icon.status-unknown { border-color: #9baec5; }
 .assistant-page .task-work-empty { margin: 6px 0; }
+.assistant-page .task-detail-work > .task-work-empty:not(:only-child) { display: none; }
 .assistant-page .task-work-step-detail { min-width: 0; }
 .assistant-page .task-work-step-detail .task-step-detail { margin-top: 0; padding: 12px; border: 1px solid #dbe7f7; border-radius: 12px; background: #f5f8fd; }
 .assistant-page .task-work-step-detail .task-step-detail p { margin: 4px 0; color: #526783; }
