@@ -1974,17 +1974,113 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText(/无法读取模型：/)).not.toBeInTheDocument();
   });
 
-  it('does not turn a transient tool-connector failure into a chat-data failure', async () => {
+  it('only reports an unavailable tool list when the user tries to use tools', async () => {
     mockCommon({ conversations: [conversation], messages: [message] });
-    vi.spyOn(portalApi, 'mcpConnectors').mockRejectedValue(new TypeError('Failed to fetch'));
+    const connectors = vi.spyOn(portalApi, 'mcpConnectors').mockRejectedValue(new TypeError('Failed to fetch'));
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage').mockImplementation(async (id, body) => acceptedReceipt(id, body));
+    const user = userEvent.setup();
     renderPage(null, true);
 
-    const connectorError = await screen.findByRole('alert');
-    expect(connectorError).toHaveTextContent('工具连接列表读取失败：网络连接失败，请检查网络后重试。');
-    expect(within(connectorError).getByRole('link', { name: '打开 MCP 工具连接' })).toHaveAttribute('href', '/connections?area=mcp');
-    expect(within(connectorError).getByRole('button', { name: '重试' })).toBeEnabled();
+    const composer = await findReadyComposer();
+    const tools = await screen.findByRole('button', { name: '工具' });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText('网络异常，部分对话数据暂时无法读取。')).not.toBeInTheDocument();
-    expect(await findReadyComposer()).toHaveValue('');
+    await user.type(composer, '普通聊天');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]![1]).not.toHaveProperty('mcp_connector_ids');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(tools);
+    const connectorError = await screen.findByRole('alert');
+    expect(connectorError).toHaveTextContent('暂时无法读取工具连接，请稍后重试。');
+    expect(connectorError.closest('.error-notice-overlay')).toBeInTheDocument();
+    expect(composer.closest('form')).not.toContainElement(connectorError);
+    expect(connectors).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an already selected tool in the message when the connector list becomes unavailable', async () => {
+    mockCommon({ conversations: [conversation], messages: [message] });
+    const connectors = vi.mocked(portalApi.mcpConnectors).mockResolvedValue({ items: [mcpConnector] });
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage').mockImplementation(async (id, body) => acceptedReceipt(id, body));
+    const user = userEvent.setup();
+    const view = renderPage(null, true);
+
+    const composer = await findReadyComposer();
+    await user.click(await screen.findByText('工具', { selector: 'summary' }));
+    await user.click(await screen.findByRole('checkbox', { name: '日历工具' }));
+    connectors.mockRejectedValue(new TypeError('Failed to fetch'));
+    await act(async () => { await view.client.invalidateQueries({ queryKey: ['mcp-connectors'] }); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await user.type(composer, '查询日历');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]![1]).toMatchObject({ content: '查询日历', mcp_connector_ids: [mcpConnector.id] });
+    const connectorError = await screen.findByRole('alert');
+    expect(connectorError).toHaveTextContent('已选工具将由服务端核验');
+    expect(composer.closest('form')).not.toContainElement(connectorError);
+  });
+
+  it('recovers the tool selection after the user retries an unavailable list', async () => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.mcpConnectors).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValue({ items: [mcpConnector] });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: '工具' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('暂时无法读取工具连接');
+    await user.click(screen.getByRole('button', { name: '工具' }));
+    await user.click(await screen.findByText('工具', { selector: 'summary' }));
+    expect(await screen.findByRole('checkbox', { name: '日历工具' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('allows a previously selected tool to be removed while the list cannot be refreshed', async () => {
+    mockCommon({ conversations: [conversation] });
+    const connectors = vi.mocked(portalApi.mcpConnectors).mockResolvedValue({ items: [mcpConnector] });
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage').mockImplementation(async (id, body) => acceptedReceipt(id, body));
+    const user = userEvent.setup();
+    const view = renderPage();
+    const composer = await findReadyComposer();
+    const tools = await screen.findByText('工具', { selector: 'summary' });
+    await user.click(tools);
+    await user.click(await screen.findByRole('checkbox', { name: '日历工具' }));
+    await user.click(tools);
+
+    connectors.mockRejectedValue(new TypeError('Failed to fetch'));
+    await act(async () => { await view.client.invalidateQueries({ queryKey: ['mcp-connectors'] }); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(tools);
+    expect(await screen.findByRole('alert')).toHaveTextContent('暂时无法读取工具连接');
+    await user.click(screen.getByRole('checkbox', { name: '日历工具' }));
+    await user.type(composer, '普通聊天');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]![1]).not.toHaveProperty('mcp_connector_ids');
+  });
+
+  it('lets the user remove a selected tool when it disappears from the list', async () => {
+    mockCommon({ conversations: [conversation] });
+    const connectors = vi.mocked(portalApi.mcpConnectors).mockResolvedValue({ items: [mcpConnector] });
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage').mockImplementation(async (id, body) => acceptedReceipt(id, body));
+    const user = userEvent.setup();
+    const view = renderPage();
+    const composer = await findReadyComposer();
+    await user.click(await screen.findByText('工具', { selector: 'summary' }));
+    await user.click(await screen.findByRole('checkbox', { name: '日历工具' }));
+
+    connectors.mockResolvedValue({ items: [] });
+    await act(async () => { await view.client.invalidateQueries({ queryKey: ['mcp-connectors'] }); });
+    const unavailable = await screen.findByRole('checkbox', { name: '已选工具 1（状态待核对）' });
+    expect(unavailable).toBeChecked();
+    await user.click(unavailable);
+    await user.type(composer, '普通聊天');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]![1]).not.toHaveProperty('mcp_connector_ids');
   });
 
   it('shows main conversation initialization failures without a retry button', async () => {
@@ -4749,6 +4845,7 @@ describe('Assistant durable tasks', () => {
     const candidate = within(activity).getByRole('region', { name: '候选差异与已核验产物' });
     expect(candidate).toHaveTextContent('任务核验摘要：通过');
     expect(candidate).toHaveTextContent('差异本身不代表检查通过');
+    expect(within(activity).queryByRole('region', { name: '客户端候选观察' })).not.toBeInTheDocument();
     const candidateArtifacts = within(candidate).getByRole('region', { name: '当前候选的已核验产物' });
     expect(within(candidateArtifacts).getByText('候选报告.md')).toBeInTheDocument();
     expect(within(candidateArtifacts).queryByText('旧版本报告.md')).not.toBeInTheDocument();

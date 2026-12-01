@@ -36,7 +36,6 @@ import { HostControlPanel } from '../components/HostControlPanel';
 import { MordeIcon } from '../components/MordeIcon';
 import { ScreenPagination } from '../components/ScreenPagination';
 import { TaskApprovalCard } from '../components/TaskApprovalCard';
-import { TaskCandidateObservations } from '../components/TaskCandidateObservations';
 import { sha256Hex } from './personal-data-store';
 import { extractAssistantPDFArtifact } from './assistant-pdf';
 import { assistantComposerDraftIdentity, AssistantDraftPreviewURLRegistry, assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
@@ -2003,7 +2002,6 @@ function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: 
         : <p role="status">当前候选没有可打开的完整核验成果。</p>}
       <p className="muted">成果仅在完整核验且属于当前候选修订时显示。</p>
     </section>
-    <TaskCandidateObservations task={task} actorID={actorID} />
   </section>;
 }
 
@@ -2682,7 +2680,11 @@ function PCDeliveryVisibilityObservation(props: { taskID: string; messageID: str
 export function Assistant() {
   const outletContext = useOutletContext<AssistantOutletContext | null>();
   const client = useQueryClient();
-  const { notify, dismiss } = useToast();
+  const { notify, dismiss, openNotices } = useToast();
+  const mcpConnectorErrorToastID = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (mcpConnectorErrorToastID.current !== null) dismiss(mcpConnectorErrorToastID.current);
+  }, [dismiss]);
   const { user } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
@@ -3662,6 +3664,28 @@ export function Assistant() {
   const unavailableModels = models.data?.items.filter((item) => !item.checked_at || !item.capabilities.text) ?? [];
   const modelConfigurationKnown = models.isSuccess && !models.isStale;
   const enabledMCPConnectors = mcpConnectors.data?.items.filter((item) => item.enabled) ?? [];
+  const selectMCPConnector = (id: string, checked: boolean) => {
+    composerEditRevision.current += 1;
+    const snapshot = latestComposerDraft.current;
+    const current = snapshot?.identity === composerDraftIdentity ? snapshot.draft.mcpConnectorIDs : mcpConnectorIDs;
+    const next = checked ? [...new Set([...current, id])] : current.filter((item) => item !== id);
+    updateComposerDraftSnapshot({ mcpConnectorIDs: next });
+    setMcpConnectorIDs(next);
+  };
+  const refreshMCPConnectorsForUse = () => {
+    void mcpConnectors.refetch().then((result) => {
+      if (result.isError) {
+        mcpConnectorErrorToastID.current = notify('暂时无法读取工具连接，请稍后重试。', 'error');
+      } else {
+        if (mcpConnectorErrorToastID.current !== null) dismiss(mcpConnectorErrorToastID.current);
+        mcpConnectorErrorToastID.current = null;
+        if (!result.data?.items.some((item) => item.enabled)) {
+          notify('当前没有已启用的工具连接。', 'info');
+          openNotices();
+        }
+      }
+    });
+  };
   const defaultModelID = availableModels.data?.default_model_id;
   const defaultModelReady = Boolean(availableModels.data?.default_model_configured && defaultModelID &&
     availableModels.data.items.some((item) => item.id === defaultModelID) &&
@@ -4698,6 +4722,9 @@ export function Assistant() {
     if (models.isSuccess && !models.isStale && models.data.configuration_status === 'not_configured') {
       return;
     }
+    if (mcpConnectorIDs.length > 0 && mcpConnectors.isError) {
+      mcpConnectorErrorToastID.current = notify('工具连接列表暂时无法读取，已选工具将由服务端核验。', 'error');
+    }
     const id = newIdempotencyKey();
     if (!conversationID && !newConversationKey.current) newConversationKey.current = selectedLocalDraftKey ?? newIdempotencyKey();
     const createKey = conversationID ? undefined : selectedLocalDraftKey ?? newConversationKey.current ?? undefined;
@@ -5121,6 +5148,8 @@ export function Assistant() {
     ? message.conversationID === conversationID
     : Boolean(selectedLocalDraftKey) && message.conversationCreateKey === selectedLocalDraftKey));
   const composerDraftReady = !composerDraftIdentity || hydratedComposerDraftKey === composerDraftIdentity;
+  const unlistedMCPConnectorIDs = composerDraftReady
+    ? mcpConnectorIDs.filter((id) => !enabledMCPConnectors.some((item) => item.id === id)) : [];
   const visibleComposerContent = composerDraftReady ? content : '';
   useEffect(() => {
     let cancelled = false;
@@ -6084,27 +6113,23 @@ export function Assistant() {
                   {unavailableModels.map((item) => <option key={item.id} value={item.id} disabled>{item.name} · {item.checked_at ? '文字能力未验证或不可用' : '请先检查连接'}</option>)}
                 </select></label>
                 {unavailableModels.length > 0 && <Link to="/connections">查看模型连接</Link>}
-                {enabledMCPConnectors.length > 0 && <details className="assistant-tool-menu"><summary><MordeIcon name="sliders" />工具</summary>
+                {(enabledMCPConnectors.length > 0 || unlistedMCPConnectorIDs.length > 0) && <details className="assistant-tool-menu"
+                  onToggle={(event) => { if (event.currentTarget.open && mcpConnectors.isError) refreshMCPConnectorsForUse(); }}>
+                  <summary><MordeIcon name="sliders" />工具</summary>
                   <fieldset className="assistant-tool-connectors"><legend>工具连接</legend>
                     <div>{enabledMCPConnectors.map((connector) => <label key={connector.id}>
-                  <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady}
-                        onChange={(event) => {
-                          composerEditRevision.current += 1;
-                          const snapshot = latestComposerDraft.current;
-                          const current = snapshot?.identity === composerDraftIdentity ? snapshot.draft.mcpConnectorIDs : mcpConnectorIDs;
-                          const next = event.target.checked ? [...new Set([...current, connector.id])] : current.filter((id) => id !== connector.id);
-                          updateComposerDraftSnapshot({ mcpConnectorIDs: next });
-                          setMcpConnectorIDs(next);
-                        }} />
+                      <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady}
+                        onChange={(event) => selectMCPConnector(connector.id, event.target.checked)} />
                       <span>{connector.name}</span>
+                    </label>)}{unlistedMCPConnectorIDs.map((id, index) => <label key={id}>
+                      <input type="checkbox" checked onChange={() => selectMCPConnector(id, false)} />
+                      <span>已选工具 {index + 1}（状态待核对）</span>
                     </label>)}</div>
                   </fieldset>
                 </details>}
-                {mcpConnectors.isError && <FloatingError inline className="error-inline assistant-connector-error" role="alert">
-                  工具连接列表读取失败：{errorDetails(mcpConnectors.error).message}。如问题仍存在，请在“模型与工具 → MCP 工具”检查连接器配置。
-                  <Link to="/connections?area=mcp">打开 MCP 工具连接</Link>
-                  <button type="button" className="button button-small button-secondary" onClick={() => void mcpConnectors.refetch()}>重试</button>
-                </FloatingError>}
+                {mcpConnectors.isError && enabledMCPConnectors.length === 0 && unlistedMCPConnectorIDs.length === 0 &&
+                  <button type="button" className="assistant-tool-menu-trigger" disabled={mcpConnectors.isFetching}
+                    onClick={refreshMCPConnectorsForUse}><MordeIcon name="sliders" />工具</button>}
               </div>
               <div className="assistant-task-actions" role="group" aria-label="发送操作">
                 <AssistantVoiceInput key={composerDraftIdentity ?? 'composer'} compact onTranscript={(transcript) => {

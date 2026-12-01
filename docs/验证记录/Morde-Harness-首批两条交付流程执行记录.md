@@ -469,3 +469,9 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 
 - iOS Task 详情显示旧要求、redo/remove 动作、当前映射/撤回目标和确认状态；只对当前 Task 修订、desired revision、Plan revision/event fence 完整匹配且有合法强 ETag 的待确认项显示按钮。请求包含强 `If-Match`、当前 Task/Plan/event fence 和服务端要求的旧要求 ID；冲突后重新读取 Task 并提示用户复核。UI 使用现有 NanoMuseTones/task-section 样式；本 checkout 中未找到 AGENTS 指定的 ice-cream-blue HTML 规范文件。
 - 验证通过：`xcodebuild test -quiet -project clients/nanoMuse/android/src/ios/Minis.xcodeproj -scheme morde -destination 'platform=iOS Simulator,id=F44292B7-921C-4528-A589-9A83E5CA980A' -only-testing:MinisTests/MIFTaskViewsTests -only-testing:MinisUITests/MordeRegistrationUITests/testTaskRequirementRebaseRequiresPerItemConfirmation`（退出码 0；MIFTaskViewsTests 与新增本地 fixture 确认 UI 测试通过），`git diff --check`。验证使用 iPhone 17 模拟器和本地 URLProtocol fixture，没有连接真实服务端 Task，也未在真实设备或 PC/iOS 同账号场景验收。
+
+## PC 侧栏与工具连接提示调整 · 2026-12-01
+
+- 按用户要求移除 PC 任务详情中的客户端候选观察表单及历史展示入口；未删除服务端观察记录、API、候选绑定或 Review 栅栏。候选差异、已核验成果、验证状态和任务工作项仍可查看。现有“验证要求清单”确认卡及其服务端确认栅栏未在本次修改，不能将本次结果理解为所有确认卡均已移除。
+- MCP 连接列表后台读取失败时不在输入框中展示错误；用户点击“工具”时重读，仍失败才通过页面级提示说明。草稿已有工具选择时，发送仍保留该选择并说明由服务端核验；工具列表变化或暂不可读取时，用户仍可移除已选工具。
+- Portal `Assistant.test.tsx` 全量 393/393 和 Portal 类型检查通过，覆盖重试成功清除旧提示、已选工具保留及移除。实际 `make pc` 使用独立 profile、回环 Portal 和临时 PostgreSQL 16：最终源码构建未使用工具时无 MCP 错误，在不可用夹具中点击“工具”后页面右上角提示且输入框未被占用；打开合成候选 Task 后验证状态和工作项可见，未出现客户端候选观察表单。增加重试成功清除旧提示前的构建还发送过普通测试消息，界面显示已收到。`TestNativeDesktopAcceptance` 按手工完成标记通过，数据库确认未写入候选观察且 Review 仍为 pending。该 Task 的步骤和模型为合成夹具，不代表 C07 的真实候选验收或真实 MCP 工具调用；MCP 连接从失败恢复由组件测试模拟。

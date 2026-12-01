@@ -24,6 +24,7 @@ import (
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/domain/template"
+	"morde/server/internal/domain/workspace"
 	"morde/server/internal/storage"
 	"morde/server/internal/storage/workspacefs"
 	"morde/server/internal/worker"
@@ -35,21 +36,29 @@ func (nativeAcceptanceWorkspaceCurrentDeleter) Delete(context.Context, string, s
 	return nil
 }
 
+const (
+	nativeDesktopAcceptanceEnv         = "MORDE_NATIVE_ACCEPTANCE"
+	nativeDesktopA02CandidateAcceptEnv = "MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE"
+)
+
 // Opt-in native smoke test: a loopback Portal backed by a disposable PostgreSQL database.
 func TestNativeDesktopAcceptance(t *testing.T) {
-	if os.Getenv("MORDE_NATIVE_ACCEPTANCE") != "1" {
-		t.Skip("set MORDE_NATIVE_ACCEPTANCE=1 to run the interactive desktop acceptance")
+	a02CandidateAcceptance := os.Getenv(nativeDesktopA02CandidateAcceptEnv) == "1"
+	if os.Getenv(nativeDesktopAcceptanceEnv) != "1" && !a02CandidateAcceptance {
+		t.Skip("set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance")
 	}
 	store, credentials, clients, owner := clientLoginFixture(t)
 	ctx := context.Background()
-	admin, err := store.GetUserByID(ctx, owner.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin.Role = identity.RoleAdmin
-	owner, err = store.UpdateUser(ctx, "system", admin.Status, admin)
-	if err != nil {
-		t.Fatal(err)
+	if !a02CandidateAcceptance {
+		admin, err := store.GetUserByID(ctx, owner.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin.Role = identity.RoleAdmin
+		owner, err = store.UpdateUser(ctx, "system", admin.Status, admin)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	audit, err := app.NewAuditService(store)
 	if err != nil {
@@ -126,6 +135,19 @@ func TestNativeDesktopAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var candidateObservations api.TaskCandidateObservationService
+	var a02Candidate nativeA02CandidateFixture
+	if a02CandidateAcceptance {
+		candidateObservations, err = app.NewTaskCandidateObservationService(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a02Candidate = seedNativeA02Candidate(t, ctx, store, conversations, principal)
+	}
+	serviceInstanceID, err := store.ServiceInstanceID(ctx)
+	if err != nil {
+		t.Fatalf("read service instance for native acceptance API: %v", err)
+	}
 	taskWorker, err := worker.NewTaskWorker(worker.TaskWorkerOptions{
 		Store: store, Executor: taskChatCompatTestExecutor{store: store}, WorkerID: "native-acceptance-task",
 		LeaseDuration: time.Minute, PollInterval: 100 * time.Millisecond,
@@ -190,11 +212,13 @@ func TestNativeDesktopAcceptance(t *testing.T) {
 		WorkspaceOps: workspaces, WorkspaceSync: syncService, Tokens: nativeAcceptanceTokens{tokens},
 		Notifications: notifications, ModelConnections: models, ModelGateway: modelGateway,
 		Tasks: tasks, Conversations: conversations, Onboarding: onboarding,
-		Templates: nativeAcceptanceTemplates{}, MCPDisabled: true,
+		TaskCandidateObservations: candidateObservations,
+		Templates:                 nativeAcceptanceTemplates{}, MCPDisabled: true,
 	}, api.Options{
 		Logger: zap.NewNop(), Metrics: prometheus.NewRegistry(), APIMaxBodyBytes: 16 << 20,
 		MCPMaxBodyBytes: 16 << 20, SessionTTL: 12 * time.Hour, HostScheme: "http",
 		PortalDomain: listener.Addr().String(), HostSuffix: "hosts.invalid", PreviewPortMin: 1024, PortalFiles: portalFiles,
+		ServiceInstanceID: serviceInstanceID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +235,15 @@ func TestNativeDesktopAcceptance(t *testing.T) {
 	})
 	stop := filepath.Join(t.TempDir(), "finish")
 	downloadTarget := filepath.Join(t.TempDir(), downloadName)
+	if a02CandidateAcceptance {
+		t.Logf("A02_PC_LOCAL_PORTAL=%s TEST_USER=%s TEST_PASSWORD=client-password-123 CONVERSATION_ID=%s TASK_ID=%s TASK_REVISION=%d PLAN_REVISION=%d REQUIREMENT_ID=%s STEP_ID=%s STOP_FILE=%s",
+			"http://"+listener.Addr().String(), owner.Name, a02Candidate.ConversationID, a02Candidate.TaskID,
+			a02Candidate.TaskRevision, a02Candidate.PlanRevision, a02Candidate.RequirementID, a02Candidate.StepID, stop)
+		t.Log("请在实际 morde-pc 登录本机服务，打开合成候选 Task，检查候选与验证状态可见且没有客户端观察表单；工具列表服务在此夹具中不可用，检查普通聊天不自动报错、选择工具后才提示。完成手工检查后创建 STOP_FILE。合成步骤不是可信 Runner 或 C07 验收证据。")
+		waitForNativeA02CandidateInspection(t, stop, 15*time.Minute)
+		assertNativeA02CandidateUnchanged(t, ctx, store, a02Candidate)
+		return
+	}
 	t.Logf("LOCAL_PORTAL=%s TEST_USER=%s DOWNLOAD_FILE=%s STOP_FILE=%s", "http://"+listener.Addr().String(), owner.Name, downloadTarget, stop)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -251,6 +284,198 @@ verify:
 		if count < check.min || count > check.max {
 			t.Errorf("%s = %d, want %d..%d", check.name, count, check.min, check.max)
 		}
+	}
+}
+
+type nativeA02CandidateFixture struct {
+	ConversationID    string
+	TaskID            string
+	TaskRevision      int64
+	PlanRevision      int64
+	RequirementID     string
+	StepID            string
+	WorkspaceID       string
+	WorkspaceRevision int64
+}
+
+func seedNativeA02Candidate(t *testing.T, ctx context.Context, store *Store,
+	conversations *app.ConversationService, principal identity.Principal) nativeA02CandidateFixture {
+	t.Helper()
+	if principal.Role != identity.RoleUser {
+		t.Fatalf("A02 candidate observation acceptance requires a regular user principal, got role=%q", principal.Role)
+	}
+	serviceInstanceID, err := store.ServiceInstanceID(ctx)
+	if err != nil {
+		t.Fatalf("read service instance for A02 candidate fixture: %v", err)
+	}
+	sourceConversation, _, err := conversations.Create(ctx, principal, app.CreateConversationCommand{
+		Title: "A02 原生候选观察", IdempotencyKey: "native-a02-candidate-conversation-01",
+	})
+	if err != nil {
+		t.Fatalf("create A02 candidate acceptance conversation: %v", err)
+	}
+	token, err := store.GetTokenByID(ctx, principal.TokenID)
+	if err != nil || token.OwnerID != principal.UserID || token.Kind != identity.KindSession || token.RevokedAt != nil {
+		t.Fatalf("read A02 candidate route authorization token: token=%+v err=%v", token, err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO model_connections
+(id,owner_id,name,base_url,model_name,api_key_cipher,capability_text,checked_at)
+VALUES ('p1234567',$1,'A02 native acceptance fixture','http://127.0.0.1','fixture',decode(repeat('01',29),'hex'),true,clock_timestamp())`,
+		principal.UserID); err != nil {
+		t.Fatalf("create fixture model connection for A02 candidate Task: %v", err)
+	}
+	authorization := task.Authorization{Kind: string(identity.KindSession), TokenID: token.ID, Version: 1,
+		ExpiresAt: &token.ExpiresAt, Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}}
+	route := routeActionsTestFixture{store: store, ownerID: principal.UserID, conversation: sourceConversation,
+		instanceID: serviceInstanceID, authorization: authorization}
+	fixture := createS03RunningAgentTask(t, route, "native-a02-candidate-observation", true)
+
+	var workspaceID string
+	var bindingVersion int64
+	if err := store.pool.QueryRow(ctx, `SELECT workspace_id,binding_version FROM workspace_bindings
+WHERE host_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1`, fixture.host.ID, fixture.task.OwnerID).
+		Scan(&workspaceID, &bindingVersion); err != nil {
+		t.Fatalf("read A02 Task Host Workspace binding: %v", err)
+	}
+	workspaceValue, err := store.GetWorkspace(ctx, workspaceID)
+	if err != nil {
+		t.Fatalf("read A02 candidate Workspace: %v", err)
+	}
+	binding, err := store.GetWorkspaceBinding(ctx, fixture.host.ID, workspaceID)
+	if err != nil {
+		t.Fatalf("read A02 candidate Workspace binding: %v", err)
+	}
+	if binding.State == workspace.BindingPreparing {
+		binding, err = store.TransitionWorkspaceBinding(ctx, fixture.host.ID, workspaceID, binding.BindingVersion,
+			workspace.BindingPreparing, workspace.BindingActive, workspaceValue.Revision, 0)
+		if err != nil {
+			t.Fatalf("activate A02 candidate Workspace binding: %v", err)
+		}
+	}
+	bindingVersion = binding.BindingVersion
+	if binding.State != workspace.BindingActive {
+		t.Fatalf("A02 candidate Workspace binding state=%q; want active", binding.State)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=desired_revision,
+sync_state='healthy',sync_conflicts=ARRAY[]::text[] WHERE host_id=$1 AND workspace_id=$2`, fixture.host.ID, workspaceID); err != nil {
+		t.Fatalf("mark A02 Host Workspace checkpoint healthy: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO host_runtime_heartbeats(host_id,runtime_generation,last_seen_at)
+SELECT id,runtime_generation,clock_timestamp() FROM hosts WHERE id=$1
+ON CONFLICT (host_id) DO UPDATE SET runtime_generation=EXCLUDED.runtime_generation,last_seen_at=EXCLUDED.last_seen_at`,
+		fixture.host.ID); err != nil {
+		t.Fatalf("refresh A02 Host runtime heartbeat: %v", err)
+	}
+	workspaceDigest := sha256.Sum256([]byte("native A02 candidate input"))
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks
+SET workspace_id=$2,workspace_owner_id=$3,input_revision=$4,workspace_checkpoint_revision=$4,context_digest=$5
+WHERE id=$1`, fixture.task.ID, workspaceID, principal.UserID, workspaceValue.Revision, workspaceDigest[:]); err != nil {
+		t.Fatalf("bind A02 Task to its current Workspace candidate: %v", err)
+	}
+	current, err := store.GetTask(ctx, fixture.task.ID, principal.UserID)
+	if err != nil || current.Task.CurrentRevision == nil {
+		t.Fatalf("reload A02 Task candidate identity: task=%+v err=%v", current.Task, err)
+	}
+	var messageID, messageContent string
+	if err := store.pool.QueryRow(ctx, `SELECT id,content FROM conversation_messages
+WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, fixture.task.ID).Scan(&messageID, &messageContent); err != nil {
+		t.Fatalf("read A02 Task source message for candidate requirement: %v", err)
+	}
+	plan, requirementID := taskCandidateObservationPlan(t, current.Task, messageID, messageContent)
+	current.Task = commitTaskPlanForStepBinding(t, fixture, plan, "call_native_a02_candidate_plan")
+	callID := "call_native_a02_candidate_check"
+	requestDigest := taskPlanStepTestDigest(`shell_exec:{"command":"go test native candidate outcome"}`)
+	toolCall, operation := taskPlanStepOperationFixture(t, fixture, current.Task, callID, "shell_exec", requestDigest)
+	operation.WorkspaceID, operation.BindingVersion = workspaceID, bindingVersion
+	operation.InputRevision, operation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
+	createdOperation, replayed, err := store.CreateOperation(ctx, operation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create A02 candidate verification operation: operation=%+v replayed=%t err=%v", createdOperation, replayed, err)
+	}
+	stepID := commitToolCallStepForPlanBindingWithStatus(t, fixture, current.Task, toolCall,
+		"native-a02-candidate-observation", task.StepSucceeded, "")
+	if _, err := store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, createdOperation,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatalf("dispatch A02 candidate verification operation: %v", err)
+	}
+	if _, err := store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, createdOperation,
+		0, "", task.OperationSucceeded)); err != nil {
+		t.Fatalf("settle A02 candidate verification operation: %v", err)
+	}
+	current, err = store.GetTask(ctx, fixture.task.ID, principal.UserID)
+	if err != nil {
+		t.Fatalf("reload A02 Task before completing its candidate outcome: %v", err)
+	}
+	var resultSequence int64
+	if err := store.pool.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0)+1 FROM task_steps WHERE task_id=$1`, fixture.task.ID).
+		Scan(&resultSequence); err != nil {
+		t.Fatalf("allocate A02 result step sequence: %v", err)
+	}
+	resultText := "The saved candidate result is visible."
+	resultStepID := mustID(t, domain.NewStepID)
+	if _, err := store.CommitTaskProgress(ctx, app.TaskProgress{
+		TaskID: current.Task.ID, LeaseOwner: current.Task.Lease.Owner, LeaseVersion: current.Task.Lease.Version,
+		Status: task.StatusCompleted, CurrentStep: resultStepID, Result: resultText, Usage: current.Task.Usage,
+		Steps: []task.Step{{ID: resultStepID, TaskID: current.Task.ID, Sequence: resultSequence,
+			Kind: "result", Status: task.StepSucceeded, Title: "Complete A02 candidate outcome", Summary: resultText}},
+		PublishResultMessage: true,
+		Event:                task.Event{TaskID: current.Task.ID, Type: "task.result", Payload: []byte(`{"status":"completed"}`)},
+	}); err != nil {
+		t.Fatalf("complete A02 candidate Task and enqueue Review: %v", err)
+	}
+	var reviewState, validationState string
+	var attempts, generation int64
+	if err := store.pool.QueryRow(ctx, `SELECT state,validation_state,attempts,claim_generation
+FROM task_validation_reviews WHERE task_id=$1 AND task_revision=$2`, fixture.task.ID, *current.Task.CurrentRevision).
+		Scan(&reviewState, &validationState, &attempts, &generation); err != nil || reviewState != "pending" ||
+		validationState != "pending" || attempts != 0 || generation != 0 {
+		t.Fatalf("initial A02 Review state=%q validation=%q attempts=%d generation=%d err=%v; want pending without H07 result",
+			reviewState, validationState, attempts, generation, err)
+	}
+	return nativeA02CandidateFixture{ConversationID: sourceConversation.ID, TaskID: fixture.task.ID,
+		TaskRevision: *current.Task.CurrentRevision, PlanRevision: plan.Revision, RequirementID: string(requirementID),
+		StepID: stepID, WorkspaceID: workspaceID, WorkspaceRevision: workspaceValue.Revision}
+}
+
+func waitForNativeA02CandidateInspection(t *testing.T, stop string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(stop); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("check native PC acceptance stop file: %v", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("timed out waiting for native PC candidate inspection")
+		}
+	}
+}
+
+func assertNativeA02CandidateUnchanged(t *testing.T, ctx context.Context, store *Store, candidate nativeA02CandidateFixture) {
+	t.Helper()
+	var count int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_candidate_observations WHERE task_id=$1`, candidate.TaskID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("A02 candidate observation count=%d err=%v; inspection must not submit an observation", count, err)
+	}
+	var reviewState, validationState string
+	var attempts, generation int64
+	if err := store.pool.QueryRow(ctx, `SELECT state,validation_state,attempts,claim_generation
+FROM task_validation_reviews WHERE task_id=$1 AND task_revision=$2`, candidate.TaskID, candidate.TaskRevision).
+		Scan(&reviewState, &validationState, &attempts, &generation); err != nil || reviewState != "pending" ||
+		validationState != "pending" || attempts != 0 || generation != 0 {
+		t.Fatalf("Review after PC inspection = state:%q validation:%q attempts:%d generation:%d err=%v; inspection must not create Runner/H07 PASS",
+			reviewState, validationState, attempts, generation, err)
+	}
+	var taskStatus, taskResult string
+	if err := store.pool.QueryRow(ctx, `SELECT status,result FROM tasks WHERE id=$1`, candidate.TaskID).Scan(&taskStatus, &taskResult); err != nil ||
+		taskStatus != string(task.StatusCompleted) || taskResult != "The saved candidate result is visible." {
+		t.Fatalf("native PC A02 Task result status=%q result=%q err=%v", taskStatus, taskResult, err)
 	}
 }
 
