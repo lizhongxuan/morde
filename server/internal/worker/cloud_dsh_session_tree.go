@@ -495,6 +495,49 @@ func cloudDSHToolDefinitionsSummary(definitions []app.AgentToolDefinition) ([32]
 	return cloudDSHToolPayloadSummary(encoded)
 }
 
+// DSH omits the internal wait capability from the model-visible request header.
+// Keep the full definition digest for recovery fences and accept the projected
+// model header only when all visible tool fields still match exactly.
+func cloudDSHCheckpointMatchesToolDefinitions(actual [32]byte, definitions []app.AgentToolDefinition) bool {
+	full, valid := cloudDSHToolDefinitionsSummary(definitions)
+	if !valid {
+		return false
+	}
+	if bytes.Equal(actual[:], full[:]) {
+		return true
+	}
+	tools := cloudDSHToolPayload(definitions)
+	for _, tool := range tools {
+		delete(tool, "wait_capable")
+	}
+	encoded, err := json.Marshal(tools)
+	if err != nil {
+		return false
+	}
+	modelVisible, valid := cloudDSHToolPayloadSummary(encoded)
+	return valid && bytes.Equal(actual[:], modelVisible[:])
+}
+
+func cloudDSHCheckpointMatchesToolDefinition(raw json.RawMessage, definition app.AgentToolDefinition) (bool, error) {
+	tool := cloudDSHToolPayload([]app.AgentToolDefinition{definition})[0]
+	actual, valid := canonicalCloudDSHJSON(raw)
+	if !valid {
+		return false, nil
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		encoded, err := json.Marshal(tool)
+		if err != nil {
+			return false, errors.New("dsh checkpoint tool definition is invalid")
+		}
+		expected, valid := canonicalCloudDSHJSON(encoded)
+		if valid && bytes.Equal(actual, expected) {
+			return true, nil
+		}
+		delete(tool, "wait_capable")
+	}
+	return false, nil
+}
+
 func cloudDSHToolPayloadSummary(raw []byte) ([32]byte, bool) {
 	if !uniqueCloudDSHJSON(raw) {
 		return [32]byte{}, false
@@ -606,14 +649,12 @@ func cloudDSHCheckpointToolSelection(payload []byte, definitions []app.AgentTool
 		return false, assistantMessageSeen, errors.New("dsh checkpoint tool selection is invalid")
 	}
 	actual, valid := cloudDSHToolPayloadSummary(encoded)
-	expected, expectedValid := cloudDSHToolDefinitionsSummary(definitions)
-	if !valid || !expectedValid {
+	if !valid {
 		return false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
 	}
-	if !bytes.Equal(actual[:], expected[:]) {
+	if !cloudDSHCheckpointMatchesToolDefinitions(actual, definitions) {
 		legacy := cloudDSHLegacyDelegateToolDefinitions(definitions)
-		legacyExpected, legacyValid := cloudDSHToolDefinitionsSummary(legacy)
-		if !legacyValid || !bytes.Equal(actual[:], legacyExpected[:]) {
+		if !cloudDSHCheckpointMatchesToolDefinitions(actual, legacy) {
 			return false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
 		}
 	}
@@ -677,13 +718,11 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		}
 		matched := false
 		for _, candidate := range candidates {
-			encoded, err := json.Marshal(cloudDSHToolPayload([]app.AgentToolDefinition{candidate})[0])
+			matches, err := cloudDSHCheckpointMatchesToolDefinition(raw, candidate)
 			if err != nil {
-				return nil, errors.New("dsh checkpoint tool definition is invalid")
+				return nil, err
 			}
-			actualCanonical, actualOK := canonicalCloudDSHJSON(raw)
-			expectedCanonical, expectedOK := canonicalCloudDSHJSON(encoded)
-			if actualOK && expectedOK && bytes.Equal(actualCanonical, expectedCanonical) {
+			if matches {
 				base = append(base, candidate)
 				matched = true
 				break
@@ -733,13 +772,11 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		if named.Name == cloudDSHDelegateToolName {
 			matched := false
 			for _, candidate := range delegateCandidates {
-				encoded, err := json.Marshal(cloudDSHToolPayload([]app.AgentToolDefinition{candidate})[0])
+				matches, err := cloudDSHCheckpointMatchesToolDefinition(raw, candidate)
 				if err != nil {
-					return nil, errors.New("dsh checkpoint tool definition is invalid")
+					return nil, err
 				}
-				actualCanonical, actualOK := canonicalCloudDSHJSON(raw)
-				expectedCanonical, expectedOK := canonicalCloudDSHJSON(encoded)
-				if actualOK && expectedOK && bytes.Equal(actualCanonical, expectedCanonical) {
+				if matches {
 					selected = append(selected, candidate)
 					matched = true
 					break
@@ -754,13 +791,11 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		if !exists {
 			return nil, cloudDSHCheckpointToolDefinitionUnavailable{toolName: named.Name, source: "derived"}
 		}
-		encoded, err := json.Marshal(cloudDSHToolPayload([]app.AgentToolDefinition{definition})[0])
+		matches, err := cloudDSHCheckpointMatchesToolDefinition(raw, definition)
 		if err != nil {
-			return nil, errors.New("dsh checkpoint tool definition is invalid")
+			return nil, err
 		}
-		actualCanonical, actualOK := canonicalCloudDSHJSON(raw)
-		expectedCanonical, expectedOK := canonicalCloudDSHJSON(encoded)
-		if !actualOK || !expectedOK || !bytes.Equal(actualCanonical, expectedCanonical) {
+		if !matches {
 			return nil, errors.New("dsh checkpoint tool definition changed")
 		}
 		selected = append(selected, definition)

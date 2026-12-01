@@ -226,7 +226,13 @@ func TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres(t *testing.T)
 	store, _ := newTemporaryStore(t)
 	ctx := context.Background()
 	owner := createTestUser(t, store, 3, 10_000, 20_000)
-	workspaceValue := createTestWorkspace(t, ctx, store, owner.ID, "host-live-applied-http-e2e")
+	workspaceValue, _, err := store.CreateAgentWorkspace(ctx, newAgentWorkspaceCandidate(t, owner.ID))
+	if err != nil {
+		t.Fatalf("create Agent Workspace: %v", err)
+	}
+	if err := store.MarkAgentWorkspaceDirectoryInitialized(ctx, owner.ID, workspaceValue.ID); err != nil {
+		t.Fatalf("mark Agent Workspace directory initialized: %v", err)
+	}
 	sealer, err := app.NewSealer(make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +339,11 @@ func TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres(t *testing.T)
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Host did not apply and activate initial binding: %+v, %v", binding, getErr)
+			var errors []error
+			for len(controllerErrors) > 0 {
+				errors = append(errors, <-controllerErrors)
+			}
+			t.Fatalf("Host did not apply and activate initial binding: %+v, %v; controller errors=%v", binding, getErr, errors)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

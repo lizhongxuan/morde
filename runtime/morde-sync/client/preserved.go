@@ -243,13 +243,20 @@ func validPreservedPath(value string) bool {
 }
 
 func readPreservedMetadata(entry *os.Root, id, workspaceID string) (preservedFileMetadata, error) {
+	metadataInfo, err := entry.Lstat("metadata.json")
+	if err != nil {
+		return preservedFileMetadata{}, err
+	}
+	if !metadataInfo.Mode().IsRegular() {
+		return preservedFileMetadata{}, errors.New("preserved metadata file is invalid")
+	}
 	file, err := entry.Open("metadata.json")
 	if err != nil {
 		return preservedFileMetadata{}, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 16<<10 {
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(metadataInfo, info) || info.Size() > 16<<10 {
 		return preservedFileMetadata{}, errors.New("preserved metadata file is invalid")
 	}
 	decoder := json.NewDecoder(io.LimitReader(file, 16<<10))
@@ -263,6 +270,10 @@ func readPreservedMetadata(entry *os.Root, id, workspaceID string) (preservedFil
 	}
 	if metadata.ID != id || metadata.WorkspaceID != workspaceID || !validPreservedPath(metadata.Path) || metadata.CreatedAt.IsZero() {
 		return preservedFileMetadata{}, errors.New("preserved metadata is invalid")
+	}
+	latest, err := entry.Lstat("metadata.json")
+	if err != nil || !latest.Mode().IsRegular() || !os.SameFile(metadataInfo, latest) {
+		return preservedFileMetadata{}, errors.New("preserved metadata file changed while reading")
 	}
 	return metadata, nil
 }

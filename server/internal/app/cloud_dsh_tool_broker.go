@@ -3806,6 +3806,12 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	// A retry may already own a durable step. Resolve that identity before the
+	// approval card records which step it blocks.
+	step, _, err = b.prepareTaskToolStep(ctx, current, step)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
 	// EvidencePointer anchors the card to the step whose command and output
 	// justify the action; TotalCostMicros is the billing snapshot at card
 	// creation. Both are set here because only this pause owns the step and
@@ -3822,6 +3828,16 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	pending.BlockedStepID = step.ID
 	pending.OperationKey = request.OperationKey
 	pending.OperationID = request.OperationID
+	deferredToolName, deferredHash := request.Call.Name, hash
+	if preparation.TriggerRule == task.ApprovalTriggerExternalMCPTool {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if ok && (activity.call.CallID != request.Call.CallID || len(activity.digest) != sha256.Size) {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "external MCP approval has no exact model call")
+		}
+		if ok {
+			deferredToolName, deferredHash = activity.call.Name, activity.digest
+		}
+	}
 	step.Status, step.Summary = task.StepWaitingUser, preparation.Approval.Content
 	if !strings.HasPrefix(step.Title, "Run cloud dsh MCP tool: ") {
 		step.Title = "Approval required: " + request.Call.Name
@@ -3836,8 +3852,8 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	return AgentToolResult{Status: AgentToolNeedsUser,
 		Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
 		DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
-			TaskRevision: revision, StepID: step.ID, CallID: request.Call.CallID, ToolName: request.Call.Name,
-			RequestHash: append([]byte(nil), hash...), OperationKey: request.OperationKey, OperationID: request.OperationID}}, nil
+			TaskRevision: revision, StepID: step.ID, CallID: request.Call.CallID, ToolName: deferredToolName,
+			RequestHash: append([]byte(nil), deferredHash...), OperationKey: request.OperationKey, OperationID: request.OperationID}}, nil
 }
 
 func (b *CloudDSHToolBroker) commitApprovalMismatch(ctx context.Context, current task.Task, name string, steps []task.Step) (AgentToolResult, error) {

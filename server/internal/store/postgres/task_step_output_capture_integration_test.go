@@ -393,6 +393,15 @@ input_revision=$4,workspace_checkpoint_revision=$4,context_digest=$5 WHERE id=$1
 	payload := []byte(strings.Repeat("x", app.TaskStepOutputCaptureMaxBytes))
 	viewID := "v" + strings.Repeat("a", 64)
 	buildRecord := func(callID string) app.TaskStepOutputCaptureRecord {
+		// The fixture writes tens of megabytes. Renew the real leases as a
+		// worker would, so slow storage does not turn this quota test into an
+		// unrelated Agent lease-expiry test.
+		if _, err := fixture.route.store.RenewTaskLease(ctx, fixture.task.ID, fixture.fence.LeaseOwner, fixture.fence.LeaseVersion, app.MaxAgentLease); err != nil {
+			t.Fatalf("renew Task lease for output receipt %s: %v", callID, err)
+		}
+		if _, err := fixture.route.store.RenewAgentInstance(ctx, fixture.fence, app.MaxAgentLease); err != nil {
+			t.Fatalf("renew Agent lease for output receipt %s: %v", callID, err)
+		}
 		current, err := fixture.route.store.GetTask(ctx, fixture.task.ID, fixture.task.OwnerID)
 		if err != nil {
 			t.Fatalf("reload Task for output receipt %s: %v", callID, err)

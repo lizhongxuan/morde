@@ -11,7 +11,8 @@ import (
 	"morde/server/internal/domain/task"
 )
 
-func TestSharedProjectApprovalRejectsRevokedMembership(t *testing.T) {
+func createSharedProjectStepApproval(t *testing.T) (sharedProjectMCPFixture, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	f := newSharedProjectMCPFixtureWithCatalog(t, false)
@@ -48,6 +49,13 @@ func TestSharedProjectApprovalRejectsRevokedMembership(t *testing.T) {
 	if _, err := f.project.store.CommitTaskProgress(ctx, progress); err != nil {
 		t.Fatalf("create approval gate: %v", err)
 	}
+	return f, requestID
+}
+
+func TestSharedProjectApprovalRejectsRevokedMembership(t *testing.T) {
+	ctx := context.Background()
+	f, requestID := createSharedProjectStepApproval(t)
+	current := f.current
 	if _, err := f.project.store.pool.Exec(ctx, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, current.ProjectID, current.InitiatorID); err != nil {
 		t.Fatal(err)
 	}
@@ -59,5 +67,62 @@ func TestSharedProjectApprovalRejectsRevokedMembership(t *testing.T) {
 	var status string
 	if err := f.project.store.pool.QueryRow(ctx, `SELECT status FROM task_pending_requests WHERE id=$1`, requestID).Scan(&status); err != nil || status != "pending" {
 		t.Fatalf("revoked approval changed status: %q, %v", status, err)
+	}
+}
+
+func TestSharedProjectApprovalExpiry(t *testing.T) {
+	for _, worker := range []bool{false, true} {
+		name := "explicit"
+		if worker {
+			name = "background worker"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f, requestID := createSharedProjectStepApproval(t)
+			makeApprovalExpired(t, f.project.store, requestID)
+			var changed bool
+			var err error
+			if worker {
+				changed, err = f.project.store.ExpireNextPendingRequest(ctx)
+			} else {
+				changed, err = f.project.store.ExpirePendingRequest(ctx, f.current.InitiatorID, f.current.ID, requestID, 1)
+			}
+			if err != nil || !changed {
+				t.Fatalf("expire shared project approval: changed=%t err=%v", changed, err)
+			}
+			var status, decision string
+			if err := f.project.store.pool.QueryRow(ctx, `SELECT status,decision FROM task_pending_requests WHERE id=$1`, requestID).
+				Scan(&status, &decision); err != nil || status != "expired" || decision != "reject" {
+				t.Fatalf("expired approval state: status=%q decision=%q err=%v", status, decision, err)
+			}
+		})
+	}
+}
+
+func TestSharedProjectRevokedApprovalDoesNotBlockOtherExpiry(t *testing.T) {
+	ctx := context.Background()
+	f, requestID := createSharedProjectStepApproval(t)
+	if _, err := f.project.store.pool.Exec(ctx, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`,
+		f.current.ProjectID, f.current.InitiatorID); err != nil {
+		t.Fatal(err)
+	}
+	makeApprovalExpired(t, f.project.store, requestID)
+	if changed, err := f.project.store.ExpirePendingRequest(ctx, f.current.InitiatorID, f.current.ID, requestID, 1); err == nil || changed {
+		t.Fatalf("revoked actor expired project approval: changed=%t err=%v", changed, err)
+	}
+	future := time.Now().UTC().Add(time.Hour)
+	otherTaskID, otherRequestID := createApprovalExpiryTask(t, f.project.store, f.project.owner.UserID, f.host.ID, "other-expiry", &future)
+	makeApprovalExpired(t, f.project.store, otherRequestID)
+	changed, err := f.project.store.ExpireNextPendingRequest(ctx)
+	if err != nil || !changed {
+		t.Fatalf("revoked project blocked another approval: changed=%t err=%v", changed, err)
+	}
+	var revokedStatus, otherStatus string
+	if err := f.project.store.pool.QueryRow(ctx, `SELECT status FROM task_pending_requests WHERE id=$1`, requestID).Scan(&revokedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.project.store.pool.QueryRow(ctx, `SELECT status FROM task_pending_requests WHERE task_id=$1 AND id=$2`, otherTaskID, otherRequestID).
+		Scan(&otherStatus); err != nil || revokedStatus != "pending" || otherStatus != "expired" {
+		t.Fatalf("unexpected expiry states: revoked=%q other=%q err=%v", revokedStatus, otherStatus, err)
 	}
 }

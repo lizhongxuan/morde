@@ -123,6 +123,15 @@ func m09RetryMCPCall(t *testing.T, callID, connectorID string) app.ModelToolCall
 
 func m09StopSelectedAgent(t *testing.T, fixture *selectedMCPAgentFixture) {
 	t.Helper()
+	details, err := fixture.route.store.GetTask(context.Background(), fixture.task.ID, fixture.task.OwnerID)
+	if err != nil {
+		t.Fatalf("read Task before stopping selected MCP Agent: %v", err)
+	}
+	if pending := details.PendingRequest; pending != nil && pending.WaitScope == task.WaitScopeStep && pending.Status == task.PendingRequestPending {
+		if err := fixture.route.store.ParkTaskForPendingGate(context.Background(), details.Task, pending.ID, pending.Version); err != nil {
+			t.Fatalf("park Task waiting for MCP approval: %v", err)
+		}
+	}
 	if _, err := fixture.instances.ConfirmStopped(context.Background(), signAgentLifecycleReceipt(t, fixture.key, fixture.fence, fixture.nonce)); err != nil {
 		t.Fatalf("confirm selected MCP Agent stopped: %v", err)
 	}

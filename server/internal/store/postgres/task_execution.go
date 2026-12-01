@@ -49,6 +49,25 @@ func nonNullBytea(value []byte) []byte {
 	return value
 }
 
+// MCP approvals bind connector and grant details in their approval hash. The
+// blocked model call has its own name and digest, which must remain immutable
+// independently of that approval identity.
+func stepApprovalCallBinding(progress app.TaskProgress, pending *task.PendingRequest) (string, []byte, error) {
+	if pending.WaitScope != task.WaitScopeStep {
+		return "", []byte{}, nil
+	}
+	if pending.TriggerRule != task.ApprovalTriggerExternalMCPTool {
+		return pending.ToolName, pending.RequestHash, nil
+	}
+	call := progress.ToolCall
+	if call == nil || call.CallKey != pending.CallID || pending.TaskRevision == nil || call.TaskRevision != *pending.TaskRevision ||
+		(call.ToolName != pending.ToolName && (call.ToolName != "mcp_call" || !strings.HasPrefix(pending.ToolName, "mcp_"))) ||
+		len(call.RequestDigest) != sha256.Size {
+		return "", nil, domain.InvalidArgument("task_gate", "external MCP approval is not bound to its exact model call")
+	}
+	return call.ToolName, call.RequestDigest, nil
+}
+
 func validateStepTaskGateProgress(progress app.TaskProgress, requestID, waitScope, blockedStepID, callID, toolName string,
 	requestHash []byte, revision *int64, operationKey, operationID string) error {
 	if waitScope != task.WaitScopeStep {
@@ -2738,8 +2757,12 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 			return task.Event{}, domain.InvalidArgument("pending_request", "pending approval request fields are invalid")
 		}
 		if pending.WaitScope == task.WaitScopeStep {
+			stepToolName, stepDigest, err := stepApprovalCallBinding(progress, pending)
+			if err != nil {
+				return task.Event{}, err
+			}
 			if err := validateStepTaskGateProgress(progress, pending.ID, pending.WaitScope, pending.BlockedStepID, pending.CallID,
-				pending.ToolName, pending.RequestHash, pending.TaskRevision, pending.OperationKey, pending.OperationID); err != nil {
+				stepToolName, stepDigest, pending.TaskRevision, pending.OperationKey, pending.OperationID); err != nil {
 				return task.Event{}, err
 			}
 		} else if progress.Status != task.StatusWaitingUser || progress.WaitingReason != "approval_required" {
@@ -3397,8 +3420,12 @@ WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, current.HostID.String, current.
 			if progress.ToolCall != nil && progress.ToolCall.AgentSessionID != current.AgentSessionID {
 				return domain.NewError(domain.CodeConflict, "step-scoped approval is outside the Task Agent session")
 			}
-			if err := bindStepTaskGateStep(&progress, pending.BlockedStepID, pending.CallID, pending.ToolName,
-				pending.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+			stepToolName, stepDigest, err := stepApprovalCallBinding(progress, pending)
+			if err != nil {
+				return err
+			}
+			if err := bindStepTaskGateStep(&progress, pending.BlockedStepID, pending.CallID, stepToolName,
+				stepDigest, current.AgentSessionID, currentRevision); err != nil {
 				return err
 			}
 		}
@@ -3630,12 +3657,16 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND state=
 		if pending := progress.PendingRequest; pending != nil {
 			blockedStepID := pgtype.Text{}
 			operationID := pending.OperationID
+			stepToolName, stepDigest, err := stepApprovalCallBinding(progress, pending)
+			if err != nil {
+				return err
+			}
 			if pending.WaitScope == task.WaitScopeStep {
 				if current.ExecutionLocation != "server" || current.AgentSessionID == "" || pending.TaskRevision == nil || *pending.TaskRevision != currentRevision {
 					return domain.NewError(domain.CodeConflict, "step-scoped approval is outside the current server Agent revision")
 				}
 				if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, pending.BlockedStepID, pending.CallID,
-					pending.ToolName, pending.RequestHash, current.AgentSessionID, currentRevision); err != nil {
+					stepToolName, stepDigest, current.AgentSessionID, currentRevision); err != nil {
 					return err
 				}
 				operationID, err = findStepTaskGateOperationIDTx(ctx, tx, current.ID, pending.OperationKey, pending.CallID,
@@ -3674,12 +3705,12 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND wait_seq=$4 AND state=
 (id, task_id, version, task_revision, wait_scope, blocked_step_id, operation_key, operation_id,
  kind, title, object, content, impact, call_id, media_preview_operation_id, tool_name, request_hash,
  runtime_generation, runtime_instance_id, control_version, status, expires_at,
- evidence_pointer, this_cost_micros, total_cost_micros, trigger_rule, rejection_consequence)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'pending',$21,$22,$23,$24,$25,$26)`,
+ evidence_pointer, this_cost_micros, total_cost_micros, trigger_rule, rejection_consequence, blocked_step_tool_name, blocked_step_request_digest)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'pending',$21,$22,$23,$24,$25,$26,$27,$28)`,
 				pending.ID, pending.TaskID, pending.Version, pending.TaskRevision, pending.WaitScope, blockedStepID, pending.OperationKey, operationID,
 				pending.Kind, pending.Title, pending.Object, pending.Content, pending.Impact, pending.CallID, mediaOperationID, pending.ToolName,
 				pending.RequestHash, pending.RuntimeGeneration, pending.RuntimeInstanceID, pending.ControlVersion, pending.ExpiresAt,
-				evidencePointer, thisCostMicros, totalCostMicros, triggerRule, rejectionConsequence)
+				evidencePointer, thisCostMicros, totalCostMicros, triggerRule, rejectionConsequence, stepToolName, stepDigest)
 			if err != nil {
 				return fmt.Errorf("persist task pending request: %w", err)
 			}

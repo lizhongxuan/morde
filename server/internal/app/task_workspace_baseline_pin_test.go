@@ -69,7 +69,8 @@ func TestInitialIssueBaselineGoTestViewRequiresExactCurrentPinnedSource(t *testi
 	} {
 		t.Run(name, func(t *testing.T) {
 			changedTask, changedEvidence, changedCall := current, evidence, call
-			changedEvidence.BaselineView = &*evidence.BaselineView
+			changedView := *evidence.BaselineView
+			changedEvidence.BaselineView = &changedView
 			mutate(&changedTask, &changedEvidence, &changedCall)
 			changedActivity := activity
 			changedActivity.current, changedActivity.call = changedTask, changedCall

@@ -231,7 +231,7 @@ func TestPostgresBrokerRevisionClarificationRejectsRevokedInstallation(t *testin
 	if _, err := fixture.store.pool.Exec(ctx, `UPDATE client_installations SET revoked_at=clock_timestamp() WHERE id=$1`, current.Authorization.ClientInstallationID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := broker.Execute(ctx, current, call); domain.CodeOf(err) != domain.CodeInvalidState {
+	if _, err := broker.Execute(ctx, current, call); domain.CodeOf(err) != domain.CodeUnauthenticated {
 		t.Fatalf("revoked installation created clarification: %v", err)
 	}
 	stored, err := fixture.store.GetTask(ctx, current.ID, current.OwnerID)

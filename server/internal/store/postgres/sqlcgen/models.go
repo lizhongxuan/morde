@@ -2737,6 +2737,8 @@ type TaskPendingRequest struct {
 	ResolutionAckAt             pgtype.Timestamptz `json:"resolution_ack_at"`
 	ResolutionCheckpointThrough pgtype.Int8        `json:"resolution_checkpoint_through"`
 	ResolutionCheckpointDigest  []byte             `json:"resolution_checkpoint_digest"`
+	BlockedStepToolName         string             `json:"blocked_step_tool_name"`
+	BlockedStepRequestDigest    []byte             `json:"blocked_step_request_digest"`
 }
 
 type TaskPlanStepExecutionBinding struct {

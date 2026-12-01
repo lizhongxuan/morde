@@ -482,6 +482,7 @@ func (m *Manager) RegisterHandlers(handlers []ActionHandler) error {
 	if len(m.active) != 0 {
 		return ErrOperationsPending
 	}
+	pending := make(map[string]ActionHandler, len(handlers))
 	for _, handler := range handlers {
 		if handler == nil || strings.TrimSpace(handler.Capability()) == "" || strings.TrimSpace(handler.Action()) == "" {
 			return ErrInvalidRequest
@@ -490,6 +491,12 @@ func (m *Manager) RegisterHandlers(handlers []ActionHandler) error {
 		if _, exists := m.handlers[key]; exists {
 			return ErrInvalidRequest
 		}
+		if _, exists := pending[key]; exists {
+			return ErrInvalidRequest
+		}
+		pending[key] = handler
+	}
+	for key, handler := range pending {
 		m.handlers[key] = handler
 	}
 	return nil
@@ -1072,7 +1079,7 @@ func (m *Manager) TaskWorkspaceManifestPage(ctx context.Context, taskID string, 
 	}
 	if page.TaskID != taskID || page.WorkspaceID != request.WorkspaceID || page.BindingVersion != request.BindingVersion ||
 		page.InputRevision != request.InputRevision || page.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
-		page.ViewID != request.ViewID || !validLowerSHA256(page.InputManifestSHA256) || !validLowerSHA256(page.ManifestSHA256) ||
+		page.ViewID != request.ViewID || page.InputManifestSHA256 != request.InputManifestSHA256 || !validLowerSHA256(page.ManifestSHA256) ||
 		len(page.Files) > request.Limit || len(page.NextCursor) > 4096 {
 		return contract.TaskWorkspaceManifestResponse{}, ErrRuntimeStateUnavailable
 	}

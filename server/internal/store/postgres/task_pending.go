@@ -79,16 +79,16 @@ FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
 			return nil
 		}
 		var storedVersion int64
-		var requestStatus, mediaPreviewOperationID, waitScope, blockedStepID, callID, toolName, operationKey, operationID string
+		var requestStatus, mediaPreviewOperationID, waitScope, blockedStepID, callID, toolName, operationKey, operationID, stepToolName string
 		var requestRevision pgtype.Int8
-		var requestHash []byte
+		var requestHash, stepDigest []byte
 		var expired bool
 		if err := tx.QueryRow(ctx, `SELECT version,status,COALESCE(media_preview_operation_id,''),
 (expires_at IS NOT NULL AND expires_at <= clock_timestamp()),wait_scope,COALESCE(blocked_step_id,''),task_revision,
-call_id,tool_name,operation_key,operation_id,request_hash
+call_id,tool_name,operation_key,operation_id,request_hash,blocked_step_tool_name,blocked_step_request_digest
 FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, taskID).
 			Scan(&storedVersion, &requestStatus, &mediaPreviewOperationID, &expired, &waitScope, &blockedStepID, &requestRevision,
-				&callID, &toolName, &operationKey, &operationID, &requestHash); errors.Is(err, pgx.ErrNoRows) {
+				&callID, &toolName, &operationKey, &operationID, &requestHash, &stepToolName, &stepDigest); errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "pending request is no longer active")
 		} else if err != nil {
 			return fmt.Errorf("lock pending request: %w", err)
@@ -118,7 +118,7 @@ FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, ta
 			if runningStepGate && !leaseValid && !expired {
 				return domain.NewError(domain.CodeConflict, "task lease expired before the approval response")
 			}
-			if err := verifyStepTaskGateBindingTx(ctx, tx, taskID, blockedStepID, callID, toolName, requestHash,
+			if err := verifyStepTaskGateBindingTx(ctx, tx, taskID, blockedStepID, callID, stepToolName, stepDigest,
 				agentSessionID, currentRevision); err != nil {
 				return err
 			}
@@ -335,8 +335,8 @@ WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR UPDATE`, current.ID, curr
 			return taskGateParkConflict("task_fence_changed", "only the root Agent session can park a Task gate")
 		}
 
-		var kind, gateWaitScope, gateStatus, blockedStepID, callID, toolName, operationKey, operationID string
-		var requestHash []byte
+		var kind, gateWaitScope, gateStatus, blockedStepID, callID, toolName, operationKey, operationID, stepToolName string
+		var requestHash, stepDigest []byte
 		var gateRevision pgtype.Int8
 		var requestExpired bool
 		var approvalExists, clarificationExists bool
@@ -351,17 +351,17 @@ EXISTS(SELECT 1 FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND 
 		if approvalExists {
 			kind = "approval"
 			err = tx.QueryRow(ctx, `SELECT wait_scope,status,task_revision,COALESCE(blocked_step_id,''),call_id,tool_name,
-request_hash,operation_key,operation_id,(expires_at IS NOT NULL AND expires_at<=clock_timestamp())
+request_hash,operation_key,operation_id,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()),blocked_step_tool_name,blocked_step_request_digest
 FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR UPDATE`,
 				current.ID, requestID, requestVersion).Scan(&gateWaitScope, &gateStatus, &gateRevision, &blockedStepID, &callID,
-				&toolName, &requestHash, &operationKey, &operationID, &requestExpired)
+				&toolName, &requestHash, &operationKey, &operationID, &requestExpired, &stepToolName, &stepDigest)
 		} else {
 			kind = "clarification"
 			err = tx.QueryRow(ctx, `SELECT wait_scope,status,task_revision,COALESCE(blocked_step_id,''),call_id,tool_name,
-request_hash,operation_key,operation_id,false
+request_hash,operation_key,operation_id,false,tool_name,request_hash
 FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR UPDATE`,
 				current.ID, requestID, requestVersion).Scan(&gateWaitScope, &gateStatus, &gateRevision, &blockedStepID, &callID,
-				&toolName, &requestHash, &operationKey, &operationID, &requestExpired)
+				&toolName, &requestHash, &operationKey, &operationID, &requestExpired, &stepToolName, &stepDigest)
 		}
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -374,8 +374,8 @@ FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR U
 			operationKey != app.AgentOperationKey(callID) {
 			return taskGateParkConflict("gate_not_pending", "requested Task gate is no longer pending for this revision")
 		}
-		if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, blockedStepID, callID, toolName,
-			requestHash, current.AgentSessionID, currentRevision); err != nil {
+		if err := verifyStepTaskGateBindingTx(ctx, tx, current.ID, blockedStepID, callID, stepToolName,
+			stepDigest, current.AgentSessionID, currentRevision); err != nil {
 			return taskGateParkConflict("gate_not_pending", "requested Task gate no longer matches its blocked step")
 		}
 		preparedOperationID, err := findStepTaskGateOperationIDTx(ctx, tx, current.ID, operationKey, callID, toolName,
@@ -454,6 +454,13 @@ func (s *Store) ExpirePendingRequest(ctx context.Context, actorID, taskID, pendi
 	}
 	expired := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		if _, err := taskOwnerIDForActor(ctx, tx, taskID, actorID, false, false); err != nil {
+			return err
+		}
+		projectFence, err := lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
+		if err != nil {
+			return err
+		}
 		taskOwnerID, err := taskOwnerIDForActor(ctx, tx, taskID, actorID, false, true)
 		if err != nil {
 			return err
@@ -469,8 +476,13 @@ lease_owner,lease_expires_at,current_revision,desired_revision FROM tasks WHERE 
 		} else if err != nil {
 			return fmt.Errorf("lock Task for pending approval expiry: %w", err)
 		}
-		if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, projectFence); err != nil {
 			return err
+		}
+		if workspaceID != "" && projectFence.projectID == "" {
+			if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
+				return err
+			}
 		}
 		var storedVersion int64
 		var requestStatus, waitScope string
@@ -506,23 +518,28 @@ FROM task_pending_requests WHERE id=$1 AND task_id=$2 FOR UPDATE`, pendingID, ta
 }
 
 // ExpireNextPendingRequest advances one due approval without a client request.
-// Lock the Task before its request, matching response and explicit expiry; the
-// row lock also prevents multiple service instances from applying it twice.
+// Lock project access before the Task and its request. Skip inaccessible or
+// concurrently claimed candidates so one stale project cannot block others.
 func (s *Store) ExpireNextPendingRequest(ctx context.Context) (bool, error) {
 	expired := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		var taskID, pendingID, workspaceID, initiatorID string
-		var version, leaseVersion int64
-		err := tx.QueryRow(ctx, `SELECT t.id,p.id,p.version,t.lease_version,COALESCE(t.workspace_id,''),t.initiator_id
+		var after pgtype.Timestamptz
+		var afterTaskID, afterPendingID string
+		for {
+			var taskID, pendingID string
+			var version int64
+			var expiresAt pgtype.Timestamptz
+			err := tx.QueryRow(ctx, `SELECT t.id,p.id,p.version,p.expires_at
 FROM task_pending_requests p JOIN tasks t ON t.id=p.task_id
 WHERE p.status='pending' AND p.expires_at IS NOT NULL AND p.expires_at<=clock_timestamp()
+ AND ($1::timestamptz IS NULL OR (p.expires_at,p.task_id,p.id)>($1::timestamptz,$2::text,$3::text))
  AND ((p.wait_scope='whole' AND t.status='waiting_user' AND t.waiting_reason='approval_required'
        AND t.lease_owner='' AND t.lease_expires_at IS NULL AND t.lease_version<9223372036854775807)
    OR (p.wait_scope='step' AND (
        (t.status='running' AND t.current_revision=p.task_revision AND t.desired_revision=p.task_revision)
        OR (t.status='waiting_user' AND t.waiting_reason='approval_required' AND t.lease_owner='' AND t.lease_expires_at IS NULL
            AND t.lease_version<9223372036854775807))))
- AND (t.workspace_id IS NULL OR EXISTS (
+ AND (t.project_id IS NOT NULL OR t.workspace_id IS NULL OR EXISTS (
    SELECT 1 FROM workspaces w WHERE w.id=t.workspace_id AND w.owner_id=t.initiator_id
     AND NOT EXISTS (SELECT 1 FROM workspace_ownership_transfers transfer WHERE transfer.workspace_id=w.id
       AND transfer.state IN ('pending','accepting','unknown'))
@@ -530,31 +547,66 @@ WHERE p.status='pending' AND p.expires_at IS NOT NULL AND p.expires_at<=clock_ti
       WHERE (copy.source_workspace_id=w.id OR copy.target_workspace_id=w.id)
         AND (copy.state IN ('reserved','copying','unknown') OR copy.host_copy_pending))
  ))
-ORDER BY p.expires_at,p.task_id,p.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`).
-			Scan(&taskID, &pendingID, &version, &leaseVersion, &workspaceID, &initiatorID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("select expired pending approval: %w", err)
-		}
-		if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
-			return err
-		}
-		var due bool
-		err = tx.QueryRow(ctx, `SELECT status='pending' AND expires_at IS NOT NULL AND expires_at<=clock_timestamp()
+ORDER BY p.expires_at,p.task_id,p.id LIMIT 1`, after, afterTaskID, afterPendingID).
+				Scan(&taskID, &pendingID, &version, &expiresAt)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("select expired pending approval: %w", err)
+			}
+			after, afterTaskID, afterPendingID = expiresAt, taskID, pendingID
+			projectFence, err := lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
+			if err != nil {
+				switch domain.CodeOf(err) {
+				case domain.CodeForbidden, domain.CodeNotFound, domain.CodeConflict, domain.CodeWorkspaceBusy, domain.CodeWorkspaceUnavailable:
+					continue
+				default:
+					return err
+				}
+			}
+			var leaseVersion int64
+			var workspaceID, initiatorID string
+			err = tx.QueryRow(ctx, `SELECT t.lease_version,COALESCE(t.workspace_id,''),t.initiator_id
+FROM tasks t JOIN task_pending_requests p ON p.task_id=t.id
+WHERE t.id=$1 AND p.id=$2 AND p.version=$3 AND p.status='pending'
+ AND p.expires_at IS NOT NULL AND p.expires_at<=clock_timestamp()
+ AND ((p.wait_scope='whole' AND t.status='waiting_user' AND t.waiting_reason='approval_required'
+       AND t.lease_owner='' AND t.lease_expires_at IS NULL AND t.lease_version<9223372036854775807)
+   OR (p.wait_scope='step' AND (
+       (t.status='running' AND t.current_revision=p.task_revision AND t.desired_revision=p.task_revision)
+       OR (t.status='waiting_user' AND t.waiting_reason='approval_required' AND t.lease_owner='' AND t.lease_expires_at IS NULL
+           AND t.lease_version<9223372036854775807))))
+FOR UPDATE OF t SKIP LOCKED`, taskID, pendingID, version).Scan(&leaseVersion, &workspaceID, &initiatorID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("lock expired approval Task: %w", err)
+			}
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, projectFence); err != nil {
+				return err
+			}
+			if workspaceID != "" && projectFence.projectID == "" {
+				if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
+					return err
+				}
+			}
+			var due bool
+			err = tx.QueryRow(ctx, `SELECT status='pending' AND expires_at IS NOT NULL AND expires_at<=clock_timestamp()
 FROM task_pending_requests WHERE id=$1 AND task_id=$2 AND version=$3 FOR UPDATE`, pendingID, taskID, version).Scan(&due)
-		if errors.Is(err, pgx.ErrNoRows) || err == nil && !due {
+			if errors.Is(err, pgx.ErrNoRows) || err == nil && !due {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("lock expired pending approval: %w", err)
+			}
+			if err := expirePendingRequestTx(ctx, tx, taskID, pendingID, version, leaseVersion); err != nil {
+				return err
+			}
+			expired = true
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("lock expired pending approval: %w", err)
-		}
-		if err := expirePendingRequestTx(ctx, tx, taskID, pendingID, version, leaseVersion); err != nil {
-			return err
-		}
-		expired = true
-		return nil
 	})
 	return expired, err
 }

@@ -674,7 +674,7 @@ func (s *Store) PendingTaskGateResolutions(ctx context.Context, fence app.AgentC
 		}
 		rows, err := tx.Query(ctx, `
 SELECT p.task_id,t.owner_id,p.task_revision,t.auth_version,p.id,p.version,
-       'approval'::text,p.decision,p.blocked_step_id,p.call_id,p.tool_name,p.request_hash,p.operation_key,p.operation_id,
+       'approval'::text,p.decision,p.blocked_step_id,p.call_id,p.blocked_step_tool_name,p.blocked_step_request_digest,p.operation_key,p.operation_id,
        ''::text,''::text,p.responded_at
 FROM task_pending_requests p JOIN tasks t ON t.id=p.task_id
 WHERE p.task_id=$1 AND t.owner_id=$2 AND p.task_revision=$3 AND p.wait_scope='step'

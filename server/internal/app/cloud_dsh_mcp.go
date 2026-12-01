@@ -278,6 +278,9 @@ func (b *CloudDSHToolBroker) authorizeMCPCall(ctx context.Context, details TaskD
 	pending := details.PendingRequest
 	sameApproval := sameMCPConnectorApproval(pending, current, call, hash, fence)
 	if pending != nil && pending.Status == task.PendingRequestPending {
+		if pending.WaitScope == task.WaitScopeStep && !sameApproval {
+			return nil, AgentToolResult{}, true, domain.NewError(domain.CodeConflict, "pending MCP approval does not match this call")
+		}
 		result, err := b.pauseForExistingMCPApproval(ctx, details, call, pending, source.remoteTool)
 		return nil, result, true, err
 	}
@@ -351,6 +354,30 @@ func (b *CloudDSHToolBroker) authorizeMCPCall(ctx context.Context, details TaskD
 func (b *CloudDSHToolBroker) pauseForExistingMCPApproval(ctx context.Context, details TaskDetails, call ModelToolCall, pending *task.PendingRequest,
 	remoteTool string) (AgentToolResult, error) {
 	current := details.Task
+	if pending.WaitScope == task.WaitScopeStep {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if !ok || pending.TaskRevision == nil || current.CurrentRevision == nil || *pending.TaskRevision != *current.CurrentRevision ||
+			activity.call.CallID != call.CallID || len(activity.digest) != sha256.Size {
+			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending MCP approval has no matching model call")
+		}
+		matched := false
+		for _, step := range details.Steps {
+			if step.ID == pending.BlockedStepID && step.ToolCallKey == activity.call.CallID && step.ToolName == activity.call.Name &&
+				step.TaskRevision != nil && *step.TaskRevision == *pending.TaskRevision && bytes.Equal(step.RequestDigest, activity.digest) &&
+				step.Status == task.StepWaitingUser {
+				matched = true
+			}
+		}
+		if !matched {
+			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending MCP approval has no matching blocked step")
+		}
+		return AgentToolResult{Status: AgentToolNeedsUser,
+			Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+			DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
+				TaskRevision: *pending.TaskRevision, StepID: pending.BlockedStepID, CallID: activity.call.CallID,
+				ToolName: activity.call.Name, RequestHash: append([]byte(nil), activity.digest...),
+				OperationKey: pending.OperationKey, OperationID: pending.OperationID}}, nil
+	}
 	step, err := newMCPToolTaskStep(details, call, task.StepWaitingUser,
 		"Run cloud dsh MCP tool: "+remoteTool, pending.Content)
 	if err != nil {
