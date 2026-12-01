@@ -4,6 +4,10 @@
 
 本清单交付两项用户体验。**C07** 从产品经理的含糊需求或设计师的标注生成可评审改动。**G13** 将一项真实普通缺陷从修前复现带到最终候选验证。两条都从真实 `morde-pc` 原会话交办，经过云端同一套 DSH、Broker 和 Task，在原会话交成果。iOS 用于验证独立的原生接续。各项以实际验证为准；S00、S01、S02、S03、S06、A01、B01 和 B02 已开始；完整交付均未签收。现有组件的通过记录仅列作基线。[主设计与产品定位](Morde-Harness-能力设计与开工评审.md#product-positioning) · [隔夜组合演练](Morde-Harness-能力设计与开工评审.md#overnight-first-two) · [既有 G13 发布验收](Morde-Harness-完整测评与发布验收.md)
 
+**PC 交互约束（2026-12-01 用户要求，后续任务须遵守）。** 任务侧栏不设置“结果整理”“验证依据”模块，也不恢复客户端候选观察、验证要求清单等技术验收表单。Agent 发言作为工作项“对话”与步骤按已知顺序排列，点击后才读取和展示详情，长内容可滚动；不同来源暂无统一因果序号时按保存时间近似合并并说明，不能当成精确执行顺序。结果及依据在原会话按需查看，当前候选差异从会话“文件”入口查看；真正需要的确认或审批继续使用现有受权入口和服务端栅栏。
+
+MCP 连接不可用时，仅在用户打开相关工具入口或提交已选工具等实际使用场景提示；普通聊天不因后台连接列表失败弹错，错误提示不占用对话输入框。已选工具不因读取失败被静默清除，重试恢复后清除过时提示，实际调用仍由服务端核验授权。[PC 交互任务及验收](<Muse Desktop PC交互移植实施任务TODO（Morde审查修订版）.md#pc-interaction-contract>) · [已完成的分层验证](../验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
+
 ## 1. 执行顺序与接口约定
 
 | 工作 | 依赖与可并行边界 | 做完能交什么 |
@@ -87,7 +91,7 @@
 
 - [ ] **A02（进行中：App/Store 已将客户端观察绑定到当前 Task/计划/必需验收要求和不可变 Workspace manifest；步骤证据须属于覆盖该要求的成功 operation，附件证据须是当前候选文件；migration `00299` 保存幂等事件并固定标记 `client_reported_unverified`。Review replay 只投影仍匹配当前计划、Workspace 和证据的客户端陈述，不能将其升级为 Runner 通过或 H07 PASS。认证 POST/GET API 和 OpenAPI 保留；按产品交互要求移除了 PC 任务侧栏的客户端候选观察技术表单及其历史展示入口，已保存的观察仍留在服务端。候选差异可从会话文件入口查看，已核验成果与任务工作项保留；结果依据和验证要求清单确认移到原会话的按需展开入口。App、API、隔离 PostgreSQL 及 Portal 回归通过；本机合成候选与实际 `morde-pc` 验证了侧栏不再展示该表单。真实 C07 候选的交互验收仍待做。新建观察在同一 Store 事务锁定对应 Review 行（包括 pending 行以串行化 `SKIP LOCKED` claim）；若 Review 正在处理，则转回 pending、递增 `claim_generation` 并清除租约，旧 claim 不能完成，新 claim 的 replay 会读取观察。幂等重放不再次失效队列。已 reviewed 的 Review 保持终态，后续观察仍独立保存为未验证客户端陈述，不触发第二次正式回告；再次 claim 仍计入现有 8 次尝试上限。隔离 PostgreSQL 回归覆盖 pending claim 竞争、活动 claim 失效/旧完成 fencing、重放幂等及 reviewed 终态。真实 C07 候选 PC 交互与跨端验收仍待做；测试机主库仅到 migration 292，缺少 `00299`。依赖 A01、S06）把改动和交互证据绑到同一候选。**
 
-  - **改动。** 在 `CloudDSHToolBroker.Complete` 与 `ReadTaskValidationReplayEvidence` 接入 C07 每条验收的候选、实际客户端入口、输入动作和可观察后置条件。拟增 `RecordCandidateObservation`，受权测试端/观察者提交时校验候选身份、平台和观察来源。
+  - **改动。** 在 `CloudDSHToolBroker.Complete` 与 `ReadTaskValidationReplayEvidence` 接入 C07 每条验收的候选、实际客户端入口、输入动作和可观察后置条件。复用现有 `RecordCandidateObservation`，受权测试端/观察者提交时校验候选身份、平台和观察来源；保留服务端观察与回放能力，不在 PC 任务侧栏恢复技术验收表单或观察历史模块。
   - **可复用。** 被交办项目现有 UI 组件和规范、`GetDiff`、`EvaluateTaskValidationPlanReplay`。可信 runner 只证明它实际覆盖的检查。若样本改的是 Morde 自身页面，本机规范副本与仓库 `a616e01a:docs/design/ice-cream-blue/morde-icecream-blue-ui-spec.html` 的 SHA-256 一致。[Morde 规范副本](../../../morde-docs-bak/ice-cream-blue/morde-icecream-blue-ui-spec.html)
   - **验收。** 在正常列表、空结果、错误提示、清筛选恢复及保留搜索词/排序之间切换。故意破坏一个相邻状态或令旧 A 的通过回执晚于新 B 到达，B 仍须重新验证。实机不可用时交受权差异与待验范围。[完成门禁](../../server/internal/app/cloud_dsh_tool_broker.go) · [回放证据](../../server/internal/store/postgres/task_validation_plan_replay.go) · [现有验证器](../../server/internal/app/task_validation_plan_replay.go)
 
@@ -117,7 +121,7 @@
 
 - [ ] **P02（进行中：Task 详情已验证 P01 共享槽中的当前修订正式消息，并返回版本化 outcome 引用；PC 按修订、正式状态和精确 message ID 匹配回复，iOS final-receipt 仅接受同一条件下的 outcome；`Assistant.tsx` 已增加精确 outcome 的原会话交付摘要，显示正式回复预览、当前修订服务端验证状态和证据/候选入口；待决审批/澄清动作只在当前授权有效时显示并链接到稳定卡片锚点。TaskArtifact API 现在要求 `task_revision`；PC 只将 `task_revision === current_revision` 的产物作为当前证据/候选，较早修订的产物单列为可打开历史成果，未知归属不会计入当前验收。Portal 路由测试 386/386、产物/候选定向用例 7/7、typecheck 通过，`make pc` 完成源码构建并启动实际客户端。现有 PC 会话没有可用于本轮的正式 G13 outcome 样例，尚未核验真实结果摘要、历史产物客户端入口、同帐号跨端打开同一正式结果及完整验收依据/待决动作流程，依赖 P01、S06）原聊天打开成品，PC/iOS 接续同一结果。**
 
-  - **改动。** 改 `TaskService.Get` 返回当前修订、候选/核验、发布状态、正式消息和受众可用动作。改 PC 的 `completedTaskPresentation / isAppliedTaskReplyMessage` 与原生 iOS 的 `displayedFinalReceipts` 对齐 outcome/正式来源，首屏说明交了什么、凭什么、还有哪件事需要决定；依赖项或审批跳到对应待答 ID。
+  - **改动。** 改 `TaskService.Get` 返回当前修订、候选/核验、发布状态、正式消息和受众可用动作。改 PC 的 `completedTaskPresentation / isAppliedTaskReplyMessage` 与原生 iOS 的 `displayedFinalReceipts` 对齐 outcome/正式来源，在原会话说明交了什么、凭什么、还有哪件事需要决定；依赖项或审批跳到对应待答 ID。PC 任务侧栏按上述交互约束展示状态和工作项，不另设结果整理或验证依据模块。
   - **可复用。** 沿用既有个人及项目 `ListMessages`、`OpenTaskArtifactContent`、`newConversationDeliveryObserver` 和 `RecordConversationDeliveryReceipt`。
   - **验收。** 关闭 PC、禁用推送、丢 SSE、同账号从另一端先打开，再回到 PC 原对话。两端回执各自属于前台应用，服务端正式消息、候选和对外动作数不变。过期或失权的链接不能展示私有原文。[任务详情](../../server/internal/app/task_service.go) · [个人与项目会话](../../server/internal/app/conversation_service.go) · [打开产物](../../server/internal/app/task_artifact_content.go) · [PC 聊天](../../web/portal/src/routes/Assistant.tsx) · [前台观察](../../web/portal/src/app/conversation-delivery-observation.ts) · [iOS 原生](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift) · [服务端回执](../../server/internal/store/postgres/conversation_delivery_receipts.go)
 

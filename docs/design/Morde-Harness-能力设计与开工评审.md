@@ -561,7 +561,7 @@ G13 新写的同一条根测试可通过受限 `regression_test_pair` 执行：A
 | 入口 | 数据和交互设计 |
 | --- | --- |
 | PC 主会话 | Electron 内的 Assistant 从现有消息接口提交/补读。快答直接显示。后台任务真实接管后出现一次确认和已有短计划。研究答复显示判断、可点击依据与未核实项。正在执行时还能发追问、修改和停止。[Electron 入口](../../clients/desktop/harness/desktop/src/morde-main.ts) · [聊天页](../../web/portal/src/routes/Assistant.tsx) |
-| PC 任务动态、审批与工作台 | 当前 Task 显示目标/版本、已读或已改内容、当前阶段、核验与已发布消息。证据点开到实读行/页或角色可读的 Step。代码候选可看 diff 和测试。卡片跳既有审批/澄清入口。没有可操作权限就只给原因。事件乱序时用源水位补读，时间相近的日志不拼作因果。[任务与消息契约](../../server/openapi/portal.yaml) · [工作台](../../web/workbench/src/App.tsx) |
+| PC 任务动态、审批与工作台 | 任务侧栏展示状态和工作项，Agent 发言以“对话”工作项按已知顺序排列，点击后可查看并滚动详情；不另设结果整理、验证依据模块或技术验收表单。正式结果及可打开的依据在原会话按需查看，候选差异从会话“文件”入口查看，审批/澄清沿既有受权入口处理。没有可操作权限就只给原因。事件乱序时用源水位补读，时间相近的日志不拼作因果。[PC 交互约束](<Muse Desktop PC交互移植实施任务TODO（Morde审查修订版）.md#pc-interaction-contract>) · [任务与消息契约](../../server/openapi/portal.yaml) · [工作台](../../web/workbench/src/App.tsx) |
 | 原生 iOS | 同账号同会话接续同一 Task/rev 和 message ID，原生展示阶段、引用、当前核验、需处理的动作。补收晚到结果。同一事实允许更轻的手机布局。测试 iOS 的打开、断线、回前台和跳转。[原生 Task 与聊天 UI](../../clients/nanoMuse/android/src/ios/Morde/MordeApp.swift) |
 | PC 项目同步 | 用户选择文件夹、项目名和范围，点击同步至固定默认云电脑的 `~/workspace/project/<项目名>/`。Task 必须绑定实际上次同步可见的目标版本。未再次点击的本地变更不属于云端证据。冲突、根不可访问或电脑不可用须保留原内容并暂停。模型取证只能使用用户已经授权并同步的云端内容。[PC 同步](../../clients/desktop/harness/desktop/src/morde-sync.ts) · [同步引擎](../../runtime/morde-sync) |
 | 后台 Web | 管理员按测试 run 或原有授权诊断队列、调用停点、预算、版本及投影差异。使用现有 trace 展示，遵守白名单和本地保留期。普通用户从 PC/iOS 操作。[服务端架构约定](../../server/AGENTS.md) |
