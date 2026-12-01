@@ -278,6 +278,7 @@ const (
 	AgentRecoveryReasonFreshWebToolsDisabled            = "fresh_web_tools_disabled"
 	AgentRecoveryReasonFreshWebToolsUnavailable         = "fresh_web_tools_unavailable"
 	AgentRecoveryReasonFreshWebCapabilityUnavailable    = "fresh_web_capability_unavailable"
+	AgentRecoveryReasonFreshSelectedMCPToolCapacity     = "fresh_selected_mcp_tool_capacity"
 	AgentRecoveryReasonFreshRuntimeStartFailed          = "fresh_runtime_start_failed"
 	AgentRecoveryReasonFreshRuntimeStartInvalid         = "fresh_runtime_start_invalid"
 	AgentRecoveryReasonFreshRuntimeProtocolMismatch     = "fresh_runtime_protocol_mismatch"

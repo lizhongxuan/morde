@@ -391,6 +391,8 @@ func TaskTerminalDeliveryFailureExplanation(code string) string {
 		return "网页搜索或读取工具当前不可用或未获授权，无法完成联网查询；请检查工具配置和权限。"
 	case AgentRecoveryReasonFreshWebCapabilityUnavailable:
 		return "无法核实当前模型的工具调用能力，暂时不能联网查询；请检查模型连接。"
+	case AgentRecoveryReasonFreshSelectedMCPToolCapacity:
+		return "这项任务需要的工具太多，所选连接器暂时无法加载，任务尚未开始。可以把依赖连接器的部分拆成一项单独的任务再试。"
 	case AgentRecoveryReasonFreshRuntimeStartFailed:
 		return "任务在开始前遇到问题，尚未开始执行；请稍后重试或联系管理员排查。"
 	case AgentRecoveryReasonFreshRuntimeStartInvalid:

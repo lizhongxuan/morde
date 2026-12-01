@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { aioRequest, AioError, isTransientNetworkError } from './aio';
+import { aioRequest, AioError, isTransientNetworkError, runShell } from './aio';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -34,5 +34,26 @@ describe('transient network error classification', () => {
     expect(isTransientNetworkError(new AioError('conflict', 409))).toBe(false);
     expect(isTransientNetworkError(new AioError('invalid file metadata'))).toBe(false);
     expect(isTransientNetworkError(new Error('manifest path is invalid'))).toBe(false);
+  });
+});
+
+describe('runShell', () => {
+  it.each([
+    [{ status: 'running' }, '命令未完成（状态 running）'],
+    [{ status: 'hard_timeout', output: '命令超时' }, '命令超时'],
+    [{ status: 'completed', exit_code: 1 }, '命令执行失败（退出码 1）'],
+    [{ status: 'completed' }, '命令执行失败（退出码 未知）'],
+  ])('rejects incomplete or failed commands', async (result, message) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, data: result }))));
+    await expect(runShell('printf test', '/workspace')).rejects.toThrow(message);
+  });
+
+  it('sends the requested command and directory when the command completes successfully', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, data: { status: 'completed', exit_code: 0 } })));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(runShell('printf test', '/workspace')).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledWith('/v1/shell/exec', expect.objectContaining({
+      body: JSON.stringify({ command: 'printf test', exec_dir: '/workspace', timeout: 30 }),
+    }));
   });
 });

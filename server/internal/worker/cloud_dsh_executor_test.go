@@ -682,7 +682,11 @@ func (cloudDSHUnavailableTestTools) Execute(context.Context, task.Task, app.Mode
 }
 
 func (cloudDSHUnavailableTestTools) AdmitToolCall(context.Context, task.Task, app.ModelToolCall, bool) (app.AgentToolCallAdmission, error) {
-	return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
+	return app.AgentToolCallAdmission{}, errors.New("tool must not be admitted")
+}
+
+func (cloudDSHUnavailableTestTools) Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error) {
+	return app.AgentToolResult{}, errors.New("tool must not reconcile")
 }
 
 func (m *cloudDSHTestModels) Complete(ctx context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -4601,7 +4605,7 @@ func TestCloudDSHChildToolAdmissionRetainsChildCheckpointFence(t *testing.T) {
 		Arguments: `{"workspace_id":"w1234567","path":"README.md"}`,
 		TaskFence: cloudDSHModelFencePointer(fence, "child_session", 6)}
 
-	admission, err := executor.admitToolCall(context.Background(), value, call, fence, false)
+	admission, err := executor.admitToolCall(context.Background(), value, call, false)
 	if err != nil || admission.Status != app.AgentToolCallSuperseded || len(admission.PendingMessages) != 1 ||
 		admission.PendingMessages[0].ID != message.ID || len(tools.admissionCalls) != 1 ||
 		tools.admissionCalls[0].TaskFence == nil || tools.admissionCalls[0].TaskFence.AgentSessionID != "child_session" ||

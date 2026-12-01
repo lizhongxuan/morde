@@ -45,7 +45,7 @@ func TestPostgresTaskArtifactsKeepRevisionHistoryAndValidateCurrentRevision(t *t
 	}
 
 	firstStepID := mustID(t, domain.NewStepID)
-	firstStep := task.Step{ID: firstStepID, TaskID: created.Task.ID, Sequence: 1, Kind: "tool", Status: task.StepSucceeded, Title: "Save first report", TaskRevision: &revision}
+	firstStep := task.Step{ID: firstStepID, TaskID: created.Task.ID, Sequence: 1, Kind: "tool", Status: task.StepSucceeded, Title: "Save first report"}
 	if _, err := store.CommitTaskProgress(ctx, app.TaskProgress{
 		TaskID: created.Task.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
 		Status: task.StatusRunning, CurrentStep: firstStepID, Steps: []task.Step{firstStep},
@@ -75,9 +75,8 @@ func TestPostgresTaskArtifactsKeepRevisionHistoryAndValidateCurrentRevision(t *t
 		t.Fatal(err)
 	}
 
-	secondTaskRevision := int64(1)
 	secondStepID := mustID(t, domain.NewStepID)
-	secondStep := task.Step{ID: secondStepID, TaskID: created.Task.ID, Sequence: 2, Kind: "tool", Status: task.StepSucceeded, Title: "Save revised report", TaskRevision: &secondTaskRevision}
+	secondStep := task.Step{ID: secondStepID, TaskID: created.Task.ID, Sequence: 2, Kind: "tool", Status: task.StepSucceeded, Title: "Save revised report"}
 	if _, err := store.CommitTaskProgress(ctx, app.TaskProgress{
 		TaskID: created.Task.ID, LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
 		Status: task.StatusRunning, CurrentStep: secondStepID, Steps: []task.Step{secondStep},
@@ -93,6 +92,9 @@ func TestPostgresTaskArtifactsKeepRevisionHistoryAndValidateCurrentRevision(t *t
 		t.Fatalf("record second revision artifact = %#v, err=%v", got, err)
 	}
 
+	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET desired_revision=1,applied_revision=1 WHERE host_id=$1 AND workspace_id=$2`, hostValue.ID, workspaceValue.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.RecordHostReplicaHeartbeat(ctx, hostValue.ID, hostValue.RuntimeGeneration); err != nil {
 		t.Fatal(err)
 	}

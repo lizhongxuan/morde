@@ -19,7 +19,6 @@ import (
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/domain/workspace"
-	"morde/server/internal/storage/workspacecurrent"
 )
 
 const taskMediaArtifactPrefix = "morde-media-"
@@ -204,21 +203,24 @@ func (e *RuntimeToolExecutor) saveApprovedTaskMedia(ctx context.Context, claimed
 	if err != nil {
 		return TaskMediaSavedArtifact{}, err
 	}
-	var liveSnapshot workspaceLiveSnapshot
+	var liveSnapshot TaskWorkspaceSnapshot
+	var liveReadBlock TaskWorkspaceBlockReader
 	var files []workspace.File
 	var emptyDirectories []string
 	var directories []workspace.Directory
 	if liveDirectory {
-		liveSnapshot, err = readWorkspaceLiveSnapshot(ctx, e.workspaces.currentDirectory, taskWorkspaceOwner(current), current.WorkspaceID, e.workspaces.maxOwnerBytes)
+		liveSnapshot, _, err = e.workspaces.ReadLiveTaskWorkspace(ctx, current)
 		if err != nil {
 			return TaskMediaSavedArtifact{}, err
 		}
-		files, emptyDirectories, directories = liveSnapshot.files, liveSnapshot.emptyDirectories, liveSnapshot.directories
+		files, emptyDirectories, directories = liveSnapshot.Files, liveSnapshot.EmptyDirectories, liveSnapshot.Directories
 	} else {
-		files, emptyDirectories, directories, err = e.workspaces.readManifest(ctx, taskWorkspaceOwner(current), current.WorkspaceID, baseRevision, nil)
+		snapshot, readErr := e.workspaces.ReadTaskWorkspaceRevision(ctx, current, baseRevision)
+		err = readErr
 		if err != nil {
 			return TaskMediaSavedArtifact{}, err
 		}
+		files, emptyDirectories, directories = snapshot.Files, snapshot.EmptyDirectories, snapshot.Directories
 	}
 	if taskMediaWorkspacePathExists(artifactPath, files, emptyDirectories, directories) {
 		file, exists := workspaceFileByPath(files, artifactPath)
@@ -250,7 +252,7 @@ func (e *RuntimeToolExecutor) saveApprovedTaskMedia(ctx context.Context, claimed
 		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 		sort.Strings(emptyDirectories)
 	}
-	manifestSHA := liveSnapshot.manifestSHA256
+	manifestSHA := liveSnapshot.ManifestSHA256
 	if !liveDirectory {
 		manifestSHA, err = workspace.ManifestTreeWithMetadataSHA256(files, emptyDirectories, directories)
 		if err != nil {
@@ -303,30 +305,25 @@ func (e *RuntimeToolExecutor) saveApprovedTaskMedia(ctx context.Context, claimed
 		return TaskMediaSavedArtifact{}, domain.NewError(domain.CodeInternal, "Task media Workspace reservation state is invalid")
 	}
 	if liveDirectory {
-		currentFile, exists := workspaceFileByPath(liveSnapshot.files, artifactPath)
+		currentFile, exists := workspaceFileByPath(liveSnapshot.Files, artifactPath)
 		if !exists {
 			mode := mediaFile.Mode
 			if mode == 0 {
 				mode = 0644
 			}
-			if err := e.workspaces.currentDirectory.WriteRegularFileFrom(ctx, taskWorkspaceOwner(current), current.WorkspaceID,
-				artifactPath, io.NewSectionReader(temp, 0, media.SizeBytes), media.SizeBytes, digest, mode, ""); err != nil {
-				if errors.Is(err, workspacecurrent.ErrWriteConflict) {
-					return TaskMediaSavedArtifact{}, domain.NewError(domain.CodeWorkspaceConflict, "generated media path changed before write")
-				}
-				return TaskMediaSavedArtifact{}, domain.NewError(domain.CodeWorkspaceUnavailable, "generated media could not be written to the live Workspace")
+			if err := e.workspaces.WriteLiveTaskWorkspaceFile(ctx, current, artifactPath,
+				io.NewSectionReader(temp, 0, media.SizeBytes), media.SizeBytes, digest, mode); err != nil {
+				return TaskMediaSavedArtifact{}, err
 			}
 		} else if currentFile.Kind != workspace.FileKindRegular || currentFile.SizeBytes != media.SizeBytes || currentFile.SHA256 != digest {
 			return TaskMediaSavedArtifact{}, domain.NewError(domain.CodeWorkspaceConflict, "generated media path changed before write")
 		}
-		liveSnapshot, err = readWorkspaceLiveSnapshot(ctx, e.workspaces.currentDirectory, taskWorkspaceOwner(current), current.WorkspaceID, e.workspaces.maxOwnerBytes)
+		liveSnapshot, liveReadBlock, err = e.workspaces.ReadLiveTaskWorkspace(ctx, current)
 		if err != nil {
 			return TaskMediaSavedArtifact{}, err
 		}
-		receipt, err = e.workspaces.CommitTaskWorkspacePublishDirect(ctx, command, liveSnapshot.files, liveSnapshot.emptyDirectories,
-			liveSnapshot.directories, liveSnapshot.manifestSHA256, func(_ context.Context, blockSHA string) ([]byte, error) {
-				return liveSnapshot.readBlock(e.workspaces.currentDirectory, taskWorkspaceOwner(current), current.WorkspaceID, blockSHA)
-			})
+		receipt, err = e.workspaces.CommitTaskWorkspacePublishDirect(ctx, command, liveSnapshot.Files, liveSnapshot.EmptyDirectories,
+			liveSnapshot.Directories, liveSnapshot.ManifestSHA256, liveReadBlock)
 	} else {
 		receipt, err = e.workspaces.CommitTaskWorkspacePublish(ctx, command, files, emptyDirectories, directories, manifestSHA,
 			func(_ context.Context, blockSHA string) ([]byte, error) {

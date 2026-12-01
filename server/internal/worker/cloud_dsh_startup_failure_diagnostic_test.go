@@ -22,6 +22,12 @@ type startupFailureProbe struct {
 	beforePause func()
 }
 
+type selectedMCPCapacityProbe struct{ *startupFailureProbe }
+
+func (selectedMCPCapacityProbe) Definitions(context.Context, task.Task) ([]app.AgentToolDefinition, error) {
+	return nil, app.ErrCloudDSHSelectedMCPToolCapacity
+}
+
 type stoppedRecoveryProbe struct {
 	*startupFailureProbe
 	priorStopped bool
@@ -90,6 +96,27 @@ func startupWebResearchTask(value task.Task) task.Task {
 		AgentToolProfile: task.AgentToolProfileWebResearch,
 	}
 	return value
+}
+
+func TestFreshSelectedMCPToolCapacityReportsWithoutDispatch(t *testing.T) {
+	executor, _, instances, checkpoints, models, value := cloudDSHFixture(t)
+	probe := &startupFailureProbe{cloudDSHTestTools: &cloudDSHTestTools{}}
+	executor.options.Tools = selectedMCPCapacityProbe{probe}
+	executor.options.ToolCapabilities = cloudDSHTestToolCapability{allowed: true}
+	err := executor.ExecuteTask(context.Background(), value)
+	if !errors.Is(err, app.ErrCloudDSHSelectedMCPToolCapacity) {
+		t.Fatalf("startup should retain the selected MCP capacity reason: %v", err)
+	}
+	if len(probe.diagnostics) != 1 || probe.diagnostics[0].ReasonCode != app.AgentRecoveryReasonFreshSelectedMCPToolCapacity ||
+		probe.diagnostics[0].FailureStage != string(cloudDSHPreModelToolSetup) {
+		t.Fatalf("expected one identified startup failure, got %+v", probe.diagnostics)
+	}
+	if !instances.wasStopped || len(models.calls) != 0 || len(probe.calls) != 0 || len(checkpoints.commands) != 0 {
+		t.Fatal("startup failure should settle the unused runtime without model or tool work")
+	}
+	if message := app.TaskTerminalDeliveryFailureExplanation(probe.diagnostics[0].ReasonCode); !strings.Contains(message, "所选连接器") {
+		t.Fatalf("original conversation should explain the blocked connector: %q", message)
+	}
 }
 
 // This uses the real account Node/DSH fixture, but no provider or network.

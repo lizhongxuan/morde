@@ -70,7 +70,7 @@ type BatchItemInput struct {
 }
 
 type TaskService struct {
-	store                TaskStore
+	store                TaskServiceStore
 	authorizer           TaskAuthorizer
 	executionAuthorizer  TaskExecutionAuthorizer
 	models               ConfiguredModelCatalog
@@ -112,7 +112,7 @@ func (s *TaskService) SetTaskAgentActivitySealer(sealer *Sealer) error {
 	return nil
 }
 
-func NewTaskService(store TaskStore, authorizer TaskAuthorizer, models ConfiguredModelCatalog, projectAccess ...ProjectAccessChecker) (*TaskService, error) {
+func NewTaskService(store TaskServiceStore, authorizer TaskAuthorizer, models ConfiguredModelCatalog, projectAccess ...ProjectAccessChecker) (*TaskService, error) {
 	executionAuthorizer, ok := authorizer.(TaskExecutionAuthorizer)
 	if store == nil || !ok || models == nil || len(projectAccess) > 1 || (len(projectAccess) == 1 && projectAccess[0] == nil) {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "task service dependencies are required")
@@ -128,6 +128,10 @@ func NewTaskService(store TaskStore, authorizer TaskAuthorizer, models Configure
 }
 
 func (s *TaskService) workspaceInputSnapshot(ctx context.Context, ownerID, hostID, workspaceID string, requestedRevision *int64) (*int64, []byte, error) {
+	return workspaceInputSnapshot(ctx, s.store, ownerID, hostID, workspaceID, requestedRevision)
+}
+
+func workspaceInputSnapshot(ctx context.Context, store any, ownerID, hostID, workspaceID string, requestedRevision *int64) (*int64, []byte, error) {
 	if workspaceID == "" {
 		if requestedRevision != nil {
 			return nil, nil, domain.InvalidArgument("input_revision", "input_revision requires workspace_id")
@@ -137,11 +141,11 @@ func (s *TaskService) workspaceInputSnapshot(ctx context.Context, ownerID, hostI
 	if !domain.ValidWorkspaceID(workspaceID) || (hostID != "" && !domain.ValidHostID(hostID)) || requestedRevision == nil || *requestedRevision < 0 {
 		return nil, nil, domain.InvalidArgument("workspace_id", "workspace and input revision are required together")
 	}
-	reader, ok := s.store.(taskWorkspaceSnapshotReader)
+	reader, ok := store.(taskWorkspaceSnapshotReader)
 	if !ok {
 		return nil, nil, domain.NewError(domain.CodeInternal, "workspace task storage is unavailable")
 	}
-	manifestReader, ok := s.store.(taskWorkspaceOwnerManifestReader)
+	manifestReader, ok := store.(taskWorkspaceOwnerManifestReader)
 	if !ok {
 		return nil, nil, domain.NewError(domain.CodeInternal, "owner-scoped workspace manifest storage is unavailable")
 	}

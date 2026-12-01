@@ -968,8 +968,8 @@ func TestPostgresTaskValidationEvidenceResolvesArtifactSourceCall(t *testing.T) 
 	if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_steps (id,task_id,sequence,kind,status) VALUES ($1,$2,2,'result','succeeded')`, resultStepID, current.Task.ID); err != nil {
 		t.Fatalf("insert unversioned result Step: %v", err)
 	}
-	if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_artifacts (id,task_id,step_id,label,path,media_type) VALUES ($1,$2,$3,$4,$5,$6)`,
-		artifactID, current.Task.ID, resultStepID, "report.txt", "report.txt", "text/plain"); err != nil {
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_artifacts (id,task_id,step_id,label,path,media_type,task_revision) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		artifactID, current.Task.ID, resultStepID, "report.txt", "report.txt", "text/plain", *current.Task.CurrentRevision); err != nil {
 		t.Fatalf("insert artifact: %v", err)
 	}
 	payload, err := json.Marshal(map[string]any{"artifact_id": artifactID, "step_id": resultStepID, "source_call_id": "write-1", "task_revision": *current.Task.CurrentRevision})

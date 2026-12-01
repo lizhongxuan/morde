@@ -87,7 +87,7 @@ func (*initialAttachmentModel) TaskToolCapability(context.Context, task.Task) (b
 	return true, nil
 }
 
-type initialAttachmentReader struct{}
+type initialAttachmentReader struct{ store *Store }
 
 func (initialAttachmentReader) Definitions(context.Context, task.Task) ([]app.AgentToolDefinition, error) {
 	return []app.AgentToolDefinition{{ModelTool: app.ModelTool{
@@ -98,6 +98,14 @@ func (initialAttachmentReader) Definitions(context.Context, task.Task) ([]app.Ag
 
 func (initialAttachmentReader) Execute(context.Context, task.Task, app.ModelToolCall) (app.AgentToolResult, error) {
 	return app.AgentToolResult{}, errors.New("synthetic reader is not called by this test")
+}
+
+func (r initialAttachmentReader) AdmitToolCall(ctx context.Context, _ task.Task, call app.ModelToolCall, recovering bool) (app.AgentToolCallAdmission, error) {
+	return r.store.AdmitAgentToolCall(ctx, call, recovering)
+}
+
+func (initialAttachmentReader) Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error) {
+	return app.AgentToolResult{}, errors.New("synthetic reader has no recovery receipt")
 }
 
 func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *testing.T) {
@@ -299,7 +307,7 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 				t.Fatal(err)
 			}
 			model := &initialAttachmentModel{}
-			var tools worker.CloudDSHTools = initialAttachmentReader{}
+			var tools worker.CloudDSHTools = initialAttachmentReader{store: f.store}
 			if test.pdf {
 				model.pdfIDs = ids
 				tools = revisionPersonalBroker(t, f.store)

@@ -103,9 +103,17 @@ func containsJSONValue(payload map[string]any, key, expected string) bool {
 	return ok && detail[key] == expected
 }
 
-// A protocol mismatch is committed to the real outbox and delivered once to
-// the original conversation even when the model gateway is unavailable.
 func TestPostgresFreshProtocolMismatchReachesOriginalConversationWithoutModel(t *testing.T) {
+	assertFreshStartupDeliveryWithoutModel(t, app.AgentRecoveryReasonFreshRuntimeProtocolMismatch, "runtime_protocol_mismatch", "版本不匹配")
+}
+
+func TestPostgresFreshSelectedMCPToolCapacityReachesOriginalConversationWithoutModel(t *testing.T) {
+	assertFreshStartupDeliveryWithoutModel(t, app.AgentRecoveryReasonFreshSelectedMCPToolCapacity, "pre_model_tool_setup", "所选连接器")
+}
+
+// Fresh startup failures reach the original conversation once even if the model gateway is unavailable.
+func assertFreshStartupDeliveryWithoutModel(t *testing.T, reason, stage, expectedText string) {
+	t.Helper()
 	f := newAgentLifecycleFixture(t)
 	ctx := context.Background()
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET model_id='p1234567' WHERE id=$1`, f.request.Fence.TaskID); err != nil {
@@ -120,8 +128,7 @@ func TestPostgresFreshProtocolMismatchReachesOriginalConversationWithoutModel(t 
 		t.Fatal(err)
 	}
 	if err := broker.PauseRecoveryDiagnostic(ctx, current.Task, app.AgentRecoveryDiagnostic{
-		Stage: app.AgentRecoveryStageCloudDSHStartup, ReasonCode: app.AgentRecoveryReasonFreshRuntimeProtocolMismatch,
-		FailureStage: "runtime_protocol_mismatch",
+		Stage: app.AgentRecoveryStageCloudDSHStartup, ReasonCode: reason, FailureStage: stage,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +156,8 @@ WHERE m.task_id=$1 AND m.role='assistant' AND m.delivery_status='applied'`, curr
 		Scan(&conversationID, &expectedConversationID, &content); err != nil {
 		t.Fatal(err)
 	}
-	if conversationID != expectedConversationID || !strings.Contains(content, "版本不匹配") ||
-		strings.Contains(content, "runtime_protocol_mismatch") {
+	if conversationID != expectedConversationID || !strings.Contains(content, expectedText) ||
+		strings.Contains(content, reason) || strings.Contains(content, stage) {
 		t.Fatalf("incorrect user-visible delivery: same_conversation=%t content=%q", conversationID == expectedConversationID, content)
 	}
 	worked, err = delivery.RunOnce(ctx)

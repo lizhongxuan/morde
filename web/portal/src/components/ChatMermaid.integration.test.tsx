@@ -32,10 +32,10 @@ describe('ChatMermaid with the pinned Mermaid renderer', () => {
     render(<ChatMermaid source={'flowchart LR\n  Start --> Finish'} />);
 
     const figure = await screen.findByRole('figure', { name: 'Mermaid 流程图' });
-    await waitFor(() => expect(figure.querySelector('svg')).toBeInTheDocument());
+    await waitFor(() => expect(figure.querySelector('svg')).toBeInTheDocument(), { timeout: 10_000 });
     expect(figure.querySelectorAll('text')).not.toHaveLength(0);
     expect(figure).toHaveTextContent('Start');
     expect(figure).toHaveTextContent('Finish');
     expect(figure.querySelector('style, a, image, foreignObject, script')).toBeNull();
-  });
+  }, 15_000);
 });

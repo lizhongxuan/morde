@@ -43,6 +43,17 @@ type cloudDSHBrokerTaskStore struct {
 	planReadSettledDigests  map[string][]byte
 }
 
+func TestCloudDSHToolBrokerRequiresAdmissionStore(t *testing.T) {
+	store := struct{ TaskStore }{TaskStore: &runtimeToolTaskStore{}}
+	if _, err := NewCloudDSHToolBroker(store, &RuntimeToolExecutor{}, nil, nil); err == nil {
+		t.Fatal("broker accepted a store without atomic tool-call admission")
+	}
+	var nilStore *runtimeToolTaskStore
+	if _, err := NewCloudDSHToolBroker(nilStore, &RuntimeToolExecutor{}, nil, nil); err == nil {
+		t.Fatal("broker accepted a nil tool-call admission store")
+	}
+}
+
 func bindCloudDSHStepGateTestCall(current *task.Task, call *ModelToolCall) {
 	if current == nil || call == nil || current.CurrentRevision == nil {
 		return
@@ -1243,7 +1254,10 @@ func TestCloudDSHToolBrokerAllowsTaskProgressAfterClaim(t *testing.T) {
 	}
 }
 
-func TestSelectedMCPDefinitionsDoNotDisplaceCurrentMessageSearch(t *testing.T) {
+func TestSelectedMCPDefinitionsRespectToolCapacity(t *testing.T) {
+	ctx := context.Background()
+	client := &cloudDSHMCPClientStub{}
+	broker, store, claimed := selectedMCPTestFixture(t, client)
 	definitions := []AgentToolDefinition{
 		{ModelTool: ModelTool{Name: cloudDSHCurrentHistorySearchToolName}},
 		{ModelTool: ModelTool{Name: cloudDSHCurrentMessageReadToolName}},
@@ -1252,18 +1266,35 @@ func TestSelectedMCPDefinitionsDoNotDisplaceCurrentMessageSearch(t *testing.T) {
 	for index := 0; len(definitions) < maxCloudDSHToolDefinitions-1; index++ {
 		definitions = append(definitions, AgentToolDefinition{ModelTool: ModelTool{Name: fmt.Sprintf("optional_%02d", index)}})
 	}
-	selectedMCP := []AgentToolDefinition{
-		{ModelTool: ModelTool{Name: cloudDSHMCPDiscoverToolName}},
-		{ModelTool: ModelTool{Name: cloudDSHMCPCallToolName}},
+	selectedMCP := broker.selectedMCPDefinitions(claimed)
+	fits := append([]AgentToolDefinition(nil), definitions[:len(definitions)-2]...)
+	got, err := broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, fits, selectedMCP)
+	if err != nil || len(got)+1 != maxCloudDSHToolDefinitions ||
+		!containsAgentTool(got, cloudDSHMCPDiscoverToolName) || !containsAgentTool(got, cloudDSHMCPCallToolName) {
+		t.Fatalf("both selected MCP tools should fit alongside the clarification slot: size=%d err=%v", len(got), err)
 	}
-	got := appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
-	if len(got) != len(definitions) || !containsAgentTool(got, cloudDSHCurrentHistorySearchToolName) ||
-		!containsAgentTool(got, cloudDSHCurrentMessageReadToolName) || !containsAgentTool(got, cloudDSHCurrentMessageSearchToolName) ||
-		containsAgentTool(got, cloudDSHMCPDiscoverToolName) || containsAgentTool(got, cloudDSHMCPCallToolName) {
-		t.Fatalf("optional MCP definitions displaced required history tools at capacity: got=%d history=%t read=%t search=%t MCP=%t/%t",
-			len(got), containsAgentTool(got, cloudDSHCurrentHistorySearchToolName), containsAgentTool(got, cloudDSHCurrentMessageReadToolName),
-			containsAgentTool(got, cloudDSHCurrentMessageSearchToolName),
-			containsAgentTool(got, cloudDSHMCPDiscoverToolName), containsAgentTool(got, cloudDSHMCPCallToolName))
+	for _, count := range []int{len(definitions) - 1, len(definitions)} {
+		got, err := broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions[:count], selectedMCP)
+		if len(got) != 0 || !errors.Is(err, ErrCloudDSHSelectedMCPToolCapacity) {
+			t.Fatalf("selected MCP should report capacity with %d required tools: size=%d err=%v", count, len(got), err)
+		}
+	}
+
+	resumed := claimed
+	resumed.CheckpointThroughSequence = 2
+	resumed.CheckpointDigest = bytes.Repeat([]byte{1}, sha256.Size)
+	got, err = broker.appendSelectedMCPDefinitionsWithinLimit(ctx, resumed, definitions, selectedMCP)
+	if err != nil || !reflect.DeepEqual(got, definitions) {
+		t.Fatalf("legacy capacity checkpoint should keep its tools: size=%d err=%v", len(got), err)
+	}
+
+	store.grants = nil
+	got, err = broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
+	if err != nil || !reflect.DeepEqual(got, definitions) {
+		t.Fatalf("unused MCP tools should yield to required tools: size=%d err=%v", len(got), err)
+	}
+	if client.listCalls != 0 || client.callCalls != 0 {
+		t.Fatal("local catalog assembly must not contact the connector")
 	}
 }
 

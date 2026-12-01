@@ -1390,7 +1390,7 @@ func TestCloudDSHHostlessWorkspaceWriteCompletionRegistersVerifiedArtifact(t *te
 	workspaceStore.snapshots[1] = []workspace.File{file}
 	fixture.workspaceBlocks = &proofBlocks{syncBlockMemory: newSyncBlockMemory()}
 	fixture.workspaceBlocks.data[file.SHA256] = content
-	fixture.executor.workspaces.blocks = fixture.workspaceBlocks
+	fixture.executor.workspaces.(*WorkspaceSyncService).blocks = fixture.workspaceBlocks
 	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256([]workspace.File{file}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1428,7 +1428,7 @@ func TestCloudDSHHostlessWorkspaceWriteCompletionRegistersVerifiedArtifact(t *te
 		artifact.SizeBytes != int64(len(content)) || artifact.SHA256 != file.SHA256 || capture.progress.Status != task.StatusCompleted {
 		t.Fatalf("completed hostless artifact proof = %#v progress=%#v", artifact, capture.progress)
 	}
-	reader, err := fixture.executor.workspaces.OpenCommittedArtifact(context.Background(), TaskArtifactProof{
+	reader, err := fixture.executor.workspaces.(*WorkspaceSyncService).OpenCommittedArtifact(context.Background(), TaskArtifactProof{
 		OwnerID: current.OwnerID, WorkspaceID: artifact.WorkspaceID, Revision: artifact.Revision,
 		Path: artifact.Path, SizeBytes: artifact.SizeBytes, SHA256: artifact.SHA256,
 	})

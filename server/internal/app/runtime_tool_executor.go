@@ -188,15 +188,50 @@ var runtimeToolMappings = []runtimeToolMapping{
 	},
 }
 
+// TaskWorkspaceSnapshot is an immutable manifest for one workspace revision or
+// one bounded scan of the live directory.
+type TaskWorkspaceSnapshot struct {
+	Files            []workspace.File
+	EmptyDirectories []string
+	Directories      []workspace.Directory
+	ManifestSHA256   string
+}
+
+type TaskWorkspaceSnapshotReader interface {
+	UsesLiveDirectorySource(context.Context, string, string) (bool, error)
+	ReadTaskWorkspaceRevision(context.Context, task.Task, int64) (TaskWorkspaceSnapshot, error)
+	ReadLiveTaskWorkspace(context.Context, task.Task) (TaskWorkspaceSnapshot, TaskWorkspaceBlockReader, error)
+	ReadTaskWorkspaceOutput(context.Context, TaskWorkspaceRuntimeSource, task.Task, int64, string) (TaskWorkspaceSnapshot, error)
+}
+
+type TaskWorkspaceRuntimeSource interface {
+	TaskWorkspaceManifestPage(context.Context, task.Task, int64, string, string, string, int) (runtimeclient.TaskWorkspaceManifestResponse, error)
+}
+
+type TaskWorkspacePublisher interface {
+	FindTaskWorkspacePublishReceipt(context.Context, string, string, string, string) (TaskWorkspacePublishReceipt, error)
+	ReserveTaskWorkspacePublish(context.Context, TaskWorkspacePublishCommand) (TaskWorkspacePublishReceipt, error)
+	CommitTaskWorkspacePublish(context.Context, TaskWorkspacePublishCommand, []workspace.File, []string, []workspace.Directory, string, TaskWorkspaceBlockReader) (TaskWorkspacePublishReceipt, error)
+	CommitTaskWorkspacePublishDirect(context.Context, TaskWorkspacePublishCommand, []workspace.File, []string, []workspace.Directory, string, TaskWorkspaceBlockReader) (TaskWorkspacePublishReceipt, error)
+	WriteLiveTaskWorkspaceFile(context.Context, task.Task, string, io.Reader, int64, string, uint32) error
+	ValidateTaskWorkspaceArtifactBytes(int64, int64) error
+	VerifyCommittedArtifact(context.Context, TaskArtifactProof) (TaskArtifactProof, error)
+}
+
+type TaskWorkspaceAccess interface {
+	TaskWorkspaceSnapshotReader
+	TaskWorkspacePublisher
+}
+
 // RuntimeToolExecutor exposes only operations reported by the current,
 // TLS-pinned Morde runtime session. It deliberately has no AIO credential or
 // direct AIO adapter.
 type RuntimeToolExecutor struct {
-	store      TaskStore
+	store      RuntimeToolTaskStore
 	authorizer TaskAuthorizer
 	fences     AgentHostFenceReader
 	runtime    *RuntimeControl
-	workspaces *WorkspaceSyncService
+	workspaces TaskWorkspaceAccess
 	operations *RuntimeOperationRunner
 	mediaSave  *TaskMediaSaveService
 	mediaStore TaskMediaStagedObjectStore
@@ -224,8 +259,9 @@ func (e *runtimeToolArgumentValidationPreDispatchError) Unwrap() error {
 	return e.cause
 }
 
-func NewRuntimeToolExecutor(store TaskStore, authorizer TaskAuthorizer, fences AgentHostFenceReader, runtime *RuntimeControl, workspaces *WorkspaceSyncService) (*RuntimeToolExecutor, error) {
-	if store == nil || authorizer == nil || fences == nil || runtime == nil || workspaces == nil {
+func NewRuntimeToolExecutor(store RuntimeToolTaskStore, authorizer TaskAuthorizer, fences AgentHostFenceReader, runtime *RuntimeControl, workspaces TaskWorkspaceAccess) (*RuntimeToolExecutor, error) {
+	if store == nil || authorizer == nil || fences == nil || runtime == nil || workspaces == nil ||
+		(reflect.ValueOf(workspaces).Kind() == reflect.Pointer && reflect.ValueOf(workspaces).IsNil()) {
 		return nil, errors.New("runtime tool executor dependencies are required")
 	}
 	return &RuntimeToolExecutor{
@@ -1205,12 +1241,13 @@ func (e *RuntimeToolExecutor) VerifyTaskWorkspaceOutput(ctx context.Context, cla
 		return unknownAgentVerification("The Host Task Workspace view is unavailable."), nil
 	}
 	group.bindingVersion, group.viewID = bindingVersion, viewID
-	files, emptyDirectories, directories, manifestSHA, err := taskWorkspaceOutputManifest(ctx, session, current, group)
+	snapshot, err := e.workspaces.ReadTaskWorkspaceOutput(ctx, session, current, group.bindingVersion, group.viewID)
 	if err != nil {
 		return taskWorkspacePublishErrorVerification(err), nil
 	}
-	group.output = &runtimeTaskWorkspaceOutput{files: files, emptyDirectories: emptyDirectories, directories: directories, manifestSHA256: manifestSHA}
-	artifacts, err := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, files, nil)
+	group.output = &runtimeTaskWorkspaceOutput{files: snapshot.Files, emptyDirectories: snapshot.EmptyDirectories,
+		directories: snapshot.Directories, manifestSHA256: snapshot.ManifestSHA256}
+	artifacts, err := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, snapshot.Files, nil)
 	if err != nil {
 		return unknownAgentVerification("The Task Workspace output diff is invalid or exceeds artifact limits."), nil
 	}
@@ -1876,11 +1913,11 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		return workspacePublishQuotaVerification(), nil
 	}
 	if liveDirectory {
-		live, snapshotErr := readWorkspaceLiveSnapshot(ctx, e.workspaces.currentDirectory, taskWorkspaceOwner(current), group.workspaceID, e.workspaces.maxOwnerBytes)
+		live, readBlock, snapshotErr := e.workspaces.ReadLiveTaskWorkspace(ctx, current)
 		if snapshotErr != nil {
 			return taskWorkspacePublishErrorVerification(snapshotErr), nil
 		}
-		artifacts, artifactErr := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, live.files, result.Artifacts)
+		artifacts, artifactErr := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, live.Files, result.Artifacts)
 		if artifactErr != nil {
 			return unknownAgentVerification("The live Workspace output does not match durable file evidence."), nil
 		}
@@ -1888,10 +1925,8 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 			return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no new or modified deliverable files."}, nil
 		}
 		result.Artifacts = artifacts
-		receipt, err = e.workspaces.CommitTaskWorkspacePublishDirect(ctx, command, live.files, live.emptyDirectories, live.directories,
-			live.manifestSHA256, func(_ context.Context, digest string) ([]byte, error) {
-				return live.readBlock(e.workspaces.currentDirectory, taskWorkspaceOwner(current), group.workspaceID, digest)
-			})
+		receipt, err = e.workspaces.CommitTaskWorkspacePublishDirect(ctx, command, live.Files, live.EmptyDirectories, live.Directories,
+			live.ManifestSHA256, readBlock)
 		if err != nil {
 			var pending *TaskInputPendingError
 			if errors.As(err, &pending) {
@@ -1902,11 +1937,12 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		return e.verifyPublishedTaskWorkspaceArtifacts(ctx, session, current, group, receipt, &result), nil
 	}
 	if group.output == nil {
-		files, emptyDirectories, directories, manifestSHA, outputErr := taskWorkspaceOutputManifest(ctx, session, current, group)
+		snapshot, outputErr := e.workspaces.ReadTaskWorkspaceOutput(ctx, session, current, group.bindingVersion, group.viewID)
 		if outputErr != nil {
 			return taskWorkspacePublishErrorVerification(outputErr), nil
 		}
-		group.output = &runtimeTaskWorkspaceOutput{files: files, emptyDirectories: emptyDirectories, directories: directories, manifestSHA256: manifestSHA}
+		group.output = &runtimeTaskWorkspaceOutput{files: snapshot.Files, emptyDirectories: snapshot.EmptyDirectories,
+			directories: snapshot.Directories, manifestSHA256: snapshot.ManifestSHA256}
 	}
 	artifacts, artifactErr := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, group.output.files, result.Artifacts)
 	if artifactErr != nil {
@@ -1947,7 +1983,7 @@ func taskWorkspacePublishOperationKey(stepID, workspaceID string) string {
 	return "task-workspace-publish:" + stepID + ":" + workspaceID
 }
 
-func taskWorkspaceOutputManifest(ctx context.Context, session *RuntimeSession, current task.Task, group runtimeFileEvidenceGroup) ([]workspace.File, []string, []workspace.Directory, string, error) {
+func taskWorkspaceOutputManifest(ctx context.Context, session TaskWorkspaceRuntimeSource, current task.Task, group runtimeFileEvidenceGroup) ([]workspace.File, []string, []workspace.Directory, string, error) {
 	files := make([]workspace.File, 0)
 	emptyDirectories := make([]string, 0)
 	directoryByPath := make(map[string]workspace.Directory)
@@ -2065,31 +2101,13 @@ func (e *RuntimeToolExecutor) readTaskWorkspaceRevisionManifest(ctx context.Cont
 	if e == nil || e.workspaces == nil || revision < 0 || !domain.ValidWorkspaceID(current.WorkspaceID) {
 		return runtimeTaskWorkspaceOutput{}, domain.InvalidArgument("task_workspace_manifest", "Task Workspace revision is invalid")
 	}
-	var files []workspace.File
-	var emptyDirectories []string
-	var directories []workspace.Directory
-	read := func(readCtx context.Context) error {
-		var err error
-		files, emptyDirectories, directories, err = e.workspaces.readManifest(readCtx, taskWorkspaceOwner(current), current.WorkspaceID, revision, nil)
-		return err
-	}
-	if current.ProjectID != "" {
-		guard, ok := e.store.(projectTaskWorkspaceGuard)
-		if !ok {
-			return runtimeTaskWorkspaceOutput{}, domain.NewError(domain.CodeForbidden, "project Workspace manifest authorization is unavailable")
-		}
-		if err := guard.WithProjectTaskWorkspaceAccess(ctx, current, false, read); err != nil {
-			return runtimeTaskWorkspaceOutput{}, err
-		}
-	} else if err := read(ctx); err != nil {
-		return runtimeTaskWorkspaceOutput{}, err
-	}
-	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(files, emptyDirectories, directories)
+	snapshot, err := e.workspaces.ReadTaskWorkspaceRevision(ctx, current, revision)
 	if err != nil {
 		return runtimeTaskWorkspaceOutput{}, err
 	}
 	return runtimeTaskWorkspaceOutput{
-		files: files, emptyDirectories: emptyDirectories, directories: directories, manifestSHA256: manifestSHA,
+		files: snapshot.Files, emptyDirectories: snapshot.EmptyDirectories, directories: snapshot.Directories,
+		manifestSHA256: snapshot.ManifestSHA256,
 	}, nil
 }
 
@@ -2136,9 +2154,11 @@ func (e *RuntimeToolExecutor) workspaceOutputDeltaArtifacts(ctx context.Context,
 		if err := validateTaskWorkspaceOutputPath(file.Path); err != nil {
 			return nil, err
 		}
-		if file.SizeBytes > workspace.MaxSyncFileBytes || len(changed) >= maxAgentVerifiedArtifacts ||
-			e.workspaces.maxOwnerBytes <= 0 || totalBytes > e.workspaces.maxOwnerBytes-file.SizeBytes {
+		if len(changed) >= maxAgentVerifiedArtifacts {
 			return nil, domain.NewError(domain.CodeRequestTooLarge, "Task Workspace deliverable exceeds artifact limits")
+		}
+		if err := e.workspaces.ValidateTaskWorkspaceArtifactBytes(totalBytes, file.SizeBytes); err != nil {
+			return nil, err
 		}
 		totalBytes += file.SizeBytes
 		mediaType := mime.TypeByExtension(path.Ext(file.Path))

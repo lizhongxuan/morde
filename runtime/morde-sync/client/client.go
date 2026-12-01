@@ -667,6 +667,9 @@ func (c *Client) Cancel(ctx context.Context, workspaceID, sessionID, directory s
 	if err == nil {
 		err = validateSession(session)
 	}
+	if err == nil && (session.WorkspaceID != workspaceID || session.ID != sessionID || !isTerminal(session.State)) {
+		err = errors.New("Morde API returned an unconfirmed sync session cancellation")
+	}
 	if err == nil {
 		canonical, pathErr := canonicalDirectory(directory)
 		if pathErr != nil {

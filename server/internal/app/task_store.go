@@ -735,39 +735,83 @@ type TaskWorkspaceViewDeletionStore interface {
 	CompleteTaskWorkspaceViewDeletion(context.Context, string, string, int64, string, string) (TaskWorkspaceViewDeletion, error)
 }
 
-// TaskStore owns atomic task submission, per-task event sequencing and worker leases.
-type TaskStore interface {
+type TaskConversationMessageStore interface {
+	ListMessages(context.Context, string, string, PageRequest) (MessagePage, error)
+	ListProjectConversationMessages(context.Context, string, string, string, PageRequest) (MessagePage, error)
+}
+
+// ConversationStore contains only the personal and project conversation
+// operations used by ConversationService. Project reads remain actor scoped.
+type ConversationStore interface {
+	TaskConversationMessageStore
 	CreateConversation(context.Context, conversation.Conversation, IdempotencyRecord) (conversation.Conversation, bool, error)
 	GetConversation(context.Context, string, string) (conversation.Conversation, error)
 	ListConversations(context.Context, string, []string, PageRequest) (ConversationPage, error)
-	ListMessages(context.Context, string, string, PageRequest) (MessagePage, error)
-	// Project conversation operations must scope both by projectID and the
-	// actor's current membership, even when the caller has already checked access.
+	// Project operations scope both by project ID and the actor's current membership.
 	CreateProjectConversation(context.Context, string, conversation.Conversation, IdempotencyRecord) (conversation.Conversation, bool, error)
 	GetProjectConversation(context.Context, string, string, string) (conversation.Conversation, error)
 	ListProjectConversations(context.Context, string, string, PageRequest) (ConversationPage, error)
-	ListProjectConversationMessages(context.Context, string, string, string, PageRequest) (MessagePage, error)
-	SubmitTask(context.Context, TaskSubmission) (TaskSubmissionResult, error)
+}
+
+type TaskReader interface {
 	GetTask(context.Context, string, string) (TaskDetails, error)
-	ListTasks(context.Context, string, TaskListRequest) (TaskPage, error)
-	ListConversationTasks(context.Context, string, string, string, []string, ConversationTaskView, PageRequest) (TaskPage, error)
-	ListTaskEvents(context.Context, string, string, int64, int32) ([]task.Event, error)
-	GetTaskEventPage(context.Context, string, string, int64, int32) (TaskEventPage, error)
-	ClaimNextTask(context.Context, string, time.Duration) (task.Task, bool, error)
-	RenewTaskLease(context.Context, string, string, int64, time.Duration) (task.Task, error)
-	AppendAssistantTextDelta(context.Context, AssistantTextDelta) (task.Event, error)
+}
+
+// TaskProgressStore commits a progress transition and its steps and events in
+// the same existing transaction.
+type TaskProgressStore interface {
 	CommitTaskProgress(context.Context, TaskProgress) (task.Event, error)
+}
+
+// TaskOperationStore is the durable ledger used to dispatch and reconcile work.
+type TaskOperationStore interface {
 	CreateOperation(context.Context, task.Operation, string) (task.Operation, bool, error)
 	GetOperation(context.Context, string, string, string) (task.Operation, error)
-	// ListUnknownOperations returns operations that must be reconciled before retrying external work.
-	ListUnknownOperations(context.Context, string, string) ([]task.Operation, error)
 	UpdateOperation(context.Context, OperationUpdate) (task.Operation, error)
-	UpdateBatchItem(context.Context, string, task.BatchItem, string, int64) (task.BatchItem, error)
+}
+
+type TaskServiceStore interface {
+	TaskReader
+	TaskConversationMessageStore
+	GetConversation(context.Context, string, string) (conversation.Conversation, error)
+	GetProjectConversation(context.Context, string, string, string) (conversation.Conversation, error)
+	SubmitTask(context.Context, TaskSubmission) (TaskSubmissionResult, error)
+	ListTasks(context.Context, string, TaskListRequest) (TaskPage, error)
+	ListConversationTasks(context.Context, string, string, string, []string, ConversationTaskView, PageRequest) (TaskPage, error)
+	GetTaskEventPage(context.Context, string, string, int64, int32) (TaskEventPage, error)
 	RetryFailedBatchItem(context.Context, IdempotencyRecord, string, string) error
 	RespondToPendingRequest(context.Context, IdempotencyRecord, string, string, int64, task.PendingDecision) error
 	AnswerClarificationRequest(context.Context, IdempotencyRecord, string, string, int64, string, task.FileDeliveryIntent, string) error
-	// RecordValidatedArtifact persists batch artifact proof after the caller reads it back from a committed Workspace revision.
+}
+
+type CloudDSHToolBrokerStore interface {
+	TaskReader
+	TaskProgressStore
+	TaskOperationStore
+	TaskConversationMessageStore
+	ListConversations(context.Context, string, []string, PageRequest) (ConversationPage, error)
+}
+
+type RuntimeToolTaskStore interface {
+	TaskReader
+	TaskOperationStore
+	RenewTaskLease(context.Context, string, string, int64, time.Duration) (task.Task, error)
+	// RecordValidatedArtifact persists proof read back from a committed Workspace revision.
 	RecordValidatedArtifact(context.Context, string, task.Artifact, string, int64) (task.Artifact, error)
+}
+
+// TaskStore owns atomic task submission, per-task event sequencing and worker leases.
+type TaskStore interface {
+	ConversationStore
+	TaskServiceStore
+	TaskProgressStore
+	RuntimeToolTaskStore
+	ListTaskEvents(context.Context, string, string, int64, int32) ([]task.Event, error)
+	ClaimNextTask(context.Context, string, time.Duration) (task.Task, bool, error)
+	AppendAssistantTextDelta(context.Context, AssistantTextDelta) (task.Event, error)
+	// ListUnknownOperations returns operations that must be reconciled before retrying external work.
+	ListUnknownOperations(context.Context, string, string) ([]task.Operation, error)
+	UpdateBatchItem(context.Context, string, task.BatchItem, string, int64) (task.BatchItem, error)
 }
 
 // TaskApprovalQueryStore lists approval snapshots only within the actor's

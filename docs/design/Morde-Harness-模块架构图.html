@@ -1,0 +1,1181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Morde Harness 模块架构图</title>
+  <style>
+  :root {
+    color-scheme: light;
+    --paper: #ffffff;
+    --background: #f8faff;
+    --surface-blue: #eff6ff;
+    --rule: #dbeafe;
+    --ink: #334155;
+    --muted: #52657d;
+    --brand: #2563eb;
+    --brand-deep: #1d4ed8;
+    --sans: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-padding-top: 24px; }
+  body { margin: 0; background: var(--background); color: var(--ink); font: 16px/1.65 var(--sans); }
+  a { color: var(--brand-deep); text-underline-offset: .23em; }
+  a:focus-visible, .diagram-frame:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
+  .skip-link { position: absolute; top: 8px; left: 8px; transform: translateY(-200%); background: var(--paper); padding: 6px 12px; }
+  .skip-link:focus { transform: none; }
+  .wrap { width: min(1088px, calc(100% - 64px)); margin: 0 auto; min-width: 0; }
+  .masthead { background: var(--paper); border-bottom: 1px solid var(--rule); padding: 46px 0 27px; }
+  h1, h2, p, figure { margin: 0; }
+  h1 { font-size: clamp(31px, 4vw, 47px); line-height: 1.17; letter-spacing: -.035em; color: #20324d; }
+  .lead { margin-top: 13px; color: var(--muted); max-width: 52rem; }
+  .context { display: flex; flex-wrap: wrap; gap: 4px 24px; padding-top: 12px; font-size: 14px; color: var(--muted); }
+  code { font: .93em var(--mono); }
+  .toc { display: flex; flex-wrap: wrap; gap: 8px; padding: 21px 0 0; }
+  .toc a { display: block; padding: 4px 11px; min-height: 32px; border: 1px solid var(--rule); border-radius: 7px; text-decoration: none; font-size: 14px; }
+  .toc a:hover { background: var(--surface-blue); border-color: #b7d3fe; }
+  main.wrap { padding: 9px 0 40px; }
+  .module { margin: 0; padding: 34px 0 33px; border-bottom: 1px solid var(--rule); min-width: 0; }
+  .module:last-child { border-bottom: 0; }
+  .module-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 13px; }
+  h2 { font-size: clamp(20px, 2.55vw, 26px); line-height: 1.35; font-weight: 680; color: #263b56; }
+  .back { color: var(--muted); font-size: 13px; text-decoration: none; white-space: nowrap; }
+  .back:hover { color: var(--brand-deep); text-decoration: underline; }
+  .diagram-frame { width: 100%; max-width: 100%; min-width: 0; overflow-x: auto; overscroll-behavior-inline: contain; border: 1px solid var(--rule); border-radius: 10px; background: var(--paper); }
+  .architecture { display: block; width: 100%; min-width: 960px; font-family: var(--sans); }
+  .zone { fill: #f7faff; stroke: #dbeafe; stroke-width: 1; }
+  .zone-text { fill: #4b6280; font-size: 13px; font-weight: 650; }
+  .connector, .legend-path { stroke-width: 1.55; stroke-linecap: round; }
+  .node-box { fill: #fff; stroke: #8b9fb8; stroke-width: 1.2; }
+  .node-primary .node-box { fill: #eff6ff; stroke: var(--brand); stroke-width: 1.6; }
+  .node-store .node-box { fill: #f4f8ff; stroke: #879fbe; }
+  .node-external .node-box { fill: #fff; stroke: #7188a5; }
+  .node-planned .node-box { fill: #f9fbfd; stroke: #7188a5; stroke-dasharray: 5 4; }
+  .node-title { fill: #263b56; font-size: 17px; font-weight: 680; }
+  .node-primary .node-title { fill: #1c4489; }
+  .node-subtitle { fill: #4c6079; font-size: 14px; font-weight: 450; }
+  .edge-label, .legend-label { fill: #405771; font-size: 13px; font-weight: 550; }
+  .legend-rule { stroke: #dbeafe; stroke-width: 1; }
+  figcaption { display: grid; gap: 7px; padding: 12px 0 0; }
+  figcaption p { font-size: 15px; color: var(--ink); }
+  .sources { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 15px; color: var(--muted); font-size: 13px; }
+  .sources span { font-weight: 620; }
+  .pan-hint { display: none; }
+  @media (max-width: 1025px) {
+    .pan-hint { display: block; margin-top: 10px; font-size: 13px; color: var(--muted); }
+  }
+  @media (max-width: 640px) {
+    .wrap { width: calc(100% - 32px); }
+    .masthead { padding: 29px 0 20px; }
+    .module { padding: 25px 0 23px; }
+    .toc { gap: 6px; }
+    .toc a { padding-inline: 8px; }
+  }
+  @page { size: A4 landscape; margin: 11mm; }
+  @media print {
+    body { background: white; }
+    .wrap { width: 100%; }
+    .masthead { padding: 0 0 8px; border: 0; }
+    h1 { font-size: 32px; }
+    .lead { max-width: none; margin-top: 7px; font-size: 13px; }
+    .context { padding-top: 4px; font-size: 12px; }
+    .toc, .back, .skip-link, .pan-hint { display: none; }
+    main.wrap { padding: 0; }
+    .module { padding: 7px 0 0; border: 0; break-inside: avoid; }
+    .module + .module { break-before: page; }
+    .diagram-frame { overflow: visible; }
+    .architecture { min-width: 0; max-height: 146mm; }
+    .module:first-child .architecture { max-height: 122mm; }
+    .module-heading { margin-bottom: 8px; }
+  }
+</style>
+</head>
+<body>
+  <a class="skip-link" href="#overview">跳到架构总览</a>
+  <header class="masthead" id="contents">
+    <div class="wrap">
+      <h1>Morde Harness 模块架构图</h1>
+      <p class="lead">从原会话交办，到任务执行、证据核验和原会话交付。实线表示已在源码连接的路径。虚线标出待接入、尚未接入正式流程或默认关闭的能力。</p>
+      <div class="context">
+        <span>源码基线 <code>release@ef9c6ad3c</code>，含部分本地 Go 接口改动</span>
+        <a href="Morde-Harness-精简设计方案.md">精简设计方案</a>
+      </div>
+      <nav class="toc" aria-label="架构图目录">
+        <a href="#overview">总览</a>
+        <a href="#intake">收件与修订</a>
+        <a href="#runtime">DSH 执行</a>
+        <a href="#plan">上下文与计划</a>
+        <a href="#models">模型与预算</a>
+        <a href="#tools">工具与审批</a>
+        <a href="#workspace">工作区与 Host</a>
+        <a href="#resume">等待与恢复</a>
+        <a href="#verification">候选与验证</a>
+        <a href="#delivery">原会话交付</a>
+        <a href="#methods">Skills 与调度</a>
+        <a href="#diagnostics">后台诊断</a>
+      </nav>
+      <p class="pan-hint">窄屏可横向滑动图面。</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="module" id="overview" aria-labelledby="overview-heading">
+      <div class="module-heading">
+        <h2 id="overview-heading">Morde Harness 总览</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Morde Harness 总览图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 456" role="img" aria-labelledby="mh-overview-title mh-overview-desc">
+<title id="mh-overview-title">Morde Harness 总览</title>
+<desc id="mh-overview-desc">PC 与 iOS 通过 Portal 交办和补读结果，Portal 负责持久状态并启动唯一的 DSH 执行环境。</desc>
+<defs>
+<marker id="mh-overview-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-overview-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-overview-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="456" fill="#ffffff" />
+<rect class="zone" x="24" y="48" width="204" height="304" rx="8" />
+<text class="zone-text" x="40" y="70">产品入口</text>
+<rect class="zone" x="248" y="48" width="476" height="376" rx="8" />
+<text class="zone-text" x="264" y="70">Morde 服务端</text>
+<path class="connector" d="M 208 104 H 272" fill="none" stroke="#2563eb" marker-end="url(#mh-overview-accent)" />
+<path class="connector" d="M 272 124 H 208" fill="none" stroke="#2563eb" marker-end="url(#mh-overview-accent)" />
+<path class="connector" d="M 208 280 H 232 Q 240 280 240 272 V 168 Q 240 160 248 160 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<path class="connector" d="M 464 132 H 520" fill="none" stroke="#2563eb" marker-end="url(#mh-overview-accent)" />
+<path class="connector" d="M 340 172 V 312" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<path class="connector" d="M 612 172 V 248" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<path class="connector" d="M 520 308 H 504 Q 496 308 496 316 V 344 Q 496 352 488 352 H 464" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<path class="connector" d="M 704 272 H 720 Q 728 272 728 264 V 248 Q 728 240 736 240 H 768" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<path class="connector" d="M 704 308 H 736 Q 744 308 744 316 V 368 Q 744 376 752 376 H 768" fill="none" stroke="#52657d" marker-end="url(#mh-overview-standard)" />
+<rect x="218" y="74" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="240" y="90" text-anchor="middle">交办</text>
+<rect x="218" y="132" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="240" y="148" text-anchor="middle">回告</text>
+<rect x="470" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="492" y="118" text-anchor="middle">执行</text>
+<rect x="348" y="231" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="382" y="247" text-anchor="middle">持久状态</text>
+<rect x="620" y="199" width="108" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="674" y="215" text-anchor="middle">模型与工具请求</text>
+<g class="node node-external" data-node="user">
+<rect class="node-box" x="44" y="92" width="164" height="80" rx="8" />
+<text class="node-title" x="126" y="126" text-anchor="middle">PC 与 iOS</text>
+<text class="node-subtitle" x="126" y="147" text-anchor="middle">交办、进度、成果</text>
+</g>
+<g class="node node-external" data-node="admin">
+<rect class="node-box" x="44" y="240" width="164" height="80" rx="8" />
+<text class="node-title" x="126" y="274" text-anchor="middle">后台 Web</text>
+<text class="node-subtitle" x="126" y="295" text-anchor="middle">管理与受权诊断</text>
+</g>
+<g class="node node-primary" data-node="portal">
+<rect class="node-box" x="272" y="92" width="192" height="80" rx="8" />
+<text class="node-title" x="368" y="122" text-anchor="middle">Go Portal</text>
+<text class="node-subtitle" x="368" y="143" text-anchor="middle">会话路由与任务 Worker</text>
+<text class="node-subtitle" x="368" y="160" text-anchor="middle">复核与原会话交付</text>
+</g>
+<g class="node node-store" data-node="store">
+<rect class="node-box" x="272" y="312" width="192" height="80" rx="8" />
+<text class="node-title" x="368" y="342" text-anchor="middle">PostgreSQL</text>
+<text class="node-subtitle" x="368" y="363" text-anchor="middle">消息、修订、操作账本</text>
+<text class="node-subtitle" x="368" y="380" text-anchor="middle">检查点与发布回执</text>
+</g>
+<g class="node node-primary" data-node="dsh">
+<rect class="node-box" x="520" y="92" width="184" height="80" rx="8" />
+<text class="node-title" x="612" y="126" text-anchor="middle">账号 DSH 容器</text>
+<text class="node-subtitle" x="612" y="147" text-anchor="middle">主会话与受限子会话</text>
+</g>
+<g class="node node-normal" data-node="broker">
+<rect class="node-box" x="520" y="248" width="184" height="80" rx="8" />
+<text class="node-title" x="612" y="282" text-anchor="middle">Go 能力入口</text>
+<text class="node-subtitle" x="612" y="303" text-anchor="middle">模型网关与 Broker</text>
+</g>
+<g class="node node-external" data-node="models">
+<rect class="node-box" x="768" y="200" width="148" height="80" rx="8" />
+<text class="node-title" x="842" y="234" text-anchor="middle">模型服务</text>
+<text class="node-subtitle" x="842" y="255" text-anchor="middle">已授权的连接</text>
+</g>
+<g class="node node-external" data-node="resources">
+<rect class="node-box" x="768" y="336" width="148" height="80" rx="8" />
+<text class="node-title" x="842" y="366" text-anchor="middle">工具目标</text>
+<text class="node-subtitle" x="842" y="387" text-anchor="middle">Host／MCP</text>
+<text class="node-subtitle" x="842" y="404" text-anchor="middle">工作区</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>DSH 决定下一步。权限、费用、已发生的操作和正式结果以服务端记录为准。普通问答可以直接回复。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/cmd/portal/main.go#L845">Portal 装配</a>
+          <a href="../../server/cmd/portal/main.go#L1304">执行器装配</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="intake" aria-labelledby="intake-heading">
+      <div class="module-heading">
+        <h2 id="intake-heading">会话收件、路由与任务修订</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="会话收件、路由与任务修订图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 488" role="img" aria-labelledby="mh-intake-title mh-intake-desc">
+<title id="mh-intake-title">会话收件、路由与任务修订</title>
+<desc id="mh-intake-desc">消息先幂等保存，再由路由 Worker 使用 DSH Coordinator 建议动作，最后由 Go 事务决定回复或如何应用到任务。</desc>
+<defs>
+<marker id="mh-intake-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-intake-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-intake-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="488" fill="#ffffff" />
+<path class="connector" d="M 212 132 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-intake-standard)" />
+<path class="connector" d="M 448 132 H 504" fill="none" stroke="#52657d" marker-end="url(#mh-intake-standard)" />
+<path class="connector" d="M 680 120 H 736" fill="none" stroke="#52657d" marker-end="url(#mh-intake-standard)" />
+<path class="connector" d="M 826 172 V 244" fill="none" stroke="#52657d" marker-end="url(#mh-intake-standard)" />
+<path class="connector" d="M 736 152 H 716 Q 708 152 708 160 V 276 Q 708 284 700 284 H 680" fill="none" stroke="#52657d" marker-end="url(#mh-intake-standard)" />
+<path class="connector" d="M 504 284 H 212" fill="none" stroke="#2563eb" marker-end="url(#mh-intake-accent)" />
+<path class="connector" d="M 592 324 V 408 Q 592 416 584 416 H 448" fill="none" stroke="#2563eb" marker-end="url(#mh-intake-accent)" />
+<rect x="220" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="118" text-anchor="middle">提交</text>
+<rect x="454" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="476" y="118" text-anchor="middle">入库</text>
+<rect x="686" y="90" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="708" y="106" text-anchor="middle">领取</text>
+<rect x="834" y="197" width="96" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="882" y="213" text-anchor="middle">请求路由提议</text>
+<rect x="716" y="207" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="750" y="223" text-anchor="middle">提交动作</text>
+<rect x="324" y="254" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="358" y="270" text-anchor="middle">直接回告</text>
+<rect x="472" y="386" width="96" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="520" y="402" text-anchor="middle">写入当前动作</text>
+<g class="node node-external" data-node="client">
+<rect class="node-box" x="44" y="92" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="126" text-anchor="middle">PC 与 iOS</text>
+<text class="node-subtitle" x="128" y="147" text-anchor="middle">提交消息、附件或更正</text>
+</g>
+<g class="node node-normal" data-node="service">
+<rect class="node-box" x="272" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="126" text-anchor="middle">会话 API</text>
+<text class="node-subtitle" x="360" y="147" text-anchor="middle">账号与会话范围校验</text>
+</g>
+<g class="node node-store" data-node="inbox">
+<rect class="node-box" x="504" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="592" y="126" text-anchor="middle">收件与路由队列</text>
+<text class="node-subtitle" x="592" y="147" text-anchor="middle">先持久化，重发幂等</text>
+</g>
+<g class="node node-normal" data-node="worker">
+<rect class="node-box" x="736" y="92" width="180" height="80" rx="8" />
+<text class="node-title" x="826" y="126" text-anchor="middle">路由 Worker</text>
+<text class="node-subtitle" x="826" y="147" text-anchor="middle">领取并读取相关上下文</text>
+</g>
+<g class="node node-primary" data-node="decide">
+<rect class="node-box" x="504" y="244" width="176" height="80" rx="8" />
+<text class="node-title" x="592" y="278" text-anchor="middle">应用路由事务</text>
+<text class="node-subtitle" x="592" y="299" text-anchor="middle">重查目标、权限与修订</text>
+</g>
+<g class="node node-normal" data-node="agent">
+<rect class="node-box" x="736" y="244" width="180" height="80" rx="8" />
+<text class="node-title" x="826" y="278" text-anchor="middle">DSH 会话协调器</text>
+<text class="node-subtitle" x="826" y="299" text-anchor="middle">提出回复或任务动作</text>
+</g>
+<g class="node node-external" data-node="reply">
+<rect class="node-box" x="44" y="244" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="278" text-anchor="middle">原对话答复</text>
+<text class="node-subtitle" x="128" y="299" text-anchor="middle">直接回答或查询进度</text>
+</g>
+<g class="node node-store" data-node="task">
+<rect class="node-box" x="272" y="376" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="406" text-anchor="middle">任务记录</text>
+<text class="node-subtitle" x="360" y="427" text-anchor="middle">新建、修改、停止</text>
+<text class="node-subtitle" x="360" y="444" text-anchor="middle">终态后关联续办</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>追问进度读取现状。明确改要求先登记新修订，旧代停止并结清在途操作后再生效。同一 PostgreSQL Store 支撑会话、任务进度与操作账本。本地改动按调用方收窄了这些 Go 接口。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/store/postgres/conversation_message_routing.go#L20">消息入库</a>
+          <a href="../../server/internal/worker/conversation_route_worker.go#L99">路由 Worker</a>
+          <a href="../../server/internal/store/postgres/conversation_route_actions.go#L877">应用路由</a>
+          <a href="../../server/internal/store/postgres/conversation_route_revisions.go#L180">修订生效</a>
+          <a href="../../server/internal/app/task_store.go">Go 存储接口</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="runtime" aria-labelledby="runtime-heading">
+      <div class="module-heading">
+        <h2 id="runtime-heading">DSH 执行、子会话与检查点</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="DSH 执行、子会话与检查点图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 388" role="img" aria-labelledby="mh-runtime-title mh-runtime-desc">
+<title id="mh-runtime-title">DSH 执行、子会话与检查点</title>
+<desc id="mh-runtime-desc">Task Worker 用租约接管任务，Go 执行器启动或恢复 DSH 主会话及受限子会话，并把检查点通过服务端保存。</desc>
+<defs>
+<marker id="mh-runtime-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-runtime-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-runtime-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="388" fill="#ffffff" />
+<rect class="zone" x="492" y="48" width="444" height="180" rx="8" />
+<text class="zone-text" x="508" y="70">同一账号的 DSH 执行环境</text>
+<path class="connector" d="M 220 132 H 272" fill="none" stroke="#2563eb" marker-end="url(#mh-runtime-accent)" />
+<path class="connector" d="M 464 132 H 516" fill="none" stroke="#2563eb" marker-end="url(#mh-runtime-accent)" />
+<path class="connector" d="M 700 132 H 756" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<path class="connector" d="M 368 172 V 276" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<path class="connector" d="M 556 172 V 276" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<path class="connector" d="M 616 276 V 172" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<path class="connector" d="M 836 172 V 204 Q 836 212 828 212 H 688 Q 680 212 680 220 V 276" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<path class="connector" d="M 700 316 H 756" fill="none" stroke="#52657d" marker-end="url(#mh-runtime-standard)" />
+<rect x="224" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="246" y="118" text-anchor="middle">接管</text>
+<rect x="468" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="490" y="118" text-anchor="middle">运行</text>
+<rect x="706" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="118" text-anchor="middle">委派</text>
+<rect x="376" y="213" width="120" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="436" y="229" text-anchor="middle">取得账号运行环境</text>
+<rect x="564" y="213" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="586" y="229" text-anchor="middle">保存</text>
+<rect x="624" y="213" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="646" y="229" text-anchor="middle">回放</text>
+<rect x="710" y="182" width="96" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="758" y="198" text-anchor="middle">子会话检查点</text>
+<rect x="706" y="286" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="302" text-anchor="middle">写入</text>
+<g class="node node-normal" data-node="worker">
+<rect class="node-box" x="44" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="132" y="126" text-anchor="middle">Task Worker</text>
+<text class="node-subtitle" x="132" y="147" text-anchor="middle">领取任务与维护租约</text>
+</g>
+<g class="node node-primary" data-node="executor">
+<rect class="node-box" x="272" y="92" width="192" height="80" rx="8" />
+<text class="node-title" x="368" y="122" text-anchor="middle">Go 执行器</text>
+<text class="node-subtitle" x="368" y="143" text-anchor="middle">创建或恢复会话</text>
+<text class="node-subtitle" x="368" y="160" text-anchor="middle">转接工具与模型调用</text>
+</g>
+<g class="node node-primary" data-node="root">
+<rect class="node-box" x="516" y="92" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="126" text-anchor="middle">DSH 主会话</text>
+<text class="node-subtitle" x="608" y="147" text-anchor="middle">判断下一步、调用工具</text>
+</g>
+<g class="node node-normal" data-node="child">
+<rect class="node-box" x="756" y="92" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="126" text-anchor="middle">DSH 子会话</text>
+<text class="node-subtitle" x="836" y="147" text-anchor="middle">受限工具与任务范围</text>
+</g>
+<g class="node node-normal" data-node="manager">
+<rect class="node-box" x="272" y="276" width="192" height="80" rx="8" />
+<text class="node-title" x="368" y="306" text-anchor="middle">账号运行管理</text>
+<text class="node-subtitle" x="368" y="327" text-anchor="middle">容器、并发与停止凭据</text>
+<text class="node-subtitle" x="368" y="344" text-anchor="middle">Guardian 核对停止</text>
+</g>
+<g class="node node-normal" data-node="checkpoint">
+<rect class="node-box" x="516" y="276" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="310" text-anchor="middle">检查点服务</text>
+<text class="node-subtitle" x="608" y="331" text-anchor="middle">核对归属、顺序与代次</text>
+</g>
+<g class="node node-store" data-node="store">
+<rect class="node-box" x="756" y="276" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="310" text-anchor="middle">PostgreSQL</text>
+<text class="node-subtitle" x="836" y="331" text-anchor="middle">持久化检查点</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>当前任务的租约、运行代次和授权约束每次派发与恢复。子会话回报实际结果，主会话负责收敛和交付。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/worker/cloud_dsh_account_runtime.go#L151">账号 Runtime 管理</a>
+          <a href="../../server/internal/worker/cloud_dsh_executor.go#L968">任务执行器</a>
+          <a href="../../server/internal/app/agent_checkpoint.go">检查点读写</a>
+          <a href="../../runtime/morde-cloud-runtime/src/engine.mjs#L2365">DSH 会话持久化</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="plan" aria-labelledby="plan-heading">
+      <div class="module-heading">
+        <h2 id="plan-heading">上下文、任务计划与证据关联</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="上下文、任务计划与证据关联图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 432" role="img" aria-labelledby="mh-plan-title mh-plan-desc">
+<title id="mh-plan-title">上下文、任务计划与证据关联</title>
+<desc id="mh-plan-desc">可回读的消息和材料进入 DSH 的工作上下文。主 Agent 通过工具提交计划，服务端核对来源、修订和步骤记录。验证读取当前计划和已发生的操作。</desc>
+<defs>
+<marker id="mh-plan-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-plan-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-plan-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="432" fill="#ffffff" />
+<rect class="zone" x="24" y="48" width="912" height="158" rx="8" />
+<text class="zone-text" x="40" y="70">模型每轮使用的上下文</text>
+<rect class="zone" x="24" y="244" width="912" height="156" rx="8" />
+<text class="zone-text" x="40" y="266">服务端保存的当前计划与执行记录</text>
+<path class="connector" d="M 212 132 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-plan-standard)" />
+<path class="connector" d="M 448 132 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-plan-standard)" />
+<path class="connector" d="M 700 132 H 756" fill="none" stroke="#2563eb" marker-end="url(#mh-plan-accent)" />
+<path class="connector" d="M 836 172 V 288" fill="none" stroke="#52657d" marker-end="url(#mh-plan-standard)" />
+<path class="connector" d="M 756 328 H 700" fill="none" stroke="#2563eb" marker-end="url(#mh-plan-accent)" />
+<path class="connector" d="M 516 328 H 448" fill="none" stroke="#52657d" marker-end="url(#mh-plan-standard)" />
+<path class="connector" d="M 212 328 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-plan-standard)" />
+<rect x="220" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="118" text-anchor="middle">读取</text>
+<rect x="460" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="118" text-anchor="middle">回读</text>
+<rect x="706" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="118" text-anchor="middle">投影</text>
+<rect x="844" y="219" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="878" y="235" text-anchor="middle">提交计划</text>
+<rect x="706" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="314" text-anchor="middle">入库</text>
+<rect x="460" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="314" text-anchor="middle">要求</text>
+<rect x="220" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="314" text-anchor="middle">回执</text>
+<g class="node node-store" data-node="facts">
+<rect class="node-box" x="44" y="92" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="126" text-anchor="middle">原会话与附件</text>
+<text class="node-subtitle" x="128" y="147" text-anchor="middle">保存消息和原始材料</text>
+</g>
+<g class="node node-normal" data-node="history">
+<rect class="node-box" x="272" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="126" text-anchor="middle">受权历史读取</text>
+<text class="node-subtitle" x="360" y="147" text-anchor="middle">按会话与项目核对范围</text>
+</g>
+<g class="node node-normal" data-node="projection">
+<rect class="node-box" x="516" y="92" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="122" text-anchor="middle">DSH 上下文</text>
+<text class="node-subtitle" x="608" y="143" text-anchor="middle">新消息、摘要和工具回包</text>
+<text class="node-subtitle" x="608" y="160" text-anchor="middle">压缩保留调用与结果配对</text>
+</g>
+<g class="node node-primary" data-node="agent">
+<rect class="node-box" x="756" y="92" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="126" text-anchor="middle">主 Agent</text>
+<text class="node-subtitle" x="836" y="147" text-anchor="middle">安排工作与检查</text>
+</g>
+<g class="node node-store" data-node="steps">
+<rect class="node-box" x="44" y="288" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="322" text-anchor="middle">步骤与操作回执</text>
+<text class="node-subtitle" x="128" y="343" text-anchor="middle">保存进度与实际结果</text>
+</g>
+<g class="node node-normal" data-node="review">
+<rect class="node-box" x="272" y="288" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="322" text-anchor="middle">验证与复核</text>
+<text class="node-subtitle" x="360" y="343" text-anchor="middle">按当前要求核对证据</text>
+</g>
+<g class="node node-store" data-node="persist">
+<rect class="node-box" x="516" y="288" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="322" text-anchor="middle">当前修订的计划</text>
+<text class="node-subtitle" x="608" y="343" text-anchor="middle">要求、依赖与验证范围</text>
+</g>
+<g class="node node-normal" data-node="broker">
+<rect class="node-box" x="756" y="288" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="322" text-anchor="middle">计划工具</text>
+<text class="node-subtitle" x="836" y="343" text-anchor="middle">核对来源与修订</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>上下文缩短后仍可按权限回读原文。计划保存任务要求、依赖与验证范围，修改要求时重新核对继承项。技术验证清单用于内部核验，需要用户决定时在原会话提出具体业务问题。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/app/cloud_dsh_history_tools.go#L1065">原会话历史读取</a>
+          <a href="../../runtime/morde-cloud-runtime/src/hermes-compaction-window.mjs#L167">上下文压缩范围</a>
+          <a href="../../server/internal/app/cloud_dsh_task_plan.go#L355">计划工具</a>
+          <a href="../../server/internal/store/postgres/task_plans.go#L370">修订与要求核对</a>
+          <a href="../../server/internal/store/postgres/task_execution.go#L2602">步骤、事件与进度事务</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="models" aria-labelledby="models-heading">
+      <div class="module-heading">
+        <h2 id="models-heading">模型网关与预算</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="模型网关与预算图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 440" role="img" aria-labelledby="mh-models-title mh-models-desc">
+<title id="mh-models-title">模型网关与预算</title>
+<desc id="mh-models-desc">DSH 的实际请求经 Go 模型网关选路和校验，只有允许的请求才发送到模型服务，账本记录预留与结算。</desc>
+<defs>
+<marker id="mh-models-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-models-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-models-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="440" fill="#ffffff" />
+<path class="connector" d="M 212 140 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-models-standard)" />
+<path class="connector" d="M 460 120 H 752" fill="none" stroke="#2563eb" marker-end="url(#mh-models-accent)" />
+<path class="connector" d="M 752 152 H 460" fill="none" stroke="#52657d" marker-end="url(#mh-models-standard)" />
+<path class="connector" d="M 332 180 V 292" fill="none" stroke="#52657d" marker-end="url(#mh-models-standard)" />
+<path class="connector" d="M 420 180 V 216 Q 420 224 428 224 H 604 Q 612 224 612 232 V 292" fill="none" stroke="#52657d" stroke-dasharray="5 4" marker-end="url(#mh-models-planned)" />
+<rect x="220" y="110" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="126" text-anchor="middle">请求</text>
+<rect x="572" y="90" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="606" y="106" text-anchor="middle">模型调用</text>
+<rect x="552" y="160" width="108" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="606" y="176" text-anchor="middle">模型回包与用量</text>
+<rect x="240" y="225" width="84" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="282" y="241" text-anchor="middle">预留与结算</text>
+<rect x="494" y="194" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="516" y="210" text-anchor="middle">选配</text>
+<g class="node node-normal" data-node="projection">
+<rect class="node-box" x="44" y="100" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="134" text-anchor="middle">DSH 请求投影</text>
+<text class="node-subtitle" x="128" y="155" text-anchor="middle">消息、工具与上下文</text>
+</g>
+<g class="node node-primary" data-node="gateway">
+<rect class="node-box" x="272" y="100" width="188" height="80" rx="8" />
+<text class="node-title" x="366" y="130" text-anchor="middle">Go 模型网关</text>
+<text class="node-subtitle" x="366" y="151" text-anchor="middle">按模型能力与授权选路</text>
+<text class="node-subtitle" x="366" y="168" text-anchor="middle">派发前校验额度</text>
+</g>
+<g class="node node-external" data-node="provider">
+<rect class="node-box" x="752" y="100" width="164" height="80" rx="8" />
+<text class="node-title" x="834" y="134" text-anchor="middle">模型服务</text>
+<text class="node-subtitle" x="834" y="155" text-anchor="middle">授权连接与配额</text>
+</g>
+<g class="node node-store" data-node="ledger">
+<rect class="node-box" x="272" y="292" width="188" height="80" rx="8" />
+<text class="node-title" x="366" y="322" text-anchor="middle">模型用量账本</text>
+<text class="node-subtitle" x="366" y="343" text-anchor="middle">PostgreSQL</text>
+<text class="node-subtitle" x="366" y="360" text-anchor="middle">预留、用量、结算</text>
+</g>
+<g class="node node-planned" data-node="adaptive">
+<rect class="node-box" x="520" y="292" width="184" height="80" rx="8" />
+<text class="node-title" x="612" y="326" text-anchor="middle">自适应输出预算</text>
+<text class="node-subtitle" x="612" y="347" text-anchor="middle">配置选项，默认关闭</text>
+</g>
+<path class="legend-rule" d="M 44 398 H 916" fill="none" />
+<path class="legend-path" d="M 44 419 H 76" fill="none" stroke="#52657d" stroke-dasharray="5 4" />
+<text class="legend-label" x="88" y="424">虚线表示目标接线或当前关闭的路径</text>
+</svg>
+        </div>
+        <figcaption>
+          <p>遇到额度、能力或调用结果未知时按原任务和账本处理。动态输出预算已有接线选项，单机部署配置关闭。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../runtime/morde-cloud-runtime/src/engine.mjs#L1343">真实请求投影</a>
+          <a href="../../server/internal/app/model_gateway_dsh.go">Go 网关</a>
+          <a href="../../server/internal/app/model_budget_preparation.go#L206">预算准备</a>
+          <a href="../../deploy/single/portal.yaml#L36">部署默认值</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="tools" aria-labelledby="tools-heading">
+      <div class="module-heading">
+        <h2 id="tools-heading">工具目录、授权与操作回执</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="工具目录、授权与操作回执图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 552" role="img" aria-labelledby="mh-tools-title mh-tools-desc">
+<title id="mh-tools-title">工具目录、授权与操作回执</title>
+<desc id="mh-tools-desc">Worker 把 DSH 工具请求交给 Go Broker，Broker 在当前任务、授权和调用身份下进入对应工具，审批与副作用都有持久记录。</desc>
+<defs>
+<marker id="mh-tools-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-tools-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-tools-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="552" fill="#ffffff" />
+<path class="connector" d="M 216 240 H 272" fill="none" stroke="#2563eb" marker-end="url(#mh-tools-accent)" />
+<path class="connector" d="M 460 216 H 656 Q 664 216 664 208 V 104 Q 664 96 672 96 H 748" fill="none" stroke="#52657d" marker-end="url(#mh-tools-standard)" />
+<path class="connector" d="M 460 252 H 748" fill="none" stroke="#2563eb" marker-end="url(#mh-tools-accent)" />
+<path class="connector" d="M 460 264 H 672 Q 680 264 680 272 V 376 Q 680 384 688 384 H 748" fill="none" stroke="#52657d" marker-end="url(#mh-tools-standard)" />
+<path class="connector" d="M 320 280 V 440" fill="none" stroke="#52657d" marker-end="url(#mh-tools-standard)" />
+<path class="connector" d="M 384 440 V 280" fill="none" stroke="#52657d" marker-end="url(#mh-tools-standard)" />
+<path class="connector" d="M 432 280 V 400 Q 432 408 440 408 H 602 Q 610 408 610 416 V 440" fill="none" stroke="#52657d" marker-end="url(#mh-tools-standard)" />
+<rect x="222" y="210" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="244" y="226" text-anchor="middle">工具</text>
+<rect x="520" y="186" width="84" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="562" y="202" text-anchor="middle">连接器调用</text>
+<rect x="570" y="222" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="604" y="238" text-anchor="middle">授权执行</text>
+<rect x="536" y="272" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="570" y="288" text-anchor="middle">按需读取</text>
+<rect x="244" y="349" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="278" y="365" text-anchor="middle">登记待决</text>
+<rect x="332" y="349" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="354" y="365" text-anchor="middle">答复</text>
+<rect x="479" y="378" width="84" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="521" y="394" text-anchor="middle">记录与核对</text>
+<g class="node node-normal" data-node="dsh">
+<rect class="node-box" x="44" y="200" width="172" height="80" rx="8" />
+<text class="node-title" x="130" y="234" text-anchor="middle">DSH 主／子会话</text>
+<text class="node-subtitle" x="130" y="255" text-anchor="middle">按任务目录提议工具</text>
+</g>
+<g class="node node-primary" data-node="broker">
+<rect class="node-box" x="272" y="200" width="188" height="80" rx="8" />
+<text class="node-title" x="366" y="230" text-anchor="middle">Go 工具 Broker</text>
+<text class="node-subtitle" x="366" y="251" text-anchor="middle">发现、准入、派发</text>
+<text class="node-subtitle" x="366" y="268" text-anchor="middle">按原身份查询结果</text>
+</g>
+<g class="node node-external" data-node="mcp">
+<rect class="node-box" x="748" y="56" width="168" height="80" rx="8" />
+<text class="node-title" x="832" y="90" text-anchor="middle">MCP 与网页工具</text>
+<text class="node-subtitle" x="832" y="111" text-anchor="middle">已选连接器与网页</text>
+</g>
+<g class="node node-external" data-node="workspace">
+<rect class="node-box" x="748" y="212" width="168" height="80" rx="8" />
+<text class="node-title" x="832" y="246" text-anchor="middle">工作区与云电脑</text>
+<text class="node-subtitle" x="832" y="267" text-anchor="middle">已绑定目标或隔离目录</text>
+</g>
+<g class="node node-normal" data-node="context">
+<rect class="node-box" x="748" y="344" width="168" height="80" rx="8" />
+<text class="node-title" x="832" y="378" text-anchor="middle">Skills 与附件</text>
+<text class="node-subtitle" x="832" y="399" text-anchor="middle">读取授权范围内的内容</text>
+</g>
+<g class="node node-store" data-node="approval">
+<rect class="node-box" x="272" y="440" width="188" height="80" rx="8" />
+<text class="node-title" x="366" y="474" text-anchor="middle">审批与业务澄清</text>
+<text class="node-subtitle" x="366" y="495" text-anchor="middle">用户答复对应当前事项</text>
+</g>
+<g class="node node-store" data-node="receipt">
+<rect class="node-box" x="516" y="440" width="188" height="80" rx="8" />
+<text class="node-title" x="610" y="474" text-anchor="middle">步骤与操作账本</text>
+<text class="node-subtitle" x="610" y="495" text-anchor="middle">操作去重、回执、对账</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>执行器在派发前通过 Broker 核对当前授权、审批与调用身份，恢复时按原操作查账。每轮最多提供 64 个工具定义。已选连接器放不下时，经确认尚未派发的新任务会在原对话说明原因。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/app/cloud_dsh_tool_broker.go#L158">工具 Broker 与准入</a>
+          <a href="../../server/internal/app/cloud_dsh_mcp_selected.go">已选 MCP</a>
+          <a href="../../server/internal/worker/cloud_dsh_deferred_gate.go">步骤级待决操作</a>
+          <a href="../../server/internal/store/postgres/mcp_connector_operations.go">连接器操作记录</a>
+          <a href="../../server/internal/worker/cloud_dsh_executor.go#L610">Go 工具接口</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="workspace" aria-labelledby="workspace-heading">
+      <div class="module-heading">
+        <h2 id="workspace-heading">PC 同步、隔离工作区与候选</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="PC 同步、隔离工作区与候选图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 432" role="img" aria-labelledby="mh-workspace-title mh-workspace-desc">
+<title id="mh-workspace-title">PC 同步、隔离工作区与候选</title>
+<desc id="mh-workspace-desc">用户主动同步产生可定位的 Workspace 版本，任务再按授权固定自己的输入并在隔离空间产生可复核候选。</desc>
+<defs>
+<marker id="mh-workspace-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-workspace-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-workspace-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="432" fill="#ffffff" />
+<rect class="zone" x="24" y="48" width="912" height="158" rx="8" />
+<text class="zone-text" x="40" y="70">用户手动同步</text>
+<rect class="zone" x="24" y="244" width="912" height="156" rx="8" />
+<text class="zone-text" x="40" y="266">当前任务的授权执行与产物</text>
+<path class="connector" d="M 212 132 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-workspace-standard)" />
+<path class="connector" d="M 448 132 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-workspace-standard)" />
+<path class="connector" d="M 700 132 H 756" fill="none" stroke="#52657d" marker-end="url(#mh-workspace-standard)" />
+<path class="connector" d="M 212 328 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-workspace-standard)" />
+<path class="connector" d="M 448 328 H 516" fill="none" stroke="#2563eb" marker-end="url(#mh-workspace-accent)" />
+<path class="connector" d="M 608 172 V 288" fill="none" stroke="#52657d" marker-end="url(#mh-workspace-standard)" />
+<path class="connector" d="M 700 328 H 756" fill="none" stroke="#2563eb" marker-end="url(#mh-workspace-accent)" />
+<rect x="220" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="118" text-anchor="middle">同步</text>
+<rect x="460" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="118" text-anchor="middle">定版</text>
+<rect x="706" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="118" text-anchor="middle">应用</text>
+<rect x="220" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="314" text-anchor="middle">调用</text>
+<rect x="460" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="314" text-anchor="middle">执行</text>
+<rect x="616" y="219" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="650" y="235" text-anchor="middle">固定输入</text>
+<rect x="706" y="298" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="314" text-anchor="middle">提交</text>
+<g class="node node-external" data-node="local">
+<rect class="node-box" x="44" y="92" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="126" text-anchor="middle">PC 本地文件夹</text>
+<text class="node-subtitle" x="128" y="147" text-anchor="middle">选定范围后手动同步</text>
+</g>
+<g class="node node-normal" data-node="service">
+<rect class="node-box" x="272" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="126" text-anchor="middle">工作区同步服务</text>
+<text class="node-subtitle" x="360" y="147" text-anchor="middle">校验来源、目标与内容</text>
+</g>
+<g class="node node-store" data-node="input">
+<rect class="node-box" x="516" y="92" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="126" text-anchor="middle">固定工作区版本</text>
+<text class="node-subtitle" x="608" y="147" text-anchor="middle">保存清单与内容摘要</text>
+</g>
+<g class="node node-external" data-node="host">
+<rect class="node-box" x="756" y="92" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="126" text-anchor="middle">默认云电脑</text>
+<text class="node-subtitle" x="836" y="147" text-anchor="middle">应用已同步版本</text>
+</g>
+<g class="node node-normal" data-node="task">
+<rect class="node-box" x="44" y="288" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="322" text-anchor="middle">工具 Broker</text>
+<text class="node-subtitle" x="128" y="343" text-anchor="middle">检查任务权限和修订</text>
+</g>
+<g class="node node-normal" data-node="executor">
+<rect class="node-box" x="272" y="288" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="322" text-anchor="middle">运行执行器</text>
+<text class="node-subtitle" x="360" y="343" text-anchor="middle">建立任务视图和账本</text>
+</g>
+<g class="node node-primary" data-node="isolated">
+<rect class="node-box" x="516" y="288" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="322" text-anchor="middle">隔离的任务工作区</text>
+<text class="node-subtitle" x="608" y="343" text-anchor="middle">Host 或无 Host 路径</text>
+</g>
+<g class="node node-store" data-node="candidate">
+<rect class="node-box" x="756" y="288" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="322" text-anchor="middle">候选发布回执</text>
+<text class="node-subtitle" x="836" y="343" text-anchor="middle">版本、差异、产物</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>PC 手动同步的目标是固定默认云电脑。任务执行用该任务实际授权的工作区或云电脑。候选发布复查输入版本和授权，重放复用原操作回执。读取快照与发布候选的 Go 接口调整正在本地推进。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../clients/desktop/harness/desktop/src/morde-sync.ts">PC 同步入口</a>
+          <a href="../../server/internal/app/workspace_sync.go">工作区服务</a>
+          <a href="../../server/internal/app/cloud_dsh_workspace_tools.go">任务工作区工具</a>
+          <a href="../../server/internal/app/task_workspace_publish.go">候选发布事务服务</a>
+          <a href="../../server/internal/app/runtime_tool_executor.go#L200">工作区读写接口</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="resume" aria-labelledby="resume-heading">
+      <div class="module-heading">
+        <h2 id="resume-heading">等待、唤醒与重启恢复</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="等待、唤醒与重启恢复图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 504" role="img" aria-labelledby="mh-resume-title mh-resume-desc">
+<title id="mh-resume-title">等待、唤醒与重启恢复</title>
+<desc id="mh-resume-desc">任务将真实阻塞和检查点保存在 PostgreSQL，定时 Worker 或当前业务答复触发恢复，恢复前重查任务和未结操作。</desc>
+<defs>
+<marker id="mh-resume-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-resume-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-resume-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="504" fill="#ffffff" />
+<path class="connector" d="M 212 212 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-resume-standard)" />
+<path class="connector" d="M 448 212 H 516" fill="none" stroke="#2563eb" marker-end="url(#mh-resume-accent)" />
+<path class="connector" d="M 700 212 H 756" fill="none" stroke="#52657d" marker-end="url(#mh-resume-standard)" />
+<path class="connector" d="M 608 104 V 172" fill="none" stroke="#52657d" stroke-dasharray="5 4" marker-end="url(#mh-resume-planned)" />
+<path class="connector" d="M 360 252 V 356" fill="none" stroke="#52657d" marker-end="url(#mh-resume-standard)" />
+<path class="connector" d="M 448 396 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-resume-standard)" />
+<path class="connector" d="M 836 252 V 300 Q 836 308 828 308 H 616 Q 608 308 608 316 V 356" fill="none" stroke="#2563eb" marker-end="url(#mh-resume-accent)" />
+<path class="connector" d="M 700 396 H 756" fill="none" stroke="#52657d" marker-end="url(#mh-resume-standard)" />
+<rect x="220" y="182" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="198" text-anchor="middle">阻塞</text>
+<rect x="460" y="182" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="198" text-anchor="middle">等待</text>
+<rect x="706" y="182" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="198" text-anchor="middle">复查</text>
+<rect x="616" y="127" width="56" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="644" y="143" text-anchor="middle">待接线</text>
+<rect x="368" y="293" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="402" y="309" text-anchor="middle">需人决定</text>
+<rect x="460" y="366" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="382" text-anchor="middle">答复</text>
+<rect x="688" y="278" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="722" y="294" text-anchor="middle">到时唤醒</text>
+<rect x="706" y="366" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="382" text-anchor="middle">对账</text>
+<g class="node node-normal" data-node="task">
+<rect class="node-box" x="44" y="172" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="206" text-anchor="middle">正在执行的任务</text>
+<text class="node-subtitle" x="128" y="227" text-anchor="middle">先做可独立推进的工作</text>
+</g>
+<g class="node node-primary" data-node="plan">
+<rect class="node-box" x="272" y="172" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="206" text-anchor="middle">阻塞与授权校验</text>
+<text class="node-subtitle" x="360" y="227" text-anchor="middle">绑定当前计划和检查点</text>
+</g>
+<g class="node node-store" data-node="wait">
+<rect class="node-box" x="516" y="172" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="202" text-anchor="middle">持久化外部等待</text>
+<text class="node-subtitle" x="608" y="223" text-anchor="middle">等待条件与下次复查</text>
+<text class="node-subtitle" x="608" y="240" text-anchor="middle">按任务修订保存</text>
+</g>
+<g class="node node-normal" data-node="timer">
+<rect class="node-box" x="756" y="172" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="206" text-anchor="middle">Task Worker</text>
+<text class="node-subtitle" x="836" y="227" text-anchor="middle">到期复查、唯一认领</text>
+</g>
+<g class="node node-planned" data-node="event">
+<rect class="node-box" x="516" y="24" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="58" text-anchor="middle">外部事件来源</text>
+<text class="node-subtitle" x="608" y="79" text-anchor="middle">设备或连接器待接入</text>
+</g>
+<g class="node node-store" data-node="gate">
+<rect class="node-box" x="272" y="356" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="390" text-anchor="middle">审批与业务澄清</text>
+<text class="node-subtitle" x="360" y="411" text-anchor="middle">保存当前待决事项</text>
+</g>
+<g class="node node-primary" data-node="resume">
+<rect class="node-box" x="516" y="356" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="390" text-anchor="middle">恢复当前任务</text>
+<text class="node-subtitle" x="608" y="411" text-anchor="middle">复查授权、修订与租约</text>
+</g>
+<g class="node node-store" data-node="ledger">
+<rect class="node-box" x="756" y="356" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="390" text-anchor="middle">操作账本</text>
+<text class="node-subtitle" x="836" y="411" text-anchor="middle">按原调用核对结果</text>
+</g>
+<path class="legend-rule" d="M 44 462 H 916" fill="none" />
+<path class="legend-path" d="M 44 483 H 76" fill="none" stroke="#52657d" stroke-dasharray="5 4" />
+<text class="legend-label" x="88" y="488">虚线表示目标接线或当前关闭的路径</text>
+</svg>
+        </div>
+        <figcaption>
+          <p>定时复查已接入 Worker。设备和连接器事件尚未接到唤醒入口。已派发但结果未知的操作先查原账本，步骤级澄清的重启恢复仍待验。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/app/cloud_dsh_task_wait.go">等待工具</a>
+          <a href="../../server/internal/store/postgres/task_execution.go#L1279">等待登记和事件入口</a>
+          <a href="../../server/internal/worker/task_worker.go#L255">定时复查</a>
+          <a href="../验证记录/Morde-Harness-首批两条交付流程执行记录.md#中止时未提交的改动与后续阻塞--2026-12-01">重启恢复记录</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="verification" aria-labelledby="verification-heading">
+      <div class="module-heading">
+        <h2 id="verification-heading">候选证据与结果复核</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="候选证据与结果复核图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 500" role="img" aria-labelledby="mh-verification-title mh-verification-desc">
+<title id="mh-verification-title">候选证据与结果复核</title>
+<desc id="mh-verification-desc">真实检查和 Go 回归配对分别绑定候选版本，复核读取当前证据后产生通过、失败或待核实的结论。</desc>
+<defs>
+<marker id="mh-verification-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-verification-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-verification-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="500" fill="#ffffff" />
+<path class="connector" d="M 212 108 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-verification-standard)" />
+<path class="connector" d="M 448 108 H 676 Q 684 108 684 116 V 180 Q 684 188 692 188 H 748" fill="none" stroke="#2563eb" marker-end="url(#mh-verification-accent)" />
+<path class="connector" d="M 128 148 V 188 Q 128 196 136 196 H 600 Q 608 196 608 204 V 268" fill="none" stroke="#52657d" marker-end="url(#mh-verification-standard)" />
+<path class="connector" d="M 212 308 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-verification-standard)" />
+<path class="connector" d="M 448 308 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-verification-standard)" />
+<path class="connector" d="M 700 308 H 712 Q 720 308 720 300 V 232 Q 720 224 728 224 H 748" fill="none" stroke="#52657d" marker-end="url(#mh-verification-standard)" />
+<path class="connector" d="M 832 248 V 388" fill="none" stroke="#2563eb" marker-end="url(#mh-verification-accent)" />
+<rect x="220" y="78" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="94" text-anchor="middle">检查</text>
+<rect x="518" y="78" width="96" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="566" y="94" text-anchor="middle">最终版本证据</text>
+<rect x="314" y="166" width="108" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="368" y="182" text-anchor="middle">候选回归与快照</text>
+<rect x="220" y="278" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="294" text-anchor="middle">定版</text>
+<rect x="460" y="278" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="294" text-anchor="middle">修前</text>
+<rect x="728" y="255" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="762" y="271" text-anchor="middle">配对回执</text>
+<rect x="840" y="307" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="874" y="323" text-anchor="middle">写入结论</text>
+<g class="node node-store" data-node="candidate">
+<rect class="node-box" x="44" y="68" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="102" text-anchor="middle">最终候选</text>
+<text class="node-subtitle" x="128" y="123" text-anchor="middle">固定产物与版本</text>
+</g>
+<g class="node node-normal" data-node="checks">
+<rect class="node-box" x="272" y="68" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="102" text-anchor="middle">实际检查回执</text>
+<text class="node-subtitle" x="360" y="123" text-anchor="middle">执行范围与快照身份</text>
+</g>
+<g class="node node-external" data-node="issue">
+<rect class="node-box" x="44" y="268" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="302" text-anchor="middle">Issue 取证</text>
+<text class="node-subtitle" x="128" y="323" text-anchor="middle">授权仓库与固定提交</text>
+</g>
+<g class="node node-store" data-node="baseline">
+<rect class="node-box" x="272" y="268" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="302" text-anchor="middle">G13 修前快照</text>
+<text class="node-subtitle" x="360" y="323" text-anchor="middle">核对根树与副本</text>
+</g>
+<g class="node node-primary" data-node="pair">
+<rect class="node-box" x="516" y="268" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="298" text-anchor="middle">可信 Go 回归配对</text>
+<text class="node-subtitle" x="608" y="319" text-anchor="middle">同一测试与运行环境</text>
+<text class="node-subtitle" x="608" y="336" text-anchor="middle">修前失败、候选通过</text>
+</g>
+<g class="node node-primary" data-node="review">
+<rect class="node-box" x="748" y="168" width="168" height="80" rx="8" />
+<text class="node-title" x="832" y="202" text-anchor="middle">任务复核</text>
+<text class="node-subtitle" x="832" y="223" text-anchor="middle">当前要求、候选与证据</text>
+</g>
+<g class="node node-store" data-node="outcome">
+<rect class="node-box" x="748" y="388" width="168" height="80" rx="8" />
+<text class="node-title" x="832" y="422" text-anchor="middle">核验结论</text>
+<text class="node-subtitle" x="832" y="443" text-anchor="middle">通过、失败或待核实</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>C07 从实际入口核对同一候选的业务行为。G13 由 Agent 编写回归，Harness 按当前计划用同一测试分别跑修前和候选快照。独立留出由验收方保管。两条真实流程仍待签收。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/app/mcp_github_readonly.go#L560">基线核对</a>
+          <a href="../../server/internal/store/postgres/task_validation_plan_replay.go#L1044">回归配对回放</a>
+          <a href="../../server/internal/worker/task_validation_review_worker.go">复核 Worker</a>
+          <a href="../验证记录/Morde-Harness-首批两条交付流程执行记录.md#b02g--按计划生成配对与本地-linux-实跑--2026-12-01">验收与复核记录</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="delivery" aria-labelledby="delivery-heading">
+      <div class="module-heading">
+        <h2 id="delivery-heading">原会话发布与跨端接续</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="原会话发布与跨端接续图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 488" role="img" aria-labelledby="mh-delivery-title mh-delivery-desc">
+<title id="mh-delivery-title">原会话发布与跨端接续</title>
+<desc id="mh-delivery-desc">结果整理和异常回告在同一个修订的发布位置仲裁，PC 和 iOS 从原会话读取同一正式消息。</desc>
+<defs>
+<marker id="mh-delivery-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-delivery-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-delivery-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="488" fill="#ffffff" />
+<path class="connector" d="M 212 120 H 476 Q 484 120 484 128 V 210 Q 484 218 492 218 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-delivery-standard)" />
+<path class="connector" d="M 212 356 H 464 Q 472 356 472 348 V 272 Q 472 264 480 264 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-delivery-standard)" />
+<path class="connector" d="M 448 240 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-delivery-standard)" />
+<path class="connector" d="M 700 240 H 756" fill="none" stroke="#2563eb" marker-end="url(#mh-delivery-accent)" />
+<path class="connector" d="M 836 200 V 112" fill="none" stroke="#2563eb" marker-end="url(#mh-delivery-accent)" />
+<path class="connector" d="M 836 280 V 376" fill="none" stroke="#2563eb" marker-end="url(#mh-delivery-accent)" />
+<rect x="306" y="90" width="84" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="348" y="106" text-anchor="middle">可交付结果</text>
+<rect x="308" y="326" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="342" y="342" text-anchor="middle">状态说明</text>
+<rect x="706" y="210" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="226" text-anchor="middle">发布</text>
+<rect x="844" y="145" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="866" y="161" text-anchor="middle">补读</text>
+<rect x="844" y="317" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="866" y="333" text-anchor="middle">接续</text>
+<g class="node node-normal" data-node="review">
+<rect class="node-box" x="44" y="80" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="114" text-anchor="middle">结果复核与汇总</text>
+<text class="node-subtitle" x="128" y="135" text-anchor="middle">成果、已验与未验</text>
+</g>
+<g class="node node-normal" data-node="fallback">
+<rect class="node-box" x="44" y="316" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="350" text-anchor="middle">终态与异常回告</text>
+<text class="node-subtitle" x="128" y="371" text-anchor="middle">说明停止或失败的原因</text>
+</g>
+<g class="node node-store" data-node="routing">
+<rect class="node-box" x="272" y="200" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="234" text-anchor="middle">原会话后续消息</text>
+<text class="node-subtitle" x="360" y="255" text-anchor="middle">读取已应用的路由结果</text>
+</g>
+<g class="node node-primary" data-node="publication">
+<rect class="node-box" x="516" y="200" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="230" text-anchor="middle">统一发布位置</text>
+<text class="node-subtitle" x="608" y="251" text-anchor="middle">按 Task 与修订去重</text>
+<text class="node-subtitle" x="608" y="268" text-anchor="middle">重验来源及交付资格</text>
+</g>
+<g class="node node-store" data-node="message">
+<rect class="node-box" x="756" y="200" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="234" text-anchor="middle">原会话正式消息</text>
+<text class="node-subtitle" x="836" y="255" text-anchor="middle">同一个消息身份</text>
+</g>
+<g class="node node-external" data-node="pc">
+<rect class="node-box" x="756" y="32" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="66" text-anchor="middle">morde-pc</text>
+<text class="node-subtitle" x="836" y="87" text-anchor="middle">成果、工作项、待决</text>
+</g>
+<g class="node node-external" data-node="ios">
+<rect class="node-box" x="756" y="376" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="410" text-anchor="middle">iOS 原生端</text>
+<text class="node-subtitle" x="836" y="431" text-anchor="middle">同账号继续原会话</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>后续消息未分类时先保留待发稿。无关消息处理后继续发布，同一任务改要求时核查旧稿是否应失效。两端重连时补读同一消息。PC 侧栏按工作项展示，可点开“对话”。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/store/postgres/conversation_result_review.go#L467">结果汇总发布</a>
+          <a href="../../server/internal/store/postgres/task_terminal_delivery_delivery.go#L200">终态回告</a>
+          <a href="../../server/internal/store/postgres/task_outcome_publication.go#L41">统一发布位置</a>
+          <a href="../../server/internal/store/postgres/conversation_delivery_receipts.go">客户端应用回执</a>
+          <a href="../../web/portal/src/routes/Assistant.tsx#L1445">PC 工作项</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="methods" aria-labelledby="methods-heading">
+      <div class="module-heading">
+        <h2 id="methods-heading">Skills、个人上下文与调度</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Skills、个人上下文与调度图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 492" role="img" aria-labelledby="mh-methods-title mh-methods-desc">
+<title id="mh-methods-title">Skills、个人上下文与调度</title>
+<desc id="mh-methods-desc">任务按范围读取可用方法和授权上下文，用户设置的调度经 Worker 进入同一任务执行路径，经验试验路径独立。</desc>
+<defs>
+<marker id="mh-methods-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-methods-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-methods-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="492" fill="#ffffff" />
+<path class="connector" d="M 212 108 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-methods-standard)" />
+<path class="connector" d="M 212 244 H 232 Q 240 244 240 236 V 148 Q 240 140 248 140 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-methods-standard)" />
+<path class="connector" d="M 448 120 H 516" fill="none" stroke="#2563eb" marker-end="url(#mh-methods-accent)" />
+<path class="connector" d="M 212 420 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-methods-standard)" />
+<path class="connector" d="M 448 420 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-methods-standard)" />
+<path class="connector" d="M 608 380 V 160" fill="none" stroke="#2563eb" marker-end="url(#mh-methods-accent)" />
+<rect x="220" y="78" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="94" text-anchor="middle">方法</text>
+<rect x="164" y="181" width="68" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="198" y="197" text-anchor="middle">按需读取</text>
+<rect x="454" y="90" width="56" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="106" text-anchor="middle">上下文</text>
+<rect x="220" y="390" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="406" text-anchor="middle">触发</text>
+<rect x="454" y="390" width="56" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="406" text-anchor="middle">建任务</text>
+<rect x="616" y="259" width="96" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="664" y="275" text-anchor="middle">共用执行入口</text>
+<g class="node node-store" data-node="skills">
+<rect class="node-box" x="44" y="80" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="114" text-anchor="middle">已有 Skills</text>
+<text class="node-subtitle" x="128" y="135" text-anchor="middle">内置和已启用的技能</text>
+</g>
+<g class="node node-store" data-node="memory">
+<rect class="node-box" x="44" y="204" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="238" text-anchor="middle">受权个人上下文</text>
+<text class="node-subtitle" x="128" y="259" text-anchor="middle">按用途和作用域读取</text>
+</g>
+<g class="node node-normal" data-node="reader">
+<rect class="node-box" x="272" y="80" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="114" text-anchor="middle">上下文与技能入口</text>
+<text class="node-subtitle" x="360" y="135" text-anchor="middle">按任务验证可见范围</text>
+</g>
+<g class="node node-primary" data-node="dsh">
+<rect class="node-box" x="516" y="80" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="114" text-anchor="middle">当前 DSH 任务</text>
+<text class="node-subtitle" x="608" y="135" text-anchor="middle">把方法用于具体工作</text>
+</g>
+<g class="node node-planned" data-node="shadow">
+<rect class="node-box" x="756" y="80" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="114" text-anchor="middle">经验影子试验</text>
+<text class="node-subtitle" x="836" y="135" text-anchor="middle">尚未接入正式流程</text>
+</g>
+<g class="node node-external" data-node="setting">
+<rect class="node-box" x="44" y="380" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="414" text-anchor="middle">目标与定时计划</text>
+<text class="node-subtitle" x="128" y="435" text-anchor="middle">用户配置的可见策略</text>
+</g>
+<g class="node node-normal" data-node="trigger">
+<rect class="node-box" x="272" y="380" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="414" text-anchor="middle">调度与触发服务</text>
+<text class="node-subtitle" x="360" y="435" text-anchor="middle">重验条件及允许动作</text>
+</g>
+<g class="node node-store" data-node="queue">
+<rect class="node-box" x="516" y="380" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="414" text-anchor="middle">任务队列与认领</text>
+<text class="node-subtitle" x="608" y="435" text-anchor="middle">到点按授权接管</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>PC 在「设置 → 技能」展示个人技能和内置方法示例。用户点击启用后，服务端检查同版草稿，通过后才启用。调度从用户设置或已开启的 Goal 跟进进入。经验提炼目前是独立试验。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/internal/app/cloud_dsh_skills.go#L151">Skill 目录与权限</a>
+          <a href="../../server/internal/app/goal_agent_triggers.go">Goal 跟进</a>
+          <a href="../../server/internal/worker/schedule_worker.go">Schedule Worker</a>
+          <a href="../../server/internal/app/task_experience_shadow.go">经验影子路径</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+    <section class="module" id="diagnostics" aria-labelledby="diagnostics-heading">
+      <div class="module-heading">
+        <h2 id="diagnostics-heading">运行诊断与后台管理</h2>
+        <a class="back" href="#contents">回目录</a>
+      </div>
+      <figure>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="运行诊断与后台管理图面">
+<svg xmlns="http://www.w3.org/2000/svg" class="architecture" viewBox="0 0 960 376" role="img" aria-labelledby="mh-diagnostics-title mh-diagnostics-desc">
+<title id="mh-diagnostics-title">运行诊断与后台管理</title>
+<desc id="mh-diagnostics-desc">Portal 的结构化日志和 Trace 保存在本地，任务工作流视图从持久业务记录只读生成，后台 Web 按权限查询。</desc>
+<defs>
+<marker id="mh-diagnostics-standard" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+<marker id="mh-diagnostics-accent" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#2563eb" /></marker>
+<marker id="mh-diagnostics-planned" markerWidth="9" markerHeight="8" refX="8" refY="4" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#52657d" /></marker>
+</defs>
+<rect width="960" height="376" fill="#ffffff" />
+<path class="connector" d="M 212 132 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-diagnostics-standard)" />
+<path class="connector" d="M 448 132 H 516" fill="none" stroke="#52657d" marker-end="url(#mh-diagnostics-standard)" />
+<path class="connector" d="M 700 132 H 756" fill="none" stroke="#2563eb" marker-end="url(#mh-diagnostics-accent)" />
+<path class="connector" d="M 212 304 H 272" fill="none" stroke="#52657d" marker-end="url(#mh-diagnostics-standard)" />
+<path class="connector" d="M 448 304 H 828 Q 836 304 836 296 V 172" fill="none" stroke="#2563eb" marker-end="url(#mh-diagnostics-accent)" />
+<rect x="220" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="118" text-anchor="middle">采集</text>
+<rect x="460" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="482" y="118" text-anchor="middle">写入</text>
+<rect x="706" y="102" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="728" y="118" text-anchor="middle">查询</text>
+<rect x="220" y="274" width="44" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="242" y="290" text-anchor="middle">读回</text>
+<rect x="582" y="274" width="120" height="22" rx="4" fill="#ffffff" />
+<text class="edge-label" x="642" y="290" text-anchor="middle">可核对的任务经过</text>
+<g class="node node-normal" data-node="stages">
+<rect class="node-box" x="44" y="92" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="126" text-anchor="middle">服务运行事件</text>
+<text class="node-subtitle" x="128" y="147" text-anchor="middle">路由、执行、回告</text>
+</g>
+<g class="node node-normal" data-node="collector">
+<rect class="node-box" x="272" y="92" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="126" text-anchor="middle">本地日志与 Trace</text>
+<text class="node-subtitle" x="360" y="147" text-anchor="middle">受限队列及字段白名单</text>
+</g>
+<g class="node node-store" data-node="records">
+<rect class="node-box" x="516" y="92" width="184" height="80" rx="8" />
+<text class="node-title" x="608" y="126" text-anchor="middle">本地诊断存储</text>
+<text class="node-subtitle" x="608" y="147" text-anchor="middle">可关联的 Span 与日志</text>
+</g>
+<g class="node node-primary" data-node="admin">
+<rect class="node-box" x="756" y="92" width="160" height="80" rx="8" />
+<text class="node-title" x="836" y="122" text-anchor="middle">管理后台</text>
+<text class="node-subtitle" x="836" y="143" text-anchor="middle">Web 与 API</text>
+<text class="node-subtitle" x="836" y="160" text-anchor="middle">受权读取诊断</text>
+</g>
+<g class="node node-store" data-node="ledger">
+<rect class="node-box" x="44" y="264" width="168" height="80" rx="8" />
+<text class="node-title" x="128" y="294" text-anchor="middle">任务业务账本</text>
+<text class="node-subtitle" x="128" y="315" text-anchor="middle">PostgreSQL</text>
+<text class="node-subtitle" x="128" y="332" text-anchor="middle">版本、操作与消息</text>
+</g>
+<g class="node node-normal" data-node="trace">
+<rect class="node-box" x="272" y="264" width="176" height="80" rx="8" />
+<text class="node-title" x="360" y="298" text-anchor="middle">只读工作流投影</text>
+<text class="node-subtitle" x="360" y="319" text-anchor="middle">按当前修订与回执整理</text>
+</g>
+</svg>
+        </div>
+        <figcaption>
+          <p>诊断可追到失败阶段、原因和对应操作。原会话只显示用户能理解的状态、影响和可采取的动作。Trace 留在本地存储。</p>
+          <div class="sources"><span>源码与依据</span>
+          <a href="../../server/cmd/portal/main.go#L245">本地 Trace 装配</a>
+          <a href="../../server/internal/store/postgres/workflow_trace.go#L209">只读工作流事实</a>
+          <a href="../../server/internal/api/admin_workflow_trace.go#L18">管理员查询入口</a>
+          <a href="../../server/AGENTS.md">遥测与留存边界</a>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+  </main>
+</body>
+</html>

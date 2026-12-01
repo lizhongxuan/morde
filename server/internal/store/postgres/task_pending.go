@@ -37,6 +37,10 @@ func (s *Store) RespondToPendingRequest(ctx context.Context, record app.Idempote
 		} else if replayed {
 			return nil
 		}
+		projectFence, err := lockProjectTaskWorkspaceFence(ctx, tx, taskID, false)
+		if err != nil {
+			return err
+		}
 		gate, err := requireOwnerExecutionEnabled(ctx, tx, record.OwnerID, nil)
 		if err != nil {
 			return err
@@ -58,8 +62,13 @@ FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, taskID, taskOwnerID).
 		} else if err != nil {
 			return fmt.Errorf("lock task for pending response: %w", err)
 		}
-		if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
+		if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, projectFence); err != nil {
 			return err
+		}
+		if workspaceID != "" && projectFence.projectID == "" {
+			if err := lockTaskWorkspaceForExecution(ctx, tx, workspaceID, initiatorID); err != nil {
+				return err
+			}
 		}
 		if taskEpoch != gate.epoch {
 			return ownerExecutionDisabledError(gate)

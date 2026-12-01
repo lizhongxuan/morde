@@ -77,7 +77,7 @@ func (s *TaskService) readTaskExperienceDetails(ctx context.Context, principal i
 	return resolveTaskExperiencePublishedMessage(ctx, s.store, principal, scope, details)
 }
 
-func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskStore, principal identity.Principal,
+func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskConversationMessageStore, principal identity.Principal,
 	scope taskExperienceScope, details TaskDetails) (TaskDetails, error) {
 	value, snapshot := details.Task, details.AssistantMessage
 	if details.ReadRestricted || snapshot == nil || !domain.ValidMessageID(snapshot.Message.ID) ||

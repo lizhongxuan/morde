@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"morde/server/internal/domain/workspace"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -2019,7 +2021,7 @@ func TestPostgresPendingApprovalResponseIsVersionedAndAtomic(t *testing.T) {
 	}
 	stepID := mustID(t, domain.NewStepID)
 	pendingID := mustID(t, domain.NewPendingRequestID)
-	expiresAt := time.Now().UTC().Add(time.Hour)
+	expiresAt := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
 	request := &task.PendingRequest{
 		ID: pendingID, TaskID: claimed.ID, Version: 4, Kind: "approval", Title: "Approve export",
 		Object: "report.txt", Content: "Export this file?", Impact: "The file will leave this Host.",
@@ -3310,10 +3312,15 @@ func TestPostgresTaskBatchItemAndValidatedArtifactPersistence(t *testing.T) {
 	if _, err := store.RecordValidatedArtifact(ctx, owner.ID, crossTask, "worker-one", claimed.Lease.Version); domain.CodeOf(err) != domain.CodeNotFound {
 		t.Fatalf("artifact referencing another task's batch item error = %v", err)
 	}
-	if _, err := store.pool.Exec(ctx, `INSERT INTO task_artifacts (id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, mustID(t, domain.NewArtifactID), created.Task.ID, stepID,
+	if _, err := store.pool.Exec(ctx, `INSERT INTO task_artifacts (id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt, task_revision)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,(SELECT current_revision FROM tasks WHERE id=$2))`, mustID(t, domain.NewArtifactID), created.Task.ID, stepID,
 		"Cross task", "artifacts/cross-task.pdf", "application/pdf", crossTask.BatchItemID, crossTask.BatchAttempt); err == nil {
 		t.Fatal("database accepted an artifact whose batch item belongs to another task")
+	} else {
+		var databaseErr *pgconn.PgError
+		if !errors.As(err, &databaseErr) || databaseErr.Code != "23503" || databaseErr.ConstraintName != "task_artifacts_batch_item_task_fk" {
+			t.Fatalf("artifact was rejected for a reason other than its cross-task batch item: %v", err)
+		}
 	}
 
 	details, err = store.GetTask(ctx, created.Task.ID, owner.ID)
@@ -3573,8 +3580,8 @@ func TestPostgresTaskCompletionCommitsOnlyProvedArtifactsAtomically(t *testing.T
 		t.Fatalf("failed proof partially committed: status=%q artifacts=%#v err=%v", details.Task.Status, details.Artifacts, err)
 	}
 
-	if _, err := store.pool.Exec(ctx, `INSERT INTO task_artifacts (id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt)
-VALUES ($1,$2,$3,'Legacy','output/legacy.txt','text/plain',NULL,NULL)`, mustID(t, domain.NewArtifactID), created.Task.ID, stepID); err != nil {
+	if _, err := store.pool.Exec(ctx, `INSERT INTO task_artifacts (id, task_id, step_id, label, path, media_type, batch_item_id, batch_attempt, task_revision)
+VALUES ($1,$2,$3,'Legacy','output/legacy.txt','text/plain',NULL,NULL,$4)`, mustID(t, domain.NewArtifactID), created.Task.ID, stepID, revision); err != nil {
 		t.Fatalf("seed legacy artifact without proof: %v", err)
 	}
 	completed.Artifacts = nil

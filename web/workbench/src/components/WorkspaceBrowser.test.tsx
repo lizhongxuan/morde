@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
-import { gatewayApi, type GatewayWorkspaceBinding, type GatewayWorkspaceManifest } from '../api/gateway';
+import { gatewayApi, type GatewayWorkspaceBinding, type GatewayWorkspaceDiff, type GatewayWorkspaceManifest } from '../api/gateway';
 import { WorkbenchNoticeProvider } from '../app/notice';
 import WorkspaceBrowser from './WorkspaceBrowser';
 
@@ -376,5 +376,157 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('connection lost');
     expect(screen.queryByText('README.md')).not.toBeInTheDocument();
     expect(request).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('WorkspaceBrowser validates server responses', () => {
+  it.each([
+    ['wrong workspace', { workspace_id: 'w7654321', from_revision: 3, to_revision: 4, changes: [] }, '历史差异响应无效'],
+    ['too many changes', { workspace_id: workspaceID, from_revision: 3, to_revision: 4, changes: Array.from({ length: 501 }, () => ({})) }, '历史差异响应无效'],
+    ['unsafe version path', { path: 'report.txt', action: 'changed', before: { path: '../outside', kind: 'file' }, after: null, display_status: 'metadata_only', before_text: null, after_text: null }, '无效路径或字段'],
+    ['bad digest', { path: 'report.txt', action: 'changed', before: { path: 'report.txt', kind: 'file', sha256: 'invalid' }, after: null, display_status: 'metadata_only', before_text: null, after_text: null }, '无效路径或字段'],
+    ['unsafe symlink', { path: 'link', action: 'added', before: null, after: { path: 'link', kind: 'symlink', symlink_target: '../../outside' }, display_status: 'metadata_only', before_text: null, after_text: null }, '无效路径或字段'],
+    ['missing text', { path: 'report.txt', action: 'changed', before: null, after: null, display_status: 'text', before_text: null, after_text: null }, '历史差异文本缺失'],
+    ['binary with text', { path: 'report.txt', action: 'changed', before: null, after: null, display_status: 'binary', before_text: 'private text', after_text: null }, '非文本差异包含正文'],
+    ['oversized text', { path: 'report.txt', action: 'changed', before: null, after: null, display_status: 'text', before_text: 'x'.repeat(256 * 1024 + 1), after_text: null }, '历史差异文本超出显示上限'],
+  ])('rejects %s before showing a history diff', async (_name, value, message) => {
+    const response = 'workspace_id' in value ? value : { workspace_id: workspaceID, from_revision: 3, to_revision: 4, changes: [value] };
+    vi.mocked(gatewayApi.workspaceDiff).mockResolvedValue(response as unknown as GatewayWorkspaceDiff);
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史差异' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.queryByText('private text')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [404, 'Workspace 或指定 revision 不可用'],
+    [409, 'Workspace 状态或 revision 已变化'],
+    [413, '差异内容超出服务端展示限制'],
+  ])('explains a history diff HTTP %i without displaying stale data', async (status, message) => {
+    vi.mocked(gatewayApi.workspaceDiff).mockRejectedValue(new ApiError({ message: 'server detail', code: 'internal', status }));
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史差异' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.queryByText('server detail')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['wrong revision', { ...page([file('file.txt', 1)]), revision: 5 }, 'manifest 响应无效'],
+    ['invalid file kind', page([{ ...file('file.txt', 1), kind: 'unknown' } as unknown as GatewayWorkspaceManifest['files'][number]]), '文件类型无效'],
+    ['unsafe empty directory', page([], ['../outside']), '无效或越界目录'],
+    ['file and directory collision', page([file('same', 1)], ['same']), '包含冲突路径'],
+    ['empty cursor', { ...page([file('file.txt', 1)]), next_cursor: '' }, 'manifest 响应无效'],
+  ])('rejects %s from the manifest', async (_name, manifest, message) => {
+    vi.mocked(gatewayApi.workspaceManifest).mockResolvedValue(manifest);
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.queryByRole('button', { name: '下载' })).not.toBeInTheDocument();
+  });
+
+  it('clears the visible list if a later page repeats its cursor', async () => {
+    vi.mocked(gatewayApi.workspaceManifest)
+      .mockResolvedValueOnce(page([file('README.md', 1)], [], 'same-cursor'))
+      .mockResolvedValueOnce(page([file('second.md', 2)], [], 'same-cursor'));
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '加载更多文件' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('分页游标无效');
+    expect(screen.queryByText('README.md')).not.toBeInTheDocument();
+  });
+
+  it('preserves the existing list when a later page fails on the network', async () => {
+    vi.mocked(gatewayApi.workspaceManifest)
+      .mockResolvedValueOnce(page([file('README.md', 1)], [], 'next'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(<WorkbenchNoticeProvider><WorkspaceBrowser active /></WorkbenchNoticeProvider>);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '加载更多文件' }));
+    expect(await screen.findByLabelText('网络错误提示')).toHaveTextContent('已保留现有列表');
+    expect(screen.getByText('README.md')).toBeVisible();
+  });
+
+  it('retries a failed download only when the user chooses to retry', async () => {
+    vi.mocked(gatewayApi.workspaceManifest).mockResolvedValue(page([file('README.md', 1)]));
+    vi.mocked(gatewayApi.downloadWorkspaceFile).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(undefined);
+    render(<WorkbenchNoticeProvider><WorkspaceBrowser active /></WorkbenchNoticeProvider>);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '下载' }));
+    expect(await screen.findByLabelText('网络错误提示')).toHaveTextContent('下载 Workspace 文件失败');
+    expect(gatewayApi.downloadWorkspaceFile).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('README.md 下载已开始')).toBeVisible();
+    expect(gatewayApi.downloadWorkspaceFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows safe file, directory and symlink metadata in a history diff', async () => {
+    vi.mocked(gatewayApi.workspaceDiff).mockResolvedValue({
+      workspace_id: workspaceID, from_revision: 3, to_revision: 4, changes: [
+        { path: 'link', action: 'changed', before: { kind: 'file', path: 'link', size_bytes: 1024, sha256: 'a'.repeat(64), mode: 420 },
+          after: { kind: 'symlink', path: 'link', size_bytes: 8, mode: 0, symlink_target: 'docs.txt' },
+          display_status: 'metadata_only', before_text: null, after_text: null },
+        { path: 'folder', action: 'renamed', before: { kind: 'directory', path: 'old-folder' },
+          after: { kind: 'directory', path: 'folder' }, display_status: 'not_applicable', before_text: null, after_text: null },
+      ],
+    });
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史差异' }));
+    expect(await screen.findByText('revision 3 → 4，共 2 条路径差异。')).toBeVisible();
+    expect(screen.getByText(/文件 · 1.0 KB · SHA-256/)).toHaveTextContent('权限 644');
+    expect(screen.getByText(/符号链接 · 8 B/)).toHaveTextContent('→ docs.txt');
+    expect(screen.getByText('重命名')).toBeVisible();
+    expect(screen.getByText('不适用')).toBeVisible();
+  });
+
+  it('keeps a history diff visible when refreshing it has a transient network failure', async () => {
+    const diff: GatewayWorkspaceDiff = { workspace_id: workspaceID, from_revision: 3, to_revision: 4, changes: [] };
+    vi.mocked(gatewayApi.workspaceDiff).mockResolvedValueOnce(diff).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(<WorkbenchNoticeProvider><WorkspaceBrowser active /></WorkbenchNoticeProvider>);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史差异' }));
+    expect(await screen.findByText('revision 3 → 4，共 0 条路径差异。')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史差异' }));
+    expect(await screen.findByLabelText('网络错误提示')).toHaveTextContent('已保留当前结果');
+    expect(screen.getByText('revision 3 → 4，共 0 条路径差异。')).toBeVisible();
+  });
+
+  it('navigates back to the parent or root of the pinned Workspace', async () => {
+    vi.mocked(gatewayApi.workspaceManifest).mockResolvedValue(page([file('src/main.go', 45)]));
+    render(<WorkspaceBrowser active />);
+    fireEvent.click(await screen.findByRole('button', { name: 'src/' }));
+    expect(await screen.findByText('main.go')).toBeVisible();
+    expect(screen.getByLabelText('当前工作区路径')).toHaveTextContent('项目 / src');
+    fireEvent.click(screen.getByRole('button', { name: '上级目录' }));
+    expect(await screen.findByRole('button', { name: 'src/' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'src/' }));
+    expect(await screen.findByText('main.go')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '工作区根目录' }));
+    expect(await screen.findByRole('button', { name: 'src/' })).toBeVisible();
+    expect(screen.getByLabelText('当前工作区路径')).not.toHaveTextContent('src');
+  });
+
+  it('clears the list when a later page contradicts an existing entry', async () => {
+    vi.mocked(gatewayApi.workspaceManifest)
+      .mockResolvedValueOnce(page([file('README.md', 1)], [], 'next'))
+      .mockResolvedValueOnce(page([file('README.md', 2)]));
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '加载更多文件' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('包含冲突路径');
+    expect(screen.queryByText('README.md')).not.toBeInTheDocument();
+  });
+
+  it('stops a local metadata preview when its manifest contains invalid chunks', async () => {
+    vi.stubEnv('VITE_MOCK_API', '1');
+    const invalid = { ...file('README.md', 1), chunks: [{ sha256: 'bad', size_bytes: 1 }] };
+    vi.mocked(gatewayApi.workspaceManifest).mockResolvedValueOnce(page([file('README.md', 1)])).mockResolvedValueOnce(page([invalid]));
+    render(<WorkspaceBrowser active />);
+    expect(await screen.findByText('README.md')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '生成本机 Mock 差异与回滚预演' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('分块元数据无效');
+    expect(screen.queryByRole('heading', { name: /本机 Mock 回滚预演/ })).not.toBeInTheDocument();
   });
 });

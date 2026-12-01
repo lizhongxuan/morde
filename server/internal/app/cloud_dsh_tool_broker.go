@@ -22,7 +22,8 @@ import (
 
 // CloudDSHToolBroker routes dsh calls through Morde's durable task gates. It does not run a model loop.
 type CloudDSHToolBroker struct {
-	store                    TaskStore
+	store                    CloudDSHToolBrokerStore
+	admissionStore           AgentToolCallAdmissionStore
 	runtime                  *RuntimeToolExecutor
 	messageSourceReader      AgentMessageSourceReader
 	historyCursorKey         []byte
@@ -196,11 +197,10 @@ func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Tas
 		call.TaskFence.InitiatorID != claimed.InitiatorID {
 		return AgentToolCallAdmission{}, domain.InvalidArgument("tool_call", "dsh tool call admission identity is invalid")
 	}
-	store, ok := b.store.(AgentToolCallAdmissionStore)
-	if !ok {
+	if b == nil || b.admissionStore == nil {
 		return AgentToolCallAdmission{}, domain.NewError(domain.CodeInvalidState, "task tool-call admission storage is unavailable")
 	}
-	return store.AdmitAgentToolCall(ctx, call, recovering)
+	return b.admissionStore.AdmitAgentToolCall(ctx, call, recovering)
 }
 
 func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
@@ -270,12 +270,12 @@ type CloudDSHTaskCompletion struct {
 	StreamTurnID              string
 }
 
-func NewCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
+func NewCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	return newCloudDSHToolBroker(store, runtime, nil, mcpCredentials, mcpClient, hubs...)
 }
 
 // NewCloudDSHToolBrokerWithRecordCapture enables best-effort full-record capture after successful task completion.
-func NewCloudDSHToolBrokerWithRecordCapture(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithRecordCapture(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	if recordCapture == nil {
 		return nil, errors.New("record capture dependency is required")
@@ -285,7 +285,7 @@ func NewCloudDSHToolBrokerWithRecordCapture(store TaskStore, runtime *RuntimeToo
 
 // NewCloudDSHToolBrokerWithPersonalData connects personal context to the same
 // account-scoped business services used by the Portal APIs.
-func NewCloudDSHToolBrokerWithPersonalData(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithPersonalData(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, personalData *PersonalMutationService,
 	personalSync cloudDSHPersonalSnapshotReader, goals *GoalService, personalFiles *PersonalAttachmentService,
 	projectContext *ProjectService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -295,7 +295,7 @@ func NewCloudDSHToolBrokerWithPersonalData(store TaskStore, runtime *RuntimeTool
 
 // NewCloudDSHToolBrokerWithPersonalDataAndSchedules adds the existing account-scoped
 // ScheduleService to the broker. Passing no ScheduleService keeps schedule tools unavailable.
-func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, personalData *PersonalMutationService,
 	personalSync cloudDSHPersonalSnapshotReader, goals *GoalService, personalFiles *PersonalAttachmentService,
 	projectContext *ProjectService, schedules *ScheduleService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -312,10 +312,14 @@ func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store TaskStore, runtime 
 	return broker, nil
 }
 
-func newCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, recordCapture *RecordCaptureService,
+func newCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, recordCapture *RecordCaptureService,
 	mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	if store == nil || runtime == nil {
 		return nil, errors.New("dsh tool broker dependencies are required")
+	}
+	admissionStore, ok := store.(AgentToolCallAdmissionStore)
+	if !ok || admissionStore == nil || (reflect.ValueOf(admissionStore).Kind() == reflect.Pointer && reflect.ValueOf(admissionStore).IsNil()) {
+		return nil, errors.New("task tool-call admission storage is required")
 	}
 	if (mcpCredentials == nil) != (mcpClient == nil) {
 		return nil, errors.New("MCP connector execution dependencies must be configured together")
@@ -323,10 +327,13 @@ func newCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, record
 	if len(hubs) > 1 {
 		return nil, errors.New("at most one Hub service may be configured")
 	}
+	// The workspace file tools have their own service dependency; a custom
+	// executor workspace port does not imply those additional capabilities.
+	workspaceService, _ := runtime.workspaces.(*WorkspaceSyncService)
 	broker := &CloudDSHToolBroker{
-		store: store, runtime: runtime, recordCapture: recordCapture,
+		store: store, admissionStore: admissionStore, runtime: runtime, recordCapture: recordCapture,
 		mcpCredentials: mcpCredentials, mcpClient: mcpClient,
-		workspaceTools: newCloudDSHWorkspaceTools(runtime.workspaces),
+		workspaceTools: newCloudDSHWorkspaceTools(workspaceService),
 	}
 	if reader, ok := store.(cloudDSHScheduledPersonalContextReader); ok {
 		broker.scheduledPersonalContext = reader
@@ -547,7 +554,10 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	if goalFollowupReadOnly {
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
 	}
-	definitions = appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
+	definitions, err = b.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
+	if err != nil {
+		return nil, err
+	}
 	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
 	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
 		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
@@ -621,11 +631,23 @@ func appendCloudDSHOptionalWorkspaceRange(definitions []AgentToolDefinition, opt
 	return definitions
 }
 
-func appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP []AgentToolDefinition) []AgentToolDefinition {
-	if len(definitions)+len(selectedMCP)+1 > maxCloudDSHToolDefinitions {
-		return definitions
+func (b *CloudDSHToolBroker) appendSelectedMCPDefinitionsWithinLimit(ctx context.Context, claimed task.Task, definitions, selectedMCP []AgentToolDefinition) ([]AgentToolDefinition, error) {
+	if len(definitions)+len(selectedMCP)+1 <= maxCloudDSHToolDefinitions {
+		return append(definitions, selectedMCP...), nil
 	}
-	return append(definitions, selectedMCP...)
+	if len(selectedMCP) == 0 || claimed.CheckpointThroughSequence >= 0 && len(claimed.CheckpointDigest) == sha256.Size {
+		// A checkpoint keeps the same bounded catalog it could have saved.
+		return definitions, nil
+	}
+	selections := b.store.(TaskMCPSelectionStore) // selectedMCPDefinitions checked the dependency.
+	ids, err := selections.ListSelectedTaskMCPConnectors(ctx, claimed)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		return nil, ErrCloudDSHSelectedMCPToolCapacity
+	}
+	return definitions, nil
 }
 
 func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
@@ -3204,7 +3226,7 @@ func safeAgentRecoveryDiagnostic(value AgentRecoveryDiagnostic) AgentRecoveryDia
 func IsCloudDSHFreshStartupFailure(reason string) bool {
 	switch reason {
 	case AgentRecoveryReasonFreshWebModelToolsUnsupported, AgentRecoveryReasonFreshWebToolsDisabled,
-		AgentRecoveryReasonFreshWebToolsUnavailable, AgentRecoveryReasonFreshWebCapabilityUnavailable,
+		AgentRecoveryReasonFreshWebToolsUnavailable, AgentRecoveryReasonFreshWebCapabilityUnavailable, AgentRecoveryReasonFreshSelectedMCPToolCapacity,
 		AgentRecoveryReasonFreshRuntimeStartFailed, AgentRecoveryReasonFreshRuntimeStartInvalid, AgentRecoveryReasonFreshRuntimeProtocolMismatch:
 		return true
 	default:

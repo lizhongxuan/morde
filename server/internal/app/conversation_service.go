@@ -21,7 +21,7 @@ type CreateConversationCommand struct {
 }
 
 type ConversationService struct {
-	store      TaskStore
+	store      ConversationStore
 	mainStore  MainConversationStore
 	authorizer TaskAuthorizer
 }
@@ -42,7 +42,7 @@ type SetMainConversationCommand struct {
 	IdempotencyKey  string
 }
 
-func NewConversationService(store TaskStore, authorizer TaskAuthorizer) (*ConversationService, error) {
+func NewConversationService(store ConversationStore, authorizer TaskAuthorizer) (*ConversationService, error) {
 	if store == nil || authorizer == nil {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "conversation dependencies are required")
 	}

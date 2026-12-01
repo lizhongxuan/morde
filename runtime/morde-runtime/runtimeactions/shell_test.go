@@ -308,7 +308,7 @@ func TestStdoutAndStderrShareOneOutputLimit(t *testing.T) {
 }
 
 func TestNewShellHandlerFailsClosedWithoutDelegatedCgroup(t *testing.T) {
-	handler, err := NewShellHandler(ShellOptions{CgroupRoot: t.TempDir()})
+	handler, err := NewShellHandler(ShellOptions{CgroupRoot: t.TempDir(), DefaultWorkDir: t.TempDir()})
 	if err == nil || handler != nil {
 		t.Fatalf("NewShellHandler()=(%v,%v), want fail-closed error", handler, err)
 	}

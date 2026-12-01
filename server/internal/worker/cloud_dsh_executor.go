@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -610,6 +611,8 @@ type CloudDSHProjectContexts interface {
 type CloudDSHTools interface {
 	Definitions(context.Context, task.Task) ([]app.AgentToolDefinition, error)
 	Execute(context.Context, task.Task, app.ModelToolCall) (app.AgentToolResult, error)
+	app.CloudDSHToolCallAdmitter
+	Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error)
 }
 
 type CloudDSHChildSessions interface {
@@ -762,6 +765,9 @@ func NewCloudDSHExecutor(options CloudDSHExecutorOptions) (*CloudDSHExecutor, er
 	if !cloudDSHID.MatchString(options.SupervisorID) || options.AccountRuntimes == nil ||
 		options.Instances == nil || options.Checkpoints == nil || options.Models == nil {
 		return nil, errors.New("dsh requires a conversation runtime and all trusted service dependencies")
+	}
+	if options.Tools != nil && reflect.ValueOf(options.Tools).Kind() == reflect.Pointer && reflect.ValueOf(options.Tools).IsNil() {
+		return nil, errors.New("configured dsh tool broker is nil")
 	}
 	if options.ToolCapabilities == nil {
 		options.ToolCapabilities, _ = options.Models.(CloudDSHModelToolCapability)

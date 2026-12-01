@@ -12,7 +12,6 @@ import (
 )
 
 type conversationStoreStub struct {
-	TaskStore
 	value        conversation.Conversation
 	key          IdempotencyRecord
 	filterHosts  []string
@@ -57,6 +56,26 @@ func (s *conversationStoreStub) ListConversations(_ context.Context, ownerID str
 	return ConversationPage{Items: []conversation.Conversation{s.value}}, nil
 }
 
+func (*conversationStoreStub) ListMessages(context.Context, string, string, PageRequest) (MessagePage, error) {
+	return MessagePage{Items: []conversation.Message{}}, nil
+}
+
+func (*conversationStoreStub) CreateProjectConversation(context.Context, string, conversation.Conversation, IdempotencyRecord) (conversation.Conversation, bool, error) {
+	return conversation.Conversation{}, false, domain.NewError(domain.CodeUnsupported, "project conversations are not configured in this fixture")
+}
+
+func (*conversationStoreStub) GetProjectConversation(context.Context, string, string, string) (conversation.Conversation, error) {
+	return conversation.Conversation{}, domain.NewError(domain.CodeUnsupported, "project conversations are not configured in this fixture")
+}
+
+func (*conversationStoreStub) ListProjectConversations(context.Context, string, string, PageRequest) (ConversationPage, error) {
+	return ConversationPage{}, domain.NewError(domain.CodeUnsupported, "project conversations are not configured in this fixture")
+}
+
+func (*conversationStoreStub) ListProjectConversationMessages(context.Context, string, string, string, PageRequest) (MessagePage, error) {
+	return MessagePage{}, domain.NewError(domain.CodeUnsupported, "project conversations are not configured in this fixture")
+}
+
 func (s *conversationStoreStub) GetMainConversation(context.Context, string) (conversation.MainConversation, error) {
 	s.mainCalls++
 	return s.main, s.mainErr
@@ -84,6 +103,9 @@ func (s *conversationStoreStub) SetMainConversation(_ context.Context, ownerID, 
 
 func TestConversationServiceDoesNotBindConversationToHost(t *testing.T) {
 	store := &conversationStoreStub{}
+	if _, ok := any(store).(TaskStore); ok {
+		t.Fatal("conversation-only fixture unexpectedly implements the task store")
+	}
 	authorizer := &taskAuthorizerStub{}
 	service, err := NewConversationService(store, authorizer)
 	if err != nil {

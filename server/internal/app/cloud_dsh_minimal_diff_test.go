@@ -287,7 +287,7 @@ func minimalDiffHostlessWriteInputs(t *testing.T, workspaceStore *cloudDSHT08Wor
 	workspaceStore.snapshots[1] = []workspace.File{file}
 	fixture.workspaceBlocks = &proofBlocks{syncBlockMemory: newSyncBlockMemory()}
 	fixture.workspaceBlocks.data[file.SHA256] = content
-	fixture.executor.workspaces.blocks = fixture.workspaceBlocks
+	fixture.executor.workspaces.(*WorkspaceSyncService).blocks = fixture.workspaceBlocks
 	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256([]workspace.File{file}, nil, nil)
 	if err != nil {
 		t.Fatal(err)

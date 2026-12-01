@@ -1899,30 +1899,11 @@ func (e *CloudDSHExecutor) writeCloudDSHChildAbort(ctx context.Context, fence ap
 }
 
 func (e *CloudDSHExecutor) admitToolCall(ctx context.Context, value task.Task, call app.ModelToolCall,
-	fence app.AgentInstanceFence, recovering bool) (app.AgentToolCallAdmission, error) {
-	if admitter, ok := e.options.Tools.(app.CloudDSHToolCallAdmitter); ok {
-		return admitter.AdmitToolCall(ctx, value, call, recovering)
+	recovering bool) (app.AgentToolCallAdmission, error) {
+	if e.options.Tools == nil {
+		return app.AgentToolCallAdmission{}, errors.New("dsh tool call admission is unavailable")
 	}
-	// Legacy/test brokers may not expose the atomic admission capability. Their
-	// normal execution path still gets a best-effort pending-input fence; durable
-	// recovery is delegated to their Reconcile implementation.
-	if recovering {
-		return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
-	}
-	messages, err := e.options.Checkpoints.PendingMessages(ctx, checkpointFence(fence))
-	if err != nil {
-		return app.AgentToolCallAdmission{}, err
-	}
-	steers := make([]app.AgentConversationMessage, 0, len(messages))
-	for _, message := range messages {
-		if !message.Initial && !message.RevisionUpdate && message.Mode == app.AgentMessageDeliverySteer {
-			steers = append(steers, message)
-		}
-	}
-	if len(steers) != 0 {
-		return app.AgentToolCallAdmission{Status: app.AgentToolCallSuperseded, PendingMessages: steers}, nil
-	}
-	return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
+	return e.options.Tools.AdmitToolCall(ctx, value, call, recovering)
 }
 
 func cloudDSHTaskInputPendingMessages(err error) ([]app.AgentConversationMessage, bool) {
@@ -2407,6 +2388,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			if errors.Is(runErr, errCloudDSHWebResearchToolUnavailable) {
 				reason = app.AgentRecoveryReasonFreshWebToolsUnavailable
+			} else if errors.Is(runErr, app.ErrCloudDSHSelectedMCPToolCapacity) {
+				reason = app.AgentRecoveryReasonFreshSelectedMCPToolCapacity
 			} else if startupStage == "task_protocol_start_invalid" {
 				reason = app.AgentRecoveryReasonFreshRuntimeStartInvalid
 			}
@@ -2439,6 +2422,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	childrenAllowed := toolsAllowed && e.options.Children != nil
 	if toolsAllowed && e.options.Tools != nil {
 		definitions, err := e.options.Tools.Definitions(ctx, value)
+		if errors.Is(err, app.ErrCloudDSHSelectedMCPToolCapacity) {
+			return err
+		}
 		if err != nil || !validCloudDSHToolDefinitions(definitions) {
 			return errors.New("dsh tool definitions are unavailable")
 		}
@@ -2991,14 +2977,13 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		if !rootState.markGateResolutionSent(resolution.RequestID) {
 			return true, nil
 		}
-		recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools)
-		if !ok {
+		if _, ok := e.options.Tools.(CloudDSHRecoveryTools); !ok {
 			return true, errors.New("dsh gate resolution broker is unavailable")
 		}
 		call := app.ModelToolCall{Name: callSnapshot.Gate.ToolName, CallID: callSnapshot.Gate.CallID,
 			Arguments: string(callSnapshot.Arguments), CurrentTaskTurnMessageID: callSnapshot.CurrentTaskTurnMessageID,
 			TaskFence: cloudDSHModelFencePointer(fence, rootState.identity.SessionID, rootState.through, resolution.TaskRevision)}
-		admission, err := e.admitToolCall(resolveCtx, value, call, fence, true)
+		admission, err := e.admitToolCall(resolveCtx, value, call, true)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted {
 			return true, errors.New("dsh gate resolution call admission could not be confirmed")
 		}
@@ -3006,7 +2991,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		// A response may be retried after the broker committed the operation but
 		// before Runtime checkpointed the resolution. Reconcile the operation
 		// ledger first so an approved side effect is never dispatched twice.
-		result, executeErr := recoveryTools.Reconcile(toolCtx, value, call, nil)
+		result, executeErr := e.options.Tools.Reconcile(toolCtx, value, call, nil)
 		cloudDSHEndSpan(span, string(result.Status), executeErr)
 		if executeErr != nil {
 			return true, errors.New("dsh gate resolution broker execution failed")
@@ -4159,7 +4144,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			call := app.ModelToolCall{Name: cloudDSHJobCancelToolName, CallID: cancelCallID,
 				Arguments: string(pending.arguments), TaskFence: cloudDSHModelFencePointer(pending.fence, pending.identity.SessionID,
 					*pending.frame.Through, cloudDSHTaskRevision(value))}
-			admission, err := e.admitToolCall(ctx, value, call, pending.fence, true)
+			admission, err := e.admitToolCall(ctx, value, call, true)
 			if err != nil {
 				return errors.New("dsh job cancel result admission could not be confirmed")
 			}
@@ -4362,7 +4347,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 			}
 			if !recoveredPersonalResult {
-				admission, err := e.admitToolCall(ctx, value, call, fence, recoveryCall)
+				admission, err := e.admitToolCall(ctx, value, call, recoveryCall)
 				if err != nil {
 					return errors.New("dsh tool call admission could not be confirmed")
 				}
@@ -4501,12 +4486,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						}
 						result = app.AgentToolResult{Status: app.AgentToolSucceeded, Output: output}
 					} else {
-						recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools)
-						if !ok {
+						if _, ok := e.options.Tools.(CloudDSHRecoveryTools); !ok {
 							return errors.New("dsh recovery broker is unavailable")
 						}
 						result, err = executeToolAndRecordActivity(state, request, frame.Name, frame.CallID, state.through, func(toolCtx context.Context) (app.AgentToolResult, error) {
-							return recoveryTools.Reconcile(toolCtx, value, call, state.history.recoveryOutput(frame.CallID))
+							return e.options.Tools.Reconcile(toolCtx, value, call, state.history.recoveryOutput(frame.CallID))
 						})
 					}
 				} else {
@@ -4560,7 +4544,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			terminalChildFailure := ""
 			if !recoveredPersonalResult && !deferredGateResult {
-				resultAdmission, err := e.admitToolCall(ctx, value, call, fence, true)
+				resultAdmission, err := e.admitToolCall(ctx, value, call, true)
 				if err != nil {
 					return cloudDSHToolExecutionFailureFor(frame, "result_admission_error", err)
 				}
@@ -4723,7 +4707,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	}
 	call := app.ModelToolCall{Name: cloudDSHDelegateToolName, CallID: callID, Arguments: string(canonical),
 		TaskFence: cloudDSHModelFencePointer(fence, parent.identity.SessionID, parent.through, cloudDSHTaskRevision(value))}
-	admission, err := e.admitToolCall(ctx, value, call, fence, recoveryCall)
+	admission, err := e.admitToolCall(ctx, value, call, recoveryCall)
 	if err != nil {
 		return false, errors.New("dsh child Agent call admission could not be confirmed")
 	}

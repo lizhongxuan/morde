@@ -22,10 +22,14 @@ func TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetrie
 	ctx := context.Background()
 	owner := createTestUser(t, store, 4, 20_000, 40_000)
 	workspaceValue := createTestWorkspace(t, ctx, store, owner.ID, "restore-materialization-recovery")
+	mode := uint32(0o755)
+	directories := []workspace.Directory{{Path: ".", Mode: &mode, MetadataKnown: true}, {Path: "docs", Mode: &mode, MetadataKnown: true}}
 
 	oldBody := []byte("revision one")
 	oldFile := syncTestFile("docs/state.txt", oldBody)
+	oldFile.MetadataKnown = true
 	oldSession := newTestSyncSession(t, workspaceValue, owner.ID, []workspace.File{oldFile}, []workspace.File{oldFile}, nil)
+	oldSession.Directories, oldSession.UploadDirectories = directories, directories
 	if _, _, err := createTestWorkspaceSyncSession(ctx, store, oldSession, syncTestBlocks([]workspace.File{oldFile}),
 		syncTestIdempotency(owner.ID, "workspace.sync.create", "restore-recovery:create-1", oldSession.ID)); err != nil {
 		t.Fatalf("create first Workspace revision: %v", err)
@@ -37,11 +41,13 @@ func TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetrie
 
 	newBody := []byte("revision two")
 	newFile := syncTestFile("docs/state.txt", newBody)
+	newFile.MetadataKnown = true
 	workspaceValue, err := store.GetWorkspace(ctx, workspaceValue.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	newSession := newTestSyncSession(t, workspaceValue, owner.ID, []workspace.File{newFile}, []workspace.File{newFile}, nil)
+	newSession.Directories, newSession.UploadDirectories = directories, directories
 	if _, _, err := createTestWorkspaceSyncSession(ctx, store, newSession, syncTestBlocks([]workspace.File{newFile}),
 		syncTestIdempotency(owner.ID, "workspace.sync.create", "restore-recovery:create-2", newSession.ID)); err != nil {
 		t.Fatalf("create second Workspace revision: %v", err)
@@ -68,7 +74,7 @@ func TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetrie
 			t.Errorf("close current Workspace store: %v", err)
 		}
 	}()
-	if err := current.Materialize(ctx, owner.ID, workspaceValue.ID, 2, []workspace.File{newFile}, nil, nil, blocks); err != nil {
+	if err := current.Materialize(ctx, owner.ID, workspaceValue.ID, 2, []workspace.File{newFile}, nil, directories, blocks); err != nil {
 		t.Fatalf("publish current Workspace revision before restore: %v", err)
 	}
 	if err := store.MarkWorkspaceCurrentMaterialized(ctx, workspaceValue.ID, 2); err != nil {
@@ -108,7 +114,7 @@ func TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetrie
 	if revision, ok, err := current.CurrentRevision(owner.ID, workspaceValue.ID); err != nil || !ok || revision != 2 {
 		t.Fatalf("current revision after failed restore materialization = %d, ok=%t, err=%v; want intact revision 2", revision, ok, err)
 	}
-	if matched, err := current.MatchesManifest(ctx, owner.ID, workspaceValue.ID, []workspace.File{newFile}, nil, nil); err != nil || !matched {
+	if matched, err := current.MatchesManifest(ctx, owner.ID, workspaceValue.ID, []workspace.File{newFile}, nil, directories); err != nil || !matched {
 		t.Fatalf("current Workspace after failed restore materialization matched=%t err=%v; want previous tree intact", matched, err)
 	}
 
@@ -125,7 +131,7 @@ func TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetrie
 	if revision, ok, err := current.CurrentRevision(owner.ID, workspaceValue.ID); err != nil || !ok || revision != 3 {
 		t.Fatalf("current revision after retry = %d, ok=%t, err=%v; want 3", revision, ok, err)
 	}
-	if matched, err := current.MatchesManifest(ctx, owner.ID, workspaceValue.ID, []workspace.File{oldFile}, nil, nil); err != nil || !matched {
+	if matched, err := current.MatchesManifest(ctx, owner.ID, workspaceValue.ID, []workspace.File{oldFile}, nil, directories); err != nil || !matched {
 		t.Fatalf("restored current Workspace matched=%t err=%v; want revision-one contents", matched, err)
 	}
 	file, _, err := current.OpenRegularFile(owner.ID, workspaceValue.ID, oldFile.Path)

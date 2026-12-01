@@ -26,6 +26,8 @@ const (
 	githubMCPReadonlyTools                  = "get_me,get_file_contents,issue_read,pull_request_read,search_code,search_commits,search_issues,search_pull_requests,search_repositories"
 )
 
+var ErrCloudDSHSelectedMCPToolCapacity = errors.New("selected MCP tools do not fit the Task tool catalog")
+
 // TaskMCPSelectionStore resolves user selections only under the current Task
 // and Agent lease. A grant or schema must never outlive its source revision.
 type TaskMCPSelectionStore interface {

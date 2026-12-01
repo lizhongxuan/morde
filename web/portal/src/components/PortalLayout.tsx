@@ -71,7 +71,7 @@ export function PortalNavigationHistoryProvider({ children }: { children: ReactN
 
 const personalSections: Array<[string, string, MordeIconName]> = [
   ['profile', '个人资料', 'user'], ['soul', 'AI 个性', 'spark'], ['memory', '记忆', 'file'],
-  ['library', '资源库', 'folder'],
+  ['skills', '技能', 'tasks'], ['library', '资源库', 'folder'],
 ];
 const connectionNavigationLinks: PageNavigationItem[] = [
   ...settingLinks.slice(0, 2),
