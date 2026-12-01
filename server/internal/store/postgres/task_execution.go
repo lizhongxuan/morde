@@ -2554,6 +2554,14 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 	if progress.TaskID == "" || progress.LeaseOwner == "" || progress.LeaseVersion < 1 || !validTaskStatus(progress.Status) {
 		return task.Event{}, domain.InvalidArgument("progress", "task progress fields are invalid")
 	}
+	if (progress.FreshStartupFence != nil || progress.StoppedRecoveryFence != nil) &&
+		(progress.ToolCall != nil || progress.AgentCompletionFence != nil || len(progress.Artifacts) != 0 ||
+			progress.PendingRequest != nil || progress.TaskMediaApproval != nil || progress.ClarificationRequest != nil ||
+			progress.AssistantMessage != nil || progress.PublishResultMessage || len(progress.ValidationClaims) != 0 ||
+			progress.CloudDSHSkillRead != nil || progress.CloudDSHPersonalMutation != nil ||
+			progress.CloudDSHPersonalHistoryRead != nil || progress.CloudDSHTaskPlan != nil) {
+		return task.Event{}, domain.InvalidArgument("recovery_fence", "recovery diagnostics cannot commit other effects")
+	}
 	if fence := progress.AgentCompletionFence; fence != nil && ((progress.Status != task.StatusCompleted && progress.Status != task.StatusFailed) ||
 		progress.Event.Type != "task.result" ||
 		!agentToolAdmissionIdentifier(fence.AgentSessionID) || !agentToolAdmissionIdentifier(fence.AgentInstanceID) ||
