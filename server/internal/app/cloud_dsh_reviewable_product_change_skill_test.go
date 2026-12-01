@@ -16,8 +16,16 @@ import (
 )
 
 func TestCloudDSHReviewableProductChangeSkillUsesExistingReadAuthority(t *testing.T) {
-	const skillID = "reviewable-product-change"
-	const resource = "cloud_dsh_skills/" + skillID + ".md"
+	testCloudDSHFixedSkillUsesExistingReadAuthority(t, "reviewable-product-change")
+}
+
+func TestCloudDSHVerifiedBugFixSkillUsesExistingReadAuthority(t *testing.T) {
+	testCloudDSHFixedSkillUsesExistingReadAuthority(t, "verified-bug-fix")
+}
+
+func testCloudDSHFixedSkillUsesExistingReadAuthority(t *testing.T, skillID string) {
+	t.Helper()
+	resource := "cloud_dsh_skills/" + skillID + ".md"
 
 	fixture := newRuntimeToolExecutorFixture(t, nil)
 	store := &cloudDSHBrokerTaskStore{runtimeToolTaskStore: fixture.store}
@@ -25,9 +33,9 @@ func TestCloudDSHReviewableProductChangeSkillUsesExistingReadAuthority(t *testin
 	current := &store.details.Task
 	current.HostID = ""
 	current.ExecutionLocation = "server"
-	current.AgentInstanceID = "agent_product"
+	current.AgentInstanceID = "agent_fixed_skill"
 	current.AgentGeneration = 1
-	current.AgentSessionID = "session_product"
+	current.AgentSessionID = "session_fixed_skill"
 	current.Authorization.TokenID = "t1234567"
 	current.Authorization.Version = 1
 	expires := time.Now().Add(time.Hour).UTC()
@@ -53,7 +61,7 @@ func TestCloudDSHReviewableProductChangeSkillUsesExistingReadAuthority(t *testin
 		}
 		found = true
 		if definition.RequiredScope != identity.ScopeTaskRead || !strings.Contains(definition.Description, skillID+":") {
-			t.Fatalf("product skill not exposed by existing read scope: %#v", definition)
+			t.Fatalf("skill not exposed by existing read scope: %#v", definition)
 		}
 		var schema struct {
 			Properties map[string]struct {
@@ -72,10 +80,14 @@ func TestCloudDSHReviewableProductChangeSkillUsesExistingReadAuthority(t *testin
 		t.Fatal("hostless server task has no existing read tool")
 	}
 
-	call := ModelToolCall{CallID: "call_product_skill", Name: cloudDSHSkillReadToolName, Arguments: `{"skill_id":"reviewable-product-change"}`}
+	arguments, err := json.Marshal(map[string]string{"skill_id": skillID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := ModelToolCall{CallID: "call_fixed_skill", Name: cloudDSHSkillReadToolName, Arguments: string(arguments)}
 	result, err := broker.Execute(ctx, claimed, call)
 	if err != nil || result.Status != AgentToolSucceeded {
-		t.Fatalf("read product skill = %#v, %v", result, err)
+		t.Fatalf("read skill = %#v, %v", result, err)
 	}
 	body, err := cloudDSHSkillBundle.ReadFile(resource)
 	if err != nil {
@@ -99,7 +111,7 @@ func TestCloudDSHReviewableProductChangeSkillUsesExistingReadAuthority(t *testin
 
 	stale := claimed
 	stale.Authorization.Version++
-	call.CallID = "call_product_skill_stale"
+	call.CallID = "call_fixed_skill_stale"
 	if _, err := broker.Execute(ctx, stale, call); domain.CodeOf(err) != domain.CodeInvalidState ||
 		len(store.events) != 1 || store.details.Task.Usage.ToolCalls != 1 {
 		t.Fatalf("stale authorization loaded or charged: %v", err)

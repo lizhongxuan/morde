@@ -32,6 +32,8 @@
 
 **首批交付实现进展（2026-12-01）。** A01 的 Task plan/Brief 已可保存入口、四类 UI 状态和证据等级、可逆假设/回退方案及影响交付的决定；同一 Task 修订中的 `design_review_only` 会在 Broker 拦住写操作。它们仍是模型提交且可省略的计划字段，不证明原话或实际界面观察。A02 服务端已接入当前候选的客户端观察 API、证据绑定与 Review replay；PC 任务侧栏已移除技术验收表单及其历史展示入口，已保存的观察仍在服务端；新观察会在同一 Store 事务锁定对应 Review，失效活动 generation 并排回 pending，使新 claim 的 replay 包含观察；已 reviewed 的正式结果保持终态，后到的客户端观察仍是独立未验证陈述，不能替代可信 Runner 或更新正式回告。隔离 PostgreSQL 回归覆盖 pending/processing 竞态、旧 claim fencing、幂等重放和 reviewed 终态。本机合成候选在实际 PC 中验证了无该表单及保留候选状态，真实 C07 候选交互仍待验。B01 已将已批准的仓库限定 Issue/commit/tree/source 读取持久化为可重验基线回执；只有完整未截断源码树与完整 Workspace 内容逐文件匹配时才认定源副本一致，匹配后 Runtime 可固定独立只读 baseline view。B02 根据当前必需计划检查和候选中新增或修改的单个 Go 回归测试，在唯一当前 B01 pin 与最终候选之间构造有界只读测试 overlay；两侧强制重新执行并绑定测试、快照、授权和 Runner 身份。Store 复核来源与配对，缺失或冲突仍为 pending。隔离 PostgreSQL fixture 和本机 Linux bubblewrap/cgroup 合成红绿运行已通过；这只能证明该测试的运行事实，不能代替独立业务评审。B01 的真实 GitHub 授权任务及完整源码匹配、B02 的真实任务配对/独立留出/Review/API 呈现和两条流程签收仍待做，见[首批实施 TODO](design/Morde-Harness-首批两条交付流程实施TODO.md)与[执行记录](验证记录/Morde-Harness-首批两条交付流程执行记录.md)。
 
+**工作方法与信任（2026-12-01）。** 结合公开方法提炼为可核验结果、适合 Morde 的工作方法和易于 Agent 使用且受约束的系统；不直接照搬外部工作流。现有 DSH 按需读取产品改动及缺陷修复方法，缺陷流程以先复现、再修复、跑回归为目标；证据绑定最终候选，原会话说明已修改、已验证和未验证。Skill 的可读性与配对测试回执不证明真实模型遵循方法、修前已复现或覆盖全部业务语义，真实双流程及方法效果仍按 [S08](design/Morde-Harness-首批两条交付流程实施TODO.md) 验收。
+
 ```mermaid
 flowchart TD
   subgraph client[用户端]

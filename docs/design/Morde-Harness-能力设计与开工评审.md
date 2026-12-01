@@ -25,7 +25,11 @@
 | ③ 能从想法走到交付。 | 从需求、原型或验收标准定位真实入口，在授权副本产生团队可审的改动。工程师决定关键架构、合并和发布 | 只交代码片段，测试指向旧候选，或把“给我评审”当成发布授权 |
 | ④ 合作越久，重复交代越少。 | 把已确认的项目约定、常用命令和验收流程保存为可查看、可修改的工作流。下次核对适用条件再复用，发现过时或冲突就指出 | 把“仅这次跳过某检查”存为默认值，或每次让用户重新教一遍项目命令 |
 
-**信任怎么做出来。** Skills 教它怎么做，例如先复现缺陷，再最小修复并跑回归。架构让它做得对，工作区、权限、审批、工具回执与恢复都有程序约束。Harness 证明它做到了，把实测证据绑定最终候选，在原对话区分「已修改」「已验证」「未验证」。卡住时先交已经可用的部分、失败原因和下一步。[产品定位原文](../../README.md#产品定位)
+**信任怎么做出来。** 结合 Lauren Tan 的公开材料和 Morde 的实际边界，采用三条原则，按效果验证，而不照搬她的个人工作流：
+
+1. **结果能核验。** 从用户可见的入口和行为出发，记录实际动作、观察、检查范围及最终候选；在原对话说清改了什么、验证了什么、还有什么未验证。测试的红绿回执只证明同一测试在绑定快照上的运行结果，既不能单独证明覆盖业务意图，也不能倒推出 Agent 一定在修复前复现过缺陷。[验证方法参考](https://github.com/cursor/plugins/blob/main/pstack/skills/create-verification-skill/SKILL.md)
+2. **做事有方法。** 按 Morde 自己的能力和授权编写、评测方法：缺陷先复现或明确说明无法复现，再定位、修复、跑回归；含糊需求先找实际入口及可观察状态。发现、读取了 Skill 不代表模型真正遵循，真实任务须比较行为和结果，独立评审答案与留出不提供给执行 Agent。[缺陷方法参考](https://github.com/cursor/plugins/blob/main/pstack/skills/poteto-mode/playbooks/bug-fix.md)
+3. **系统本身好操作。** 给 Agent 可发现、可读且边界清楚的工具和工作区，使它能定位代码、修改候选、理解错误并重试；把版本身份、授权、审批、回执和恢复变成可执行的约束。不能靠提示词弥补不一致的工具协议，也不能为方便执行放宽现有权限。[架构约束参考](https://github.com/cursor/plugins/blob/main/pstack/skills/correct/SKILL.md) · [产品定位原文](../../README.md#产品定位)
 
 **开工先验两条交付体验。** 一条把含糊需求变成可验收改动，一条把真实缺陷从复现带到验证。验收者晚上交办、第二天只打开原对话，应能答出交付了什么、凭什么可信、还有哪件事需要自己决定。两条都要独立成立。随后用资料分析、指定云电脑操作和长任务中途改要求验证同一套能力，GitHub 阅读保留为取证专项。[首批体验](#first-deliveries) · [既有发布验收](Morde-Harness-完整测评与发布验收.md)
 
@@ -424,7 +428,7 @@ DSH 在工具回包后、候选准备结束时、检查点接管后共用一个�
 
 截至 2026-11-30，按公开源码、具体文件、许可证及宿主要求核对了下列九个仓库。首选 Lauren Tan 的 `cursor/plugins/pstack`，本次所读提交的插件版本为 `0.15.49`，子目录带 MIT 许可。原文可以复用、Morde 能受控读取、自动使用它真的改善结果，是三道不同的验收。相同上游的多个移植只选一份来源。[插件元数据](https://github.com/cursor/plugins/blob/4d5593ed7f5d978ab643800443aad3d8c131d289/pstack/.cursor-plugin/plugin.json) · [子目录许可证](https://github.com/cursor/plugins/blob/4d5593ed7f5d978ab643800443aad3d8c131d289/pstack/LICENSE)
 
-**首批四份可原样复用的方法正文。** 四个文件各自独立，正文无需脚本、其他 playbook 或特定连接器。表内字节数含原 frontmatter，SHA-256 给出可读前缀，导入记录须存完整值。使用时保留作者和许可证。它们均声明 `disable-model-invocation: true`。首期按用户显式选择的参考方法提供。自动发现由另行编写、审核和评测的 Morde 工作流承担；该工作流若要引用一份原文，须预先声明具体 ID、版本及用途，保留原文的调用限制。
+**四份固定来源的参考材料。** 下表记录历史源码核对，供提炼用户体验、根因和行为验证方法；不要求导入、原样复用或把它们直接交给 Agent。表内字节数含原 frontmatter，SHA-256 给出可读前缀；这些原文均声明 `disable-model-invocation: true`。Morde 根据自身授权、工具和任务独立编写方法并评估真实效果；若以后明确导入原文，仍须保留来源、许可证及原有调用限制，不能把静态读取成功当作方法有效。
 
 | 原文件 | 原始字节 / SHA-256 前缀 | 实际用途与验收 |
 | --- | --- | --- |
@@ -441,8 +445,8 @@ DSH 在工具回包后、候选准备结束时、检查点接管后共用一个�
 | `michael-denyer/pstack-claude` | README 涵盖 DeepSeek Harness，路径涉及共享的 `~/.agents/skills`，其他宿主另有会话 hook 和 agent 定义。可参考移植映射及保留声明；共享 Worker 走按租户的 provider，不能运行这个全局安装流程。[安装范围](https://github.com/michael-denyer/pstack-claude/blob/c0f0cfa464c51b86d614f9a6a1e371231ffad0bd/README.md) · [NOTICE](https://github.com/michael-denyer/pstack-claude/blob/c0f0cfa464c51b86d614f9a6a1e371231ffad0bd/NOTICE.md) |
 | `finografic/pstack` | `design/architect` 指定三或四个子 Agent，读取 runner prompt 和设计缺陷参考。可借独立设计后收敛的审查方式；依赖树、子任务授权、资源是否冲突、调用上限和主 Agent 复核都要适配。小需求正常走单主 Agent。[具体工作流](https://github.com/finografic/pstack/blob/629dc5ea1c816031125231ca1c647afbc57d2e63/skills/design/architect/SKILL.md) |
 | `phthomas/pstack` | 另一套产品工作流。`ps-spec` 联动 ROADMAP、specs 和状态文件；适合借其“改变范围同时更新验收”的方法。映射现有任务修订和验收项，对项目文件的改动另按用户交办处理。[规格变更方法](https://github.com/phthomas/pstack/blob/faa4e9fb22e5cd19ac85ca094f6056ba89eaa701/.agents/skills/ps-spec/SKILL.md) |
-| `Cloeille/pstack`、`shiwenbin1617/pstack`、`pasevin/pstack-portable-skills` | 分别为宿主插件（manifest 0.3.7）、带中文说明和安装 CLI 的分支、记录源版本 0.15.43 的可移植包。可借中文检索话术和宿主依赖清单。首批四份以已钉住的原始正文为准，逐文件比较版本和许可证，避免多份近似说明、共享路径写入及加载冲突。[宿主插件](https://github.com/Cloeille/pstack/blob/2023d8a89fe41b6279381e64c62c92772402ff35/plugin.yaml) · [中文发行说明](https://github.com/shiwenbin1617/pstack/blob/3b1c3e3171da026ea80fa06320d4ecd522a7177b/README.md) · [移植来源清单](https://github.com/pasevin/pstack-portable-skills/blob/312271e16676519eb77c1f64d56622034f676422/README.md) |
-| `ahmedbenaw/pstack` | 提供可单独评估的 MCP 服务实现。三个工具 `list_pstack_skills`、`get_pstack_skill`、`get_pstack_agent` 返回目录、带 playbook 的正文、角色说明。角色说明不会启动子 Agent。README 的地址是自部署示例，未验证现成服务。需要远程动态方法库时，已有可信部署可作为“已选 MCP”候选，经发现、固定 schema、逐调用审批、字节限制和退出/撤权回归后接入。首批四份静态方法不依赖网络。[服务源码](https://github.com/ahmedbenaw/pstack/blob/d478a0dd244b72c5bbac8c98b132c373a3502375/mcp-server/src/index.ts) · [部署条件](https://github.com/ahmedbenaw/pstack/blob/d478a0dd244b72c5bbac8c98b132c373a3502375/mcp-server/README.md) |
+| `Cloeille/pstack`、`shiwenbin1617/pstack`、`pasevin/pstack-portable-skills` | 分别为宿主插件（manifest 0.3.7）、带中文说明和安装 CLI 的分支、记录源版本 0.15.43 的可移植包。可借中文检索话术和宿主依赖清单；按固定来源比较版本和许可证，避免多份近似说明、共享路径写入及加载冲突。[宿主插件](https://github.com/Cloeille/pstack/blob/2023d8a89fe41b6279381e64c62c92772402ff35/plugin.yaml) · [中文发行说明](https://github.com/shiwenbin1617/pstack/blob/3b1c3e3171da026ea80fa06320d4ecd522a7177b/README.md) · [移植来源清单](https://github.com/pasevin/pstack-portable-skills/blob/312271e16676519eb77c1f64d56622034f676422/README.md) |
+| `ahmedbenaw/pstack` | 提供可单独评估的 MCP 服务实现。三个工具 `list_pstack_skills`、`get_pstack_skill`、`get_pstack_agent` 返回目录、带 playbook 的正文、角色说明。角色说明不会启动子 Agent。README 的地址是自部署示例，未验证现成服务。若以后确需远程动态方法库，已有可信部署可作为“已选 MCP”候选，经发现、固定 schema、逐调用审批、字节限制和退出/撤权回归后接入；当前 Morde 自编方法无需依赖它。[服务源码](https://github.com/ahmedbenaw/pstack/blob/d478a0dd244b72c5bbac8c98b132c373a3502375/mcp-server/src/index.ts) · [部署条件](https://github.com/ahmedbenaw/pstack/blob/d478a0dd244b72c5bbac8c98b132c373a3502375/mcp-server/README.md) |
 | `claudekhanna/pstack` | GitHub 仓库元数据将其列为 `garrytan/gstack` 的 fork。只因同名出现在检索里，此轮不从它引入第二套工作流。[仓库快照](https://github.com/claudekhanna/pstack/tree/db9447c3339950bb0506c547e5b3225f5def3854) |
 
 **给团队使用的拟定导入合同。** 在现有个人技能之外，增加产品内置或项目发布的版本记录 `{namespace, name, owner_scope, upstream_repo, commit, path, license_ref, notices, files_with_digest, entrypoint, invocation, prerequisites, checks, revision, status}`。单文件保留原字节，中文标题和别名单列。多文件列全相对路径、类型、大小与摘要，限制总量、层数、文件数，拒绝越界路径、链接和未声明的依赖。含脚本或 hook 的包先作为资料解析；若需要执行，具体步骤另走已有工具、隔离环境与审批。签入候选后，由相应所有者验证并显式启用。个人授权不能发布为全项目方法。更新生成不可变新版本、显示差异，任务按版本锁定；紧急撤销阻止继续读取，清除后续投影里的旧方法并重新选路。能回滚到前一已批准且仍有效的版本。旧执行和原回执仍可审计。
@@ -455,8 +459,8 @@ DSH 在工具回包后、候选准备结束时、检查点接管后共用一个�
 
 | Morde 自有方法或已有方法 | 何时自动提议、怎样做 | 怎样退出或证明生效 |
 | --- | --- | --- |
-| 含糊需求到可审改动（拟建） | 用户给需求、原型或验收结果，目标允许改隔离副本。先取项目约定和实际入口 → 举用户可辨认的正常、空、错误状态 → 核对关键假设 → 最小改动 → 对最终候选回归并交预览。复用已有 `app-creation` 对 Workspace/Host 的检查 | “只帮我评设计”交验收建议；无写授权交方案；有改动而无实机交候选并标待验。C07 比较加载与不加载该方法的留出任务。[已有工作区创作方法](../../server/internal/app/cloud_dsh_skills/app-creation.md) |
-| 真实缺陷到可复核修复（拟建） | 用户描述实际与预期行为。优先找能复现的用户入口，登记旧版本、数据与条件 → 解释第一处错误 → 最小修改 → 同一行为红转绿、相邻行为通过 → 交付同一候选。当前仓库的 `correct` 可作为已授权项目约定的一个来源 | 无法复现时交已核实的条件、证据和仍缺的最小信息。不能把推测根因发成已修复。G13 的独立留出由审查者保管；测试结果永远来自 runner/产品入口。[项目 correct](../../.agents/skills/correct/SKILL.md) |
+| 含糊需求到可审改动（已接入方法读取，真实任务待验） | 用户给需求、原型或验收结果，目标允许改隔离副本。先取项目约定和实际入口 → 举用户可辨认的正常、空、错误状态 → 核对关键假设 → 最小改动 → 对最终候选回归并交预览。按需使用现有 Workspace/Host 能力 | “只帮我评设计”交验收建议；无写授权交方案；有改动而无实机交候选并标待验。C07 比较加载与不加载该方法的留出任务。[Morde 方法](../../server/internal/app/cloud_dsh_skills/reviewable-product-change.md) |
+| 真实缺陷到可复核修复（已接入方法读取，真实任务待验） | 用户描述实际与预期行为。优先找能复现的用户入口，登记旧版本、数据与条件 → 解释第一处错误 → 最小修改 → 同一行为红转绿、相邻行为通过 → 交付同一候选。现有授权项目约定仍可作为方法来源 | 无法复现时交已核实的条件、证据和仍缺的最小信息。不能把推测根因发成已修复。G13 的独立留出由审查者保管；测试结果永远来自 runner/产品入口。[Morde 方法](../../server/internal/app/cloud_dsh_skills/verified-bug-fix.md) |
 | 已有研究与表格方法 | 多份独立资料可用 `wide-research` 分工；结构化表格需刷新公式时，只在当前任务有对应 Host 能力时加载 `office-recalculate`。算比率仍读原始分子分母和业务口径 | 没有表格 Host 时，能从用户允许的原件独立复算就保留证据继续；依赖特定引擎的缓存值写待核。只给汇报文字的任务可以完成且不写文件。用 §10.2A 的错误前提盲测 |
 
 以上方法由 Morde 维护触发、作用域和验收语义。四份 pstack 原文保留 §7.6 的显式使用约束。推荐命中、读取版本和最后通过的业务验收分别留记录，这样才能回答“下次还值不值得用它”。
@@ -480,7 +484,7 @@ DSH 在工具回包后、候选准备结束时、检查点接管后共用一个�
 
 **Runner 第一版范围。** 保留已支持的精确 Go 检查。为 G04 所需的无缓存全量、race、vet、格式和 diff 分别定义检查类别及可接受证据。测试类必须记录实际发现/执行/跳过的清单和工作区摘要。vet/格式/diff 记录对应工具版本、目标、退出码和检查范围。独立 grader 的命令和隐藏用例保留在隔离审查器。对于非 Go 项目，先按受权命令提供真实退出、范围和日志。只有某一 runner 经等价夹具校验，才开放该语言的“覆盖已核实”。当前 Gate 对要求全集的确认还依赖已认证用户对该 manifest 完整、准确的显式证明。因此“本候选列出的检查已通过”可以独立交付，正式整体验收没有该证明时保持 pending，普通仓库问答无需用户签核。[Go 执行适配](../../runtime/morde-runtime/runtimeactions/shell_linux.go) · [真实范围校验](../../server/internal/app/task_validation_plan_replay.go) · [要求集合确认事务](../../server/internal/store/postgres/task_validation_plan_replay.go)
 
-G13 新写的同一条根测试可通过受限 `regression_test_pair` 执行：App 仅对精确 G13 命令、当前必需 typed check、候选 checkpoint 高于输入、且当前 B01 回执能提供唯一固定只读 baseline view 时发起；Runtime 只接受带精确单测 selector 和 `-count=1` 的窄化命令，拒绝缓存结果可能冒充重跑。Runtime 把候选包内经校验的 `_test.go` 清单以只读 overlay 加到 baseline，并在 baseline 与当前候选两个只读 view 上运行同一命令、环境和工具链。复合回执同时绑定两侧 view/checkpoint/snapshot、overlay 文件与 chunk 摘要、独立退出码及 runner 事实；Store 重新核验 B01 来源和候选 manifest 后才把配对事实交给 Review replay。配对证据失败或不完整时保持 pending，baseline 事实不改变候选 H07 状态。[复合 G13 runner](../../runtime/morde-runtime/runtimeactions/shell_linux.go) · [App 配对请求](../../server/internal/app/task_validation_regression_pair.go) · [Store 回放](../../server/internal/store/postgres/task_validation_plan_replay.go)
+按任务计划和 Agent 实际编写的测试生成受限 `regression_test_pair`：当前必需 typed Go check 须绑定一个字面根测试及一个本地包，候选中的测试声明相对基线新增或修改；候选 checkpoint 已推进且当前 B01 回执须提供唯一固定只读 baseline view。无需写死 G13 命令；未锚定的 selector 若同时命中其他测试则不配对，两侧强制 `-count=1`。Runtime 把经过校验的有界测试 overlay 加到只读基线，用相同环境和工具链分别运行基线与最终候选；回执绑定测试来源、两侧 view/checkpoint/snapshot、退出码和 runner 事实。Store 重验 B01 授权来源及候选内容后才把事实交给 Review replay，缺失或冲突保持 pending。此配对是修后重放，不证明 Agent 在修复前真实复现或测试覆盖业务语义；不支持的语言和命令仍需如实报告及另行验证。[复合 runner](../../runtime/morde-runtime/runtimeactions/shell_linux.go) · [App 配对请求](../../server/internal/app/task_validation_regression_pair.go) · [Store 回放](../../server/internal/store/postgres/task_validation_plan_replay.go)
 
 ### 8.2 把自然语言结论接到现有证据模型
 

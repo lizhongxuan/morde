@@ -512,3 +512,15 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 新增仅用于测试的 `harnessLocalModelClient`：只连接固定 `127.0.0.1` 地址及本地模型目录，禁用代理、重定向和 API key 发送，保留模型实际响应的模型名和用量。它不更改生产网关或 Review 身份目录，不声称支持图片；文本、工具调用和结果往返及拒绝非回环/重定向等三项合成 HTTP 测试通过，race 测试通过。
 - 使用本机下载并核验摘要的公开 `Qwen2.5-Coder-0.5B-Instruct-4bit` 和 MLX-LM，模型服务仅监听回环，并用 macOS 沙箱拒绝该进程主动外连；另以监听/连接探针核实沙箱拒绝出站连接且允许本机访问。运行 `TestHarnessLocalModelRealToolRoundTrip` 时，模型返回 `finish_reason=stop`、零结构化工具调用，尽管正文包含类似工具请求的 JSON；因此真实工具往返**失败**。没有把普通文本伪装成工具调用，也没有将该模型用于任务。较大模型权重下载未完成，不能据此宣称已有可用工具模型。
 - 此测试不包含真实 DSH 交办、Workspace 或正式 Review。后续须提供经真实工具调用探测通过的本机模型，完成 PC、真实 Gateway/Broker、授权 Workspace 和隔离 Runtime 的装配；生产模型传输及独立 Review 家族校验仍需符合现有安全和身份规则。未向模型提供项目文件或评审留出。
+
+## S08 · 按 Morde 场景提炼缺陷处理方法 · 2026-12-01
+
+- 参考 Lauren Tan 公开的真实用户入口验证、缺陷复现和架构约束方法，结合 Morde 的 Task、Workspace、授权和证据边界独立编写 `verified-bug-fix`，没有导入外部方法原文。该方法要求修复前在授权基线实际观察复现失败，再定位并修改，最终重跑回归并在原会话区分修改、已验证和未验证；无法复现时仍可做不依赖复现的受权调查，但不能宣称修复已验证。配对回执不能反证修前复现或语义覆盖。
+- Skill 复用现有 `nanomuse_skill_read` 和任务读取授权，保留固定版本、正文摘要、调用计量和审计事件，不新增运行时或放宽授权。新增后工具目录描述一度超过 2048 字节上限，精简既有摘要以保留全部目录项；原有产品改动 Skill 同时回归。
+- `cd server && go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过；其中没有配置外部 PostgreSQL 的集成用例按项目约定跳过。覆盖目录预算、固定正文发现和读取、摘要/审计以及旧授权拒绝；不代表真实模型选择、遵循方法或最终交付效果。尚需真实 C07/G13、方法启用与关闭的受控比较和评审侧独立留出。
+
+## 本机 Qwen3 工具调用与 C07 基线扫描 · 2026-12-01
+
+- 在本机下载并核验公开 `mlx-community/Qwen3-0.6B-4bit@73e3e38d981303bc594367cd910ea6eb48349da8`；模型进程仅监听 `127.0.0.1:27533`，离线模式且由 macOS 沙箱禁止网络出口。在 `server/` 执行 `MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 MORDE_HARNESS_LOCAL_MODEL_ENDPOINT=http://127.0.0.1:27533/v1/chat/completions MORDE_HARNESS_LOCAL_MODEL_DIR=/tmp/morde-c07-model-qwen3 go test ./internal/worker -run '^TestHarnessLocalModelRealToolRoundTrip$' -count=1 -v -timeout=15m`，真实结构化工具调用及带工具结果的后续回复通过（3.04 秒）。四条额外自然查询只有两条触发结构化工具调用，不能推断该小模型能完成编码交办；未运行独立 Review，也未向模型提供业务文件或留出。
+- 使用原生 `mordesync.Scan` 扫描固定源码的本机临时快照，包含已初始化的顶层 `ish` 子模块但不包含其三个未初始化的嵌套子模块：7,174 文件、704 目录、1,055,189,065 逻辑字节，清单约 2.97 MB。两个 Git LFS 指针在本机归档后展开为约 455 MB 内容；实际占用接近 1 GiB 测试配额，因此后续必须检查实例的真实配额和子模块/LFS 策略，不能以 Git 树对象大小代替完整 Workspace。该扫描不是 PC 同步或 C07 候选验收。
+- 本机 `git show` 核实固定业务基线的同名实施 TODO 已列出 C07 验收状态和晚到要求；若把整个仓库开放给 Agent，会污染盲测。当前未向模型开放该副本，需先隔离全部评审材料、验证所有可达读取路径并记录实际候选快照，再开始正式评测。S00 和 V01 仍未完成。
