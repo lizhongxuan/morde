@@ -262,7 +262,7 @@ func TestRealDockerAccountRuntimeTaskIsolationAndGuardianCrashRestart(t *testing
 		send(map[string]any{"type": "task_start", "version": 1, "server_instance_id": fence.ServiceInstanceID,
 			"owner_id": fence.OwnerID, "runtime_id": fence.RuntimeID, "runtime_generation": fence.RuntimeGeneration,
 			"task_id": id, "agent_id": "agent-" + label, "generation": 1, "authorization_version": 1,
-			"session_id": "session-" + label, "runtime_sequence": sequence + 1,
+			"session_id": "session-" + label, "runtime_sequence": sequence + 1, "task_revision": 0,
 			"model": "container-smoke-model", "tools": []string{}, "prompt": "wait for model response"})
 	}
 	models := map[string]bool{}

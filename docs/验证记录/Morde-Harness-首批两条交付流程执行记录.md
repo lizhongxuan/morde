@@ -496,3 +496,13 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 本机隔离 Ubuntu ARM64 VM 使用 bubblewrap、cgroup v2 和 Go 1.27.1 实跑 `TestShellJailIntegration` 及 `TestRegressionPairRealRunnerIntegration`，均通过。合成基线返回 0，候选返回 1；候选新增测试与无关测试同时存在，实际收到所选测试的基线失败、候选通过以及匹配的环境、工具链和前后快照收据。该用例还检查 telemetry 配置不可写及普通 Shell 可找到 Go。首次配对耗时 50.68 秒，超过普通 Shell 未指定超时时的 30 秒默认值；修复后仅授权配对在未指定 timeout 时采用不超过运行器配置上限的预算，显式 timeout 不变、回退普通 Shell 时按原始开始时间恢复原预算。以不填写 timeout 的同一合成场景再次实跑通过，耗时 58.46 秒；超时返回失败且不产生配对收据。
 - `cd server && go test ./internal/app ./internal/runtimeclient -count=1` 通过；本机 loopback PostgreSQL 16 的 `TestPostgresTaskValidationPlanCheckReplayVerifiesReceiptAndSources` 和 `TestTaskValidationReplaySkipsBaselineViewWhenPairTrustFails` 通过；`cd runtime/morde-runtime && go test ./... -count=1` 通过。VM、数据库均为本机隔离测试，未向外发送文件。
 - 这是合成样本和分层组件验证，不代表真实 GitHub Issue、真实 DSH 交办、G13 留出或 PC/iOS 闭环；测试红绿也不单独证明测试覆盖业务要求。B01/B02、V01–V03 继续保持未完成。
+
+## G13 · 本机公开基线准备 · 2026-12-01
+
+- 以只读 Git 获取公开 `spf13/pflag` 修前提交 `2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab`，在本机临时目录得到干净 detached checkout；未发送项目文件、未推送或修改上游。该副本仅用于评审准备，不是 Task 内获批准 GitHub 来源回执或正式封存的运行实例。
+- macOS 上现成的 `sha256sum` 不支持回放脚本所需的 `--check` 参数；随后在本机隔离 Ubuntu ARM64 VM、Go 1.27.1 中以 `GOPROXY=off` 运行 `G13-public-replay.sh baseline`。脚本先检查固定提交和依赖摘要，原有测试通过；公开回归实际进入断言并按预期失败，脚本整体退出成功。这是公开基线红例，不是模型编写的测试、修后候选、独立留出或真实 G13 Task。
+
+## 本机 DSH Guardian 隔离准备 · 2026-12-01
+
+- 在本机 Docker Desktop 的 Linux/arm64 环境使用真实 Guardian、cgroup v2、Docker 和临时 PostgreSQL 运行 `TestRealDockerAccountRuntimeTaskIsolationAndGuardianCrashRestart`。测试先因旧 fixture 的 `task_start` 缺少必填 `task_revision` 而返回 `protocol_error`；补齐该字段后，以当前仓库源码直接重编译重跑，主测试及 `postgres-manager`、`portal-task-worker` 子测试均通过（18.49 秒）。验证了账户容器 PID/cgroup 绑定、两个 Task 进程隔离与停止、Guardian 崩溃重启和停止回执。
+- DSH 源码只读挂载自当前本机树，底座使用已有本地镜像 `morde-cloud-runtime@sha256:025b7c93dd045b1e0a5f2f577fc8389a796bd8c1428df4deefc866310369e2a0`；测试容器和临时数据库没有外部网络，结束后已清理。模型、Task 输入和业务结果均为合成，未运行 C07/G13，也未验证真实模型 Review。记录保存在本机临时日志 `/private/tmp/morde-harness-guardian-lRAK7PGp/guardian-current.log`。
