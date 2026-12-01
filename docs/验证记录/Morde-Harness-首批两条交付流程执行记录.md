@@ -524,3 +524,8 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 在本机下载并核验公开 `mlx-community/Qwen3-0.6B-4bit@73e3e38d981303bc594367cd910ea6eb48349da8`；模型进程仅监听 `127.0.0.1:27533`，离线模式且由 macOS 沙箱禁止网络出口。在 `server/` 执行 `MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 MORDE_HARNESS_LOCAL_MODEL_ENDPOINT=http://127.0.0.1:27533/v1/chat/completions MORDE_HARNESS_LOCAL_MODEL_DIR=/tmp/morde-c07-model-qwen3 go test ./internal/worker -run '^TestHarnessLocalModelRealToolRoundTrip$' -count=1 -v -timeout=15m`，真实结构化工具调用及带工具结果的后续回复通过（3.04 秒）。四条额外自然查询只有两条触发结构化工具调用，不能推断该小模型能完成编码交办；未运行独立 Review，也未向模型提供业务文件或留出。
 - 使用原生 `mordesync.Scan` 扫描固定源码的本机临时快照，包含已初始化的顶层 `ish` 子模块但不包含其三个未初始化的嵌套子模块：7,174 文件、704 目录、1,055,189,065 逻辑字节，清单约 2.97 MB。两个 Git LFS 指针在本机归档后展开为约 455 MB 内容；实际占用接近 1 GiB 测试配额，因此后续必须检查实例的真实配额和子模块/LFS 策略，不能以 Git 树对象大小代替完整 Workspace。该扫描不是 PC 同步或 C07 候选验收。
 - 本机 `git show` 核实固定业务基线的同名实施 TODO 已列出 C07 验收状态和晚到要求；若把整个仓库开放给 Agent，会污染盲测。当前未向模型开放该副本，需先隔离全部评审材料、验证所有可达读取路径并记录实际候选快照，再开始正式评测。S00 和 V01 仍未完成。
+
+## S02 · 附件要求来源的 Runtime 协议校验 · 2026-12-01
+
+- 本地复现发现，Go 已将合法 `task_attachment` 要求来源投影进当前与上一修订的 Harness binding，但 Node 的字段白名单遗漏附件字段，导致含该来源的 Task start/resume 被拒绝。Runtime 现按 Go 的附件来源合同校验附件 ID、可选页码与父 ID、成功读取调用 ID 和内容摘要；消息/Workspace 字段不能混入，其他来源的原有行为不变。白名单校验不替代服务端对附件读取、所属 Task、修订及授权的核验。
+- 在 `runtime/morde-cloud-runtime` 执行 `node --test --test-reporter=dot --test-concurrency=1 test/*.test.mjs`，最终代码全量通过；首轮同一套测试汇总 349/349，最终重跑以退出码 0 确认。定向回归覆盖 start/resume、当前/上一修订、个人/项目附件、页码和 UTF-8 边界、错误字段及失效授权。这里是 Runtime 协议回归，不是实际 Worker→DSH 附件 Task、PC 或跨端验收。

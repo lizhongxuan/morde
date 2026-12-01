@@ -503,6 +503,57 @@ test('task start validates prior requirement context without treating it as curr
     prior_requirement_set: { ...bound.harness_binding.prior_requirement_set, manifest_sha256: 'bad' } } }), false)
 })
 
+test('task start and resume accept canonical attachment sources in current and prior requirements only', () => {
+  const base = {
+    ...start, conversation_id: 'conversation_123', task_revision: 2,
+    harness_binding: {
+      version: 2, task_id: start.task_id, owner_id: start.owner_id, initiator_id: 'actor_123',
+      conversation_id: 'conversation_123', task_revision: 2, objective_sha256: 'ab'.repeat(32),
+      authorization_version: start.authorization_version, authorization_scopes: ['task:read', 'task:submit'],
+      capability_catalog_sha256: 'cd'.repeat(32), capabilities: [], requirement_manifest_state: 'candidate',
+      plan_revision: 1, requirement_manifest_digest: 'de'.repeat(32), evidence_requirements: [],
+      prior_requirement_set: { task_revision: 0, plan_revision: 1, state: 'candidate', manifest_sha256: 'ef'.repeat(32), requirements: [] },
+    },
+  }
+  const requirement = { id: `rq_${'12'.repeat(32)}`, statement: 'The requested regression passes.', kind: 'test',
+    scope_mode: 'targeted', coverage_paths: ['server'], selectors: ['TestRegression'] }
+  const source = { kind: 'task_attachment', attachment_id: `pa_${'ab'.repeat(16)}`,
+    read_call_id: ' read-1 ', content_sha256: 'cd'.repeat(32) }
+  function frameWithSource(value, location, resume) {
+    const frame = structuredClone(base)
+    const requirements = location === 'current' ? frame.harness_binding.evidence_requirements : frame.harness_binding.prior_requirement_set.requirements
+    requirements.push({ ...requirement, source: value })
+    if (resume) {
+      delete frame.prompt
+      frame.resume = true
+      frame.checkpoint_through_seq = 0
+      frame.checkpoint_sha256 = '34'.repeat(32)
+    }
+    return frame
+  }
+  const validSources = [source, { ...source, attachment_id: `pca_${'ef'.repeat(16)}`, attachment_page: 1,
+    parent_attachment_id: `pca_${'01'.repeat(16)}` }, { ...source, attachment_page: 100, read_call_id: '界'.repeat(85) },
+    { ...source, read_call_id: '\ufeff' }]
+  const invalidSources = [
+    { ...source, attachment_id: undefined }, { ...source, attachment_id: `pa_${'AB'.repeat(16)}` },
+    { ...source, attachment_page: 0 }, { ...source, attachment_page: 101 }, { ...source, attachment_page: 1.5 }, { ...source, attachment_page: null },
+    { ...source, parent_attachment_id: `pa_${'01'.repeat(16)}` }, { ...source, content_sha256: undefined },
+    { ...source, content_sha256: 'bad' }, { ...source, read_call_id: undefined }, { ...source, read_call_id: '  ' }, { ...source, read_call_id: '\u0085' },
+    { ...source, read_call_id: '界'.repeat(86) }, { ...source, read_call_id: 'x\u0000y' }, { ...source, read_call_id: '\ud800' },
+    { ...source, message_id: 'm1234567' }, { ...source, workspace_path: 'AGENTS.md' }, { ...source, locator: 'untrusted' },
+    { kind: 'user_message', message_id: 'm1234567', content_sha256: 'cd'.repeat(32), attachment_id: source.attachment_id },
+  ]
+  for (const location of ['current', 'prior']) {
+    for (const resume of [false, true]) {
+      for (const value of validSources) assert.equal(validStart(frameWithSource(value, location, resume)), true, `${location}: valid source, resume=${resume}`)
+      for (const value of invalidSources) assert.equal(validStart(frameWithSource(value, location, resume)), false, `${location}: invalid source, resume=${resume}`)
+      const staleAuthorization = frameWithSource(source, location, resume)
+      staleAuthorization.harness_binding.authorization_version++
+      assert.equal(validStart(staleAuthorization), false, `${location}: stale authorization, resume=${resume}`)
+    }
+  }
+})
+
 test('task start rejects the upstream ask_user_question extension entry', () => {
   assert.equal(validStart({ ...start, tools: [upstreamAskUserQuestionTool] }), false)
   assert.equal(validStart({ ...start, tools: [structuredAskUserTool] }), true)

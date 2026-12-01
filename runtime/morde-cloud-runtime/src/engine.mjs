@@ -1425,6 +1425,29 @@ function validTaskStartMessage(message, identity) {
   }, identity)
 }
 
+function validHarnessRequirementSource(source, maxWorkspacePathLength) {
+  if (!isObject(source) || typeof source.kind !== 'string' || !ID.test(source.kind)) return false
+  if (source.kind === 'task_attachment') {
+    const keys = ['kind', 'attachment_id', 'attachment_page', 'parent_attachment_id', 'read_call_id', 'content_sha256']
+    return Object.keys(source).every(key => keys.includes(key)) &&
+      typeof source.attachment_id === 'string' && MESSAGE_ATTACHMENT_ID.test(source.attachment_id) &&
+      (!Object.hasOwn(source, 'attachment_page') || Number.isSafeInteger(source.attachment_page) &&
+        source.attachment_page >= 1 && source.attachment_page <= 100) &&
+      (!Object.hasOwn(source, 'parent_attachment_id') || typeof source.parent_attachment_id === 'string' &&
+        /^pca_[a-f0-9]{32}$/.test(source.parent_attachment_id)) &&
+      typeof source.read_call_id === 'string' && trimGoSpace(source.read_call_id).length > 0 && source.read_call_id.isWellFormed() &&
+      !source.read_call_id.includes('\0') && Buffer.byteLength(source.read_call_id, 'utf8') <= 256 &&
+      typeof source.content_sha256 === 'string' && DIGEST.test(source.content_sha256)
+  }
+  const keys = ['kind', 'message_id', 'workspace_path', 'workspace_revision', 'content_sha256']
+  return Object.keys(source).every(key => keys.includes(key)) &&
+    (!Object.hasOwn(source, 'message_id') || typeof source.message_id === 'string' && ID.test(source.message_id)) &&
+    (!Object.hasOwn(source, 'workspace_path') || typeof source.workspace_path === 'string' && source.workspace_path &&
+      source.workspace_path.length <= maxWorkspacePathLength && !source.workspace_path.includes('\0')) &&
+    (!Object.hasOwn(source, 'workspace_revision') || Number.isSafeInteger(source.workspace_revision) && source.workspace_revision >= 0) &&
+    (!Object.hasOwn(source, 'content_sha256') || DIGEST.test(source.content_sha256))
+}
+
 function validHarnessBinding(frame, binding) {
   const keys = [
     'version', 'task_id', 'owner_id', 'initiator_id', 'project_id', 'conversation_id', 'task_revision', 'origin_message_id',
@@ -1482,7 +1505,6 @@ function validHarnessBinding(frame, binding) {
   } else if (!Number.isSafeInteger(binding.plan_revision) || binding.plan_revision < 1 ||
       !DIGEST.test(binding.requirement_manifest_digest ?? '')) return false
   for (const requirement of binding.evidence_requirements) {
-    const sourceKeys = ['kind', 'message_id', 'workspace_path', 'workspace_revision', 'content_sha256']
     if (!isObject(requirement) ||
         Object.keys(requirement).some(key => !['id', 'statement', 'kind', 'scope_mode', 'coverage_paths', 'selectors', 'source'].includes(key)) ||
         typeof requirement.id !== 'string' || !ID.test(requirement.id) || typeof requirement.statement !== 'string' ||
@@ -1493,14 +1515,7 @@ function validHarnessBinding(frame, binding) {
         requirement.coverage_paths.some(path => typeof path !== 'string' || !path || path.length > 256 || path.includes('\0')) ||
         requirement.selectors !== undefined && (!Array.isArray(requirement.selectors) || requirement.selectors.length > 64 ||
           requirement.selectors.some(selector => typeof selector !== 'string' || !selector || selector.length > 256 || selector.includes('\0'))) ||
-        !isObject(requirement.source) || Object.keys(requirement.source).some(key => !sourceKeys.includes(key)) ||
-        typeof requirement.source.kind !== 'string' || !ID.test(requirement.source.kind) ||
-        Object.hasOwn(requirement.source, 'message_id') && (typeof requirement.source.message_id !== 'string' || !ID.test(requirement.source.message_id)) ||
-        Object.hasOwn(requirement.source, 'workspace_path') && (typeof requirement.source.workspace_path !== 'string' ||
-          !requirement.source.workspace_path || requirement.source.workspace_path.length > 256 || requirement.source.workspace_path.includes('\0')) ||
-        Object.hasOwn(requirement.source, 'workspace_revision') && (!Number.isSafeInteger(requirement.source.workspace_revision) ||
-          requirement.source.workspace_revision < 0) ||
-        Object.hasOwn(requirement.source, 'content_sha256') && !DIGEST.test(requirement.source.content_sha256)) return false
+        !validHarnessRequirementSource(requirement.source, 256)) return false
   }
   if (Object.hasOwn(binding, 'prior_requirement_set')) {
     const prior = binding.prior_requirement_set
@@ -1515,7 +1530,6 @@ function validHarnessBinding(frame, binding) {
     } else if (prior.requirements.length !== 0 || Object.hasOwn(prior, 'manifest_sha256') && prior.manifest_sha256 !== '') return false
     const priorIDs = new Set()
     for (const requirement of prior.requirements) {
-      const sourceKeys = ['kind', 'message_id', 'workspace_path', 'workspace_revision', 'content_sha256']
       if (!isObject(requirement) ||
           Object.keys(requirement).some(key => !['id', 'statement', 'kind', 'scope_mode', 'coverage_paths', 'selectors', 'source'].includes(key)) ||
           typeof requirement.id !== 'string' || !ID.test(requirement.id) || priorIDs.has(requirement.id) ||
@@ -1527,14 +1541,7 @@ function validHarnessBinding(frame, binding) {
           requirement.coverage_paths.some(path => typeof path !== 'string' || !path || path.length > 512 || path.includes('\0')) ||
           requirement.selectors !== undefined && (!Array.isArray(requirement.selectors) || requirement.selectors.length > 8 ||
             requirement.selectors.some(selector => typeof selector !== 'string' || !selector || selector.length > 256 || selector.includes('\0'))) ||
-          !isObject(requirement.source) || Object.keys(requirement.source).some(key => !sourceKeys.includes(key)) ||
-          typeof requirement.source.kind !== 'string' || !ID.test(requirement.source.kind) ||
-          Object.hasOwn(requirement.source, 'message_id') && (typeof requirement.source.message_id !== 'string' || !ID.test(requirement.source.message_id)) ||
-          Object.hasOwn(requirement.source, 'workspace_path') && (typeof requirement.source.workspace_path !== 'string' ||
-            !requirement.source.workspace_path || requirement.source.workspace_path.length > 512 || requirement.source.workspace_path.includes('\0')) ||
-          Object.hasOwn(requirement.source, 'workspace_revision') && (!Number.isSafeInteger(requirement.source.workspace_revision) ||
-            requirement.source.workspace_revision < 0) ||
-          Object.hasOwn(requirement.source, 'content_sha256') && !DIGEST.test(requirement.source.content_sha256)) return false
+          !validHarnessRequirementSource(requirement.source, 512)) return false
       priorIDs.add(requirement.id)
     }
   }
