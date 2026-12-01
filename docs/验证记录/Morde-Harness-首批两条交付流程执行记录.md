@@ -517,6 +517,7 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 
 - 参考 Lauren Tan 公开的真实用户入口验证、缺陷复现和架构约束方法，结合 Morde 的 Task、Workspace、授权和证据边界独立编写 `verified-bug-fix`，没有导入外部方法原文。该方法要求修复前在授权基线实际观察复现失败，再定位并修改，最终重跑回归并在原会话区分修改、已验证和未验证；无法复现时仍可做不依赖复现的受权调查，但不能宣称修复已验证。配对回执不能反证修前复现或语义覆盖。
 - Skill 复用现有 `nanomuse_skill_read` 和任务读取授权，保留固定版本、正文摘要、调用计量和审计事件，不新增运行时或放宽授权。新增后工具目录描述一度超过 2048 字节上限，精简既有摘要以保留全部目录项；原有产品改动 Skill 同时回归。
+- 更正 Hostless Workspace 写入处遗留的误导性注释：当前失败测试标记是历史 Step 元数据，既不在 Host 路径上充当统一写入门，也不能由修后的 replay 证明修前实际复现；不改变运行行为。
 - `cd server && go test ./internal/app -count=1` 与 `go test ./internal/worker -count=1` 通过；其中没有配置外部 PostgreSQL 的集成用例按项目约定跳过。覆盖目录预算、固定正文发现和读取、摘要/审计以及旧授权拒绝；不代表真实模型选择、遵循方法或最终交付效果。尚需真实 C07/G13、方法启用与关闭的受控比较和评审侧独立留出。
 
 ## 本机 Qwen3 工具调用与 C07 基线扫描 · 2026-12-01
@@ -524,8 +525,14 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 - 在本机下载并核验公开 `mlx-community/Qwen3-0.6B-4bit@73e3e38d981303bc594367cd910ea6eb48349da8`；模型进程仅监听 `127.0.0.1:27533`，离线模式且由 macOS 沙箱禁止网络出口。在 `server/` 执行 `MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 MORDE_HARNESS_LOCAL_MODEL_ENDPOINT=http://127.0.0.1:27533/v1/chat/completions MORDE_HARNESS_LOCAL_MODEL_DIR=/tmp/morde-c07-model-qwen3 go test ./internal/worker -run '^TestHarnessLocalModelRealToolRoundTrip$' -count=1 -v -timeout=15m`，真实结构化工具调用及带工具结果的后续回复通过（3.04 秒）。四条额外自然查询只有两条触发结构化工具调用，不能推断该小模型能完成编码交办；未运行独立 Review，也未向模型提供业务文件或留出。
 - 使用原生 `mordesync.Scan` 扫描固定源码的本机临时快照，包含已初始化的顶层 `ish` 子模块但不包含其三个未初始化的嵌套子模块：7,174 文件、704 目录、1,055,189,065 逻辑字节，清单约 2.97 MB。两个 Git LFS 指针在本机归档后展开为约 455 MB 内容；实际占用接近 1 GiB 测试配额，因此后续必须检查实例的真实配额和子模块/LFS 策略，不能以 Git 树对象大小代替完整 Workspace。该扫描不是 PC 同步或 C07 候选验收。
 - 本机 `git show` 核实固定业务基线的同名实施 TODO 已列出 C07 验收状态和晚到要求；若把整个仓库开放给 Agent，会污染盲测。当前未向模型开放该副本，需先隔离全部评审材料、验证所有可达读取路径并记录实际候选快照，再开始正式评测。S00 和 V01 仍未完成。
+- 探索性窄源码快照共 519 个文件、17,754,700 字节；逐文件核对固定 Git blob 和执行位，两份原登记锁文件摘要一致，路径/内容/模式清单 SHA-256 为 `00463a8898f2a7f8a6d962591182cbe4b336f9c07eca9f0591118f9065e52767`。该快照不是原完整仓库，也未作为正式夹具冻结。Node 24、禁止外联下，操作员侧旧版 `Projects.test.tsx` 47/47 通过；在单独构建副本提供原评测 JSON 后 Portal 构建通过，workbench、desktop TypeScript、morde-sync 和 macOS speech 静态构建也通过。Portal 构建后的 JS 实际包含评测内容，构建副本和产物均不能开放给执行 Agent。现有 `node_modules` 的链接均留在各自目录内，但 pnpm 布局导致 `npm ls` 无法证明全部依赖与锁一致；正式构建环境和不泄题的 Agent 验证入口仍待解决。
 
 ## S02 · 附件要求来源的 Runtime 协议校验 · 2026-12-01
 
 - 本地复现发现，Go 已将合法 `task_attachment` 要求来源投影进当前与上一修订的 Harness binding，但 Node 的字段白名单遗漏附件字段，导致含该来源的 Task start/resume 被拒绝。Runtime 现按 Go 的附件来源合同校验附件 ID、可选页码与父 ID、成功读取调用 ID 和内容摘要；消息/Workspace 字段不能混入，其他来源的原有行为不变。白名单校验不替代服务端对附件读取、所属 Task、修订及授权的核验。
 - 在 `runtime/morde-cloud-runtime` 执行 `node --test --test-reporter=dot --test-concurrency=1 test/*.test.mjs`，最终代码全量通过；首轮同一套测试汇总 349/349，最终重跑以退出码 0 确认。定向回归覆盖 start/resume、当前/上一修订、个人/项目附件、页码和 UTF-8 边界、错误字段及失效授权。这里是 Runtime 协议回归，不是实际 Worker→DSH 附件 Task、PC 或跨端验收。
+
+## S05 · Workspace publish 并发复审 · 2026-12-01
+
+- Workspace publish 的 Store Reserve/Commit 事务自身未重读最新 rebase/plan event。只读追踪发现，当前生产 plan 写入由 root session 发起，DSH 普通工具按 exclusive 执行，Worker 等待 Broker 结果时延后其他工具调用帧；新用户修订、已批准媒体写入和失效租约还有现有 revision、消息和租约栅栏。本轮没有找到正常 Worker 路径下在该窗口提交新 plan 的方式，未复现越权，不能仅凭缺少 Store 内检查认定漏洞。
+- 若将来允许并发 plan 写入，须以真实 Worker barrier 回归验证写入与 plan 的实际顺序，并单独用 Store 夹具检验事务防御纵深；该问题不解决已记录的逐项重复确认，S05 仍未完成。

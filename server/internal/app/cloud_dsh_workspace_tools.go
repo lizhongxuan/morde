@@ -1767,11 +1767,9 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 				return AgentToolResult{}, err
 			}
 		}
-		// The failing-test gate (E03) deliberately does not run here: this
-		// hostless path has no shell tool, so a failing test can never be
-		// recorded and the gate would deadlock every fix task. The gate
-		// applies on the host file_write path, where a shell exists. Giving
-		// hostless tasks a test runner is a follow-up, not this gate.
+		// A failing test is historical step metadata, not a write gate. H07
+		// evaluates the current plan's typed-check receipts independently;
+		// neither this write nor a later replay proves a pre-fix reproduction.
 	}
 	operationKey := agentOperationKey(call.CallID)
 	step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "tool", task.StepRunning,
