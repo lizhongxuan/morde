@@ -522,10 +522,32 @@ func loadTaskValidationExecutionFacts(ctx context.Context, tx pgx.Tx, claim app.
 	if err != nil {
 		return fmt.Errorf("read Task validation steps: %w", err)
 	}
-	actions, unclassifiable := taskValidationApprovalActions(steps)
+	// Evidence from a superseded revision must not carry into this
+	// revision's verdict. Approvals and repeated-error corrections are
+	// re-derived from this revision's steps only, the same way the test
+	// gate discards other-revision steps; an operation without a revision
+	// keeps the approval fact unknown instead of verifying it.
+	currentSteps := make([]task.Step, 0, len(steps))
+	for _, step := range steps {
+		if step.TaskRevision != nil && *step.TaskRevision == claim.TaskRevision {
+			currentSteps = append(currentSteps, step)
+		}
+	}
+	actions, unclassifiable := taskValidationApprovalActions(currentSteps)
 	ledgerActions, ledgerUnknown, err := listTaskValidationApprovalLedger(ctx, tx, claim.TaskID)
 	if err != nil {
 		return err
+	}
+	currentLedger := make([]taskValidationLedgerAction, 0, len(ledgerActions))
+	for _, action := range ledgerActions {
+		if action.action.TaskRevision == nil {
+			ledgerUnknown = true
+			continue
+		}
+		if *action.action.TaskRevision != claim.TaskRevision {
+			continue
+		}
+		currentLedger = append(currentLedger, action)
 	}
 	var uncovered bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -537,8 +559,8 @@ func loadTaskValidationExecutionFacts(ctx context.Context, tx pgx.Tx, claim app.
 	}
 	// shortcut: Hub commands and sandbox receipts lack the same per-call
 	// approval binding; keep the fact unknown until they can be reconciled.
-	facts.IrreversibleAction, facts.ApprovalHistoryVerified = evaluateTaskValidationApprovalLedger(actions, ledgerActions, unclassifiable || ledgerUnknown || uncovered)
-	facts.RepeatedError, facts.CorrectionRecordVerified = app.EvaluateRepeatedErrorCorrections(steps)
+	facts.IrreversibleAction, facts.ApprovalHistoryVerified = evaluateTaskValidationApprovalLedger(actions, currentLedger, unclassifiable || ledgerUnknown || uncovered)
+	facts.RepeatedError, facts.CorrectionRecordVerified = app.EvaluateRepeatedErrorCorrections(currentSteps)
 	plan, err := latestTaskPlan(ctx, tx, claim.TaskID, claim.TaskRevision)
 	if err != nil {
 		return fmt.Errorf("read Task validation plan: %w", err)

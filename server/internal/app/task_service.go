@@ -1583,6 +1583,7 @@ func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
 	value.BatchItems = nil
 	value.Artifacts = nil
 	value.PendingRequest = nil
+	value.HarnessWait = nil
 	value.ClarificationRequests = nil
 	return value
 }

@@ -1448,6 +1448,32 @@ function validHarnessRequirementSource(source, maxWorkspacePathLength) {
     (!Object.hasOwn(source, 'content_sha256') || DIGEST.test(source.content_sha256))
 }
 
+export function validHarnessBindingSummary(value) {
+  if (!isObject(value)) return false
+  if (typeof value.binding_digest !== 'string' || !DIGEST.test(value.binding_digest)) return false
+  if (typeof value.catalog_digest !== 'string' || !DIGEST.test(value.catalog_digest)) return false
+  if (!Number.isSafeInteger(value.capability_version) || value.capability_version < 1) return false
+  if (!Number.isSafeInteger(value.policy_version) || value.policy_version < 1) return false
+  if (!Number.isSafeInteger(value.authorization_version) || value.authorization_version < 1) return false
+  if (!Array.isArray(value.pending_verification) || value.pending_verification.length > 64) return false
+  return value.pending_verification.every(item => isObject(item) &&
+    typeof item.requirement_id === 'string' && item.requirement_id.trim() !== '' &&
+    Buffer.byteLength(item.requirement_id, 'utf8') <= 128 &&
+    typeof item.expected_observation === 'string' && item.expected_observation.trim() !== '' &&
+    Buffer.byteLength(item.expected_observation, 'utf8') <= 1024)
+}
+
+// harnessPendingVerificationText renders the pending verification items
+// of a start/resume frame as plain context for the model: the requirement
+// ids and the observations that would close them. It never names a tool
+// or a next action; the model still chooses the next step.
+export function harnessPendingVerificationText(frame) {
+  const items = frame?.harness_binding?.pending_verification
+  if (!Array.isArray(items) || items.length === 0) return ''
+  return '\nRequirements still awaiting verifiable evidence:\n' +
+    items.map(item => `- ${item.requirement_id}: ${item.expected_observation}`).join('\n')
+}
+
 function validHarnessBinding(frame, binding) {
   const keys = [
     'version', 'task_id', 'owner_id', 'initiator_id', 'project_id', 'conversation_id', 'task_revision', 'origin_message_id',
@@ -1567,8 +1593,8 @@ export function validStart(frame) {
   const coordinator = frame.context_role === 'coordinator'
   const taskValidationReview = frame.context_role === 'task_validation_review'
   if ((coordinator || taskValidationReview) && Object.hasOwn(frame, 'harness_binding')) return false
-  if (!coordinator && !taskValidationReview && Object.hasOwn(frame, 'harness_binding') &&
-      !validHarnessBinding(frame, frame.harness_binding)) return false
+  if (!coordinator && !taskValidationReview && Object.hasOwn(frame, 'harness_binding') && frame.harness_binding !== undefined &&
+      !validHarnessBinding(frame, frame.harness_binding) && !validHarnessBindingSummary(frame.harness_binding)) return false
   if (frame.model_budget_admission !== undefined &&
       (frame.model_budget_admission !== true || coordinator || taskValidationReview)) return false
   if ((coordinator || taskValidationReview) && tracedStart) return false
@@ -1670,6 +1696,7 @@ export function validStart(frame) {
         (typeof frame.prompt !== 'string' || !frame.prompt.trim() || Buffer.byteLength(frame.prompt) > MAX_CHECKPOINT_PAYLOAD_BYTES / 2)) return false
   }
   if (frame.model_recovery !== undefined && (coordinator || taskValidationReview || !validModelRecoveryStart(frame))) return false
+  if (frame.harness_binding !== undefined && (coordinator || taskValidationReview || (!validHarnessBinding(frame, frame.harness_binding) && !validHarnessBindingSummary(frame.harness_binding)))) return false
   if (frame.step_retry !== undefined && !validStepRetryStart(frame, frame.step_retry)) return false
   if (coordinator && frame.resume === true && frame.prompt !== undefined) return false
   return frame.max_tokens === undefined || (Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0 && frame.max_tokens <= 2_000_000 &&
@@ -3857,7 +3884,7 @@ export async function runAgent(ipc, frame) {
       } else if (revisionMessages.length === 0 && !budgetContinuationAlreadyQueued && !budgetContinuationWasRestored &&
           (!recovery.completed || (durable.recoveryHasInbox && agent.inbox.hasPending))) {
         agent.followup(createUserMessage({
-          content: [{ type: 'text', text: 'Continue the existing task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results. Process any user message already queued in the session inbox.' }],
+          content: [{ type: 'text', text: 'Continue the existing task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results. Process any user message already queued in the session inbox.' + harnessPendingVerificationText(frame) }],
           source: { kind: 'user' },
         }))
         await agent.whenIdle()
@@ -3884,7 +3911,7 @@ export async function runAgent(ipc, frame) {
       if (agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data?.reason?.kind !== 'completed') {
         throw new Error('session steer after background jobs did not complete')
       }
-      return { type: 'settled', ...identity, state: finalGateState(), through_seq: durable.through }
+      return { type: 'settled', ...identity, state: finalGateState(), through_seq: durable.through, ...(frame.harness_binding ? { harness_binding_digest: frame.harness_binding.binding_digest } : {}) }
     }
     if (frame.initial_message) {
       if (frame.initial_context) agent.inject(createUserMessage({
@@ -3941,7 +3968,7 @@ export async function runAgent(ipc, frame) {
       }
     }
     return { type: 'settled', ...identity, state: resultState === 'completed_candidate' ? finalGateState() : resultState,
-      through_seq: durable.through }
+      through_seq: durable.through, ...(frame.harness_binding ? { harness_binding_digest: frame.harness_binding.binding_digest } : {}) }
   } finally {
     durable.modelBudgetPlans.clearSession(durable.identity.session_id)
     ipc.closeMessageDelivery()

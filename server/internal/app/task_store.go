@@ -148,6 +148,7 @@ type TaskDetails struct {
 	BatchItems             []task.BatchItem
 	Artifacts              []task.Artifact
 	PendingRequest         *task.PendingRequest
+	HarnessWait            *TaskHarnessWaitOutcome
 	ClarificationRequests  []task.ClarificationRequest
 	StopRequest            *task.StopRequest
 	StopOperationIDs       []string
@@ -155,7 +156,7 @@ type TaskDetails struct {
 	// PreviousRevisionPlan is internal execution context for requirement
 	// rebasing. It is never returned in the public Task response; old evidence
 	// is historical and cannot satisfy the current revision.
-	PreviousRevisionPlan            *task.Plan `json:"-"`
+	PreviousRevisionPlan            *task.Plan `json:\"-\"`
 	PlanEventSequence               *int64
 	RequirementManifestConfirmation *TaskRequirementManifestConfirmation
 	RequirementRebaseReview         *TaskRequirementRebaseReview
@@ -563,6 +564,7 @@ type TaskProgress struct {
 	// legacy callers. A request with WaitScope=step is persisted beside its
 	// blocked Task Step while the Task keeps its active lease.
 	PendingRequest              *task.PendingRequest
+	HarnessWaitRelease          *TaskHarnessWaitRelease
 	TaskMediaApproval           *TaskMediaApprovalCommit
 	ClarificationRequest        *task.ClarificationRequest
 	AssistantMessage            *conversation.Message

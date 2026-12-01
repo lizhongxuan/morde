@@ -2489,6 +2489,22 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		childrenAllowed = childrenAllowed && profileAllowsChildren
 		baseDefinitions = definitions
 	}
+	var harnessResolution app.HarnessBindingResolution
+	harnessResolutionFound := false
+	if e.options.Tools != nil {
+		harnessResolution, harnessResolutionFound = cloudDSHResolveHarnessBinding(ctx, e.options.Tools, value)
+	}
+	var harnessPendingItems []app.HarnessNextActionPendingItem
+	if harnessResolutionFound {
+		harnessPendingItems = app.HarnessPendingVerificationItems(harnessResolution)
+		if len(baseDefinitions) > 0 {
+			projected, _, err := cloudDSHTaskProfileToolDefinitionsForBinding(value, baseDefinitions, harnessResolution)
+			if err != nil || !validCloudDSHToolDefinitions(projected) {
+				return errors.New("dsh Task harness binding tool profile is unavailable")
+			}
+			baseDefinitions = projected
+		}
+	}
 	rootDefinitions, canDelegate, err := cloudDSHRootToolDefinitions(baseDefinitions, childrenAllowed, toolsAllowed && e.options.Tools != nil)
 	if err != nil {
 		return err
@@ -2642,6 +2658,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 	}
 	var outputContinuationPrompt string
+	var nextActionContinuationPrompt string
 	if resume {
 		hasTerminalBackgroundJob := false
 		for _, child := range childSessions {
@@ -2696,6 +2713,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if historyErr != nil {
 					return historyErr
 				}
+			}
+		}
+		if !hasTerminalBackgroundJob && toolsAllowed && harnessResolutionFound && len(harnessPendingItems) > 0 {
+			_, rootHistory, historyErr := e.cloudDSHReadPinnedCheckpointHistory(ctx, fence, rootIdentity.SessionID, rootThrough, rootDigest, false)
+			if historyErr != nil {
+				return errors.New("dsh parent checkpoint for harness next action is unavailable")
+			}
+			if rootHistory.hasCompletedResult() {
+				nextActionContinuationPrompt = cloudDSHNextActionContinuationPrompt(harnessPendingItems)
 			}
 		}
 	}
@@ -3345,6 +3371,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				"agent_id": rootIdentity.AgentID, "session_id": rootIdentity.SessionID, "generation": rootIdentity.Generation,
 				"authorization_version": rootIdentity.AuthorizationVersion, "task_revision": cloudDSHTaskRevision(value), "model": value.ModelID,
 				"tools": cloudDSHToolPayload(rootDefinitions)}
+			if harnessResolutionFound {
+				start["harness_binding"] = cloudDSHHarnessBindingFrame(harnessResolution, app.HarnessCatalogDigest(harnessResolution.Binding.BindingDigest, rootDefinitions))
+			}
 			if hasHarnessBinding {
 				start["harness_binding"] = harnessBinding
 			}
@@ -3532,6 +3561,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 				if outputContinuationPrompt != "" {
 					start["prompt"] = outputContinuationPrompt
+				} else if nextActionContinuationPrompt != "" {
+					start["prompt"] = nextActionContinuationPrompt
 				}
 			} else {
 				prompt, err := cloudDSHInitialPrompt(value)
@@ -4158,6 +4189,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				for _, childInput := range child.history.inputs {
 					childInput.CallID = cloudDSHNamespacedToolCallID(value.ID, sessionID, childInput.CallID)
 					candidate.Inputs = append(candidate.Inputs, childInput)
+				}
+			}
+			if harnessResolutionFound {
+				if frame.HarnessBindingDigest != "" && frame.HarnessBindingDigest != harnessResolution.Binding.BindingDigest {
+					return errors.New("dsh settled with a different harness binding digest than the start frame")
+				}
+				decision, decisionErr := cloudDSHNextActionDecisionForBinding(harnessResolution, value, hex.EncodeToString(candidate.CheckpointDigest), hex.EncodeToString(candidate.CheckpointDigest))
+				if decisionErr == nil && cloudDSHShouldContinueAfterCompletion(resume, rootThrough, state.through, decision) {
+					return errCloudDSHNextActionPending
 				}
 			}
 			*completion = candidate

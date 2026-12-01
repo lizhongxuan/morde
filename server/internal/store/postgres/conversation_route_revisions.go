@@ -132,6 +132,11 @@ WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4 AND desir
 	if result.RowsAffected() != 1 {
 		return domain.NewError(domain.CodeConflict, "task revision changed before modification")
 	}
+	// Accepting the revision supersedes the old binding in the same
+	// transaction, so its evidence can never be read as current again.
+	if err := supersedeHarnessBindingsBeforeRevisionInTx(ctx, tx, candidate.TaskID, desired+1); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE task_dependencies SET required_revision=$2
 WHERE dependency_task_id=$1 AND required_revision<$2`, candidate.TaskID, desired+1); err != nil {
 		return fmt.Errorf("advance dependent Task revisions: %w", err)
@@ -420,6 +425,21 @@ WHERE id=$1 AND owner_id=$2 AND status='paused' AND current_revision=$3 AND desi
 			taskID, ownerID, current, desired, string(fileIntent)).Scan(&sequence)
 		if err != nil {
 			return fmt.Errorf("queue revised task: %w", err)
+		}
+		// The revision that takes execution gets a fresh pending binding
+		// seeded from its own message and the Task's current resources.
+		// Nothing is carried over from the superseded binding: its
+		// requirements and evidence are re-attested from scratch.
+		last := revisions[len(revisions)-1]
+		revised := rowTaskDomain(stored)
+		if err := insertHarnessBindingInTx(ctx, tx, harnessBindingSeed{taskID: taskID, taskRevision: desired,
+			intent:          app.ConversationRouteTaskMessageObjective(last.claim.Message.ID, last.claim.Message.Content),
+			originMessageID: last.claim.Message.ID, originMessageSequence: last.claim.Message.Sequence,
+			authorizationVersion: revised.Authorization.Version, projectID: revised.ProjectID,
+			workspaceID: revised.WorkspaceID, workspaceInputRevision: revised.InputRevision,
+			workspaceProjectResourceVersion: revised.WorkspaceProjectResourceVersion, contextDigest: revised.ContextDigest,
+			attachmentIDs: last.claim.Input.ClientAttachmentIDs, allowedEffects: harnessBindingAllowedEffects(fileIntent)}); err != nil {
+			return err
 		}
 		payload, err := json.Marshal(map[string]any{"status": "queued", "reason": "revision_applied", "revision": desired})
 		if err != nil {
