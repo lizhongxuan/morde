@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	mordesync "morde-sync"
+
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/workspace"
 )
@@ -30,9 +32,20 @@ type workspaceLiveSnapshot struct {
 	blockedPaths     map[string]struct{}
 }
 
+type workspaceLiveScanner interface {
+	ScanLiveWorkspace(context.Context, string, string, int64) (mordesync.Manifest, error)
+}
+
 func readWorkspaceLiveSnapshot(ctx context.Context, directory WorkspaceCurrentDirectory, ownerID, workspaceID string, maxBytes int64) (workspaceLiveSnapshot, error) {
 	if ctx == nil || directory == nil || !domain.ValidUserID(ownerID) || !domain.ValidWorkspaceID(workspaceID) || maxBytes <= 0 {
 		return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceUnavailable, "live Workspace directory is unavailable")
+	}
+	if scanner, ok := directory.(workspaceLiveScanner); ok {
+		manifest, err := scanner.ScanLiveWorkspace(ctx, ownerID, workspaceID, maxBytes)
+		if err != nil {
+			return workspaceLiveSnapshot{}, fmt.Errorf("scan live Workspace: %w", err)
+		}
+		return workspaceSnapshotFromScan(manifest, maxBytes)
 	}
 	result := workspaceLiveSnapshot{
 		files: make([]workspace.File, 0), emptyDirectories: make([]string, 0),
@@ -81,7 +94,7 @@ func readWorkspaceLiveSnapshot(ctx context.Context, directory WorkspaceCurrentDi
 					return domain.NewError(domain.CodeWorkspaceConflict, "live Workspace directory changed while being read")
 				}
 				mode, modTime := uint32(info.Mode().Perm()), info.ModTime().UnixNano()
-				result.directories = append(result.directories, workspace.Directory{Path: filePath, Mode: &mode, ModTimeNS: &modTime, MetadataKnown: true})
+				result.directories = append(result.directories, workspace.Directory{Path: filePath, Mode: &mode, ModTimeNS: &modTime})
 				if err := walk(filePath); err != nil {
 					return err
 				}
@@ -113,7 +126,7 @@ func readWorkspaceLiveSnapshot(ctx context.Context, directory WorkspaceCurrentDi
 				}
 				data := []byte(target)
 				value := workspace.File{Kind: workspace.FileKindSymlink, Path: filePath, SymlinkTarget: target,
-					SizeBytes: int64(len(data)), SHA256: sha256Hex(data), Mode: 0777, Chunks: []workspace.Chunk{}}
+					SizeBytes: int64(len(data)), SHA256: sha256Hex(data), Chunks: []workspace.Chunk{}}
 				if workspace.ValidateFile(value) == nil {
 					result.files = append(result.files, value)
 				} else {
@@ -139,11 +152,66 @@ func readWorkspaceLiveSnapshot(ctx context.Context, directory WorkspaceCurrentDi
 	return result, nil
 }
 
+func workspaceSnapshotFromScan(manifest mordesync.Manifest, maxBytes int64) (workspaceLiveSnapshot, error) {
+	if err := mordesync.ValidateManifest(manifest); err != nil || manifest.TotalBytes > maxBytes {
+		return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace snapshot is invalid")
+	}
+	result := workspaceLiveSnapshot{
+		files:            make([]workspace.File, 0, len(manifest.Files)),
+		emptyDirectories: append([]string{}, manifest.EmptyDirectories...),
+		directories:      make([]workspace.Directory, 0, len(manifest.Directories)),
+		blocks:           make(map[string]workspaceLiveBlockSource), blockedPaths: make(map[string]struct{}),
+	}
+	for _, source := range manifest.Files {
+		if !source.MetadataKnown || !source.ModTimeKnown || source.Size > workspace.MaxSyncFileBytes {
+			return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file metadata is incomplete")
+		}
+		xattrs, acl := legacyNativeMetadataFromSync(source.Xattrs, source.ACL)
+		modTime := source.ModTimeNS
+		file := workspace.File{Kind: source.Kind, SymlinkTarget: source.SymlinkTarget, HardlinkTo: source.HardlinkTo,
+			MetadataKnown: true, Xattrs: xattrs, ACL: acl, Path: source.Path, SizeBytes: source.Size,
+			SHA256: source.SHA256, Mode: source.Mode, ModTimeNS: &modTime, Chunks: make([]workspace.Chunk, 0, len(source.Blocks))}
+		for _, block := range source.Blocks {
+			file.Chunks = append(file.Chunks, workspace.Chunk{SHA256: block.SHA256, SizeBytes: block.Size})
+			if _, exists := result.blocks[block.SHA256]; !exists {
+				result.blocks[block.SHA256] = workspaceLiveBlockSource{path: source.Path, offset: block.Offset, size: block.Size}
+			}
+		}
+		if err := workspace.ValidateFile(file); err != nil {
+			return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file metadata is invalid")
+		}
+		result.files = append(result.files, file)
+	}
+	rootFound := false
+	for _, source := range manifest.Directories {
+		if !source.ModeKnown || !source.ModTimeKnown || !source.MetadataKnown {
+			return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace directory metadata is incomplete")
+		}
+		mode, modTime := source.Mode, source.ModTimeNS
+		xattrs, acl := legacyNativeMetadataFromSync(source.Xattrs, source.ACL)
+		entry := workspace.Directory{Path: source.Path, Mode: &mode, ModTimeNS: &modTime, MetadataKnown: true, Xattrs: xattrs, ACL: acl}
+		if err := workspace.ValidateDirectory(entry, true); err != nil {
+			return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace directory metadata is invalid")
+		}
+		rootFound = rootFound || source.Path == "."
+		result.directories = append(result.directories, entry)
+	}
+	if !rootFound {
+		return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace root metadata is unavailable")
+	}
+	digest, err := workspace.ManifestTreeWithMetadataSHA256(result.files, result.emptyDirectories, result.directories)
+	if err != nil {
+		return workspaceLiveSnapshot{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace snapshot is invalid")
+	}
+	result.manifestSHA256 = digest
+	return result, nil
+}
+
 func snapshotWorkspaceLiveFile(filePath string, file *os.File, info os.FileInfo, blocks map[string]workspaceLiveBlockSource) (workspace.File, error) {
 	if file == nil || info == nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > workspace.MaxSyncFileBytes {
 		return workspace.File{}, domain.NewError(domain.CodeWorkspaceConflict, "live Workspace file type or size is invalid")
 	}
-	value := workspace.File{Kind: workspace.FileKindRegular, Path: filePath, SizeBytes: info.Size(), Mode: uint32(info.Mode().Perm()), MetadataKnown: true,
+	value := workspace.File{Kind: workspace.FileKindRegular, Path: filePath, SizeBytes: info.Size(), Mode: uint32(info.Mode().Perm()),
 		Chunks: make([]workspace.Chunk, 0)}
 	modTime := info.ModTime().UnixNano()
 	value.ModTimeNS = &modTime
