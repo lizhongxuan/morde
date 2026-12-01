@@ -259,17 +259,28 @@ type AgentModelFailureDiagnostic struct {
 	Reason FailoverReason
 }
 
-// AgentRecoveryDiagnostic contains only allowlisted facts about an unresolved
-// restored DSH run. It must never carry the underlying runtime error.
+// AgentRecoveryDiagnostic contains only allowlisted facts about a DSH startup
+// or unresolved restored run. It must never carry the underlying error.
 type AgentRecoveryDiagnostic struct {
-	Stage      string
-	ReasonCode string
+	Stage        string
+	ReasonCode   string
+	FailureStage string
 }
 
 const (
 	AgentRecoveryStageCloudDSHRun                       = "cloud_dsh_run"
+	AgentRecoveryStageCloudDSHStartup                   = "cloud_dsh_startup"
 	AgentRecoveryReasonUnclassifiedRuntime              = "unclassified_recovery_error"
 	AgentRecoveryReasonRuntimeStartFailedBeforeDispatch = "runtime_start_failed_before_dispatch"
+	AgentRecoveryReasonRuntimeStartInvalid              = "runtime_start_invalid"
+	AgentRecoveryReasonRuntimeProtocolMismatch          = "runtime_protocol_mismatch"
+	AgentRecoveryReasonFreshWebModelToolsUnsupported    = "fresh_web_model_tools_unsupported"
+	AgentRecoveryReasonFreshWebToolsDisabled            = "fresh_web_tools_disabled"
+	AgentRecoveryReasonFreshWebToolsUnavailable         = "fresh_web_tools_unavailable"
+	AgentRecoveryReasonFreshWebCapabilityUnavailable    = "fresh_web_capability_unavailable"
+	AgentRecoveryReasonFreshRuntimeStartFailed          = "fresh_runtime_start_failed"
+	AgentRecoveryReasonFreshRuntimeStartInvalid         = "fresh_runtime_start_invalid"
+	AgentRecoveryReasonFreshRuntimeProtocolMismatch     = "fresh_runtime_protocol_mismatch"
 )
 
 type AgentVerificationRequest struct {

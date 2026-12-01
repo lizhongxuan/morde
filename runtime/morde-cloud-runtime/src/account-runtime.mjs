@@ -8,6 +8,8 @@ import {
 import { decodeToolImages, MAX_FRAME_BYTES } from './ipc.mjs'
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/
+// Independent of ENGINE_VERSION, which identifies checkpoint compatibility.
+const ACCOUNT_RUNTIME_PROTOCOL_VERSION = 2
 const MAX_CONCURRENT_TASKS = 16
 const MAX_CONCURRENT_COORDINATORS = 16
 const MAX_CONCURRENT_TASK_VALIDATION_REVIEWS = 16
@@ -648,7 +650,8 @@ export class AccountRuntime {
     if (!this.runtime) {
       if (!validRuntimeStart(frame)) return this.failStartup()
       this.runtime = frame
-      await this.send({ ...frame, type: 'runtime_ready', engine_version: ENGINE_VERSION })
+      await this.send({ ...frame, type: 'runtime_ready', engine_version: ENGINE_VERSION,
+        runtime_protocol_version: ACCOUNT_RUNTIME_PROTOCOL_VERSION })
       return
     }
     if (frame.type === 'runtime_start') {

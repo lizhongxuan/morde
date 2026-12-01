@@ -11,6 +11,7 @@ func (s *cloudDSHMCPStoreStub) RecordTaskGitHubIssueBaseline(_ context.Context,
 	if err := ValidateTaskGitHubIssueBaselineEvidence(value); err != nil {
 		return StoredTaskGitHubIssueBaseline{}, false, err
 	}
+	s.lastBaseline = &value
 	return StoredTaskGitHubIssueBaseline{Evidence: value, Current: true}, false, nil
 }
 

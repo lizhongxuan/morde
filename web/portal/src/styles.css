@@ -1377,12 +1377,13 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-panel-list:not(.task-panel-detail) { overflow-y: auto; overscroll-behavior: contain; }
 .assistant-page .task-file-candidate > summary,
 .assistant-page .task-requirement-manifest-disclosure > summary,
-.assistant-page .task-delivery-summary-evidence > details > summary { color: #0969e6; cursor: pointer; }
+.assistant-page .task-reply-sources > summary { color: #0969e6; cursor: pointer; }
 .assistant-page .task-file-candidate > summary:focus-visible,
 .assistant-page .task-requirement-manifest-disclosure > summary:focus-visible,
-.assistant-page .task-delivery-summary-evidence > details > summary:focus-visible { outline: 2px solid #8eb5ff; outline-offset: 2px; }
+.assistant-page .task-reply-sources > summary:focus-visible { outline: 2px solid #8eb5ff; outline-offset: 2px; }
 .assistant-page .task-file-candidate > .task-candidate-workspace { margin-top: 8px; }
-.assistant-page .task-requirement-manifest-disclosure { margin-top: 8px; }
+.assistant-page .task-requirement-manifest-disclosure,
+.assistant-page .task-reply-sources { margin-top: 8px; }
 .assistant-page .task-step-detail { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .assistant-page .task-step-detail > pre { min-width: 0; max-width: 100%; box-sizing: border-box; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .assistant-page .task-step-detail .chat-message-row { min-width: 0; max-width: 100%; }

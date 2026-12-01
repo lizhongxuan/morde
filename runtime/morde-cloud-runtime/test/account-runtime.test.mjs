@@ -49,6 +49,24 @@ function taskProcessAdmission(frame) {
   }
 }
 
+test('account ready advertises a separate Task protocol revision', async t => {
+  let ready
+  const { child, frames } = launchAccount((frame, proc) => {
+    if (frame.type === 'runtime_ready') {
+      ready = frame
+      send(proc, { ...account, type: 'runtime_shutdown' })
+    }
+    if (frame.type === 'runtime_stopped') proc.stdin.end()
+  })
+  t.after(() => child.kill())
+  const closed = once(child, 'close')
+  send(child, account)
+  const [code] = await closed
+  assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
+  assert.equal(ready.runtime_protocol_version, 2)
+  assert.equal(ready.engine_version, '0.2.0-rc.2')
+})
+
 test('account runtime accepts the server-validated web research profile and ordinary starts without one', async t => {
   const profile = taskStart('task_profile', 1)
   profile.agent_tool_profile = 'web_research'

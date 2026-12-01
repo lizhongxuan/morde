@@ -2561,6 +2561,46 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		fence.CheckpointThroughSequence > 1<<53-1 || len(fence.CheckpointDigest) != 32) {
 		return task.Event{}, domain.InvalidArgument("agent_completion_fence", "Task Agent completion fence is invalid")
 	}
+	if fence := progress.FreshStartupFence; fence != nil {
+		var source struct {
+			Detail struct {
+				Phase  string `json:"phase"`
+				Stage  string `json:"recovery_stage"`
+				Reason string `json:"recovery_reason"`
+			} `json:"detail"`
+		}
+		if progress.Status != task.StatusFailed || progress.Event.Type != "task.result" ||
+			len(progress.Steps) != 1 || progress.Steps[0].Status != task.StepFailed ||
+			fence.AuthorizationVersion < 1 || fence.AgentGeneration < 0 || fence.AgentGeneration > 1 ||
+			(fence.AgentGeneration == 0 && (fence.AgentInstanceID != "" || fence.AgentSessionID != "")) ||
+			(fence.AgentGeneration == 1 && (!agentToolAdmissionIdentifier(fence.AgentInstanceID) || !agentToolAdmissionIdentifier(fence.AgentSessionID))) ||
+			json.Unmarshal(progress.Event.Payload, &source) != nil || source.Detail.Phase != "startup" ||
+			source.Detail.Stage != app.AgentRecoveryStageCloudDSHStartup || !app.IsCloudDSHFreshStartupFailure(source.Detail.Reason) {
+			return task.Event{}, domain.InvalidArgument("fresh_startup_fence", "fresh Task startup failure is invalid")
+		}
+	}
+	if fence := progress.StoppedRecoveryFence; fence != nil {
+		var source struct {
+			Reason string `json:"reason"`
+			Detail struct {
+				Phase  string `json:"phase"`
+				Stage  string `json:"recovery_stage"`
+				Reason string `json:"recovery_reason"`
+			} `json:"detail"`
+		}
+		if progress.FreshStartupFence != nil || progress.AgentCompletionFence != nil ||
+			progress.Status != task.StatusWaitingUser || progress.WaitingReason != "dsh_recovery_unresolved" ||
+			progress.Event.Type != "task.waiting_user" || len(progress.Steps) != 1 || progress.Steps[0].Status != task.StepUnknown ||
+			fence.AuthorizationVersion < 1 || fence.AgentGeneration < 1 || fence.TaskRevision < 0 ||
+			!agentToolAdmissionIdentifier(fence.AgentInstanceID) || !agentToolAdmissionIdentifier(fence.AgentSessionID) ||
+			fence.CheckpointThroughSequence < -1 || (fence.CheckpointThroughSequence == -1 && len(fence.CheckpointDigest) != 0) ||
+			(fence.CheckpointThroughSequence >= 0 && len(fence.CheckpointDigest) != sha256.Size) ||
+			json.Unmarshal(progress.Event.Payload, &source) != nil || source.Reason != "dsh_recovery_unresolved" ||
+			source.Detail.Phase != "recovery" || source.Detail.Stage != app.AgentRecoveryStageCloudDSHRun ||
+			source.Detail.Reason != app.AgentRecoveryReasonRuntimeProtocolMismatch {
+			return task.Event{}, domain.InvalidArgument("stopped_recovery_fence", "stopped Task recovery diagnostic is invalid")
+		}
+	}
 	if progress.Usage.ActiveSeconds < 0 || progress.Usage.ToolCalls < 0 ||
 		(progress.Usage.ModelTokens != nil && *progress.Usage.ModelTokens < 0) {
 		return task.Event{}, domain.InvalidArgument("usage", "task usage must be non-negative")
@@ -2571,9 +2611,21 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 	if len(progress.Artifacts) > 0 && (progress.Status != task.StatusCompleted || progress.Event.Type != "task.result") {
 		return task.Event{}, domain.InvalidArgument("artifacts", "task artifacts may only be committed with task completion")
 	}
+	toolStepIndex := 0
 	if progress.ToolCall != nil {
 		call := progress.ToolCall
-		if len(progress.Steps) != 1 || call.AgentSessionID == "" || call.AgentInstanceID == "" || call.AgentGeneration < 1 ||
+		if clarification := progress.ClarificationRequest; len(progress.Steps) == 2 && clarification != nil &&
+			clarification.WaitScope == task.WaitScopeStep && clarification.ToolName == "ask_user" && call.ToolName == "ask_user" &&
+			clarification.ModelStepID == progress.Steps[0].ID && clarification.BlockedStepID == progress.Steps[1].ID &&
+			progress.Steps[0].ID != progress.Steps[1].ID && progress.CurrentStep == progress.Steps[1].ID &&
+			progress.Steps[0].Kind == "model" && progress.Steps[0].Status == task.StepSucceeded &&
+			progress.Steps[1].Kind == "clarification" && progress.Steps[1].Status == task.StepWaitingUser &&
+			progress.Steps[1].Sequence == progress.Steps[0].Sequence+1 && progress.Event.Type == "task.step_waiting_user" {
+			toolStepIndex = 1
+		} else if len(progress.Steps) != 1 {
+			return task.Event{}, domain.InvalidArgument("tool_call", "task tool call progress is invalid")
+		}
+		if call.AgentSessionID == "" || call.AgentInstanceID == "" || call.AgentGeneration < 1 ||
 			call.AuthorizationVersion < 1 || call.TaskRevision < 0 || call.CallKey == "" || len(call.CallKey) > 256 ||
 			!utf8.ValidString(call.CallKey) || strings.ContainsRune(call.CallKey, '\x00') || call.ToolName == "" || len(call.ToolName) > 128 ||
 			!utf8.ValidString(call.ToolName) || strings.ContainsRune(call.ToolName, '\x00') || len(call.RequestDigest) != 32 ||
@@ -2581,22 +2633,22 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 			!utf8.ValidString(call.Phase) || strings.ContainsRune(call.Phase, '\x00') {
 			return task.Event{}, domain.InvalidArgument("tool_call", "task tool call progress is invalid")
 		}
-		if !validTaskToolCallFailureEvidence(*call, progress.Steps[0]) {
+		if !validTaskToolCallFailureEvidence(*call, progress.Steps[toolStepIndex]) {
 			return task.Event{}, domain.InvalidArgument("tool_call.failure", "task tool failure evidence is invalid")
 		}
 		if call.DetailState == "available" {
 			if len(call.DetailCiphertext) < 29 || len(call.DetailCiphertext) > app.MaxTaskStepDetailCiphertextBytes || len(call.DetailSHA256) != 32 ||
-				call.DetailSizeBytes < 1 || call.DetailSizeBytes > app.MaxTaskStepDetailPayloadBytes || len(progress.Steps[0].ID) == 0 {
+				call.DetailSizeBytes < 1 || call.DetailSizeBytes > app.MaxTaskStepDetailPayloadBytes || len(progress.Steps[toolStepIndex].ID) == 0 {
 				return task.Event{}, domain.InvalidArgument("tool_call.detail", "task tool detail is invalid")
 			}
 		} else if len(call.DetailCiphertext) != 0 || len(call.DetailSHA256) != 0 || call.DetailSizeBytes != 0 {
 			return task.Event{}, domain.InvalidArgument("tool_call.detail", "unavailable task tool detail must not include a payload")
 		}
 		if len(call.ContentEvidenceSHA256) != 0 && (len(call.ContentEvidenceSHA256) != 32 || call.DetailState != "available" ||
-			(progress.Steps[0].Status != task.StepSucceeded || (call.ToolName != "morde_web_search" && call.ToolName != "morde_web_read"))) {
+			(progress.Steps[toolStepIndex].Status != task.StepSucceeded || (call.ToolName != "morde_web_search" && call.ToolName != "morde_web_read"))) {
 			return task.Event{}, domain.InvalidArgument("tool_call.content_evidence", "task tool content evidence is invalid")
 		}
-		step := progress.Steps[0]
+		step := progress.Steps[toolStepIndex]
 		taskRevision := call.TaskRevision
 		step.AgentSessionID, step.TaskRevision = call.AgentSessionID, &taskRevision
 		step.ToolCallKey, step.ToolName = call.CallKey, call.ToolName
@@ -2605,7 +2657,7 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		if step.Attempt < 1 {
 			step.Attempt = 1
 		}
-		progress.Steps[0] = step
+		progress.Steps[toolStepIndex] = step
 	}
 	requiresPersonalHistoryReadFence := progress.ToolCall != nil && len(progress.Steps) == 1 &&
 		progress.Steps[0].Status == task.StepSucceeded && app.IsCloudDSHPersonalHistoryReadTool(progress.ToolCall.ToolName)
@@ -2852,6 +2904,54 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 		if current.LeaseOwner != progress.LeaseOwner || current.LeaseVersion != progress.LeaseVersion || !leaseValid || !revisionReady || current.Status != string(task.StatusRunning) {
 			return taskLeaseConflict()
 		}
+		if fence := progress.FreshStartupFence; fence != nil {
+			if current.AuthVersion != fence.AuthorizationVersion || current.AgentGeneration != fence.AgentGeneration ||
+				current.AgentInstanceID != fence.AgentInstanceID || current.AgentSessionID != fence.AgentSessionID ||
+				current.CheckpointThroughSeq != -1 || len(current.CheckpointDigest) != 0 {
+				return domain.NewError(domain.CodeConflict, "fresh Task startup fence changed")
+			}
+			var proved bool
+			// The Task row is locked: no new Agent/model/tool admission can race
+			// this proof. An established Agent also needs its exact stop receipt.
+			if err := tx.QueryRow(ctx, `SELECT
+  CASE WHEN $3=0 THEN NOT EXISTS (SELECT 1 FROM task_agent_instances WHERE task_id=$1 AND owner_id=$2)
+  ELSE EXISTS (SELECT 1 FROM task_agent_instances ai WHERE ai.task_id=$1 AND ai.owner_id=$2
+    AND ai.agent_generation=$3 AND ai.agent_instance_id=$4 AND ai.agent_session_id=$5
+    AND ai.lease_owner=$6 AND ai.lease_version=$7 AND ai.auth_version=$8 AND ai.state='stopped'
+    AND ((ai.stop_receipt IS NOT NULL AND ai.stop_receipt_digest=sha256(ai.stop_receipt))
+      OR (ai.guardian_stop_attestation IS NOT NULL AND ai.guardian_stop_attestation_digest=sha256(ai.guardian_stop_attestation)))) END
+  AND NOT EXISTS (SELECT 1 FROM task_agent_checkpoints WHERE task_id=$1 AND owner_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM task_agent_tool_call_admissions WHERE task_id=$1 AND owner_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM task_agent_child_cancel_operations WHERE task_id=$1 AND owner_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM task_operations WHERE task_id=$1)
+  AND NOT EXISTS (SELECT 1 FROM task_hub_operations WHERE task_id=$1 AND owner_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM task_mcp_connector_operations WHERE task_id=$1 AND owner_id=$2)
+  AND NOT EXISTS (SELECT 1 FROM model_call_ledger WHERE task_id=$1 AND source='task')`,
+				current.ID, current.OwnerID, fence.AgentGeneration, fence.AgentInstanceID, fence.AgentSessionID,
+				progress.LeaseOwner, progress.LeaseVersion, fence.AuthorizationVersion).Scan(&proved); err != nil {
+				return fmt.Errorf("verify fresh Task startup failure: %w", err)
+			}
+			if !proved {
+				return domain.NewError(domain.CodeConflict, "fresh Task startup failure cannot be confirmed")
+			}
+		}
+		if fence := progress.StoppedRecoveryFence; fence != nil {
+			if current.AuthVersion != fence.AuthorizationVersion || current.AgentGeneration != fence.AgentGeneration ||
+				current.AgentInstanceID != fence.AgentInstanceID || current.AgentSessionID != fence.AgentSessionID ||
+				currentRevision != fence.TaskRevision || current.CheckpointThroughSeq != fence.CheckpointThroughSequence ||
+				!bytes.Equal(current.CheckpointDigest, fence.CheckpointDigest) {
+				return domain.NewError(domain.CodeConflict, "stopped Task recovery fence changed")
+			}
+			previous, err := lockAgentInstance(ctx, tx, current.ID, current.OwnerID, fence.AgentGeneration)
+			if err != nil {
+				return err
+			}
+			if previous.State != "stopped" || !validAgentStopEvidence(previous) ||
+				previous.Fence.AgentInstanceID != fence.AgentInstanceID || previous.Fence.AgentSessionID != fence.AgentSessionID ||
+				previous.Fence.AuthorizationVersion != fence.AuthorizationVersion {
+				return domain.NewError(domain.CodeConflict, "Task Agent stop is unconfirmed")
+			}
+		}
 		if pending := progress.PendingRequest; pending != nil {
 			if pending.TaskRevision != nil && *pending.TaskRevision != currentRevision {
 				return domain.NewError(domain.CodeConflict, "Task revision changed while creating its approval")
@@ -2936,15 +3036,15 @@ WHERE ai.task_id=$1 AND ai.owner_id=$2 AND ai.agent_instance_id=$3 AND ai.agent_
 WHERE task_id=$1 AND agent_session_id=$2 AND tool_call_key=$3 FOR UPDATE`, current.ID, call.AgentSessionID, call.CallKey).
 				Scan(&existingStepID, &existingToolName, &existingRevision, &existingDigest, &existingAttempt, &existingRetryOf)
 			if err == nil {
-				if existingStepID != progress.Steps[0].ID || existingToolName != call.ToolName || existingRevision != call.TaskRevision ||
+				if existingStepID != progress.Steps[toolStepIndex].ID || existingToolName != call.ToolName || existingRevision != call.TaskRevision ||
 					!bytes.Equal(existingDigest, call.RequestDigest) {
 					return domain.NewError(domain.CodeIdempotencyConflict, "tool call identity was reused with different inputs")
 				}
-				progress.Steps[0].Attempt, progress.Steps[0].RetryOfStepID = existingAttempt, existingRetryOf
+				progress.Steps[toolStepIndex].Attempt, progress.Steps[toolStepIndex].RetryOfStepID = existingAttempt, existingRetryOf
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("read existing task tool call step: %w", err)
-			} else if progress.Steps[0].Attempt < 1 {
-				progress.Steps[0].Attempt = 1
+			} else if progress.Steps[toolStepIndex].Attempt < 1 {
+				progress.Steps[toolStepIndex].Attempt = 1
 			}
 		}
 		if current.WorkspaceID.Valid && !current.ProjectID.Valid {
@@ -3342,7 +3442,7 @@ WHERE task_steps.task_id=EXCLUDED.task_id AND task_steps.sequence=EXCLUDED.seque
 			}
 		}
 		if call := progress.ToolCall; call != nil && call.DetailState == "available" {
-			step := progress.Steps[0]
+			step := progress.Steps[toolStepIndex]
 			if _, err := tx.Exec(ctx, `SAVEPOINT task_step_detail_write`); err != nil {
 				return fmt.Errorf("start encrypted Task step detail savepoint: %w", err)
 			}
@@ -3363,7 +3463,7 @@ ON CONFLICT (task_id,step_id) DO UPDATE SET task_revision=EXCLUDED.task_revision
 					return fmt.Errorf("mark unavailable encrypted Task step detail: %w", err)
 				}
 				step.DetailState = "not_recorded"
-				progress.Steps[0] = step
+				progress.Steps[toolStepIndex] = step
 				call.DetailState, call.DetailCiphertext, call.DetailSHA256, call.ContentEvidenceSHA256, call.DetailSizeBytes =
 					"not_recorded", nil, nil, nil, 0
 			} else if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT task_step_detail_write`); err != nil {

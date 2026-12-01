@@ -333,6 +333,18 @@ func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 
 func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 	fields := []zap.Field{zap.String("task_id", taskID), zap.String("error_type", fmt.Sprintf("%T", err))}
+	var startupFailure interface {
+		RecoveryDiagnostic() app.AgentRecoveryDiagnostic
+	}
+	if errors.As(err, &startupFailure) {
+		diagnostic := startupFailure.RecoveryDiagnostic()
+		if diagnostic.Stage == app.AgentRecoveryStageCloudDSHStartup && app.IsCloudDSHFreshStartupFailure(diagnostic.ReasonCode) {
+			fields = append(fields, zap.String("failure_stage", diagnostic.Stage), zap.String("failure_reason", diagnostic.ReasonCode))
+			if cloudDSHValidRuntimeStartupStage(diagnostic.FailureStage) || cloudDSHValidPreModelFailureStage(cloudDSHPreModelFailureStage(diagnostic.FailureStage)) {
+				fields = append(fields, zap.String("failure_code", diagnostic.FailureStage))
+			}
+		}
+	}
 	var modelFailure cloudDSHModelFailureDiagnosticSource
 	if errors.As(err, &modelFailure) {
 		diagnostic := modelFailure.ModelFailureDiagnostic()
@@ -395,9 +407,26 @@ func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 	}
 	var staged interface{ RuntimeStartupStage() string }
 	if errors.As(err, &staged) {
-		fields = append(fields, zap.String("runtime_startup_stage", staged.RuntimeStartupStage()))
+		if stage := staged.RuntimeStartupStage(); cloudDSHValidRuntimeStartupStage(stage) {
+			fields = append(fields, zap.String("runtime_startup_stage", stage))
+		}
 	}
 	return fields
+}
+
+func cloudDSHValidRuntimeStartupStage(stage string) bool {
+	switch stage {
+	case "runtime_control_read", "runtime_control_ready", "runtime_control_start", "runtime_control_start_validation",
+		"runtime_handshake_response", "runtime_handshake_timeout", "runtime_handshake_write", "runtime_process_pipes", "runtime_protocol_mismatch",
+		"runtime_supervisor_start", "stale_runtime_recovery", "task_child_start_failed", "task_guardian_arm",
+		"task_guardian_started", "task_process_admission_rejected", "task_process_admission_send",
+		"task_protocol_admission_rejected", "task_protocol_start_invalid", "task_start_frame_invalid", "task_start_frame_send",
+		"container_attach", "container_create", "container_preflight", "container_preflight_cleanup", "container_start",
+		"container_started_inspect", "guardian_arm", "guardian_arm_cleanup", "guardian_started", "image_validation",
+		"launch_identity", "script_path", "startup_expired", "workspace_mount":
+		return true
+	}
+	return false
 }
 
 func (w *TaskWorker) validClaim(value task.Task) bool {

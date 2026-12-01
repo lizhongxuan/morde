@@ -105,6 +105,19 @@ VALUES ($1,'acme/demo')`, connectorID); err != nil {
 	if stored, replayed, err := fixture.route.store.RecordTaskGitHubIssueBaseline(ctx, issueBaseline); err != nil || replayed || !stored.Current {
 		t.Fatalf("record unique source-identical pinned B01 receipt: replay=%t current=%t err=%v", replayed, stored.Current, err)
 	}
+	storedBaseline, err := fixture.route.store.GetTaskGitHubIssueBaseline(ctx, current.Task.OwnerID, current.Task.ID,
+		*current.Task.CurrentRevision, issueBaseline.ReceiptSHA256)
+	if err != nil || !storedBaseline.Current {
+		t.Fatalf("reload pinned B01 receipt: current=%t err=%v", storedBaseline.Current, err)
+	}
+	var storedReceipt struct {
+		WorkspaceCopy struct {
+			ComparisonMethod string `json:"comparison_method"`
+		} `json:"workspace_copy"`
+	}
+	if err := json.Unmarshal(storedBaseline.Evidence.Receipt, &storedReceipt); err != nil || storedReceipt.WorkspaceCopy.ComparisonMethod != "git_tree_sha1_v1" {
+		t.Fatalf("persisted B01 comparison method = %q, err=%v", storedReceipt.WorkspaceCopy.ComparisonMethod, err)
+	}
 	var sourceMessageID, sourceContent string
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT id,content FROM conversation_messages
 WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Scan(&sourceMessageID, &sourceContent); err != nil {
@@ -851,6 +864,7 @@ func recordPinnedTaskValidationIssueBaseline(t *testing.T, fixture mcpConnectorO
 	workspaceCopy := receipt["workspace_copy"].(map[string]any)
 	workspaceCopy["comparison_state"] = "observed"
 	workspaceCopy["matches_source_content"] = true
+	workspaceCopy["comparison_method"] = "git_tree_sha1_v1"
 	delete(workspaceCopy, "comparison_reason")
 	receipt["receipt_sha256"] = ""
 	draft, err := json.Marshal(receipt)

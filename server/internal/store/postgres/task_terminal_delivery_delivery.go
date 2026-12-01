@@ -636,9 +636,18 @@ func safeTaskTerminalFailureCode(payload []byte) string {
 	var event struct {
 		Reason    string `json:"reason"`
 		ErrorCode string `json:"error_code"`
+		Detail    struct {
+			Phase  string `json:"phase"`
+			Stage  string `json:"recovery_stage"`
+			Reason string `json:"recovery_reason"`
+		} `json:"detail"`
 	}
 	if json.Unmarshal(payload, &event) != nil {
 		return "unknown"
+	}
+	if event.Detail.Phase == "startup" && event.Detail.Stage == app.AgentRecoveryStageCloudDSHStartup &&
+		app.IsCloudDSHFreshStartupFailure(event.Detail.Reason) {
+		return event.Detail.Reason
 	}
 	for _, code := range []string{event.ErrorCode, event.Reason} {
 		switch code {

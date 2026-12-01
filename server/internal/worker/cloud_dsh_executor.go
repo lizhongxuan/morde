@@ -94,6 +94,45 @@ var errCloudDSHModelResultUnavailable = errors.New("dsh model result is unavaila
 
 var errCloudDSHConnectionInterrupted = errors.New("dsh connection ended before a verified result")
 var errCloudDSHStartBeforeDispatch = errors.New("dsh Task start was not confirmed before dispatch")
+var errCloudDSHInitialSourceInvalid = errors.New("initial conversation source reference is invalid")
+var errCloudDSHLongInitialSourceUnavailable = errors.New("long initial Task message source reference is unavailable")
+
+// cloudDSHFreshStartupError records a bounded failure only when the caller
+// has confirmed that this fresh Task attempt did not dispatch model or tool
+// work. Its cause is retained for errors.Is/As, but never rendered in logs.
+type cloudDSHFreshStartupError struct {
+	diagnostic app.AgentRecoveryDiagnostic
+	cause      error
+}
+
+func (e cloudDSHFreshStartupError) Error() string {
+	switch {
+	case errors.Is(e.cause, errCloudDSHInitialSourceInvalid):
+		return errCloudDSHInitialSourceInvalid.Error()
+	case errors.Is(e.cause, errCloudDSHLongInitialSourceUnavailable):
+		return errCloudDSHLongInitialSourceUnavailable.Error()
+	default:
+		return "dsh task startup failed before dispatch"
+	}
+}
+func (e cloudDSHFreshStartupError) Unwrap() error { return e.cause }
+func (e cloudDSHFreshStartupError) RecoveryDiagnostic() app.AgentRecoveryDiagnostic {
+	return e.diagnostic
+}
+
+func newCloudDSHFreshStartupError(reason, stage string, cause error) error {
+	return cloudDSHFreshStartupError{diagnostic: app.AgentRecoveryDiagnostic{
+		Stage: app.AgentRecoveryStageCloudDSHStartup, ReasonCode: reason, FailureStage: stage,
+	}, cause: cause}
+}
+
+func cloudDSHSafeRuntimeStartupStage(cause error) string {
+	var startup *cloudDSHRuntimeStartupError
+	if errors.As(cause, &startup) && cloudDSHValidRuntimeStartupStage(startup.RuntimeStartupStage()) {
+		return startup.RuntimeStartupStage()
+	}
+	return ""
+}
 
 // errCloudDSHBackgroundOutputPending asks the task worker to reclaim the Task
 // after its lease expires so a completed parent checkpoint can resume with a
@@ -590,6 +629,12 @@ type cloudDSHDetailedRecoveryTools interface {
 	PauseRecoveryDiagnostic(context.Context, task.Task, app.AgentRecoveryDiagnostic) error
 }
 
+// The implementation must atomically verify the current Task lease and the
+// exact previous Agent's stop proof before persisting an unknown recovery wait.
+type cloudDSHStoppedRecoveryTools interface {
+	PauseStoppedRecoveryDiagnostic(context.Context, task.Task, app.AgentRecoveryDiagnostic) error
+}
+
 type cloudDSHModelRecoveryTools interface {
 	PauseModelRecovery(context.Context, task.Task, string) error
 }
@@ -649,12 +694,32 @@ func pauseCloudDSHRecovery(ctx context.Context, tools CloudDSHRecoveryTools, val
 		reason := app.AgentRecoveryReasonUnclassifiedRuntime
 		if errors.Is(cause, errCloudDSHStartBeforeDispatch) {
 			reason = app.AgentRecoveryReasonRuntimeStartFailedBeforeDispatch
+			if cloudDSHSafeRuntimeStartupStage(cause) == "task_protocol_start_invalid" {
+				reason = app.AgentRecoveryReasonRuntimeStartInvalid
+			}
 		}
 		return detailed.PauseRecoveryDiagnostic(ctx, value, app.AgentRecoveryDiagnostic{
 			Stage: app.AgentRecoveryStageCloudDSHRun, ReasonCode: reason,
 		})
 	}
 	return tools.PauseRecovery(ctx, value)
+}
+
+// reportCloudDSHFreshStartupFailure is only called for the original claimed
+// Task with no prior Agent or checkpoint, after any started process has a
+// confirmed stop. The original error remains visible to the worker logger.
+func (e *CloudDSHExecutor) reportCloudDSHFreshStartupFailure(ctx context.Context, value task.Task, cause error) error {
+	var failure cloudDSHFreshStartupError
+	if !errors.As(cause, &failure) || ctx.Err() != nil {
+		return cause
+	}
+	tools, ok := e.options.Tools.(cloudDSHDetailedRecoveryTools)
+	if !ok {
+		return cause
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(cause, tools.PauseRecoveryDiagnostic(persistCtx, value, failure.diagnostic))
 }
 
 type CloudDSHCompleter interface {
@@ -959,20 +1024,53 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		}
 		value.ConversationContext = original
 	} else if err := openCloudDSHTaskSummary(value, value.ConversationContext, e.options.SummarySealer); err != nil {
+		if freshAgent {
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", err))
+		}
 		return err
+	}
+	webResearch := cloudDSHWebResearchProfileActive(value)
+	if freshAgent && webResearch && value.ToolsDisabled {
+		return e.reportCloudDSHFreshStartupFailure(ctx, value,
+			newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshWebToolsDisabled, "", nil))
+	}
+	if freshAgent && webResearch && e.options.ToolCapabilities == nil {
+		return e.reportCloudDSHFreshStartupFailure(ctx, value,
+			newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshWebCapabilityUnavailable, "", nil))
 	}
 	toolsAllowed := false
 	if e.options.ToolCapabilities != nil {
 		allowed, err := e.options.ToolCapabilities.TaskToolCapability(ctx, value)
 		if err != nil {
+			if freshAgent && webResearch {
+				return e.reportCloudDSHFreshStartupFailure(ctx, value,
+					newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshWebCapabilityUnavailable, "", err))
+			}
+			if freshAgent {
+				return e.reportCloudDSHFreshStartupFailure(ctx, value,
+					newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", err))
+			}
 			return fmt.Errorf("dsh model tool capability is unavailable: %w", err)
 		}
 		toolsAllowed = allowed
 	} else if e.options.Tools != nil || e.options.Children != nil {
+		if freshAgent {
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", nil))
+		}
 		return errors.New("dsh model tool capability is unavailable")
 	}
 	if value.ToolsDisabled {
 		toolsAllowed = false
+	}
+	if freshAgent && webResearch && !toolsAllowed {
+		return e.reportCloudDSHFreshStartupFailure(ctx, value,
+			newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshWebModelToolsUnsupported, "", nil))
+	}
+	if freshAgent && webResearch && e.options.Tools == nil {
+		return e.reportCloudDSHFreshStartupFailure(ctx, value,
+			newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshWebToolsUnavailable, "", nil))
 	}
 	streamAllowed := false
 	if !toolsAllowed && e.options.TextStreams != nil && e.options.StreamCapability != nil {
@@ -983,21 +1081,48 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	}
 	instanceID, err := randomCloudDSHID("agent_")
 	if err != nil {
+		if freshAgent {
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", err))
+		}
 		return err
 	}
 	sessionID := value.AgentSessionID
 	if freshAgent {
 		sessionID, err = randomCloudDSHID("session_")
 		if err != nil {
-			return err
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", err))
 		}
 	}
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
+		if freshAgent {
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", err))
+		}
 		return err
 	}
 	accountRuntime, err := e.options.AccountRuntimes.Acquire(ctx, value.OwnerID, value.ConversationID)
 	if err != nil {
+		if freshAgent {
+			stage := cloudDSHSafeRuntimeStartupStage(err)
+			reason := app.AgentRecoveryReasonFreshRuntimeStartFailed
+			if stage == "runtime_protocol_mismatch" {
+				reason = app.AgentRecoveryReasonFreshRuntimeProtocolMismatch
+			}
+			return e.reportCloudDSHFreshStartupFailure(ctx, value,
+				newCloudDSHFreshStartupError(reason, stage, err))
+		}
+		if recoveringAgent && ctx.Err() == nil && cloudDSHSafeRuntimeStartupStage(err) == "runtime_protocol_mismatch" {
+			if tools, ok := e.options.Tools.(cloudDSHStoppedRecoveryTools); ok {
+				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return errors.Join(err, tools.PauseStoppedRecoveryDiagnostic(persistCtx, value, app.AgentRecoveryDiagnostic{
+					Stage: app.AgentRecoveryStageCloudDSHRun, ReasonCode: app.AgentRecoveryReasonRuntimeProtocolMismatch,
+				}))
+			}
+		}
 		return err
 	}
 	runtimeFence := accountRuntime.runtime.Fence
@@ -1040,6 +1165,9 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			}
 			retErr = errors.Join(retErr, errors.New("dsh process-tree stop is unconfirmed"))
 			return
+		}
+		if freshAgent {
+			retErr = e.reportCloudDSHFreshStartupFailure(ctx, value, retErr)
 		}
 		if errors.Is(retErr, errCloudDSHPersonalMemoryChanged) && ctx.Err() == nil {
 			if pauser, ok := e.options.Tools.(interface {
@@ -1090,6 +1218,9 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	defer cancelCause(nil)
 	input, output, err := accountRuntime.StartTask(runCtx, fence, nonce, lease)
 	if err != nil {
+		if freshAgent {
+			return newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, cloudDSHSafeRuntimeStartupStage(err), err)
+		}
 		return errors.New("dsh supervisor could not start the process")
 	}
 	if input != nil {
@@ -1099,6 +1230,9 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		defer func() { _ = output.Close() }()
 	}
 	if input == nil || output == nil {
+		if freshAgent {
+			return newCloudDSHFreshStartupError(app.AgentRecoveryReasonFreshRuntimeStartFailed, "", nil)
+		}
 		return errors.New("dsh supervisor did not provide private pipes")
 	}
 	if !lease.ExpiresAt.After(time.Now()) {
@@ -1116,7 +1250,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		}
 	}
 	err = e.runCloudDSH(runCtx, value, fence, input, output,
-		recoveringAgent && value.CheckpointThroughSequence >= 0, toolsAllowed, streamAllowed, &completion, releaseRuntimeTaskStart)
+		recoveringAgent && value.CheckpointThroughSequence >= 0, freshAgent, toolsAllowed, streamAllowed, &completion, releaseRuntimeTaskStart)
 	releaseRuntimeTaskStart()
 	cancelCause(context.Canceled)
 	<-renewDone

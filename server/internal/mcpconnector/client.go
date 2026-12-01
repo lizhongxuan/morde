@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"image/jpeg"
@@ -45,11 +46,20 @@ type ConnectorToolResult struct {
 	StructuredContent  json.RawMessage
 	Text               []string
 	Images             []ConnectorToolImage
+	Resources          []ConnectorToolResource
 }
 
 type ConnectorToolImage struct {
 	MediaType string
 	Data      []byte
+}
+
+type ConnectorToolResource struct {
+	URI       string
+	MediaType string
+	Text      string
+	Blob      []byte
+	IsBlob    bool
 }
 
 type ConnectorClient struct {
@@ -136,6 +146,7 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 				value.UnsupportedContent = true
 				value.Text = nil
 				value.Images = nil
+				value.Resources = nil
 				return value
 			}
 			resultBytes += len(item.Text)
@@ -143,6 +154,7 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 				value.UnsupportedContent = true
 				value.Text = nil
 				value.Images = nil
+				value.Resources = nil
 				return value
 			}
 			value.Text = append(value.Text, item.Text)
@@ -159,6 +171,42 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 				continue
 			}
 			value.Images = append(value.Images, ConnectorToolImage{MediaType: item.MIMEType, Data: append([]byte(nil), item.Data...)})
+		case *sdk.EmbeddedResource:
+			if item == nil || item.Resource == nil || value.IsError || len(value.Resources) != 0 ||
+				item.Resource.URI == "" || len(item.Resource.URI) > 2048 || !utf8.ValidString(item.Resource.URI) ||
+				strings.ContainsAny(item.Resource.URI, "\x00\r\n") || len(item.Resource.MIMEType) > 256 ||
+				!utf8.ValidString(item.Resource.MIMEType) || strings.ContainsAny(item.Resource.MIMEType, "\x00\r\n") ||
+				item.Resource.Blob != nil && item.Resource.Text != "" ||
+				base64.StdEncoding.EncodedLen(len(item.Resource.Blob)) > 64<<10 || len(item.Resource.Text) > 64<<10 {
+				value.UnsupportedContent = true
+				value.Resources = nil
+				value.Images = nil
+				continue
+			}
+			resourceBytes := len(item.Resource.URI) + len(item.Resource.MIMEType)
+			resource := ConnectorToolResource{URI: item.Resource.URI, MediaType: item.Resource.MIMEType}
+			if item.Resource.Blob != nil {
+				resource.IsBlob = true
+				resource.Blob = append([]byte(nil), item.Resource.Blob...)
+				resourceBytes += base64.StdEncoding.EncodedLen(len(item.Resource.Blob))
+			} else {
+				if !utf8.ValidString(item.Resource.Text) {
+					value.UnsupportedContent = true
+					value.Resources = nil
+					value.Images = nil
+					continue
+				}
+				resource.Text = item.Resource.Text
+				resourceBytes += len(item.Resource.Text)
+			}
+			resultBytes += resourceBytes
+			if resultBytes > 64<<10 {
+				value.UnsupportedContent = true
+				value.Resources = nil
+				value.Images = nil
+				continue
+			}
+			value.Resources = append(value.Resources, resource)
 		default:
 			value.UnsupportedContent = true
 			value.Images = nil
@@ -170,6 +218,7 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 			value.UnsupportedContent = true
 			value.Text = nil
 			value.Images = nil
+			value.Resources = nil
 			return value
 		}
 		resultBytes += len(encoded)
@@ -177,6 +226,7 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 			value.UnsupportedContent = true
 			value.Text = nil
 			value.Images = nil
+			value.Resources = nil
 			return value
 		}
 		value.StructuredContent = encoded
@@ -184,8 +234,12 @@ func decodeConnectorToolResult(result *sdk.CallToolResult) ConnectorToolResult {
 	if value.IsError && len(value.Images) != 0 {
 		value.UnsupportedContent = true
 	}
+	if value.IsError && len(value.Resources) != 0 {
+		value.UnsupportedContent = true
+	}
 	if value.UnsupportedContent {
 		value.Images = nil
+		value.Resources = nil
 	}
 	return value
 }

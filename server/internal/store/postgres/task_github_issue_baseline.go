@@ -26,8 +26,8 @@ type taskGitHubIssueBaselineRecord struct {
 
 // RecordTaskGitHubIssueBaseline appends a receipt only after its Task,
 // Workspace, current MCP grant, approved reads, and durable results agree in
-// one transaction. The Task row is the first lock so revision updates cannot
-// race evidence insertion.
+// one transaction. Project Workspace locks precede the Task lock; the Task
+// identity is rechecked after locking so revision updates cannot race insertion.
 func (s *Store) RecordTaskGitHubIssueBaseline(ctx context.Context, value app.TaskGitHubIssueBaselineEvidence) (
 	app.StoredTaskGitHubIssueBaseline, bool, error) {
 	if ctx == nil {
@@ -39,9 +39,18 @@ func (s *Store) RecordTaskGitHubIssueBaseline(ctx context.Context, value app.Tas
 	var result app.StoredTaskGitHubIssueBaseline
 	replayed := false
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		fence, projectScoped, err := lockGitHubBaselineProjectWorkspaceFence(ctx, tx, value)
+		if err != nil {
+			return err
+		}
 		current, err := lockTaskGitHubIssueBaselineTask(ctx, tx, value.OwnerID, value.TaskID, true)
 		if err != nil {
 			return err
+		}
+		if projectScoped {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, value.TaskID, fence); err != nil {
+				return err
+			}
 		}
 		var existingID int64
 		err = tx.QueryRow(ctx, `SELECT id FROM task_github_issue_baselines
@@ -132,6 +141,14 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND receipt_sha256=$4`, ow
 		if err != nil {
 			return err
 		}
+		fence, projectScoped, err := lockGitHubBaselineProjectWorkspaceFence(ctx, tx, record.Evidence)
+		if err != nil {
+			if baselineStalenessError(err) {
+				result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
+				return nil
+			}
+			return err
+		}
 		current, err := lockTaskGitHubIssueBaselineTask(ctx, tx, ownerID, taskID, false)
 		if errors.Is(err, pgx.ErrNoRows) || domain.CodeOf(err) == domain.CodeNotFound {
 			result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
@@ -139,6 +156,15 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND receipt_sha256=$4`, ow
 		}
 		if err != nil {
 			return err
+		}
+		if projectScoped {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, fence); err != nil {
+				if baselineStalenessError(err) {
+					result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
+					return nil
+				}
+				return err
+			}
 		}
 		if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != revision || *current.DesiredRevision != revision {
 			result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
@@ -193,12 +219,27 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id LIMIT 2 FOR SH
 		if err != nil {
 			return err
 		}
+		fence, projectScoped, err := lockGitHubBaselineProjectWorkspaceFence(ctx, tx, record.Evidence)
+		if err != nil {
+			if baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState {
+				return nil
+			}
+			return err
+		}
 		current, err := lockTaskGitHubIssueBaselineTask(ctx, tx, ownerID, taskID, false)
 		if errors.Is(err, pgx.ErrNoRows) || domain.CodeOf(err) == domain.CodeNotFound {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if projectScoped {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, taskID, fence); err != nil {
+				if baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState {
+					return nil
+				}
+				return err
+			}
 		}
 		if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != revision || *current.DesiredRevision != revision {
 			return nil
@@ -213,6 +254,33 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id LIMIT 2 FOR SH
 		return nil
 	})
 	return result, err
+}
+
+// Project Workspace and Host revocation acquire project/Host locks before the
+// Task lock. Take the same fence before locking the Task, then recheck the
+// Task's binding after the lock. Personal Tasks retain their existing order.
+func lockGitHubBaselineProjectWorkspaceFence(ctx context.Context, tx pgx.Tx,
+	value app.TaskGitHubIssueBaselineEvidence) (projectTaskWorkspaceFence, bool, error) {
+	if value.ProjectID == "" {
+		return projectTaskWorkspaceFence{}, false, nil
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND owner_id=$2)`, value.TaskID, value.OwnerID).Scan(&exists); err != nil {
+		return projectTaskWorkspaceFence{}, false, fmt.Errorf("inspect GitHub Issue baseline Task owner: %w", err)
+	}
+	if !exists {
+		return projectTaskWorkspaceFence{}, false, domain.NewError(domain.CodeNotFound, "task not found")
+	}
+	fence, err := lockProjectTaskWorkspaceFence(ctx, tx, value.TaskID, false)
+	if err != nil {
+		return projectTaskWorkspaceFence{}, false, err
+	}
+	if fence.projectID != value.ProjectID || fence.actorID != value.InitiatorID || fence.workspaceID != value.WorkspaceID ||
+		fence.workspaceOwnerID != value.WorkspaceOwnerID || fence.resourceVersion == nil ||
+		*fence.resourceVersion != value.WorkspaceProjectResourceVersion {
+		return projectTaskWorkspaceFence{}, false, domain.NewError(domain.CodeConflict, "GitHub Issue baseline project Workspace changed")
+	}
+	return fence, true, nil
 }
 
 func lockTaskGitHubIssueBaselineTask(ctx context.Context, tx pgx.Tx, ownerID, taskID string, forUpdate bool) (task.Task, error) {
@@ -256,6 +324,16 @@ func verifyTaskGitHubIssueBaselineCurrent(ctx context.Context, tx pgx.Tx, curren
 	}
 	if creating && (current.Status != task.StatusRunning || current.Lease.Owner == "" || current.Lease.ExpiresAt == nil) {
 		return domain.NewError(domain.CodeConflict, "GitHub Issue baseline requires the current running Task lease")
+	}
+	if creating {
+		var leaseCurrent bool
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(lease_expires_at>clock_timestamp(),false)
+FROM tasks WHERE id=$1 AND owner_id=$2`, current.ID, current.OwnerID).Scan(&leaseCurrent); err != nil {
+			return fmt.Errorf("check GitHub Issue baseline Task lease: %w", err)
+		}
+		if !leaseCurrent {
+			return domain.NewError(domain.CodeConflict, "GitHub Issue baseline requires the current running Task lease")
+		}
 	}
 	if current.ProjectID != "" {
 		ownerID, version, err := lockProjectTaskWorkspaceAccess(contextWithoutProjectWorkspacePermit(ctx), tx,

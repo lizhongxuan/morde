@@ -64,6 +64,7 @@ type AssistantTaskStatusInput = {
   current_step?: string | null;
   current_revision?: number | null;
   desired_revision?: number | null;
+  current_revision_started?: boolean;
   result_message_published?: boolean;
   result_message_pending?: boolean;
   outcome?: Task['outcome'];
@@ -1171,8 +1172,8 @@ function stepPresentationTitle(title: string): string {
     .find((value) => title.startsWith(value));
   if (!prefix) return title;
   const name = title.slice(prefix.length);
-  if (name === 'morde_web_search' || name.includes('searxng_web_search')) return '搜索网页';
-  if (name === 'morde_web_read' || name.includes('web_url_read')) return '读取网页';
+  if (name === 'morde_web_search' || name === 'searxng_web_search') return '搜索网页';
+  if (name === 'morde_web_read' || name === 'web_url_read') return '读取网页';
   if (name === 'morde_workspace_list') return '查看电脑文件';
   if (name === 'morde_workspace_read') return '读取电脑文件';
   if (name === 'morde_workspace_search') return '搜索工作区文件';
@@ -1181,7 +1182,7 @@ function stepPresentationTitle(title: string): string {
   if (['write_file', 'file_write', 'workspace_write_file'].includes(name)) return '保存电脑文件';
   if (['list_files', 'file_list', 'workspace_list_files'].includes(name)) return '查看电脑文件';
   if (['delete_file', 'file_delete', 'workspace_delete_file'].includes(name)) return '删除电脑文件';
-  if (prefix === mcpPrefix) return name.startsWith('morde_mcp_') ? '使用 MCP 工具' : `使用 MCP 工具：${name}`;
+  if (prefix === mcpPrefix) return '使用 MCP 工具';
   if (name.startsWith('browser_')) return '操作浏览器';
   if (name.startsWith('desktop_')) return '操作云端电脑';
   if (name.startsWith('file_')) return '处理文件';
@@ -1190,10 +1191,9 @@ function stepPresentationTitle(title: string): string {
 }
 
 function stepDetailToolName(step: TaskStep, fallback?: string | null): string | undefined {
-  const prefix = 'Run cloud dsh MCP tool: ';
-  if (!step.title.startsWith(prefix)) return fallback ?? undefined;
-  const name = step.title.slice(prefix.length);
-  return name.startsWith('morde_mcp_') || !name ? 'MCP 工具' : name;
+  const title = taskActivityStepTitle(step);
+  if (title !== '使用工具' || step.detail_state === 'restricted' || step.tool_name) return title;
+  return taskToolNameLabel(fallback) ?? title;
 }
 
 function stepDetailObject(step: TaskStep, object: string | null): string | null {
@@ -1225,6 +1225,23 @@ function taskActivityTypeLabel(type: string): string {
     case 'tool': case 'tool_call': return '工具';
     default: return '工作项';
   }
+}
+
+function taskActivityRecordTitle(type: string): string {
+  switch (type) {
+    case 'plan': return '任务计划';
+    case 'reasoning': case 'reasoning_text': case 'reasoning_summary': case 'thinking': return '分析任务';
+    case 'delegation': case 'delegated': return '协作任务';
+    case 'result': case 'return': return '协作结果';
+    case 'tool': case 'tool_call': return '使用工具';
+    default: return '工作项';
+  }
+}
+
+function taskActivityRecordContentIsUserFacing(record: TaskActivityRecord): boolean {
+  return (record.type === 'assistant_message' || record.type === 'return') &&
+    ['succeeded', 'completed', 'complete', 'recorded'].includes(record.status) &&
+    ['available', 'complete', 'partial', 'truncated'].includes(record.content_state);
 }
 
 function taskActivityStatusPresentation(record: TaskActivityRecord): { label: string; style: 'running' | 'succeeded' | 'failed' | 'unknown' } {
@@ -1267,16 +1284,6 @@ function taskActivityCompletenessText(value: string): string {
     case 'restricted': return '内容受权限限制';
     case 'failed': case 'unavailable': return '读取失败';
     default: return '完整性待确认';
-  }
-}
-
-function taskActivitySourceText(value: string): string {
-  switch (value) {
-    case 'checkpoint': case 'dsh_checkpoint': return '已提交的 Agent 检查点';
-    case 'task_plan': case 'plan': return '任务计划记录';
-    case 'tool_step': case 'task_step': return '任务工具记录';
-    case 'agent_message': case 'session_event': return 'Agent 会话记录';
-    default: return '记录来源待确认';
   }
 }
 
@@ -1404,7 +1411,10 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   const visibleRecords = revoked ? [] : allRecords;
   const stableRecordName = group.agentID
     ? visibleRecords.find((item) => item.display_name && item.agent_id === group.agentID)?.display_name : null;
-  const groupTitle = stableRecordName ? safeTaskActivityText(stableRecordName, 80).value : group.title;
+  const sourceName = stableRecordName ?? group.title;
+  const childNumber = /^SUBAGENT ([\d.]+)$/u.exec(sourceName)?.[1];
+  const groupTitle = group.isMain ? '主助手' : group.id === 'unassigned' ? '归属未确认'
+    : childNumber ? `协作助手 ${childNumber}` : '协作助手';
   const transientFailure = (history.isError && isTransientNetworkError(history.error)) ||
     (updates.isError && isTransientNetworkError(updates.error));
   useEffect(() => {
@@ -1416,7 +1426,15 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   }, [historyKey, queryClient, revoked, updatesKey]);
 
   const hasVisibleData = group.steps.length > 0 || group.currentActivity !== null || visibleRecords.length > 0;
-  if (!hasVisibleData && (!hasActivityScope || (!history.isPending && !history.isError))) return null;
+  if (!hasVisibleData && (!hasActivityScope || (!history.isPending && !history.isError))) {
+    if (group.isMain || (group.id === 'unassigned' && !(task.agents?.length))) {
+      const text = task.status === 'queued' ? '任务已收到，等待开始处理。' : taskActivityIsExecuting(task.status)
+        ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。' : '暂时还没有工作记录，任务状态会在这里更新。'
+        : '暂时没有可展示的工作记录。';
+      return <p className="muted task-work-empty" role="status">{text}</p>;
+    }
+    return null;
+  }
   return <section className="task-agent-group" key={group.id}>
     <h4><strong>{groupTitle}</strong><span aria-hidden="true" /></h4>
     {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
@@ -1425,18 +1443,17 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
       if (item.kind === 'tool_group') return <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />;
       const record = item.record;
       const isConversation = ['assistant_message', 'assistant', 'conversation'].includes(record.type);
-      const title = safeTaskActivityText(record.title || taskActivityTypeLabel(record.type), 120).value;
-      const preview = !isConversation && record.preview ? taskActivitySnippet(record.preview, 120) : null;
+      const title = taskActivityRecordTitle(record.type);
       const state = taskActivityStatusPresentation(record);
       const statusID = `task-activity-record-status-${task.id}-${record.id}`;
       return <button key={record.id} data-task-activity-id={record.id} type="button"
         className="task-activity-step-button task-work-item"
-        aria-label={isConversation ? '查看对话工作项' : `查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
+        aria-label={isConversation ? '查看对话工作项' : taskActivityTypeLabel(record.type) === '工作项'
+          ? '查看工作项' : `查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
         aria-describedby={statusID} onClick={() => onOpenRecord(task.id, record)}>
         <span className={`task-step-icon status-${state.style}`} aria-hidden="true" />
-        <span className="task-work-copy"><strong>{isConversation ? '对话' : `${taskActivityTypeLabel(record.type)} · ${title}`}</strong>
-          {preview && <small>{preview}</small>}
-        </span>
+        <span className="task-work-copy"><strong>{isConversation ? '对话' : taskActivityTypeLabel(record.type) === '工作项'
+          ? '工作项' : `${taskActivityTypeLabel(record.type)} · ${title}`}</strong></span>
         <span className="task-work-status" id={statusID}>{state.label}</span>
         <span className="task-work-arrow" aria-hidden="true">›</span>
       </button>;
@@ -1470,6 +1487,7 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
   isMainAssistantMessage: boolean;
 }) {
   const queryClient = useQueryClient();
+  const canShowContent = taskActivityRecordContentIsUserFacing(record);
   const queryKey = useMemo(() => ['task-activity-content', actorID, serviceInstanceID, conversationID, taskID, record.id] as const,
     [actorID, conversationID, record.id, serviceInstanceID, taskID]);
   const detail = useInfiniteQuery({
@@ -1481,7 +1499,7 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
       const next = lastPage.next_cursor;
       return next && allPages.length < taskActivityHistoryPageLimit && !allPageParams.includes(next) ? next : undefined;
     },
-    enabled: Boolean(actorID && serviceInstanceID && conversationID),
+    enabled: Boolean(actorID && serviceInstanceID && conversationID) && canShowContent,
     retry: false,
     gcTime: 0,
   });
@@ -1492,17 +1510,20 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
     queryClient.removeQueries({ queryKey, exact: true });
   }, [detail.error, inaccessible, queryClient, queryKey]);
   const pages = detail.data?.pages ?? [];
+  const sourceMatches = pages.length > 0 && pages.every((page) => page.id === record.id &&
+    ['agent_checkpoint', 'dsh_checkpoint'].includes(page.source));
   const content = pages.flatMap((page) => typeof page.content === 'string' ? [page.content] : []).join('');
   const hasContent = pages.some((page) => typeof page.content === 'string');
   const completeness = pages[0]?.completeness ?? record.content_state;
-  const source = pages[0]?.source;
   const detailUnavailable = inaccessible;
   const recordContent = safeTaskActivityText(content, 1_048_576);
-  const recordMessage = detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
+  const recordMessage = !canShowContent ? <p className="task-step-detail-message" role="status">{record.content_state === 'not_recorded'
+    ? '内容未记录' : '这项工作暂没有可展示的内容。'}</p>
+    : detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
     : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
       : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
         <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
-        : <>
+        : !sourceMatches ? <p className="task-step-detail-message" role="status">记录来源暂无法确认。</p> : <>
           {hasContent ? isMainAssistantMessage ? <ChatMarkdown content={recordContent.value} /> : <pre>{recordContent.value}</pre>
             : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
           {recordContent.truncated && <p className="task-step-detail-message" role="status">此消息过长，超过当前显示上限的部分已省略。</p>}
@@ -1531,21 +1552,14 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
       <dl className="task-agent-message-meta">
         <div><dt>状态</dt><dd>{taskActivityStatusPresentation(record).label}</dd></div>
         <div><dt>内容</dt><dd>{taskActivityCompletenessText(completeness)}</dd></div>
-        {source && <div><dt>来源</dt><dd>{taskActivitySourceText(source)}</dd></div>}
-        {record.task_version === null ? <div><dt>任务版本</dt><dd>未确认</dd></div>
-          : <div><dt>任务版本</dt><dd>{record.task_version}</dd></div>}
       </dl>
     </> : <>
       <p><strong>类型</strong> {taskActivityTypeLabel(record.type)}</p>
       <p><strong>状态</strong> {taskActivityStatusPresentation(record).label}</p>
       <p><strong>内容状态</strong> {taskActivityCompletenessText(completeness)}</p>
-      {source && <p><strong>来源</strong> {taskActivitySourceText(source)}</p>}
-      {record.display_name && <p><strong>Agent</strong> {safeTaskActivityText(record.display_name, 80).value}</p>}
-      {record.task_version === null ? <p><strong>任务版本</strong> 未确认</p>
-        : <p><strong>任务版本</strong> {record.task_version}</p>}
       {recordMessage}
     </>}
-    {!detailUnavailable && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
+    {!detailUnavailable && sourceMatches && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
       disabled={detail.isFetchingNextPage} onClick={() => void detail.fetchNextPage()}>
       {detail.isFetchingNextPage ? '正在读取…' : '读取更多内容'}
     </button>}
@@ -1556,14 +1570,14 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
 
 function taskAgentCurrentActivity(agent: TaskAgent): string | null {
   if (!agent.activity_phase || !agent.activity_state) return null;
-  const phaseLabels = { model: '模型', tool: '工具', subagent: '子 Agent', checkpoint: '检查点' } as const;
+  const phaseLabels = { model: '思考', tool: '工具操作', subagent: '协作任务', checkpoint: '保存进度' } as const;
   const phaseLabel = phaseLabels[agent.activity_phase as keyof typeof phaseLabels];
   if (!phaseLabel) return null;
   const phaseActivity = {
-    model: { started: '模型：正在响应', waiting: '模型：等待响应' },
-    tool: { started: '工具：正在执行', waiting: '工具：等待结果' },
-    subagent: { started: '子 Agent：正在运行', waiting: '子 Agent：等待响应' },
-    checkpoint: { started: '检查点：正在保存', waiting: '检查点：等待服务端确认' },
+    model: { started: '正在思考', waiting: '正在等待回复' },
+    tool: { started: '正在使用工具', waiting: '正在等待工具结果' },
+    subagent: { started: '协作助手正在处理', waiting: '正在等待协作结果' },
+    checkpoint: { started: '正在保存进度', waiting: '正在等待进度保存' },
   } as const;
   const terminal = { completed: '已完成', failed: '执行失败', cancelled: '已取消' } as const;
   const terminalLabel = terminal[agent.activity_state as keyof typeof terminal];
@@ -1648,7 +1662,7 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
   const safeToolName = toolName ? safeTaskActivityText(toolName, 160) : null;
   const safeObject = object !== null ? safeTaskActivityText(object) : null;
   const safeInput = data.input !== null ? safeTaskActivityText(data.input) : null;
-  const safeResult = data.result !== null ? safeTaskActivityText(data.result) : null;
+  const safeResult = data.result !== null && step.status === 'succeeded' ? safeTaskActivityText(data.result) : null;
   const contentEvidence = data.detail_state === 'available' && step.status === 'succeeded' &&
     data.content_evidence && typeof data.content_evidence === 'object' &&
     typeof data.content_evidence.preview === 'string' && data.content_evidence.preview.length > 0 &&
@@ -1833,7 +1847,7 @@ function TaskResultSources({ task }: { task: Task }) {
   const locationsByID = new Map((evidence.source_locations ?? []).map((source) => [source.id, source]));
   return <section className="task-activity-k2 task-result-sources" aria-label="结论与来源位置">
     <h3>结论与来源位置</h3>
-    <p>每条结论的定位来自它引用的同一修订工具步骤。网页请求地址和 Workspace 实时目录各自保留原有的版本限制。</p>
+    <p>以下是本次回答引用过的网页或文件位置；列出来源不代表内容已经独立核实。</p>
     <ol>
       {evidence.claims.map((claim) => {
         const text = taskValidationClaimText(task.result, claim);
@@ -1848,55 +1862,26 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
-function FormalTaskDeliverySummary({ task, message, afterSequence, actorID }: {
+function TaskReplySources({ task, message, afterSequence }: {
   task: Task;
   message: AssistantDisplayMessage;
   afterSequence: number;
-  actorID?: string;
 }) {
   const outcome = task.outcome;
+  const evidence = task.validation_detail;
   if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
       task.current_revision !== task.desired_revision || outcome.version !== 1 || outcome.state !== 'published' ||
       outcome.task_revision !== task.current_revision || outcome.message_id !== message.id ||
       (message.snapshotStatus !== undefined && message.snapshotStatus !== 'completed') ||
-      !isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, outcome)) return null;
+      !isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, outcome) ||
+      !evidence?.claims.length || task.result !== message.content || !Number.isSafeInteger(task.current_revision) ||
+      evidence.task_revision !== task.current_revision || !Number.isSafeInteger(evidence.event_sequence) ||
+      evidence.event_sequence < 0 || !Number.isSafeInteger(task.event_sequence) || evidence.event_sequence > task.event_sequence) return null;
 
-  const approval = task.pending_request && taskAttentionActionIsAvailableForCurrentUser(task, 'approve', actorID)
-    ? task.pending_request : null;
-  const clarification = task.clarification_request && taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', actorID)
-    ? task.clarification_request : null;
-  const content = safeTaskActivityText(message.content.replace(/\s+/gu, ' ').trim(), 360);
-  const replyKind = outcome.kind === 'final' ? '最终回复' : '阶段回复';
-  const evidence = task.validation_detail;
-  const evidenceIsCurrent = Boolean(evidence && Number.isSafeInteger(task.current_revision) &&
-    task.current_revision === task.desired_revision && evidence.task_revision === task.current_revision &&
-    Number.isSafeInteger(evidence.event_sequence) && evidence.event_sequence <= task.event_sequence);
-  return <section className="task-activity-k2 task-delivery-summary" data-task-delivery-summary={task.id} aria-label="当前修订正式交付摘要">
-    <header><strong>{replyKind}</strong><span>Task 修订 {outcome.task_revision}</span></header>
-    <div className="task-delivery-summary-content">
-      <strong>交付内容</strong>
-      <p>{content.value || '正式回复内容为空。'}{content.truncated ? '…' : ''}</p>
-      <a href={`#conversation-message-${encodeURIComponent(message.id)}`}>查看正式回复</a>
-    </div>
-    <div className="task-delivery-summary-evidence">
-      <p><strong>当前修订验证状态：</strong>{taskValidationStateText(task)}</p>
-      <details>
-        <summary>查看验证依据与候选</summary>
-        <section aria-label="验证依据与候选">
-          {evidenceIsCurrent ? <TaskResultSources task={task} />
-            : <p role="status">当前修订没有可展示的结论与来源映射。</p>}
-          <TaskCandidateWorkspaceReview task={task} actorID={actorID ?? ''} />
-        </section>
-      </details>
-    </div>
-    {(approval || clarification) && <div className="task-delivery-summary-actions">
-      <strong>当前待决动作</strong>
-      <ul>
-        {approval && <li><a href={`#${taskApprovalCardAnchorID(task.id, approval.id, approval.version)}`}>查看待确认操作：{safeTaskActivityText(approval.title, 120).value}</a></li>}
-        {clarification && <li><a href={`#${taskClarificationCardAnchorID(task.id, clarification.id, clarification.version)}`}>查看待补充信息</a></li>}
-      </ul>
-    </div>}
-  </section>;
+  return <details className="task-reply-sources">
+    <summary>查看来源</summary>
+    <TaskResultSources task={task} />
+  </details>;
 }
 
 function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
@@ -2254,7 +2239,7 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
   if (attention) return attention.label;
   switch (task.status) {
     case 'queued': return '排队中';
-    case 'running': return '执行中';
+    case 'running': return task.current_revision_started === false ? '启动中' : '执行中';
     case 'waiting_user': return '已中断';
     case 'pausing': return '正在暂停';
     case 'paused': return '已暂停';
@@ -2291,29 +2276,87 @@ function taskActivitySnippet(value: string, maximumCharacters: number): string |
   return first ? safeTaskActivityText(first, maximumCharacters).value : null;
 }
 
+const taskToolNameLabels: Record<string, string> = {
+  shell_exec: '运行命令',
+  morde_task_plan_update: '更新工作计划',
+  morde_web_search: '搜索网页',
+  morde_web_read: '读取网页',
+  morde_workspace_list: '查看电脑文件',
+  morde_workspace_read: '读取电脑文件',
+  morde_workspace_read_range: '读取电脑文件',
+  morde_workspace_search: '搜索工作区文件',
+  morde_workspace_write: '保存电脑文件',
+  morde_read_task_attachment: '读取附件',
+};
+
+function taskToolNameLabel(name?: string | null): string | undefined {
+  return name && Object.hasOwn(taskToolNameLabels, name) ? taskToolNameLabels[name] : undefined;
+}
+
 function taskActivityStepTitle(step: TaskStep): string {
   const title = stepTitle(step);
+  if (step.kind === 'tool' && step.title === 'Workspace action' && step.detail_state === 'restricted') return '使用工具';
   if (title === 'Complete cloud task') return '执行已结束';
-  if (title === 'Review cloud task recovery') return '核对任务恢复状态';
+  if (title === 'Review cloud task recovery') return '任务恢复';
   if (title === 'Review connector result') return '核对连接器结果';
+  if (title === '任务启动失败' && step.kind === 'verification' && step.status === 'failed') return title;
+  if ((step.kind === 'verification' || step.kind === 'verify') &&
+      (title === '任务恢复失败' || Object.hasOwn(taskRecoveryExplanations, title))) return title;
   if (/^the model request could not be verified\b/iu.test(title)) return '模型请求未能确认';
   if (/^the cloud dsh session completed\b/iu.test(title)) return '任务会话已结束';
   if (/^the task (?:failed|was interrupted)\b/iu.test(title)) return '任务未完成';
   if (/^(?:internal|runtime) error\b|^traceback\b/iu.test(title)) return '运行步骤失败';
-  return title;
+  const toolNameTitle = step.kind === 'tool' ? taskToolNameLabel(step.tool_name) : undefined;
+  if (toolNameTitle && title !== step.title && title !== '使用工具' && title !== '使用 MCP 工具' && title !== toolNameTitle) {
+    return '使用工具';
+  }
+  if (toolNameTitle) return toolNameTitle;
+  if (title !== step.title) return title;
+  if (step.kind === 'tool') return '使用工具';
+  if (step.kind === 'verification' || step.kind === 'verify') return '核对处理状态';
+  if (step.kind === 'wait') return '等待处理';
+  if (step.kind === 'clarification') return '补充信息';
+  if (step.kind === 'subagent' || step.kind === 'batch_item' || step.kind === 'batch_result') return '协作处理';
+  if (step.kind === 'result') return '整理结果';
+  return '处理任务';
 }
+
+const taskRecoveryExplanations: Record<string, string> = {
+  '消息超过模型输入上限': '消息及上下文超过当前模型输入上限，原文已保留；请缩短后重新发送。',
+  '模型调用结果待核对': '模型调用的结果或用量尚未确认，任务已暂停；请先核对后再决定是否恢复。',
+  '模型服务认证未通过': '模型服务的认证或授权未通过，任务已暂停；请检查模型连接及授权。',
+  '模型服务暂时限流': '模型服务暂时限流，任务已暂停；本次调用结果和用量如尚未确认，需先核对后再恢复。',
+  '当前模型无法读取附件': '当前模型无法读取附件，请切换到支持工具的模型，或将附件内容粘贴到对话中。',
+  '回复已中断': '已显示的部分回复与模型最终结果不一致，回复已中断；请重新发送消息。',
+  '模型重试已耗尽': '模型服务暂时无法恢复，任务已暂停。',
+};
+
+const taskRecoveryFailureExplanations = new Set([
+  '任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。',
+  '任务恢复时发现服务端和执行环境的版本不匹配；先前操作是否完成仍需核对。请联系管理员检查并更新执行环境。',
+]);
+
+const taskStartupFailureExplanations = new Set([
+  '当前模型的工具调用能力尚未确认可用，暂时无法联网查询；请检查模型连接或换用已确认支持工具的模型。',
+  '本次使用的是仅文本模式，无法联网查询；请使用支持工具的模型重新发起。',
+  '网页搜索或读取工具当前不可用或未获授权，无法完成联网查询；请检查工具配置和权限。',
+  '无法核实当前模型的工具调用能力，暂时不能联网查询；请检查模型连接。',
+  '任务在开始前遇到问题，尚未开始执行；请稍后重试或联系管理员排查。',
+  '任务启动信息未通过执行环境校验，请联系管理员检查服务和执行环境的版本。',
+  '服务端和任务执行环境的版本不匹配，任务未能开始；请联系管理员更新并核对执行环境。',
+]);
 
 function taskStepFailureText(step: TaskStep): string {
   switch (step.failure_reason) {
-    case 'not_dispatched': return '工具未派发，当前记录未显示它已开始执行。';
-    case 'tool_failed_after_dispatch': return '工具已派发后报告失败；展开查看已记录的执行详情。';
+    case 'not_dispatched': return '工具操作还没有开始。';
+    case 'tool_failed_after_dispatch': return '工具开始执行后报告失败；展开查看已记录的详情。';
     case 'tool_execution_failed': return '工具执行已确认失败；请查看已记录的执行详情。';
     case 'side_effect_unknown': return '执行结果尚未确认，暂不提供重试；先核对已记录状态，避免重复操作。';
     case 'authorization_changed': return '执行期间授权状态发生变化；请核对权限和操作状态后再继续。';
     case 'resource_changed': return '目标资源状态发生变化；请先核对当前状态，再决定下一步。';
     case 'connector_rate_limited': return step.retry_after_at && Number.isFinite(Date.parse(step.retry_after_at))
-      ? `连接器限流，最早可在 ${formatDate(step.retry_after_at)} 后手动重试。`
-      : '连接器触发限流，重试时间尚未记录。';
+      ? `工具请求过于频繁，服务提示最早可在 ${formatDate(step.retry_after_at)} 后再试。`
+      : '工具请求过于频繁，可再试的时间尚未记录。';
     default: return '步骤失败，但当前记录没有可确认的失败原因。';
   }
 }
@@ -2321,8 +2364,16 @@ function taskStepFailureText(step: TaskStep): string {
 function taskActivityStepSummary(step: TaskStep): string {
   const summary = step.summary.trim();
   const source = summary || taskActivityStepTitle(step);
+  if (step.title === '任务启动失败' && step.status === 'failed' && taskStartupFailureExplanations.has(summary)) return summary;
   if (step.status === 'failed' && step.failure_reason) return `操作失败 — ${taskStepFailureText(step)}`;
+  if ((step.kind === 'verification' || step.kind === 'verify') && step.title === '任务恢复失败') {
+    return taskRecoveryFailureExplanations.has(summary) ? summary : '任务恢复未能完成，先前操作是否完成仍需核对。';
+  }
+  if ((step.kind === 'verification' || step.kind === 'verify') && Object.hasOwn(taskRecoveryExplanations, step.title)) {
+    return taskRecoveryExplanations[step.title]!;
+  }
   if (/^the model request could not be verified\b/iu.test(source)) return '模型服务未返回可确认的结果。';
+  if (step.title === 'Review cloud task recovery' && step.status === 'unknown') return '任务中断，暂时无法确认结果。';
   if (/^the cloud dsh session completed\b/iu.test(source)) return '任务会话已结束，结果未能确认。';
   if (/^the task (?:failed|was interrupted)\b|^(?:internal|runtime) error\b|^traceback\b/iu.test(source)) return '此步骤执行失败，详细原因暂不可用。';
   if (/^(?:the cloud dsh (?:mcp )?tool completed and its result was saved|the hostless workspace tool completed and its result was checked)\.?$/iu.test(source)) {
@@ -2330,7 +2381,7 @@ function taskActivityStepSummary(step: TaskStep): string {
     if (step.status === 'cancelled') return '操作已取消；没有确认其结果。';
     if (step.status === 'waiting_user') return '操作等待你处理后继续。';
     if (step.status === 'running' || step.status === 'queued') return '操作尚未完成。';
-    const title = stepPresentationTitle(step.title);
+    const title = taskActivityStepTitle(step);
     if (title === '搜索网页') return '搜索已完成 — 展开查看已记录的查询和网页结果片段。';
     if (title === '搜索工作区文件') return '工作区文件搜索已完成 — 展开查看已记录的查询与结果。';
     if (title === '读取网页') return '网页已读取 — 展开查看目标地址和已记录内容片段。';
@@ -2341,7 +2392,15 @@ function taskActivityStepSummary(step: TaskStep): string {
     if (title === '操作浏览器' || title === '操作云端电脑') return '操作已完成 — 展开查看目标和实际结果。';
     return '工具调用已完成 — 展开查看已记录的输入与结果。';
   }
-  return safeTaskActivityText(source, 500).value;
+  switch (step.status) {
+    case 'queued': return '等待开始这项工作。';
+    case 'running': return '正在处理这项工作。';
+    case 'succeeded': return '这项工作已完成。';
+    case 'waiting_user': return '这项工作正在等待处理。';
+    case 'failed': return '这项工作未完成，具体原因暂未确认。';
+    case 'cancelled': return '这项工作已停止，结果尚未确认。';
+    default: return '这项工作的结果暂时无法确认。';
+  }
 }
 
 function taskActivityTitle(objective: string, displayTitle?: string): string {
@@ -2360,14 +2419,17 @@ function taskActivityLatestWorkText(summary: TaskSummary, task?: Task): string {
   const latest = task?.steps.filter((step) => !['model', 'plan', 'budget'].includes(step.kind) &&
     step.title !== '开始处理' && !(step.kind === 'result' && step.title === 'Complete cloud task'))
     .sort((left, right) => right.sequence - left.sequence)[0];
-  const text = latest?.status === 'failed' ? null : taskActivitySnippet(latest?.summary.trim() ?? '', 56);
+  const text = latest?.status === 'failed' ? null : taskActivitySnippet(latest ? taskActivityStepSummary(latest) : '', 56);
   if (text) return text;
   if (latest) return taskActivityStepTitle(latest);
   const currentStep = task?.current_step ?? summary.current_step;
   if (currentStep && !/^s[a-z0-9]{7,}$/iu.test(currentStep)) {
-    const currentSummary = taskActivitySnippet(stepPresentationTitle(currentStep), 56);
+    const title = stepPresentationTitle(currentStep);
+    const currentSummary = title !== currentStep ? taskActivitySnippet(title, 56) : null;
     if (currentSummary) return currentSummary;
   }
+  if (task?.status === 'running' && task.current_revision_started === false) return '正在启动';
+  if ((task?.status ?? summary.status) === 'queued') return '等待开始';
   return taskActivityIsExecuting(task?.status ?? summary.status) ? '正在处理任务' : '暂无工作项';
 }
 
@@ -5370,11 +5432,12 @@ export function Assistant() {
     if (taskDetailStepID) {
       const step = task.steps.find((item) => item.id === taskDetailStepID);
       if (!step) return <p className="muted" role="status">此工作项已不在当前任务记录中。</p>;
-      const text = taskActivitySnippet(taskActivityStepSummary(step), 280) ?? '暂无可展示的步骤结果。';
+      const text = safeTaskActivityText(taskActivityStepSummary(step), 280).value || '暂无可展示的步骤结果。';
       return <div className="task-work-step-detail" aria-label="工作项详情">
         <p className="task-step-detail-message" role="status">状态：{taskStepStatusText(step.status)}</p>
-        {step.status === 'failed' && <p className="task-step-detail-message" role="status">原因：{taskStepFailureText(step)}</p>}
-        {step.kind === 'tool' || step.tool_name
+        {step.status === 'failed' && !(step.title === '任务启动失败' && taskStartupFailureExplanations.has(step.summary.trim())) &&
+          <p className="task-step-detail-message" role="status">原因：{taskStepFailureText(step)}</p>}
+        {step.kind === 'tool'
           ? <TaskStepDetails key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id,
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
@@ -5397,7 +5460,7 @@ export function Assistant() {
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {
       const stepTitleText = safeTaskActivityText(conversationTitleFromText(taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
-      const stepSummaryText = taskActivitySnippet(taskActivityStepSummary(step), 120) ?? '';
+      const stepSummaryText = safeTaskActivityText(taskActivityStepSummary(step), 120).value;
       const statusID = `task-step-status-${task.id}-${step.id}`;
       return <button key={step.id} data-task-step-id={step.id} type="button" className="task-activity-step-button task-work-item"
         aria-label={`查看工作项：${stepTitleText}`} aria-describedby={statusID} onClick={() => setTaskDetailStepID(step.id)}>
@@ -5856,8 +5919,8 @@ export function Assistant() {
                         <summary>查看任务验证要求</summary>
                         <TaskRequirementManifestReview task={messageTask} />
                       </details>}
-                    {message.role === 'assistant' && messageTask && <FormalTaskDeliverySummary task={messageTask} message={message}
-                      afterSequence={messageTaskSourceSequence} actorID={user?.id} />}
+                    {message.role === 'assistant' && messageTask && <TaskReplySources task={messageTask} message={message}
+                      afterSequence={messageTaskSourceSequence} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'

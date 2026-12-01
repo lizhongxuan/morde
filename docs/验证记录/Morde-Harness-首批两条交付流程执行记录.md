@@ -536,3 +536,49 @@ Task 详情现在只在内部执行上下文中读取当前修订之前最近一
 
 - Workspace publish 的 Store Reserve/Commit 事务自身未重读最新 rebase/plan event。只读追踪发现，当前生产 plan 写入由 root session 发起，DSH 普通工具按 exclusive 执行，Worker 等待 Broker 结果时延后其他工具调用帧；新用户修订、已批准媒体写入和失效租约还有现有 revision、消息和租约栅栏。本轮没有找到正常 Worker 路径下在该窗口提交新 plan 的方式，未复现越权，不能仅凭缺少 Store 内检查认定漏洞。
 - 若将来允许并发 plan 写入，须以真实 Worker barrier 回归验证写入与 plan 的实际顺序，并单独用 Store 夹具检验事务防御纵深；该问题不解决已记录的逐项重复确认，S05 仍未完成。
+
+## B01 · 完整 Git 树与固定 Workspace 的有界比对 · 2026-12-01
+
+- 固定 G13 基线有 69 个文件，而原 B01 最多接受 32 个源码读取且要求每个文件均有远读，导致该样本不可能形成完整匹配。现仍要求并重验同 Task/修订的已批准 Issue、commit、tree 和至少一份真实源码读取；所有文件通过固定 Workspace revision 的完整 manifest、真实当前目录、逐文件 Git blob 和按 Git 规则重建的子树/根树核对，即使逐文件都有远读也校验根树。回执注明 `git_tree_sha1_v1`，只列实际已批准的 source read；它依赖获准连接器提供 commit→tree 身份和 Git SHA-1，不声称逐文件远程读取或独立验证 commit 对象。
+- 比较器不再用缺少根元数据的 live snapshot 计算 Task 输入身份，而是读取持久化 revision、重算完整 manifest 摘要，并在取证前后分别调用当前目录 verifier。项目 Workspace 在整个读取比较窗口使用现有只读授权 guard，窗口结束后再按原事务重验并保存回执；个人 Workspace 重新验证 `task:read`。旧回执无方法字段仍可读，方法字段遭篡改而未更新摘要会被拒绝。
+- 仅在仓库限定 GitHub 连接器实际发现 Issue、commit、tree 和源码读取能力后，`mcp_discover` 的 `local_tools` 提供 Morde 本地 `resolve_issue_baseline` 参数 schema；它与连接器实际发布及已固定的远端工具清单分开。相关发现、所需工具缺失及 schema 不混入远端授权目录的定向测试通过，真实模型能否据此使用仍待验。
+- 对照 [GitHub 官方 MCP 工具说明](https://github.com/github/github-mcp-server#readme)发现 `get_repository_tree` 默认非递归；原来的仓库限定 schema 不能传 `recursive`，有子目录的 G13 因此无法通过真实工具取得完整 tree。现允许并提示使用布尔 `recursive=true`，仍要求精确 tree SHA 和同一授权仓库，拒绝 `path_filter`、错误类型与未获准参数；已有非递归读取继续兼容。该递归调用仍须按现有机制审批，真实远端 MCP 调用待验。
+- 对照当前官方源码，`get_commit` 使用 `detail` 而不是旧 `include_diff`，`issue_read` 可能将 Issue 包在结构化字段中，文件读取可返回嵌入资源；现按发现的 schema 收紧 commit 参数，兼容单条旧版 JSON 文本和 Issue 包装，受限接收嵌入文本/二进制资源并在回执重放时校验 URI、大小与内容，资源链接不自动访问。合成回执和客户端定向测试通过，未实际访问授权 GitHub MCP。
+- MCP SDK 将缺失 `text` 与显式空文本解码为同一值；为避免把没有载荷的资源误记为源码读取，B01 不用这种空文本资源充当 source read，应选择有可验证载荷的文件。该限制不禁止普通 MCP 调用展示空文本。
+- 官方当前 `get_commit` 精简结果不含 commit 的根 tree SHA。操作员对另一个公开仓库的只读 Git Trees REST 观察到用 commit SHA 请求时响应中的 `sha` 回显输入，而其真正根树 SHA 不同；官方文档没有承诺该行为可构成 commit→tree 密码学证明。因此当前缺少根树身份时继续拒绝建立 B01，须补充受权且能核实这一关系的来源；不能把重建树、成功调用或一个共享文件的读取包装成真实 Issue 基线。该发现不代表官方托管连接器的实际版本已验证。[GitHub 获取树文档](https://docs.github.com/en/rest/git/trees#get-a-tree) · [官方树工具实现](https://github.com/github/github-mcp-server/blob/main/pkg/github/git.go)
+- 对照真实 Git 生成的 73 文件样本验证根树、目录排序和模式；缺失/篡改树项、源码读取不符、目录变化、缺少完整标记及撤权守卫均拒绝。本机禁网 Linux 容器使用真实 `workspacecurrent.Store` 验证固定 manifest 与目录一致、软链目标或普通文件变化均不匹配。操作员侧另用固定 G13 archive 和真实公开 tree JSON 核对全部 69 文件、两个目录；其中一份 source read 是本地构造，verifier 为测试替身，不代表已批准 GitHub 操作。
+- `cd server && go test ./internal/app -count=1` 通过；隔离 PostgreSQL 16 的 B01 收据保存/重验、Review replay 及 B02 配对回放测试通过，其中新增 `comparison_method` 持久化和重读覆盖。真实 GitHub 授权 Task、正式 baseline pin、真实 B02 配对及完整端到端仍待验。B01 现明确拒绝根、文件或目录元数据未知的输入；操作员侧的合成测试替身只是假设元数据为空，不是对磁盘原生属性的证明。
+- 本机 `make generate` 曾发现已有 `00302` 迁移对应的 sqlc 模型未生成，现按固定工具版本生成并提交；再次运行 `make generate` 后生成文件无差异。本机固定版本 `make lint` 仍因 36 项仓库诊断失败，包含既有 bodyclose、errcheck、errorlint、gofmt、govet、ineffassign、staticcheck 和 unused 问题；本轮新增代码的最终增量 lint 另行记录。
+
+## S06 · live Workspace 快照元数据 · 2026-12-01
+
+- 原扫描把根目录元数据留为未知，却将未读取 xattr/ACL 的文件和目录标为已知；软链模式也与 Workspace manifest 合同不一致。真实 Store 现持 Workspace 锁，通过校验过的根句柄调用 `morde-sync.ScanOpenedRoot`，保留 root/文件/目录/软链元数据和硬链接拓扑；无法读取元数据的旧替身如实标未知。被底层扫描器省略的保留路径、特殊文件和特殊权限位按安全失败处理。
+- 禁网、无额外 Linux capabilities 容器内，对 `internal/app` 和 `internal/storage/workspacecurrent` 执行 `go test -race` 两包全量通过；追加特殊权限检查后重跑 `TestWorkspaceLiveSnapshot|TestScanLiveWorkspace` 定向 race 通过。实测根/文件/目录 xattr、Linux POSIX ACL、软链目标和模式、硬链接、根目录替换，以及扫描期间内容/元数据变化；真实 `MatchesManifest` 对快照接受、对后续 xattr 改动拒绝。macOS app 包测试与相关 `go vet` 通过；非空软链 xattr/ACL 未验证。
+- 上述扫描锁只覆盖扫描期间：扫描后到 Direct Publish 数据库提交之间没有跨步骤原子锁，缓存块不一定重读；外部 Host 在该窗口修改的影响尚待复现和修复。严格扫描遇目标项目之外的保留路径或特殊文件也会拒绝整个快照，可能影响项目同步。没有完成真实 PC、C07 或 G13 验收。
+
+## 本机真实模型及客户端尝试 · 2026-12-01
+
+- 使用禁止外联、只允许本机模型的隔离环境，真实 TaskWorker、DSH、PostgreSQL 和 ModelGateway 完成一次无 Workspace 的 C07 自然原话探测。测试专用的 HTTPS 身份仅在内存中映射到固定回环模型地址，不属于生产 provider；Guardian/supervisor 为测试替身。Qwen3-0.6B 调用模型一次、未调用工具，回复要求确认需求与工作项是否存在；Task 状态为 completed，只有 progress/result，未创建候选。该探针没有 PC 收件、Workspace、真实问题修复或原会话交付，不能作为 C07 签收，也不能把 completed 理解成业务完成。
+- 旧版 PC 的操作员侧测试服务创建三条项目工作项并确认功能开关，组件测试 47/47 通过。隔离 `make pc` 构建后，Chromium 内层沙箱与外层 macOS 沙箱冲突，未出现可操作窗口；临时关闭内层沙箱并保留外层文件/网络隔离的尝试仍未出现窗口，进程停在系统 Security 调用后被终止，未操作系统授权提示，也无法确认该调用是否产生系统侧变化。没有完成 PC 原生入口、候选或跨端验收。
+- 后续只读核查确认 Electron 在 macOS 使用系统 Keychain，单独的用户数据目录不能隔离默认钥匙串；切换用户默认 Keychain 会修改真实用户环境，未这样做。另一项本机 Linux 容器探针使用官方缓存的 Electron 二进制，在保留默认 Docker 安全策略和 Chromium 沙箱时，普通用户创建命名空间返回 `Operation not permitted`；现有镜像也没有产品支持的 GNOME Keyring/libsecret。没有启动 Linux 用户界面或读取用户 Keychain。可由管理员提供具备受限命名空间、独立 DBus 和已解锁临时 GNOME Keyring 的隔离 Linux 桌面/VM 后继续 PC 原生验收。
+- G13 本机测试曾创建隔离 Workspace revision 和真实 Task，Worker 已领取；DSH 启动时因隔离配置阻止 Node `lstat` 仓库根而失败，尚无模型调用、工具调用或 Issue 审批。后续该并行探测被安全审查拦截，提示内容可能涉及网络安全风险；未继续被拦截的操作。相关不完整测试脚手架移至本机临时目录，临时数据库和模型服务已停止。V01、V02 和 V03 仍未签收。
+- 另对固定 `mlx-community/Qwen3-8B-4bit` 修订 `545dc4251c05440727734bcd94334791f6ab0192` 的公开权重做本机 SHA-256 校验；MLX 模型仅监听 127.0.0.1，进程受限为不可主动外联，探测后停止。`TestHarnessLocalModelRealToolRoundTrip` 通过；5 个合成中文请求中，读文件、查询订单、运行测试、列目录各生成预期结构化工具调用并在回复引用对应合成回执，普通问候未调用工具。所谓测试回执由脚本构造，没有真正执行模型提出的命令；这只是小样本工具协议探测，不证明编码能力、Skill 效果、独立 Review 或两条正式交付。
+- 使用经过清单核对的 519 文件窄 Workspace，在隔离 PostgreSQL、真实 Worker/DSH 和本机 8B 模型中探索 C07 风格交办；模型首次调用 `ask_user` 时 Broker 提交两个 Step，Store 原 ToolCall 契约要求恰好一个，返回 `task tool call progress is invalid`，任务留在 running，未生成候选。该分支还缺少 step 澄清要求的工具名和 ToolCall 阶段字段；修复及事务回归后，同一交办重跑已把真实待答请求写入 PostgreSQL，未模拟用户答复。
+- 重跑时模型未先调用可用的 Workspace 搜索、读取或 Skill，直接询问浏览器/操作系统、是否刷新或清缓存、是否有错误日志以及具体改动。原交办已有 PC Todo 的改动意图与范围，且目标是原生 PC；前几项只有在定位确实受阻后才可能需要，最后一项属于重复询问。这次记录到的非必要追问不能算业务通过。窄快照不等于原冻结仓库，工具范围不含终端、Web、MCP，也没有实际 PC 或独立 Review；测试 PASS 仅指记录到待答，不是 C07 签收。
+
+## 中止时未提交的改动与后续阻塞 · 2026-12-01
+
+- 用户清除目标后停止继续开发。B01/MCP 资源适配、共享项目授权和锁序、step 澄清修复，以及本段文档修改仍在本地 `release` 工作区，尚未提交。它们的最终组合尚未完成回归，不能视作已合并交付。先前 PostgreSQL 17 项授权和锁序用例通过；后续真实 Broker→Store 红例与夹具仍在调整，不能把 Store 单独通过说成完整链路通过。
+- 共享项目首次 `mcp_call` 的真实数据库测试在创建审批时被 `step-scoped gate does not match the persisted tool call` 拒绝：模型实际工具名、内部连接器别名、步骤摘要、精确审批摘要和 operation 摘要的现有合同不一致；需同时修复创建、审批响应、持久化操作关联、计划证据和 DSH 恢复，不能简单放宽身份或 hash 检查。新增测试文件含尚未复验的红例，不应当作已通过的回归。
+- 一份约 44 KB 且包含大量需 JSON 转义字符的嵌入资源可能在持久化时超过 64 KiB；当前调用链可能把已收到结果标为 unknown 并阻塞后续调用。尚未修复；需要在明确知道结果已返回且可持久化终态时保存有界的 unsupported 状态，不重派发，真正的未知结果和撤权仍保持原对账边界。
+- `ask_user` 修复的应用层、PostgreSQL 持久化与恢复及相邻路径定向 `-race` 曾通过；新增撤权测试由不适用的 token 轮换假设改为 installation 撤销后，按停止指令尚未重跑。最终工作区仍需编译、定向测试、完整必需检查和集成审阅。PC、跨端、故障组合与隔夜验收均未完成。
+
+
+## Harness 启动无响应及用户表达 · 2026-12-01
+
+- **现场只读排查。** 截图对应任务 13:41:51 创建，13:41:53 和 13:42:24 记录 `task_protocol_start_invalid`，13:42:27 生成失败说明。日志/数据库中该 Task 的 Agent 模型调用、检查点和工具操作均为零；工具能力和网页搜索可用。运行的 Portal 构建来源为 `ba2532bf0630084bc5d261e2cea70b6a0460cca1` 且带未提交修改；实际固定 Runtime 镜像的账号运行时和引擎文件与旧 `a706cf39` 一致，其启动帧字段集合缺少新端使用的 `harness_binding`。完整现场启动帧未记录，故版本错配是得到实验证据强烈支持的根因，不虚称已逐字段证明现场帧。
+- **先复现和验证方案。** 在临时 Go overlay 中以相同当前 Worker、合成合法绑定和真实 Node 对照：旧 Runtime 拒绝启动，模型调用/检查点均为零；匹配 Runtime 产生一次合成模型回复并完成。修复后同一对照中旧 Runtime 在握手即拒绝，仍无模型调用/检查点，匹配 Runtime 完成。另以缺失联网工具能力复现启动协议拒绝，是独立可触发条件，现场证据不支持将其作为上述截图事故的原因。
+- **本地实现与验证。** 新增账号 Runtime 协议修订号，严格校验身份和完整旧握手后才将缺失或不匹配版本标记为协议不匹配，不改 checkpoint 的 engine version；部署前对配置的专用本地 Docker Engine 里的固定镜像逐文件比对 Runtime 源码。首次任务通过租约、修订、授权、检查点、已停止凭据及模型/工具/外部操作账本围栏确认无派发后，持久化失败阶段和原因并通过既有 outbox 向原会话回告；数据库集成测试证明版本不匹配可在模型不可用时回到原会话且重跑不重复。Worker `^TestCloudDSH` 全族、相关定向 race、真实 Node + 隔离 PostgreSQL 的账号 Runtime 复用/重启恢复/兄弟任务隔离通过；Portal `Assistant.test.tsx` 425 项通过。诊断字段为闭集，不记录错误载荷、凭据或推理。
+- **PC 合成界面验证。** 从源码 `make pc` 构建后，用隔离 Electron 数据目录及本机 Portal/隔离 PostgreSQL 的合成 Task，在实际 PC 打开任务和按顺序排列的“对话”工作项；展开长消息并滚动至末尾，侧栏没有结果整理、验证依据模块或客户端观察表单。该样本不是现场真实失败，也不是 C07/G13 端到端签收。界面回归还需覆盖有意义的多种真实工具动作及故障结果。
+- **尚未证明。** 恢复中的旧任务若在取得 Account Runtime 时握手不兼容，可能仍等待租约，必须恢复匹配环境并对账旧操作；共享 Runtime 里已注册但未武装的任务缺少独立可靠的未派发/停止证明，不能擅自停止兄弟任务或报确定失败。真实结构化澄清恢复测试失败；使用全部 Go 文件的原 HEAD overlay 与旧 Node 对照，修改前同样失败，仍未修复。单机部署检查的完整 Python 套件 25/26：既有管理员引导文档缺少测试要求的文字导致 1 项失败；镜像检查定向测试通过，真实 Linux/systemd 部署未执行。实际镜像校验不证明镜像内 Node 或依赖树的完整性。
+- **管理员后续动作。** 待代码本地集成后，从同一 release 候选构建 Runtime 镜像，在服务所配置的专用 Docker Engine 中使用固定 RepoDigest，核对 Portal/Runtime 协议和数据库迁移均与该候选匹配。先等待在途任务安全结束，再按部署检查切换并核对健康状态；对已有结果未知的任务先查操作账本再决定处理。此前只读检查测试机主库至 migration 292，本地最新为 00302，默认 Host 曾处于 `stopped/restore_failed`；若需 C07/G13 真机验收，管理员还需恢复同一授权默认 Host 为 running 且心跳健康，并准备其隔离 Workspace 和 G13 受权来源。上述状态不是实时监控；本轮不部署、不修改远端服务或数据库。

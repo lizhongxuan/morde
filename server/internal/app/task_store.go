@@ -554,6 +554,8 @@ type TaskProgress struct {
 	Steps                  []task.Step
 	ToolCall               *TaskToolCallProgress
 	AgentCompletionFence   *TaskAgentCompletionFence
+	FreshStartupFence      *TaskFreshStartupFence
+	StoppedRecoveryFence   *TaskStoppedRecoveryFence
 	Artifacts              []task.Artifact
 	Event                  task.Event
 	// PendingRequest and ClarificationRequest default to whole-task waits for
@@ -569,6 +571,28 @@ type TaskProgress struct {
 	CloudDSHPersonalMutation    *CloudDSHPersonalMutationCommit
 	CloudDSHPersonalHistoryRead *CloudDSHPersonalHistoryReadCommit
 	CloudDSHTaskPlan            *CloudDSHTaskPlanCommit
+}
+
+// TaskFreshStartupFence binds a confirmed pre-dispatch failure to the exact
+// fresh Agent identity. The Store independently checks the stopped receipt and
+// absence of model, checkpoint, and operation records in the same transaction.
+type TaskFreshStartupFence struct {
+	AgentInstanceID      string
+	AgentGeneration      int64
+	AgentSessionID       string
+	AuthorizationVersion int64
+}
+
+// TaskStoppedRecoveryFence keeps an earlier attempt's outcome unknown while
+// allowing a protocol failure to be reported after its Agent stop is proven.
+type TaskStoppedRecoveryFence struct {
+	AgentInstanceID           string
+	AgentGeneration           int64
+	AgentSessionID            string
+	AuthorizationVersion      int64
+	TaskRevision              int64
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
 }
 
 // CloudDSHPlanStepReadStore brackets a direct read-only tool call with a

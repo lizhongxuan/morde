@@ -30,8 +30,32 @@ func (s *Store) PrepareMCPConnectorOperation(ctx context.Context, value app.MCPC
 	var result app.MCPConnectorOperation
 	var replayed bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		// Unknown outcomes remain readable after a grant is revoked. For all
+		// other Workspace operations, take the project/Workspace locks before
+		// the Task lock, matching the revocation lock order.
+		var status string
+		statusErr := tx.QueryRow(ctx, `SELECT status FROM task_mcp_connector_operations
+WHERE task_id=$1 AND owner_id=$2 AND COALESCE(connector_id,'builtin:' || builtin_service)=$3 AND operation_key=$4`,
+			value.TaskID, value.OwnerID, value.ConnectorID, value.Key).Scan(&status)
+		if statusErr != nil && !errors.Is(statusErr, pgx.ErrNoRows) {
+			return fmt.Errorf("inspect MCP operation before Workspace fence: %w", statusErr)
+		}
+		skippedWorkspaceFence := value.WorkspaceID != "" && status == string(task.OperationUnknown)
+		var projectFence projectTaskWorkspaceFence
+		if value.WorkspaceID != "" && !skippedWorkspaceFence {
+			var err error
+			projectFence, err = lockProjectTaskWorkspaceFence(ctx, tx, value.TaskID, false)
+			if err != nil {
+				return err
+			}
+		}
 		if err := lockMCPConnectorTaskLease(ctx, tx, value, leaseOwner); err != nil {
 			return err
+		}
+		if projectFence.projectID != "" {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, value.TaskID, projectFence); err != nil {
+				return err
+			}
 		}
 		stored, err := getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err == nil {
@@ -48,6 +72,12 @@ func (s *Store) PrepareMCPConnectorOperation(ctx context.Context, value app.MCPC
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read MCP connector operation before authorization: %w", err)
 		}
+		if skippedWorkspaceFence {
+			// The pre-lock status observation only permits the immutable unknown
+			// replay above. Never enter a dispatchable path without the earlier
+			// project Workspace fence if the row changed in the meantime.
+			return domain.NewError(domain.CodeConflict, "MCP connector operation changed before unknown replay")
+		}
 		if err := lockMCPConnectorOperationApproval(ctx, tx, value); err != nil {
 			return err
 		}
@@ -61,6 +91,11 @@ func (s *Store) PrepareMCPConnectorOperation(ctx context.Context, value app.MCPC
 			}
 			if err := requireMCPConnectorTaskWorkspaceSnapshot(ctx, tx, value); err != nil {
 				return err
+			}
+			if stored.Status == task.OperationPrepared {
+				if err := lockMCPConnectorWorkspaceFence(ctx, tx, value); err != nil {
+					return err
+				}
 			}
 			if stored.Status == task.OperationPrepared && stored.LeaseVersion != value.LeaseVersion {
 				if err := adoptPreparedMCPConnectorOperation(ctx, tx, &stored, value.LeaseVersion); err != nil {
@@ -152,8 +187,21 @@ func (s *Store) MarkMCPConnectorOperationDispatched(ctx context.Context, value a
 	var inputPending bool
 	var supersedingMessages []app.AgentConversationMessage
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var projectFence projectTaskWorkspaceFence
+		if value.WorkspaceID != "" {
+			var err error
+			projectFence, err = lockProjectTaskWorkspaceFence(ctx, tx, value.TaskID, false)
+			if err != nil {
+				return err
+			}
+		}
 		if err := lockMCPConnectorTaskLease(ctx, tx, value, leaseOwner); err != nil {
 			return err
+		}
+		if projectFence.projectID != "" {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, value.TaskID, projectFence); err != nil {
+				return err
+			}
 		}
 		if err := lockMCPConnectorOperationApproval(ctx, tx, value); err != nil {
 			return err
@@ -394,10 +442,36 @@ func lockMCPConnectorWorkspaceFence(ctx context.Context, tx pgx.Tx, value app.MC
 		*value.InputRevision < 0 || *value.WorkspaceCheckpointRevision < *value.InputRevision || value.BindingVersion <= 0 {
 		return domain.NewError(domain.CodeWorkspaceConflict, "MCP operation Workspace fence is invalid")
 	}
-	var actorID string
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(initiator_id,''),owner_id) FROM tasks WHERE id=$1 AND owner_id=$2`,
-		value.TaskID, value.OwnerID).Scan(&actorID); err != nil {
+	var actorID, projectID, workspaceOwnerID string
+	var workspaceProjectResourceVersion pgtype.Int8
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(initiator_id,''),owner_id),COALESCE(project_id,''),
+COALESCE(NULLIF(workspace_owner_id,''),owner_id),workspace_project_resource_version
+FROM tasks WHERE id=$1 AND owner_id=$2`, value.TaskID, value.OwnerID).
+		Scan(&actorID, &projectID, &workspaceOwnerID, &workspaceProjectResourceVersion); err != nil {
 		return fmt.Errorf("read MCP operation Task actor: %w", err)
+	}
+	if projectID != "" {
+		ownerID, version, err := lockProjectTaskWorkspaceAccess(ctx, tx, projectID, actorID, value.WorkspaceID, false)
+		if err != nil {
+			return err
+		}
+		if !workspaceProjectResourceVersion.Valid || ownerID != workspaceOwnerID || version != workspaceProjectResourceVersion.Int64 {
+			return domain.NewError(domain.CodeForbidden, "project MCP Workspace authorization changed")
+		}
+		if err := verifyProjectTaskWorkspaceGrant(ctx, tx, value.TaskID, projectID, actorID, ownerID, value.WorkspaceID); err != nil {
+			return err
+		}
+		if actorID != ownerID {
+			grant, err := lockProjectWorkspaceGrant(ctx, tx, actorID, ownerID, value.WorkspaceID)
+			if err != nil {
+				return err
+			}
+			if grant.hostID != value.HostID {
+				return domain.NewError(domain.CodeForbidden, "project MCP Workspace Host grant changed")
+			}
+		}
+	} else if workspaceProjectResourceVersion.Valid || workspaceOwnerID != actorID {
+		return domain.NewError(domain.CodeForbidden, "personal MCP Workspace authorization changed")
 	}
 	var hostOwner, hostState string
 	var hostDeleted bool
@@ -408,7 +482,7 @@ func lockMCPConnectorWorkspaceFence(ctx context.Context, tx pgx.Tx, value app.MC
 		}
 		return fmt.Errorf("lock Host for MCP Workspace fence: %w", err)
 	}
-	if hostOwner != actorID || hostState != string(host.StateRunning) || hostDeleted {
+	if hostOwner != workspaceOwnerID || hostState != string(host.StateRunning) || hostDeleted {
 		return domain.NewError(domain.CodeWorkspaceConflict, "MCP operation Host changed after Task preparation")
 	}
 	var workspaceOwner, workspaceState string
@@ -421,7 +495,7 @@ func lockMCPConnectorWorkspaceFence(ctx context.Context, tx pgx.Tx, value app.MC
 		return fmt.Errorf("lock Workspace for MCP operation fence: %w", err)
 	}
 	checkpoint := *value.WorkspaceCheckpointRevision
-	if workspaceOwner != actorID || workspaceState != string(workspace.StateReady) || workspaceRevision != checkpoint {
+	if workspaceOwner != workspaceOwnerID || workspaceState != string(workspace.StateReady) || workspaceRevision != checkpoint {
 		return domain.NewError(domain.CodeWorkspaceConflict, "Workspace changed after this Task checkpoint was confirmed")
 	}
 	if err := requireNoPendingWorkspaceLegacyImport(ctx, tx, value.WorkspaceID); err != nil {
@@ -437,7 +511,7 @@ FROM workspace_bindings WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, value.H
 		}
 		return fmt.Errorf("lock Host Workspace binding for MCP operation fence: %w", err)
 	}
-	if bindingOwner != actorID || bindingState != string(workspace.BindingActive) || syncState != string(workspace.BindingSyncHealthy) ||
+	if bindingOwner != workspaceOwnerID || bindingState != string(workspace.BindingActive) || syncState != string(workspace.BindingSyncHealthy) ||
 		bindingVersion != value.BindingVersion || desiredRevision != checkpoint || appliedRevision != checkpoint {
 		return domain.NewError(domain.CodeWorkspaceConflict, "Host Workspace binding changed after Task preparation")
 	}

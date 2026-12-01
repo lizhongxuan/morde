@@ -28,6 +28,7 @@ type cloudDSHMCPStoreStub struct {
 	projectAuthorizeCalls int
 	completeErr           error
 	markUnknownErr        error
+	lastBaseline          *TaskGitHubIssueBaselineEvidence
 }
 
 func TestIsMCPConnectorOperationToolName(t *testing.T) {

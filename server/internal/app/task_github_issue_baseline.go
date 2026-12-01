@@ -140,6 +140,10 @@ func ValidateTaskGitHubIssueBaselineEvidence(value TaskGitHubIssueBaselineEviden
 	if json.Unmarshal(value.Receipt, &receipt) != nil {
 		return domain.InvalidArgument("github_issue_baseline", "Issue baseline receipt is invalid")
 	}
+	if receipt.WorkspaceCopy.ComparisonMethod != "" &&
+		(receipt.WorkspaceCopy.ComparisonMethod != "git_tree_sha1_v1" || !value.MatchesSourceContent) {
+		return domain.InvalidArgument("github_issue_baseline", "Issue baseline comparison method is invalid")
+	}
 	expectedReceiptSHA, err := githubIssueBaselineReceiptSHA256(receipt)
 	decodedReceiptSHA, decodeErr := hex.DecodeString(receipt.ReceiptSHA256)
 	if err != nil || decodeErr != nil || len(value.ReceiptSHA256) != sha256.Size ||

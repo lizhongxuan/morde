@@ -2383,16 +2383,39 @@ func cloudDSHTerminalToolFailureMessage(retryAfterSeconds int64, retryAfterKnown
 }
 
 func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fence app.AgentInstanceFence,
-	input io.WriteCloser, output io.ReadCloser, resume, toolsAllowed, streamAllowed bool, completion *app.CloudDSHTaskCompletion, onStart func()) (runErr error) {
+	input io.WriteCloser, output io.ReadCloser, resume, freshAgent, toolsAllowed, streamAllowed bool, completion *app.CloudDSHTaskCompletion, onStart func()) (runErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	failureStage := cloudDSHPreModelToolSetup
 	modelStarted := false
+	toolObserved := false
 	defer func() {
 		if !modelStarted && cloudDSHAttemptSpanStatus(runErr) == "failed" {
 			cloudDSHAnnotatePreModelFailure(trace.SpanFromContext(ctx), failureStage)
 		}
+		if freshAgent && !modelStarted && !toolObserved && cloudDSHAttemptSpanStatus(runErr) == "failed" &&
+			!errors.Is(runErr, errCloudDSHModelResultUnavailable) && !errors.Is(runErr, errCloudDSHPersonalMemoryChanged) &&
+			!errors.Is(runErr, errCloudDSHBackgroundOutputPending) && !errors.Is(runErr, ErrCloudDSHCompletionPending) &&
+			!errors.Is(runErr, errCloudDSHModelBudgetCapacityWaiting) && !errors.Is(runErr, errCloudDSHGateRecoveryPending) {
+			reason := app.AgentRecoveryReasonFreshRuntimeStartFailed
+			stage := string(failureStage)
+			startupStage := cloudDSHSafeRuntimeStartupStage(runErr)
+			if startupStage != "" {
+				stage = startupStage
+			}
+			if errors.Is(runErr, errCloudDSHWebResearchToolUnavailable) {
+				reason = app.AgentRecoveryReasonFreshWebToolsUnavailable
+			} else if startupStage == "task_protocol_start_invalid" {
+				reason = app.AgentRecoveryReasonFreshRuntimeStartInvalid
+			}
+			runErr = newCloudDSHFreshStartupError(reason, stage, runErr)
+		}
 	}()
+	if cloudDSHWebResearchProfileActive(value) && (!toolsAllowed || e.options.Tools == nil) {
+		// A restored Task may already have dispatched work, so this is not a
+		// fresh no-dispatch failure; the existing recovery path handles it.
+		return errCloudDSHWebResearchToolUnavailable
+	}
 	modelBudgetAdmission := false
 	if e.options.ModelBudgetPlanner != nil {
 		eligible, err := e.options.ModelBudgetPlanner.SupportsTaskModelBudgetAdmission(ctx, value)
@@ -2419,6 +2442,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		var profileAllowsChildren bool
 		definitions, profileAllowsChildren, err = cloudDSHTaskProfileToolDefinitions(value, definitions)
+		if errors.Is(err, errCloudDSHWebResearchToolUnavailable) {
+			return err
+		}
 		if err != nil || !validCloudDSHToolDefinitions(definitions) {
 			return errors.New("dsh Task tool profile is unavailable")
 		}
@@ -2431,6 +2457,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		// reapply the first-turn profile after that augmentation so it remains a
 		// strict allowlist of the Broker definitions selected above.
 		definitions, profileAllowsChildren, err = cloudDSHTaskProfileToolDefinitions(value, definitions)
+		if errors.Is(err, errCloudDSHWebResearchToolUnavailable) {
+			return err
+		}
 		if err != nil || !validCloudDSHToolDefinitions(definitions) {
 			return errors.New("dsh Task tool profile is unavailable")
 		}
@@ -3111,6 +3140,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		// An asynchronous context cause is not necessarily an IPC failure.
 		failureStage = ""
 		if len(queuedGateResolutions) > 0 && !rootState.history.restoring {
+			toolObserved = true
 			processed, err := processPendingGateResolution(ctx)
 			if err != nil {
 				return err
@@ -3550,7 +3580,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if initial == nil {
 					if len(value.Objective) > app.MaxConversationAgentInputBytes {
 						if !longRevisionObjectiveReferenced {
-							return errors.New("long initial Task message source reference is unavailable")
+							return errCloudDSHLongInitialSourceUnavailable
 						}
 						prompt = contextText
 						if prompt != "" {
@@ -3586,7 +3616,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					}
 					delivery, fingerprint, _, err := cloudDSHStartMessage(*initial, fence, mode, value, rootIdentity.SessionID)
 					if err != nil {
-						return errors.New("initial conversation source reference is invalid")
+						return errCloudDSHInitialSourceInvalid
 					}
 					start["initial_message"] = delivery
 					if contextText != "" {
@@ -3636,6 +3666,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			continue
 		}
 		if frame.Type == "child_create" {
+			toolObserved = true
 			if protectsMemory {
 				versions, err := cloudDSHMemoryWritesWithReceipts(states, false, recoveredPersonalWrites)
 				if err != nil || memoryValidator.ValidatePersonalMemoryProof(ctx, value, memoryProof, versions) != nil {
@@ -4270,6 +4301,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			cloudDSHEndSpan(state.traceSpan, string(status), nil)
 			state.traceSpan = nil
 		case "tool_call":
+			toolObserved = true
 			if (e.options.Tools == nil && !cloudDSHJobTool(frame.Name)) || frame.Through == nil || *frame.Through != state.through || state.through < 0 ||
 				!cloudDSHID.MatchString(frame.ID) || frame.CallID == "" || len(frame.CallID) > 256 || !cloudDSHID.MatchString(frame.Name) ||
 				!cloudDSHToolAllowed(state.definitions, frame.Name) || frame.Name == cloudDSHDelegateToolName ||

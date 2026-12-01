@@ -2745,16 +2745,22 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		matched = request
 	}
 	if matched != nil {
+		if matched.WaitScope == task.WaitScopeStep {
+			if matched.TaskRevision == nil || current.CurrentRevision == nil || *matched.TaskRevision != *current.CurrentRevision ||
+				call.TaskFence == nil || call.TaskFence.TaskRevision != *current.CurrentRevision ||
+				matched.BlockedStepID == "" || matched.ToolName != call.Name || !bytes.Equal(matched.RequestHash, requestHash[:]) {
+				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+			if _, err := cloudDSHToolCallProgress(ctx, current, call); err != nil {
+				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+		}
 		switch matched.Status {
 		case task.ClarificationPending:
 			if matched.Answer != "" || matched.RespondedAt != nil {
 				return AgentToolResult{Status: AgentToolUnknown}, nil
 			}
 			if matched.WaitScope == "step" {
-				if matched.TaskRevision == nil || current.CurrentRevision == nil || *matched.TaskRevision != *current.CurrentRevision ||
-					matched.BlockedStepID == "" || !bytes.Equal(matched.RequestHash, requestHash[:]) {
-					return AgentToolResult{Status: AgentToolUnknown}, nil
-				}
 				return AgentToolResult{Status: AgentToolNeedsUser,
 					Output: "This clarification is waiting for your response. Continue only with independent authorized work.",
 					DeferredGate: &AgentToolDeferredGate{RequestID: matched.ID, RequestVersion: matched.Version,
@@ -2831,7 +2837,11 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	}
 	if current.CurrentRevision != nil {
 		revision := *current.CurrentRevision
+		if call.TaskFence == nil || call.TaskFence.TaskRevision != revision {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "DSH clarification revision fence changed")
+		}
 		request.WaitScope, request.BlockedStepID, request.TaskRevision = "step", step.ID, &revision
+		request.ToolName = call.Name
 	}
 	usage := cloneTaskUsage(current.Usage)
 	usage.ToolCalls++
@@ -2841,6 +2851,7 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		if progressErr != nil {
 			return AgentToolResult{}, progressErr
 		}
+		progress.Phase, progress.DetailState = string(step.Status), "not_recorded"
 		toolCallProgress = &progress
 	}
 	payload, err := agentStepEvent(step, usage, map[string]any{
@@ -3044,7 +3055,67 @@ func (b *CloudDSHToolBroker) PauseRecovery(ctx context.Context, claimed task.Tas
 // recovery stage. The worker must not pass the underlying runtime error.
 func (b *CloudDSHToolBroker) PauseRecoveryDiagnostic(ctx context.Context, claimed task.Task, diagnostic AgentRecoveryDiagnostic) error {
 	diagnostic = safeAgentRecoveryDiagnostic(diagnostic)
+	if diagnostic.ReasonCode == AgentRecoveryReasonRuntimeProtocolMismatch {
+		// This diagnosis needs the stopped-Agent Store fence below.
+		diagnostic.ReasonCode = AgentRecoveryReasonUnclassifiedRuntime
+	}
 	return b.pauseRecovery(ctx, claimed, AgentModelFailureDiagnostic{}, diagnostic)
+}
+
+// PauseStoppedRecoveryDiagnostic only reports a proven protocol mismatch for
+// an earlier Agent. The Store checks the exact stopped Agent and its receipt
+// while holding the Task lease; no claim is made about earlier side effects.
+func (b *CloudDSHToolBroker) PauseStoppedRecoveryDiagnostic(ctx context.Context, claimed task.Task, diagnostic AgentRecoveryDiagnostic) error {
+	if ctx == nil || diagnostic.Stage != AgentRecoveryStageCloudDSHRun || diagnostic.ReasonCode != AgentRecoveryReasonRuntimeProtocolMismatch ||
+		claimed.AgentGeneration < 1 || claimed.AgentInstanceID == "" || claimed.AgentSessionID == "" || claimed.Authorization.Version < 1 ||
+		claimed.CurrentRevision == nil || claimed.DesiredRevision == nil || *claimed.CurrentRevision != *claimed.DesiredRevision {
+		return domain.InvalidArgument("recovery", "stopped recovery diagnostic is invalid")
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentPersistenceTimeout)
+	defer cancel()
+	details, err := b.store.GetTask(persistCtx, claimed.ID, claimed.OwnerID)
+	if err != nil {
+		return err
+	}
+	current := details.Task
+	if current.Status != task.StatusRunning || current.Lease.Owner != claimed.Lease.Owner || current.Lease.Version != claimed.Lease.Version ||
+		current.Lease.ExpiresAt == nil || !current.Lease.ExpiresAt.After(time.Now()) ||
+		current.AgentGeneration != claimed.AgentGeneration || current.AgentInstanceID != claimed.AgentInstanceID ||
+		current.AgentSessionID != claimed.AgentSessionID || current.Authorization.Version != claimed.Authorization.Version ||
+		current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *claimed.CurrentRevision ||
+		*current.DesiredRevision != *current.CurrentRevision || current.CheckpointThroughSequence != claimed.CheckpointThroughSequence ||
+		!bytes.Equal(current.CheckpointDigest, claimed.CheckpointDigest) {
+		return domain.NewError(domain.CodeConflict, "stopped Task recovery fence changed")
+	}
+	step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+		"任务恢复失败", terminalDeliveryRuntimeProtocolMismatchDiagnosis)
+	if err != nil {
+		return err
+	}
+	payload, err := agentStepEvent(step, current.Usage, map[string]any{"phase": "recovery", "source": "cloud_dsh",
+		"recovery_stage": AgentRecoveryStageCloudDSHRun, "recovery_reason": AgentRecoveryReasonRuntimeProtocolMismatch})
+	if err != nil {
+		return err
+	}
+	var event map[string]any
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return err
+	}
+	event["reason"] = "dsh_recovery_unresolved"
+	payload, err = json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	_, err = b.store.CommitTaskProgress(persistCtx, TaskProgress{
+		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		Status: task.StatusWaitingUser, CurrentStep: step.ID, Result: current.Result, WaitingReason: "dsh_recovery_unresolved",
+		Usage: current.Usage, Steps: []task.Step{step}, Event: task.Event{TaskID: current.ID, Type: "task.waiting_user", Payload: payload},
+		StoppedRecoveryFence: &TaskStoppedRecoveryFence{AgentInstanceID: current.AgentInstanceID,
+			AgentGeneration: current.AgentGeneration, AgentSessionID: current.AgentSessionID,
+			AuthorizationVersion: current.Authorization.Version, TaskRevision: *current.CurrentRevision,
+			CheckpointThroughSequence: current.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), current.CheckpointDigest...)},
+	})
+	return err
 }
 
 // PauseModelRecovery records an allowlisted model failure category without
@@ -3075,13 +3146,63 @@ func (b *CloudDSHToolBroker) PauseModelRecoveryAfterLadderExhaustion(ctx context
 }
 
 func safeAgentRecoveryDiagnostic(value AgentRecoveryDiagnostic) AgentRecoveryDiagnostic {
-	if value.Stage != AgentRecoveryStageCloudDSHRun {
-		value.Stage = ""
-	}
-	if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime && value.ReasonCode != AgentRecoveryReasonRuntimeStartFailedBeforeDispatch {
-		value.ReasonCode = ""
+	switch value.Stage {
+	case AgentRecoveryStageCloudDSHRun:
+		if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime && value.ReasonCode != AgentRecoveryReasonRuntimeStartFailedBeforeDispatch &&
+			value.ReasonCode != AgentRecoveryReasonRuntimeStartInvalid && value.ReasonCode != AgentRecoveryReasonRuntimeProtocolMismatch {
+			value.ReasonCode = ""
+		}
+		value.FailureStage = ""
+	case AgentRecoveryStageCloudDSHStartup:
+		if !IsCloudDSHFreshStartupFailure(value.ReasonCode) {
+			return AgentRecoveryDiagnostic{}
+		}
+		switch value.FailureStage {
+		case "pre_model_tool_setup", "pre_model_session_setup", "pre_model_runtime_transport", "pre_model_runtime_frame",
+			"pre_model_handshake", "pre_model_pending_messages", "pre_model_initial_input", "pre_model_start_frame",
+			"pre_model_runtime_reported_failure", "pre_model_checkpoint_read", "pre_model_checkpoint_write",
+			"pre_model_checkpoint_persist", "pre_model_model_admission", "task_protocol_start_invalid",
+			"task_child_start_failed", "task_guardian_arm", "task_guardian_started", "task_process_admission_rejected",
+			"task_process_admission_send", "task_protocol_admission_rejected", "task_start_frame_invalid", "task_start_frame_send",
+			"runtime_control_read", "runtime_control_ready", "runtime_control_start", "runtime_control_start_validation",
+			"runtime_handshake_response", "runtime_handshake_timeout", "runtime_handshake_write", "runtime_process_pipes",
+			"runtime_supervisor_start", "runtime_protocol_mismatch", "stale_runtime_recovery", "container_attach", "container_create",
+			"container_preflight", "container_preflight_cleanup", "container_start", "container_started_inspect",
+			"guardian_arm", "guardian_arm_cleanup", "guardian_started", "image_validation", "launch_identity",
+			"script_path", "startup_expired", "workspace_mount":
+		default:
+			value.FailureStage = ""
+		}
+	default:
+		return AgentRecoveryDiagnostic{}
 	}
 	return value
+}
+
+// IsCloudDSHFreshStartupFailure is the closed set of failures that the Worker
+// may report only after proving that the fresh Task did not dispatch work.
+func IsCloudDSHFreshStartupFailure(reason string) bool {
+	switch reason {
+	case AgentRecoveryReasonFreshWebModelToolsUnsupported, AgentRecoveryReasonFreshWebToolsDisabled,
+		AgentRecoveryReasonFreshWebToolsUnavailable, AgentRecoveryReasonFreshWebCapabilityUnavailable,
+		AgentRecoveryReasonFreshRuntimeStartFailed, AgentRecoveryReasonFreshRuntimeStartInvalid, AgentRecoveryReasonFreshRuntimeProtocolMismatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func freshCloudDSHStartupFenceMatches(claimed, current task.Task) bool {
+	if current.CheckpointThroughSequence != -1 || len(current.CheckpointDigest) != 0 ||
+		claimed.AgentGeneration < 0 || claimed.AgentGeneration > 1 || current.AgentGeneration != claimed.AgentGeneration ||
+		current.AgentInstanceID != claimed.AgentInstanceID || current.AgentSessionID != claimed.AgentSessionID ||
+		current.Authorization.Version < 1 || current.Authorization.Version != claimed.Authorization.Version ||
+		current.CurrentRevision == nil || claimed.CurrentRevision == nil || current.DesiredRevision == nil ||
+		*current.CurrentRevision != *claimed.CurrentRevision || *current.DesiredRevision != *current.CurrentRevision {
+		return false
+	}
+	return current.AgentGeneration == 0 && current.AgentInstanceID == "" && current.AgentSessionID == "" ||
+		current.AgentGeneration == 1 && current.AgentInstanceID != "" && current.AgentSessionID != ""
 }
 
 func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentModelFailureDiagnostic {
@@ -3139,9 +3260,44 @@ func (b *CloudDSHToolBroker) pauseRecovery(ctx context.Context, claimed task.Tas
 		current.Lease.ExpiresAt == nil || !current.Lease.ExpiresAt.After(time.Now()) {
 		return nil
 	}
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHStartup &&
+		freshCloudDSHStartupFenceMatches(claimed, current) {
+		summary := TaskTerminalDeliveryFailureExplanation(recoveryDiagnostic.ReasonCode)
+		step, stepErr := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepFailed,
+			"任务启动失败", summary)
+		if stepErr != nil {
+			return stepErr
+		}
+		metadata := map[string]any{"phase": "startup", "source": "cloud_dsh", "recovery_stage": recoveryDiagnostic.Stage,
+			"recovery_reason": recoveryDiagnostic.ReasonCode}
+		if recoveryDiagnostic.FailureStage != "" {
+			metadata["startup_stage"] = recoveryDiagnostic.FailureStage
+		}
+		payload, payloadErr := agentStepEvent(step, current.Usage, metadata)
+		if payloadErr != nil {
+			return payloadErr
+		}
+		_, commitErr := b.store.CommitTaskProgress(persistCtx, TaskProgress{
+			TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+			Status: task.StatusFailed, CurrentStep: step.ID, Result: current.Result, Usage: current.Usage,
+			Steps: []task.Step{step}, Event: task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
+			FreshStartupFence: &TaskFreshStartupFence{AgentInstanceID: current.AgentInstanceID,
+				AgentGeneration: current.AgentGeneration, AgentSessionID: current.AgentSessionID,
+				AuthorizationVersion: current.Authorization.Version},
+		})
+		return commitErr
+	}
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHStartup {
+		// A stale or restored Task cannot inherit the fresh attempt's no-dispatch proof.
+		recoveryDiagnostic = AgentRecoveryDiagnostic{Stage: AgentRecoveryStageCloudDSHRun, ReasonCode: AgentRecoveryReasonUnclassifiedRuntime}
+	}
 	title := "Review cloud task recovery"
 	summary := "The recovered cloud task could not be safely resumed; it has been paused for review."
 	waitingReason := "dsh_recovery_unresolved"
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHRun && recoveryDiagnostic.ReasonCode == AgentRecoveryReasonRuntimeStartInvalid {
+		title = "任务恢复失败"
+		summary = "任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。"
+	}
 	if diagnostic.Category != "" {
 		summary = "The model request could not be verified (category: " + diagnostic.Category + "); retry after checking the model connection."
 		if diagnostic.Stage != "" {
@@ -3764,6 +3920,17 @@ func (b *CloudDSHToolBroker) commitProgressWithPersonalHistoryReadFence(ctx cont
 	payload, err := agentStepEvent(step, usage, detail)
 	if err != nil {
 		return err
+	}
+	if eventType == "task.waiting_user" && waitingReason == "dsh_recovery_unresolved" {
+		var event map[string]any
+		if err := json.Unmarshal(payload, &event); err != nil {
+			return err
+		}
+		event["reason"] = waitingReason
+		payload, err = json.Marshal(event)
+		if err != nil {
+			return err
+		}
 	}
 	progress := TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,

@@ -335,6 +335,19 @@ NEW_HEAD="$(git -C "$SRC_DIR" rev-parse HEAD)"
 log "source: ${OLD_SRC_HEAD:-<fresh clone>} -> $NEW_HEAD"
 git -C "$SRC_DIR" log --oneline -5 | while IFS= read -r line; do log "  commit: $line"; done
 
+# Check the image actually pinned in the active config, on its dedicated
+# Engine, before any early success, migration, config edit or binary swap.
+# The helper creates a stopped, networkless container for read-only inspection;
+# it never pulls or runs an image and fails closed if the source differs.
+DSH_IMAGE_CHECK="$SRC_DIR/deploy/single/check-cloud-dsh-image.py"
+[[ -f "$DSH_IMAGE_CHECK" ]] || die "missing Cloud DSH image compatibility check"
+check_dsh_image() {
+  python3 "$DSH_IMAGE_CHECK" --config "$CONFIG" --env "$ENV_FILE" --src "$SRC_DIR" \
+    --service "$SERVICE" --binary "$BIN" \
+    || die "Cloud DSH image is unavailable or incompatible with the candidate Runtime; current release untouched"
+}
+check_dsh_image
+
 MODEL_ALLOWLIST_SYNC="$SRC_DIR/deploy/single/sync-model-allowlist.py"
 [[ -f "$MODEL_ALLOWLIST_SYNC" ]] || die "missing model allowlist sync helper: $MODEL_ALLOWLIST_SYNC"
 CONFIG_SYNC_NEEDED=0
@@ -400,6 +413,10 @@ go version -m "$NEW_BIN" | head -5 | while IFS= read -r line; do log "  go-versi
 NEW_SHA="$(sha256sum "$NEW_BIN" | awk '{print $1}')"
 log "new binary sha256=$NEW_SHA (running: $CURRENT_SHA)"
 [[ "$NEW_SHA" != "$CURRENT_SHA" ]] || log "NOTE: new binary is byte-identical to the running one"
+
+# Recheck after build/smoke, before migration, in case local candidate files or
+# the configured digest changed while the other pre-deployment gates ran.
+check_dsh_image
 
 log "migrate status with NEW binary (read-only):"
 run_migrate "$NEW_BIN" status

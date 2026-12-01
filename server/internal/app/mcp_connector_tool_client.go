@@ -18,6 +18,17 @@ type MCPConnectorToolResult struct {
 	StructuredContent  json.RawMessage
 	Text               []string
 	Images             []ModelImage
+	Resources          []MCPConnectorToolResource
+}
+
+// MCPConnectorToolResource is an already embedded resource returned by an
+// approved tool call. A resource link is never followed by the connector.
+type MCPConnectorToolResource struct {
+	URI       string
+	MediaType string
+	Text      string
+	Blob      []byte
+	IsBlob    bool
 }
 
 // MCPConnectorToolClient is the app port for the server-side Streamable HTTP adapter.

@@ -38,10 +38,20 @@ func (client *mcpConnectorToolClient) CallTool(ctx context.Context, endpoint str
 	for _, image := range result.Images {
 		images = append(images, app.ModelImage{MediaType: image.MediaType, Data: append([]byte(nil), image.Data...)})
 	}
+	resources := appConnectorResources(result.Resources)
 	return app.MCPConnectorToolResult{
 		IsError: result.IsError, UnsupportedContent: result.UnsupportedContent,
-		StructuredContent: result.StructuredContent, Text: result.Text, Images: images,
+		StructuredContent: result.StructuredContent, Text: result.Text, Images: images, Resources: resources,
 	}, nil
+}
+
+func appConnectorResources(values []mcpconnector.ConnectorToolResource) []app.MCPConnectorToolResource {
+	resources := make([]app.MCPConnectorToolResource, 0, len(values))
+	for _, resource := range values {
+		resources = append(resources, app.MCPConnectorToolResource{URI: resource.URI, MediaType: resource.MediaType,
+			Text: resource.Text, Blob: append([]byte(nil), resource.Blob...), IsBlob: resource.IsBlob})
+	}
+	return resources
 }
 
 var _ app.MCPConnectorToolClient = (*mcpConnectorToolClient)(nil)
@@ -71,7 +81,8 @@ func (client *builtinSearchToolClient) CallTool(ctx context.Context, endpoint st
 	if err != nil {
 		return app.MCPConnectorToolResult{}, err
 	}
-	return app.MCPConnectorToolResult{IsError: result.IsError, UnsupportedContent: result.UnsupportedContent,
+	// Built-in search has a separate text-only cache and contract.
+	return app.MCPConnectorToolResult{IsError: result.IsError, UnsupportedContent: result.UnsupportedContent || len(result.Resources) != 0,
 		StructuredContent: result.StructuredContent, Text: result.Text}, nil
 }
 

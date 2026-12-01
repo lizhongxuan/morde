@@ -244,9 +244,10 @@ func (b *CloudDSHToolBroker) discoverSelectedMCP(ctx context.Context, value task
 		return selectedMCPFailure(ctx, err)
 	}
 	output, err := json.Marshal(struct {
-		ConnectorID string          `json:"connector_id"`
-		Tools       json.RawMessage `json:"tools"`
-	}{ConnectorID: grant.ConnectorID, Tools: encoded})
+		ConnectorID string                       `json:"connector_id"`
+		Tools       json.RawMessage              `json:"tools"`
+		LocalTools  []MCPConnectorToolDefinition `json:"local_tools,omitempty"`
+	}{ConnectorID: grant.ConnectorID, Tools: encoded, LocalTools: githubIssueBaselineLocalTools(connector, canonicalTools)})
 	if err != nil || len(output) > maxAgentToolOutputBytes {
 		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具目录过大，无法在当前任务中使用。"}, nil
 	}

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+import shutil
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -37,6 +38,147 @@ opensandbox_config_spec.loader.exec_module(opensandbox_config)
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_runtime_image_gate_rejects_stale_missing_and_unreachable_images(self):
+        """The checked image is the fixed digest on the configured Engine."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            src = root / "candidate"
+            runtime = src / "runtime" / "morde-cloud-runtime"
+            real_runtime = ROOT.parent.parent / "runtime" / "morde-cloud-runtime"
+            shutil.copytree(real_runtime / "src", runtime / "src")
+            for name in ("bin.mjs", "bin-account.mjs", "package.json", "package-lock.json"):
+                shutil.copyfile(real_runtime / name, runtime / name)
+            config = root / "portal.yaml"
+            image = "morde-cloud-runtime@sha256:" + "a" * 64
+            config.write_text(
+                "storage:\n  docker_host: ${CH_DOCKER_HOST}\n"
+                "cloud_dsh:\n  enabled: true\n"
+                "  docker_host: unix:///tmp/dedicated-dsh-test.sock\n"
+                "  image: ${CH_CLOUD_DSH_IMAGE}\n"
+                "  script_path: /opt/morde-cloud-runtime/bin.mjs\n"
+            )
+            env_file = root / "env"
+            env_file.write_text("CH_CLOUD_DSH_IMAGE=" + image + "\nCH_DOCKER_HOST=unix:///tmp/default-test.sock\n"
+                                "CH_SECRET=credential-do-not-log\n")
+            env_file.chmod(0o600)
+            docker_dir = root / "commands"
+            docker_dir.mkdir()
+            calls = root / "docker-calls"
+            docker = docker_dir / "docker"
+            docker.write_text('''#!/usr/bin/env python3
+import io, json, pathlib, platform, sys, tarfile
+args = sys.argv[1:]
+fixture = pathlib.Path(__file__).parent.parent
+with open(fixture / 'docker-calls', 'a') as out:
+    out.write(json.dumps(args) + "\\n")
+if args[:2] != ['-H', 'unix:///tmp/dedicated-dsh-test.sock']:
+    sys.exit(1)
+args = args[2:]
+mode = (fixture / 'mode').read_text()
+image = 'morde-cloud-runtime@sha256:' + 'a' * 64
+if args == ['image', 'inspect', image]:
+    if mode in ('missing', 'offline'): sys.exit(1)
+    digests = [] if mode == 'wrong-digest' else [image]
+    volumes = {'/unwanted': {}} if mode == 'volumes' else None
+    arch = {'x86_64':'amd64', 'amd64':'amd64', 'aarch64':'arm64', 'arm64':'arm64'}[platform.machine()]
+    if mode == 'wrong-architecture': arch = 'different'
+    env = ['LD_PRELOAD=/unsafe'] if mode == 'bad-image-env' else []
+    print(json.dumps([{'RepoDigests': digests, 'Config': {'Volumes': volumes, 'Env': env},
+                       'Os': 'linux', 'Architecture': arch}]))
+elif args and args[0] == 'create':
+    print('b' * 64)
+elif args and args[0] == 'cp':
+    rel = args[1].split(':/opt/morde-cloud-runtime/', 1)[1]
+    path = fixture / 'candidate' / 'runtime' / 'morde-cloud-runtime' / rel
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+        def add(item, name):
+            data = item.read_bytes()
+            if mode == 'stale' and name == 'src/account-runtime.mjs': data = data.replace(b"'harness_binding',", b'')
+            if mode == 'stale-engine' and name == 'src/engine.mjs': data += b'\\n// different protocol behavior\\n'
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        if path.is_dir():
+            for item in sorted(path.rglob('*')):
+                if item.is_file() and not (mode == 'missing-source' and item.name == 'ipc.mjs'):
+                    add(item, rel + '/' + item.relative_to(path).as_posix())
+            if mode == 'extra-source':
+                info = tarfile.TarInfo('src/extra.mjs'); info.size = 1
+                archive.addfile(info, io.BytesIO(b'x'))
+        else: add(path, rel)
+elif args and args[0] == 'rm':
+    pass
+else:
+    sys.exit(1)
+''')
+            docker.chmod(0o755)
+            systemctl = docker_dir / "systemctl"
+            systemctl.write_text('''#!/usr/bin/env python3
+import pathlib, sys
+fixture = pathlib.Path(__file__).parent.parent
+prop = sys.argv[sys.argv.index('-p') + 1]
+mode = (fixture / 'mode').read_text()
+if prop == 'EnvironmentFiles':
+    print(str(fixture / ('other-env' if mode == 'different-service-env' else 'env')) + ' (ignore_errors=no)')
+elif prop == 'UnsetEnvironment': print('CH_CLOUD_DSH_IMAGE' if mode == 'unset-image' else '')
+elif prop == 'ExecStart':
+    print('{ path=' + str(fixture / 'portal') + ' ; argv[]=' + str(fixture / 'portal') +
+          ' serve --config ' + str(fixture / 'portal.yaml') + ' ; ignore_errors=no ; }')
+else: sys.exit(1)
+''')
+            systemctl.chmod(0o755)
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": str(docker_dir) + os.pathsep + environment["PATH"],
+            })
+            helper = ROOT / "check-cloud-dsh-image.py"
+            for mode, expected in (("matching", 0), ("stale", 1), ("stale-engine", 1),
+                                   ("missing-source", 1), ("extra-source", 1), ("wrong-digest", 1),
+                                   ("volumes", 1), ("missing", 1), ("offline", 1),
+                                   ("different-service-env", 1), ("unset-image", 1),
+                                   ("wrong-architecture", 1), ("bad-image-env", 1)):
+                with self.subTest(mode=mode):
+                    (root / "mode").write_text(mode)
+                    result = subprocess.run(
+                        ["python3", str(helper), "--config", str(config), "--env", str(env_file), "--src", str(src),
+                         "--service", "morde-portal.service", "--binary", str(root / "portal")],
+                        capture_output=True, text=True, env=environment, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertNotIn("CH_CLOUD_DSH_IMAGE=", result.stdout + result.stderr)
+                    self.assertNotIn("credential-do-not-log", result.stdout + result.stderr)
+            (root / "mode").write_text("matching")
+            original_config = config.read_text()
+            for mutated in (
+                original_config.replace("${CH_CLOUD_DSH_IMAGE}", "morde-cloud-runtime:latest"),
+                original_config.replace("${CH_DOCKER_HOST}", "unix:///tmp/dedicated-dsh-test.sock"),
+                original_config + "cloud_dsh:\n  enabled: false\n",
+            ):
+                config.write_text(mutated)
+                calls_before = calls.read_text()
+                result = subprocess.run(
+                    ["python3", str(helper), "--config", str(config), "--env", str(env_file), "--src", str(src),
+                     "--service", "morde-portal.service", "--binary", str(root / "portal")],
+                    capture_output=True, text=True, env=environment, timeout=30,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(calls.read_text(), calls_before)
+            invoked = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertTrue(all(call[:2] == ["-H", "unix:///tmp/dedicated-dsh-test.sock"] for call in invoked))
+            self.assertTrue(any("--pull=never" in call for call in invoked))
+            self.assertEqual(sum("create" in call for call in invoked), sum("rm" in call for call in invoked))
+
+    def test_runtime_image_gate_precedes_early_success_migration_and_swap(self):
+        updater = (ROOT / "update.sh").read_text()
+        check = updater.index('check-cloud-dsh-image.py')
+        self.assertLess(updater.index('NEW_HEAD="$(git -C "$SRC_DIR" rev-parse HEAD)"'), check)
+        self.assertLess(check, updater.index("# idempotency:"))
+        self.assertLess(check, updater.index('run_migrate "$NEW_BIN" up'))
+        self.assertLess(check, updater.index("# ---------------- swap + restart"))
+        recheck = updater.rindex("\ncheck_dsh_image\n")
+        self.assertGreater(recheck, updater.index('NEW_SHA="$(sha256sum "$NEW_BIN"'))
+        self.assertLess(recheck, updater.index('run_migrate "$NEW_BIN" up'))
+
     def test_model_allowlist_sync_adds_defaults_and_preserves_operator_config(self):
         source = "models:\n  allowed_hosts: [api.openai.com, api.deepseek.com, api.z.ai]\n"
         target = (

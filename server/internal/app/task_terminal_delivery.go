@@ -346,6 +346,9 @@ func validTerminalDeliveryStepCounts(counts TaskTerminalDeliveryStepCounts) bool
 }
 
 func validTerminalDeliveryFailureCode(value string) bool {
+	if IsCloudDSHFreshStartupFailure(value) {
+		return true
+	}
 	switch value {
 	case "provider_unavailable", "provider_timeout", "provider_rate_limited", "model_unavailable",
 		"model_output_invalid", "model_budget_exhausted", "tool_failed", "task_execution_failed", "unknown":
@@ -379,6 +382,20 @@ func TaskTerminalDeliveryFailureExplanation(code string) string {
 		return "某项操作失败；具体原因可在任务详情中查看。"
 	case "task_execution_failed":
 		return "任务执行未能完成；具体原因可在任务详情中查看。"
+	case AgentRecoveryReasonFreshWebModelToolsUnsupported:
+		return "当前模型的工具调用能力尚未确认可用，暂时无法联网查询；请检查模型连接或换用已确认支持工具的模型。"
+	case AgentRecoveryReasonFreshWebToolsDisabled:
+		return "本次使用的是仅文本模式，无法联网查询；请使用支持工具的模型重新发起。"
+	case AgentRecoveryReasonFreshWebToolsUnavailable:
+		return "网页搜索或读取工具当前不可用或未获授权，无法完成联网查询；请检查工具配置和权限。"
+	case AgentRecoveryReasonFreshWebCapabilityUnavailable:
+		return "无法核实当前模型的工具调用能力，暂时不能联网查询；请检查模型连接。"
+	case AgentRecoveryReasonFreshRuntimeStartFailed:
+		return "任务在开始前遇到问题，尚未开始执行；请稍后重试或联系管理员排查。"
+	case AgentRecoveryReasonFreshRuntimeStartInvalid:
+		return "任务启动信息未通过执行环境校验，请联系管理员检查服务和执行环境的版本。"
+	case AgentRecoveryReasonFreshRuntimeProtocolMismatch:
+		return "服务端和任务执行环境的版本不匹配，任务未能开始；请联系管理员更新并核对执行环境。"
 	case "unknown":
 		return "任务执行失败，但目前无法确认具体原因。"
 	default:
@@ -483,6 +500,14 @@ func taskTerminalDeliveryRecoveryDiagnosisFromEvent(payload []byte) string {
 				}
 			case AgentRecoveryReasonUnclassifiedRuntime:
 				return "执行会话在恢复时遇到运行时错误；现有记录没有更具体的原因。"
+			case AgentRecoveryReasonRuntimeStartInvalid:
+				if event.Reason == "dsh_recovery_unresolved" {
+					return terminalDeliveryRuntimeResumeInvalidDiagnosis
+				}
+			case AgentRecoveryReasonRuntimeProtocolMismatch:
+				if event.Reason == "dsh_recovery_unresolved" {
+					return terminalDeliveryRuntimeProtocolMismatchDiagnosis
+				}
 			}
 		}
 		return "执行在恢复检查阶段中断；现有记录无法确定更具体的原因。"
@@ -498,6 +523,17 @@ func taskTerminalDeliveryRecoveryDiagnosisFromEvent(payload []byte) string {
 	default:
 		return ""
 	}
+}
+
+// TaskTerminalDeliveryStoppedRecoveryProtocolMismatch identifies a known
+// incompatible Runtime without asserting the outcome of any earlier action.
+func TaskTerminalDeliveryStoppedRecoveryProtocolMismatch(facts TaskTerminalDeliverySourceFacts) bool {
+	if facts.Identity.SourceKind != TaskTerminalDeliverySourceWaiting || facts.TaskStatus != "waiting_user" ||
+		facts.WaitingReason != "reconciliation_required" {
+		return false
+	}
+	return facts.RecoveryDiagnosis == taskTerminalDeliveryRecoveryDiagnosisWithExecution(
+		terminalDeliveryRuntimeProtocolMismatchDiagnosis, facts.ReadOnlyToolExecution)
 }
 
 func taskTerminalDeliveryRecoveryDiagnosisWithExecution(diagnosis string,
@@ -620,6 +656,10 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 
 const terminalDeliveryRuntimeStartupDiagnosis = "任务执行环境未能启动；本轮任务执行未发送模型或工具请求。"
 
+const terminalDeliveryRuntimeResumeInvalidDiagnosis = "任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。"
+
+const terminalDeliveryRuntimeProtocolMismatchDiagnosis = "任务恢复时发现服务端和执行环境的版本不匹配；先前操作是否完成仍需核对。请联系管理员检查并更新执行环境。"
+
 const terminalDeliveryTaskBudgetRefusalDiagnosis = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
 
 const terminalDeliveryAdaptiveStageMinimumDiagnosis = "模型请求在发送前被拦截：可用额度不足以满足这一步的最低预算预留。"
@@ -651,6 +691,8 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 		terminalDeliveryToolTruncationDiagnosis,
 		terminalDeliveryNoVisibleResultDiagnosis,
 		terminalDeliveryRuntimeStartupDiagnosis,
+		terminalDeliveryRuntimeResumeInvalidDiagnosis,
+		terminalDeliveryRuntimeProtocolMismatchDiagnosis,
 		"发给模型服务的请求未通过校验。",
 		"当前配置的模型不可用。",
 		"模型服务拒绝了本次请求。",

@@ -97,6 +97,9 @@ type cloudDSHRuntimeStartupError struct {
 	err     error
 }
 
+// This is the account Runtime wire contract, independent of checkpoint engine version.
+const cloudDSHAccountRuntimeProtocolVersion = 2
+
 func (e *cloudDSHRuntimeStartupError) Error() string               { return e.message }
 func (e *cloudDSHRuntimeStartupError) Unwrap() error               { return e.err }
 func (e *cloudDSHRuntimeStartupError) RuntimeStartupStage() string { return e.stage }
@@ -240,10 +243,14 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 		_ = process.Output.Close()
 		return nil, failStartup(cloudDSHStartupFailure("runtime_handshake_timeout", "account Agent Runtime handshake did not complete", ctx.Err()))
 	case item := <-frames:
-		if item.err != nil || !validAccountRuntimeReady(item.frame, runtime) {
+		stage := "runtime_handshake_response"
+		if item.err == nil {
+			stage = accountRuntimeReadyFailureStage(item.frame, runtime)
+		}
+		if stage != "" {
 			_ = process.Input.Close()
 			_ = process.Output.Close()
-			return nil, failStartup(cloudDSHStartupFailure("runtime_handshake_response", "account Agent Runtime handshake is invalid", item.err))
+			return nil, failStartup(cloudDSHStartupFailure(stage, "account Agent Runtime handshake is invalid or incompatible", item.err))
 		}
 	}
 	ready, err := m.options.Control.Ready(ctx, runtime.Fence)
@@ -266,31 +273,63 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 }
 
 func validAccountRuntimeReady(raw []byte, runtime app.AccountAgentRuntime) bool {
+	return accountRuntimeReadyFailureStage(raw, runtime) == ""
+}
+
+func accountRuntimeReadyFailureStage(raw []byte, runtime app.AccountAgentRuntime) string {
+	const invalid = "runtime_handshake_response"
+	const mismatch = "runtime_protocol_mismatch"
 	if !uniqueCloudDSHJSON(raw) {
-		return false
+		return invalid
 	}
 	var frame struct {
-		Type       string `json:"type"`
-		Version    int    `json:"version"`
-		ServerID   string `json:"server_instance_id"`
-		OwnerID    string `json:"owner_id"`
-		RuntimeID  string `json:"runtime_id"`
-		Generation int64  `json:"runtime_generation"`
-		MaxTasks   int    `json:"max_concurrent_tasks"`
-		Engine     string `json:"engine_version"`
+		Type       string          `json:"type"`
+		Version    int             `json:"version"`
+		ServerID   string          `json:"server_instance_id"`
+		OwnerID    string          `json:"owner_id"`
+		RuntimeID  string          `json:"runtime_id"`
+		Generation int64           `json:"runtime_generation"`
+		MaxTasks   int             `json:"max_concurrent_tasks"`
+		Engine     string          `json:"engine_version"`
+		Protocol   json.RawMessage `json:"runtime_protocol_version"`
 	}
 	var keys map[string]json.RawMessage
-	if json.Unmarshal(raw, &keys) != nil || len(keys) != 8 {
-		return false
+	expectedKeys := []string{"type", "version", "server_instance_id", "owner_id", "runtime_id", "runtime_generation",
+		"max_concurrent_tasks", "engine_version"}
+	if json.Unmarshal(raw, &keys) != nil || (len(keys) != len(expectedKeys) && len(keys) != len(expectedKeys)+1) {
+		return invalid
+	}
+	for _, key := range expectedKeys {
+		if _, ok := keys[key]; !ok {
+			return invalid
+		}
+	}
+	_, hasProtocol := keys["runtime_protocol_version"]
+	if len(keys) == len(expectedKeys)+1 && !hasProtocol {
+		return invalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&frame) != nil {
-		return false
+		return invalid
 	}
-	return frame.Type == "runtime_ready" && frame.Version == 1 && frame.ServerID == runtime.Fence.ServiceInstanceID &&
-		frame.OwnerID == runtime.Fence.OwnerID && frame.RuntimeID == runtime.Fence.RuntimeID &&
-		frame.Generation == runtime.Fence.RuntimeGeneration && frame.MaxTasks == runtime.MaxConcurrentTasks && frame.Engine == cloudDSHEngineVersion
+	if frame.Type != "runtime_ready" || frame.Version != 1 || frame.ServerID != runtime.Fence.ServiceInstanceID ||
+		frame.OwnerID != runtime.Fence.OwnerID || frame.RuntimeID != runtime.Fence.RuntimeID ||
+		frame.Generation != runtime.Fence.RuntimeGeneration || frame.MaxTasks != runtime.MaxConcurrentTasks ||
+		frame.Engine != cloudDSHEngineVersion {
+		return invalid
+	}
+	if !hasProtocol {
+		return mismatch
+	}
+	var protocol int
+	if json.Unmarshal(frame.Protocol, &protocol) != nil || protocol < 1 {
+		return invalid
+	}
+	if protocol != cloudDSHAccountRuntimeProtocolVersion {
+		return mismatch
+	}
+	return ""
 }
 
 func (m *CloudDSHAccountRuntimeManager) stopUnattachedRuntime(ctx context.Context, fence app.AccountAgentRuntimeFence) error {

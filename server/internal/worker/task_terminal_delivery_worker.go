@@ -132,6 +132,18 @@ func (w *TaskTerminalDeliveryWorker) deliverClaim(ctx context.Context, claim app
 		return errors.New("verified Task terminal delivery source facts are invalid")
 	}
 	logger.Info("task terminal delivery source facts loaded", zap.String("stage", stage), zap.String("status", "verified"))
+	if facts.Identity.SourceKind == app.TaskTerminalDeliverySourceFailure && app.IsCloudDSHFreshStartupFailure(facts.FailureCode) {
+		// The failure and its no-dispatch boundary are already recorded; the
+		// explanation must not depend on the same unavailable environment.
+		stage = "persist_verified_startup_failure"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
+	if app.TaskTerminalDeliveryStoppedRecoveryProtocolMismatch(facts) {
+		// The stopped-Agent receipt authorizes this conservative explanation;
+		// the previous operation's outcome remains unknown and is not retried.
+		stage = "persist_stopped_recovery_mismatch"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
 	if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
 		// The ledger already establishes why this Task stopped. Do not make
 		// notifying the user depend on a model binding, budget, or recovery.
