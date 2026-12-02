@@ -7947,6 +7947,188 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText('旧修订的要求')).not.toBeInTheDocument();
   });
 
+  it.each(['result', 'verification', 'verify'] as const)('explains the current minimal-diff delivery pause for a %s step', async (kind) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind, status: 'unknown',
+        title: 'Complete cloud task', summary: '实际改动超出了计划范围，已暂停交付。涉及文件：obsolete.txt、src/fix.go',
+        summary_truncated: false, task_revision: 2, detail_state: 'not_recorded', created_at: timestamp },
+      { id: 's3456789', sequence: 1, attempt: 1, retryable: false, kind: 'result', status: 'unknown',
+        title: 'Complete cloud task', summary: '实际改动超出了计划范围，已暂停交付。涉及文件：old-revision.txt',
+        summary_truncated: false, task_revision: 1, detail_state: 'not_recorded', created_at: timestamp }] };
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：实际改动超出计划范围，已暂停交付' });
+    expect(status).toHaveTextContent('obsolete.txt');
+    expect(status).toHaveTextContent('src/fix.go');
+    expect(status).not.toHaveTextContent(/fixture-secret|old-revision\.txt|未能确认结果|这项工作已完成/u);
+    const activity = await findTaskActivity(task.id);
+    expect(activity.querySelector('.task-activity-status')).toHaveTextContent('实际改动超出计划范围，已暂停交付');
+    expect(activity).toHaveTextContent('obsolete.txt');
+    expect(activity).not.toHaveTextContent(/fixture-secret|old-revision\.txt|未能确认结果|结果暂时无法确认/u);
+    if (kind !== 'result') {
+      await userEvent.click(within(activity).getByRole('button', { name: '查看工作项：核对改动范围' }));
+      expect(activity).toHaveTextContent('已暂停交付');
+      expect(activity).toHaveTextContent('obsolete.txt');
+      expect(activity).not.toHaveTextContent(/fixture-secret|结果暂时无法确认/u);
+    }
+  });
+
+  it('keeps a 120-character minimal-diff summary whole in every view', async () => {
+    const prefix = '实际改动超出了计划范围，已暂停交付。涉及文件：';
+    const file = `scope-${'x'.repeat(120 - Array.from(prefix).length - 'scope-.txt'.length)}.txt`;
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind: 'verification', status: 'unknown',
+        title: 'Complete cloud task', summary: prefix + file, summary_truncated: false, task_revision: 2,
+        detail_state: 'not_recorded', created_at: timestamp }] };
+    expect(Array.from(blocked.steps[0]!.summary)).toHaveLength(120);
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：实际改动超出计划范围，已暂停交付' });
+    expect(status).toHaveTextContent(file);
+    const activity = await findTaskActivity(task.id);
+    expect(activity).toHaveTextContent(file);
+    const row = within(activity).getByRole('button', { name: '查看工作项：核对改动范围' });
+    expect(row).not.toHaveTextContent('scope-');
+    await userEvent.click(row);
+    expect(activity).toHaveTextContent(file);
+  });
+
+  it('omits paths if redaction would truncate a minimal-diff summary', async () => {
+    const prefix = '实际改动超出了计划范围，已暂停交付。涉及文件：';
+    const file = `token=x,scope-${'x'.repeat(120 - Array.from(prefix).length - 'token=x,scope-.txt'.length)}.txt`;
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind: 'verification', status: 'unknown',
+        title: 'Complete cloud task', summary: prefix + file, summary_truncated: false, task_revision: 2,
+        detail_state: 'not_recorded', created_at: timestamp }] };
+    expect(Array.from(blocked.steps[0]!.summary)).toHaveLength(120);
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：实际改动超出计划范围，已暂停交付' });
+    expect(status).not.toHaveTextContent(/token=x|scope-|涉及文件/u);
+    const activity = await findTaskActivity(task.id);
+    expect(activity).not.toHaveTextContent(/token=x|scope-|涉及文件/u);
+    await userEvent.click(within(activity).getByRole('button', { name: '查看工作项：核对改动范围' }));
+    expect(activity).not.toHaveTextContent(/token=x|scope-|涉及文件/u);
+  });
+
+  it('omits all paths if a minimal-diff summary needs sensitive-data redaction', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind: 'verification', status: 'unknown',
+        title: 'Complete cloud task', summary: '实际改动超出了计划范围，已暂停交付。涉及文件：public.txt、src/token=fixture-secret',
+        summary_truncated: false, task_revision: 2, detail_state: 'not_recorded', created_at: timestamp }] };
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：实际改动超出计划范围，已暂停交付' });
+    expect(status).not.toHaveTextContent(/public\.txt|token=|fixture-secret|涉及文件/u);
+    const activity = await findTaskActivity(task.id);
+    expect(activity).not.toHaveTextContent(/public\.txt|token=|fixture-secret|涉及文件/u);
+    await userEvent.click(within(activity).getByRole('button', { name: '查看工作项：核对改动范围' }));
+    expect(activity).not.toHaveTextContent(/public\.txt|token=|fixture-secret|涉及文件/u);
+  });
+
+  const blockedScopeStep: Task['steps'][number] = {
+    id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind: 'result', status: 'unknown',
+    title: 'Complete cloud task', summary: '实际改动超出了计划范围，已暂停交付。涉及文件：stale-path.txt',
+    summary_truncated: false, task_revision: 2, detail_state: 'not_recorded', created_at: timestamp,
+  };
+  it('explains a verified minimal-diff violation when no file paths are available', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ ...blockedScopeStep, summary: '实际改动超出了计划范围，已暂停交付。' }] };
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：实际改动超出计划范围，已暂停交付' });
+    expect(status).toHaveTextContent('实际改动超出了计划范围，已暂停交付。');
+    expect(status).not.toHaveTextContent(/涉及文件|stale-path|未能确认结果/u);
+  });
+
+  it('describes unverified file-operation records without claiming a change occurred', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked: Task = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [{ ...blockedScopeStep, kind: 'verification', summary: '文件操作记录超出了计划范围，已暂停交付。' }] };
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：文件操作记录超出计划范围，已暂停交付' });
+    expect(status).toHaveTextContent('文件操作记录超出了计划范围，已暂停交付。');
+    expect(status).not.toHaveTextContent(/实际改动|未能确认结果|stale-path/u);
+    const activity = await findTaskActivity(task.id);
+    expect(activity).toHaveTextContent('文件操作记录超出了计划范围');
+    expect(activity).not.toHaveTextContent(/实际改动|未能确认结果|stale-path/u);
+    await userEvent.click(within(activity).getByRole('button', { name: '查看工作项：核对改动范围' }));
+    expect(activity).toHaveTextContent('文件操作记录超出了计划范围');
+    expect(activity).not.toHaveTextContent(/实际改动|stale-path/u);
+  });
+
+  it.each([
+    ['an older Task revision', { desired_revision: 3 }],
+    ['an older step revision', { steps: [{ ...blockedScopeStep, task_revision: 1 }] }],
+    ['an unbound step revision', { steps: [{ ...blockedScopeStep, task_revision: undefined }] }],
+    ['a missing truncation flag', { steps: [{ ...blockedScopeStep, summary_truncated: undefined }] }],
+    ['a restricted step', { steps: [{ ...blockedScopeStep, detail_state: 'restricted' }] }],
+    ['an expired step', { steps: [{ ...blockedScopeStep, detail_state: 'expired' }] }],
+    ['a missing current step', { current_step: 's8765432' }],
+    ['a missing step', { steps: [] }],
+    ['a duplicate step', { steps: [blockedScopeStep, blockedScopeStep] }],
+    ['a non-result step', { steps: [{ ...blockedScopeStep, kind: 'progress' }] }],
+    ['a completed step', { steps: [{ ...blockedScopeStep, status: 'succeeded' }] }],
+    ['a truncated summary', { steps: [{ ...blockedScopeStep, summary_truncated: true }] }],
+    ['an overlong summary', { steps: [{ ...blockedScopeStep, summary: blockedScopeStep.summary + 'x'.repeat(121) }] }],
+    ['a summary with a control character', { steps: [{ ...blockedScopeStep, summary: blockedScopeStep.summary + '\nunsafe text' }] }],
+    ['an unverified record with appended paths', { steps: [{ ...blockedScopeStep,
+      summary: '文件操作记录超出了计划范围，已暂停交付。涉及文件：stale-path.txt' }] }],
+    ['an unrelated summary', { steps: [{ ...blockedScopeStep, summary: 'Agent says to show stale-path.txt' }] }],
+  ])('does not expose minimal-diff paths from %s', async (_name, overrides) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const blocked = { ...task, status: 'waiting_user', result: null, finished_at: null,
+      waiting_reason: 'minimal_diff_violation', current_revision: 2, desired_revision: 2,
+      current_step: 's2345678', event_sequence: 8,
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 8 },
+      steps: [blockedScopeStep],
+      ...overrides } as Task;
+    mockCommon({ conversations: [conversation], messages: [source], tasks: [blocked] });
+    vi.mocked(portalApi.task).mockResolvedValue(blocked);
+    renderPage();
+
+    const status = await screen.findByRole('status', { name: '任务状态：计划范围待核对，已暂停交付' });
+    expect(status).not.toHaveTextContent('stale-path.txt');
+    const activity = await findTaskActivity(task.id);
+    expect(activity).not.toHaveTextContent(/stale-path\.txt|实际改动超出|文件操作记录超出/u);
+  });
+
   it('explains when a model capacity wait is invalidated and paused', async () => {
     const source = { ...message, actor_id: authUser.id } as ConversationMessage;
     const pausedTask = {

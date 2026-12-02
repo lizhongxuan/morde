@@ -328,7 +328,40 @@ function taskAttentionActionIsAvailableForCurrentUser(task: AssistantTaskStatusI
   return taskAttentionActionIsAvailable(task, action, actorID);
 }
 
+function isCurrentMinimalDiffStep(task: AssistantTaskStatusInput, step: TaskStep): boolean {
+  return task.status === 'waiting_user' && task.waiting_reason === 'minimal_diff_violation' &&
+    Number.isSafeInteger(task.current_revision) && task.current_revision! >= 0 &&
+    task.current_revision === task.desired_revision && step.id === task.current_step &&
+    task.steps?.filter((candidate) => candidate.id === step.id).length === 1 &&
+    step.task_revision === task.current_revision && ['result', 'verification', 'verify'].includes(step.kind) && step.status === 'unknown';
+}
+
+function minimalDiffAttention(task: AssistantTaskStatusInput): AssistantTaskAttentionView | null {
+  if (task.status !== 'waiting_user' || task.waiting_reason !== 'minimal_diff_violation') return null;
+  let label = '计划范围待核对，已暂停交付';
+  let detail = '交付已暂停，请在原会话说明如何处理。';
+  const step = task.steps?.find((candidate) => candidate.id === task.current_step);
+  if (step && isCurrentMinimalDiffStep(task, step) &&
+      (step.detail_state === 'available' || step.detail_state === 'not_recorded') &&
+      step.summary_truncated === false && typeof step.summary === 'string' && Array.from(step.summary).length <= 120 &&
+      !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(step.summary)) {
+    const actual = '实际改动超出了计划范围，已暂停交付。';
+    const records = '文件操作记录超出了计划范围，已暂停交付。';
+    const hasActualChange = step.summary === actual ||
+      (step.summary.startsWith(actual + '涉及文件：') && step.summary.length > (actual + '涉及文件：').length);
+    if (hasActualChange || step.summary === records) {
+      label = hasActualChange ? '实际改动超出计划范围，已暂停交付' : '文件操作记录超出计划范围，已暂停交付';
+      const safe = safeTaskActivityText(step.summary, 120);
+      const explanation = safe.truncated || safe.value !== step.summary ? hasActualChange ? actual : records : safe.value;
+      detail = `${explanation} 请在原会话说明如何处理。`;
+    }
+  }
+  return { kind: 'interrupted', label, detail, action: null };
+}
+
 function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: string): AssistantTaskAttentionView | null {
+  const minimalDiff = minimalDiffAttention(task);
+  if (minimalDiff) return minimalDiff;
   if (task.status === 'waiting_user' && task.waiting_reason === 'legacy_requirements_unresolved') {
     return { kind: 'interrupted', label: '原有要求待核对，已暂停', detail: '现有记录不足以确认哪些要求仍适用。', action: null };
   }
@@ -5374,12 +5407,14 @@ export function Assistant() {
         <button type="button" className="button button-small button-secondary" onClick={() => void taskQuery.refetch()}>重试</button></FloatingError>
       : <p className="muted" role="status">正在读取任务工作过程…</p>;
 
+    const scopeAttention = minimalDiffAttention(task);
     if (taskDetailStepID) {
       const step = task.steps.find((item) => item.id === taskDetailStepID);
       if (!step) return <p className="muted" role="status">此工作项已不在当前任务记录中。</p>;
+      const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
       return <div className="task-work-step-detail" aria-label="工作项详情">
-        <TaskItemHeading title={taskActivityStepTitle(step)} state={workItemMark(step.status)} label={taskStepStatusText(step.status)}>
-          {step.status !== 'succeeded' && <span>{taskStepStatusText(step.status)}</span>}
+        <TaskItemHeading title={scopeStep ? '核对改动范围' : taskActivityStepTitle(step)} state={workItemMark(step.status)} label={scopeStep ? '已暂停交付' : taskStepStatusText(step.status)}>
+          {step.status !== 'succeeded' && <span>{scopeStep ? '已暂停交付' : taskStepStatusText(step.status)}</span>}
           <time dateTime={step.created_at}>{formatDate(step.created_at)}</time>
         </TaskItemHeading>
         {step.status === 'failed' && !(step.title === '任务启动失败' && taskStartupFailureExplanations.has(step.summary.trim())) &&
@@ -5389,7 +5424,7 @@ export function Assistant() {
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
             serviceInstanceID={capabilities.data?.service_instance_id ?? ''} />
-          : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(taskActivityStepSummary(step)).value}</p></div>}
+          : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail : taskActivityStepSummary(step)).value}</p></div>}
       </div>;
     }
 
@@ -5406,14 +5441,15 @@ export function Assistant() {
 
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {
-      const stepTitleText = safeTaskActivityText(conversationTitleFromText(taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
-      const stepSummaryText = safeTaskActivityText(taskActivityStepSummary(step), 120).value;
+      const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
+      const stepTitleText = safeTaskActivityText(conversationTitleFromText(scopeStep ? '核对改动范围' : taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
+      const stepSummaryText = scopeStep ? '交付已暂停，展开查看范围说明。' : safeTaskActivityText(taskActivityStepSummary(step), 120).value;
       const unavailable = step.kind === 'tool' && step.detail_state && step.detail_state !== 'available'
         ? { expired: '工具记录已过期。', restricted: '当前权限不允许查看工具记录。', not_recorded: '没有保存工具记录。' }[step.detail_state]
         : null;
       const hasFailureReason = step.status === 'failed' && Boolean(step.failure_reason);
       return <TaskWorkRow taskID={task.id} recordID={step.id} kind="step" title={stepTitleText}
-        summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{ label: taskStepStatusText(step.status), style: step.status }}
+        summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{ label: scopeStep ? '已暂停交付' : taskStepStatusText(step.status), style: scopeStep ? 'waiting_user' : step.status }}
         label={'查看工作项：' + stepTitleText} onOpen={unavailable && !hasFailureReason ? undefined : origin => {
           rememberWorkRow(origin);
           setTaskDetailActivityRecord(null);
@@ -5427,6 +5463,7 @@ export function Assistant() {
         <span className="task-activity-status">{taskStatusText(task, user?.id)}</span>
         <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
       </TaskItemHeading>
+      {scopeAttention && <p className="task-step-detail-message" role="status">{scopeAttention.detail}</p>}
       {['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
         <p role="status">连接中断，正在重连…</p>}
       <section className="task-detail-work" aria-label="任务工作项">

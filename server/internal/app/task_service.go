@@ -680,16 +680,7 @@ func (s *TaskService) Get(ctx context.Context, principal identity.Principal, id 
 	if err != nil {
 		return TaskDetails{}, err
 	}
-	if !workspaceVisible {
-		for index := range details.Steps {
-			if !strings.HasPrefix(details.Steps[index].ToolName, "morde_workspace_") {
-				continue
-			}
-			details.Steps[index].Title = "Workspace action"
-			details.Steps[index].Summary = "The Workspace resource is not available with the current permissions."
-			details.Steps[index].DetailState = "restricted"
-		}
-	}
+	restrictTaskWorkspaceSteps(&details, workspaceVisible)
 	validationEvidence, err := s.attachTaskValidationSourceLocations(ctx, principal, details, details.ValidationEvidence)
 	if err != nil {
 		return TaskDetails{}, err
@@ -849,15 +840,7 @@ func (s *TaskService) GetTaskValidationReviewSnapshot(ctx context.Context, claim
 	if err != nil {
 		return TaskDetails{}, err
 	}
-	if !workspaceVisible {
-		for index := range details.Steps {
-			if strings.HasPrefix(details.Steps[index].ToolName, "morde_workspace_") {
-				details.Steps[index].Title = "Workspace action"
-				details.Steps[index].Summary = "The Workspace resource is not available with the current permissions."
-				details.Steps[index].DetailState = "restricted"
-			}
-		}
-	}
+	restrictTaskWorkspaceSteps(&details, workspaceVisible)
 	details.ValidationEvidence = restrictTaskValidationEvidence(details.ValidationEvidence, details.Steps, !workspaceVisible, artifactsHidden)
 	if details.Plan != nil && details.Plan.FixPlan != nil && workspaceVisible {
 		if reader, ok := s.store.(TaskValidationReplayEvidenceReader); ok {
@@ -951,6 +934,31 @@ func restrictTaskValidationEvidence(value *TaskValidationEvidenceRecord, steps [
 		return nil
 	}
 	return &result
+}
+
+func taskScopeSummary(value task.Task, stepID, summary string) bool {
+	text := strings.TrimSpace(summary)
+	return strings.HasPrefix(text, "实际改动超出了计划范围，") ||
+		strings.HasPrefix(text, "The task changed files outside fix_plan.changed_files:") ||
+		(value.WaitingReason == "minimal_diff_violation" && stepID != "" && stepID == value.CurrentStep)
+}
+
+func restrictTaskWorkspaceSteps(details *TaskDetails, workspaceVisible bool) {
+	if workspaceVisible && details.Task.WorkspaceID != "" {
+		return
+	}
+	details.Steps = append([]task.Step(nil), details.Steps...)
+	for index := range details.Steps {
+		step := &details.Steps[index]
+		if !workspaceVisible && strings.HasPrefix(step.ToolName, "morde_workspace_") {
+			step.Title = "Workspace action"
+			step.Summary = "The Workspace resource is not available with the current permissions."
+			step.DetailState = "restricted"
+		} else if step.Summary != cloudDSHUnverifiedMinimalDiffSummary && taskScopeSummary(details.Task, step.ID, step.Summary) {
+			step.Summary = cloudDSHMinimalDiffBase
+			step.SummaryTruncated = false
+		}
+	}
 }
 
 func (s *TaskService) taskWorkspaceDetailVisible(ctx context.Context, principal identity.Principal, value task.Task) (bool, error) {
@@ -1496,6 +1504,40 @@ func (s *TaskService) ListEvents(ctx context.Context, principal identity.Princip
 			return TaskEventPage{}, domain.NewError(domain.CodeInternal, "stored task events are invalid")
 		}
 		previous = event.Sequence
+	}
+	scopeEvents := make(map[int]map[string]json.RawMessage)
+	for index, event := range page.Items {
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			continue
+		}
+		var stepID, summary string
+		if json.Unmarshal(payload["summary"], &summary) != nil || summary == cloudDSHUnverifiedMinimalDiffSummary {
+			continue
+		}
+		_ = json.Unmarshal(payload["step_id"], &stepID)
+		if taskScopeSummary(details.Task, stepID, summary) {
+			scopeEvents[index] = payload
+		}
+	}
+	if len(scopeEvents) > 0 {
+		workspaceVisible, err := s.taskWorkspaceDetailVisible(ctx, principal, details.Task)
+		if err != nil {
+			return TaskEventPage{}, err
+		}
+		if !workspaceVisible || details.Task.WorkspaceID == "" {
+			page.Items = append([]task.Event(nil), page.Items...)
+			for index, payload := range scopeEvents {
+				payload["summary"], err = json.Marshal(cloudDSHMinimalDiffBase)
+				if err != nil {
+					return TaskEventPage{}, err
+				}
+				page.Items[index].Payload, err = json.Marshal(payload)
+				if err != nil {
+					return TaskEventPage{}, err
+				}
+			}
+		}
 	}
 	if hasArtifactEvent(page.Items) {
 		details, err := s.store.GetTask(ctx, id, principal.UserID)

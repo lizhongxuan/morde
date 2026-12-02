@@ -138,6 +138,45 @@ func TestTODO02RuntimePublishesDeletionOnlyCandidate(t *testing.T) {
 		t.Fatalf("racing completed receipt was lost when the private output disappeared: result=%+v findCalls=%d err=%v",
 			recovered, unavailable.findCalls, err)
 	}
+
+	// A Task that published with the previous version can restart with a running
+	// verification step that predates revision-bound neutral steps. Its
+	// successful receipt is keyed by that original step ID.
+	fixture.executor.workspaces = unavailable.TaskWorkspaceAccess
+	current := fixture.store.details.Task
+	setCloudDSHCompletionFence(&current)
+	current.FileDeliveryIntent = task.FileDeliveryRequired
+	fixture.store.details.Task = current
+	fixture.store.details.Steps = []task.Step{{ID: "s1234567", TaskID: current.ID, Sequence: 1,
+		Kind: "verification", Status: task.StepRunning, Title: "Verify cloud task output"}}
+	brokerStore := &cloudDSHBrokerTaskStore{runtimeToolTaskStore: fixture.store}
+	fixture.executor.store = brokerStore
+	broker, err := NewCloudDSHToolBroker(brokerStore, fixture.executor, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.Complete(ctx, current, cloudDSHCompletionFor(current, "已删除旧文件。", inputs)); err != nil {
+		t.Fatalf("recover pre-upgrade verification: %v", err)
+	}
+	if brokerStore.details.Task.Status != task.StatusCompleted || brokerStore.details.Task.CurrentStep != "s1234567" {
+		t.Fatalf("legacy verification did not recover its successful publication receipt: task=%+v steps=%+v",
+			brokerStore.details.Task, brokerStore.details.Steps)
+	}
+	if len(brokerStore.details.Steps) != 1 || brokerStore.details.Steps[0].TaskRevision == nil ||
+		*brokerStore.details.Steps[0].TaskRevision != *current.CurrentRevision {
+		t.Fatalf("recovered legacy verification was not bound to the initial revision: %+v", brokerStore.details.Steps)
+	}
+}
+
+func TestTODO02LegacyVerificationCannotCrossTaskRevisions(t *testing.T) {
+	revision := int64(1)
+	current := task.Task{ID: "q1234567", CurrentRevision: &revision}
+	legacy := task.Step{ID: "s1234567", TaskID: current.ID, Sequence: 1, Kind: "verification",
+		Status: task.StepRunning, Title: "Verify cloud task output"}
+	step, err := cloudDSHCompletionVerificationStep(current, []task.Step{legacy})
+	if err != nil || step.ID == legacy.ID || step.TaskRevision == nil || *step.TaskRevision != revision {
+		t.Fatalf("a revision-unbound legacy step was reused after revision 0: %+v err=%v", step, err)
+	}
 }
 
 type todo02UnavailableOutputAfterPublish struct {
@@ -431,6 +470,11 @@ func TestTODO02HostlessCompletionBlocksDeletionOutsideUpdatedPlan(t *testing.T) 
 	if len(capture.progress.Steps) != 1 || !strings.Contains(capture.progress.Steps[0].Summary, "outside.txt") ||
 		strings.Contains(capture.progress.Steps[0].Summary, "fix_plan") {
 		t.Fatalf("scope explanation did not show a readable affected path: %+v", capture.progress.Steps)
+	}
+	step := capture.progress.Steps[0]
+	if step.Kind != "verification" || current.CurrentRevision == nil || step.TaskRevision == nil || *step.TaskRevision != *current.CurrentRevision ||
+		capture.progress.CurrentStep != step.ID {
+		t.Fatalf("scope wait is not a verification step bound to its current Task revision: %+v", capture.progress)
 	}
 }
 

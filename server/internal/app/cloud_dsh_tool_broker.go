@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
@@ -1205,19 +1206,24 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		return domain.NewError(domain.CodeInvalidState, "task file delivery intent is unavailable")
 	}
 	if current.CheckpointThroughSequence != completion.CheckpointThroughSequence || !bytes.Equal(current.CheckpointDigest, completion.CheckpointDigest) {
+		// Minimal-diff recheck (E06): a stale completion still may not
+		// deliver files changed outside the fix plan allow set.
+		if evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs); evidenceErr == nil {
+			if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
+				step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+					"核对改动范围", "")
+				if err != nil {
+					return err
+				}
+				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHUnverifiedMinimalDiffSummary)
+			}
+		}
 		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
 			"Complete cloud task", "The cloud dsh completion checkpoint changed before result commit.")
 		if err != nil {
 			return err
 		}
 		useCloudDSHStreamResultStep(&step, details, completion)
-		// Minimal-diff recheck (E06): a stale completion still may not
-		// deliver files changed outside the fix plan allow set.
-		if evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs); evidenceErr == nil {
-			if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
-			}
-		}
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			"The completion belongs to an older DSH checkpoint. Resume from the current checkpoint before delivering a result.")
 	}
@@ -1233,8 +1239,8 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		workspaceWrite := candidateReceipt != nil || len(verifiedArtifacts) > 0
 		// The successful Workspace history includes deletions, which have no artifact.
 		if violations := minimalDiffOutOfScopeFiles(details.Plan, changedPaths); len(violations) > 0 {
-			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
-				"Complete cloud task", "The cloud dsh session completed and its process tree stopped.")
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+				"核对改动范围", "")
 			if err != nil {
 				return err
 			}
@@ -1303,7 +1309,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	// so a plan that does not list them cannot smuggle them into delivery.
 	if evidenceErr == nil {
 		if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
+			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHUnverifiedMinimalDiffSummary)
 		}
 	}
 	// Keep the compatibility hook here, but do not block result delivery on
@@ -1365,9 +1371,28 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		cloudDSHWorkspaceCompletionDetail(current, verification.WorkspaceReceipt, true, verification.Summary), "", "", artifacts, completionFence)
 }
 
+const (
+	cloudDSHMinimalDiffBase              = "实际改动超出了计划范围，已暂停交付。"
+	cloudDSHMinimalDiffPathsPrefix       = cloudDSHMinimalDiffBase + "涉及文件："
+	cloudDSHUnverifiedMinimalDiffSummary = "文件操作记录超出了计划范围，已暂停交付。"
+	cloudDSHMinimalDiffMaxRunes          = 120
+)
+
 func cloudDSHMinimalDiffSummary(paths []string) string {
-	return safeStepSummary("实际改动超出了计划范围，已暂停交付。涉及文件："+strings.Join(paths, "、"),
-		"实际改动超出了计划范围，已暂停交付。")
+	if len(paths) == 0 {
+		return cloudDSHMinimalDiffBase
+	}
+	for _, path := range paths {
+		if workspace.ValidateRelativePath(path) != nil || strings.TrimSpace(path) != path || strings.ContainsRune(path, '、') ||
+			strings.ContainsFunc(path, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+			return cloudDSHMinimalDiffBase
+		}
+	}
+	summary := cloudDSHMinimalDiffPathsPrefix + strings.Join(paths, "、")
+	if utf8.RuneCountInString(summary) > cloudDSHMinimalDiffMaxRunes {
+		return cloudDSHMinimalDiffBase
+	}
+	return summary
 }
 
 func cloudDSHWorkspaceCompletionDetail(current task.Task, receipt *TaskWorkspacePublishReceipt, hasWorkspaceOutput bool, summary string) map[string]any {
@@ -1597,15 +1622,29 @@ func cloudDSHCompletionVerificationStep(current task.Task, steps []task.Step) (t
 	var resumed task.Step
 	for _, step := range steps {
 		if step.Kind == "verification" && step.Status == task.StepRunning && step.Title == "Verify cloud task output" &&
+			current.CurrentRevision != nil &&
+			(step.TaskRevision != nil && *step.TaskRevision == *current.CurrentRevision ||
+				step.TaskRevision == nil && *current.CurrentRevision == 0) &&
 			step.Sequence > resumed.Sequence {
 			resumed = step
 		}
 	}
 	if resumed.ID != "" {
+		if resumed.TaskRevision == nil {
+			// An unbound legacy step can be attributed to the initial Task
+			// revision only; later revisions cannot prove that attribution.
+			revision := *current.CurrentRevision
+			resumed.TaskRevision = &revision
+		}
 		return resumed, nil
 	}
-	return newAgentStep(current.ID, maxStepSequence(steps)+1, "verification", task.StepRunning,
+	step, err := newAgentStep(current.ID, maxStepSequence(steps)+1, "verification", task.StepRunning,
 		"Verify cloud task output", "Checking successful file writes against the Host and committed Workspace.")
+	if err == nil && current.CurrentRevision != nil {
+		revision := *current.CurrentRevision
+		step.TaskRevision = &revision
+	}
+	return step, err
 }
 
 func (b *CloudDSHToolBroker) pauseForFileDelivery(ctx context.Context, current task.Task, details TaskDetails, intent task.FileDeliveryIntent, hasWorkspace bool) error {
@@ -1714,6 +1753,14 @@ func cloudDSHToolStepForCall(steps []task.Step, current task.Task, call ModelToo
 }
 
 func (b *CloudDSHToolBroker) pauseCompletion(ctx context.Context, current task.Task, step task.Step, reason, summary string) error {
+	if reason == "minimal_diff_violation" {
+		if current.CurrentRevision == nil || *current.CurrentRevision < 0 ||
+			step.TaskRevision != nil && *step.TaskRevision != *current.CurrentRevision {
+			return domain.NewError(domain.CodeInvalidState, "scope wait has no matching task revision")
+		}
+		revision := *current.CurrentRevision
+		step.TaskRevision = &revision
+	}
 	step.Status, step.Summary = task.StepUnknown, summary
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentPersistenceTimeout)
 	defer cancel()
