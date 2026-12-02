@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -26,6 +27,32 @@ type conversationStoreStub struct {
 	mainCalls    int
 	mainReplayed bool
 	mainErr      error
+}
+
+type conversationHistoryStoreStub struct {
+	conversationStoreStub
+	history     MessagePage
+	historyErr  error
+	historyCall struct {
+		ownerID        string
+		conversationID string
+		page           PageRequest
+	}
+	receipt     conversation.Message
+	receiptErr  error
+	receiptCall [5]string
+}
+
+func (s *conversationHistoryStoreStub) ListMessages(_ context.Context, ownerID, conversationID string, page PageRequest) (MessagePage, error) {
+	s.historyCall.ownerID = ownerID
+	s.historyCall.conversationID = conversationID
+	s.historyCall.page = page
+	return s.history, s.historyErr
+}
+
+func (s *conversationHistoryStoreStub) FindConversationMessageByClientID(_ context.Context, ownerID, projectID, conversationID, key, instanceID string) (conversation.Message, bool, error) {
+	s.receiptCall = [5]string{ownerID, projectID, conversationID, key, instanceID}
+	return s.receipt, s.receipt.ID != "", s.receiptErr
 }
 
 func (s *conversationStoreStub) CreateConversation(_ context.Context, value conversation.Conversation, key IdempotencyRecord) (conversation.Conversation, bool, error) {
@@ -139,6 +166,86 @@ func TestConversationServiceDoesNotBindConversationToHost(t *testing.T) {
 	}
 }
 
+func TestConversationServiceListsOwnedHistoryInChronologicalOrder(t *testing.T) {
+	ctx := context.Background()
+	owner := taskTestPrincipal()
+	const conversationID = "c1234567"
+	store := &conversationHistoryStoreStub{
+		conversationStoreStub: conversationStoreStub{value: conversation.Conversation{ID: conversationID, OwnerID: owner.UserID}},
+		history:               MessagePage{Items: []conversation.Message{{ID: "m2222222"}, {ID: "m1111111"}}, NextCursor: "older-messages"},
+	}
+	service, err := NewConversationService(store, &taskAuthorizerStub{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := owner
+	other.UserID = "u7654321"
+	if _, err := service.ListMessages(ctx, other, conversationID, PageRequest{}); domain.CodeOf(err) != domain.CodeNotFound || store.historyCall.ownerID != "" {
+		t.Fatalf("another user's history read reached the store: call=%+v, err=%v", store.historyCall, err)
+	}
+	if _, err := service.ListMessages(ctx, owner, conversationID, PageRequest{Limit: maxPageSize + 1}); domain.CodeOf(err) != domain.CodeInvalidArgument || store.historyCall.ownerID != "" {
+		t.Fatalf("out-of-range history request reached the store: call=%+v, err=%v", store.historyCall, err)
+	}
+	result, err := service.ListMessages(ctx, owner, conversationID, PageRequest{Cursor: "starting-page"})
+	if err != nil || len(result.Items) != 2 || result.Items[0].ID != "m1111111" || result.Items[1].ID != "m2222222" ||
+		result.NextCursor != "older-messages" || store.historyCall.ownerID != owner.UserID ||
+		store.historyCall.conversationID != conversationID || store.historyCall.page != (PageRequest{Limit: defaultPageSize, Cursor: "starting-page"}) {
+		t.Fatalf("history result=%+v, call=%+v, err=%v", result, store.historyCall, err)
+	}
+	store.historyErr = errors.New("message storage unavailable")
+	if result, err := service.ListMessages(ctx, owner, conversationID, PageRequest{Limit: 2}); !errors.Is(err, store.historyErr) || len(result.Items) != 0 {
+		t.Fatalf("history after storage failure = %+v, %v", result, err)
+	}
+}
+
+func TestConversationServiceLooksUpReceiptsOnlyForCurrentOwner(t *testing.T) {
+	ctx := context.Background()
+	owner := taskTestPrincipal()
+	const conversationID = "c1234567"
+	const clientID = "client-message-123"
+	const instanceID = "12345678-1234-4234-8234-123456789abc"
+	store := &conversationHistoryStoreStub{
+		conversationStoreStub: conversationStoreStub{value: conversation.Conversation{ID: conversationID, OwnerID: owner.UserID}},
+		receipt:               conversation.Message{ID: "m1234567", ConversationID: conversationID, OwnerID: owner.UserID},
+	}
+	service, err := NewConversationService(store, &taskAuthorizerStub{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := owner
+	other.UserID = "u7654321"
+	if _, err := service.FindMessageByClientID(ctx, other, conversationID, clientID, instanceID); domain.CodeOf(err) != domain.CodeNotFound || store.receiptCall != ([5]string{}) {
+		t.Fatalf("another user's receipt read reached the store: call=%v, err=%v", store.receiptCall, err)
+	}
+	for _, tc := range []struct {
+		clientID   string
+		instanceID string
+	}{
+		{clientID: "short", instanceID: instanceID},
+		{clientID: clientID, instanceID: "invalid"},
+	} {
+		if _, err := service.FindMessageByClientID(ctx, owner, conversationID, tc.clientID, tc.instanceID); domain.CodeOf(err) != domain.CodeInvalidArgument || store.receiptCall != ([5]string{}) {
+			t.Fatalf("invalid receipt lookup reached the store: call=%v, err=%v", store.receiptCall, err)
+		}
+	}
+	result, err := service.FindMessageByClientID(ctx, owner, conversationID, clientID, instanceID)
+	if err != nil || len(result.Items) != 1 || result.Items[0].ID != store.receipt.ID ||
+		store.receiptCall != ([5]string{owner.UserID, "", conversationID, clientID, instanceID}) {
+		t.Fatalf("receipt result=%+v, call=%v, err=%v", result, store.receiptCall, err)
+	}
+	store.receiptErr = errors.New("receipt storage unavailable")
+	if result, err := service.FindMessageByClientID(ctx, owner, conversationID, clientID, instanceID); !errors.Is(err, store.receiptErr) || len(result.Items) != 0 {
+		t.Fatalf("receipt after storage failure = %+v, %v", result, err)
+	}
+	unsupported, err := NewConversationService(&store.conversationStoreStub, &taskAuthorizerStub{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unsupported.FindMessageByClientID(ctx, owner, conversationID, clientID, instanceID); domain.CodeOf(err) != domain.CodeUnsupported {
+		t.Fatalf("receipt lookup without an adapter = %v", err)
+	}
+}
+
 func TestConversationListFiltersHostsOutsideCurrentAuthorization(t *testing.T) {
 	store := &conversationStoreStub{}
 	authorizer := &taskAuthorizerStub{hostErrors: map[string]error{
@@ -225,6 +332,16 @@ func TestConversationServiceChecksOptionalHostAndClientIdentity(t *testing.T) {
 	_, _, err = service.Create(context.Background(), client, CreateConversationCommand{IdempotencyKey: "conversation-456"})
 	if domain.CodeOf(err) != domain.CodeUnauthenticated {
 		t.Fatalf("missing client installation should be rejected: %v", err)
+	}
+
+	owner := taskTestPrincipal()
+	input := CreateConversationCommand{IdempotencyKey: "conversation-789", ServiceInstanceID: "invalid"}
+	if _, _, err := service.Create(context.Background(), owner, input); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("invalid service instance should be rejected: %v", err)
+	}
+	input.ServiceInstanceID = "12345678-1234-4234-8234-123456789abc"
+	if _, _, err := service.Create(context.Background(), owner, input); domain.CodeOf(err) != domain.CodeUnsupported || store.value.ID != "" {
+		t.Fatalf("scoped request fell back to unscoped creation: conversation=%+v, err=%v", store.value, err)
 	}
 }
 

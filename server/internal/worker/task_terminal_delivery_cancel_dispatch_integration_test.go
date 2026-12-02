@@ -156,11 +156,7 @@ func (h terminalMCPHarness) newTask(t *testing.T, ctx context.Context, tag strin
 
 func (h terminalMCPHarness) requestApproval(t *testing.T, ctx context.Context, call terminalMCPTask) task.PendingRequest {
 	t.Helper()
-	result, err := h.broker.Execute(ctx, call.claimed, call.call)
-	if err != nil || result.Status != app.AgentToolNeedsUser {
-		t.Fatalf("MCP call before approval: result=%+v err=%v", result, err)
-	}
-	call.agent.stop(t, ctx)
+	parkF01MCPApproval(t, ctx, h.store, h.broker, call.claimed, call.agent, call.call)
 	details, err := h.store.GetTask(ctx, call.claimed.ID, call.claimed.OwnerID)
 	if err != nil || details.PendingRequest == nil || details.PendingRequest.Kind != "approval" ||
 		details.PendingRequest.Status != task.PendingRequestPending {

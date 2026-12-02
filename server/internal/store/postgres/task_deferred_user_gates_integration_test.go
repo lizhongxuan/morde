@@ -120,6 +120,16 @@ func TestPostgresRunningStepApprovalResolvesWithoutQueueOrOperationFabrication(t
 	ctx := context.Background()
 	current, request, requestHash := commitRunningStepApprovalGate(t, fixture)
 	revision := *current.CurrentRevision
+	modelFence := app.ModelTaskFence{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID,
+		TaskRevision: revision, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		AgentInstanceID: fixture.fence.AgentInstanceID, AgentGeneration: fixture.fence.AgentGeneration,
+		AgentSessionID: fixture.fence.AgentSessionID, AgentRootSessionID: fixture.fence.AgentSessionID,
+		AuthorizationVersion: fixture.fence.AuthorizationVersion, EngineVersion: fixture.fence.EngineVersion,
+		ProfileVersion: fixture.fence.ProfileVersion, ThroughSequence: 0}
+	call := app.ModelToolCall{CallID: request.CallID, Name: request.ToolName, Arguments: request.Content, TaskFence: &modelFence}
+	if admission, err := fixture.store.AdmitAgentToolCall(ctx, call, false); err != nil || admission.Status != app.AgentToolCallAdmitted {
+		t.Fatalf("admit original tool call: admission=%+v err=%v", admission, err)
+	}
 	before, err := fixture.store.GetTask(ctx, current.ID, fixture.ownerID)
 	if err != nil || before.Task.Status != task.StatusRunning || before.Task.Lease.Owner != current.Lease.Owner ||
 		before.Task.Lease.Version != current.Lease.Version || before.PendingRequest == nil || before.PendingRequest.WaitScope != task.WaitScopeStep {
@@ -159,6 +169,28 @@ func TestPostgresRunningStepApprovalResolvesWithoutQueueOrOperationFabrication(t
 	checkpointDigest, err := saveTaskGateCheckpoint(t, fixture.service, fixture.fence, 1)
 	if err != nil {
 		t.Fatalf("save approval followup checkpoint: %v", err)
+	}
+	modelFence.ThroughSequence = 1
+	if _, err := fixture.store.AdmitAgentToolCall(ctx, call, true); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("advance a call without the exact gate decision: %v", err)
+	}
+	call.GateResolution = &app.AgentToolDeferredGate{RequestID: request.ID, RequestVersion: request.Version,
+		RequestKind: "approval", TaskRevision: revision, StepID: request.BlockedStepID, CallID: request.CallID, ToolName: request.ToolName,
+		RequestHash: requestHash, OperationKey: request.OperationKey}
+	stale := *call.GateResolution
+	stale.RequestVersion++
+	staleCall := call
+	staleCall.GateResolution = &stale
+	if _, err := fixture.store.AdmitAgentToolCall(ctx, staleCall, true); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("advance a call using a stale approval version: %v", err)
+	}
+	changedCall := call
+	changedCall.Arguments = `{"command":"echo changed"}`
+	if _, err := fixture.store.AdmitAgentToolCall(ctx, changedCall, true); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("advance a call using a different request digest: %v", err)
+	}
+	if admission, err := fixture.store.AdmitAgentToolCall(ctx, call, true); err != nil || admission.Status != app.AgentToolCallAdmitted {
+		t.Fatalf("resume exact approval under the still-running lease: admission=%+v err=%v", admission, err)
 	}
 	ack := app.AgentTaskGateResolutionAck{TaskID: current.ID, RequestID: request.ID, RequestVersion: request.Version,
 		TaskRevision: revision, CheckpointThrough: 1, CheckpointDigest: checkpointDigest}
@@ -227,7 +259,10 @@ func commitRunningStepApprovalGate(t *testing.T, fixture runningStepApprovalFixt
 	}
 	callID := "call-step-approval"
 	toolName := "shell.exec"
-	requestHash := sha256.Sum256([]byte(`{"command":"echo ready"}`))
+	requestHash, err := app.AgentToolCallRequestDigest(app.ModelToolCall{Name: toolName, Arguments: `{"command":"echo ready"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
 	revision := *current.CurrentRevision
 	request := &task.PendingRequest{ID: requestID, TaskID: current.ID, Version: 1, WaitScope: task.WaitScopeStep,
 		BlockedStepID: stepID, OperationKey: app.AgentOperationKey(callID), TaskRevision: &revision, Kind: "approval",

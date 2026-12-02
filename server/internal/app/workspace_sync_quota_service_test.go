@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/workspace"
 	"morde/server/internal/storage/workspacecurrent"
+	"morde/server/internal/syncnodequota"
 )
 
 type quotaServiceNoopCapacity struct{}
@@ -247,6 +250,304 @@ func newQuotaReceiveTestStore(t *testing.T) *quotaReceiveTestStore {
 		reservation: WorkspaceSyncReceiveReservation{
 			ID: reservationID, OwnerID: "u1234567", WorkspaceID: "w1234567", State: "reserved",
 		},
+	}
+}
+
+type quotaReceiveCapacityProbe struct {
+	checks []int64
+	err    error
+}
+
+func (p *quotaReceiveCapacityProbe) CheckCapacityForWrite(_ context.Context, size int64) error {
+	p.checks = append(p.checks, size)
+	return p.err
+}
+
+type quotaReceiveSettlementStore struct {
+	*quotaReceiveTestStore
+	request      WorkspaceSyncReceiveRequest
+	requestHash  []byte
+	recordID     string
+	commitFile   *workspace.File
+	commitDir    *string
+	reservations []WorkspaceBlockReservation
+}
+
+func (s *quotaReceiveSettlementStore) ReserveWorkspaceSyncReceive(_ context.Context, request WorkspaceSyncReceiveRequest, recordID string, hash []byte) (WorkspaceSyncReceiveReservation, error) {
+	s.reserveCalls++
+	s.request, s.recordID, s.requestHash = request, recordID, bytes.Clone(hash)
+	return s.reservation, nil
+}
+
+func (s *quotaReceiveSettlementStore) ReserveWorkspaceSyncReceiveBlockUsage(_ context.Context, ownerID, workspaceID, id string, blocks []WorkspaceBlockReservation, maxOwnerBytes int64) error {
+	if ownerID != s.reservation.OwnerID || workspaceID != s.reservation.WorkspaceID || id != s.reservation.ID || maxOwnerBytes != 1<<30 {
+		return errors.New("unexpected workspace receive block scope")
+	}
+	s.reservations = append(s.reservations, blocks...)
+	return nil
+}
+
+func (s *quotaReceiveSettlementStore) CommitWorkspaceSyncReceive(_ context.Context, ownerID, workspaceID, id string, file *workspace.File, directory *string) (WorkspaceSyncReceiveReceipt, error) {
+	s.commitCalls++
+	s.commitFile, s.commitDir = file, directory
+	if ownerID != s.reservation.OwnerID || workspaceID != s.reservation.WorkspaceID || id != s.reservation.ID {
+		return WorkspaceSyncReceiveReceipt{}, errors.New("unexpected workspace receive settlement scope")
+	}
+	revision := s.reservation.BaseRevision + 1
+	s.reservation.State, s.reservation.ResultRevision = "settled", &revision
+	return WorkspaceSyncReceiveReceipt{ReservationID: id, WorkspaceID: workspaceID, State: "settled", Revision: revision}, nil
+}
+
+func openQuotaReceiveCurrentStore(t *testing.T) (*workspacecurrent.Store, string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := workspacecurrent.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := current.Close(); err != nil {
+			t.Errorf("close workspace current store: %v", err)
+		}
+	})
+	return current, root
+}
+
+func TestWorkspaceReceiveQuotaReserveChecksCapacityOnlyForWrites(t *testing.T) {
+	store := &quotaReceiveSettlementStore{quotaReceiveTestStore: newQuotaReceiveTestStore(t)}
+	current, _ := openQuotaReceiveCurrentStore(t)
+	capacityErr := domain.NewError(domain.CodeWorkspaceBusy, "shared storage reserve exhausted")
+	capacity := &quotaReceiveCapacityProbe{err: capacityErr}
+	syncService, err := NewWorkspaceSyncService(store, quotaReceiveTestBlocks{}, 1024, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewWorkspaceSyncQuotaService(syncService, current, capacity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	owner, id := store.reservation.OwnerID, store.reservation.WorkspaceID
+	request := syncnodequota.ReserveRequest{WorkspaceID: id, FolderID: "morde-" + strings.Repeat("a", 32),
+		OperationID: strings.Repeat("b", 64), Path: "docs/notes.txt", Operation: syncnodequota.OperationUpsert, SizeBytes: 16}
+	if _, err := service.Reserve(ctx, owner, request); !errors.Is(err, capacityErr) || store.reserveCalls != 0 {
+		t.Fatalf("capacity failure = %v, reservations=%d", err, store.reserveCalls)
+	}
+	capacity.err = nil
+	receipt, err := service.Reserve(ctx, owner, request)
+	want := WorkspaceSyncReceiveRequest{OwnerID: owner, WorkspaceID: id, FolderID: request.FolderID,
+		OperationID: request.OperationID, Path: "docs/notes.txt", Operation: WorkspaceSyncReceiveUpsert, TargetBytes: 16}
+	if err != nil || store.request != want || !domain.ValidPendingRequestID(store.recordID) || len(store.requestHash) != sha256.Size ||
+		receipt.ReservationID != store.reservation.ID || receipt.State != "reserved" || receipt.ResultRevision != nil {
+		t.Fatalf("reserve = %+v, store request=%+v, err=%v", receipt, store.request, err)
+	}
+	firstHash := bytes.Clone(store.requestHash)
+	if replay, err := service.Reserve(ctx, owner, request); err != nil || replay != receipt || !bytes.Equal(firstHash, store.requestHash) {
+		t.Fatalf("retry changed reservation identity or fingerprint: %+v, %v", replay, err)
+	}
+	request.Operation, request.SizeBytes = syncnodequota.OperationDirectoryUpsert, 0
+	request.Path = "docs/empty"
+	if _, err := service.Reserve(ctx, owner, request); err != nil || store.request.Operation != WorkspaceSyncReceiveDirectoryUpsert {
+		t.Fatalf("reserve directory upsert = %v, store request=%+v", err, store.request)
+	}
+	capacity.err = capacityErr
+	for _, operation := range []syncnodequota.Operation{syncnodequota.OperationDelete, syncnodequota.OperationDirectoryDelete} {
+		request.Operation = operation
+		if _, err := service.Reserve(ctx, owner, request); err != nil || string(store.request.Operation) != string(operation) {
+			t.Fatalf("reserve %s under storage pressure = %v, store request=%+v", operation, err, store.request)
+		}
+	}
+	if !reflect.DeepEqual(capacity.checks, []int64{16, 16, 16, 0}) || store.reserveCalls != 5 {
+		t.Fatalf("capacity checks=%v, durable reservations=%d", capacity.checks, store.reserveCalls)
+	}
+}
+
+func TestWorkspaceReceiveQuotaTerminalReceiptsAreSideEffectFree(t *testing.T) {
+	ctx := context.Background()
+	current, _ := openQuotaReceiveCurrentStore(t)
+	for _, state := range []string{"aborted", "settled", "aborting", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			store := newQuotaReceiveTestStore(t)
+			store.reservation.State = state
+			store.reservation.BaseRevision = 7
+			if state == "settled" {
+				revision := int64(8)
+				store.reservation.ResultRevision = &revision
+			}
+			service, err := NewWorkspaceSyncQuotaService(newQuotaReceiveTestService(t, store), current, quotaServiceNoopCapacity{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ownerID, receiptID := store.reservation.OwnerID, store.reservation.ID
+			receipt, err := service.Settle(ctx, ownerID, receiptID)
+			switch state {
+			case "aborted", "settled":
+				want := syncnodequota.Receipt{ReservationID: receiptID, State: state, BaseRevision: 7, ResultRevision: store.reservation.ResultRevision}
+				if err != nil || !reflect.DeepEqual(receipt, want) {
+					t.Fatalf("terminal settle = %+v, %v; want %+v", receipt, err, want)
+				}
+				if abort, err := service.Abort(ctx, ownerID, receiptID); err != nil || !reflect.DeepEqual(abort, want) {
+					t.Fatalf("terminal abort = %+v, %v; want %+v", abort, err, want)
+				}
+			case "aborting":
+				if domain.CodeOf(err) != domain.CodeWorkspaceBusy {
+					t.Fatalf("settle during recovery = %v; want workspace busy", err)
+				}
+			default:
+				if domain.CodeOf(err) != domain.CodeInvalidState {
+					t.Fatalf("invalid reservation state = %v; want invalid state", err)
+				}
+			}
+			if store.commitCalls != 0 || store.beginAbortCalls != 0 || store.lockAttempts != 0 {
+				t.Fatalf("settlement mutated storage: commits=%d aborts=%d locks=%d", store.commitCalls, store.beginAbortCalls, store.lockAttempts)
+			}
+		})
+	}
+}
+
+func TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("safe Workspace current file access requires Linux openat2")
+	}
+	ctx := context.Background()
+	for _, reused := range []bool{false, true} {
+		name := "new block"
+		if reused {
+			name = "existing block"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &quotaReceiveSettlementStore{quotaReceiveTestStore: newQuotaReceiveTestStore(t)}
+			current, root := openQuotaReceiveCurrentStore(t)
+			blocks := newSyncBlockMemory()
+			contents := []byte("verified upload")
+			digest := sha256.Sum256(contents)
+			digestHex := hex.EncodeToString(digest[:])
+			if reused {
+				blocks.data[digestHex] = bytes.Clone(contents)
+			}
+			writes := 0
+			blocks.onPut = func() { writes++ }
+			store.reservation.Path = "upload.txt"
+			store.reservation.Operation = WorkspaceSyncReceiveUpsert
+			store.reservation.TargetBytes = int64(len(contents))
+			owner, id := store.reservation.OwnerID, store.reservation.WorkspaceID
+			ownerDigest := sha256.Sum256([]byte(owner))
+			path := filepath.Join(root, hex.EncodeToString(ownerDigest[:]), id, store.reservation.Path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, contents, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			syncService, err := NewWorkspaceSyncService(store, blocks, 1024, 1<<30)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := NewWorkspaceSyncQuotaService(syncService, current, quotaServiceNoopCapacity{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := service.Settle(ctx, owner, store.reservation.ID)
+			if err != nil || receipt.State != "settled" || receipt.ReservationID != store.reservation.ID || receipt.ResultRevision == nil || *receipt.ResultRevision != 1 {
+				t.Fatalf("file settlement = %+v, %v", receipt, err)
+			}
+			manifest := store.commitFile
+			want := []WorkspaceBlockReservation{{WorkspaceID: id, Digest: digestHex, ReservedBytes: int64(len(contents)), SizeBytes: int64(len(contents))}}
+			if manifest == nil || manifest.Path != "upload.txt" || manifest.Mode != 0o600 || manifest.SHA256 != digestHex ||
+				!reflect.DeepEqual(store.reservations, want) || !bytes.Equal(blocks.data[digestHex], contents) || store.usageFinalizeCalls != 1 ||
+				store.commitCalls != 1 || store.commitDir != nil || (writes == 0) != reused {
+				t.Fatalf("file manifest=%+v reservations=%+v finalize=%d writes=%d commits=%d", manifest, store.reservations, store.usageFinalizeCalls, writes, store.commitCalls)
+			}
+			if replay, err := service.Settle(ctx, owner, store.reservation.ID); err != nil || !reflect.DeepEqual(receipt, replay) || store.commitCalls != 1 || store.usageFinalizeCalls != 1 {
+				t.Fatalf("settled replay = %+v, commits=%d finalize=%d err=%v", replay, store.commitCalls, store.usageFinalizeCalls, err)
+			}
+		})
+	}
+}
+
+func TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("safe Workspace current file access requires Linux openat2")
+	}
+	for _, tc := range []struct {
+		name, onDisk string
+		operation    WorkspaceSyncReceiveOperation
+		wantError    domain.ErrorCode
+		wantAbort    bool
+	}{
+		{name: "file not yet installed", operation: WorkspaceSyncReceiveUpsert, wantError: domain.CodeWorkspaceBusy},
+		{name: "file removed", operation: WorkspaceSyncReceiveDelete},
+		{name: "file still present", onDisk: "file", operation: WorkspaceSyncReceiveDelete, wantError: domain.CodeWorkspaceConflict, wantAbort: true},
+		{name: "directory not yet installed", operation: WorkspaceSyncReceiveDirectoryUpsert, wantError: domain.CodeWorkspaceBusy},
+		{name: "empty directory installed", onDisk: "empty directory", operation: WorkspaceSyncReceiveDirectoryUpsert},
+		{name: "directory is occupied", onDisk: "nonempty directory", operation: WorkspaceSyncReceiveDirectoryUpsert, wantError: domain.CodeWorkspaceConflict, wantAbort: true},
+		{name: "directory replaced with file", onDisk: "file", operation: WorkspaceSyncReceiveDirectoryUpsert, wantError: domain.CodeWorkspaceConflict, wantAbort: true},
+		{name: "directory removed", operation: WorkspaceSyncReceiveDirectoryDelete},
+		{name: "directory still present", onDisk: "empty directory", operation: WorkspaceSyncReceiveDirectoryDelete, wantError: domain.CodeWorkspaceConflict, wantAbort: true},
+		{name: "unknown operation", operation: "unexpected", wantError: domain.CodeInvalidState},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &quotaReceiveSettlementStore{quotaReceiveTestStore: newQuotaReceiveTestStore(t)}
+			current, root := openQuotaReceiveCurrentStore(t)
+			store.reservation.Path = "target"
+			store.reservation.Operation = tc.operation
+			owner, id := store.reservation.OwnerID, store.reservation.WorkspaceID
+			ownerDigest := sha256.Sum256([]byte(owner))
+			path := filepath.Join(root, hex.EncodeToString(ownerDigest[:]), id, "target")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.onDisk {
+			case "file":
+				if err := os.WriteFile(path, []byte("still here"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "empty directory", "nonempty directory":
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if tc.onDisk == "nonempty directory" {
+					if err := os.WriteFile(filepath.Join(path, "child"), []byte("still here"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			syncService, err := NewWorkspaceSyncService(store, quotaReceiveTestBlocks{}, 1024, 1<<30)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syncService.SetWorkspaceCurrentMaterializer(func(context.Context, string, string, int64, []workspace.File, []string, []workspace.Directory) error {
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			service, err := NewWorkspaceSyncQuotaService(syncService, current, quotaServiceNoopCapacity{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := service.Settle(ctx, owner, store.reservation.ID)
+			if tc.wantError != "" {
+				if domain.CodeOf(err) != tc.wantError || store.commitCalls != 0 || receipt != (syncnodequota.Receipt{}) {
+					t.Fatalf("settlement=%+v, commits=%d, err=%v, want %q", receipt, store.commitCalls, err, tc.wantError)
+				}
+				if tc.wantAbort && (store.reservation.State != "aborted" || store.beginAbortCalls != 1 || store.completeCalls != 1) ||
+					!tc.wantAbort && (store.reservation.State != "reserved" || store.beginAbortCalls != 0) {
+					t.Fatalf("state=%q, aborts=%d/%d, want abort=%t", store.reservation.State, store.beginAbortCalls, store.completeCalls, tc.wantAbort)
+				}
+				return
+			}
+			if err != nil || receipt.State != "settled" || store.commitCalls != 1 || store.commitFile != nil || store.beginAbortCalls != 0 {
+				t.Fatalf("settlement=%+v, commits=%d, file=%+v, aborts=%d, err=%v", receipt, store.commitCalls, store.commitFile, store.beginAbortCalls, err)
+			}
+			if tc.operation == WorkspaceSyncReceiveDelete && store.commitDir != nil ||
+				tc.operation != WorkspaceSyncReceiveDelete && (store.commitDir == nil || *store.commitDir != "target") {
+				t.Fatalf("commit directory for %q = %v", tc.operation, store.commitDir)
+			}
+		})
 	}
 }
 

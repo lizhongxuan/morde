@@ -196,6 +196,20 @@ func f01SelectedMCPCall(t *testing.T, callID, connectorID, query string) app.Mod
 	return app.ModelToolCall{CallID: callID, Name: "mcp_call", Arguments: string(arguments)}
 }
 
+func parkF01MCPApproval(t *testing.T, ctx context.Context, store *storepostgres.Store, broker *app.CloudDSHToolBroker, claimed task.Task, agent f01MCPTestAgent, call app.ModelToolCall) {
+	t.Helper()
+	call.TaskFence = cloudDSHModelFencePointer(agent.fence, claimed.AgentSessionID, claimed.CheckpointThroughSequence, cloudDSHTaskRevision(claimed))
+	result, err := broker.Execute(ctx, claimed, call)
+	if err != nil || result.Status != app.AgentToolNeedsUser || result.DeferredGate == nil {
+		t.Fatalf("request approval for exact MCP operation: result=%+v err=%v", result, err)
+	}
+	gate := result.DeferredGate
+	if err := store.ParkTaskForPendingGate(ctx, claimed, gate.RequestID, gate.RequestVersion); err != nil {
+		t.Fatalf("park MCP Task for its pending approval: %v", err)
+	}
+	agent.stop(t, ctx)
+}
+
 func newF02MCPWorkspaceFixture(t *testing.T, ctx context.Context) f02MCPWorkspaceFixture {
 	t.Helper()
 	store, pool := newF01TemporaryStore(t)
@@ -740,11 +754,7 @@ func TestCloudTaskMCPConnectorSurvivesNodeRestartWithoutRedispatch(t *testing.T)
 	}
 	discoverF01MCPTool(t, ctx, broker, claimed, connector.ID)
 	approvalCall := f01SelectedMCPCall(t, "f01-mcp-call-001", connector.ID, "test record")
-	approval, err := broker.Execute(ctx, claimed, approvalCall)
-	if err != nil || approval.Status != app.AgentToolNeedsUser {
-		t.Fatalf("MCP restart test approval request = %#v, %v", approval, err)
-	}
-	approvalAgent.stop(t, ctx)
+	parkF01MCPApproval(t, ctx, store, broker, claimed, approvalAgent, approvalCall)
 	approvalDetails, err := store.GetTask(ctx, claimed.ID, owner.ID)
 	if err != nil || approvalDetails.PendingRequest == nil {
 		t.Fatalf("read MCP restart test approval = %#v, %v", approvalDetails.PendingRequest, err)

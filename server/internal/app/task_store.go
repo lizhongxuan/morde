@@ -156,7 +156,7 @@ type TaskDetails struct {
 	// PreviousRevisionPlan is internal execution context for requirement
 	// rebasing. It is never returned in the public Task response; old evidence
 	// is historical and cannot satisfy the current revision.
-	PreviousRevisionPlan            *task.Plan `json:\"-\"`
+	PreviousRevisionPlan            *task.Plan `json:"-"`
 	PlanEventSequence               *int64
 	RequirementManifestConfirmation *TaskRequirementManifestConfirmation
 	RequirementRebaseReview         *TaskRequirementRebaseReview

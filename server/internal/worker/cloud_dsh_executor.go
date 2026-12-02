@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -1266,6 +1268,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	releaseRuntimeTaskStart()
 	cancelCause(context.Canceled)
 	<-renewDone
+	if errors.Is(err, errCloudDSHGateRecoveryPending) {
+		// Leave the Task available for lease recovery while the decision is still unacknowledged.
+		return nil
+	}
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
 	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
 		!errors.Is(err, errCloudDSHNextActionPending) &&
@@ -1287,11 +1293,6 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		}
 	}
 	if errors.Is(err, ErrCloudDSHWaitingForUser) || errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) {
-		return nil
-	}
-	if errors.Is(err, errCloudDSHGateRecoveryPending) {
-		// Runtime closed after an unacknowledged gate resolution. Leave the Task
-		// nonterminal so lease recovery can restore the same checkpoint and retry.
 		return nil
 	}
 	return err
@@ -2230,6 +2231,14 @@ func writeCloudDSHFrame(ctx context.Context, target io.WriteCloser, frame any) e
 		}
 		return nil
 	}
+}
+
+func writeCloudDSHToolResult(ctx context.Context, target io.WriteCloser, result map[string]any) error {
+	err := writeCloudDSHFrame(ctx, target, result)
+	if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("%w: %w", errCloudDSHConnectionInterrupted, err)
+	}
+	return err
 }
 
 func writeCloudDSHModel(ctx context.Context, target io.WriteCloser, id string, identity cloudDSHIdentity, response app.ModelResponse) error {

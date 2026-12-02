@@ -847,12 +847,30 @@ func checkpointConversationMessages(payload []byte) ([]AgentConversationMessage,
 			ID      string          `json:"id"`
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
+			Source  struct {
+				Kind                string `json:"kind"`
+				Plugin              string `json:"plugin"`
+				StateVersion        int64  `json:"state_version"`
+				ResolutionSignature string `json:"resolution_signature"`
+				Gate                struct {
+					RequestID string `json:"request_id"`
+				} `json:"gate"`
+			} `json:"source"`
 		}
 		if len(event.Data) == 0 || json.Unmarshal(event.Data, &data) != nil {
 			return nil, true
 		}
 		if data.Role != "user" {
 			return nil, true
+		}
+		if data.Source.Kind == "plugin" && data.Source.Plugin == "morde-gate-resolution" {
+			source := data.Source
+			if !domain.ValidPendingRequestID(source.Gate.RequestID) || source.StateVersion < 1 ||
+				!validLowerHexDigest(source.ResolutionSignature) ||
+				data.ID != "morde_gate_"+source.Gate.RequestID+"_"+strconv.FormatInt(source.StateVersion, 10) {
+				return nil, true
+			}
+			continue
 		}
 		if !domain.ValidMessageID(data.ID) {
 			if checkpointUUID(data.ID) {

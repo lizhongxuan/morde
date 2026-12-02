@@ -2459,6 +2459,73 @@ type TaskGithubIssueBaselineOperation struct {
 	ResultSha256          []byte `json:"result_sha256"`
 }
 
+type TaskHarnessBinding struct {
+	TaskID               string             `json:"task_id"`
+	TaskRevision         int64              `json:"task_revision"`
+	ContractVersion      int32              `json:"contract_version"`
+	PolicyVersion        int32              `json:"policy_version"`
+	AuthorizationVersion int64              `json:"authorization_version"`
+	Intent               string             `json:"intent"`
+	RequiredOutputs      []byte             `json:"required_outputs"`
+	Sources              []byte             `json:"sources"`
+	AllowedEffects       []byte             `json:"allowed_effects"`
+	State                string             `json:"state"`
+	BindingDigest        []byte             `json:"binding_digest"`
+	OutcomeVersion       int64              `json:"outcome_version"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TaskHarnessBindingRequirement struct {
+	TaskID              string             `json:"task_id"`
+	TaskRevision        int64              `json:"task_revision"`
+	RequirementID       string             `json:"requirement_id"`
+	Statement           string             `json:"statement"`
+	SourceKind          string             `json:"source_kind"`
+	SourceMessageID     string             `json:"source_message_id"`
+	SourceLocatorRef    string             `json:"source_locator_ref"`
+	SourceContentSha256 string             `json:"source_content_sha256"`
+	AcceptanceCheckID   string             `json:"acceptance_check_id"`
+	CoverageState       string             `json:"coverage_state"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TaskHarnessBindingResource struct {
+	TaskID          string             `json:"task_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	ResourceKind    string             `json:"resource_kind"`
+	ResourceID      string             `json:"resource_id"`
+	AccessMode      string             `json:"access_mode"`
+	ResourceVersion pgtype.Int8        `json:"resource_version"`
+	ResourceDigest  string             `json:"resource_digest"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TaskHarnessWait struct {
+	TaskID          string             `json:"task_id"`
+	TaskOwnerID     string             `json:"task_owner_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	WaitSeq         int64              `json:"wait_seq"`
+	Reason          string             `json:"reason"`
+	ExternalRef     string             `json:"external_ref"`
+	WakeEventKind   string             `json:"wake_event_kind"`
+	NextCheckAt     pgtype.Timestamptz `json:"next_check_at"`
+	DeadlineAt      pgtype.Timestamptz `json:"deadline_at"`
+	OnExpiry        string             `json:"on_expiry"`
+	CheckpointRef   string             `json:"checkpoint_ref"`
+	BindingDigest   []byte             `json:"binding_digest"`
+	LeaseOwner      string             `json:"lease_owner"`
+	LeaseVersion    int64              `json:"lease_version"`
+	State           string             `json:"state"`
+	ConsumedVia     string             `json:"consumed_via"`
+	ConsumedEventID string             `json:"consumed_event_id"`
+	ConsumedAt      pgtype.Timestamptz `json:"consumed_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type TaskHubOperation struct {
 	TaskID                   string             `json:"task_id"`
 	OwnerID                  string             `json:"owner_id"`

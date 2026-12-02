@@ -6,7 +6,12 @@ export const PATCH_MARKER = "MORDE_PAGE_DATE_METADATA_PATCH_V1";
 export const GITHUB_CODE_VIEW_MARKER = "MORDE_GITHUB_CODE_VIEW_V1";
 const GITHUB_IMPORT = 'import { extractGitHubCodeView } from "../../../patches/github-code-view.mjs";';
 export const ARTICLE_CONTENT_MARKER = "MORDE_ARTICLE_CONTENT_V1";
+const ARTICLE_HELPER_MARKER = "MORDE_DATED_NEWS_CONTENT_V1";
 const ARTICLE_IMPORT = 'import { extractArticleHTML } from "../../../patches/article-content.mjs";';
+export const PAGE_ENCODING_MARKER = "MORDE_PAGE_ENCODING_V1";
+const ENCODING_IMPORT = 'import { decodePageText } from "../../../patches/page-encoding.mjs";';
+const UPSTREAM_DECODE = '        text: new TextDecoder("utf-8").decode(result.bytes),';
+const PATCHED_DECODE = '        text: decodePageText(result.bytes, response.headers.get("content-type")),';
 export const HTTPS_REDIRECT_MARKER = "MORDE_HTTPS_REDIRECT_POLICY_V1";
 
 const UPSTREAM_IMPORT = 'import { NodeHtmlMarkdown } from "node-html-markdown";';
@@ -83,6 +88,14 @@ export function patchUrlReader(source) {
   } else if (!source.includes(ARTICLE_IMPORT) || !source.includes(ARTICLE_CONVERSION)) {
     throw new Error("The Morde article patch is incomplete; refusing to continue.");
   }
+  if (!source.includes(PAGE_ENCODING_MARKER)) {
+    if (!source.includes(UPSTREAM_DECODE)) throw new Error("The Morde encoding patch cannot find the installed decoder.");
+    source = source
+      .replace(ARTICLE_IMPORT, `${ENCODING_IMPORT} // ${PAGE_ENCODING_MARKER}\n${ARTICLE_IMPORT}`)
+      .replace(UPSTREAM_DECODE, PATCHED_DECODE);
+  } else if (!source.includes(ENCODING_IMPORT) || !source.includes(PATCHED_DECODE)) {
+    throw new Error("The Morde encoding patch is incomplete; refusing to continue.");
+  }
   return source;
 }
 
@@ -99,8 +112,12 @@ export async function applyPatch(packageDir) {
     throw new Error("The Morde GitHub code view helper is missing or invalid.");
   }
   const articleHelper = await readFile(path.join(path.dirname(helperPath), "article-content.mjs"), "utf8");
-  if (!articleHelper.includes("export function extractArticleHTML")) {
+  if (!articleHelper.includes("export function extractArticleHTML") || !articleHelper.includes(ARTICLE_HELPER_MARKER)) {
     throw new Error("The Morde article helper is missing or invalid.");
+  }
+  const encodingHelper = await readFile(path.join(path.dirname(helperPath), "page-encoding.mjs"), "utf8");
+  if (!encodingHelper.includes("export function decodePageText")) {
+    throw new Error("The Morde encoding helper is missing or invalid.");
   }
   const packagePath = path.join(packageRoot, "package.json");
   const metadata = JSON.parse(await readFile(packagePath, "utf8"));

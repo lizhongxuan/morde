@@ -1,6 +1,9 @@
 package app
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCheckpointInboxSplicesBindModeToMessage(t *testing.T) {
 	payload := []byte(`{"events":[
@@ -25,6 +28,27 @@ func TestCheckpointInboxSplicesRejectInvalidServerMessage(t *testing.T) {
 	} {
 		if _, invalid := checkpointInboxSplices([]byte(payload)); !invalid {
 			t.Fatalf("accepted invalid inbox splice: %s", payload)
+		}
+	}
+}
+
+func TestCheckpointMessagesKeepGateResolutionOutOfConversationDelivery(t *testing.T) {
+	payload := `{"events":[
+{"seq":1,"type":"user/message","data":{"id":"m1234567","role":"user","content":"Please proceed."}},
+{"seq":2,"type":"user/message","data":{"id":"morde_gate_r1234567_1","role":"user","content":"Worker recorded the decision.",
+"source":{"kind":"plugin","plugin":"morde-gate-resolution","gate":{"request_id":"r1234567"},"state_version":1,
+"resolution_signature":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+]}`
+	messages, invalid := checkpointConversationMessages([]byte(payload))
+	if invalid || len(messages) != 1 || messages[0].ID != "m1234567" {
+		t.Fatalf("conversation delivery evidence = %#v, invalid=%t", messages, invalid)
+	}
+	for _, bad := range []string{
+		strings.Replace(payload, "morde_gate_r1234567_1", "morde_gate_r1234567_2", 1),
+		strings.Replace(payload, "morde-gate-resolution", "unknown-plugin", 1),
+	} {
+		if _, invalid := checkpointConversationMessages([]byte(bad)); !invalid {
+			t.Fatalf("accepted invalid gate resolution message: %s", bad)
 		}
 	}
 }

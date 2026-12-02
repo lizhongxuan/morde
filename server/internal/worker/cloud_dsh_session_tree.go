@@ -3043,7 +3043,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		call := app.ModelToolCall{Name: callSnapshot.Gate.ToolName, CallID: callSnapshot.Gate.CallID,
 			Arguments: string(callSnapshot.Arguments), CurrentTaskTurnMessageID: callSnapshot.CurrentTaskTurnMessageID,
-			TaskFence: cloudDSHModelFencePointer(fence, rootState.identity.SessionID, rootState.through, resolution.TaskRevision)}
+			TaskFence:      cloudDSHModelFencePointer(fence, rootState.identity.SessionID, rootState.through, resolution.TaskRevision),
+			GateResolution: &callSnapshot.Gate}
 		admission, err := e.admitToolCall(resolveCtx, value, call, true)
 		if err != nil || admission.Status != app.AgentToolCallAdmitted {
 			return true, errors.New("dsh gate resolution call admission could not be confirmed")
@@ -3813,15 +3814,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err := e.resolveCloudDSHAgentRequest(ctx, value, fence, state, request); err != nil {
 				return err
 			}
-			if err := writeCloudDSHFrame(ctx, input, map[string]any{"type": "checkpoint_page", "id": frame.ID, "ok": true,
-				"task_id": state.identity.TaskID, "owner_id": state.identity.OwnerID, "agent_id": state.identity.AgentID,
-				"generation": state.identity.Generation, "authorization_version": state.identity.AuthorizationVersion,
-				"session_id": state.identity.SessionID, "from_seq": page.From, "through_seq": page.Through,
-				"payload": string(page.Payload), "sha256": digest}); err != nil {
-				return err
-			}
-			state.readThrough = page.Through
-			if state.readThrough == state.restoreThrough {
+			if page.Through == state.restoreThrough {
 				if state.modelResponseObserved && !state.toolSelectionVerified {
 					return errors.New("dsh pinned checkpoint lacks its model-visible tool definitions")
 				}
@@ -3843,7 +3836,27 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						return errors.New("dsh safe retry source does not match the pinned checkpoint")
 					}
 				}
+				if state == rootState {
+					// The Runtime can settle immediately after restoring its last page.
+					// Deliver durable decisions first so it can queue them during restore.
+					if err := queuePendingGateResolutions(ctx); err != nil {
+						return err
+					}
+					for len(queuedGateResolutions) > 0 {
+						if _, err := processPendingGateResolution(ctx); err != nil {
+							return err
+						}
+					}
+				}
 			}
+			if err := writeCloudDSHFrame(ctx, input, map[string]any{"type": "checkpoint_page", "id": frame.ID, "ok": true,
+				"task_id": state.identity.TaskID, "owner_id": state.identity.OwnerID, "agent_id": state.identity.AgentID,
+				"generation": state.identity.Generation, "authorization_version": state.identity.AuthorizationVersion,
+				"session_id": state.identity.SessionID, "from_seq": page.From, "through_seq": page.Through,
+				"payload": string(page.Payload), "sha256": digest}); err != nil {
+				return err
+			}
+			state.readThrough = page.Through
 		case "checkpoint":
 			failureStage = cloudDSHPreModelCheckpointWrite
 			if !cloudDSHID.MatchString(frame.ID) || frame.From == nil || frame.Through == nil ||
@@ -4719,7 +4732,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				toolResultFrame["operation_key"] = deferredGateMarker.OperationKey
 				toolResultFrame["operation_id"] = deferredGateMarker.OperationID
 			}
-			if err := writeCloudDSHFrame(ctx, input, toolResultFrame); err != nil {
+			if err := writeCloudDSHToolResult(ctx, input, toolResultFrame); err != nil {
 				return err
 			}
 			if terminalChildFailure != "" {

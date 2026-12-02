@@ -5769,6 +5769,18 @@ func TestWriteCloudDSHFrameEncodedSizeLimit(t *testing.T) {
 	}
 }
 
+func TestWriteCloudDSHToolResultRecognizesDisconnectedRuntime(t *testing.T) {
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close() })
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := writeCloudDSHToolResult(context.Background(), writer, map[string]any{"type": "tool_result"})
+	if !errors.Is(err, errCloudDSHConnectionInterrupted) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("writing after the runtime disconnected returned %v", err)
+	}
+}
+
 func TestCloudDSHWorkerContinuesClippedToolWithoutRepeatingEarlierAction(t *testing.T) {
 	executor, _, instances, checkpoints, models, value := cloudDSHFixture(t)
 	value.Budget.ModelTokens, value.Budget.ToolCalls = 65_000, 8

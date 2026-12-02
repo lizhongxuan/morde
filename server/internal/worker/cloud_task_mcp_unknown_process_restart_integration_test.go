@@ -216,11 +216,7 @@ func TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart(t *testing
 	}
 	discoverF01MCPTool(t, ctx, approvalBroker, claimed, connector.ID)
 	approvalCall := f01SelectedMCPCall(t, m09MCPUnknownCallID, connector.ID, "process restart")
-	approval, err := approvalBroker.Execute(ctx, claimed, approvalCall)
-	if err != nil || approval.Status != app.AgentToolNeedsUser {
-		t.Fatalf("request approval for exact synthetic MCP operation: result=%+v err=%v", approval, err)
-	}
-	approvalAgent.stop(t, ctx)
+	parkF01MCPApproval(t, ctx, store, approvalBroker, claimed, approvalAgent, approvalCall)
 	approvalDetails, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
 	if err != nil || approvalDetails.PendingRequest == nil {
 		t.Fatalf("load exact MCP approval request: pending=%+v err=%v", approvalDetails.PendingRequest, err)

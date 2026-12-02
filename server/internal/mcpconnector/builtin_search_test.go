@@ -102,9 +102,27 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 	if _, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1); err == nil || !strings.Contains(err.Error(), "requires the Morde page-date patch") {
 		t.Fatalf("incomplete Morde page-date patch was accepted: %v", err)
 	}
-	validReaderPatch := "import { extractPageDateMetadata } from \"../../../patches/page-date.mjs\"; // MORDE_PAGE_DATE_METADATA_PATCH_V1\n" +
+	dateOnlyPatch := "import { extractPageDateMetadata } from \"../../../patches/page-date.mjs\"; // MORDE_PAGE_DATE_METADATA_PATCH_V1\n" +
 		"extractPageDateMetadata(read.text)\n" +
 		"if (next.protocol !== \"https:\") throw createContentError(\"Insecure URL redirect blocked.\", next.href); // MORDE_HTTPS_REDIRECT_POLICY_V1\n"
+	if err := os.WriteFile(readerPath, []byte(dateOnlyPatch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1)
+	if err != nil {
+		t.Fatalf("old reader patch should not prevent search or service startup: %v", err)
+	}
+	if _, err := legacy.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`)); err == nil || !strings.Contains(err.Error(), "article and encoding patches") {
+		t.Fatalf("old reader patch was allowed to read a page: %v", err)
+	}
+	if result, err := legacy.CallTool(context.Background(), "searxng_web_search", json.RawMessage(`{"query":"synthetic"}`)); err != nil || result.IsError {
+		t.Fatalf("old reader patch prevented search: result=%#v err=%v", result, err)
+	}
+	validReaderPatch := dateOnlyPatch +
+		"import { extractArticleHTML } from \"../../../patches/article-content.mjs\"; // MORDE_ARTICLE_CONTENT_V1\n" +
+		"extractArticleHTML(read.text)\n" +
+		"import { decodePageText } from \"../../../patches/page-encoding.mjs\"; // MORDE_PAGE_ENCODING_V1\n" +
+		"decodePageText(result.bytes, response.headers.get(\"content-type\"))\n"
 	if err := os.WriteFile(readerPath, []byte(validReaderPatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +133,36 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 		t.Fatalf("missing Morde page-date helper was accepted: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "patches", "page-date.mjs"), []byte("export function extractPageDateMetadata() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingArticle, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := missingArticle.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`)); err == nil || !strings.Contains(err.Error(), "article helper is unavailable") {
+		t.Fatalf("missing article helper was accepted: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "patches", "article-content.mjs"), []byte("export function extractArticleHTML() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleArticle, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staleArticle.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`)); err == nil || !strings.Contains(err.Error(), "article helper is unavailable or outdated") {
+		t.Fatalf("outdated article helper was accepted: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "patches", "article-content.mjs"), []byte("// MORDE_DATED_NEWS_CONTENT_V1\nexport function extractArticleHTML() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingEncoding, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := missingEncoding.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`)); err == nil || !strings.Contains(err.Error(), "encoding helper is unavailable") {
+		t.Fatalf("missing encoding helper was accepted: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "patches", "page-encoding.mjs"), []byte("export function decodePageText() {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MORDE_SEARCH_PRIVATE_TEST", "private")

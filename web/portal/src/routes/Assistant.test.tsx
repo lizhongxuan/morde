@@ -3259,6 +3259,35 @@ describe('Assistant durable tasks', () => {
     expect(accept).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('asks for a model before sending without a default, including stale model data: %s', async (stale) => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.modelConnections).mockResolvedValue({ items: [model, otherModel], configuration_status: 'configured' });
+    vi.mocked(portalApi.preferences).mockResolvedValue({ assistant_name: 'Morde', selected_model_id: null, default_host_id: null, updated_at: timestamp });
+    availableModelsResponse = { items: [model, otherModel], configuration_status: 'configured',
+      default_model_configured: false, default_model_id: null };
+    const accept = vi.spyOn(portalApi, 'acceptConversationMessage')
+      .mockImplementation(async (conversationID, body) => acceptedReceipt(conversationID, body));
+    const user = userEvent.setup();
+    const view = renderPage();
+
+    const selector = await screen.findByRole('combobox', { name: '选择 AI 模型' });
+    await within(selector).findByRole('option', { name: /备用模型/ });
+    await waitFor(() => expect(selector).toHaveValue(''));
+    if (stale) await act(async () => { await view.client.invalidateQueries({ queryKey: ['model-connections'], refetchType: 'none' }); });
+    const composer = await findReadyComposer();
+    await user.type(composer, '查询最近的新闻');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+
+    expect(await screen.findByText('请先选择 AI 模型，输入内容已保留。')).toBeInTheDocument();
+    expect(composer).toHaveValue('查询最近的新闻');
+    expect(accept).not.toHaveBeenCalled();
+
+    await user.selectOptions(selector, model.id);
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]![1]).toMatchObject({ content: '查询最近的新闻', model_id: model.id });
+  });
+
   it('accepts a message when configuration exists but no checked text model is available', async () => {
     mockCommon({ conversations: [conversation] });
     vi.spyOn(portalApi, 'modelConnections').mockResolvedValue({ items: [], configuration_status: 'configured' });

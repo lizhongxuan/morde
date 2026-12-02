@@ -152,7 +152,18 @@ func (*taskAttachmentImageWorkerTools) Reconcile(context.Context, task.Task, app
 	return unavailableSyntheticReconcile()
 }
 
-func (t *nestedRecoveryTools) AdmitToolCall(ctx context.Context, _ task.Task, call app.ModelToolCall, recovering bool) (app.AgentToolCallAdmission, error) {
+func (t *nestedRecoveryTools) AdmitToolCall(ctx context.Context, claimed task.Task, call app.ModelToolCall, recovering bool) (app.AgentToolCallAdmission, error) {
+	if recovering && call.Name == "nested_effect_write" {
+		// This fake tool records its effect in its own test table.
+		var committed bool
+		err := t.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM nested_test_effects WHERE task_id=$1 AND call_id=$2)", claimed.ID, call.CallID).Scan(&committed)
+		if err != nil {
+			return app.AgentToolCallAdmission{}, err
+		}
+		if committed {
+			return admitSyntheticToolCall(ctx)
+		}
+	}
 	return storepostgres.New(t.pool).AdmitAgentToolCall(ctx, call, recovering)
 }
 

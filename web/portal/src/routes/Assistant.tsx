@@ -4664,6 +4664,10 @@ export function Assistant() {
     if (models.isSuccess && !models.isStale && models.data.configuration_status === 'not_configured') {
       return;
     }
+    if (models.isSuccess && preferences.isSuccess && availableModels.isSuccess && readyModels.length > 1 && !chosenModelID) {
+      notify('请先选择 AI 模型，输入内容已保留。', 'error');
+      return;
+    }
     if (mcpConnectorIDs.length > 0 && mcpConnectors.isError) {
       mcpConnectorErrorToastID.current = notify('工具连接列表暂时无法读取，已选工具将由服务端核验。', 'error');
     }

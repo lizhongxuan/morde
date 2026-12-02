@@ -105,14 +105,10 @@ func cloudDSHDeferredGateMarkerMatchesCall(gate *app.AgentToolDeferredGate, call
 	if gate == nil || gate.CallID != callID || gate.ToolName != toolName || !json.Valid(arguments) {
 		return false
 	}
-	encoded, err := json.Marshal(struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	}{Name: toolName, Arguments: arguments})
+	hash, err := app.AgentToolCallRequestDigest(app.ModelToolCall{Name: toolName, Arguments: string(arguments)})
 	if err != nil {
 		return false
 	}
-	hash := sha256.Sum256(encoded)
 	return hex.EncodeToString(hash[:]) == hex.EncodeToString(gate.RequestHash)
 }
 

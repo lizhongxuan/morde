@@ -423,7 +423,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 		}
 		stillFenced, err := store.GetTask(ctx, accepted.ID, taskOwnerID)
 		if err != nil || stillFenced.Task.Status != task.StatusCancelling || stillFenced.PendingRequest == nil ||
-			stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+			stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != 2 || approvalDesktop.calls.Load() != 0 {
 			t.Fatalf("late approval changed Host-revoked Task: status=%q approval=%#v model_calls=%d Host_calls=%d err=%v",
 				stillFenced.Task.Status, stillFenced.PendingRequest, model.callCount(), approvalDesktop.calls.Load(), err)
 		}
@@ -449,7 +449,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 			final, readErr := store.GetTask(context.WithoutCancel(ctx), accepted.ID, taskOwnerID)
 			t.Fatalf("TaskStopWorker did not settle Host-revoked Task: status=%q err=%v read_err=%v", final.Task.Status, err, readErr)
 		}
-		if model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+		if model.callCount() != 2 || approvalDesktop.calls.Load() != 0 {
 			t.Fatalf("Host grant revocation caused new work: model calls=%d Host calls=%d", model.callCount(), approvalDesktop.calls.Load())
 		}
 		return

@@ -404,6 +404,11 @@ func AgentOperationKey(callID string) string {
 	return "agent:" + hex.EncodeToString(sum[:])
 }
 
+// AgentToolCallRequestDigest is the digest used to bind a tool call to its durable step.
+func AgentToolCallRequestDigest(call ModelToolCall) ([32]byte, error) {
+	return agentOperationHash(call.Name, json.RawMessage(call.Arguments))
+}
+
 func agentOperationHash(name string, arguments json.RawMessage) ([32]byte, error) {
 	encoded, err := json.Marshal(struct {
 		Name      string          `json:"name"`
