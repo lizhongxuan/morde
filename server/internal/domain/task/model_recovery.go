@@ -15,6 +15,22 @@ const (
 
 // ModelRecoveryIntent is the durable, revision-fenced recovery record attached
 // internally to Task snapshots. It is never serialized to clients.
+// HarnessWaitResume is the transient, claim-time record of the persistent
+// wait a Task resumes from (design section 7.4). It is never serialized to
+// clients; the client-facing projection is app.TaskHarnessWaitOutcome.
+type HarnessWaitResume struct {
+	TaskRevision    int64
+	WaitSeq         int64
+	Reason          string
+	ExternalRef     string
+	NextCheckAt     time.Time
+	DeadlineAt      *time.Time
+	OnExpiry        string
+	PastDeadline    bool
+	ConsumedVia     string
+	ConsumedEventID string
+}
+
 type ModelRecoveryIntent struct {
 	TaskID                    string
 	OwnerID                   string

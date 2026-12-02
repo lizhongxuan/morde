@@ -256,6 +256,7 @@ type taskResponse struct {
 	BatchItems                      []taskBatchItemResponse                `json:"batch_items"`
 	Artifacts                       []taskArtifactResponse                 `json:"artifacts"`
 	PendingRequest                  *taskPendingRequestResponse            `json:"pending_request"`
+	HarnessWait                     *taskHarnessWaitResponse               `json:"harness_wait,omitempty"`
 	ClarificationRequest            *taskClarificationRequestResponse      `json:"clarification_request"`
 	StopRequest                     *taskStopRequestResponse               `json:"stop_request"`
 	ExternalWait                    *taskExternalWaitOutcomeResponse       `json:"external_wait,omitempty"`
@@ -266,6 +267,17 @@ type taskResponse struct {
 	RequirementManifestConfirmation *taskRequirementManifestStatusResponse `json:"requirement_manifest_confirmation,omitempty"`
 	RequirementRebaseReview         *taskRequirementRebaseReviewResponse   `json:"requirement_rebase_review,omitempty"`
 	Billing                         *taskBillingResponse                   `json:"billing,omitempty"`
+}
+
+type taskHarnessWaitResponse struct {
+	TaskRevision int64      `json:"task_revision"`
+	WaitSeq      int64      `json:"wait_seq"`
+	Reason       string     `json:"reason"`
+	ExternalRef  string     `json:"external_ref,omitempty"`
+	NextCheckAt  time.Time  `json:"next_check_at"`
+	DeadlineAt   *time.Time `json:"deadline_at,omitempty"`
+	OnExpiry     string     `json:"on_expiry"`
+	State        string     `json:"state"`
 }
 
 type taskRequirementManifestStatusResponse struct {
@@ -2170,6 +2182,23 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 				TotalCostMicros: pending.TotalCostMicros, TriggerRule: pending.TriggerRule,
 				RejectionConsequence: pending.RejectionConsequence,
 			}
+		}
+	}
+	if wait := value.HarnessWait; wait != nil {
+		if wait.TaskID != value.Task.ID || value.Task.CurrentRevision == nil || wait.TaskRevision != *value.Task.CurrentRevision ||
+			wait.WaitSeq < 1 || strings.TrimSpace(wait.Reason) == "" || wait.NextCheckAt.IsZero() ||
+			wait.State != app.TaskHarnessWaitStateWaiting {
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		switch wait.OnExpiry {
+		case app.TaskHarnessWaitOnExpiryDeliverPartial, app.TaskHarnessWaitOnExpiryKeepWaiting, app.TaskHarnessWaitOnExpiryFail:
+		default:
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		response.HarnessWait = &taskHarnessWaitResponse{
+			TaskRevision: wait.TaskRevision, WaitSeq: wait.WaitSeq, Reason: wait.Reason,
+			ExternalRef: wait.ExternalRef, NextCheckAt: wait.NextCheckAt, DeadlineAt: wait.DeadlineAt,
+			OnExpiry: string(wait.OnExpiry), State: string(wait.State),
 		}
 	}
 	for _, clarification := range value.ClarificationRequests {

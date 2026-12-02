@@ -593,6 +593,14 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 		if err != nil {
 			return err
 		}
+		waitingWait, err := readLatestWaitingTaskHarnessWaitInTx(ctx, tx, row.ID)
+		if err != nil {
+			return err
+		}
+		var harnessWait *app.TaskHarnessWaitOutcome
+		if waitingWait != nil {
+			harnessWait = taskHarnessWaitOutcome(*waitingWait)
+		}
 		var externalWait *app.TaskExternalWaitOutcome
 		// Resolve wait details from the current authorized plan, independently of
 		// any assertion about the overall completeness of its requirements.
@@ -615,7 +623,7 @@ WHERE id=$1 AND owner_id=$2 AND conversation_id=$3 AND actor_id=$4 AND role='ass
 			ResultMessagePending: resultMessagePending, ResultMessagePublished: resultMessagePublished,
 			ScheduleObservation: scheduleObservation, Steps: steps, Agents: agents,
 			BatchItems: mapRows(items, taskBatchItemDomain), Artifacts: mapRows(artifacts, taskArtifactDomain),
-			PendingRequest: pendingRequest, ClarificationRequests: clarifications,
+			PendingRequest: pendingRequest, HarnessWait: harnessWait, ClarificationRequests: clarifications,
 			StopRequest: stopRequest, StopOperationIDs: stopOperationIDs, Plan: plan, PreviousRevisionPlan: previousRevisionPlan,
 			PlanEventSequence:               planEventSequencePointer,
 			RequirementManifestConfirmation: requirementManifestConfirmation, RequirementRebaseReview: requirementRebaseReview,
@@ -1853,6 +1861,7 @@ WHERE (`+taskQueuedClaimPredicate+` OR (t.status='running' AND t.lease_expires_a
     SELECT 1 FROM workspace_ownership_transfers transfer
     WHERE transfer.workspace_id=t.workspace_id AND transfer.state IN ('pending','accepting','unknown')
   ))
+  AND NOT EXISTS (SELECT 1 FROM task_harness_waits AS w WHERE w.task_id=t.id AND w.state='waiting')
 `+taskQueueClaimOrder+`
 LIMIT 1`, maxActivePerOwner, host.RuntimeHeartbeatFreshness.Seconds()).Scan(&initiatorID, &taskEpoch)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1929,6 +1938,7 @@ WHERE t.initiator_id=$1 AND t.execution_epoch=$2
     SELECT 1 FROM workspace_ownership_transfers transfer
     WHERE transfer.workspace_id=t.workspace_id AND transfer.state IN ('pending','accepting','unknown')
   ))
+  AND NOT EXISTS (SELECT 1 FROM task_harness_waits AS w WHERE w.task_id=t.id AND w.state='waiting')
 `+taskQueueClaimOrder+`
 LIMIT 1 FOR UPDATE SKIP LOCKED`, initiatorID, gate.epoch, host.RuntimeHeartbeatFreshness.Seconds()).Scan(&id, &taskOwnerID, &hostID, &oldVersion, &projectCheckpointRecovery)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -2741,6 +2751,14 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 		!app.ValidCloudDSHPersonalHistoryReadCommit(progress) {
 		return task.Event{}, domain.InvalidArgument("personal_history_read", "personal history read commit is invalid")
 	}
+	if release := progress.HarnessWaitRelease; release != nil {
+		if release.WaitSeq < 1 || progress.Status != task.StatusQueued || progress.WaitingReason != task.WaitingReasonHarnessWait ||
+			progress.Event.Type != "task.wait" || progress.PendingRequest != nil || progress.ClarificationRequest != nil ||
+			len(progress.Artifacts) != 0 || progress.AssistantMessage != nil || progress.PublishResultMessage ||
+			progress.AgentCompletionFence != nil {
+			return task.Event{}, domain.InvalidArgument("harness_wait_release", "harness wait release fields are invalid")
+		}
+	}
 	if pending := progress.PendingRequest; pending != nil {
 		waitScope, scopeErr := normalizeTaskGateWaitScope(pending.WaitScope)
 		if scopeErr != nil {
@@ -3041,6 +3059,28 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 		if clarification := progress.ClarificationRequest; clarification != nil && clarification.WaitScope == task.WaitScopeStep {
 			if clarification.TaskRevision == nil || *clarification.TaskRevision != currentRevision {
 				return domain.NewError(domain.CodeConflict, "Task revision changed while creating its clarification")
+			}
+		}
+		if release := progress.HarnessWaitRelease; release != nil {
+			// Only a Task holding a valid lease that has atomically written
+			// this revision's wait record may release from running into
+			// the wait-constrained queue. The wait row was written by
+			// RegisterTaskWait under the same lease; re-check it here so a
+			// stale or superseded generation can never park the Task.
+			var waitState, waitLeaseOwner string
+			var waitLeaseVersion int64
+			err := tx.QueryRow(ctx, `SELECT state, lease_owner, lease_version FROM task_harness_waits
+WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, currentRevision, release.WaitSeq).
+				Scan(&waitState, &waitLeaseOwner, &waitLeaseVersion)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeConflict, "harness wait record is missing for this revision")
+			}
+			if err != nil {
+				return fmt.Errorf("read harness wait before release: %w", err)
+			}
+			if waitState != string(app.TaskHarnessWaitStateWaiting) || waitLeaseOwner != progress.LeaseOwner ||
+				waitLeaseVersion != progress.LeaseVersion {
+				return domain.NewError(domain.CodeConflict, "harness wait record is stale for this revision")
 			}
 		}
 		currentTask := rowTaskDomain(current)

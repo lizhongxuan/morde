@@ -213,6 +213,11 @@ func (event TaskWaitEvent) Validate() error {
 	return nil
 }
 
+// WaitingReasonHarnessWait marks a Task queued under a persistent Harness
+// wait (design section 7.4): it is only claimable through ClaimDueWait,
+// which consumes exactly one wait generation.
+const WaitingReasonHarnessWait = "harness_wait"
+
 type FileDeliveryIntent string
 
 const (
@@ -375,14 +380,19 @@ type Task struct {
 	AgentProfileVersion         string
 	StepRetry                   *StepRetryIntent
 	ModelRecovery               *ModelRecoveryIntent `json:"-"`
-	CheckpointDigest            []byte
-	CheckpointThroughSequence   int64
-	EventSequence               int64
-	CurrentRevision             *int64
-	DesiredRevision             *int64
-	Objective                   string
-	DisplayTitle                string
-	QueuePriority               QueuePriority
+	// HarnessWaitResume is transient claim metadata: the persistent wait
+	// this claim resumed from. Set only by ClaimDueWait, so the worker
+	// resumes the checkpoint the wait was registered against and can
+	// apply the wait's pre-stored expiry policy when PastDeadline is set.
+	HarnessWaitResume         *HarnessWaitResume `json:"-"`
+	CheckpointDigest          []byte
+	CheckpointThroughSequence int64
+	EventSequence             int64
+	CurrentRevision           *int64
+	DesiredRevision           *int64
+	Objective                 string
+	DisplayTitle              string
+	QueuePriority             QueuePriority
 	// QueueEnteredAt is the task's durable updated_at captured immediately
 	// before a worker claim. It is internal queue-wait telemetry only.
 	QueueEnteredAt      time.Time `json:"-"`
@@ -1019,6 +1029,12 @@ func CanTransitionWithReason(from, to Status, reason string) bool {
 	}
 	if from == StatusWaitingUser && reason == "model_budget_capacity" &&
 		(to == StatusQueued || to == StatusPaused) {
+		return true
+	}
+	// A running Task may only be released into the wait-constrained queue
+	// for the Harness wait workflow; the persistence predicate additionally
+	// requires a valid lease and this revision's written wait record.
+	if from == StatusRunning && to == StatusQueued && reason == WaitingReasonHarnessWait {
 		return true
 	}
 	return CanTransition(from, to)

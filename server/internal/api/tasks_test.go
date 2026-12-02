@@ -1904,6 +1904,52 @@ func TestTaskValidationEvidenceIsDetailOnlyAndBoundToResult(t *testing.T) {
 	}
 }
 
+func TestTaskResponseCarriesHarnessWaitOutcome(t *testing.T) {
+	value := apiTestTask()
+	value.Status = task.StatusQueued
+	value.WaitingReason = "harness_wait"
+	revision := int64(0)
+	value.CurrentRevision = &revision
+	value.DesiredRevision = &revision
+	nextCheck := time.Now().UTC().Add(15 * time.Minute)
+	details := app.TaskDetails{Task: value, HarnessWait: &app.TaskHarnessWaitOutcome{
+		TaskID: "q1234567", TaskRevision: 0, WaitSeq: 1,
+		Reason: "waiting for the external report job", ExternalRef: "report-job-1",
+		NextCheckAt: nextCheck, OnExpiry: app.TaskHarnessWaitOnExpiryDeliverPartial,
+		State: app.TaskHarnessWaitStateWaiting,
+	}}
+	response, err := toTaskResponse(details)
+	if err != nil {
+		t.Fatalf("Task response with harness wait outcome: %v", err)
+	}
+	if response.HarnessWait == nil || response.HarnessWait.Reason != "waiting for the external report job" ||
+		response.HarnessWait.ExternalRef != "report-job-1" || !response.HarnessWait.NextCheckAt.Equal(nextCheck) ||
+		response.HarnessWait.WaitSeq != 1 || response.HarnessWait.OnExpiry != "deliver_partial" {
+		t.Fatalf("Task harness wait outcome = %#v", response.HarnessWait)
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil || !strings.Contains(string(encoded), `"harness_wait"`) || !strings.Contains(string(encoded), `"next_check_at"`) {
+		t.Fatalf("Task response JSON omitted harness wait outcome: %s err=%v", encoded, err)
+	}
+}
+
+func TestTaskResponseRejectsHarnessWaitOutcomeForAnotherTask(t *testing.T) {
+	value := apiTestTask()
+	value.Status = task.StatusQueued
+	value.WaitingReason = "harness_wait"
+	revision := int64(0)
+	value.CurrentRevision = &revision
+	value.DesiredRevision = &revision
+	details := app.TaskDetails{Task: value, HarnessWait: &app.TaskHarnessWaitOutcome{
+		TaskID: "q7654321", TaskRevision: 0, WaitSeq: 1, Reason: "waiting for the external report job",
+		NextCheckAt: time.Now().UTC().Add(15 * time.Minute), OnExpiry: app.TaskHarnessWaitOnExpiryDeliverPartial,
+		State: app.TaskHarnessWaitStateWaiting,
+	}}
+	if _, err := toTaskResponse(details); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("harness wait outcome for another task: err=%v, want internal", err)
+	}
+}
+
 func TestTaskSummaryCarriesSafeWaitReason(t *testing.T) {
 	value := apiTestTask()
 	value.Status = task.StatusWaitingUser

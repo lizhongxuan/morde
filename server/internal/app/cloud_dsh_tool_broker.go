@@ -558,6 +558,9 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	if err != nil {
 		return nil, err
 	}
+	if projected, ok := b.harnessAuthorizedDefinitions(ctx, claimed, definitions); ok {
+		definitions = projected
+	}
 	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
 	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
 		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
@@ -584,6 +587,75 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		return definitions, nil
 	}
 	return append(definitions, CloudDSHAskUserToolDefinition()), nil
+}
+
+// harnessBindingResolver is the optional store capability S01 added: the
+// per-revision binding. The broker only projects capabilities when the
+// store actually resolves a binding; a store without it keeps the
+// previous Definitions behaviour.
+type harnessBindingResolver interface {
+	ResolveHarnessBinding(context.Context, string, int64) (HarnessBindingResolution, error)
+}
+
+func (b *CloudDSHToolBroker) harnessBindingResolution(ctx context.Context, claimed task.Task) (HarnessBindingResolution, bool) {
+	if b == nil || b.store == nil {
+		return HarnessBindingResolution{}, false
+	}
+	resolver, ok := b.store.(harnessBindingResolver)
+	if !ok {
+		return HarnessBindingResolution{}, false
+	}
+	revision := int64(0)
+	if claimed.CurrentRevision != nil {
+		revision = *claimed.CurrentRevision
+	}
+	resolution, err := resolver.ResolveHarnessBinding(ctx, claimed.ID, revision)
+	if err != nil || resolution.Validate() != nil {
+		return HarnessBindingResolution{}, false
+	}
+	return resolution, true
+}
+
+// harnessAuthorizedDefinitions projects definitions down to the
+// capabilities the current revision's binding authorizes. It is best
+// effort: a missing or unsettled binding leaves the definitions
+// unchanged, and admission at dispatch time remains authoritative.
+func (b *CloudDSHToolBroker) harnessAuthorizedDefinitions(ctx context.Context, claimed task.Task, definitions []AgentToolDefinition) ([]AgentToolDefinition, bool) {
+	resolution, ok := b.harnessBindingResolution(ctx, claimed)
+	if !ok {
+		return nil, false
+	}
+	if resolution.Binding.State != HarnessBindingStateBound && resolution.Binding.State != HarnessBindingStateBlocked {
+		return nil, false
+	}
+	catalog, err := BuildAuthorizedCatalog(definitions, resolution)
+	if err != nil {
+		return nil, false
+	}
+	return catalog.Definitions, true
+}
+
+// HarnessBindingResolution exposes the S01 per-revision binding to the
+// Worker so the DSH start/resume frame can carry the binding digest,
+// capability version and pending verification items. The second result is
+// false when the store has no binding resolver; an error means the
+// resolution itself failed and the caller must not project from it.
+func (b *CloudDSHToolBroker) HarnessBindingResolution(ctx context.Context, taskID string, taskRevision int64) (HarnessBindingResolution, bool, error) {
+	if b == nil || b.store == nil {
+		return HarnessBindingResolution{}, false, nil
+	}
+	resolver, ok := b.store.(harnessBindingResolver)
+	if !ok {
+		return HarnessBindingResolution{}, false, nil
+	}
+	resolution, err := resolver.ResolveHarnessBinding(ctx, taskID, taskRevision)
+	if err != nil {
+		return HarnessBindingResolution{}, false, err
+	}
+	if err := resolution.Validate(); err != nil {
+		return HarnessBindingResolution{}, false, err
+	}
+	return resolution, true, nil
 }
 
 func cloudDSHGoalFollowupReadOnlyTask(value task.Task) bool {

@@ -138,6 +138,12 @@ func cloudDSHSafeRuntimeStartupStage(cause error) string {
 // errCloudDSHBackgroundOutputPending asks the task worker to reclaim the Task
 // after its lease expires so a completed parent checkpoint can resume with a
 // server-authored prompt to read durable background-job output.
+// errCloudDSHNextActionPending asks the task worker to reclaim the Task
+// after its lease expires so the same DSH session can resume with the
+// specific gap that is still unverified, instead of delivering a candidate
+// that leaves a requirement without evidence.
+var errCloudDSHNextActionPending = errors.New("dsh proposed completion with unmet harness requirements")
+
 var errCloudDSHBackgroundOutputPending = errors.New("dsh background job output has not been consumed")
 
 type cloudDSHModelFailureCategory interface {
@@ -1262,6 +1268,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	<-renewDone
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
 	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
+		!errors.Is(err, errCloudDSHNextActionPending) &&
 		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, errCloudDSHModelResultUnavailable) &&
 		!errors.Is(err, errCloudDSHPersonalMemoryChanged) &&
 		!errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) && recoveringAgent && ctx.Err() == nil {
@@ -1434,6 +1441,7 @@ type cloudDSHFrame struct {
 	Summary                  string          `json:"summary,omitempty"`
 	SummaryTruncated         bool            `json:"summary_truncated,omitempty"`
 	JobID                    string          `json:"job_id,omitempty"`
+	HarnessBindingDigest     string          `json:"harness_binding_digest,omitempty"`
 }
 
 type cloudDSHRead struct {
@@ -1487,6 +1495,7 @@ func readCloudDSHFrames(ctx context.Context, source io.Reader, out chan<- cloudD
 // reason on "failed" frames; older runtimes omit it.
 var cloudDSHFrameOptionalFields = map[string][]string{
 	"failed":       {"reason"},
+	"settled":      {"harness_binding_digest"},
 	"tool_call":    {"current_task_turn_message_id"},
 	"model":        {"budget_plan_id", "budget_call_id", "request_digest"},
 	"child_settle": {"summary_truncated"},

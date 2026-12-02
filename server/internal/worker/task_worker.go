@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +35,13 @@ const taskAgentStallNoticeAfter = 2 * app.MaxAgentLease
 // to read the Task. Implementations coordinate competing workers in storage.
 type TaskApprovalExpiryStore interface {
 	ExpireNextPendingRequest(context.Context) (bool, error)
+}
+
+// TaskHarnessWaitClaimer claims one due Harness wait (or one wait woken by
+// an event) and resumes its Task from the registered checkpoint. Stores
+// that do not implement it simply never surface due waits to this worker.
+type TaskHarnessWaitClaimer interface {
+	ClaimDueHarnessWait(context.Context, app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error)
 }
 
 // TaskWaitSchedulerStore advances one due external-condition wait before the
@@ -82,6 +90,7 @@ type TaskWorker struct {
 	metrics                    *taskClaimMetrics
 	runMu                      sync.Mutex
 	started                    bool
+	lastHarnessWaitPoll        atomic.Int64
 }
 
 func NewTaskWorker(options TaskWorkerOptions) (*TaskWorker, error) {
@@ -285,6 +294,61 @@ func (w *TaskWorker) runClaimLoopRecovering(ctx context.Context) {
 	}
 }
 
+// claimDueHarnessWait claims and runs one due Harness wait when the store
+// supports it. It reports whether the iteration is handled: a claimed wait
+// was executed, the claim failed and the worker already waited, or the
+// context ended. False means no wait was due and the caller should fall
+// through to the generic claim.
+// harnessWaitPollInterval caps how often the claim loop scans for due
+// Harness waits. The claim loop ticks every PollInterval (5ms in the
+// e2e test) on every claim goroutine, and an unthrottled scan is a DB
+// transaction per tick on top of the generic claim and the task-wait
+// loop; under a loaded DB that starves the lease-renewal window and
+// runClaimed cancels the running execution on a failed renewal.
+// Harness waits resolve on seconds-scale deadlines, so polling every
+// 100ms preserves resume behaviour.
+const harnessWaitPollInterval = 100 * time.Millisecond
+
+func (w *TaskWorker) claimDueHarnessWait(ctx context.Context) bool {
+	now := time.Now().UnixNano()
+	last := w.lastHarnessWaitPoll.Load()
+	if last != 0 && now-last < int64(harnessWaitPollInterval) {
+		return false
+	}
+	if !w.lastHarnessWaitPoll.CompareAndSwap(last, now) {
+		return false
+	}
+	claimer, ok := w.store.(TaskHarnessWaitClaimer)
+	if !ok {
+		return false
+	}
+	claim, claimed, err := claimer.ClaimDueHarnessWait(ctx, app.TaskHarnessWaitClaimRequest{Worker: w.workerID, LeaseDuration: w.leaseDuration})
+	if ctx.Err() != nil {
+		return true
+	}
+	if err != nil {
+		w.logger.Error("claim due harness wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		waitTaskWorker(ctx, w.pollInterval)
+		return true
+	}
+	if !claimed {
+		return false
+	}
+	if !w.validClaim(claim.Task) {
+		w.logger.Error("due harness wait claim returned an invalid lease", zap.String("task_id", claim.Task.ID))
+		waitTaskWorker(ctx, w.pollInterval)
+		return true
+	}
+	w.metrics.observeClaim(claim.Task, time.Now())
+	if err := w.runClaimed(ctx, claim.Task); err != nil && ctx.Err() == nil {
+		if !errors.Is(err, errTaskExecutorPanicked) {
+			w.logger.Error("task execution stopped", taskExecutionStoppedFields(claim.Task.ID, err)...)
+		}
+		waitTaskWorker(ctx, w.pollInterval)
+	}
+	return true
+}
+
 func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		if w.internalToolExecutor != nil {
@@ -294,6 +358,9 @@ func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 			} else if published {
 				continue
 			}
+		}
+		if w.claimDueHarnessWait(ctx) {
+			continue
 		}
 		claimed, ok, err := w.store.ClaimNextTaskWithOwnerLimit(ctx, w.workerID, w.leaseDuration, w.maxConcurrentTasksPerOwner)
 		if ctx.Err() != nil {
@@ -435,6 +502,15 @@ func (w *TaskWorker) validClaim(value task.Task) bool {
 }
 
 func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
+	if resume := claimed.HarnessWaitResume; resume != nil {
+		// The resumed Task restarts from the checkpoint its wait was
+		// registered against; the executor re-reads the current revision,
+		// authorization and budget from the claim. A past-deadline resume
+		// carries the wait's pre-stored expiry policy for that round.
+		w.logger.Info("task resumed from harness wait", zap.String("task_id", claimed.ID),
+			zap.Int64("wait_seq", resume.WaitSeq), zap.Bool("past_deadline", resume.PastDeadline),
+			zap.String("on_expiry", resume.OnExpiry), zap.String("consumed_via", resume.ConsumedVia))
+	}
 	executeCtx, cancelExecute := context.WithCancelCause(ctx)
 	executeCtx = app.WithModelTaskLifecycle(executeCtx, ctx)
 	defer cancelExecute(context.Canceled)

@@ -2134,6 +2134,26 @@ WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='use
 	return true, nil
 }
 
+// harnessBindingRequiredOutputs turns the initial acceptance proposal into
+// the binding's required outputs. The proposal is advice, not a verified
+// requirement list: it stays unresolved until a plan expresses it as
+// requirements with sources and acceptance checks.
+func harnessBindingRequiredOutputs(acceptanceProposal string) []string {
+	if strings.TrimSpace(acceptanceProposal) == "" {
+		return nil
+	}
+	return []string{acceptanceProposal}
+}
+
+// harnessBindingAllowedEffects is the effect ceiling for the routed Task:
+// file delivery may write, anything else starts read-only.
+func harnessBindingAllowedEffects(fileIntent task.FileDeliveryIntent) []string {
+	if fileIntent == task.FileDeliveryRequired {
+		return []string{"read", "write"}
+	}
+	return []string{"read"}
+}
+
 func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, routedContent string, modelID string,
 	dependencyTaskIDs []string, fileDeliveryIntent task.FileDeliveryIntent,
 	candidates []app.ConversationRouteCandidate, storedSummary *app.StoredConversationSummary,
@@ -2311,6 +2331,18 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		return err
 	}
 	if err := insertTask(ctx, tx, value, 1, gate.epoch); err != nil {
+		return err
+	}
+	// A routed Task starts at revision 0. Its Harness binding is seeded in
+	// this same transaction so the Task never exists without a binding to
+	// resolve its requirements and resources against.
+	if err := insertHarnessBindingInTx(ctx, tx, harnessBindingSeed{taskID: value.ID, taskRevision: 0,
+		intent: objective, requiredOutputs: harnessBindingRequiredOutputs(acceptanceProposal),
+		originMessageID: claim.Message.ID, originMessageSequence: claim.Message.Sequence,
+		authorizationVersion: claim.Authorization.Version, projectID: claim.Input.ProjectID,
+		workspaceID: workspaceID, workspaceInputRevision: inputRevision,
+		workspaceProjectResourceVersion: workspaceProjectResourceVersion, contextDigest: contextDigest,
+		attachmentIDs: claim.Input.ClientAttachmentIDs, allowedEffects: harnessBindingAllowedEffects(fileIntent)}); err != nil {
 		return err
 	}
 	if err := insertInitialFileDeliveryClarification(ctx, tx, initialSubmission); err != nil {

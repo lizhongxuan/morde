@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"morde/server/internal/app"
@@ -242,6 +243,109 @@ func TestCloudDSHTaskProfileToolDefinitionsRejectsUnknownInitialProfile(t *testi
 	}
 }
 
+func TestCloudDSHTaskProfileToolDefinitionsForBindingProjectsEveryRevision(t *testing.T) {
+	revision := int64(3)
+	definitions := []app.AgentToolDefinition{
+		profileTestTool("morde_workspace_read"),
+		profileTestTool("morde_workspace_write"),
+		profileTestTool("mcp_discover"),
+		profileTestTool("mcp_call"),
+		profileTestTool("ask_user"),
+		profileTestTool("dsh_delegate"),
+	}
+	readOnly := app.HarnessBindingResolution{
+		Binding:       app.HarnessBinding{TaskID: "task_1234567890abcdef", TaskRevision: revision, ContractVersion: 1, PolicyVersion: 1, AuthorizationVersion: 2, State: app.HarnessBindingStateBound, BindingDigest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", AllowedEffects: []string{"read"}},
+		EvidenceState: app.HarnessBindingEvidencePending,
+	}
+	value := task.Task{CurrentRevision: &revision}
+	got, allowChildren, err := cloudDSHTaskProfileToolDefinitionsForBinding(value, definitions, readOnly)
+	if err != nil {
+		t.Fatalf("binding profile: %v", err)
+	}
+	if !allowChildren {
+		t.Fatal("binding projection must not change the delegation policy")
+	}
+	wantNames := []string{"morde_workspace_read", "mcp_discover", "ask_user", "dsh_delegate"}
+	if gotNames := profileToolNames(got); !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("later-revision read-only projection = %v, want %v", gotNames, wantNames)
+	}
+	writeBinding := readOnly
+	writeBinding.Binding.AllowedEffects = []string{"read", "write"}
+	got, _, err = cloudDSHTaskProfileToolDefinitionsForBinding(value, definitions, writeBinding)
+	if err != nil {
+		t.Fatalf("write binding profile: %v", err)
+	}
+	if gotNames := profileToolNames(got); !reflect.DeepEqual(gotNames, profileToolNames(definitions)) {
+		t.Fatalf("write binding projection = %v, want all definitions kept", gotNames)
+	}
+	pending := readOnly
+	pending.Binding.State = app.HarnessBindingStatePending
+	got, _, err = cloudDSHTaskProfileToolDefinitionsForBinding(value, definitions, pending)
+	if err != nil {
+		t.Fatalf("pending binding profile: %v", err)
+	}
+	if gotNames := profileToolNames(got); !reflect.DeepEqual(gotNames, profileToolNames(definitions)) {
+		t.Fatalf("pending binding must not project: got %v", gotNames)
+	}
+}
+
+func TestCloudDSHShouldContinueAfterCompletionGuardsNoProgressResume(t *testing.T) {
+	decision := app.HarnessNextActionDecision{Kind: app.HarnessNextActionContinue, RequirementID: "req-1", Reason: "gap", ObservedThrough: "w", AttemptCount: 1}
+	if !cloudDSHShouldContinueAfterCompletion(false, -1, 0, decision) {
+		t.Fatal("a fresh attempt may continue after completion")
+	}
+	if !cloudDSHShouldContinueAfterCompletion(true, 5, 9, decision) {
+		t.Fatal("a resume that made progress may continue after completion")
+	}
+	if cloudDSHShouldContinueAfterCompletion(true, 5, 5, decision) {
+		t.Fatal("a resume with no new checkpoint progress must not loop on the same gap")
+	}
+	deliver := decision
+	deliver.Kind = app.HarnessNextActionDeliver
+	if cloudDSHShouldContinueAfterCompletion(true, 5, 5, deliver) {
+		t.Fatal("a deliver decision must never continue")
+	}
+}
+
+func TestCloudDSHNextActionContinuationPromptListsGapsWithoutPrefillingAction(t *testing.T) {
+	prompt := cloudDSHNextActionContinuationPrompt([]app.HarnessNextActionPendingItem{
+		{RequirementID: "req-open", ExpectedObservation: "verifiable evidence for requirement req-open"},
+	})
+	if !strings.Contains(prompt, "req-open") || !strings.Contains(prompt, "verifiable evidence") {
+		t.Fatalf("continuation prompt does not name the gap: %q", prompt)
+	}
+	if strings.Contains(strings.ToLower(prompt), "next action is") || strings.Contains(strings.ToLower(prompt), "you must call") {
+		t.Fatalf("continuation prompt must not pre-fill a next action: %q", prompt)
+	}
+	if prompt := cloudDSHNextActionContinuationPrompt(nil); prompt != "" {
+		t.Fatalf("no pending items must produce no prompt: %q", prompt)
+	}
+}
+
+func TestCloudDSHHarnessBindingFrameCarriesDigestAndPendingItems(t *testing.T) {
+	resolution := app.HarnessBindingResolution{
+		Binding: app.HarnessBinding{TaskID: "task_1234567890abcdef", TaskRevision: 2, ContractVersion: 1, PolicyVersion: 1, AuthorizationVersion: 3, State: app.HarnessBindingStateBound, BindingDigest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", AllowedEffects: []string{"read"}},
+		Requirements: []app.HarnessBindingRequirement{
+			{RequirementID: "req-open", CoverageState: app.HarnessBindingRequirementPending, Statement: "needs evidence"},
+			{RequirementID: "req-done", CoverageState: app.HarnessBindingRequirementCovered, Statement: "done", AcceptanceCheckID: "check-1"},
+		},
+		EvidenceState: app.HarnessBindingEvidencePending,
+	}
+	frame := cloudDSHHarnessBindingFrame(resolution, "catalog-digest")
+	if frame["binding_digest"] != resolution.Binding.BindingDigest {
+		t.Fatalf("binding digest = %v", frame["binding_digest"])
+	}
+	if frame["capability_version"] != app.HarnessCapabilityVersion || frame["policy_version"] != 1 || frame["authorization_version"] != int64(3) {
+		t.Fatalf("frame versions are wrong: %+v", frame)
+	}
+	if frame["catalog_digest"] != "catalog-digest" {
+		t.Fatalf("catalog digest = %v", frame["catalog_digest"])
+	}
+	items, ok := frame["pending_verification"].([]map[string]any)
+	if !ok || len(items) != 1 || items[0]["requirement_id"] != "req-open" {
+		t.Fatalf("pending verification = %+v, want only req-open", frame["pending_verification"])
+	}
+}
 func profileTestTool(name string) app.AgentToolDefinition {
 	return app.AgentToolDefinition{ModelTool: app.ModelTool{
 		Name:        name,

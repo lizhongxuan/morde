@@ -56,6 +56,46 @@ func TestTaskTransitions(t *testing.T) {
 	}
 }
 
+func TestTaskTransitionsWithReasonReleasesHarnessWaits(t *testing.T) {
+	for _, tc := range []struct {
+		from, to Status
+		reason   string
+		want     bool
+	}{
+		{StatusRunning, StatusQueued, "harness_wait", true},
+		{StatusRunning, StatusQueued, "approval_required", false},
+		{StatusRunning, StatusQueued, "model_budget_capacity", false},
+		{StatusRunning, StatusQueued, "", false},
+		{StatusWaitingUser, StatusQueued, "harness_wait", false},
+		{StatusQueued, StatusRunning, "harness_wait", true},
+	} {
+		if got := CanTransitionWithReason(tc.from, tc.to, tc.reason); got != tc.want {
+			t.Errorf("CanTransitionWithReason(%q, %q, %q) = %t, want %t", tc.from, tc.to, tc.reason, got, tc.want)
+		}
+	}
+}
+
+func TestTaskTransitionsWithReasonOnlyRequeuesOrPausesCapacityWaits(t *testing.T) {
+	for _, tc := range []struct {
+		from, to Status
+		reason   string
+		want     bool
+	}{
+		{StatusWaitingUser, StatusQueued, "model_budget_capacity", true},
+		{StatusWaitingUser, StatusPaused, "model_budget_capacity", true},
+		{StatusWaitingUser, StatusQueued, "approval_required", false},
+		{StatusWaitingUser, StatusPaused, "clarification_required", false},
+		{StatusWaitingUser, StatusQueued, "", false},
+		{StatusRunning, StatusQueued, WaitingReasonExternalConditions, true},
+		{StatusRunning, StatusQueued, "", false},
+		{StatusWaitingUser, StatusQueued, WaitingReasonExternalConditions, false},
+	} {
+		if got := CanTransitionWithReason(tc.from, tc.to, tc.reason); got != tc.want {
+			t.Errorf("CanTransitionWithReason(%q, %q, %q) = %t, want %t", tc.from, tc.to, tc.reason, got, tc.want)
+		}
+	}
+}
+
 func TestTaskTransitionsWithReasonRequireWorkflowSpecificEdges(t *testing.T) {
 	for _, tc := range []struct {
 		from, to Status

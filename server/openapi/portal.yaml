@@ -14416,10 +14416,24 @@ components:
             batch_items: { type: array, items: { $ref: '#/components/schemas/TaskBatchItem' } }
             artifacts: { type: array, items: { $ref: '#/components/schemas/TaskArtifact' } }
             pending_request: { oneOf: [{ $ref: '#/components/schemas/TaskPendingRequest' }, { type: 'null' }] }
+            harness_wait: { $ref: '#/components/schemas/TaskHarnessWait', description: Present only while the Task is queued under a persistent Harness wait. Names what is waited on and when it is next re-checked; clients must not infer a user action from it. }
             clarification_request: { oneOf: [{ $ref: '#/components/schemas/TaskClarificationRequest' }, { type: 'null' }] }
             stop_request: { oneOf: [{ $ref: '#/components/schemas/TaskStopRequest' }, { type: 'null' }] }
             assistant_message: { oneOf: [{ $ref: '#/components/schemas/TaskAssistantMessage' }, { type: 'null' }] }
             finished_at: { type: [string, 'null'], format: date-time }
+    TaskHarnessWait:
+      type: object
+      additionalProperties: false
+      required: [task_revision, wait_seq, reason, next_check_at, on_expiry, state]
+      properties:
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_seq: { type: integer, format: int64, minimum: 1 }
+        reason: { type: string, maxLength: 256, description: What the Task is waiting on, in the server's words. }
+        external_ref: { type: string, maxLength: 512, description: External job or callback reference, when one exists. }
+        next_check_at: { type: string, format: date-time, description: When the server next re-checks the wait, without any client heartbeat. }
+        deadline_at: { type: string, format: date-time, description: Deadline after which the pre-stored expiry policy applies on resume, when one was set. }
+        on_expiry: { type: string, enum: [deliver_partial, keep_waiting, fail] }
+        state: { type: string, const: waiting }
     TaskExternalWaitOutcome:
       type: object
       additionalProperties: false
