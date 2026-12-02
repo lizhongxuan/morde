@@ -551,8 +551,8 @@ func TestAccountRuntimeAfterFailedHandshakeRemainsUnavailableUntilLeaseExpires(t
 	if err != nil || session == nil || session.runtime.Fence == fence || control.stopProofs != 1 {
 		t.Fatalf("compatible runtime did not recover after verified stop: session=%v err=%v", session != nil, err)
 	}
-	defer session.process.Input.Close()
-	defer session.process.Output.Close()
+	defer func() { _ = session.process.Input.Close() }()
+	defer func() { _ = session.process.Output.Close() }()
 }
 
 func TestAccountAgentRuntimeSessionsAreIsolatedByConversation(t *testing.T) {

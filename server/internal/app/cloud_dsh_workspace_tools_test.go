@@ -1381,6 +1381,8 @@ func TestCloudDSHWorkspaceWriteReplayRejectsMissingOrChangedApprovalBinding(t *t
 func TestCloudDSHHostlessWorkspaceWriteCompletionRegistersVerifiedArtifact(t *testing.T) {
 	fixture, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
 	current.Objective = "Write and save a Gomoku design as Markdown."
+	checkpoint := int64(1)
+	current.WorkspaceCheckpointRevision = &checkpoint
 	setCloudDSHCompletionFence(&current)
 	store.details.Task = current
 

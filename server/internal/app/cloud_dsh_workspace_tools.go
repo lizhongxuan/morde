@@ -2020,18 +2020,18 @@ func cloudDSHWorkspacePatchApproval(arguments cloudDSHWorkspaceWriteArguments, o
 	return approval, nil
 }
 
-func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Context, current task.Task, inputs []ModelInput) ([]AgentVerifiedArtifact, error) {
+func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Context, current task.Task, inputs []ModelInput) ([]AgentVerifiedArtifact, *TaskWorkspacePublishReceipt, []string, error) {
 	if !cloudDSHWorkspaceToolsEligible(current) || b.workspaceTools == nil {
 		for _, input := range inputs {
 			if input.Type == "function_call" && cloudDSHWorkspaceToolName(input.Name) {
-				return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has no bound Workspace")
+				return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has no bound Workspace")
 			}
 		}
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	liveDirectory, err := b.workspaceTools.workspaces.UsesLiveDirectorySource(ctx, taskWorkspaceOwner(current), current.WorkspaceID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	outputs := make(map[string]ModelInput)
 	for _, input := range inputs {
@@ -2039,69 +2039,79 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 			continue
 		}
 		if input.CallID == "" {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has an invalid output identity")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has an invalid output identity")
 		}
 		if _, exists := outputs[input.CallID]; exists {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history contains duplicate outputs")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history contains duplicate outputs")
 		}
 		outputs[input.CallID] = input
 	}
 	seenCalls := make(map[string]struct{})
 	latestByPath := make(map[string]AgentVerifiedArtifact)
+	var candidate *TaskWorkspacePublishReceipt
+	var changedPaths []string
 	for _, input := range inputs {
 		if input.Type != "function_call" || !cloudDSHWorkspaceToolName(input.Name) {
 			continue
 		}
 		if input.CallID == "" || len(input.CallID) > 256 {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has an invalid call identity")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history has an invalid call identity")
 		}
 		if _, exists := seenCalls[input.CallID]; exists {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history contains duplicate calls")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history contains duplicate calls")
 		}
 		seenCalls[input.CallID] = struct{}{}
 		output, exists := outputs[input.CallID]
 		if !exists {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history is missing a result")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace tool history is missing a result")
 		}
 		if input.Name != cloudDSHWorkspaceWriteToolName {
 			continue
 		}
 		if len(input.Arguments) == 0 || len(input.Arguments) > maxAgentToolArgsBytes || !validAgentJSONObject([]byte(input.Arguments), maxAgentToolArgsBytes) {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history arguments are invalid")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write history arguments are invalid")
 		}
 		arguments, operations, patchMode, parseErr := parseCloudDSHWorkspaceWriteRequest([]byte(input.Arguments))
 		if parseErr != nil || arguments.ExpectedRevision < *current.InputRevision ||
 			current.WorkspaceCheckpointRevision == nil || arguments.ExpectedRevision > *current.WorkspaceCheckpointRevision ||
 			(liveDirectory && patchMode) {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history revision is invalid")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write history revision is invalid")
 		}
 		requestHash, err := agentOperationHash(input.Name, json.RawMessage(input.Arguments))
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		operationKey := agentOperationKey(input.CallID)
 		receipt, err := b.workspaceTools.workspaces.FindTaskWorkspacePublishReceipt(ctx, current.OwnerID, current.ID, current.WorkspaceID, operationKey)
 		if domain.CodeOf(err) == domain.CodeNotFound {
 			var claimed cloudDSHWorkspaceWriteReceiptOutput
 			if decodeStrictRuntimeResult([]byte(output.Output), &claimed) == nil && claimed.Status == "committed" {
-				return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history has no durable commit receipt")
+				return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write history has no durable commit receipt")
 			}
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if receipt.WorkspaceID != current.WorkspaceID || receipt.BaseRevision != arguments.ExpectedRevision || receipt.RequestHash != hex.EncodeToString(requestHash[:]) ||
 			(liveDirectory && !receipt.DirectDirectorySource) {
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write history does not match its durable receipt")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write history does not match its durable receipt")
 		}
 		switch receipt.State {
 		case TaskWorkspacePublishSucceeded:
 			result := cloudDSHWorkspaceReceiptResult(receipt, operationKey)
 			if result.Status != AgentToolSucceeded || output.Output != result.Output {
-				return nil, domain.NewError(domain.CodeInvalidState, "Workspace write output does not match its durable receipt")
+				return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write output does not match its durable receipt")
+			}
+			if current.CurrentRevision != nil && receipt.TaskRevision == *current.CurrentRevision &&
+				receipt.CallID == input.CallID && receipt.ToolName == input.Name &&
+				domain.ValidPendingRequestID(receipt.ApprovalID) && receipt.ApprovalVersion > 0 &&
+				receipt.ApprovalRequestHash == hex.EncodeToString(requestHash[:]) &&
+				receipt.PublishedRevision == *current.WorkspaceCheckpointRevision && receipt.PublishedRevision > receipt.BaseRevision {
+				candidate = &receipt
 			}
 			for _, operation := range operations {
+				changedPaths = append(changedPaths, operation.Path)
 				if operation.Action == "delete" {
 					delete(latestByPath, operation.Path)
 					continue
@@ -2116,16 +2126,28 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 		case TaskWorkspacePublishConflict, TaskWorkspacePublishQuotaRejected:
 			claimed := cloudDSHWorkspaceReceiptResult(receipt, operationKey)
 			if claimed.Status != AgentToolFailed || output.Output != "[tool error] "+claimed.Output {
-				return nil, domain.NewError(domain.CodeInvalidState, "failed Workspace write output does not match its durable receipt")
+				return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "failed Workspace write output does not match its durable receipt")
 			}
 		case TaskWorkspacePublishPending:
-			return nil, domain.NewError(domain.CodeWorkspaceBusy, "Workspace write receipt is still pending")
+			return nil, nil, nil, domain.NewError(domain.CodeWorkspaceBusy, "Workspace write receipt is still pending")
 		default:
-			return nil, domain.NewError(domain.CodeInvalidState, "Workspace write receipt state is invalid")
+			return nil, nil, nil, domain.NewError(domain.CodeInvalidState, "Workspace write receipt state is invalid")
+		}
+	}
+	if candidate != nil {
+		snapshot, err := b.workspaceTools.workspaces.ReadTaskWorkspaceRevision(ctx, current, candidate.PublishedRevision)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if snapshot.ManifestSHA256 != candidate.ManifestSHA256 {
+			return nil, nil, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace candidate does not match its committed receipt")
+		}
+		if snapshot.ManifestSHA256 == hex.EncodeToString(current.ContextDigest) {
+			candidate = nil
 		}
 	}
 	if len(latestByPath) > maxAgentVerifiedArtifacts {
-		return nil, domain.NewError(domain.CodeResultTooLarge, "the task produced too many downloadable files")
+		return nil, nil, nil, domain.NewError(domain.CodeResultTooLarge, "the task produced too many downloadable files")
 	}
 	paths := make([]string, 0, len(latestByPath))
 	for filePath := range latestByPath {
@@ -2137,18 +2159,30 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 		artifact := latestByPath[filePath]
 		page, err := b.workspaceTools.workspaces.store.GetWorkspaceManifestPage(ctx, current.WorkspaceID, artifact.Revision, filePath, "", 2)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if page.WorkspaceID != current.WorkspaceID || page.Revision != artifact.Revision || len(page.Files) != 1 || page.NextCursor != nil ||
 			page.Files[0].Path != filePath || workspace.ValidateFile(page.Files[0]) != nil ||
 			workspace.CanonicalFileKind(page.Files[0].Kind) == workspace.FileKindSymlink {
-			return nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace artifact manifest does not match the committed write")
+			return nil, nil, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace artifact manifest does not match the committed write")
 		}
 		file := page.Files[0]
+		if artifact.Revision != *current.WorkspaceCheckpointRevision {
+			finalPage, err := b.workspaceTools.workspaces.store.GetWorkspaceManifestPage(ctx, current.WorkspaceID,
+				*current.WorkspaceCheckpointRevision, filePath, "", 2)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if finalPage.WorkspaceID != current.WorkspaceID || finalPage.Revision != *current.WorkspaceCheckpointRevision ||
+				len(finalPage.Files) != 1 || finalPage.NextCursor != nil || !workspace.SameSyncFile(file, finalPage.Files[0]) {
+				return nil, nil, nil, domain.NewError(domain.CodeWorkspaceConflict, "Workspace artifact changed after the committed write")
+			}
+			artifact.Revision = finalPage.Revision
+		}
 		proof := TaskArtifactProof{OwnerID: taskWorkspaceOwner(current), WorkspaceID: current.WorkspaceID, Revision: artifact.Revision,
 			Path: file.Path, SizeBytes: file.SizeBytes, SHA256: file.SHA256}
 		if _, err := b.workspaceTools.workspaces.VerifyCommittedArtifact(ctx, proof); err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		mediaType := TaskFileFetchMediaTypeForPath(filePath)
 		if mediaType == "" {
@@ -2157,5 +2191,5 @@ func (b *CloudDSHToolBroker) verifyHostlessWorkspaceToolHistory(ctx context.Cont
 		artifact.MediaType, artifact.SizeBytes, artifact.SHA256 = mediaType, file.SizeBytes, file.SHA256
 		artifacts = append(artifacts, artifact)
 	}
-	return artifacts, nil
+	return artifacts, candidate, changedPaths, nil
 }

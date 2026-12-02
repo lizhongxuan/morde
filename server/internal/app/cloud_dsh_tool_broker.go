@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1214,7 +1215,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		// deliver files changed outside the fix plan allow set.
 		if evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs); evidenceErr == nil {
 			if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
+				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
 			}
 		}
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
@@ -1225,22 +1226,19 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		if cloudDSHHasHostToolHistory(completion.Inputs) {
 			return domain.NewError(domain.CodeInvalidState, "hostless dsh task contains computer tool history")
 		}
-		verifiedArtifacts, err := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
+		verifiedArtifacts, candidateReceipt, changedPaths, err := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
 		if err != nil {
 			return err
 		}
-		workspaceWrite := len(verifiedArtifacts) > 0
-		// Minimal-diff recheck (E06): hostless writes are summarized by the
-		// verified artifacts, not by agentFileWriteEvidence, which only
-		// covers host file_write calls. Any verified file outside the fix
-		// plan allow set pauses completion instead of delivering.
-		if violations := minimalDiffOutOfScopeFiles(details.Plan, verifiedArtifactPaths(verifiedArtifacts)); len(violations) > 0 {
+		workspaceWrite := candidateReceipt != nil || len(verifiedArtifacts) > 0
+		// The successful Workspace history includes deletions, which have no artifact.
+		if violations := minimalDiffOutOfScopeFiles(details.Plan, changedPaths); len(violations) > 0 {
 			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
 				"Complete cloud task", "The cloud dsh session completed and its process tree stopped.")
 			if err != nil {
 				return err
 			}
-			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
+			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
 		}
 		if fileIntent != task.FileDeliveryNone && !workspaceWrite {
 			return b.pauseForFileDelivery(ctx, current, details, fileIntent, current.WorkspaceID != "")
@@ -1259,7 +1257,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 			return err
 		}
 		return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-			map[string]any{"source": "cloud_dsh"}, "", "", artifacts, completionFence)
+			cloudDSHWorkspaceCompletionDetail(current, candidateReceipt, workspaceWrite, ""), "", "", artifacts, completionFence)
 	}
 
 	evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs)
@@ -1305,7 +1303,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	// so a plan that does not list them cannot smuggle them into delivery.
 	if evidenceErr == nil {
 		if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
+			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
 		}
 	}
 	// Keep the compatibility hook here, but do not block result delivery on
@@ -1345,11 +1343,15 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		_, err := b.pauseForWorkspaceInputChange(ctx, current, step, current.Usage, "file.verify")
 		return err
 	}
+	if verifyErr == nil && verification.Status == AgentVerifyUnknown && verification.WaitingReason == "minimal_diff_violation" {
+		return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", safeStepSummary(verification.Summary, "实际改动超出了计划范围，已暂停交付。"))
+	}
 	if verifyErr == nil && len(evidence) == 0 && verification.Status == AgentNotVerified {
 		return b.pauseCompletion(ctx, current, step, "file_delivery_required",
 			safeStepSummary(verification.Summary, "No new or modified Host Workspace file was produced for delivery."))
 	}
-	if verifyErr != nil || verification.Status != AgentVerified || validateAgentVerificationArtifacts(verification) != nil || len(verification.Artifacts) == 0 {
+	if verifyErr != nil || verification.Status != AgentVerified || validateAgentVerificationArtifacts(verification) != nil ||
+		(len(verification.Artifacts) == 0 && verification.WorkspaceReceipt == nil) {
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			safeStepSummary(verification.Summary, "Host or committed Workspace could not verify the task output."))
 	}
@@ -1360,7 +1362,37 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	step.Status = task.StepSucceeded
 	step.Summary = safeStepSummary(verification.Summary, "Host and committed Workspace verified the task output.")
 	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-		map[string]any{"source": "cloud_dsh", "verification": verification.Summary}, "", "", artifacts, completionFence)
+		cloudDSHWorkspaceCompletionDetail(current, verification.WorkspaceReceipt, true, verification.Summary), "", "", artifacts, completionFence)
+}
+
+func cloudDSHMinimalDiffSummary(paths []string) string {
+	return safeStepSummary("实际改动超出了计划范围，已暂停交付。涉及文件："+strings.Join(paths, "、"),
+		"实际改动超出了计划范围，已暂停交付。")
+}
+
+func cloudDSHWorkspaceCompletionDetail(current task.Task, receipt *TaskWorkspacePublishReceipt, hasWorkspaceOutput bool, summary string) map[string]any {
+	detail := map[string]any{"source": "cloud_dsh"}
+	if summary != "" {
+		detail["verification"] = summary
+	}
+	if !hasWorkspaceOutput {
+		return detail
+	}
+	detail["workspace_candidate_state"] = "unfixed"
+	if receipt == nil || receipt.State != TaskWorkspacePublishSucceeded || receipt.WorkspaceID != current.WorkspaceID ||
+		current.CurrentRevision == nil || current.InputRevision == nil || len(current.ContextDigest) != sha256.Size ||
+		receipt.BaseRevision < *current.InputRevision ||
+		receipt.PublishedRevision <= receipt.BaseRevision || !validSyncDigest(receipt.ManifestSHA256) {
+		return detail
+	}
+	detail["workspace_candidate_state"] = "fixed"
+	detail["workspace_candidate"] = map[string]any{
+		"task_revision": *current.CurrentRevision, "agent_generation": current.AgentGeneration,
+		"workspace_id": receipt.WorkspaceID, "input_revision": *current.InputRevision,
+		"input_manifest_sha256": hex.EncodeToString(current.ContextDigest), "base_revision": receipt.BaseRevision,
+		"workspace_revision": receipt.PublishedRevision, "manifest_sha256": receipt.ManifestSHA256,
+	}
+	return detail
 }
 
 // Reuse the verifier's operation journal on retry. The observation is bound to

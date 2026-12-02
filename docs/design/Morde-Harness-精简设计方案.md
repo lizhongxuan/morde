@@ -24,6 +24,7 @@
 
 - **一套 DSH 执行方式。** 普通问答直接回复，复杂任务由主 Agent 按需规划和委派。Go 在派发及恢复时查当前权限、审批、预算和操作回执。上下文缩短后保留原交办、有效限制和证据引用。[执行装配](../../server/cmd/portal/main.go)
 - **任务修订。** 追问进度读现状，明确改要求进入同一活动任务的新修订，只继承仍适用且有权使用的材料，重验受影响的结果。停止或撤权时阻断相关新操作，独立任务照常。[修订事务](../../server/internal/store/postgres/conversation_route_revisions.go)
+- **工作区候选。** 任务完成时记录实际发布的工作区修订和完整清单摘要，在同一事务核对当前任务、输入和发布回执；缺少可靠绑定时记为未固定。纯删除也按真实工作区快照保存。真实 G13、Portal 重启及 Git 映射仍待验证，不能据此宣称完整交付已签收。[实施与验证记录](Morde-逐轮实施TODO-12轮/TODO-02-模块08-执行候选绑定.md)
 - **原对话发布。** 确认后续消息与任务无关时继续发布，同一任务的新要求生效时使旧待发稿失效。重连后两端补读同一正式消息。[发布仲裁](../../server/internal/store/postgres/task_outcome_publication.go) · [发布前核对](../../server/internal/store/postgres/task_terminal_delivery_delivery.go)
 - **面向用户的工作项。** 原对话说清成果、已验内容和待决事项。PC 侧栏按顺序展示工作项，“对话”点开后可滚动。工具错误随相关操作提示，输入区保持可正常输入，诊断详情留在内部记录。[PC](../../web/portal/src/routes/Assistant.tsx) · [iOS](../../clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift)
 - **技能入口。** PC 的「设置 → 技能」集中展示个人技能和内置方法示例。新建或编辑时打开表单。用户点击启用，服务端先检查同版草稿，通过后才启用。删除在页面内确认。[PC 技能页](../../web/portal/src/routes/PersonalSkills.tsx) · [运行权限](../../server/internal/app/cloud_dsh_skills.go#L282)

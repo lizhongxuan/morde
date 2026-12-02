@@ -369,6 +369,7 @@ type AgentVerificationResult struct {
 	ObservationFingerprint string
 	ObservationISODate     string
 	Artifacts              []AgentVerifiedArtifact
+	WorkspaceReceipt       *TaskWorkspacePublishReceipt
 }
 
 func validAgentObservationFingerprint(value string) bool {
@@ -423,6 +424,12 @@ func agentOperationHash(name string, arguments json.RawMessage) ([32]byte, error
 func validateAgentVerificationArtifacts(result AgentVerificationResult) error {
 	if len(result.Artifacts) > maxAgentVerifiedArtifacts || (result.Status != AgentVerified && len(result.Artifacts) != 0) {
 		return errors.New("verification artifacts are not valid for this result")
+	}
+	if receipt := result.WorkspaceReceipt; receipt != nil &&
+		(result.Status != AgentVerified || receipt.State != TaskWorkspacePublishSucceeded ||
+			!domain.ValidWorkspaceID(receipt.WorkspaceID) || receipt.BaseRevision < 0 ||
+			receipt.PublishedRevision <= receipt.BaseRevision || !validSyncDigest(receipt.ManifestSHA256)) {
+		return errors.New("verification Workspace receipt is invalid for this result")
 	}
 	seen := make(map[string]struct{}, len(result.Artifacts))
 	for _, artifact := range result.Artifacts {

@@ -1057,6 +1057,7 @@ func (e *RuntimeToolExecutor) Verify(ctx context.Context, request AgentVerificat
 					return result, nil
 				}
 				verified.Artifacts = append(verified.Artifacts, result.Artifacts...)
+				verified.WorkspaceReceipt = result.WorkspaceReceipt
 				continue
 			case TaskWorkspacePublishConflict:
 				return workspaceInputChangedVerification(), nil
@@ -1087,6 +1088,7 @@ func (e *RuntimeToolExecutor) Verify(ctx context.Context, request AgentVerificat
 			return result, nil
 		}
 		verified.Artifacts = append(verified.Artifacts, result.Artifacts...)
+		verified.WorkspaceReceipt = result.WorkspaceReceipt
 	}
 	verified.Summary = fmt.Sprintf("The runtime independently matched %d Workspace file(s) across %d binding(s).", len(verified.Artifacts), len(groups))
 	return e.withScheduledObservation(ctx, current, request, verified), nil
@@ -1215,8 +1217,8 @@ func (e *RuntimeToolExecutor) VerifyTaskWorkspaceOutput(ctx context.Context, cla
 			if artifactErr != nil {
 				return unknownAgentVerification("The committed Task Workspace output could not be compared with its fixed base revision."), nil
 			}
-			if len(artifacts.Artifacts) == 0 {
-				return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no new or modified deliverable files."}, nil
+			if artifacts.Status != AgentVerified {
+				return artifacts, nil
 			}
 			return e.verifyPublishedTaskWorkspaceArtifacts(ctx, session, current, group, receipt, &artifacts), nil
 		case TaskWorkspacePublishConflict:
@@ -1251,8 +1253,12 @@ func (e *RuntimeToolExecutor) VerifyTaskWorkspaceOutput(ctx context.Context, cla
 	if err != nil {
 		return unknownAgentVerification("The Task Workspace output diff is invalid or exceeds artifact limits."), nil
 	}
-	if len(artifacts) == 0 {
-		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no new or modified deliverable files."}, nil
+	deleted, err := e.workspaceOutputHasDeletions(ctx, current, *current.WorkspaceCheckpointRevision, *group.output)
+	if err != nil {
+		return unknownAgentVerification("The Task Workspace output deletion paths could not be verified."), nil
+	}
+	if len(artifacts) == 0 && !deleted {
+		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no changed deliverable files."}, nil
 	}
 	result := AgentVerificationResult{Status: AgentVerified, Artifacts: artifacts}
 	return e.publishWorkspaceArtifacts(ctx, session, current, fence, stepID, group, result)
@@ -1852,7 +1858,7 @@ func mapFileVerificationOperation(operation task.Operation, expected []AgentFile
 }
 
 func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, session *RuntimeSession, current task.Task, fence AgentHostFence, stepID string, group runtimeFileEvidenceGroup, result AgentVerificationResult) (AgentVerificationResult, error) {
-	if result.Status != AgentVerified || len(result.Artifacts) == 0 {
+	if result.Status != AgentVerified {
 		return result, nil
 	}
 	if current.InputRevision == nil || current.WorkspaceCheckpointRevision == nil || group.viewID == "" || group.workspaceID != current.WorkspaceID {
@@ -1888,6 +1894,45 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		return taskWorkspacePublishErrorVerification(err), nil
 	}
 	command.DirectDirectorySource = liveDirectory
+	recoverPublished := func() (AgentVerificationResult, bool) {
+		receipt, findErr := e.workspaces.FindTaskWorkspacePublishReceipt(ctx, current.OwnerID, current.ID, group.workspaceID, operationKey)
+		if findErr != nil || receipt.State != TaskWorkspacePublishSucceeded {
+			return AgentVerificationResult{}, false
+		}
+		return e.verifyPublishedTaskWorkspaceArtifacts(ctx, session, current, group, receipt, &result), true
+	}
+	if recovered, found := recoverPublished(); found {
+		return recovered, nil
+	}
+	var live TaskWorkspaceSnapshot
+	var readBlock TaskWorkspaceBlockReader
+	if liveDirectory {
+		live, readBlock, err = e.workspaces.ReadLiveTaskWorkspace(ctx, current)
+		if err != nil {
+			if recovered, found := recoverPublished(); found {
+				return recovered, nil
+			}
+			return taskWorkspacePublishErrorVerification(err), nil
+		}
+		group.output = &runtimeTaskWorkspaceOutput{files: live.Files, emptyDirectories: live.EmptyDirectories,
+			directories: live.Directories, manifestSHA256: live.ManifestSHA256}
+	} else if group.output == nil {
+		snapshot, outputErr := e.workspaces.ReadTaskWorkspaceOutput(ctx, session, current, group.bindingVersion, group.viewID)
+		if outputErr != nil {
+			if recovered, found := recoverPublished(); found {
+				return recovered, nil
+			}
+			return taskWorkspacePublishErrorVerification(outputErr), nil
+		}
+		group.output = &runtimeTaskWorkspaceOutput{files: snapshot.Files, emptyDirectories: snapshot.EmptyDirectories,
+			directories: snapshot.Directories, manifestSHA256: snapshot.ManifestSHA256}
+	}
+	if scope := e.verifyWorkspaceOutputScope(ctx, current, *group.output); scope.Status != "" {
+		if recovered, found := recoverPublished(); found {
+			return recovered, nil
+		}
+		return scope, nil
+	}
 	receipt, err := e.workspaces.ReserveTaskWorkspacePublish(ctx, command)
 	if err != nil {
 		return taskWorkspacePublishErrorVerification(err), nil
@@ -1897,7 +1942,7 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		if artifactErr != nil {
 			return unknownAgentVerification("The committed Task Workspace output could not be compared with its fixed base revision."), nil
 		}
-		if artifacts.Status != AgentVerified || len(artifacts.Artifacts) == 0 {
+		if artifacts.Status != AgentVerified {
 			return artifacts, nil
 		}
 		result.Artifacts = artifacts.Artifacts
@@ -1913,16 +1958,18 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		return workspacePublishQuotaVerification(), nil
 	}
 	if liveDirectory {
-		live, readBlock, snapshotErr := e.workspaces.ReadLiveTaskWorkspace(ctx, current)
-		if snapshotErr != nil {
-			return taskWorkspacePublishErrorVerification(snapshotErr), nil
-		}
 		artifacts, artifactErr := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, live.Files, result.Artifacts)
 		if artifactErr != nil {
 			return unknownAgentVerification("The live Workspace output does not match durable file evidence."), nil
 		}
-		if len(artifacts) == 0 {
-			return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no new or modified deliverable files."}, nil
+		output := runtimeTaskWorkspaceOutput{files: live.Files, emptyDirectories: live.EmptyDirectories,
+			directories: live.Directories, manifestSHA256: live.ManifestSHA256}
+		deleted, deletionErr := e.workspaceOutputHasDeletions(ctx, current, *current.WorkspaceCheckpointRevision, output)
+		if deletionErr != nil {
+			return unknownAgentVerification("The live Workspace output deletion paths could not be verified."), nil
+		}
+		if len(artifacts) == 0 && !deleted {
+			return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no changed deliverable files."}, nil
 		}
 		result.Artifacts = artifacts
 		receipt, err = e.workspaces.CommitTaskWorkspacePublishDirect(ctx, command, live.Files, live.EmptyDirectories, live.Directories,
@@ -1936,20 +1983,16 @@ func (e *RuntimeToolExecutor) publishWorkspaceArtifacts(ctx context.Context, ses
 		}
 		return e.verifyPublishedTaskWorkspaceArtifacts(ctx, session, current, group, receipt, &result), nil
 	}
-	if group.output == nil {
-		snapshot, outputErr := e.workspaces.ReadTaskWorkspaceOutput(ctx, session, current, group.bindingVersion, group.viewID)
-		if outputErr != nil {
-			return taskWorkspacePublishErrorVerification(outputErr), nil
-		}
-		group.output = &runtimeTaskWorkspaceOutput{files: snapshot.Files, emptyDirectories: snapshot.EmptyDirectories,
-			directories: snapshot.Directories, manifestSHA256: snapshot.ManifestSHA256}
-	}
 	artifacts, artifactErr := e.workspaceOutputDeltaArtifacts(ctx, current, *current.WorkspaceCheckpointRevision, group.output.files, result.Artifacts)
 	if artifactErr != nil {
 		return unknownAgentVerification("The Task Workspace output diff is invalid or exceeds artifact limits."), nil
 	}
-	if len(artifacts) == 0 {
-		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no new or modified deliverable files."}, nil
+	deleted, deletionErr := e.workspaceOutputHasDeletions(ctx, current, *current.WorkspaceCheckpointRevision, *group.output)
+	if deletionErr != nil {
+		return unknownAgentVerification("The Task Workspace output deletion paths could not be verified."), nil
+	}
+	if len(artifacts) == 0 && !deleted {
+		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The Host Task Workspace has no changed deliverable files."}, nil
 	}
 	result.Artifacts = artifacts
 	receipt, err = e.workspaces.CommitTaskWorkspacePublish(ctx, command, group.output.files, group.output.emptyDirectories, group.output.directories, group.output.manifestSHA256, func(ctx context.Context, digest string) ([]byte, error) {
@@ -2193,6 +2236,109 @@ func (e *RuntimeToolExecutor) workspaceOutputDeltaArtifacts(ctx context.Context,
 	return result, nil
 }
 
+// The fix plan applies to the complete output since the task's fixed input.
+func (e *RuntimeToolExecutor) verifyWorkspaceOutputScope(ctx context.Context, current task.Task, output runtimeTaskWorkspaceOutput) AgentVerificationResult {
+	details, err := e.store.GetTask(ctx, current.ID, current.OwnerID)
+	if err != nil || details.Task.ID != current.ID || details.Task.OwnerID != current.OwnerID ||
+		details.Task.Lease.Owner != current.Lease.Owner || details.Task.Lease.Version != current.Lease.Version ||
+		!sameTaskInputRevision(details.Task.CurrentRevision, current.CurrentRevision) ||
+		!sameTaskInputRevision(details.Task.InputRevision, current.InputRevision) ||
+		!bytes.Equal(details.Task.ContextDigest, current.ContextDigest) {
+		return unknownAgentVerification("The task or its fix plan could not be checked before publishing the Workspace.")
+	}
+	if details.Plan == nil || details.Plan.FixPlan == nil {
+		return AgentVerificationResult{}
+	}
+	if current.InputRevision == nil {
+		return unknownAgentVerification("The Task Workspace input revision is unavailable.")
+	}
+	base, err := e.readTaskWorkspaceRevisionManifest(ctx, current, *current.InputRevision)
+	if err != nil || base.manifestSHA256 != hex.EncodeToString(current.ContextDigest) {
+		return unknownAgentVerification("The fixed Task Workspace input could not be verified.")
+	}
+	previous := make(map[string]workspace.File, len(base.files))
+	for _, file := range base.files {
+		previous[file.Path] = file
+	}
+	var changed []string
+	for _, file := range output.files {
+		before, exists := previous[file.Path]
+		if !exists || !workspace.SameSyncFile(before, file) {
+			changed = append(changed, file.Path)
+		}
+		delete(previous, file.Path)
+	}
+	for filePath := range previous {
+		changed = append(changed, filePath)
+	}
+	sort.Strings(changed)
+	if violations := minimalDiffOutOfScopeFiles(details.Plan, changed); len(violations) > 0 {
+		return AgentVerificationResult{Status: AgentVerifyUnknown, WaitingReason: "minimal_diff_violation",
+			Summary: cloudDSHMinimalDiffSummary(violations)}
+	}
+	return AgentVerificationResult{}
+}
+
+// A removed path has no downloadable artifact, but it is still part of the
+// candidate. Compare the complete manifests before publishing an empty list.
+func (e *RuntimeToolExecutor) workspaceOutputHasDeletions(ctx context.Context, current task.Task, baseRevision int64,
+	output runtimeTaskWorkspaceOutput) (bool, error) {
+	base, err := e.readTaskWorkspaceRevisionManifest(ctx, current, baseRevision)
+	if err != nil {
+		return false, err
+	}
+	files := make(map[string]struct{}, len(output.files))
+	directories := make(map[string]struct{}, len(output.directories)+len(output.emptyDirectories))
+	addDirectory := func(directory string) {
+		for directory != "." && directory != "" {
+			directories[strings.ToLower(directory)] = struct{}{}
+			directory = path.Dir(directory)
+		}
+	}
+	for _, file := range output.files {
+		files[strings.ToLower(file.Path)] = struct{}{}
+		addDirectory(path.Dir(file.Path))
+	}
+	for _, directory := range output.directories {
+		addDirectory(directory.Path)
+	}
+	for _, directory := range output.emptyDirectories {
+		addDirectory(directory)
+	}
+	deleted := false
+	for _, file := range base.files {
+		if _, exists := files[strings.ToLower(file.Path)]; exists {
+			continue
+		}
+		if err := validateTaskWorkspaceOutputPath(file.Path); err != nil {
+			return false, err
+		}
+		deleted = true
+	}
+	for _, directory := range base.directories {
+		if directory.Path == "." {
+			continue
+		}
+		if _, exists := directories[strings.ToLower(directory.Path)]; exists {
+			continue
+		}
+		if err := validateTaskWorkspaceOutputPath(directory.Path); err != nil {
+			return false, err
+		}
+		deleted = true
+	}
+	for _, directory := range base.emptyDirectories {
+		if _, exists := directories[strings.ToLower(directory)]; exists {
+			continue
+		}
+		if err := validateTaskWorkspaceOutputPath(directory); err != nil {
+			return false, err
+		}
+		deleted = true
+	}
+	return deleted, nil
+}
+
 func validateTaskWorkspaceOutputPath(value string) error {
 	if err := validateTaskWorkspaceRelativePath(value); err != nil || cloudDSHWorkspacePathIsSensitive(value) {
 		return domain.NewError(domain.CodeForbidden, "Task Workspace artifact path is not allowed")
@@ -2220,12 +2366,19 @@ func (e *RuntimeToolExecutor) committedWorkspaceOutputArtifacts(ctx context.Cont
 	if output.manifestSHA256 != receipt.ManifestSHA256 {
 		return AgentVerificationResult{}, domain.NewError(domain.CodeWorkspaceConflict, "committed Workspace manifest does not match its receipt")
 	}
+	if scope := e.verifyWorkspaceOutputScope(ctx, current, output); scope.Status != "" {
+		return scope, nil
+	}
 	artifacts, err := e.workspaceOutputDeltaArtifacts(ctx, current, receipt.BaseRevision, output.files, prior)
 	if err != nil {
 		return AgentVerificationResult{}, err
 	}
-	if len(artifacts) == 0 {
-		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The committed Task Workspace has no new or modified deliverable files."}, nil
+	deleted, err := e.workspaceOutputHasDeletions(ctx, current, receipt.BaseRevision, output)
+	if err != nil {
+		return AgentVerificationResult{}, err
+	}
+	if len(artifacts) == 0 && !deleted {
+		return AgentVerificationResult{Status: AgentNotVerified, Summary: "The committed Task Workspace has no changed deliverable files."}, nil
 	}
 	return AgentVerificationResult{Status: AgentVerified, Artifacts: artifacts}, nil
 }
@@ -2256,25 +2409,31 @@ func (e *RuntimeToolExecutor) verifyPublishedTaskWorkspaceArtifactsAuthorized(ct
 	if *current.WorkspaceCheckpointRevision > receipt.PublishedRevision {
 		return unknownAgentVerification("The Task Workspace publish receipt is older than the current Task checkpoint.")
 	}
+	var prior []AgentVerifiedArtifact
+	if result == nil {
+		prior = fileEvidenceArtifacts(group)
+	} else {
+		if result.Status != AgentVerified {
+			return unknownAgentVerification("The Task Workspace output has not been verified.")
+		}
+		prior = result.Artifacts
+	}
+	committed, err := e.committedWorkspaceOutputArtifacts(ctx, current, group, receipt, prior)
+	if err != nil {
+		return unknownAgentVerification("The committed Morde Workspace revision or manifest could not be verified.")
+	}
+	if committed.Status != AgentVerified {
+		return committed
+	}
+	if result == nil {
+		result = &AgentVerificationResult{Status: AgentVerified}
+	}
+	result.Artifacts = committed.Artifacts
 	updated := current
 	checkpoint := receipt.PublishedRevision
 	updated.WorkspaceCheckpointRevision = &checkpoint
 	if err := session.AdvanceTaskWorkspaceCheckpoint(ctx, updated, group.bindingVersion); err != nil {
 		return unknownAgentVerification("The Runtime could not confirm the committed Task Workspace checkpoint.")
-	}
-	if result == nil {
-		artifacts := make([]AgentVerifiedArtifact, 0, len(group.files))
-		for _, file := range group.files {
-			mediaType := mime.TypeByExtension(path.Ext(file.Path))
-			if mediaType == "" {
-				mediaType = "application/octet-stream"
-			}
-			artifacts = append(artifacts, AgentVerifiedArtifact{
-				Label: path.Base(file.Path), Path: file.Path, MediaType: mediaType,
-				SourceCallID: SafeTaskValidationCallID(file.CallID), WorkspaceID: group.workspaceID, SizeBytes: file.Size, SHA256: file.SHA256,
-			})
-		}
-		result = &AgentVerificationResult{Status: AgentVerified, Artifacts: artifacts}
 	}
 	for index := range result.Artifacts {
 		artifact := &result.Artifacts[index]
@@ -2290,7 +2449,8 @@ func (e *RuntimeToolExecutor) verifyPublishedTaskWorkspaceArtifactsAuthorized(ct
 		}
 		artifact.Revision = proof.Revision
 	}
-	result.Summary = fmt.Sprintf("Published and verified %d file(s) in Morde Workspace revision %d.", len(result.Artifacts), receipt.PublishedRevision)
+	result.WorkspaceReceipt = &receipt
+	result.Summary = fmt.Sprintf("Published and verified the Task Workspace candidate at revision %d.", receipt.PublishedRevision)
 	return *result
 }
 

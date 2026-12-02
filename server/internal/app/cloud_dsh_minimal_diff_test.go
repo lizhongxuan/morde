@@ -333,6 +333,9 @@ func TestMinimalDiffHostlessCompleteRecheck(t *testing.T) {
 			store.details.Task = current
 			store.details.Plan = test.plan
 			inputs := minimalDiffHostlessWriteInputs(t, workspaceStore, fixture, current, test.path)
+			checkpoint := int64(1)
+			current.WorkspaceCheckpointRevision = &checkpoint
+			store.details.Task = current
 			if err := broker.Complete(context.Background(), current,
 				cloudDSHCompletionFor(current, "Fixed the login crash.", inputs)); err != nil {
 				t.Fatalf("Complete() error = %v", err)

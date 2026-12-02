@@ -2861,6 +2861,14 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 	if err != nil {
 		return task.Event{}, err
 	}
+	completionCandidate, err := parseTaskCompletionWorkspaceCandidate(progress.Event.Type, eventPayload)
+	if err != nil {
+		return task.Event{}, err
+	}
+	if completionCandidate != nil && (progress.Status != task.StatusCompleted || progress.AgentCompletionFence == nil ||
+		completionCandidate.AgentGeneration != progress.AgentCompletionFence.AgentGeneration) {
+		return task.Event{}, domain.InvalidArgument("workspace_candidate", "fixed Task Workspace candidate requires its Agent completion fence")
+	}
 	if len(progress.ValidationClaims) > 0 {
 		if progress.Status != task.StatusCompleted || progress.Event.Type != "task.result" {
 			return task.Event{}, domain.InvalidArgument("validation_evidence", "task result evidence requires a completed result event")
@@ -3354,8 +3362,24 @@ SELECT 1 FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_i
 				authorizationDenied = true
 				return nil
 			}
-			if !current.WorkspaceCheckpointRevision.Valid || (!current.HostID.Valid && !current.ProjectID.Valid) {
+			if !current.WorkspaceCheckpointRevision.Valid {
 				return domain.NewError(domain.CodeWorkspaceConflict, "Task Workspace checkpoint is unavailable")
+			}
+			personalHostless := !current.HostID.Valid && !current.ProjectID.Valid
+			if personalHostless {
+				if current.ExecutionLocation != "server" || current.InitiatorID != current.OwnerID ||
+					(current.WorkspaceOwnerID.Valid && current.WorkspaceOwnerID.String != current.OwnerID) ||
+					!current.InputRevision.Valid || current.InputRevision.Int64 < 0 ||
+					current.WorkspaceCheckpointRevision.Int64 < current.InputRevision.Int64 {
+					return domain.NewError(domain.CodeWorkspaceConflict, "personal Task Workspace identity is invalid")
+				}
+				var inputDigest []byte
+				if err := tx.QueryRow(ctx, `SELECT context_digest FROM tasks WHERE id=$1`, current.ID).Scan(&inputDigest); err != nil {
+					return fmt.Errorf("read personal Task Workspace input digest: %w", err)
+				}
+				if len(inputDigest) != sha256.Size {
+					return domain.NewError(domain.CodeWorkspaceConflict, "personal Task Workspace input is unavailable")
+				}
 			}
 			expectedWorkspaceOwner := current.InitiatorID
 			if current.ProjectID.Valid {
@@ -3378,16 +3402,19 @@ SELECT 1 FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_i
 					return fmt.Errorf("lock target Host before task completion: %w", err)
 				}
 			}
-			var workspaceOwner string
+			var workspaceOwner, workspaceState string
+			var workspaceDeleted bool
 			var revision int64
-			err = tx.QueryRow(ctx, `SELECT owner_id,revision FROM workspaces WHERE id=$1 FOR SHARE`, current.WorkspaceID.String).Scan(&workspaceOwner, &revision)
+			err = tx.QueryRow(ctx, `SELECT owner_id,revision,state,deleted_at IS NOT NULL FROM workspaces WHERE id=$1 FOR SHARE`, current.WorkspaceID.String).
+				Scan(&workspaceOwner, &revision, &workspaceState, &workspaceDeleted)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeWorkspaceConflict, "Workspace was removed after this task input was confirmed")
 			}
 			if err != nil {
 				return fmt.Errorf("read Workspace before task completion: %w", err)
 			}
-			if workspaceOwner != expectedWorkspaceOwner || revision != current.WorkspaceCheckpointRevision.Int64 {
+			if workspaceOwner != expectedWorkspaceOwner || revision != current.WorkspaceCheckpointRevision.Int64 ||
+				personalHostless && (workspaceState != string(workspace.StateReady) || workspaceDeleted) {
 				return domain.NewError(domain.CodeWorkspaceConflict, "Workspace changed after this task checkpoint was confirmed")
 			}
 			if current.HostID.Valid {
@@ -3432,6 +3459,11 @@ WHERE host_id=$1 AND workspace_id=$2 FOR SHARE`, current.HostID.String, current.
 						return fmt.Errorf("encode Workspace Host sync wait event: %w", err)
 					}
 				}
+			}
+		}
+		if progress.Status == task.StatusCompleted && progress.Event.Type == "task.result" && completionCandidate != nil {
+			if err := verifyTaskCompletionWorkspaceCandidate(ctx, tx, current, currentRevision, progress.CurrentStep, *completionCandidate); err != nil {
+				return err
 			}
 		}
 		if progress.Status != task.StatusCompleted || progress.Event.Type != "task.result" {
