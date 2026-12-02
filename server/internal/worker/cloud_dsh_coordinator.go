@@ -268,6 +268,9 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 				// The fallback has no tools; task actions remain blocked below.
 				decision, fallbackErr := fallback.ClassifyConversationRoute(ctx, claim, value)
 				if fallbackErr != nil {
+					if stage := cloudDSHSafeRuntimeStartupStage(err); stage != "" {
+						return app.ConversationRouteDecision{}, cloudDSHStartupFailure(stage, fallbackErr.Error(), fallbackErr)
+					}
 					return app.ConversationRouteDecision{}, fallbackErr
 				}
 				if decision.Action != app.ConversationRouteReply && decision.Action != app.ConversationRouteClarify {

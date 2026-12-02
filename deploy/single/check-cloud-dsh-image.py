@@ -22,7 +22,7 @@ class CheckError(Exception):
     pass
 
 
-ROOT_FILES = ("bin.mjs", "bin-account.mjs", "package.json", "package-lock.json")
+ROOT_FILES = ("bin.mjs", "bin-account.mjs", "smoke-account-runtime.mjs", "package.json", "package-lock.json")
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 48 * 1024 * 1024

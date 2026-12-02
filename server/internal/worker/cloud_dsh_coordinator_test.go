@@ -227,6 +227,23 @@ func TestCloudDSHCoordinatorFallsBackWhenAccountRuntimeStartupFails(t *testing.T
 	}
 }
 
+func TestCloudDSHCoordinatorPreservesStartupStageWhenFallbackFails(t *testing.T) {
+	claim, value := coordinatorTestClaimAndContext()
+	startupErr := cloudDSHStartupFailure("runtime_protocol_mismatch", "runtime handshake failed", nil)
+	fallbackErr := domain.NewError(domain.CodeUpstreamError, "model gateway unavailable")
+	models := &coordinatorTestModels{directErr: fallbackErr}
+	coordinator := &CloudDSHConversationCoordinator{options: CloudDSHConversationCoordinatorOptions{
+		Models: models, Checkpoints: &coordinatorTestCheckpoints{head: app.ConversationCoordinatorCheckpointHead{Through: -1}},
+	}, runtimes: &coordinatorTestRuntimeManager{acquireErr: startupErr}}
+
+	_, err := coordinator.ClassifyConversationRoute(context.Background(), claim, value)
+	if !errors.Is(err, fallbackErr) || domain.CodeOf(err) != domain.CodeUpstreamError ||
+		cloudDSHSafeRuntimeStartupStage(err) != "runtime_protocol_mismatch" || models.directCalls != 1 {
+		t.Fatalf("fallback failure lost its cause or startup stage: err=%v stage=%q calls=%d",
+			err, cloudDSHSafeRuntimeStartupStage(err), models.directCalls)
+	}
+}
+
 func TestCloudDSHCoordinatorDoesNotFallbackForOtherRuntimeConflicts(t *testing.T) {
 	claim, value := coordinatorTestClaimAndContext()
 	conflict := domain.NewError(domain.CodeConflict, "runtime lease is active in another worker")

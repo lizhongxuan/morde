@@ -201,6 +201,39 @@ func TestConversationRouteFailureLogIncludesSafeErrorCode(t *testing.T) {
 	}
 }
 
+func TestConversationRouteFailureLogsOnlyTrustedRuntimeStartupStage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cause     error
+		wantStage string
+	}{
+		{"protocol mismatch", cloudDSHStartupFailure("runtime_protocol_mismatch", "sensitive detail", nil), "runtime_protocol_mismatch"},
+		{"untrusted error", untrustedStartupStageError{}, ""},
+		{"unknown stage", cloudDSHStartupFailure("credential=do-not-log", "sensitive detail", nil), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &routeWorkerStub{}
+			core, logs := observer.New(zap.WarnLevel)
+			worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{Queue: stub, Actions: stub, Models: stub,
+				WorkerID: "route-startup-log-test", LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.New(core)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.failRoute(context.Background(), app.ConversationRouteClaim{}, "model_unavailable", tc.cause); err != nil {
+				t.Fatal(err)
+			}
+			fields := logs.All()[0].ContextMap()
+			stage, exists := fields["runtime_startup_stage"]
+			if (tc.wantStage != "" && stage != tc.wantStage) || (tc.wantStage == "" && exists) {
+				t.Fatalf("runtime startup diagnostics = %+v", fields)
+			}
+			if strings.Contains(fmt.Sprint(fields), "credential=do-not-log") || strings.Contains(fmt.Sprint(fields), "sensitive detail") {
+				t.Fatalf("failure log exposed raw error: %+v", fields)
+			}
+		})
+	}
+}
+
 func TestConversationRouteKeepsSingleCompletedResultWhenReviewIsTruncated(t *testing.T) {
 	const fullResult = "项目结论。 [已读取的来源](https://github.com/example/project/blob/frozen/README.md)"
 	for _, tc := range []struct {

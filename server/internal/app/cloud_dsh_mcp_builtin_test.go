@@ -182,6 +182,27 @@ func builtinSearchVisiblePageText(pageText string) string {
 	return pageText[:metadataStart] + pageText[metadataStart+metadataEnd+2:]
 }
 
+func builtinSearchCandidateHeadline(title string) string {
+	headline, _, hasSiteSuffix := strings.Cut(title, "_")
+	headline = strings.TrimSpace(headline)
+	if hasSiteSuffix && len([]rune(headline)) >= 8 {
+		return headline
+	}
+	return strings.TrimSpace(title)
+}
+
+func TestBuiltinSearchCandidateHeadlineKeepsFullHeadlineWithoutSiteSuffix(t *testing.T) {
+	for _, tc := range []struct{ title, want string }{
+		{"我国加速推进 人工智能 +制造 专项行动_ 新闻 频道_中华网", "我国加速推进 人工智能 +制造 专项行动"},
+		{"我国加速推进人工智能发展", "我国加速推进人工智能发展"},
+		{"人工智能_新闻频道", "人工智能_新闻频道"},
+	} {
+		if got := builtinSearchCandidateHeadline(tc.title); got != tc.want {
+			t.Errorf("candidate headline %q = %q, want %q", tc.title, got, tc.want)
+		}
+	}
+}
+
 func TestBuiltinSearchDateEvidenceExcludesUnverifiedMetadata(t *testing.T) {
 	metadataOnly := builtinSearchVisiblePageText("## Page date metadata (unverified)\n- Published: 2026-11-26\n\n# Article body without a date")
 	if strings.Contains(metadataOnly, "Page date metadata") || strings.Contains(metadataOnly, "Published: 2026-11-26") {
@@ -280,7 +301,7 @@ func TestBuiltinSearchIntegrationWithLocalSearxng(t *testing.T) {
 		if index >= 3 {
 			break
 		}
-		candidateTitle := strings.TrimSpace(candidate.title)
+		candidateTitle := builtinSearchCandidateHeadline(candidate.title)
 		for _, suffix := range []string{"...", "…", "… " + candidate.publisher, " - " + candidate.publisher, " | " + candidate.publisher} {
 			candidateTitle = strings.TrimSuffix(candidateTitle, suffix)
 		}

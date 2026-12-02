@@ -46,7 +46,7 @@ class DeploymentTests(unittest.TestCase):
             runtime = src / "runtime" / "morde-cloud-runtime"
             real_runtime = ROOT.parent.parent / "runtime" / "morde-cloud-runtime"
             shutil.copytree(real_runtime / "src", runtime / "src")
-            for name in ("bin.mjs", "bin-account.mjs", "package.json", "package-lock.json"):
+            for name in ("bin.mjs", "bin-account.mjs", "smoke-account-runtime.mjs", "package.json", "package-lock.json"):
                 shutil.copyfile(real_runtime / name, runtime / name)
             config = root / "portal.yaml"
             image = "morde-cloud-runtime@sha256:" + "a" * 64
@@ -95,6 +95,7 @@ elif args and args[0] == 'cp':
             data = item.read_bytes()
             if mode == 'stale' and name == 'src/account-runtime.mjs': data = data.replace(b"'harness_binding',", b'')
             if mode == 'stale-engine' and name == 'src/engine.mjs': data += b'\\n// different protocol behavior\\n'
+            if mode == 'stale-smoke' and name == 'smoke-account-runtime.mjs': data += b'\\n// stale readiness checks\\n'
             info = tarfile.TarInfo(name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
@@ -132,7 +133,7 @@ else: sys.exit(1)
                 "PATH": str(docker_dir) + os.pathsep + environment["PATH"],
             })
             helper = ROOT / "check-cloud-dsh-image.py"
-            for mode, expected in (("matching", 0), ("stale", 1), ("stale-engine", 1),
+            for mode, expected in (("matching", 0), ("stale", 1), ("stale-engine", 1), ("stale-smoke", 1),
                                    ("missing-source", 1), ("extra-source", 1), ("wrong-digest", 1),
                                    ("volumes", 1), ("missing", 1), ("offline", 1),
                                    ("different-service-env", 1), ("unset-image", 1),
@@ -450,7 +451,8 @@ else: sys.exit(1)
 
         instructions = (ROOT / "README.md").read_text()
         self.assertIn("默认密码为 `admin`", instructions)
-        self.assertIn("受信任的 SSH 本地隧道", instructions)
+        self.assertIn("初始密码可通过正常 Portal/PC 网络入口登录", instructions)
+        self.assertIn("改密前只能读取本人资料、修改密码或退出", instructions)
         self.assertIn("初始状态为待审核", instructions)
         self.assertIn("`portal user add` 入口均已移除", instructions)
 

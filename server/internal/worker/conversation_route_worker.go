@@ -843,6 +843,9 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 		zap.String("failure_reason", reason), zap.String("failure_code", string(domain.CodeOf(cause))),
 		zap.String("failure_category", cloudDSHModelErrorCategory(cause)),
 	}
+	if stage := cloudDSHSafeRuntimeStartupStage(cause); stage != "" {
+		fields = append(fields, zap.String("runtime_startup_stage", stage))
+	}
 	var routeErr *domain.Error
 	if errors.As(cause, &routeErr) {
 		if stage, ok := routeErr.Details["stage"].(string); ok {
