@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -236,6 +237,161 @@ WHERE task_id=$1 AND id=$2 AND version=$3`, current.ID, request.ID, request.Vers
 	if err := fixture.service.AcknowledgeTaskGateResolution(ctx, fixture.fence, ack); err != nil {
 		t.Fatalf("acknowledge expired approval: %v", err)
 	}
+}
+
+func TestPostgresRenewedApprovalParksFromOriginalCheckpoint(t *testing.T) {
+	fixture := newRunningStepApprovalFixture(t)
+	current, original, renewed := commitRenewedStepApproval(t, fixture)
+	ctx := context.Background()
+	outbox, err := fixture.service.PendingTaskGateResolutions(ctx, fixture.fence)
+	if err != nil || len(outbox) != 0 {
+		t.Fatalf("old approval escaped while its renewal was pending: %+v, %v", outbox, err)
+	}
+	if err := fixture.store.ParkTaskForPendingGate(ctx, current, original.ID, original.Version); err != nil {
+		t.Fatalf("park renewed approval after restoring its original checkpoint: %v", err)
+	}
+	parked, err := fixture.store.GetTask(ctx, current.ID, fixture.ownerID)
+	if err != nil || parked.Task.Status != task.StatusWaitingUser || parked.Task.Lease.Owner != "" ||
+		parked.PendingRequest == nil || parked.PendingRequest.ID != renewed.ID || parked.PendingRequest.Status != task.PendingRequestPending {
+		t.Fatalf("Task did not wait for the renewed approval: task=%+v, pending=%+v, err=%v", parked.Task, parked.PendingRequest, err)
+	}
+	if err := fixture.store.ParkTaskForPendingGate(ctx, current, original.ID, original.Version); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("stale Worker parked the Task twice: %v", err)
+	}
+}
+
+func TestPostgresRenewedApprovalAcknowledgesOneCheckpointedCall(t *testing.T) {
+	for _, decision := range []task.PendingDecision{task.PendingDecisionApprove, task.PendingDecisionReject} {
+		t.Run(string(decision), func(t *testing.T) {
+			fixture := newRunningStepApprovalFixture(t)
+			current, original, renewed := commitRenewedStepApproval(t, fixture)
+			ctx := context.Background()
+			checkpointDigest, err := saveTaskGateCheckpoint(t, fixture.service, fixture.fence, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ack := app.AgentTaskGateResolutionAck{TaskID: current.ID, RequestID: original.ID, RequestVersion: original.Version,
+				TaskRevision: *current.CurrentRevision, CheckpointThrough: 1, CheckpointDigest: checkpointDigest}
+			if err := fixture.service.AcknowledgeTaskGateResolution(ctx, fixture.fence, ack); domain.CodeOf(err) != domain.CodeConflict {
+				t.Fatalf("acknowledged an unresolved renewed approval: %v", err)
+			}
+			record := app.IdempotencyRecord{OwnerID: fixture.ownerID, Operation: "task.pending.respond", Key: "renewed-step-response",
+				RequestHash: hashBytes(string(decision)), ResourceID: current.ID, RelatedID: renewed.ID}
+			if err := fixture.store.RespondToPendingRequest(ctx, record, current.ID, renewed.ID, renewed.Version, decision); err != nil {
+				t.Fatalf("answer renewed approval: %v", err)
+			}
+			outbox, err := fixture.service.PendingTaskGateResolutions(ctx, fixture.fence)
+			if err != nil || len(outbox) != 1 || outbox[0].RequestID != original.ID ||
+				outbox[0].RequestVersion != original.Version || outbox[0].Decision != string(decision) {
+				t.Fatalf("renewed decision lost its original checkpoint binding: %+v, %v", outbox, err)
+			}
+			checkpointDigest, err = saveTaskGateCheckpoint(t, fixture.service, fixture.fence, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ack.CheckpointThrough, ack.CheckpointDigest = 2, checkpointDigest
+			if err := fixture.service.AcknowledgeTaskGateResolution(ctx, fixture.fence, ack); err != nil {
+				t.Fatalf("acknowledge renewed decision: %v", err)
+			}
+			if err := fixture.service.AcknowledgeTaskGateResolution(ctx, fixture.fence, ack); err != nil {
+				t.Fatalf("replay renewed decision acknowledgement: %v", err)
+			}
+			var acknowledged int
+			if err := fixture.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_pending_requests
+WHERE task_id=$1 AND id IN ($2,$3) AND resolution_ack_at IS NOT NULL`, current.ID, original.ID, renewed.ID).Scan(&acknowledged); err != nil || acknowledged != 2 {
+				t.Fatalf("acknowledged %d matching approval decisions: %v", acknowledged, err)
+			}
+			outbox, err = fixture.service.PendingTaskGateResolutions(ctx, fixture.fence)
+			if err != nil || len(outbox) != 0 {
+				t.Fatalf("acknowledged renewed decision remained in outbox: %+v, %v", outbox, err)
+			}
+		})
+	}
+}
+
+func TestPostgresRenewedApprovalResponseAndParkRace(t *testing.T) {
+	fixture := newRunningStepApprovalFixture(t)
+	current, original, renewed := commitRenewedStepApproval(t, fixture)
+	ctx := context.Background()
+	record := app.IdempotencyRecord{OwnerID: fixture.ownerID, Operation: "task.pending.respond", Key: "renewed-step-race",
+		RequestHash: hashBytes("approve during park"), ResourceID: current.ID, RelatedID: renewed.ID}
+	start := make(chan struct{})
+	var parkErr, responseErr error
+	var group sync.WaitGroup
+	group.Add(2)
+	go func() {
+		defer group.Done()
+		<-start
+		parkErr = fixture.store.ParkTaskForPendingGate(ctx, current, original.ID, original.Version)
+	}()
+	go func() {
+		defer group.Done()
+		<-start
+		responseErr = fixture.store.RespondToPendingRequest(ctx, record, current.ID, renewed.ID, renewed.Version, task.PendingDecisionApprove)
+	}()
+	close(start)
+	group.Wait()
+	if responseErr != nil || parkErr != nil && domain.CodeOf(parkErr) != domain.CodeConflict {
+		t.Fatalf("approval/park race failed: response=%v, park=%v", responseErr, parkErr)
+	}
+	details, err := fixture.store.GetTask(ctx, current.ID, fixture.ownerID)
+	if err != nil || details.PendingRequest == nil || details.PendingRequest.ID != renewed.ID ||
+		details.PendingRequest.Status != task.PendingRequestApproved {
+		t.Fatalf("approval/park race lost its decision: pending=%+v, err=%v", details.PendingRequest, err)
+	}
+	if parkErr == nil && details.Task.Status != task.StatusQueued ||
+		parkErr != nil && details.Task.Status != task.StatusRunning {
+		t.Fatalf("approval/park race left Task in %q with park error %v", details.Task.Status, parkErr)
+	}
+}
+
+func commitRenewedStepApproval(t *testing.T, fixture runningStepApprovalFixture) (task.Task, *task.PendingRequest, *task.PendingRequest) {
+	t.Helper()
+	ctx := context.Background()
+	current, original, requestHash := commitRunningStepApprovalGate(t, fixture)
+	record := app.IdempotencyRecord{OwnerID: fixture.ownerID, Operation: "task.pending.respond", Key: "original-step-response",
+		RequestHash: hashBytes("approve original"), ResourceID: current.ID, RelatedID: original.ID}
+	if err := fixture.store.RespondToPendingRequest(ctx, record, current.ID, original.ID, original.Version, task.PendingDecisionApprove); err != nil {
+		t.Fatalf("answer original approval: %v", err)
+	}
+	details, err := fixture.store.GetTask(ctx, current.ID, fixture.ownerID)
+	if err != nil {
+		t.Fatalf("read original approval step: %+v, %v", details.Steps, err)
+	}
+	var step task.Step
+	for _, item := range details.Steps {
+		if item.ID == original.BlockedStepID {
+			step = item
+			break
+		}
+	}
+	if step.ID == "" {
+		t.Fatalf("original approval step is missing: %+v", details.Steps)
+	}
+	id, err := domain.NewPendingRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := *original
+	renewed.ID, renewed.Version = id, original.Version+1
+	payload, err := json.Marshal(map[string]any{"step_id": step.ID, "sequence": step.Sequence, "kind": step.Kind,
+		"status": step.Status, "title": step.Title, "summary": step.Summary, "usage_tool_calls": details.Task.Usage.ToolCalls,
+		"usage_active_seconds": details.Task.Usage.ActiveSeconds, "usage_model_tokens_known": false,
+		"detail": map[string]any{"pending_id": renewed.ID, "pending_version": renewed.Version, "call_id": renewed.CallID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := app.TaskProgress{TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		Status: task.StatusRunning, CurrentStep: step.ID, Usage: details.Task.Usage, Steps: []task.Step{step},
+		Event: task.Event{TaskID: current.ID, Type: "task.step", Payload: payload}, PendingRequest: &renewed,
+		ToolCall: &app.TaskToolCallProgress{AgentSessionID: fixture.fence.AgentSessionID, AgentInstanceID: fixture.fence.AgentInstanceID,
+			AgentGeneration: fixture.fence.AgentGeneration, AuthorizationVersion: fixture.fence.AuthorizationVersion,
+			TaskRevision: *current.CurrentRevision, CallKey: renewed.CallID, ToolName: renewed.ToolName, RequestDigest: requestHash,
+			Phase: "prepare", DetailState: "not_recorded"}}
+	if _, err := fixture.store.CommitTaskProgress(ctx, progress); err != nil {
+		t.Fatalf("create renewed approval on the original step: %v", err)
+	}
+	return current, original, &renewed
 }
 
 func commitRunningStepApprovalGate(t *testing.T, fixture runningStepApprovalFixture) (task.Task, *task.PendingRequest, []byte) {

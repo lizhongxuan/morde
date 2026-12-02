@@ -1637,6 +1637,13 @@ func (m *f01CloudTaskModel) Complete(ctx context.Context, call app.ModelCall) (a
 		return app.ModelResponse{Text: "Waiting for the Host action to be approved.", StopReason: "stop", Usage: usage}, nil
 	}
 	if m.approvalFirst && callNumber == 3 {
+		if m.workspaceID == "" {
+			if !bytes.Contains(call.RawRequest, []byte("原操作结果状态为成功")) &&
+				!bytes.Contains(call.RawRequest, []byte("原操作结果状态为失败")) {
+				return app.ModelResponse{}, errors.New("the Host approval decision has no operation result")
+			}
+			return app.ModelResponse{Text: "The Host approval decision was processed.", StopReason: "stop", Usage: usage}, nil
+		}
 		if !bytes.Contains(call.RawRequest, []byte("原操作结果状态为成功")) {
 			return app.ModelResponse{}, errors.New("the approved Host operation did not complete successfully")
 		}
