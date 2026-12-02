@@ -369,6 +369,25 @@ FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3 FOR U
 			}
 			return fmt.Errorf("lock pending Task gate before parking: %w", err)
 		}
+		if approvalExists && gateWaitScope == task.WaitScopeStep && gateStatus == string(task.PendingRequestApproved) {
+			var replacementID string
+			var replacementVersion int64
+			err = tx.QueryRow(ctx, `SELECT id,version,wait_scope,status,task_revision,COALESCE(blocked_step_id,''),call_id,tool_name,
+request_hash,operation_key,operation_id,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()),blocked_step_tool_name,blocked_step_request_digest
+FROM task_pending_requests
+WHERE task_id=$1 AND task_revision=$2 AND wait_scope='step' AND blocked_step_id=$3 AND call_id=$4
+  AND blocked_step_tool_name=$5 AND blocked_step_request_digest=$6 AND operation_key=$7 AND operation_id=$8 AND version>$9
+ORDER BY version DESC LIMIT 1 FOR UPDATE`, current.ID, currentRevision, blockedStepID, callID, stepToolName, stepDigest,
+				operationKey, operationID, requestVersion).Scan(&replacementID, &replacementVersion, &gateWaitScope, &gateStatus,
+				&gateRevision, &blockedStepID, &callID, &toolName, &requestHash, &operationKey, &operationID,
+				&requestExpired, &stepToolName, &stepDigest)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("lock renewed Task approval before parking: %w", err)
+			}
+			if err == nil {
+				requestID, requestVersion = replacementID, replacementVersion
+			}
+		}
 		if gateWaitScope != task.WaitScopeStep || gateStatus != "pending" || requestExpired || !gateRevision.Valid ||
 			gateRevision.Int64 != currentRevision || blockedStepID == "" || callID == "" || toolName == "" || len(requestHash) != 32 ||
 			operationKey != app.AgentOperationKey(callID) {

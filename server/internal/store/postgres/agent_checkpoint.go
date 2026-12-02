@@ -674,11 +674,28 @@ func (s *Store) PendingTaskGateResolutions(ctx context.Context, fence app.AgentC
 		}
 		rows, err := tx.Query(ctx, `
 SELECT p.task_id,t.owner_id,p.task_revision,t.auth_version,p.id,p.version,
-       'approval'::text,p.decision,p.blocked_step_id,p.call_id,p.blocked_step_tool_name,p.blocked_step_request_digest,p.operation_key,p.operation_id,
-       ''::text,''::text,p.responded_at
+       'approval'::text,latest.decision,p.blocked_step_id,p.call_id,p.blocked_step_tool_name,p.blocked_step_request_digest,p.operation_key,p.operation_id,
+       ''::text,''::text,latest.responded_at
 FROM task_pending_requests p JOIN tasks t ON t.id=p.task_id
+JOIN LATERAL (
+  SELECT next.status,next.decision,next.responded_at,next.resolution_ack_at
+  FROM task_pending_requests next
+  WHERE next.task_id=p.task_id AND next.task_revision=p.task_revision AND next.wait_scope='step'
+    AND next.blocked_step_id=p.blocked_step_id AND next.call_id=p.call_id
+    AND next.blocked_step_tool_name=p.blocked_step_tool_name AND next.blocked_step_request_digest=p.blocked_step_request_digest
+    AND next.operation_key=p.operation_key AND next.operation_id=p.operation_id
+  ORDER BY next.version DESC LIMIT 1
+) latest ON true
 WHERE p.task_id=$1 AND t.owner_id=$2 AND p.task_revision=$3 AND p.wait_scope='step'
-  AND p.status IN ('approved','rejected','expired') AND p.resolution_ack_at IS NULL
+  AND p.resolution_ack_at IS NULL AND latest.resolution_ack_at IS NULL
+  AND latest.status IN ('approved','rejected','expired')
+  AND NOT EXISTS (
+    SELECT 1 FROM task_pending_requests prior
+    WHERE prior.task_id=p.task_id AND prior.task_revision=p.task_revision AND prior.wait_scope='step'
+      AND prior.blocked_step_id=p.blocked_step_id AND prior.call_id=p.call_id
+      AND prior.blocked_step_tool_name=p.blocked_step_tool_name AND prior.blocked_step_request_digest=p.blocked_step_request_digest
+      AND prior.operation_key=p.operation_key AND prior.operation_id=p.operation_id AND prior.version<p.version
+  )
 UNION ALL
 SELECT c.task_id,t.owner_id,c.task_revision,t.auth_version,c.id,c.version,
        'clarification'::text,'answered'::text,c.blocked_step_id,c.call_id,c.tool_name,c.request_hash,c.operation_key,c.operation_id,
@@ -833,24 +850,24 @@ FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR 
 func acknowledgePendingTaskGateTx(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
 	ack app.AgentTaskGateResolutionAck) error {
 	var revision int64
-	var blockedStepID, callID, toolName, operationKey, operationID, status string
-	var requestHash, ackDigest []byte
+	var blockedStepID, callID, toolName, stepToolName, operationKey, operationID, status string
+	var requestHash, stepDigest, ackDigest []byte
 	var ackAt pgtype.Timestamptz
 	var ackThrough pgtype.Int8
 	var respondedAt pgtype.Timestamptz
 	err := tx.QueryRow(ctx, `SELECT task_revision,blocked_step_id,call_id,tool_name,operation_key,operation_id,request_hash,status,
-resolution_ack_at,resolution_checkpoint_through,resolution_checkpoint_digest,responded_at
+resolution_ack_at,resolution_checkpoint_through,resolution_checkpoint_digest,responded_at,blocked_step_tool_name,blocked_step_request_digest
 FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_scope='step' FOR UPDATE`,
 		ack.TaskID, ack.RequestID, ack.RequestVersion).Scan(&revision, &blockedStepID, &callID, &toolName, &operationKey,
-		&operationID, &requestHash, &status, &ackAt, &ackThrough, &ackDigest, &respondedAt)
+		&operationID, &requestHash, &status, &ackAt, &ackThrough, &ackDigest, &respondedAt, &stepToolName, &stepDigest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.NewError(domain.CodeConflict, "task approval gate is no longer available")
 	}
 	if err != nil {
 		return fmt.Errorf("lock task approval gate for acknowledgement: %w", err)
 	}
-	if revision != ack.TaskRevision || blockedStepID == "" || callID == "" || toolName == "" ||
-		operationKey != app.AgentOperationKey(callID) || len(requestHash) != sha256.Size ||
+	if revision != ack.TaskRevision || blockedStepID == "" || callID == "" || toolName == "" || stepToolName == "" ||
+		operationKey != app.AgentOperationKey(callID) || len(requestHash) != sha256.Size || len(stepDigest) != sha256.Size ||
 		(status != string(task.PendingRequestApproved) && status != string(task.PendingRequestRejected) && status != string(task.PendingRequestExpired)) ||
 		!respondedAt.Valid {
 		return domain.NewError(domain.CodeConflict, "task approval gate changed before acknowledgement")
@@ -861,22 +878,36 @@ FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_sc
 		}
 		return domain.NewError(domain.CodeConflict, "task approval gate was acknowledged by a different checkpoint")
 	}
-	if err := verifyTaskGateResolutionCheckpoint(ctx, tx, fence, ack, respondedAt.Time); err != nil {
+	var latestVersion int64
+	var latestStatus string
+	var latestRespondedAt pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT version,status,responded_at FROM task_pending_requests
+WHERE task_id=$1 AND task_revision=$2 AND wait_scope='step' AND blocked_step_id=$3 AND call_id=$4
+  AND blocked_step_tool_name=$5 AND blocked_step_request_digest=$6 AND operation_key=$7 AND operation_id=$8
+ORDER BY version DESC LIMIT 1 FOR UPDATE`, ack.TaskID, revision, blockedStepID, callID, stepToolName, stepDigest,
+		operationKey, operationID).Scan(&latestVersion, &latestStatus, &latestRespondedAt); err != nil {
+		return fmt.Errorf("lock current Task approval before acknowledgement: %w", err)
+	}
+	if (latestStatus != string(task.PendingRequestApproved) && latestStatus != string(task.PendingRequestRejected) &&
+		latestStatus != string(task.PendingRequestExpired)) || !latestRespondedAt.Valid {
+		return domain.NewError(domain.CodeConflict, "renewed task approval is not resolved")
+	}
+	if err := verifyTaskGateResolutionCheckpoint(ctx, tx, fence, ack, latestRespondedAt.Time); err != nil {
 		return err
 	}
 	updated, err := tx.Exec(ctx, `UPDATE task_pending_requests SET resolution_ack_at=clock_timestamp(),
 resolution_checkpoint_through=$4,resolution_checkpoint_digest=$5
-WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_scope='step' AND resolution_ack_at IS NULL
-  AND status IN ('approved','rejected','expired') AND task_revision=$6 AND blocked_step_id=$7 AND request_hash=$8`,
-		ack.TaskID, ack.RequestID, ack.RequestVersion, ack.CheckpointThrough, ack.CheckpointDigest, ack.TaskRevision,
-		blockedStepID, requestHash)
+WHERE task_id=$1 AND task_revision=$2 AND version<=$3 AND wait_scope='step' AND resolution_ack_at IS NULL
+  AND status IN ('approved','rejected','expired') AND blocked_step_id=$6 AND call_id=$7
+  AND blocked_step_tool_name=$8 AND blocked_step_request_digest=$9 AND operation_key=$10 AND operation_id=$11`,
+		ack.TaskID, ack.TaskRevision, latestVersion, ack.CheckpointThrough, ack.CheckpointDigest, blockedStepID, callID,
+		stepToolName, stepDigest, operationKey, operationID)
 	if err != nil {
 		return fmt.Errorf("acknowledge task approval gate: %w", err)
 	}
-	if updated.RowsAffected() != 1 {
+	if updated.RowsAffected() < 1 {
 		return domain.NewError(domain.CodeConflict, "task approval gate changed before acknowledgement")
 	}
-	_ = operationID
 	return nil
 }
 

@@ -35,3 +35,5 @@ Portal 配置模板默认启用内置搜索；启用前必须完成 SearXNG、No
 参考 [OpenClaw 的正文提取与回退](https://github.com/openclaw/openclaw/blob/ec90f8b46052de1536506bbebcb26f302552235b/src/agents/tools/web-fetch-utils.ts#L561)，在原有 `web_url_read` 后处理内优先转换唯一且有正文的 HTML `article`。没有 `article` 标签时，仅在页面存在唯一的带日期标题和足够正文的内容区时提取；弱信号、多文章或提取失败时退回原整页转换。读取 HTML 时优先使用 HTTP 声明的字符集，否则识别前 4096 字节内的 HTML 字符集声明；不支持的声明会报错，避免把乱码当作正文。保留标题、代码块、表格和原有未验证日期候选，仍由 Agent 核实发布日期。GitHub 的仓库、分支、提交固定链接和源码匹配仍优先，不增加搜索依赖、出站请求、外部提取服务或权限。URL 与重定向校验、原始内容检查、分页和取消边界保持不变。新增解析使用上游已经锁定的 `node-html-parser` 版本，无运行脚本。
 
 `npm run test:morde-patches` 以本地 HTML fixture 验证导航不会挤占正文、中文编码和日期可读、短 stub 回退、GitHub 固定分支及拒绝非 HTTPS 跳转/私网策略。也可设置 `CH_TEST_BUILTIN_SEARCH_SCRIPT`、`CH_TEST_NEWS_SOURCE_URL`、`CH_TEST_NEWS_SOURCE_TITLE`、`CH_TEST_NEWS_SOURCE_DATE` 和 `CH_TEST_NEWS_SOURCE_BODY`，运行 `go test ./internal/mcpconnector -run '^TestBuiltinSearchReadsPublicNewsPage$' -count=1` 验证指定的公开新闻原文；该测试会访问指定 URL。这些检查不等同于 PC 的模型选择或工具调用端到端验收。
+
+在此基础上配置隔离的本机 `CH_TEST_DATABASE_URL`、可通过 `127.0.0.1:8189` 访问的搜索服务，以及 `CH_TEST_LIVE_NEWS_QUERY`，可运行 `go test ./internal/worker -run '^TestDSHLiveNewsSearchAndRead$' -count=1`：它检查真实 DSH、MCP、搜索结果和原文是否贯通并记录操作。该用例的模型是测试替身，不证明真实模型或 PC 对话成功。

@@ -3058,6 +3058,28 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		if executeErr != nil {
 			return true, errors.New("dsh gate resolution broker execution failed")
 		}
+		if result.Status == app.AgentToolNeedsUser && result.DeferredGate != nil {
+			renewed := result.DeferredGate
+			if renewed.RequestID == resolution.RequestID || renewed.RequestVersion <= resolution.RequestVersion ||
+				renewed.RequestKind != resolution.Kind || renewed.TaskRevision != resolution.TaskRevision ||
+				renewed.StepID != resolution.StepID || renewed.CallID != resolution.CallID ||
+				renewed.ToolName != resolution.ToolName || !bytes.Equal(renewed.RequestHash, resolution.RequestHash) ||
+				renewed.OperationKey != resolution.OperationKey || renewed.OperationID != resolution.OperationID {
+				return true, errors.New("renewed dsh gate does not match the original operation")
+			}
+			store, ok := gateStore()
+			if !ok {
+				return true, errors.New("dsh pending gate parking store is unavailable")
+			}
+			if err := store.ParkTaskForPendingGate(resolveCtx, checkpointFence(fence), value,
+				renewed.RequestID, renewed.RequestVersion); err != nil {
+				if cloudDSHTaskGateNotPending(err) {
+					return true, errCloudDSHGateRecoveryPending
+				}
+				return true, err
+			}
+			return true, ErrCloudDSHWaitingForUser
+		}
 		frame, err := cloudDSHGateResolutionFrame(rootState.identity, resolution, result)
 		if err != nil {
 			return true, err
