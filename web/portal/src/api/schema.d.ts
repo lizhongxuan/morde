@@ -10498,9 +10498,39 @@ export interface components {
             result: string | null;
             truncated: boolean;
             execution?: components["schemas"]["TaskStepExecution"];
+            tool_evidence?: components["schemas"]["TaskStepToolEvidence"];
             content_evidence?: components["schemas"]["TaskStepContentEvidence"];
             /** @description Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict. */
             source_locations?: components["schemas"]["TaskStepSourceLocation"][];
+        };
+        /** @description A single request bound to the Task step and its recorded outcome. Operation evidence is omitted when absent or ambiguous. */
+        TaskStepToolEvidence: {
+            call_id: string;
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            attempt: number;
+            status: components["schemas"]["TaskStepStatus"];
+            /** @description Digest of the tool name and its canonical arguments. */
+            request_sha256: string;
+            receipt?: {
+                /** @enum {string} */
+                source: "host" | "mcp";
+                operation_id: string;
+                /** @description Digest of the settled result in the operation journal. Omitted for an unknown outcome. */
+                result_sha256?: string;
+            };
+            /** @description Null when exact attribution is unavailable or the reader is outside the ledger's scope. Tools issued by one model response share the same usage. */
+            model_usage: null | {
+                ledger_call_id: string;
+                response_sha256: string;
+                /** Format: int64 */
+                task_revision: number;
+                /** Format: int64 */
+                input_tokens: number;
+                /** Format: int64 */
+                output_tokens: number;
+            };
         };
         TaskActivityPage: {
             task_id: components["schemas"]["TaskId"];
@@ -11119,11 +11149,37 @@ export interface components {
             batch_items: components["schemas"]["TaskBatchItem"][];
             artifacts: components["schemas"]["TaskArtifact"][];
             pending_request: components["schemas"]["TaskPendingRequest"] | null;
+            /** @description Present only while the Task is queued under a persistent Harness wait. Names what is waited on and when it is next re-checked; clients must not infer a user action from it. */
+            harness_wait?: components["schemas"]["TaskHarnessWait"];
             clarification_request: components["schemas"]["TaskClarificationRequest"] | null;
             stop_request: components["schemas"]["TaskStopRequest"] | null;
             assistant_message: components["schemas"]["TaskAssistantMessage"] | null;
             /** Format: date-time */
             finished_at: string | null;
+        };
+        TaskHarnessWait: {
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_seq: number;
+            /** @description What the Task is waiting on */
+            reason: string;
+            /** @description External job or callback reference */
+            external_ref?: string;
+            /**
+             * Format: date-time
+             * @description When the server next re-checks the wait
+             */
+            next_check_at: string;
+            /**
+             * Format: date-time
+             * @description Deadline after which the pre-stored expiry policy applies on resume
+             */
+            deadline_at?: string;
+            /** @enum {string} */
+            on_expiry: "deliver_partial" | "keep_waiting" | "fail";
+            /** @constant */
+            state: "waiting";
         };
         TaskExternalWaitOutcome: {
             /** Format: int64 */
@@ -19438,7 +19494,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Encrypted-at-rest, permission-checked activity projection; responses are never shared-cacheable. */
+            /** @description Encrypted-at-rest, permission-checked activity projection. Access to available detail is audited, and responses are never shared-cacheable. */
             200: {
                 headers: {
                     "Cache-Control"?: "no-store";

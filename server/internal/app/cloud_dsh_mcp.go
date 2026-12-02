@@ -827,7 +827,7 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 			if result.Status == AgentToolNeedsUser {
 				return b.pauseMCPUnsupportedResult(ctx, current, step, usage, key, operation.Status)
 			}
-			return b.commitMCPResult(ctx, current, step, usage, call.Name, result)
+			return b.commitMCPResult(withReconciledTaskToolActivity(ctx), current, step, usage, call.Name, result)
 		case task.OperationUnknown, task.OperationCancelled:
 			return b.pauseMCPUnknown(ctx, current, step, usage, key, "The MCP connector operation cannot be replayed safely.")
 		case task.OperationDispatched:
@@ -863,7 +863,9 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 		}
 		return AgentToolResult{}, err
 	}
+	ctx = withTaskToolExecutionStart(ctx)
 	remoteResult, callErr := source.client.CallTool(ctx, source.endpoint, headers, source.remoteTool, arguments)
+	ctx = withTaskToolExecutionEnd(ctx)
 	if callErr != nil {
 		if latest, getErr := operationStore.GetMCPConnectorOperation(context.WithoutCancel(ctx), current.OwnerID, current.ID, source.connectorID, key); getErr == nil &&
 			latest.CancelRequested {

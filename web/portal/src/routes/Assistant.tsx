@@ -1686,6 +1686,9 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
   const safeStdout = confirmedResult ? safeTaskStepOutput(execution?.stdout) : null;
   const safeStderr = confirmedResult ? safeTaskStepOutput(execution?.stderr) : null;
   const duration = executionNumber(execution?.duration_ms);
+  const toolEvidence = data.detail_state === 'available' ? data.tool_evidence : undefined;
+  const receiptDigest = confirmedResult && toolEvidence?.status === step.status && toolEvidence.receipt?.result_sha256 &&
+    /^[0-9a-f]{64}$/u.test(toolEvidence.receipt.result_sha256) ? toolEvidence.receipt.result_sha256 : null;
   const exitCode = executionNumber(execution?.exit_code);
   const stdoutBytes = executionNumber(execution?.stdout_total_bytes);
   const stderrBytes = executionNumber(execution?.stderr_total_bytes);
@@ -1704,6 +1707,10 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
       {safeObject && <p><strong>对象</strong> {safeObject.value || '（空）'}</p>}
       {safeInput && <p><strong>输入</strong> {safeInput.value || '（空）'}</p>}
       {safeResult && <p><strong>结果</strong> {safeResult.value || '（空结果）'}</p>}
+      {receiptDigest && <details className="task-step-web-evidence">
+        <summary>查看执行回执</summary>
+        <p><strong>执行回执校验值 · SHA-256</strong> <code>{receiptDigest}</code></p>
+      </details>}
       {safeContentEvidence && contentEvidence && <details className="task-step-web-evidence">
         <summary>查看已记录网页内容片段</summary>
         <p>这是工具返回的网页文本预览，不是结构化来源链接或独立事实核验。</p>

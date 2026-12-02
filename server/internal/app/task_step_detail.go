@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
 
@@ -60,6 +61,9 @@ func validTaskStepDetailDocument(value TaskStepDetailDocument) bool {
 	if !validTaskStepExecution(value.Execution) {
 		return false
 	}
+	if !validTaskToolModelReference(value.ModelReference) {
+		return false
+	}
 	if value.Execution != nil && (value.Execution.Stdout != nil || value.Execution.Stderr != nil) && value.ShellExecution == nil {
 		return false
 	}
@@ -93,6 +97,26 @@ func sealTaskStepDetail(sealer *Sealer, ownerID, taskID, stepID string, revision
 	return ciphertext, digest[:], int32(len(plain)), nil
 }
 
+func openTaskStepDetail(sealer *Sealer, record TaskStepDetailRecord) (TaskStepDetailDocument, error) {
+	plain, err := sealer.OpenWithAAD(record.Ciphertext, taskStepDetailAAD(record.OwnerID, record.TaskID, record.StepID, record.TaskRevision))
+	if err != nil || len(plain) != int(record.SizeBytes) || !bytes.Equal(sha256Bytes(plain), record.SHA256) {
+		return TaskStepDetailDocument{}, domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
+	}
+	var document TaskStepDetailDocument
+	decoder := json.NewDecoder(bytes.NewReader(plain))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&document) != nil || !validTaskStepDetailDocument(document) {
+		return TaskStepDetailDocument{}, domain.NewError(domain.CodeInvalidState, "task step detail document is invalid")
+	}
+	return document, nil
+}
+
+func validTaskStepDetailRecord(record TaskStepDetailRecord, ownerID, taskID, stepID string, revision int64) bool {
+	return record.TaskID == taskID && record.OwnerID == ownerID && record.StepID == stepID && record.TaskRevision == revision &&
+		len(record.Ciphertext) >= 29 && len(record.Ciphertext) <= MaxTaskStepDetailCiphertextBytes &&
+		record.SizeBytes >= 1 && record.SizeBytes <= MaxTaskStepDetailPayloadBytes && len(record.SHA256) == sha256.Size
+}
+
 type cloudDSHToolActivityKey struct{}
 
 type cloudDSHToolActivity struct {
@@ -105,6 +129,7 @@ type cloudDSHToolActivity struct {
 	shellOutput              *taskStepShellOutput
 	executionStart           time.Time
 	executionMS              *int64
+	reconciled               bool
 	contentEvidence          *TaskStepContentEvidence
 	sourceLocations          []TaskStepSourceLocation
 	phaseOverride            string
@@ -196,6 +221,15 @@ func cloudDSHInvalidRuntimeToolArgumentsDigest(name, rawArguments string) []byte
 func cloudDSHToolActivityFromContext(ctx context.Context) (cloudDSHToolActivity, bool) {
 	value, ok := ctx.Value(cloudDSHToolActivityKey{}).(cloudDSHToolActivity)
 	return value, ok
+}
+
+func withReconciledTaskToolActivity(ctx context.Context) context.Context {
+	activity, ok := cloudDSHToolActivityFromContext(ctx)
+	if !ok {
+		return ctx
+	}
+	activity.reconciled = true
+	return context.WithValue(ctx, cloudDSHToolActivityKey{}, activity)
 }
 
 func withTaskToolResultEvidence(ctx context.Context, phase, failureReason string) context.Context {
@@ -548,7 +582,7 @@ func taskToolContentEvidence(name string, result AgentToolResult) *TaskStepConte
 		content.Write(output.StructuredContent)
 	}
 	full := content.String()
-	if full == "" || cloudDSHHistoryCredentialPattern.MatchString(full) {
+	if _, redacted := taskStepSanitizedText(full); full == "" || redacted {
 		return nil
 	}
 	preview := full
@@ -594,6 +628,9 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 	detail := TaskStepDetailDocument{Object: object, Input: taskToolInputSummary(activity.call.Name, activity.call.Arguments),
 		Result: taskToolResultSummary(step), ShellExecution: activity.shellExecution, ContentEvidence: activity.contentEvidence,
 		SourceLocations: activity.sourceLocations, Execution: execution, ExecutionWorkspaceID: taskToolExecutionWorkspaceID(activity)}
+	if ref := activity.call.TaskModelEvidence; ref != nil && ref.TaskRevision == *activity.current.CurrentRevision && validTaskToolModelReference(ref) {
+		detail.ModelReference = ref
+	}
 	for index := range detail.SourceLocations {
 		detail.SourceLocations[index].ID = taskStepSourceLocationID(activity.current.OwnerID, activity.current.ID, step.ID,
 			*activity.current.CurrentRevision, activity.call.CallID, detail.SourceLocations[index])
@@ -602,6 +639,9 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 		}
 	}
 	truncated := executionTruncated
+	detail.Object, _ = taskStepSanitizedText(detail.Object)
+	detail.Input, _ = taskStepSanitizedText(detail.Input)
+	detail.Result, _ = taskStepSanitizedText(detail.Result)
 	detail.Object, truncated = truncateTaskDetail(detail.Object, truncated)
 	detail.Input, truncated = truncateTaskDetail(detail.Input, truncated)
 	detail.Result, truncated = truncateTaskDetail(detail.Result, truncated)
@@ -616,7 +656,7 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 		AgentGeneration: fence.AgentGeneration, AuthorizationVersion: fence.AuthorizationVersion,
 		TaskRevision: *activity.current.CurrentRevision, CallKey: activity.call.CallID, ToolName: activity.call.Name,
 		RequestDigest: append([]byte(nil), activity.digest...), Phase: phase, DetailState: "not_recorded",
-		Truncated: truncated}
+		Truncated: truncated, Reconciled: activity.reconciled}
 	if activity.contentEvidence != nil {
 		contentDigest, err := hex.DecodeString(activity.contentEvidence.SHA256)
 		if err != nil || len(contentDigest) != sha256.Size {

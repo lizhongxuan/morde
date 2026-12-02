@@ -18,6 +18,7 @@ const (
 	ActionHostMemberInvite             Action = "host.member.invite"
 	ActionHostMemberRevoke             Action = "host.member.revoke"
 	ActionExecutionControl             Action = "execution.control"
+	ActionTaskStepDetailRead           Action = "task.step.detail.read"
 	ActionHostRelease                  Action = "host.release"
 	ActionHostRestore                  Action = "host.restore"
 	ActionHostRestoreRecovery          Action = "host.restore.recovery"
@@ -98,7 +99,7 @@ func (a Action) Valid() bool {
 		ActionAPIKeyCreate, ActionAPIKeyDelete, ActionDevicePair, ActionDeviceDeny, ActionDeviceRevoke, ActionDeviceGrant,
 		ActionClientPair, ActionClientDeny, ActionClientLogin, ActionClientWebSession, ActionClientScheduleGrant, ActionClientRevoke,
 		ActionCodexSessionGrant, ActionCodexProfileConnection, ActionCodexSessionListRead, ActionCodexSessionDelete, ActionCodexEventPageRead, ActionCodexEventStreamRead,
-		ActionObservabilityTraceRead, ActionObservabilityAgentEventsRead,
+		ActionObservabilityTraceRead, ActionObservabilityAgentEventsRead, ActionTaskStepDetailRead,
 		ActionCodexCommandCreate, ActionCodexCommandClaim, ActionCodexCommandResult,
 		ActionCodexApprovalDecision, ActionCodexApprovalResult,
 		ActionHostRestoreRecovery, ActionWorkspaceDelete, ActionUserCreate, ActionUserUpdate, ActionPersonalDataQuotaUpdate, ActionAdminNudgePolicyUpdate,

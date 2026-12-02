@@ -3549,6 +3549,7 @@ func modelFailureToolNotDispatched(diagnostic AgentModelFailureDiagnostic) bool 
 }
 
 func (b *CloudDSHToolBroker) commitResult(ctx context.Context, current task.Task, step task.Step, usage task.Usage, name string, result AgentToolResult) (AgentToolResult, error) {
+	ctx = withReconciledTaskToolActivity(ctx)
 	capture := taskStepOutputCaptureExecutionFromContext(ctx)
 	ctx = withTaskToolShellExecutionEvidence(ctx, name, result)
 	if result.Status == AgentToolFailed {
@@ -4035,6 +4036,9 @@ func (b *CloudDSHToolBroker) prepareTaskToolStep(ctx context.Context, current ta
 			return task.Step{}, nil, domain.NewError(domain.CodeIdempotencyConflict, "tool call identity was reused with different inputs")
 		}
 		step.ID, step.Sequence = existing.ID, existing.Sequence
+		if activity.call.TaskModelEvidence == nil && existing.DetailState == "available" {
+			activity.call.TaskModelEvidence = b.priorTaskStepModelReference(ctx, current, existing)
+		}
 		break
 	}
 	call, err := taskToolCallProgress(activity, step)

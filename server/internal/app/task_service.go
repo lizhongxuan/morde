@@ -998,7 +998,14 @@ func (s *TaskService) GetStepDetail(ctx context.Context, principal identity.Prin
 	if err != nil {
 		return TaskStepDetail{}, err
 	}
-	return s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
+	result, err := s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
+	if err != nil || result.DetailState != "available" {
+		return result, err
+	}
+	if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
+		return TaskStepDetail{}, err
+	}
+	return result, nil
 }
 
 func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal identity.Principal, details TaskDetails, taskID, stepID string) (TaskStepDetail, error) {
@@ -1033,20 +1040,12 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 		}
 		return TaskStepDetail{}, err
 	}
-	if record.TaskID != taskID || record.OwnerID != details.Task.OwnerID || record.StepID != stepID || record.TaskRevision != *step.TaskRevision ||
-		len(record.Ciphertext) < 29 || len(record.Ciphertext) > MaxTaskStepDetailCiphertextBytes ||
-		record.SizeBytes < 1 || record.SizeBytes > MaxTaskStepDetailPayloadBytes || len(record.SHA256) != 32 {
+	if !validTaskStepDetailRecord(record, details.Task.OwnerID, taskID, stepID, *step.TaskRevision) {
 		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail identity is invalid")
 	}
-	plain, err := s.stepDetailSealer.OpenWithAAD(record.Ciphertext, taskStepDetailAAD(record.OwnerID, taskID, stepID, record.TaskRevision))
-	if err != nil || len(plain) != int(record.SizeBytes) || !bytes.Equal(sha256Bytes(plain), record.SHA256) {
-		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
-	}
-	var document TaskStepDetailDocument
-	decoder := json.NewDecoder(bytes.NewReader(plain))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&document) != nil || !validTaskStepDetailDocument(document) {
-		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail document is invalid")
+	document, err := openTaskStepDetail(s.stepDetailSealer, record)
+	if err != nil {
+		return TaskStepDetail{}, err
 	}
 	workspaceEvidence := taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution)
 	for index := range document.SourceLocations {
@@ -1109,6 +1108,10 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 	result.ShellExecution, result.ContentEvidence = document.ShellExecution, document.ContentEvidence
 	result.SourceLocations = append([]TaskStepSourceLocation(nil), document.SourceLocations...)
 	result.Execution = document.Execution
+	result.ToolEvidence, err = s.projectStepToolEvidence(ctx, principal, details.Task, *step, record, document.ModelReference)
+	if err != nil {
+		return TaskStepDetail{}, err
+	}
 	if step.Status == task.StepUnknown || step.Status == task.StepCancelled {
 		message := "The tool result could not be confirmed and needs reconciliation."
 		if step.Status == task.StepCancelled {

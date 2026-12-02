@@ -172,6 +172,9 @@ func TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := tasks.SetTaskStepDetailSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
 	submitted, err := tasks.Submit(ctx, principal, app.SubmitTaskCommand{
 		ModelID: "p1234567", Objective: "Look up the record using the selected connector.",
 		Budget:          task.Budget{ActiveSeconds: 120, ToolCalls: 5, ModelTokens: 1000},
@@ -210,7 +213,7 @@ func TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart(t *testing
 		t.Fatal(err)
 	}
 	approvalProvider := &m09MCPUnknownLocalConnector{}
-	approvalBroker := m09MCPUnknownNewBroker(t, store, runtimeTools, connectorService, approvalProvider)
+	approvalBroker := m09MCPUnknownNewBroker(t, store, runtimeTools, connectorService, approvalProvider, sealer)
 	if _, err := approvalBroker.Definitions(ctx, claimed); err != nil {
 		t.Fatalf("load selected MCP definitions: %v", err)
 	}
@@ -306,9 +309,20 @@ func TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart(t *testing
 	}
 	unknownStep := false
 	for _, step := range details.Steps {
-		if step.ToolCallKey == m09MCPUnknownCallID {
-			unknownStep = step.Status == task.StepUnknown
+		if step.ToolCallKey != m09MCPUnknownCallID || step.Status != task.StepUnknown || step.Phase == "prepare" {
+			continue
 		}
+		detail, err := tasks.GetStepDetail(ctx, principal, submitted.Task.ID, step.ID)
+		if err != nil || detail.DetailState != "available" || detail.ToolEvidence == nil {
+			t.Fatalf("read authorized step after MCP process restart: step=%s state=%s err=%v", step.ID, detail.DetailState, err)
+		}
+		evidence := detail.ToolEvidence
+		if evidence.CallID != operation.CallID || evidence.Attempt != step.Attempt || evidence.Status != task.StepUnknown ||
+			evidence.Receipt == nil || evidence.Receipt.Source != "mcp" || evidence.Receipt.OperationID != operation.ID ||
+			evidence.Receipt.ResultSHA256 != "" {
+			t.Fatalf("recovered unknown step %s does not identify its original operation %s: %+v", step.ID, operation.ID, evidence)
+		}
+		unknownStep = true
 	}
 	if !unknownStep {
 		t.Fatalf("persisted MCP Task step was not left unknown: steps=%+v", details.Steps)
@@ -404,7 +418,7 @@ func TestCloudTaskMCPUnknownProcessRestartHelper(t *testing.T) {
 	provider := &m09MCPUnknownLocalConnector{
 		sideEffectsPath: connectorEffectsPath, started: make(chan struct{}, 1), block: mode == "dispatch",
 	}
-	broker := m09MCPUnknownNewBroker(t, store, runtimeTools, connectorService, provider)
+	broker := m09MCPUnknownNewBroker(t, store, runtimeTools, connectorService, provider, sealer)
 	model := &m09MCPUnknownRestartModel{connectorID: connectorID, callsPath: modelCallsPath}
 	instances, accountRuntimes, supervisor := m09MCPUnknownConversationRuntime(t, store)
 	checkpoints, err := app.NewAgentCheckpointService(store, sealer)
@@ -570,7 +584,7 @@ func (client *m09MCPUnknownLocalConnector) CallTool(ctx context.Context, _ strin
 }
 
 func m09MCPUnknownNewBroker(t *testing.T, store *storepostgres.Store, runtimeTools *app.RuntimeToolExecutor,
-	connectorService *app.MCPConnectorService, provider app.MCPConnectorToolClient) *app.CloudDSHToolBroker {
+	connectorService *app.MCPConnectorService, provider app.MCPConnectorToolClient, sealer *app.Sealer) *app.CloudDSHToolBroker {
 	t.Helper()
 	personalData, err := app.NewPersonalMutationService(store)
 	if err != nil {
@@ -599,6 +613,9 @@ func m09MCPUnknownNewBroker(t *testing.T, store *storepostgres.Store, runtimeToo
 	broker, err := app.NewCloudDSHToolBrokerWithPersonalData(store, runtimeTools, connectorService, provider,
 		recordCapture, personalData, personalSync, goals, personalFiles, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.SetTaskStepDetailSealer(sealer); err != nil {
 		t.Fatal(err)
 	}
 	return broker

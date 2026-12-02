@@ -848,6 +848,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			if err := validateTaskModelResponse(call.Request, response); err != nil {
 				return ModelResponse{}, err
 			}
+			attachTaskToolModelReference(&response, reservation, stored.Digest)
 			return response, nil
 		}
 		if call.ReplayTaskModelResponseOnly {
@@ -1299,6 +1300,9 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			return ModelResponse{}, err
 		}
 		response.TaskValidationReview = &model
+	}
+	if call.Source == ModelCallTask {
+		attachTaskToolModelReference(&response, reservation, settlement.ResponseDigest)
 	}
 	return response, nil
 }

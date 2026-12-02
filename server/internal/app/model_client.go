@@ -82,6 +82,8 @@ type ModelToolCall struct {
 	TaskFence *ModelTaskFence `json:"-"`
 	// GateResolution binds recovery to a decision for this exact parked call.
 	GateResolution *AgentToolDeferredGate `json:"-"`
+	// TaskModelEvidence links a Worker-verified tool request to the settled model response that issued it.
+	TaskModelEvidence *TaskToolModelReference `json:"-"`
 }
 
 type ModelUsage struct {
@@ -122,6 +124,7 @@ type ModelResponse struct {
 	KnownTextTruncation   bool                       `json:"-"`
 	ProviderReportedModel string                     `json:"-"`
 	TaskValidationReview  *TaskValidationReviewModel `json:"-"`
+	TaskModelEvidence     *TaskToolModelReference    `json:"-"`
 }
 
 type ModelCapabilities struct {

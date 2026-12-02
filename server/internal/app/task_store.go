@@ -279,6 +279,8 @@ type TaskStepDetailRecord struct {
 	ContentEvidenceSHA256 []byte
 	SizeBytes             int32
 	Truncated             bool
+	ToolReceipt           *TaskStepToolReceipt
+	ToolStatus            task.StepStatus
 }
 
 type TaskStepShellExecutionEvidence struct {
@@ -350,6 +352,7 @@ type TaskStepDetailDocument struct {
 	SourceLocations      []TaskStepSourceLocation        `json:"source_locations,omitempty"`
 	Execution            *TaskStepExecution              `json:"execution,omitempty"`
 	ExecutionWorkspaceID string                          `json:"execution_workspace_id,omitempty"`
+	ModelReference       *TaskToolModelReference         `json:"model_reference,omitempty"`
 }
 
 type TaskStepDetail struct {
@@ -366,6 +369,7 @@ type TaskStepDetail struct {
 	ShellExecution  *TaskStepShellExecutionEvidence `json:"-"`
 	ContentEvidence *TaskStepContentEvidence        `json:"content_evidence,omitempty"`
 	SourceLocations []TaskStepSourceLocation        `json:"source_locations,omitempty"`
+	ToolEvidence    *TaskStepToolEvidence           `json:"tool_evidence,omitempty"`
 }
 
 type TaskStepDetailReader interface {
@@ -462,6 +466,7 @@ type TaskToolCallProgress struct {
 	ContentEvidenceSHA256 []byte
 	DetailSizeBytes       int32
 	Truncated             bool
+	Reconciled            bool
 }
 
 // TaskAgentCompletionFence binds a terminal DSH result to the exact root

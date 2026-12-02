@@ -5958,7 +5958,7 @@ paths:
       security: [{ portalSession: [] }, { clientCredential: [] }]
       responses:
         '200':
-          description: Encrypted-at-rest, permission-checked activity projection; responses are never shared-cacheable.
+          description: Encrypted-at-rest, permission-checked activity projection. Access to available detail is audited, and responses are never shared-cacheable.
           headers:
             Cache-Control: { schema: { type: string, const: no-store } }
           content:
@@ -13866,6 +13866,7 @@ components:
         result: { type: [string, 'null'], maxLength: 8192 }
         truncated: { type: boolean }
         execution: { $ref: '#/components/schemas/TaskStepExecution' }
+        tool_evidence: { $ref: '#/components/schemas/TaskStepToolEvidence' }
         content_evidence:
           $ref: '#/components/schemas/TaskStepContentEvidence'
         source_locations:
@@ -13873,6 +13874,38 @@ components:
           maxItems: 30
           description: Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict.
           items: { $ref: '#/components/schemas/TaskStepSourceLocation' }
+    TaskStepToolEvidence:
+      type: object
+      additionalProperties: false
+      description: A single request bound to the Task step and its recorded outcome. Operation evidence is omitted when absent or ambiguous.
+      required: [call_id, task_revision, attempt, status, request_sha256, model_usage]
+      properties:
+        call_id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        attempt: { type: integer, format: int64, minimum: 1 }
+        status: { $ref: '#/components/schemas/TaskStepStatus' }
+        request_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the tool name and its canonical arguments. }
+        receipt:
+          type: object
+          additionalProperties: false
+          required: [source, operation_id]
+          properties:
+            source: { type: string, enum: [host, mcp] }
+            operation_id: { type: string, pattern: '^o[a-z0-9]{7}$' }
+            result_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the settled result in the operation journal. Omitted for an unknown outcome. }
+        model_usage:
+          description: Null when exact attribution is unavailable or the reader is outside the ledger's scope. Tools issued by one model response share the same usage.
+          oneOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [ledger_call_id, response_sha256, task_revision, input_tokens, output_tokens]
+              properties:
+                ledger_call_id: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+                response_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                task_revision: { type: integer, format: int64, minimum: 0 }
+                input_tokens: { type: integer, format: int64, minimum: 0 }
+                output_tokens: { type: integer, format: int64, minimum: 0 }
     TaskActivityPage:
       type: object
       additionalProperties: false

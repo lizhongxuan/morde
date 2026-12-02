@@ -3122,6 +3122,7 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 				return domain.NewError(domain.CodeInvalidState, "cloud dsh completion checkpoint changed")
 			}
 		}
+		preserveReconciledToolDetail := false
 		if call := progress.ToolCall; call != nil {
 			var currentRevision int64
 			if err := tx.QueryRow(ctx, `SELECT current_revision FROM tasks WHERE id=$1`, current.ID).Scan(&currentRevision); err != nil {
@@ -3163,15 +3164,22 @@ WHERE ai.task_id=$1 AND ai.owner_id=$2 AND ai.agent_instance_id=$3 AND ai.agent_
 			var existingDigest []byte
 			var existingAttempt int64
 			var existingRetryOf string
-			err = tx.QueryRow(ctx, `SELECT id,tool_name,task_revision,request_digest,attempt_no,COALESCE(retry_of_step_id,'') FROM task_steps
+			var existingStatus task.StepStatus
+			var existingDetailState string
+			err = tx.QueryRow(ctx, `SELECT id,tool_name,task_revision,request_digest,attempt_no,COALESCE(retry_of_step_id,''),status,detail_state FROM task_steps
 WHERE task_id=$1 AND agent_session_id=$2 AND tool_call_key=$3 FOR UPDATE`, current.ID, call.AgentSessionID, call.CallKey).
-				Scan(&existingStepID, &existingToolName, &existingRevision, &existingDigest, &existingAttempt, &existingRetryOf)
+				Scan(&existingStepID, &existingToolName, &existingRevision, &existingDigest, &existingAttempt, &existingRetryOf, &existingStatus, &existingDetailState)
 			if err == nil {
 				if existingStepID != progress.Steps[toolStepIndex].ID || existingToolName != call.ToolName || existingRevision != call.TaskRevision ||
 					!bytes.Equal(existingDigest, call.RequestDigest) {
 					return domain.NewError(domain.CodeIdempotencyConflict, "tool call identity was reused with different inputs")
 				}
 				progress.Steps[toolStepIndex].Attempt, progress.Steps[toolStepIndex].RetryOfStepID = existingAttempt, existingRetryOf
+				// A replay does not measure the original dispatch. Keep the first
+				// terminal detail and its duration for the same confirmed outcome.
+				preserveReconciledToolDetail = call.Reconciled && existingDetailState == "available" &&
+					existingStatus == progress.Steps[toolStepIndex].Status &&
+					(existingStatus == task.StepSucceeded || existingStatus == task.StepFailed)
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("read existing task tool call step: %w", err)
 			} else if progress.Steps[toolStepIndex].Attempt < 1 {
@@ -3579,7 +3587,7 @@ WHERE task_steps.task_id=EXCLUDED.task_id AND task_steps.sequence=EXCLUDED.seque
 				return domain.NewError(domain.CodeInvalidState, "task step identity changed")
 			}
 		}
-		if call := progress.ToolCall; call != nil && call.DetailState == "available" {
+		if call := progress.ToolCall; call != nil && call.DetailState == "available" && !preserveReconciledToolDetail {
 			step := progress.Steps[toolStepIndex]
 			if _, err := tx.Exec(ctx, `SAVEPOINT task_step_detail_write`); err != nil {
 				return fmt.Errorf("start encrypted Task step detail savepoint: %w", err)

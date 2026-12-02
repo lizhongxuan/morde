@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/audit"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
@@ -546,6 +548,16 @@ type taskStepDetailStoreStub struct {
 	record    TaskStepDetailRecord
 	workspace workspace.Workspace
 	calls     int
+	readAudit []audit.Entry
+	auditErr  error
+}
+
+func (s *taskStepDetailStoreStub) WriteAudit(_ context.Context, entry audit.Entry) error {
+	if s.auditErr != nil {
+		return s.auditErr
+	}
+	s.readAudit = append(s.readAudit, entry)
+	return nil
 }
 
 func (s *taskStepDetailStoreStub) GetTask(_ context.Context, taskID, actorID string) (TaskDetails, error) {
@@ -629,6 +641,17 @@ func TestTaskServiceStepDetailRequiresTaskReadAndValidatesStoredRecord(t *testin
 		t.Fatalf("missing step reached encrypted store %d times", store.calls-1)
 	}
 
+	wantAudit := []audit.Entry{{ActorID: principal.UserID, ActorKind: audit.ActorKind(principal.Kind),
+		Action: audit.ActionTaskStepDetailRead, Target: taskID, Detail: map[string]any{"step_id": stepID}}}
+	if !reflect.DeepEqual(store.readAudit, wantAudit) {
+		t.Fatalf("step detail read audits = %+v; want one authorized read", store.readAudit)
+	}
+	store.auditErr = errors.New("audit storage unavailable")
+	if value, err := service.GetStepDetail(context.Background(), principal, taskID, stepID); !errors.Is(err, store.auditErr) || value.Result != nil {
+		t.Fatalf("failed audit returned detail: result_present=%t err=%v", value.Result != nil, err)
+	}
+	store.auditErr = nil
+
 	store.record.SHA256 = bytes.Repeat([]byte{0}, 32)
 	if _, err := service.GetStepDetail(context.Background(), principal, taskID, stepID); domain.CodeOf(err) != domain.CodeInvalidState {
 		t.Fatalf("tampered step detail error = %v; want integrity failure", err)
@@ -658,6 +681,9 @@ func TestTaskServiceStepDetailHidesWorkspaceDataAfterProjectAccessRevocation(t *
 	}
 	if store.calls != 0 || access.role != project.RoleMember {
 		t.Fatalf("revoked project detail reached encrypted store %d times or used role %q", store.calls, access.role)
+	}
+	if len(store.readAudit) != 0 {
+		t.Fatal("a restricted step recorded a successful read of its body")
 	}
 	masked, err := service.Get(context.Background(), principal, taskID)
 	if err != nil || len(masked.Steps) != 1 || masked.Steps[0].Title != "Workspace action" ||

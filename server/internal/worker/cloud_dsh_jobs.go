@@ -26,6 +26,8 @@ type cloudDSHJobCancelPending struct {
 	identity  cloudDSHIdentity
 	jobID     string
 	traceSpan trace.Span
+
+	modelEvidence *app.TaskToolModelReference
 }
 
 type cloudDSHJobView struct {
