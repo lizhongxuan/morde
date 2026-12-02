@@ -28,27 +28,31 @@ const (
 )
 
 type cloudDSHCheckpointHistory struct {
-	sessionID          string
-	nextSeq            int64
-	inputs             []app.ModelInput
-	calls              map[string]*cloudDSHToolCall
-	fileWrites         map[string]struct{}
-	systemNodes        map[int64]struct{}
-	surfaceNodes       map[int64]struct{}
-	surfaceOrder       []int64
-	compactions        map[string]*cloudDSHCompactionProof
-	pendingPrune       *cloudDSHToolResultPruneProof
-	result             string
-	resultTurn         int64
-	resultEvidenceText string
-	resultEvidenceTurn int64
-	resultEvidence     []app.TaskResultClaim
-	activeTurn         int64
-	completedTurn      int64
-	assistantOutputs   []cloudDSHAssistantOutput
-	bytes              int
-	restoring          bool
-	lastTurnCompleted  bool
+	sessionID                string
+	nextSeq                  int64
+	inputs                   []app.ModelInput
+	calls                    map[string]*cloudDSHToolCall
+	fileWrites               map[string]struct{}
+	systemNodes              map[int64]struct{}
+	surfaceNodes             map[int64]struct{}
+	surfaceOrder             []int64
+	compactions              map[string]*cloudDSHCompactionProof
+	pendingPrune             *cloudDSHToolResultPruneProof
+	result                   string
+	resultTurn               int64
+	resultEvidenceText       string
+	resultEvidenceTurn       int64
+	resultEvidence           []app.TaskResultClaim
+	activeTurn               int64
+	completedTurn            int64
+	assistantOutputs         []cloudDSHAssistantOutput
+	modelRecoveryProgressSeq int64
+	bytes                    int
+	restoring                bool
+	lastTurnCompleted        bool
+
+	workspaceRangeUserInputs      []int64
+	workspaceRangeLatestAssistant int64
 }
 
 type cloudDSHAssistantOutput struct {
@@ -119,6 +123,8 @@ type cloudDSHToolCall struct {
 	currentTaskTurnMessageID string
 	reconciled               bool
 	outputRecorded           bool
+
+	workspaceRangeRepeatResult *app.WorkspaceRangeRepeatResult
 }
 
 type cloudDSHMeasurementOutput struct {
@@ -177,6 +183,7 @@ func (h *cloudDSHCheckpointHistory) clone() *cloudDSHCheckpointHistory {
 		clone.pendingPrune = &proofCopy
 	}
 	clone.assistantOutputs = append([]cloudDSHAssistantOutput(nil), h.assistantOutputs...)
+	clone.workspaceRangeUserInputs = append([]int64(nil), h.workspaceRangeUserInputs...)
 	return &clone
 }
 
@@ -232,6 +239,9 @@ func (h *cloudDSHCheckpointHistory) append(payload []byte, from, through int64) 
 				return errors.New("dsh checkpoint surface operation is invalid")
 			}
 		}
+		if !cloudDSHModelRecoveryLifecycleEvent(event.Type, surfaceOp, event.Data, event.SourceEventSeqs, replacement) {
+			h.modelRecoveryProgressSeq = event.Sequence
+		}
 		switch event.Type {
 		case "system/message":
 			if surfaceOp == "append" && cloudDSHSystemMessage(event.Data) {
@@ -245,6 +255,9 @@ func (h *cloudDSHCheckpointHistory) append(payload []byte, from, through int64) 
 				if !cloudDSHUserMessage(event.Data) {
 					return errors.New("dsh user checkpoint is invalid")
 				}
+				if cloudDSHWorkspaceRangeUserInput(event.Data) {
+					h.workspaceRangeUserInputs = append(h.workspaceRangeUserInputs, event.Sequence)
+				}
 				h.appendSurfaceNode(event.Sequence)
 			} else if !replacement && surfaceOp != "" {
 				return errors.New("dsh user checkpoint surface operation is invalid")
@@ -253,6 +266,7 @@ func (h *cloudDSHCheckpointHistory) append(payload []byte, from, through int64) 
 			if err := h.appendAssistantMessage(event.Sequence, event.Data); err != nil {
 				return err
 			}
+			h.workspaceRangeLatestAssistant = event.Sequence
 			h.appendSurfaceNode(event.Sequence)
 		case "tool/call":
 			if err := h.appendToolCall(event.Sequence, event.Data); err != nil {

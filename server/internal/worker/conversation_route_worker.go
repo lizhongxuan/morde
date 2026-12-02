@@ -209,6 +209,10 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 			bytes.Equal(snapshot.Summary.SourcesSHA256, classifyContext.SummarySourcesSHA256) {
 			classifyContext.SummaryText = document.Text
 			classifyContext.History = app.ConversationRouteHistoryWithoutSummarySources(snapshot.Context.History, snapshot.Summary.Sources)
+			// A sealed quote can be reused only while its original and revision are still authorized.
+			if document.Predecessor != nil && classifyContext.PendingPredecessor != nil && *document.Predecessor == *classifyContext.PendingPredecessor {
+				classifyContext.PendingPredecessor = document.Predecessor
+			}
 		} else {
 			classifyContext.SummaryVersion = 0
 			classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
@@ -602,6 +606,12 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 			continue
 		}
 		if trimConversationRouteHistoryReferences(value) {
+			continue
+		}
+		if value.PendingPredecessor != nil && value.PendingPredecessor.Quote != "" {
+			metadata := value.PendingPredecessor.WithoutQuote()
+			value.PendingPredecessor = &metadata
+			value.HistoryIncomplete = true
 			continue
 		}
 		if err != nil {

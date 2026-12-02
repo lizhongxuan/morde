@@ -463,17 +463,9 @@ func (t *cloudDSHWorkspaceTools) execute(ctx context.Context, current task.Task,
 			}
 			result, err = t.read(operationCtx, current, value)
 		case cloudDSHWorkspaceReadRangeToolName:
-			var value cloudDSHWorkspaceReadRangeArguments
-			var requiredFields map[string]json.RawMessage
-			if json.Unmarshal(arguments, &requiredFields) != nil || len(requiredFields["expected_revision"]) == 0 ||
-				strings.TrimSpace(string(requiredFields["expected_revision"])) == "null" ||
-				decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < cloudDSHWorkspaceLatestRevision || value.StartByte < 0 ||
-				(value.MaxBytes != 0 && value.MaxBytes < utf8.UTFMax) || value.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes ||
-				(value.ExpectedFileSHA256 != "" && !validSyncDigest(value.ExpectedFileSHA256)) {
-				return domain.InvalidArgument("tool_call.arguments", "Workspace range read arguments are invalid")
-			}
-			if value.MaxBytes == 0 {
-				value.MaxBytes = cloudDSHWorkspaceReadRangeMaxBytes
+			value, parseErr := parseCloudDSHWorkspaceRangeArguments(arguments)
+			if parseErr != nil {
+				return parseErr
 			}
 			value.ExpectedRevision, err = cloudDSHWorkspaceReadRevision(current, value.ExpectedRevision)
 			if err != nil {
@@ -1729,17 +1721,8 @@ func (b *CloudDSHToolBroker) executeWorkspaceTool(ctx context.Context, claimed t
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "Workspace tools are not authorized for this task")
 	}
 	if call.Name == cloudDSHWorkspaceRangeToolName {
-		authorization := current.Authorization
-		principal := identity.Principal{Kind: identity.Kind(authorization.Kind), Scopes: agentScopeSnapshot(authorization.Scopes)}
-		if !principal.HasScope(identity.ScopeTaskRead) {
-			return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "Workspace range read is not authorized")
-		}
-		// Project reads are revalidated by WithProjectTaskWorkspaceAccess with
-		// the task initiator's grant. Personal reads need the direct check.
-		if current.ProjectID == "" {
-			if err := b.authorizeServerTaskScope(ctx, current, identity.ScopeTaskRead); err != nil {
-				return AgentToolResult{}, err
-			}
+		if err := b.authorizeWorkspaceRangeRead(ctx, current); err != nil {
+			return AgentToolResult{}, err
 		}
 	}
 	if call.Name == cloudDSHWorkspaceWriteToolName {

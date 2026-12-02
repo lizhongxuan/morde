@@ -1020,7 +1020,8 @@ export class WorkerIPC {
       dshCallID = undefined
     }
     const recovery = this.startFrame?.model_recovery
-    const recoveryRequest = recovery && through === recovery.checkpoint_through_seq && payload?.config?.purpose !== 'compaction'
+    const recoveryRequest = recovery && !this.recoveryModelCallUsed && through >= this.startFrame.checkpoint_through_seq &&
+      payload?.config?.purpose !== 'compaction'
     const expectedDSHCallID = recoveryRequest ? recovery.recovery_dsh_call_id :
       typeof identity?.task_id === 'string' && typeof identity?.session_id === 'string' && Number.isSafeInteger(through)
         ? modelCallID(identity.task_id, identity.session_id, through) : ''
@@ -1197,15 +1198,16 @@ export class WorkerIPC {
       const recovery = this.startFrame?.model_recovery
       const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'task_validation_review'
       if (taskContext) {
-        const recoveryFrame = recovery && id === recovery.recovery_dsh_call_id && this.startFrame?.resume === true &&
+        const recoveryFrame = recovery && !this.recoveryModelCallUsed && id === recovery.recovery_dsh_call_id &&
+          this.startFrame?.resume === true && through >= this.startFrame.checkpoint_through_seq &&
           (this.startFrame?.model_budget_admission === true
-            ? through === recovery.checkpoint_through_seq && budgetAdmission?.through_seq === recovery.checkpoint_through_seq &&
+            ? budgetAdmission?.through_seq >= this.startFrame.checkpoint_through_seq &&
               budgetAdmission?.dsh_call_id === recovery.recovery_dsh_call_id
-            : through >= recovery.checkpoint_through_seq && budgetAdmission === undefined && !this.recoveryModelCallUsed)
+            : budgetAdmission === undefined)
         const expectedID = recoveryFrame
           ? recovery.recovery_dsh_call_id : modelCallID(identity.task_id, identity.session_id, through)
         if (id !== expectedID) throw new Error('model call identity does not match the authorized Task frame')
-        if (recoveryFrame && this.startFrame?.model_budget_admission !== true) this.recoveryModelCallUsed = true
+        if (recoveryFrame) this.recoveryModelCallUsed = true
       }
       if (budgetAdmission !== undefined) {
         if (this.startFrame?.model_budget_admission !== true || !isObject(budgetAdmission) ||

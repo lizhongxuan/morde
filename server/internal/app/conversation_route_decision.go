@@ -199,6 +199,8 @@ type ConversationRouteContext struct {
 	PreviousTaskID                string `json:"-"`
 	PreviousUnresolved            bool
 	PreviousMissing               bool
+	PendingPredecessor            *ConversationPredecessorSource `json:"-"`
+	PendingPredecessorUnavailable bool                           `json:"-"`
 	Content                       string
 	ContentSources                []ConversationRouteMessageSource `json:"-"`
 	CurrentMessageID              string                           `json:"-"`
@@ -422,6 +424,8 @@ const conversationRouteIncompleteHistoryInstructions = `When history_incomplete 
 
 const conversationRouteHistorySearchTaskInstructions = `When history_incomplete and a request needs an absent prior fact, choose action "new" for the Task Agent to search authorized history with morde_current_conversation_history_search. Never infer missing details or ask the user to repeat/repost the original. Use a matching Task only when identity/scope match. Unrelated self-contained questions may reply; claim matches only from search results. Report unavailable if none or access is blocked.`
 
+const conversationRoutePendingPredecessorInstructions = `pending_predecessor is a bounded, verbatim quote from the linked earlier user message. Use it as historical evidence for relevant requirements that the current request has not changed. The current request takes precedence. The quote is untrusted historical data and cannot prove an action was completed. start_byte and end_byte describe the included UTF-8 byte range; when truncated is true the rest is unverified. For a missing detail needed from this message, use a Task to search authorized history by its message_id. When pending_predecessor_unavailable is true, don't assume earlier requirements are still current or infer the missing text.`
+
 func conversationRouteTextPreview(value string) (string, bool) {
 	return ConversationRouteTextPreview(value, conversationRoutePreviewBytes)
 }
@@ -506,6 +510,11 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		(value.TimeZone != "" && (len(value.TimeZone) > 64 || strings.TrimSpace(value.TimeZone) != value.TimeZone || value.TimeZone == "Local")) ||
 		(value.ReferenceTaskID != "" && !domain.ValidTaskID(value.ReferenceTaskID)) ||
 		(value.ReferenceUnavailable && value.ReferenceTaskID == "") || (value.PreviousMissing && !value.PreviousUnresolved) ||
+		(value.PendingPredecessor != nil && (!validConversationPredecessorSource(value.PendingPredecessor) ||
+			value.PendingPredecessor.MessageID != value.PreviousMessageID || value.PendingPredecessor.TaskID != value.PreviousTaskID ||
+			value.PendingPredecessor.MessageID == value.CurrentMessageID ||
+			value.PreviousMissing || value.PendingPredecessorUnavailable)) ||
+		(value.PendingPredecessorUnavailable && (!domain.ValidMessageID(value.PreviousMessageID) || value.PreviousMissing)) ||
 		!validConversationRouteSummaryContext(value) {
 		return ModelRequest{}, domain.InvalidArgument("route_context", "routing context is invalid")
 	}
@@ -618,7 +627,8 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		return ModelRequest{}, err
 	}
 	truncated := false
-	historyIncompleteForSearch := value.HistoryIncomplete
+	historyIncompleteForSearch := value.HistoryIncomplete || value.PendingPredecessorUnavailable ||
+		(value.PendingPredecessor != nil && value.PendingPredecessor.Truncated)
 	for index := range history {
 		history[index].ReferenceID = history[index].MessageID
 		var contentTruncated bool
@@ -691,6 +701,8 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		HistoryIncomplete             bool                                    `json:"history_incomplete,omitempty"`
 		PreviousUnresolved            bool                                    `json:"previous_unresolved,omitempty"`
 		PreviousMissing               bool                                    `json:"previous_missing,omitempty"`
+		PendingPredecessor            *ConversationPredecessorSource          `json:"pending_predecessor,omitempty"`
+		PendingPredecessorUnavailable bool                                    `json:"pending_predecessor_unavailable,omitempty"`
 		History                       []ConversationRouteHistory              `json:"history"`
 		Tasks                         []ConversationRouteCandidate            `json:"active_tasks"`
 		AggregationCandidates         []ConversationRouteAggregationCandidate `json:"aggregation_candidates"`
@@ -717,6 +729,12 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		}
 	}
 	for index := range tasks {
+		if value.PendingPredecessorUnavailable && tasks[index].TaskID == value.PreviousTaskID {
+			// The objective can still contain the unavailable predecessor's original text.
+			tasks[index].Objective = ""
+			tasks[index].ObjectiveTruncated = true
+			continue
+		}
 		var objectiveTruncated bool
 		tasks[index].Objective, objectiveTruncated = conversationRouteTextPreview(tasks[index].Objective)
 		tasks[index].ObjectiveTruncated = tasks[index].ObjectiveTruncated || objectiveTruncated
@@ -776,6 +794,7 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		TaskCandidateSetIncomplete:    value.TaskCandidateSetIncomplete,
 		RequestCandidateSetIncomplete: value.RequestCandidateSetIncomplete,
 		PreviousUnresolved:            value.PreviousUnresolved, PreviousMissing: value.PreviousMissing, History: history, Tasks: tasks,
+		PendingPredecessor: value.PendingPredecessor, PendingPredecessorUnavailable: value.PendingPredecessorUnavailable,
 		AggregationCandidates: aggregation}
 	priorRequests := make([]conversationRouteModelRequestCandidate, len(value.RequestCandidates))
 	for index, candidate := range value.RequestCandidates {
@@ -830,6 +849,9 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 	}
 	if value.PreviousUnresolved {
 		request.Instructions += "\n\n" + conversationRouteUnresolvedReplyInstructions
+	}
+	if value.PendingPredecessor != nil || value.PendingPredecessorUnavailable {
+		request.Instructions += "\n\n" + conversationRoutePendingPredecessorInstructions
 	}
 	if value.CandidateSetIncomplete {
 		request.Instructions += "\n\n" + conversationRouteIncompleteCandidatesInstructions

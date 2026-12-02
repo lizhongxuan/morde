@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -720,16 +721,17 @@ func (s *Store) CommitConversationSummary(ctx context.Context, command app.Conve
 		if identity != command.Identity {
 			return domain.NewError(domain.CodeConflict, "conversation summary authorization changed")
 		}
-		previousMessageID, pendingPredecessor, err := conversationSummaryPredecessorMessageID(ctx, tx, command.Claim, identity)
-		if err != nil {
-			return err
-		}
-		if pendingPredecessor != command.PendingPredecessor {
-			return domain.NewError(domain.CodeConflict, "conversation predecessor state changed during summary")
-		}
 		descendants, err := conversationRouteDescendantIDs(ctx, tx, command.Claim)
 		if err != nil {
 			return err
+		}
+		predecessor, err := readConversationSummaryPredecessor(ctx, tx, command.Claim, descendants)
+		if err != nil {
+			return err
+		}
+		if (command.Claim.Input.PreviousClientMessageID != "" && predecessor.messageID == "") || predecessor.pending != command.PendingPredecessor ||
+			!reflect.DeepEqual(predecessor.source, command.Predecessor) {
+			return domain.NewError(domain.CodeConflict, "conversation predecessor source changed during summary")
 		}
 		descendantSet := make(map[string]struct{}, len(descendants))
 		for _, id := range descendants {
@@ -745,7 +747,7 @@ func (s *Store) CommitConversationSummary(ctx context.Context, command app.Conve
 			if _, exists := descendantSet[source.ID]; exists {
 				return domain.NewError(domain.CodeForbidden, "conversation summary includes a causal descendant")
 			}
-			if source.Sequence >= command.Claim.Message.Sequence && source.ID != previousMessageID {
+			if source.Sequence >= command.Claim.Message.Sequence && source.ID != predecessor.messageID {
 				return domain.NewError(domain.CodeForbidden, "conversation summary includes an unproven future message")
 			}
 		}
@@ -757,7 +759,8 @@ func (s *Store) CommitConversationSummary(ctx context.Context, command app.Conve
 			operation.CheckpointSessionID == "" || operation.CheckpointThrough < 0 || len(operation.CheckpointSHA256) != sha256.Size {
 			return domain.NewError(domain.CodeConflict, "conversation summary checkpoint or baseline changed")
 		}
-		if err := validateConversationSummarySources(ctx, tx, command.Claim, identity, previousMessageID, descendants, command.Sources); err != nil {
+		if err := validateConversationSummarySources(ctx, tx, command.Claim, identity, predecessor.messageID,
+			predecessor.excludeUnavailableSource(descendants), command.Sources); err != nil {
 			return err
 		}
 		version := command.BaselineVersion + 1

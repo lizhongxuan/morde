@@ -98,7 +98,7 @@ type cloudDSHRuntimeStartupError struct {
 }
 
 // This is the account Runtime wire contract, independent of checkpoint engine version.
-const cloudDSHAccountRuntimeProtocolVersion = 2
+const cloudDSHAccountRuntimeProtocolVersion = 3
 
 func (e *cloudDSHRuntimeStartupError) Error() string               { return e.message }
 func (e *cloudDSHRuntimeStartupError) Unwrap() error               { return e.err }

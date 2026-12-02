@@ -45,7 +45,7 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 		if err := discardExpiredModelBudgetPreparationForCall(ctx, tx, call); err != nil {
 			return err
 		}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true); err != nil {
 			return err
 		}
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {

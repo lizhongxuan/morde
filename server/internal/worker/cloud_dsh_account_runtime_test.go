@@ -47,15 +47,21 @@ func TestAccountRuntimeReadyRequiresTaskProtocolRevision(t *testing.T) {
 		want   bool
 		stage  string
 	}{
-		{name: "current", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 2 }, want: true},
+		{name: "current", mutate: func(f map[string]any) { f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion }, want: true},
 		{name: "legacy absent", mutate: func(map[string]any) {}, stage: "runtime_protocol_mismatch"},
-		{name: "legacy revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 1 }, stage: "runtime_protocol_mismatch"},
-		{name: "future revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 3 }, stage: "runtime_protocol_mismatch"},
+		{name: "legacy revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 2 }, stage: "runtime_protocol_mismatch"},
+		{name: "future revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion + 1 }, stage: "runtime_protocol_mismatch"},
 		{name: "string revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = "2" }, stage: "runtime_handshake_response"},
 		{name: "null revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = nil }, stage: "runtime_handshake_response"},
 		{name: "zero revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 0 }, stage: "runtime_handshake_response"},
-		{name: "wrong owner", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 2; f["owner_id"] = "u7654321" }, stage: "runtime_handshake_response"},
-		{name: "wrong generation", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 2; f["runtime_generation"] = 4 }, stage: "runtime_handshake_response"},
+		{name: "wrong owner", mutate: func(f map[string]any) {
+			f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion
+			f["owner_id"] = "u7654321"
+		}, stage: "runtime_handshake_response"},
+		{name: "wrong generation", mutate: func(f map[string]any) {
+			f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion
+			f["runtime_generation"] = 4
+		}, stage: "runtime_handshake_response"},
 		{name: "wrong identity with legacy revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 1; f["owner_id"] = "u7654321" }, stage: "runtime_handshake_response"},
 		{name: "unknown field", mutate: func(f map[string]any) { f["unexpected"] = true }, stage: "runtime_handshake_response"},
 		{name: "case alias", mutate: func(f map[string]any) { f["RUNTIME_PROTOCOL_VERSION"] = 2 }, stage: "runtime_handshake_response"},

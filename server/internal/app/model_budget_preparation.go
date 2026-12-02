@@ -287,13 +287,10 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	}
 	dshCallID, ledgerCallID := failedCallID, failedCallID
 	if fence.RecoveryCallID != "" || fence.RecoveryDSHCallID != "" {
-		expectedDSHCallID, dshErr := TaskModelRecoveryDSHCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-		expectedLedgerCallID, ledgerErr := TaskModelRecoveryCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-		if dshErr != nil || ledgerErr != nil || fence.RecoveryDSHCallID != expectedDSHCallID ||
-			fence.RecoveryCallID != expectedLedgerCallID || input.DSHCallID != expectedDSHCallID {
+		if TaskModelRecoveryAttemptForFence(*fence) == 0 || input.DSHCallID != fence.RecoveryDSHCallID {
 			return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "adaptive recovery identity is invalid")
 		}
-		dshCallID, ledgerCallID = expectedDSHCallID, expectedLedgerCallID
+		dshCallID, ledgerCallID = fence.RecoveryDSHCallID, fence.RecoveryCallID
 	} else if input.DSHCallID != failedCallID {
 		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "DSH model call identity is invalid")
 	}
@@ -434,16 +431,7 @@ func validModelBudgetTaskFence(fence ModelTaskFence) bool {
 	if fence.RecoveryCallID == "" && fence.RecoveryDSHCallID == "" {
 		return true
 	}
-	if fence.RecoveryCallID == "" || fence.RecoveryDSHCallID == "" {
-		return false
-	}
-	failedCallID, err := DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
-	if err != nil {
-		return false
-	}
-	ledgerCallID, ledgerErr := TaskModelRecoveryCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	dshCallID, dshErr := TaskModelRecoveryDSHCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	return ledgerErr == nil && dshErr == nil && fence.RecoveryCallID == ledgerCallID && fence.RecoveryDSHCallID == dshCallID
+	return TaskModelRecoveryAttemptForFence(fence) != 0
 }
 
 func supportedAdaptiveContextWindowSource(source ModelContextWindowSource) bool {

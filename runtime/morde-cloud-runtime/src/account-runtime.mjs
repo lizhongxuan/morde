@@ -9,7 +9,7 @@ import { decodeToolImages, MAX_FRAME_BYTES } from './ipc.mjs'
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/
 // Independent of ENGINE_VERSION, which identifies checkpoint compatibility.
-const ACCOUNT_RUNTIME_PROTOCOL_VERSION = 2
+const ACCOUNT_RUNTIME_PROTOCOL_VERSION = 3
 const MAX_CONCURRENT_TASKS = 16
 const MAX_CONCURRENT_COORDINATORS = 16
 const MAX_CONCURRENT_TASK_VALIDATION_REVIEWS = 16

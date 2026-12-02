@@ -8890,6 +8890,7 @@ test('account runtime accepts a fenced model recovery start', async t => {
     model_recovery: {
       task_id: taskID,
       task_revision: 1,
+      attempt: 1,
       session_id: sessionID,
       authorization_version: 1,
       checkpoint_through_seq: checkpointThrough,

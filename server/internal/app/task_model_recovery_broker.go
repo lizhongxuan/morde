@@ -43,10 +43,21 @@ func (b *CloudDSHToolBroker) ScheduleTaskModelRecovery(ctx context.Context, clai
 		wantState = task.ModelRecoveryScheduled
 	}
 	evidence := failure.TaskModelRecoveryFailureEvidence()
+	wantFailedCallID, wantAttempt := evidence.CallID, 1
+	if evidence.TaskFence.RecoveryCallID != "" {
+		wantFailedCallID, wantAttempt = claimed.ModelRecovery.FailedCallID, 2
+	}
+	wantFailedLedgerID := evidence.LedgerCallID
+	if wantFailedLedgerID == "" {
+		wantFailedLedgerID = evidence.CallID
+	}
 	if !ValidTaskModelRecoveryIntent(intent) || intent.TaskID != claimed.ID || intent.OwnerID != claimed.OwnerID ||
 		intent.InitiatorID != claimed.InitiatorID || intent.TaskRevision != *claimed.CurrentRevision ||
-		intent.AuthorizationVersion != claimed.Authorization.Version || intent.FailedCallID != evidence.CallID ||
+		intent.AuthorizationVersion != claimed.Authorization.Version || intent.FailedCallID != wantFailedCallID ||
+		intent.Attempt != wantAttempt || intent.FailedLedgerCallID != wantFailedLedgerID ||
 		intent.FailedThroughSequence != checkpointThroughSequence || intent.CheckpointThroughSequence != checkpointThroughSequence ||
+		intent.ResumeThroughSequence != claimed.CheckpointThroughSequence ||
+		!equalTaskModelRecoveryDigest(intent.ResumeDigest, claimed.CheckpointDigest) ||
 		!equalTaskModelRecoveryDigest(intent.CheckpointDigest, checkpointDigest) ||
 		!equalTaskModelRecoveryDigest(intent.ToolsetDigest, toolsetDigest) || intent.State != wantState {
 		return false, domain.NewError(domain.CodeInternal, "task recovery storage returned an invalid schedule")
@@ -54,7 +65,7 @@ func (b *CloudDSHToolBroker) ScheduleTaskModelRecovery(ctx context.Context, clai
 	return true, nil
 }
 
-// BeginTaskModelRecoveryAttempt consumes the only scheduled recovery attempt
+// BeginTaskModelRecoveryAttempt consumes the scheduled recovery attempt
 // before the model gateway can contact the provider.
 func (b *CloudDSHToolBroker) BeginTaskModelRecoveryAttempt(ctx context.Context, intent task.ModelRecoveryIntent,
 	fence AgentInstanceFence) error {

@@ -332,6 +332,9 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
   if (task.status === 'waiting_user' && task.waiting_reason === 'legacy_requirements_unresolved') {
     return { kind: 'interrupted', label: '原有要求待核对，已暂停', detail: '现有记录不足以确认哪些要求仍适用。', action: null };
   }
+  if (task.status === 'waiting_user' && task.waiting_reason === 'workspace_range_repeat') {
+    return { kind: 'interrupted', label: '重复读取已暂停', detail: '已有读取结果已保留。请在原会话补充要核对的范围或下一步目标。', action: null };
+  }
   const rawAttention = task.attention;
   if (rawAttention && typeof rawAttention === 'object' && !Array.isArray(rawAttention)) {
     const attention = rawAttention as Partial<AssistantTaskAttention>;
@@ -5444,12 +5447,12 @@ export function Assistant() {
         type="button" className="task-activity-card-button"
         aria-label={`查看任务：${title}，${statusText}`}
         onClick={() => {
-          if (summary.conversation_id !== conversationID) {
-            setTaskDetailStepID(null);
+          setTaskDetailStepID(null);
+          if (summary.conversation_id !== conversationID && task?.conversation_target?.kind !== 'project' &&
+              (task || summary.waiting_reason !== 'workspace_range_repeat')) {
             setConversationSelection(null);
             navigate('/assistant', { state: { conversationID: summary.conversation_id, taskID: summary.id } });
           } else {
-            setTaskDetailStepID(null);
             setTaskDetailTaskID(summary.id);
           }
         }}>

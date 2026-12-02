@@ -1,10 +1,15 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/task"
 	"morde/server/internal/domain/workspace"
 )
 
@@ -12,6 +17,36 @@ import (
 // Workspace range tool name. The implementation and result schema live with
 // the general Workspace tool so snapshot and live reads share one contract.
 const cloudDSHWorkspaceRangeToolName = cloudDSHWorkspaceReadRangeToolName
+
+func (b *CloudDSHToolBroker) authorizeWorkspaceRangeRead(ctx context.Context, current task.Task) error {
+	authorization := current.Authorization
+	principal := identity.Principal{Kind: identity.Kind(authorization.Kind), Scopes: agentScopeSnapshot(authorization.Scopes)}
+	if !principal.HasScope(identity.ScopeTaskRead) {
+		return domain.NewError(domain.CodeForbidden, "Workspace range read is not authorized")
+	}
+	// Project reads separately revalidate the initiator's Workspace grant
+	// through WithProjectTaskWorkspaceAccess.
+	if current.ProjectID == "" {
+		return b.authorizeServerTaskScope(ctx, current, identity.ScopeTaskRead)
+	}
+	return nil
+}
+
+func parseCloudDSHWorkspaceRangeArguments(arguments []byte) (cloudDSHWorkspaceReadRangeArguments, error) {
+	var value cloudDSHWorkspaceReadRangeArguments
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(arguments, &fields) != nil || len(fields["expected_revision"]) == 0 ||
+		strings.TrimSpace(string(fields["expected_revision"])) == "null" ||
+		decodeStrictRuntimeResult(arguments, &value) != nil || value.ExpectedRevision < cloudDSHWorkspaceLatestRevision || value.StartByte < 0 ||
+		(value.MaxBytes != 0 && value.MaxBytes < utf8.UTFMax) || value.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes ||
+		(value.ExpectedFileSHA256 != "" && !validSyncDigest(value.ExpectedFileSHA256)) {
+		return value, domain.InvalidArgument("tool_call.arguments", "Workspace range read arguments are invalid")
+	}
+	if value.MaxBytes == 0 {
+		value.MaxBytes = cloudDSHWorkspaceReadRangeMaxBytes
+	}
+	return value, nil
+}
 
 func cloudDSHWorkspaceRangeToolDefinition(revisionNote string) AgentToolDefinition {
 	maxFileBytes := workspace.MaxSyncFileBytes

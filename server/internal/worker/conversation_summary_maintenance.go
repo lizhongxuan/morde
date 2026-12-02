@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,6 +47,7 @@ type conversationSummaryMaintenanceInput struct {
 	inputBytes         int
 	inputTokens        int
 	pendingPredecessor bool
+	predecessor        *app.ConversationPredecessorSource
 }
 
 func (w *ConversationRouteWorker) compactConversationSummary(ctx context.Context, claim app.ConversationRouteClaim, routeModelID string) (bool, error) {
@@ -75,7 +77,7 @@ func (w *ConversationRouteWorker) compactConversationSummary(ctx context.Context
 		return false, err
 	}
 	inputDigest, err := conversationSummaryOperationInputDigest(input.identity, input.head.Version,
-		input.previousVersion, input.previousDigest, modelID, contextWindow, input.pendingPredecessor, input.sources)
+		input.previousVersion, input.previousDigest, modelID, contextWindow, input.pendingPredecessor, input.predecessor, input.sources)
 	if err != nil {
 		return false, err
 	}
@@ -112,7 +114,7 @@ func (w *ConversationRouteWorker) compactConversationSummary(ctx context.Context
 	result, err := maintainer.CompactConversationSummary(ctx, CloudDSHConversationSummaryRequest{
 		Claim: claim, Operation: operation, Sources: input.sources,
 		PreviousSummaryText: input.previousText, PreviousSummaryVersion: input.previousVersion,
-		PreviousSummarySHA256: input.previousDigest, PendingPredecessor: input.pendingPredecessor,
+		PreviousSummarySHA256: input.previousDigest, PendingPredecessor: input.pendingPredecessor, Predecessor: input.predecessor,
 	})
 	if err != nil {
 		return false, err
@@ -124,8 +126,12 @@ func (w *ConversationRouteWorker) compactConversationSummary(ctx context.Context
 	if !input.historyComplete {
 		text = conversationSummaryIncompleteNotice + "\n\n" + text
 	}
+	resultBytes := len(text)
+	if input.predecessor != nil {
+		resultBytes += len(input.predecessor.Quote)
+	}
 	if utf8.RuneCountInString(text) > app.MaxConversationSummaryCharacters ||
-		len(text) >= input.inputBytes || result.ModelID != modelID || result.SessionID == "" || result.Through < 0 {
+		resultBytes >= input.inputBytes || result.ModelID != modelID || result.SessionID == "" || result.Through < 0 {
 		return false, domain.NewError(domain.CodeInvalidState, "conversation summary did not produce a smaller bounded result")
 	}
 	proofs, err := mergeConversationSummaryProofs(input.previousProofs, input.proofs)
@@ -134,14 +140,14 @@ func (w *ConversationRouteWorker) compactConversationSummary(ctx context.Context
 	}
 	stored, err := app.SealConversationSummary(w.options.SummarySealer, app.ConversationSummaryDocument{
 		Identity: input.identity, Version: input.head.Version + 1, OperationID: operation.OperationID,
-		Text: text, Sources: proofs,
+		Text: text, Sources: proofs, Predecessor: input.predecessor,
 	})
 	if err != nil {
 		return false, err
 	}
 	if err := w.options.SummaryStore.CommitConversationSummary(ctx, app.ConversationSummaryCommit{
 		Claim: claim, Identity: input.identity, OperationID: operation.OperationID, LeaseOwner: leaseOwner,
-		LeaseVersion: operation.LeaseVersion, BaselineVersion: input.head.Version, PendingPredecessor: input.pendingPredecessor,
+		LeaseVersion: operation.LeaseVersion, BaselineVersion: input.head.Version, PendingPredecessor: input.pendingPredecessor, Predecessor: input.predecessor,
 		SummarySHA256: stored.SummarySHA256, SourcesSHA256: stored.SourcesSHA256,
 		Ciphertext: stored.Ciphertext, Sources: proofs,
 	}); err != nil {
@@ -155,7 +161,7 @@ func collectConversationSummaryMaintenanceInput(ctx context.Context, pages app.C
 	maintainer conversationSummaryMaintainer, claim app.ConversationRouteClaim, modelID string, contextWindow int,
 	first app.ConversationSummaryInputPage, sealer *app.Sealer) (conversationSummaryMaintenanceInput, bool, error) {
 	input := conversationSummaryMaintenanceInput{identity: first.Identity, head: first.Head,
-		pendingPredecessor: first.PendingPredecessor}
+		pendingPredecessor: first.PendingPredecessor, predecessor: first.Predecessor}
 	if first.BoundarySequence != claim.Message.Sequence-1 || first.Head.Identity != first.Identity {
 		return input, false, domain.NewError(domain.CodeConflict, "conversation summary input boundary changed")
 	}
@@ -212,7 +218,7 @@ func collectConversationSummaryMaintenanceInput(ctx context.Context, pages app.C
 	for pageIndex := 0; pageIndex < conversationSummaryMaintenanceMaxPages; pageIndex++ {
 		if page.Identity != input.identity || page.Head.Version != input.head.Version ||
 			!bytes.Equal(page.Head.Digest, input.head.Digest) || page.BoundarySequence != first.BoundarySequence ||
-			page.PendingPredecessor != input.pendingPredecessor {
+			page.PendingPredecessor != input.pendingPredecessor || !reflect.DeepEqual(page.Predecessor, input.predecessor) {
 			return input, false, domain.NewError(domain.CodeConflict, "conversation summary input changed while paging")
 		}
 		if len(page.Sources) == 0 && page.Next != nil {
@@ -364,7 +370,7 @@ func conversationSummaryMaintenanceInputBytes(previous string, sources []app.Con
 }
 
 func conversationSummaryOperationInputDigest(identity app.ConversationSummaryIdentity, baseline, previousVersion int64,
-	previousDigest []byte, modelID string, contextWindow int, pendingPredecessor bool,
+	previousDigest []byte, modelID string, contextWindow int, pendingPredecessor bool, predecessor *app.ConversationPredecessorSource,
 	sources []app.ConversationSummaryPromptSource) ([]byte, error) {
 	promptDigest, err := app.ConversationSummaryPromptDigest(sources)
 	if err != nil {
@@ -383,7 +389,11 @@ func conversationSummaryOperationInputDigest(identity app.ConversationSummaryIde
 		ContextWindow      int                             `json:"context_window_tokens"`
 		PendingPredecessor bool                            `json:"pending_predecessor"`
 		PromptSHA          []byte                          `json:"prompt_sha256"`
-	}{1, identity, baseline, previousVersion, previousDigest, modelID, contextWindow, pendingPredecessor, promptDigest})
+
+		Predecessor *app.ConversationPredecessorSource `json:"predecessor,omitempty"`
+	}{Version: 1, Identity: identity, Baseline: baseline, Previous: previousVersion, PreviousSHA: previousDigest,
+		ModelID: modelID, ContextWindow: contextWindow, PendingPredecessor: pendingPredecessor, PromptSHA: promptDigest,
+		Predecessor: predecessor})
 	if err != nil {
 		return nil, fmt.Errorf("encode conversation summary operation input: %w", err)
 	}

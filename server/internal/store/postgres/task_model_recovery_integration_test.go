@@ -150,6 +150,17 @@ func TestPostgresTaskModelRecoveryPersistsAndConsumesOneStableAttempt(t *testing
 		intent.FailedLeaseVersion != fence.LeaseVersion {
 		t.Fatalf("schedule durable recovery: intent=%+v accepted=%t err=%v", intent, accepted, err)
 	}
+	migrations, closeMigrations, err := newMigrationProvider(f.store.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeMigrations()
+	if _, err := migrations.DownTo(ctx, 305); err != nil {
+		t.Fatalf("restore the schema of a legacy single-attempt installation: %v", err)
+	}
+	if _, err := migrations.Up(ctx); err != nil {
+		t.Fatalf("upgrade the existing single recovery schedule: %v", err)
+	}
 	var status, reason string
 	var leaseOwner string
 	var leaseVersion, eventSequence int64
@@ -161,7 +172,9 @@ func TestPostgresTaskModelRecoveryPersistsAndConsumesOneStableAttempt(t *testing
 	}
 	projected, err := f.store.GetTask(ctx, fence.TaskID, f.ownerID)
 	if err != nil || projected.Task.ModelRecovery == nil || projected.Task.ModelRecovery.RecoveryCallID != wantRecoveryCallID ||
-		projected.Task.ModelRecovery.RecoveryDSHCallID != wantRecoveryDSHCallID {
+		projected.Task.ModelRecovery.RecoveryDSHCallID != wantRecoveryDSHCallID || projected.Task.ModelRecovery.Attempt != 1 ||
+		projected.Task.ModelRecovery.FailedLedgerCallID != call.CallID || projected.Task.ModelRecovery.NotBefore != nil ||
+		projected.Task.ModelRecovery.State != task.ModelRecoveryScheduled {
 		t.Fatalf("GetTask did not project recovery schedule: task=%+v err=%v", projected.Task, err)
 	}
 	replay, accepted, err := f.store.ScheduleTaskModelRecovery(ctx, command)
@@ -358,6 +371,16 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, fence.InitiatorID, failedCa
 	if err != nil || !accepted || intent.FailedCallID != failedCall.CallID || intent.RecoveryCallID == failedCall.CallID ||
 		intent.RecoveryDSHCallID != wantRecoveryDSHCallID || intent.RecoveryDSHCallID == intent.FailedCallID {
 		t.Fatalf("schedule safe retry with distinct identity: intent=%+v accepted=%t err=%v", intent, accepted, err)
+	}
+	if intent.NotBefore == nil || intent.NotBefore.Sub(intent.CreatedAt) < app.ModelRetryBackoffBase-time.Millisecond {
+		t.Fatalf("provider rejection without Retry-After did not persist the default backoff: %+v", intent)
+	}
+	timer := time.NewTimer(time.Until(*intent.NotBefore) + 25*time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-timer.C:
 	}
 	claimed, found, err := f.store.ClaimNextTask(ctx, "recovery-rejection-worker", time.Minute)
 	if err != nil || !found || claimed.ModelRecovery == nil {

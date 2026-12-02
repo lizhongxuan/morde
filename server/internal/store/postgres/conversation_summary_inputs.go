@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -77,23 +79,27 @@ func (s *Store) LoadConversationSummaryInputPage(ctx context.Context, request ap
 			}
 		}
 
-		previousMessageID, pendingPredecessor, err := conversationSummaryPredecessorMessageID(ctx, tx, request.Claim, identity)
-		if err != nil {
-			return err
-		}
-		page.PendingPredecessor = pendingPredecessor
 		descendants, err := conversationRouteDescendantIDs(ctx, tx, request.Claim)
 		if err != nil {
 			return err
 		}
+		predecessor, err := readConversationSummaryPredecessor(ctx, tx, request.Claim, descendants)
+		if err != nil {
+			return err
+		}
+		if request.Claim.Input.PreviousClientMessageID != "" && predecessor.messageID == "" {
+			return domain.NewError(domain.CodeConflict, "conversation predecessor is not ready for summary input")
+		}
+		page.PendingPredecessor, page.Predecessor = predecessor.pending, predecessor.source
+		excluded := predecessor.excludeUnavailableSource(descendants)
 		if page.Summary != nil {
-			if err := validateConversationSummarySources(ctx, tx, request.Claim, identity, previousMessageID, descendants,
+			if err := validateConversationSummarySources(ctx, tx, request.Claim, identity, predecessor.messageID, excluded,
 				page.Summary.Sources); err != nil {
 				return err
 			}
 		}
 		rows, err := tx.Query(ctx, conversationSummaryInputPageSQL, identity.OwnerID, identity.ConversationID, boundary,
-			identity.ActorID, identity.ServiceInstanceID, identity.ScopeID, descendants, previousMessageID, head.Version,
+			identity.ActorID, identity.ServiceInstanceID, identity.ScopeID, excluded, predecessor.messageID, head.Version,
 			budget, request.Cursor != nil, cursorSequence(request.Cursor), cursorKindOrder(request.Cursor),
 			cursorID(request.Cursor), cursorSourceOrder(request.Cursor), cursorByteOffset(request.Cursor), conversationSummaryInputSourceLimit+1,
 			identity.AuthorizationVersion, identity.ScopeVersion)
@@ -180,35 +186,96 @@ func (s *Store) LoadConversationSummaryInputPage(ctx context.Context, request ap
 	return page, err
 }
 
-func conversationSummaryPredecessorMessageID(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
-	identity app.ConversationSummaryIdentity) (string, bool, error) {
-	if claim.Input.PreviousClientMessageID == "" {
-		return "", false, nil
+type conversationSummaryPredecessor struct {
+	messageID string
+	pending   bool
+	source    *app.ConversationPredecessorSource
+}
+
+func (p conversationSummaryPredecessor) excludeUnavailableSource(excluded []string) []string {
+	if p.pending && p.source == nil {
+		return append(slices.Clone(excluded), p.messageID)
 	}
-	var state, deliveryStatus, taskID, taskStatus string
-	var messageID string
-	var awaitingPredecessor bool
-	err := tx.QueryRow(ctx, `SELECT route.state,route.awaiting_predecessor,message.id,message.delivery_status,
-COALESCE(message.task_id,''),COALESCE(task.status,'') FROM conversation_message_routes route
+	return excluded
+}
+
+// This read serves summary pages, commit fences and route snapshots under the
+// same authorized claim. The excerpt is independent of what the model covers.
+func readConversationSummaryPredecessor(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	descendants []string) (conversationSummaryPredecessor, error) {
+	var value conversationSummaryPredecessor
+	if claim.Input.PreviousClientMessageID == "" {
+		return value, nil
+	}
+	var state, deliveryStatus, taskStatus, revisionState string
+	var awaitingPredecessor, suppressed, sameVariant bool
+	var desiredRevision int64
+	var revisionDigest []byte
+	var source app.ConversationPredecessorSource
+	err := tx.QueryRow(ctx, `SELECT route.state,route.awaiting_predecessor,message.id,message.sequence,message.delivery_status,
+ COALESCE(revision.task_id,message.task_id,''),COALESCE(task.status,''),COALESCE(task.desired_revision,0),
+ COALESCE(revision.expected_revision+1,0),COALESCE(revision.state,''),revision.source_content_sha256,
+ EXISTS(SELECT 1 FROM personal_history_suppressions suppressed WHERE suppressed.service_instance_id=route.service_instance_id
+   AND suppressed.owner_id=message.owner_id AND suppressed.message_id=message.id),
+ $6::text<>'' AND COALESCE(message.variant_group_id,message.id)=$6
+FROM conversation_message_routes route
 JOIN conversation_messages message ON message.id=route.message_id AND message.owner_id=route.owner_id
  AND message.actor_id=route.actor_id AND message.conversation_id=route.conversation_id
- AND message.role='user'
-LEFT JOIN tasks task ON task.id=message.task_id AND task.owner_id=message.owner_id
+ AND message.role='user' AND message.source_kind<>'task_result_review'
+LEFT JOIN task_revision_intents revision ON revision.message_id=message.id AND revision.owner_id=message.owner_id
+ AND revision.initiator_id=message.actor_id AND revision.conversation_id=message.conversation_id
+LEFT JOIN tasks task ON task.id=COALESCE(revision.task_id,message.task_id) AND task.owner_id=message.owner_id
  AND task.initiator_id=message.actor_id AND task.conversation_id=message.conversation_id
 WHERE route.service_instance_id=$1::uuid AND route.owner_id=$2 AND route.actor_id=$3 AND route.conversation_id=$4
-	 AND route.client_message_id=$5`, identity.ServiceInstanceID, identity.OwnerID, identity.ActorID,
-		identity.ConversationID, claim.Input.PreviousClientMessageID).
-		Scan(&state, &awaitingPredecessor, &messageID, &deliveryStatus, &taskID, &taskStatus)
+	AND route.client_message_id=$5 FOR SHARE OF route,message`, claim.ServiceInstanceID, claim.Message.OwnerID, claim.Message.ActorID,
+		claim.Message.ConversationID, claim.Input.PreviousClientMessageID, claim.Input.VariantGroupID).
+		Scan(&state, &awaitingPredecessor, &source.MessageID, &source.Sequence, &deliveryStatus, &source.TaskID, &taskStatus,
+			&desiredRevision, &source.TaskRevision, &revisionState, &revisionDigest, &suppressed, &sameVariant)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && (awaitingPredecessor ||
 		(state != "routed" && state != "waiting_user" && state != "waiting_adjustment") ||
-		(deliveryStatus != "applied" && deliveryStatus != "pending") || (taskID != "" && taskStatus == "")) {
-		return "", false, domain.NewError(domain.CodeConflict, "conversation predecessor is not ready for summary input")
+		(deliveryStatus != "applied" && deliveryStatus != "pending") || (source.TaskID != "" && taskStatus == "")) {
+		return value, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("read predecessor for conversation summary: %w", err)
+		return value, fmt.Errorf("read predecessor for conversation summary: %w", err)
 	}
-	pending := state != "routed" || deliveryStatus != "applied" || taskID != "" && taskStatus != "completed"
-	return messageID, pending, nil
+	value.messageID = source.MessageID
+	value.pending = state != "routed" || deliveryStatus != "applied" || source.TaskID != "" && taskStatus != "completed"
+	if !value.pending || suppressed || sameVariant || source.MessageID == claim.Message.ID || slices.Contains(descendants, source.MessageID) ||
+		source.TaskRevision != desiredRevision || revisionState == "failed" || taskStatus == "failed" || taskStatus == "cancelled" {
+		return value, nil
+	}
+	// A centered window adds middle coverage alongside the existing head and tail previews.
+	var digest, quote []byte
+	err = tx.QueryRow(ctx, `WITH original AS (
+ SELECT convert_to(content,'UTF8') AS body FROM conversation_messages WHERE id=$1
+), bounded AS (
+ SELECT body,GREATEST((octet_length(body)-$2::integer)/2,0) AS start_byte FROM original
+)
+SELECT octet_length(body),start_byte,sha256(body),substring(body FROM start_byte+1 FOR $2::integer) FROM bounded`,
+		source.MessageID, app.MaxConversationPredecessorQuoteBytes).Scan(&source.ContentBytes, &source.StartByte, &digest, &quote)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return value, nil
+	}
+	if err != nil {
+		return value, fmt.Errorf("read original predecessor excerpt: %w", err)
+	}
+	if revisionState != "" && !bytes.Equal(revisionDigest, digest) {
+		return value, nil
+	}
+	for len(quote) > 0 && !utf8.RuneStart(quote[0]) {
+		source.StartByte++
+		quote = quote[1:]
+	}
+	quote = validConversationSummaryUTF8Prefix(quote)
+	if len(quote) == 0 {
+		return value, nil
+	}
+	source.SHA256, source.Quote = hex.EncodeToString(digest), string(quote)
+	source.EndByte = source.StartByte + int64(len(quote))
+	source.Truncated = int64(len(quote)) < source.ContentBytes
+	value.source = &source
+	return value, nil
 }
 
 func readConversationSummaryForInputPage(ctx context.Context, tx pgx.Tx, head app.ConversationSummaryHead) (app.StoredConversationSummary, error) {

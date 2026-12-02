@@ -54,7 +54,7 @@ type ProjectStore interface {
 	UpdateProjectMemberRole(context.Context, string, string, string, project.Role, int64, string) (project.Member, error)
 	RemoveProjectMember(context.Context, string, string, string, int64, string) error
 	TransferProjectOwner(context.Context, string, string, string, int64, string) (project.Project, error)
-	ListProjectResources(context.Context, string, string, PageRequest) (ProjectResourcePage, error)
+	ListProjectResources(ctx context.Context, actorID, projectID string, page PageRequest) (ProjectResourcePage, error)
 	AddProjectResource(context.Context, string, project.Resource, int64, string) (project.Resource, bool, error)
 	RemoveProjectResource(context.Context, string, string, project.ResourceKind, string, int64, string) error
 	GetProjectContent(context.Context, string, string, project.ContentKind, string) (project.Content, error)
@@ -297,7 +297,7 @@ func (s *ProjectService) ListResources(ctx context.Context, principal identity.P
 	if err != nil {
 		return ProjectResourcePage{}, err
 	}
-	return s.store.ListProjectResources(ctx, projectID, principal.UserID, page)
+	return s.store.ListProjectResources(ctx, principal.UserID, projectID, page)
 }
 
 func (s *ProjectService) AddResource(ctx context.Context, principal identity.Principal, projectID string, kind project.ResourceKind, resourceID string, expectedVersion int64, idempotencyKey string) (project.Resource, bool, error) {

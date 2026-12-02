@@ -85,11 +85,12 @@ func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.M
 			return err
 		}
 	}
-	if err := checkModelCaller(ctx, tx, request); err != nil {
+	allowScheduledRecovery := initialState == "prepared"
+	if err := checkModelCallerWithScheduledRecovery(ctx, tx, request, allowScheduledRecovery); err != nil {
 		return err
 	}
 	if request.Source == app.ModelCallTask && request.Task != nil && request.Task.RecoveryCallID != "" {
-		if err := verifyTaskModelRecoveryAttemptForReservation(ctx, tx, request); err != nil {
+		if err := verifyTaskModelRecoveryReservation(ctx, tx, request, allowScheduledRecovery); err != nil {
 			return err
 		}
 	}
@@ -741,6 +742,12 @@ func (s *Store) ValidateTaskModelRecoveryConfiguration(ctx context.Context, requ
 }
 
 func checkModelCaller(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation) error {
+	return checkModelCallerWithScheduledRecovery(ctx, tx, request, false)
+}
+
+// A budget hold may be prepared for a scheduled recovery. Actual dispatch
+// must still consume the specific attempt and pass the stricter caller check.
+func checkModelCallerWithScheduledRecovery(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, allowScheduledRecovery bool) error {
 	var status, role string
 	userLock := " FOR SHARE"
 	if request.Source == app.ModelCallTask && request.Task != nil {
@@ -779,7 +786,7 @@ func checkModelCaller(ctx context.Context, tx pgx.Tx, request app.ModelCallReser
 		if request.Task == nil || request.Task.InitiatorID != request.OwnerID {
 			return domain.NewError(domain.CodeUnauthenticated, "task model authorization is unavailable")
 		}
-		if err := checkTaskModelFence(ctx, tx, *request.Task, request.ModelID); err != nil {
+		if err := checkTaskModelFence(ctx, tx, *request.Task, request.ModelID, allowScheduledRecovery); err != nil {
 			return err
 		}
 	case app.ModelCallRoute:
@@ -862,7 +869,7 @@ func projectWorkspaceModelPermit(ctx context.Context, fence app.ModelTaskFence) 
 	return permit, nil
 }
 
-func checkTaskModelFence(ctx context.Context, tx pgx.Tx, fence app.ModelTaskFence, modelID string) error {
+func checkTaskModelFence(ctx context.Context, tx pgx.Tx, fence app.ModelTaskFence, modelID string, allowScheduledRecovery bool) error {
 	rootSessionID := fence.AgentRootSessionID
 	if rootSessionID == "" {
 		rootSessionID = fence.AgentSessionID
@@ -994,7 +1001,8 @@ JOIN task_agent_instances i ON i.task_id=c.task_id AND i.owner_id=c.owner_id
  AND i.agent_session_id=c.agent_root_session_id AND i.engine_version=c.engine_version
  AND i.profile_version=c.profile_version AND i.auth_version=c.auth_version AND i.lease_version=c.lease_version
 WHERE recovery.task_id=$1 AND recovery.owner_id=$2 AND recovery.recovery_call_id=$10
- AND recovery.recovery_dsh_call_id=$11 AND recovery.state='attempting'
+ AND recovery.recovery_dsh_call_id=$11 AND (recovery.state='attempting' OR ($12 AND recovery.state='scheduled'))
+ AND (recovery.not_before IS NULL OR recovery.not_before <= clock_timestamp())
  AND c.agent_session_id=$3 AND c.agent_root_session_id=$4
  AND c.through_seq=$5 AND c.digest=recovery.checkpoint_digest
  AND octet_length($6::bytea)=32
@@ -1004,7 +1012,7 @@ WHERE recovery.task_id=$1 AND recovery.owner_id=$2 AND recovery.recovery_call_id
    OR (i.guardian_stop_attestation IS NOT NULL AND i.guardian_stop_attestation_digest=sha256(i.guardian_stop_attestation))))`,
 			fence.TaskID, fence.OwnerID, fence.AgentSessionID, rootSessionID, fence.ThroughSequence, sessionDigest,
 			fence.AuthorizationVersion, fence.EngineVersion, fence.ProfileVersion,
-			fence.RecoveryCallID, fence.RecoveryDSHCallID).Scan(&checkpoint)
+			fence.RecoveryCallID, fence.RecoveryDSHCallID, allowScheduledRecovery).Scan(&checkpoint)
 	} else {
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_agent_checkpoints c
 JOIN task_agent_instances i ON i.task_id=c.task_id AND i.owner_id=c.owner_id

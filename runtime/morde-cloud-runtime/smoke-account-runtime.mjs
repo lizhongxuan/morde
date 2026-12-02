@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 // Keep in sync with cloudDSHAccountRuntimeProtocolVersion in the Go worker.
-const runtimeProtocolVersion = 2
+const runtimeProtocolVersion = 3
 
 const identity = {
   version: 1,

@@ -424,6 +424,9 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 		PreviousMissing               bool                         `json:"previous_missing,omitempty"`
 		History                       []ConversationRouteHistory   `json:"history"`
 		Tasks                         []ConversationRouteCandidate `json:"active_tasks"`
+
+		PendingPredecessor            *ConversationPredecessorSource `json:"pending_predecessor,omitempty"`
+		PendingPredecessorUnavailable bool                           `json:"pending_predecessor_unavailable,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
 		return ModelRequest{}, domain.InvalidArgument("route_context", "legacy route request cannot be decoded")
@@ -444,6 +447,9 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 	request.Instructions += "\n\n" + conversationRouteJSONModeExample
 	if value.PreviousUnresolved {
 		request.Instructions += "\n\n" + conversationRouteUnresolvedReplyInstructions
+	}
+	if value.PendingPredecessor != nil || value.PendingPredecessorUnavailable {
+		request.Instructions += "\n\n" + conversationRoutePendingPredecessorInstructions
 	}
 	if value.CandidateSetIncomplete {
 		request.Instructions += "\n\n" + conversationRouteIncompleteCandidatesInstructions

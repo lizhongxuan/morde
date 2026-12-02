@@ -56,7 +56,7 @@ var (
 	errResponseRead             = errors.New("could not read model provider response")
 )
 
-const maxProviderDurableRetryAfter = 24 * time.Hour
+const maxProviderDurableRetryAfter = app.ModelRetryDurableHorizon
 
 // ResponsesClient calls allowed model providers without following redirects
 // or allowing requests to resolve to non-public addresses.

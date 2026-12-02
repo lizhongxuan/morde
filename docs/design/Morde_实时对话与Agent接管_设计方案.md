@@ -134,11 +134,10 @@
 
 ## 自动恢复的灰度与停止策略
 
-- 自动恢复保持默认关闭。当前 `MORDE_TASK_MODEL_RECOVERY_AUTO` 在 Portal 启动时读取并作用于整组 Portal/Task Worker；线上是单一 `portal serve`，没有独立 Worker cohort、用户分组或恢复专属指标，因此不能安全地把它作为线上灰度开关。
+- Portal 源码默认对符合资格的只读任务启用自动恢复。启动参数 `MORDE_TASK_MODEL_RECOVERY_AUTO=false` 可关闭同组 Portal 与 Task Worker 的自动尝试。每次恢复检查最早执行时间，最多两次尝试。第二次仅接受第一次自动尝试已结算、确认零用量的拒绝，并沿用原根会话和原只读检查点。[实施与回归](Morde-OpenClaw-Go增强实施任务todo清单文档.md#t02-扩展安全子集的有界模型重试)
 - 关闭后，尚未启动的自动恢复计划必须原子退回 `waiting_user / task_model_recovery_retry_available`，将恢复记录降为 `retry_available`，保留一次明确的手动入口；不得消费自动尝试额度或派发模型请求。用户主动点击后的计划标记 `automatic=false`，仍走原权限、修订、账本和 checkpoint fence。
 - 已开始的模型调用、结果或用量未知的调用不因开关变化而重新派发。必须先按已存在账本与 checkpoint 事实恢复；无法证明未产生副作用时只暂停并说明。
-- 未来灰度启用前，必须有独立 cohort 与可单独关停的门控，并用低基数指标比较「无有效入口却提示等待用户」、原会话终态回告覆盖率、自动恢复成功率及额外模型调用。指标不得包含 owner、Task、conversation 或 call ID。发生重复副作用或跨权限展示时立即关闭 cohort 并保留任务记录。
-- 这轮新增了关闭门时将排队自动计划原子退回手动入口的实现及测试。独立 cohort 和灰度指标仍未实现，所以线上继续关闭自动恢复，不能把默认关闭或隔离测试写成灰度通过。
+- 线上灰度沿用独立 cohort 和可单独关停的门控要求，验证原会话终态回告覆盖率、自动恢复成功率及额外模型调用。指标不得包含 owner、Task、conversation 或 call ID。本地验证的模型和工具为隔离夹具，实际提供方与线上灰度待验。
 
 ### 2026-11-28 真实 PC 搜索后续复现与处理方案
 

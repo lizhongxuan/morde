@@ -74,7 +74,7 @@ func parseLegacyPCPortalEnabled(value string, set bool) (bool, error) {
 
 func parseTaskModelRecoveryAuto(value string, set bool) (bool, error) {
 	if !set {
-		return false, nil
+		return true, nil
 	}
 	enabled, err := strconv.ParseBool(value)
 	if err != nil {

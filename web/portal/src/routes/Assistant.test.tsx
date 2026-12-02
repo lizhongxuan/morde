@@ -3443,6 +3443,23 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('heading', { name: other.title })).toBeInTheDocument();
   });
 
+  it('keeps a paused project task in the details panel without opening a personal chat', async () => {
+    const projectConversationID = 'c7654321';
+    const pausedTask: Task = { ...task, id: 'q7654321', conversation_id: projectConversationID, objective: '核对固定区间',
+      status: 'waiting_user', waiting_reason: 'workspace_range_repeat', result: null, finished_at: null,
+      conversation_target: { kind: 'project', conversation_id: projectConversationID, project_id: 'j7654321' } };
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.tasks).mockResolvedValue({ items: [pausedTask], next_cursor: null });
+    vi.mocked(portalApi.task).mockResolvedValue(pausedTask);
+    const user = userEvent.setup();
+    renderPage();
+
+    await openTaskDynamics();
+    await user.click(await screen.findByRole('button', { name: /查看任务：核对固定区间，重复读取已暂停/ }));
+    expect(await screen.findByRole('region', { name: '任务详情：核对固定区间' })).toBeInTheDocument();
+    expect(vi.mocked(portalApi.conversationMessages).mock.calls.some(([id]) => id === projectConversationID)).toBe(false);
+  });
+
   it('shows recent task network errors globally and retries from the sidebar', async () => {
     mockCommon({ conversations: [conversation] });
     let recentReads = 0;

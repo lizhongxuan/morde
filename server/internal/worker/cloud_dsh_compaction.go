@@ -32,6 +32,7 @@ type CloudDSHConversationSummaryRequest struct {
 	PreviousSummaryVersion int64
 	PreviousSummarySHA256  []byte
 	PendingPredecessor     bool
+	Predecessor            *app.ConversationPredecessorSource
 }
 
 type CloudDSHConversationSummaryEstimateRequest struct {
@@ -202,7 +203,7 @@ func (c *CloudDSHConversationCoordinator) CompactConversationSummary(ctx context
 	}
 	inputDigest, err := conversationSummaryOperationInputDigest(operation.Identity, operation.BaselineVersion,
 		request.PreviousSummaryVersion, request.PreviousSummarySHA256, modelID, contextWindow,
-		request.PendingPredecessor, request.Sources)
+		request.PendingPredecessor, request.Predecessor, request.Sources)
 	if err != nil || !bytes.Equal(inputDigest, operation.InputSHA256) {
 		return CloudDSHConversationSummaryResult{}, domain.NewError(domain.CodeConflict, "conversation summary input changed")
 	}

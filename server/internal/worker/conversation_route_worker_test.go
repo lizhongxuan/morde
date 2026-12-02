@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1860,23 +1861,40 @@ func TestConversationRouteWorkerCommitsBoundedDSHSummaryBeforeRouting(t *testing
 }
 
 func TestConversationRouteWorkerMarksPendingPredecessorSummaryIncomplete(t *testing.T) {
-	worker, route, models, store, sealer, identity, _ := newSummaryRouteWorkerHarness(t,
-		strings.Repeat("事实", 13_000), 100_000,
-		CloudDSHConversationSummaryResult{Text: "Keep the preceding request unresolved.", ModelID: "p1234567", SessionID: "summary-session", Through: 12})
+	const requirement = "报告提交前必须经蓝组复核。"
+	const modelSummary = "Keep the preceding request unresolved."
+	prefix := strings.Repeat("事实", 6500)
+	original := prefix + requirement + prefix
+	worker, route, models, store, sealer, identity, digest := newSummaryRouteWorkerHarness(t, original, 100_000,
+		CloudDSHConversationSummaryResult{Text: modelSummary, ModelID: "p1234567", SessionID: "summary-session", Through: 12})
 	route.claim.Input.PreviousClientMessageID = "previous-client-message"
+	route.contextWindow = 32_768
+	originalQuote := app.ConversationPredecessorSource{MessageID: "m1234567", Sequence: 1, SHA256: hex.EncodeToString(digest),
+		ContentBytes: int64(len(original)), StartByte: int64(len(prefix)), EndByte: int64(len(prefix) + len(requirement)),
+		Quote: requirement, Truncated: true}
+	route.snapshot.Context.PreviousMessageID = originalQuote.MessageID
+	route.snapshot.Context.PreviousUnresolved = true
+	route.snapshot.Context.PendingPredecessor = &originalQuote
 	page := worker.options.SummaryInputs.(summaryInputPageStub).page
 	page.PendingPredecessor = true
+	page.Predecessor = &originalQuote
 	worker.options.SummaryInputs = summaryInputPageStub{page: page}
-	committed, err := worker.compactConversationSummary(context.Background(), route.claim, "p1234567")
-	if err != nil || !committed || !models.request.PendingPredecessor || !store.commit.PendingPredecessor {
-		t.Fatalf("pending predecessor state was not carried through compaction: committed=%t request=%+v commit=%+v err=%v",
-			committed, models.request, store.commit, err)
+	found, err := worker.RunOnce(context.Background())
+	if err != nil || !found || !models.request.PendingPredecessor || !store.commit.PendingPredecessor ||
+		store.commit.Predecessor == nil || *store.commit.Predecessor != originalQuote || models.classifies != 1 {
+		t.Fatalf("pending original did not reach compaction and classification: found=%t committed=%t classified=%d err=%v",
+			found, store.commit.Predecessor != nil, models.classifies, err)
 	}
 	opened, err := app.OpenConversationSummary(sealer, app.StoredConversationSummary{Identity: identity, Version: 1,
 		OperationID: "o1234567", SummarySHA256: store.commit.SummarySHA256, SourcesSHA256: store.commit.SourcesSHA256,
 		Ciphertext: store.commit.Ciphertext, Sources: store.commit.Sources})
-	if err != nil || !strings.HasPrefix(opened.Text, conversationSummaryIncompleteNotice+"\n\n") {
-		t.Fatalf("pending predecessor summary was not marked incomplete: text=%q err=%v", opened.Text, err)
+	if err != nil || opened.Text != conversationSummaryIncompleteNotice+"\n\n"+modelSummary ||
+		opened.Predecessor == nil || *opened.Predecessor != originalQuote {
+		t.Fatalf("sealed summary lost its incomplete state or original quote: text=%q err=%v", opened.Text, err)
+	}
+	request, err := app.ConversationRouteModelRequest(route.classified)
+	if err != nil || !strings.Contains(request.Input[0].Text, requirement) {
+		t.Fatalf("model omission also removed the requirement from the routing judgment: err=%v", err)
 	}
 }
 

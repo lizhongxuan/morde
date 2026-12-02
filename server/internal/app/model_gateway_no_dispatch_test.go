@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"morde/server/internal/domain"
 )
@@ -66,7 +67,7 @@ func TestTaskModelGatewayEmitsRetryableFailureOnlyAfterConfirmedZeroUsageSettlem
 		t.Fatal(err)
 	}
 	call.CallID = call.Task.RecoveryDSHCallID
-	client.err = &ModelClientError{Kind: ModelErrorRateLimited, Stage: "provider_status", ConfirmedNoUsage: true}
+	client.err = &ModelClientError{Kind: ModelErrorRateLimited, Stage: "provider_status", ConfirmedNoUsage: true, RetryAfter: 4 * time.Second}
 	_, err = service.Complete(context.Background(), call)
 	var retryable *TaskModelRetryableFailureError
 	if !errors.As(err, &retryable) || client.calls != 1 || store.settleN != 1 || store.settlement.Unknown ||
@@ -78,7 +79,9 @@ func TestTaskModelGatewayEmitsRetryableFailureOnlyAfterConfirmedZeroUsageSettlem
 	}
 	evidence := retryable.TaskModelRecoveryFailureEvidence()
 	if evidence.Kind != TaskModelRecoveryFailureProviderReject || evidence.ProviderErrorKind != ModelErrorRateLimited ||
-		evidence.CallID != call.CallID || evidence.ModelID != call.ModelID || len(evidence.RequestDigest) != 32 || !evidence.UsageKnown {
+		evidence.CallID != call.CallID || evidence.LedgerCallID != call.Task.RecoveryCallID ||
+		evidence.RetryAfter != 4*time.Second || evidence.RetryAfterExceedsDurableHorizon ||
+		evidence.ModelID != call.ModelID || len(evidence.RequestDigest) != 32 || !evidence.UsageKnown {
 		t.Fatalf("retry evidence is incomplete or unbounded: %+v", evidence)
 	}
 

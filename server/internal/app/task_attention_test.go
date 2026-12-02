@@ -317,11 +317,12 @@ func attentionRecoveryIntent(value task.Task, state task.ModelRecoveryState) tas
 	recoveryCallID, _ := TaskModelRecoveryCallID(value.ID, *value.CurrentRevision, callID, 5)
 	recoveryDSHCallID, _ := TaskModelRecoveryDSHCallID(value.ID, *value.CurrentRevision, callID, 5)
 	return task.ModelRecoveryIntent{TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
-		TaskRevision: *value.CurrentRevision, AuthorizationVersion: value.Authorization.Version, AgentInstanceID: "agent_123",
+		TaskRevision: *value.CurrentRevision, Attempt: 1, AuthorizationVersion: value.Authorization.Version, AgentInstanceID: "agent_123",
 		AgentGeneration: 2, AgentSessionID: "session_123", FailedLeaseOwner: "worker-1", FailedLeaseVersion: 4,
-		EngineVersion: "engine", ProfileVersion: "profile", FailedCallID: callID, FailedModelID: "p1234567",
+		EngineVersion: "engine", ProfileVersion: "profile", FailedCallID: callID, FailedLedgerCallID: callID, FailedModelID: "p1234567",
 		FailedRequestDigest: make([]byte, 32), FailedThroughSequence: 5,
 		CheckpointThroughSequence: 5, CheckpointDigest: make([]byte, 32), ToolsetDigest: make([]byte, 32),
+		ResumeThroughSequence: 5, ResumeDigest: make([]byte, 32),
 		RecoveryCallID: recoveryCallID, RecoveryDSHCallID: recoveryDSHCallID, State: state, EventSequence: value.EventSequence}
 }
 

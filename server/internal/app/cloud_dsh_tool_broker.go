@@ -1708,6 +1708,9 @@ func (b *CloudDSHToolBroker) Execute(ctx context.Context, claimed task.Task, cal
 // another tool-call budget unit. A missing result may be run only when no
 // operation exists; a checkpointed result must match a terminal ledger result.
 func (b *CloudDSHToolBroker) Reconcile(ctx context.Context, claimed task.Task, call ModelToolCall, checkpointOutput *string) (AgentToolResult, error) {
+	if result, handled, err := b.reconcileWorkspaceRangeFromPriorRevision(ctx, claimed, call, checkpointOutput); handled {
+		return mapTaskInputPendingResult(result, err)
+	}
 	ctx = b.toolActivityContext(ctx, claimed, call)
 	result, err := b.execute(ctx, claimed, call, true, checkpointOutput)
 	return mapTaskInputPendingResult(result, err)
@@ -3320,7 +3323,13 @@ func freshCloudDSHStartupFenceMatches(claimed, current task.Task) bool {
 }
 
 func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentModelFailureDiagnostic {
-	if value.Stage != "model_response_validation" && value.Stage != "model_call_reservation" {
+	switch value.Stage {
+	case "model_response_validation", "model_call_reservation":
+	case "model_gateway":
+		if value.ReasonCode != TaskModelRetryAfterHorizonReason && value.ReasonCode != TaskModelRecoveryAttemptsExhaustedReason {
+			value.Stage = ""
+		}
+	default:
 		value.Stage = ""
 	}
 	switch value.Category {
@@ -3344,6 +3353,14 @@ func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentMod
 		"task_budget_reservation_exceeded", TaskModelToolBatchTruncatedReason, TaskModelOutputLimitNoVisibleResultReason:
 	case TaskModelBudgetStageMinimumReason:
 		if value.Stage != "model_call_reservation" || value.Category != "quota_exhausted" {
+			value.ReasonCode = ""
+		}
+	case TaskModelRetryAfterHorizonReason:
+		if value.Stage != "model_gateway" || value.Category != "rate_limited" {
+			value.ReasonCode = ""
+		}
+	case TaskModelRecoveryAttemptsExhaustedReason:
+		if value.Stage != "model_gateway" || (value.Category != "rate_limited" && value.Category != "unavailable") {
 			value.ReasonCode = ""
 		}
 	default:
@@ -3447,6 +3464,13 @@ func (b *CloudDSHToolBroker) pauseRecovery(ctx context.Context, claimed task.Tas
 	if diagnostic.Category == "rate_limited" || diagnostic.Category == "provider_rate_limited" {
 		title = "模型服务暂时限流"
 		summary = "模型服务暂时限流，任务已暂停；本次调用结果和用量如尚未确认，需先核对后再恢复。"
+		if diagnostic.ReasonCode == TaskModelRetryAfterHorizonReason {
+			summary = "模型服务要求等待超过 24 小时，任务已暂停。已完成的操作和结果仍保留在当前任务中。"
+		}
+	}
+	if diagnostic.ReasonCode == TaskModelRecoveryAttemptsExhaustedReason {
+		title = "模型重试已耗尽"
+		summary = "两次重试均被模型服务拒绝，任务已暂停。已完成的操作和结果仍保留在当前任务中。"
 	}
 	if diagnostic.Category == "attachment_reader_unavailable" {
 		title = "当前模型无法读取附件"

@@ -262,7 +262,10 @@ WHERE wait.task_id=t.id AND wait.owner_id=t.owner_id AND wait.task_revision=t.cu
 )`
 
 const taskQueuedClaimPredicate = `(t.status='queued' AND
-(t.waiting_reason<>'external_conditions' OR ` + taskExternalWaitClaimPredicate + `))`
+(t.waiting_reason<>'external_conditions' OR ` + taskExternalWaitClaimPredicate + `)
+AND NOT EXISTS (SELECT 1 FROM task_model_recovery_schedules recovery
+  WHERE recovery.task_id=t.id AND recovery.owner_id=t.owner_id AND recovery.task_revision=t.current_revision
+    AND recovery.state='scheduled' AND recovery.not_before>clock_timestamp()))`
 
 const taskQueueClaimOrder = `ORDER BY
   CASE WHEN t.created_at <= transaction_timestamp() - interval '15 minutes' THEN 0 ELSE 1 END,
@@ -2632,6 +2635,9 @@ func (s *Store) CommitTaskProgress(ctx context.Context, progress app.TaskProgres
 	if progress.TaskID == "" || progress.LeaseOwner == "" || progress.LeaseVersion < 1 || !validTaskStatus(progress.Status) {
 		return task.Event{}, domain.InvalidArgument("progress", "task progress fields are invalid")
 	}
+	if err := validateWorkspaceRangeRepeatPauseProgress(progress); err != nil {
+		return task.Event{}, err
+	}
 	if (progress.FreshStartupFence != nil || progress.StoppedRecoveryFence != nil) &&
 		(progress.ToolCall != nil || progress.AgentCompletionFence != nil || len(progress.Artifacts) != 0 ||
 			progress.PendingRequest != nil || progress.TaskMediaApproval != nil || progress.ClarificationRequest != nil ||
@@ -3001,6 +3007,11 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 		}
 		if current.LeaseOwner != progress.LeaseOwner || current.LeaseVersion != progress.LeaseVersion || !leaseValid || !revisionReady || current.Status != string(task.StatusRunning) {
 			return taskLeaseConflict()
+		}
+		if pause := progress.WorkspaceRangeRepeatPause; pause != nil {
+			if err := checkWorkspaceRangeRepeatPauseInTx(ctx, tx, current, currentRevision, *pause); err != nil {
+				return err
+			}
 		}
 		if fence := progress.FreshStartupFence; fence != nil {
 			if current.AuthVersion != fence.AuthorizationVersion || current.AgentGeneration != fence.AgentGeneration ||
@@ -3669,6 +3680,9 @@ RETURNING event_seq`,
 		}
 		if err != nil {
 			return fmt.Errorf("commit task progress: %w", err)
+		}
+		if err := finalizeTaskModelRecovery(ctx, tx, current, progress.Status, progress.WaitingReason); err != nil {
+			return err
 		}
 		if externalWaitSequence > 0 {
 			tag, err := tx.Exec(ctx, `UPDATE task_external_waits SET

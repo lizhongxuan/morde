@@ -63,7 +63,7 @@ test('account ready advertises a separate Task protocol revision', async t => {
   send(child, account)
   const [code] = await closed
   assert.equal(code, 0, `frames: ${frames.map(frame => frame.type).join(', ')}`)
-  assert.equal(ready.runtime_protocol_version, 2)
+  assert.equal(ready.runtime_protocol_version, 3)
   assert.equal(ready.engine_version, '0.2.0-rc.2')
 })
 

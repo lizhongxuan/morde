@@ -3567,11 +3567,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					(intent.State == task.ModelRecoveryScheduled || intent.State == task.ModelRecoveryAttempting) {
 					if !app.ValidTaskModelRecoveryIntent(*intent) || intent.AgentSessionID != rootIdentity.SessionID ||
 						intent.TaskRevision != cloudDSHTaskRevision(value) || intent.AuthorizationVersion != rootIdentity.AuthorizationVersion ||
-						intent.CheckpointThroughSequence != rootThrough || !bytes.Equal(intent.CheckpointDigest, rootDigest) {
-						return errors.New("dsh model recovery identity does not match the pinned checkpoint")
+						intent.ResumeThroughSequence != rootThrough || !bytes.Equal(intent.ResumeDigest, rootDigest) {
+						return errors.New("dsh model recovery identity does not match the resume checkpoint")
 					}
 					start["model_recovery"] = map[string]any{
 						"task_id": intent.TaskID, "task_revision": intent.TaskRevision,
+						"attempt":    intent.Attempt,
 						"session_id": intent.AgentSessionID, "authorization_version": intent.AuthorizationVersion,
 						"checkpoint_through_seq": intent.CheckpointThroughSequence,
 						"checkpoint_sha256":      hex.EncodeToString(intent.CheckpointDigest),
@@ -3964,22 +3965,31 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			budgetFence.AuthorizationVersion = state.identity.AuthorizationVersion
 			var recoveryLedgerCallID, recoveryDSHCallID string
 			ledgerCallID := frame.DSHCallID
+			plannerThrough := *frame.Through
 			if intent := value.ModelRecovery; intent != nil && state.identity.SessionID == rootIdentity.SessionID &&
-				frame.DSHCallID == intent.RecoveryDSHCallID && frame.Through != nil && *frame.Through == intent.CheckpointThroughSequence {
-				failedCallID, callIDErr := app.DSHModelCallID(value.ID, state.identity.SessionID, *frame.Through)
+				frame.DSHCallID == intent.RecoveryDSHCallID && state.lastModel < 0 && state.restoreThrough == intent.ResumeThroughSequence {
+				failedCallID, callIDErr := app.DSHModelCallID(value.ID, state.identity.SessionID, intent.CheckpointThroughSequence)
 				if !app.ValidTaskModelRecoveryIntent(*intent) || callIDErr != nil || failedCallID != intent.FailedCallID ||
 					(intent.State != task.ModelRecoveryScheduled && intent.State != task.ModelRecoveryAttempting) {
 					return errors.New("dsh adaptive recovery budget identity is invalid")
 				}
 				recoveryLedgerCallID, recoveryDSHCallID = intent.RecoveryCallID, intent.RecoveryDSHCallID
 				ledgerCallID = recoveryLedgerCallID
+				plannerThrough = intent.CheckpointThroughSequence
 			} else {
 				expectedCallID, callIDErr := app.DSHModelCallID(value.ID, state.identity.SessionID, *frame.Through)
 				if callIDErr != nil || expectedCallID != frame.DSHCallID {
 					return errors.New("dsh model budget call identity does not match its checkpoint")
 				}
 			}
-			plannerRequest := CloudDSHModelBudgetPlanRequest{Fence: budgetFence, ThroughSeq: *frame.Through,
+			stopped, err := e.pauseCloudDSHWorkspaceRangeRepeat(ctx, value, state, fence, states, input)
+			if err != nil {
+				return err
+			}
+			if stopped {
+				continue
+			}
+			plannerRequest := CloudDSHModelBudgetPlanRequest{Fence: budgetFence, ThroughSeq: plannerThrough,
 				TaskRevision: cloudDSHTaskRevision(value), SessionID: state.identity.SessionID, ModelID: value.ModelID,
 				Turn: *frame.Turn, Step: *frame.Step, CallID: frame.CallID, DSHCallID: frame.DSHCallID,
 				RecoveryCallID: recoveryLedgerCallID, RecoveryDSHCallID: recoveryDSHCallID, RequestDigest: digest,
@@ -4053,8 +4063,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			recoveryFrame := false
 			if intent := value.ModelRecovery; intent != nil && state.identity.SessionID == rootIdentity.SessionID &&
-				frame.ID == intent.RecoveryDSHCallID && state.resume && state.restoreThrough == intent.CheckpointThroughSequence &&
-				state.lastModel < 0 && state.through >= intent.CheckpointThroughSequence {
+				frame.ID == intent.RecoveryDSHCallID && state.resume && state.restoreThrough == intent.ResumeThroughSequence &&
+				state.lastModel < 0 && state.through >= intent.ResumeThroughSequence {
 				failedCallID, failedCallErr := app.DSHModelCallID(value.ID, state.identity.SessionID, intent.CheckpointThroughSequence)
 				recoveryFrame = app.ValidTaskModelRecoveryIntent(*intent) && failedCallErr == nil && intent.FailedCallID == failedCallID &&
 					(intent.State == task.ModelRecoveryScheduled || intent.State == task.ModelRecoveryAttempting)
@@ -4100,6 +4110,15 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if cancelRequested {
 				continue
 			}
+			if !modelBudgetAdmission {
+				stopped, err := e.pauseCloudDSHWorkspaceRangeRepeat(ctx, value, state, fence, states, input)
+				if err != nil {
+					return err
+				}
+				if stopped {
+					continue
+				}
+			}
 			modelFence := cloudDSHModelFence(fence, state.identity.SessionID, state.through, cloudDSHTaskRevision(value))
 			if intent := value.ModelRecovery; recoveryFrame && intent != nil &&
 				(intent.State == task.ModelRecoveryScheduled || intent.State == task.ModelRecoveryAttempting) && state.identity.SessionID == rootIdentity.SessionID {
@@ -4124,6 +4143,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			queuedModelIDs = append(queuedModelIDs, frame.ID)
 		case "model_cancel":
 			callID, err := app.DSHModelCallID(value.ID, state.identity.SessionID, state.lastModel)
+			if pending := pendingModels[frame.ID]; pending != nil && pending.identity == state.identity &&
+				pending.modelCall.Task != nil && pending.modelCall.Task.RecoveryDSHCallID == frame.ID {
+				callID = frame.ID
+			}
 			if state.lastModel < 0 || err != nil || frame.ID != callID {
 				return errors.New("dsh model cancellation identity is invalid")
 			}
@@ -4523,7 +4546,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					return errCloudDSHPersonalMemoryChanged
 				}
 			}
-			if !recoveredPersonalResult && webResearchPolicyDenial == "" {
+			repeatedWorkspaceRange := false
+			if !recoveredPersonalResult && webResearchPolicyDenial == "" && !retryCall {
+				repeatedWorkspaceRange, err = e.cloudDSHWorkspaceRangeRepeat(ctx, value, state, frame.CallID, call, recoveryCall)
+				if err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "workspace_range_repeat_reconciliation", err)
+				}
+				if repeatedWorkspaceRange {
+					result = app.AgentToolResult{Status: app.AgentToolFailed, Output: app.WorkspaceRangeRepeatDenial}
+				}
+			}
+			if !recoveredPersonalResult && webResearchPolicyDenial == "" && !repeatedWorkspaceRange {
 				if frame.Name == cloudDSHResultEvidenceToolName {
 					result = app.AgentToolResult{Status: app.AgentToolSucceeded, Output: "Evidence map received as an untrusted claim. It is retained only if references resolve and the final answer exactly matches the text in the assistant message that submitted it."}
 				} else if cloudDSHJobTool(frame.Name) {
@@ -4682,7 +4715,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return cloudDSHToolExecutionFailureFor(frame, "result_output_invalid", nil)
 			}
 			if result.Status == app.AgentToolFailed && !result.TerminalForAttempt {
-				if webResearchPolicyDenial != "" {
+				if repeatedWorkspaceRange {
+					e.cloudDSHDiagnosticLogger(ctx, value, state).Info("DSH skipped a verified repeat Workspace read",
+						zap.String("tool_name", frame.Name), zap.String("tool_call_id", safeCloudDSHDiagnosticCallID(frame.CallID)))
+				} else if webResearchPolicyDenial != "" {
 					e.cloudDSHDiagnosticLogger(ctx, value, state).Info("DSH web research call was stopped by its bounded policy",
 						zap.String("operation", "tool_call"),
 						zap.String("tool_call_id", safeCloudDSHDiagnosticCallID(frame.CallID)),

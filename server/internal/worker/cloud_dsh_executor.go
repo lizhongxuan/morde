@@ -361,13 +361,25 @@ func cloudDSHModelResultErrorForCall(err error, call app.ModelCall, checkpoints 
 		failure.reasonCode = "task_budget_reservation_exceeded"
 	}
 	var source cloudDSHModelRecoveryFailureSource
-	if !errors.As(err, &source) || call.Source != app.ModelCallTask || call.Task == nil ||
-		call.Task.RecoveryCallID != "" || call.Task.RecoveryDSHCallID != "" {
+	if !errors.As(err, &source) || call.Source != app.ModelCallTask || call.Task == nil {
 		return failure
 	}
 	evidence := source.TaskModelRecoveryFailureEvidence()
 	wantCallID, callIDErr := app.DSHModelCallID(call.Task.TaskID, call.Task.AgentSessionID, call.Task.ThroughSequence)
+	wantLedgerCallID := call.LedgerCallID
+	if wantLedgerCallID == "" {
+		wantLedgerCallID = wantCallID
+	}
+	attempt := 0
+	if call.Task.RecoveryCallID != "" || call.Task.RecoveryDSHCallID != "" {
+		attempt = app.TaskModelRecoveryAttemptForFence(*call.Task)
+		if attempt == 0 || evidence.Kind != app.TaskModelRecoveryFailureProviderReject || evidence.LedgerCallID != call.Task.RecoveryCallID {
+			return failure
+		}
+		wantCallID, wantLedgerCallID = call.Task.RecoveryDSHCallID, call.Task.RecoveryCallID
+	}
 	if callIDErr != nil || evidence.TaskFence != *call.Task || evidence.CallID != call.CallID || evidence.CallID != wantCallID ||
+		evidence.LedgerCallID != "" && evidence.LedgerCallID != wantLedgerCallID ||
 		!evidence.UsageKnown || evidence.InputTokens != 0 || evidence.OutputTokens != 0 || evidence.ModelID != call.ModelID ||
 		len(evidence.RequestDigest) != 32 {
 		return failure
@@ -377,12 +389,20 @@ func cloudDSHModelResultErrorForCall(err error, call app.ModelCall, checkpoints 
 		if evidence.ProviderErrorKind != "" {
 			return failure
 		}
-		noDispatch := app.TaskModelNoDispatchEvidence{TaskFence: evidence.TaskFence, CallID: evidence.CallID,
+		noDispatch := app.TaskModelNoDispatchEvidence{TaskFence: evidence.TaskFence, CallID: evidence.CallID, LedgerCallID: evidence.LedgerCallID,
 			ModelID: evidence.ModelID, RequestDigest: append([]byte(nil), evidence.RequestDigest...), UsageKnown: evidence.UsageKnown,
 			InputTokens: evidence.InputTokens, OutputTokens: evidence.OutputTokens}
 		failure.noDispatch = &noDispatch
 	case app.TaskModelRecoveryFailureProviderReject:
 		if evidence.ProviderErrorKind != app.ModelErrorRateLimited && evidence.ProviderErrorKind != app.ModelErrorUnavailable {
+			return failure
+		}
+		if evidence.RetryAfterExceedsDurableHorizon {
+			failure.stage, failure.reasonCode = "model_gateway", app.TaskModelRetryAfterHorizonReason
+			return failure
+		}
+		if attempt == app.TaskModelRecoveryMaxAttempts {
+			failure.stage, failure.reasonCode = "model_gateway", app.TaskModelRecoveryAttemptsExhaustedReason
 			return failure
 		}
 	default:
@@ -675,8 +695,8 @@ func pauseCloudDSHModelRecovery(ctx context.Context, tools CloudDSHRecoveryTools
 		if failure != nil && checkpoint != nil {
 			if scheduler, ok := tools.(cloudDSHTaskModelRecoveryScheduler); ok {
 				checkpointTask := value
-				checkpointTask.CheckpointThroughSequence = checkpoint.ThroughSequence
-				checkpointTask.CheckpointDigest = append([]byte(nil), checkpoint.Digest...)
+				checkpointTask.CheckpointThroughSequence = checkpoint.ResumeThrough
+				checkpointTask.CheckpointDigest = append([]byte(nil), checkpoint.ResumeDigest...)
 				scheduled, err := scheduler.ScheduleTaskModelRecovery(ctx, checkpointTask, failure, checkpoint.ThroughSequence,
 					checkpoint.Digest, checkpoint.ToolsetDigest)
 				if scheduled || err != nil {
@@ -1275,7 +1295,8 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
 	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
 		!errors.Is(err, errCloudDSHNextActionPending) &&
-		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, errCloudDSHModelResultUnavailable) &&
+		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, ErrCloudDSHWaitingForUser) &&
+		!errors.Is(err, errCloudDSHModelResultUnavailable) &&
 		!errors.Is(err, errCloudDSHPersonalMemoryChanged) &&
 		!errors.Is(err, errCloudDSHModelBudgetCapacityWaiting) && recoveringAgent && ctx.Err() == nil {
 		if recoveryTools, ok := e.options.Tools.(CloudDSHRecoveryTools); ok {

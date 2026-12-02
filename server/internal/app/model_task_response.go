@@ -170,10 +170,6 @@ func taskModelResponseAAD(reservation ModelCallReservation) (taskModelResponseId
 	if err != nil {
 		return taskModelResponseIdentity{}, nil, domain.InvalidArgument("task_model_response", "task model response call identity is invalid")
 	}
-	recoveryDSHCallID, dshRecoveryErr := TaskModelRecoveryDSHCallID(reservation.Task.TaskID, reservation.Task.TaskRevision,
-		failedCallID, reservation.Task.ThroughSequence)
-	recoveryLedgerCallID, ledgerRecoveryErr := TaskModelRecoveryCallID(reservation.Task.TaskID, reservation.Task.TaskRevision,
-		failedCallID, reservation.Task.ThroughSequence)
 	if reservation.Task.RecoveryCallID == "" {
 		if adaptiveBudget {
 			if dshCallID != failedCallID || !strings.HasPrefix(reservation.CallID, "mdl_") ||
@@ -183,9 +179,8 @@ func taskModelResponseAAD(reservation ModelCallReservation) (taskModelResponseId
 		} else if dshCallID != failedCallID || reservation.CallID != failedCallID || reservation.Task.RecoveryDSHCallID != "" {
 			return taskModelResponseIdentity{}, nil, domain.InvalidArgument("task_model_response", "task model response call identity is invalid")
 		}
-	} else if dshRecoveryErr != nil || ledgerRecoveryErr != nil || dshCallID != recoveryDSHCallID ||
-		reservation.CallID != recoveryLedgerCallID || reservation.Task.RecoveryDSHCallID != recoveryDSHCallID ||
-		reservation.Task.RecoveryCallID != recoveryLedgerCallID || reservation.CallID == dshCallID {
+	} else if TaskModelRecoveryAttemptForFence(*reservation.Task) == 0 ||
+		dshCallID != reservation.Task.RecoveryDSHCallID || reservation.CallID != reservation.Task.RecoveryCallID {
 		return taskModelResponseIdentity{}, nil, domain.InvalidArgument("task_model_response", "task model response call identity is invalid")
 	}
 	identity := taskModelResponseIdentity{Version: 1, OwnerID: reservation.OwnerID, TaskOwnerID: reservation.Task.OwnerID,

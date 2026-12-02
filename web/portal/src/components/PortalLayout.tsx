@@ -6,8 +6,9 @@ import { ToastNoticeCenter, useToast } from '../app/toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MordeIcon, type MordeIconName } from './MordeIcon';
 
-const primaryLinks: { to: string; label: string; icon: MordeIconName; end?: boolean; view?: 'goals' | 'schedules' }[] = [
+const primaryLinks: { to: string; label: string; icon: MordeIconName; end?: boolean; view?: 'goals' | 'schedules'; userOnly?: boolean }[] = [
   { to: '/assistant', label: '对话', icon: 'chat' },
+  { to: '/projects', label: '项目', icon: 'folder', userOnly: true },
   { to: '/reviews', label: '审核', icon: 'shield' },
   { to: '/goals?view=goals', label: '目标', icon: 'target', view: 'goals' },
   { to: '/goals?view=schedules', label: '定时计划', icon: 'refresh', view: 'schedules' },
@@ -261,7 +262,8 @@ export function PortalLayout() {
       <Link to="/assistant" className="morde-brand" aria-label="Morde 对话" title="Morde 对话"><span className="morde-brand-mark" aria-hidden="true">M</span><span><strong>Morde</strong><small>PC 用户端</small></span></Link>
       <nav id="primary-navigation" className="morde-navigation" aria-label="工作导航">
         <span className="morde-nav-heading">工作</span>
-        {primaryLinks.map(({ to, label, icon, end, view }) => {
+        {primaryLinks.map(({ to, label, icon, end, view, userOnly }) => {
+          if (userOnly && user?.role !== 'user') return null;
           if (view) {
             const activeView = new URLSearchParams(location.search).get('view') === 'schedules' ? 'schedules' : 'goals';
             const active = location.pathname === '/goals' && activeView === view;
@@ -285,7 +287,6 @@ export function PortalLayout() {
               <NavLink to={settingsEntry.to} className="morde-account-menu-action" aria-label={settingsEntry.label} title={settingsEntry.label}><MordeIcon name={settingsEntry.icon} />{settingsEntry.label}</NavLink>
               <NavLink to="/notifications" className="morde-account-menu-action" aria-label="查看通知" title="查看通知"><MordeIcon name="bell" />通知</NavLink>
               <NavLink to="/codex" className="morde-account-menu-action" aria-label="Codex 会话" title="Codex 会话"><MordeIcon name="spark" />Codex 会话</NavLink>
-              {user?.role === 'user' && <NavLink to="/projects" className="morde-account-menu-action" aria-label="项目" title="项目"><MordeIcon name="folder" />项目</NavLink>}
               {(user?.role === 'admin' || user?.role === 'super_admin') && <a className="morde-account-menu-action" href="/admin/" aria-label="切换至管理后台"><MordeIcon name="link" />切换至管理后台</a>}
               <button className="morde-account-menu-action morde-profile-logout" type="button" onClick={() => setLogoutConfirmationOpen(true)} aria-label="退出登录" title="退出登录"><MordeIcon name="logout" />退出登录</button>
             </div>

@@ -223,6 +223,14 @@ func agentToolCallDurableState(ctx context.Context, tx pgx.Tx, value app.ModelTa
 	if err != nil {
 		return false, false, err
 	}
+	if call.Name == "morde_workspace_read_range" && !durable {
+		// This bounded read and its no-dispatch denial settle as Task Steps.
+		// They have no external operation ledger to rebind on recovery.
+		durable, err = workspaceRangeReadWasSettled(ctx, tx, value, rootSessionID, call)
+		if err != nil {
+			return false, false, err
+		}
+	}
 	if call.Name == "dsh_delegate" {
 		rows, err := tx.Query(ctx, `SELECT spawn_key,request_hash FROM task_agent_sessions
 WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3`, value.TaskID, value.OwnerID, value.AgentSessionID)

@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <link rel="icon" href="data:," />
+    <title>Morde 自优化 Grok Bot 架构图 v1.1</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800;900&display=swap" rel="stylesheet" />
+    <style>
+      button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2rem; }
+      :root{
+        --bg:#FFFAF1;
+        --card:#FFFFFF;
+        --ink:#22364F;
+        --ink-soft:#5A718C;
+        --blue:#60A5FA;
+        --blue-deep:#2563EB;
+        --blue-ink:#1D4ED8;
+        --line:#D9E7F7;
+        --peach:#FFF0DF;
+        --peach-line:#F5D3AC;
+        --main-bg:#E5EFFF;
+        --main-line:#AECBF8;
+        --base-bg:#E0F3FF;
+        --base-line:#A5D8F5;
+        --loop-bg:#DFF6EC;
+        --loop-line:#9FDDBE;
+        --trust-bg:#FFE9E1;
+        --trust-line:#F3BFA9;
+        --new-bg:#FFF3C4;
+        --new-ink:#8A6100;
+        --shadow:0 12px 28px rgba(96,165,250,.16),0 3px 8px rgba(96,165,250,.10);
+        --shadow-sm:0 6px 16px rgba(96,165,250,.14),0 2px 5px rgba(96,165,250,.08);
+        --radius:24px;
+      }
+      html{ color-scheme:light; }
+      body{
+        margin:0;
+        background:
+          radial-gradient(720px 340px at 12% -60px, #E3F0FF 0%, rgba(227,240,255,0) 70%),
+          radial-gradient(680px 320px at 92% 120px, #FFEEDD 0%, rgba(255,238,221,0) 70%),
+          var(--bg);
+        color:var(--ink);
+        font-family:"Nunito","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+        line-height:1.65;
+        -webkit-font-smoothing:antialiased;
+      }
+      h1,h2,h3,p,ul,ol,figure{ margin:0; }
+      ul,ol{ padding:0; list-style:none; }
+      .wrap{ max-width:1180px; margin:0 auto; padding:28px 18px 64px; }
+
+      /* ---------- header ---------- */
+      header{ padding:10px 4px 6px; }
+      .goal-tag{
+        display:inline-block; background:var(--blue); color:#fff; font-weight:800; font-size:13px;
+        padding:5px 14px; border-radius:999px; letter-spacing:.04em; box-shadow:var(--shadow-sm);
+      }
+      h1{ font-size:clamp(28px,4.6vw,42px); font-weight:900; line-height:1.25; margin-top:14px; color:#17395E; }
+      h1 .hl{ color:var(--blue-deep); }
+      .goal-line{ margin-top:10px; font-size:clamp(15px,2.2vw,18px); color:var(--ink-soft); max-width:46em; }
+      .goal-line strong{ color:var(--ink); }
+      .chips{ display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+      .chip{
+        background:#fff; border:2px solid var(--line); border-radius:999px; padding:5px 14px;
+        font-size:13.5px; font-weight:700; color:var(--ink-soft);
+      }
+      .chip b{ color:var(--blue-ink); }
+      .chip.hot{ border-color:var(--peach-line); background:var(--peach); color:#8A5A1D; }
+      .chip.hot b{ color:#B26A00; }
+
+      /* ---------- sections ---------- */
+      section{ margin-top:40px; }
+      .sec-head{ display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+      h2{ font-size:clamp(21px,3vw,27px); font-weight:900; color:#17395E; }
+      .sec-sub{ color:var(--ink-soft); font-size:14.5px; }
+      .hint{ font-size:13.5px; color:var(--blue-ink); font-weight:700; }
+
+      /* ---------- diagram ---------- */
+      .diagram{
+        background:var(--card); border:2px solid var(--line); border-radius:28px;
+        box-shadow:var(--shadow); padding:20px 18px 22px; margin-top:14px;
+      }
+      .band{ border-radius:20px; padding:14px 14px 16px; border:2px dashed transparent; }
+      .band + .flow{ margin:2px 0; }
+      .band-label{
+        display:flex; align-items:center; gap:10px; font-weight:900; font-size:15px; margin-bottom:12px; color:#17395E;
+      }
+      .band-label .n{
+        background:#fff; border:2px solid currentColor; border-radius:999px; min-width:30px; height:30px;
+        display:inline-flex; align-items:center; justify-content:center; font-size:13px; padding:0 10px;
+        white-space:nowrap; flex:0 0 auto;
+      }
+      .band-label .desc{ font-weight:600; font-size:13px; color:var(--ink-soft); }
+      .band-entry{ background:var(--peach); border-color:var(--peach-line); color:#9A6216; }
+      .band-main{ background:var(--main-bg); border-color:var(--main-line); color:#1D4ED8; }
+      .band-base{ background:var(--base-bg); border-color:var(--base-line); color:#0369A1; }
+      .band-loop{ background:var(--loop-bg); border-color:var(--loop-line); color:#047857; }
+      .band-trust{ background:var(--trust-bg); border-color:var(--trust-line); color:#C2410C; }
+
+      .nodes{ display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; }
+      .node{
+        flex:1 1 128px; max-width:220px; text-align:left; cursor:pointer;
+        background:#fff; border:2.5px solid rgba(255,255,255,.9); border-radius:18px;
+        padding:10px 12px 11px; box-shadow:var(--shadow-sm); color:var(--ink);
+        font-family:inherit; transition:transform .35s ease, border-color .35s ease, box-shadow .35s ease;
+        position:relative;
+      }
+      .node:hover{ transform:translateY(-2px); }
+      .node:focus-visible{ outline:3px solid var(--blue-deep); outline-offset:2px; }
+      .node .no{ font-size:11.5px; font-weight:900; color:var(--ink-soft); letter-spacing:.06em; }
+      .node .nm{ display:block; font-size:16px; font-weight:900; line-height:1.35; margin-top:1px; }
+      .node .ds{ display:block; font-size:12.5px; color:var(--ink-soft); line-height:1.45; margin-top:3px; font-weight:600; }
+      .node .badge-new{
+        position:absolute; top:-9px; right:10px; background:var(--new-bg); color:var(--new-ink);
+        border:1.5px solid #EBD27A; font-size:11px; font-weight:900; border-radius:999px; padding:1px 8px;
+      }
+      .node[aria-pressed="true"]{
+        border-color:var(--blue-deep); box-shadow:0 0 0 3px rgba(37,99,235,.18), var(--shadow);
+        transform:translateY(-2px);
+      }
+      .node.wide{ flex:1 1 260px; max-width:none; }
+      .entry-nodes .node{ cursor:default; }
+      .entry-nodes .node:hover{ transform:none; }
+      .arrow{
+        align-self:center; font-weight:900; color:var(--blue-deep); font-size:18px; flex:0 0 auto;
+      }
+      .flow{
+        display:flex; align-items:center; gap:10px; padding:7px 10px; color:var(--ink-soft);
+        font-size:13px; font-weight:700;
+      }
+      .flow .arr{ color:var(--blue-deep); font-size:16px; font-weight:900; white-space:nowrap; }
+      .flow .tag{
+        background:#fff; border:2px solid var(--line); border-radius:999px; padding:2px 12px; white-space:nowrap;
+      }
+      .flow .rule{ flex:1; border-top:2.5px dashed var(--line); }
+
+      /* ---------- detail panel ---------- */
+      .detail{
+        margin-top:16px; background:var(--card); border:2.5px solid var(--blue); border-radius:var(--radius);
+        box-shadow:var(--shadow); padding:20px 22px 22px;
+      }
+      .detail-top{ display:flex; align-items:flex-start; gap:14px; flex-wrap:wrap; }
+      .detail-no{
+        background:var(--main-bg); border:2px solid var(--main-line); color:var(--blue-ink);
+        font-weight:900; border-radius:14px; padding:8px 12px; font-size:14px; white-space:nowrap; text-align:center; line-height:1.3;
+      }
+      .detail h3{ font-size:21px; font-weight:900; color:#17395E; }
+      .detail .layer-name{ font-size:13px; color:var(--ink-soft); font-weight:700; }
+      .detail-grid{ display:grid; grid-template-columns:1fr 1fr; gap:14px 26px; margin-top:14px; }
+      .detail-grid .full{ grid-column:1 / -1; }
+      .dlabel{ font-size:12.5px; font-weight:900; letter-spacing:.08em; color:var(--blue-ink); margin-bottom:3px; }
+      .dtext{ font-size:15px; }
+      .dtext .fix{ background:var(--new-bg); border-radius:6px; padding:0 5px; font-weight:700; }
+      .borrow{ display:inline-block; background:var(--loop-bg); border:1.5px solid var(--loop-line); color:#065F46;
+        border-radius:999px; padding:2px 12px; font-size:13.5px; font-weight:800; }
+      .proj-tag{ display:inline-block; background:var(--base-bg); border:1.5px solid var(--base-line); color:#075985;
+        border-radius:999px; padding:2px 12px; font-size:13.5px; font-weight:800; }
+      .ladder{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:4px; }
+      .ladder .step{ background:var(--trust-bg); border:1.5px solid var(--trust-line); border-radius:12px;
+        padding:4px 10px; font-size:13px; font-weight:800; color:#7C2D12; }
+      .ladder .sep{ color:#C2410C; font-weight:900; }
+
+      /* ---------- audit fixes ---------- */
+      .fix-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; margin-top:14px; }
+      .fix-card{
+        background:#fff; border:2px solid var(--line); border-radius:20px; padding:14px 16px; box-shadow:var(--shadow-sm);
+        display:flex; gap:12px;
+      }
+      .fix-ico{
+        flex:0 0 auto; width:30px; height:30px; border-radius:50%; background:var(--loop-bg);
+        border:2px solid var(--loop-line); color:#047857; font-weight:900; display:flex; align-items:center; justify-content:center; font-size:15px;
+      }
+      .fix-card h3{ font-size:15.5px; font-weight:900; }
+      .fix-card p{ font-size:14px; color:var(--ink-soft); margin-top:2px; }
+      .fix-card p b{ color:var(--ink); }
+
+      /* ---------- projects ---------- */
+      .proj-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 400px),1fr)); gap:14px; margin-top:14px; }
+      .proj{
+        background:#fff; border:2px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow-sm);
+        padding:18px 20px 18px; display:flex; flex-direction:column; gap:8px;
+      }
+      .proj h3{ font-size:18px; font-weight:900; color:#17395E; }
+      .proj h3 .repo{ font-size:13px; color:var(--blue-ink); background:var(--main-bg); border-radius:8px; padding:2px 8px; margin-left:6px; white-space:nowrap; }
+      .proj .role{ font-size:14.5px; }
+      .proj .mods{ display:flex; flex-wrap:wrap; gap:5px; }
+      .proj .mods span{ font-size:12px; font-weight:700; background:#F2F7FE; border:1.5px solid var(--line); color:var(--ink-soft); border-radius:999px; padding:1px 9px; }
+      .proj .bound{ font-size:13.5px; color:#9A3412; background:var(--trust-bg); border-radius:12px; padding:8px 12px; }
+      .proj .bound b{ color:#7C2D12; }
+      .ext-note{
+        margin-top:14px; background:var(--peach); border:2px solid var(--peach-line); border-radius:20px;
+        padding:14px 18px; font-size:14.5px;
+      }
+      .ext-note b{ color:#8A5A1D; }
+
+      /* ---------- phases ---------- */
+      .phases{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin-top:14px; }
+      .phase{ background:#fff; border:2px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow-sm); padding:18px 20px; }
+      .phase .ph-tag{ font-size:12.5px; font-weight:900; letter-spacing:.08em; color:var(--blue-ink); }
+      .phase h3{ font-size:17.5px; font-weight:900; margin:2px 0 6px; color:#17395E; }
+      .phase p{ font-size:14.5px; color:var(--ink-soft); }
+      .phase p b{ color:var(--ink); }
+      .pending{ margin-top:16px; background:#fff; border:2.5px dashed var(--peach-line); border-radius:20px; padding:16px 20px; }
+      .pending h3{ font-size:16px; font-weight:900; color:#8A5A1D; margin-bottom:6px; }
+      .pending li{ font-size:14.5px; color:var(--ink-soft); padding:3px 0 3px 20px; position:relative; }
+      .pending li::before{ content:"？"; position:absolute; left:0; color:#B26A00; font-weight:900; }
+      .pending li b{ color:var(--ink); }
+      .decided{ margin-top:16px; background:#fff; border:2.5px dashed var(--loop-line); border-radius:20px; padding:16px 20px; }
+      .decided h3{ font-size:16px; font-weight:900; color:#065F46; margin-bottom:6px; }
+      .decided li{ font-size:14.5px; color:var(--ink-soft); padding:3px 0 3px 20px; position:relative; }
+      .decided li::before{ content:"✓"; position:absolute; left:0; color:#047857; font-weight:900; }
+      .decided li b{ color:var(--ink); }
+
+      footer{ margin-top:44px; text-align:center; color:var(--ink-soft); font-size:13px; }
+
+      @media (max-width:760px){
+        .wrap{ padding:20px 12px 52px; }
+        .detail-grid{ grid-template-columns:1fr; }
+        .node{ flex:1 1 42%; max-width:none; }
+        .node.wide{ flex:1 1 100%; }
+        .arrow{ display:none; }
+        .diagram{ padding:14px 10px 16px; }
+        .band{ padding:12px 10px 14px; }
+        .band-label{ flex-wrap:wrap; row-gap:4px; }
+        .band-label .desc{ flex:1 1 100%; }
+        .flow{ flex-wrap:wrap; row-gap:4px; }
+        .flow .tag{ white-space:normal; }
+        .flow .rule{ display:none; }
+      }
+      @media (prefers-reduced-motion: reduce){
+        .node{ transition:none; }
+        .node:hover, .node[aria-pressed="true"]{ transform:none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+
+      <header>
+        <span class="goal-tag">修订版 v1.1 · 首版与后续分开</span>
+        <h1>Morde 自优化 Grok Bot<br />修订版架构图</h1>
+        <p class="goal-line">目标不是找一个更强的写代码工具，而是建一套<strong>能不断自我进化、自动升级的机制</strong>：任务的证据喂回复盘，复盘长出规则、Skill 和流程改进，改进经评估把关后生效——让产品经理能持续交付<strong>高质量 PR</strong>，并且越用越敢交。</p>
+        <p class="goal-line">首版在原会话交付待审 PR、影响面和验证依据，合并按目标分支另行审批。改进在同类留出任务上复验后才可试用。<a href="Morde-自优化开发交付方案-v1.1-精简版.md">方案与验收目标</a> · <a href="Morde-逐轮实施TODO-12轮/Morde-实施TODO-总索引.md">12 轮实施索引</a></p>
+        <div class="chips">
+          <span class="chip"><b>17</b> 个模块 · 4 层</span>
+          <span class="chip"><b>4</b> 个产品端 · 服务端使用 DSH</span>
+          <span class="chip">新增 <b>2</b> 个审计模块</span>
+          <span class="chip">调度通道已定 · <b>新建独立触发器</b></span>
+          <span class="chip hot"><b>2</b> 个调度小项待定；自动合并适用范围待确认</span>
+        </div>
+      </header>
+
+      <!-- ============ 架构图 ============ -->
+      <section aria-labelledby="h-diagram">
+        <div class="sec-head">
+          <h2 id="h-diagram">架构图</h2>
+          <span class="hint">点任意模块，下面展开它的功能、借鉴来源和边界</span>
+        </div>
+
+        <div class="diagram" role="group" aria-label="Morde 自优化 Grok Bot 分层架构图">
+
+          <!-- 入口 -->
+          <div class="band band-entry">
+            <div class="band-label"><span class="n">入口</span> 谁在用 <span class="desc">产品经理只对话和审批，不碰过程噪音</span></div>
+            <div class="nodes entry-nodes">
+              <div class="node"><span class="nm">产品经理对话</span><span class="ds">PC 是聊天主端，iOS 接续原对话、看进展、做审批</span></div>
+              <div class="node"><span class="nm">钩子触发</span><span class="ds">预设条件命中，场景自己跳出来处理</span></div>
+              <div class="node"><span class="nm">过夜任务</span><span class="ds">睡前交活，晨间看简报和成品</span></div>
+              <div class="node"><span class="nm">独立触发器 NightTrigger</span><span class="ds">新建、独立运行：每夜到点唤起规则提炼与周度缺口扫描，不复用 schedules</span></div>
+            </div>
+          </div>
+
+          <div class="flow"><span class="arr">↓ 进入</span><span class="tag">一句话需求 / 钩子事件</span><span class="rule"></span></div>
+
+          <!-- 主链层 -->
+          <div class="band band-main">
+            <div class="band-label"><span class="n">主链层</span> 一次任务怎么走完 <span class="desc">六步成链，步步留证据</span></div>
+            <div class="nodes">
+              <button class="node" data-m="intake" aria-pressed="false"><span class="no">模块 06</span><span class="nm">接入与分流</span><span class="ds">闲聊直答、简单直办、复杂进规划</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="plan" aria-pressed="false"><span class="no">模块 07</span><span class="nm">规划</span><span class="ds">拆步骤、定验收，把待决事项交给用户</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="exec" aria-pressed="false"><span class="no">模块 08</span><span class="nm">执行</span><span class="ds">云电脑写代码、跑构建，锁定受测快照</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="gate" aria-pressed="false"><span class="no">模块 09</span><span class="nm">门禁</span><span class="ds">构建、测试、lint、依赖边界，红了就停</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="verify" aria-pressed="false"><span class="no">模块 10</span><span class="nm">独立验证</span><span class="ds">首版同模型、独立只读复核；异家族后接</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="deliver" aria-pressed="false"><span class="no">模块 11</span><span class="nm">审批与交付</span><span class="ds">按授权交付待审 PR、影响面和验证依据</span></button>
+            </div>
+          </div>
+
+          <div class="flow"><span class="arr">↕ 支撑</span><span class="tag">底座托住每一步：排队、管控、留证、计费、兜底</span><span class="rule"></span><span class="tag">每步证据 ↓ 喂回路层</span></div>
+
+          <!-- 底座层 -->
+          <div class="band band-base">
+            <div class="band-label"><span class="n">底座层</span> 先可靠，才谈进化 <span class="desc">底座不可靠，回路只会把错误放大</span></div>
+            <div class="nodes">
+              <button class="node" data-m="evidence" aria-pressed="true"><span class="badge-new">审计新增</span><span class="no">模块 01</span><span class="nm">工具调用证据补全</span><span class="ds">配对调用和结果，保留可核验的证据</span></button>
+              <button class="node" data-m="cost" aria-pressed="false"><span class="badge-new">审计新增</span><span class="no">模块 02</span><span class="nm">成本计量与预算执行</span><span class="ds">计量到每次调用，一档上限 1000 万 token</span></button>
+              <button class="node" data-m="reliable" aria-pressed="false"><span class="no">模块 03</span><span class="nm">可靠性与故障备选</span><span class="ds">重试、排队、明确告知，任务不静默丢失</span></button>
+              <button class="node" data-m="queue" aria-pressed="false"><span class="no">模块 04</span><span class="nm">队列与合并</span><span class="ds">同一交办归原任务，独立任务可并行</span></button>
+              <button class="node" data-m="toolctl" aria-pressed="false"><span class="no">模块 05</span><span class="nm">工具管控</span><span class="ds">调用前钩子拦截，工具白名单，绿 / 黄 / 红分级</span></button>
+            </div>
+          </div>
+
+          <div class="flow"><span class="arr">↑ 改进回流</span><span class="tag">规则 / Skill / 流程改进，经评估把关才生效</span><span class="rule"></span><span class="tag">证据 ↑ 每个任务收尾自动复盘</span></div>
+
+          <!-- 回路层 -->
+          <div class="band band-loop">
+            <div class="band-label"><span class="n">回路层</span> 自我进化的发动机 <span class="desc">复盘出结论，三条回路各领一路改进</span></div>
+            <div class="nodes">
+              <button class="node" data-m="postmortem" aria-pressed="false"><span class="no">模块 12</span><span class="nm">复盘器</span><span class="ds">每个任务收尾自动复盘根因，并广播</span></button>
+              <span class="arrow">→</span>
+              <button class="node" data-m="rules" aria-pressed="false"><span class="no">模块 13</span><span class="nm">规则回路</span><span class="ds">每夜由独立触发器唤起提炼，人审后进注册表生效</span></button>
+              <button class="node" data-m="skills" aria-pressed="false"><span class="no">模块 14</span><span class="nm">Skill 回路</span><span class="ds">好做法沉淀成 Skill，可评估、可回滚</span></button>
+              <button class="node" data-m="harness" aria-pressed="false"><span class="no">模块 15</span><span class="nm">Harness 回路与评估</span><span class="ds">改分流与流程本身，评估集守门</span></button>
+            </div>
+          </div>
+
+          <div class="flow"><span class="arr">⬒ 贯穿</span><span class="tag">信任决定自动到什么程度，硬约束决定坏代码能不能写进去</span><span class="rule"></span></div>
+
+          <!-- 信任与约束层 -->
+          <div class="band band-trust">
+            <div class="band-label"><span class="n">信任层</span> 信任与约束 <span class="desc">信任按证据爬升，也按规则降级</span></div>
+            <div class="nodes">
+              <button class="node wide" data-m="trust" aria-pressed="false"><span class="no">模块 16</span><span class="nm">信任阶梯与自动合并</span><span class="ds">默认人工；非红档低风险合并才可进入自动门禁</span></button>
+              <button class="node wide" data-m="hardrule" aria-pressed="false"><span class="no">模块 17</span><span class="nm">代码库硬约束</span><span class="ds">目录与依赖边界进 CI，违反构建直接变红</span></button>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- 下钻细节 -->
+        <article class="detail" id="detail" aria-live="polite">
+          <div class="detail-top">
+            <div class="detail-no" id="d-no">模块 01</div>
+            <div>
+              <h3 id="d-name">工具调用证据补全</h3>
+              <div class="layer-name" id="d-layer">底座层 · 审计新增模块</div>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div>
+              <div class="dlabel">功能</div>
+              <p class="dtext" id="d-func"></p>
+            </div>
+            <div>
+              <div class="dlabel">借鉴 / 移植来源</div>
+              <p><span class="borrow" id="d-borrow"></span></p>
+              <p class="dtext" id="d-borrow-note" style="margin-top:6px;"></p>
+            </div>
+            <div>
+              <div class="dlabel">边界与关键点</div>
+              <p class="dtext" id="d-bound"></p>
+            </div>
+            <div>
+              <div class="dlabel">由谁负责</div>
+              <p><span class="proj-tag" id="d-proj"></span></p>
+            </div>
+            <div class="full" id="d-extra-wrap" hidden>
+              <div class="dlabel" id="d-extra-label"></div>
+              <div id="d-extra"></div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ============ 审计修订 ============ -->
+      <section aria-labelledby="h-fixes">
+        <div class="sec-head">
+          <h2 id="h-fixes">这一版按审计改了什么</h2>
+          <span class="sec-sub">2 个缺失模块补齐，8 处含糊写死 · 调度通道定案</span>
+        </div>
+        <div class="fix-grid">
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>新增模块 1 · 工具调用证据补全</h3><p>复盘需要把请求和实际结果对应到同一动作。从既有回执和输出记录核对成功、失败、未知，补齐能影响判断的缺口。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>新增模块 2 · 成本计量与预算执行</h3><p>每任务默认上限 <b>1000 万 token</b>，可配置。在模型网关派发前预留，在途调用也占额度，返回后按实际用量结算。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>门禁在哪里运行</h3><p>DSH 在授权云电脑上运行检查，也可采用可信 CI 的结果。Harness 核对检查版本、受测候选和本次运行的回执。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>信任阶梯补上降级规则</h3><p>原来只升不降。现写明：<b>同类连续失败降一级；自动合并出一次错合，立即回落全人工审批并冻结晋升</b>，复盘定因、人确认后才恢复。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>自动合并抽查定案</h3><p><b>每 10 个自动合并抽 2 个</b>独立复验（比例可配置，后期可调）；抽到问题，同批全量复查并暂停自动合并。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>第一阶段的模型恢复</h3><p>可重试的失败在同一模型上退避、排队，停住时在原会话说明原因。操作结果未知时先核对回执。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>「省时间」指标改口径</h3><p>没有历史基线，量不出来。改为<b>任务完成时由产品经理估算或事后回填</b>，只看趋势，不作验收门槛。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>三处归属补齐</h3><p><b>工作图归规划（模块 07）、过夜交接归执行（模块 08）、Postmortem 广播归复盘器（模块 12）</b>，13 模块清单里悬空的三项都有了落点。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>首版评估怎样运行</h3><p>模块 15 负责八项指标的采集。试点用固定任务、可重跑的检查和已有匿名评审包，评分锁定后揭盲。</p></div></div>
+          <div class="fix-card"><div class="fix-ico">✓</div><div><h3>每夜提炼调度通道定案：新建独立触发器</h3><p>不复用服务端现有的 schedules 机制，<b>新建独立触发器 NightTrigger</b>：只负责到点唤起规则提炼（模块 13）与每周缺口扫描、漏跑处理和夜跑缺席告警，不写业务逻辑。服务端虽已有 schedules，但提炼链单独成件，启停、时区与失败告警都归它自己管。</p></div></div>
+        </div>
+      </section>
+
+      <!-- ============ 项目拆分 ============ -->
+      <section aria-labelledby="h-projects">
+        <div class="sec-head">
+          <h2 id="h-projects">四个产品端的分工</h2>
+          <span class="sec-sub">同一任务由服务端调度，PC 和 iOS 可在原会话接续</span>
+        </div>
+        <div class="proj-grid">
+          <article class="proj">
+            <h3>1 · 服务端<span class="repo">Harness / DSH</span></h3>
+            <p class="role">Harness 负责分流、规划、消息聚合、恢复、工具准入、审批与证据。DSH 是唯一 Agent Runtime，在授权的云电脑上执行，回报工具结果和受测候选。</p>
+            <div class="mods"><span>01–05 底座</span><span>06–11 交付</span><span>12–15 复盘与改进</span><span>16 信任阶梯</span></div>
+            <p class="bound">诊断与任务证据按权限留存。每夜规则提炼由方案约定的 NightTrigger 触发。</p>
+          </article>
+          <article class="proj">
+            <h3>2 · PC 客户端<span class="repo">morde-pc</span></h3>
+            <p class="role">普通用户的主要工作端。用原会话交办、补充要求、查看进展，打开候选差异或待审 PR，并核对证据和待决事项。</p>
+            <div class="mods"><span>06–11 交办到验收</span><span>13 / 14 注册表界面</span></div>
+            <p class="bound">用户流程从实际 PC 客户端验收。任务执行和审批结果由服务端保存。</p>
+          </article>
+          <article class="proj">
+            <h3>3 · iOS 客户端<span class="repo">morde-ios</span></h3>
+            <p class="role">原生移动端。用户可发送消息，接续同一账号的原会话，查看任务进展、成品、简报及待审批操作。</p>
+            <div class="mods"><span>11 审批交付</span><span>12 复盘简报</span></div>
+            <p class="bound">复用同一套服务端会话、任务和授权。</p>
+          </article>
+          <article class="proj">
+            <h3>4 · 后台 Web 端<span class="repo">morde-admin</span></h3>
+            <p class="role">管理员管理账号、系统与 PC 安装包分发。普通用户的交办和验收入口在 PC 和 iOS。</p>
+          </article>
+        </div>
+        <p class="ext-note">模块 17 的 CI 约束覆盖 Morde 自有代码。另一个模型家族留在后续，只供模块 10 的独立验证和模块 15 的评估使用。</p>
+      </section>
+
+      <!-- ============ 阶段与待拍板 ============ -->
+      <section aria-labelledby="h-phases">
+        <div class="sec-head">
+          <h2 id="h-phases">三阶段落地顺序</h2>
+          <span class="sec-sub">先可靠，再进化，最后放开信任——顺序不能反</span>
+        </div>
+        <div class="phases">
+          <article class="phase">
+            <div class="ph-tag">阶段一</div>
+            <h3>底座可靠 + 证据齐</h3>
+            <p>从实际 PC 交办 C07、G13。另用获准项目交付真实待审 PR。同类任务连续十次至少九次成功，恢复、工具证据、token 硬上限、独立评审与审批均有实测记录后，进入下一阶段。</p>
+          </article>
+          <article class="phase">
+            <div class="ph-tag">阶段二</div>
+            <h3>主链 + 回路跑通</h3>
+            <p>从真实失败或返工提炼规则、Skill 和流程改进。规则要拦住一次同类错误，Skill 要在留出任务证明收益，试用退化须可回滚。12 轮先验一个 Skill 候选。</p>
+          </article>
+          <article class="phase">
+            <div class="ph-tag">阶段三</div>
+            <h3>信任放开</h3>
+            <p>模块 16–17 发力：信任按证据逐级爬，自动合并从低风险小步开始放，抽查与降级规则同步生效。<b>不可逆操作永远逐次人批</b>，不进自动范围。</p>
+          </article>
+        </div>
+        <div class="decided">
+          <h3>本轮拍板结果（已落进图里）</h3>
+          <ul>
+            <li><b>成本预算</b>按任务计 token，默认上限 1000 万，可配置。在模型网关派发前扣除在途预留，超额请求停在派发前，用量未知时先对账。</li>
+            <li><b>第二个模型</b>——本期不接；后续接入 Codex、GPT 家族，只给独立验证者和评估 Judge 用，不参与执行。首版同模型、独立只读会话；模型结论不替代测试证据。</li>
+            <li><b>自动合并门槛</b>——三重门之外加<b>置信度阈值（默认 ≥ 0.8）</b>和<b>低风险行数上限（默认 300 行）</b>，都可配置；验证通过默认出审核卡、用户确认才合，仅经明确授权、分支范围已明确的非红档低风险合并才可切自动；<b>代码一变就重验，定死</b>。</li>
+            <li><b>自动合并抽查</b>——每 10 个自动合并抽 2 个独立复验，比例可配置，后期可调。</li>
+            <li><b>模块 1、2 的家</b>——在自优化方案里<b>单独立项</b>，不并进任务特性 TODO 的 P0-1 / P1-1。</li>
+            <li><b>风险分级</b>——绿 / 黄 / 红三级已定（见模块 05 工具管控）：绿按信任阶梯自动、黄一张审批卡、红审批卡 + 两步确认且永远人批。</li>
+            <li><b>形式化验证</b>——九步链状态机本期<b>不上 TLA+</b>，状态图够用，以后再议。</li>
+            <li><b>编号对齐</b>——图与方案文档已统一：证据补全是模块 1、成本计量是模块 2，底座层其余编号顺延对齐。</li>
+            <li><b>每夜提炼调度通道</b>——<b>新建独立触发器 NightTrigger</b>，不复用服务端现有的 schedules 机制（服务端确有 schedules，方案文档「没有调度器」的前提已过时，但本链仍单独成件）；触发器独立负责每夜唤起规则提炼、每周缺口扫描、漏跑处理与夜跑缺席告警，不承载业务逻辑。</li>
+          </ul>
+        </div>
+        <div class="pending">
+          <h3>两个调度细节待定</h3>
+          <ul>
+            <li><b>NightTrigger 的触发时间</b>——候选每天 03:00，定后写进触发器配置即可。</li>
+            <li><b>夜跑任务的可见性</b>——夜跑生成的任务是出现在任务列表里，还是只汇总进晨间简报，需要定。</li>
+          </ul>
+        </div>
+      </section>
+
+      <footer>高质量先框在小步里做稳：约 50–1000 行、有验收、有测试的 PR；PR 数量不进任何衡量指标。</footer>
+    </div>
+
+    <script>
+      var MODULES = {
+        reliable: {
+          no: "模块 03", name: "可靠性与故障备选", layer: "底座层",
+          func: "可安全重试的模型失败在同一模型上退避、排队。结果未知时先核对回执。原会话能看到阻塞原因、影响和下一步。",
+          borrow: "Harness 模型恢复调度", borrowNote: "复用当前尝试的恢复意图、检查点和用量证据，实测恢复后已完成的动作只执行一次。",
+          bound: "已拍板：本期不接第二个模型（后续接入 Codex / GPT 家族），所以第一阶段的备选只有同模型这一条链——重试 → 排队 → 告知；跨模型备选等接入后再加。",
+          proj: "morde 服务端（Harness）"
+        },
+        queue: {
+          no: "模块 04", name: "队列与合并", layer: "底座层",
+          func: "属于同一交办的补充归入原任务，独立任务各自推进。关联不清时先澄清，重复投递和恢复都要保留原任务归属。",
+          borrow: "Harness 消息聚合与任务队列", borrowNote: "消息聚合事务与 350 毫秒窗口已有回归用例。修改窗口或分流规则前，先用真实错分或漏合样本复现。",
+          bound: "只管消息怎么归任务，不管任务怎么做——分流判断在模块 06，执行在模块 08。",
+          proj: "morde 服务端（Harness 入口）"
+        },
+        toolctl: {
+          no: "模块 05", name: "工具管控", layer: "底座层",
+          func: "每次工具调用前先过钩子：工具目录白名单、参数检查，再按绿 / 黄 / 红三级给这次调用定风险——绿按信任阶梯自动放行，黄出一张审批卡，红审批卡加两步确认、永远人批，不让执行端自己放行。",
+          borrow: "Harness 工具 Broker 与 DSH 工具目录", borrowNote: "复用已有调用准入和动作回执，用获准与被拒的真实动作核对权限、参数及审批。",
+          bound: "策略在服务端定，拦截在云电脑执行点落地；管控只决定「能不能调」，不改调用本身。红级清单由人维护，系统不自改。",
+          proj: "morde 服务端（策略） + dsh 云电脑（执行点）",
+          extraLabel: "不可逆操作风险三级（本版定稿）",
+          extra: '<div class="ladder"><span class="step" style="background:#DFF6EC;border-color:#9FDDBE;color:#065F46">绿 · 可逆、无外部影响：读文件、跑测试、查日志——按信任阶梯自动放行</span><span class="step" style="background:#FFF3C4;border-color:#EBD27A;color:#8A6100">黄 · 可回滚的状态变更：worktree 内写代码、建分支、提 PR——一张审批卡确认</span><span class="step" style="background:#FFE9E1;border-color:#F3BFA9;color:#7C2D12">红 · 已划入红档的合并、生产发布、删数据、对外发送、改生产配置：逐次两步人批，优先于自动合并</span></div>'
+        },
+        evidence: {
+          no: "模块 01", name: "工具调用证据补全", layer: "底座层 · 审计新增",
+          func: "配对同一任务、尝试和动作的请求与实际结果，区分成功、失败、结果未知。复盘可查耗时、用量和受权证据。",
+          borrow: "Harness 动作回执与输出记录", borrowNote: "调用与结果按同一动作关联。OpenHands 事件和 OTel 的计量字段可作参考，Trace 遵循服务端字段白名单。",
+          bound: "入库前脱敏并限长，保留的正文加密、按权限读取并记录审计，到期清理。普通用户在原会话查看结果和核验依据。",
+          proj: "dsh 云电脑（采集） + morde 服务端（存储与回看）"
+        },
+        cost: {
+          no: "模块 02", name: "成本计量与预算执行", layer: "底座层 · 审计新增",
+          func: "逐次记录模型用量。每任务默认上限 1000 万 token，可配置。派发前核对已用量、在途预留和本次最大用量，超额停在派发前。",
+          borrow: "Harness 模型网关和既有账本", borrowNote: "复用网关预留、结算和项目预算约束，模块 02 的任务用量及审批卡按 token 计。",
+          bound: "用 DSH 真实调用核对并发超额、单次上限和未知用量对账。预算由人设定。",
+          proj: "morde 服务端"
+        },
+        intake: {
+          no: "模块 06", name: "接入与分流", layer: "主链层",
+          func: "对话和钩子事件统一从这里进：闲聊直接答，简单需求直接办，复杂需求转规划。分流判错是后面全链返工的源头，所以分流规则本身也进 Harness 回路持续调。",
+          borrow: "OpenFlows 分流段（对照）", borrowNote: "OpenFlows 的链最全，只拿它的分流段核对有没有漏环，不搬代码。",
+          bound: "只做判断和派发，不亲自干活；钩子触发的场景与用户消息走同一条链、同一套记录。",
+          proj: "morde 服务端（Harness）"
+        },
+        plan: {
+          no: "模块 07", name: "规划", layer: "主链层",
+          func: "把复杂需求拆成步骤、依赖和可观察的验收。用户已说明的业务决定直接写入简报，关键歧义和需审批的动作在原会话确认。",
+          borrow: "pstack 规划方法 + OpenFlows 计划门", borrowNote: "pstack 给拆解与计划门的方法；工作图按用户定的规矩画：节点是模块与步骤、箭头是流向，点节点能下钻。",
+          bound: "审计归属已定：13 模块清单里的「工作图」就落在这个模块，不另设。规划只出计划和验收标准，不写代码。",
+          proj: "morde 服务端（Harness 规划器）"
+        },
+        exec: {
+          no: "模块 08", name: "执行", layer: "主链层",
+          func: "DSH 在授权云电脑的隔离工作区执行，记录起点、运行和最终不可变快照。创建 PR 前核对其 head 提交与受测内容一致。过夜任务留交接记录。",
+          borrow: "pstack 过夜交接 + Morde 既有 DSH 运行时", borrowNote: "执行运行时是现成的 DSH，不换；补的是 pstack 的交接方法：resume note 写什么、晨间简报什么格式。",
+          bound: "审计归属已定：「过夜交接」落在这个模块。执行只对计划负责，不自改验收标准，不碰主干。",
+          proj: "dsh（云电脑）"
+        },
+        gate: {
+          no: "模块 09", name: "门禁", layer: "主链层",
+          func: "确定性检查一票否决：构建过不过、测试过不过、lint 与依赖边界红不红。门禁不看「写得好不好」，只看硬指标，红了就停，不许绕。",
+          borrow: "Dune 式硬约束 + 常规 CI 门禁", borrowNote: "借 Dune 的原则——让坏代码写不进去，而不是靠人 review 时抓。",
+          bound: "检查由授权云电脑上的 DSH 或可信 CI 运行。Harness 校验来源、必跑集合、检查版本、运行与受测候选。候选变化后重新验证。",
+          proj: "DSH 云电脑或可信 CI（执行） + Harness（校验）"
+        },
+        verify: {
+          no: "模块 10", name: "独立验证", layer: "主链层",
+          func: "首版由同模型的独立只读会话复核成品：对着规划时的验收标准逐条给结论。验证者看不到执行者的自述和辩解，只看代码、测试和证据。",
+          borrow: "pstack 评估循环（盲测 + 异家族 Judge）", borrowNote: "借方法：对照盲评；异家族 Judge 是后续选项。执行者不得自行判通过。",
+          bound: "独立运行者在当前候选上复验真实入口。同模型只读会话依据锁定的验收、差异和实际结果给出结论，证据不足标未验证。异家族模式保留原有约束。",
+          proj: "morde 服务端（独立检查与只读复核）"
+        },
+        deliver: {
+          no: "模块 11", name: "审批与交付", layer: "主链层",
+          func: "原会话交付候选、影响面、实测依据和未验项。有明确创建授权时交付真实待审 PR。冻结的 G13 只在隔离副本修复并交付差异，PR 另用授权测试项目验收。",
+          borrow: "Morde 既有审批卡机制", borrowNote: "不借外部项目——审批卡在对话与审核区双落点、高风险两步确认，都是 Morde 已定的设计。",
+          bound: "不可逆操作（风险红级，见模块 05）永远逐次人批，不随信任等级放开；模块 16 只能在明确授权的非红档低风险分支启用自动合并。分支或分级未知时，默认人工，不改变现有主干管控。",
+          proj: "morde 服务端 + morde-pc / morde-ios（卡片呈现）"
+        },
+        postmortem: {
+          no: "模块 12", name: "复盘器", layer: "回路层",
+          func: "每个任务收尾自动复盘：成了还是败了、根因在哪、证据链指向哪一步。结论按类型分发——规则问题去规则回路、手艺问题去 Skill 回路、流程问题去 Harness 回路；同时广播成 Postmortem，晨间简报里能速览。",
+          borrow: "pstack /correct 纠正梯子", borrowNote: "借纠正的分级方法；结论如何分发到三条回路没有任何开源实现，自建。",
+          bound: "审计归属已定：「Postmortem 广播」落在这个模块。复盘只出结论和分发，不直接改规则——改规则要过人审和评估。",
+          proj: "morde 服务端"
+        },
+        rules: {
+          no: "模块 13", name: "规则回路", layer: "回路层",
+          func: "把复盘结论提炼成候选规则，人审通过后进注册表（设置区）生效，之后同类任务自动受它约束；规则有版本、能回滚，效果不好就撤。提炼由新建的独立触发器 NightTrigger 每夜到点唤起，每周缺口扫描走同一触发器。",
+          borrow: "pstack 规则沉淀方法", borrowNote: "借「教训变规则」的写法与人审环节；注册表沿用 Morde 已定的位置——工作台设置区，不新开页面。触发器为 Morde 自建，不借外部项目。",
+          bound: "已拍板：调度通道新建独立触发器 NightTrigger，不复用服务端现有的 schedules 机制。触发器只负责到点唤起提炼任务、漏跑处理与缺席告警，不写提炼逻辑——提炼本身仍在本模块。触发时间与夜跑任务在任务列表是否可见两个小项待定，不挡开发。",
+          proj: "morde 服务端（含独立触发器 NightTrigger）"
+        },
+        skills: {
+          no: "模块 14", name: "Skill 回路", layer: "回路层",
+          func: "把反复用得上的好做法沉淀成 Skill：按六要素写清触发、步骤、验收。Skill 的改进走候选 → 评估 → 人审 → 上线，旧版保留可回滚。",
+          borrow: "pstack Skill 方法", borrowNote: "验证类 Skill 用五节模板，通用 Skill 用六要素——都来自 pstack，Morde 落成自己的注册表条目。",
+          bound: "Skill 只沉淀「怎么做」，不碰「能不能做」的权限——那是工具管控（模块 05）和信任阶梯（模块 16）的事。",
+          proj: "morde 服务端"
+        },
+        harness: {
+          no: "模块 15", name: "Harness 回路与评估", layer: "回路层",
+          func: "每周按指标选一个实际缺口。用固定预算和验收对照新旧版本，在留出任务重复验证收益、核对关键回归，经审批才可试用。",
+          borrow: "Morde 盲评服务与 pstack 评估方法", borrowNote: "匿名候选与版本映射分开保管，评审固定评分后揭盲。客观结果以独立检查为准。",
+          bound: "模块 15 负责每周八项指标的采集。试点只接固定任务的运行与匿名评审。省时由产品经理估算或回填，单列趋势。",
+          proj: "morde 服务端"
+        },
+        trust: {
+          no: "模块 16", name: "信任阶梯与自动合并", layer: "信任与约束层",
+          func: "信任不靠感觉，靠证据爬：观察 → 纠正 → Skill → 例行 → 限定自动合并。自动合并必须三重门全过——独立验证通过、影响面在白名单内、能一键回滚，缺一不可；三重门之外再加一道置信度阈值和低风险行数上限。",
+          borrow: "无开源可搬，自建", borrowNote: "全行业缺口：Grok Bot 不开源，OpenFlows / Relay 都没有信任阶梯。这一模块只能 Morde 自己造，也是最值钱的一块。",
+          bound: "已拍板：一、门槛——置信度阈值默认 ≥ 0.8、低风险上限默认单 PR 300 行，两项都可配置。二、队列——验证通过默认出审核卡、用户确认才合（配置项）；仅明确授权、符合全部门槛且非红档的低风险合并可自动；分支范围未知默认人工。三、定死——代码一变，验证结论作废、必须重验。四、降级——同类任务连续失败降一级；错合一次立即回落全人工审批并冻结晋升，复盘定因、人确认后才恢复。五、抽查——每 10 个自动合并抽 2 个独立复验（比例可配置），抽到问题同批全量复查并暂停自动合并。",
+          proj: "morde 服务端",
+          extraLabel: "信任五级（本版定稿）",
+          extra: '<div class="ladder"><span class="step">一级 · 观察</span><span class="sep">→</span><span class="step">二级 · 纠正</span><span class="sep">→</span><span class="step">三级 · 写成 Skill</span><span class="sep">→</span><span class="step">四级 · 例行任务</span><span class="sep">→</span><span class="step">五级 · 授权范围内的低风险自动合并（红档仍逐次人批）</span></div>'
+        },
+        hardrule: {
+          no: "模块 17", name: "代码库硬约束", layer: "信任与约束层",
+          func: "从源头减少烂代码：一个功能一个目录、模块边界靠依赖检查守、严 lint、注释只写约束不写借口。违反不是提醒，是构建直接变红，代码根本合不进去。",
+          borrow: "Dune 原则（不开源，抄原则不抄代码）", borrowNote: "Go 侧落地工具现成：internal 包天生禁跨包引用，golangci-lint 自定义规则，CI 加一道边界检查。",
+          bound: "模块 17 管 Morde 自有代码。交付给用户的 PR 经门禁（09）和独立验证（10）验收。",
+          proj: "Morde 自有代码的 CI"
+        }
+      };
+
+      var detail = document.getElementById("detail");
+      var nodes = Array.prototype.slice.call(document.querySelectorAll(".node[data-m]"));
+
+      function select(id, focusDetail) {
+        var m = MODULES[id];
+        if (!m) return;
+        nodes.forEach(function (n) { n.setAttribute("aria-pressed", n.getAttribute("data-m") === id ? "true" : "false"); });
+        document.getElementById("d-no").textContent = m.no;
+        document.getElementById("d-name").textContent = m.name;
+        document.getElementById("d-layer").textContent = m.layer;
+        document.getElementById("d-func").textContent = m.func;
+        document.getElementById("d-borrow").textContent = m.borrow;
+        document.getElementById("d-borrow-note").textContent = m.borrowNote;
+        document.getElementById("d-bound").textContent = m.bound;
+        document.getElementById("d-proj").textContent = m.proj;
+        var wrap = document.getElementById("d-extra-wrap");
+        if (m.extra) {
+          wrap.hidden = false;
+          document.getElementById("d-extra-label").textContent = m.extraLabel || "";
+          document.getElementById("d-extra").innerHTML = m.extra;
+        } else {
+          wrap.hidden = true;
+          document.getElementById("d-extra").innerHTML = "";
+        }
+        if (focusDetail && window.innerWidth < 760) {
+          detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+
+      nodes.forEach(function (n) {
+        n.addEventListener("click", function () { select(n.getAttribute("data-m"), true); });
+      });
+      select("evidence", false);
+    </script>
+  </body>
+</html>

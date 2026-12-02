@@ -574,6 +574,8 @@ type TaskProgress struct {
 	CloudDSHPersonalMutation    *CloudDSHPersonalMutationCommit
 	CloudDSHPersonalHistoryRead *CloudDSHPersonalHistoryReadCommit
 	CloudDSHTaskPlan            *CloudDSHTaskPlanCommit
+
+	WorkspaceRangeRepeatPause *TaskWorkspaceRangeRepeatPause
 }
 
 // TaskFreshStartupFence binds a confirmed pre-dispatch failure to the exact

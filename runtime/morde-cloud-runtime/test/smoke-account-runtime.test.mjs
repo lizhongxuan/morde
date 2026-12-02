@@ -8,10 +8,10 @@ import test from 'node:test'
 test('account Runtime smoke rejects incompatible ready frames before starting tasks', async t => {
   const cases = [
     { name: 'missing protocol version', fields: {} },
-    { name: 'old protocol version', fields: { runtime_protocol_version: 1 } },
-    { name: 'future protocol version', fields: { runtime_protocol_version: 3 } },
-    { name: 'different owner', fields: { runtime_protocol_version: 2, owner_id: 'other_owner' } },
-    { name: 'unexpected field', fields: { runtime_protocol_version: 2, unexpected: true } },
+    { name: 'old protocol version', fields: { runtime_protocol_version: 2 } },
+    { name: 'future protocol version', fields: { runtime_protocol_version: 4 } },
+    { name: 'different owner', fields: { runtime_protocol_version: 3, owner_id: 'other_owner' } },
+    { name: 'unexpected field', fields: { runtime_protocol_version: 3, unexpected: true } },
   ]
   for (const scenario of cases) {
     await t.test(scenario.name, async () => {

@@ -1,6 +1,9 @@
 package worker
 
 import (
+	"bytes"
+	"encoding/json"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
@@ -10,6 +13,54 @@ type cloudDSHReadOnlyRecoveryCheckpoint struct {
 	ThroughSequence int64
 	Digest          []byte
 	ToolsetDigest   []byte
+	ResumeThrough   int64
+	ResumeDigest    []byte
+}
+
+// An interrupted DSH turn appends its lifecycle events and a fixed internal
+// continuation. Anything else after the anchor is progress and ends the chain.
+func cloudDSHModelRecoveryLifecycleEvent(eventType, surface string, data json.RawMessage, sources []int64, replacement bool) bool {
+	if replacement || len(sources) != 0 {
+		return false
+	}
+	if eventType == "user/message" {
+		return surface == "append" && cloudDSHModelRecoveryContinuation(data)
+	}
+	if surface != "" {
+		return false
+	}
+	switch eventType {
+	case "step/start", "step/end", "turn/start", "turn/end", "session/end-seed", "request/header", "request/context":
+		return true
+	case "agent/inbox/spliced":
+		var splice struct {
+			Inserted []json.RawMessage `json:"inserted"`
+		}
+		if json.Unmarshal(data, &splice) != nil || len(splice.Inserted) > 1 {
+			return false
+		}
+		return len(splice.Inserted) == 0 || cloudDSHModelRecoveryContinuation(splice.Inserted[0])
+	default:
+		return false
+	}
+}
+
+func cloudDSHModelRecoveryContinuation(data json.RawMessage) bool {
+	var message struct {
+		Role   string `json:"role"`
+		Source struct {
+			Kind   string `json:"kind"`
+			Plugin string `json:"plugin"`
+		} `json:"source"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	return json.Unmarshal(cloudDSHUserMessagePayload(data), &message) == nil &&
+		message.Role == "user" && message.Source.Kind == "plugin" && message.Source.Plugin == "morde-model-recovery" &&
+		len(message.Content) == 1 && message.Content[0].Type == "text" &&
+		message.Content[0].Text == "Continue the existing task from the last verified checkpoint. Use the recorded results and keep completed tool actions unchanged."
 }
 
 func cloudDSHModelRecoveryStartAllowed(state task.ModelRecoveryState, callID, recoveryDSHCallID string,
@@ -56,13 +107,6 @@ func cloudDSHReadOnlyRecoveryCheckpointFor(value task.Task, state *cloudDSHSessi
 	} else if state.restoreThrough != -1 || state.readThrough != -1 {
 		return cloudDSHReadOnlyRecoveryCheckpoint{}, false
 	}
-	if call.Task.RecoveryDSHCallID == "" {
-		if state.through != call.Task.ThroughSequence {
-			return cloudDSHReadOnlyRecoveryCheckpoint{}, false
-		}
-	} else if call.Task.ThroughSequence != state.restoreThrough || state.through < state.restoreThrough {
-		return cloudDSHReadOnlyRecoveryCheckpoint{}, false
-	}
 	digest, ok := cloudDSHToolDefinitionsSummary(state.definitions)
 	if !ok {
 		return cloudDSHReadOnlyRecoveryCheckpoint{}, false
@@ -70,11 +114,12 @@ func cloudDSHReadOnlyRecoveryCheckpointFor(value task.Task, state *cloudDSHSessi
 	checkpointThrough := state.through
 	checkpointDigest := state.checkpointDigest
 	if call.Task.RecoveryDSHCallID != "" {
-		checkpointThrough = state.restoreThrough
-		checkpointDigest = state.restoreDigest
+		checkpointThrough = value.ModelRecovery.CheckpointThroughSequence
+		checkpointDigest = value.ModelRecovery.CheckpointDigest
 	}
 	return cloudDSHReadOnlyRecoveryCheckpoint{ThroughSequence: checkpointThrough,
-		Digest: append([]byte(nil), checkpointDigest...), ToolsetDigest: append([]byte(nil), digest[:]...)}, true
+		Digest: append([]byte(nil), checkpointDigest...), ToolsetDigest: append([]byte(nil), digest[:]...),
+		ResumeThrough: state.through, ResumeDigest: append([]byte(nil), state.checkpointDigest...)}, true
 }
 
 func cloudDSHReadOnlyRecoveryCheckpointFailureReason(value task.Task, state *cloudDSHSessionState,
@@ -121,8 +166,14 @@ func cloudDSHReadOnlyRecoveryCheckpointFailureReason(value task.Task, state *clo
 		if state.through != call.Task.ThroughSequence {
 			return "failed_call_checkpoint_sequence_changed"
 		}
-	} else if call.Task.ThroughSequence != state.restoreThrough || state.through < state.restoreThrough {
-		return "recovery_checkpoint_sequence_changed"
+	} else {
+		intent := value.ModelRecovery
+		if intent == nil || call.Task.ThroughSequence != intent.CheckpointThroughSequence ||
+			state.restoreThrough != intent.ResumeThroughSequence || !bytes.Equal(state.restoreDigest, intent.ResumeDigest) ||
+			state.through < state.restoreThrough || state.through-intent.CheckpointThroughSequence > app.TaskModelRecoveryMaxCheckpointTail ||
+			state.history.modelRecoveryProgressSeq > intent.CheckpointThroughSequence {
+			return "recovery_checkpoint_sequence_changed"
+		}
 	}
 	if _, ok := cloudDSHToolDefinitionsSummary(state.definitions); !ok {
 		return "toolset_digest_unavailable"

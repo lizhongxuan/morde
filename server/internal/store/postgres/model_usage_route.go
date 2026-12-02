@@ -317,6 +317,10 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND a
 	expected.TaskCandidateSetIncomplete = value.TaskCandidateSetIncomplete
 	expected.RequestCandidateSetIncomplete = value.RequestCandidateSetIncomplete
 	expected.HistoryIncomplete = expected.HistoryIncomplete || value.HistoryIncomplete
+	if expected.PendingPredecessor != nil && value.PendingPredecessor != nil && value.HistoryIncomplete &&
+		expected.PendingPredecessor.WithoutQuote() == *value.PendingPredecessor {
+		expected.PendingPredecessor = value.PendingPredecessor
+	}
 	if !conversationRouteHistoryProjectionMatches(expected.History, value.History, value.HistoryIncomplete) {
 		return domain.NewError(domain.CodeConflict, "authorized route history changed")
 	}

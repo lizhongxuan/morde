@@ -586,7 +586,7 @@ func TestCloudDSHCoordinatorRunsBoundedSummarySessionThroughDSH(t *testing.T) {
 	}
 	previousSummary := "The user prefers concise Chinese responses."
 	previousDigest := sha256.Sum256([]byte(previousSummary))
-	inputDigest, err := conversationSummaryOperationInputDigest(scope, 1, 1, previousDigest[:], "p1234567", 32_768, false, sources)
+	inputDigest, err := conversationSummaryOperationInputDigest(scope, 1, 1, previousDigest[:], "p1234567", 32_768, false, nil, sources)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router';
 import { ApiError } from '../api/client';
 import { isTransientNetworkError } from '../api/errors';
 import type { components } from '../api/schema';
@@ -21,13 +22,15 @@ import { useNativePCFinalDelivery } from '../app/use-native-pc-final-delivery';
 import type { FinalConversationDelivery } from '../app/conversation-delivery-observation';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { ScreenPagination } from '../components/ScreenPagination';
+import { Modal } from '../components/Modal';
+import { MordeIcon } from '../components/MordeIcon';
 import { AssistantReplySpeech } from '../components/AssistantReplySpeech';
 import { AssistantVoiceInput } from '../components/AssistantVoiceInput';
 import { projectApi } from '../app/project-api';
 import type { CreateProjectWorkItemRequest, Project, ProjectConversation, ProjectConversationMessage, ProjectInvitation, ProjectMember, ProjectResource, ProjectRole, ProjectWorkItem, ProjectWorkItemCategory } from '../app/project-api';
 import { FloatingError, FloatingNotice } from '../components/FloatingError';
 import './MessageVariants.css';
+import './Projects.css';
 
 type RequestKeyRecord = { fingerprint: string; key: string };
 type ActionNotice = { kind: 'success' | 'error' | 'unknown'; message: string };
@@ -35,6 +38,22 @@ type LedgerEntry = components['schemas']['ProjectBudgetLedgerEntry'];
 type ResourceKind = components['schemas']['ProjectResourceKind'];
 type ProjectMessageReceipt = { projectID: string; conversationID: string };
 type ProjectVersionableMessage = ProjectConversationMessage & Pick<VersionableMessage, 'variant_group_id' | 'variant_version' | 'variant_action'>;
+type ProjectDialog = 'project' | 'invitations' | 'conversation' | 'work' | 'resource' | 'invite' | 'transfer' | 'budget';
+type ProjectDraft = { content: string; modelID: string; hostID: string; workspaceID: string };
+
+const emptyProjectDraft: ProjectDraft = { content: '', modelID: '', hostID: '', workspaceID: '' };
+const projectSections = [
+  { id: 'conversation', title: '共享对话', icon: 'chat' },
+  { id: 'work', title: '工作项', icon: 'tasks' },
+  { id: 'resources', title: '资源', icon: 'folder' },
+  { id: 'members', title: '成员', icon: 'users' },
+  { id: 'budget', title: '预算', icon: 'chart' },
+] as const;
+type ProjectSection = (typeof projectSections)[number]['id'];
+const projectTaskStatusLabels: Record<components['schemas']['TaskStatus'], string> = {
+  queued: '排队中', running: '执行中', waiting_user: '等待确认', pausing: '正在暂停', paused: '已暂停',
+  cancelling: '正在停止', completed: '执行已结束', failed: '执行失败', cancelled: '已取消',
+};
 
 function definiteProjectMessageAcceptanceFailure(error: unknown) {
   if (!(error instanceof ApiError)) return false;
@@ -81,10 +100,6 @@ function roleLabel(role: ProjectRole) {
   return ({ owner: '负责人', member: '成员', viewer: '只读成员' })[role];
 }
 
-function projectStateLabel(project: Project) {
-  return `版本 v${project.version}`;
-}
-
 function invitationStateLabel(invitation: ProjectInvitation) {
   return ({ pending: '待接受', accepted: '已接受', revoked: '已撤回' })[invitation.state];
 }
@@ -127,8 +142,50 @@ function usageLabel(entry: LedgerEntry) {
   return `输入 ${entry.actual_usage.input_tokens.toLocaleString('zh-CN')} tokens · 输出 ${entry.actual_usage.output_tokens.toLocaleString('zh-CN')} tokens`;
 }
 
-function displayResource(resource: ProjectResource) {
-  return `${resource.kind === 'host' ? 'Host' : 'Workspace'} · ${resource.resource_id}`;
+function ProjectEntries<T>({ label, items, pageSize, getKey, renderItem, grid = false, latest = false, pageState }: {
+  label: string; items: readonly T[]; pageSize: number; getKey: (item: T) => string;
+  renderItem: (item: T, showItem: (key: string) => boolean) => ReactNode;
+  grid?: boolean; latest?: boolean; pageState?: { page: number; setPage: (page: number) => void };
+}) {
+  const [pageChoice, setPageChoice] = useState<number | null>(null);
+  const lastPage = Math.max(0, Math.ceil(items.length / pageSize) - 1);
+  const page = Math.min(pageState?.page ?? pageChoice ?? (latest ? lastPage : 0), lastPage);
+  const setPage = (next: number) => {
+    if (pageState) pageState.setPage(next);
+    else setPageChoice(latest && next === lastPage ? null : next);
+  };
+  const showItem = (key: string) => {
+    const index = items.findIndex((item) => getKey(item) === key);
+    if (index < 0) return false;
+    setPage(Math.floor(index / pageSize));
+    return true;
+  };
+  return <section className="project-entries" aria-label={label}>
+    <ul className={grid ? 'project-grid' : 'project-entry-list'}>
+      {items.slice(page * pageSize, (page + 1) * pageSize).map((item) => <li key={getKey(item)}>{renderItem(item, showItem)}</li>)}
+    </ul>
+    {lastPage > 0 && <nav className="project-pagination" aria-label={`${label}分页`}>
+      <button type="button" className="button button-secondary button-small" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
+      <span aria-live="polite">第 {page + 1} / {lastPage + 1} 页</span>
+      <button type="button" className="button button-secondary button-small" disabled={page === lastPage} onClick={() => setPage(page + 1)}>下一页</button>
+    </nav>}
+  </section>;
+}
+
+function ProjectForm({ title, submitLabel, busyLabel, busy, disabled = false, onClose, onSubmit, children, feedback }: {
+  title: string; submitLabel: string; busyLabel: string; busy: boolean; disabled?: boolean; onClose: () => void;
+  onSubmit: () => void; children: ReactNode; feedback: ReactNode;
+}) {
+  return <Modal title={title} onClose={onClose} focusFirstField closeDisabled={busy}>
+    <form onSubmit={(event) => { event.preventDefault(); if (!busy && !disabled) onSubmit(); }} aria-busy={busy}>
+      <fieldset className="modal-body project-form-fields" disabled={busy} aria-label={title}>{children}</fieldset>
+      {feedback}
+      <footer className="modal-actions">
+        <button type="button" className="button button-secondary" disabled={busy} onClick={onClose}>取消</button>
+        <button type="submit" className="button button-primary" disabled={busy || disabled}>{busy ? busyLabel : submitLabel}</button>
+      </footer>
+    </form>
+  </Modal>;
 }
 
 export function Projects() {
@@ -143,17 +200,29 @@ export function Projects() {
 function UserProjects() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
-  const [selectedProjectID, setSelectedProjectID] = useState('');
-  const [showProjectDetails, setShowProjectDetails] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const projectID = searchParams.get('project') ?? '';
+  const requestedSection = searchParams.get('tab');
+  const activeSection = projectSections.find(({ id }) => id === requestedSection)?.id ?? 'conversation';
+  const [projectSearch, setProjectSearch] = useState('');
+  const [projectListPage, setProjectListPage] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [dialog, setDialog] = useState<ProjectDialog | null>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const previousProjectID = useRef(projectID);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const followThreadEnd = useRef(true);
   const [projectName, setProjectName] = useState('');
   const [projectDescription, setProjectDescription] = useState('');
-  const [showCreateProject, setShowCreateProject] = useState(false);
   const [inviteUserID, setInviteUserID] = useState('');
   const [inviteRole, setInviteRole] = useState<Exclude<ProjectRole, 'owner'>>('member');
   const [ownerTargetID, setOwnerTargetID] = useState('');
   const [resourceKind, setResourceKind] = useState<ResourceKind>('workspace');
   const [resourceID, setResourceID] = useState('');
-  const [workspaceFileView, setWorkspaceFileView] = useState<{ projectID: string; workspaceID: string; revision?: number; cursor?: string } | null>(null);
+  const [manualResource, setManualResource] = useState(false);
+  const [workspaceFileView, setWorkspaceFileView] = useState<{
+    projectID: string; workspaceID: string; revision?: number; cursor?: string; previousCursors: (string | undefined)[];
+  } | null>(null);
   const [workTitle, setWorkTitle] = useState('');
   const [workDescription, setWorkDescription] = useState('');
   const [acceptanceCriteria, setAcceptanceCriteria] = useState('');
@@ -163,13 +232,10 @@ function UserProjects() {
   const [taskChoices, setTaskChoices] = useState<Record<string, string>>({});
   const [deliveryChoices, setDeliveryChoices] = useState<Record<string, { taskID: string; workspaceID: string; revision: string }>>({});
   const [budgetCurrency, setBudgetCurrency] = useState('USD');
-  const [budgetLimit, setBudgetLimit] = useState('10');
+  const [budgetLimit, setBudgetLimit] = useState('');
   const [projectConversationTitle, setProjectConversationTitle] = useState('');
-  const [selectedProjectConversationID, setSelectedProjectConversationID] = useState('');
-  const [projectPrompt, setProjectPrompt] = useState('');
-  const [projectModelID, setProjectModelID] = useState('');
-  const [projectHostID, setProjectHostID] = useState('');
-  const [projectWorkspaceID, setProjectWorkspaceID] = useState('');
+  const [conversationSelections, setConversationSelections] = useState<Record<string, string>>({});
+  const [projectDrafts, setProjectDrafts] = useState<Record<string, ProjectDraft>>({});
   const [projectMessageReceipt, setProjectMessageReceipt] = useState<ProjectMessageReceipt | null>(null);
   const [selectedMessageVariantVersions, setSelectedMessageVariantVersions] = useState<Record<string, number>>({});
   const [editingMessageVariant, setEditingMessageVariant] = useState<{ groupID: string; messageID: string; content: string } | null>(null);
@@ -187,7 +253,9 @@ function UserProjects() {
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: projectApi.projects, retry: false });
   const projects = projectsQuery.data ?? [];
-  const projectID = selectedProjectID || projects[0]?.id || '';
+  const searchText = projectSearch.trim().toLocaleLowerCase();
+  const visibleProjects = projects.filter((item) => !searchText || [item.name, item.description].some((value) => value?.toLocaleLowerCase().includes(searchText)));
+  const searchProjects = (value: string) => { setProjectSearch(value); setProjectListPage(0); };
   const projectTaskMock = import.meta.env.DEV && import.meta.env.VITE_MOCK_API === '1';
   const projectQuery = useQuery({ queryKey: ['project', projectID], queryFn: () => projectApi.getProject(projectID), enabled: Boolean(projectID), retry: false });
   const project = projectQuery.data;
@@ -239,8 +307,21 @@ function UserProjects() {
     refetchInterval: (query) => query.state.data?.some((task) => ['queued', 'running', 'waiting_user', 'pausing', 'paused', 'cancelling'].includes(task.status)) ? 3000 : false });
   const tasks = tasksQuery.data ?? [];
   const projectConversations = projectConversationsQuery.data ?? [];
-  const selectedProjectConversation = projectConversations.find((item) => item.id === selectedProjectConversationID)
+  const selectedProjectConversation = projectConversations.find((item) => item.id === conversationSelections[projectID])
     ?? projectConversations[0];
+  const draftKey = `${projectID}/${selectedProjectConversation?.id ?? ''}`;
+  const { content: projectPrompt, modelID: projectModelID, hostID: projectHostID, workspaceID: projectWorkspaceID } = projectDrafts[draftKey] ?? emptyProjectDraft;
+  const updateProjectDraft = (changes: Partial<ProjectDraft> | ((draft: ProjectDraft) => Partial<ProjectDraft>)) => {
+    setProjectDrafts((current) => {
+      const draft = current[draftKey] ?? emptyProjectDraft;
+      return { ...current, [draftKey]: { ...draft, ...(typeof changes === 'function' ? changes(draft) : changes) } };
+    });
+  };
+  const selectProjectConversation = (id: string) => {
+    followThreadEnd.current = true;
+    setConversationSelections((current) => ({ ...current, [projectID]: id }));
+    setProjectMessageReceipt(null);
+  };
   const projectConversationMessagesQuery = useQuery({
     queryKey: ['project-conversation-messages', projectID, selectedProjectConversation?.id],
     queryFn: () => projectApi.projectConversationMessages(projectID, selectedProjectConversation!.id),
@@ -344,7 +425,9 @@ function UserProjects() {
   const currentMember = members.find((member) => member.user_id === user?.id);
   const isOwner = currentMember?.role === 'owner';
   const canEditWork = currentMember?.role === 'owner' || currentMember?.role === 'member';
+  const memberName = (id: string) => id === user?.id ? user.name || '你' : id;
   const sessionInvitations = localOutgoingInvitations[projectID] ?? [];
+  const pendingInvitations = invitations.filter((invitation) => invitation.state === 'pending').length;
   const taskByID = new Map(tasks.map((task) => [task.id, task]));
   const projectIsAgentProcessing = visibleProjectConversationMessages.some((message) => {
     if (message.role !== 'user' || message.duplicate_of_message_id) return false;
@@ -373,6 +456,58 @@ function UserProjects() {
     && projectMessageReceipt.conversationID === selectedProjectConversation?.id ? projectMessageReceipt : null;
   const pendingProjectMessages = outbox.entries.filter(({ message }) => message.projectID === projectID
     && message.conversationID === selectedProjectConversation?.id);
+
+  const resourceOptions = resourceKind === 'host' ? taskHostsQuery.data?.items ?? [] : taskWorkspacesQuery.data?.items ?? [];
+  const linkableResources = resourceOptions.filter(({ id }) => !resources.some((resource) => resource.kind === resourceKind && resource.resource_id === id));
+  const resourceName = (kind: ResourceKind, id: string) => {
+    const available = kind === 'host' ? taskHostsQuery.data?.items : taskWorkspacesQuery.data?.items;
+    return available?.find((item) => item.id === id)?.name || id;
+  };
+
+  useLayoutEffect(() => {
+    if (previousProjectID.current === projectID) return;
+    previousProjectID.current = projectID;
+    followThreadEnd.current = true;
+    setDialog(null);
+    setWorkItemFilter('all');
+    setWorkspaceFileView(null);
+    setUnknownProjectRetryConfirmation(null);
+    const heading = headingRef.current;
+    heading?.focus({ preventScroll: true });
+    const scrollPage = heading?.closest<HTMLElement>('.morde-page');
+    if (scrollPage) scrollPage.scrollTop = 0;
+  }, [projectID]);
+
+  useLayoutEffect(() => {
+    const thread = threadRef.current;
+    if (thread && followThreadEnd.current) thread.scrollTop = thread.scrollHeight;
+  });
+
+  const openProject = (id: string) => setSearchParams({ project: id });
+  const selectSection = (section: ProjectSection) => {
+    if (section === activeSection) return;
+    if (section === 'conversation') followThreadEnd.current = true;
+    setSearchParams({ project: projectID, tab: section }, { replace: true });
+  };
+  const onSectionKeyDown = (event: KeyboardEvent<HTMLButtonElement>, section: ProjectSection) => {
+    const index = projectSections.findIndex(({ id }) => id === section);
+    const last = projectSections.length - 1;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? last : event.key === 'ArrowRight' ? (index + 1) % (last + 1)
+      : event.key === 'ArrowLeft' ? (index + last) % (last + 1) : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    const target = projectSections[next]!.id;
+    selectSection(target);
+    event.currentTarget.parentElement?.querySelector<HTMLElement>(`#project-tab-${target}`)?.focus();
+  };
+  const showDialog = (next: ProjectDialog) => {
+    setNotice(null);
+    setDialog(next);
+  };
+  const closeDialog = () => {
+    setNotice(null);
+    setDialog(null);
+  };
 
   const invalidateProjectData = async () => Promise.all([
     queryClient.invalidateQueries({ queryKey: ['projects'] }),
@@ -427,7 +562,7 @@ function UserProjects() {
   };
 
   const createProjectConversation = () => {
-    if (!project || !currentMember) return;
+    if (!project || !canOperateProjectConversation) return;
     const title = projectConversationTitle.trim();
     const body = title ? { title } : {};
     const scope = `create-project-conversation:${project.id}`;
@@ -438,11 +573,11 @@ function UserProjects() {
         queryClient.setQueryData<ProjectConversation[]>(['project-conversations', project.id], (previous) => [
           created, ...(previous ?? []).filter((item) => item.id !== created.id),
         ]);
-        setSelectedProjectConversationID(created.id);
+        selectProjectConversation(created.id);
         setProjectConversationTitle('');
-        setProjectMessageReceipt(null);
+        setDialog(null);
       },
-      successMessage: '服务端已创建项目共享对话；尚未启动 Task。',
+      successMessage: '共享对话已创建。',
     });
   };
 
@@ -655,7 +790,8 @@ function UserProjects() {
 
   const queueProjectMessage = () => {
     const content = projectPrompt;
-    if (!project || !selectedProjectConversation || !content.trim()) return;
+    if (!project || !canOperateProjectConversation || !selectedProjectConversation || !content.trim()) return;
+    followThreadEnd.current = true;
     // Freshness is evaluated when the user submits the form.
     const now = Date.now();
     if (modelConnectionsQuery.isSuccess && now - modelConnectionsQuery.dataUpdatedAt < 60_000
@@ -683,7 +819,7 @@ function UserProjects() {
         attachments: [], status: 'pending', createdAt: Date.now(),
       };
       const entry = await outbox.enqueue(message, serverPredecessor);
-      if (activeOutboxScope.current === entry.scope) setProjectPrompt((current) => current === content ? '' : current);
+      if (activeOutboxScope.current === entry.scope) updateProjectDraft((draft) => draft.content === content ? { content: '' } : {});
       void sendProjectMessage(entry, false);
     });
     pendingProjectSave.current = previous.catch((error) => setNotice({ kind: 'error', message: `${errorDetails(error).message} 输入已保留。` }));
@@ -696,8 +832,14 @@ function UserProjects() {
     const key = requestKeyFor(scope, body);
     void runAction({
       action: 'create-project', run: () => projectApi.createProject(body, key), requestKey: { scope, key },
-      onSuccess: (created) => { setSelectedProjectID(created.id); setProjectName(''); setProjectDescription(''); setShowCreateProject(false); setShowProjectDetails(true); },
-      successMessage: '服务端已确认创建项目。',
+      onSuccess: (created) => {
+        queryClient.setQueryData<Project>(['project', created.id], created);
+        setProjectName('');
+        setProjectDescription('');
+        setDialog(null);
+        openProject(created.id);
+      },
+      successMessage: '项目已创建。',
     });
   };
 
@@ -711,6 +853,7 @@ function UserProjects() {
       onSuccess: (invitation) => {
         setLocalOutgoingInvitations((current) => ({ ...current, [project.id]: [...(current[project.id] ?? []).filter((item) => item.id !== invitation.id), invitation] }));
         setInviteUserID('');
+        setDialog(null);
       },
       successMessage: '服务端已创建待接受邀请；这不会发送邮件。',
     });
@@ -721,7 +864,7 @@ function UserProjects() {
     const key = requestKeyFor(scope, { invitation_id: invitation.id });
     void runAction({
       action: scope, run: () => projectApi.acceptInvitation(invitation.id, key), requestKey: { scope, key },
-      onSuccess: (member) => setSelectedProjectID(member.project_id),
+      onSuccess: (member) => { setDialog(null); openProject(member.project_id); },
       successMessage: '服务端已确认接受邀请并建立成员关系。',
     });
   };
@@ -747,6 +890,7 @@ function UserProjects() {
     const key = requestKeyFor(scope, body);
     void runAction({
       action: scope, run: () => projectApi.transferOwner(project.id, body, key), requestKey: { scope, key },
+      onSuccess: () => { setOwnerTargetID(''); setDialog(null); },
       successMessage: '服务端已确认负责人移交。',
     });
   };
@@ -780,7 +924,8 @@ function UserProjects() {
     const key = requestKeyFor(scope, body);
     void runAction({
       action: scope, run: () => projectApi.addResource(project.id, body, key), requestKey: { scope, key },
-      onSuccess: () => setResourceID(''), successMessage: '服务端已关联资源。关联不会增加 Host 或 Workspace 权限。',
+      onSuccess: () => { setResourceID(''); setDialog(null); },
+      successMessage: '服务端已关联资源。关联不会增加资源的访问权限。',
     });
   };
 
@@ -805,7 +950,7 @@ function UserProjects() {
     const key = requestKeyFor(scope, body);
     void runAction({
       action: scope, run: () => projectApi.setBudget(project.id, body, key), requestKey: { scope, key },
-      onSuccess: (updated) => { setBudgetCurrency(updated.currency || currency); setBudgetLimit(microsToInput(updated.limit_micros)); },
+      onSuccess: () => setDialog(null),
       successMessage: '服务端已确认预算更新。',
     });
   };
@@ -822,8 +967,8 @@ function UserProjects() {
     const key = requestKeyFor(scope, body);
     void runAction({
       action: scope, run: () => projectApi.createWorkItem(project.id, body, key), requestKey: { scope, key },
-      onSuccess: () => { setWorkTitle(''); setWorkDescription(''); setAcceptanceCriteria(''); setWorkCategory('bug'); },
-      successMessage: '服务端已创建工作项；没有因此启动 Task。',
+      onSuccess: () => { setWorkTitle(''); setWorkDescription(''); setAcceptanceCriteria(''); setWorkCategory('bug'); setDialog(null); },
+      successMessage: '工作项已创建。',
     });
   };
 
@@ -903,178 +1048,223 @@ function UserProjects() {
   const canSubmitBudget = budget !== undefined && parseMicros(budgetLimit) !== null && /^[A-Za-z]{3}$/.test(budgetCurrency.trim());
   const canManageWork = Boolean(project && canEditWork);
 
+  const feedback = notice && <div className={`project-feedback project-feedback-${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}>
+    <p>{notice.message}</p><button type="button" className="icon-button" aria-label="关闭操作提示" onClick={() => setNotice(null)}>×</button>
+  </div>;
+
   return <section className="projects-page">
-    {notice?.kind === 'error' ? <FloatingError>{notice.message}</FloatingError> : notice && <FloatingNotice className={notice.kind === 'success' ? 'notice-success' : 'notice-warning'}>{notice.message}</FloatingNotice>}
-
-    {!showProjectDetails && <section className="connection-section" aria-labelledby="project-select-title">
-      <div className="connection-section-heading"><div><h2 id="project-select-title">我的项目</h2><p className="muted">个人会话仍属于个人，不会随项目成员共享。</p></div><button type="button" className="button button-primary" aria-expanded={showCreateProject} disabled={Boolean(pendingAction)} onClick={() => setShowCreateProject((open) => !open)}>{showCreateProject ? '收起' : '＋ 创建项目'}</button></div>
-      {showReadLoading(projectsQuery) ? <p role="status">正在读取项目…</p> : showReadError(projectsQuery) ? <FloatingError className="error-card" role="alert">读取项目失败：{errorDetails(projectsQuery.error).message}<button type="button" className="button button-secondary" onClick={() => void projectsQuery.refetch()}>重试</button></FloatingError> : <>
-        {projects.length > 0 && <ScreenPagination
-          ariaLabel="项目列表"
-          items={projects}
-          getKey={(item) => item.id}
-          estimatedItemHeight={76}
-          height={300}
-          renderItem={(item) => <article className="schedule-card">
-            <div className="schedule-card-heading"><div><h3>{item.name}</h3><p className="muted">{item.description || '暂无说明'}</p></div><button type="button" className="button button-secondary button-small" aria-label={`查看项目 ${item.name}`} disabled={Boolean(pendingAction)} onClick={() => {
-            setSelectedProjectID(item.id);
-            setSelectedProjectConversationID('');
-            setProjectHostID('');
-            setProjectWorkspaceID('');
-            setProjectMessageReceipt(null);
-            setShowProjectDetails(true);
-          }}>查看项目</button></div>
-          </article>}
-        />}
-        {!projects.length && <div className="empty-card compact"><p>当前账号还没有项目。</p></div>}
-      </>}
-      {showCreateProject && <form onSubmit={(event) => { event.preventDefault(); createProject(); }} className="form-stack">
-        <label htmlFor="new-project-name">新项目名称</label>
-        <input id="new-project-name" value={projectName} maxLength={120} onChange={(event) => setProjectName(event.target.value)} placeholder="例如：客户交付" required />
-        <label htmlFor="new-project-description">项目说明</label>
-        <textarea id="new-project-description" value={projectDescription} maxLength={2000} onChange={(event) => setProjectDescription(event.target.value)} rows={2} />
-        <div className="form-actions"><button type="submit" className="button button-primary" disabled={!projectName.trim() || Boolean(pendingAction)}>{pendingAction === 'create-project' ? '正在创建…' : '创建项目'}</button></div>
-      </form>}
-    </section>}
-
-    {!showProjectDetails && <section className="connection-section" aria-labelledby="project-invitations-title">
-      <div className="connection-section-heading"><div><h2 id="project-invitations-title">发给我的项目邀请</h2><p className="muted">邀请响应只提供项目 ID、邀请人 ID 和角色；服务端没有返回名称或邮箱。</p></div></div>
-      {showReadLoading(invitationsQuery) ? <p role="status">正在读取邀请…</p> : showReadError(invitationsQuery) ? <FloatingError className="error-inline" role="alert">读取邀请失败：{errorDetails(invitationsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void invitationsQuery.refetch()}>重试</button></FloatingError> : !invitations.length ? <p className="muted">没有收到邀请。</p> : <ScreenPagination
-        ariaLabel="收到的项目邀请" items={invitations} getKey={(invitation) => invitation.id} estimatedItemHeight={86} height={Math.min(300, Math.max(110, invitations.length * 108))}
-        renderItem={(invitation) => <article className="schedule-card">
-          <div className="schedule-card-heading"><div><h3>项目 {invitation.project_id}</h3><p className="muted">邀请人 {invitation.inviter_id} · {roleLabel(invitation.role)} · v{invitation.version}</p></div><span className="status">{invitationStateLabel(invitation)}</span></div>
-          {invitation.state === 'pending' && <button type="button" className="button button-secondary" disabled={Boolean(pendingAction)} onClick={() => acceptInvitation(invitation)}>{pendingAction === `accept-invitation:${invitation.id}` ? '正在接受…' : '接受邀请'}</button>}
-        </article>}
-      />}
-    </section>}
-
-    {showProjectDetails && <section className="design-panel" aria-label="项目详情">
-      <div className="design-panel-header"><div><h2>{project?.name || '项目详情'}</h2>{project && <p>{projectStateLabel(project)}</p>}</div><button type="button" className="button button-secondary" disabled={Boolean(pendingAction)} onClick={() => setShowProjectDetails(false)}>← 返回项目</button></div>
-      <div className="notice notice-info" role="note">界面只按服务端响应更新；pending、blocked 和 unknown 会保留为服务端状态。工作项创建不会启动 Task；项目共享对话只有在明确提交提示后才排队。</div>
-      {showReadLoading(projectQuery) && <p role="status">正在读取项目详情…</p>}
-      {showReadError(projectQuery) && <FloatingError className="error-inline" role="alert">读取项目详情失败：{errorDetails(projectQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectQuery.refetch()}>重试</button></FloatingError>}
-    </section>}
-
-    {showProjectDetails && project && <>
-      <section className="connection-section" aria-labelledby="project-members-title">
-        <div className="connection-section-heading"><div><h2 id="project-members-title">成员与负责人</h2><p className="muted">接口只接收现有账号 ID；项目角色不自动授予 Host 或 Workspace 权限。</p></div></div>
-        <p>当前负责人：<strong>{project.owner_id}</strong> · {projectStateLabel(project)}</p>
-        <form onSubmit={(event) => { event.preventDefault(); inviteMember(); }} className="inline-form">
-          <div><label htmlFor="invite-user-id">被邀请账号 ID</label><input id="invite-user-id" value={inviteUserID} onChange={(event) => setInviteUserID(event.target.value)} placeholder="u 加 7 位小写字母或数字" pattern="u[a-z0-9]{7}" maxLength={8} required /></div>
-          <div><label htmlFor="invite-role">项目角色</label><select id="invite-role" value={inviteRole} onChange={(event) => setInviteRole(event.target.value as Exclude<ProjectRole, 'owner'>)}><option value="member">成员</option><option value="viewer">只读成员</option></select></div>
-          <button type="submit" className="button button-secondary" disabled={!isOwner || !project || Boolean(pendingAction)}>{pendingAction === `invite:${project.id}` ? '正在邀请…' : '创建邀请'}</button>
-        </form>
-        {!isOwner && <p className="muted">只有当前负责人可以邀请、移除成员、改角色或移交负责人。</p>}
-        {showReadLoading(membersQuery) ? <p role="status">正在读取成员…</p> : showReadError(membersQuery) ? <FloatingError className="error-inline" role="alert">读取成员失败：{errorDetails(membersQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void membersQuery.refetch()}>重试</button></FloatingError> : <>
-          {members.length ? <ScreenPagination
-            ariaLabel="项目成员" items={members} getKey={(member) => member.user_id} estimatedItemHeight={96} height={340}
-            renderItem={(member) => <article className="schedule-card">
-            <div className="schedule-card-heading"><div><h3>{member.user_id}</h3><p className="muted">{roleLabel(member.role)} · 成员版本 v{member.version}</p></div><span className={`status ${member.role === 'owner' ? 'status-running' : ''}`}>{roleLabel(member.role)}</span></div>
-            {isOwner && member.role !== 'owner' && <div className="schedule-actions">
-              <label htmlFor={`role-${member.user_id}`}>角色</label>
-              <select id={`role-${member.user_id}`} value={member.role} disabled={Boolean(pendingAction)} onChange={(event) => updateMemberRole(member, event.target.value as Exclude<ProjectRole, 'owner'>)}><option value="member">成员</option><option value="viewer">只读成员</option></select>
-              <button type="button" className="button button-danger-quiet" disabled={Boolean(pendingAction)} onClick={() => removeMember(member)}>撤销成员</button>
-            </div>}
-            </article>}
-          /> : <p className="muted">服务端尚未返回成员。</p>}
-        </>}
-
-        {isOwner && <div className="inline-form">
-          <div><label htmlFor="owner-transfer-target">移交负责人给已接受成员</label><select id="owner-transfer-target" value={ownerTargetID} onChange={(event) => setOwnerTargetID(event.target.value)}>
-            <option value="">选择成员</option>{members.filter((member) => member.role !== 'owner').map((member) => <option key={member.user_id} value={member.user_id}>{member.user_id}（{roleLabel(member.role)}）</option>)}
-          </select></div>
-          <button type="button" className="button button-secondary" disabled={!ownerTargetID || Boolean(pendingAction)} onClick={transferOwner}>{pendingAction === `transfer-owner:${project.id}` ? '正在移交…' : '移交负责人'}</button>
-        </div>}
-
-        <div className="schedule-list" aria-label="本次页面创建的待处理邀请">
-          <h3>本次页面创建的待处理邀请</h3>
-          <p className="muted">OpenAPI 没有按项目列出已发邀请的 GET 路由。这里仅显示本次页面拿到 POST 响应的邀请；刷新后无法重建这份列表。</p>
-          {sessionInvitations.length ? <ScreenPagination
-            ariaLabel="本页创建的项目邀请" items={sessionInvitations} getKey={(invitation) => invitation.id} estimatedItemHeight={84} height={260}
-            renderItem={(invitation) => <article className="schedule-card">
-            <div className="schedule-card-heading"><div><h4>{invitation.invitee_id}</h4><p className="muted">{roleLabel(invitation.role)} · {invitationStateLabel(invitation)} · 邀请版本 v{invitation.version}</p></div></div>
-            {invitation.state === 'pending' && <button type="button" className="button button-danger-quiet" disabled={!isOwner || Boolean(pendingAction)} onClick={() => revokeOutgoingInvitation(invitation)}>撤回邀请</button>}
-            </article>}
-          /> : null}
-          {!sessionInvitations.length && <p className="muted">当前页面尚未创建邀请。</p>}
+    {!projectID ? <section className="project-index" aria-labelledby="project-select-title">
+      <header className="project-page-heading">
+        <div><h1 id="project-select-title" ref={headingRef} tabIndex={-1}>我的项目</h1><p>在项目里与成员共享对话、跟进工作和交付。</p></div>
+        <div className="project-actions">
+          <button type="button" className="button button-secondary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => showDialog('invitations')}>
+            <MordeIcon name="bell" />项目邀请{pendingInvitations > 0 && <span className="project-invitation-count" aria-label={`${pendingInvitations} 条待接受邀请`}>{pendingInvitations}</span>}
+          </button>
+          <button type="button" className="button button-primary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => {
+            setProjectName(''); setProjectDescription(''); showDialog('project');
+          }}><MordeIcon name="plus" />新建项目</button>
         </div>
+      </header>
+      {!dialog && feedback}
+      {showReadLoading(projectsQuery) ? <p className="project-empty" role="status">正在读取项目…</p>
+        : showReadError(projectsQuery) ? <FloatingError inline className="error-card">读取项目失败：{errorDetails(projectsQuery.error).message}<button type="button" className="button button-secondary" onClick={() => void projectsQuery.refetch()}>重试</button></FloatingError>
+          : !projects.length ? <div className="project-empty"><span className="project-folder-mark"><MordeIcon name="folder" /></span><h2>还没有项目</h2><p>新建一个项目，或接受成员发给你的邀请。</p></div> : <>
+            <div className="project-list-tools">
+              <span className="project-list-count" aria-live="polite">{searchText ? `${visibleProjects.length} / ${projects.length} 个项目` : `${projects.length} 个项目`}</span>
+              <label className="project-search"><MordeIcon name="search" /><span className="sr-only">搜索项目</span><input ref={searchInputRef} type="search" value={projectSearch}
+                onChange={(event) => searchProjects(event.target.value)} placeholder="搜索项目名称或说明" /></label>
+            </div>
+            {visibleProjects.length ? <ProjectEntries label="项目列表" items={visibleProjects} pageSize={9} getKey={(item) => item.id} grid pageState={{ page: projectListPage, setPage: setProjectListPage }}
+              renderItem={(item) => <button type="button" className="project-card" aria-label={`查看项目 ${item.name}`} disabled={Boolean(pendingAction)} onClick={() => openProject(item.id)}>
+                <span className="project-card-top"><span className="project-folder-mark"><MordeIcon name="folder" /></span><span className="project-card-arrow"><MordeIcon name="forward" /></span></span>
+                <span className="project-card-name">{item.name}</span>
+                {item.description && <span className="project-card-description">{item.description}</span>}
+              </button>} /> : <div className="project-empty"><h2>没有匹配的项目</h2><button type="button" className="button button-secondary" onClick={() => { searchProjects(''); searchInputRef.current?.focus(); }}>清空搜索</button></div>}
+          </>}
+      {dialog === 'project' && <ProjectForm title="新建项目" submitLabel="创建项目" busyLabel="正在创建…" busy={Boolean(pendingAction)} disabled={!projectName.trim()}
+        onClose={closeDialog} onSubmit={createProject} feedback={feedback}>
+        <label htmlFor="new-project-name">项目名称</label>
+        <input id="new-project-name" value={projectName} maxLength={120} onChange={(event) => setProjectName(event.target.value)} placeholder="例如：客户交付" required />
+        <label htmlFor="new-project-description">项目说明（可选）</label>
+        <textarea id="new-project-description" value={projectDescription} maxLength={2000} onChange={(event) => setProjectDescription(event.target.value)} rows={3} />
+      </ProjectForm>}
+      {dialog === 'invitations' && <Modal title="项目邀请" onClose={closeDialog} closeDisabled={Boolean(pendingAction)}>
+        <div className="modal-body">
+          {feedback}
+          {showReadLoading(invitationsQuery) ? <p role="status">正在读取邀请…</p>
+            : showReadError(invitationsQuery) ? <FloatingError inline className="error-inline">读取邀请失败：{errorDetails(invitationsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void invitationsQuery.refetch()}>重试</button></FloatingError>
+              : !invitations.length ? <p className="project-empty-inline">暂时没有收到项目邀请。</p> : <ProjectEntries
+                label="收到的项目邀请" items={invitations} getKey={(invitation) => invitation.id} pageSize={6}
+                renderItem={(invitation) => <article className="project-row">
+                  <div><h3>{projects.find(({ id }) => id === invitation.project_id)?.name ?? `项目 ${invitation.project_id}`}</h3><p>邀请人 {invitation.inviter_id} · {roleLabel(invitation.role)}</p></div>
+                  {invitation.state === 'pending' ? <button type="button" className="button button-primary button-small" disabled={Boolean(pendingAction)} onClick={() => acceptInvitation(invitation)}>{pendingAction === `accept-invitation:${invitation.id}` ? '正在接受…' : '接受邀请'}</button>
+                    : <span className="status">{invitationStateLabel(invitation)}</span>}
+                </article>} />}
+        </div>
+      </Modal>}
+    </section> : <>
+      <section className="project-detail-heading" aria-label="项目详情">
+        <button type="button" className="button button-quiet project-back" onClick={() => setSearchParams({})}><MordeIcon name="back" />返回项目列表</button>
+        <header className="project-page-heading">
+          <span className="project-folder-mark project-detail-mark"><MordeIcon name="folder" /></span>
+          <div className="project-detail-title"><h1 ref={headingRef} tabIndex={-1}>{project?.name || '项目详情'}</h1>{project?.description && <p>{project.description}</p>}</div>
+          {currentMember && <span className="project-role">{roleLabel(currentMember.role)}</span>}
+        </header>
+        {showReadLoading(projectQuery) && <p className="project-empty" role="status">正在读取项目详情…</p>}
+        {showReadError(projectQuery) && <FloatingError inline className="error-inline">读取项目详情失败：{errorDetails(projectQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectQuery.refetch()}>重试</button></FloatingError>}
       </section>
+      {project && <nav className="project-tabs" role="tablist" aria-label="项目分区">
+        {projectSections.map(({ id, title, icon }) => <button type="button" role="tab" id={`project-tab-${id}`} aria-controls={`project-panel-${id}`} aria-selected={activeSection === id}
+          tabIndex={activeSection === id ? 0 : -1} key={id} onClick={() => selectSection(id)} onKeyDown={(event) => onSectionKeyDown(event, id)}><MordeIcon name={icon} />{title}</button>)}
+      </nav>}
+      {!dialog && feedback}
+    </>}
 
-      <section className="connection-section" aria-labelledby="project-resources-title">
-        <div className="connection-section-heading"><div><h2 id="project-resources-title">项目资源关联</h2><p className="muted">关联现有 Host 或 Workspace 不会复制资源，也不会授予项目成员额外权限。</p></div></div>
-        {showReadLoading(resourcesQuery) ? <p role="status">正在读取资源关联…</p> : showReadError(resourcesQuery) ? <FloatingError className="error-inline" role="alert">读取资源关联失败：{errorDetails(resourcesQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void resourcesQuery.refetch()}>重试</button></FloatingError> : <>
-          {resources.length ? <ScreenPagination
-            ariaLabel="项目资源" items={resources} getKey={(resource) => `${resource.kind}:${resource.resource_id}`} estimatedItemHeight={92} height={320}
-            renderItem={(resource) => <article className="schedule-card">
-            <div className="schedule-card-heading"><div><h3>{displayResource(resource)}</h3><p className="muted">关联版本 v{resource.version}</p></div></div>
-            {resource.kind === 'workspace' && <button type="button" className="button button-secondary" onClick={() => setWorkspaceFileView({ projectID, workspaceID: resource.resource_id })}>查看文件目录</button>}
-            {isOwner && <button type="button" className="button button-danger-quiet" disabled={Boolean(pendingAction) || !project} onClick={() => removeResource(resource)}>移除关联</button>}
-            </article>}
-          /> : <p className="muted">没有当前账号可独立访问的项目资源关联。</p>}
+    {projectID && project && <>
+      <section className="project-panel" role="tabpanel" id="project-panel-members" aria-labelledby="project-tab-members" hidden={activeSection !== 'members'}>
+        {activeSection === 'members' && <>
+          <header className="project-panel-heading">
+            <div><h2>项目成员</h2><p>成员可以查看本项目的共享对话和工作项。</p></div>
+            {isOwner && <div className="project-actions">
+              {members.some((member) => member.role !== 'owner') && <button type="button" className="button button-secondary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => { setOwnerTargetID(''); showDialog('transfer'); }}>移交负责人</button>}
+              <button type="button" className="button button-primary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => { setInviteUserID(''); setInviteRole('member'); showDialog('invite'); }}><MordeIcon name="plus" />邀请成员</button>
+            </div>}
+          </header>
+          {showReadLoading(membersQuery) ? <p role="status">正在读取成员…</p> : showReadError(membersQuery) ? <FloatingError inline className="error-inline">读取成员失败：{errorDetails(membersQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void membersQuery.refetch()}>重试</button></FloatingError>
+            : members.length ? <ProjectEntries label="项目成员" items={members} getKey={(member) => member.user_id} pageSize={8}
+              renderItem={(member) => <article className="project-row">
+                <div className="project-row-main"><span className="project-row-icon"><MordeIcon name="user" /></span><div><h3>{memberName(member.user_id)}</h3><p>{roleLabel(member.role)}</p></div></div>
+                {isOwner && member.role !== 'owner' && <div className="project-actions">
+                  <select aria-label={`${memberName(member.user_id)} 的角色`} value={member.role} disabled={Boolean(pendingAction)} onChange={(event) => updateMemberRole(member, event.target.value as Exclude<ProjectRole, 'owner'>)}><option value="member">成员</option><option value="viewer">只读成员</option></select>
+                  <button type="button" className="button button-danger-quiet" disabled={Boolean(pendingAction)} onClick={() => removeMember(member)}>移除成员</button>
+                </div>}
+              </article>} /> : <p className="project-empty-inline">暂时没有可查看的成员。</p>}
+          {sessionInvitations.length > 0 && <div className="project-subsection">
+            <h3>最近发出的邀请</h3><p>显示本次打开项目页面后发出的邀请。</p>
+            <ProjectEntries label="本次发出的项目邀请" items={sessionInvitations} getKey={(invitation) => invitation.id} pageSize={6}
+              renderItem={(invitation) => <article className="project-row">
+                <div><h4>{invitation.invitee_id}</h4><p>{roleLabel(invitation.role)} · {invitationStateLabel(invitation)}</p></div>
+                {invitation.state === 'pending' && <button type="button" className="button button-danger-quiet" disabled={!isOwner || Boolean(pendingAction)} onClick={() => revokeOutgoingInvitation(invitation)}>撤回邀请</button>}
+              </article>} />
+          </div>}
+          {dialog === 'invite' && <ProjectForm title="邀请成员" submitLabel="创建邀请" busyLabel="正在邀请…" busy={Boolean(pendingAction)} disabled={!isOwner || !/^u[a-z0-9]{7}$/.test(inviteUserID.trim())}
+            onClose={closeDialog} onSubmit={inviteMember} feedback={feedback}>
+            <label htmlFor="invite-user-id">被邀请账号 ID</label><input id="invite-user-id" value={inviteUserID} onChange={(event) => setInviteUserID(event.target.value)} placeholder="例如：u123abcd" pattern="u[a-z0-9]{7}" maxLength={8} required />
+            <label htmlFor="invite-role">项目角色</label><select id="invite-role" value={inviteRole} onChange={(event) => setInviteRole(event.target.value as Exclude<ProjectRole, 'owner'>)}><option value="member">成员</option><option value="viewer">只读成员</option></select>
+          </ProjectForm>}
+          {dialog === 'transfer' && <ProjectForm title="移交负责人" submitLabel="确认移交" busyLabel="正在移交…" busy={Boolean(pendingAction)} disabled={!isOwner || !ownerTargetID}
+            onClose={closeDialog} onSubmit={transferOwner} feedback={feedback}>
+            <label htmlFor="owner-transfer-target">新的负责人</label><select id="owner-transfer-target" value={ownerTargetID} onChange={(event) => setOwnerTargetID(event.target.value)} required>
+              <option value="">选择成员</option>{members.filter((member) => member.role !== 'owner').map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}（{roleLabel(member.role)}）</option>)}
+            </select>
+          </ProjectForm>}
         </>}
-        {visibleWorkspaceFileView && <div className="schedule-card" aria-label="Workspace 文件目录">
-          <div className="schedule-card-heading"><div><h3>Workspace 文件目录</h3><p className="muted">仅显示已确认版本的路径、大小和权限位；不会读取文件内容。</p></div>
-            <button type="button" className="button button-secondary" onClick={() => setWorkspaceFileView(null)}>关闭目录</button>
-          </div>
-          {showReadLoading(workspaceManifestQuery) ? <p role="status">正在读取 Workspace 文件目录…</p>
-            : showReadError(workspaceManifestQuery) ? <FloatingError className="error-inline" role="alert">读取 Workspace 文件目录失败：{errorDetails(workspaceManifestQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void workspaceManifestQuery.refetch()}>重试</button></FloatingError>
-              : workspaceManifestQuery.data && <>
-                <p className="muted">Workspace {workspaceManifestQuery.data.workspace_id} · 已确认版本 v{workspaceManifestQuery.data.revision}</p>
-                <ul aria-label="文件与空目录">
-                  {workspaceManifestQuery.data.files.map((file) => <li key={`file:${file.path}`}><code>{file.path}</code> · {file.kind === 'symlink' ? '符号链接' : '文件'} · {file.size_bytes.toLocaleString('zh-CN')} B · {file.mode.toString(8)}</li>)}
-                  {workspaceManifestQuery.data.empty_directories.map((path) => <li key={`dir:${path}`}><code>{path}/</code> · 空目录</li>)}
-                </ul>
-                {!workspaceManifestQuery.data.files.length && !workspaceManifestQuery.data.empty_directories.length && <p className="muted">此版本没有可显示的文件。</p>}
-                {workspaceManifestQuery.data.next_cursor && <button type="button" className="button button-secondary" onClick={() => setWorkspaceFileView({
-                  projectID, workspaceID: workspaceManifestQuery.data!.workspace_id,
-                  revision: workspaceManifestQuery.data!.revision, cursor: workspaceManifestQuery.data!.next_cursor!,
-                })}>下一页</button>}
-              </>}
-        </div>}
-        <form onSubmit={(event) => { event.preventDefault(); addResource(); }} className="inline-form">
-          <div><label htmlFor="resource-kind">资源类型</label><select id="resource-kind" value={resourceKind} onChange={(event) => setResourceKind(event.target.value as ResourceKind)}><option value="workspace">Workspace</option><option value="host">Host</option></select></div>
-          <div><label htmlFor="resource-id">资源 ID</label><input id="resource-id" value={resourceID} onChange={(event) => setResourceID(event.target.value)} required /></div>
-          <button type="submit" className="button button-secondary" disabled={!isOwner || !resourceID.trim() || Boolean(pendingAction) || !project}>{pendingAction.startsWith('add-resource:') ? '正在关联…' : '关联现有资源'}</button>
-        </form>
       </section>
 
-      <section className="connection-section" aria-labelledby="project-conversations-title">
-        <div className="connection-section-heading"><div><h2 id="project-conversations-title">项目共享 AI 对话</h2><p className="muted">已接受的项目成员共享对话历史；对话创建者与每次 Task 的实际发起人分别记录。</p></div></div>
-        {projectTaskMock
-          ? <FloatingNotice className="notice-warning" data-notice-label="演示模式">本机 MSW 只模拟消息接收；不会预留预算、调用模型或读取、写入文件。</FloatingNotice>
-          : <FloatingNotice className="notice-info">项目执行和预算以服务端回执为准；消息受理不代表任务已开始或预算已预留。</FloatingNotice>}
+      <section className="project-panel" role="tabpanel" id="project-panel-resources" aria-labelledby="project-tab-resources" hidden={activeSection !== 'resources'}>
+        {activeSection === 'resources' && <>
+          <header className="project-panel-heading">
+            <div><h2>关联资源</h2><p>把现有工作区或云端电脑关联到项目，使用时仍需拥有资源访问权限。</p></div>
+            {isOwner && <button type="button" className="button button-primary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => {
+              setResourceKind('workspace'); setResourceID(''); setManualResource(false); showDialog('resource');
+            }}><MordeIcon name="plus" />关联资源</button>}
+          </header>
+          {showReadLoading(resourcesQuery) ? <p role="status">正在读取资源…</p> : showReadError(resourcesQuery) ? <FloatingError inline className="error-inline">读取资源失败：{errorDetails(resourcesQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void resourcesQuery.refetch()}>重试</button></FloatingError>
+            : resources.length ? <ProjectEntries label="项目资源" items={resources} getKey={(resource) => `${resource.kind}:${resource.resource_id}`} pageSize={8}
+              renderItem={(resource) => <article className="project-row">
+                <div className="project-row-main"><span className="project-row-icon"><MordeIcon name={resource.kind === 'workspace' ? 'folder' : 'monitor'} /></span><div><h3>{resourceName(resource.kind, resource.resource_id)}</h3><p>{resource.kind === 'workspace' ? '工作区' : '云端电脑'}</p></div></div>
+                <div className="project-actions">
+                  {resource.kind === 'workspace' && <button type="button" className="button button-secondary" aria-expanded={visibleWorkspaceFileView?.workspaceID === resource.resource_id} aria-controls="project-workspace-files" onClick={() => setWorkspaceFileView(
+                    visibleWorkspaceFileView?.workspaceID === resource.resource_id ? null : { projectID, workspaceID: resource.resource_id, previousCursors: [] },
+                  )}>查看文件目录</button>}
+                  {isOwner && <button type="button" className="button button-danger-quiet" disabled={Boolean(pendingAction)} onClick={() => removeResource(resource)}>移除关联</button>}
+                </div>
+              </article>} /> : <p className="project-empty-inline">当前没有已关联且你可以访问的资源。</p>}
+          <section id="project-workspace-files" className="project-file-browser" hidden={!visibleWorkspaceFileView} aria-labelledby="project-file-browser-title">
+            {visibleWorkspaceFileView && <>
+              <header className="project-panel-heading">
+                <div><h3 id="project-file-browser-title">{resourceName('workspace', visibleWorkspaceFileView.workspaceID)} · 文件目录</h3>
+                  {workspaceManifestQuery.data && <p>已确认版本 v{workspaceManifestQuery.data.revision}</p>}</div>
+                <button type="button" className="button button-secondary" onClick={() => setWorkspaceFileView(null)}>关闭目录</button>
+              </header>
+              {showReadLoading(workspaceManifestQuery) ? <p role="status">正在读取工作区文件目录…</p>
+                : showReadError(workspaceManifestQuery) ? <FloatingError inline className="error-inline">读取文件目录失败：{errorDetails(workspaceManifestQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void workspaceManifestQuery.refetch()}>重试</button></FloatingError>
+                  : workspaceManifestQuery.data && <>
+                    <ul className="project-file-list" aria-label="文件与空目录">
+                      {workspaceManifestQuery.data.files.map((file) => <li key={`file:${file.path}`}><code>{file.path}</code><span>{file.kind === 'symlink' ? '符号链接' : '文件'} · {file.size_bytes.toLocaleString('zh-CN')} B · {file.mode.toString(8)}</span></li>)}
+                      {workspaceManifestQuery.data.empty_directories.map((path) => <li key={`dir:${path}`}><code>{path}/</code><span>空目录</span></li>)}
+                    </ul>
+                    {!workspaceManifestQuery.data.files.length && !workspaceManifestQuery.data.empty_directories.length && <p className="project-empty-inline">此版本没有可显示的文件。</p>}
+                    {(visibleWorkspaceFileView.previousCursors.length > 0 || workspaceManifestQuery.data.next_cursor) && <nav className="project-pagination" aria-label="文件目录分页">
+                      <button type="button" className="button button-secondary button-small" disabled={!visibleWorkspaceFileView.previousCursors.length} onClick={() => setWorkspaceFileView({
+                        ...visibleWorkspaceFileView, cursor: visibleWorkspaceFileView.previousCursors.at(-1), previousCursors: visibleWorkspaceFileView.previousCursors.slice(0, -1),
+                      })}>上一页</button>
+                      <span aria-live="polite">第 {visibleWorkspaceFileView.previousCursors.length + 1} 页</span>
+                      <button type="button" className="button button-secondary button-small" disabled={!workspaceManifestQuery.data.next_cursor} onClick={() => setWorkspaceFileView({
+                        ...visibleWorkspaceFileView, revision: workspaceManifestQuery.data!.revision, cursor: workspaceManifestQuery.data!.next_cursor!,
+                        previousCursors: [...visibleWorkspaceFileView.previousCursors, visibleWorkspaceFileView.cursor],
+                      })}>下一页</button>
+                    </nav>}
+                  </>}
+            </>}
+          </section>
+          {dialog === 'resource' && <ProjectForm title="关联资源" submitLabel="确认关联" busyLabel="正在关联…" busy={Boolean(pendingAction)} disabled={!isOwner || !resourceID.trim()}
+            onClose={closeDialog} onSubmit={addResource} feedback={feedback}>
+            <label htmlFor="resource-kind">资源类型</label><select id="resource-kind" value={resourceKind} onChange={(event) => {
+              setResourceKind(event.target.value as ResourceKind); setResourceID(''); setManualResource(false);
+            }}><option value="workspace">工作区</option><option value="host">云端电脑</option></select>
+            <label htmlFor="project-resource-choice">选择资源</label><select id="project-resource-choice" value={manualResource ? 'manual' : resourceID} onChange={(event) => {
+              setManualResource(event.target.value === 'manual'); setResourceID(event.target.value === 'manual' ? '' : event.target.value);
+            }}><option value="">{linkableResources.length ? '选择要关联的资源' : '暂无可选资源'}</option>
+              {linkableResources.map(({ id, name }) => <option key={id} value={id}>{name || id}</option>)}<option value="manual">手动输入资源 ID</option>
+            </select>
+            {manualResource && <><label htmlFor="resource-id">资源 ID</label><input id="resource-id" value={resourceID} onChange={(event) => setResourceID(event.target.value)} required /></>}
+          </ProjectForm>}
+        </>}
+      </section>
+
+      <section className="project-panel project-conversation-panel" role="tabpanel" id="project-panel-conversation" aria-labelledby="project-tab-conversation" hidden={activeSection !== 'conversation'}>
+        {activeSection === 'conversation' && <>
+        <header className="project-panel-heading project-conversation-heading">
+          <div className="project-conversation-heading-copy">
+            {selectedProjectConversation ? <>
+              <label className="sr-only" htmlFor="project-conversation-select">选择共享对话</label>
+              <select id="project-conversation-select" value={selectedProjectConversation.id} disabled={Boolean(pendingAction)} onChange={(event) => selectProjectConversation(event.target.value)}>
+                {projectConversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title}</option>)}
+              </select>
+            </> : <h2>项目共享对话</h2>}
+            <p>项目成员可以查看这里的消息。</p>
+          </div>
+          {canOperateProjectConversation && <button type="button" className={`button ${selectedProjectConversation ? 'button-secondary' : 'button-primary'}`} aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => {
+            setProjectConversationTitle(''); showDialog('conversation');
+          }}><MordeIcon name="plus" />新建对话</button>}
+        </header>
+        {projectTaskMock && <FloatingNotice className="notice-warning" data-notice-label="演示模式">本机 MSW 只模拟消息接收；不会预留预算、调用模型或读取、写入文件。</FloatingNotice>}
         {!projectTaskMock && (showReadLoading(projectTaskCapabilitiesQuery) ? <p role="status">正在确认项目模型执行能力…</p>
-            : showReadError(projectTaskCapabilitiesQuery) ? <FloatingError className="error-inline" role="alert">无法确认项目模型执行能力，消息仍可先保存在本机。<button type="button" className="button button-small button-secondary" onClick={() => void projectTaskCapabilitiesQuery.refetch()}>重试</button></FloatingError>
+            : showReadError(projectTaskCapabilitiesQuery) ? <FloatingError inline className="error-inline">无法确认项目模型执行能力，消息仍可先保存在本机。<button type="button" className="button button-small button-secondary" onClick={() => void projectTaskCapabilitiesQuery.refetch()}>重试</button></FloatingError>
               : !projectTaskExecutionReady && <FloatingNotice className="notice-warning">服务端尚未声明项目模型执行能力；消息仍可先发送或保存在本机。</FloatingNotice>)}
         {!projectTaskMock && projectTaskCapabilitiesQuery.data &&
           !projectTaskCapabilitiesQuery.data.supported_features.includes('conversation_auto_routing_v1') &&
           <FloatingNotice className="notice-warning">服务端尚未确认支持对话自动处理；仍会尝试发送，无法受理的消息会保留在本机。</FloatingNotice>}
-        <form onSubmit={(event) => { event.preventDefault(); createProjectConversation(); }} className="inline-form">
-          <div><label htmlFor="project-conversation-title-input">新共享对话标题（可选）</label><input id="project-conversation-title-input" value={projectConversationTitle} maxLength={120} onChange={(event) => setProjectConversationTitle(event.target.value)} /></div>
-          <button type="submit" className="button button-secondary" disabled={!currentMember || Boolean(pendingAction)}>{pendingAction === `create-project-conversation:${project.id}` ? '正在创建…' : '创建共享对话'}</button>
-        </form>
-        {!currentMember && !membersQuery.isPending && <p className="muted">只有已接受的项目成员可以创建共享对话或提交提示。</p>}
+        {dialog === 'conversation' && <ProjectForm title="新建共享对话" submitLabel="创建共享对话" busyLabel="正在创建…" busy={Boolean(pendingAction)} disabled={!canOperateProjectConversation}
+          onClose={closeDialog} onSubmit={createProjectConversation} feedback={feedback}>
+          <label htmlFor="project-conversation-title-input">对话标题（可选）</label><input id="project-conversation-title-input" value={projectConversationTitle} maxLength={120} onChange={(event) => setProjectConversationTitle(event.target.value)} />
+        </ProjectForm>}
+        {currentMember?.role === 'viewer' && <p className="project-empty-inline">你是只读成员，可以查看共享对话。</p>}
         {showReadLoading(projectConversationsQuery) ? <p role="status">正在读取共享对话…</p>
-          : showReadError(projectConversationsQuery) ? <FloatingError className="error-inline" role="alert">读取项目共享对话失败：{errorDetails(projectConversationsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectConversationsQuery.refetch()}>重试</button></FloatingError>
-            : projectConversations.length === 0 ? <p className="muted">项目还没有共享对话；创建后即可向所选模型提交提示。</p> : <>
-              <div className="inline-form">
-                <div><label htmlFor="project-conversation-select">共享对话</label><select id="project-conversation-select" value={selectedProjectConversation?.id ?? ''} disabled={Boolean(pendingAction)} onChange={(event) => {
-                  setSelectedProjectConversationID(event.target.value);
-                  setProjectMessageReceipt(null);
-                }}>
-                  {projectConversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title}</option>)}
-                </select></div>
-                {selectedProjectConversation && <span className="muted">创建者 {selectedProjectConversation.owner_id} · 对话 {selectedProjectConversation.id}</span>}
-              </div>
-              <div className="schedule-list" aria-label="项目共享对话历史">
-                <h3>共享历史</h3>
+          : showReadError(projectConversationsQuery) ? <FloatingError inline className="error-inline">读取项目共享对话失败：{errorDetails(projectConversationsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectConversationsQuery.refetch()}>重试</button></FloatingError>
+            : projectConversations.length === 0 ? <div className="project-empty"><span className="project-folder-mark"><MordeIcon name="chat" /></span><h3>还没有共享对话</h3>{canOperateProjectConversation && <p>新建对话后，可以和项目成员一起查看消息和 Morde 的回复。</p>}</div> : <>
+              <div ref={threadRef} className="project-thread" role="region" aria-label="项目共享对话历史" tabIndex={0} onScroll={(event) => {
+                const thread = event.currentTarget;
+                followThreadEnd.current = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 24;
+              }}>
                 {showReadLoading(projectConversationMessagesQuery) ? <p role="status">正在读取共享历史…</p>
-                  : showReadError(projectConversationMessagesQuery) ? <FloatingError className="error-inline" role="alert">读取共享历史失败：{errorDetails(projectConversationMessagesQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectConversationMessagesQuery.refetch()}>重试</button></FloatingError>
-                    : !projectConversationMessages.length ? <p className="muted">该共享对话暂无消息。</p>
-                      : <ScreenPagination
-                        ariaLabel="项目共享对话消息" items={visibleProjectConversationMessages} getKey={(message) => message.id}
-                        estimatedItemHeight={130} height={620}
-                        renderItem={(message) => {
+                  : showReadError(projectConversationMessagesQuery) ? <FloatingError inline className="error-inline">读取共享历史失败：{errorDetails(projectConversationMessagesQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void projectConversationMessagesQuery.refetch()}>重试</button></FloatingError>
+                    : !projectConversationMessages.length ? <p className="project-empty-inline">该共享对话暂无消息。</p>
+                      : <ProjectEntries
+                        key={draftKey} label="项目共享对话消息" items={visibleProjectConversationMessages} getKey={(message) => message.id}
+                        pageSize={24} latest
+                        renderItem={(message, showMessage) => {
                         const variantGroupID = projectVariantTimeline.groupByMessageID.get(message.id);
                         const variantGroup = variantGroupID ? projectVariantTimeline.groups.get(variantGroupID) : undefined;
                         const selectedVariantVersion = variantGroup ? selectedMessageVariantVersions[variantGroup.id] ?? variantGroup.latestVersion : 1;
@@ -1084,7 +1274,15 @@ function UserProjects() {
                           entry.operation.input.conversationID === message.conversation_id &&
                           (entry.operation.input.messageID === variantGroup.id || variantGroup.messageIDs.has(entry.operation.input.messageID))) : [];
                         const editingThisMessage = editingMessageVariant?.messageID === message.id;
-                        const task = taskByID.get(message.task_id ?? message.related_task_id ?? '');
+                        const taskID = message.task_id ?? message.related_task_id;
+                        const task = taskID ? taskByID.get(taskID) : undefined;
+                        const taskDetailQuery = taskID ? projectConversationTaskQueriesByID.get(taskID) : undefined;
+                        const taskDetail = taskDetailQuery?.isSuccess ? taskDetailQuery.data : undefined;
+                        const repeatPause = taskID && latestProjectMessageByTaskID.get(taskID) === message.id &&
+                          taskDetail?.id === taskID && taskDetail.conversation_id === message.conversation_id &&
+                          taskDetail.status === 'waiting_user' && taskDetail.waiting_reason === 'workspace_range_repeat'
+                          ? taskDetail.steps.find((step) => step.id === taskDetail.current_step &&
+                            step.kind === 'verification' && step.status === 'waiting_user') : undefined;
                         const retryAccepted = retryAcceptedMessageIDs.has(message.id);
                         const retryAcceptedStatus = retryAccepted && ['failed', 'pending', 'processing'].includes(message.routing_status ?? '')
                           ? '正在重新处理消息' : null;
@@ -1108,9 +1306,10 @@ function UserProjects() {
                         const canRetryProjectMessage = retryCandidate && projectRetryCapabilityReady && !retryAccepted
                           && retryEligibilityQuery?.isSuccess === true && !retryEligibilityQuery.isFetching
                           && retryEligibilityAllowsDispatch(retryEligibilityQuery.data);
+                        const taskStatus = task?.status ? projectTaskStatusLabels[task.status] : '状态待确认';
                         const messageStatus = message.duplicate_of_message_id
                           ? `重复请求 · 原消息 ${message.duplicate_of_message_id}${message.related_task_id
-                            ? ` · Task ${message.related_task_id} · 状态 ${task?.status ?? '待核对'}` : ''}`
+                            ? ` · 关联任务${message.related_task_id} · ${taskStatus}` : ''}`
                           : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
                             : routingStatusText(message.routing_status) ?? deliveryStatusText(message.delivery_status);
                         const canEditThisMessage = message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
@@ -1121,7 +1320,7 @@ function UserProjects() {
                         const sources = message.role === 'assistant' ? message.sources ?? [] : [];
                         const sourceContentMatches = sources.length > 0 && sources.every((source) => source.content.length > 0) &&
                           sources.map((source) => source.content).join('\n\n') === message.content;
-                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className="schedule-card" aria-label="项目对话消息">
+                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}`} aria-label="项目对话消息" tabIndex={-1}>
                           <div className="schedule-card-heading">
                             {canRetryProjectMessage && <button type="button"
                                 className="message-retry" aria-label="重新处理这条消息" title="重新处理"
@@ -1130,7 +1329,8 @@ function UserProjects() {
                                 onClick={() => retryProjectProcessing.mutate({ projectID: project.id, conversationID: message.conversation_id, messageID: message.id })}>
                                 {retryEligibilityQuery?.data.retry_warning ? '↻' : '!'}
                               </button>}
-                            <div><h4>{message.role === 'user' ? '成员提示' : 'AI 回复'}</h4><p className="muted">执行者 {message.actor_id} · 对话创建者 {message.owner_id}</p></div>
+                            <div><h4>{message.role === 'assistant' ? 'Morde' : message.actor_id === user?.id ? '你' : '成员消息'}</h4>
+                              <p className="muted" title={`执行者 ${message.actor_id} · 对话创建者 ${message.owner_id}`}>发起人 {memberName(message.actor_id)}</p></div>
                             {(message.output_status === 'streaming' || message.output_status === 'interrupted' || messageStatus) &&
                               <span className="status">{message.output_status === 'streaming' ? '生成中' : message.output_status === 'interrupted' ? '已中断' : messageStatus}</span>}
                           </div>
@@ -1156,7 +1356,16 @@ function UserProjects() {
                                 <div className="chat-message-source-meta">
                                   {sourceMessage ? <a className="chat-message-source-origin"
                                     href={`#project-conversation-message-${encodeURIComponent(source.user_message_id)}`}
-                                    title={prompt} aria-label={`查看关联的成员消息：${prompt}`}>
+                                    title={prompt} aria-label={`查看关联的成员消息：${prompt}`} onClick={(event) => {
+                                      if (!showMessage(source.user_message_id)) return;
+                                      event.preventDefault();
+                                      followThreadEnd.current = false;
+                                      window.requestAnimationFrame(() => {
+                                        const origin = document.getElementById(`project-conversation-message-${encodeURIComponent(source.user_message_id)}`);
+                                        origin?.scrollIntoView?.({ block: 'nearest' });
+                                        origin?.focus({ preventScroll: true });
+                                      });
+                                    }}>
                                     {excerpt ? `回复消息：${excerpt}` : '查看关联消息'}
                                   </a> : <span className="chat-message-source-origin">关联消息 {source.user_message_id}</span>}
                                   <span className="chat-message-source-task">任务 {source.task_id} · 修订 {source.task_revision} · 结果事件 {source.event_sequence}</span>
@@ -1209,7 +1418,8 @@ function UserProjects() {
                           </div>)}
                           {message.role === 'user' && message.routing_status === 'failed' && message.routing_failure_reason === 'message_too_long' &&
                             <p role="alert" className="muted">{routingFailureText(message.routing_failure_reason)}</p>}
-                          {message.task_id && <p className="muted">Task {message.task_id} · 状态 {task?.status ?? '未知'}
+                          {repeatPause ? <p role="status" className="notice notice-info">{repeatPause.summary}</p>
+                            : message.task_id && <p className="muted" title={`任务编号 ${message.task_id}`}>任务 · {taskStatus}
                             {task && Number.isSafeInteger(task.step_count) && task.step_count! > 0 && Number.isSafeInteger(task.completed_step_count) &&
                               <> · 已完成 {Math.min(task.completed_step_count!, task.step_count!)} / {task.step_count!} 步</>}
 
@@ -1217,10 +1427,10 @@ function UserProjects() {
                         </article>;
                       }}
                       />}
-                {pendingProjectMessages.length > 0 && <ScreenPagination
-                  ariaLabel="待发送项目消息" items={pendingProjectMessages} getKey={({ message }) => message.request.client_message_id}
-                  estimatedItemHeight={96} height={280}
-                  renderItem={({ scope, message }) => <article className="schedule-card" aria-label="待发送项目消息">
+                {pendingProjectMessages.length > 0 && <ProjectEntries
+                  key={`pending:${draftKey}`} label="待发送项目消息" items={pendingProjectMessages} getKey={({ message }) => message.request.client_message_id}
+                  pageSize={10} latest
+                  renderItem={({ scope, message }) => <article className="project-message project-message-user" aria-label="待发送项目消息">
                   <p>{message.request.content}</p><p role="status">{message.status === 'sending' ? '正在发送' : message.status === 'unknown' ? '发送结果待确认' : message.status === 'failed' ? '发送失败' : '已保存在本机，等待发送'}{message.error ? `：${message.error}` : ''}</p>
                   {message.status !== 'sending' && <button type="button" className="button button-small button-secondary" onClick={() => void sendProjectMessage({ scope, message }, true)}>核对并重试</button>}
                   </article>}
@@ -1229,158 +1439,174 @@ function UserProjects() {
                   <div className="thinking-bubble"><div className="thinking-dots" aria-hidden="true"><span /><span /><span /></div></div>
                 </div>}
               </div>
-              <form onSubmit={(event) => { event.preventDefault(); queueProjectMessage(); }} className="form-stack">
-                <label htmlFor="project-task-model">文本模型</label>
-                <select id="project-task-model" value={effectiveProjectModelID} disabled={modelConnectionsQuery.isPending} onChange={(event) => setProjectModelID(event.target.value)}>
-                  <option value="">自动选择模型</option>
-                  {effectiveProjectModelID && !readyTextModels.some((model) => model.id === effectiveProjectModelID) && <option value={effectiveProjectModelID}>已选择模型，状态待核对</option>}
-                  {readyTextModels.map((model) => <option key={model.id} value={model.id}>{model.name} · {model.model_name}</option>)}
-                </select>
-                {showReadLoading(modelConnectionsQuery) ? <p role="status">正在读取可用模型…</p>
-                  : showReadError(modelConnectionsQuery) ? <FloatingError className="error-inline" role="alert">读取模型失败：{errorDetails(modelConnectionsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void modelConnectionsQuery.refetch()}>重试</button></FloatingError>
-                    : !readyTextModels.length && <p className="muted">当前没有已验证的文字模型；消息可先发送，处理状态以服务端为准。</p>}
-                {outbox.storageError && <FloatingError className="error-inline" role="alert">本地消息存储不可用：{outbox.storageError}</FloatingError>}
-                {variantOutbox.storageError && <FloatingError className="error-inline" role="alert">本地项目消息版本操作存储不可用：{variantOutbox.storageError}</FloatingError>}
-                <div className="inline-form">
-                  <div><label htmlFor="project-task-host">目标电脑（可选）</label><select id="project-task-host" value={projectHostID} disabled={!resourcesQuery.isSuccess || taskHostsQuery.isPending} onChange={(event) => {
-                    setProjectHostID(event.target.value);
-                    setProjectWorkspaceID('');
-                  }}>
-                    <option value="">云端 Task（不指定电脑）</option>
-                    {projectHostID && !selectedTaskHost && <option value={projectHostID}>所选电脑状态待核对</option>}{taskHosts.map((host) => <option key={host.id} value={host.id}>{host.name} · {host.id}</option>)}
-                  </select></div>
-                  <div><label htmlFor="project-task-workspace">输入 Workspace（可选）</label><select id="project-task-workspace" value={projectWorkspaceID} disabled={!resourcesQuery.isSuccess || taskWorkspacesQuery.isPending} onChange={(event) => setProjectWorkspaceID(event.target.value)}>
-                    <option value="">不指定 Workspace</option>
-                    {projectWorkspaceID && !selectedTaskWorkspace && <option value={projectWorkspaceID}>所选 Workspace 状态待核对</option>}{taskWorkspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name} · revision {workspace.revision}</option>)}
-                  </select></div>
+              {canOperateProjectConversation && <form onSubmit={(event) => { event.preventDefault(); queueProjectMessage(); }} className="project-composer">
+                {outbox.storageError && <FloatingError inline className="error-inline">本地消息存储不可用：{outbox.storageError}</FloatingError>}
+                {variantOutbox.storageError && <FloatingError inline className="error-inline">本地项目消息版本操作存储不可用：{variantOutbox.storageError}</FloatingError>}
+                <label className="sr-only" htmlFor="project-task-prompt">提交到共享对话的提示</label>
+                <textarea id="project-task-prompt" value={projectPrompt} rows={3} placeholder="给项目成员和 Morde 留一条消息…" onChange={(event) => updateProjectDraft({ content: event.target.value })} required />
+                <details className="project-execution-settings" key={draftKey}>
+                  <summary><MordeIcon name="sliders" /><span>执行设置</span>{(selectedTaskWorkspace || selectedTaskHost) && <small>{[selectedTaskHost?.name, selectedTaskWorkspace?.name].filter(Boolean).join(' · ')}</small>}</summary>
+                  <div className="project-execution-fields">
+                    <div><label htmlFor="project-task-model">文本模型</label><select id="project-task-model" value={projectModelID} disabled={modelConnectionsQuery.isPending} onChange={(event) => updateProjectDraft({ modelID: event.target.value })}>
+                      <option value="">{readyTextModels.length === 1 ? `自动 · ${readyTextModels[0]?.name}` : '自动选择模型'}</option>
+                      {projectModelID && !readyTextModels.some((model) => model.id === projectModelID) && <option value={projectModelID}>所选模型状态待核对</option>}
+                      {readyTextModels.map((model) => <option key={model.id} value={model.id}>{model.name} · {model.model_name}</option>)}
+                    </select></div>
+                    <div><label htmlFor="project-task-host">目标电脑（可选）</label><select id="project-task-host" value={projectHostID} disabled={!resourcesQuery.isSuccess || taskHostsQuery.isPending} onChange={(event) => updateProjectDraft({ hostID: event.target.value, workspaceID: '' })}>
+                      <option value="">不指定电脑</option>
+                      {projectHostID && !selectedTaskHost && <option value={projectHostID}>所选电脑状态待核对</option>}{taskHosts.map((host) => <option key={host.id} value={host.id}>{host.name || host.id}</option>)}
+                    </select></div>
+                    <div><label htmlFor="project-task-workspace">输入工作区（可选）</label><select id="project-task-workspace" value={projectWorkspaceID} disabled={!resourcesQuery.isSuccess || taskWorkspacesQuery.isPending} onChange={(event) => updateProjectDraft({ workspaceID: event.target.value })}>
+                      <option value="">不指定工作区</option>
+                      {projectWorkspaceID && !selectedTaskWorkspace && <option value={projectWorkspaceID}>所选工作区状态待核对</option>}{taskWorkspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name || workspace.id}</option>)}
+                    </select></div>
+                  </div>
+                  {showReadLoading(modelConnectionsQuery) ? <p role="status">正在读取可用模型…</p>
+                    : showReadError(modelConnectionsQuery) ? <FloatingError inline className="error-inline">读取模型失败：{errorDetails(modelConnectionsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void modelConnectionsQuery.refetch()}>重试</button></FloatingError>
+                      : !readyTextModels.length && <p>当前没有已验证的文字模型，消息仍可发送。</p>}
+                  {[resourcesQuery, taskHostsQuery, taskWorkspacesQuery].some(showReadLoading)
+                    ? <p role="status">正在核对可用的关联资源…</p>
+                    : [resourcesQuery, taskHostsQuery, taskWorkspacesQuery].some(showReadError)
+                      ? <p>部分资源暂时无法选择。你仍可发送消息。</p>
+                      : !taskHosts.length && !taskWorkspaces.length
+                        ? <p>本项目暂无你可以使用的就绪资源。</p>
+                        : selectedTaskHost && !taskWorkspaces.length && <p>所选电脑上没有已就绪的项目工作区。</p>}
+                </details>
+                <div className="project-actions project-composer-actions">
+                  <AssistantVoiceInput key={draftKey} onTranscript={(transcript) => updateProjectDraft(({ content }) => ({ content: content.trim()
+                    ? `${content.trimEnd()} ${transcript}` : transcript }))} disabled={Boolean(pendingAction)} />
+                  <button type="submit" className="button button-primary" disabled={!projectPrompt.trim()}>发送消息<MordeIcon name="forward" /></button>
                 </div>
-                {showReadLoading(resourcesQuery) || showReadLoading(taskHostsQuery) || showReadLoading(taskWorkspacesQuery)
-                  ? <p role="status">正在核实项目关联资源和当前账号的独立访问权限…</p>
-                  : resourcesQuery.isError && !transientReadFailure(resourcesQuery) || taskHostsQuery.isError && !transientReadFailure(taskHostsQuery) || taskWorkspacesQuery.isError && !transientReadFailure(taskWorkspacesQuery)
-                    ? <p className="muted">部分目标资源状态暂不可用，因此未开放对应 Host/Workspace 选择；可提交不指定电脑或 Workspace 的 Task。</p>
-                    : transientReadFailure(resourcesQuery) || transientReadFailure(taskHostsQuery) || transientReadFailure(taskWorkspacesQuery)
-                      ? <p role="status">正在核实项目关联资源和当前账号的独立访问权限…</p>
-                    : !taskHosts.length && !taskWorkspaces.length
-                      ? <p className="muted">没有当前账号可独立访问且已关联到本项目的就绪 Host/Workspace；项目关联本身不会授予资源访问权。</p>
-                      : selectedTaskHost && !taskWorkspaces.length && <p className="muted">可选 Workspace 必须属于本项目、当前账号可独立访问，并已在所选电脑应用到当前 revision。</p>}
-                {invalidTaskTargetSelection && <p className="form-error" role="status">所选目标状态待核对；实际使用时会检查权限和状态，消息仍可发送。</p>}
-                <label htmlFor="project-task-prompt">提交到共享对话的提示</label>
-                <textarea id="project-task-prompt" value={projectPrompt} rows={4} onChange={(event) => setProjectPrompt(event.target.value)} required />
-                <div className="form-actions">
-                  <AssistantVoiceInput onTranscript={(transcript) => setProjectPrompt((current) => current.trim()
-                    ? `${current.trimEnd()} ${transcript}` : transcript)} disabled={Boolean(pendingAction)} />
-                  <button type="submit" className="button button-primary" disabled={!selectedProjectConversation || !projectPrompt.trim()}>发送消息</button>
-                </div>
-              </form>
-              {visibleProjectMessageReceipt && <p className="muted" role="status">服务端已受理消息，等待分流。</p>}
+                {invalidTaskTargetSelection && <p className="form-error" role="status">所选资源的状态待核对。处理消息时会重新检查资源权限和状态。</p>}
+                {visibleProjectMessageReceipt && <p role="status" className="project-message-receipt">消息已发送。</p>}
+              </form>}
             </>}
-      </section>
-
-      <section className="connection-section" aria-labelledby="project-budget-title">
-        <div className="connection-section-heading"><div><h2 id="project-budget-title">项目预算与账本</h2><p className="muted">金额使用整数微单位；未知费用按接口状态显示，不在浏览器估算或清零。</p></div></div>
-        {showReadLoading(budgetQuery) ? <p role="status">正在读取预算…</p> : showReadError(budgetQuery) ? <FloatingError className="error-inline" role="alert">读取预算失败：{errorDetails(budgetQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void budgetQuery.refetch()}>重试</button></FloatingError> : budget && <>
-          <div className="notice notice-info" role="status">
-            {budget.configured ? <>额度 {safeMoney(budget.limit_micros, budget.currency)} · 已结算 {safeMoney(budget.spent_micros, budget.currency)} · 已预留 {safeMoney(budget.reserved_micros, budget.currency)} · 预算版本 v{budget.version}</> : '尚未配置项目预算。'}
-            {budget.has_unknown && <strong> 存在未知费用，需等待服务端对账。</strong>}
-          </div>
-          <p className="muted">{projectTaskMock
-            ? '本机 MSW 只展示合成预算归因；保存限额不会预留真实模型费用或启动 Task。'
-            : '此处展示服务端返回的预算与账本状态；未知费用等待服务端对账。'}</p>
-          <form onSubmit={(event) => { event.preventDefault(); setProjectBudget(); }} className="inline-form">
-            <div><label htmlFor="budget-currency">币种（3 位大写代码）</label><input id="budget-currency" value={budgetCurrency} maxLength={3} onChange={(event) => setBudgetCurrency(event.target.value.toUpperCase())} pattern="[A-Z]{3}" required /></div>
-            <div><label htmlFor="budget-limit">预算限额（主币种单位，最多 6 位小数）</label><input id="budget-limit" inputMode="decimal" value={budgetLimit} onChange={(event) => setBudgetLimit(event.target.value)} placeholder="10.00" required /></div>
-            <button type="submit" className="button button-secondary" disabled={!isOwner || !canSubmitBudget || Boolean(pendingAction)}>{pendingAction === `set-budget:${project.id}` ? '正在保存…' : '保存预算'}</button>
-          </form>
-          {!isOwner && <p className="muted">只有负责人可以修改预算。</p>}
         </>}
-        <h3>服务端账本</h3>
-        {showReadLoading(ledgerQuery) ? <p role="status">正在读取账本…</p> : showReadError(ledgerQuery) ? <FloatingError className="error-inline" role="alert">读取账本失败：{errorDetails(ledgerQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void ledgerQuery.refetch()}>重试</button></FloatingError> : !ledger.length ? <p className="muted">服务端尚无账本条目。</p> : <ScreenPagination
-          ariaLabel="项目账本" items={ledger} getKey={(entry) => entry.call_id} estimatedItemHeight={120} height={340}
-          renderItem={(entry) => <article className="schedule-card">
-            <div className="schedule-card-heading"><div><h4>{entry.source} · {entry.model_id}</h4><p className="muted">调用 {entry.call_id} · 执行者 {entry.actor_id} · 费率版本 v{entry.rate_version}</p></div><span className={`status ${entry.status === 'settled' ? 'status-running' : entry.status === 'unknown' ? 'status-failed' : ''}`}>{entry.status}</span></div>
-            <p>预留 {safeMoney(entry.reserved_micros, entry.currency)} · 实际 {entry.actual_micros === undefined ? (entry.status === 'unknown' ? '未知' : '未结算') : safeMoney(entry.actual_micros, entry.currency)}</p>
-            <p className="muted">预留用量：输入 {entry.reserved_usage.input_tokens.toLocaleString('zh-CN')} / 输出 {entry.reserved_usage.output_tokens.toLocaleString('zh-CN')} tokens · {usageLabel(entry)}</p>
-            {entry.task_id && <p className="muted">Task：{entry.task_id}</p>}
-          </article>}
-        />}
       </section>
 
-      <section className="connection-section" aria-labelledby="project-work-title">
-        <div className="connection-section-heading"><div><h2 id="project-work-title">项目 Todo 与工作项</h2><p className="muted">只显示服务端状态。创建工作项不启动执行；Task 必须先存在并通过服务端授权后再关联。</p></div></div>
-        <form onSubmit={(event) => { event.preventDefault(); createWorkItem(); }} className="form-stack">
+      <section className="project-panel" role="tabpanel" id="project-panel-budget" aria-labelledby="project-tab-budget" hidden={activeSection !== 'budget'}>
+        {activeSection === 'budget' && <>
+          <header className="project-panel-heading">
+            <div><h2>项目预算</h2><p>查看项目使用模型产生的费用。</p></div>
+            {isOwner && budget && <button type="button" className="button button-primary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => {
+              setBudgetCurrency(budget.currency || 'USD'); setBudgetLimit(budget.configured ? microsToInput(budget.limit_micros) : ''); showDialog('budget');
+            }}>{budget.configured ? '修改预算' : '设置预算'}</button>}
+          </header>
+          {showReadLoading(budgetQuery) ? <p role="status">正在读取预算…</p> : showReadError(budgetQuery) ? <FloatingError inline className="error-inline">读取预算失败：{errorDetails(budgetQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void budgetQuery.refetch()}>重试</button></FloatingError> : budget && <>
+            {budget.configured ? <dl className="project-budget-summary">
+              <div><dt>预算额度</dt><dd>{safeMoney(budget.limit_micros, budget.currency)}</dd></div>
+              <div><dt>已结算</dt><dd>{safeMoney(budget.spent_micros, budget.currency)}</dd></div>
+              <div><dt>已预留</dt><dd>{safeMoney(budget.reserved_micros, budget.currency)}</dd></div>
+            </dl> : <p className="project-empty-inline">尚未配置项目预算。</p>}
+            {budget.has_unknown && <FloatingNotice className="notice-warning">存在未知费用，需等待服务端对账。</FloatingNotice>}
+            {projectTaskMock && <FloatingNotice className="notice-warning">本机 MSW 只展示合成预算归因；保存限额不会预留真实模型费用或启动 Task。</FloatingNotice>}
+          </>}
+          {dialog === 'budget' && <ProjectForm title={budget?.configured ? '修改预算' : '设置预算'} submitLabel="保存预算" busyLabel="正在保存…" busy={Boolean(pendingAction)} disabled={!isOwner || !canSubmitBudget}
+            onClose={closeDialog} onSubmit={setProjectBudget} feedback={feedback}>
+            <label htmlFor="budget-limit">预算限额（主币种单位，最多 6 位小数）</label><input id="budget-limit" inputMode="decimal" value={budgetLimit} onChange={(event) => setBudgetLimit(event.target.value)} placeholder="例如：10.00" required />
+            <label htmlFor="budget-currency">币种（3 位大写代码）</label><input id="budget-currency" value={budgetCurrency} maxLength={3} onChange={(event) => setBudgetCurrency(event.target.value.toUpperCase())} pattern="[A-Z]{3}" required />
+          </ProjectForm>}
+          <div className="project-subsection">
+            <h3>费用明细</h3>
+            {showReadLoading(ledgerQuery) ? <p role="status">正在读取费用明细…</p> : showReadError(ledgerQuery) ? <FloatingError inline className="error-inline">读取费用明细失败：{errorDetails(ledgerQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void ledgerQuery.refetch()}>重试</button></FloatingError> : !ledger.length ? <p className="project-empty-inline">还没有费用记录。</p> : <ProjectEntries
+              label="项目账本" items={ledger} getKey={(entry) => entry.call_id} pageSize={8}
+              renderItem={(entry) => <article className="project-record">
+                <header className="project-record-heading"><div><h4>{({ client: '客户端调用', chat: '共享对话', task: '任务', route: '消息分流', compaction: '整理对话历史' })[entry.source]}</h4>
+                  <p>{readyTextModels.find((model) => model.id === entry.model_id)?.name ?? entry.model_id} · {memberName(entry.actor_id)}</p></div>
+                  <span className={`status ${entry.status === 'settled' ? 'status-running' : entry.status === 'unknown' ? 'status-failed' : ''}`}>{({ reserved: '已预留', settled: '已结算', unknown: '费用待确认' })[entry.status]}</span></header>
+                <p>预留 {safeMoney(entry.reserved_micros, entry.currency)} · 实际 {entry.actual_micros === undefined ? (entry.status === 'unknown' ? '未知' : '未结算') : safeMoney(entry.actual_micros, entry.currency)}</p>
+                <details className="project-disclosure"><summary>查看用量和记录</summary><div>
+                  <p>预留用量 · 输入 {entry.reserved_usage.input_tokens.toLocaleString('zh-CN')} / 输出 {entry.reserved_usage.output_tokens.toLocaleString('zh-CN')} tokens</p><p>{usageLabel(entry)}</p>
+                  <p>调用 {entry.call_id} · 费率版本 v{entry.rate_version}{entry.task_id && <> · 任务 {entry.task_id}</>}</p>
+                </div></details>
+              </article>} />}
+          </div>
+        </>}
+      </section>
+
+      <section className="project-panel" role="tabpanel" id="project-panel-work" aria-labelledby="project-tab-work" hidden={activeSection !== 'work'}>
+        {activeSection === 'work' && <>
+        <header className="project-panel-heading">
+          <div><h2>项目工作项</h2><p>跟进需求、缺陷和交付结果。</p></div>
+          {canManageWork && <button type="button" className="button button-primary" aria-haspopup="dialog" disabled={Boolean(pendingAction)} onClick={() => {
+            setWorkTitle(''); setWorkDescription(''); setAcceptanceCriteria(''); setWorkCategory('bug'); showDialog('work');
+          }}><MordeIcon name="plus" />新建工作项</button>}
+        </header>
+        {dialog === 'work' && <ProjectForm title="新建工作项" submitLabel="创建工作项" busyLabel="正在创建…" busy={Boolean(pendingAction)} disabled={!canManageWork || !workTitle.trim()}
+          onClose={closeDialog} onSubmit={createWorkItem} feedback={feedback}>
+          <label htmlFor="work-title">工作项标题</label><input id="work-title" value={workTitle} maxLength={200} onChange={(event) => setWorkTitle(event.target.value)} required />
           {projectWorkItemsV2 && <><label htmlFor="work-category">类型</label><select id="work-category" value={workCategory} onChange={(event) => setWorkCategory(event.target.value as ProjectWorkItemCategory)}>
             <option value="bug">缺陷</option><option value="request">需求</option>
           </select></>}
-          <label htmlFor="work-title">工作项标题</label><input id="work-title" value={workTitle} maxLength={200} onChange={(event) => setWorkTitle(event.target.value)} required />
-          <label htmlFor="work-description">说明</label><textarea id="work-description" value={workDescription} maxLength={4096} rows={3} onChange={(event) => setWorkDescription(event.target.value)} />
+          <label htmlFor="work-description">说明（可选）</label><textarea id="work-description" value={workDescription} maxLength={4096} rows={3} onChange={(event) => setWorkDescription(event.target.value)} />
           <label htmlFor="work-criteria">验收标准（每行一项）</label><textarea id="work-criteria" value={acceptanceCriteria} rows={3} onChange={(event) => setAcceptanceCriteria(event.target.value)} />
-          <div className="form-actions"><button type="submit" className="button button-primary" disabled={!canManageWork || !workTitle.trim() || Boolean(pendingAction)}>{pendingAction === `create-work-item:${project.id}` ? '正在创建…' : '创建工作项'}</button></div>
-        </form>
-        {!canEditWork && <p className="muted">当前成员角色不能修改工作项；等待角色数据或使用负责人/成员账号。</p>}
+        </ProjectForm>}
 
-        {projectWorkItemsV2 && <div className="form-actions" role="group" aria-label="工作项筛选">
-          {([['all', '全部'], ['bug', '缺陷'], ['request', '需求'], ['unclaimed', '待认领']] as const).map(([filter, label]) => <button key={filter} className={`button button-small ${workItemFilter === filter ? 'button-primary' : 'button-secondary'}`} type="button" aria-pressed={workItemFilter === filter} onClick={() => setWorkItemFilter(filter)}>{label}</button>)}
+        {projectWorkItemsV2 && <div className="project-work-filters" role="group" aria-label="工作项筛选">
+          {([['all', '全部'], ['bug', '缺陷'], ['request', '需求'], ['unclaimed', '待认领']] as const).map(([filter, label]) => <button key={filter} type="button" aria-pressed={workItemFilter === filter} onClick={() => setWorkItemFilter(filter)}>{label}</button>)}
         </div>}
-        {showReadLoading(workItemsQuery) ? <p role="status">正在读取工作项…</p> : showReadError(workItemsQuery) ? <FloatingError className="error-inline" role="alert">读取工作项失败：{errorDetails(workItemsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void workItemsQuery.refetch()}>重试</button></FloatingError> : <>
-          {visibleWorkItems.length ? <ScreenPagination
-            key={workItemFilter} ariaLabel="项目工作项" items={visibleWorkItems} getKey={(item) => item.id}
-            estimatedItemHeight={420} height="min(74dvh, 700px)"
+        {showReadLoading(workItemsQuery) ? <p role="status">正在读取工作项…</p> : showReadError(workItemsQuery) ? <FloatingError inline className="error-inline">读取工作项失败：{errorDetails(workItemsQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void workItemsQuery.refetch()}>重试</button></FloatingError> : <>
+          {visibleWorkItems.length ? <ProjectEntries
+            key={workItemFilter} label="项目工作项" items={visibleWorkItems} getKey={(item) => item.id} pageSize={6}
             renderItem={(item) => {
             const linkedTaskIDs = new Set(item.task_ids);
             const taskCandidates = tasks.filter((task) => !linkedTaskIDs.has(task.id));
             const deliveryChoice = deliveryChoices[item.id] ?? { taskID: item.task_ids[0] ?? '', workspaceID: '', revision: '' };
-            return <article className="schedule-card">
-              <div className="schedule-card-heading"><div><h3>{item.title}</h3><p className="muted">{item.id} · 工作项版本 v{item.version} · 负责人 {item.assignee_id ?? '待认领'}</p>{projectWorkItemsV2 && <p className="muted">类型：{workItemCategoryLabel(item.category)}</p>}</div><span className={`status ${item.state === 'open' ? 'status-running' : item.state === 'delivered' ? 'status-completed' : ''}`}>{workItemStateLabel(item)}</span></div>
+            return <article className="project-record project-work-item">
+              <header className="project-record-heading">
+                <div><h3>{item.title}</h3><p>{projectWorkItemsV2 && <>{workItemCategoryLabel(item.category)} · </>}{item.assignee_id ? `负责人 ${memberName(item.assignee_id)}` : '待认领'}</p></div>
+                <div className="project-actions"><span className={`status ${item.state === 'open' ? 'status-running' : item.state === 'delivered' ? 'status-completed' : 'project-status-blocked'}`}>{workItemStateLabel(item)}</span>
+                  {projectWorkItemsV2 && item.assignee_id === null && canEditWork && <button type="button" className="button button-secondary" disabled={Boolean(pendingAction)} onClick={() => claimWorkItem(item)}>认领工作项</button>}
+                  {item.state === 'blocked' && canManageWork && <button type="button" className="button button-secondary" disabled={Boolean(pendingAction)} onClick={() => resumeWorkItem(item)}>恢复工作项</button>}
+                </div>
+              </header>
               {item.description && <p>{item.description}</p>}
-              {item.acceptance_criteria.length > 0 && <div><strong>验收标准</strong><ul>{item.acceptance_criteria.map((criterion, index) => <li key={`${index}:${criterion}`}>{criterion}</li>)}</ul></div>}
               {item.blocked_reason && <p className="notice notice-warning">阻塞原因：{item.blocked_reason}</p>}
-              <div className="schedule-actions">
+              <details className="project-disclosure"><summary>{canManageWork ? '详情与操作' : '查看详情'}</summary><div className="project-work-details">
+              {item.acceptance_criteria.length > 0 && <div><h4>验收标准</h4><ul>{item.acceptance_criteria.map((criterion, index) => <li key={`${index}:${criterion}`}>{criterion}</li>)}</ul></div>}
+              {canManageWork && <div className="project-fields-row">
                 <label htmlFor={`assignee-${item.id}`}>负责人</label>
-                <select id={`assignee-${item.id}`} value={item.assignee_id ?? ''} disabled={!canManageWork || Boolean(pendingAction)} onChange={(event) => assignWorkItem(item, event.target.value)}>
+                <select id={`assignee-${item.id}`} value={item.assignee_id ?? ''} disabled={Boolean(pendingAction)} onChange={(event) => assignWorkItem(item, event.target.value)}>
                   {item.assignee_id === null && <option value="" disabled>待认领</option>}
-                  {members.map((member) => <option key={member.user_id} value={member.user_id}>{member.user_id}</option>)}
+                  {item.assignee_id && !members.some((member) => member.user_id === item.assignee_id) && <option value={item.assignee_id}>{memberName(item.assignee_id)}</option>}
+                  {members.map((member) => <option key={member.user_id} value={member.user_id}>{memberName(member.user_id)}</option>)}
                 </select>
-              </div>
-              {projectWorkItemsV2 && item.assignee_id === null && canEditWork && <button type="button" className="button button-secondary" disabled={Boolean(pendingAction)} onClick={() => claimWorkItem(item)}>认领工作项</button>}
-              {item.state === 'open' && <div className="inline-form">
-                <div><label htmlFor={`block-reason-${item.id}`}>阻塞原因</label><input id={`block-reason-${item.id}`} maxLength={2000} value={blockReasons[item.id] ?? ''} onChange={(event) => setBlockReasons((current) => ({ ...current, [item.id]: event.target.value }))} /></div>
-                <button type="button" className="button button-secondary" disabled={!canManageWork || !blockReasons[item.id]?.trim() || Boolean(pendingAction)} onClick={() => blockWorkItem(item)}>阻塞工作项</button>
               </div>}
-              {item.state === 'blocked' && <button type="button" className="button button-secondary" disabled={!canManageWork || Boolean(pendingAction)} onClick={() => resumeWorkItem(item)}>恢复工作项</button>}
-
-              <div className="workspace-host-status">
-                <strong>关联 Task</strong>
-                {item.task_ids.length ? item.task_ids.map((taskID) => {
-                  const task = taskByID.get(taskID);
-                  return <small key={taskID}>{taskID}{task ? ` · ${task.status} · ${task.objective}` : ' · 当前账号的 Task 列表中不可见'}</small>;
-                }) : <small>没有已关联 Task。</small>}
-                {showReadError(tasksQuery) && <FloatingError className="error-inline" role="alert">读取 Task 列表失败：{errorDetails(tasksQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void tasksQuery.refetch()}>重试</button></FloatingError>}
+              {item.state === 'open' && canManageWork && <div className="project-fields-row">
+                <div><label htmlFor={`block-reason-${item.id}`}>阻塞原因</label><input id={`block-reason-${item.id}`} maxLength={2000} value={blockReasons[item.id] ?? ''} onChange={(event) => setBlockReasons((current) => ({ ...current, [item.id]: event.target.value }))} /></div>
+                <button type="button" className="button button-secondary" disabled={!blockReasons[item.id]?.trim() || Boolean(pendingAction)} onClick={() => blockWorkItem(item)}>阻塞工作项</button>
+              </div>}
+              <div className="project-subsection">
+                <h4>已关联任务</h4>
+                {item.task_ids.length ? <ul>{item.task_ids.map((taskID) => <li key={taskID}>{taskByID.get(taskID)?.objective || `任务 ${taskID}`}</li>)}</ul> : <p>暂无关联任务。</p>}
+                {showReadError(tasksQuery) && <FloatingError inline className="error-inline">读取任务列表失败：{errorDetails(tasksQuery.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void tasksQuery.refetch()}>重试</button></FloatingError>}
               </div>
-              <div className="inline-form">
-                <div><label htmlFor={`task-link-${item.id}`}>关联已有 Task</label><select id={`task-link-${item.id}`} value={taskChoices[item.id] ?? ''} disabled={!canManageWork || tasksQuery.isPending || Boolean(pendingAction)} onChange={(event) => setTaskChoices((current) => ({ ...current, [item.id]: event.target.value }))}>
-                  <option value="">选择自己的 Task</option>{taskCandidates.map((task) => <option key={task.id} value={task.id}>{task.id} · {task.status} · {task.objective}</option>)}
+              {canManageWork && <div className="project-fields-row">
+                <div><label htmlFor={`task-link-${item.id}`}>关联已有任务</label><select id={`task-link-${item.id}`} value={taskChoices[item.id] ?? ''} disabled={tasksQuery.isPending || Boolean(pendingAction)} onChange={(event) => setTaskChoices((current) => ({ ...current, [item.id]: event.target.value }))}>
+                  <option value="">{taskCandidates.length ? '选择任务' : '暂无可关联的任务'}</option>{taskCandidates.map((task) => <option key={task.id} value={task.id}>{task.objective || task.id}</option>)}
                 </select></div>
-                <button type="button" className="button button-secondary" disabled={!canManageWork || !taskChoices[item.id] || Boolean(pendingAction)} onClick={() => linkTask(item)}>关联 Task</button>
-              </div>
-              <p className="muted">当前合同只提供关联已有 Task 的接口，没有“从工作项新建并启动 Task”的专用操作。</p>
+                <button type="button" className="button button-secondary" disabled={!taskChoices[item.id] || linkedTaskIDs.has(taskChoices[item.id]!) || Boolean(pendingAction)} onClick={() => linkTask(item)}>关联任务</button>
+              </div>}
 
-              {item.state !== 'delivered' && <div className="form-stack">
-                <h4>提交交付证据</h4>
-                <label htmlFor={`delivery-task-${item.id}`}>已关联 Task</label>
-                <select id={`delivery-task-${item.id}`} value={deliveryChoice.taskID} disabled={!canManageWork || Boolean(pendingAction)} onChange={(event) => setDeliveryChoices((current) => ({ ...current, [item.id]: { ...deliveryChoice, taskID: event.target.value } }))}>
-                  <option value="">先关联 Task</option>{item.task_ids.map((taskID) => <option key={taskID} value={taskID}>{taskID}</option>)}
+              {canManageWork && item.state !== 'delivered' && item.task_ids.length > 0 && <div className="project-work-delivery">
+                <h4>交付证据</h4>
+                <label htmlFor={`delivery-task-${item.id}`}>交付任务</label>
+                <select id={`delivery-task-${item.id}`} value={deliveryChoice.taskID} disabled={Boolean(pendingAction)} onChange={(event) => setDeliveryChoices((current) => ({ ...current, [item.id]: { ...deliveryChoice, taskID: event.target.value } }))}>
+                  <option value="">选择关联任务</option>{item.task_ids.map((taskID) => <option key={taskID} value={taskID}>{taskByID.get(taskID)?.objective || taskID}</option>)}
                 </select>
-                <label htmlFor={`delivery-workspace-${item.id}`}>已保存 Workspace ID</label>
-                <input id={`delivery-workspace-${item.id}`} value={deliveryChoice.workspaceID} onChange={(event) => setDeliveryChoices((current) => ({ ...current, [item.id]: { ...deliveryChoice, workspaceID: event.target.value } }))} />
+                <label htmlFor={`delivery-workspace-${item.id}`}>已保存工作区 ID</label>
+                <input id={`delivery-workspace-${item.id}`} list={`delivery-workspace-options-${item.id}`} value={deliveryChoice.workspaceID} onChange={(event) => setDeliveryChoices((current) => ({ ...current, [item.id]: { ...deliveryChoice, workspaceID: event.target.value } }))} />
+                <datalist id={`delivery-workspace-options-${item.id}`}>{resources.filter((resource) => resource.kind === 'workspace').map((resource) => <option key={resource.resource_id} value={resource.resource_id} label={resourceName('workspace', resource.resource_id)} />)}</datalist>
                 <label htmlFor={`delivery-revision-${item.id}`}>已保存版本号</label>
                 <input id={`delivery-revision-${item.id}`} type="number" min="1" step="1" value={deliveryChoice.revision} onChange={(event) => setDeliveryChoices((current) => ({ ...current, [item.id]: { ...deliveryChoice, revision: event.target.value } }))} />
-                <p className="muted">服务端会验证 Task 关联、资源范围和版本是否已持久化；验证不可用时 API 可返回 501，页面会保留错误，不会标记为已交付。</p>
-                <div className="form-actions"><button type="button" className="button button-secondary" disabled={!canManageWork || !deliveryChoice.taskID || !deliveryChoice.workspaceID.trim() || !Number.isSafeInteger(Number(deliveryChoice.revision)) || Number(deliveryChoice.revision) < 1 || Boolean(pendingAction)} onClick={() => deliverWorkItem(item)}>提交交付证据</button></div>
+                <div className="project-actions"><button type="button" className="button button-secondary" disabled={!linkedTaskIDs.has(deliveryChoice.taskID) || !deliveryChoice.workspaceID.trim() || !Number.isSafeInteger(Number(deliveryChoice.revision)) || Number(deliveryChoice.revision) < 1 || Boolean(pendingAction)} onClick={() => deliverWorkItem(item)}>提交交付证据</button></div>
               </div>}
-              {item.delivery && <p className="notice notice-success">服务端交付证据：Task {item.delivery.task_id} · Workspace {item.delivery.workspace_id} · revision {item.delivery.revision}</p>}
+              {item.delivery && <p className="notice notice-success">服务端交付证据：任务 {taskByID.get(item.delivery.task_id)?.objective || item.delivery.task_id} · 工作区 {resourceName('workspace', item.delivery.workspace_id)} · 版本 v{item.delivery.revision}</p>}
+              </div></details>
             </article>;
           }}
-          /> : <div className="empty-card compact"><p>没有符合条件的工作项。</p></div>}
+          /> : <div className="project-empty"><span className="project-folder-mark"><MordeIcon name="tasks" /></span><h3>{workItemFilter === 'all' ? '还没有工作项' : '没有符合条件的工作项'}</h3></div>}
+        </>}
         </>}
       </section>
     </>}

@@ -1264,23 +1264,27 @@ export function modelCallID(taskID, sessionID, throughSeq) {
   return `mdl_${createHash('sha256').update(input, 'utf8').digest('hex')}`
 }
 
-export function modelRecoveryCallIDs(taskID, taskRevision, failedCallID, throughSeq) {
+export function modelRecoveryCallIDs(taskID, taskRevision, failedCallID, throughSeq, attempt = 1) {
   if (!ID.test(taskID) || !Number.isSafeInteger(taskRevision) || taskRevision < 0 || !ID.test(failedCallID) ||
-      !Number.isSafeInteger(throughSeq) || throughSeq < 0) throw new Error('invalid model recovery identity')
+      !Number.isSafeInteger(throughSeq) || throughSeq < 0 || (attempt !== 1 && attempt !== 2)) throw new Error('invalid model recovery identity')
+  const attemptSuffix = attempt === 1 ? '' : '-attempt-2'
   const identity = `${taskID}\n${taskRevision}\n${failedCallID}\n${throughSeq}`
-  const dshCallID = `mdr_${createHash('sha256').update(`morde-task-model-recovery-dsh-v1\n${identity}`, 'utf8').digest('hex')}`
-  const ledgerCallID = `mrc_${createHash('sha256').update(`morde-task-model-recovery-v1\n${identity}`, 'utf8').digest('hex')}`
+  const dshCallID = `mdr_${createHash('sha256').update(`morde-task-model-recovery-dsh-v1${attemptSuffix}\n${identity}`, 'utf8').digest('hex')}`
+  const ledgerCallID = `mrc_${createHash('sha256').update(`morde-task-model-recovery-v1${attemptSuffix}\n${identity}`, 'utf8').digest('hex')}`
   return { dshCallID, ledgerCallID }
 }
 
 function validModelRecoveryStart(frame) {
   const recovery = frame.model_recovery
-  const keys = ['task_id', 'task_revision', 'session_id', 'authorization_version', 'checkpoint_through_seq',
+  const keys = ['task_id', 'task_revision', 'attempt', 'session_id', 'authorization_version', 'checkpoint_through_seq',
     'checkpoint_sha256', 'failed_call_id', 'recovery_dsh_call_id', 'recovery_call_id']
   if (!isObject(recovery) || !exactKeys(recovery, keys) || frame.resume !== true ||
       recovery.task_id !== frame.task_id || recovery.task_revision !== frame.task_revision ||
       recovery.session_id !== frame.session_id || recovery.authorization_version !== frame.authorization_version ||
-      recovery.checkpoint_through_seq !== frame.checkpoint_through_seq || recovery.checkpoint_sha256 !== frame.checkpoint_sha256 ||
+      (recovery.attempt !== 1 && recovery.attempt !== 2) ||
+      recovery.checkpoint_through_seq > frame.checkpoint_through_seq || frame.checkpoint_through_seq - recovery.checkpoint_through_seq > 64 ||
+      (recovery.attempt === 1 && recovery.checkpoint_through_seq !== frame.checkpoint_through_seq) ||
+      (recovery.checkpoint_through_seq === frame.checkpoint_through_seq && recovery.checkpoint_sha256 !== frame.checkpoint_sha256) ||
       !ID.test(recovery.task_id ?? '') || !Number.isSafeInteger(recovery.task_revision) || recovery.task_revision < 0 ||
       !ID.test(recovery.session_id ?? '') || !Number.isSafeInteger(recovery.authorization_version) || recovery.authorization_version < 1 ||
       !Number.isSafeInteger(recovery.checkpoint_through_seq) || recovery.checkpoint_through_seq < 0 ||
@@ -1290,7 +1294,7 @@ function validModelRecoveryStart(frame) {
   let expectedRecoveryIDs
   try {
     failedCallID = modelCallID(recovery.task_id, recovery.session_id, recovery.checkpoint_through_seq)
-    expectedRecoveryIDs = modelRecoveryCallIDs(recovery.task_id, recovery.task_revision, failedCallID, recovery.checkpoint_through_seq)
+    expectedRecoveryIDs = modelRecoveryCallIDs(recovery.task_id, recovery.task_revision, failedCallID, recovery.checkpoint_through_seq, recovery.attempt)
   } catch {
     return false
   }
@@ -2243,6 +2247,11 @@ export class DurableSession {
       this.rememberCheckpointPage(page.from_seq, page.through_seq, page.sha256)
       from = page.through_seq + 1
     }
+    const recovery = frame.model_recovery
+    if (recovery && !this.checkpointPages.some(page =>
+      page.through === recovery.checkpoint_through_seq && page.digest === recovery.checkpoint_sha256)) {
+      throw new Error('model recovery anchor is missing from the checkpoint history')
+    }
     this.through = frame.checkpoint_through_seq
     this.digest = frame.checkpoint_sha256
     this.restored = { header, events }
@@ -2975,7 +2984,7 @@ export async function runAgent(ipc, frame) {
             sessionDurable.modelBudgetPlans.clearSession(sessionDurable.identity.session_id)
             const callID = randomUUID()
             const recovery = sessionDurable.start.model_recovery
-            const dshCallID = recovery && through === recovery.checkpoint_through_seq
+            const dshCallID = recovery && sessionDurable.lastModelThrough < 0 && payload.config.purpose !== 'compaction'
               ? recovery.recovery_dsh_call_id
               : modelCallID(sessionDurable.identity.task_id, sessionDurable.identity.session_id, through)
             const providerDraft = projectModelBudgetDraft(messages, payload.tools, payload.toolHistory, ctx.llm)
@@ -3049,7 +3058,11 @@ export async function runAgent(ipc, frame) {
           const reason = repeatedPublicSearchGuardReason(events, exec.callId, exec.name, exec.arguments)
           if (reason) return { kind: 'deny', reason, info: WEB_RESEARCH_GUARD_ERROR }
         }
-        if (sessionDurable === durable && !coordinator && !taskValidationReview &&
+        if (exec.name === 'morde_workspace_read_range') {
+          // The Worker applies its repeat limit at admission using original
+          // calls and results. Persist the call before sending it for admission.
+          await sessionDurable.flush(agent.session)
+        } else if (sessionDurable === durable && !coordinator && !taskValidationReview &&
             sessionDurable.start.tools?.some(tool => tool.name === exec.name && tool.wait_capable === true)) {
           // External waits release the Task lease, so their exact open DSH call
           // must be durable before the broker can register and commit the wait.
@@ -3183,7 +3196,18 @@ export async function runAgent(ipc, frame) {
       return
     }
     const activity = childDurable.activeActivities.get(call_id)
-    if (!activity || activity.phase !== 'tool' || Buffer.byteLength(reason, 'utf8') > CHILD_ABORT_REASON_MAX_BYTES) {
+    const repeatStop = reason === 'The delegated work stopped after repeated reads returned the same verified file range. Earlier results were retained. Review the remaining work before choosing the next action.'
+    let hasConfirmedRangeResult = false
+    if (repeatStop && childDurable.agent) {
+      const events = childDurable.agent.session.snapshotEvents()
+      const call = events.findLast(event => event.type === 'tool/call' &&
+        event.data?.callId === call_id && event.data?.name === 'morde_workspace_read_range')
+      const result = events.findLast(event => event.type === 'tool/result' &&
+        event.surfaceOp === 'append' && event.data?.message?.toolCallId === call_id)
+      hasConfirmedRangeResult = call !== undefined && result?.sourceEventSeqs?.[0] === call.seq &&
+        result.data.message.content?.[0]?.text?.startsWith('Tool failed: Not executed: this file range has already returned the same verified bytes')
+    }
+    if (((!activity || activity.phase !== 'tool') && !hasConfirmedRangeResult) || Buffer.byteLength(reason, 'utf8') > CHILD_ABORT_REASON_MAX_BYTES) {
       throw new Error('terminal child failure does not match an active tool')
     }
     childDurable.terminalFailureReason = reason
@@ -3256,7 +3280,7 @@ export async function runAgent(ipc, frame) {
         if (!durableChild.terminalFailureReason && !recovery.completed && !state.failed) {
           agent.followup(createUserMessage({
             content: [{ type: 'text', text: 'Continue this delegated task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results.' }],
-            source: { kind: 'user' },
+            source: { kind: 'plugin', plugin: 'morde-context' },
           }))
           await agent.whenIdle()
           if (!await ctx.sessions.flush(agent.session)) throw new Error('child checkpoint listener unavailable')
@@ -3556,7 +3580,7 @@ export async function runAgent(ipc, frame) {
       const recoveryFrame = recovery && options.purpose !== 'compaction' &&
         previousModelThrough < 0 && requestThrough >= recovery.checkpoint_through_seq &&
         (sessionDurable.start.model_budget_admission !== true ||
-          budgetAdmission?.through_seq === recovery.checkpoint_through_seq &&
+          budgetAdmission?.through_seq >= sessionDurable.start.checkpoint_through_seq &&
           budgetAdmission?.dsh_call_id === recovery.recovery_dsh_call_id)
       const taskContext = sessionDurable.identity.context_role !== 'coordinator' &&
         sessionDurable.identity.context_role !== 'task_validation_review'
@@ -3578,8 +3602,7 @@ export async function runAgent(ipc, frame) {
         : modelCallID(sessionDurable.identity.task_id, sessionDurable.identity.session_id, requestThrough)
       if (sessionDurable.start.model_budget_admission === true) {
         if (!MODEL_BUDGET_IDENTITY_FIELDS.every(key => budgetAdmission.identity?.[key] === sessionDurable.identity[key]) ||
-            budgetAdmission.through_seq > requestThrough || options.maxTokens !== budgetAdmission.max_tokens ||
-            recoveryFrame && (budgetAdmission.through_seq !== recovery.checkpoint_through_seq || id !== recovery.recovery_dsh_call_id)) {
+            budgetAdmission.through_seq > requestThrough || options.maxTokens !== budgetAdmission.max_tokens) {
           throw new Error('model budget plan does not match the final DSH request cap')
         }
       }
@@ -3884,8 +3907,10 @@ export async function runAgent(ipc, frame) {
       } else if (revisionMessages.length === 0 && !budgetContinuationAlreadyQueued && !budgetContinuationWasRestored &&
           (!recovery.completed || (durable.recoveryHasInbox && agent.inbox.hasPending))) {
         agent.followup(createUserMessage({
-          content: [{ type: 'text', text: 'Continue the existing task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results. Process any user message already queued in the session inbox.' + harnessPendingVerificationText(frame) }],
-          source: { kind: 'user' },
+          content: [{ type: 'text', text: frame.model_recovery
+            ? 'Continue the existing task from the last verified checkpoint. Use the recorded results and keep completed tool actions unchanged.'
+            : 'Continue the existing task from the last verified checkpoint. Do not repeat completed tool actions; use their recorded results. Process any user message already queued in the session inbox.' + harnessPendingVerificationText(frame) }],
+          source: { kind: 'plugin', plugin: frame.model_recovery ? 'morde-model-recovery' : 'morde-context' },
         }))
         await agent.whenIdle()
         if (!await ctx.sessions.flush(agent.session)) throw new Error('checkpoint listener unavailable')
