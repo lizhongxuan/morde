@@ -37,7 +37,7 @@ func cloudDSHTaskProfileToolDefinitions(value task.Task, definitions []app.Agent
 		return unchanged, true, nil
 	}
 	if !context.AgentToolProfile.Valid() {
-		return nil, false, errors.New("Task Agent tool profile is invalid")
+		return nil, false, errors.New("invalid Task Agent tool profile")
 	}
 	if !initialCloudDSHTaskRevision(value) || context.AgentToolProfile == "" {
 		return unchanged, true, nil

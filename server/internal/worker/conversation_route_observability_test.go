@@ -68,7 +68,7 @@ func TestConversationRouteObservabilityCorrelatesRetryAndAppliedDirectReply(t *t
 			t.Fatalf("attempt %d not correctly correlated: %+v", i, span)
 		}
 		for _, field := range span.Events[0].Attributes {
-			if strings.Contains(field.Value.Emit(), "PRIVATE_") {
+			if strings.Contains(field.Value.String(), "PRIVATE_") {
 				t.Fatal("trace contains conversation data")
 			}
 		}

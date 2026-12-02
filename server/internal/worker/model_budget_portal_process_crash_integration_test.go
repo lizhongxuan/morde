@@ -731,9 +731,8 @@ func budgetCrashPortalModelRequest(client *http.Client, baseURL, host, sessionCr
 	if err != nil {
 		return 0, nil, err
 	}
-	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	return response.StatusCode, data, err
+	return response.StatusCode, data, errors.Join(err, response.Body.Close())
 }
 
 func writeBudgetCrashPortalConfig(t *testing.T, directory, dsn, modelProxyURL, openSandboxURL, apiAddress, gatewayAddress, metricsAddress string) string {

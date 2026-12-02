@@ -350,11 +350,11 @@ func itemFenceEventSequence(details app.TaskDetails) int64 {
 func assertTaskRequirementRebaseDispatchBlocked(ctx context.Context, store *Store, current task.Task, want domain.ErrorCode) error {
 	return store.WithTx(ctx, func(tx pgx.Tx) error {
 		err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, current)
-		if want == "" && err == nil {
-			return nil
+		if err == nil && want != "" {
+			return fmt.Errorf("dispatch passed, want error code %s", want)
 		}
-		if domain.CodeOf(err) != want {
-			return fmt.Errorf("dispatch fence error=%v code=%s; want code=%s", err, domain.CodeOf(err), want)
+		if err != nil && domain.CodeOf(err) != want {
+			return fmt.Errorf("dispatch fence code %s, want %s: %w", domain.CodeOf(err), want, err)
 		}
 		return nil
 	})
@@ -367,11 +367,11 @@ func assertTaskRequirementRebaseCompletionBlocked(ctx context.Context, store *St
 		}
 		err := validateTaskRequirementRebaseForCompletion(ctx, tx, current.ID, current.OwnerID,
 			*current.CurrentRevision, current.Authorization.Version)
-		if want == "" && err == nil {
-			return nil
+		if err == nil && want != "" {
+			return fmt.Errorf("completion passed, want error code %s", want)
 		}
-		if domain.CodeOf(err) != want {
-			return fmt.Errorf("completion fence error=%v code=%s; want code=%s", err, domain.CodeOf(err), want)
+		if err != nil && domain.CodeOf(err) != want {
+			return fmt.Errorf("completion fence code %s, want %s: %w", domain.CodeOf(err), want, err)
 		}
 		return nil
 	})

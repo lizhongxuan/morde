@@ -387,11 +387,7 @@ func newF02MCPWorkspaceFixture(t *testing.T, ctx context.Context) f02MCPWorkspac
 
 func approveF02MCPCall(t *testing.T, ctx context.Context, fixture *f02MCPWorkspaceFixture) {
 	t.Helper()
-	first, err := fixture.broker.Execute(ctx, fixture.claimed, fixture.call)
-	if err != nil || first.Status != app.AgentToolNeedsUser {
-		t.Fatalf("MCP call before explicit approval = %#v, %v", first, err)
-	}
-	fixture.agent.stop(t, ctx)
+	parkF01MCPApproval(t, ctx, fixture.store, fixture.broker, fixture.claimed, fixture.agent, fixture.call)
 	details, err := fixture.store.GetTask(ctx, fixture.claimed.ID, fixture.claimed.OwnerID)
 	if err != nil || details.PendingRequest == nil {
 		t.Fatalf("read pending MCP approval = %#v, %v", details.PendingRequest, err)
@@ -406,6 +402,8 @@ func approveF02MCPCall(t *testing.T, ctx context.Context, fixture *f02MCPWorkspa
 		t.Fatalf("reclaim approved MCP task = %#v, found=%t, err=%v", claimed, found, err)
 	}
 	fixture.claimed, fixture.agent = startF01MCPTestAgent(t, ctx, fixture.store, claimed, "f02-after")
+	fixture.call.TaskFence = cloudDSHModelFencePointer(fixture.agent.fence, fixture.claimed.AgentSessionID,
+		fixture.claimed.CheckpointThroughSequence, cloudDSHTaskRevision(fixture.claimed))
 }
 
 func TestCloudTaskMCPWorkspaceFence(t *testing.T) {

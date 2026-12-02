@@ -151,6 +151,23 @@ func TestConversationRouteNewsPromptUsesValidatedResearchProfileMarker(t *testin
 	}
 }
 
+func TestConversationRouteIndependentLookupAfterFailedMessage(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "你看下最近AI有什么新闻",
+		PreviousMessageID: "m1234567", PreviousUnresolved: true, HistoryIncomplete: true,
+		CandidateSetIncomplete: true, RequestCandidateSetIncomplete: true}
+	output := `{"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"AI news","category":"news","time_range":"week"}}`
+	decision := ParseConversationRouteDecisionForContext(output, value)
+	if decision.Action != ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch ||
+		!ValidConversationRouteAgentToolProfile(decision, value) || decision.ToolName != "" || decision.ToolArguments != "" ||
+		ConversationRouteDirectToolContextEligible(value) {
+		t.Fatalf("self-contained lookup did not become restricted Task work: %+v", decision)
+	}
+	value.ReferenceTaskID = "q1234567"
+	if got := ParseConversationRouteDecisionForContext(output, value); got.Action != ConversationRouteClarify || got.AgentToolProfile != "" {
+		t.Fatalf("lookup marker superseded an explicit task reference: %+v", got)
+	}
+}
+
 func TestConversationRouteFileDeliveryIntentIsStructuredAndActionScoped(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "请生成 PDF 文件并提供下载。",
 		Candidates: []ConversationRouteCandidate{{TaskID: "q1234567", InitiatorID: "u1234567", Status: task.StatusRunning, Revision: 4}}}

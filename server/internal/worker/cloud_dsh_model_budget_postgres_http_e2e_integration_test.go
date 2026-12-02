@@ -1699,8 +1699,11 @@ capability_tools=false,capability_vision=false WHERE id=$1`, connection.ID); err
 			models.mu.Lock()
 			models.replayAfterNextGatewayError = true
 			models.afterGatewayErrorAndReplay = func(call app.ModelCall, callErr, replayErr error) error {
-				if callErr == nil || replayErr == nil {
-					return fmt.Errorf("provider failure/replay errors = %v/%v, want both errors", callErr, replayErr)
+				if callErr == nil {
+					return errors.Join(errors.New("expected the provider call to fail"), replayErr)
+				}
+				if replayErr == nil {
+					return fmt.Errorf("replay unexpectedly succeeded after provider failure: %w", callErr)
 				}
 				if err := assertLedger(call, "unknown"); err != nil {
 					return err

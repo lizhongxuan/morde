@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -146,7 +145,7 @@ func cloudDSHTaskWaitCheckpointMatches(current task.Task, fence *ModelTaskFence)
 func cloudDSHTaskWaitOperationKey() (string, error) {
 	operationKey, err := domain.NewOperationID()
 	if err != nil || !domain.ValidOperationID(operationKey) {
-		return "", errors.New("Task wait operation identity is unavailable")
+		return "", errors.New("could not obtain a Task wait operation identity")
 	}
 	return operationKey, nil
 }
@@ -163,11 +162,11 @@ func cloudDSHTaskWaitExpiry(now time.Time, args cloudDSHTaskWaitArguments) (rech
 func validCloudDSHTaskWaitReceipt(wait task.TaskWait, eventTypes []string, callID string) error {
 	if wait.CallID != callID || !wait.State.Valid() || wait.TaskID == "" || wait.OwnerID == "" || wait.TaskRevision < 0 ||
 		wait.WaitSequence < 1 || !domain.ValidOperationID(wait.OperationKey) || len(wait.CheckpointDigest) != 32 {
-		return fmt.Errorf("Task wait receipt is invalid")
+		return errors.New("invalid Task wait receipt")
 	}
 	for _, eventType := range eventTypes {
 		if _, allowed := cloudDSHTaskWaitEventTypes[eventType]; !allowed {
-			return fmt.Errorf("Task wait receipt event type is invalid")
+			return errors.New("invalid Task wait receipt event type")
 		}
 	}
 	return nil
@@ -284,7 +283,7 @@ func (b *CloudDSHToolBroker) executeTaskWait(ctx context.Context, claimed task.T
 		"expiry_action": wait.ExpiryAction,
 	})
 	if err != nil {
-		return AgentToolResult{}, errors.New("Task wait event could not be encoded")
+		return AgentToolResult{}, errors.New("could not encode Task wait event")
 	}
 	if _, err := b.store.CommitTaskProgress(ctx, TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,

@@ -211,7 +211,7 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 		// fence as user-message routing before locking the Task or delivery source.
 		// Route application and terminal publication therefore serialize on the
 		// original conversation before either can change the Task revision.
-		peeked, leaseActive, found, err := peekTaskTerminalDeliveryClaimInTx(ctx, tx, requested.ID)
+		peeked, _, found, err := peekTaskTerminalDeliveryClaimInTx(ctx, tx, requested.ID)
 		if err != nil || !found {
 			return err
 		}

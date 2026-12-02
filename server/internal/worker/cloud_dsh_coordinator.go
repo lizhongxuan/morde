@@ -274,12 +274,11 @@ func (c *CloudDSHConversationCoordinator) ClassifyConversationRoute(ctx context.
 					return app.ConversationRouteDecision{}, fallbackErr
 				}
 				if decision.Action != app.ConversationRouteReply && decision.Action != app.ConversationRouteClarify {
-					question := "当前账号的云端执行权限尚未启用，暂时不能启动任务或使用工具。请联系管理员启用后重试。"
 					if startup != nil && !isOwnerExecutionDisabled(err) {
-						question = "当前账号的云端执行服务暂时不可用，暂时不能启动任务或使用工具。请稍后重试。"
+						return app.ConversationRouteDecision{}, err
 					}
 					return app.ConversationRouteDecision{Action: app.ConversationRouteClarify,
-						Question:    question,
+						Question:    "当前账号的云端执行权限尚未启用，暂时不能启动任务或使用工具。请联系管理员启用后重试。",
 						ModelOutput: decision.ModelOutput}, nil
 				}
 				return decision, nil

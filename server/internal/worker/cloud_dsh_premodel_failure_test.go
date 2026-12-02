@@ -65,13 +65,13 @@ func TestCloudDSHPreModelFailureTraceDistinguishesInboxFromCheckpointPersistence
 						if attr.Key == "morde.failure_code" && attr.Value.AsString() == string(tc.stage) {
 							wantSpans[span.Name] = true
 						}
-						if strings.Contains(attr.Value.Emit(), privateError) {
+						if strings.Contains(attr.Value.String(), privateError) {
 							t.Fatal("trace persisted unsanitized error")
 						}
 					}
 					for _, event := range span.Events {
 						for _, attr := range event.Attributes {
-							if strings.Contains(attr.Value.Emit(), privateError) {
+							if strings.Contains(attr.Value.String(), privateError) {
 								t.Fatal("trace event persisted unsanitized error")
 							}
 						}

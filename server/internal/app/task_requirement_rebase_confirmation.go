@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"morde/server/internal/domain"
@@ -219,13 +220,6 @@ func (s *TaskService) ConfirmTaskRequirementRebaseDisposition(ctx context.Contex
 }
 
 func validTaskRequirementRebaseID(value task.PlanVerificationRequirementID) bool {
-	if len(value) != 67 || value[:3] != "rq_" {
-		return false
-	}
-	for _, ch := range value[3:] {
-		if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') {
-			return false
-		}
-	}
-	return true
+	digest, ok := strings.CutPrefix(string(value), "rq_")
+	return ok && validTaskRequirementManifestDigest(digest)
 }

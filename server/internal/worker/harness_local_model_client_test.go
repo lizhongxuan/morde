@@ -241,7 +241,7 @@ func (c *harnessLocalModelClient) Complete(ctx context.Context, request app.Mode
 		}
 		return app.ModelResponse{}, &app.ModelClientError{Kind: app.ModelErrorTransport, Stage: "local_test_transport"}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return app.ModelResponse{}, &app.ModelClientError{Kind: app.ModelErrorUnavailable, Stage: "local_test_status"}
 	}

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -45,7 +46,7 @@ WHERE datname=current_database() AND pid<>$1 AND $1=ANY(pg_blocking_pids(pid)) L
 		if err == nil {
 			return blockedPID
 		}
-		if err != pgx.ErrNoRows {
+		if !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatal(err)
 		}
 		select {

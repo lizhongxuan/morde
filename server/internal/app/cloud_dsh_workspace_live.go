@@ -200,7 +200,7 @@ func cloudDSHUTF8SequenceLength(first byte) int {
 func alignCloudDSHWorkspaceRange(window []byte, windowStart, requestedStart, requestedEnd, sizeBytes int64) (int64, int64, []byte, error) {
 	startIndex, endIndex := requestedStart-windowStart, requestedEnd-windowStart
 	if windowStart < 0 || startIndex < 0 || endIndex < startIndex || endIndex > int64(len(window)) || requestedEnd > sizeBytes {
-		return 0, 0, nil, errors.New("Workspace range window is invalid")
+		return 0, 0, nil, errors.New("invalid Workspace range window")
 	}
 	actualStart, actualEnd := requestedStart, requestedEnd
 	if requestedStart < sizeBytes && startIndex < int64(len(window)) && window[startIndex]&0xc0 == 0x80 {
@@ -209,12 +209,12 @@ func alignCloudDSHWorkspaceRange(window []byte, windowStart, requestedStart, req
 			leadIndex--
 		}
 		if leadIndex < 0 {
-			return 0, 0, nil, errors.New("Workspace range begins within an invalid UTF-8 sequence")
+			return 0, 0, nil, errors.New("requested Workspace range begins within an invalid UTF-8 sequence")
 		}
 		width := cloudDSHUTF8SequenceLength(window[leadIndex])
 		runeEnd := leadIndex + int64(width)
 		if width < 2 || runeEnd <= startIndex || runeEnd > int64(len(window)) || !utf8.Valid(window[leadIndex:runeEnd]) {
-			return 0, 0, nil, errors.New("Workspace range begins within an invalid UTF-8 sequence")
+			return 0, 0, nil, errors.New("requested Workspace range begins within an invalid UTF-8 sequence")
 		}
 		actualStart = windowStart + runeEnd
 	}
@@ -224,12 +224,12 @@ func alignCloudDSHWorkspaceRange(window []byte, windowStart, requestedStart, req
 			leadIndex--
 		}
 		if leadIndex < 0 {
-			return 0, 0, nil, errors.New("Workspace range ends within an invalid UTF-8 sequence")
+			return 0, 0, nil, errors.New("requested Workspace range ends within an invalid UTF-8 sequence")
 		}
 		width := cloudDSHUTF8SequenceLength(window[leadIndex])
 		runeEnd := leadIndex + int64(width)
 		if width < 2 || runeEnd <= endIndex || runeEnd > int64(len(window)) || !utf8.Valid(window[leadIndex:runeEnd]) {
-			return 0, 0, nil, errors.New("Workspace range ends within an invalid UTF-8 sequence")
+			return 0, 0, nil, errors.New("requested Workspace range ends within an invalid UTF-8 sequence")
 		}
 		actualEnd = windowStart + leadIndex
 	}
@@ -238,7 +238,7 @@ func alignCloudDSHWorkspaceRange(window []byte, windowStart, requestedStart, req
 	}
 	contentStart, contentEnd := actualStart-windowStart, actualEnd-windowStart
 	if contentStart < 0 || contentEnd < contentStart || contentEnd > int64(len(window)) || !utf8.Valid(window[contentStart:contentEnd]) {
-		return 0, 0, nil, errors.New("Workspace range contains invalid UTF-8 text")
+		return 0, 0, nil, errors.New("requested Workspace range contains invalid UTF-8 text")
 	}
 	return actualStart, actualEnd, append([]byte(nil), window[contentStart:contentEnd]...), nil
 }

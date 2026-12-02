@@ -220,7 +220,7 @@ func TestCloudDSHCoordinatorFallsBackWhenAccountRuntimeStartupFails(t *testing.T
 	}
 	models.directDecision = app.ConversationRouteDecision{Action: app.ConversationRouteNew, ModelOutput: `{"action":"new"}`}
 	decision, err = coordinator.ClassifyConversationRoute(context.Background(), claim, value)
-	if err != nil || decision.Action != app.ConversationRouteClarify || !strings.Contains(decision.Question, "执行服务暂时不可用") ||
+	if !errors.Is(err, startupErr) || decision.Action != "" ||
 		models.directCalls != 2 || manager.acquireCalls != 2 || models.completeCalls != 0 {
 		t.Fatalf("runtime startup task guard = %+v, err=%v; direct calls=%d runtime calls=%d DSH model calls=%d",
 			decision, err, models.directCalls, manager.acquireCalls, models.completeCalls)

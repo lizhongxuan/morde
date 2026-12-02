@@ -1459,7 +1459,8 @@ func prepareCloudDSHVerifiedArtifacts(details TaskDetails, step task.Step, verif
 		var existing *task.Artifact
 		for index := range details.Artifacts {
 			candidate := &details.Artifacts[index]
-			if candidate.TaskID == current.ID && candidate.BatchItemID == "" && candidate.BatchAttempt == 0 && candidate.Path == verified.Path {
+			if candidate.TaskID == current.ID && (current.CurrentRevision == nil || candidate.TaskRevision == *current.CurrentRevision) &&
+				candidate.BatchItemID == "" && candidate.BatchAttempt == 0 && candidate.Path == verified.Path {
 				existing = candidate
 				break
 			}

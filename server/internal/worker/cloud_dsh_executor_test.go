@@ -1923,9 +1923,10 @@ func TestWriteCloudDSHModelKeepsReasoningSummaryDistinctFromReasoning(t *testing
 			text, _ := frame.Chunk["text"].(string)
 			current.WriteString(text)
 		case "block-end":
-			if currentType == "reasoning" {
+			switch currentType {
+			case "reasoning":
 				reasoningBlocks = append(reasoningBlocks, current.String())
-			} else if currentType == "text" {
+			case "text":
 				visibleText.WriteString(current.String())
 			}
 		}
@@ -4355,29 +4356,14 @@ setInterval(()=>{},1000)`
 
 func TestCloudDSHExecutorCancellationDuringModelCall(t *testing.T) {
 	executor, _, store, _, models, value := cloudDSHFixture(t)
-	modelStarted := make(chan struct{})
-	models.complete = func(ctx context.Context, _ app.ModelCall) (app.ModelResponse, error) {
-		close(modelStarted)
-		<-ctx.Done()
-		return app.ModelResponse{}, ctx.Err()
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- executor.ExecuteTask(ctx, value) }()
-	select {
-	case <-modelStarted:
+	models.complete = func(callCtx context.Context, _ app.ModelCall) (app.ModelResponse, error) {
 		cancel()
-	case err := <-done:
-		t.Fatalf("ExecuteTask() returned before model call started: %v", err)
-	case <-time.After(3 * time.Second):
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("ExecuteTask() after cancellation = %v", err)
-		}
-		t.Fatal("model call did not start before timeout")
+		<-callCtx.Done()
+		return app.ModelResponse{}, callCtx.Err()
 	}
-	err := <-done
+	err := executor.ExecuteTask(ctx, value)
 	if !errors.Is(err, context.Canceled) || len(models.calls) != 1 || store.stopped != 1 {
 		t.Fatalf("cancelled model result = %v, calls=%d stopped=%d", err, len(models.calls), store.stopped)
 	}

@@ -138,7 +138,7 @@ func (p *APNs) Send(ctx context.Context, msg app.IOSPushEnvelope) app.IOSPushDis
 		// Do not log the HTTP error: it can contain the device token in its URL.
 		return app.IOSPushRetry
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusOK {
 		return app.IOSPushAccepted
 	}

@@ -737,6 +737,8 @@ type ClarificationAnswer struct {
 	Skipped    bool     `json:"skipped"`
 }
 
+var clarificationItemIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
 // ValidateClarificationQuestions validates a bounded, stable question group.
 func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 	if len(questions) == 0 || len(questions) > 8 {
@@ -744,7 +746,7 @@ func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 	}
 	questionIDs := make(map[string]struct{}, len(questions))
 	for _, question := range questions {
-		if !validClarificationItemID(question.ID) || !validClarificationText(question.Prompt, 1024) {
+		if !clarificationItemIDPattern.MatchString(question.ID) || !validClarificationText(question.Prompt, 1024) {
 			return errors.New("clarification question identity or prompt is invalid")
 		}
 		if question.Required && question.AllowSkip {
@@ -761,7 +763,7 @@ func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 				return errors.New("clarification choice option count is out of range")
 			}
 			for _, option := range question.Options {
-				if !validClarificationItemID(option.ID) || !validClarificationText(option.Label, 256) {
+				if !clarificationItemIDPattern.MatchString(option.ID) || !validClarificationText(option.Label, 256) {
 					return errors.New("clarification choice option is invalid")
 				}
 				if _, exists := optionIDs[option.ID]; exists {
@@ -837,18 +839,6 @@ func ValidateClarificationAnswers(questions []ClarificationQuestion, answers []C
 		}
 	}
 	return nil
-}
-
-func validClarificationItemID(value string) bool {
-	if len(value) == 0 || len(value) > 64 || value[0] < 'a' || value[0] > 'z' {
-		return false
-	}
-	for _, character := range value[1:] {
-		if !((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '_' || character == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 func validClarificationText(value string, maxRunes int) bool {

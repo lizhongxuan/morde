@@ -177,10 +177,19 @@ func (f routeActionsTestFixture) receive(t *testing.T, clientID, content string,
 func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
-	claim := f.receive(t, "route-web-research-profile-001", "搜索今天一条科技新闻并核实来源。", app.ConversationRoutingInput{})
+	previous := f.receive(t, "route-web-research-prior-001", "查阅公开仓库的 README", app.ConversationRoutingInput{})
+	if err := f.store.FailConversationRoute(ctx, previous, "runtime_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	claim := f.receive(t, "route-web-research-profile-001", "搜索今天一条科技新闻并核实来源。", app.ConversationRoutingInput{
+		PreviousClientMessageID: previous.Message.ClientMessageID,
+	})
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !snapshot.Context.PreviousUnresolved || snapshot.PreviousMissing {
+		t.Fatal("expected the linked failed request to be present and unresolved")
 	}
 	// The real Route Worker selects the requested model before applying its decision.
 	snapshot.Context.ModelID = claim.Input.ModelID
@@ -1563,7 +1572,7 @@ func TestConversationRouteRetryReusesMessageAndFencesIdempotency(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
 	claim := f.receive(t, "route-retry-001", "Keep this message", app.ConversationRoutingInput{})
-	if err := f.store.FailConversationRoute(ctx, claim, "model_unavailable"); err != nil {
+	if err := f.store.FailConversationRoute(ctx, claim, "runtime_unavailable"); err != nil {
 		t.Fatal(err)
 	}
 	assertProjection := func(status conversation.RoutingStatus, reason conversation.RoutingFailureReason) {
@@ -1577,7 +1586,7 @@ func TestConversationRouteRetryReusesMessageAndFencesIdempotency(t *testing.T) {
 			t.Fatalf("message lookup projection = %+v, found=%t err=%v", message, found, err)
 		}
 	}
-	assertProjection(conversation.RoutingFailed, "model_unavailable")
+	assertProjection(conversation.RoutingFailed, "runtime_unavailable")
 	principal := identity.Principal{UserID: f.ownerID, Role: identity.RoleUser, Kind: identity.KindSession, TokenID: f.authorization.TokenID}
 	retry := func(key string) error {
 		return f.store.RetryConversationRoute(ctx, principal, "", f.conversation.ID, claim.Message.ID, f.instanceID, key)

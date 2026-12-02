@@ -167,7 +167,7 @@ func (c *ResponsesClient) complete(ctx context.Context, request app.ModelRequest
 	responseReceivedAt := time.Now()
 	idleBody := newIdleTimeoutResponseBody(resp.Body, c.bodyIdleTimeout, cancelRequest)
 	resp.Body = idleBody
-	defer func() { _ = idleBody.Close() }()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		responseBody, err := readResponseBody(resp.Body, maxResponseBytes)

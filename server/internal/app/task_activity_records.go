@@ -900,7 +900,7 @@ func formatTaskPlanActivity(plan task.Plan) string {
 	if len(plan.Steps) > 0 {
 		content.WriteString("\n\nSteps:")
 		for index, step := range plan.Steps {
-			content.WriteString(fmt.Sprintf("\n%d. %s", index+1, step.Title))
+			fmt.Fprintf(&content, "\n%d. %s", index+1, step.Title)
 			if step.Description != "" {
 				content.WriteString(" — ")
 				content.WriteString(step.Description)
@@ -1503,16 +1503,6 @@ func (b *taskActivityBudget) consumeEvent(size int) bool {
 	b.events++
 	b.bytes += size
 	return true
-}
-
-func filterActivityBefore(records []taskActivityProjection, sequence int64, index int) []taskActivityProjection {
-	filtered := make([]taskActivityProjection, 0, len(records))
-	for _, record := range records {
-		if record.Sequence < sequence || record.Sequence == sequence && record.Index < index {
-			filtered = append(filtered, record)
-		}
-	}
-	return filtered
 }
 
 func filterActivityRange(records []taskActivityProjection, from, through int64) []taskActivityProjection {

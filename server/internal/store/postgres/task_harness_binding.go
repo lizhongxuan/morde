@@ -267,7 +267,7 @@ func (s *Store) ResolveHarnessBinding(ctx context.Context, taskID string, taskRe
 			reasons = append(reasons, "requirement "+id+" is uncovered: its source cannot be verified against the current task facts")
 		}
 		resolution.BlockingReason = strings.Join(reasons, "; ")
-		state := row.binding.State
+		var state app.HarnessBindingState
 		switch {
 		case len(reasons) > 0:
 			state = app.HarnessBindingStateBlocked

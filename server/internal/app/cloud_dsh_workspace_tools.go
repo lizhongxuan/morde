@@ -129,25 +129,25 @@ type cloudDSHWorkspacePatchHunk struct {
 
 func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArguments, []cloudDSHWorkspacePatchOperation, bool, error) {
 	if !validAgentJSONObject(raw, maxAgentToolArgsBytes) {
-		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("invalid Workspace write arguments")
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || len(fields["expected_revision"]) == 0 || strings.TrimSpace(string(fields["expected_revision"])) == "null" {
-		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace expected revision is required")
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("expected Workspace revision is required")
 	}
 	var arguments cloudDSHWorkspaceWriteArguments
 	if decodeStrictRuntimeResult(raw, &arguments) != nil || arguments.ExpectedRevision < 0 {
-		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+		return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("invalid Workspace write arguments")
 	}
 	operationsRaw, patchMode := fields["operations"]
 	if patchMode {
 		if len(arguments.Operations) == 0 || len(arguments.Operations) > cloudDSHWorkspacePatchMaxOperations ||
 			arguments.Path != "" || arguments.Content != "" {
-			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch arguments are invalid")
+			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch arguments")
 		}
 		var rawOperations []map[string]json.RawMessage
 		if err := json.Unmarshal(operationsRaw, &rawOperations); err != nil || len(rawOperations) != len(arguments.Operations) {
-			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch operations are invalid")
+			return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch operations")
 		}
 		for i, operation := range arguments.Operations {
 			_, hasContent := rawOperations[i]["content"]
@@ -155,21 +155,21 @@ func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArgum
 			switch operation.Action {
 			case "add":
 				if hasExpectedSHA256 || !hasContent || operation.Content == nil || !utf8.ValidString(*operation.Content) || len(*operation.Content) > cloudDSHWorkspaceWriteMaxBytes {
-					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch add content is invalid")
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid content for Workspace patch add")
 				}
 			case "replace":
 				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || !hasContent || operation.Content == nil ||
 					!utf8.ValidString(*operation.Content) || len(*operation.Content) > cloudDSHWorkspaceWriteMaxBytes {
-					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch replacement is invalid")
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch replacement")
 				}
 			case "delete":
 				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || hasContent || operation.Content != nil {
-					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace delete operation must not include content")
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("a Workspace delete operation must omit content")
 				}
 			case "patch":
 				if !hasExpectedSHA256 || !validSyncDigest(operation.ExpectedSHA256) || hasContent || operation.Content != nil ||
 					len(operation.Hunks) == 0 || len(operation.Hunks) > cloudDSHWorkspacePatchMaxHunks {
-					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch hunks are invalid")
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch hunks")
 				}
 				var totalReplacementBytes int
 				for hunkIndex, hunk := range operation.Hunks {
@@ -179,21 +179,21 @@ func parseCloudDSHWorkspaceWriteRequest(raw []byte) (cloudDSHWorkspaceWriteArgum
 						len(hunk.Content) > cloudDSHWorkspacePatchMaxReplacement || hunk.StartByte == hunk.EndByteExclusive && hunk.Content == "" ||
 						hunkIndex > 0 && (hunk.StartByte < operation.Hunks[hunkIndex-1].EndByteExclusive ||
 							hunk.StartByte == operation.Hunks[hunkIndex-1].StartByte) {
-						return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch hunk is invalid")
+						return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch hunk")
 					}
 					totalReplacementBytes += len(hunk.Content)
 				}
 				if totalReplacementBytes > cloudDSHWorkspacePatchMaxTotalReplace {
-					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch replacement is too large")
+					return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("oversized Workspace patch replacement")
 				}
 			default:
-				return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("Workspace patch action is invalid")
+				return cloudDSHWorkspaceWriteArguments{}, nil, true, errors.New("invalid Workspace patch action")
 			}
 		}
 	} else {
 		if len(fields["path"]) == 0 || len(fields["content"]) == 0 || arguments.Path == "" ||
 			!utf8.ValidString(arguments.Content) || len(arguments.Content) > cloudDSHWorkspaceWriteMaxBytes {
-			return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("Workspace write arguments are invalid")
+			return cloudDSHWorkspaceWriteArguments{}, nil, false, errors.New("invalid Workspace write arguments")
 		}
 		content := arguments.Content
 		arguments.Operations = []cloudDSHWorkspacePatchOperation{{Action: "upsert", Path: arguments.Path, Content: &content}}

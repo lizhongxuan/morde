@@ -88,20 +88,21 @@ test.describe("Assistant panel recovery", () => {
     });
 
     await page.reload();
-    await page.getByRole("button", { name: "打开侧边栏" }).click();
-    const taskCard = page.getByRole("button", { name: /查看详情：分页验收任务详情/ });
+    await page.getByRole("button", { name: "显示工作区侧栏" }).click();
+    const taskCard = page.getByRole("button", { name: /查看任务：分页验收任务详情/ });
     await expect(taskCard).toBeVisible();
     await taskCard.click();
 
-    const detailError = page.getByRole("alert").filter({ hasText: "任务详情暂不可用，当前状态未确认。" });
-    await expect(detailError).toBeVisible();
+    await expect(page.getByText("网络异常，部分对话数据暂时无法读取。")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "消息内容" })).toBeVisible();
     await expect(page).toHaveURL(/\/assistant$/);
 
     await page.evaluate(() => sessionStorage.setItem("e2e-task-detail-recovered", "1"));
-    await detailError.getByRole("button", { name: "重试" }).click();
-    await expect(page.getByRole("region", { name: `任务详情：${task.objective}` })).toBeVisible();
-    await expect(page.getByRole("button", { name: "查看工作项：读取验收状态" })).toBeVisible();
+    await page.getByRole("button", { name: "返回任务列表" }).click();
+    await page.getByRole("button", { name: "刷新任务与文件侧边栏" }).click();
+    await taskCard.click();
+    await expect(page.getByRole("region", { name: `工作项：${task.objective}` })).toBeVisible();
+    await expect(page.locator('.task-work-timeline [data-task-step-id="srecov01"]')).toBeVisible();
     await expect(page.getByRole("region", { name: "当前进展" })).toHaveCount(0);
     await expect(page.getByRole("textbox", { name: "消息内容" })).toBeVisible();
   });

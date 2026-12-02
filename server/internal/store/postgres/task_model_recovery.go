@@ -1106,11 +1106,4 @@ func intentMatchesCurrentTaskForProjection(intent task.ModelRecoveryIntent, curr
 		current.Authorization.Version == intent.AuthorizationVersion
 }
 
-func taskModelRecoveryEventSequence(value task.Task) int64 {
-	if value.EventSequence == math.MaxInt64 {
-		return 0
-	}
-	return value.EventSequence + 1
-}
-
 var _ app.TaskModelRecoveryStore = (*Store)(nil)

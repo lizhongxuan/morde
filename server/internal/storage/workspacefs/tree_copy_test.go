@@ -91,16 +91,18 @@ func TestCopyTreePreservesHiddenFilesDirectoriesAndSafeSymlinks(t *testing.T) {
 			t.Fatalf("copied directory %q mode/times = %v / %v / %v, want 0750 / %v / %v", name, info.Mode().Perm(), gotAccessTime, info.ModTime(), atime, mtime)
 		}
 	}
-	if target, err := os.Readlink(filepath.Join(destination, "nested", "safe-link")); err != nil || target != "../.hidden-file" {
-		t.Fatalf("copied symlink target = %q, %v", target, err)
-	}
-	linkInfo, err := os.Lstat(filepath.Join(destination, "nested", "safe-link"))
+	copiedLink := filepath.Join(destination, "nested", "safe-link")
+	// Reading a symlink can update its access time on Linux.
+	linkInfo, err := os.Lstat(copiedLink)
 	if err != nil {
 		t.Fatal(err)
 	}
 	linkAccessTime, ok := treeCopyAccessTime(linkInfo)
 	if !linkInfo.ModTime().Equal(mtime) || (ok && !linkAccessTime.Equal(atime)) {
 		t.Fatalf("copied symlink times = %v / %v, want %v / %v", linkAccessTime, linkInfo.ModTime(), atime, mtime)
+	}
+	if target, err := os.Readlink(copiedLink); err != nil || target != "../.hidden-file" {
+		t.Fatalf("copied symlink target = %q, %v", target, err)
 	}
 }
 
@@ -406,7 +408,7 @@ func TestCopyTreeDropsPrivilegedPermissionBits(t *testing.T) {
 	if err := os.WriteFile(file, []byte("local tool"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(file, 04751); err != nil {
+	if err := os.Chmod(file, os.ModeSetuid|0751); err != nil {
 		t.Skipf("filesystem does not allow setting setuid mode: %v", err)
 	}
 	if info, err := os.Stat(file); err != nil {

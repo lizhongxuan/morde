@@ -1,0 +1,4403 @@
+{
+  "as_of": "2026-12-02T23:32:35+08:00",
+  "scope": "TODO 00",
+  "historical_record": {
+    "name": "Morde-自优化交付-TODO00-回归基线-20261202.json",
+    "sha256": "2e562c0a166b2f7e553dda76f458676e95fb14ad9c75801ca7642ac5f9176843"
+  },
+  "local_evidence_directory": ".local/regression-baselines/todo00-repair-20261202-204045",
+  "candidate": {
+    "server": {
+      "head": "58db6f2ba34f47bc627235b722132b46e407105b",
+      "original_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "ref": "refs/baselines/todo00-repair-server",
+      "tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "tracked_changes_sha256": {
+        "server/internal/app/cloud_dsh_task_wait.go": "dbc7be9780f9f0edcdb2f2a8fdcdf1d95420f000b78438cc5e3f4c1a1b978c5c",
+        "server/internal/app/cloud_dsh_workspace_live.go": "b7bfed7f271c4c1c3f94efec3b7bfd6855dc2bcf57f79a434d98fe7ab8a5e122",
+        "server/internal/app/cloud_dsh_workspace_tools.go": "3ff0dd2b101cdc0fa7166323cc2ee3f473ed153d652677c51b67c4209db9c1dc",
+        "server/internal/app/harness_next_action.go": "0d30521408190d571c05d3d8bc283dc3112573675d7161b6d8680eaa7f3f6f21",
+        "server/internal/app/model_budget_preparation.go": "85141a0c9e10e5661451fe116b55c3cffb1b784b6dc5a6e9156b5fe550a971d1",
+        "server/internal/app/model_budget_preparation_test.go": "e7f7bd1e6f127cffbcccd4f511a20d54d3595d17f99496a5f1f6eeee77e03e82",
+        "server/internal/app/model_task_response_test.go": "a96ca3ce04fbf46e1202447ce9db513b9fa2027d1b0a8019f6f58179e3bdef0a",
+        "server/internal/app/task_activity_records.go": "3e5dde1d47d2f442a0da6ee0be1a6ce2ed184273bd6f80d9f0b6fa2a9544e47c",
+        "server/internal/app/task_execution_helpers.go": "38dabb79e7d194f897a8f11008b47c9d940aa86093b94d68c4d21754b7452336",
+        "server/internal/app/task_github_issue_baseline.go": "4e0fb44fdcdb3ed4583573a7ea61f5015d23f8c70798d559728bd9faf774dd41",
+        "server/internal/app/task_github_issue_baseline_workspace.go": "11b43202739d4c405081acf433a6b841703998787a8ea146cc6a883f2eca683c",
+        "server/internal/app/task_requirement_rebase_confirmation.go": "e966267e0092eec0e947cf6a54e03b0d907b3325f5a35894dd7bf71d9e97aff4",
+        "server/internal/app/task_service.go": "1b082756779a0ed954fdefe81fe2d23c3ff3e1ac2e1ba8e80759e34139b2e0f2",
+        "server/internal/app/task_validation_regression_pair.go": "b1c42e578bb4218618cbfc8f7b5163ae1cd530bfe6b9d6a0034e3fa5dbe010a7",
+        "server/internal/domain/task/types.go": "2ae24855b6a9b10750bea36b0d1ebcb5a1fd45416d8a5bcc7560961278c10dc6",
+        "server/internal/model/responses.go": "5ef82c6b1fa959a203b86c23d88e8908f7d77cdaa154736671162668d735d4d0",
+        "server/internal/push/apns.go": "6c7d570a741aaf23d579f17dcad8c448225f32d97031aca909e4c243abbfb789",
+        "server/internal/runtimeclient/client.go": "4f500207515fecee0613a76a768aad9e4948896bad5bfb6ee1ff72d6ad78d3be",
+        "server/internal/storage/workspacefs/store_enospc_linux_test.go": "2ecc217ed949dc54ee8ab5e126dad1f9bf6450074a4a172a37cbafeb8e165d35",
+        "server/internal/storage/workspacefs/tree_copy_test.go": "5f1d7878b9e284569324ae62d2916246fcefa81fa933177521702ebc8d7856bb",
+        "server/internal/store/postgres/conversation_result_aggregation_integration_test.go": "ddf4882fa1a0dcbb51034cd271e4b531f511780226370d4842fa066ae9672e5b",
+        "server/internal/store/postgres/model_budget_capacity_fairness_integration_test.go": "82e11a155f0f8cba52929e3b8e26f09d8011c34e0952678dc0103a70e27424a9",
+        "server/internal/store/postgres/model_budget_preparation.go": "8f15a495784f9f87e92c2f44730b5353528f26720d384a9fde89dca115d8b8a5",
+        "server/internal/store/postgres/task_harness_binding.go": "351edd3563129a95b932f126caa10e42f3ddd5dc6e9d3b695d002b8cdf638628",
+        "server/internal/store/postgres/task_mcp_dispatch_race_integration_test.go": "d3989b6b8fd4c30945b44c57a35f4be3c4150edf081be906e452a93f4b046187",
+        "server/internal/store/postgres/task_model_recovery.go": "0ff7b415bc59dcecfd927dd7768debdca41dd9261d854343fced1d9e4ededaf2",
+        "server/internal/store/postgres/task_requirement_rebase_confirmation_integration_test.go": "c0f67c424a2cd49c59586518eff2bac82973781295d4748af84a1ec7d02c7dbd",
+        "server/internal/store/postgres/task_revision_start.go": "a06d3ecb75a1e543b4d071abe71bebbf24f72e9d1cd58356d60914784c7a982a",
+        "server/internal/store/postgres/task_terminal_delivery_delivery.go": "6dd95ac25ccacb9e76e4b1a9ea629bdda01b924fa1ac5680c3a05c0952aa7c1b",
+        "server/internal/worker/cloud_dsh_executor_test.go": "23d8727b3843cb9e2aafaf4697f350328a9870d50b936719590d1795e42164ec",
+        "server/internal/worker/cloud_dsh_model_budget_postgres_http_e2e_integration_test.go": "7a36ba076961408ff3320b974c743280484196805fb19f4b73c8486ccc47bf22",
+        "server/internal/worker/cloud_dsh_model_recovery_process_restart_integration_test.go": "a54033dac6846052ca80e976dd1a7b3c46580c6a3636e6329d9544cfb2ca6506",
+        "server/internal/worker/cloud_dsh_premodel_failure_test.go": "d6cd7454dd85de43b89cf34247ac222acb6f3e3e9879e54bf19a2c92289c3185",
+        "server/internal/worker/cloud_dsh_session_tree.go": "a0555a1d22e23d56505f95dafd2c4745eb57c35ded00a29e0536cf2ecff24d1f",
+        "server/internal/worker/cloud_dsh_task_profile.go": "8845c9262a73762ea09511fdc75c0c39a9c05bc8f6180564a99b8597b2e690b0",
+        "server/internal/worker/cloud_task_mcp_connector_e2e_integration_test.go": "c52fbed361818d92fd9eca05d559a1cad735018898f6aa1ad3f1ef84fb5c781a",
+        "server/internal/worker/conversation_route_observability_test.go": "05e717284a5219f284de3453564ee643376764af5bf746725c25c9bcf87129dc",
+        "server/internal/worker/harness_local_model_client_test.go": "edf709bf7325688e98bb796e632212f6c53d2ba42f9dc09f5f74af8c48e44c66",
+        "server/internal/worker/model_budget_portal_process_crash_integration_test.go": "a5cffffb738d383b5df36e116397c7d8696ac53e8db4728e68b3afacabe0a373",
+        "server/internal/worker/search_dsh_repeat_integration_test.go": "4c977223342d87bb2be1c0af717cb321307fc7ffe7ac014d2fb1320a28561917",
+        "server/internal/worker/search_read_dsh_tool_worker_chain_integration_test.go": "b43ed799d471a52e68cf51a9b6bc7b8dda7634337e9d543efe42cfb95dab5710"
+      },
+      "component_trees": {
+        "server": "e4c32612b9a2adc67c8cbd86d1e88e656c146fb1",
+        "runtime/morde-cloud-runtime": "d4344cddd5f78aa4b8403ae219e84efc9cff8d32",
+        "clients/desktop/harness": "4f763e31b9db9c35085d5398639b8ab325238703",
+        "web/portal": "04b3ae3405af0418f33e17116f2a3a72760073fe",
+        "clients/nanoMuse": "f7245fbbd6a927df63f70699f58c2605c7e627ac"
+      }
+    },
+    "fixture": {
+      "head": "58db6f2ba34f47bc627235b722132b46e407105b",
+      "original_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "ref": "refs/baselines/todo00-repair-fixture",
+      "tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "tracked_changes_sha256": {
+        "server/internal/app/cloud_dsh_task_wait.go": "dbc7be9780f9f0edcdb2f2a8fdcdf1d95420f000b78438cc5e3f4c1a1b978c5c",
+        "server/internal/app/cloud_dsh_workspace_live.go": "b7bfed7f271c4c1c3f94efec3b7bfd6855dc2bcf57f79a434d98fe7ab8a5e122",
+        "server/internal/app/cloud_dsh_workspace_tools.go": "3ff0dd2b101cdc0fa7166323cc2ee3f473ed153d652677c51b67c4209db9c1dc",
+        "server/internal/app/harness_next_action.go": "0d30521408190d571c05d3d8bc283dc3112573675d7161b6d8680eaa7f3f6f21",
+        "server/internal/app/model_budget_preparation.go": "85141a0c9e10e5661451fe116b55c3cffb1b784b6dc5a6e9156b5fe550a971d1",
+        "server/internal/app/model_budget_preparation_test.go": "e7f7bd1e6f127cffbcccd4f511a20d54d3595d17f99496a5f1f6eeee77e03e82",
+        "server/internal/app/model_task_response_test.go": "a96ca3ce04fbf46e1202447ce9db513b9fa2027d1b0a8019f6f58179e3bdef0a",
+        "server/internal/app/task_activity_records.go": "3e5dde1d47d2f442a0da6ee0be1a6ce2ed184273bd6f80d9f0b6fa2a9544e47c",
+        "server/internal/app/task_execution_helpers.go": "38dabb79e7d194f897a8f11008b47c9d940aa86093b94d68c4d21754b7452336",
+        "server/internal/app/task_github_issue_baseline.go": "4e0fb44fdcdb3ed4583573a7ea61f5015d23f8c70798d559728bd9faf774dd41",
+        "server/internal/app/task_github_issue_baseline_workspace.go": "11b43202739d4c405081acf433a6b841703998787a8ea146cc6a883f2eca683c",
+        "server/internal/app/task_requirement_rebase_confirmation.go": "e966267e0092eec0e947cf6a54e03b0d907b3325f5a35894dd7bf71d9e97aff4",
+        "server/internal/app/task_service.go": "1b082756779a0ed954fdefe81fe2d23c3ff3e1ac2e1ba8e80759e34139b2e0f2",
+        "server/internal/app/task_validation_regression_pair.go": "b1c42e578bb4218618cbfc8f7b5163ae1cd530bfe6b9d6a0034e3fa5dbe010a7",
+        "server/internal/domain/task/types.go": "2ae24855b6a9b10750bea36b0d1ebcb5a1fd45416d8a5bcc7560961278c10dc6",
+        "server/internal/model/responses.go": "5ef82c6b1fa959a203b86c23d88e8908f7d77cdaa154736671162668d735d4d0",
+        "server/internal/push/apns.go": "6c7d570a741aaf23d579f17dcad8c448225f32d97031aca909e4c243abbfb789",
+        "server/internal/runtimeclient/client.go": "4f500207515fecee0613a76a768aad9e4948896bad5bfb6ee1ff72d6ad78d3be",
+        "server/internal/storage/workspacefs/store_enospc_linux_test.go": "2ecc217ed949dc54ee8ab5e126dad1f9bf6450074a4a172a37cbafeb8e165d35",
+        "server/internal/storage/workspacefs/tree_copy_test.go": "5f1d7878b9e284569324ae62d2916246fcefa81fa933177521702ebc8d7856bb",
+        "server/internal/store/postgres/conversation_browser_acceptance_test.go": "bcbfa78f2a1cbdf389f4d4ea1ef172c4f975a68c5799e748f4ec0e44c328b3f1",
+        "server/internal/store/postgres/conversation_result_aggregation_integration_test.go": "ddf4882fa1a0dcbb51034cd271e4b531f511780226370d4842fa066ae9672e5b",
+        "server/internal/store/postgres/model_budget_capacity_fairness_integration_test.go": "82e11a155f0f8cba52929e3b8e26f09d8011c34e0952678dc0103a70e27424a9",
+        "server/internal/store/postgres/model_budget_preparation.go": "8f15a495784f9f87e92c2f44730b5353528f26720d384a9fde89dca115d8b8a5",
+        "server/internal/store/postgres/task_harness_binding.go": "351edd3563129a95b932f126caa10e42f3ddd5dc6e9d3b695d002b8cdf638628",
+        "server/internal/store/postgres/task_mcp_dispatch_race_integration_test.go": "d3989b6b8fd4c30945b44c57a35f4be3c4150edf081be906e452a93f4b046187",
+        "server/internal/store/postgres/task_model_recovery.go": "0ff7b415bc59dcecfd927dd7768debdca41dd9261d854343fced1d9e4ededaf2",
+        "server/internal/store/postgres/task_requirement_rebase_confirmation_integration_test.go": "c0f67c424a2cd49c59586518eff2bac82973781295d4748af84a1ec7d02c7dbd",
+        "server/internal/store/postgres/task_revision_start.go": "a06d3ecb75a1e543b4d071abe71bebbf24f72e9d1cd58356d60914784c7a982a",
+        "server/internal/store/postgres/task_terminal_delivery_delivery.go": "6dd95ac25ccacb9e76e4b1a9ea629bdda01b924fa1ac5680c3a05c0952aa7c1b",
+        "server/internal/worker/cloud_dsh_executor_test.go": "23d8727b3843cb9e2aafaf4697f350328a9870d50b936719590d1795e42164ec",
+        "server/internal/worker/cloud_dsh_model_budget_postgres_http_e2e_integration_test.go": "7a36ba076961408ff3320b974c743280484196805fb19f4b73c8486ccc47bf22",
+        "server/internal/worker/cloud_dsh_model_recovery_process_restart_integration_test.go": "a54033dac6846052ca80e976dd1a7b3c46580c6a3636e6329d9544cfb2ca6506",
+        "server/internal/worker/cloud_dsh_premodel_failure_test.go": "d6cd7454dd85de43b89cf34247ac222acb6f3e3e9879e54bf19a2c92289c3185",
+        "server/internal/worker/cloud_dsh_session_tree.go": "a0555a1d22e23d56505f95dafd2c4745eb57c35ded00a29e0536cf2ecff24d1f",
+        "server/internal/worker/cloud_dsh_task_profile.go": "8845c9262a73762ea09511fdc75c0c39a9c05bc8f6180564a99b8597b2e690b0",
+        "server/internal/worker/cloud_task_mcp_connector_e2e_integration_test.go": "c52fbed361818d92fd9eca05d559a1cad735018898f6aa1ad3f1ef84fb5c781a",
+        "server/internal/worker/conversation_route_observability_test.go": "05e717284a5219f284de3453564ee643376764af5bf746725c25c9bcf87129dc",
+        "server/internal/worker/harness_local_model_client_test.go": "edf709bf7325688e98bb796e632212f6c53d2ba42f9dc09f5f74af8c48e44c66",
+        "server/internal/worker/model_budget_portal_process_crash_integration_test.go": "a5cffffb738d383b5df36e116397c7d8696ac53e8db4728e68b3afacabe0a373",
+        "server/internal/worker/search_dsh_repeat_integration_test.go": "4c977223342d87bb2be1c0af717cb321307fc7ffe7ac014d2fb1320a28561917",
+        "server/internal/worker/search_read_dsh_tool_worker_chain_integration_test.go": "b43ed799d471a52e68cf51a9b6bc7b8dda7634337e9d543efe42cfb95dab5710"
+      },
+      "component_trees": {
+        "server": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+        "runtime/morde-cloud-runtime": "d4344cddd5f78aa4b8403ae219e84efc9cff8d32",
+        "clients/desktop/harness": "4f763e31b9db9c35085d5398639b8ab325238703",
+        "web/portal": "04b3ae3405af0418f33e17116f2a3a72760073fe",
+        "clients/nanoMuse": "f7245fbbd6a927df63f70699f58c2605c7e627ac"
+      }
+    },
+    "final": {
+      "head": "58db6f2ba34f47bc627235b722132b46e407105b",
+      "original_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "ref": "refs/baselines/todo00-repair-final",
+      "tree": "edc4422ac70aafb4b0adb2da8b7067689b425fee",
+      "tracked_changes_sha256": {
+        "clients/nanoMuse/android/src/ios/Morde/MordeApp.swift": "ce5d59ebe4ddccc478d57e2f209fc1f8835b3580f8768a23cdc55c5e2737e278",
+        "clients/nanoMuse/android/src/ios/Morde/MordeDesignNavigation.swift": "057efd06d3ca3b01be0709b13aede34e76effe8d69b82af228de16a4b0722eae",
+        "clients/nanoMuse/android/src/ios/MordeUITests/IOS03SimulatorAcceptanceUITests.swift": "ff50d0e0ad44ca81d213cec0d1c8c45bd714c9fe8f9e533075d62c4dc3a9a2ff",
+        "clients/nanoMuse/android/src/ios/NanoMuse/MIFApprovalViews.swift": "dc4dc0a74183d77f4e1a7741180620fa044dabc3dbc867d1e0d4f8b9c86b1623",
+        "clients/nanoMuse/android/src/ios/NanoMuse/MIFLibraryViews.swift": "1e22a7114722e08037cc4a794b85af860fde95c2a4e35c686c1ac5ba4981eeee",
+        "clients/nanoMuse/android/src/ios/NanoMuse/MIFTaskViews.swift": "e02efc77b749e31ba8183993d105ea62f67ca5c63b538557587f20f6c67023fa",
+        "server/internal/app/cloud_dsh_task_wait.go": "dbc7be9780f9f0edcdb2f2a8fdcdf1d95420f000b78438cc5e3f4c1a1b978c5c",
+        "server/internal/app/cloud_dsh_workspace_live.go": "b7bfed7f271c4c1c3f94efec3b7bfd6855dc2bcf57f79a434d98fe7ab8a5e122",
+        "server/internal/app/cloud_dsh_workspace_tools.go": "3ff0dd2b101cdc0fa7166323cc2ee3f473ed153d652677c51b67c4209db9c1dc",
+        "server/internal/app/harness_next_action.go": "0d30521408190d571c05d3d8bc283dc3112573675d7161b6d8680eaa7f3f6f21",
+        "server/internal/app/model_budget_preparation.go": "85141a0c9e10e5661451fe116b55c3cffb1b784b6dc5a6e9156b5fe550a971d1",
+        "server/internal/app/model_budget_preparation_test.go": "e7f7bd1e6f127cffbcccd4f511a20d54d3595d17f99496a5f1f6eeee77e03e82",
+        "server/internal/app/model_task_response_test.go": "a96ca3ce04fbf46e1202447ce9db513b9fa2027d1b0a8019f6f58179e3bdef0a",
+        "server/internal/app/task_activity_records.go": "3e5dde1d47d2f442a0da6ee0be1a6ce2ed184273bd6f80d9f0b6fa2a9544e47c",
+        "server/internal/app/task_execution_helpers.go": "38dabb79e7d194f897a8f11008b47c9d940aa86093b94d68c4d21754b7452336",
+        "server/internal/app/task_github_issue_baseline.go": "4e0fb44fdcdb3ed4583573a7ea61f5015d23f8c70798d559728bd9faf774dd41",
+        "server/internal/app/task_github_issue_baseline_workspace.go": "11b43202739d4c405081acf433a6b841703998787a8ea146cc6a883f2eca683c",
+        "server/internal/app/task_requirement_rebase_confirmation.go": "e966267e0092eec0e947cf6a54e03b0d907b3325f5a35894dd7bf71d9e97aff4",
+        "server/internal/app/task_service.go": "1b082756779a0ed954fdefe81fe2d23c3ff3e1ac2e1ba8e80759e34139b2e0f2",
+        "server/internal/app/task_validation_regression_pair.go": "b1c42e578bb4218618cbfc8f7b5163ae1cd530bfe6b9d6a0034e3fa5dbe010a7",
+        "server/internal/domain/task/types.go": "2ae24855b6a9b10750bea36b0d1ebcb5a1fd45416d8a5bcc7560961278c10dc6",
+        "server/internal/model/responses.go": "5ef82c6b1fa959a203b86c23d88e8908f7d77cdaa154736671162668d735d4d0",
+        "server/internal/push/apns.go": "6c7d570a741aaf23d579f17dcad8c448225f32d97031aca909e4c243abbfb789",
+        "server/internal/runtimeclient/client.go": "4f500207515fecee0613a76a768aad9e4948896bad5bfb6ee1ff72d6ad78d3be",
+        "server/internal/storage/workspacefs/store_enospc_linux_test.go": "2ecc217ed949dc54ee8ab5e126dad1f9bf6450074a4a172a37cbafeb8e165d35",
+        "server/internal/storage/workspacefs/tree_copy_test.go": "5f1d7878b9e284569324ae62d2916246fcefa81fa933177521702ebc8d7856bb",
+        "server/internal/store/postgres/conversation_browser_acceptance_test.go": "bcbfa78f2a1cbdf389f4d4ea1ef172c4f975a68c5799e748f4ec0e44c328b3f1",
+        "server/internal/store/postgres/conversation_result_aggregation_integration_test.go": "ddf4882fa1a0dcbb51034cd271e4b531f511780226370d4842fa066ae9672e5b",
+        "server/internal/store/postgres/model_budget_capacity_fairness_integration_test.go": "82e11a155f0f8cba52929e3b8e26f09d8011c34e0952678dc0103a70e27424a9",
+        "server/internal/store/postgres/model_budget_preparation.go": "8f15a495784f9f87e92c2f44730b5353528f26720d384a9fde89dca115d8b8a5",
+        "server/internal/store/postgres/task_harness_binding.go": "351edd3563129a95b932f126caa10e42f3ddd5dc6e9d3b695d002b8cdf638628",
+        "server/internal/store/postgres/task_mcp_dispatch_race_integration_test.go": "d3989b6b8fd4c30945b44c57a35f4be3c4150edf081be906e452a93f4b046187",
+        "server/internal/store/postgres/task_model_recovery.go": "0ff7b415bc59dcecfd927dd7768debdca41dd9261d854343fced1d9e4ededaf2",
+        "server/internal/store/postgres/task_requirement_rebase_confirmation_integration_test.go": "c0f67c424a2cd49c59586518eff2bac82973781295d4748af84a1ec7d02c7dbd",
+        "server/internal/store/postgres/task_revision_start.go": "a06d3ecb75a1e543b4d071abe71bebbf24f72e9d1cd58356d60914784c7a982a",
+        "server/internal/store/postgres/task_terminal_delivery_delivery.go": "6dd95ac25ccacb9e76e4b1a9ea629bdda01b924fa1ac5680c3a05c0952aa7c1b",
+        "server/internal/worker/cloud_dsh_executor_test.go": "23d8727b3843cb9e2aafaf4697f350328a9870d50b936719590d1795e42164ec",
+        "server/internal/worker/cloud_dsh_model_budget_postgres_http_e2e_integration_test.go": "7a36ba076961408ff3320b974c743280484196805fb19f4b73c8486ccc47bf22",
+        "server/internal/worker/cloud_dsh_model_recovery_process_restart_integration_test.go": "a54033dac6846052ca80e976dd1a7b3c46580c6a3636e6329d9544cfb2ca6506",
+        "server/internal/worker/cloud_dsh_premodel_failure_test.go": "d6cd7454dd85de43b89cf34247ac222acb6f3e3e9879e54bf19a2c92289c3185",
+        "server/internal/worker/cloud_dsh_session_tree.go": "a0555a1d22e23d56505f95dafd2c4745eb57c35ded00a29e0536cf2ecff24d1f",
+        "server/internal/worker/cloud_dsh_task_profile.go": "8845c9262a73762ea09511fdc75c0c39a9c05bc8f6180564a99b8597b2e690b0",
+        "server/internal/worker/cloud_task_mcp_connector_e2e_integration_test.go": "c52fbed361818d92fd9eca05d559a1cad735018898f6aa1ad3f1ef84fb5c781a",
+        "server/internal/worker/conversation_route_observability_test.go": "05e717284a5219f284de3453564ee643376764af5bf746725c25c9bcf87129dc",
+        "server/internal/worker/harness_local_model_client_test.go": "edf709bf7325688e98bb796e632212f6c53d2ba42f9dc09f5f74af8c48e44c66",
+        "server/internal/worker/model_budget_portal_process_crash_integration_test.go": "a5cffffb738d383b5df36e116397c7d8696ac53e8db4728e68b3afacabe0a373",
+        "server/internal/worker/search_dsh_repeat_integration_test.go": "4c977223342d87bb2be1c0af717cb321307fc7ffe7ac014d2fb1320a28561917",
+        "server/internal/worker/search_read_dsh_tool_worker_chain_integration_test.go": "b43ed799d471a52e68cf51a9b6bc7b8dda7634337e9d543efe42cfb95dab5710"
+      },
+      "component_trees": {
+        "server": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+        "runtime/morde-cloud-runtime": "d4344cddd5f78aa4b8403ae219e84efc9cff8d32",
+        "clients/desktop/harness": "4f763e31b9db9c35085d5398639b8ab325238703",
+        "web/portal": "04b3ae3405af0418f33e17116f2a3a72760073fe",
+        "clients/nanoMuse": "37c47382fec9601b228c748d3856a3aaa035712c"
+      },
+      "ios_component_manifest": "ios/candidate-final/source.json",
+      "ios_component_fingerprint": "31c8920f933704a7da50fc131e4f34cc6fb50dc2c616fa06ce9fbab7a1e94871"
+    }
+  },
+  "repair_checks": {
+    "recovery_before": {
+      "command": [
+        "go",
+        "test",
+        "-count=3",
+        "-json",
+        "-run",
+        "^TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately$",
+        "./internal/app"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/recovery-before.jsonl",
+        "sha256": "a687cc63a151ee97ae39a31028b76ac00844fa67b40376f1cb34148f6bcf29e0"
+      },
+      "top_level": {
+        "fail": 3
+      },
+      "nonpasses": [
+        {
+          "test": "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+          "outcome": "fail"
+        },
+        {
+          "test": "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+          "outcome": "fail"
+        },
+        {
+          "test": "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+          "outcome": "fail"
+        }
+      ]
+    },
+    "recovery_tree": "c07770dc8732774adc26b9a9c7a635433c3c60d5",
+    "cancel_tree": "218145539cf652515c232b4c61b454a29d969510",
+    "recovery-after": {
+      "exit": 0,
+      "started": "2026-12-02T20:45:45.815395+08:00",
+      "finished": "2026-12-02T20:47:22.345125+08:00",
+      "command": [
+        "go",
+        "test",
+        "-count=3",
+        "-json",
+        "-run",
+        "^TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately$",
+        "./internal/app"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/recovery-after.log",
+        "sha256": "a166303ea2c5c755e7f6525ec4cd674949aa02c37a44007ce0f035ec2f8ced5a"
+      },
+      "top_level": {
+        "pass": 3
+      },
+      "nonpasses": []
+    },
+    "recovery-related": {
+      "exit": 1,
+      "started": "2026-12-02T20:45:45.823936+08:00",
+      "finished": "2026-12-02T20:53:09.494276+08:00",
+      "command": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-timeout=15m",
+        "-run",
+        "^(TestTaskModelResponse.*|TestTaskModelRecoveryCommandAcceptsOnlyKnownZeroUsageEvidenceForCurrentRevision|TestPostgresTaskModelRecovery.*|TestCloudDSHModelRecoveryResumesAfterSettledSearch|TestCloudDSHModelRecoverySurvivesWorkerProcessRestart|TestCloudDSHExecutorCancellationDuringModelCall|TestCloudDSHExecutorRecoversCompletedCheckpointWithoutReplayingModel|TestCloudDSHRecoveryModelBudgetPlanBindsLedgerAndFrameIDsSeparately)$",
+        "./internal/app",
+        "./internal/store/postgres",
+        "./internal/worker"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/recovery-related.log",
+        "sha256": "6f6a67eaf4fbe90a705dc3510fb5d932cf75b1c6bba05c572d3c7ae84ac2b758"
+      },
+      "top_level": {
+        "pass": 18,
+        "fail": 2
+      },
+      "nonpasses": [
+        {
+          "test": "internal/worker/TestCloudDSHExecutorCancellationDuringModelCall",
+          "outcome": "fail"
+        },
+        {
+          "test": "internal/store/postgres/TestPostgresTaskModelRecoveryBeginRejectsChangedPinnedCheckpointHistory",
+          "outcome": "fail"
+        }
+      ]
+    },
+    "worker-cancel-after": {
+      "exit": 0,
+      "started": "2026-12-02T20:52:21.287162+08:00",
+      "finished": "2026-12-02T20:53:07.421568+08:00",
+      "command": [
+        "go",
+        "test",
+        "-count=3",
+        "-json",
+        "-timeout=5m",
+        "-run",
+        "^TestCloudDSHExecutorCancellationDuringModelCall$",
+        "./internal/worker"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/worker-cancel-after.log",
+        "sha256": "d4652c9ff40989352515df70609fb72adfff2c6a09af72aec949bf6cb29b313e"
+      },
+      "top_level": {
+        "pass": 3
+      },
+      "nonpasses": []
+    },
+    "recovery-and-cancel-after": {
+      "exit": 0,
+      "started": "2026-12-02T20:53:25.327346+08:00",
+      "finished": "2026-12-02T20:59:38.841463+08:00",
+      "command": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-timeout=15m",
+        "-run",
+        "^(TestTaskModelResponse.*|TestTaskModelRecoveryCommandAcceptsOnlyKnownZeroUsageEvidenceForCurrentRevision|TestPostgresTaskModelRecovery.*|TestCloudDSHModelRecoveryResumesAfterSettledSearch|TestCloudDSHModelRecoverySurvivesWorkerProcessRestart|TestCloudDSHExecutorCancellationDuringModelCall|TestCloudDSHExecutorRecoversCompletedCheckpointWithoutReplayingModel|TestCloudDSHRecoveryModelBudgetPlanBindsLedgerAndFrameIDsSeparately)$",
+        "./internal/app",
+        "./internal/store/postgres",
+        "./internal/worker"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/recovery-and-cancel-after.log",
+        "sha256": "d6948abbd404cfffaa1632651097836f86dee3154eb814eb89790797df50f694"
+      },
+      "top_level": {
+        "pass": 20
+      },
+      "nonpasses": []
+    },
+    "g13-repair-check": {
+      "exit": 0,
+      "started": "2026-12-02T21:01:21.592243+08:00",
+      "finished": "2026-12-02T21:01:51.147377+08:00",
+      "command": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--cpus",
+        "1",
+        "--memory",
+        "1g",
+        "--network",
+        "none",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=/pflag",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-20261202-185657/pflag,target=/pflag,readonly",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/source/docs/验证记录/fixtures/harness-first-two/G13-public-replay.sh,target=/g13-replay.sh,readonly",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "bash",
+        "/g13-replay.sh",
+        "baseline",
+        "/pflag"
+      ],
+      "cwd": ".",
+      "log": {
+        "path": "logs/g13-repair-check.log",
+        "sha256": "486ca606f3b949f4a5a39b7731344f1961d04067e56079c9e6a1d52e58fb2aaf"
+      },
+      "original_tests_passed": true,
+      "target_failed_at_expected_value": true
+    },
+    "runtime_exit_signals": {
+      "suite": "DSH account task process lifecycle",
+      "argv": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=tap",
+        "--test-name-pattern",
+        "^account runtime reports unexpected child signals but preserves explicit Task termination reasons$",
+        "test/runtime.test.mjs"
+      ],
+      "cwd": "/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/source/runtime/morde-cloud-runtime",
+      "node": "v26.13.0",
+      "files": {
+        "test/runtime.test.mjs": "6ca756a433adda21870e47762ed74f3252ba9e630625c960202ecce5c329870f",
+        "src/account-runtime.mjs": "b0c68aedd77883a226d31d9e796506addfbca3f9b859a249289416baa43fd21c",
+        "package-lock.json": "7148a6514d62b72b3047d4297272b66f3d3db52bbee18b8efcf0381f86558619",
+        "package.json": "95c6e83aa2f5bbe6f2d7543d8f4b664d9dce96185e37026578c7c50a15432168"
+      },
+      "runs": [
+        {
+          "run": 1,
+          "start": "2026-12-02T21:32:24.337963+08:00",
+          "end": "2026-12-02T21:32:25.275860+08:00",
+          "elapsed_s": 0.938,
+          "exit": 0,
+          "loadavg_at_start": [
+            24.25634765625,
+            58.5595703125,
+            130.45556640625
+          ],
+          "log": "single-1.tap",
+          "tests": 1,
+          "pass": 1,
+          "fail": 0,
+          "skipped": 0,
+          "case_duration_ms": 472.05475
+        },
+        {
+          "run": 2,
+          "start": "2026-12-02T21:32:25.276382+08:00",
+          "end": "2026-12-02T21:32:26.144682+08:00",
+          "elapsed_s": 0.868,
+          "exit": 0,
+          "loadavg_at_start": [
+            24.25634765625,
+            58.5595703125,
+            130.45556640625
+          ],
+          "log": "single-2.tap",
+          "tests": 1,
+          "pass": 1,
+          "fail": 0,
+          "skipped": 0,
+          "case_duration_ms": 479.905666
+        },
+        {
+          "run": 3,
+          "start": "2026-12-02T21:32:26.145208+08:00",
+          "end": "2026-12-02T21:32:27.141028+08:00",
+          "elapsed_s": 0.996,
+          "exit": 0,
+          "loadavg_at_start": [
+            24.25634765625,
+            58.5595703125,
+            130.45556640625
+          ],
+          "log": "single-3.tap",
+          "tests": 1,
+          "pass": 1,
+          "fail": 0,
+          "skipped": 0,
+          "case_duration_ms": 639.339292
+        }
+      ],
+      "frozen_previous_result": "✔ account runtime reports unexpected child signals but preserves explicit Task termination reasons (609.465417ms)",
+      "first_candidate_full_result": "✖ account runtime reports unexpected child signals but preserves explicit Task termination reasons (6853.3765ms)",
+      "same_as_previous_source": {
+        "test/runtime.test.mjs": true,
+        "src/account-runtime.mjs": true,
+        "package-lock.json": true,
+        "package.json": true
+      },
+      "failure_evidence": {
+        "log": "../logs/full-runtime.log",
+        "line": 397,
+        "implementation": "test/runtime.test.mjs:8748",
+        "timeout_ms": 5000,
+        "waiting_points": [
+          "runtime_ready",
+          "task_started (unexpected signal case)",
+          "model (unexpected signal case)",
+          "task_terminated (unexpected signal case)",
+          "task_started (explicit stop case)",
+          "model (explicit stop case)",
+          "task_terminated (explicit stop case)",
+          "runtime_stopped"
+        ],
+        "specific_wait_in_failed_run": "unknown; the shared timer error has no awaited frame type or frame history"
+      }
+    }
+  },
+  "full_suites": {
+    "candidate-g13-replay": {
+      "exit": 0,
+      "started": "2026-12-02T23:25:21.933708+08:00",
+      "finished": "2026-12-02T23:25:47.560259+08:00",
+      "command": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--cpus",
+        "1",
+        "--memory",
+        "1g",
+        "--network",
+        "none",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=/pflag",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-20261202-185657/pflag,target=/pflag,readonly",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/source/docs/验证记录/fixtures/harness-first-two/G13-public-replay.sh,target=/g13-replay.sh,readonly",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "bash",
+        "/g13-replay.sh",
+        "baseline",
+        "/pflag"
+      ],
+      "cwd": ".",
+      "log": {
+        "path": "logs/candidate-g13-replay.log",
+        "sha256": "486ca606f3b949f4a5a39b7731344f1961d04067e56079c9e6a1d52e58fb2aaf"
+      },
+      "original_tests_passed": true,
+      "target_failed_at_expected_value": true
+    },
+    "candidate-server-test": {
+      "exit": 0,
+      "started": "2026-12-02T23:25:22.009535+08:00",
+      "finished": "2026-12-02T23:31:32.010545+08:00",
+      "command": [
+        "make",
+        "test"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/candidate-server-test.log",
+        "sha256": "867894b595907238b4341e4873259075ef024048726a0f27231b35496344ed03"
+      },
+      "tree_at_start": "edc4422ac70aafb4b0adb2da8b7067689b425fee",
+      "environment": {
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "2200MiB",
+        "GOFLAGS": "-count=1 -json -p=2"
+      },
+      "top_level": {
+        "pass": 3597,
+        "skip": 1211
+      },
+      "nonpasses": [],
+      "skipped_per_package": {
+        "internal/api": 1,
+        "internal/app": 11,
+        "internal/mcp": 1,
+        "internal/mcpconnector": 3,
+        "internal/model": 2,
+        "internal/orchestrator": 2,
+        "internal/storage": 1,
+        "internal/storage/sitefs": 1,
+        "internal/store/postgres": 1122,
+        "internal/tracing": 2,
+        "internal/worker": 65
+      },
+      "sorted_skipped_names_sha256": "92a19d933ca856930262bd34f0c193c3e78bd476338707d1f93ecf43c1f1d8a3"
+    },
+    "full-pc-unit": {
+      "exit": 0,
+      "started": "2026-12-02T21:29:55.983963+08:00",
+      "finished": "2026-12-02T21:30:15.633394+08:00",
+      "command": [
+        "npm",
+        "test"
+      ],
+      "cwd": "clients/desktop/harness/desktop",
+      "log": {
+        "path": "logs/full-pc-unit.log",
+        "sha256": "56d3710a6544051650e5283a2cc6ebba84cb60462fc023a4213344e5c10286a8"
+      },
+      "tree_at_start": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "environment": {},
+      "test_summary": [
+        "ℹ tests 319",
+        "ℹ pass 319",
+        "ℹ fail 0",
+        "ℹ skipped 0"
+      ]
+    },
+    "full-portal-unit": {
+      "exit": 0,
+      "started": "2026-12-02T21:30:15.702806+08:00",
+      "finished": "2026-12-02T21:32:16.532294+08:00",
+      "command": [
+        "npm",
+        "test",
+        "--",
+        "--maxWorkers=2"
+      ],
+      "cwd": "web/portal",
+      "log": {
+        "path": "logs/full-portal-unit.log",
+        "sha256": "835fe370d9e77aee471aeab9003ca0e2e42868b9586a1a01dd776ddef9946800"
+      },
+      "tree_at_start": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "environment": {},
+      "test_summary": [
+        "Test Files  81 passed (81)",
+        "Tests  1256 passed (1256)"
+      ]
+    },
+    "full-runtime": {
+      "exit": 1,
+      "started": "2026-12-02T21:26:20.572836+08:00",
+      "finished": "2026-12-02T21:29:55.913597+08:00",
+      "command": [
+        "npm",
+        "test"
+      ],
+      "cwd": "runtime/morde-cloud-runtime",
+      "log": {
+        "path": "logs/full-runtime.log",
+        "sha256": "9f724b3c183043e67f3320907f079e910cae9a82c9037ef6a868e6bc3bed6a21"
+      },
+      "tree_at_start": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "environment": {},
+      "test_summary": [
+        "ℹ tests 360",
+        "ℹ pass 359",
+        "ℹ fail 1",
+        "ℹ skipped 0"
+      ]
+    },
+    "full-server-cover": {
+      "exit": 0,
+      "started": "2026-12-02T22:57:29.407040+08:00",
+      "finished": "2026-12-02T23:02:06.226057+08:00",
+      "command": [
+        "make",
+        "cover"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/full-server-cover.log",
+        "sha256": "cd8507e47fadaf95737f773b4924aa8e1ddf177f5f7169169d7e91ae1b3ac0e8"
+      },
+      "tree_at_start": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "environment": {
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "2200MiB",
+        "GOFLAGS": "-count=1 -p=2"
+      },
+      "total_coverage": "total:\t\t\t\t\t\t\t\t\t\t\t(statements)\t\t\t\t\t\t\t45.5%"
+    },
+    "full-server-it": {
+      "exit": 2,
+      "started": "2026-12-02T23:02:06.275312+08:00",
+      "finished": "2026-12-02T23:26:44.132706+08:00",
+      "command": [
+        "make",
+        "it"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/full-server-it.log",
+        "sha256": "7ae66673745be0794a397bc028aef728357b28b0cc267c905882d013e187bec6"
+      },
+      "tree_at_start": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "environment": {
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "2200MiB",
+        "GOFLAGS": "-count=1 -json -p=2",
+        "_pg_inline": true,
+        "_gates_pg": true
+      },
+      "top_level": {
+        "pass": 4123,
+        "skip": 38
+      },
+      "nonpasses": [
+        {
+          "test": "internal/app/TestAgentWorkspaceFilesAndHostUseTheSameDirectory",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestBuiltinSearchIntegrationWithLocalSearxng",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestDeepSeekFlashDialogueThroughMordeModelGateway",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestDeepSeekFlashRoutesTwoAttachedPDFsToTask",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestOpenAIGPT6LunaThroughMordeModelGateway",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/mcp/TestSessionAfterServerWriteTimeout",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/mcpconnector/TestBuiltinSearchReadsPublicNewsPage",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/mcpconnector/TestBuiltinSearchWithLocalSearxng",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/mcpconnector/TestBuiltinSearchCleanEmptyWireContract",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/model/TestC30G3LocalModelRouteDiagnostic",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/model/TestOpenAIResponsesGPT6LunaLive",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/orchestrator/TestOpenSandboxIntegrationList",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/orchestrator/TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/storage/TestWorkspaceSyncRootsMayShareDataFilesystem",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/storage/sitefs/TestStoreRetryRejectsCaseFoldedDuplicateFile",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/store/postgres/TestConversationBrowserAcceptance",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudDSHModelRecoveryProcessRestartHelper",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudTaskMCPWorkspaceFence",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudTaskMCPUnknownProcessRestartHelper",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/store/postgres/TestConversationRouteRetryAfterProcessRestartHelper",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestHarnessLocalModelRealToolRoundTrip",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestDSHLiveNewsSearchAndRead",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestTaskWorkerProcessRestartHelper",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/worker/TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/store/postgres/TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/store/postgres/TestNativeDesktopAcceptance",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/store/postgres/TestPersonalMemoryPCBrowserAcceptance",
+          "outcome": "skip"
+        }
+      ],
+      "disposition": {
+        "stage": "full-server-it",
+        "observed_at": "2026-12-02T23:26:42.991536+08:00",
+        "superseding_gate": "candidate-server-it",
+        "decision": "最终整合候选已冻结，停止较早服务端候选的重复集成，以便同一隔离 PG16 立即运行最终全套。",
+        "state": "interrupted for final candidate; not a completed gate",
+        "component_unchanged": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113"
+      }
+    },
+    "full-server-race": {
+      "exit": 0,
+      "started": "2026-12-02T21:18:29.308516+08:00",
+      "finished": "2026-12-02T21:24:14.900349+08:00",
+      "command": [
+        "make",
+        "race"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/full-server-race.log",
+        "sha256": "35a3999d214fc7da802100e46e90c244bfb5927bd4b59d41c6524675ab22215a"
+      },
+      "tree_at_start": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "environment": {
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "2200MiB",
+        "GOFLAGS": "-count=1 -json -p=2"
+      },
+      "top_level": {
+        "pass": 3596,
+        "skip": 1211
+      },
+      "nonpasses": [],
+      "skipped_per_package": {
+        "internal/api": 1,
+        "internal/app": 11,
+        "internal/mcp": 1,
+        "internal/mcpconnector": 3,
+        "internal/model": 2,
+        "internal/orchestrator": 2,
+        "internal/storage": 1,
+        "internal/storage/sitefs": 1,
+        "internal/store/postgres": 1122,
+        "internal/tracing": 2,
+        "internal/worker": 65
+      },
+      "sorted_skipped_names_sha256": "92a19d933ca856930262bd34f0c193c3e78bd476338707d1f93ecf43c1f1d8a3"
+    },
+    "full-server-test": {
+      "exit": 0,
+      "started": "2026-12-02T21:11:19.817261+08:00",
+      "finished": "2026-12-02T21:18:29.225885+08:00",
+      "command": [
+        "make",
+        "test"
+      ],
+      "cwd": "server",
+      "log": {
+        "path": "logs/full-server-test.log",
+        "sha256": "d8475d89930faec1458ce219c6fceb7e753000c62796facab10e6820aae4bd22"
+      },
+      "tree_at_start": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "environment": {
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "2200MiB",
+        "GOFLAGS": "-count=1 -json -p=2"
+      },
+      "top_level": {
+        "pass": 3596,
+        "skip": 1211
+      },
+      "nonpasses": [],
+      "skipped_per_package": {
+        "internal/api": 1,
+        "internal/app": 11,
+        "internal/mcp": 1,
+        "internal/mcpconnector": 3,
+        "internal/model": 2,
+        "internal/orchestrator": 2,
+        "internal/storage": 1,
+        "internal/storage/sitefs": 1,
+        "internal/store/postgres": 1122,
+        "internal/tracing": 2,
+        "internal/worker": 65
+      },
+      "sorted_skipped_names_sha256": "92a19d933ca856930262bd34f0c193c3e78bd476338707d1f93ecf43c1f1d8a3"
+    }
+  },
+  "linux": {
+    "before": {
+      "exit": 1,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "fail": 2
+      },
+      "subtests": {
+        "fail": 5
+      },
+      "failed": [
+        "TestCloudTaskMCPWorkspaceFence/unchanged_workspace_allows_call",
+        "TestCloudTaskMCPWorkspaceFence/workspace_change_before_dispatch_blocks_call",
+        "TestCloudTaskMCPWorkspaceFence/inflight_mcp_blocks_workspace_change",
+        "TestCloudTaskMCPWorkspaceFence",
+        "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/before_dispatch",
+        "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/after_dispatch",
+        "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch"
+      ],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/before.json",
+        "sha256": "818e41d89af6e0f490f374065cd4f6d74a34a3eb25fa70411af3d995879a00ec"
+      },
+      "log": {
+        "path": "linux/logs/before.jsonl",
+        "sha256": "85e273116228f7f9d86e49447c2c3f51a14d43a04b09fec6c1aaa3a807f9ecab"
+      }
+    },
+    "combined-conditions": {
+      "exit": 0,
+      "base_tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "top_level": {
+        "pass": 2,
+        "skip": 3
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [
+        "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+        "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+        "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E"
+      ],
+      "report": {
+        "path": "linux/reports/combined-conditions.json",
+        "sha256": "444809c6f3a06c5e4cc16efb8e8bf35a70622fd7e043f624dbfcbec8623e4b12"
+      },
+      "log": {
+        "path": "linux/logs/combined-conditions.jsonl",
+        "sha256": "db437fb53670d9fa4bffafb1c9f22decc71a2467fe7d466041bbbfb6ff07b384"
+      }
+    },
+    "combined-http-ext4": {
+      "exit": 0,
+      "base_tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "top_level": {
+        "pass": 1
+      },
+      "subtests": {},
+      "passed": true,
+      "failed": false,
+      "skipped": false,
+      "failed_tests": [],
+      "skipped_tests": [],
+      "report": {
+        "path": "linux/reports/combined-http-ext4.json",
+        "sha256": "a498abff0c57f635fe6888b6057fb07ad74bf1c6a1da04b66b0e4818043a29d3"
+      },
+      "log": {
+        "path": "linux/logs/combined-http-ext4.log",
+        "sha256": "0743863ae406333a036a31cb49b14635c012ec72fdbb6355208c3c1e854e06ba"
+      }
+    },
+    "combined-platform": {
+      "exit": 0,
+      "base_tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "top_level": {
+        "pass": 13
+      },
+      "subtests": {
+        "pass": 17
+      },
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/combined-platform.json",
+        "sha256": "186e6e530f47e370dba8ce8d3990423bb72f1efc92fe999a34829eb7e512c668"
+      },
+      "log": {
+        "path": "linux/logs/combined-platform.jsonl",
+        "sha256": "98e2b893e4d70dc9df8c4cde119f6a7116c690fa971fcdd3e4ae94c90b93f4c9"
+      }
+    },
+    "combined-workspace-ext4": {
+      "exit": 0,
+      "base_tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "top_level": {
+        "pass": 41,
+        "skip": 1
+      },
+      "subtests": {
+        "pass": 29
+      },
+      "failed_tests": [],
+      "skipped_tests": [
+        "TestCopyTreePreservesNativeACL"
+      ],
+      "report": {
+        "path": "linux/reports/combined-workspace-ext4.json",
+        "sha256": "9b6e4d286ea910ef10f3ac26188e90426b8c9a2e044be6bb3be493fa9cba3d95"
+      },
+      "log": {
+        "path": "linux/logs/combined-workspace-ext4.log",
+        "sha256": "05fecd084122147e19972d4c2a240e131da1835319ab28eb7cb61e57ea87ca17"
+      }
+    },
+    "conditions": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 2,
+        "skip": 3
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [
+        "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+        "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+        "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E"
+      ],
+      "report": {
+        "path": "linux/reports/conditions.json",
+        "sha256": "36bfeb69dfaf32dead05c9a0098590cb17c4f13947c6b6220dbfe272dcc6b6d0"
+      },
+      "log": {
+        "path": "linux/logs/conditions.jsonl",
+        "sha256": "2713e1000e3d89bdf85a4dfc029cad4d8bb6ef4cf9d2362490ec31f100691f8f"
+      }
+    },
+    "copytree": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 3
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/copytree.json",
+        "sha256": "eb1d1e5a194726e539f9e8b4ff58026a35b378682e4a3b228c84e293185441ec"
+      },
+      "log": {
+        "path": "linux/logs/copytree.jsonl",
+        "sha256": "21591ab8869af4525baff4d9b9a94150595e3ae4f2abc5b6fdb6bab6968a3253"
+      }
+    },
+    "enospc-bound": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "passed": true,
+      "failed": false,
+      "skipped": false,
+      "report": {
+        "path": "linux/reports/enospc-bound.json",
+        "sha256": "e96ff5409a05e73bb9409cd3dfffddf3cce43877914fe68d7ad8ab9ebc0d2a19"
+      },
+      "log": {
+        "path": "linux/logs/enospc-bound.log",
+        "sha256": "1d584bfb9c301cc79224d45db1252bdc655220a2a8691d927b996b8b833643fd"
+      }
+    },
+    "enospc-http": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "passed": true,
+      "failed": false,
+      "skipped": false,
+      "report": {
+        "path": "linux/reports/enospc-http.json",
+        "sha256": "702883708a71622ce7e17a24fa83fbe1d4940a7b1ccb356dd08ea697f7d09b7a"
+      },
+      "log": {
+        "path": "linux/logs/enospc-http.log",
+        "sha256": "01231886e20d81582cf19bdd5da8a47e1f9a5b540049d6ac4de97f272cf7a12b"
+      }
+    },
+    "enospc-initial": {
+      "exit": 1,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "passed": false,
+      "failed": true,
+      "skipped": false,
+      "report": {
+        "path": "linux/reports/enospc-initial.json",
+        "sha256": "611494bdad43ad1e53799c9b9660c9b93b5a4c54ca466fe7727427e9733c54d2"
+      },
+      "log": {
+        "path": "linux/logs/enospc-initial.log",
+        "sha256": "b83269d2d94af869aeda5fb1674f71275b2f2206ceb3eca0455543fcf15b4b77"
+      }
+    },
+    "final-conditions": {
+      "exit": 0,
+      "base_tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "top_level": {
+        "pass": 2,
+        "skip": 3
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [
+        "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+        "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+        "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E"
+      ],
+      "report": {
+        "path": "linux/reports/final-conditions.json",
+        "sha256": "ce57fa50a1f8a522d5245d36e9284763715d8d7d67f990b20aca3b23dce0ea7c"
+      },
+      "log": {
+        "path": "linux/logs/final-conditions.jsonl",
+        "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e"
+      }
+    },
+    "final-http-ext4": {
+      "exit": 0,
+      "base_tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "top_level": {
+        "pass": 1
+      },
+      "subtests": {},
+      "passed": true,
+      "failed": false,
+      "skipped": false,
+      "failed_tests": [],
+      "skipped_tests": [],
+      "report": {
+        "path": "linux/reports/final-http-ext4.json",
+        "sha256": "837c5a722cb190f45f2b1857668ae881b036ff645d64c40b922b793ca69cfb0b"
+      },
+      "log": {
+        "path": "linux/logs/final-http-ext4.log",
+        "sha256": "505496c13a0681f0237c9fd28ef5a5316a6a15db9ae7f6e561945da793c12de7"
+      }
+    },
+    "final-platform": {
+      "exit": 0,
+      "base_tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "top_level": {
+        "pass": 13
+      },
+      "subtests": {
+        "pass": 17
+      },
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/final-platform.json",
+        "sha256": "3a2138062c7ae921791204c86b6022368e539903ec7ede8454107e22ac717f2a"
+      },
+      "log": {
+        "path": "linux/logs/final-platform.jsonl",
+        "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877"
+      }
+    },
+    "final-workspace-ext4": {
+      "exit": 0,
+      "base_tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "top_level": {
+        "pass": 41,
+        "skip": 1
+      },
+      "subtests": {
+        "pass": 29
+      },
+      "failed_tests": [],
+      "skipped_tests": [
+        "TestCopyTreePreservesNativeACL"
+      ],
+      "report": {
+        "path": "linux/reports/final-workspace-ext4.json",
+        "sha256": "8eb7b09431d1f4fefbdf8422a66a6539f90c30e0391d86440dc6f6a031e318dc"
+      },
+      "log": {
+        "path": "linux/logs/final-workspace-ext4.log",
+        "sha256": "1844476277bdd786e5c24eef0935fd9807d659fcc7c938779bb8a1b7df2eee37"
+      }
+    },
+    "linktime-before": {
+      "exit": 1,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "passed": false,
+      "failed": true,
+      "skipped": false,
+      "report": {
+        "path": "linux/reports/linktime-before.json",
+        "sha256": "bb0454e27ed6c7f7c8f47b959382281ec0f40ba37572fedd0b824b9dd4878c1b"
+      },
+      "log": {
+        "path": "linux/logs/linktime-before.log",
+        "sha256": "f2aff8c209730561fbf3a734f4d0e6aade7d0505a660d7bd3de2534ff1b91512"
+      }
+    },
+    "mcp": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 2
+      },
+      "subtests": {
+        "pass": 5
+      },
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/mcp.json",
+        "sha256": "22868623f687ecb6b7d38f99fe3e8ebce5c3e92accbd45a7dfe400419269264a"
+      },
+      "log": {
+        "path": "linux/logs/mcp.jsonl",
+        "sha256": "cd976f77710df528dac101ed17b64320b4eb37e41c5bb94439703284d9500ef3"
+      }
+    },
+    "platform": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 13
+      },
+      "subtests": {
+        "pass": 17
+      },
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/platform.json",
+        "sha256": "d9c2f18cde6fe7aaf6d5249875c4339e7ca69c956d275ea09646969a43f697e8"
+      },
+      "log": {
+        "path": "linux/logs/platform.jsonl",
+        "sha256": "02e0820f88206ea2b501754e69d11da4bc4d184a950a9f625fd69826fd3b8304"
+      }
+    },
+    "symlink-fixed": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 3
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [],
+      "report": {
+        "path": "linux/reports/symlink-fixed.json",
+        "sha256": "e26df39b350d54d0698744889855858c0603b83e9ebc5b86bdd4a5b213577a85"
+      },
+      "log": {
+        "path": "linux/logs/symlink-fixed.jsonl",
+        "sha256": "04a14462987e634f8ed46cf23ae9d146a75fae4e2ef4e1e43707694dbf00c49f"
+      }
+    },
+    "workspace-ext4-suite": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 41,
+        "skip": 1
+      },
+      "subtests": {
+        "pass": 29
+      },
+      "passed": false,
+      "failed": false,
+      "skipped": false,
+      "failed_tests": [],
+      "skipped_tests": [
+        "TestCopyTreePreservesNativeACL"
+      ],
+      "report": {
+        "path": "linux/reports/workspace-ext4-suite.json",
+        "sha256": "9e162ce0a60c057209bb66c9fe5f0c8287c10109a354195a901d00dd95ce4900"
+      },
+      "log": {
+        "path": "linux/logs/workspace-ext4-suite.log",
+        "sha256": "7c5f470702ef4a77060628f3a23b62bc8a5833722f2cead678b8d53ed8092872"
+      }
+    },
+    "workspace-final": {
+      "exit": 1,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "pass": 39,
+        "fail": 1,
+        "skip": 2
+      },
+      "subtests": {
+        "pass": 29
+      },
+      "failed": [
+        "TestCopyTreePreservesHiddenFilesDirectoriesAndSafeSymlinks"
+      ],
+      "skipped": [
+        "TestCopyTreePreservesNativeACL",
+        "TestPutBlockENOSPCRetryAfterSpaceRecovery"
+      ],
+      "report": {
+        "path": "linux/reports/workspace-final.json",
+        "sha256": "2f3672912b2c3662e6048ef81dfa08c0a72d98db19234ed072c2e2ffc5c4f60c"
+      },
+      "log": {
+        "path": "linux/logs/workspace-final.jsonl",
+        "sha256": "81b278a7347e4b8813ce55fbc7284dc49e010a62d2ecaf70cc1bfa4262b2c03e"
+      }
+    },
+    "workspace": {
+      "exit": 0,
+      "base_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "top_level": {
+        "skip": 2,
+        "pass": 1
+      },
+      "subtests": {},
+      "failed": [],
+      "skipped": [
+        "TestCopyTreeDropsPrivilegedPermissionBits",
+        "TestPutBlockENOSPCRetryAfterSpaceRecovery"
+      ],
+      "report": {
+        "path": "linux/reports/workspace.json",
+        "sha256": "22ad70a96a8e8919f91b53ff9e40ca865aae440706f18689498e4f8209497458"
+      },
+      "log": {
+        "path": "linux/logs/workspace.jsonl",
+        "sha256": "52e1f388cd679df5221ca802875a4a8ac598c981dea537b8b8f89af30c657fc3"
+      }
+    },
+    "combined_candidate": {
+      "frozen_tree": "9b2fd3fa15bdcdc0a264930cff5eddb37689ce82",
+      "server_tree": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "tested_source_before_and_after": {
+        "files": 2093,
+        "go_files": 1719,
+        "server_files_sha256": "cd2676ec9f3e25e7273b083462b4bfd2b2f6dabb821db3e0a4b938b60b238b19",
+        "go_files_sha256": "2adbcec1b00d19253368f1b2e8fdaf70b0d17558d6ec8d17cb3c6c2cf77e1efc",
+        "fixture_sha256": "bcbfa78f2a1cbdf389f4d4ea1ef172c4f975a68c5799e748f4ec0e44c328b3f1"
+      },
+      "conditional_unique": {
+        "passed": 3,
+        "unverified": [
+          "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E",
+          "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E"
+        ],
+        "dedicated_ext4_passed": "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery"
+      },
+      "report": {
+        "path": "linux/reports/combined-candidate.json",
+        "sha256": "786085b4c0f49ced15b455a5babf62cb358f1dd0ffc3e7959f724d1684ab1a8d"
+      }
+    }
+  },
+  "lint": {
+    "app-worker-fixtures-restored-umask": {
+      "exit": 0,
+      "report": {
+        "path": "lint/app-worker-fixtures-restored-umask.json",
+        "sha256": "f657ec9c0d4cfb2930af82e014e47811ac0379e2c70666d1bc0a3d340a2a5e4c"
+      },
+      "log": {
+        "path": "lint/app-worker-fixtures-restored-umask.log",
+        "sha256": "b1498a7d9ad2d83b66e10cb6a1d0ad8eedf51119e7aa9daca3821217ce1dea21"
+      },
+      "top_level": {
+        "pass": 38,
+        "skip": 2
+      },
+      "nonpasses": [
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree",
+          "outcome": "skip"
+        }
+      ]
+    },
+    "app-worker-fixtures": {
+      "exit": 1,
+      "report": {
+        "path": "lint/app-worker-fixtures.json",
+        "sha256": "c17a9a6ebd3cb5eb2491a17feaef81adef55267d88d8497c58e801a79587cffb"
+      },
+      "log": {
+        "path": "lint/app-worker-fixtures.log",
+        "sha256": "dce7b5553dc4c95af4aefd1a9c3443de9e657fee3fdfb142226cdfd5bfacc10e"
+      },
+      "top_level": {
+        "pass": 36,
+        "fail": 2,
+        "skip": 2
+      },
+      "nonpasses": [
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineWorkspaceRequiresAndAcceptsCompleteSourceCopy",
+          "outcome": "fail"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesGitTreeForUnfetchedFiles",
+          "outcome": "fail"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+          "outcome": "skip"
+        },
+        {
+          "test": "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree",
+          "outcome": "skip"
+        }
+      ]
+    },
+    "domain-clarification": {
+      "exit": 0,
+      "report": {
+        "path": "lint/domain-clarification.json",
+        "sha256": "5e6faea51df76613f65d16e7223981a29e8fd021878b6b0199e7389f0ccf445f"
+      },
+      "log": {
+        "path": "lint/domain-clarification.log",
+        "sha256": "ffc880e9f1f4640c0d3caf1c4b71c0aa0729eb7a4674540f32eec3220f7a7381"
+      },
+      "top_level": {
+        "pass": 2
+      },
+      "nonpasses": []
+    },
+    "expanded-regression": {
+      "exit": 0,
+      "report": {
+        "path": "lint/expanded-regression.json",
+        "sha256": "206b2dcdcdfd243753bd4183bcb7c141d034ee309058c1aa27d36f7ad5ca3e09"
+      },
+      "log": {
+        "path": "lint/expanded-regression.log",
+        "sha256": "4ee837e7e335a285bfc6f6d3fdb2c9f7e6e8a896e5ca53514fe448eb12d417eb"
+      },
+      "top_level": {
+        "pass": 28
+      },
+      "nonpasses": []
+    },
+    "gate-final": {
+      "exit": 0,
+      "report": {
+        "path": "lint/gate-final.json",
+        "sha256": "f72446b323194f47d965f54868f16fd0eb4db56aa706df040acfd247485007cb"
+      },
+      "log": {
+        "path": "lint/gate-final.log",
+        "sha256": "b1135e63a04814c702b574b3136d81c294f1840c8ec6aaf6bbc764c583df9101"
+      }
+    },
+    "http-responses": {
+      "exit": 0,
+      "report": {
+        "path": "lint/http-responses.json",
+        "sha256": "d89630a60bc82798aed74da2a46e948ef014fce13f240cae870e1ebf654e2481"
+      },
+      "log": {
+        "path": "lint/http-responses.log",
+        "sha256": "618cf46938a95eedf683f2d1a34ad46332d6adc5ae3dece9d02bdd0e6a611359"
+      },
+      "top_level": {
+        "pass": 3
+      },
+      "nonpasses": []
+    },
+    "http-worker": {
+      "exit": 0,
+      "report": {
+        "path": "lint/http-worker.json",
+        "sha256": "426b3c2164100a59fc8547988ee36ef4d3f59ac734ebc9dd84194410f299ab09"
+      },
+      "log": {
+        "path": "lint/http-worker.log",
+        "sha256": "388a5c68baaf6e84f2f49aa99cebcfe32d66f1cb4d16aa89099a7c86ff5e2142"
+      },
+      "top_level": {
+        "pass": 5
+      },
+      "nonpasses": []
+    },
+    "id-equivalence-final": {
+      "exit": 0,
+      "report": {
+        "path": "lint/id-equivalence-final.json",
+        "sha256": "bb3b3d9a16fdcc80c41713d4fa6e9ed63aa068798706564b08ccaaee20e3e98a"
+      },
+      "log": {
+        "path": "lint/id-equivalence-final.log",
+        "sha256": "09a25677ce62e35275c7bb917dc9370c5f61600eadeec96701c9cdeb62c4ea99"
+      }
+    },
+    "id-equivalence": {
+      "exit": 0,
+      "report": {
+        "path": "lint/id-equivalence.json",
+        "sha256": "885430380faf821abeee3ea3c0d0222d3f1e4acd4e3bf6da4baf22bf2fd5dc0e"
+      },
+      "log": {
+        "path": "lint/id-equivalence.log",
+        "sha256": "f2d81c85a0afb8ce2309813c2fa7f53c8a6533fd7d2faf3c3a351dcff02830fe"
+      }
+    },
+    "pg-handling": {
+      "exit": 0,
+      "report": {
+        "path": "lint/pg-handling.json",
+        "sha256": "2b729a900fc74df4686a3d2cb3e637fa9990fbea8081f2468e9943aff3e884f4"
+      },
+      "log": {
+        "path": "lint/pg-handling.log",
+        "sha256": "67727792441de62d282261bdaac9f0621904cd29dbad222495adf9f77e961636"
+      },
+      "top_level": {
+        "pass": 20
+      },
+      "nonpasses": []
+    }
+  },
+  "native_ios": {
+    "approval-v1-summary": {
+      "passedTests": 10,
+      "failedTests": 3,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/approval-v1-summary.json",
+        "sha256": "716c85b91d2298667f980257928f51fa5dd02b8598532904c693b29f7ce9aaf8"
+      }
+    },
+    "baseline-approval-summary": {
+      "passedTests": 0,
+      "failedTests": 1,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/baseline-approval-summary.json",
+        "sha256": "3841ceb87c0dafa6fa6d346a6ddfddc43929e6c1a1afab8d285509921434c69c"
+      }
+    },
+    "before-full-final-summary": {
+      "passedTests": 4,
+      "failedTests": 0,
+      "skippedTests": 0,
+      "result": "Passed",
+      "report": {
+        "path": "ios/before-full-final-summary.json",
+        "sha256": "6643519eb462541389821345c9b6ad5fb1de3836d031df3d01ae87304592aa27"
+      }
+    },
+    "details-v1-summary": {
+      "passedTests": 11,
+      "failedTests": 7,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/details-v1-summary.json",
+        "sha256": "b6686b19f62af30937802e678cee1b64833594dc77b57e23d54a28dba4376536"
+      }
+    },
+    "evidence-v2-summary": {
+      "passedTests": 9,
+      "failedTests": 3,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/evidence-v2-summary.json",
+        "sha256": "7a5f140552b0b55b9de2b1bd093fc6b785c3e725d24884aed286591ee6f31a10"
+      }
+    },
+    "residual-v3-summary": {
+      "passedTests": 6,
+      "failedTests": 6,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/residual-v3-summary.json",
+        "sha256": "1b520c5e2066854771b7543aaafa063eff2e849adde102b4dba095d78b7099e3"
+      }
+    },
+    "residual-v4-summary": {
+      "passedTests": 5,
+      "failedTests": 2,
+      "skippedTests": 0,
+      "result": "Failed",
+      "report": {
+        "path": "ios/residual-v4-summary.json",
+        "sha256": "5a873735f17da72541ed8409aa971b65c14cc2468676fefbd4fc7a00aba36f57"
+      }
+    },
+    "stage-r4-regression-summary": {
+      "passedTests": 3,
+      "failedTests": 0,
+      "skippedTests": 0,
+      "result": "Passed",
+      "report": {
+        "path": "ios/stage-r4-regression-summary.json",
+        "sha256": "dd12323ceaed29430fb038a1b06ef7866afe4cab37e6955761d270c7a8526fd1"
+      }
+    }
+  },
+  "cross_client": {
+    "cross-approval-case": {
+      "test": "testApprovalWaitingFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "approval",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "waiting_user",
+        "waiting_reason": "approval_required"
+      },
+      "report": {
+        "path": "reports/cross-approval-case.json",
+        "sha256": "fe7af29c6c8edaef29923db23a226c148c7c971e99174658e0bc90d9a01b658d"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-approval-pc-detail.log",
+        "sha256": "8d4ae193f5c934c96a7f69543f3e7f59b5c191898907ec68f77e311c814d57be"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-approval-pc-finish.log",
+        "sha256": "d149a47f74483b568dc9a6e6677dedb814f1e95ff428d805bffc909f4021c428"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approval-fixture.log",
+        "sha256": "9ea3520114ccd7372910e5be5ec3095b9e85df892f814723297e651fb76a611a"
+      },
+      "ios_log": {
+        "path": "logs/cross-approval-ios.log",
+        "sha256": "d5cf0671e4316c2cb70b0324272bc01514ffcdc05e953547bf6a30fecef5869f"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-approval-r10-case": {
+      "test": "testApprovalWaitingFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "approval",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_candidate": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "native_build": "final",
+      "native_component": "37c47382fec9601b228c748d3856a3aaa035712c",
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "waiting_user",
+        "waiting_reason": "approval_required"
+      },
+      "report": {
+        "path": "reports/cross-approval-r10-case.json",
+        "sha256": "b0e1077ff99b10806abccf46daaf78769789245b33e59eba6e56138504b1804a"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-approval-r10-pc-detail.log",
+        "sha256": "f88c47ac6fc2ee09ac3587ed0d008f3ef125b8942f367e741c596914877714ea"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-approval-r10-pc-finish.log",
+        "sha256": "1565775f669cf546fbd2ec301808fc526ad362cc20194c04d33c43838a3a1b8d"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approval-r10-fixture.log",
+        "sha256": "cf25cfded9e864258fb6e72dacc3223e9e70034c0f8f186079ada82f6e87839e"
+      },
+      "ios_log": {
+        "path": "logs/cross-approval-r10-ios.log",
+        "sha256": "5197af60719f9d4a8bb9a190a2aac96084006b9cb920ccdcb490803ce6db2e97"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-approve-ios-case": {
+      "test": "testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState",
+      "scenario": "approval-resume",
+      "pc_prepared": "waiting_user",
+      "blocked_at": "Command ['/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/bin/pc-ax', '93975', 'press', 'AXButton', '查看任务：后台任务，执行中'] returned non-zero exit status 5.",
+      "report": {
+        "path": "reports/cross-approve-ios-case.json",
+        "sha256": "503478589d26247bb1836a3faf27707ff340c6327e3caea92eb59d899f6ac7ff"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-ios-fixture.log",
+        "sha256": "796c92a24aaf4ff5d98546f006312c27ef7d977dbac3943836776ec2be2fb812"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-approve-ios-r4-case": {
+      "test": "testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState",
+      "scenario": "approval-resume",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "failed: caught error: \"Error Domain=MordeUITests.PortalTaskActivity Code=24 \"The shared approval Task did not reach waiting_user in the local fixture.\" UserInfo={NSLocalizedDescription=The shared approval Task did not reach waiting_user in the local fixture.}\""
+      ],
+      "server_verification": {
+        "status": 409,
+        "reason": "approval-resume verification is missing an iOS Task snapshot\n"
+      },
+      "report": {
+        "path": "reports/cross-approve-ios-r4-case.json",
+        "sha256": "f8933385b96c54c1053781e557cce123b1f9dc85115721f2094d928f8e23bfa8"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-approve-ios-r4-pc-detail.log",
+        "sha256": "9f85ffb017216fe978b8b068c3e1b8513656fc56193ccbe06e36d3b008eb20c5"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-approve-ios-r4-pc-finish.log",
+        "sha256": "ecc385f09cc0a7bad1ad0fcc13ef1e47efda26ed3a108699b3c7a88904d18b94"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-ios-r4-fixture.log",
+        "sha256": "809c529c9c97d314827e730f84dfcda505d506f94c2affe9715ef114da437b89"
+      },
+      "ios_log": {
+        "path": "logs/cross-approve-ios-r4-ios.log",
+        "sha256": "eb88830c47a097b213a4b4f51fdcd8196c26f8b13f67968e752815f842e7053a"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1,
+      "ios_exit": 65
+    },
+    "cross-approve-ios-r5-case": {
+      "test": "testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState",
+      "scenario": "approval-resume",
+      "blocked_at": "Command ['/opt/homebrew/opt/python@3.15/bin/python3.15', PosixPath('/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/bin/cross-prepare.py'), 'approve-ios-r5', 'approval-resume'] returned non-zero exit status 1.",
+      "report": {
+        "path": "reports/cross-approve-ios-r5-case.json",
+        "sha256": "7d19b05aae3d9e088f11e3aad0214d6273f5c27618aa954f60e8009083bb8480"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-ios-r5-fixture.log",
+        "sha256": "b826d16c62dacccc35baa9d9da199c0cd9ed76bf408aa9574ffbb47404d54c8b"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-approve-ios-r6-case": {
+      "test": "testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState",
+      "scenario": "approval-resume",
+      "pc_prepared": "waiting_user",
+      "blocked_at": "Command ['/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/bin/pc-ax', '37798', 'press', 'AXButton', '查看任务：后台任务，已中断'] returned non-zero exit status 3.",
+      "report": {
+        "path": "reports/cross-approve-ios-r6-case.json",
+        "sha256": "a5a55d451de5665ccc29d790f5eaab16e120835977be3d81f094db718e85dc90"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-ios-r6-fixture.log",
+        "sha256": "43e9d45e3d9e911aec6e2cff294e8fb22bc74d6beb118c097ad40c8ca1dedad8"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-approve-ios-r7-case": {
+      "test": "testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState",
+      "scenario": "approval-resume",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "completed",
+        "synthetic_resume_count": 1
+      },
+      "report": {
+        "path": "reports/cross-approve-ios-r7-case.json",
+        "sha256": "223511db7ede2cdb74c5ded1dae88c15cb66eb2613f5912610914eb9dead0ab6"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-approve-ios-r7-pc-detail.log",
+        "sha256": "c09bdc9186507edab56a531f656fce155acfb34ce3639cedbcfa82f10fa4bc18"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-approve-ios-r7-pc-finish.log",
+        "sha256": "b4c833062cd8bd86eac47bd875121a8dc71c138afb8432e081712b52f639d0cd"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-ios-r7-fixture.log",
+        "sha256": "cc4f46ff438c5a6a8d1f70d89fb07e40b7617068237a93cf65a4212a7e72be00"
+      },
+      "ios_log": {
+        "path": "logs/cross-approve-ios-r7-ios.log",
+        "sha256": "711988a89d3f07aa956e1926695c6c597b02808d2a02ef63340dbc03d4055b97"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-approve-pc-case": {
+      "test": "testPCApprovedTaskIsVisibleAsCompletedOnNativeIOS",
+      "scenario": "approval-resume",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "completed",
+        "synthetic_resume_count": 1
+      },
+      "report": {
+        "path": "reports/cross-approve-pc-case.json",
+        "sha256": "06e251bedec46ed6851031a50ceea877376b0d22dcaeb26f8d550ee6a1619cd5"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-approve-pc-pc-detail.log",
+        "sha256": "42b385848aa4ee06bff695f04c3543d674fe7cfec7e6261c83e0e80553fe88a5"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-approve-pc-pc-finish.log",
+        "sha256": "0fb4a006c4376eae5ffc00ec3f331c7a1419cdc1b600b241ca07f0d327c9b159"
+      },
+      "fixture_log": {
+        "path": "logs/cross-approve-pc-fixture.log",
+        "sha256": "2f8c747b115a41a910e5ea1e171b836f4ef32b16ff5000af5b187ff685c0de23"
+      },
+      "ios_log": {
+        "path": "logs/cross-approve-pc-ios.log",
+        "sha256": "4e4d4581a7e347b5d2af0bf6b0068be487c7a57f72f63fdec72b58195cebb44c"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-interrupt-ios-r2-case": {
+      "test": "testInterruptedAssistantMessageCancelledFromNativeIOSIsVisibleOnPC",
+      "scenario": "interrupted",
+      "pc_prepared": "streaming",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "XCTAssertEqual failed: (\"409\") is not equal to (\"200\") - The local fixture should confirm that PC and native iOS read the same interrupted Task and message."
+      ],
+      "server_verification": {
+        "status": 409,
+        "reason": "interrupted cross-client verification is missing a successful PC message read\n"
+      },
+      "report": {
+        "path": "reports/cross-interrupt-ios-r2-case.json",
+        "sha256": "7b786cade2c4520ddc5903195ff7f8962d426e1f20ec590a324a4b35cc630e45"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-interrupt-ios-r2-pc-detail.log",
+        "sha256": "b3a395b4aa13ddcabe25deed906d98836d81144788dc9609f5ad5a3748e157fb"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-interrupt-ios-r2-pc-finish.log",
+        "sha256": "ba5d337b4e3009de686fad98f7cdd6737f09fe898faad3ac21f091853eda2ebc"
+      },
+      "fixture_log": {
+        "path": "logs/cross-interrupt-ios-r2-fixture.log",
+        "sha256": "b8a5a22511d30a4af247882b701ed99e7deab180174c5d842856d7a7d2c141d9"
+      },
+      "ios_log": {
+        "path": "logs/cross-interrupt-ios-r2-ios.log",
+        "sha256": "11b343791531ceda5ecc2b8840096294008d9eabf4d34c4f64e1e06a0fad4327"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1,
+      "ios_exit": 65
+    },
+    "cross-interrupt-ios-r4-case": {
+      "test": "testInterruptedAssistantMessageCancelledFromNativeIOSIsVisibleOnPC",
+      "scenario": "interrupted",
+      "pc_prepared": "streaming",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "cancelling",
+        "assistant_message_status": "interrupted"
+      },
+      "report": {
+        "path": "reports/cross-interrupt-ios-r4-case.json",
+        "sha256": "33bb44a2462ae158da1781aa26a4a83785dfc3b7ed84f24efd454f4db64cb36c"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-interrupt-ios-r4-pc-detail.log",
+        "sha256": "f94e58e372818f3552afe2884ad355afb70034cadbb9e15db2668e8a1b236b1c"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-interrupt-ios-r4-pc-finish.log",
+        "sha256": "2581419ff42b3ed2d5db3620d1a1f15c13fcf1ed8286fdd7fd10af6d17c00cae"
+      },
+      "fixture_log": {
+        "path": "logs/cross-interrupt-ios-r4-fixture.log",
+        "sha256": "4794dfcc88703017358b06e8c80affea6d194f1222d637c267b600c866d8cbef"
+      },
+      "ios_log": {
+        "path": "logs/cross-interrupt-ios-r4-ios.log",
+        "sha256": "b9eaf80889e534cb77de57c0dc6e47dd2b70ca0541b8dff6aa9b14e3e6a66dad"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-interrupt-pc-r2-case": {
+      "test": "testInterruptedAssistantMessageFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "interrupted",
+      "pc_prepared": "streaming",
+      "blocked_at": "PC sent the exact stop request, fixture did not observe the interrupted stream",
+      "report": {
+        "path": "reports/cross-interrupt-pc-r2-case.json",
+        "sha256": "8897d9ff197f7105974c19b1c1e78d711f284cba6302c708162b7250a53919b0"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-interrupt-pc-r2-pc-finish.log",
+        "sha256": "4eab006a98d5fb885154734109282f0874ecc6d1719fbef752a76d894dea86ad"
+      },
+      "fixture_log": {
+        "path": "logs/cross-interrupt-pc-r2-fixture.log",
+        "sha256": "c8d32d255aa24a0a86c643118c37e21f2a98730313283146eec47525ade11c7e"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-interrupt-pc-r4-case": {
+      "test": "testInterruptedAssistantMessageFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "interrupted",
+      "pc_prepared": "streaming",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "cancelling",
+        "assistant_message_status": "interrupted"
+      },
+      "report": {
+        "path": "reports/cross-interrupt-pc-r4-case.json",
+        "sha256": "92126f06cd2e17e0ddc821239434ba4e23df697cbe55c0750f766c29b6af5578"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-interrupt-pc-r4-pc-detail.log",
+        "sha256": "0ed636b6d75f7ca9df5a974f691cf6813924b34831e7cf3ef79736284f003fec"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-interrupt-pc-r4-pc-finish.log",
+        "sha256": "694d6d9324c37dbcab4caaeb5a9f33a138e76cc8b284616a21c62fab75e2ce60"
+      },
+      "fixture_log": {
+        "path": "logs/cross-interrupt-pc-r4-fixture.log",
+        "sha256": "a1b8faff566e6038b814e32a3606a8a2bebb556d5f4d6e5c98a946f356a9953d"
+      },
+      "ios_log": {
+        "path": "logs/cross-interrupt-pc-r4-ios.log",
+        "sha256": "b6de508dbcbf493a72ef1ee35d8b834d4a3f67b0695e85c4f9e1115670d0e324"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-optional-persisted-r7-case": {
+      "test": "testTaskActivityShowsSharedPortalTask",
+      "scenario": "recovery-unknown",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "waiting_user",
+        "waiting_reason": "dsh_recovery_unresolved"
+      },
+      "report": {
+        "path": "reports/cross-optional-persisted-r7-case.json",
+        "sha256": "6f7341399d7390bd8c044737bd332e5c78204f6f1ea92a46f3d38fed7747c72a"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-optional-persisted-r7-pc-detail.log",
+        "sha256": "6e874d8cb0ce9b4d261cec2d1a153cee05a4b4d79090e05cc9043875e49659a4"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-optional-persisted-r7-pc-finish.log",
+        "sha256": "f5c0800b2d2bfcd9a9a41069e11ef232ccfc65f97a258f0bec1b0aeb9448fdc2"
+      },
+      "fixture_log": {
+        "path": "logs/cross-optional-persisted-r7-fixture.log",
+        "sha256": "797eff91f1e8e2066b9097f78119c5def549d83e91097f87f1b59d9d0461ea73"
+      },
+      "ios_log": {
+        "path": "logs/cross-optional-persisted-r7-ios.log",
+        "sha256": "070e76004e46d4c5869eb01be12765c4b5f87b239cd1d63c50777579967a7f73"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-optional-progress-r7-case": {
+      "test": "testTaskActivityShowsLiveProgressFromLocalPortalSSE",
+      "scenario": "search",
+      "pc_prepared": "started",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "XCTAssertTrue failed - The unique task.step SSE event should appear in the native task activity timeline."
+      ],
+      "server_verification": {
+        "status": "verified"
+      },
+      "report": {
+        "path": "reports/cross-optional-progress-r7-case.json",
+        "sha256": "a8d384b2dda0a7e6300ad05ad7f56c05e7ad27bbdcfa982ed4158509d26a5c07"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-optional-progress-r7-pc-detail.log",
+        "sha256": "6b84552dd596b3d6dbb755f7847548532f961227e1313cc389159c9c8ab555c6"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-optional-progress-r7-pc-finish.log",
+        "sha256": "c43a1db5659dffc9c68497a24daad64962eb63a7df4ddbe4be422c2964b75631"
+      },
+      "fixture_log": {
+        "path": "logs/cross-optional-progress-r7-fixture.log",
+        "sha256": "eeccb8d3c8fd7c866ec9fdb883bbe7c92c1b06a4591bb7cd613ecde2fc4971a3"
+      },
+      "ios_log": {
+        "path": "logs/cross-optional-progress-r7-ios.log",
+        "sha256": "bbcaf81c5d70d3174943896f280d6463b57cde47ecf4d84f245944436837c7f7"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 65
+    },
+    "cross-optional-progress-r8-case": {
+      "test": "testTaskActivityShowsLiveProgressFromLocalPortalSSE",
+      "scenario": "search",
+      "pc_prepared": "started",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_candidate": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "native_build": "shared-fix",
+      "native_component": "c495d749bc30f859937c2f864e91b7d455a1cb4b0a8b4c21871fbc5f5c5bf290",
+      "server_verification": {
+        "status": "verified"
+      },
+      "report": {
+        "path": "reports/cross-optional-progress-r8-case.json",
+        "sha256": "731124427b6b5240a98d087e584450e3d60c4ef90f5744934ce4a8d27ae59b58"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-optional-progress-r8-pc-detail.log",
+        "sha256": "42c9f199b847ceeca6595fcad98f15a2234a6e1d0d94787d01e447047a112f20"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-optional-progress-r8-pc-finish.log",
+        "sha256": "a9a68937947fe0a73d0ae9e2e36e2f580c1b4b0f050a45386e196752664195cf"
+      },
+      "fixture_log": {
+        "path": "logs/cross-optional-progress-r8-fixture.log",
+        "sha256": "6eac1c7a28a3c12c795fe683c5b0a762503126b8d8e26cf6be33b35036710ac1"
+      },
+      "ios_log": {
+        "path": "logs/cross-optional-progress-r8-ios.log",
+        "sha256": "416673f7b7e20910eede5ca67fe77c1215789232552c0d4ea6fe843b9b71e413"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-optional-reconnect-r7-case": {
+      "test": "testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor",
+      "scenario": "stream",
+      "pc_prepared": "started",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified"
+      },
+      "report": {
+        "path": "reports/cross-optional-reconnect-r7-case.json",
+        "sha256": "1d98394d0ff15fae24fa5da5a33297bfc38e05402eab70dd990ca32e1e688041"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-optional-reconnect-r7-pc-detail.log",
+        "sha256": "fb11264917bfe30d0c34b87784aab49e9a40152905a4c180acb47f84057520cf"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-optional-reconnect-r7-pc-finish.log",
+        "sha256": "87877cd1e377d39cf87c594b7153531eb90d60ead30c7a4b0a0a1bf4c0a8c122"
+      },
+      "fixture_log": {
+        "path": "logs/cross-optional-reconnect-r7-fixture.log",
+        "sha256": "b8040b3042472422298390f4c537b7279c9a93343b75c088a4a232064316e402"
+      },
+      "ios_log": {
+        "path": "logs/cross-optional-reconnect-r7-ios.log",
+        "sha256": "3e53ee8a703d1841400249270b68279ecd6eacc93db5cc5762ae826b31673c98"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-revoked-case": {
+      "test": "testIOSApprovalRevocationRemovesStaleActionsFromNativeTask",
+      "scenario": "approval-revoked",
+      "pc_prepared": "waiting_user",
+      "blocked_at": "Command ['/Users/zhongxuan_li/Desktop/morde/.local/regression-baselines/todo00-repair-20261202-204045/bin/pc-ax', '99069', 'press', 'AXButton', '查看任务：后台任务，已中断'] returned non-zero exit status 5.",
+      "report": {
+        "path": "reports/cross-revoked-case.json",
+        "sha256": "42aaa86d9583bef3b1496478c9c5807d9ab8c366df235557d97541c3026e38b5"
+      },
+      "fixture_log": {
+        "path": "logs/cross-revoked-fixture.log",
+        "sha256": "31dbbb21663ba1bef706fc2cd7800aeb145ee950e4730fbd19ebca4eaea4fa76"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-revoked-r3-case": {
+      "test": "testIOSApprovalRevocationRemovesStaleActionsFromNativeTask",
+      "scenario": "approval-revoked",
+      "pc_prepared": "waiting_user",
+      "server_verification": {
+        "status": 409,
+        "reason": "cross-client verification is missing a successful iOS Task snapshot\n"
+      },
+      "report": {
+        "path": "reports/cross-revoked-r3-case.json",
+        "sha256": "e722890cf3a65d07bf21c041eb33e3495827797a9a018c90f517e522ed704e06"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-revoked-r3-pc-finish.log",
+        "sha256": "0f82ff1f30936c971db150ce7a3a3154a11821e81913336b881138e5b40026f9"
+      },
+      "fixture_log": {
+        "path": "logs/cross-revoked-r3-fixture.log",
+        "sha256": "461b72ba6412f8953a5ce3f21b193d29967bfe61a4f0837e743faf11770eb32f"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-revoked-r4-case": {
+      "test": "testIOSApprovalRevocationRemovesStaleActionsFromNativeTask",
+      "scenario": "approval-revoked",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "cancelling"
+      },
+      "report": {
+        "path": "reports/cross-revoked-r4-case.json",
+        "sha256": "45ffca87ed97bb7b1e407ef480caddf5912f4f1b32042f644e8d6dffe5dee76a"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-revoked-r4-pc-detail.log",
+        "sha256": "12ec6de2c863a79946add918fddb60c291282af22475f9dcef6c5fd0b0fa6972"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-revoked-r4-pc-finish.log",
+        "sha256": "29d9d55a4e3810ee60381cd27027430e3f017930bafd3cf74ea375d4df2569c7"
+      },
+      "fixture_log": {
+        "path": "logs/cross-revoked-r4-fixture.log",
+        "sha256": "3360931b7c123ef9d3c490c935d5660eefead56713eee28332a6e0f61531c7c6"
+      },
+      "ios_log": {
+        "path": "logs/cross-revoked-r4-ios.log",
+        "sha256": "fa6007372c52f017993d1aea6394edf4f4fa23a457c97e6c93cde050fcd194e6"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-shared-revoked-case": {
+      "test": "testIOSSharedHostGrantRevocationRemovesStaleApprovalActions",
+      "scenario": "approval-host-member-revoked",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "XCTAssertTrue failed - 执行中"
+      ],
+      "server_verification": {
+        "status": 409,
+        "reason": "authorization fence did not clear the wait, cancel the exact approval, and persist a stop request\n"
+      },
+      "report": {
+        "path": "reports/cross-shared-revoked-case.json",
+        "sha256": "bece696a568b5596a2bbb4fd91052f9b717289d0d0cf53ba6df91ef86c881df2"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-shared-revoked-pc-detail.log",
+        "sha256": "432610d056736e15ad9338253b6ee7f704bbe213c728b14cd0f8f0fa269a8c5d"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-shared-revoked-pc-finish.log",
+        "sha256": "32be59a34fcc103d818e244084b22600ff378cfb850e7e1b064ab78b368ffdff"
+      },
+      "fixture_log": {
+        "path": "logs/cross-shared-revoked-fixture.log",
+        "sha256": "9e6ef0c30c21bc7a74153ce9510881f541b21c14d7193c2503b142e3462e6519"
+      },
+      "ios_log": {
+        "path": "logs/cross-shared-revoked-ios.log",
+        "sha256": "4ea749566230f66ff120710df1b28bf2e361f9cdc096109beb91112aa481dba8"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1,
+      "ios_exit": 65
+    },
+    "cross-shared-revoked-r3-case": {
+      "test": "testIOSSharedHostGrantRevocationRemovesStaleApprovalActions",
+      "scenario": "approval-host-member-revoked",
+      "pc_prepared": "waiting_user",
+      "server_verification": {
+        "status": 409,
+        "reason": "cross-client verification is missing a successful iOS Task snapshot\n"
+      },
+      "report": {
+        "path": "reports/cross-shared-revoked-r3-case.json",
+        "sha256": "99a9827b45ff386c2b93203554441a17b0f163582dcf1fa5aea0adbdd92547b4"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-shared-revoked-r3-pc-finish.log",
+        "sha256": "a0ad9f77db6c64287b3128870961ec3680980fdb369fcd902367a0134ae927b9"
+      },
+      "fixture_log": {
+        "path": "logs/cross-shared-revoked-r3-fixture.log",
+        "sha256": "58609cb61692b78df7e089579c50454c2fa01fc0cd3360b13ca5880a3709e311"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 1
+    },
+    "cross-shared-revoked-r4-case": {
+      "test": "testIOSSharedHostGrantRevocationRemovesStaleApprovalActions",
+      "scenario": "approval-host-member-revoked",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "Failed to get matching snapshot: No matches found for Elements matching predicate '\"morde.taskDynamics.status\" IN identifiers' from input {(\n    StaticText, identifier: 'morde.task.objective', label: '任务',\n    StaticText, identifier: 'morde.task.loadError', label: '无法加载任务、当前账号已无法读取此任务。',\n    StaticText, label: '无法加载任务',\n    StaticText, label: '当前账号已无法读取此任务。'\n)}"
+      ],
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "cancelling"
+      },
+      "report": {
+        "path": "reports/cross-shared-revoked-r4-case.json",
+        "sha256": "272e6dee2c03573376e9eb017175ff58f6ca84ab4ca3912ef2317825125b9de8"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-shared-revoked-r4-pc-detail.log",
+        "sha256": "9f27afe1309bb936a791bb2a95c41bde059ba47999c42abff70d50798623b4ff"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-shared-revoked-r4-pc-finish.log",
+        "sha256": "509f9dc50ba6b99c056ad6bd71cfd86e16a0a61726c860c7413310d8ba4b8a52"
+      },
+      "fixture_log": {
+        "path": "logs/cross-shared-revoked-r4-fixture.log",
+        "sha256": "4231d2bad7d54f2aa24ea61acee93e18817dfa43b018bb747ea602e18a1780e7"
+      },
+      "ios_log": {
+        "path": "logs/cross-shared-revoked-r4-ios.log",
+        "sha256": "ef70ff8b4a96853d6b785565c534fd95b2982f40341dabac3ba03ab65c9e9eb3"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 65
+    },
+    "cross-shared-revoked-r8-case": {
+      "test": "testIOSSharedHostGrantRevocationRemovesStaleApprovalActions",
+      "scenario": "approval-host-member-revoked",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 65,
+      "xctest": {
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0
+      },
+      "failures": [
+        "Failed to get matching snapshot: No matches found for Elements matching predicate '\"morde.taskDynamics.status\" IN identifiers' from input {(\n    StaticText, identifier: 'morde.task.objective', label: '任务',\n    StaticText, identifier: 'morde.task.loadError', label: '无法加载任务、当前账号已无法读取此任务。',\n    StaticText, label: '无法加载任务',\n    StaticText, label: '当前账号已无法读取此任务。'\n)}"
+      ],
+      "server_candidate": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "native_build": "shared-fix",
+      "native_component": "c495d749bc30f859937c2f864e91b7d455a1cb4b0a8b4c21871fbc5f5c5bf290",
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "cancelling"
+      },
+      "report": {
+        "path": "reports/cross-shared-revoked-r8-case.json",
+        "sha256": "a6bcf35765f33c66b82837f4ae8dc9849c2714ee13322c86b8836a5e5fa67344"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-shared-revoked-r8-pc-detail.log",
+        "sha256": "8a9920fe79a14950d64568a163505c2249a76d74de141df563c5f6c53c6c6514"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-shared-revoked-r8-pc-finish.log",
+        "sha256": "162c617c066465710756621f1e591a5ebfbd0fd64bcfe642f4c86eec0f5d394d"
+      },
+      "fixture_log": {
+        "path": "logs/cross-shared-revoked-r8-fixture.log",
+        "sha256": "2ead74969a31b6cf1cfe55f401ecd8aee07009ac32e32a82de3870f2cb257d99"
+      },
+      "ios_log": {
+        "path": "logs/cross-shared-revoked-r8-ios.log",
+        "sha256": "9414927b3bf11f126a141dd39ef1e9e03f2c3cb8e9f654ee7cd7e681d232fe42"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 65
+    },
+    "cross-shared-revoked-r9-case": {
+      "test": "testIOSSharedHostGrantRevocationRemovesStaleApprovalActions",
+      "scenario": "approval-host-member-revoked",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_candidate": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "native_build": "shared-trace",
+      "native_component": "e85691e576434d104bd3b1fb9b91e34eed040d9f4b59bad13a9c967d7d069d87",
+      "server_verification": {
+        "status": "verified",
+        "coverage": "pc-and-ios",
+        "task_status": "cancelling"
+      },
+      "report": {
+        "path": "reports/cross-shared-revoked-r9-case.json",
+        "sha256": "bfec9f8ea4eb979507a16936a7bb068f9e436d03cf25ea522aaf2b346c341cf6"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-shared-revoked-r9-pc-detail.log",
+        "sha256": "40c8a00b0e1fc9b9cf4d9fe1b3e397cd16a3e21284a2250cb19de1111979430d"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-shared-revoked-r9-pc-finish.log",
+        "sha256": "fc32f73496937503c28ff724808749ead55e99f4574e1ce6306690fadaaf3aa4"
+      },
+      "fixture_log": {
+        "path": "logs/cross-shared-revoked-r9-fixture.log",
+        "sha256": "9ae3d9836cb3a9e6aa7f8ab4391fe063521c15e48e8d249b58094a05ef5bc562"
+      },
+      "ios_log": {
+        "path": "logs/cross-shared-revoked-r9-ios.log",
+        "sha256": "febb362cc2f222b9e5df481a1b744386c0dc270c748c81be8e0d01587e1d244a"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-unknown-case": {
+      "test": "testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "recovery-unknown",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_verification": {
+        "status": "verified",
+        "task_status": "waiting_user",
+        "waiting_reason": "dsh_recovery_unresolved"
+      },
+      "report": {
+        "path": "reports/cross-unknown-case.json",
+        "sha256": "17984e1249702886b4b55a22c121e4c37bdbf8e7e5d59e3befaa90e476b656b8"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-unknown-pc-detail.log",
+        "sha256": "11e998236898004b742760a9da789b8849115471185c2812d55c3c4c039d8698"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-unknown-pc-finish.log",
+        "sha256": "ede6dd8cbe9e873304a5a8c47c18a07f68182e8a4cd2b268f3f2ebe34adebc4f"
+      },
+      "fixture_log": {
+        "path": "logs/cross-unknown-fixture.log",
+        "sha256": "607db91fb9de5d490a41ca972c66550a6902ed8c43027fff67f93db922eac96a"
+      },
+      "ios_log": {
+        "path": "logs/cross-unknown-ios.log",
+        "sha256": "1902c3f0e30a6bcd87e3119cbec9b7bf8f3e3e4b13558cba871c9ebb187cb903"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    },
+    "cross-unknown-r10-case": {
+      "test": "testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS",
+      "scenario": "recovery-unknown",
+      "pc_prepared": "waiting_user",
+      "xcode_exit": 0,
+      "xctest": {
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0
+      },
+      "failures": [],
+      "server_candidate": "5895d4e7d5b2a0616f0bde5e8a14c67972c01113",
+      "native_build": "final",
+      "native_component": "37c47382fec9601b228c748d3856a3aaa035712c",
+      "server_verification": {
+        "status": "verified",
+        "task_status": "waiting_user",
+        "waiting_reason": "dsh_recovery_unresolved"
+      },
+      "report": {
+        "path": "reports/cross-unknown-r10-case.json",
+        "sha256": "99305d9575ef169cf1d56b6975532167718862fa125afe64dd3b21adf34f6046"
+      },
+      "pc-detail_log": {
+        "path": "logs/cross-unknown-r10-pc-detail.log",
+        "sha256": "63b09e3b170fcb6d52254a950e568491b00549d349f8a35439aad55ffbcd0d3f"
+      },
+      "pc-finish_log": {
+        "path": "logs/cross-unknown-r10-pc-finish.log",
+        "sha256": "da0ba64aa06a8379518252b5780a2d9d73a07e276361346318b75f8d648191f2"
+      },
+      "fixture_log": {
+        "path": "logs/cross-unknown-r10-fixture.log",
+        "sha256": "a1a9b994e733e1ef3deaa5c0b16203fa18223b7eee42f0c48588ff3c9e5ae684"
+      },
+      "ios_log": {
+        "path": "logs/cross-unknown-r10-ios.log",
+        "sha256": "55969d98afd4f6db5efaa487bf67b3fe0e2746a250966d5ec003ca9810d47998"
+      },
+      "pc_exit": 0,
+      "fixture_exit": 0,
+      "ios_exit": 0
+    }
+  },
+  "postgres_conditional_followup": {
+    "format_version": 1,
+    "as_of": "2026-12-02T23:04:40.714278+08:00",
+    "scope": "从原始 make it 最终日志的顶层 Action=skip 枚举 44 个包/用例。判定以同名用例或父测试进程的实际事件为依据。",
+    "raw_event_names": "Go JSONL 与 test -v 的包和测试名；line 为原始本地文件的一基行号。所有路径相对仓库根目录，sha256 对应完整文件。",
+    "source_versions": {
+      "original": "58db6f2ba34f47bc627235b722132b46e407105b",
+      "original_tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+      "linux_repair_tree": "540be5dd38349fe39f050a21df1016e1b0b0a66f",
+      "linux_verified_entries_before_and_after": [
+        2093,
+        2093
+      ]
+    },
+    "final_make_it": {
+      "state": "待按最终候选的完整 make it 实际结果归并",
+      "in_this_matrix": false,
+      "process_status": "running",
+      "reported_exit": null
+    },
+    "summary": {
+      "original_top_level_skips": 44,
+      "same_test_passed": 19,
+      "parent_process_helpers": 5,
+      "unverified": 20,
+      "unverified_with_related_evidence": 9,
+      "unverified_without_related_case": 11,
+      "same_test_passed_on_linux_repair_tree": 16,
+      "same_test_default_or_dedicated_pass_from_original_tree": 3
+    },
+    "notes": [
+      "三个历史同名专项为 MCP 空闲会话、空搜索结果与真实 PC 默认会话。调用条件和树随对应证据记录。",
+      "其他业务路径的通过和安装/环境盘点只作补充证据。父测试的通过不计为 helper 独立通过。"
+    ],
+    "artifacts": {
+      "origin_source": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/reports/source.json",
+        "sha256": "7ff217a4e28499344d11ad5304bd244878699294cb8455496b170619423772c5",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_matrix": {
+        "path": "docs/验证记录/Morde-自优化交付-TODO00-回归基线-20261202.json",
+        "sha256": "2e562c0a166b2f7e553dda76f458676e95fb14ad9c75801ca7642ac5f9176843",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_it_run": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/reports/server-it-final.json",
+        "sha256": "70929a4d1353ae2216d7c5df57e19667e8c174a55ed2061ad0811f8d8e16e7b3",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_it": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+        "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_linux_recheck": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/linux-recheck.log",
+        "sha256": "5ebb6556427c97881e035b362ddd504e90ff2cdaa3204fd1989cad481f3cd8d1",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_condition_runs": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/linux-db-conditions.log",
+        "sha256": "fcc8d5748a6325bd2bace96136434e9212873cb56b0cd9bb2de06c6e78a06bd0",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_pc": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-fixture.log",
+        "sha256": "4390ede39563698aef5ebbaaf0d26639006c83ba44392f4c6b879f4848b8b69c",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_pc_native": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/reports/pc-native.json",
+        "sha256": "04f72f290edbd20eac441298107b9e491db64ba0505fe92f9990d4ccff7d821c",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_pc_result_window": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-window-08.log",
+        "sha256": "c638bee2b38dc65b337b6a303d4fa9c4b53b15c06f53ff72fb7342d5e1fb289e",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_idle": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/mcp-idle.log",
+        "sha256": "780e6e00bcc75f4bc75a46e1cd18ec8624ccce4c41ed5932327cac317e1522ad",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_search_empty": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/search-empty.log",
+        "sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "origin_osb_start": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/logs/osb-runtime-check.log",
+        "sha256": "7d0d0684f44a3be4c4a9cc2f56b803de27ff73376c467bdb9597319d6e68690d",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "linux_source": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/final-candidate.json",
+        "sha256": "f6a45d3b702689a7e91468ed3b4106f2e38294b62acc892fff9c2e9fbdf10ced",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_platform": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+        "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_conditions": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+        "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_ext4": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-http-ext4.log",
+        "sha256": "505496c13a0681f0237c9fd28ef5a5316a6a15db9ae7f6e561945da793c12de7",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_ext4_run": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/final-http-ext4.json",
+        "sha256": "837c5a722cb190f45f2b1857668ae881b036ff645d64c40b922b793ca69cfb0b",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_workspace_ext4": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-workspace-ext4.log",
+        "sha256": "1844476277bdd786e5c24eef0935fd9807d659fcc7c938779bb8a1b7df2eee37",
+        "candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      "linux_syncthing_probe": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/syncthing-environment.json",
+        "sha256": "dcc742c5e8c7acd6f1fbb6b35c8cfba4fb42ca249eb0bc14c3609185c458c2bb",
+        "candidate": "本机 Docker Desktop 与独立 Ubuntu 验证环境盘点"
+      },
+      "repair_worker_search": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/http-worker.log",
+        "sha256": "388a5c68baaf6e84f2f49aa99cebcfe32d66f1cb4d16aa89099a7c86ff5e2142",
+        "candidate": "参见本轮 lint 的定向验证输入与文件摘要"
+      },
+      "repair_lint_inputs": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/candidate-files.json",
+        "sha256": "c73857d772a12085295ecf5820fe3cbddc27e8df9ecf088642208b5d9d62fcca",
+        "candidate": "本轮 37 个 lint 改动文件前后摘要"
+      },
+      "repair_worker_restart": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/expanded-regression.log",
+        "sha256": "4ee837e7e335a285bfc6f6d3fdb2c9f7e6e8a896e5ca53514fe448eb12d417eb",
+        "candidate": "参见本轮 lint 的定向验证输入与文件摘要"
+      },
+      "repair_cross_pc_fixture": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/logs/cross-approve-ios-r7-fixture.log",
+        "sha256": "cc4f46ff438c5a6a8d1f70d89fb07e40b7617068237a93cf65a4212a7e72be00",
+        "candidate": "本次独立跨端审批场景 R7，场景报告未单独给出整棵源码树"
+      },
+      "repair_cross_pc_case": {
+        "path": ".local/regression-baselines/todo00-repair-20261202-204045/reports/cross-approve-ios-r7-case.json",
+        "sha256": "223511db7ede2cdb74c5ded1dae88c15cb66eb2613f5912610914eb9dead0ab6",
+        "candidate": "本次独立跨端审批场景 R7"
+      },
+      "original_helper_TestConversationRouteRetryAfterProcessRestartHelper": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/store/postgres/conversation_route_retry_after_process_restart_integration_test.go",
+        "sha256": "46a24cd323ab36d5c18b0f3899204c77d659f2862124695790442ba091250cb2",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "original_helper_TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/model_budget_portal_process_crash_integration_test.go",
+        "sha256": "82c375320b41b91b2bb9a93c58dd568c59f7f58fd43bac6e0078e79f3a8a84e9",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "original_helper_TestCloudDSHModelRecoveryProcessRestartHelper": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/cloud_dsh_model_recovery_process_restart_integration_test.go",
+        "sha256": "193229bb625363706fa11d58c7d2b63ec68b8202c16dda9fda89cb50c734af23",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "original_helper_TestCloudTaskMCPUnknownProcessRestartHelper": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/cloud_task_mcp_unknown_process_restart_integration_test.go",
+        "sha256": "e190b2d3bd0396e39f3deb7fbb0178ad520149bacdd9cac70a47f1095c7b9789",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      "original_helper_TestTaskWorkerProcessRestartHelper": {
+        "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/task_worker_process_restart_postgres_integration_test.go",
+        "sha256": "73cfa7f4470617c439040f94a9bd5d6c94daad3d33f7b13bddc57c8de3ecf908",
+        "candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      }
+    },
+    "cases": [
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestAgentWorkspaceFilesAndHostUseTheSameDirectory",
+        "original_skip_reason": "Workspace file access uses Linux openat2 for containment",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 13719,
+          "package": "internal/app",
+          "test": "TestAgentWorkspaceFilesAndHostUseTheSameDirectory",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 5,
+            "package": "internal/app",
+            "test": "TestAgentWorkspaceFilesAndHostUseTheSameDirectory",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "Workspace file access uses Linux openat2 for containment",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestBuiltinSearchIntegrationWithLocalSearxng",
+        "original_skip_reason": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 16071,
+          "package": "internal/app",
+          "test": "TestBuiltinSearchIntegrationWithLocalSearxng",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 16071,
+            "package": "internal/app",
+            "test": "TestBuiltinSearchIntegrationWithLocalSearxng",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_search_empty",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/search-empty.log",
+            "sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+            "line": 5,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchCleanEmptyWireContract",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "实际本机 SearXNG 搜索链及 CH_TEST_BUILTIN_SEARCH_SCRIPT。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "覆盖本机搜索空结果协议。真实 SearXNG 检索或新闻正文仍待对应资源。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestCompareGitHubIssueBaselineLocalFrozenTree",
+        "original_skip_reason": "set the local frozen worktree, tree JSON, and commit to run the operator-side probe",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 32351,
+          "package": "internal/app",
+          "test": "TestCompareGitHubIssueBaselineLocalFrozenTree",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 14,
+            "package": "internal/app",
+            "test": "TestCompareGitHubIssueBaselineLocalFrozenTree",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "set the local frozen worktree, tree JSON, and commit to run the operator-side probe",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+        "original_skip_reason": "the Workspace current store requires Linux safe file reads",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 32346,
+          "package": "internal/app",
+          "test": "TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 9,
+            "package": "internal/app",
+            "test": "TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "the Workspace current store requires Linux safe file reads",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation",
+        "original_skip_reason": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 35048,
+          "package": "internal/app",
+          "test": "TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 35048,
+            "package": "internal/app",
+            "test": "TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "能用于真实调用的 MORDE_TEST_DEEPSEEK_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestDeepSeekFlashDialogueThroughMordeModelGateway",
+        "original_skip_reason": "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 35038,
+          "package": "internal/app",
+          "test": "TestDeepSeekFlashDialogueThroughMordeModelGateway",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 35038,
+            "package": "internal/app",
+            "test": "TestDeepSeekFlashDialogueThroughMordeModelGateway",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "能用于真实调用的 MORDE_TEST_DEEPSEEK_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestDeepSeekFlashRoutesTwoAttachedPDFsToTask",
+        "original_skip_reason": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 35043,
+          "package": "internal/app",
+          "test": "TestDeepSeekFlashRoutesTwoAttachedPDFsToTask",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 35043,
+            "package": "internal/app",
+            "test": "TestDeepSeekFlashRoutesTwoAttachedPDFsToTask",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "能用于真实调用的 MORDE_TEST_DEEPSEEK_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestOpenAIGPT6LunaThroughMordeModelGateway",
+        "original_skip_reason": "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 35053,
+          "package": "internal/app",
+          "test": "TestOpenAIGPT6LunaThroughMordeModelGateway",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 35053,
+            "package": "internal/app",
+            "test": "TestOpenAIGPT6LunaThroughMordeModelGateway",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "能用于真实调用的 MORDE_TEST_OPENAI_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting",
+        "original_skip_reason": "safe Workspace current file access requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 34737,
+          "package": "internal/app",
+          "test": "TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 74,
+            "package": "internal/app",
+            "test": "TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "safe Workspace current file access requires Linux openat2",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges",
+        "original_skip_reason": "safe Workspace current file access requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 34732,
+          "package": "internal/app",
+          "test": "TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 70,
+            "package": "internal/app",
+            "test": "TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "safe Workspace current file access requires Linux openat2",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/app",
+        "test": "TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks",
+        "original_skip_reason": "safe Workspace current file access requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 34727,
+          "package": "internal/app",
+          "test": "TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 26,
+            "package": "internal/app",
+            "test": "TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "safe Workspace current file access requires Linux openat2",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/mcp",
+        "test": "TestSessionAfterServerWriteTimeout",
+        "original_skip_reason": "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36314,
+          "package": "internal/mcp",
+          "test": "TestSessionAfterServerWriteTimeout",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "origin_idle",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/mcp-idle.log",
+            "sha256": "780e6e00bcc75f4bc75a46e1cd18ec8624ccce4c41ed5932327cac317e1522ad",
+            "line": 6,
+            "package": "internal/mcp",
+            "test": "TestSessionAfterServerWriteTimeout",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test",
+        "retest_environment": "macOS，CH_TEST_MCP_IDLE=1，真实等待 65 秒后的 Streamable HTTP 会话。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+        "candidate_note": "当前可引用的同名专项来自不可变首次基线。"
+      },
+      {
+        "package": "morde/server/internal/mcpconnector",
+        "test": "TestBuiltinSearchCleanEmptyWireContract",
+        "original_skip_reason": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36332,
+          "package": "internal/mcpconnector",
+          "test": "TestBuiltinSearchCleanEmptyWireContract",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "origin_search_empty",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/search-empty.log",
+            "sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+            "line": 5,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchCleanEmptyWireContract",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset",
+        "retest_environment": "macOS，固定本机搜索程序与回环空结果测试服务。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+        "candidate_note": "当前可引用的同名专项来自不可变首次基线。"
+      },
+      {
+        "package": "morde/server/internal/mcpconnector",
+        "test": "TestBuiltinSearchReadsPublicNewsPage",
+        "original_skip_reason": "set the local search script and public news URL, title, date, and body text for a live page-read check",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36051,
+          "package": "internal/mcpconnector",
+          "test": "TestBuiltinSearchReadsPublicNewsPage",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 36051,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchReadsPublicNewsPage",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_search_empty",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/search-empty.log",
+            "sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+            "line": 5,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchCleanEmptyWireContract",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "真实新闻 URL、标题、日期、正文与本地搜索程序。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "覆盖本机搜索空结果协议。真实 SearXNG 检索或新闻正文仍待对应资源。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/mcpconnector",
+        "test": "TestBuiltinSearchWithLocalSearxng",
+        "original_skip_reason": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36327,
+          "package": "internal/mcpconnector",
+          "test": "TestBuiltinSearchWithLocalSearxng",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 36327,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchWithLocalSearxng",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_search_empty",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/search-empty.log",
+            "sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+            "line": 5,
+            "package": "internal/mcpconnector",
+            "test": "TestBuiltinSearchCleanEmptyWireContract",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "有结果的本机 SearXNG 服务及 CH_TEST_BUILTIN_SEARCH_SCRIPT。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "覆盖本机搜索空结果协议。真实 SearXNG 检索或新闻正文仍待对应资源。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/model",
+        "test": "TestC30G3LocalModelRouteDiagnostic",
+        "original_skip_reason": "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36677,
+          "package": "internal/model",
+          "test": "TestC30G3LocalModelRouteDiagnostic",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 36677,
+            "package": "internal/model",
+            "test": "TestC30G3LocalModelRouteDiagnostic",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "CH_C30_MODEL_DIAGNOSTIC=1 和场景要求的本地回环模型代理。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/model",
+        "test": "TestOpenAIResponsesGPT6LunaLive",
+        "original_skip_reason": "MORDE_TEST_OPENAI_KEY is unset; real model test was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 36686,
+          "package": "internal/model",
+          "test": "TestOpenAIResponsesGPT6LunaLive",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 36686,
+            "package": "internal/model",
+            "test": "TestOpenAIResponsesGPT6LunaLive",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "能用于真实调用的 MORDE_TEST_OPENAI_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/orchestrator",
+        "test": "TestOpenSandboxIntegrationList",
+        "original_skip_reason": "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 37259,
+          "package": "internal/orchestrator",
+          "test": "TestOpenSandboxIntegrationList",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_osb_start",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/osb-runtime-check.log",
+            "sha256": "7d0d0684f44a3be4c4a9cc2f56b803de27ff73376c467bdb9597319d6e68690d",
+            "line": 1,
+            "type": "本机实例启动报告 runsc 不可用"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "可用的 OpenSandbox 实例、所需 gVisor runsc 运行时，以及 CH_OSB_URL / CH_OSB_API_KEY。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/orchestrator",
+        "test": "TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate",
+        "original_skip_reason": "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 37264,
+          "package": "internal/orchestrator",
+          "test": "TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_osb_start",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/osb-runtime-check.log",
+            "sha256": "7d0d0684f44a3be4c4a9cc2f56b803de27ff73376c467bdb9597319d6e68690d",
+            "line": 1,
+            "type": "本机实例启动报告 runsc 不可用"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "本地实例及卷生命周期配置，包括 CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST 和相应 CH_OSB_LOCAL_* 参数。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/storage",
+        "test": "TestWorkspaceSyncRootsMayShareDataFilesystem",
+        "original_skip_reason": "Workspace mount isolation checks require Linux mountinfo",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 38175,
+          "package": "internal/storage",
+          "test": "TestWorkspaceSyncRootsMayShareDataFilesystem",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 82,
+            "package": "internal/storage",
+            "test": "TestWorkspaceSyncRootsMayShareDataFilesystem",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "Workspace mount isolation checks require Linux mountinfo",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/storage/sitefs",
+        "test": "TestStoreRetryRejectsCaseFoldedDuplicateFile",
+        "original_skip_reason": "filesystem is case-insensitive",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 38303,
+          "package": "internal/storage/sitefs",
+          "test": "TestStoreRetryRejectsCaseFoldedDuplicateFile",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 90,
+            "package": "internal/storage/sitefs",
+            "test": "TestStoreRetryRejectsCaseFoldedDuplicateFile",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "filesystem is case-insensitive",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/storage/workspacefs",
+        "test": "TestCopyTreeDropsPrivilegedPermissionBits",
+        "original_skip_reason": "filesystem did not retain the setuid bit",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 38653,
+          "package": "internal/storage/workspacefs",
+          "test": "TestCopyTreeDropsPrivilegedPermissionBits",
+          "action": "skip"
+        },
+        "initial_followup_status": "未执行，Linux 测试包编译失败",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 98,
+            "package": "internal/storage/workspacefs",
+            "test": "TestCopyTreeDropsPrivilegedPermissionBits",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_linux_recheck",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/linux-recheck.log",
+            "sha256": "5ebb6556427c97881e035b362ddd504e90ff2cdaa3204fd1989cad481f3cd8d1",
+            "line": 5,
+            "type": "冻结版 Linux 测试包导入循环，原用例未执行"
+          },
+          {
+            "artifact": "linux_workspace_ext4",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-workspace-ext4.log",
+            "sha256": "1844476277bdd786e5c24eef0935fd9807d659fcc7c938779bb8a1b7df2eee37",
+            "line": 137,
+            "package": "internal/storage/workspacefs",
+            "test": "TestCopyTreeDropsPrivilegedPermissionBits",
+            "action": "pass"
+          }
+        ],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "filesystem did not retain the setuid bit",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestConversationBrowserAcceptance",
+        "original_skip_reason": "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 41548,
+          "package": "internal/store/postgres",
+          "test": "TestConversationBrowserAcceptance",
+          "action": "skip"
+        },
+        "initial_followup_status": "实际 PC 交互和夹具断言通过",
+        "primary_evidence": [
+          {
+            "artifact": "origin_pc",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-fixture.log",
+            "sha256": "4390ede39563698aef5ebbaaf0d26639006c83ba44392f4c6b879f4848b8b69c",
+            "line": 57,
+            "package": "internal/store/postgres",
+            "test": "TestConversationBrowserAcceptance",
+            "action": "pass"
+          },
+          {
+            "artifact": "origin_pc_native",
+            "path": ".local/regression-baselines/todo00-20261202-185657/reports/pc-native.json",
+            "sha256": "04f72f290edbd20eac441298107b9e491db64ba0505fe92f9990d4ccff7d821c",
+            "type": "实际 morde-pc 入口与退出"
+          },
+          {
+            "artifact": "origin_pc_result_window",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-window-08.log",
+            "sha256": "c638bee2b38dc65b337b6a303d4fa9c4b53b15c06f53ff72fb7342d5e1fb289e",
+            "type": "本机窗口会话观测"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "repair_cross_pc_fixture",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/logs/cross-approve-ios-r7-fixture.log",
+            "sha256": "cc4f46ff438c5a6a8d1f70d89fb07e40b7617068237a93cf65a4212a7e72be00",
+            "line": 173,
+            "package": "internal/store/postgres",
+            "test": "TestConversationBrowserAcceptance",
+            "action": "pass"
+          },
+          {
+            "artifact": "repair_cross_pc_case",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/reports/cross-approve-ios-r7-case.json",
+            "sha256": "223511db7ede2cdb74c5ded1dae88c15cb66eb2613f5912610914eb9dead0ab6",
+            "type": "R7 实际跨端审批场景、XCTest 与服务端观测；默认双消息路径以首次基线事件为准"
+          }
+        ],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "MORDE_BROWSER_ACCEPTANCE=1、隔离 PostgreSQL、真实 morde-pc 和回环 Portal。",
+        "retest_environment": "首次基线默认场景用实际 Electron morde-pc 从主会话交办两次；模型和执行器是本地替身。修复期还运行了同名夹具的跨端审批场景。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestConversationRouteRetryAfterProcessRestartHelper",
+        "original_skip_reason": "helper process only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 44166,
+          "package": "internal/store/postgres",
+          "test": "TestConversationRouteRetryAfterProcessRestartHelper",
+          "action": "skip"
+        },
+        "initial_followup_status": "父测试启动的辅助进程，单独调用时跳过",
+        "primary_evidence": [
+          {
+            "artifact": "original_helper_TestConversationRouteRetryAfterProcessRestartHelper",
+            "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/store/postgres/conversation_route_retry_after_process_restart_integration_test.go",
+            "sha256": "46a24cd323ab36d5c18b0f3899204c77d659f2862124695790442ba091250cb2",
+            "line": 277,
+            "type": "父测试文件中的子进程启动参数"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 44157,
+            "package": "internal/store/postgres",
+            "test": "TestConversationRouteRetryAfterWaitSurvivesGoWorkerProcessRestart",
+            "action": "pass"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 44161,
+            "package": "internal/store/postgres",
+            "test": "TestConversationRouteRetryAfterBeyondDurableHorizonStaysFailedAcrossGoWorkerProcessRestart",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "父进程辅助入口",
+        "business_result": "由父用例实际拉起并验收，顶层单独运行按设计跳过",
+        "condition": "由对应父测试以子进程模式携带测试参数和环境启动。",
+        "retest_environment": "原始 macOS/arm64、隔离 PG16。本轮另有独立补跑时附在同一行。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres",
+        "original_skip_reason": "Host workspace ownership updates require Linux",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 46934,
+          "package": "internal/store/postgres",
+          "test": "TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 354,
+            "package": "internal/store/postgres",
+            "test": "TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "Host workspace ownership updates require Linux",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestK4NodeHTTPFixture",
+        "original_skip_reason": "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 52588,
+          "package": "internal/store/postgres",
+          "test": "TestK4NodeHTTPFixture",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 52588,
+            "package": "internal/store/postgres",
+            "test": "TestK4NodeHTTPFixture",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "CH_K4_FIXTURE=1、专用 PostgreSQL 和消费该回环服务的 Node K4 验证流程。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestManualProjectUploadLocalEndToEnd",
+        "original_skip_reason": "the production Workspace directory requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 55436,
+          "package": "internal/store/postgres",
+          "test": "TestManualProjectUploadLocalEndToEnd",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_conditions",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+            "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+            "line": 268,
+            "package": "internal/store/postgres",
+            "test": "TestManualProjectUploadLocalEndToEnd",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "the production Workspace directory requires Linux openat2",
+        "retest_environment": "Linux/arm64、隔离 PG16，实际 Workspace 目录恢复或手动同步。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestNativeDesktopAcceptance",
+        "original_skip_reason": "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 50758,
+          "package": "internal/store/postgres",
+          "test": "TestNativeDesktopAcceptance",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 50758,
+            "package": "internal/store/postgres",
+            "test": "TestNativeDesktopAcceptance",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_pc",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-fixture.log",
+            "sha256": "4390ede39563698aef5ebbaaf0d26639006c83ba44392f4c6b879f4848b8b69c",
+            "line": 57,
+            "package": "internal/store/postgres",
+            "test": "TestConversationBrowserAcceptance",
+            "action": "pass"
+          },
+          {
+            "artifact": "origin_pc_native",
+            "path": ".local/regression-baselines/todo00-20261202-185657/reports/pc-native.json",
+            "sha256": "04f72f290edbd20eac441298107b9e491db64ba0505fe92f9990d4ccff7d821c",
+            "type": "真实 PC 的另一用例"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "MORDE_NATIVE_ACCEPTANCE 或 MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE 指定的真实 PC 专项交互夹具。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "已有真实 PC 会话的独立检查。此专用验收模式在所核对日志中未执行。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestPersonalMemoryPCBrowserAcceptance",
+        "original_skip_reason": "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 50907,
+          "package": "internal/store/postgres",
+          "test": "TestPersonalMemoryPCBrowserAcceptance",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 50907,
+            "package": "internal/store/postgres",
+            "test": "TestPersonalMemoryPCBrowserAcceptance",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_pc",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/pc-fixture.log",
+            "sha256": "4390ede39563698aef5ebbaaf0d26639006c83ba44392f4c6b879f4848b8b69c",
+            "line": 57,
+            "package": "internal/store/postgres",
+            "test": "TestConversationBrowserAcceptance",
+            "action": "pass"
+          },
+          {
+            "artifact": "origin_pc_native",
+            "path": ".local/regression-baselines/todo00-20261202-185657/reports/pc-native.json",
+            "sha256": "04f72f290edbd20eac441298107b9e491db64ba0505fe92f9990d4ccff7d821c",
+            "type": "真实 PC 的另一用例"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE 指定的个人记忆 PC 场景及交互。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "已有真实 PC 会话的独立检查。此专用验收模式在所核对日志中未执行。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries",
+        "original_skip_reason": "atomic Workspace current directory replacement requires Linux",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 55120,
+          "package": "internal/store/postgres",
+          "test": "TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_conditions",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+            "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+            "line": 5,
+            "package": "internal/store/postgres",
+            "test": "TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "atomic Workspace current directory replacement requires Linux",
+        "retest_environment": "Linux/arm64、隔离 PG16，实际 Workspace 目录恢复或手动同步。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+        "original_skip_reason": "ext4 ENOSPC integration test is Linux-only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 55274,
+          "package": "internal/store/postgres",
+          "test": "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "linux_ext4",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-http-ext4.log",
+            "sha256": "505496c13a0681f0237c9fd28ef5a5316a6a15db9ae7f6e561945da793c12de7",
+            "line": 250,
+            "package": "internal/store/postgres",
+            "test": "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+            "action": "pass"
+          },
+          {
+            "artifact": "linux_ext4_run",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/final-http-ext4.json",
+            "sha256": "837c5a722cb190f45f2b1857668ae881b036ff645d64c40b922b793ca69cfb0b",
+            "type": "挂载预检、二进制摘要与退出码"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "linux_conditions",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+            "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+            "line": 10,
+            "package": "internal/store/postgres",
+            "test": "TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery",
+            "action": "skip"
+          }
+        ],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "专用 ext4 测试挂载与测试数据库。",
+        "retest_environment": "独立 Ubuntu Linux/arm64、专用 loop-backed ext4 与 PostgreSQL；测试前核验挂载源、类型、容量及剩余空间。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/store/postgres",
+        "test": "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+        "original_skip_reason": "requires a native Ubuntu Docker host",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 55431,
+          "package": "internal/store/postgres",
+          "test": "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "linux_conditions",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+            "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+            "line": 15,
+            "package": "internal/store/postgres",
+            "test": "TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E",
+            "action": "skip"
+          },
+          {
+            "artifact": "linux_syncthing_probe",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/syncthing-environment.json",
+            "sha256": "dcc742c5e8c7acd6f1fbb6b35c8cfba4fb42ca249eb0bc14c3609185c458c2bb",
+            "type": "Ubuntu 缺 Docker、Syncthing、relay 与所需网络策略。本机 Docker 为 Docker Desktop。"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "原生 Ubuntu Docker、PostgreSQL/Syncthing 及配套网络条件，开启 CH_TEST_WORKSPACE_SYNC_POSTGRES_DOCKER。",
+        "retest_environment": "已补跑 Linux 数据库条件组，并盘点独立 Ubuntu 环境和宿主 Docker Desktop。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles",
+        "original_skip_reason": "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 41391,
+          "package": "internal/worker",
+          "test": "TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 41391,
+            "package": "internal/worker",
+            "test": "TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 42430,
+            "package": "internal/worker",
+            "test": "TestCloudDSHModelBudgetPostgresHTTPUsesVerifiedModelCapAboveLegacyLimit",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "真实 DeepSeek 凭据与支持该输出长度的路线。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "隔离 PG 与本地 HTTP 替身覆盖较大模型输出额度，未覆盖真实 DeepSeek。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper",
+        "original_skip_reason": "helper process only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 49215,
+          "package": "internal/worker",
+          "test": "TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper",
+          "action": "skip"
+        },
+        "initial_followup_status": "父测试启动的辅助进程，单独调用时跳过",
+        "primary_evidence": [
+          {
+            "artifact": "original_helper_TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper",
+            "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/model_budget_portal_process_crash_integration_test.go",
+            "sha256": "82c375320b41b91b2bb9a93c58dd568c59f7f58fd43bac6e0078e79f3a8a84e9",
+            "line": 859,
+            "type": "父测试文件中的子进程启动参数"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 49210,
+            "package": "internal/worker",
+            "test": "TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTP",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "父进程辅助入口",
+        "business_result": "由父用例实际拉起并验收，顶层单独运行按设计跳过",
+        "condition": "由对应父测试以子进程模式携带测试参数和环境启动。",
+        "retest_environment": "原始 macOS/arm64、隔离 PG16。本轮另有独立补跑时附在同一行。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudDSHModelRecoveryProcessRestartHelper",
+        "original_skip_reason": "helper process only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 42806,
+          "package": "internal/worker",
+          "test": "TestCloudDSHModelRecoveryProcessRestartHelper",
+          "action": "skip"
+        },
+        "initial_followup_status": "父测试启动的辅助进程，单独调用时跳过",
+        "primary_evidence": [
+          {
+            "artifact": "original_helper_TestCloudDSHModelRecoveryProcessRestartHelper",
+            "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/cloud_dsh_model_recovery_process_restart_integration_test.go",
+            "sha256": "193229bb625363706fa11d58c7d2b63ec68b8202c16dda9fda89cb50c734af23",
+            "line": 584,
+            "type": "父测试文件中的子进程启动参数"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 42801,
+            "package": "internal/worker",
+            "test": "TestCloudDSHModelRecoverySurvivesWorkerProcessRestart",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "repair_worker_restart",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/expanded-regression.log",
+            "sha256": "4ee837e7e335a285bfc6f6d3fdb2c9f7e6e8a896e5ca53514fe448eb12d417eb",
+            "line": 123,
+            "package": "internal/worker",
+            "test": "TestCloudDSHModelRecoverySurvivesWorkerProcessRestart",
+            "action": "pass"
+          }
+        ],
+        "status": "父进程辅助入口",
+        "business_result": "由父用例实际拉起并验收，顶层单独运行按设计跳过",
+        "condition": "由对应父测试以子进程模式携带测试参数和环境启动。",
+        "retest_environment": "原始 macOS/arm64、隔离 PG16。本轮另有独立补跑时附在同一行。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch",
+        "original_skip_reason": "live Workspace file access requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 46575,
+          "package": "internal/worker",
+          "test": "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项失败",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 386,
+            "package": "internal/worker",
+            "test": "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_linux_recheck",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/linux-recheck.log",
+            "sha256": "5ebb6556427c97881e035b362ddd504e90ff2cdaa3204fd1989cad481f3cd8d1",
+            "line": 43,
+            "package": "internal/worker",
+            "test": "TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch",
+            "action": "fail"
+          }
+        ],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "live Workspace file access requires Linux openat2",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudTaskMCPUnknownProcessRestartHelper",
+        "original_skip_reason": "helper process only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 46601,
+          "package": "internal/worker",
+          "test": "TestCloudTaskMCPUnknownProcessRestartHelper",
+          "action": "skip"
+        },
+        "initial_followup_status": "父测试启动的辅助进程，单独调用时跳过",
+        "primary_evidence": [
+          {
+            "artifact": "original_helper_TestCloudTaskMCPUnknownProcessRestartHelper",
+            "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/cloud_task_mcp_unknown_process_restart_integration_test.go",
+            "sha256": "e190b2d3bd0396e39f3deb7fbb0178ad520149bacdd9cac70a47f1095c7b9789",
+            "line": 730,
+            "type": "父测试文件中的子进程启动参数"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 46595,
+            "package": "internal/worker",
+            "test": "TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "父进程辅助入口",
+        "business_result": "由父用例实际拉起并验收，顶层单独运行按设计跳过",
+        "condition": "由对应父测试以子进程模式携带测试参数和环境启动。",
+        "retest_environment": "原始 macOS/arm64、隔离 PG16。本轮另有独立补跑时附在同一行。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestCloudTaskMCPWorkspaceFence",
+        "original_skip_reason": "live Workspace file access requires Linux openat2",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 46570,
+          "package": "internal/worker",
+          "test": "TestCloudTaskMCPWorkspaceFence",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项失败",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 374,
+            "package": "internal/worker",
+            "test": "TestCloudTaskMCPWorkspaceFence",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "origin_linux_recheck",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/linux-recheck.log",
+            "sha256": "5ebb6556427c97881e035b362ddd504e90ff2cdaa3204fd1989cad481f3cd8d1",
+            "line": 29,
+            "package": "internal/worker",
+            "test": "TestCloudTaskMCPWorkspaceFence",
+            "action": "fail"
+          }
+        ],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "live Workspace file access requires Linux openat2",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestDSHLiveNewsSearchAndRead",
+        "original_skip_reason": "set the local search script and public news query, URL, title, date, and body to run live DSH news verification",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 49425,
+          "package": "internal/worker",
+          "test": "TestDSHLiveNewsSearchAndRead",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 49425,
+            "package": "internal/worker",
+            "test": "TestDSHLiveNewsSearchAndRead",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "repair_worker_search",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/http-worker.log",
+            "sha256": "388a5c68baaf6e84f2f49aa99cebcfe32d66f1cb4d16aa89099a7c86ff5e2142",
+            "line": 18,
+            "package": "internal/worker",
+            "test": "TestDSHSearchThenReadCompletesThroughWorkerWithSourceDate",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "本地搜索程序以及真实新闻查询、URL、标题、日期和正文。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "合成来源的真实 DSH Worker 搜索与读取链通过。真实 SearXNG 或新闻未验证。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation",
+        "original_skip_reason": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 49376,
+          "package": "internal/worker",
+          "test": "TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 49376,
+            "package": "internal/worker",
+            "test": "TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "repair_worker_search",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/http-worker.log",
+            "sha256": "388a5c68baaf6e84f2f49aa99cebcfe32d66f1cb4d16aa89099a7c86ff5e2142",
+            "line": 18,
+            "package": "internal/worker",
+            "test": "TestDSHSearchThenReadCompletesThroughWorkerWithSourceDate",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "本机 mcp-searxng 搜索程序及后端，Worker 到工具的集成条件。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "合成来源的真实 DSH Worker 搜索与读取链通过。真实 SearXNG 或新闻未验证。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestHarnessLocalModelRealToolRoundTrip",
+        "original_skip_reason": "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 48883,
+          "package": "internal/worker",
+          "test": "TestHarnessLocalModelRealToolRoundTrip",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 48883,
+            "package": "internal/worker",
+            "test": "TestHarnessLocalModelRealToolRoundTrip",
+            "action": "skip"
+          }
+        ],
+        "related_evidence": [
+          {
+            "artifact": "repair_worker_search",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/lint/http-worker.log",
+            "sha256": "388a5c68baaf6e84f2f49aa99cebcfe32d66f1cb4d16aa89099a7c86ff5e2142",
+            "line": 6,
+            "package": "internal/worker",
+            "test": "TestHarnessLocalModelClientToolRoundTrip",
+            "action": "pass"
+          }
+        ],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "MORDE_HARNESS_LOCAL_MODEL_SMOKE=1、受测本地模型目录和回环端点。",
+        "retest_environment": "原始 macOS 隔离 PG16 套件在上列条件处跳过。",
+        "test_candidate": null,
+        "related_scope": "本地测试模型客户端的工具往返通过，实际模型未测。",
+        "evidence_class": "仅有其他路径证据，本用例未验"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay",
+        "original_skip_reason": "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 49202,
+          "package": "internal/worker",
+          "test": "TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay",
+          "action": "skip"
+        },
+        "initial_followup_status": "专项通过",
+        "primary_evidence": [
+          {
+            "artifact": "linux_platform",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-platform.jsonl",
+            "sha256": "a0e52f54269a7428085bb3e0b2bfd92da8d448f62903c1aa7fb8ce85f235b877",
+            "line": 390,
+            "package": "internal/worker",
+            "test": "TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "本用例实测通过",
+        "business_result": "pass",
+        "condition": "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux",
+        "retest_environment": "Linux/arm64、Go 1.27.1、隔离 PG16、无外网。按实际用例加载 Linux 工作目录、Git 夹具或本地 MCP。",
+        "test_candidate": "540be5dd38349fe39f050a21df1016e1b0b0a66f"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestTaskWorkerProcessRestartHelper",
+        "original_skip_reason": "helper process only",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 50096,
+          "package": "internal/worker",
+          "test": "TestTaskWorkerProcessRestartHelper",
+          "action": "skip"
+        },
+        "initial_followup_status": "父测试启动的辅助进程，单独调用时跳过",
+        "primary_evidence": [
+          {
+            "artifact": "original_helper_TestTaskWorkerProcessRestartHelper",
+            "path": ".local/regression-baselines/todo00-20261202-185657/source/server/internal/worker/task_worker_process_restart_postgres_integration_test.go",
+            "sha256": "73cfa7f4470617c439040f94a9bd5d6c94daad3d33f7b13bddc57c8de3ecf908",
+            "line": 250,
+            "type": "父测试文件中的子进程启动参数"
+          },
+          {
+            "artifact": "origin_it",
+            "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+            "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+            "line": 50091,
+            "package": "internal/worker",
+            "test": "TestTaskWorkerProcessRestartRecoversClaimedTask",
+            "action": "pass"
+          }
+        ],
+        "related_evidence": [],
+        "status": "父进程辅助入口",
+        "business_result": "由父用例实际拉起并验收，顶层单独运行按设计跳过",
+        "condition": "由对应父测试以子进程模式携带测试参数和环境启动。",
+        "retest_environment": "原始 macOS/arm64、隔离 PG16。本轮另有独立补跑时附在同一行。",
+        "test_candidate": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6"
+      },
+      {
+        "package": "morde/server/internal/worker",
+        "test": "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E",
+        "original_skip_reason": "requires a native Linux Docker host that can reach private bridge addresses",
+        "original_event": {
+          "artifact": "origin_it",
+          "path": ".local/regression-baselines/todo00-20261202-185657/logs/server-it-final.log",
+          "sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+          "line": 50281,
+          "package": "internal/worker",
+          "test": "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E",
+          "action": "skip"
+        },
+        "initial_followup_status": "未验证",
+        "primary_evidence": [
+          {
+            "artifact": "linux_conditions",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/logs/final-conditions.jsonl",
+            "sha256": "a31280ca481a23e3d075677863541d498c7672981f3a2003b4aa1b16eb37084e",
+            "line": 277,
+            "package": "internal/worker",
+            "test": "TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E",
+            "action": "skip"
+          },
+          {
+            "artifact": "linux_syncthing_probe",
+            "path": ".local/regression-baselines/todo00-repair-20261202-204045/linux/reports/syncthing-environment.json",
+            "sha256": "dcc742c5e8c7acd6f1fbb6b35c8cfba4fb42ca249eb0bc14c3609185c458c2bb",
+            "type": "Ubuntu 缺 Docker、Syncthing、relay 与所需网络策略。本机 Docker 为 Docker Desktop。"
+          }
+        ],
+        "related_evidence": [],
+        "status": "未验证",
+        "business_result": "未取得本用例的通过记录",
+        "condition": "可达私有网桥的原生 Linux Docker、Syncthing 依赖及其网络配置，开启 CH_TEST_WORKSPACE_SYNC_DOCKER。",
+        "retest_environment": "已补跑 Linux 数据库条件组，并盘点独立 Ubuntu 环境和宿主 Docker Desktop。",
+        "test_candidate": null,
+        "evidence_class": "未提供本用例所需条件"
+      }
+    ]
+  }
+}

@@ -2971,7 +2971,7 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 }
 
 func (s *Store) FailConversationRoute(ctx context.Context, claim app.ConversationRouteClaim, reason string) error {
-	if reason != "model_unavailable" && reason != "routing_context_unavailable" && reason != "routing_action_unavailable" && reason != "message_too_long" {
+	if !conversation.RoutingFailureReason(reason).Valid() {
 		return domain.InvalidArgument("route_failure", "invalid conversation route failure")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {

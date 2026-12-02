@@ -522,6 +522,39 @@ func TestAccountAgentRuntimeRejectsIncompleteSupervisorProcess(t *testing.T) {
 	}
 }
 
+func TestAccountRuntimeAfterFailedHandshakeRemainsUnavailableUntilLeaseExpires(t *testing.T) {
+	control := &accountRuntimeControlStub{}
+	supervisor := &accountRuntimeSupervisorStub{readyMutation: func(frame map[string]any) {
+		delete(frame, "runtime_protocol_version")
+	}}
+	manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
+		Control: control, Supervisor: supervisor, Guardian: &accountRuntimeGuardianStub{},
+		StopVerifier: accountRuntimeStopVerifierStub{}, TaskStopper: &accountRuntimeTaskStopperStub{},
+		LeaseOwner: "worker-runtime", MaxTasks: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := manager.Acquire(ctx, "u1234567", "c1234567"); cloudDSHSafeRuntimeStartupStage(err) != "runtime_protocol_mismatch" {
+		t.Fatalf("initial handshake: %v", err)
+	}
+	fence := control.runtime.Fence
+	if _, err := manager.Acquire(ctx, "u1234567", "c1234567"); cloudDSHSafeRuntimeStartupStage(err) != "stale_runtime_recovery" ||
+		control.runtime.Fence != fence || control.stopProofs != 0 || supervisor.taskStarts != 0 {
+		t.Fatalf("second acquisition lost the startup failure or replaced an active lease: %v", err)
+	}
+	control.runtime.LeaseExpiresAt = time.Now().Add(-time.Second)
+	supervisor.readyMutation = nil
+	session, err := manager.Acquire(ctx, "u1234567", "c1234567")
+	if err != nil || session == nil || session.runtime.Fence == fence || control.stopProofs != 1 {
+		t.Fatalf("compatible runtime did not recover after verified stop: session=%v err=%v", session != nil, err)
+	}
+	defer session.process.Input.Close()
+	defer session.process.Output.Close()
+}
+
 func TestAccountAgentRuntimeSessionsAreIsolatedByConversation(t *testing.T) {
 	control := &ownerScopedAccountRuntimeControlStub{
 		accountRuntimeControlStub: &accountRuntimeControlStub{}, runtimes: make(map[string]app.AccountAgentRuntime),

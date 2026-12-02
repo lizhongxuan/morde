@@ -668,8 +668,11 @@ func TestConversationResultReviewUpgradesEarlierTaskOutcomeStage(t *testing.T) {
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
 		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, f.ownerID, value.ID, value.TaskRevision,
 			taskOutcomePublicationStage, "waiting_unknown", "terminal-delivery-fixture", stageID, stageContent)
-		if err != nil || publication.Disposition != taskOutcomePublicationClaimed {
-			return fmt.Errorf("claim earlier Task stage outcome: publication=%+v err=%v", publication, err)
+		if err != nil {
+			return fmt.Errorf("claim earlier Task stage outcome: %w", err)
+		}
+		if publication.Disposition != taskOutcomePublicationClaimed {
+			return fmt.Errorf("earlier Task stage outcome was not claimed: %+v", publication)
 		}
 		return insertMessage(ctx, tx, conversation.Message{ID: stageID, OwnerID: f.ownerID, ActorID: f.ownerID,
 			ConversationID: f.conversation.ID, Role: conversation.RoleAssistant, TaskID: value.ID, Content: stageContent,
@@ -738,8 +741,11 @@ func TestConversationResultReviewSupersedesAlreadyPublishedFinalSource(t *testin
 	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
 		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, f.ownerID, value.ID, value.TaskRevision,
 			taskOutcomePublicationFinal, "conversation_result_review", "prior-final-source", existingID, existingContent)
-		if err != nil || publication.Disposition != taskOutcomePublicationClaimed {
-			return fmt.Errorf("claim existing final Task outcome: publication=%+v err=%v", publication, err)
+		if err != nil {
+			return fmt.Errorf("claim existing final Task outcome: %w", err)
+		}
+		if publication.Disposition != taskOutcomePublicationClaimed {
+			return fmt.Errorf("existing final Task outcome was not claimed: %+v", publication)
 		}
 		return insertMessage(ctx, tx, conversation.Message{ID: existingID, OwnerID: f.ownerID, ActorID: f.ownerID,
 			ConversationID: f.conversation.ID, Role: conversation.RoleAssistant, Content: existingContent,

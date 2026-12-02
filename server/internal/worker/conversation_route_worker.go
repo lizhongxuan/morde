@@ -848,12 +848,16 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	stage := cloudDSHSafeRuntimeStartupStage(cause)
+	if reason == "model_unavailable" && stage != "" {
+		reason = "runtime_unavailable"
+	}
 	fields := []zap.Field{
 		zap.String("job", "conversation_route"), zap.String("message_id", claim.Message.ID),
 		zap.String("failure_reason", reason), zap.String("failure_code", string(domain.CodeOf(cause))),
 		zap.String("failure_category", cloudDSHModelErrorCategory(cause)),
 	}
-	if stage := cloudDSHSafeRuntimeStartupStage(cause); stage != "" {
+	if stage != "" {
 		fields = append(fields, zap.String("runtime_startup_stage", stage))
 	}
 	var routeErr *domain.Error

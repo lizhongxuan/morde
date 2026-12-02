@@ -1311,6 +1311,7 @@ func TestConversationRouteWorkerFailsWithoutClarifyingWhenModelClassificationFai
 		wantFailure string
 	}{
 		{name: "provider unavailable", err: errors.New("provider unavailable"), wantFailure: "model_unavailable"},
+		{name: "account runtime recovering", err: cloudDSHStartupFailure("stale_runtime_recovery", "previous startup failed", nil), wantFailure: "runtime_unavailable"},
 		{name: "model budget exceeded", err: domain.NewError(domain.CodeQuotaExceeded, "model token budget exceeded"), wantFailure: "model_unavailable"},
 		{name: "provider context limit", err: domain.NewError(domain.CodeResultTooLarge, "provider context window exceeded"), wantFailure: "message_too_long"},
 	} {

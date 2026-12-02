@@ -1429,11 +1429,11 @@ func (s *TaskService) AnswerStructuredClarificationRequest(ctx context.Context, 
 			break
 		}
 	}
+	taskWaitingForClarification := details.Task.Status == task.StatusWaitingUser && details.Task.WaitingReason == "clarification_required"
 	if active == nil || active.Version != version || active.Status != task.ClarificationPending ||
 		len(active.Questions) == 0 || active.CallID == FileDeliveryIntentClarificationCallID ||
 		active.CallID == RouteFileDeliveryIntentClarificationCallID || active.BatchItemID != "" || active.BatchAttempt != 0 ||
-		!((details.Task.Status == task.StatusWaitingUser && details.Task.WaitingReason == "clarification_required") ||
-			(active.WaitScope == task.WaitScopeStep && currentStepClarification(details, *active))) {
+		(!taskWaitingForClarification && (active.WaitScope != task.WaitScopeStep || !currentStepClarification(details, *active))) {
 		return domain.NewError(domain.CodeConflict, "structured clarification is no longer active")
 	}
 	if err := task.ValidateClarificationAnswers(active.Questions, answers); err != nil {

@@ -257,6 +257,8 @@ struct MordeDesignNavigationShell<Content: View>: View {
     var body: some View {
         ZStack {
             routedContent
+                .allowsHitTesting(!isDrawerOpen)
+                .accessibilityHidden(isDrawerOpen)
             if isDrawerOpen { drawerOverlay.zIndex(2) }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isDrawerOpen)
@@ -303,7 +305,7 @@ struct MordeDesignNavigationShell<Content: View>: View {
                     .transition(.move(edge: .leading))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .ignoresSafeArea()
+            .ignoresSafeArea(.container)
         }
     }
 

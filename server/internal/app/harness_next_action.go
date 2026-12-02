@@ -157,7 +157,7 @@ func EvaluateNextAction(input HarnessNextActionInput) (HarnessNextActionDecision
 	if input.FailureReceipt != nil {
 		if failed := findHarnessRequirement(input.Requirements, input.FailureReceipt.RequirementID); failed != nil {
 			if input.FailureReceipt.TargetSnapshotAuthorized && input.FailureReceipt.TargetSnapshotVerifiable &&
-				failed.HasAuthorizedAlternative && !(input.ReadOnly && failed.RequiresWrite) {
+				failed.HasAuthorizedAlternative && (!input.ReadOnly || !failed.RequiresWrite) {
 				decision.Kind = HarnessNextActionSwitch
 				decision.RequirementID = failed.RequirementID
 				decision.Reason = "the target snapshot is authorized and verifiable and an authorized alternative route exists"

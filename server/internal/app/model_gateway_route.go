@@ -444,7 +444,7 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 		request.Instructions += "\n\n" + conversationRouteAgentToolProfileInstructions
 		request.Instructions += "\n\n" + conversationRouteWebResearchJSONModeExample
 	}
-	request.Instructions += "\n\n" + conversationRouteJSONModeExample
+	request.Instructions += "\n\n" + conversationRouteJSONExamples(value)
 	if value.PreviousUnresolved {
 		request.Instructions += "\n\n" + conversationRouteUnresolvedReplyInstructions
 	}

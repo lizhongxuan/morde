@@ -1352,13 +1352,8 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-panel-load-more:hover { background: #f4f8ff; }
 .assistant-page .task-activity-card { border-color: #d9e6f9; border-radius: 14px; }
 .assistant-page .task-activity-card-button { min-height: 90px; padding: 13px 14px; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; }
-.assistant-page .task-activity-state-icon { position: relative; width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid #d8e3f1; border-radius: 50%; color: #8294ad; background: #edf3fb; }
-.assistant-page .task-activity-state-icon svg { width: 23px; height: 23px; }
-.assistant-page .task-activity-state-icon.is-running { border: 2px solid #d6e7ff; color: #1269e8; background: #f1f7ff; }
-.assistant-page .task-activity-state-orbit { position: absolute; inset: 2px; border: 2px solid transparent; border-top-color: #2478ee; border-left-color: #2478ee; border-radius: 50%; animation: task-activity-orbit 1.15s linear infinite; }
 .assistant-page .task-activity-card-copy { min-width: 0; display: grid; gap: 3px; }
 .assistant-page .task-activity-card-copy strong { display: -webkit-box; overflow: hidden; color: #29384f; font-size: 14px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-.assistant-page .task-activity-card-copy small { display: -webkit-box; overflow: hidden; color: #63758f; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .assistant-page .task-activity-card-copy time { color: #95a3b7; font-size: 11px; }
 .assistant-page .task-dynamics-status { max-width: none !important; padding: 5px 9px; border-radius: 999px; text-align: center !important; font-size: 12px !important; }
 .assistant-page .task-dynamics-status.is-running { color: #0969e6; background: #e9f2ff; }
@@ -1403,10 +1398,8 @@ th, .admin-page table th { color: #8793a4; background: #fafbfc; font-size: 10px;
 .assistant-page .task-work-step-detail .task-step-detail p strong { margin-right: 8px; color: #8293aa; font-weight: 550; }
 .assistant-page .task-work-step-detail .task-step-detail p:has(strong) { padding-bottom: 5px; border-bottom: 1px solid #e5edf7; }
 .assistant-page .task-work-step-detail .task-step-detail p:last-child { border: 0; }
-@keyframes task-activity-orbit { to { transform: rotate(360deg); } }
 @keyframes task-step-pulse { 50% { box-shadow: 0 0 0 5px #e8f1ff; } }
 @media (prefers-reduced-motion: reduce) {
-  .assistant-page .task-activity-state-orbit,
   .assistant-page .task-step-icon.status-running { animation: none; }
 }
 .assistant-page .task-detail-work > summary,

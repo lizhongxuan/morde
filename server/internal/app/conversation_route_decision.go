@@ -308,7 +308,7 @@ func ValidConversationRouteAgentToolProfile(value ConversationRouteDecision, con
 	if value.AgentToolProfile == "" {
 		return true
 	}
-	if value.Action != ConversationRouteNew || !value.Acknowledge || !ConversationRouteDirectToolContextEligible(context) {
+	if value.Action != ConversationRouteNew || !value.Acknowledge || !conversationRouteWebResearchTaskEligible(context) {
 		return false
 	}
 	verified := ParseConversationRouteDecisionForContext(value.ModelOutput, context)
@@ -405,7 +405,8 @@ const conversationRouteReversibleChoiceInstructions = `Use a safe reversible def
 
 const conversationRoutePendingStopInstructions = `A pre-creation stop may target only a supplied request marked aggregation_waiting and same_control_scope with a matching destination. The server rechecks request, authorization, state, and lease.`
 
-const conversationRouteJSONModeExample = `Return JSON only and include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only relevant fields; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
+const conversationRouteJSONModeExample = `Return JSON only and include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}`
+const conversationRouteLookupExample = `; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only relevant fields; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
 const conversationRouteWebResearchJSONModeExample = `For a complete Task requiring only public search/read and synthesis, use {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}; omit that profile whenever any non-web tool is needed.`
 
 const conversationRouteDirectToolJSONModeExample = `Use morde_web_read for known public URLs or named public repos; keep the requested ref. Omit question and reply for tool decisions.`
@@ -830,7 +831,7 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 		"\n\n" + conversationRoutePendingStopInstructions,
 		Input: []ModelInput{{Type: "message", Role: "user", Text: string(body)}}, MaxOutputTokens: conversationRouteMinimumOutputTokens,
 		Temperature: &routeTemperature, DisableThinking: true, JSONMode: true}
-	request.Instructions += "\n\n" + conversationRouteJSONModeExample
+	request.Instructions += "\n\n" + conversationRouteJSONExamples(value)
 	if value.CurrentMessageHasAttachments {
 		request.Instructions += "\n\n" + conversationRouteCurrentAttachmentInstructions
 	}
@@ -892,10 +893,27 @@ func ConversationRouteDirectToolRequiresTask(name string, arguments json.RawMess
 	return err == nil
 }
 
+// The Task receives the original user request, never the classifier's tool arguments.
+// Unrelated unfinished work or a partial history window doesn't invalidate a new lookup.
+func conversationRouteWebResearchTaskEligible(value ConversationRouteContext) bool {
+	return strings.TrimSpace(value.Content) != "" && value.ResultReview == nil && !value.ContentTruncated &&
+		!value.CurrentMessageHasAttachments && len(value.ContentSources) == 0 && value.ReferenceTaskID == "" &&
+		!value.ReferenceUnavailable && !value.PreviousMissing && !value.PendingPredecessorUnavailable
+}
+
 func ConversationRouteDirectToolContextEligible(value ConversationRouteContext) bool {
-	return strings.TrimSpace(value.Content) != "" && value.ResultReview == nil && !value.ContentTruncated && !value.CurrentMessageHasAttachments && len(value.ContentSources) == 0 &&
-		value.ReferenceTaskID == "" && !value.ReferenceUnavailable && !value.PreviousUnresolved && !value.PreviousMissing &&
+	return conversationRouteWebResearchTaskEligible(value) && !value.PreviousUnresolved &&
 		!value.CandidateSetIncomplete && !value.TaskCandidateSetIncomplete && !value.RequestCandidateSetIncomplete && !value.HistoryIncomplete
+}
+
+func conversationRouteJSONExamples(value ConversationRouteContext) string {
+	if !conversationRouteWebResearchTaskEligible(value) {
+		return conversationRouteJSONModeExample + ". Omit tool fields and agent_tool_profile. Use new for independent work, and clarify only a missing target or input."
+	}
+	if !ConversationRouteDirectToolContextEligible(value) {
+		return conversationRouteJSONModeExample + conversationRouteLookupExample + " Use the public lookup marker only if the current message supplies its own goal and target."
+	}
+	return conversationRouteJSONModeExample + conversationRouteLookupExample
 }
 
 type conversationRouteModelMessageSource struct {
@@ -973,7 +991,7 @@ func ParseConversationRouteDecisionForContext(text string, value ConversationRou
 		content = conversationRouteLongMessageRequestPrefix(content)
 	}
 	decision := parseConversationRouteDecision(text, content, value.Candidates, value.RequestCandidates,
-		value.AggregationCandidates, value.ReferenceUnavailable, ConversationRouteDirectToolContextEligible(value), value.ResultReview != nil)
+		value.AggregationCandidates, value.ReferenceUnavailable, conversationRouteWebResearchTaskEligible(value), value.ResultReview != nil)
 	if decision.InvalidOutput {
 		return decision
 	}
@@ -1259,7 +1277,7 @@ func ValidConversationRouteInvalidOutputCategory(value string) bool {
 
 func parseConversationRouteDecision(text, content string, candidates []ConversationRouteCandidate,
 	requestCandidates []ConversationRouteRequestCandidate, aggregationCandidates []ConversationRouteAggregationCandidate,
-	referenceUnavailable, directToolContextEligible, resultReview bool) ConversationRouteDecision {
+	referenceUnavailable, webResearchTaskEligible, resultReview bool) ConversationRouteDecision {
 	fallback := ConversationRouteDecision{Action: ConversationRouteClarify, Question: "请说明要修改哪个任务，或是否开始一个新任务。"}
 	if len(text) > MaxConversationRouteModelOutputBytes || !utf8.ValidString(text) {
 		return invalidConversationRouteDecision(text, "output_size_or_encoding")
@@ -1307,7 +1325,7 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 		return invalidConversationRouteDecision(text, "invalid_file_delivery_field")
 	}
 	if !answer.AgentToolProfile.Valid() || (answer.AgentToolProfile != "" &&
-		(answer.Action != ConversationRouteNew || !answer.Acknowledge || !directToolContextEligible ||
+		(answer.Action != ConversationRouteNew || !answer.Acknowledge || !webResearchTaskEligible ||
 			len(answer.DependencyTaskIDs) != 0 || len(answer.AggregateMessageIDs) != 0)) {
 		return invalidConversationRouteDecision(text, "action_fields_invalid")
 	}
@@ -1341,11 +1359,12 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 		if !answer.Acknowledge && answer.TaskID == "" && answer.TargetMessageID == "" && !answer.ExplicitNew && answer.Question == "" && answer.Reply == "" &&
 			len(answer.DependencyTaskIDs) == 0 && len(answer.AggregateMessageIDs) == 0 {
 			if ConversationRouteDirectToolRequiresTask(answer.ToolName, answer.ToolArguments) {
-				if directToolContextEligible {
-					return ConversationRouteDecision{Action: ConversationRouteNew, Acknowledge: true,
-						TaskTitle: taskTitle, AcceptancePlan: acceptancePlan, AgentToolProfile: task.AgentToolProfileWebResearch, ModelOutput: text}
+				if !webResearchTaskEligible {
+					return ConversationRouteDecision{Action: ConversationRouteClarify, ModelOutput: text,
+						Question: "请说明要查询的目标，以及需要结合的任务或资料。"}
 				}
-				return fallback
+				return ConversationRouteDecision{Action: ConversationRouteNew, Acknowledge: true,
+					TaskTitle: taskTitle, AcceptancePlan: acceptancePlan, AgentToolProfile: task.AgentToolProfileWebResearch, ModelOutput: text}
 			}
 			if ValidConversationRouteDirectToolCall(answer.ToolName, answer.ToolArguments) {
 				return ConversationRouteDecision{Action: ConversationRouteTool, ToolName: answer.ToolName,

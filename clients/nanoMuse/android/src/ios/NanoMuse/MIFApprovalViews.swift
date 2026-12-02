@@ -307,11 +307,13 @@ struct MIFApprovalInboxRoom: View {
         let start = (currentPage - 1) * approvalsPerPage + 1
         let end = min(currentPage * approvalsPerPage, total)
         return HStack(spacing: 10) {
-            Text("\(start)–\(end) / \(total)")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(NanoMuseTones.secondaryText)
-                .lineLimit(1)
-                .accessibilityIdentifier("mif.approval.range")
+            if !summary.isPartial {
+                Text("\(start)–\(end) / \(total)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("mif.approval.range")
+            }
             Spacer(minLength: 4)
             Button { pageIndex = max(1, currentPage - 1) } label: {
                 Image(systemName: "chevron.left")
@@ -360,6 +362,7 @@ struct MIFApprovalInboxRoom: View {
         .padding(.bottom, 8)
         .overlay(alignment: .top) { Rectangle().fill(NanoMuseTones.hairline).frame(height: 1) }
         .background(approvalCanvasColor)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mif.approval.pagination")
     }
 
@@ -724,7 +727,7 @@ struct MIFApprovalInboxSummary {
                     unresolvedCount += 1
                     continue
                 }
-                guard MIFApprovalInboxPolicy.canRespond(pending: pending, task: task, at: now) else {
+                guard pending.canRespond(task: task, at: now) else {
                     unresolvedCount += 1
                     continue
                 }

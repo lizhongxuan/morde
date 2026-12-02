@@ -13188,7 +13188,7 @@ components:
         client_message_id: { type: string, pattern: '^[A-Za-z0-9._~-]{8,128}$' }
         response_mode: { type: string, enum: [short, long_form], description: Requested direct-reply mode for this user message; legacy messages may omit it. }
         routing_status: { type: string, enum: [pending, processing, cancel_requested, routed, waiting_user, waiting_adjustment, partial, cancelled, failed] }
-        routing_failure_reason: { type: string, enum: [model_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long] }
+        routing_failure_reason: { type: string, enum: [model_unavailable, runtime_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long] }
         agent_acknowledged: { type: boolean, description: True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. }
         tool_activity: { $ref: '#/components/schemas/ConversationToolActivity' }
         output_status: { type: string, enum: [streaming, interrupted, completed], description: Status of a persisted streamed assistant message. }

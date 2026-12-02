@@ -712,9 +712,10 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 			return nil, cloudDSHCheckpointToolDefinitionUnavailable{toolName: named.Name, source: "base"}
 		}
 		candidates := []app.AgentToolDefinition{definition}
-		if named.Name == "ask_user" {
+		switch named.Name {
+		case "ask_user":
 			candidates = append(candidates, app.CloudDSHLegacyAskUserToolDefinition())
-		} else if named.Name == app.CloudDSHTaskWaitToolName {
+		case app.CloudDSHTaskWaitToolName:
 			candidates = append(candidates, app.CloudDSHLegacyTaskWaitToolDefinition())
 		}
 		matched := false
@@ -4713,7 +4714,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				}
 			}
 			if result.Status != app.AgentToolSucceeded && result.Status != app.AgentToolFailed &&
-				!(deferredGateResult && result.Status == app.AgentToolDeferred) {
+				(result.Status != app.AgentToolDeferred || !deferredGateResult) {
 				return cloudDSHToolExecutionFailureFor(frame, "result_status_unsupported", nil)
 			}
 			if !validCloudDSHToolImageResult(frame.Name, result) {

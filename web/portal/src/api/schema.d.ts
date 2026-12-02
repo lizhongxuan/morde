@@ -9752,7 +9752,7 @@ export interface components {
             /** @enum {string} */
             routing_status?: "pending" | "processing" | "cancel_requested" | "routed" | "waiting_user" | "waiting_adjustment" | "partial" | "cancelled" | "failed";
             /** @enum {string} */
-            routing_failure_reason?: "model_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
+            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
             /** @description True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. */
             agent_acknowledged?: boolean;
             tool_activity?: components["schemas"]["ConversationToolActivity"];

@@ -146,7 +146,7 @@ func (g *t07ProcessRecoveryRecordingGateway) Complete(ctx context.Context, call 
 	}
 	if writeErr := g.appendCall(record); writeErr != nil {
 		if err != nil {
-			return app.ModelResponse{}, fmt.Errorf("record model call: %v; original provider error type %T", writeErr, err)
+			return app.ModelResponse{}, fmt.Errorf("record model call after provider error %T: %w", err, writeErr)
 		}
 		return app.ModelResponse{}, fmt.Errorf("record model call: %w", writeErr)
 	}

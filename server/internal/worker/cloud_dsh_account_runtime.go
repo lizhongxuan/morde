@@ -181,6 +181,11 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 	}
 	if found && current.State != app.AccountAgentRuntimeStopped {
 		if current.State != app.AccountAgentRuntimeStopping && time.Until(current.LeaseExpiresAt) > 0 {
+			// A failed start keeps its lease until Guardian can attest the stop.
+			// A subsequent coordinator can still use the text-only fallback.
+			if current.State == app.AccountAgentRuntimeFailed && current.FailureReason == execution.RuntimeFailureStartup {
+				return nil, cloudDSHStartupFailure("stale_runtime_recovery", "previous account Agent Runtime startup failed and is awaiting recovery", nil)
+			}
 			return nil, errors.New("account Agent Runtime lease is active in another worker")
 		}
 		if err := m.stopUnattachedRuntime(ctx, current.Fence); err != nil {

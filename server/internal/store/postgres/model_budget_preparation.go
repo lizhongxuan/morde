@@ -160,15 +160,7 @@ func validModelBudgetPreparation(value app.ModelBudgetReservationPreparation) bo
 }
 
 func validModelBudgetPreparationID(value string) bool {
-	if len(value) < 8 || len(value) > 128 {
-		return false
-	}
-	for _, char := range value {
-		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '_' || char == '-') {
-			return false
-		}
-	}
-	return true
+	return len(value) >= 8 && app.ValidModelBudgetProtocolID(value)
 }
 
 func adaptiveModelBudgetSafeTokensInTx(ctx context.Context, tx pgx.Tx,

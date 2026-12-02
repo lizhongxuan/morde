@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"strings"
 
-	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/runtimeclient"
 )
@@ -52,10 +51,7 @@ func (e *RuntimeToolExecutor) candidateRegressionTestPairRequest(ctx context.Con
 	}
 	stored, err := reader.ReadCurrentTaskGitHubIssueBaseline(ctx, current.OwnerID, current.ID, *current.CurrentRevision)
 	if err != nil {
-		if domain.CodeOf(err) != domain.CodeNotFound {
-			// A source revalidation error disables pairing without blocking the
-			// ordinary candidate test.
-		}
+		// A missing or unverifiable baseline still permits the ordinary candidate test.
 		return nil
 	}
 	evidence := stored.Evidence

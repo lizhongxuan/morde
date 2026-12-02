@@ -240,7 +240,7 @@ test.describe("Assistant durable tasks", () => {
     await expect(page.locator(".chat-message-user p").filter({ hasText: secondPrompt })).toBeVisible();
     await expect(page.locator(".chat-message-user p").filter({ hasText: firstPrompt })).toHaveCount(1);
     await expect(page.locator(".chat-message-user p").filter({ hasText: secondPrompt })).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "打开侧边栏" })).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByRole("button", { name: "显示工作区侧栏" })).toHaveAttribute("aria-expanded", "false");
     await expect(page.locator(".task-activity")).toHaveCount(0);
 
     const taskIDs = await page.evaluate(({ firstPrompt, secondPrompt }) => {
@@ -279,7 +279,7 @@ test.describe("Assistant durable tasks", () => {
         steps: [{ id: stepID, sequence: 1, kind: "tool", status: status === "waiting_user" ? "waiting_user" : "running",
           title: stepTitle, summary: "", created_at: timestamp }],
         batch_items: [], artifacts: [],
-        pending_request: status === "waiting_user" ? { id: "kdem0001", version: 1, kind: "approval", title: "写入文件",
+        pending_request: status === "waiting_user" ? { id: "kdem0001", version: 1, kind: "approval", status: "pending", title: "写入文件",
           object: "报告.md", content: "准备创建报告。", impact: "会新增一个文件。", expires_at: "2099-12-31T23:59:59Z",
           disclosures: {
             risk: { state: "known", summary: "需要核对写入范围。" },
@@ -316,19 +316,19 @@ test.describe("Assistant durable tasks", () => {
     await expect(page.locator(".chat-message-user p").filter({ hasText: firstPrompt })).toBeVisible();
     await expect(page.locator(".chat-message-user p").filter({ hasText: secondPrompt })).toBeVisible();
     const assistantReply = page.locator(".chat-message-assistant").filter({ hasText: "第一项任务已完成首轮建议。" });
-    const replyTime = assistantReply.locator("..").locator(".assistant-reply-time");
-    await expect(replyTime).toHaveCSS("opacity", "0");
+    const replyMeta = assistantReply.locator("..").locator(".chat-message-meta");
+    await expect(replyMeta).toHaveCSS("opacity", "0");
     await assistantReply.hover();
-    await expect(replyTime).toHaveCSS("opacity", "1");
-    await expect(replyTime).toHaveAttribute("datetime", /.+/);
-    await page.getByRole("button", { name: "打开侧边栏" }).click();
+    await expect(replyMeta).toHaveCSS("opacity", "1");
+    await expect(replyMeta.locator("time")).toHaveAttribute("datetime", /.+/);
+    await page.getByRole("button", { name: "显示工作区侧栏" }).click();
     const firstCard = page.locator(`.task-activity-card[data-task-id="${taskIDs[0]}"]`);
     const secondCard = page.locator(`.task-activity-card[data-task-id="${taskIDs[1]}"]`);
-    await firstCard.getByRole("button", { name: /查看并处理/ }).click();
+    await firstCard.getByRole("button", { name: /查看任务：/ }).click();
     const firstPanel = page.locator(`.task-panel-detail .task-activity[data-task-id="${taskIDs[0]}"]`);
-    await expect(firstPanel).toContainText("写入文件");
-    const approval = firstPanel.getByRole("region", { name: "需要批准的操作" });
-    await approval.getByText("审批详情").click();
+    await expect(firstPanel.locator("[data-task-step-id=sdemo001]")).toContainText("保存电脑文件");
+    await expect(firstPanel.locator("[data-task-step-id=sdemo002]")).toHaveCount(0);
+    const approval = page.getByRole("region", { name: "需要批准的操作" });
     await expect(approval).toContainText("准备创建报告。");
     await expect(approval).toContainText("审批到期：");
     await expect(approval).toContainText("风险需要核对写入范围。");
@@ -341,14 +341,12 @@ test.describe("Assistant durable tasks", () => {
     await expect(page.locator(".message-list article").first()).toHaveClass(/chat-message-user/);
     await expect(page.locator(".message-list .task-activity")).toHaveCount(0);
 
-    await expect(firstPanel.getByRole("button", { name: "暂停任务" })).toBeVisible();
-    await firstPanel.getByRole("button", { name: "停止任务" }).click();
-    await expect(firstPanel).toContainText("正在等待服务端确认停止结果。");
-    await page.getByRole("button", { name: "‹ 返回任务列表" }).click();
-    await secondCard.getByRole("button", { name: /查看详情/ }).click();
+    await page.getByRole("button", { name: "返回任务列表" }).click();
+    await secondCard.getByRole("button", { name: /查看任务：/ }).click();
     const secondPanel = page.locator(`.task-panel-detail .task-activity[data-task-id="${taskIDs[1]}"]`);
     await expect(secondPanel).toContainText("读取网页");
-    await expect(secondPanel.getByRole("button", { name: "暂停任务" })).toBeVisible();
+    await expect(secondPanel.locator("[data-task-step-id=sdemo002]")).toBeVisible();
+    await expect(secondPanel.locator("[data-task-step-id=sdemo001]")).toHaveCount(0);
     await expect(page.locator(".assistant-composer").getByRole("button", { name: "停止任务" })).toHaveCount(0);
     await expect(page.locator(".assistant-composer").getByRole("button", { name: "暂停任务" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "设为主会话" })).toHaveCount(0);

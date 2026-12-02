@@ -112,7 +112,8 @@ enum MIFTaskDynamicsPresentation {
             title.range(of: #"^(the model request|the cloud dsh session|review cloud task recovery)"#,
                         options: [.regularExpression, .caseInsensitive]) == nil ? title : nil
         }
-        let value = readableSummary ?? readableTitle ?? readableCurrentStepTitle
+        let listedStepCount = task.steps == nil ? MIFTaskPresentation.stepCountSummary(task) : nil
+        let value = readableSummary ?? readableTitle ?? readableCurrentStepTitle ?? listedStepCount
             ?? (task.status == "running" ? AppLocalized("Processing your request.") : AppLocalized("No recorded steps"))
         return MIFTaskDynamicsSafeText.make(value, maximumCharacters: 56).value
     }
@@ -475,10 +476,14 @@ enum MIFTaskPresentation {
         }
     }
 
-    static func taskListDetail(_ task: MordeTask) -> String? {
-        let stepSummary = task.step_count == 0 ? nil :
+    static func stepCountSummary(_ task: MordeTask) -> String? {
+        task.step_count == 0 ? nil :
             String(format: AppLocalized("%1$d steps · %2$d done"),
                    task.step_count, task.completed_step_count)
+    }
+
+    static func taskListDetail(_ task: MordeTask) -> String? {
+        let stepSummary = stepCountSummary(task)
         let currentStep = task.displayedCurrentStep
         let candidates = task.status == "completed"
             ? [task.result, currentStep]
@@ -1775,6 +1780,7 @@ private struct MIFTaskDynamicsStepDetailView: View {
         }
         .background(NanoMuseTones.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in dismiss() }
         .task(id: detailRequestKey) {
             guard canLoadToolDetail,
                   !["not_recorded", "expired", "restricted"].contains(step.detail_state ?? "") else { return }
@@ -2103,9 +2109,7 @@ private struct MIFTaskActivityDetailView: View {
             accessRevoked = nextScope != scopeKey || store.inaccessibleTaskIDs.contains(taskID)
             if !accessRevoked { Task { await loadContent(cursor: nil, reset: true, scopeKey: scopeKey) } }
         }
-        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
-            if inaccessible.contains(taskID) { revokeAccess() }
-        }
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in revokeAccess() }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)-\(item.id)-\(minimumEventSequence)") {
             guard store.scopeKey == scopeKey else { return }
             await loadContent(cursor: nil, reset: true)
@@ -2318,18 +2322,8 @@ struct MIFTaskDetailView: View {
                 .accessibilityIdentifier("morde.task.fileFetch.preview")
                 .onDisappear { removeFileFetchPreview(preview) }
         }
-        .onChange(of: store.scopeKey) { _ in
-            closeFileFetchPreview()
-            fileFetchToCancel = nil
-            fileFetchToDelete = nil
-            fileFetchActionError = nil
-            approvalActionID = nil
-            approvalActionMessage = nil
-            activityFeeds = [:]
-        }
-        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
-            if inaccessible.contains(taskID) { activityFeeds = [:] }
-        }
+        .onChange(of: store.scopeKey) { _ in clearProtectedContent() }
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in clearProtectedContent() }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)") {
             await loadDetail(scope: store.scopeKey, taskID: taskID)
         }
@@ -3136,7 +3130,14 @@ struct MIFTaskDetailView: View {
     @ViewBuilder
     private func taskActivityEmptyState(task: MordeTask, fallback: String) -> some View {
         let feed = activityFeeds[MIFTaskActivityScope.unassigned.id]
-        if feed?.isLoading == true && feed?.didLoad == false {
+        if store.contentIsRestricted(for: task.id) {
+            Text(AppLocalized("Task details are unavailable"))
+                .font(.footnote)
+                .foregroundStyle(NanoMuseTones.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("morde.task.activity.restricted")
+        } else if feed?.isLoading == true && feed?.didLoad == false {
             ProgressView(AppLocalized("Loading details…"))
                 .font(.footnote)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -3508,8 +3509,23 @@ struct MIFTaskDetailView: View {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    private func clearProtectedContent() {
+        closeFileFetchPreview()
+        fileFetchToCancel = nil
+        fileFetchToDelete = nil
+        fileFetchActionError = nil
+        approvalActionID = nil
+        approvalActionMessage = nil
+        clarificationAnswer = ""
+        clarificationFileDeliveryIntents = [:]
+        confirmsCancel = false
+        isClarificationFocused = false
+        activityFeeds = [:]
+    }
+
     private func previewFileFetch(_ fetch: MordeTaskFileFetch, taskID: String) async {
         let requestedScope = store.scopeKey
+        let accessGeneration = store.contentInvalidation(for: taskID)
         guard fetch.canOpen, let fileExtension = fetch.previewExtension,
               fetch.isValid(for: taskID), let requestedScope,
               requestedScope == loadedScopeKey, !isPerformingFileFetchAction, !store.actionInFlight else { return }
@@ -3518,17 +3534,19 @@ struct MIFTaskDetailView: View {
         fileFetchActionError = nil
         do {
             let data = try await store.fileFetchContent(taskID: taskID, fetchID: fetch.fetch_id)
-            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey else { return }
+            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey,
+                  accessGeneration == store.contentInvalidation(for: taskID) else { return }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(
                 "morde-task-fetch-\(fetch.fetch_id)-\(UUID().uuidString).\(fileExtension)")
             try data.write(to: url, options: .atomic)
-            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey else {
+            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey,
+                  accessGeneration == store.contentInvalidation(for: taskID) else {
                 try? FileManager.default.removeItem(at: url)
                 return
             }
             fileFetchPreview = MIFTaskFileFetchPreview(url: url)
         } catch {
-            guard requestedScope == store.scopeKey else { return }
+            guard requestedScope == store.scopeKey, accessGeneration == store.contentInvalidation(for: taskID) else { return }
             let failure = error as NSError
             fileFetchActionError = failure.domain == "MordeTaskFileFetchIntegrity"
                 ? AppLocalized("The downloaded file failed integrity verification.")
@@ -3611,7 +3629,12 @@ struct MIFTaskDetailView: View {
         } catch {
             guard !Task.isCancelled, generation == detailGeneration,
                   scope == store.scopeKey, requestedTaskID == self.taskID else { return }
-            detailError = error.localizedDescription
+            if error is CancellationError, store.contentIsRestricted(for: requestedTaskID) {
+                // The denial handler replaced this read with an account-scoped canonical request.
+                loadedScopeKey = scope
+            } else {
+                detailError = error.localizedDescription
+            }
         }
     }
 

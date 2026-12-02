@@ -617,10 +617,7 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 	for _, directory := range directories {
 		manifestDirectories = append(manifestDirectories, directory.Path)
 	}
-	if workspace.ValidateNoSymlinkDescendants(files, manifestDirectories) != nil {
-		return false
-	}
-	return true
+	return workspace.ValidateNoSymlinkDescendants(files, manifestDirectories) == nil
 }
 
 func workspaceNativeMetadataFromContract(xattrs []contract.WorkspaceExtendedAttribute, acl *contract.WorkspaceNativeACL) ([]workspace.ExtendedAttribute, *workspace.NativeACL) {

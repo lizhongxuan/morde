@@ -494,19 +494,19 @@ func workspaceFileGitBlobSHA1(directory WorkspaceCurrentDirectory, ownerID, work
 		return hex.EncodeToString(hasher.Sum(nil)), nil
 	}
 	if file.Kind != workspace.FileKindRegular {
-		return "", fmt.Errorf("Workspace entry is not a Git file")
+		return "", fmt.Errorf("expected a Git file in the Workspace")
 	}
 	var total int64
 	for _, chunk := range file.Chunks {
 		data, err := snapshot.readBlock(directory, ownerID, workspaceID, chunk.SHA256)
 		if err != nil || int64(len(data)) != chunk.SizeBytes {
-			return "", fmt.Errorf("Workspace file content changed while comparing its source")
+			return "", fmt.Errorf("local Workspace file content changed while comparing its source")
 		}
 		_, _ = hasher.Write(data)
 		total += int64(len(data))
 	}
 	if total != file.SizeBytes {
-		return "", fmt.Errorf("Workspace file content is incomplete")
+		return "", fmt.Errorf("incomplete Workspace file content")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
