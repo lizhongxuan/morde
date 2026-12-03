@@ -1,10 +1,12 @@
 import importlib.util
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 from lxml.html import fromstring
+import yaml
 
 
 ENGINE_PATH = "/tmp/morde_360_news.py"
@@ -21,6 +23,16 @@ class FakeResponse:
 
     def html(self):
         return fromstring(self.text)
+
+
+class MordeSearchConfigurationTests(unittest.TestCase):
+    def test_general_search_engines_are_enabled(self):
+        settings = yaml.safe_load(Path("/tmp/morde_search_settings.yml").read_text())
+        engines = {engine["name"]: engine for engine in settings["engines"]}
+        self.assertFalse(engines["360search"]["disabled"])
+        self.assertFalse(engines["yandex"]["disabled"])
+        self.assertLessEqual(engines["360search"]["timeout"], 6.0)
+        self.assertLessEqual(engines["yandex"]["timeout"], 6.0)
 
 
 class Morde360NewsEngineTests(unittest.TestCase):

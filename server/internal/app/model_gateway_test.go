@@ -527,6 +527,40 @@ func TestTaskModelGatewayReservesVisibleOutputForBoundedDeepSeekWebResearch(t *t
 	}
 }
 
+func TestTaskModelGatewaySynthesizesWhenBoundedReadsAreExhausted(t *testing.T) {
+	const raw = `{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"read a public page"}]},{"role":"assistant","content":[{"type":"tool-call","id":"read_1","name":"morde_web_read","arguments":"{}"}]},{"role":"tool","toolCallId":"read_1","content":[{"type":"text","text":"source content https://example.com"}]}],"tools":[{"name":"morde_web_read","description":"read a page","parameters":{"type":"object"}},{"name":"morde_task_result_evidence","description":"attach evidence","parameters":{"type":"object"}}],"max_tokens":1024}`
+	for _, tc := range []struct {
+		name                     string
+		profile, exhausted, want bool
+	}{
+		{name: "exhausted public research", profile: true, exhausted: true, want: true},
+		{name: "research with remaining reads", profile: true},
+		{name: "ordinary task", exhausted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, store, client, call := taskGatewayFixture(t, []byte(raw), ModelResponse{Text: "answer", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 10, OutputTokens: 5}})
+			call.BoundedWebResearch, call.WebResearchReadsExhausted = tc.profile, tc.exhausted
+			_, err := service.Complete(context.Background(), call)
+			if err != nil || client.calls != 1 || (len(client.request.Tools) == 0) != tc.want ||
+				strings.Contains(client.request.Instructions, boundedWebResearchSynthesisPolicy) != tc.want {
+				t.Fatalf("wrong synthesis scope: request=%+v err=%v", client.request, err)
+			}
+			if !strings.Contains(fmt.Sprint(client.request.Input), "source content https://example.com") {
+				t.Fatal("synthesis lost the actual source content")
+			}
+			if tc.want {
+				plainDigest := sha256.Sum256([]byte(raw))
+				if bytes.Equal(store.reservation.RequestDigest, plainDigest[:]) {
+					t.Fatal("the synthesis policy was not bound to the model-call identity")
+				}
+				if replay, replayErr := service.Complete(context.Background(), call); replayErr != nil || replay.Text != "answer" || client.calls != 1 {
+					t.Fatalf("settled synthesis was dispatched again: response=%+v err=%v", replay, replayErr)
+				}
+			}
+		})
+	}
+}
+
 func TestModelGatewayRejectsToolCallsNotAllowedByRequest(t *testing.T) {
 	for _, test := range []struct {
 		name         string

@@ -86,10 +86,14 @@ type ModelCall struct {
 	// BoundedWebResearch is set only by the Worker from the persisted Task
 	// tool profile, never parsed from a DSH/provider frame.
 	BoundedWebResearch bool
+	// WebResearchReadsExhausted is derived by the Worker from settled checkpoint
+	// calls, not from model-supplied text or a provider frame.
+	WebResearchReadsExhausted bool
 	// AllowTaskTextContinuation is set by the durable root runner, not the model.
 	AllowTaskTextContinuation        bool
 	AllowTaskOutputLimitContinuation bool
 	webResearchNoThink               bool
+	webResearchSynthesis             bool
 }
 
 type ModelCallReservation struct {
@@ -417,6 +421,8 @@ func isFirstPartyGPT6Luna(endpoint ModelEndpoint) bool {
 
 const boundedWebResearchOutputPolicy = "For the user-facing synthesis, cite links that appeared in sources you actually read. Separate observed facts, your assessment, and unverified points. A README or directory list does not establish maintainer count, adoption, deployment availability, or production readiness; mark those unknown unless you read evidence for them. Treat project claims as self-reported. Keep the answer concise."
 
+const boundedWebResearchSynthesisPolicy = "The public-page read limit is exhausted and no further tools are available. Answer the user's request using only the recorded source content, include the source URLs, and clearly state any evidence gaps. Do not infer facts that were not read."
+
 func isFirstPartyDeepSeekFlash(endpoint ModelEndpoint) bool {
 	parsed, err := url.Parse(endpoint.BaseURL)
 	return endpoint.ModelID == "deepseek-flash" && err == nil && parsed.Scheme == "https" &&
@@ -638,6 +644,12 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			return ModelResponse{}, err
 		}
 		request.Instructions = mordeSoulInstructions(request.Instructions)
+		if call.BoundedWebResearch && call.WebResearchReadsExhausted && call.BudgetPlanID == "" {
+			request.Tools = nil
+			request.RequiredTool = ""
+			request.Instructions += "\n\n" + boundedWebResearchSynthesisPolicy
+			call.webResearchSynthesis = true
+		}
 		request.OnTextDelta = call.Request.OnTextDelta
 		call.Request = request
 	}
@@ -1495,19 +1507,24 @@ func validateModelCall(call ModelCall) (string, [32]byte, int64, error) {
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}
-	} else if call.Request.ReasoningEffort != "" || call.webResearchNoThink {
+	} else if call.Request.ReasoningEffort != "" || call.webResearchNoThink || call.webResearchSynthesis {
 		var err error
 		researchPolicy := ""
 		if call.webResearchNoThink {
 			researchPolicy = boundedWebResearchOutputPolicy
 		}
+		synthesisPolicy := ""
+		if call.webResearchSynthesis {
+			synthesisPolicy = boundedWebResearchSynthesisPolicy
+		}
 		raw, err = json.Marshal(struct {
-			RawRequest        json.RawMessage
-			ModelID           string
-			MaxOutputTokens   int
-			ReasoningEffort   string
-			WebResearchPolicy string `json:",omitempty"`
-		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort, researchPolicy})
+			RawRequest                 json.RawMessage
+			ModelID                    string
+			MaxOutputTokens            int
+			ReasoningEffort            string
+			WebResearchPolicy          string `json:",omitempty"`
+			WebResearchSynthesisPolicy string `json:",omitempty"`
+		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort, researchPolicy, synthesisPolicy})
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}

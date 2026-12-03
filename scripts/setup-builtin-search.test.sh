@@ -21,6 +21,8 @@ new_fixture() {
   local root="$TEST_ROOT/$1"
   mkdir -p "$root/scripts" "$root/deploy/single/search/node_modules/mcp-searxng" "$root/bin"
   cp "$SCRIPT_DIR/setup-builtin-search.sh" "$root/scripts/setup-builtin-search.sh"
+  cp "$SCRIPT_DIR/../deploy/single/search/settings.yml" "$root/deploy/single/search/settings.yml"
+  cp "$SCRIPT_DIR/../deploy/single/search/morde_360_news.py" "$root/deploy/single/search/morde_360_news.py"
   printf '{"name":"mcp-searxng","version":"2.10.0"}\n' > "$root/deploy/single/search/node_modules/mcp-searxng/package.json"
 
   cat > "$root/bin/node" <<'EOF'
@@ -57,6 +59,7 @@ case "$*" in
   "compose version") exit 0 ;;
   "compose -f "*" up -d")
     [[ "${MOCK_DOCKER_MODE:-}" != "up_error" ]] || exit 1
+    printf '%s\n' "${CH_SEARXNG_CONFIG_HASH:-missing}" >> "${MOCK_DOCKER_LOG}.hash"
     exit 0
     ;;
   *) exit 1 ;;
@@ -115,6 +118,14 @@ else
   fail "healthy service fixture failed (exit $status): $output"
 fi
 printf 'PASS: pinned version and JSON search endpoint become ready\n'
+
+first_hash="$(<"$root/docker.log.hash")"
+[[ "$first_hash" =~ ^[0-9a-f]{64}$ ]] || fail 'search configuration hash was not passed to Compose'
+printf '\n# changed for test\n' >> "$root/deploy/single/search/settings.yml"
+run_setup "$root" >/dev/null
+second_hash="$(tail -n 1 "$root/docker.log.hash")"
+[[ "$first_hash" != "$second_hash" ]] || fail 'changed search settings did not change the Compose hash'
+printf 'PASS: Compose receives a new hash when search settings change\n'
 
 root="$(new_fixture version_timeout)"
 if output="$(MOCK_DOCKER_MODE=version_hang run_setup "$root" 2>&1)"; then

@@ -16,7 +16,7 @@ import { useMessageVariantOutbox } from '../app/use-message-variant-outbox';
 import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbox';
 import { buildMessageVariantTimeline, createMessageVariant, messageVariantActionLabel } from '../app/message-variants';
 import type { VersionableMessage } from '../app/message-variants';
-import { clearProcessingRetryKey, processingRetryKey } from '../app/message-processing-retry';
+import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
 import { routingFailureText, userVisibleRoutingStatusText } from '../app/message-status';
 import { maxMessageBytes, needsMessageUpload, uploadMessage } from '../app/message-upload';
 import { conversationTitleFromText, firstOutboxConversationMessage, messageOutbox, outboxReceiptRequest } from '../app/message-outbox';
@@ -3299,8 +3299,19 @@ export function Assistant() {
       staleTime: 5_000,
       retry: false,
       refetchOnWindowFocus: false,
+      refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationMessageRetryEligibility>> | undefined } }) =>
+        retryEligibilityNeedsRefresh(query.state.data) ? 2000 : false,
+      refetchIntervalInBackground: true,
     };
   }) });
+  const retrySnapshotNeedsRefresh = routingRetryEligibilityQueries.some((query) => retryEligibilityNeedsRefresh(query.data));
+  useEffect(() => {
+    if (!conversationID || !retrySnapshotNeedsRefresh) return;
+    const refreshMessages = () => void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
+    refreshMessages();
+    const timer = window.setInterval(refreshMessages, 2000);
+    return () => window.clearInterval(timer);
+  }, [client, conversationID, retrySnapshotNeedsRefresh]);
   const routingRetryEligibilityByMessageID = new Map(routingRetryCandidateMessages.map((item, index) =>
     [item.id, routingRetryEligibilityQueries[index]] as const));
   const [unknownRetryConfirmation, setUnknownRetryConfirmation] = useState<{ messageID: string; warning: string } | null>(null);

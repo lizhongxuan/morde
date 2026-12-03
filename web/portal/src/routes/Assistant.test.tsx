@@ -4544,6 +4544,38 @@ describe('Assistant durable tasks', () => {
     expect(within(row).queryByRole('button', { name: '重新处理这条消息' })).not.toBeInTheDocument();
   });
 
+  it('refreshes a stale retry check after an attempt fails again', async () => {
+    const failed = failedConversationMessage();
+    mockCommon({ conversations: [conversation], messages: [failed] });
+    const eligibility = vi.mocked(portalApi.conversationMessageRetryEligibility);
+    eligibility.mockResolvedValueOnce({ retry_eligible: false, retry_reason: 'route_not_failed' })
+      .mockResolvedValue({ retry_eligible: true, retry_reason: 'retry_available' });
+    const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
+    renderPage();
+
+    const row = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
+    expect(await within(row).findByText(/服务端确认这条消息当前不再处于失败状态/)).toBeInTheDocument();
+    expect(await within(row).findByRole('button', { name: '重新处理这条消息' }, { timeout: 6000 })).toBeEnabled();
+    expect(eligibility).toHaveBeenCalledTimes(2);
+    expect(retry).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the message when the retry check sees a newer routed state', async () => {
+    const failed = failedConversationMessage();
+    mockCommon({ conversations: [conversation], messages: [failed] });
+    vi.mocked(portalApi.conversationMessages)
+      .mockResolvedValueOnce({ items: [failed], next_cursor: null })
+      .mockResolvedValue({ items: [{ ...failed, routing_status: 'routed', routing_failure_reason: undefined }], next_cursor: null });
+    vi.mocked(portalApi.conversationMessageRetryEligibility)
+      .mockResolvedValue({ retry_eligible: false, retry_reason: 'route_not_failed' });
+    const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
+    renderPage();
+
+    expect(await screen.findByRole('group', { name: 'Morde 的消息处理状态' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('group', { name: 'Morde 的消息处理状态' })).not.toBeInTheDocument(), { timeout: 6000 });
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it('keeps retry unavailable while eligibility is loading or its request fails', async () => {
     mockCommon({ conversations: [conversation], messages: [failedConversationMessage()] });
     type RetryEligibility = Awaited<ReturnType<typeof portalApi.conversationMessageRetryEligibility>>;

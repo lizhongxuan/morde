@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,6 +47,11 @@ func TestTaskModelOutputFitsCapabilityContextAndRemainingQuota(t *testing.T) {
 	balance = 0
 	if _, err = s.fitTaskModelOutput(context.Background(), request, reservation, endpoint); domain.CodeOf(err) != domain.CodeQuotaExceeded {
 		t.Fatalf("exhausted budget sent an output request: %v", err)
+	}
+	var budgetErr *domain.Error
+	if !errors.As(err, &budgetErr) || budgetErr.Details["request_input_reserved_tokens"] != modelRequestInputTokenReservation(request) ||
+		budgetErr.Details["available_output_tokens"] != int64(0) || budgetErr.Details["minimum_output_tokens"] != int64(1) {
+		t.Fatalf("budget denial did not retain its numeric envelope: %v", err)
 	}
 	balance = 96_000
 	endpoint.ContextWindowTokens = intPointer(4096)

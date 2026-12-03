@@ -131,6 +131,8 @@ if ! node -e 'const p = require(process.argv[1]); if (p.name !== "mcp-searxng" |
 fi
 node "$SEARCH_DIR/apply-mcp-searxng-patch.mjs"
 export CH_SEARXNG_SECRET="$(<"$SECRET_FILE")"
+CH_SEARXNG_CONFIG_HASH="$(cat "$SEARCH_DIR/settings.yml" "$SEARCH_DIR/morde_360_news.py" | openssl dgst -sha256 | awk '{print $NF}')"
+export CH_SEARXNG_CONFIG_HASH
 if run_bounded "$SEARCH_COMMAND_TIMEOUT_SECONDS" docker compose -f "$SEARCH_DIR/compose.yaml" up -d; then
   :
 else

@@ -194,11 +194,17 @@ func validBuiltinSearchArguments(name string, arguments json.RawMessage) bool {
 			}
 		}
 	} else {
-		if len(input) < 1 || len(input) > 3 {
+		if len(input) < 1 || len(input) > 4 {
 			return false
 		}
 		for argument := range input {
-			if argument != "query" && argument != "time_range" && argument != "categories" {
+			if argument != "query" && argument != "time_range" && argument != "categories" && argument != "num_results" {
+				return false
+			}
+		}
+		if rawCount, ok := input["num_results"]; ok {
+			var count int
+			if json.Unmarshal(rawCount, &count) != nil || count < 1 || count > 10 {
 				return false
 			}
 		}

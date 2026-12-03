@@ -8,6 +8,8 @@
 
 本地验证可先运行 `curl -fsSG --data-urlencode 'q=latest AI news' --data-urlencode 'format=json' http://127.0.0.1:8189/search`，再在 `server/` 运行 `CH_TEST_BUILTIN_SEARCH_SCRIPT="$(cd .. && pwd)/deploy/single/search/node_modules/mcp-searxng/dist/cli.js" go test ./internal/mcpconnector -run TestBuiltinSearchWithLocalSearxng -count=1`。若需验证完整新闻发现、精确标题/发布方查找、发布方正文与日期候选，可在 `server/` 运行 `CH_TEST_BUILTIN_SEARCH_SCRIPT=<本机 mcp-searxng cli.js 绝对路径> go test ./internal/app -run '^TestBuiltinSearchIntegrationWithLocalSearxng$' -count=1 -v`；配置此集成环境后，找不到直接来源或正文不含相同日期候选会使测试失败，不能用聚合链接或跳过子测试获得 PASS。测试只发送合成搜索词，不发送本地文件。
 
+普通网页查询同时启用 SearXNG 的 360 和 Yandex 通用搜索，与其他通用搜索引擎一起提供候选。候选页面仍需由 Agent 读取并核实，搜索结果为空时应如实报告。
+
 ## 当前本地 Lima 虚拟机
 
 当前 `morde-f01-u2604` 是 arm64 Ubuntu 26.04，软件源提供 Node.js 22.22.1；实际版本需在安装时再次确认。Portal 使用 `mordeportal` 账号，不能遍历 macOS 用户的 Desktop，因此其脚本应安装在 `mordeportal` 可读、由管理员管理的目录，如 `/opt/morde-search/node_modules/mcp-searxng/dist/cli.js`。在虚拟机安装 Node.js 22+ 和 npm 后，应将本目录的 `package.json`、`package-lock.json`、`apply-mcp-searxng-patch.mjs` 与完整 `patches/` 目录放在 `/opt/morde-search`，执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` 和 `node /opt/morde-search/apply-mcp-searxng-patch.mjs`，并检查 Portal 账号对安装目录有读取和遍历权限；不要以 Portal 服务账号写入依赖。Morde patcher 会核对上游包名、版本和源码锚点，版本不匹配时拒绝修改；缺少正文或编码补丁时，Portal 会拒绝网页读取但不因此阻止服务启动，安装补丁并重启后恢复读取。搜索能否使用仍取决于其脚本和依赖是否完整。

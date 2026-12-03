@@ -487,6 +487,49 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 	}
 }
 
+func TestBuiltinSearchBoundsDiscoveryForInitialWebResearchOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		profile   task.AgentToolProfile
+		revision  int64
+		wantBound bool
+	}{
+		{name: "initial research", profile: task.AgentToolProfileWebResearch, wantBound: true},
+		{name: "ordinary task", wantBound: false},
+		{name: "later revision", profile: task.AgentToolProfileWebResearch, revision: 1, wantBound: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &cloudDSHMCPClientStub{result: MCPConnectorToolResult{Text: []string{"Title: source\nURL: https://example.com"}}}
+			broker, store, claimed := newBuiltinSearchFixture(t, client)
+			claimed.ConversationContext = &task.ConversationContext{AgentToolProfile: tc.profile}
+			claimed.CurrentRevision, claimed.DesiredRevision = &tc.revision, &tc.revision
+			store.details.Task = claimed
+			call := ModelToolCall{CallID: "bounded-search", Name: cloudDSHWebSearchToolName, Arguments: `{"query":"public source"}`}
+			if _, err := broker.Execute(context.Background(), claimed, call); err != nil {
+				t.Fatal(err)
+			}
+			var forwarded map[string]any
+			if err := json.Unmarshal(client.lastRequest, &forwarded); err != nil {
+				t.Fatal(err)
+			}
+			if (forwarded["num_results"] == float64(3)) != tc.wantBound || forwarded["query"] != "public source" {
+				t.Fatalf("unexpected research search arguments: %#v", forwarded)
+			}
+		})
+	}
+	client := &cloudDSHMCPClientStub{result: MCPConnectorToolResult{Text: []string{"Title: source\nURL: https://example.com"}}}
+	broker, store, claimed := newBuiltinSearchFixture(t, client)
+	claimed.ConversationContext = &task.ConversationContext{AgentToolProfile: task.AgentToolProfileWebResearch}
+	store.details.Task = claimed
+	if _, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "news-search", Name: cloudDSHWebSearchToolName, Arguments: `{"query":"AI news","category":"news","time_range":"week"}`}); err != nil {
+		t.Fatal(err)
+	}
+	var forwarded map[string]any
+	if json.Unmarshal(client.lastRequest, &forwarded) != nil || forwarded["num_results"] != float64(5) || forwarded["query"] != "!mgn AI news" || forwarded["time_range"] != "week" {
+		t.Fatalf("news candidate bound or filters were lost: %s", client.lastRequest)
+	}
+}
+
 func TestBuiltinWebReadBoundsTaskContextAndReplaysExactResult(t *testing.T) {
 	client := &cloudDSHMCPClientStub{result: MCPConnectorToolResult{Text: []string{strings.Repeat("网页内容", 5000)}}}
 	broker, store, claimed := newBuiltinSearchFixture(t, client)

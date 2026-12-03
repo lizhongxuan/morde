@@ -2985,6 +2985,32 @@ func TestCloudDSHInitialPromptIncludesDependencyResultsAsUntrustedContext(t *tes
 	}
 }
 
+func TestCloudDSHIndependentWebResearchOmitsOlderSummaryButKeepsRecentHistory(t *testing.T) {
+	value := task.Task{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567", Objective: "查阅公开 README",
+		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+			Scope: "personal", ThroughSequence: 3, Digest: bytes.Repeat([]byte{4}, sha256.Size),
+			AgentToolProfile: task.AgentToolProfileWebResearch,
+			Summary:          &task.ConversationContextSummary{Text: "old conversation summary"},
+			Messages: []task.ConversationContextMessage{
+				{ID: "m1234567", Sequence: 1, Role: "user", Content: "older conversation"},
+				{ID: "m2345678", Sequence: 2, Role: "assistant", Content: strings.Repeat("长", 300)},
+				{ID: "m3456789", Sequence: 3, Role: "user", Content: "recent context"},
+			}}}
+	prompt, err := cloudDSHInitialPrompt(value)
+	if err != nil || strings.Contains(prompt, "old conversation summary") || strings.Contains(prompt, "older conversation") ||
+		strings.Contains(prompt, strings.Repeat("长", 300)) || !strings.Contains(prompt, "recent context") ||
+		!strings.Contains(prompt, "summary is unavailable") || !strings.Contains(prompt, "part of this older message was omitted") ||
+		!strings.HasSuffix(prompt, "\nCurrent request:\n"+value.Objective) {
+		t.Fatalf("independent lookup did not bound historical context: %q, err=%v", prompt, err)
+	}
+	revision := int64(1)
+	value.CurrentRevision = &revision
+	prompt, err = cloudDSHInitialPrompt(value)
+	if err != nil || !strings.Contains(prompt, "old conversation summary") || !strings.Contains(prompt, "older conversation") {
+		t.Fatalf("a later revision lost the authorized summary: %q, err=%v", prompt, err)
+	}
+}
+
 func TestCloudDSHExecutorRequiresCheckpointAndRejectsTools(t *testing.T) {
 	for _, scenario := range []string{"checkpoint", "tool", "receipt"} {
 		t.Run(scenario, func(t *testing.T) {

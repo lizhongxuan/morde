@@ -5,6 +5,37 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const PATCH_MARKER = "MORDE_PAGE_DATE_METADATA_PATCH_V1";
 export const GITHUB_CODE_VIEW_MARKER = "MORDE_GITHUB_CODE_VIEW_V1";
 const GITHUB_IMPORT = 'import { extractGitHubCodeView } from "../../../patches/github-code-view.mjs";';
+export const GITHUB_API_FALLBACK_MARKER = "MORDE_GITHUB_API_FALLBACK_V1";
+const GITHUB_API_IMPORT = 'import { extractGitHubAPIFile, githubFileAPIURL } from "../../../patches/github-code-view.mjs";';
+const UPSTREAM_URL_READ = [
+  '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
+  '        cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
+  '        skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,',
+  '    });',
+].join("\n");
+const GITHUB_API_URL_READ = [
+  `    try { // ${GITHUB_API_FALLBACK_MARKER}`,
+  '        return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
+  '            cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
+  '            skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,',
+  '        });',
+  '    } catch (error) {',
+  '        const apiURL = githubFileAPIURL(parsedUrl.href);',
+  '        if (!apiURL || signal?.aborted || !/^(?:⏱️ Timeout Error:|🌐 (?:Connection|DNS|Timeout|Network) Error:|🚫 Website Error \\(5\\d\\d\\):)/u.test(error?.message ?? "")) throw error;',
+  '        try {',
+  '            const api = new URL(apiURL);',
+  '            const json = await convertUrlAttempt(mcpServer, api, timeoutMs, {}, signal, {',
+  '                cacheKey: apiURL, shouldCacheResult: false, skipHead: false, maxContentLengthBytes,',
+  '            });',
+  '            const file = extractGitHubAPIFile(json, parsedUrl.href);',
+  '            if (!file) throw error;',
+  '            assertSafeOutput(file);',
+  '            return applyPaginationOptions(file, paginationOptions);',
+  '        } catch {',
+  '            throw error;',
+  '        }',
+  '    }',
+].join("\n");
 export const ARTICLE_CONTENT_MARKER = "MORDE_ARTICLE_CONTENT_V1";
 const ARTICLE_HELPER_MARKER = "MORDE_DATED_NEWS_CONTENT_V1";
 const ARTICLE_IMPORT = 'import { extractArticleHTML } from "../../../patches/article-content.mjs";';
@@ -80,6 +111,14 @@ export function patchUrlReader(source) {
     !(source.includes(GITHUB_CONVERSION) || source.includes(ARTICLE_CONVERSION))) {
     throw new Error("The existing Morde code view patch is incomplete; refusing to continue.");
   }
+  if (!source.includes(GITHUB_API_FALLBACK_MARKER)) {
+    if (!source.includes(UPSTREAM_URL_READ)) throw new Error("The GitHub API fallback cannot find the installed URL reader.");
+    source = source
+      .replace(GITHUB_IMPORT, `${GITHUB_API_IMPORT} // ${GITHUB_API_FALLBACK_MARKER}\n${GITHUB_IMPORT}`)
+      .replace(UPSTREAM_URL_READ, GITHUB_API_URL_READ);
+  } else if (!source.includes(GITHUB_API_IMPORT) || !source.includes(GITHUB_API_URL_READ)) {
+    throw new Error("The existing GitHub API fallback is incomplete; refusing to continue.");
+  }
   if (!source.includes(ARTICLE_CONTENT_MARKER)) {
     if (!source.includes(GITHUB_CONVERSION)) throw new Error("The Morde article patch cannot find the installed conversion.");
     source = source
@@ -108,7 +147,8 @@ export async function applyPatch(packageDir) {
   }
   const githubHelperPath = path.join(path.dirname(helperPath), "github-code-view.mjs");
   const githubHelper = await readFile(githubHelperPath, "utf8");
-  if (!githubHelper.includes("export function extractGitHubCodeView")) {
+  if (!githubHelper.includes("export function extractGitHubCodeView") ||
+      !githubHelper.includes("export function githubFileAPIURL") || !githubHelper.includes("export function extractGitHubAPIFile")) {
     throw new Error("The Morde GitHub code view helper is missing or invalid.");
   }
   const articleHelper = await readFile(path.join(path.dirname(helperPath), "article-content.mjs"), "utf8");

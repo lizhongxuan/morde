@@ -71,6 +71,22 @@ func TestTaskExecutionStoppedLogAddsOnlyModelBudgetEnvelopeCounts(t *testing.T) 
 	}
 }
 
+func TestTaskExecutionStoppedLogAddsSafeOutputSizingCounts(t *testing.T) {
+	err := domain.NewError(domain.CodeQuotaExceeded, "available model quota is too small")
+	err.Details["reason"] = app.TaskModelBudgetStageMinimumReason
+	err.Details["request_input_reserved_tokens"] = int64(31_000)
+	err.Details["available_output_tokens"] = int64(0)
+	err.Details["minimum_output_tokens"] = int64(2_048)
+	err.Details["private_prompt"] = "must not be logged"
+	core, logs := observer.New(zap.ErrorLevel)
+	zap.New(core).Error("task execution stopped", taskExecutionStoppedFields("q1234567", cloudDSHModelResultErrorFor(err))...)
+	fields := logs.All()[0].ContextMap()
+	if fields["request_input_reserved_tokens"] != int64(31_000) || fields["available_output_tokens"] != int64(0) ||
+		fields["minimum_output_tokens"] != int64(2_048) || containsTaskLogMarker(fields, "must not be logged") {
+		t.Fatalf("unsafe or incomplete output sizing diagnostics: %#v", fields)
+	}
+}
+
 func containsTaskLogMarker(fields map[string]interface{}, marker string) bool {
 	for _, value := range fields {
 		if fmt.Sprint(value) == marker {

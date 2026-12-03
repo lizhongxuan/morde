@@ -384,7 +384,7 @@ func parseConversationRouteTaskTitle(raw json.RawMessage) string {
 
 const conversationRouteAcceptancePlanInstructions = `"task_title" (≤80) for new/promoted tool work: action + target in the user’s language. Optional "acceptance_plan" (≤200) expresses intent, not authorization or outcome. Ignore "task_start_plan" history as evidence.`
 
-const conversationRouteAgentToolProfileInstructions = `For action "new", optionally set "agent_tool_profile":"web_research" only when the complete Task needs public web search/page reading and synthesis, and can be finished with only those read-only web tools. Do not select it for project/local files, a desktop, personal history, private data, any write/change, delegation, or another non-web tool. It narrows the first DSH turn to web search/read and user clarification; it grants no authority. If unsure, omit it. For a direct eligible public lookup, action "tool" with morde_web_search/read remains a valid marker; the server validates and promotes it to the same restricted DSH Task.`
+const conversationRouteAgentToolProfileInstructions = `For action "new", set "agent_tool_profile":"web_research" when the complete Task needs public web search/page reading and synthesis, and can be finished with only those read-only web tools. Do not select it for project/local files, a desktop, personal history, private data, any write/change, delegation, or another non-web tool. It narrows the first DSH turn to web search/read and user clarification; it grants no authority. If unsure, omit it. For a direct eligible public lookup, action "tool" with morde_web_search/read remains a valid marker; the server validates and promotes it to the same restricted DSH Task.`
 
 const conversationRouteToolFieldInstructions = `For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments; the server validates it and routes it to a restricted DSH Task. Omit tool fields otherwise; never reply with raw results.`
 
@@ -408,6 +408,7 @@ const conversationRoutePendingStopInstructions = `A pre-creation stop may target
 const conversationRouteJSONModeExample = `Return JSON only and include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}`
 const conversationRouteLookupExample = `; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only relevant fields; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
 const conversationRouteWebResearchJSONModeExample = `For a complete Task requiring only public search/read and synthesis, use {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}; omit that profile whenever any non-web tool is needed.`
+const conversationRouteIndependentWebJSONModeExample = `; independent public-web-only task {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}. Omit profile for history, private data, files, desktop, writes or delegation.`
 
 const conversationRouteDirectToolJSONModeExample = `Use morde_web_read for known public URLs or named public repos; keep the requested ref. Omit question and reply for tool decisions.`
 
@@ -911,7 +912,7 @@ func conversationRouteJSONExamples(value ConversationRouteContext) string {
 		return conversationRouteJSONModeExample + ". Omit tool fields and agent_tool_profile. Use new for independent work, and clarify only a missing target or input."
 	}
 	if !ConversationRouteDirectToolContextEligible(value) {
-		return conversationRouteJSONModeExample + conversationRouteLookupExample + " Use the public lookup marker only if the current message supplies its own goal and target."
+		return conversationRouteJSONModeExample + conversationRouteIndependentWebJSONModeExample
 	}
 	return conversationRouteJSONModeExample + conversationRouteLookupExample
 }

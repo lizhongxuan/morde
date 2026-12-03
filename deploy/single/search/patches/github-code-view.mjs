@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 // GitHub's public HTML code view includes a small, typed JSON projection. Use
 // only the fields needed for reading source; never return the whole payload
 // (it also contains tokens and account/browser navigation data).
@@ -15,6 +17,71 @@ function pathSegments(url) {
   } catch {
     return null;
   }
+}
+
+// Only root files and single-segment refs can be mapped without guessing where
+// a slash-containing GitHub ref ends and a file path begins.
+function githubAPIRequest(rawURL) {
+  let url;
+  try { url = new URL(rawURL); } catch { return null; }
+  if (url.username || url.password || url.search || url.hash) return null;
+  const parts = pathSegments(url);
+  if (!parts || parts.length < 2 || !parts.slice(0, 2).every((part) => SAFE_REPO_PART.test(part))) return null;
+  const [owner, name] = parts;
+  let ref = "", file = "";
+  if (url.origin === "https://github.com" && parts.length === 2) {
+    // The default-branch README is the useful source behind a repository root.
+  } else if (url.origin === "https://github.com" && parts.length === 4 && parts[2] === "tree") {
+    ref = parts[3];
+  } else if (url.origin === "https://github.com" && parts.length === 5 && parts[2] === "blob") {
+    ref = parts[3]; file = parts[4];
+  } else if (url.origin === "https://raw.githubusercontent.com" && parts.length === 4) {
+    ref = parts[2]; file = parts[3];
+  } else {
+    return null;
+  }
+  if ((ref && !SAFE_REPO_PART.test(ref)) || (file && !SAFE_REPO_PART.test(file))) return null;
+  const api = new URL(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${file ? `contents/${encodeURIComponent(file)}` : "readme"}`);
+  if (ref) api.searchParams.set("ref", ref);
+  return { owner, name, ref, file, apiURL: api.href };
+}
+
+export function githubFileAPIURL(rawURL) {
+  return githubAPIRequest(rawURL)?.apiURL ?? "";
+}
+
+export function extractGitHubAPIFile(response, rawURL) {
+  const requested = githubAPIRequest(rawURL);
+  if (!requested || typeof response !== "string" || response.length > MAX_HTML_CHARS) return "";
+  const fenced = /^```json\s*\n([\s\S]*?)\n```\s*$/u.exec(response);
+  if (!fenced) return "";
+  let file;
+  try { file = JSON.parse(fenced[1]); } catch { return ""; }
+  let source;
+  try { source = new URL(file?.html_url); } catch { return ""; }
+  const parts = pathSegments(source);
+  if (source.origin !== "https://github.com" || source.username || source.password || source.search || source.hash ||
+      !parts || parts.length !== 5 || parts[0].toLowerCase() !== requested.owner.toLowerCase() ||
+      parts[1].toLowerCase() !== requested.name.toLowerCase() || parts[2] !== "blob" ||
+      !SAFE_REPO_PART.test(parts[3]) || !SAFE_REPO_PART.test(parts[4]) ||
+      (requested.ref && parts[3] !== requested.ref) || (requested.file && parts[4] !== requested.file) ||
+      (!requested.file && !/^readme(?:\.[a-z0-9_-]+)?$/iu.test(parts[4]))) return "";
+  const [, , , ref, path] = parts;
+  if (file?.type !== "file" || file.path !== path || file.encoding !== "base64" ||
+      !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_HTML_CHARS ||
+      typeof file.content !== "string" || typeof file.sha !== "string" || !OID.test(file.sha)) return "";
+  const encoded = file.content.replace(/\s/gu, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(encoded)) return "";
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.length !== file.size || bytes.toString("base64") !== encoded ||
+      createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== file.sha) return "";
+  let content;
+  try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return ""; }
+  if (!content.trim() || content.includes("\0")) return "";
+  const end = Math.min(content.length, MAX_CODE_CHARS);
+  const safeEnd = end < content.length && /[\ud800-\udbff]/u.test(content[end - 1]) ? end - 1 : end;
+  const truncated = safeEnd !== content.length ? "\n[This source view was shortened.]" : "";
+  return `GitHub public repository: ${requested.owner}/${requested.name}\nRef: ${ref}\nFile: ${path}\nSource: ${source.href}\n\n${content.slice(0, safeEnd)}${truncated}`;
 }
 
 function sourcePath(path) {

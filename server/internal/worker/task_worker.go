@@ -449,6 +449,16 @@ func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 				}
 			}
 		}
+		if diagnostic.ReasonCode == app.TaskModelBudgetStageMinimumReason {
+			var modelErr *domain.Error
+			if errors.As(err, &modelErr) && modelErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
+				for _, name := range []string{"request_input_reserved_tokens", "available_output_tokens", "minimum_output_tokens"} {
+					if tokens, ok := modelErr.Details[name].(int64); ok && tokens >= 0 {
+						fields = append(fields, zap.Int64(name, tokens))
+					}
+				}
+			}
+		}
 	}
 	var toolFailure interface {
 		ToolExecutionDiagnostic() cloudDSHToolExecutionDiagnostic

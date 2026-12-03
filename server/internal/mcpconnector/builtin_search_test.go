@@ -26,6 +26,9 @@ func TestBuiltinSearchRejectsUnsafeConfigurationAndArguments(t *testing.T) {
 	if !validBuiltinSearchArguments("searxng_web_search", json.RawMessage(`{"query":"!mgn news","time_range":"week"}`)) {
 		t.Fatal("rejected the bounded Morde news engine query")
 	}
+	if !validBuiltinSearchArguments("searxng_web_search", json.RawMessage(`{"query":"news","num_results":5}`)) {
+		t.Fatal("rejected the bounded research result count")
+	}
 	if !validBuiltinSearchArguments("web_url_read", json.RawMessage(`{"url":"https://example.com/news","startChar":4800,"maxLength":2000}`)) {
 		t.Fatal("rejected a bounded public page window")
 	}
@@ -35,6 +38,9 @@ func TestBuiltinSearchRejectsUnsafeConfigurationAndArguments(t *testing.T) {
 		{"searxng_web_search", `{"query":"news","time_range":"forever"}`},
 		{"searxng_web_search", `{"query":"news","time_range":null}`},
 		{"searxng_web_search", `{"query":"news","categories":"general"}`},
+		{"searxng_web_search", `{"query":"news","num_results":0}`},
+		{"searxng_web_search", `{"query":"news","num_results":11}`},
+		{"searxng_web_search", `{"query":"news","num_results":1.5}`},
 		{"searxng_web_search", `{"query":""}`},
 		{"web_url_read", `{"url":"file:///etc/passwd"}`},
 		{"web_url_read", `{"url":"http://example.com/news"}`},

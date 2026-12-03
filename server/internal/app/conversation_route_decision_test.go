@@ -168,6 +168,39 @@ func TestConversationRouteIndependentLookupAfterFailedMessage(t *testing.T) {
 	}
 }
 
+func TestConversationRouteIncompleteHistoryStillOffersIndependentWebProfile(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "查阅 DeepSeek Harness 官方仓库 README",
+		PreviousUnresolved: true, HistoryIncomplete: true, CandidateSetIncomplete: true,
+		RequestCandidateSetIncomplete: true}
+	request, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := legacyConversationRouteModelRequest(value, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, candidate := range map[string]ModelRequest{"current": request, "legacy": legacy} {
+		if !strings.Contains(candidate.Instructions, `"agent_tool_profile":"web_research"`) ||
+			!strings.Contains(candidate.Instructions, "independent") {
+			t.Fatalf("%s route omitted the self-contained web profile when prior history is incomplete", name)
+		}
+	}
+	decision := ParseConversationRouteDecisionForContext(
+		`{"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}`, value)
+	if !ValidConversationRouteAgentToolProfile(decision, value) {
+		t.Fatalf("independent web profile was rejected: %+v", decision)
+	}
+	value.CurrentMessageHasAttachments = true
+	request, err = ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(request.Instructions, `"agent_tool_profile":"web_research"`) {
+		t.Fatal("web-only profile was offered for an attachment request")
+	}
+}
+
 func TestConversationRouteFileDeliveryIntentIsStructuredAndActionScoped(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "请生成 PDF 文件并提供下载。",
 		Candidates: []ConversationRouteCandidate{{TaskID: "q1234567", InitiatorID: "u1234567", Status: task.StatusRunning, Revision: 4}}}

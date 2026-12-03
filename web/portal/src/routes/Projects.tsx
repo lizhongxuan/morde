@@ -14,7 +14,7 @@ import { buildMessageVariantTimeline, createMessageVariant, maxMessageVariantSca
 import type { MessageVariantAction, VersionableMessage } from '../app/message-variants';
 import { needsMessageUpload, uploadMessage } from '../app/message-upload';
 import { deliveryStatusText, routingFailureText, routingStatusText } from '../app/message-status';
-import { clearProcessingRetryKey, processingRetryKey } from '../app/message-processing-retry';
+import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import type { PendingConversationMessage } from '../app/message-outbox';
 import { outboxReceiptRequest } from '../app/message-outbox';
@@ -410,6 +410,9 @@ function UserProjects() {
       staleTime: 5_000,
       retry: false,
       refetchOnWindowFocus: false,
+      refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof projectApi.projectConversationMessageRetryEligibility>> | undefined } }) =>
+        retryEligibilityNeedsRefresh(query.state.data) ? 2000 : false,
+      refetchIntervalInBackground: true,
     };
   }) });
   const projectRetryEligibilityByMessageID = new Map(projectRetryCandidateMessages.map((message, index) =>

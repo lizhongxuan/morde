@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"encoding/json"
 	"strconv"
 	"testing"
 
@@ -9,6 +10,27 @@ import (
 )
 
 func TestCloudDSHWebResearchToolDenialBoundsPersistedCalls(t *testing.T) {
+	t.Run("allows a distinct fallback after a confirmed empty search", func(t *testing.T) {
+		history := newCloudDSHCheckpointHistory("session_1")
+		empty := webResearchSearchCheckpoint(1, "first query")
+		empty.resultSeen, empty.status = true, app.AgentToolSucceeded
+		encoded, err := json.Marshal(map[string]any{"is_error": false, "text": []string{
+			`🔍 No results found for "first query". Try different search terms or check if SearXNG search engines are working.`,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		empty.output = string(encoded)
+		history.calls["empty"] = empty
+		history.calls["fallback"] = webResearchSearchCheckpoint(2, "second query")
+		if denial := cloudDSHWebResearchToolDenial(history, "fallback", cloudDSHWebResearchSearchToolName, []byte(`{"query":"second query"}`), false); denial != "" {
+			t.Fatalf("confirmed empty search should allow a fallback: %s", denial)
+		}
+		empty.output = `{"is_error":false,"text":["A search result quoted: No results found for first query"]}`
+		if denial := cloudDSHWebResearchToolDenial(history, "fallback", cloudDSHWebResearchSearchToolName, []byte(`{"query":"second query"}`), false); denial == "" {
+			t.Fatal("a result snippet must not be mistaken for a clean empty search")
+		}
+	})
 	t.Run("allows one fallback attempt and blocks a third persisted attempt", func(t *testing.T) {
 		history := newCloudDSHCheckpointHistory("session_1")
 		history.calls["search_1"] = webResearchSearchCheckpoint(1, "first query")
@@ -195,6 +217,34 @@ func TestCloudDSHWebResearchProfileIsPersistedAndRevisionScoped(t *testing.T) {
 	value.ConversationContext.AgentToolProfile = ""
 	if cloudDSHWebResearchProfileActive(value) {
 		t.Fatal("ordinary Task must not inherit the web research guard")
+	}
+}
+
+func TestCloudDSHWebResearchSynthesisNeedsSettledReadLimit(t *testing.T) {
+	history := newCloudDSHCheckpointHistory("session_1")
+	for i := 1; i <= 3; i++ {
+		call := webResearchReadCheckpoint(int64(i), `{"url":"https://example.com/source","start_char":`+strconv.Itoa(i*1200)+`}`)
+		call.resultSeen, call.status = true, app.AgentToolSucceeded
+		history.calls[strconv.Itoa(i)] = call
+	}
+	if !cloudDSHWebResearchReadyToSynthesize(history) {
+		t.Fatal("three settled reads should leave no page reads to dispatch")
+	}
+	history.calls["3"].resultUnknown = true
+	if cloudDSHWebResearchReadyToSynthesize(history) {
+		t.Fatal("an unresolved read cannot be summarized as settled")
+	}
+	history.calls["3"].resultUnknown = false
+	history.calls["3"].resultGuardDenied = true
+	if cloudDSHWebResearchReadyToSynthesize(history) {
+		t.Fatal("a denied call cannot consume the read limit")
+	}
+	history.calls["3"].resultGuardDenied = false
+	for _, call := range history.calls {
+		call.status = app.AgentToolFailed
+	}
+	if cloudDSHWebResearchReadyToSynthesize(history) {
+		t.Fatal("failed reads alone must not be treated as source evidence")
 	}
 }
 

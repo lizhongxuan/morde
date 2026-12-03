@@ -111,6 +111,32 @@ func (b *CloudDSHToolBroker) executeBuiltinSearch(ctx context.Context, claimed t
 	if err != nil {
 		return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
 	}
+	newsQuery := ""
+	if call.Name == cloudDSHWebSearchToolName {
+		var search struct {
+			Query    string `json:"query"`
+			Category string `json:"category"`
+		}
+		if json.Unmarshal([]byte(call.Arguments), &search) == nil && search.Category == "news" {
+			newsQuery = strings.TrimSpace(search.Query)
+		}
+	}
+	if call.Name == cloudDSHWebSearchToolName && current.ConversationContext != nil &&
+		current.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearch &&
+		(current.CurrentRevision == nil || *current.CurrentRevision == 0) {
+		var search map[string]json.RawMessage
+		if json.Unmarshal(arguments, &search) != nil || search == nil {
+			return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+		}
+		search["num_results"] = json.RawMessage("3")
+		if newsQuery != "" {
+			search["num_results"] = json.RawMessage("5")
+		}
+		arguments, err = json.Marshal(search)
+		if err != nil {
+			return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+		}
+	}
 	taskContextLimit := 0
 	if call.Name == cloudDSHWebReadToolName {
 		taskContextLimit = cloudDSHBuiltinWebReadContextLimit
@@ -118,7 +144,8 @@ func (b *CloudDSHToolBroker) executeBuiltinSearch(ctx context.Context, claimed t
 	source := cloudDSHMCPExecutionSource{
 		connectorID: BuiltinSearchMCPConnectorID, connectorRevision: 1, grantVersion: current.Authorization.Version,
 		scope: identity.ScopeTaskSubmit, remoteTool: remoteTool, taskContextLimit: taskContextLimit,
-		client: cloudDSHCachedBuiltinSearchClient{delegate: b.builtinSearch, cache: b.builtinSearchCache, task: current},
+		client: cloudDSHCachedBuiltinSearchClient{delegate: b.builtinSearch, cache: b.builtinSearchCache, task: current, newsQuery: newsQuery,
+			reauthorize: func(ctx context.Context) error { return b.authorizeBuiltinSearch(ctx, current) }},
 		headers: func(ctx context.Context) (http.Header, error) {
 			return nil, b.authorizeBuiltinSearch(ctx, current)
 		},

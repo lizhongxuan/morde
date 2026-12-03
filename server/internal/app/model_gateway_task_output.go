@@ -51,6 +51,9 @@ func (s *ModelGatewayService) fitTaskModelOutput(ctx context.Context, request Mo
 	if limit < minimum {
 		err := domain.NewError(domain.CodeQuotaExceeded, "available model quota cannot support the minimum output for this request")
 		err.Details["reason"] = TaskModelBudgetStageMinimumReason
+		err.Details["request_input_reserved_tokens"] = input
+		err.Details["available_output_tokens"] = limit
+		err.Details["minimum_output_tokens"] = minimum
 		return ModelRequest{}, err
 	}
 	request.MaxOutputTokens = int(limit)
