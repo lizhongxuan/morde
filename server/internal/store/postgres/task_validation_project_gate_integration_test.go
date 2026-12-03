@@ -132,7 +132,7 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		id  string
 		raw []byte
 	}
-	createRun := func(label, checkID string, check task.PlanVerificationCheck, checkpoint int64, code int, trusted bool) gateRun {
+	createRun := func(label, checkID string, check task.PlanVerificationCheck, checkpoint int64, code int, trusted bool, runSnapshot string, persistResult bool) gateRun {
 		details, err := store.GetTask(ctx, current.ID, current.OwnerID)
 		if err != nil {
 			t.Fatal(err)
@@ -155,7 +155,7 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		if _, err = store.UpdateOperation(ctx, taskPlanOperationUpdate(current, fixture.host, created, 0, "", opStatus)); err != nil {
 			t.Fatal(err)
 		}
-		raw := taskValidationPlanRunnerResult(t, check, plan, current, created.ID, requestDigest, viewID, bindingVersion, checkpoint, snapshot, code, "")
+		raw := taskValidationPlanRunnerResult(t, check, plan, current, created.ID, requestDigest, viewID, bindingVersion, checkpoint, runSnapshot, code, "")
 		var shell map[string]json.RawMessage
 		if err = json.Unmarshal(raw, &shell); err != nil {
 			t.Fatal(err)
@@ -182,7 +182,7 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 				OperationID: created.ID, TaskID: current.ID, WorkspaceID: workspaceID, WorkspaceDirectory: current.ID + "/" + viewID,
 				BindingVersion: bindingVersion, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: checkpoint, WorkingDirectory: check.WorkingDirectory,
 				CommandSHA256: hashTextDigest(check.Command), DefinitionPath: filePath, DefinitionSHA256: fileHashes[filePath],
-				WorkspaceSnapshotSHA256Before: snapshot, WorkspaceSnapshotSHA256After: snapshot,
+				WorkspaceSnapshotSHA256Before: runSnapshot, WorkspaceSnapshotSHA256After: runSnapshot,
 				EnvironmentSHA256: env, ToolchainSHA256: hashTextDigest("fixture toolchain"), DependencyLockSHA256: dependencyLockSHA256,
 				DependencyInventorySHA256: hashTextDigest("fixture dependencies"), DependencyCount: 1, TargetInventorySHA256: hashTextDigest("fixture targets"), TargetCount: 1, ExitCode: code}
 			if check.Kind == task.PlanVerificationCheckTypecheck {
@@ -212,15 +212,17 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = storeTaskValidationReplayTestHostResult(ctx, store, created.ID, string(raw)); err != nil {
-			t.Fatal(err)
+		if persistResult {
+			if err = storeTaskValidationReplayTestHostResult(ctx, store, created.ID, string(raw)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return gateRun{id: created.ID, raw: raw}
 	}
-	failed := createRun("failed_preflight", "build", build, inputRevision, 125, false)
+	failed := createRun("failed_preflight", "build", build, inputRevision, 125, false, snapshot, true)
 	_ = failed
-	tsRun := createRun("typecheck_a", "typecheck", typecheck, inputRevision, 0, true)
-	lintRun := createRun("lint_a", "lint", lint, inputRevision, 0, true)
+	tsRun := createRun("typecheck_a", "typecheck", typecheck, inputRevision, 0, true, snapshot, true)
+	lintRun := createRun("lint_a", "lint", lint, inputRevision, 0, true, snapshot, true)
 	service, _ := taskWorkspacePublishTestService(t, store)
 	cmd := app.TaskWorkspacePublishCommand{OwnerID: current.OwnerID, TaskID: current.ID, WorkspaceID: workspaceID, HostID: fixture.host.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version, BindingVersion: bindingVersion, InputRevision: inputRevision, BaseRevision: inputRevision, InputManifestSHA256: hex.EncodeToString(inputDigest), ViewID: viewID, HostFence: app.AgentHostFence{RuntimeGeneration: fixture.host.RuntimeGeneration, RuntimeInstanceID: fixture.host.RuntimeInstanceID, ControlVersion: fixture.host.ControlVersion, AIAllowed: true}, OperationKey: "task-workspace-publish:s1234567:" + workspaceID, RequestHash: hashBytes("publish-project-gate-a")}
 	if _, err := service.ReserveTaskWorkspacePublish(ctx, cmd); err != nil {
@@ -245,12 +247,12 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := app.TaskValidationReviewClaim{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID, ConversationID: current.ConversationID, TaskRevision: plan.TaskRevision, ResultSHA256: hashBytes("project gate review"), ClaimGeneration: 1, LeaseOwner: "project-gate-test"}
-	seedCandidateResult := func() {
+	seedCandidateResult := func(candidate app.TaskWorkspacePublishReceipt, candidateManifest, publishStepID string) {
 		t.Helper()
-		if err := store.pool.QueryRow(ctx, `UPDATE tasks SET current_step='s1234567',event_seq=event_seq+1 WHERE id=$1 RETURNING event_seq`, claim.TaskID).Scan(&claim.ResultEventSequence); err != nil {
+		if err := store.pool.QueryRow(ctx, `UPDATE tasks SET current_step=$2,event_seq=event_seq+1 WHERE id=$1 RETURNING event_seq`, claim.TaskID, publishStepID).Scan(&claim.ResultEventSequence); err != nil {
 			t.Fatal(err)
 		}
-		payload, err := json.Marshal(map[string]any{"detail": map[string]any{"workspace_candidate_state": "fixed", "workspace_candidate": map[string]any{"task_revision": claim.TaskRevision, "agent_generation": current.AgentGeneration, "workspace_id": workspaceID, "input_revision": inputRevision, "input_manifest_sha256": hex.EncodeToString(inputDigest), "base_revision": published.BaseRevision, "workspace_revision": published.PublishedRevision, "manifest_sha256": manifest}}})
+		payload, err := json.Marshal(map[string]any{"detail": map[string]any{"workspace_candidate_state": "fixed", "workspace_candidate": map[string]any{"task_revision": claim.TaskRevision, "agent_generation": current.AgentGeneration, "workspace_id": workspaceID, "input_revision": inputRevision, "input_manifest_sha256": hex.EncodeToString(inputDigest), "base_revision": candidate.BaseRevision, "workspace_revision": candidate.PublishedRevision, "manifest_sha256": candidateManifest}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -258,9 +260,12 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seedCandidateResult()
-	proof := &app.TaskValidationFinalWorkspaceSnapshotProof{Claim: claim, TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, HostID: fixture.host.ID, RuntimeGeneration: fixture.host.RuntimeGeneration, RuntimeInstanceID: fixture.host.RuntimeInstanceID, ControlVersion: fixture.host.ControlVersion, WorkspaceID: workspaceID, BindingVersion: bindingVersion, InputRevision: inputRevision, WorkspaceCheckpointRevision: published.PublishedRevision, InputManifestSHA256: hex.EncodeToString(inputDigest), ViewID: viewID, SnapshotSHA256: snapshot}
-	replay := func() *app.TaskValidationReplayEvidence {
+	seedCandidateResult(published, manifest, "s1234567")
+	makeProof := func(candidate app.TaskWorkspacePublishReceipt, candidateSnapshot string) *app.TaskValidationFinalWorkspaceSnapshotProof {
+		return &app.TaskValidationFinalWorkspaceSnapshotProof{Claim: claim, TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, HostID: fixture.host.ID, RuntimeGeneration: fixture.host.RuntimeGeneration, RuntimeInstanceID: fixture.host.RuntimeInstanceID, ControlVersion: fixture.host.ControlVersion, WorkspaceID: workspaceID, BindingVersion: bindingVersion, InputRevision: inputRevision, WorkspaceCheckpointRevision: candidate.PublishedRevision, InputManifestSHA256: hex.EncodeToString(inputDigest), ViewID: viewID, SnapshotSHA256: candidateSnapshot}
+	}
+	proof := makeProof(published, snapshot)
+	replay := func(finalProof *app.TaskValidationFinalWorkspaceSnapshotProof) *app.TaskValidationReplayEvidence {
 		tx, err := store.pool.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -270,21 +275,21 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := store.loadTaskValidationPlanCheckReplay(ctx, tx, claim, plan, facts, proof)
+		result, err := store.loadTaskValidationPlanCheckReplay(ctx, tx, claim, plan, facts, finalProof)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return result
 	}
-	pending := replay()
+	pending := replay(proof)
 	if pending.State != app.TaskValidationReplayPending || len(pending.Checks) != 3 || pending.Checks[0].Status != app.TaskValidationReplayPending || pending.Checks[1].Status != app.TaskValidationReplayPass || pending.Checks[2].Status != app.TaskValidationReplayPass {
 		t.Fatalf("untrusted nonzero preflight should remain pending while other checks pass: %+v", pending)
 	}
 	t.Log("Host applied-revision and Runtime receipts are test fixtures; Workspace publication used the real service")
-	buildRun := createRun("build_after_publication", "build", build, published.PublishedRevision, 0, true)
-	seedCandidateResult()
-	proof.Claim = claim
-	if got := replay(); got.State != app.TaskValidationReplayPass || got.Checks[0].OperationID != buildRun.id || got.Checks[1].OperationID != tsRun.id || got.Checks[2].OperationID != lintRun.id {
+	buildRun := createRun("build_after_publication", "build", build, published.PublishedRevision, 0, true, snapshot, true)
+	seedCandidateResult(published, manifest, "s1234567")
+	proof = makeProof(published, snapshot)
+	if got := replay(proof); got.State != app.TaskValidationReplayPass || got.Checks[0].OperationID != buildRun.id || got.Checks[1].OperationID != tsRun.id || got.Checks[2].OperationID != lintRun.id {
 		t.Fatalf("matching build and typecheck did not pass: %+v", got)
 	}
 
@@ -338,9 +343,127 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if got := replay(); got.State != app.TaskValidationReplayPending {
+			if got := replay(proof); got.State != app.TaskValidationReplayPending {
 				t.Fatalf("tampered %s unexpectedly passed: %s", test.name, fmt.Sprint(got.State))
 			}
 		})
+	}
+
+	// Keep an A build result undelivered, publish B, and then deliver A late.
+	// The current ProjectGate replay must remain pending until B's own required
+	// build, typecheck, and lint receipts have all arrived.
+	lateA := createRun("late_build_a", "build", build, published.PublishedRevision, 0, true, snapshot, false)
+	candidateBSourceFiles := append([]workspace.File(nil), sourceFiles...)
+	replacement := []byte("candidate B\n")
+	replacementSum := sha256.Sum256(replacement)
+	replacementDigest := hex.EncodeToString(replacementSum[:])
+	blocks[replacementDigest] = replacement
+	updated := false
+	for i := range candidateBSourceFiles {
+		if candidateBSourceFiles[i].Path != "report.txt" {
+			continue
+		}
+		candidateBSourceFiles[i] = workspace.File{Path: "report.txt", SizeBytes: int64(len(replacement)), SHA256: replacementDigest, Mode: 420,
+			Chunks: []workspace.Chunk{{SHA256: replacementDigest, SizeBytes: int64(len(replacement))}}}
+		updated = true
+		break
+	}
+	if !updated {
+		t.Fatal("candidate B fixture did not contain report.txt")
+	}
+	bFiles, bDirectories, bManifest := taskWorkspacePublishSnapshot(t, candidateBSourceFiles, nil)
+	bSnapshot, err := taskValidationWorkspaceSnapshotSHA256(bFiles, nil, bDirectories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCommand := cmd
+	bCommand.BaseRevision = published.PublishedRevision
+	bCommand.OperationKey = "task-workspace-publish:s2345678:" + workspaceID
+	bCommand.RequestHash = hashBytes("publish-project-gate-b")
+	if _, err := service.ReserveTaskWorkspacePublish(ctx, bCommand); err != nil {
+		t.Fatalf("reserve candidate B: %v", err)
+	}
+	publishedB, err := service.CommitTaskWorkspacePublish(ctx, bCommand, bFiles, nil, bDirectories, bManifest, func(_ context.Context, digest string) ([]byte, error) {
+		body, ok := blocks[digest]
+		if !ok {
+			return nil, errors.New("unexpected candidate B block")
+		}
+		return append([]byte(nil), body...), nil
+	})
+	if err != nil || publishedB.State != app.TaskWorkspacePublishSucceeded || publishedB.BaseRevision != published.PublishedRevision {
+		t.Fatalf("publish candidate B: %+v err=%v", publishedB, err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=$3 WHERE host_id=$1 AND workspace_id=$2 AND desired_revision=$3`, fixture.host.ID, workspaceID, publishedB.PublishedRevision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`, current.ID, publishedB.PublishedRevision); err != nil {
+		t.Fatal(err)
+	}
+	// Create the B check operations before the terminal candidate result. The
+	// result event records the completed Task step that owns the publication;
+	// its Host receipts can then arrive late and be replayed incrementally.
+	bBuild := createRun("build_b", "build", build, publishedB.PublishedRevision, 0, true, bSnapshot, false)
+	bTypecheck := createRun("typecheck_b", "typecheck", typecheck, publishedB.PublishedRevision, 0, true, bSnapshot, false)
+	bLint := createRun("lint_b", "lint", lint, publishedB.PublishedRevision, 0, true, bSnapshot, false)
+	for _, item := range []struct {
+		run   gateRun
+		check task.PlanVerificationCheck
+	}{{bBuild, build}, {bTypecheck, typecheck}, {bLint, lint}} {
+		shell, ok := taskValidationReplayShellResultFromJSON(string(item.run.raw))
+		if !ok {
+			t.Fatalf("parse candidate B %s result", item.check.Kind)
+		}
+		receipt := taskValidationProjectGateReceipt(shell)
+		if receipt == nil {
+			t.Fatalf("candidate B %s result is missing its fixture receipt", item.check.Kind)
+		}
+		row := taskValidationReplayBinding{executionID: item.run.id, operationBindingVersion: bindingVersion,
+			operationCheckpoint: publishedB.PublishedRevision}
+		if !validTaskValidationProjectGateReceipt(receipt, item.check, claim,
+			taskValidationReplayTask{workspaceID: workspaceID}, row, shell) {
+			t.Fatalf("candidate B %s fixture receipt failed validation: operation=%s checkpoint=%d snapshot=%s preflight=%t",
+				item.check.Kind, receipt.OperationID, receipt.WorkspaceCheckpointRevision, receipt.WorkspaceSnapshotSHA256After, receipt.Preflight != nil)
+		}
+	}
+	seedCandidateResult(publishedB, bManifest, "s2345678")
+	proofB := makeProof(publishedB, bSnapshot)
+	if got := replay(proofB); got.State != app.TaskValidationReplayPending {
+		t.Fatalf("candidate B without its own gate receipts did not remain pending: %+v", got)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, store, lateA.id, string(lateA.raw)); err != nil {
+		t.Fatal(err)
+	}
+	if got := replay(proofB); got.State != app.TaskValidationReplayPending {
+		t.Fatalf("late candidate A build receipt changed candidate B: %+v", got)
+	}
+
+	if err := storeTaskValidationReplayTestHostResult(ctx, store, bBuild.id, string(bBuild.raw)); err != nil {
+		t.Fatal(err)
+	}
+	partialBuild := replay(proofB)
+	if partialBuild.State != app.TaskValidationReplayPending || len(partialBuild.Checks) != 3 || partialBuild.Checks[0].OperationID != bBuild.id || partialBuild.Checks[0].Status != app.TaskValidationReplayPass || partialBuild.Checks[1].Status != app.TaskValidationReplayPending || partialBuild.Checks[2].Status != app.TaskValidationReplayPending {
+		t.Fatalf("candidate B with only a build receipt should stay pending: %+v", partialBuild)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, store, bTypecheck.id, string(bTypecheck.raw)); err != nil {
+		t.Fatal(err)
+	}
+	partialTypecheck := replay(proofB)
+	if partialTypecheck.State != app.TaskValidationReplayPending || partialTypecheck.Checks[0].OperationID != bBuild.id || partialTypecheck.Checks[1].OperationID != bTypecheck.id || partialTypecheck.Checks[1].Status != app.TaskValidationReplayPass || partialTypecheck.Checks[2].Status != app.TaskValidationReplayPending {
+		t.Fatalf("candidate B without its lint receipt should stay pending: %+v", partialTypecheck)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, store, bLint.id, string(bLint.raw)); err != nil {
+		t.Fatal(err)
+	}
+	completeB := replay(proofB)
+	if completeB.State != app.TaskValidationReplayPass || completeB.Checks[0].OperationID != bBuild.id || completeB.Checks[1].OperationID != bTypecheck.id || completeB.Checks[2].OperationID != bLint.id {
+		t.Fatalf("candidate B with all of its own gate receipts did not pass: %+v", completeB)
+	}
+	for _, run := range []gateRun{lateA, bBuild, bTypecheck, bLint} {
+		if err := storeTaskValidationReplayTestHostResult(ctx, store, run.id, string(run.raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := replay(proofB); got.State != app.TaskValidationReplayPass || got.Checks[0].OperationID != bBuild.id || got.Checks[1].OperationID != bTypecheck.id || got.Checks[2].OperationID != bLint.id {
+		t.Fatalf("redelivered/late receipts changed the fully verified B candidate: %+v", got)
 	}
 }
