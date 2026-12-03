@@ -528,7 +528,7 @@ func (m *Manager) Capabilities(request contract.CapabilitiesRequest) (contract.C
 	}
 	capabilities := []string{"operation.execute", "operation.query", "operation.cancel", "control.fence", "control.quiesce", "task_lease.fence"}
 	if m.taskWorkspaceViewStore != nil {
-		capabilities = append(capabilities, "workspace.task_view", "workspace.task_baseline_view")
+		capabilities = append(capabilities, "workspace.task_view", "workspace.task_baseline_view", contract.ProjectGateSnapshotCapability)
 	}
 	seen := make(map[string]struct{}, len(capabilities)+len(m.handlers))
 	for _, capability := range capabilities {
@@ -734,6 +734,10 @@ func (m *Manager) SetTaskWorkspaceView(ctx context.Context, taskID string, reque
 	if m.taskWorkspaceAdvancing[taskID] || m.taskWorkspaceBaselinePinning[taskID] {
 		m.mu.Unlock()
 		return contract.SetTaskWorkspaceViewResponse{}, ErrFenceRejected
+	}
+	if request.PreservePublication && m.taskWorkspacePublishing[taskID].viewID != "" {
+		m.mu.Unlock()
+		return contract.SetTaskWorkspaceViewResponse{}, ErrOperationsPending
 	}
 	if previous, ok := m.taskWorkspaceViews[taskID]; ok {
 		if previous.workspaceID != request.WorkspaceID || previous.bindingVersion != request.BindingVersion ||
@@ -1065,6 +1069,9 @@ func (m *Manager) TaskWorkspaceManifestPage(ctx context.Context, taskID string, 
 	if m.taskWorkspaceViewStore == nil {
 		return contract.TaskWorkspaceManifestResponse{}, ErrCapabilityUnavailable
 	}
+	if request.GateSnapshotOnly {
+		return m.taskWorkspaceGateSnapshot(ctx, taskID, request)
+	}
 	pinnedManifest, err := m.beginTaskWorkspacePublish(taskID, request)
 	if err != nil {
 		return contract.TaskWorkspaceManifestResponse{}, err
@@ -1322,7 +1329,7 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 			return contract.Operation{}, ErrFenceRejected
 		}
 		if baseline, baselineOK := m.taskWorkspaceBaselineViews[request.TaskID]; baselineOK && request.WorkspaceViewID == baseline.viewID {
-			if request.RegressionTestPair != nil {
+			if request.RegressionTestPair != nil || request.ProjectGateCheck != nil {
 				m.mu.Unlock()
 				return contract.Operation{}, ErrFenceRejected
 			}
@@ -1370,7 +1377,7 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 			}
 		}
 		request.WorkspaceDirectory = request.TaskID + "/" + request.WorkspaceViewID
-	} else if request.WorkspaceID != "" || request.BindingVersion != 0 || request.WorkspaceViewID != "" || request.WorkspaceCheckpointRevision != 0 || request.RegressionTestPair != nil {
+	} else if request.WorkspaceID != "" || request.BindingVersion != 0 || request.WorkspaceViewID != "" || request.WorkspaceCheckpointRevision != 0 || request.RegressionTestPair != nil || request.ProjectGateCheck != nil {
 		m.mu.Unlock()
 		return contract.Operation{}, ErrInvalidRequest
 	}
@@ -1380,6 +1387,19 @@ func (m *Manager) Submit(ctx context.Context, request contract.ExecuteRequest) (
 			return contract.Operation{}, ErrOperationConflict
 		}
 		return cloneOperation(previous.Operation), nil
+	}
+	// A gate measures one candidate snapshot. Do not allow another Runtime
+	// operation to mutate the same Task view while that measurement is active,
+	// or start the gate while a prior operation is still using that view.
+	if request.WorkspaceViewID != "" {
+		for _, existing := range m.ops {
+			if existing.Operation.TaskID == request.TaskID && existing.Operation.WorkspaceViewID == request.WorkspaceViewID &&
+				isPending(existing.Operation.Status) && (request.ProjectGateCheck != nil ||
+				existing.Request != nil && existing.Request.ProjectGateCheck != nil) {
+				m.mu.Unlock()
+				return contract.Operation{}, ErrFenceRejected
+			}
+		}
 	}
 	operation := contract.Operation{
 		HostID:            request.HostID,
@@ -1988,6 +2008,11 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 		request.Capability != "shell.exec" || request.Action != "run" || !contract.WorkspaceScopedCapability(request.Capability)) {
 		return nil, "", ErrInvalidRequest
 	}
+	if request.ProjectGateCheck != nil && (!contract.ValidProjectGateCheck(*request.ProjectGateCheck) ||
+		request.Capability != "shell.exec" || request.Action != "run" || request.WorkspaceViewID == "" ||
+		request.RegressionTestPair != nil || request.OutputCapture != nil) {
+		return nil, "", ErrInvalidRequest
+	}
 	decoder := json.NewDecoder(bytes.NewReader(request.Arguments))
 	decoder.UseNumber()
 	var value any
@@ -2019,6 +2044,7 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 		Arguments          json.RawMessage                             `json:"arguments"`
 		OutputCapture      *contract.SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
 		RegressionTestPair *contract.RegressionTestPairRequest         `json:"regression_test_pair,omitempty"`
+		ProjectGateCheck   *contract.ProjectGateCheck                  `json:"project_gate_check,omitempty"`
 	}{
 		ProtocolVersion: request.ProtocolVersion, HostID: request.HostID,
 		Generation: request.RuntimeGeneration, InstanceID: request.RuntimeInstanceID,
@@ -2027,7 +2053,7 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 		WorkspaceViewID: request.WorkspaceViewID, CheckpointRevision: request.WorkspaceCheckpointRevision,
 		OperationID: request.OperationID, LeaseVersion: request.LeaseVersion,
 		Capability: request.Capability, Action: request.Action, Arguments: arguments, OutputCapture: request.OutputCapture,
-		RegressionTestPair: request.RegressionTestPair,
+		RegressionTestPair: request.RegressionTestPair, ProjectGateCheck: request.ProjectGateCheck,
 	}
 	encoded, err := json.Marshal(stable)
 	if err != nil {
@@ -2234,6 +2260,10 @@ func cloneRequest(request *contract.ExecuteRequest) *contract.ExecuteRequest {
 	if request.RegressionTestPairIdentity != nil {
 		identity := *request.RegressionTestPairIdentity
 		copyOfRequest.RegressionTestPairIdentity = &identity
+	}
+	if request.ProjectGateCheck != nil {
+		gate := *request.ProjectGateCheck
+		copyOfRequest.ProjectGateCheck = &gate
 	}
 	return &copyOfRequest
 }

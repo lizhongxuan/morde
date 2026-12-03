@@ -429,6 +429,7 @@ type SetTaskWorkspaceViewRequest struct {
 	InputRevision               int64  `json:"input_revision"`
 	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
 	ManifestSHA256              string `json:"manifest_sha256"`
+	PreservePublication         bool   `json:"preserve_publication,omitempty"`
 }
 
 type SetTaskWorkspaceViewResponse struct {
@@ -636,6 +637,7 @@ type TaskWorkspaceManifestRequest struct {
 	ManifestSHA256              string `json:"manifest_sha256,omitempty"`
 	AfterPath                   string `json:"after_path,omitempty"`
 	Limit                       int    `json:"limit"`
+	GateSnapshotOnly            bool   `json:"gate_snapshot_only,omitempty"`
 }
 
 type TaskWorkspaceBlockRequest struct {
@@ -814,6 +816,7 @@ type ExecuteRequest struct {
 	OutputCapture               *SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
 	RegressionTestPair          *RegressionTestPairRequest         `json:"regression_test_pair,omitempty"`
 	RegressionTestPairIdentity  *RegressionTestPairIdentity        `json:"-"`
+	ProjectGateCheck            *ProjectGateCheck                  `json:"project_gate_check,omitempty"`
 }
 
 type Operation struct {

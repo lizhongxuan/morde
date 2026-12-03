@@ -791,6 +791,10 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 	stepItem := steps["items"].(map[string]any)
 	check := stepItem["properties"].(map[string]any)["verification_check"].(map[string]any)
 	checkProperties := check["properties"].(map[string]any)
+	workingDirectory, ok := checkProperties["working_directory"].(map[string]any)
+	if !ok || workingDirectory["type"] != "string" || workingDirectory["maxLength"] != float64(512) {
+		t.Fatalf("check schema does not expose a bounded working directory: %+v", checkProperties["working_directory"])
+	}
 	if _, ok := checkProperties["requirement_source"]; !ok {
 		t.Fatal("legacy typed check schema does not expose server-resolved requirement sources")
 	}

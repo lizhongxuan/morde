@@ -378,7 +378,7 @@ func (e *RuntimeToolExecutor) Prepare(ctx context.Context, request AgentToolRequ
 	bindingVersion := int64(0)
 	if workspaceID != "" {
 		if runtimeclient.WorkspaceScopedCapability(mapping.capability) {
-			bindingVersion, _, err = session.SetTaskWorkspaceView(ctx, current, workspaceID, 0)
+			bindingVersion, _, err = session.setTaskWorkspaceView(ctx, current, workspaceID, 0, projectGateSelected(ctx, mapping.name, current.ID))
 		} else {
 			bindingVersion, err = session.SyncTaskWorkspaceBindings(ctx, current, workspaceID, 0)
 		}
@@ -585,7 +585,7 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 				return AgentToolResult{}, baselineErr
 			}
 			var sourceViewID string
-			_, sourceViewID, err = session.SetTaskWorkspaceView(ctx, current, preparation.WorkspaceID, preparation.BindingVersion)
+			_, sourceViewID, err = session.setTaskWorkspaceView(ctx, current, preparation.WorkspaceID, preparation.BindingVersion, projectGateSelected(ctx, mapping.name, current.ID))
 			if err != nil {
 				if domain.CodeOf(err) == domain.CodeWorkspaceConflict {
 					return workspaceInputChangedResult(), nil
@@ -614,12 +614,27 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 	var runtimeCaptureIdentity *runtimeclient.SupplementalOutputCaptureIdentity
 	var appCaptureIdentity TaskStepOutputCaptureIdentity
 	var regressionTestPair *runtimeclient.RegressionTestPairRequest
+	var projectGate *runtimeclient.ProjectGateCheck
+	if mapping.name == runtimeToolShellExec {
+		if activity, ok := cloudDSHToolActivityFromContext(ctx); ok && activity.current.ID == current.ID {
+			if kind, cwd, selected := projectGatePlanScope(activity.verificationCheck); selected {
+				projectGate = candidateProjectGateCheckRequest(ctx, current, preparation, session, workspaceViewID,
+					workspaceCheckpointRevision, kind, cwd)
+				if projectGate == nil {
+					// The snapshot probe is read-only and the shell operation has
+					// not been sent. Do not turn a known pre-dispatch failure into
+					// an ambiguous side effect that cannot be retried safely.
+					return AgentToolResult{Status: AgentToolFailed, Output: `{"error":"project_gate_unavailable"}`}, nil
+				}
+			}
+		}
+	}
 	if mapping.name == runtimeToolShellExec && preparation.WorkspaceID != "" &&
 		workspaceViewID != "" && workspaceCheckpointRevision > 0 {
 		regressionTestPair = e.candidateRegressionTestPairRequest(ctx, current, request, preparation, session,
 			workspaceViewID, workspaceCheckpointRevision)
 	}
-	if regressionTestPair != nil {
+	if regressionTestPair != nil || projectGate != nil {
 		// Trusted Go pairing does not support supplemental output capture. The
 		// structured runner receipt carries the test facts; keep this opt-in
 		// capture explicitly unrecorded instead of suppressing the pair path.
@@ -685,6 +700,10 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 		operation, err = e.operations.ExecuteWithRegressionTestPair(operationCtx, session, current.ID, request.OperationID,
 			current.Lease.Version, mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,
 			workspaceViewID, workspaceCheckpointRevision, inputRevision, *regressionTestPair)
+	} else if projectGate != nil {
+		operation, err = e.operations.ExecuteWithProjectGateCheck(operationCtx, session, current.ID, request.OperationID,
+			current.Lease.Version, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,
+			workspaceViewID, workspaceCheckpointRevision, inputRevision, *projectGate)
 	} else {
 		operation, err = e.operations.Execute(operationCtx, session, current.ID, request.OperationID, current.Lease.Version,
 			mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,

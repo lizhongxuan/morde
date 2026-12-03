@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"reflect"
 	"strings"
 	"time"
@@ -1067,6 +1068,7 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 	}
 	check := selected.VerificationCheck
 	if call.Name != runtimeToolShellExec || !validTaskPlanVerificationCommand(*check) ||
+		!task.ValidPlanVerificationWorkingDirectory(check.WorkingDirectory) ||
 		!domain.ValidWorkspaceID(details.Task.WorkspaceID) || details.Task.WorkspaceCheckpointRevision == nil {
 		return nil, domain.NewError(domain.CodeConflict, "verification check selection is incomplete")
 	}
@@ -1074,16 +1076,38 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 	if decodeStrictRuntimeResult([]byte(call.Arguments), &arguments) != nil {
 		return nil, domain.InvalidArgument("tool_call.arguments", "verification check arguments are invalid")
 	}
-	if _, hasCWD := arguments["cwd"]; hasCWD {
-		return nil, domain.NewError(domain.CodeConflict, "verification check must use the Task Workspace root")
+	_, _, projectGate := projectGatePlanScope(check)
+	for name := range arguments {
+		if name != "workspace_id" && name != "command" && name != "cwd" && (name != "timeout" || !projectGate) {
+			return nil, domain.InvalidArgument("tool_call.arguments", "verification check arguments are invalid")
+		}
 	}
 	var shellArguments struct {
 		WorkspaceID string `json:"workspace_id"`
 		Command     string `json:"command"`
+		CWD         string `json:"cwd"`
+		Timeout     *int64 `json:"timeout,omitempty"`
 	}
 	if decodeStrictRuntimeResult([]byte(call.Arguments), &shellArguments) != nil ||
-		shellArguments.WorkspaceID != details.Task.WorkspaceID || shellArguments.Command != check.Command {
+		shellArguments.WorkspaceID != details.Task.WorkspaceID || shellArguments.Command != check.Command ||
+		(shellArguments.Timeout != nil && (*shellArguments.Timeout < 1 || *shellArguments.Timeout > 300)) {
 		return nil, domain.NewError(domain.CodeConflict, "verification check command does not match the current plan")
+	}
+	_, hasCWD := arguments["cwd"]
+	if check.WorkingDirectory == "" || check.WorkingDirectory == "." {
+		if hasCWD {
+			return nil, domain.NewError(domain.CodeConflict, "verification check must use the Task Workspace root")
+		}
+	} else {
+		// Existing trusted Go test and baseline-pair runners are rooted at the
+		// Workspace root. A subdirectory must not silently reuse those receipts.
+		fields := strings.Fields(check.Command)
+		if len(fields) >= 2 && fields[0] == "go" && fields[1] == "test" {
+			return nil, domain.NewError(domain.CodeConflict, "Go test verification must use the Task Workspace root")
+		}
+		if !hasCWD || !validCloudDSHVerificationCWD(shellArguments.CWD, details.Task.WorkspaceID, check.WorkingDirectory) {
+			return nil, domain.NewError(domain.CodeConflict, "verification check working directory does not match the current plan")
+		}
 	}
 	copy := *check
 	copy.CoveragePaths = append([]string(nil), check.CoveragePaths...)
@@ -1096,6 +1120,21 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 		copy.RequirementSource = &source
 	}
 	return &copy, nil
+}
+
+// The Runtime must also verify the prefix against its configured Workspace
+// root; the broker can only check the canonical Workspace ID and plan suffix.
+func validCloudDSHVerificationCWD(cwd, workspaceID, directory string) bool {
+	if !path.IsAbs(cwd) || path.Clean(cwd) != cwd || strings.ContainsRune(cwd, '\\') ||
+		!strings.HasSuffix(cwd, "/"+workspaceID+"/"+directory) {
+		return false
+	}
+	for _, r := range cwd {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // Complete only commits a dsh result after the worker has confirmed its
@@ -3673,6 +3712,7 @@ var safeRuntimeToolFailureCodes = map[string]struct{}{
 	"invalid_runtime_result":      {},
 	"invalid_shell_result":        {},
 	"invalid_window_list":         {},
+	"project_gate_unavailable":    {},
 	"runtime_operation_failed":    {},
 }
 

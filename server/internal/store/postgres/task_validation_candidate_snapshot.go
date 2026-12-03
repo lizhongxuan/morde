@@ -20,6 +20,7 @@ import (
 type taskValidationCurrentCandidate struct {
 	published taskCompletionWorkspaceCandidate
 	snapshot  string
+	files     []workspace.File
 }
 
 // The caller evaluates under the Task/Workspace fences. The result event and
@@ -83,7 +84,7 @@ AND event_type='task.result' AND task_revision=$3 AND result_content_sha256=$4 F
 	if err != nil {
 		return nil, nil
 	}
-	return &taskValidationCurrentCandidate{published: *candidate, snapshot: snapshot}, nil
+	return &taskValidationCurrentCandidate{published: *candidate, snapshot: snapshot, files: files}, nil
 }
 
 // taskValidationWorkspaceSnapshotSHA256 uses the Runtime's content digest,

@@ -53,7 +53,7 @@ func RuntimeComputerTools() []RuntimeComputerToolDefinition {
 // instance reports that ID as not found.
 func (r *RuntimeOperationRunner) Execute(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string, leaseVersion int64, capability, action string, arguments []byte, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64) (runtimeclient.Operation, error) {
 	return r.execute(ctx, session, runtimeTaskID, operationID, leaseVersion, capability, action, arguments,
-		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, nil)
+		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, nil, nil)
 }
 
 func (r *RuntimeOperationRunner) ExecuteWithRegressionTestPair(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string,
@@ -64,7 +64,7 @@ func (r *RuntimeOperationRunner) ExecuteWithRegressionTestPair(ctx context.Conte
 		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidArgument, "regression test pair identity is invalid")
 	}
 	return r.execute(ctx, session, runtimeTaskID, operationID, leaseVersion, capability, action, arguments,
-		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, &pair)
+		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, &pair, nil)
 }
 
 func (r *RuntimeOperationRunner) ExecuteWithSupplementalOutputCapture(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string,
@@ -76,10 +76,17 @@ func (r *RuntimeOperationRunner) ExecuteWithSupplementalOutputCapture(ctx contex
 		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidArgument, "supplemental output capture identity is invalid")
 	}
 	return r.execute(ctx, session, runtimeTaskID, operationID, leaseVersion, capability, action, arguments,
-		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, &identity, nil)
+		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, &identity, nil, nil)
 }
 
-func (r *RuntimeOperationRunner) execute(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string, leaseVersion int64, capability, action string, arguments []byte, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64, outputCapture *runtimeclient.SupplementalOutputCaptureIdentity, regressionTestPair *runtimeclient.RegressionTestPairRequest) (runtimeclient.Operation, error) {
+func (r *RuntimeOperationRunner) ExecuteWithProjectGateCheck(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string,
+	leaseVersion int64, arguments []byte, workspaceID string, bindingVersion int64, workspaceViewID string,
+	workspaceCheckpointRevision int64, inputRevision *int64, gate runtimeclient.ProjectGateCheck) (runtimeclient.Operation, error) {
+	return r.execute(ctx, session, runtimeTaskID, operationID, leaseVersion, "shell.exec", "run", arguments,
+		workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, nil, nil, &gate)
+}
+
+func (r *RuntimeOperationRunner) execute(ctx context.Context, session *RuntimeSession, runtimeTaskID, operationID string, leaseVersion int64, capability, action string, arguments []byte, workspaceID string, bindingVersion int64, workspaceViewID string, workspaceCheckpointRevision int64, inputRevision *int64, outputCapture *runtimeclient.SupplementalOutputCaptureIdentity, regressionTestPair *runtimeclient.RegressionTestPairRequest, gate *runtimeclient.ProjectGateCheck) (runtimeclient.Operation, error) {
 	if err := validateRuntimeOperationCall(session, runtimeTaskID, operationID, leaseVersion, capability, action); err != nil {
 		return runtimeclient.Operation{}, err
 	}
@@ -90,7 +97,7 @@ func (r *RuntimeOperationRunner) execute(ctx context.Context, session *RuntimeSe
 	if !json.Valid(trimmed) || len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return runtimeclient.Operation{}, domain.NewError(domain.CodeInvalidArgument, "runtime operation arguments are invalid")
 	}
-	operation, err := session.execute(ctx, runtimeTaskID, operationID, leaseVersion, capability, action, arguments, workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, outputCapture, regressionTestPair)
+	operation, err := session.execute(ctx, runtimeTaskID, operationID, leaseVersion, capability, action, arguments, workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, outputCapture, regressionTestPair, gate)
 	if err == nil {
 		return operation, nil
 	}
@@ -106,7 +113,7 @@ func (r *RuntimeOperationRunner) execute(ctx context.Context, session *RuntimeSe
 		return runtimeclient.Operation{}, queryErr
 	}
 
-	operation, retryErr := session.execute(ctx, runtimeTaskID, operationID, leaseVersion, capability, action, arguments, workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, outputCapture, regressionTestPair)
+	operation, retryErr := session.execute(ctx, runtimeTaskID, operationID, leaseVersion, capability, action, arguments, workspaceID, bindingVersion, workspaceViewID, workspaceCheckpointRevision, inputRevision, outputCapture, regressionTestPair, gate)
 	if retryErr == nil {
 		return operation, nil
 	}

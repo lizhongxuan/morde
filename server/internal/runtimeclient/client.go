@@ -973,6 +973,11 @@ func validateExecute(request ExecuteRequest) error {
 		request.RegressionTestPair.CandidateCheckpointRevision != request.WorkspaceCheckpointRevision) {
 		return invalidRequest()
 	}
+	if request.ProjectGateCheck != nil && (!contract.ValidProjectGateCheck(*request.ProjectGateCheck) ||
+		request.Capability != "shell.exec" || request.Action != "run" || request.WorkspaceViewID == "" ||
+		request.RegressionTestPair != nil || request.OutputCapture != nil) {
+		return invalidRequest()
+	}
 	if request.OutputCapture != nil && (!contract.ValidSupplementalOutputCaptureIdentity(*request.OutputCapture) ||
 		request.Capability != "shell.exec" || request.Action != "run" || request.OutputCapture.TaskID != request.TaskID ||
 		request.OutputCapture.WorkspaceID != request.WorkspaceID || request.OutputCapture.WorkspaceBindingVersion != request.BindingVersion ||

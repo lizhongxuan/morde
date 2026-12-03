@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"morde-runtime/contract"
 )
 
 const (
@@ -35,6 +37,7 @@ type taskStepShellOutput struct {
 	WorkspaceSnapshotSHA256After  string                               `json:"workspace_snapshot_sha256_after,omitempty"`
 	VerificationCheck             *TaskValidationCheckExecutionReceipt `json:"verification_check,omitempty"`
 	CoverageReceipt               *TaskValidationRunnerCoverageReceipt `json:"coverage_receipt,omitempty"`
+	ProjectGateReceipt            *contract.ProjectGateReceipt         `json:"project_gate_receipt,omitempty"`
 	RegressionTestPairReceipt     *TaskValidationRegressionPairReceipt `json:"regression_test_pair_receipt,omitempty"`
 }
 
@@ -57,6 +60,7 @@ type TaskValidationCheckExecutionReceipt struct {
 	// failure redaction path. Store still authenticates it against the durable
 	// operation and plan-check bindings before exposing any regression facts.
 	RunnerCoverage *TaskValidationRunnerCoverageReceipt `json:"runner_coverage,omitempty"`
+	ProjectGate    *contract.ProjectGateReceipt         `json:"project_gate,omitempty"`
 }
 
 // TaskValidationRunnerCoverageReceipt carries the structured inventory and

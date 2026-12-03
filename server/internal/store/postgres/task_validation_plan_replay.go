@@ -90,6 +90,7 @@ type taskValidationReplayShellResult struct {
 	WorkspaceSnapshotSHA256After  string                                   `json:"workspace_snapshot_sha256_after"`
 	VerificationCheck             *app.TaskValidationCheckExecutionReceipt `json:"verification_check,omitempty"`
 	CoverageReceipt               *app.TaskValidationRunnerCoverageReceipt `json:"coverage_receipt,omitempty"`
+	ProjectGateReceipt            *contract.ProjectGateReceipt             `json:"project_gate_receipt,omitempty"`
 	RegressionTestPairReceipt     *taskValidationRegressionTestPairReceipt `json:"-"`
 }
 
@@ -308,6 +309,13 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			}
 			fact.CandidatePublicationVerified = fact.WorkspaceSnapshotSHA256Before == candidate.snapshot &&
 				fact.WorkspaceSnapshotSHA256After == candidate.snapshot
+			if fact.CandidatePublicationVerified && (fact.Kind == task.PlanVerificationCheckBuild || fact.Kind == task.PlanVerificationCheckTypecheck) {
+				shell, ok := taskValidationReplayShellResultFromJSON(row.operationResult)
+				if !ok || !taskValidationProjectGateMatchesCandidate(taskValidationProjectGateReceipt(shell), candidate.files) {
+					fact.Status = app.TaskValidationReplayPending
+					fact.ActualCoverageVerified = false
+				}
+			}
 		}
 		_, exists := latest[row.planStepID]
 		if exists {
@@ -508,7 +516,8 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 		TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, PlanRevision: plan.Revision,
 		OperationID: row.executionID, CallID: row.callID, RunSequence: row.stepSequence,
 		Kind: checkKind(check), Basis: checkBasis(check), ScopeMode: checkScopeMode(check),
-		CoveragePaths: checkCoverage(check), Selectors: checkSelectors(check), RequirementIDs: checkRequirementIDs(check),
+		WorkingDirectory: checkWorkingDirectory(check),
+		CoveragePaths:    checkCoverage(check), Selectors: checkSelectors(check), RequirementIDs: checkRequirementIDs(check),
 		RequirementSource: checkRequirementSource(check)}
 	if row.planStepID == "" || step.ID != row.planStepID || check == nil {
 		return fact
@@ -564,12 +573,20 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 	if len(current.contextDigest) == sha256.Size {
 		fact.InputManifestSHA256 = hex.EncodeToString(current.contextDigest)
 	}
+	projectGate := validTaskValidationProjectGateReceipt(taskValidationProjectGateReceipt(shell), *check, claim, current, row, shell)
 	if row.operationStatus == "failed" && (shell.ExitCode != 0 || shell.TimedOut) {
-		fact.Status = app.TaskValidationReplayFail
+		// A build or typecheck preflight can fail before the compiler runs.
+		// Only the structured runner receipt distinguishes that from a real
+		// failed check; unsupported or incomplete evidence remains pending.
+		if check.Kind != task.PlanVerificationCheckBuild && check.Kind != task.PlanVerificationCheckTypecheck || projectGate {
+			fact.Status = app.TaskValidationReplayFail
+		}
 	} else if row.operationStatus == "succeeded" && shell.ExitCode == 0 && !shell.TimedOut {
-		fact.Status = app.TaskValidationReplayPass
-		fact.ActualCoverageVerified = validTaskValidationRunnerCoverageReceipt(
-			shell.CoverageReceipt, *check, claim, current, row, shell)
+		if check.Kind != task.PlanVerificationCheckBuild && check.Kind != task.PlanVerificationCheckTypecheck || projectGate {
+			fact.Status = app.TaskValidationReplayPass
+			fact.ActualCoverageVerified = projectGate || validTaskValidationRunnerCoverageReceipt(
+				shell.CoverageReceipt, *check, claim, current, row, shell)
+		}
 	}
 	coverageReceipt := taskValidationReplayCoverageReceipt(shell)
 	if validTaskValidationRegressionRunnerReceipt(coverageReceipt, *check, claim, current, row, shell) {
@@ -1433,6 +1450,13 @@ func checkScopeMode(check *task.PlanVerificationCheck) task.PlanVerificationScop
 		return ""
 	}
 	return check.ScopeMode
+}
+
+func checkWorkingDirectory(check *task.PlanVerificationCheck) string {
+	if check == nil {
+		return ""
+	}
+	return check.WorkingDirectory
 }
 
 func checkCoverage(check *task.PlanVerificationCheck) []string {

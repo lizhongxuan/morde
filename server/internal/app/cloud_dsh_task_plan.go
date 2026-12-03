@@ -106,6 +106,10 @@ func cloudDSHTaskPlanParameters() json.RawMessage {
 	verificationProperties, _ := verificationCheck["properties"].(map[string]any)
 	if verificationProperties != nil {
 		verificationProperties["requirement_source"] = cloudDSHTaskPlanRequirementSourceToolSchema()
+		verificationProperties["working_directory"] = map[string]any{
+			"type": "string", "minLength": 1, "maxLength": 512,
+			"description": "Canonical Workspace-relative working directory; . is the root. Omission means root.",
+		}
 	}
 	manifest, _ := properties["requirement_manifest"].(map[string]any)
 	manifestProperties, _ := manifest["properties"].(map[string]any)

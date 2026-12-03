@@ -766,7 +766,7 @@ func taskValidationReplayCheckFixture(plan task.Plan, checkID string, check task
 	runSequence int64) TaskValidationReplayCheckEvidence {
 	commandSHA, checkSHA, coverageSHA, _ := taskValidationPlanCheckDigests(check)
 	return TaskValidationReplayCheckEvidence{
-		CheckID: checkID, TaskID: "q1234567", Kind: check.Kind, Basis: check.Basis, ScopeMode: check.ScopeMode,
+		CheckID: checkID, TaskID: "q1234567", Kind: check.Kind, Basis: check.Basis, WorkingDirectory: check.WorkingDirectory, ScopeMode: check.ScopeMode,
 		CoveragePaths: append([]string(nil), check.CoveragePaths...), Selectors: append([]string(nil), check.Selectors...),
 		RequirementIDs: append([]task.PlanVerificationRequirementID(nil), check.RequirementIDs...), RequirementSource: check.RequirementSource,
 		RequirementSourceVerified:    check.Basis == task.PlanVerificationCheckRiskSelected,
@@ -803,4 +803,54 @@ func bytesRepeat(value byte, count int) []byte {
 		result[index] = value
 	}
 	return result
+}
+
+func TestVerificationWorkingDirectoryChangesCheckDigest(t *testing.T) {
+	var first, second task.PlanVerificationCheck
+	firstJSON := `{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"],"working_directory":"server"}`
+	secondJSON := `{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"],"working_directory":"other"}`
+	if err := json.Unmarshal([]byte(firstJSON), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(secondJSON), &second); err != nil {
+		t.Fatal(err)
+	}
+	_, firstDigest, _, firstOK := taskValidationPlanCheckDigests(first)
+	_, secondDigest, _, secondOK := taskValidationPlanCheckDigests(second)
+	if !firstOK || !secondOK || firstDigest == secondDigest {
+		t.Fatal("different working directories produced the same typed check identity")
+	}
+}
+
+func TestEvaluateTaskValidationPlanReplayBindsWorkingDirectory(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckBuild, Basis: task.PlanVerificationCheckRiskSelected,
+		Command: "go build ./...", CoveragePaths: []string{"server"}, WorkingDirectory: "server"}
+	plan := task.Plan{TaskRevision: 4, Revision: 2, Goal: "Fix the bug", CostEstimateState: "unknown",
+		FixPlan: &task.FixPlan{}, Steps: []task.PlanStep{{ID: "build", Title: "Build", Status: task.PlanStepCompleted,
+			VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check}}}
+	fact := taskValidationReplayCheckFixture(plan, "build", check, 1)
+	evidence := &TaskValidationReplayEvidence{PlanRevision: plan.Revision, RequirementSetVerified: true,
+		FinalWorkspaceSnapshotVerified: true, Checks: []TaskValidationReplayCheckEvidence{fact}}
+	evidence.FinalWorkspaceSnapshotProof = taskValidationFinalWorkspaceProofFixture(fact)
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPass {
+		t.Fatalf("synthetic matching directory evidence = %q, want pass", got)
+	}
+	for _, cwd := range []string{"", ".", "other"} {
+		evidence.Checks[0].WorkingDirectory = cwd
+		if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+			t.Fatalf("evidence directory %q = %q, want pending", cwd, got)
+		}
+	}
+	evidence.Checks[0] = fact
+	changed := check
+	changed.WorkingDirectory = "other"
+	plan.Steps[0].VerificationCheck = &changed
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("old receipt after plan directory changed = %q, want pending", got)
+	}
+	plan.Steps[0].VerificationCheck = &check
+	pending := PendingTaskValidationReplayEvidence(&plan)
+	if pending == nil || len(pending.Checks) != 1 || pending.Checks[0].WorkingDirectory != "server" {
+		t.Fatalf("pending evidence did not retain directory: %+v", pending)
+	}
 }

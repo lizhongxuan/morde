@@ -98,6 +98,10 @@ type PinTaskWorkspaceBaselineViewRequest = contract.PinTaskWorkspaceBaselineView
 type PinTaskWorkspaceBaselineViewResponse = contract.PinTaskWorkspaceBaselineViewResponse
 type RegressionTestPairRequest = contract.RegressionTestPairRequest
 type RegressionTestPairIdentity = contract.RegressionTestPairIdentity
+type ProjectGateCheck = contract.ProjectGateCheck
+
+const ProjectGateSnapshotCapability = contract.ProjectGateSnapshotCapability
+
 type TaskWorkspaceManifestRequest = contract.TaskWorkspaceManifestRequest
 type TaskWorkspaceManifestResponse = contract.TaskWorkspaceManifestResponse
 type TaskWorkspaceBlockRequest = contract.TaskWorkspaceBlockRequest

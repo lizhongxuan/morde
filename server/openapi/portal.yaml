@@ -13630,6 +13630,7 @@ components:
             kind: { type: string, enum: [test, build, lint, typecheck, other] }
             basis: { type: string, enum: [required, risk_selected], description: Required checks cite an explicit user message or project file; risk_selected checks are chosen for this task. }
             command: { type: string, minLength: 1, maxLength: 1024 }
+            working_directory: { type: string, minLength: 1, maxLength: 512, description: Canonical Workspace-relative working directory; '.' is the root. Omission preserves the legacy root behavior. }
             scope_mode: { type: string, enum: [full_suite, targeted] }
             coverage_paths: { type: array, minItems: 1, maxItems: 8, items: { type: string, minLength: 1, maxLength: 512 } }
             selectors: { type: array, maxItems: 8, items: { type: string, maxLength: 256 } }

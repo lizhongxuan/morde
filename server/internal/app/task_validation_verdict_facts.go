@@ -289,6 +289,7 @@ type TaskValidationReplayCheckEvidence struct {
 	TaskID                    string                                  `json:"task_id,omitempty"`
 	Kind                      task.PlanVerificationCheckKind          `json:"kind,omitempty"`
 	Basis                     task.PlanVerificationCheckBasis         `json:"basis,omitempty"`
+	WorkingDirectory          string                                  `json:"working_directory,omitempty"`
 	ScopeMode                 task.PlanVerificationScopeMode          `json:"scope_mode,omitempty"`
 	CoveragePaths             []string                                `json:"coverage_paths,omitempty"`
 	Selectors                 []string                                `json:"selectors,omitempty"`

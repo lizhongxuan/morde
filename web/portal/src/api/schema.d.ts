@@ -10238,6 +10238,8 @@ export interface components {
                  */
                 basis: "required" | "risk_selected";
                 command: string;
+                /** @description Canonical Workspace-relative working directory; '.' is the root. Omission preserves the legacy root behavior. */
+                working_directory?: string;
                 /** @enum {string} */
                 scope_mode?: "full_suite" | "targeted";
                 coverage_paths: string[];

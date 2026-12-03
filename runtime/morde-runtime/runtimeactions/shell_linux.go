@@ -425,6 +425,13 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 		}
 	}
 	captureSink := contract.SupplementalOutputSinkFromContext(operationContext)
+	if request.ProjectGateCheck != nil {
+		if captureSink != nil {
+			captureSink.MarkSupplementalOutputUnsupported("project_gate_runner")
+		}
+		return h.executeProjectGate(operationContext, request, args.Command, workspaceRoot, workspaceDir,
+			jailWorkspace, jailCWD, relativeCWD, workspaceSnapshotBefore)
+	}
 	if spec, recognized := trustedSpec, trustedCommand; recognized && h.goPath != "" &&
 		request.WorkspaceViewID != "" && relativeCWD == "." {
 		if captureSink != nil {
@@ -2501,16 +2508,30 @@ func sameRegressionOverlayFiles(left, right []regressionTestOverlayFile) bool {
 
 func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stageName string, argv []string,
 	workspaceDir *os.File, jailWorkspace, jailCWD string, overlay *regressionTestOverlayMount) (shellGoStageResult, error) {
+	if ctx.Err() != nil {
+		return newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes), ErrShellOperationCancelled
+	}
+	telemetryMode, err := openTrustedGoTelemetryMode()
+	if err != nil {
+		return newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes), ErrProcessDomainUnavailable
+	}
+	defer telemetryMode.Close()
+	command := h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, overlay, telemetryMode)
+	return h.runTrustedGateStage(ctx, operationID, "go-"+stageName, command)
+}
+
+// runTrustedGateStage starts one preconfigured verification command inside the
+// same process fence used by the Go test runner. Callers must construct the
+// isolated command and validate its inputs and output before accepting evidence.
+func (h *ShellHandler) runTrustedGateStage(ctx context.Context, operationID, stageName string, command *exec.Cmd) (shellGoStageResult, error) {
 	stage := newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes)
 	if ctx.Err() != nil {
 		return stage, ErrShellOperationCancelled
 	}
-	telemetryMode, err := openTrustedGoTelemetryMode()
-	if err != nil {
+	if command == nil || stageName == "" {
 		return stage, ErrProcessDomainUnavailable
 	}
-	defer telemetryMode.Close()
-	groupPath := h.groupPath(operationID + "-go-" + stageName)
+	groupPath := h.groupPath(operationID + "-" + stageName)
 	h.mu.Lock()
 	state, exists := h.operations[operationID]
 	if !exists || state.phase == operationStopRequested || state.phase == operationStoppedBeforeExecute || state.phase == operationComplete {
@@ -2525,7 +2546,6 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 		h.mu.Unlock()
 		return stage, ErrProcessDomainUnavailable
 	}
-	command := h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, overlay, telemetryMode)
 	command.Dir = string(filepath.Separator)
 	command.Env = []string{"PATH=/usr/bin:/bin"}
 	command.Stdout = stage.stdoutWriter()

@@ -665,3 +665,38 @@ func clonePlanWithRequirementRebase(value Plan) Plan {
 	}
 	return clone
 }
+
+func TestPlanVerificationWorkingDirectoryValidationAndLegacyEncoding(t *testing.T) {
+	check := PlanVerificationCheck{Kind: PlanVerificationCheckBuild, Basis: PlanVerificationCheckRiskSelected,
+		Command: "go build ./...", CoveragePaths: []string{"server"}}
+	plan := Plan{TaskRevision: 1, Revision: 1, Goal: "Build", CostEstimateState: "unknown",
+		Steps: []PlanStep{{ID: "build", Title: "Build", Status: PlanStepPending, VerificationCheck: &check}}}
+	for _, cwd := range []string{"", ".", "server", "web/portal", "space name/project"} {
+		t.Run("valid "+cwd, func(t *testing.T) {
+			check.WorkingDirectory = cwd
+			if err := plan.Validate(); err != nil {
+				t.Fatalf("canonical directory %q rejected: %v", cwd, err)
+			}
+		})
+	}
+	for _, cwd := range []string{"/server", "../server", "./server", "server/../other", "server//other", "server/", `server\other`, "server\x00", "server\x01", "server\nother", "CON", strings.Repeat("a", 513)} {
+		t.Run("invalid "+cwd, func(t *testing.T) {
+			check.WorkingDirectory = cwd
+			if err := plan.Validate(); err == nil {
+				t.Fatalf("invalid directory %q accepted", cwd)
+			}
+		})
+	}
+	check.WorkingDirectory = ""
+	encoded, err := json.Marshal(check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"]}` {
+		t.Fatalf("legacy root JSON identity changed: %s", encoded)
+	}
+	var legacy PlanVerificationCheck
+	if err := json.Unmarshal(encoded, &legacy); err != nil || legacy.WorkingDirectory != "" {
+		t.Fatalf("legacy root plan did not round-trip: %+v, %v", legacy, err)
+	}
+}

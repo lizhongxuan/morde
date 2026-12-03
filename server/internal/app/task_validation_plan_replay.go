@@ -235,6 +235,7 @@ func PendingTaskValidationReplayEvidence(plan *task.Plan) *TaskValidationReplayE
 		}
 		check := TaskValidationReplayCheckEvidence{CheckID: step.ID, Status: TaskValidationReplayPending,
 			Kind: step.VerificationCheck.Kind, Basis: step.VerificationCheck.Basis,
+			WorkingDirectory:          step.VerificationCheck.WorkingDirectory,
 			ScopeMode:                 step.VerificationCheck.ScopeMode,
 			CoveragePaths:             append([]string(nil), step.VerificationCheck.CoveragePaths...),
 			Selectors:                 append([]string(nil), step.VerificationCheck.Selectors...),
@@ -387,7 +388,8 @@ func validTaskValidationReplayCheckIdentity(plan task.Plan, checkID string, chec
 	}
 	expectedCheckBytes, expectedErr := json.Marshal(check)
 	providedCheck := task.PlanVerificationCheck{Kind: fact.Kind, Basis: fact.Basis, Command: check.Command,
-		ScopeMode: fact.ScopeMode, CoveragePaths: fact.CoveragePaths, Selectors: fact.Selectors,
+		WorkingDirectory: fact.WorkingDirectory,
+		ScopeMode:        fact.ScopeMode, CoveragePaths: fact.CoveragePaths, Selectors: fact.Selectors,
 		RequirementIDs: fact.RequirementIDs, RequirementSource: fact.RequirementSource}
 	providedCheckBytes, providedErr := json.Marshal(providedCheck)
 	return expectedErr == nil && providedErr == nil && bytes.Equal(expectedCheckBytes, providedCheckBytes) &&

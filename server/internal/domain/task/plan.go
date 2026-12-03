@@ -9,9 +9,12 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+
+	mordesync "morde-sync"
 )
 
 const (
@@ -261,7 +264,7 @@ func (p Plan) KeepsLegacyVerification(previous Plan) bool {
 		}
 		current := step.VerificationCheck
 		if current == nil || current.Basis != PlanVerificationCheckRequired || current.Kind != check.Kind ||
-			current.Command != check.Command || len(current.Selectors) != 0 ||
+			current.Command != check.Command || current.WorkingDirectory != check.WorkingDirectory || len(current.Selectors) != 0 ||
 			!samePlanStringSet(current.CoveragePaths, check.CoveragePaths) {
 			return false
 		}
@@ -422,13 +425,15 @@ type PlanVerificationRequirementSource struct {
 // evidence to H07. Its identity is the containing PlanStep.ID, which is
 // already carried through the durable plan-step execution binding.
 type PlanVerificationCheck struct {
-	Kind           PlanVerificationCheckKind       `json:"kind"`
-	Basis          PlanVerificationCheckBasis      `json:"basis"`
-	Command        string                          `json:"command"`
-	ScopeMode      PlanVerificationScopeMode       `json:"scope_mode,omitempty"`
-	CoveragePaths  []string                        `json:"coverage_paths"`
-	Selectors      []string                        `json:"selectors,omitempty"`
-	RequirementIDs []PlanVerificationRequirementID `json:"requirement_ids,omitempty"`
+	Kind    PlanVerificationCheckKind  `json:"kind"`
+	Basis   PlanVerificationCheckBasis `json:"basis"`
+	Command string                     `json:"command"`
+	// WorkingDirectory is Workspace-relative; empty is the legacy root form.
+	WorkingDirectory string                          `json:"working_directory,omitempty"`
+	ScopeMode        PlanVerificationScopeMode       `json:"scope_mode,omitempty"`
+	CoveragePaths    []string                        `json:"coverage_paths"`
+	Selectors        []string                        `json:"selectors,omitempty"`
+	RequirementIDs   []PlanVerificationRequirementID `json:"requirement_ids,omitempty"`
 	// RequirementSource is retained for old persisted plans. New candidate
 	// manifests keep source refs on obligations and map checks by RequirementIDs.
 	RequirementSource *PlanVerificationRequirementSource `json:"requirement_source,omitempty"`
@@ -653,7 +658,8 @@ func (p Plan) ValidateSubmissionInput() error {
 func (check PlanVerificationCheck) valid(withManifest bool) bool {
 	if !validPlanVerificationCheckKind(check.Kind) ||
 		(check.Basis != PlanVerificationCheckRequired && check.Basis != PlanVerificationCheckRiskSelected) ||
-		!planText(check.Command, 1, 1024) || len(check.CoveragePaths) == 0 || len(check.CoveragePaths) > MaxPlanListItems ||
+		!planText(check.Command, 1, 1024) || !ValidPlanVerificationWorkingDirectory(check.WorkingDirectory) ||
+		len(check.CoveragePaths) == 0 || len(check.CoveragePaths) > MaxPlanListItems ||
 		!validPlanCoveragePaths(check.CoveragePaths) {
 		return false
 	}
@@ -674,6 +680,23 @@ func (check PlanVerificationCheck) valid(withManifest bool) bool {
 		return check.RequirementSource != nil && check.RequirementSource.valid()
 	}
 	return check.RequirementSource == nil
+}
+
+// ValidPlanVerificationWorkingDirectory accepts only canonical directories in
+// a Task Workspace. Empty preserves the original implicit-root plan format.
+func ValidPlanVerificationWorkingDirectory(value string) bool {
+	if value == "" || value == "." {
+		return true
+	}
+	if !validPlanRelativePath(value, false) || mordesync.ValidateRelativePath(value) != nil {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func validPlanVerificationCheckKind(value PlanVerificationCheckKind) bool {

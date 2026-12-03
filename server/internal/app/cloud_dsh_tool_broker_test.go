@@ -3635,3 +3635,60 @@ func TestOptionalWorkspaceRangeDoesNotDisplaceExistingCatalog(t *testing.T) {
 		})
 	}
 }
+
+func TestVerificationCheckBindsPlannedWorkingDirectory(t *testing.T) {
+	var check task.PlanVerificationCheck
+	if err := json.Unmarshal([]byte(`{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"],"working_directory":"server"}`), &check); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := int64(0)
+	details := TaskDetails{Task: task.Task{WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint},
+		Plan: &task.Plan{Steps: []task.PlanStep{{ID: "build", VerificationCheck: &check}}}}
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "build"}
+	call := ModelToolCall{Name: runtimeToolShellExec, Arguments: `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/home/gem/workspace/w1234567/server"}`}
+	if _, err := cloudDSHVerificationCheckForCall(details, metadata, call); err != nil {
+		t.Fatalf("planned build in its exact Workspace subdirectory rejected: %v", err)
+	}
+}
+
+func TestVerificationCheckWorkingDirectoryAdmission(t *testing.T) {
+	checkpoint := int64(0)
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "build"}
+	cases := []struct {
+		name, workingDirectory, command, arguments string
+		want                                       bool
+	}{
+		{"legacy root", "", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, true},
+		{"explicit root", ".", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, true},
+		{"root explicit cwd denied", ".", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/a/w1234567"}`, false},
+		{"valid subdir", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/server"}`, true},
+		{"nested subdir", "web/portal", "npm run typecheck", `{"workspace_id":"w1234567","command":"npm run typecheck","cwd":"/other/prefix/w1234567/web/portal"}`, true},
+		{"missing cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, false},
+		{"empty cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":""}`, false},
+		{"relative cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"w1234567/server"}`, false},
+		{"wrong workspace suffix", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w7654321/server"}`, false},
+		{"wrong directory", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/other"}`, false},
+		{"extra directory", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/server/other"}`, false},
+		{"noncanonical cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/other/../server"}`, false},
+		{"double slash", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host//w1234567/server"}`, false},
+		{"escaped plan cwd", "server/../other", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/w1234567/other"}`, false},
+		{"case spoof field", "", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","CWD":"/host/w1234567"}`, false},
+		{"go test remains root only", "server", "go test ./...", `{"workspace_id":"w1234567","command":"go test ./...","cwd":"/host/w1234567/server"}`, false},
+		{"go test root", "", "go test ./...", `{"workspace_id":"w1234567","command":"go test ./..."}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			check := &task.PlanVerificationCheck{Kind: task.PlanVerificationCheckBuild, Basis: task.PlanVerificationCheckRiskSelected,
+				Command: tc.command, CoveragePaths: []string{"."}, WorkingDirectory: tc.workingDirectory}
+			if strings.HasPrefix(tc.command, "go test ") {
+				check.Kind = task.PlanVerificationCheckTest
+			}
+			details := TaskDetails{Task: task.Task{WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint},
+				Plan: &task.Plan{Steps: []task.PlanStep{{ID: "build", VerificationCheck: check}}}}
+			got, err := cloudDSHVerificationCheckForCall(details, metadata, ModelToolCall{Name: runtimeToolShellExec, Arguments: tc.arguments})
+			if (err == nil && got != nil) != tc.want {
+				t.Fatalf("working directory admission got check=%+v error=%v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
