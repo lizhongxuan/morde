@@ -2604,6 +2604,10 @@ type TaskMcpConnectorOperation struct {
 	ApprovalID                  pgtype.Text        `json:"approval_id"`
 	ApprovalVersion             pgtype.Int8        `json:"approval_version"`
 	ApprovalRequestHash         []byte             `json:"approval_request_hash"`
+	ResultFormat                string             `json:"result_format"`
+	ResultCiphertext            []byte             `json:"result_ciphertext"`
+	ResultSha256                []byte             `json:"result_sha256"`
+	ResultCleanupDeferred       bool               `json:"result_cleanup_deferred"`
 }
 
 type TaskMcpSelectionSource struct {
@@ -2747,6 +2751,15 @@ type TaskOperation struct {
 	ApprovalID                  pgtype.Text        `json:"approval_id"`
 	ApprovalVersion             pgtype.Int8        `json:"approval_version"`
 	ApprovalRequestHash         []byte             `json:"approval_request_hash"`
+	ResultFormat                string             `json:"result_format"`
+	ResultCiphertext            []byte             `json:"result_ciphertext"`
+	ResultSha256                []byte             `json:"result_sha256"`
+	ResultCleanupDeferred       bool               `json:"result_cleanup_deferred"`
+}
+
+type TaskOperationResultKeyGuard struct {
+	Singleton  bool   `json:"singleton"`
+	Ciphertext []byte `json:"ciphertext"`
 }
 
 type TaskOutcomePublicationSlot struct {
@@ -3002,6 +3015,8 @@ type TaskStepDetail struct {
 	CreatedAt             pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 	ContentEvidenceSha256 []byte             `json:"content_evidence_sha256"`
+	LastReadAt            pgtype.Timestamptz `json:"last_read_at"`
+	CleanupDeferredUntil  pgtype.Timestamptz `json:"cleanup_deferred_until"`
 }
 
 type TaskStepOutputCapture struct {

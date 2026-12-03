@@ -275,6 +275,20 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("load service instance identity: %w", err)
 	}
+	dataKey, err := readKey(cfg.Security.DataKeyFile)
+	if err != nil {
+		return fmt.Errorf("read security.data_key_file: %w", err)
+	}
+	sealer, err := app.NewSealer(dataKey)
+	if err != nil {
+		return err
+	}
+	if err := store.SetOperationResultSealer(sealer); err != nil {
+		return fmt.Errorf("initialize operation result encryption: %w", err)
+	}
+	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
+		return fmt.Errorf("verify operation result encryption identity: %w", err)
+	}
 	if err := app.EnsureInitialAdmin(ctx, store); err != nil {
 		return fmt.Errorf("initialize administrator: %w", err)
 	}
@@ -366,20 +380,6 @@ func serve(ctx context.Context, configPath string) error {
 	}
 	if _, ok := templates[cfg.Templates.Default]; !ok {
 		return fmt.Errorf("default template %q is not configured", cfg.Templates.Default)
-	}
-	dataKey, err := readKey(cfg.Security.DataKeyFile)
-	if err != nil {
-		return fmt.Errorf("read security.data_key_file: %w", err)
-	}
-	sealer, err := app.NewSealer(dataKey)
-	if err != nil {
-		return err
-	}
-	if err := store.SetOperationResultSealer(sealer); err != nil {
-		return fmt.Errorf("initialize operation result encryption: %w", err)
-	}
-	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
-		return fmt.Errorf("verify operation result encryption identity: %w", err)
 	}
 	modelClient, err := model.NewResponsesClient(cfg.Models.AllowedHosts, cfg.Models.ProxyURL)
 	if err != nil {

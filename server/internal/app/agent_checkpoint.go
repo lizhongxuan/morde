@@ -749,6 +749,15 @@ func (s *AgentCheckpointService) Decode(stored StoredAgentCheckpoint) ([]byte, e
 	return plain, nil
 }
 
+// VerifyAgentCheckpointKey authenticates a historical checkpoint without returning its body.
+func VerifyAgentCheckpointKey(sealer *Sealer, stored StoredAgentCheckpoint) error {
+	if sealer == nil {
+		return domain.NewError(domain.CodeInvalidState, "agent checkpoint sealer is unavailable")
+	}
+	_, err := (&AgentCheckpointService{sealer: sealer}).Decode(stored)
+	return err
+}
+
 // ReadPage only exposes prior checkpoint data to the current, fenced agent lease.
 func (s *AgentCheckpointService) ReadPage(ctx context.Context, request AgentCheckpointPageRequest) (AgentCheckpointPage, error) {
 	if request.SessionID == "" {

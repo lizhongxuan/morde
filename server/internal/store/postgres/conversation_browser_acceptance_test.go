@@ -2454,6 +2454,39 @@ func (a *browserAcceptanceActivity) commitClarificationContinuation(ctx context.
 	return nil
 }
 
+func (a *browserAcceptanceActivity) persistSyntheticMCPRetrySuccess(ctx context.Context, current task.Task,
+	intent *task.StepRetryIntent) error {
+	operationID, err := domain.NewOperationID()
+	if err != nil {
+		return err
+	}
+	operationResult := `{"is_error":false,"text":["synthetic connector result after explicit retry"]}`
+	operationKey := app.AgentOperationKey(intent.RetryCallID)
+	envelope, err := a.store.encodeOperationResult(operationResultIdentity{Kind: operationResultKindMCP,
+		OwnerID: current.OwnerID, TaskID: current.ID, OperationID: operationID, OperationKey: operationKey,
+		RequestHash: intent.RequestDigest}, operationResult)
+	if err != nil {
+		return fmt.Errorf("seal synthetic MCP retry operation: %w", err)
+	}
+	inserted, err := a.store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
+(id,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,lease_version,
+host_id,workspace_id,binding_version,task_revision,call_id,operation_key,tool_name,request_hash,status,result,
+result_format,result_ciphertext,result_sha256)
+SELECT $1,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,$2,
+host_id,workspace_id,binding_version,$3,$4,$5,tool_name,request_hash,'succeeded','',$6,$7,$8
+FROM task_mcp_connector_operations WHERE task_id=$9 AND owner_id=$10 AND call_id=$11 AND status='failed'
+AND request_hash=$12`, operationID, current.Lease.Version, intent.TaskRevision, intent.RetryCallID,
+		operationKey, envelope.Format, envelope.Ciphertext, envelope.SHA256, current.ID, current.OwnerID,
+		intent.SourceCallID, intent.RequestDigest)
+	if err != nil {
+		return fmt.Errorf("persist one synthetic successful MCP retry operation: %w", err)
+	}
+	if inserted.RowsAffected() != 1 {
+		return fmt.Errorf("synthetic MCP retry operation rows inserted=%d, want exactly one", inserted.RowsAffected())
+	}
+	return nil
+}
+
 func (a *browserAcceptanceActivity) startMCPRetryExecution(ctx context.Context, current task.Task) (app.AgentInstanceLease, task.Task, error) {
 	if current.StepRetry == nil || current.StepRetry.TaskID != current.ID || current.StepRetry.OwnerID != current.OwnerID ||
 		current.StepRetry.AgentSessionID != current.AgentSessionID || current.StepRetry.RetryCallID == "" {
@@ -2545,25 +2578,8 @@ func (a *browserAcceptanceActivity) commitMCPRetrySuccessOutcome(ctx context.Con
 	if len(intent.RequestDigest) != sha256.Size {
 		return errors.New("synthetic MCP retry request digest is invalid")
 	}
-	operationID, err := domain.NewOperationID()
-	if err != nil {
+	if err := a.persistSyntheticMCPRetrySuccess(ctx, current, intent); err != nil {
 		return err
-	}
-	operationResult := `{"is_error":false,"text":["synthetic connector result after explicit retry"]}`
-	inserted, err := a.store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
-(id,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,lease_version,
-host_id,workspace_id,binding_version,task_revision,call_id,operation_key,tool_name,request_hash,status,result)
-SELECT $1,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,$2,
-host_id,workspace_id,binding_version,$3,$4,$5,tool_name,request_hash,'succeeded',$6
-FROM task_mcp_connector_operations WHERE task_id=$7 AND owner_id=$8 AND call_id=$9 AND status='failed'
-AND request_hash=$10`, operationID, current.Lease.Version, intent.TaskRevision, intent.RetryCallID,
-		app.AgentOperationKey(intent.RetryCallID), operationResult, current.ID, current.OwnerID, intent.SourceCallID,
-		intent.RequestDigest)
-	if err != nil {
-		return fmt.Errorf("persist one synthetic successful MCP retry operation: %w", err)
-	}
-	if inserted.RowsAffected() != 1 {
-		return fmt.Errorf("synthetic MCP retry operation rows inserted=%d, want exactly one", inserted.RowsAffected())
 	}
 	a.mu.Lock()
 	run.mcpRetryDispatchCount++
@@ -5422,24 +5438,32 @@ FROM task_mcp_connector_operations WHERE task_id=$1`, current.ID, source.ToolCal
 		return fmt.Errorf("MCP retry duplicated or lost an operation: retry steps=%d ledger rows=%d source failures=%d retry successes=%d retry rows=%d synthetic dispatches=%d",
 			attemptCount, operationCount, sourceOperationCount, successfulRetryOperationCount, retryOperationCount, dispatchCount)
 	}
-	var sourceStatus, retryStatus, sourceConnectorID, retryConnectorID, retryOperationKey, retryResult string
+	var sourceStatus, retryStatus, sourceConnectorID, retryConnectorID, retryOperationKey, retryResult, retryResultFormat string
 	var sourceDigest, retryDigest []byte
+	var retryResultCiphertext []byte
 	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id FROM task_mcp_connector_operations
 WHERE task_id=$1 AND call_id=$2`, current.ID, source.ToolCallKey).
 		Scan(&sourceStatus, &sourceDigest, &sourceConnectorID); err != nil {
 		return fmt.Errorf("read source MCP failure ledger: %w", err)
 	}
-	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id,operation_key,result
+	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id,operation_key,result,result_format,result_ciphertext
 FROM task_mcp_connector_operations WHERE task_id=$1 AND call_id=$2`, current.ID, retryCallID).
-		Scan(&retryStatus, &retryDigest, &retryConnectorID, &retryOperationKey, &retryResult); err != nil {
+		Scan(&retryStatus, &retryDigest, &retryConnectorID, &retryOperationKey, &retryResult, &retryResultFormat, &retryResultCiphertext); err != nil {
 		return fmt.Errorf("read successful MCP retry ledger: %w", err)
+	}
+	if retryResult != "" || retryResultFormat != "sealed_v1" || len(retryResultCiphertext) == 0 {
+		return errors.New("successful MCP retry result was not stored as authenticated ciphertext")
+	}
+	storedRetry, err := a.store.GetMCPConnectorOperation(ctx, current.OwnerID, current.ID, retryConnectorID, retryOperationKey)
+	if err != nil {
+		return fmt.Errorf("read authenticated MCP retry result: %w", err)
 	}
 	if sourceStatus != "failed" || retryStatus != "succeeded" || sourceConnectorID != retryConnectorID ||
 		!bytes.Equal(sourceDigest, source.RequestDigest) || !bytes.Equal(retryDigest, attempt.RequestDigest) ||
-		retryOperationKey != app.AgentOperationKey(retryCallID) ||
-		retryResult != `{"is_error":false,"text":["synthetic connector result after explicit retry"]}` {
+		retryOperationKey != app.AgentOperationKey(retryCallID) || storedRetry.Status != task.OperationSucceeded ||
+		storedRetry.Result != `{"is_error":false,"text":["synthetic connector result after explicit retry"]}` {
 		return fmt.Errorf("MCP source/retry operation ledger evidence is inconsistent: source=%s retry=%s connectors_match=%t key=%q result=%q",
-			sourceStatus, retryStatus, sourceConnectorID == retryConnectorID, retryOperationKey, retryResult)
+			sourceStatus, retryStatus, sourceConnectorID == retryConnectorID, retryOperationKey, storedRetry.Result)
 	}
 	return nil
 }

@@ -5534,6 +5534,181 @@ describe('Assistant durable tasks', () => {
     expect(activity).not.toHaveTextContent(alias);
   });
 
+  it.each([
+    ['succeeded', 'succeeded', 'a'.repeat(64), true],
+    ['failed', 'failed', 'b'.repeat(64), true],
+    ['unknown', 'succeeded', 'c'.repeat(64), false],
+    ['succeeded', 'failed', 'd'.repeat(64), false],
+    ['succeeded', 'succeeded', 'not-a-sha256', false],
+  ] as const)('retains only safe expired evidence for %s with %s receipt', async (status, evidenceStatus, digest, showDigest) => {
+    const stepID = 's1234567';
+    const current: Task = { ...task, status: 'completed', event_sequence: 3, steps: [{
+      id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status,
+      title: 'Run cloud dsh tool: shell_exec', summary: '', summary_truncated: false,
+      detail_state: 'expired', created_at: timestamp,
+    }] };
+    const secret = 'FORBIDDEN-EXPIRED-CONTENT';
+    const response = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'shell_exec',
+      detail_state: 'expired' as const, object: secret, input: secret, result: secret, truncated: true,
+      execution: { duration_ms: 2275, location: secret, parameters: secret, command: secret,
+        working_directory: secret, stdout: secret, stderr: secret, exit_code: 42 },
+      tool_evidence: { call_id: secret, task_revision: 1, attempt: 1, status: evidenceStatus,
+        request_sha256: 'e'.repeat(64), model_usage: null,
+        receipt: { source: 'host' as const, operation_id: secret, result_sha256: digest, raw_body: secret } },
+      content_evidence: { sha256: 'f'.repeat(64), preview: secret, truncated: false },
+      source_locations: [{ id: secret, kind: 'workspace_file' as const, workspace_id: 'w1234567',
+        path: secret, state: 'immutable_workspace_revision' as const, line: 1, revision: 1,
+        manifest_sha256: 'f'.repeat(64), content_sha256: 'f'.repeat(64) }],
+    };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(current));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue(response);
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
+    expect(await within(activity).findByText('详情已过期。')).toBeInTheDocument();
+    await user.click(within(activity).getByText('查看执行依据'));
+    expect(within(activity).getByText('耗时').parentElement).toHaveTextContent('2275 毫秒');
+    if (showDigest) expect(within(activity).getByText(digest)).toBeVisible();
+    else expect(activity).not.toHaveTextContent(digest);
+    expect(activity).not.toHaveTextContent(secret);
+    expect(within(activity).queryByText('退出码')).not.toBeInTheDocument();
+    const cached = JSON.stringify(client.getQueryCache().findAll({ queryKey: ['task-step-detail'] }).map((query) => query.state.data));
+    expect(cached).not.toContain(secret);
+  });
+
+  it.each(['restricted', 'not_recorded'] as const)('clears prior and unexpected data when a detail becomes %s', async (state) => {
+    const stepID = 's1234567';
+    const current: Task = { ...task, status: 'completed', event_sequence: 3, steps: [{
+      id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      title: 'Run cloud dsh tool: shell_exec', summary: '', summary_truncated: false, created_at: timestamp,
+    }] };
+    const oldSecret = 'FORBIDDEN-OLD-CONTENT';
+    const secret = 'FORBIDDEN-RESTRICTED-CONTENT';
+    const available = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'shell_exec',
+      detail_state: 'available' as const, object: oldSecret, input: oldSecret, result: oldSecret, truncated: false,
+      execution: { stdout: oldSecret } };
+    const blocked = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: secret,
+      detail_state: state, object: secret, input: secret, result: secret, truncated: false,
+      execution: { duration_ms: 2275, stdout: secret },
+      tool_evidence: { call_id: secret, task_revision: 1, attempt: 1, status: 'succeeded' as const,
+        request_sha256: 'e'.repeat(64), model_usage: null,
+        receipt: { source: 'host' as const, operation_id: secret, result_sha256: 'a'.repeat(64), raw_body: secret } },
+      content_evidence: { sha256: 'f'.repeat(64), preview: secret, truncated: false },
+      source_locations: [{ id: secret, kind: 'workspace_file' as const, workspace_id: 'w1234567', path: secret,
+        state: 'immutable_workspace_revision' as const, line: 1, revision: 1,
+        manifest_sha256: 'f'.repeat(64), content_sha256: 'f'.repeat(64) }],
+    };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(current));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValueOnce(available).mockResolvedValue(blocked);
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
+    await waitFor(() => expect(activity).toHaveTextContent(oldSecret));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['task-step-detail'] }); });
+    expect(await within(activity).findByText(state === 'restricted' ? '没有权限查看详情。' : '详情未记录。')).toBeInTheDocument();
+    expect(activity).not.toHaveTextContent(oldSecret);
+    expect(activity).not.toHaveTextContent(secret);
+    expect(activity).not.toHaveTextContent('2275');
+    expect(activity).not.toHaveTextContent('a'.repeat(64));
+    const cached = JSON.stringify(client.getQueryCache().findAll({ queryKey: ['task-step-detail'] }).map((query) => query.state.data));
+    expect(cached).not.toContain(oldSecret);
+    expect(cached).not.toContain(secret);
+    expect(cached).not.toContain('a'.repeat(64));
+  });
+
+  it.each([
+    ['succeeded', 'succeeded', true],
+    ['failed', 'failed', true],
+    ['unknown', 'succeeded', false],
+  ] as const)('keeps available %s tool evidence scoped to its confirmed result', async (status, evidenceStatus, showDigest) => {
+    const stepID = 's1234567';
+    const digest = 'a'.repeat(64);
+    const current: Task = { ...task, status: 'completed', event_sequence: 3, steps: [{
+      id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status,
+      title: 'Run cloud dsh tool: shell_exec', summary: '', summary_truncated: false, created_at: timestamp,
+    }] };
+    const response = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'shell_exec',
+      detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
+      execution: { duration_ms: 143, stdout: 'CONFIRMED-OUTPUT' },
+      tool_evidence: { call_id: 'fixture', task_revision: 1, attempt: 1, status: evidenceStatus,
+        request_sha256: 'e'.repeat(64), model_usage: null,
+        receipt: { source: 'host' as const, operation_id: 'fixture', result_sha256: digest } } };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(current));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue(response);
+    const user = userEvent.setup();
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
+    await user.click(await within(activity).findByText('查看执行依据'));
+    expect(within(activity).getByText('耗时').parentElement).toHaveTextContent('143 毫秒');
+    if (showDigest) expect(within(activity).getByText(digest)).toBeVisible();
+    else expect(activity).not.toHaveTextContent(digest);
+    if (status === 'unknown') expect(activity).not.toHaveTextContent('CONFIRMED-OUTPUT');
+    else expect(activity).toHaveTextContent('CONFIRMED-OUTPUT');
+  });
+
+  it('clears previously loaded content when the same step expires', async () => {
+    const stepID = 's1234567';
+    const current: Task = { ...task, status: 'completed', event_sequence: 3, steps: [{
+      id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+      title: 'Run cloud dsh tool: shell_exec', summary: '', summary_truncated: false, created_at: timestamp,
+    }] };
+    const oldSecret = 'EXPIRED-OLD-CONTENT';
+    const digest = 'a'.repeat(64);
+    const available = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'shell_exec',
+      detail_state: 'available' as const, object: oldSecret, input: oldSecret, result: oldSecret, truncated: false,
+      execution: { stdout: oldSecret } };
+    const expired = { task_id: task.id, step_id: stepID, event_sequence: 4, tool_name: 'shell_exec',
+      detail_state: 'expired' as const, object: null, input: null, result: null, truncated: false,
+      execution: { duration_ms: 143 },
+      tool_evidence: { call_id: 'fixture', task_revision: 1, attempt: 1, status: 'succeeded' as const,
+        request_sha256: 'e'.repeat(64), model_usage: null,
+        receipt: { source: 'host' as const, operation_id: 'fixture', result_sha256: digest } } };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(current));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValueOnce(available).mockResolvedValue(expired);
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
+    await waitFor(() => expect(activity).toHaveTextContent(oldSecret));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['task-step-detail'] }); });
+    expect(await within(activity).findByText('详情已过期。')).toBeInTheDocument();
+    expect(activity).not.toHaveTextContent(oldSecret);
+    await user.click(within(activity).getByText('查看执行依据'));
+    expect(within(activity).getByText('耗时').parentElement).toHaveTextContent('143 毫秒');
+    expect(within(activity).getByText(digest)).toBeVisible();
+    const cached = JSON.stringify(client.getQueryCache().findAll({ queryKey: ['task-step-detail'] }).map((query) => query.state.data));
+    expect(cached).not.toContain(oldSecret);
+  });
+
+  it.each([[0, true], [-1, false], [1.5, false]] as const)('only shows a valid expired duration %s', async (duration, valid) => {
+    const stepID = 's1234567';
+    const current: Task = { ...task, status: 'completed', event_sequence: 3, steps: [{
+      id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'unknown',
+      title: 'Run cloud dsh tool: shell_exec', summary: '', summary_truncated: false, detail_state: 'expired', created_at: timestamp,
+    }] };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(current));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue({ task_id: task.id, step_id: stepID, event_sequence: 3,
+      tool_name: 'shell_exec', detail_state: 'expired', object: null, input: null, result: null, truncated: false,
+      execution: { duration_ms: duration } });
+    const user = userEvent.setup();
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
+    expect(await within(activity).findByText('详情已过期。')).toBeInTheDocument();
+    if (valid) {
+      await user.click(within(activity).getByText('查看执行依据'));
+      expect(within(activity).getByText('耗时').parentElement).toHaveTextContent('0 毫秒');
+    } else expect(within(activity).queryByText('查看执行依据')).not.toBeInTheDocument();
+  });
+
   it('shows authorized shell output and only reports known truncation counts', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,

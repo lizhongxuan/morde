@@ -73,35 +73,284 @@ func (s *Store) EnsureOperationResultSealerIdentity(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('morde-task-operation-result-key-guard-v1',0))`); err != nil {
 			return fmt.Errorf("lock task operation result key guard: %w", err)
 		}
-		var ciphertext []byte
-		err := tx.QueryRow(ctx, `SELECT ciphertext FROM task_operation_result_key_guard WHERE singleton=true FOR UPDATE`).Scan(&ciphertext)
-		if errors.Is(err, pgx.ErrNoRows) {
-			var existing bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_operations WHERE result_format IN ('sealed_v1','expired_v1'))
-OR EXISTS(SELECT 1 FROM task_mcp_connector_operations WHERE result_format IN ('sealed_v1','expired_v1'))`).Scan(&existing); err != nil {
-				return fmt.Errorf("inspect existing protected task operation results: %w", err)
-			}
-			if existing {
-				return domain.NewError(domain.CodeInvalidState, "task operation result key guard is missing for protected data")
-			}
-			ciphertext, err = sealer.SealWithAAD(nil, []byte("morde/task-operation-result-key-guard/v1"))
-			if err != nil {
-				return fmt.Errorf("create task operation result key guard: %w", err)
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO task_operation_result_key_guard(singleton,ciphertext) VALUES(true,$1)`, ciphertext); err != nil {
-				return fmt.Errorf("persist task operation result key guard: %w", err)
+		var state string
+		var verifiedProof []byte
+		if err := tx.QueryRow(ctx, `SELECT state,verification_ciphertext FROM task_operation_result_key_bootstrap
+WHERE singleton=true FOR UPDATE`).Scan(&state, &verifiedProof); err != nil {
+			return fmt.Errorf("read task operation result key bootstrap: %w", err)
+		}
+		var guard []byte
+		err := tx.QueryRow(ctx, `SELECT ciphertext FROM task_operation_result_key_guard WHERE singleton=true FOR UPDATE`).Scan(&guard)
+		guardMissing := errors.Is(err, pgx.ErrNoRows)
+		if err != nil && !guardMissing {
+			return fmt.Errorf("read task operation result key guard: %w", err)
+		}
+		if state == "verified" {
+			if guardMissing || !operationResultKeyProofValid(sealer, verifiedProof, "morde/task-operation-result-key-bootstrap/v1") ||
+				!operationResultKeyProofValid(sealer, guard, "morde/task-operation-result-key-guard/v1") {
+				return operationResultKeyUnverified()
 			}
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("read task operation result key guard: %w", err)
+		if state != "fresh" && state != "unverified" {
+			return operationResultKeyUnverified()
 		}
-		plaintext, err := sealer.OpenWithAAD(ciphertext, []byte("morde/task-operation-result-key-guard/v1"))
-		if err != nil || len(plaintext) != 0 {
-			return domain.NewError(domain.CodeInvalidState, "task operation result key does not match database guard")
+		// First verification serializes with old in-flight writers; old binaries
+		// must still be stopped because they do not honor this guard after commit.
+		if _, err := tx.Exec(ctx, operationResultKeySourceLock); err != nil {
+			return fmt.Errorf("lock historical operation result key sources: %w", err)
+		}
+		if state == "fresh" {
+			var fresh bool
+			if err := tx.QueryRow(ctx, operationResultKeyFreshQuery).Scan(&fresh); err != nil {
+				return fmt.Errorf("check fresh operation result key installation: %w", err)
+			}
+			if !fresh || !guardMissing {
+				return operationResultKeyUnverified()
+			}
+		} else {
+			if !guardMissing && !operationResultKeyProofValid(sealer, guard, "morde/task-operation-result-key-guard/v1") {
+				return operationResultKeyUnverified()
+			}
+			if err := s.verifyHistoricalOperationResultKey(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if guardMissing {
+			guard, err = sealer.SealWithAAD(nil, []byte("morde/task-operation-result-key-guard/v1"))
+			if err != nil {
+				return fmt.Errorf("create task operation result key guard: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO task_operation_result_key_guard(singleton,ciphertext) VALUES(true,$1)`, guard); err != nil {
+				return fmt.Errorf("persist task operation result key guard: %w", err)
+			}
+		}
+		verifiedProof, err = sealer.SealWithAAD(nil, []byte("morde/task-operation-result-key-bootstrap/v1"))
+		if err != nil {
+			return fmt.Errorf("create task operation result key verification: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE task_operation_result_key_bootstrap
+SET state='verified',verification_ciphertext=$1 WHERE singleton=true`, verifiedProof); err != nil {
+			return fmt.Errorf("persist task operation result key verification: %w", err)
 		}
 		return nil
 	})
+}
+
+const operationResultKeySourceLock = `LOCK TABLE users, tasks, hosts, model_connections, mcp_connectors,
+mcp_connector_oauth_flows, task_agent_checkpoints, task_step_details, task_model_call_responses,
+task_validation_review_model_responses, task_terminal_delivery_outbox, task_step_output_capture_pages,
+ios_push_devices, conversation_coordinator_checkpoint_pages, conversation_summary_versions,
+conversation_compaction_operations, task_operations, task_mcp_connector_operations IN SHARE MODE`
+
+const operationResultKeyFreshQuery = `SELECT
+NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM tasks)
+AND NOT EXISTS (SELECT 1 FROM hosts) AND NOT EXISTS (SELECT 1 FROM model_connections)
+AND NOT EXISTS (SELECT 1 FROM mcp_connectors WHERE credential_cipher IS NOT NULL)
+AND NOT EXISTS (SELECT 1 FROM mcp_connector_oauth_flows)
+AND NOT EXISTS (SELECT 1 FROM task_agent_checkpoints) AND NOT EXISTS (SELECT 1 FROM task_step_details)
+AND NOT EXISTS (SELECT 1 FROM task_model_call_responses) AND NOT EXISTS (SELECT 1 FROM task_validation_review_model_responses)
+AND NOT EXISTS (SELECT 1 FROM task_terminal_delivery_outbox WHERE response_ciphertext IS NOT NULL)
+AND NOT EXISTS (SELECT 1 FROM task_step_output_capture_pages) AND NOT EXISTS (SELECT 1 FROM ios_push_devices)
+AND NOT EXISTS (SELECT 1 FROM conversation_coordinator_checkpoint_pages)
+AND NOT EXISTS (SELECT 1 FROM conversation_summary_versions)
+AND NOT EXISTS (SELECT 1 FROM conversation_compaction_operations WHERE octet_length(response_ciphertext)>0)
+AND NOT EXISTS (SELECT 1 FROM task_operations) AND NOT EXISTS (SELECT 1 FROM task_mcp_connector_operations)`
+
+func operationResultKeyProofValid(sealer *app.Sealer, ciphertext []byte, aad string) bool {
+	plaintext, err := sealer.OpenWithAAD(ciphertext, []byte(aad))
+	return err == nil && len(plaintext) == 0
+}
+
+func operationResultKeyUnverified() error {
+	err := domain.NewError(domain.CodeInvalidState, "historical task operation encryption key cannot be verified")
+	err.Details["reason"] = "operation_result_key_unverified"
+	return err
+}
+
+func (s *Store) verifyHistoricalOperationResultKey(ctx context.Context, tx pgx.Tx) error {
+	var unsupported bool
+	if err := tx.QueryRow(ctx, `SELECT
+EXISTS (SELECT 1 FROM mcp_connector_oauth_flows)
+OR EXISTS (SELECT 1 FROM task_model_call_responses)
+OR EXISTS (SELECT 1 FROM task_validation_review_model_responses)
+OR EXISTS (SELECT 1 FROM task_terminal_delivery_outbox WHERE response_ciphertext IS NOT NULL)
+OR EXISTS (SELECT 1 FROM task_step_output_capture_pages)
+OR EXISTS (SELECT 1 FROM ios_push_devices)
+OR EXISTS (SELECT 1 FROM conversation_coordinator_checkpoint_pages)
+OR EXISTS (SELECT 1 FROM conversation_summary_versions)
+OR EXISTS (SELECT 1 FROM conversation_compaction_operations WHERE octet_length(response_ciphertext)>0)`).Scan(&unsupported); err != nil {
+		return fmt.Errorf("inspect historical key verification coverage: %w", err)
+	}
+	if unsupported {
+		return operationResultKeyUnverified()
+	}
+	sealer := s.operationResultSealer.Load()
+	rows, err := tx.Query(ctx, `SELECT api_key_cipher FROM model_connections ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("inspect historical model connection encryption: %w", err)
+	}
+	for rows.Next() {
+		var ciphertext []byte
+		if err := rows.Scan(&ciphertext); err != nil {
+			rows.Close()
+			return fmt.Errorf("read historical model connection encryption: %w", err)
+		}
+		if _, err := sealer.Open(ciphertext); err != nil {
+			rows.Close()
+			return operationResultKeyUnverified()
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("iterate historical model connection encryption: %w", err)
+	}
+
+	rows, err = tx.Query(ctx, `SELECT aio_key_enc,runtime_credential_enc,runtime_credential_enc IS NOT NULL FROM hosts ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("inspect historical host encryption: %w", err)
+	}
+	for rows.Next() {
+		var aio, runtime []byte
+		var hasRuntime bool
+		if err := rows.Scan(&aio, &runtime, &hasRuntime); err != nil {
+			rows.Close()
+			return fmt.Errorf("read historical host encryption: %w", err)
+		}
+		if _, err := sealer.Open(aio); err != nil {
+			rows.Close()
+			return operationResultKeyUnverified()
+		}
+		if hasRuntime {
+			if _, err := sealer.Open(runtime); err != nil {
+				rows.Close()
+				return operationResultKeyUnverified()
+			}
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("iterate historical host encryption: %w", err)
+	}
+
+	anchors := 0
+	rows, err = tx.Query(ctx, `SELECT owner_id,id,credential_version,credential_cipher FROM mcp_connectors
+WHERE credential_cipher IS NOT NULL ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("inspect historical MCP credential encryption: %w", err)
+	}
+	for rows.Next() {
+		var record app.MCPConnectorRecord
+		if err := rows.Scan(&record.OwnerID, &record.ID, &record.CredentialVersion, &record.CredentialCipher); err != nil {
+			rows.Close()
+			return fmt.Errorf("read historical MCP credential encryption: %w", err)
+		}
+		if err := app.VerifyMCPConnectorCredentialKey(sealer, record); err != nil {
+			rows.Close()
+			return operationResultKeyUnverified()
+		}
+		anchors++
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("iterate historical MCP credential encryption: %w", err)
+	}
+
+	rows, err = tx.Query(ctx, `SELECT owner_id,task_id,step_id,task_revision,payload_ciphertext,payload_sha256,payload_size_bytes
+FROM task_step_details ORDER BY task_id,step_id`)
+	if err != nil {
+		return fmt.Errorf("inspect historical task step encryption: %w", err)
+	}
+	for rows.Next() {
+		var record app.TaskStepDetailRecord
+		if err := rows.Scan(&record.OwnerID, &record.TaskID, &record.StepID, &record.TaskRevision,
+			&record.Ciphertext, &record.SHA256, &record.SizeBytes); err != nil {
+			rows.Close()
+			return fmt.Errorf("read historical task step encryption: %w", err)
+		}
+		if err := app.VerifyTaskStepDetailKey(sealer, record); err != nil {
+			rows.Close()
+			return operationResultKeyUnverified()
+		}
+		anchors++
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("iterate historical task step encryption: %w", err)
+	}
+
+	rows, err = tx.Query(ctx, `SELECT c.task_id,c.owner_id,t.initiator_id,c.agent_instance_id,c.agent_generation,
+c.agent_session_id,c.agent_root_session_id,c.auth_version,COALESCE(i.lease_owner,''),c.lease_version,
+c.engine_version,c.profile_version,c.from_seq,c.through_seq,c.digest,c.ciphertext
+FROM task_agent_checkpoints c JOIN tasks t ON t.id=c.task_id AND t.owner_id=c.owner_id
+LEFT JOIN task_agent_instances i ON i.task_id=c.task_id AND i.owner_id=c.owner_id
+ AND i.agent_generation=c.agent_generation AND i.agent_instance_id=c.agent_instance_id
+ORDER BY c.task_id,c.agent_session_id,c.through_seq`)
+	if err != nil {
+		return fmt.Errorf("inspect historical checkpoint encryption: %w", err)
+	}
+	for rows.Next() {
+		var record app.StoredAgentCheckpoint
+		fence := &record.Fence
+		if err := rows.Scan(&fence.TaskID, &fence.OwnerID, &fence.InitiatorID, &fence.AgentInstanceID, &fence.AgentGeneration,
+			&fence.AgentSessionID, &fence.AgentRootSessionID, &fence.AuthorizationVersion, &fence.LeaseOwner,
+			&fence.LeaseVersion, &fence.EngineVersion, &fence.ProfileVersion, &record.From, &record.Through,
+			&record.Digest, &record.Ciphertext); err != nil {
+			rows.Close()
+			return fmt.Errorf("read historical checkpoint encryption: %w", err)
+		}
+		if err := app.VerifyAgentCheckpointKey(sealer, record); err != nil {
+			rows.Close()
+			return operationResultKeyUnverified()
+		}
+		anchors++
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("iterate historical checkpoint encryption: %w", err)
+	}
+	if anchors == 0 {
+		return operationResultKeyUnverified()
+	}
+	return s.verifyHistoricalOperationResultEnvelopes(ctx, tx)
+}
+
+func (s *Store) verifyHistoricalOperationResultEnvelopes(ctx context.Context, tx pgx.Tx) error {
+	for _, source := range []struct{ kind, query string }{
+		{operationResultKindHost, `SELECT t.owner_id,o.task_id,o.id,o.operation_key,o.request_hash,o.result,o.result_format,o.result_ciphertext,o.result_sha256
+FROM task_operations o JOIN tasks t ON t.id=o.task_id WHERE o.result_format<>'legacy' ORDER BY o.id`},
+		{operationResultKindMCP, `SELECT owner_id,task_id,id,operation_key,request_hash,result,result_format,result_ciphertext,result_sha256
+FROM task_mcp_connector_operations WHERE result_format<>'legacy' ORDER BY id`},
+	} {
+		rows, err := tx.Query(ctx, source.query)
+		if err != nil {
+			return fmt.Errorf("inspect historical protected operation results: %w", err)
+		}
+		for rows.Next() {
+			identity := operationResultIdentity{Kind: source.kind}
+			var envelope operationResultEnvelope
+			if err := rows.Scan(&identity.OwnerID, &identity.TaskID, &identity.OperationID, &identity.OperationKey,
+				&identity.RequestHash, &envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256); err != nil {
+				rows.Close()
+				return fmt.Errorf("read historical protected operation result: %w", err)
+			}
+			if _, err := s.operationResultReceiptSHA256(identity, envelope); err != nil {
+				rows.Close()
+				return operationResultKeyUnverified()
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("iterate historical protected operation results: %w", err)
+		}
+	}
+	return nil
 }
 
 func operationResultAAD(id operationResultIdentity, digest []byte) ([]byte, error) {

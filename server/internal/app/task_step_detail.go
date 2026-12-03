@@ -114,6 +114,15 @@ func openTaskStepDetail(sealer *Sealer, record TaskStepDetailRecord) (TaskStepDe
 	return document, nil
 }
 
+// VerifyTaskStepDetailKey authenticates historical detail without returning its body.
+func VerifyTaskStepDetailKey(sealer *Sealer, record TaskStepDetailRecord) error {
+	if sealer == nil || !validTaskStepDetailRecord(record, record.OwnerID, record.TaskID, record.StepID, record.TaskRevision) {
+		return domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
+	}
+	_, err := openTaskStepDetail(sealer, record)
+	return err
+}
+
 func validTaskStepDetailRecord(record TaskStepDetailRecord, ownerID, taskID, stepID string, revision int64) bool {
 	return record.TaskID == taskID && record.OwnerID == ownerID && record.StepID == stepID && record.TaskRevision == revision &&
 		len(record.Ciphertext) >= 29 && len(record.Ciphertext) <= MaxTaskStepDetailCiphertextBytes &&

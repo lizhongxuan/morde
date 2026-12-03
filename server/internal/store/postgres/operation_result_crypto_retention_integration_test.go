@@ -370,6 +370,9 @@ func TestPostgresOperationResultKeyGuardFencesDifferentInstances(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM task_operation_result_key_guard`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE task_operation_result_key_bootstrap SET state='fresh',verification_ciphertext=NULL WHERE singleton=true`); err != nil {
+		t.Fatal(err)
+	}
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, instance := range []*Store{store, wrong} {
