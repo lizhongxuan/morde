@@ -5,8 +5,8 @@ import { recoveryToolCalls, repeatedPublicSearchGuardReason, validStart, webRese
 test('public research starts from a known source and only searches for discovery', () => {
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Read a known public source directly first/u)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /commit-pinned file link/u)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Search only when discovery is needed/u)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /stop using tools and answer/u)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Search when discovery is needed/u)
+  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /requested number of distinct items/u)
 })
 
 const searchTool = {
@@ -105,6 +105,18 @@ function currentCall(events, id, name, args) {
   ]
 }
 
+test('research can continue with different searches and sources when evidence is incomplete', () => {
+  const history = [
+    ...successfulCall('search_1', 'morde_web_search', { query: 'first topic' }, 1, 2),
+    ...successfulCall('search_2', 'morde_web_search', { query: 'second topic' }, 3, 4),
+    ...successfulCall('read_1', 'morde_web_read', { url: 'https://one.example/a' }, 5, 6),
+    ...successfulCall('read_2', 'morde_web_read', { url: 'https://two.example/b' }, 7, 8),
+    ...successfulCall('read_3', 'morde_web_read', { url: 'https://three.example/c' }, 9, 10),
+  ]
+  assert.equal(currentCall(history, 'search_3', 'morde_web_search', { query: 'third topic' })[0], undefined)
+  assert.equal(currentCall(history, 'read_4', 'morde_web_read', { url: 'https://four.example/d' })[0], undefined)
+})
+
 test('web_research start accepts only revision zero and the narrow tool set', () => {
   const profileStart = { ...taskStart, agent_tool_profile: 'web_research', tools: [searchTool, readTool, resultEvidenceTool] }
   assert.equal(validStart(profileStart), true)
@@ -118,15 +130,15 @@ test('web_research start accepts only revision zero and the narrow tool set', ()
   }] }), false)
 })
 
-test('the persisted call/result history blocks successful duplicate and follow-up queries', () => {
+test('the persisted call/result history blocks successful duplicates but allows follow-up queries', () => {
   const history = successfulCall('search_one', 'morde_web_search', { query: 'today news', category: 'news' }, 1, 2)
   const [duplicate] = currentCall(history, 'search_duplicate', 'morde_web_search', { category: 'news', query: 'TODAY   NEWS' })
   assert.match(duplicate, /already succeeded/)
   const [different] = currentCall(history, 'search_two', 'morde_web_search', { query: 'today technology news', category: 'news' })
-  assert.match(different, /one successful search is already recorded/)
+  assert.equal(different, undefined)
 })
 
-test('the two-search cap is reconstructed from DSH history', () => {
+test('distinct queries remain available after failed searches', () => {
   const history = [
     call('search_one', 'morde_web_search', { query: 'today finance', category: 'news' }, 1),
     result('search_one', 'Tool failed: temporary upstream failure', 2, { failed: true }),
@@ -134,22 +146,7 @@ test('the two-search cap is reconstructed from DSH history', () => {
     result('search_two', 'Tool failed: temporary upstream failure', 4, { failed: true }),
   ]
   const [reason] = currentCall(history, 'search_three', 'morde_web_search', { query: 'today culture', category: 'news' })
-  assert.match(reason, /two-search limit/)
-})
-
-test('the web research prompt describes the same bounded one-pass workflow as the runtime guard', () => {
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /one focused search/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /after one successful search with candidates, do not search again/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /a clean empty result when no direct source is known/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /at most two relevant direct sources/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /A third read is allowed only as a second window/)
-  assert.match(WEB_RESEARCH_PROFILE_PROMPT, /do not continue broadening the search/)
-})
-
-test('one successful search blocks a different follow-up query', () => {
-  const history = successfulCall('search_one', 'morde_web_search', { query: 'today technology news', category: 'news' }, 1, 2)
-  const [reason] = currentCall(history, 'search_two', 'morde_web_search', { query: 'today science news', category: 'news' })
-  assert.match(reason, /one successful search is already recorded/)
+  assert.equal(reason, undefined)
 })
 
 test('a clean empty response from the pinned search connector permits one different discovery query', () => {
@@ -172,11 +169,11 @@ test('a clean empty response from the pinned search connector permits one differ
     call('search_next', 'morde_web_search', next, 3),
     result('search_next', 'Tool failed: timed out', 4),
   ], 'search_third', 'morde_web_search', { query: 'another source' })
-  assert.match(third, /two-search limit/)
+  assert.equal(third, undefined)
   for (const text of [envelope(empty + '\n\nTitle: Actual candidate'), envelope(empty.replace(query, 'other query')), empty]) {
     const [unexpected] = currentCall([history[0], result('search_empty', text, 2)],
       'search_next', 'morde_web_search', next)
-    assert.match(unexpected, /one successful search/)
+    assert.equal(unexpected, undefined)
   }
 })
 
@@ -200,20 +197,20 @@ test('the persisted URL/window history blocks exact repeats but allows a new rea
   assert.equal(nextWindow, undefined)
 })
 
-test('web research bounds the number of sources, read windows, and total reads', () => {
+test('web research allows distinct sources and read windows', () => {
   const twoURLs = [
     ...successfulCall('read_one', 'morde_web_read', { url: 'https://one.example/a' }, 1, 2),
     ...successfulCall('read_two', 'morde_web_read', { url: 'https://two.example/b' }, 3, 4),
   ]
   const [thirdURL] = currentCall(twoURLs, 'read_three', 'morde_web_read', { url: 'https://three.example/c' })
-  assert.match(thirdURL, /two-source URL limit/)
+  assert.equal(thirdURL, undefined)
 
   const twoWindows = [
     ...successfulCall('window_zero', 'morde_web_read', { url: 'https://one.example/a', start_char: 0 }, 1, 2),
     ...successfulCall('window_2400', 'morde_web_read', { url: 'https://one.example/a', start_char: 2400 }, 3, 4),
   ]
   const [thirdWindow] = currentCall(twoWindows, 'window_4800', 'morde_web_read', { url: 'https://one.example/a', start_char: 4800 })
-  assert.match(thirdWindow, /two-window limit/)
+  assert.equal(thirdWindow, undefined)
 
   const threeReads = [
     ...successfulCall('read_1', 'morde_web_read', { url: 'https://source1.example/article', start_char: 0 }, 1, 2),
@@ -223,7 +220,7 @@ test('web research bounds the number of sources, read windows, and total reads',
   const [fourthRead] = currentCall(threeReads, 'read_4', 'morde_web_read', {
     url: 'https://source2.example/article', start_char: 2400,
   })
-  assert.match(fourthRead, /three-read limit/)
+  assert.equal(fourthRead, undefined)
 })
 
 test('an unresolved prior call cannot be repeated before its outcome is known', () => {

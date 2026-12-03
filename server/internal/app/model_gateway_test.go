@@ -493,71 +493,16 @@ func TestTaskModelGatewayUsesConfiguredGPT6LunaMaxReasoning(t *testing.T) {
 	}
 }
 
-func TestTaskModelGatewayReservesVisibleOutputForBoundedDeepSeekWebResearch(t *testing.T) {
-	for _, tc := range []struct {
-		name, base, model string
-		profile           bool
-		max               int
-		want, bind        bool
-	}{
-		{"short public research", "https://api.deepseek.com", "deepseek-flash", true, 1024, true, true},
-		{"ordinary task", "https://api.deepseek.com", "deepseek-flash", false, 1024, false, false},
-		{"other model", "https://api.deepseek.com", "deepseek-v4-pro", true, 1024, false, false},
-		{"third-party endpoint", "https://gateway.example.test", "deepseek-flash", true, 1024, false, false},
-		{"other provider keeps existing thinking policy", "https://api.openai.com/v1", "gpt-6-luna", true, 1024, true, false},
-		{"larger cap maintains grounded policy", "https://api.deepseek.com", "deepseek-flash", true, 6250, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := []byte(fmt.Sprintf(`{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"Verify a public source"}]}],"tools":[],"max_tokens":%d}`, tc.max))
-			service, store, client, call := taskGatewayFixture(t, raw, ModelResponse{Text: "source result", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 16, OutputTokens: 8}})
-			service.models = &modelGatewayResolverTest{personal: true, endpoint: ModelEndpoint{BaseURL: tc.base, ModelID: tc.model, APIKey: "test-only"}}
-			call.BoundedWebResearch = tc.profile
-			_, err := service.Complete(context.Background(), call)
-			if err != nil || client.calls != 1 || client.request.DisableThinking != tc.want || client.request.MaxOutputTokens != tc.max {
-				t.Fatalf("wrong dispatch policy: calls=%d cap=%d no_think=%v err=%v", client.calls, client.request.MaxOutputTokens, client.request.DisableThinking, err)
-			}
-			if strings.Contains(client.request.Instructions, boundedWebResearchOutputPolicy) != tc.bind {
-				t.Fatal("research output instructions leaked outside the bounded profile")
-			}
-			rawDigest := sha256.Sum256(raw)
-			if bytes.Equal(rawDigest[:], store.reservation.RequestDigest) == tc.bind {
-				t.Fatalf("wire policy digest changed for wrong scope: no_think=%v", tc.want)
-			}
-		})
+func TestTaskModelGatewayKeepsToolsAndModelThinkingForResearch(t *testing.T) {
+	const raw = `{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"Find several independent sources"}]},{"role":"assistant","content":[{"type":"tool-call","id":"read_1","name":"morde_web_read","arguments":"{}"}]},{"role":"tool","toolCallId":"read_1","content":[{"type":"text","text":"source content https://example.com"}]}],"tools":[{"name":"morde_web_read","description":"read a page","parameters":{"type":"object"}}],"max_tokens":1024}`
+	service, _, client, call := taskGatewayFixture(t, []byte(raw), ModelResponse{Text: "answer", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 10, OutputTokens: 5}})
+	service.models = &modelGatewayResolverTest{personal: true, endpoint: ModelEndpoint{BaseURL: "https://api.deepseek.com", ModelID: "deepseek-flash", APIKey: "test-only"}}
+	if _, err := service.Complete(context.Background(), call); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestTaskModelGatewaySynthesizesWhenBoundedReadsAreExhausted(t *testing.T) {
-	const raw = `{"provider":"morde","model":"p1234567","messages":[{"role":"user","content":[{"type":"text","text":"read a public page"}]},{"role":"assistant","content":[{"type":"tool-call","id":"read_1","name":"morde_web_read","arguments":"{}"}]},{"role":"tool","toolCallId":"read_1","content":[{"type":"text","text":"source content https://example.com"}]}],"tools":[{"name":"morde_web_read","description":"read a page","parameters":{"type":"object"}},{"name":"morde_task_result_evidence","description":"attach evidence","parameters":{"type":"object"}}],"max_tokens":1024}`
-	for _, tc := range []struct {
-		name                     string
-		profile, exhausted, want bool
-	}{
-		{name: "exhausted public research", profile: true, exhausted: true, want: true},
-		{name: "research with remaining reads", profile: true},
-		{name: "ordinary task", exhausted: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			service, store, client, call := taskGatewayFixture(t, []byte(raw), ModelResponse{Text: "answer", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 10, OutputTokens: 5}})
-			call.BoundedWebResearch, call.WebResearchReadsExhausted = tc.profile, tc.exhausted
-			_, err := service.Complete(context.Background(), call)
-			if err != nil || client.calls != 1 || (len(client.request.Tools) == 0) != tc.want ||
-				strings.Contains(client.request.Instructions, boundedWebResearchSynthesisPolicy) != tc.want {
-				t.Fatalf("wrong synthesis scope: request=%+v err=%v", client.request, err)
-			}
-			if !strings.Contains(fmt.Sprint(client.request.Input), "source content https://example.com") {
-				t.Fatal("synthesis lost the actual source content")
-			}
-			if tc.want {
-				plainDigest := sha256.Sum256([]byte(raw))
-				if bytes.Equal(store.reservation.RequestDigest, plainDigest[:]) {
-					t.Fatal("the synthesis policy was not bound to the model-call identity")
-				}
-				if replay, replayErr := service.Complete(context.Background(), call); replayErr != nil || replay.Text != "answer" || client.calls != 1 {
-					t.Fatalf("settled synthesis was dispatched again: response=%+v err=%v", replay, replayErr)
-				}
-			}
-		})
+	if client.calls != 1 || client.request.DisableThinking || len(client.request.Tools) != 1 ||
+		!strings.Contains(fmt.Sprint(client.request.Input), "source content https://example.com") {
+		t.Fatalf("research lost the configured model behavior, tools or evidence: request=%+v", client.request)
 	}
 }
 

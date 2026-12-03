@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -121,20 +122,39 @@ func (b *CloudDSHToolBroker) executeBuiltinSearch(ctx context.Context, claimed t
 			newsQuery = strings.TrimSpace(search.Query)
 		}
 	}
-	if call.Name == cloudDSHWebSearchToolName && current.ConversationContext != nil &&
+	// Older initial web-research operations included a smaller candidate count
+	// in the connector request. Recover the original request identity if its
+	// ledger proves it was already dispatched; never issue it a second time.
+	if recovering && call.Name == cloudDSHWebSearchToolName && current.ConversationContext != nil &&
 		current.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearch &&
 		(current.CurrentRevision == nil || *current.CurrentRevision == 0) {
-		var search map[string]json.RawMessage
-		if json.Unmarshal(arguments, &search) != nil || search == nil {
-			return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
-		}
-		search["num_results"] = json.RawMessage("3")
-		if newsQuery != "" {
-			search["num_results"] = json.RawMessage("5")
-		}
-		arguments, err = json.Marshal(search)
-		if err != nil {
-			return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+		if operations, ok := b.store.(MCPConnectorOperationStore); ok {
+			operation, lookupErr := operations.GetMCPConnectorOperation(ctx, current.OwnerID, current.ID,
+				BuiltinSearchMCPConnectorID, agentOperationKey(call.CallID))
+			if lookupErr != nil && domain.CodeOf(lookupErr) != domain.CodeNotFound {
+				return AgentToolResult{}, lookupErr
+			}
+			if lookupErr == nil {
+				var legacy map[string]json.RawMessage
+				if json.Unmarshal(arguments, &legacy) != nil || legacy == nil {
+					return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+				}
+				legacy["num_results"] = json.RawMessage("3")
+				if newsQuery != "" {
+					legacy["num_results"] = json.RawMessage("5")
+				}
+				legacyArguments, marshalErr := json.Marshal(legacy)
+				if marshalErr != nil {
+					return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+				}
+				legacyHash, hashErr := agentOperationHash(call.Name, legacyArguments)
+				if hashErr != nil {
+					return AgentToolResult{}, hashErr
+				}
+				if bytes.Equal(operation.RequestHash, legacyHash[:]) {
+					arguments = legacyArguments
+				}
+			}
 		}
 	}
 	taskContextLimit := 0

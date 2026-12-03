@@ -3,7 +3,6 @@ package worker
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -14,15 +13,7 @@ import (
 	"morde/server/internal/domain/task"
 )
 
-const (
-	cloudDSHWebResearchMaxSearchCalls        = 2
-	cloudDSHWebResearchMaxSuccessfulSearches = 1
-	cloudDSHWebResearchMaxReadCalls          = 3
-	cloudDSHWebResearchMaxReadURLs           = 2
-	cloudDSHWebResearchMaxReadWindowsPerURL  = 2
-)
-
-const cloudDSHWebResearchBudgetFeedback = "The web research profile allows at most two search attempts with one successful search, three page reads across two source URLs, and two read windows per URL. This exact request may also already be settled. Do not retry denied or repeated calls; synthesize from recorded evidence and state any gaps in the user's language."
+const cloudDSHWebResearchBudgetFeedback = "This request is invalid, already settled, or still unresolved. Do not repeat it; use recorded evidence or pursue a different authorized source when it can resolve a material gap."
 
 func cloudDSHWebResearchProfileActive(value task.Task) bool {
 	return value.ConversationContext != nil && initialCloudDSHTaskRevision(value) &&
@@ -39,62 +30,11 @@ func cloudDSHWebResearchPriorBlocksDuplicate(call *cloudDSHToolCall) bool {
 	return call.status == app.AgentToolSucceeded
 }
 
-func cloudDSHWebResearchCleanEmptySearch(call *cloudDSHToolCall) bool {
-	if call == nil || !call.resultSeen || call.resultUnknown || call.status != app.AgentToolSucceeded {
-		return false
-	}
-	var arguments struct {
-		Query string `json:"query"`
-	}
-	if json.Unmarshal(call.arguments, &arguments) != nil || strings.TrimSpace(arguments.Query) == "" {
-		return false
-	}
-	output := call.output
-	if output == "" {
-		output = call.resultText
-	}
-	if !uniqueCloudDSHJSON([]byte(output)) {
-		return false
-	}
-	var result struct {
-		IsError *bool    `json:"is_error"`
-		Text    []string `json:"text"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(output))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&result) != nil || decoder.Decode(new(any)) != io.EOF || result.IsError == nil || *result.IsError || len(result.Text) != 1 {
-		return false
-	}
-	query := strings.TrimSpace(arguments.Query)
-	return result.Text[0] == "🔍 No results found for \""+query+"\". Try different search terms or check if SearXNG search engines are working."
-}
-
-// Once the bounded profile has exhausted its page reads, another search cannot
-// produce a verifiable new source. Finish from settled page content instead of
-// asking the model to make a tool call the guard must reject.
-func cloudDSHWebResearchReadyToSynthesize(history *cloudDSHCheckpointHistory) bool {
-	if history == nil {
-		return false
-	}
-	reads, succeeded := 0, false
-	for _, call := range history.calls {
-		if call == nil || !call.callSeen || call.name != cloudDSHWebResearchReadToolName || call.resultGuardDenied {
-			continue
-		}
-		if !call.resultSeen || call.resultUnknown || (call.status != app.AgentToolSucceeded && call.status != app.AgentToolFailed) {
-			return false
-		}
-		reads++
-		succeeded = succeeded || call.status == app.AgentToolSucceeded
-	}
-	return reads >= cloudDSHWebResearchMaxReadCalls && succeeded
-}
-
 // cloudDSHWebResearchToolDenial is an authoritative Worker-side dispatch
 // fence. It uses the DSH checkpoint history because that history is persisted
-// before the Runtime emits a tool_call frame, so the limit survives process
+// before the Runtime emits a tool_call frame, so duplicate detection survives
 // restart and includes calls whose operation result is not yet known.
-// A matching recovery call is exempt from quota checks: it reconciles the
+// A matching recovery call is exempt from duplicate checks: it reconciles the
 // original call identity and cannot create a second dispatch.
 func cloudDSHWebResearchToolDenial(history *cloudDSHCheckpointHistory, currentCallID, toolName string,
 	arguments []byte, recovering bool) string {
@@ -115,52 +55,22 @@ func cloudDSHWebResearchToolDenial(history *cloudDSHCheckpointHistory, currentCa
 		return cloudDSHWebResearchBudgetFeedback
 	}
 
-	currentSignature, currentURL, ok := cloudDSHWebResearchCallSignature(toolName, arguments)
+	currentSignature, _, ok := cloudDSHWebResearchCallSignature(toolName, arguments)
 	if !ok {
 		return cloudDSHWebResearchBudgetFeedback
 	}
 
-	searchCalls, successfulSearches, readCalls := 0, 0, 0
-	readURLs := make(map[string]struct{})
-	readWindowsByURL := make(map[string]int)
 	for callID, call := range history.calls {
 		if callID == currentCallID || call == nil || !call.callSeen || call.callSeq >= currentCall.callSeq || call.resultGuardDenied {
 			continue
 		}
-		switch call.name {
-		case cloudDSHWebResearchSearchToolName:
-			searchCalls++
-			if call.resultSeen && !call.resultUnknown && call.status == app.AgentToolSucceeded && !cloudDSHWebResearchCleanEmptySearch(call) {
-				successfulSearches++
-			}
-			prior, _, valid := cloudDSHWebResearchCallSignature(call.name, call.arguments)
-			if !valid || toolName == cloudDSHWebResearchSearchToolName && prior == currentSignature &&
-				cloudDSHWebResearchPriorBlocksDuplicate(call) {
-				return cloudDSHWebResearchBudgetFeedback
-			}
-		case cloudDSHWebResearchReadToolName:
-			readCalls++
-			prior, priorURL, valid := cloudDSHWebResearchCallSignature(call.name, call.arguments)
-			if !valid {
-				return cloudDSHWebResearchBudgetFeedback
-			}
-			readURLs[priorURL] = struct{}{}
-			readWindowsByURL[priorURL]++
-			if toolName == cloudDSHWebResearchReadToolName && prior == currentSignature &&
-				cloudDSHWebResearchPriorBlocksDuplicate(call) {
-				return cloudDSHWebResearchBudgetFeedback
-			}
+		if call.name != cloudDSHWebResearchSearchToolName && call.name != cloudDSHWebResearchReadToolName {
+			continue
 		}
-	}
-
-	if toolName == cloudDSHWebResearchSearchToolName && (searchCalls >= cloudDSHWebResearchMaxSearchCalls ||
-		successfulSearches >= cloudDSHWebResearchMaxSuccessfulSearches) {
-		return cloudDSHWebResearchBudgetFeedback
-	}
-	if toolName == cloudDSHWebResearchReadToolName &&
-		(readCalls >= cloudDSHWebResearchMaxReadCalls || readWindowsByURL[currentURL] >= cloudDSHWebResearchMaxReadWindowsPerURL ||
-			len(readURLs) >= cloudDSHWebResearchMaxReadURLs && !hasString(readURLs, currentURL)) {
-		return cloudDSHWebResearchBudgetFeedback
+		prior, _, valid := cloudDSHWebResearchCallSignature(call.name, call.arguments)
+		if !valid || call.name == toolName && prior == currentSignature && cloudDSHWebResearchPriorBlocksDuplicate(call) {
+			return cloudDSHWebResearchBudgetFeedback
+		}
 	}
 	return ""
 }
@@ -215,9 +125,4 @@ func cloudDSHWebResearchCallSignature(toolName string, arguments []byte) (signat
 	default:
 		return "", "", false
 	}
-}
-
-func hasString(values map[string]struct{}, value string) bool {
-	_, ok := values[value]
-	return ok
 }

@@ -487,16 +487,15 @@ func TestBuiltinSearchIsGrantedToHostlessTasksAndReplaysStoredResult(t *testing.
 	}
 }
 
-func TestBuiltinSearchBoundsDiscoveryForInitialWebResearchOnly(t *testing.T) {
+func TestBuiltinSearchUsesConnectorCandidateLimitForEveryProfile(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		profile   task.AgentToolProfile
-		revision  int64
-		wantBound bool
+		name     string
+		profile  task.AgentToolProfile
+		revision int64
 	}{
-		{name: "initial research", profile: task.AgentToolProfileWebResearch, wantBound: true},
-		{name: "ordinary task", wantBound: false},
-		{name: "later revision", profile: task.AgentToolProfileWebResearch, revision: 1, wantBound: false},
+		{name: "initial research", profile: task.AgentToolProfileWebResearch},
+		{name: "ordinary task"},
+		{name: "later revision", profile: task.AgentToolProfileWebResearch, revision: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &cloudDSHMCPClientStub{result: MCPConnectorToolResult{Text: []string{"Title: source\nURL: https://example.com"}}}
@@ -512,7 +511,7 @@ func TestBuiltinSearchBoundsDiscoveryForInitialWebResearchOnly(t *testing.T) {
 			if err := json.Unmarshal(client.lastRequest, &forwarded); err != nil {
 				t.Fatal(err)
 			}
-			if (forwarded["num_results"] == float64(3)) != tc.wantBound || forwarded["query"] != "public source" {
+			if _, restricted := forwarded["num_results"]; restricted || forwarded["query"] != "public source" {
 				t.Fatalf("unexpected research search arguments: %#v", forwarded)
 			}
 		})
@@ -525,8 +524,42 @@ func TestBuiltinSearchBoundsDiscoveryForInitialWebResearchOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	var forwarded map[string]any
-	if json.Unmarshal(client.lastRequest, &forwarded) != nil || forwarded["num_results"] != float64(5) || forwarded["query"] != "!mgn AI news" || forwarded["time_range"] != "week" {
+	if json.Unmarshal(client.lastRequest, &forwarded) != nil || forwarded["num_results"] != nil || forwarded["query"] != "!mgn AI news" || forwarded["time_range"] != "week" {
 		t.Fatalf("news candidate bound or filters were lost: %s", client.lastRequest)
+	}
+}
+
+func TestBuiltinSearchReconcilesLegacyCandidateCountWithoutRedispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, arguments, legacy string
+	}{
+		{"general", `{"query":"public source"}`, `{"num_results":3,"query":"public source"}`},
+		{"news", `{"query":"AI news","category":"news","time_range":"week"}`, `{"num_results":5,"query":"!mgn AI news","time_range":"week"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &cloudDSHMCPClientStub{result: MCPConnectorToolResult{Text: []string{"Title: source\nURL: https://example.com"}}}
+			broker, store, claimed := newBuiltinSearchFixture(t, client)
+			claimed.ConversationContext = &task.ConversationContext{AgentToolProfile: task.AgentToolProfileWebResearch}
+			store.details.Task = claimed
+			call := ModelToolCall{CallID: "legacy-search", Name: cloudDSHWebSearchToolName, Arguments: tc.arguments}
+			result, err := broker.Execute(context.Background(), claimed, call)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := agentOperationKey(call.CallID)
+			operation := store.operations[key]
+			hash, err := agentOperationHash(call.Name, json.RawMessage(tc.legacy))
+			if err != nil {
+				t.Fatal(err)
+			}
+			operation.RequestHash = append([]byte(nil), hash[:]...)
+			store.operations[key] = operation
+			checkpoint := dshToolResultText(result)
+			replayed, err := broker.Reconcile(context.Background(), claimed, call, &checkpoint)
+			if err != nil || replayed.Output != result.Output || client.callCalls != 1 {
+				t.Fatalf("legacy search replay = %#v, err=%v, dispatches=%d", replayed, err, client.callCalls)
+			}
+		})
 	}
 }
 
@@ -612,7 +645,7 @@ func TestBuiltinSearchRejectsUnauthorizedOrInvalidCallsAndDoesNotReplayUnknown(t
 		`{"url":"https://example.com/news","start_char":-1}`,
 		`{"url":"https://example.com/news","start_char":100001}`,
 		`{"url":"https://example.com/news","max_chars":1201}`,
-		`{"url":"https://example.com/news","max_chars":2401}`,
+		`{"url":"https://example.com/news","max_chars":1201}`,
 		`{"url":"https://example.com/news","max_chars":0}`,
 		`{"url":"https://example.com/news","unexpected":true}`,
 	} {

@@ -64,11 +64,6 @@ const WEB_RESEARCH_PROFILE = 'web_research'
 const WEB_RESEARCH_SEARCH_TOOL = 'morde_web_search'
 const WEB_RESEARCH_READ_TOOL = 'morde_web_read'
 const WEB_RESEARCH_EVIDENCE_TOOL = 'morde_task_result_evidence'
-const WEB_RESEARCH_MAX_SEARCH_CALLS = 2
-const WEB_RESEARCH_MAX_SUCCESSFUL_SEARCHES = 1
-const WEB_RESEARCH_MAX_READ_CALLS = 3
-const WEB_RESEARCH_MAX_URLS = 2
-const WEB_RESEARCH_MAX_WINDOWS_PER_URL = 2
 const WEB_RESEARCH_GUARD_ERROR = Object.freeze({ name: 'WebResearchGuardError', code: 'WEB_RESEARCH_GUARD' })
 const DELEGATE_TOOL = 'dsh_delegate'
 const MORDE_MCP_TOOL_PREFIX = 'mcp_'
@@ -106,10 +101,11 @@ const ACTIVITY_PHASES = new Set(['model', 'tool', 'subagent', 'checkpoint'])
 const ACTIVITY_STATES = new Set(['started', 'waiting', 'completed', 'failed', 'cancelled'])
 const SOUL = readFileSync(new URL('./SOUL.md', import.meta.url), 'utf8')
 export const WEB_RESEARCH_PROFILE_PROMPT = [
-  'Web research profile: use the authorized search and page-reading tools to verify current facts, then answer in your own words with direct source URLs and publication dates when relevant. Search snippets are candidate leads, not verified evidence.',
-  'Read a known public source directly first, including a named public GitHub owner/repository. Honor the requested ref and follow the commit-pinned file link. Search only when discovery is needed. Use one focused search; after one successful search with candidates, do not search again. A different second search is allowed only after a confirmed failure or a clean empty result when no direct source is known. Read at most two relevant direct sources. A third read is allowed only as a second window.',
-  'Once the source supports the requested facts, stop using tools and answer; do not continue broadening the search. A successful fetch without relevant content is not evidence. If you cannot verify a fact, say what you could and could not check. Do not repeat a successful query or URL window.',
-  'A tool denial is feedback from the runtime. Do not retry it with equivalent arguments or another tool call; synthesize from recorded results and state their limits.',
+  'Web research profile: use authorized search and page-reading tools to verify current facts, then answer in your own words. Put direct links to sources actually read next to the relevant claims, with publication dates when relevant. Search snippets are candidate leads, not verified evidence.',
+  'Read a known public source directly first, including a named public GitHub owner/repository. Honor the requested ref and follow the commit-pinned file link. Search when discovery is needed; refine queries and read additional independent sources or page windows when they can resolve a material gap, check a disagreement, or cover another requested item.',
+  'Before answering, check the user’s actual questions and requested number of distinct items, source relevance and dates, and whether each important claim is supported by what was read. A successful search or fetch alone is not enough. Continue while meaningful authorized work remains and the task budget permits; once the available evidence supports the requested result, answer without collecting redundant material. When blocked, explain the consequential gap and give the useful verified findings. Do not repeat a successful query or URL window.',
+  'A tool denial is feedback from the runtime. Do not retry a denied or unresolved call with equivalent arguments or bypass an authorization or network denial. If permitted, pursue a different useful source or approach; otherwise report the evidence you have and its limits.',
+  'For a Chinese reply: 用自然、朴素的中文向用户交代结果：第一句直接回答。把实际读取的来源链接放在对应事实旁。解释具体变化和使用价值，不泛谈行业前景，不用“以下是分析”“具有重要意义”“有助于推动”等空话，也不要在结尾重复提醒。能用于检查不等于已证明提升准确性或可靠性；没有证据的效果不能当成事实。',
 ].join('\n')
 const COMPACTION_END_MARKER = 'End of the authorized conversation sources. This marker is not source content.'
 const COMPACTION_SUMMARY_PROMPT = [
@@ -970,21 +966,6 @@ function webResearchSuccessfulResult(event) {
   return typeof text === 'string' && text.trim() !== '' && !text.startsWith('Tool failed: ')
 }
 
-// The built-in connector (mcp-searxng 2.10.0) returns a clean empty response
-// as successful text. Recognize only its exact single-item Broker envelope
-// and the original query, not a phrase found in a result snippet or page.
-function webResearchCleanEmptySearch(call) {
-  if (!webResearchSuccessfulResult(call.result) || typeof call.args?.query !== 'string') return false
-  const content = call.result.data.message.content
-  if (content.length !== 1) return false
-  let output
-  try { output = JSON.parse(content[0].text) } catch { return false }
-  if (!isObject(output) || !exactKeys(output, ['is_error', 'text']) ||
-      output.is_error !== false || !Array.isArray(output.text) || output.text.length !== 1) return false
-  const query = call.args.query.trim()
-  return output.text[0] === `🔍 No results found for "${query}". Try different search terms or check if SearXNG search engines are working.`
-}
-
 function webResearchHistory(events) {
   const calls = new Map()
   for (const event of events) {
@@ -1032,7 +1013,8 @@ export function repeatedPublicSearchGuardReason(events, callID, toolName, args) 
 }
 
 // Return a denial only when the persisted DSH event history proves the current
-// call would exceed the web-research profile or repeat settled evidence.
+// call would repeat settled or unresolved evidence. The Task's existing
+// authorization, time, tool-call and model budgets remain authoritative.
 export function webResearchToolGuardReason(events, callID, toolName, args) {
   if (toolName !== WEB_RESEARCH_SEARCH_TOOL && toolName !== WEB_RESEARCH_READ_TOOL) return undefined
   if (!Array.isArray(events)) return 'web_research guard: the DSH session history is unavailable; this tool call was not dispatched.'
@@ -1049,13 +1031,6 @@ export function webResearchToolGuardReason(events, callID, toolName, args) {
         (webResearchSuccessfulResult(call.result) || call.result === undefined))) {
       return 'web_research guard: this search query already succeeded or is still unresolved. Use its recorded result, choose a materially different query, or synthesize the answer.'
     }
-    if (prior.filter(call => call.name === WEB_RESEARCH_SEARCH_TOOL &&
-        webResearchSuccessfulResult(call.result) && !webResearchCleanEmptySearch(call)).length >= WEB_RESEARCH_MAX_SUCCESSFUL_SEARCHES) {
-      return 'web_research guard: one successful search is already recorded. Use its results and the authorized page reads, or state the evidence gap.'
-    }
-    if (prior.filter(call => call.name === WEB_RESEARCH_SEARCH_TOOL).length >= WEB_RESEARCH_MAX_SEARCH_CALLS) {
-      return 'web_research guard: the two-search limit has been reached. Synthesize from the recorded results and state any evidence gaps.'
-    }
     return undefined
   }
 
@@ -1067,20 +1042,6 @@ export function webResearchToolGuardReason(events, callID, toolName, args) {
     return previous?.signature === window.signature && (webResearchSuccessfulResult(call.result) || call.result === undefined)
   })) {
     return 'web_research guard: this URL window already succeeded or is still unresolved. Use its recorded content, read a different start_char window, or synthesize the answer.'
-  }
-  if (priorReads.length >= WEB_RESEARCH_MAX_READ_CALLS) {
-    return 'web_research guard: the three-read limit has been reached. Synthesize from recorded page content and state any evidence gaps.'
-  }
-  const priorURLs = new Set(priorReads.map(call => webResearchReadWindow(call.args)?.url).filter(Boolean))
-  if (!priorURLs.has(window.url) && priorURLs.size >= WEB_RESEARCH_MAX_URLS) {
-    return 'web_research guard: the two-source URL limit has been reached. Synthesize from the sources already read and state any evidence gaps.'
-  }
-  const priorWindows = new Set(priorReads.map(call => {
-    const previous = webResearchReadWindow(call.args)
-    return previous?.url === window.url ? previous.startChar : undefined
-  }).filter(startChar => startChar !== undefined))
-  if (!priorWindows.has(window.startChar) && priorWindows.size >= WEB_RESEARCH_MAX_WINDOWS_PER_URL) {
-    return 'web_research guard: the two-window limit for this URL has been reached. Synthesize from the content already read and state any evidence gaps.'
   }
   return undefined
 }

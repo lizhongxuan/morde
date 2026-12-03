@@ -4153,8 +4153,6 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				ModelID: value.ModelID, CallID: frame.ID, LedgerCallID: ledgerCallID,
 				BudgetPlanID: frame.BudgetPlanID, BudgetCallID: frame.BudgetCallID,
 				BudgetRequestDigest: frame.RequestDigest, RawRequest: append(json.RawMessage(nil), frame.Request...), ImageResolver: state.images,
-				BoundedWebResearch:               state.identity.SessionID == rootIdentity.SessionID && cloudDSHWebResearchProfileActive(value),
-				WebResearchReadsExhausted:        !modelBudgetAdmission && value.ModelRecovery == nil && value.StepRetry == nil && state.identity.SessionID == rootIdentity.SessionID && cloudDSHWebResearchProfileActive(value) && cloudDSHWebResearchReadyToSynthesize(state.history),
 				AllowTaskTextContinuation:        state.identity.SessionID == rootIdentity.SessionID && value.StepRetry == nil && value.ModelRecovery == nil,
 				AllowTaskOutputLimitContinuation: state.identity.SessionID == rootIdentity.SessionID && value.StepRetry == nil && value.ModelRecovery == nil && len(childSessions) == 0}
 			var memoryVersions []app.CloudDSHMemoryVersion
