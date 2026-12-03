@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"path"
+	"reflect"
 
 	"morde-runtime/contract"
 
@@ -47,7 +48,7 @@ func taskValidationProjectGateReceipt(shell taskValidationReplayShellResult) *co
 		return nil
 	}
 	nested := shell.VerificationCheck.ProjectGate
-	if shell.ProjectGateReceipt != nil && *shell.ProjectGateReceipt != *nested {
+	if shell.ProjectGateReceipt != nil && !reflect.DeepEqual(shell.ProjectGateReceipt, nested) {
 		return nil
 	}
 	return nested

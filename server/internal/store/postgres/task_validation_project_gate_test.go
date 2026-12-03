@@ -152,6 +152,21 @@ func TestProjectGateReceiptRequiresBrokerAttestation(t *testing.T) {
 	if taskValidationProjectGateReceipt(shell) == nil {
 		t.Fatal("matching receipt rejected")
 	}
+	encoded, err := json.Marshal(struct {
+		ProjectGateReceipt *contract.ProjectGateReceipt             `json:"project_gate_receipt"`
+		VerificationCheck  *app.TaskValidationCheckExecutionReceipt `json:"verification_check"`
+	}{ProjectGateReceipt: receipt, VerificationCheck: shell.VerificationCheck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTripped taskValidationReplayShellResult
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped.ProjectGateReceipt == roundTripped.VerificationCheck.ProjectGate ||
+		taskValidationProjectGateReceipt(roundTripped) == nil {
+		t.Fatal("matching serialized receipts with distinct nested allocations were rejected")
+	}
 	other := *receipt
 	other.OperationID = "o7654321"
 	shell.VerificationCheck.ProjectGate = &other

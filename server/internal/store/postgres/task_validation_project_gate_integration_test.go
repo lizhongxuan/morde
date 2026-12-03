@@ -174,12 +174,16 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 			case task.PlanVerificationCheckLint:
 				filePath, runner, env, execution = "server/Makefile", contract.ProjectGateGoLintRunner, contract.ProjectGateGoLintEnvironmentSHA256(), "golangci-lint run ./cmd/... ./internal/... ./migrations"
 			}
+			dependencyLockSHA256 := ""
+			if check.Kind == task.PlanVerificationCheckTypecheck {
+				dependencyLockSHA256 = fileHashes["web/portal/package-lock.json"]
+			}
 			receipt := contract.ProjectGateReceipt{Version: 1, Kind: string(check.Kind), RunnerContract: runner, ExecutionCommand: execution,
 				OperationID: created.ID, TaskID: current.ID, WorkspaceID: workspaceID, WorkspaceDirectory: current.ID + "/" + viewID,
 				BindingVersion: bindingVersion, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: checkpoint, WorkingDirectory: check.WorkingDirectory,
 				CommandSHA256: hashTextDigest(check.Command), DefinitionPath: filePath, DefinitionSHA256: fileHashes[filePath],
 				WorkspaceSnapshotSHA256Before: snapshot, WorkspaceSnapshotSHA256After: snapshot,
-				EnvironmentSHA256: env, ToolchainSHA256: hashTextDigest("fixture toolchain"), DependencyLockSHA256: fileHashes["web/portal/package-lock.json"],
+				EnvironmentSHA256: env, ToolchainSHA256: hashTextDigest("fixture toolchain"), DependencyLockSHA256: dependencyLockSHA256,
 				DependencyInventorySHA256: hashTextDigest("fixture dependencies"), DependencyCount: 1, TargetInventorySHA256: hashTextDigest("fixture targets"), TargetCount: 1, ExitCode: code}
 			if check.Kind == task.PlanVerificationCheckTypecheck {
 				receipt.DependencyInputInventorySHA256, receipt.DependencyInputCount = hashTextDigest("fixture dependency input evidence"), 1
@@ -232,6 +236,14 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 	if err != nil || published.State != app.TaskWorkspacePublishSucceeded {
 		t.Fatalf("publish candidate: %+v, %v", published, err)
 	}
+	// Model the persisted Host acknowledgment before attributing any runtime
+	// check operation to the newly published candidate.
+	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=$3 WHERE host_id=$1 AND workspace_id=$2 AND desired_revision=$3`, fixture.host.ID, workspaceID, published.PublishedRevision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`, current.ID, published.PublishedRevision); err != nil {
+		t.Fatal(err)
+	}
 	claim := app.TaskValidationReviewClaim{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID, ConversationID: current.ConversationID, TaskRevision: plan.TaskRevision, ResultSHA256: hashBytes("project gate review"), ClaimGeneration: 1, LeaseOwner: "project-gate-test"}
 	seedCandidateResult := func() {
 		t.Helper()
@@ -267,9 +279,6 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 	pending := replay()
 	if pending.State != app.TaskValidationReplayPending || len(pending.Checks) != 3 || pending.Checks[0].Status != app.TaskValidationReplayPending || pending.Checks[1].Status != app.TaskValidationReplayPass || pending.Checks[2].Status != app.TaskValidationReplayPass {
 		t.Fatalf("untrusted nonzero preflight should remain pending while other checks pass: %+v", pending)
-	}
-	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=$3 WHERE host_id=$1 AND workspace_id=$2 AND desired_revision=$3`, fixture.host.ID, workspaceID, published.PublishedRevision); err != nil {
-		t.Fatal(err)
 	}
 	t.Log("Host applied-revision and Runtime receipts are test fixtures; Workspace publication used the real service")
 	buildRun := createRun("build_after_publication", "build", build, published.PublishedRevision, 0, true)
