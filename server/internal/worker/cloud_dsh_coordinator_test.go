@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -832,5 +833,42 @@ func TestCloudDSHCoordinatorRejectsPreviewForAnotherMessage(t *testing.T) {
 	}
 	if manager.acquireCalls != 0 {
 		t.Fatalf("mismatched preview crossed the runtime boundary: acquire=%d", manager.acquireCalls)
+	}
+}
+
+func TestCloudDSHCoordinatorOutputBudgetAccountsForDSHFraming(t *testing.T) {
+	const window = 8192
+	soul, err := os.ReadFile("../app/SOUL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := &coordinatorTestModels{routeWindow: window, routeWindowKnown: true}
+	coordinator := &CloudDSHConversationCoordinator{options: CloudDSHConversationCoordinatorOptions{Models: models}}
+	fitsActual := func(size int) bool {
+		text := strings.Repeat("x", size)
+		request := app.ModelRequest{Instructions: string(soul) + "\n\n", MaxOutputTokens: app.MaxConversationRouteModelOutputTokens,
+			Input: []app.ModelInput{{Type: "message", Role: "user", Parts: []app.ModelContentPart{{Type: "text", Text: text}}}}}
+		return app.ConversationRouteInputFitsContextWindow(request, window)
+	}
+	const limit = 32768
+	if !fitsActual(1) || fitsActual(limit) {
+		t.Fatal("test request does not cross the context limit")
+	}
+	low, high := 1, limit
+	for low < high {
+		middle := low + (high-low)/2
+		if fitsActual(middle) {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	firstRejected := low
+	for _, tc := range []struct{ size, want int }{{firstRejected, 1024}, {firstRejected - 1, app.MaxConversationRouteModelOutputTokens}} {
+		request := app.ModelRequest{MaxOutputTokens: 512, Input: []app.ModelInput{{Type: "message", Role: "user", Text: strings.Repeat("x", tc.size)}}}
+		got := coordinatorRouteOutputTokens(context.Background(), coordinator, app.ConversationRouteClaim{}, "p1234567", request)
+		if got != tc.want {
+			t.Errorf("text-bytes=%d: selected output=%d want=%d", tc.size, got, tc.want)
+		}
 	}
 }

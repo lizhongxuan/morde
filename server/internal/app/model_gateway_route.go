@@ -56,6 +56,11 @@ func ConversationRouteInputFitsContextWindow(request ModelRequest, contextWindow
 	inputTokens := conversationRouteTextTokenEstimate(instructions) + 4
 	for _, input := range request.Input {
 		inputTokens += conversationRouteTextTokenEstimate(input.Text) + 8
+		if input.Text != "" {
+			// DSH wraps each text message in a content part and joins the
+			// system prompt with SOUL. Account for both costs before dispatch.
+			inputTokens += 5
+		}
 		inputTokens += conversationRouteTextTokenEstimate(input.Arguments) + conversationRouteTextTokenEstimate(input.Output)
 		for _, part := range input.Parts {
 			inputTokens += conversationRouteTextTokenEstimate(part.Text) + 4
