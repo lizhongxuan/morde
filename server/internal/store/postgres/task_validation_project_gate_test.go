@@ -31,7 +31,8 @@ func testProjectGatePreflightReceipt(t *testing.T, receipt contract.ProjectGateR
 		ModuleLockSHA256: receipt.ModuleLockSHA256, WorkspaceSnapshotSHA256: receipt.WorkspaceSnapshotSHA256Before,
 		EnvironmentSHA256: receipt.EnvironmentSHA256, ToolchainSHA256: receipt.ToolchainSHA256,
 		CGOToolchainSHA256: receipt.CGOToolchainSHA256, DependencyInventorySHA256: receipt.DependencyInventorySHA256,
-		DependencyCount: receipt.DependencyCount, TargetInventorySHA256: receipt.TargetInventorySHA256,
+		DependencyCount: receipt.DependencyCount, DependencyInputInventorySHA256: receipt.DependencyInputInventorySHA256,
+		DependencyInputCount: receipt.DependencyInputCount, TargetInventorySHA256: receipt.TargetInventorySHA256,
 		TargetCount: receipt.TargetCount,
 	}
 	digest, err := contract.ProjectGatePreflightSHA256(*preflight)
@@ -74,6 +75,8 @@ func TestProjectGateReceiptRequiresCurrentOperationAndInputs(t *testing.T) {
 			}
 			if tc.kind == "typecheck" {
 				receipt.DependencyLockSHA256 = hashTextDigest("lock")
+				receipt.DependencyInputInventorySHA256 = hashTextDigest("dependency input evidence")
+				receipt.DependencyInputCount = 2
 			} else {
 				receipt.ModuleDefinitionSHA256, receipt.ModuleLockSHA256 = hashTextDigest("go.mod"), hashTextDigest("go.sum")
 			}
@@ -95,7 +98,7 @@ func TestProjectGateReceiptRequiresCurrentOperationAndInputs(t *testing.T) {
 				}
 				return cloned
 			}
-			for name, mutate := range map[string]func(*contract.ProjectGateReceipt){
+			mutations := map[string]func(*contract.ProjectGateReceipt){
 				"other operation":      func(r *contract.ProjectGateReceipt) { r.OperationID = "o7654321" },
 				"other task":           func(r *contract.ProjectGateReceipt) { r.TaskID = "t7654321" },
 				"other view":           func(r *contract.ProjectGateReceipt) { r.WorkspaceViewID = "other" },
@@ -112,7 +115,12 @@ func TestProjectGateReceiptRequiresCurrentOperationAndInputs(t *testing.T) {
 				"candidate changed":    func(r *contract.ProjectGateReceipt) { r.WorkspaceSnapshotSHA256After = hashTextDigest("changed") },
 				"mismatched exit":      func(r *contract.ProjectGateReceipt) { r.ExitCode = 1 },
 				"unsupported runner":   func(r *contract.ProjectGateReceipt) { r.RunnerContract = "shell-exit-code" },
-			} {
+			}
+			if tc.kind == "typecheck" {
+				mutations["missing dependency file evidence"] = func(r *contract.ProjectGateReceipt) { r.DependencyInputInventorySHA256 = "" }
+				mutations["changed dependency file evidence"] = func(r *contract.ProjectGateReceipt) { r.DependencyInputInventorySHA256 = hashTextDigest("changed") }
+			}
+			for name, mutate := range mutations {
 				t.Run(name, func(t *testing.T) {
 					modified := cloneReceipt(receipt)
 					mutate(&modified)

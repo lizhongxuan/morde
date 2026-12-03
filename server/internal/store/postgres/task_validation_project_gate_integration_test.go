@@ -181,6 +181,9 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 				WorkspaceSnapshotSHA256Before: snapshot, WorkspaceSnapshotSHA256After: snapshot,
 				EnvironmentSHA256: env, ToolchainSHA256: hashTextDigest("fixture toolchain"), DependencyLockSHA256: fileHashes["web/portal/package-lock.json"],
 				DependencyInventorySHA256: hashTextDigest("fixture dependencies"), DependencyCount: 1, TargetInventorySHA256: hashTextDigest("fixture targets"), TargetCount: 1, ExitCode: code}
+			if check.Kind == task.PlanVerificationCheckTypecheck {
+				receipt.DependencyInputInventorySHA256, receipt.DependencyInputCount = hashTextDigest("fixture dependency input evidence"), 1
+			}
 			if check.Kind == task.PlanVerificationCheckBuild || check.Kind == task.PlanVerificationCheckLint {
 				receipt.ModuleDefinitionSHA256, receipt.ModuleLockSHA256 = fileHashes["server/go.mod"], fileHashes["server/go.sum"]
 			}

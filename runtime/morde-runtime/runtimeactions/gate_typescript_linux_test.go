@@ -3,7 +3,13 @@
 package runtimeactions
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -45,6 +51,74 @@ func gateTypeScriptTestLock() string {
 	return `{"lockfileVersion":3,"packages":{"":{"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}},"node_modules/typescript":{"version":"5.9.3","resolved":"https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz","integrity":"` + gateTypeScriptIntegrity + `"},"node_modules/fake":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fake/-/fake-1.0.0.tgz","integrity":"` + gateTypeScriptIntegrity + `"}}}`
 }
 
+func gateTypeScriptTestLockWithFakeIntegrity(integrity string) string {
+	lock := gateTypeScriptTestLock()
+	old := `"node_modules/fake":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fake/-/fake-1.0.0.tgz","integrity":"` + gateTypeScriptIntegrity + `"}`
+	updated := strings.Replace(old, gateTypeScriptIntegrity, integrity, 1)
+	return strings.Replace(lock, old, updated, 1)
+}
+
+type gateTypeScriptTestTarEntry struct {
+	name     string
+	typeflag byte
+	data     []byte
+}
+
+func gateTypeScriptWriteNPMCacheTarball(t *testing.T, contentRoot string, entries []gateTypeScriptTestTarEntry) string {
+	t.Helper()
+	var compressed bytes.Buffer
+	zipper := gzip.NewWriter(&compressed)
+	archive := tar.NewWriter(zipper)
+	for _, entry := range entries {
+		typeflag := entry.typeflag
+		if typeflag == 0 {
+			typeflag = tar.TypeReg
+		}
+		header := &tar.Header{Name: entry.name, Typeflag: typeflag, Mode: 0o644, Size: int64(len(entry.data))}
+		if typeflag == tar.TypeDir {
+			header.Mode = 0o755
+			header.Size = 0
+		}
+		if typeflag == tar.TypeSymlink {
+			header.Linkname = string(entry.data)
+			header.Size = 0
+		}
+		if err := archive.WriteHeader(header); err != nil {
+			t.Fatalf("write tar header %q: %v", entry.name, err)
+		}
+		if typeflag == tar.TypeReg || typeflag == tar.TypeRegA {
+			if _, err := archive.Write(entry.data); err != nil {
+				t.Fatalf("write tar file %q: %v", entry.name, err)
+			}
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipper.Close(); err != nil {
+		t.Fatal(err)
+	}
+	blob := compressed.Bytes()
+	digest := sha512.Sum512(blob)
+	integrity := "sha512-" + base64.StdEncoding.EncodeToString(digest[:])
+	encoded := hex.EncodeToString(digest[:])
+	cachePath := filepath.Join(contentRoot, "sha512", encoded[:2], encoded[2:4], encoded[4:])
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return integrity
+}
+
+func gateTypeScriptFakeArchiveEntries(manifest, declaration []byte) []gateTypeScriptTestTarEntry {
+	return []gateTypeScriptTestTarEntry{
+		{name: "package/package.json", data: manifest},
+		{name: "package/index.d.ts", data: declaration},
+	}
+}
+
 func TestGateTypeScriptLockMatchesDeclaredDependencies(t *testing.T) {
 	lock := []byte(gateTypeScriptTestLock())
 	if !gateTypeScriptLockMatchesDefinition([]byte(`{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}}`), lock) {
@@ -57,6 +131,7 @@ func TestGateTypeScriptLockMatchesDeclaredDependencies(t *testing.T) {
 
 func TestGateTypeScriptDependencyInventoryPinsInstalledBytes(t *testing.T) {
 	dir := t.TempDir()
+	cacheRoot := filepath.Join(t.TempDir(), "content-v2")
 	write := func(name, value string) {
 		t.Helper()
 		full := filepath.Join(dir, name)
@@ -75,24 +150,128 @@ func TestGateTypeScriptDependencyInventoryPinsInstalledBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	lock := []byte(gateTypeScriptTestLock())
+	manifest := []byte(`{"name":"fake","version":"1.0.0"}`)
+	declaration := []byte(`export type Value = string;`)
+	integrity := gateTypeScriptWriteNPMCacheTarball(t, cacheRoot, gateTypeScriptFakeArchiveEntries(manifest, declaration))
+	lock := []byte(gateTypeScriptTestLockWithFakeIntegrity(integrity))
 	first, count, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", lock)
 	if err != nil || count != 2 {
 		t.Fatalf("inventory failed: count=%d err=%v", count, err)
 	}
-	inputs, err := gateTypeScriptDependencyInputsTrusted(root, []string{filepath.Join(dir, "node_modules/fake/index.d.ts")}, dir, filepath.Join(dir, "node_modules"), lock)
-	if err != nil || len(inputs) != 2 {
-		t.Fatalf("locked dependency input was rejected: inputs=%v err=%v", inputs, err)
+	inputs, err := gateTypeScriptDependencyArchiveInputsTrusted(root, []string{filepath.Join(dir, "node_modules/fake/index.d.ts")}, dir,
+		filepath.Join(dir, "node_modules"), lock, cacheRoot)
+	if err != nil || inputs.Count != 2 || !validShellSHA256(inputs.InventorySHA256) {
+		t.Fatalf("SRI-backed dependency input was rejected: inputs=%+v err=%v", inputs, err)
+	}
+	secondEvidence, err := gateTypeScriptDependencyArchiveInputsTrusted(root, []string{filepath.Join(dir, "node_modules/fake/index.d.ts")}, dir,
+		filepath.Join(dir, "node_modules"), lock, cacheRoot)
+	if err != nil || secondEvidence.InventorySHA256 != inputs.InventorySHA256 || secondEvidence.Count != inputs.Count {
+		t.Fatalf("dependency input evidence is not stable: first=%+v second=%+v err=%v", inputs, secondEvidence, err)
 	}
 	write("node_modules/fake/index.d.ts", `export type Value = number;`)
 	second, _, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", lock)
 	if err != nil || second == first {
 		t.Fatalf("installed byte change was not fingerprinted: first=%s second=%s err=%v", first, second, err)
 	}
-	if _, err := gateTypeScriptDependencyInputsTrusted(root, []string{filepath.Join(dir, "node_modules/extra/index.d.ts")}, dir,
-		filepath.Join(dir, "node_modules"), lock); err == nil {
-		t.Fatal("dependency without a package manifest was accepted")
+	if _, err := gateTypeScriptDependencyArchiveInputsTrusted(root, []string{filepath.Join(dir, "node_modules/extra/index.d.ts")}, dir,
+		filepath.Join(dir, "node_modules"), lock, cacheRoot); err == nil {
+		t.Fatal("dependency without a package manifest and lock mapping was accepted")
 	}
+}
+
+func TestGateTypeScriptDependencyArchiveSourceProofFailsClosed(t *testing.T) {
+	manifest := []byte(`{"name":"fake","version":"1.0.0"}`)
+	declaration := []byte(`export type Value = string;`)
+	for _, tc := range []struct {
+		name       string
+		entries    func() []gateTypeScriptTestTarEntry
+		mutateTree bool
+		missing    bool
+		wrongSRI   bool
+		ambiguous  bool
+	}{
+		{name: "unsafe tar path", entries: func() []gateTypeScriptTestTarEntry {
+			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "package/../escape.js", data: []byte("escape")})
+		}},
+		{name: "duplicate tar entry", entries: func() []gateTypeScriptTestTarEntry {
+			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "package/index.d.ts", data: declaration})
+		}},
+		{name: "unlisted link entry", entries: func() []gateTypeScriptTestTarEntry {
+			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "package/link.d.ts", typeflag: tar.TypeSymlink, data: []byte("index.d.ts")})
+		}},
+		{name: "wrong tarball manifest identity", entries: func() []gateTypeScriptTestTarEntry {
+			return gateTypeScriptFakeArchiveEntries([]byte(`{"name":"other","version":"1.0.0"}`), declaration)
+		}},
+		{name: "missing cache", entries: func() []gateTypeScriptTestTarEntry { return gateTypeScriptFakeArchiveEntries(manifest, declaration) }, missing: true},
+		{name: "tampered cache SRI", entries: func() []gateTypeScriptTestTarEntry { return gateTypeScriptFakeArchiveEntries(manifest, declaration) }, wrongSRI: true},
+		{name: "edited installed file", entries: func() []gateTypeScriptTestTarEntry { return gateTypeScriptFakeArchiveEntries(manifest, declaration) }, mutateTree: true},
+		{name: "ambiguous lock identity", entries: func() []gateTypeScriptTestTarEntry { return gateTypeScriptFakeArchiveEntries(manifest, declaration) }, ambiguous: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			contentRoot := filepath.Join(t.TempDir(), "content-v2")
+			write := func(name string, content []byte) {
+				t.Helper()
+				full := filepath.Join(workspace, name)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, content, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			installedManifest := manifest
+			if tc.name == "wrong tarball manifest identity" {
+				installedManifest = []byte(`{"name":"fake","version":"1.0.0"}`)
+			}
+			write("node_modules/fake/package.json", installedManifest)
+			write("node_modules/fake/index.d.ts", declaration)
+			integrity := gateTypeScriptWriteNPMCacheTarball(t, contentRoot, tc.entries())
+			lockData := []byte(gateTypeScriptTestLockWithFakeIntegrity(integrity))
+			if tc.ambiguous {
+				var lock gateTypeScriptLock
+				if err := json.Unmarshal(lockData, &lock); err != nil {
+					t.Fatal(err)
+				}
+				lock.Packages["node_modules/other/node_modules/fake"] = gateTypeScriptLockedPackage{
+					Version: "1.0.0", Resolved: "https://registry.npmjs.org/fake/-/fake-1.0.0.tgz",
+					Integrity: "sha512-" + base64.StdEncoding.EncodeToString(make([]byte, sha512.Size)),
+				}
+				lockData, _ = json.Marshal(lock)
+			}
+			root, err := os.OpenRoot(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if tc.missing {
+				contentRoot = filepath.Join(t.TempDir(), "missing-content-v2")
+			}
+			if tc.wrongSRI {
+				cacheFile := gateTypeScriptTestNPMCacheBlobPath(contentRoot, integrity)
+				if err := os.WriteFile(cacheFile, []byte("not the locked tarball"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.mutateTree {
+				write("node_modules/fake/index.d.ts", []byte(`export type Value = number;`))
+			}
+			_, err = gateTypeScriptDependencyArchiveInputsTrusted(root, []string{filepath.Join(workspace, "node_modules/fake/index.d.ts")},
+				workspace, filepath.Join(workspace, "node_modules"), lockData, contentRoot)
+			if err == nil {
+				t.Fatal("untrusted dependency archive/input was accepted")
+			}
+		})
+	}
+}
+
+func gateTypeScriptTestNPMCacheBlobPath(contentRoot, integrity string) string {
+	digest, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(integrity, "sha512-"))
+	if err != nil {
+		panic(err)
+	}
+	encoded := hex.EncodeToString(digest)
+	return filepath.Join(contentRoot, "sha512", encoded[:2], encoded[2:4], encoded[4:])
 }
 
 func TestGateTypeScriptDependencyInventoryRejectsEscapingLinks(t *testing.T) {
@@ -456,6 +635,9 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 			if err := json.Unmarshal(preflightOutput, &preflightReport); err != nil {
 				t.Fatalf("invalid preflight output: %v: %s", err, preflightOutput)
 			}
+			if preflightReport.Dependencies == nil {
+				t.Fatalf("preflight probe omitted the dependencies array: %s", preflightOutput)
+			}
 			cmd := exec.Command(node, "--no-addons", "-e", gateTypeScriptProbe, workspace, "execute")
 			cmd.Dir = workdir
 			out, err := cmd.CombinedOutput()
@@ -465,6 +647,9 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 			var report gateTypeScriptReport
 			if err := json.Unmarshal(out, &report); err != nil {
 				t.Fatalf("invalid output: %v: %s", err, out)
+			}
+			if report.Dependencies == nil {
+				t.Fatalf("execute probe omitted the dependencies array: %s", out)
 			}
 			if !gateTypeScriptMappedFilesTrusted(report.MappedFiles, node, libraries) {
 				t.Fatalf("mapped files not in trusted Node dependency inventory: %s", out)
@@ -492,6 +677,9 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 				if report.Projects != 2 || len(report.Sources) != 3 || strings.Contains(strings.Join(report.Sources, "\n"), "e2e") {
 					t.Fatalf("solution project scope drifted: projects=%d sources=%v", report.Projects, report.Sources)
 				}
+			}
+			if tc.dependency && (len(report.Dependencies) == 0 || len(preflightReport.Dependencies) == 0) {
+				t.Fatalf("third-party declaration reads were not serialized: preflight=%v execute=%v", preflightReport.Dependencies, report.Dependencies)
 			}
 			if tc.verified && report.Exit != tc.exit {
 				t.Fatalf("exit = %d, want %d: %s", report.Exit, tc.exit, out)
@@ -582,6 +770,12 @@ func TestGateTypeScriptPortalProjectClosure(t *testing.T) {
 		t.Fatalf("Portal solution check failed: projects=%d exit=%d unsafe=%v roots=%v sources=%v diagnostics=%q err=%v",
 			execute.Projects, execute.Exit, execute.Unsafe, execute.Roots, execute.Sources, execute.Diagnostics, err)
 	}
+	if len(preflight.Dependencies) == 0 || len(execute.Dependencies) == 0 {
+		t.Fatalf("Portal probe did not serialize TypeScript dependency reads: preflight=%d execute=%d", len(preflight.Dependencies), len(execute.Dependencies))
+	}
+	if strings.Join(preflight.Dependencies, "\n") != strings.Join(execute.Dependencies, "\n") {
+		t.Fatal("Portal preflight and execute dependency sets differ")
+	}
 	preflightTarget, preflightCount, err := gateTypeScriptTargetInventory(preflight, workspace, portal)
 	if err != nil || !gateTypeScriptTargetMatchesPreflight(execute, workspace, portal, preflightTarget, preflightCount) {
 		t.Fatalf("Portal preflight/execute scopes diverged: %v", err)
@@ -591,8 +785,24 @@ func TestGateTypeScriptPortalProjectClosure(t *testing.T) {
 			t.Fatalf("out-of-scope e2e file was reported as checked: %s", source)
 		}
 	}
-	if _, err := gateTypeScriptDependencyInputsTrusted(root, execute.Dependencies, workspace, filepath.Join(portal, "node_modules"), lock); err != nil {
-		t.Fatalf("Portal TypeScript dependency inputs are not lock-bound: %v", err)
+	cacheRoot := os.Getenv("MORDE_TEST_NPM_CACHE_CONTENT_ROOT")
+	if cacheRoot == "" {
+		cacheRoot = gateTypeScriptNPMCacheContentRoot()
+	}
+	if _, err := os.Stat(cacheRoot); os.IsNotExist(err) {
+		t.Skipf("local npm cache content-v2 is unavailable: %s", cacheRoot)
+	} else if err != nil {
+		t.Fatalf("cannot inspect npm cache content-v2: %v", err)
+	}
+	preflightEvidence, err := gateTypeScriptDependencyArchiveInputsTrusted(root, preflight.Dependencies, workspace,
+		filepath.Join(portal, "node_modules"), lock, cacheRoot)
+	if err != nil {
+		t.Fatalf("Portal preflight dependency files are not SRI-backed by npm cache: %v", err)
+	}
+	executeEvidence, err := gateTypeScriptDependencyArchiveInputsTrusted(root, execute.Dependencies, workspace,
+		filepath.Join(portal, "node_modules"), lock, cacheRoot)
+	if err != nil || executeEvidence.InventorySHA256 != preflightEvidence.InventorySHA256 || executeEvidence.Count != preflightEvidence.Count {
+		t.Fatalf("Portal dependency source evidence differs across probe phases: preflight=%+v execute=%+v err=%v", preflightEvidence, executeEvidence, err)
 	}
 	toolchainAfter, _, _, err := gateTypeScriptToolchainSHA256(context.Background(), node)
 	if err != nil || toolchainAfter != toolchainBefore {
@@ -682,6 +892,9 @@ func TestGateTypeScriptShellHandlerIntegration(t *testing.T) {
 	goodPackage := `{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}}`
 	write("package.json", goodPackage)
 	write("package-lock.json", gateTypeScriptTestLock())
+	if err := os.MkdirAll(filepath.Join(project, "node_modules", "fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	write("node_modules/fake/package.json", `{"name":"fake","version":"1.0.0"}`)
 	write("tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true},"files":["index.ts"]}`)
 	write("index.ts", `const count: number = 1;`)

@@ -1436,7 +1436,7 @@ func gateGoBuildCGOToolchainSHA256(ctx context.Context) (string, error) {
 		return "", errGateGoBuildUnverified
 	}
 	allowedRoots := []string{"/usr", "/etc/alternatives", "/etc/ssl/certs", "/etc/ssl/openssl.cnf",
-		"/etc/python3.11/sitecustomize.py", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"}
+		"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"}
 	rootSet := make(map[string]bool, len(allowedRoots))
 	for _, root := range allowedRoots {
 		if !filepath.IsAbs(root) || filepath.Clean(root) != root {
@@ -1538,7 +1538,9 @@ func gateGoBuildCGOToolchainSHA256(ctx context.Context) (string, error) {
 					return fmt.Errorf("cgo system symlink metadata %s: %w", full, errGateGoBuildUnverified)
 				}
 				target, targetErr := filepath.EvalSymlinks(full)
-				if targetErr != nil || !gateGoBuildWithinAnyRoot(allowedRoots, target) && !gateGoBuildProtectedSystemTarget(digest, target) {
+				if targetErr != nil || !gateGoBuildWithinAnyRoot(allowedRoots, target) &&
+					!gateGoBuildProtectedSystemTarget(digest, target) &&
+					!gateGoBuildProtectedPythonSitecustomize(ctx, digest, target, &fileCount, &totalBytes) {
 					return fmt.Errorf("cgo system symlink target %s -> %s: %w", full, target, errGateGoBuildUnverified)
 				}
 				link, err := os.Readlink(full)
@@ -1622,6 +1624,41 @@ func gateGoBuildProtectedSystemTarget(digest hash.Hash, target string) bool {
 	gateGoBuildHashField(digest, 'm', []byte(strconv.FormatUint(uint64(info.Mode().Perm()), 8)))
 	gateGoBuildHashField(digest, 'u', []byte(strconv.FormatUint(uint64(stat.Uid), 10)))
 	gateGoBuildHashField(digest, 'g', []byte(strconv.FormatUint(uint64(stat.Gid), 10)))
+	return true
+}
+
+// Python distribution sitecustomize files are outside /usr but can be linked
+// into it. Hash only the exact versioned configuration file and its metadata;
+// trusting the whole /etc/python tree would widen the compiler fingerprint.
+func gateGoBuildProtectedPythonSitecustomize(ctx context.Context, digest hash.Hash, target string,
+	fileCount, totalBytes *int64) bool {
+	if !gateGoBuildPythonSitecustomizePath(target) || !gateGoBuildSecureParents(target) {
+		return false
+	}
+	info, err := os.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if err := gateGoBuildHashCGOFile(ctx, digest, filepath.Dir(target), filepath.Base(target), info, fileCount, totalBytes); err != nil {
+		return false
+	}
+	return true
+}
+
+func gateGoBuildPythonSitecustomizePath(target string) bool {
+	const prefix, suffix = "/etc/python3.", "/sitecustomize.py"
+	if !filepath.IsAbs(target) || filepath.Clean(target) != target || !strings.HasPrefix(target, prefix) || !strings.HasSuffix(target, suffix) {
+		return false
+	}
+	minor := strings.TrimSuffix(strings.TrimPrefix(target, prefix), suffix)
+	if len(minor) == 0 || len(minor) > 2 || strings.ContainsAny(minor, "/\\") {
+		return false
+	}
+	for _, digit := range minor {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
 	return true
 }
 

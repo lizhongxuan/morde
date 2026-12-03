@@ -37,7 +37,8 @@ func TestProjectGatePreflightResultRequiresCurrentFencedRuntimeReceipt(t *testin
 		WorkingDirectory: gate.WorkingDirectory, CommandSHA256: hex.EncodeToString(commandDigest[:]),
 		DefinitionPath: "web/portal/package.json", DefinitionSHA256: content, DependencyLockSHA256: content,
 		WorkspaceSnapshotSHA256: snapshot, EnvironmentSHA256: contract.ProjectGateTypeScriptEnvironmentSHA256(), ToolchainSHA256: content,
-		DependencyInventorySHA256: content, DependencyCount: 2, TargetInventorySHA256: content, TargetCount: 4,
+		DependencyInventorySHA256: content, DependencyCount: 2, DependencyInputInventorySHA256: content, DependencyInputCount: 3,
+		TargetInventorySHA256: content, TargetCount: 4,
 	}
 	preflightDigest, err := contract.ProjectGatePreflightSHA256(preflight)
 	if err != nil {
@@ -74,6 +75,18 @@ func TestProjectGatePreflightResultRequiresCurrentFencedRuntimeReceipt(t *testin
 				t.Fatal(err)
 			}
 			changed.Preflight.ToolchainSHA256 = strings.Repeat("c", 64)
+			encoded, err := json.Marshal(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op.Result = encoded
+		},
+		"dependency file evidence changed": func(op *runtimeclient.Operation) {
+			var changed projectGatePreflightOperationResult
+			if err := json.Unmarshal(op.Result, &changed); err != nil {
+				t.Fatal(err)
+			}
+			changed.Preflight.DependencyInputInventorySHA256 = strings.Repeat("c", 64)
 			encoded, err := json.Marshal(changed)
 			if err != nil {
 				t.Fatal(err)

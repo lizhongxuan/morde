@@ -98,6 +98,8 @@ func validTaskValidationProjectGateReceipt(receipt *contract.ProjectGateReceipt,
 		validReplayDigest(receipt.DefinitionSHA256) && validReplayDigest(receipt.ToolchainSHA256) &&
 		validReplayDigest(receipt.DependencyInventorySHA256) && receipt.DependencyCount > 0 &&
 		validReplayDigest(receipt.TargetInventorySHA256) && receipt.TargetCount > 0 &&
+		((receipt.Kind == "typecheck" && validReplayDigest(receipt.DependencyInputInventorySHA256) && receipt.DependencyInputCount >= 0) ||
+			(receipt.Kind != "typecheck" && receipt.DependencyInputInventorySHA256 == "" && receipt.DependencyInputCount == 0)) &&
 		taskValidationProjectGatePreflightMatchesReceipt(receipt, row.executionID, current, row, shell) &&
 		validReplayDigest(receipt.WorkspaceSnapshotSHA256Before) &&
 		receipt.WorkspaceSnapshotSHA256Before == shell.WorkspaceSnapshotSHA256Before &&
@@ -132,5 +134,7 @@ func taskValidationProjectGatePreflightMatchesReceipt(receipt *contract.ProjectG
 		preflight.EnvironmentSHA256 == receipt.EnvironmentSHA256 && preflight.ToolchainSHA256 == receipt.ToolchainSHA256 &&
 		preflight.CGOToolchainSHA256 == receipt.CGOToolchainSHA256 &&
 		preflight.DependencyInventorySHA256 == receipt.DependencyInventorySHA256 && preflight.DependencyCount == receipt.DependencyCount &&
+		preflight.DependencyInputInventorySHA256 == receipt.DependencyInputInventorySHA256 &&
+		preflight.DependencyInputCount == receipt.DependencyInputCount &&
 		preflight.TargetInventorySHA256 == receipt.TargetInventorySHA256 && preflight.TargetCount == receipt.TargetCount
 }

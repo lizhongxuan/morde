@@ -394,6 +394,25 @@ func TestGateGoBuildCGOToolchainFingerprint(t *testing.T) {
 	}
 }
 
+func TestGateGoBuildPythonSitecustomizePath(t *testing.T) {
+	for _, target := range []string{"/etc/python3.11/sitecustomize.py", "/etc/python3.13/sitecustomize.py"} {
+		if !gateGoBuildPythonSitecustomizePath(target) {
+			t.Errorf("versioned Python sitecustomize path rejected: %q", target)
+		}
+	}
+	for _, target := range []string{
+		"/etc/python3/sitecustomize.py",
+		"/etc/python3.123/sitecustomize.py",
+		"/etc/python3.13/pip.conf",
+		"/etc/python3.13/../python3.14/sitecustomize.py",
+		"/tmp/python3.13/sitecustomize.py",
+	} {
+		if gateGoBuildPythonSitecustomizePath(target) {
+			t.Errorf("unscoped Python sitecustomize path accepted: %q", target)
+		}
+	}
+}
+
 func TestGateGoBuildActualServerModuleCache(t *testing.T) {
 	serverRoot := os.Getenv("MORDE_RUNTIME_GO_BUILD_SERVER_ROOT")
 	if serverRoot == "" {
@@ -747,7 +766,7 @@ func TestGateGoBuildIsolatedRunner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			operationID := "obuild" + string(rune('a'+i))
+			operationID := "obuild0" + string(rune('a'+i))
 			if err := handler.beginOperation(operationID); err != nil {
 				t.Fatal(err)
 			}

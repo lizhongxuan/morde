@@ -65,35 +65,37 @@ func ProjectGateGoLintEnvironmentSHA256() string {
 // field before running the compiler. This is an execution-time binding, not a
 // claim that a digest alone proves the provenance of a machine or dependency.
 type ProjectGatePreflightReceipt struct {
-	Version                     int    `json:"version"`
-	Kind                        string `json:"kind"`
-	RunnerContract              string `json:"runner_contract"`
-	OperationID                 string `json:"operation_id"`
-	ParentOperationID           string `json:"parent_operation_id"`
-	TaskID                      string `json:"task_id"`
-	WorkspaceID                 string `json:"workspace_id"`
-	WorkspaceDirectory          string `json:"workspace_directory"`
-	BindingVersion              int64  `json:"binding_version"`
-	WorkspaceViewID             string `json:"workspace_view_id"`
-	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
-	WorkingDirectory            string `json:"working_directory"`
-	CommandSHA256               string `json:"command_sha256"`
-	DefinitionPath              string `json:"definition_path"`
-	DefinitionSHA256            string `json:"definition_sha256"`
-	ConfigurationPath           string `json:"configuration_path,omitempty"`
-	ConfigurationSHA256         string `json:"configuration_sha256,omitempty"`
-	DependencyLockSHA256        string `json:"dependency_lock_sha256,omitempty"`
-	ModuleDefinitionSHA256      string `json:"module_definition_sha256,omitempty"`
-	ModuleLockSHA256            string `json:"module_lock_sha256,omitempty"`
-	WorkspaceSnapshotSHA256     string `json:"workspace_snapshot_sha256"`
-	EnvironmentSHA256           string `json:"environment_sha256"`
-	ToolchainSHA256             string `json:"toolchain_sha256"`
-	CGOToolchainSHA256          string `json:"cgo_toolchain_sha256,omitempty"`
-	DependencyInventorySHA256   string `json:"dependency_inventory_sha256"`
-	DependencyCount             int    `json:"dependency_count"`
-	TargetInventorySHA256       string `json:"target_inventory_sha256"`
-	TargetCount                 int    `json:"target_count"`
-	PreflightSHA256             string `json:"preflight_sha256"`
+	Version                        int    `json:"version"`
+	Kind                           string `json:"kind"`
+	RunnerContract                 string `json:"runner_contract"`
+	OperationID                    string `json:"operation_id"`
+	ParentOperationID              string `json:"parent_operation_id"`
+	TaskID                         string `json:"task_id"`
+	WorkspaceID                    string `json:"workspace_id"`
+	WorkspaceDirectory             string `json:"workspace_directory"`
+	BindingVersion                 int64  `json:"binding_version"`
+	WorkspaceViewID                string `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision    int64  `json:"workspace_checkpoint_revision"`
+	WorkingDirectory               string `json:"working_directory"`
+	CommandSHA256                  string `json:"command_sha256"`
+	DefinitionPath                 string `json:"definition_path"`
+	DefinitionSHA256               string `json:"definition_sha256"`
+	ConfigurationPath              string `json:"configuration_path,omitempty"`
+	ConfigurationSHA256            string `json:"configuration_sha256,omitempty"`
+	DependencyLockSHA256           string `json:"dependency_lock_sha256,omitempty"`
+	ModuleDefinitionSHA256         string `json:"module_definition_sha256,omitempty"`
+	ModuleLockSHA256               string `json:"module_lock_sha256,omitempty"`
+	WorkspaceSnapshotSHA256        string `json:"workspace_snapshot_sha256"`
+	EnvironmentSHA256              string `json:"environment_sha256"`
+	ToolchainSHA256                string `json:"toolchain_sha256"`
+	CGOToolchainSHA256             string `json:"cgo_toolchain_sha256,omitempty"`
+	DependencyInventorySHA256      string `json:"dependency_inventory_sha256"`
+	DependencyCount                int    `json:"dependency_count"`
+	DependencyInputInventorySHA256 string `json:"dependency_input_inventory_sha256,omitempty"`
+	DependencyInputCount           int    `json:"dependency_input_count,omitempty"`
+	TargetInventorySHA256          string `json:"target_inventory_sha256"`
+	TargetCount                    int    `json:"target_count"`
+	PreflightSHA256                string `json:"preflight_sha256"`
 }
 
 // ProjectGatePreflightSHA256 returns the digest of all preflight facts except
@@ -126,6 +128,10 @@ func ValidProjectGatePreflightReceipt(receipt ProjectGatePreflightReceipt) bool 
 	}
 	if receipt.Kind == "typecheck" && !validProjectGateDigest(receipt.DependencyLockSHA256) ||
 		receipt.Kind != "typecheck" && receipt.DependencyLockSHA256 != "" {
+		return false
+	}
+	if receipt.Kind == "typecheck" && (!validProjectGateDigest(receipt.DependencyInputInventorySHA256) || receipt.DependencyInputCount < 0) ||
+		receipt.Kind != "typecheck" && (receipt.DependencyInputInventorySHA256 != "" || receipt.DependencyInputCount != 0) {
 		return false
 	}
 	if receipt.Kind == "lint" && (receipt.ConfigurationPath == "" || !validProjectGatePath(receipt.ConfigurationPath, false) ||
@@ -243,37 +249,39 @@ func ProjectGateCheckMatchesOperation(value ProjectGateCheck, taskID, operationI
 // source and toolchain inputs. Store must authenticate the enclosing operation
 // and the published candidate before accepting it as evidence.
 type ProjectGateReceipt struct {
-	Version                       int                          `json:"version"`
-	Kind                          string                       `json:"kind"`
-	RunnerContract                string                       `json:"runner_contract"`
-	OperationID                   string                       `json:"operation_id"`
-	TaskID                        string                       `json:"task_id"`
-	WorkspaceID                   string                       `json:"workspace_id"`
-	WorkspaceDirectory            string                       `json:"workspace_directory"`
-	BindingVersion                int64                        `json:"binding_version"`
-	WorkspaceViewID               string                       `json:"workspace_view_id"`
-	WorkspaceCheckpointRevision   int64                        `json:"workspace_checkpoint_revision"`
-	WorkingDirectory              string                       `json:"working_directory"`
-	CommandSHA256                 string                       `json:"command_sha256"`
-	ExecutionCommand              string                       `json:"execution_command"`
-	DefinitionPath                string                       `json:"definition_path"`
-	DefinitionSHA256              string                       `json:"definition_sha256"`
-	ConfigurationPath             string                       `json:"configuration_path,omitempty"`
-	ConfigurationSHA256           string                       `json:"configuration_sha256,omitempty"`
-	DependencyLockSHA256          string                       `json:"dependency_lock_sha256,omitempty"`
-	ModuleDefinitionSHA256        string                       `json:"module_definition_sha256,omitempty"`
-	ModuleLockSHA256              string                       `json:"module_lock_sha256,omitempty"`
-	WorkspaceSnapshotSHA256Before string                       `json:"workspace_snapshot_sha256_before"`
-	WorkspaceSnapshotSHA256After  string                       `json:"workspace_snapshot_sha256_after"`
-	EnvironmentSHA256             string                       `json:"environment_sha256"`
-	ToolchainSHA256               string                       `json:"toolchain_sha256"`
-	CGOToolchainSHA256            string                       `json:"cgo_toolchain_sha256,omitempty"`
-	DependencyInventorySHA256     string                       `json:"dependency_inventory_sha256"`
-	DependencyCount               int                          `json:"dependency_count"`
-	TargetInventorySHA256         string                       `json:"target_inventory_sha256"`
-	TargetCount                   int                          `json:"target_count"`
-	ExitCode                      int                          `json:"exit_code"`
-	Preflight                     *ProjectGatePreflightReceipt `json:"preflight,omitempty"`
+	Version                        int                          `json:"version"`
+	Kind                           string                       `json:"kind"`
+	RunnerContract                 string                       `json:"runner_contract"`
+	OperationID                    string                       `json:"operation_id"`
+	TaskID                         string                       `json:"task_id"`
+	WorkspaceID                    string                       `json:"workspace_id"`
+	WorkspaceDirectory             string                       `json:"workspace_directory"`
+	BindingVersion                 int64                        `json:"binding_version"`
+	WorkspaceViewID                string                       `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision    int64                        `json:"workspace_checkpoint_revision"`
+	WorkingDirectory               string                       `json:"working_directory"`
+	CommandSHA256                  string                       `json:"command_sha256"`
+	ExecutionCommand               string                       `json:"execution_command"`
+	DefinitionPath                 string                       `json:"definition_path"`
+	DefinitionSHA256               string                       `json:"definition_sha256"`
+	ConfigurationPath              string                       `json:"configuration_path,omitempty"`
+	ConfigurationSHA256            string                       `json:"configuration_sha256,omitempty"`
+	DependencyLockSHA256           string                       `json:"dependency_lock_sha256,omitempty"`
+	ModuleDefinitionSHA256         string                       `json:"module_definition_sha256,omitempty"`
+	ModuleLockSHA256               string                       `json:"module_lock_sha256,omitempty"`
+	WorkspaceSnapshotSHA256Before  string                       `json:"workspace_snapshot_sha256_before"`
+	WorkspaceSnapshotSHA256After   string                       `json:"workspace_snapshot_sha256_after"`
+	EnvironmentSHA256              string                       `json:"environment_sha256"`
+	ToolchainSHA256                string                       `json:"toolchain_sha256"`
+	CGOToolchainSHA256             string                       `json:"cgo_toolchain_sha256,omitempty"`
+	DependencyInventorySHA256      string                       `json:"dependency_inventory_sha256"`
+	DependencyCount                int                          `json:"dependency_count"`
+	DependencyInputInventorySHA256 string                       `json:"dependency_input_inventory_sha256,omitempty"`
+	DependencyInputCount           int                          `json:"dependency_input_count,omitempty"`
+	TargetInventorySHA256          string                       `json:"target_inventory_sha256"`
+	TargetCount                    int                          `json:"target_count"`
+	ExitCode                       int                          `json:"exit_code"`
+	Preflight                      *ProjectGatePreflightReceipt `json:"preflight,omitempty"`
 }
 
 func ProjectGateCommand(kind string) string {

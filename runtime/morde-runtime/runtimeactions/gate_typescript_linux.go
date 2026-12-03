@@ -3,8 +3,12 @@
 package runtimeactions
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -33,15 +37,17 @@ const (
 	// SHA-256 of sorted, newline-separated "relative-path<TAB>file-sha256"
 	// entries from every file in the official 5.9.3 npm tarball. Nested
 	// node_modules are never copied into the isolated compiler.
-	gateTypeScriptCompilerSHA256     = "89e8e7338df5cedbcb85b6a756de9521abcfcde70ffc540aef8a015749fe9e10"
-	gateTypeScriptCompilerFiles      = 132
-	gateTypeScriptMaxCompilerBytes   = 128 << 20
-	gateTypeScriptMaxLockBytes       = 8 << 20
-	gateTypeScriptMaxInputs          = 16384
-	gateTypeScriptMaxPackages        = 4096
-	gateTypeScriptMaxDependencyFiles = 200000
-	gateTypeScriptMaxDependencyBytes = int64(2 << 30)
-	gateTypeScriptExecutionPolicy    = "typescript-solution-builder-force-isolated-v2"
+	gateTypeScriptCompilerSHA256       = "89e8e7338df5cedbcb85b6a756de9521abcfcde70ffc540aef8a015749fe9e10"
+	gateTypeScriptCompilerFiles        = 132
+	gateTypeScriptMaxCompilerBytes     = 128 << 20
+	gateTypeScriptMaxLockBytes         = 8 << 20
+	gateTypeScriptMaxInputs            = 16384
+	gateTypeScriptMaxPackages          = 4096
+	gateTypeScriptMaxDependencyFiles   = 200000
+	gateTypeScriptMaxDependencyBytes   = int64(2 << 30)
+	gateTypeScriptMaxNPMArchiveBytes   = int64(512 << 20)
+	gateTypeScriptMaxNPMArchiveEntries = 200000
+	gateTypeScriptExecutionPolicy      = "typescript-solution-builder-force-isolated-v2"
 )
 
 var errGateTypeScriptUnverified = errors.New("TypeScript check cannot be verified")
@@ -56,8 +62,10 @@ type gateTypeScriptResult struct {
 	ExecutionPolicy, ProbeSHA256                                              string
 	DiagnosticText                                                            string
 	SourceInventorySHA256, InputInventorySHA256                               string
+	DependencyInputInventorySHA256                                            string
 	TargetInventorySHA256, DependencyInventorySHA256                          string
 	SourceCount, InputCount, ProjectCount                                     int
+	DependencyInputCount                                                      int
 	TargetCount, DependencyCount                                              int
 }
 
@@ -154,8 +162,9 @@ func (h *ShellHandler) runGateTypeScriptPreflight(ctx context.Context, request c
 	if err != nil || report.Exit != 0 || !gateTypeScriptMappedFilesTrusted(report.MappedFiles, node, librariesBefore) {
 		return receipt, nil
 	}
-	if _, err := gateTypeScriptDependencyInputsTrusted(root, report.Dependencies, jailWorkspace,
-		filepath.Join(jailWorkspace, cwd, "node_modules"), lock); err != nil {
+	dependencyInputs, err := gateTypeScriptDependencyArchiveInputsTrusted(root, report.Dependencies, jailWorkspace,
+		filepath.Join(jailWorkspace, cwd, "node_modules"), lock, gateTypeScriptNPMCacheContentRoot())
+	if err != nil {
 		return receipt, nil
 	}
 	targetInventory, targetCount, err := gateTypeScriptTargetInventory(report, jailWorkspace, jailCWD)
@@ -187,6 +196,7 @@ func (h *ShellHandler) runGateTypeScriptPreflight(ctx context.Context, request c
 		DependencyLockSHA256: hex.EncodeToString(lockSum[:]), WorkspaceSnapshotSHA256: before,
 		EnvironmentSHA256: contract.ProjectGateTypeScriptEnvironmentSHA256(), ToolchainSHA256: toolchainBefore,
 		DependencyInventorySHA256: dependencyInventory, DependencyCount: dependencyCount,
+		DependencyInputInventorySHA256: dependencyInputs.InventorySHA256, DependencyInputCount: dependencyInputs.Count,
 		TargetInventorySHA256: targetInventory, TargetCount: targetCount,
 	}
 	receipt.PreflightSHA256, err = contract.ProjectGatePreflightSHA256(receipt)
@@ -292,9 +302,13 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if err != nil || !gateTypeScriptMappedFilesTrusted(report.MappedFiles, node, librariesBefore) {
 		return result, nil
 	}
-	dependencyInputs, err := gateTypeScriptDependencyInputsTrusted(sourceRoot, report.Dependencies, jailWorkspace,
-		filepath.Join(jailWorkspace, cwd, "node_modules"), lock)
+	dependencyInputs, err := gateTypeScriptDependencyArchiveInputsTrusted(sourceRoot, report.Dependencies, jailWorkspace,
+		filepath.Join(jailWorkspace, cwd, "node_modules"), lock, gateTypeScriptNPMCacheContentRoot())
 	if err != nil {
+		return result, nil
+	}
+	if dependencyInputs.InventorySHA256 != expected.DependencyInputInventorySHA256 ||
+		dependencyInputs.Count != expected.DependencyInputCount {
 		return result, nil
 	}
 	if !gateTypeScriptTargetMatchesPreflight(report, jailWorkspace, jailCWD, expected.TargetInventorySHA256, expected.TargetCount) {
@@ -326,9 +340,10 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 		result.DiagnosticText = gateTypeScriptDiagnosticText(report.Diagnostics)
 	}
 	result.SourceInventorySHA256 = hashStringInventory(report.Sources)
-	result.InputInventorySHA256 = hashStringInventory(append(append([]string(nil), report.Inputs...), dependencyInputs...))
+	result.InputInventorySHA256 = hashStringInventory(append(append([]string(nil), report.Inputs...), dependencyInputs.Inputs...))
+	result.DependencyInputInventorySHA256, result.DependencyInputCount = dependencyInputs.InventorySHA256, dependencyInputs.Count
 	result.TargetInventorySHA256, result.TargetCount = expected.TargetInventorySHA256, expected.TargetCount
-	result.SourceCount, result.InputCount, result.ProjectCount = len(report.Sources), len(dependencyInputs), report.Projects
+	result.SourceCount, result.InputCount, result.ProjectCount = len(report.Sources), dependencyInputs.Count, report.Projects
 	result.DependencyInventorySHA256, result.DependencyCount = dependencyInventory, dependencyCount
 	return result, nil
 }
@@ -542,9 +557,6 @@ func gateTypeScriptNPMResolved(value string) bool {
 		u.RawQuery == "" && u.Fragment == "" && strings.HasPrefix(u.Path, "/") && !strings.ContainsAny(value, "\x00\r\n")
 }
 
-// shortcut: lock SRI fixes the requested npm package identities, while this
-// inventory fingerprints installed package bytes; independently checking
-// tarball origin requires a populated offline npm cache.
 func gateTypeScriptDependencyInventory(ctx context.Context, root *os.Root, cwd string, lockData []byte) (string, int, error) {
 	if ctx == nil || root == nil || !gateTypeScriptValidLock(lockData) || filepath.IsAbs(cwd) || filepath.Clean(cwd) != cwd ||
 		cwd == ".." || strings.HasPrefix(cwd, ".."+string(filepath.Separator)) {
@@ -960,7 +972,7 @@ func gateTypeScriptParseReport(root *os.Root, output, workspace, cwd string) (ga
 	var report gateTypeScriptReport
 	if len(output) == 0 || len(output) > maxTrustedGoCaptureBytes || json.Unmarshal([]byte(output), &report) != nil || report.Unsafe ||
 		report.Exit < 0 || report.Exit > 2 || report.Projects < 1 || report.Projects > 32 || len(report.Sources) == 0 ||
-		len(report.Roots) == 0 || len(report.Inputs) == 0 || len(report.Sources) > gateTypeScriptMaxInputs ||
+		len(report.Roots) == 0 || len(report.Inputs) == 0 || report.Dependencies == nil || len(report.Sources) > gateTypeScriptMaxInputs ||
 		len(report.Roots) > gateTypeScriptMaxInputs || len(report.Inputs) > gateTypeScriptMaxInputs ||
 		len(report.Dependencies) > gateTypeScriptMaxInputs ||
 		!filepath.IsAbs(cwd) || !pathWithinRoot(workspace, cwd) {
@@ -1069,70 +1081,384 @@ func gateTypeScriptTargetMatchesPreflight(report gateTypeScriptReport, workspace
 	return err == nil && digest == expectedDigest && count == expectedCount
 }
 
-func gateTypeScriptDependencyInputsTrusted(root *os.Root, dependencies []string, workspace, nodeModules string, lockData []byte) ([]string, error) {
-	if root == nil || !filepath.IsAbs(workspace) || !filepath.IsAbs(nodeModules) || !pathWithinRoot(workspace, nodeModules) ||
-		!gateTypeScriptValidLock(lockData) {
-		return nil, errGateTypeScriptUnverified
+type gateTypeScriptDependencyInputEvidence struct {
+	InventorySHA256 string
+	Count           int
+	Inputs          []string
+}
+
+type gateTypeScriptDependencyArchiveGroup struct {
+	Identity  string
+	Integrity string
+	Files     map[string][]byte
+}
+
+// The cache is read by the Runtime on the Host. It is intentionally not
+// mounted in the untrusted probe sandbox, and no cache miss may trigger npm.
+func gateTypeScriptNPMCacheContentRoot() string {
+	return "/home/gem/.npm/_cacache/content-v2"
+}
+
+// gateTypeScriptDependencyArchiveInputsTrusted proves that each dependency
+// file reported by the TypeScript probe, plus the package manifest used to
+// identify it, is byte-identical to a file in the lock-selected cached tarball.
+func gateTypeScriptDependencyArchiveInputsTrusted(root *os.Root, dependencies []string, workspace, nodeModules string,
+	lockData []byte, contentRoot string) (gateTypeScriptDependencyInputEvidence, error) {
+	var evidence gateTypeScriptDependencyInputEvidence
+	if root == nil || len(dependencies) > gateTypeScriptMaxInputs || !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace ||
+		!filepath.IsAbs(nodeModules) || filepath.Clean(nodeModules) != nodeModules || !pathWithinRoot(workspace, nodeModules) ||
+		!gateTypeScriptValidLock(lockData) || !filepath.IsAbs(contentRoot) || filepath.Clean(contentRoot) != contentRoot {
+		return evidence, fmt.Errorf("invalid dependency archive proof inputs: %w", errGateTypeScriptUnverified)
 	}
 	var lock gateTypeScriptLock
 	if json.Unmarshal(lockData, &lock) != nil {
-		return nil, errGateTypeScriptUnverified
+		return evidence, fmt.Errorf("dependency lock could not be decoded: %w", errGateTypeScriptUnverified)
 	}
 	nodeModulesRelative, err := filepath.Rel(workspace, nodeModules)
-	if err != nil {
-		return nil, errGateTypeScriptUnverified
+	if err != nil || nodeModulesRelative == "." || filepath.IsAbs(nodeModulesRelative) || strings.HasPrefix(nodeModulesRelative, ".."+string(filepath.Separator)) {
+		return evidence, fmt.Errorf("dependency root is outside the workspace: %w", errGateTypeScriptUnverified)
 	}
-	allowed := make(map[string]bool, len(lock.Packages))
+	lockedIntegrity := make(map[string]string, len(lock.Packages))
 	for packagePath, item := range lock.Packages {
 		if packagePath == "" {
 			continue
 		}
-		allowed[gateTypeScriptLockPackageName(packagePath)+"@"+item.Version] = true
+		name := gateTypeScriptLockPackageName(packagePath)
+		if name == "" || item.Version == "" || !gateTypeScriptNPMIntegrity(item.Integrity) {
+			return evidence, fmt.Errorf("lock package identity or integrity is incomplete: %w", errGateTypeScriptUnverified)
+		}
+		identity := name + "@" + item.Version
+		if previous, exists := lockedIntegrity[identity]; exists && previous != item.Integrity {
+			return evidence, fmt.Errorf("lock package identity has ambiguous integrity: %s: %w", identity, errGateTypeScriptUnverified)
+		}
+		lockedIntegrity[identity] = item.Integrity
 	}
-	seen := make(map[string]bool)
-	var inventory []string
+
+	groups := make(map[string]*gateTypeScriptDependencyArchiveGroup)
+	seenDependencies := make(map[string]bool, len(dependencies))
+	seenBytes := int64(0)
+	addFile := func(group *gateTypeScriptDependencyArchiveGroup, relative string, data []byte) error {
+		if relative == "" || relative == "." || path.IsAbs(relative) || path.Clean(relative) != relative ||
+			strings.ContainsAny(relative, "\\\x00\r\n") || strings.HasPrefix(relative, "../") || len(data) > 256<<20 {
+			return errGateTypeScriptUnverified
+		}
+		if previous, ok := group.Files[relative]; ok {
+			if !bytes.Equal(previous, data) {
+				return errGateTypeScriptUnverified
+			}
+			return nil
+		}
+		if int64(len(data)) > gateTypeScriptMaxDependencyBytes-seenBytes {
+			return errGateTypeScriptUnverified
+		}
+		seenBytes += int64(len(data))
+		group.Files[relative] = data
+		return nil
+	}
 	for _, dependency := range dependencies {
-		if !filepath.IsAbs(dependency) || filepath.Clean(dependency) != dependency || !pathWithinRoot(nodeModules, dependency) {
-			return nil, errGateTypeScriptUnverified
+		if !filepath.IsAbs(dependency) || filepath.Clean(dependency) != dependency || !pathWithinRoot(nodeModules, dependency) || seenDependencies[dependency] {
+			return evidence, fmt.Errorf("probe dependency path is invalid or duplicated: %s: %w", dependency, errGateTypeScriptUnverified)
 		}
-		rel, err := filepath.Rel(workspace, dependency)
-		if err != nil || gateTypeScriptNodeModules(filepath.Dir(rel)) == false {
-			return nil, errGateTypeScriptUnverified
+		seenDependencies[dependency] = true
+		dependencyRelative, err := filepath.Rel(workspace, dependency)
+		if err != nil || !pathWithinRoot(nodeModulesRelative, filepath.Dir(dependencyRelative)) || gateTypeScriptNodeModules(filepath.Dir(dependencyRelative)) == false {
+			return evidence, fmt.Errorf("probe dependency is not inside node_modules: %s: %w", dependency, errGateTypeScriptUnverified)
 		}
-		if seen[rel] {
-			return nil, errGateTypeScriptUnverified
+		fileInfo, err := root.Stat(dependencyRelative)
+		if err != nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() < 0 || fileInfo.Size() > 256<<20 {
+			return evidence, fmt.Errorf("probe dependency is not a readable regular file: %s: %w", dependency, errGateTypeScriptUnverified)
 		}
-		seen[rel] = true
-		found := false
-		for dir := filepath.Dir(rel); pathWithinRoot(nodeModulesRelative, dir); dir = filepath.Dir(dir) {
-			manifest, err := gateTypeScriptReadFile(root, filepath.Join(dir, "package.json"), 1<<20)
-			if errors.Is(err, os.ErrNotExist) {
+		fileBytes, err := gateTypeScriptReadFile(root, dependencyRelative, 256<<20)
+		if err != nil || int64(len(fileBytes)) != fileInfo.Size() {
+			return evidence, fmt.Errorf("probe dependency bytes could not be read: %s: %w", dependency, errGateTypeScriptUnverified)
+		}
+
+		var identity string
+		var packageDir string
+		var manifestBytes []byte
+		for dir := filepath.Dir(dependencyRelative); pathWithinRoot(nodeModulesRelative, dir); dir = filepath.Dir(dir) {
+			manifest, readErr := gateTypeScriptReadFile(root, filepath.Join(dir, "package.json"), 1<<20)
+			if errors.Is(readErr, os.ErrNotExist) {
 				continue
 			}
-			if err != nil {
-				return nil, errGateTypeScriptUnverified
+			if readErr != nil {
+				return evidence, fmt.Errorf("package manifest could not be read: %s: %w", filepath.Join(dir, "package.json"), errGateTypeScriptUnverified)
 			}
-			var identity struct {
+			var packageInfo struct {
 				Name    string `json:"name"`
 				Version string `json:"version"`
 			}
-			if json.Unmarshal(manifest, &identity) != nil || identity.Name == "" || identity.Version == "" {
-				return nil, errGateTypeScriptUnverified
+			decoder := json.NewDecoder(bytes.NewReader(manifest))
+			if !gateTypeScriptUniqueJSON(decoder, 0) {
+				return evidence, fmt.Errorf("package manifest has ambiguous JSON: %s: %w", filepath.Join(dir, "package.json"), errGateTypeScriptUnverified)
 			}
-			packageIdentity := identity.Name + "@" + identity.Version
-			if !allowed[packageIdentity] {
-				return nil, errGateTypeScriptUnverified
+			if _, err := decoder.Token(); err != io.EOF || json.Unmarshal(manifest, &packageInfo) != nil ||
+				packageInfo.Name == "" || packageInfo.Version == "" || strings.ContainsAny(packageInfo.Name+packageInfo.Version, "\\\x00\r\n") {
+				return evidence, fmt.Errorf("package manifest identity is invalid: %s: %w", filepath.Join(dir, "package.json"), errGateTypeScriptUnverified)
 			}
-			inventory = append(inventory, "package:"+packageIdentity, "file:"+filepath.ToSlash(rel))
-			found = true
+			identity, packageDir, manifestBytes = packageInfo.Name+"@"+packageInfo.Version, dir, manifest
 			break
 		}
-		if !found {
+		integrity, exists := lockedIntegrity[identity]
+		if !exists || packageDir == "" || len(manifestBytes) == 0 {
+			return evidence, fmt.Errorf("installed package identity is not uniquely bound by lock: %s: %w", identity, errGateTypeScriptUnverified)
+		}
+		group := groups[integrity]
+		if group == nil {
+			group = &gateTypeScriptDependencyArchiveGroup{Identity: identity, Integrity: integrity, Files: make(map[string][]byte)}
+			groups[integrity] = group
+		} else if group.Identity != identity {
+			return evidence, fmt.Errorf("different package identities share one locked tarball: %s and %s: %w", group.Identity, identity, errGateTypeScriptUnverified)
+		}
+		manifestRelative, err := filepath.Rel(packageDir, filepath.Join(packageDir, "package.json"))
+		if err != nil || manifestRelative != "package.json" {
+			return evidence, fmt.Errorf("package manifest path is not canonical for %s: %w", identity, errGateTypeScriptUnverified)
+		}
+		if err := addFile(group, manifestRelative, manifestBytes); err != nil {
+			return evidence, fmt.Errorf("package manifest evidence is invalid for %s: %w", identity, errGateTypeScriptUnverified)
+		}
+		packageRelative, err := filepath.Rel(packageDir, dependencyRelative)
+		if err != nil || packageRelative == "." || filepath.IsAbs(packageRelative) || strings.HasPrefix(packageRelative, ".."+string(filepath.Separator)) {
+			return evidence, fmt.Errorf("probe dependency path is not package-relative: %s: %w", dependency, errGateTypeScriptUnverified)
+		}
+		if err := addFile(group, filepath.ToSlash(packageRelative), fileBytes); err != nil {
+			return evidence, fmt.Errorf("probe dependency evidence is invalid: %s: %w", dependency, errGateTypeScriptUnverified)
+		}
+	}
+
+	if len(groups) > 0 {
+		if err := gateTypeScriptValidateNPMCacheRoot(contentRoot); err != nil {
+			return evidence, errGateTypeScriptUnverified
+		}
+		for _, group := range groups {
+			if err := gateTypeScriptVerifyNPMArchive(contentRoot, group); err != nil {
+				return evidence, fmt.Errorf("dependency archive proof failed for %s: %w", group.Identity, errGateTypeScriptUnverified)
+			}
+		}
+	}
+
+	var inventory []string
+	var files []string
+	for _, group := range groups {
+		for relative, data := range group.Files {
+			sum := sha256.Sum256(data)
+			fileSHA := hex.EncodeToString(sum[:])
+			inventory = append(inventory, strings.Join([]string{"dependency-input", group.Identity, group.Integrity, relative, fileSHA}, "\x00"))
+			files = append(files, "package:"+group.Identity, "file:"+group.Identity+":"+relative, "integrity:"+group.Integrity, "sha256:"+fileSHA)
+		}
+	}
+	evidence.InventorySHA256 = hashStringInventory(inventory)
+	evidence.Count = len(inventory)
+	evidence.Inputs = files
+	return evidence, nil
+}
+
+func gateTypeScriptNPMIntegritySHA512(integrity string) ([]byte, error) {
+	if !gateTypeScriptNPMIntegrity(integrity) {
+		return nil, errGateTypeScriptUnverified
+	}
+	for _, item := range strings.Fields(integrity) {
+		algorithm, encoded, _ := strings.Cut(item, "-")
+		if algorithm != "sha512" {
+			continue
+		}
+		digest, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			digest, err = base64.RawStdEncoding.DecodeString(encoded)
+		}
+		if err != nil || len(digest) != sha512.Size {
+			return nil, errGateTypeScriptUnverified
+		}
+		return digest, nil
+	}
+	return nil, errGateTypeScriptUnverified
+}
+
+func gateTypeScriptValidateNPMCacheRoot(contentRoot string) error {
+	if !filepath.IsAbs(contentRoot) || filepath.Clean(contentRoot) != contentRoot {
+		return errGateTypeScriptUnverified
+	}
+	current := string(filepath.Separator)
+	for _, component := range strings.Split(strings.TrimPrefix(contentRoot, string(filepath.Separator)), string(filepath.Separator)) {
+		if component == "" || component == "." || component == ".." {
+			return errGateTypeScriptUnverified
+		}
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errGateTypeScriptUnverified
+		}
+	}
+	return nil
+}
+
+func gateTypeScriptReadNPMCacheBlob(contentRoot, integrity string) ([]byte, error) {
+	digest, err := gateTypeScriptNPMIntegritySHA512(integrity)
+	if err != nil || gateTypeScriptValidateNPMCacheRoot(contentRoot) != nil {
+		return nil, errGateTypeScriptUnverified
+	}
+	encoded := hex.EncodeToString(digest)
+	relative := filepath.Join("sha512", encoded[:2], encoded[2:4], encoded[4:])
+	cache, err := os.OpenRoot(contentRoot)
+	if err != nil {
+		return nil, errGateTypeScriptUnverified
+	}
+	defer cache.Close()
+	current := ""
+	components := strings.Split(relative, string(filepath.Separator))
+	for index, component := range components {
+		current = filepath.Join(current, component)
+		info, statErr := cache.Lstat(current)
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil, errGateTypeScriptUnverified
+		}
+		if index < len(components)-1 && !info.IsDir() || index == len(components)-1 && !info.Mode().IsRegular() {
 			return nil, errGateTypeScriptUnverified
 		}
 	}
-	sort.Strings(inventory)
-	return inventory, nil
+	info, err := cache.Stat(relative)
+	if err != nil || info.Size() <= 0 || info.Size() > gateTypeScriptMaxNPMArchiveBytes {
+		return nil, errGateTypeScriptUnverified
+	}
+	file, err := cache.Open(relative)
+	if err != nil {
+		return nil, errGateTypeScriptUnverified
+	}
+	blob, readErr := io.ReadAll(io.LimitReader(file, gateTypeScriptMaxNPMArchiveBytes+1))
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil || int64(len(blob)) != info.Size() || int64(len(blob)) > gateTypeScriptMaxNPMArchiveBytes {
+		return nil, errGateTypeScriptUnverified
+	}
+	actual := sha512.Sum512(blob)
+	if !bytes.Equal(actual[:], digest) {
+		return nil, errGateTypeScriptUnverified
+	}
+	return blob, nil
+}
+
+func gateTypeScriptVerifyNPMArchive(contentRoot string, expected *gateTypeScriptDependencyArchiveGroup) error {
+	if expected == nil || expected.Identity == "" || expected.Integrity == "" || len(expected.Files) == 0 {
+		return errGateTypeScriptUnverified
+	}
+	blob, err := gateTypeScriptReadNPMCacheBlob(contentRoot, expected.Integrity)
+	if err != nil {
+		return fmt.Errorf("cache blob does not match locked SRI: %w", errGateTypeScriptUnverified)
+	}
+	compressed, err := gzip.NewReader(bytes.NewReader(blob))
+	if err != nil {
+		return errGateTypeScriptUnverified
+	}
+	limited := &io.LimitedReader{R: compressed, N: gateTypeScriptMaxDependencyBytes + 1}
+	archive := tar.NewReader(limited)
+	seen := make(map[string]bool)
+	remaining := make(map[string][]byte, len(expected.Files)+1)
+	for relative, content := range expected.Files {
+		remaining[relative] = content
+	}
+	var packageManifest []byte
+	entries := 0
+	for {
+		header, nextErr := archive.Next()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil || header == nil || header.Size < 0 {
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+		entries++
+		if entries > gateTypeScriptMaxNPMArchiveEntries || limited.N <= 0 || header.Size > gateTypeScriptMaxDependencyBytes-(gateTypeScriptMaxDependencyBytes+1-limited.N) {
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+		rawName := header.Name
+		if rawName == "" || strings.ContainsAny(rawName, "\\\x00\r\n") || strings.HasPrefix(rawName, "/") {
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+		name := rawName
+		if header.Typeflag == tar.TypeDir && strings.HasSuffix(name, "/") {
+			name = strings.TrimSuffix(name, "/")
+		}
+		if name == "" || path.Clean(name) != name || name == "." || name == ".." || strings.HasPrefix(name, "../") ||
+			(name != "package" && !strings.HasPrefix(name, "package/")) || seen[name] {
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+		seen[name] = true
+		relative := strings.TrimPrefix(name, "package/")
+		switch header.Typeflag {
+		case tar.TypeDir:
+			if header.Size != 0 {
+				_ = compressed.Close()
+				return errGateTypeScriptUnverified
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if relative == "" || strings.HasSuffix(rawName, "/") {
+				_ = compressed.Close()
+				return errGateTypeScriptUnverified
+			}
+			if _, requested := remaining[relative]; relative == "package.json" || requested {
+				if header.Size > 256<<20 {
+					_ = compressed.Close()
+					return errGateTypeScriptUnverified
+				}
+				content, readErr := io.ReadAll(io.LimitReader(archive, header.Size+1))
+				if readErr != nil || int64(len(content)) != header.Size {
+					_ = compressed.Close()
+					return errGateTypeScriptUnverified
+				}
+				if relative == "package.json" {
+					packageManifest = content
+				}
+				if expectedContent, ok := remaining[relative]; ok {
+					if !bytes.Equal(content, expectedContent) {
+						_ = compressed.Close()
+						return fmt.Errorf("installed file differs from tarball: %s: %w", relative, errGateTypeScriptUnverified)
+					}
+					delete(remaining, relative)
+				}
+			} else if _, readErr := io.CopyN(io.Discard, archive, header.Size); readErr != nil {
+				_ = compressed.Close()
+				return errGateTypeScriptUnverified
+			}
+		default:
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+	}
+	if limited.N <= 0 {
+		_ = compressed.Close()
+		return errGateTypeScriptUnverified
+	}
+	if _, err := io.Copy(io.Discard, limited); err != nil || limited.N <= 0 {
+		_ = compressed.Close()
+		return errGateTypeScriptUnverified
+	}
+	if err := compressed.Close(); err != nil {
+		return errGateTypeScriptUnverified
+	}
+	if len(remaining) != 0 {
+		for missing := range remaining {
+			return fmt.Errorf("tarball omits installed file: %s: %w", missing, errGateTypeScriptUnverified)
+		}
+	}
+	if len(packageManifest) == 0 {
+		return fmt.Errorf("tarball has no package manifest: %w", errGateTypeScriptUnverified)
+	}
+	var packageInfo struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(packageManifest))
+	if !gateTypeScriptUniqueJSON(decoder, 0) {
+		return errGateTypeScriptUnverified
+	}
+	if _, err := decoder.Token(); err != io.EOF || json.Unmarshal(packageManifest, &packageInfo) != nil ||
+		packageInfo.Name+"@"+packageInfo.Version != expected.Identity {
+		return fmt.Errorf("tarball manifest identity mismatch: %w", errGateTypeScriptUnverified)
+	}
+	return nil
 }
 
 func gateTypeScriptLockPackageName(packagePath string) string {
@@ -1291,6 +1617,7 @@ try {
 report.sources = [...sources].sort();
 report.roots = [...roots].sort();
 report.inputs = [...inputs].sort();
+report.dependencies = [...dependencies].sort();
 try {
   const mapped = new Set();
   for (const line of fs.readFileSync('/proc/self/maps', 'utf8').trim().split('\n')) {

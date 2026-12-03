@@ -84,3 +84,47 @@ func TestProjectGatePreflightOperationIDIsStableAndDistinct(t *testing.T) {
 		t.Fatal("candidate change retained the preflight operation ID")
 	}
 }
+
+func TestTypecheckPreflightRequiresDependencyFileEvidence(t *testing.T) {
+	const taskID, workspace, parentID, viewID = "t1234567", "w1234567", "o1234567", "v1234567890123456789012345678901234567890123456789012345678901234"
+	const snapshot = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const contentSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	commandSHA := sha256.Sum256([]byte(ProjectGateCommand("typecheck")))
+	newReceipt := func() ProjectGatePreflightReceipt {
+		return ProjectGatePreflightReceipt{
+			Version: 1, Kind: "typecheck", RunnerContract: ProjectGateTypeScriptRunner,
+			OperationID: ProjectGatePreflightOperationID(taskID, parentID, "typecheck", snapshot), ParentOperationID: parentID,
+			TaskID: taskID, WorkspaceID: workspace, WorkspaceDirectory: taskID + "/" + viewID,
+			BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 4,
+			WorkingDirectory: "web/portal", CommandSHA256: hex.EncodeToString(commandSHA[:]),
+			DefinitionPath: "web/portal/package.json", DefinitionSHA256: contentSHA,
+			DependencyLockSHA256: contentSHA, WorkspaceSnapshotSHA256: snapshot,
+			EnvironmentSHA256: contentSHA, ToolchainSHA256: contentSHA,
+			DependencyInventorySHA256: contentSHA, DependencyCount: 12,
+			DependencyInputInventorySHA256: contentSHA, DependencyInputCount: 3,
+			TargetInventorySHA256: contentSHA, TargetCount: 4,
+		}
+	}
+	seal := func(receipt ProjectGatePreflightReceipt) ProjectGatePreflightReceipt {
+		t.Helper()
+		digest, err := ProjectGatePreflightSHA256(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt.PreflightSHA256 = digest
+		return receipt
+	}
+	if receipt := seal(newReceipt()); !ValidProjectGatePreflightReceipt(receipt) {
+		t.Fatal("valid typecheck preflight rejected")
+	}
+	missing := newReceipt()
+	missing.DependencyInputInventorySHA256 = ""
+	if ValidProjectGatePreflightReceipt(seal(missing)) {
+		t.Fatal("typecheck preflight without dependency file evidence accepted")
+	}
+	negative := newReceipt()
+	negative.DependencyInputCount = -1
+	if ValidProjectGatePreflightReceipt(seal(negative)) {
+		t.Fatal("typecheck preflight with a negative dependency file count accepted")
+	}
+}

@@ -92,6 +92,7 @@ func (h *ShellHandler) executeProjectGate(ctx context.Context, request contract.
 			base.DefinitionSHA256, base.EnvironmentSHA256, base.ToolchainSHA256 = checked.DefinitionSHA256, contract.ProjectGateTypeScriptEnvironmentSHA256(), checked.ToolchainSHA256
 			base.TargetInventorySHA256, base.TargetCount = checked.TargetInventorySHA256, checked.TargetCount
 			base.DependencyInventorySHA256, base.DependencyCount = checked.DependencyInventorySHA256, checked.DependencyCount
+			base.DependencyInputInventorySHA256, base.DependencyInputCount = checked.DependencyInputInventorySHA256, checked.DependencyInputCount
 			receipt = &base
 		}
 	case "lint":
