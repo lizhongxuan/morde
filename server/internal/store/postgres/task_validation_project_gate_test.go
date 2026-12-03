@@ -287,6 +287,15 @@ func TestProjectGateReplayDoesNotCallPreflightFailureACheckFailure(t *testing.T)
 		TargetInventorySHA256: hashTextDigest("targets"), TargetCount: 1, ExitCode: 1}
 	shell.VerificationCheck.ProjectGate.Preflight = testProjectGatePreflightReceipt(t, *shell.VerificationCheck.ProjectGate)
 	save()
+	row.operationStatus, row.stepStatus, shell.ExitCode = "skipped", "skipped", 0
+	shell.VerificationCheck.ProjectGate.ExitCode = 0
+	save()
+	if fact := replayCheckFactFromBinding(claim, plan, current, row); fact.Status != app.TaskValidationReplayPending {
+		t.Fatalf("skipped check with an otherwise valid success receipt = %q, want pending", fact.Status)
+	}
+	row.operationStatus, row.stepStatus, shell.ExitCode = "failed", "failed", 1
+	shell.VerificationCheck.ProjectGate.ExitCode = 1
+	save()
 	if fact := replayCheckFactFromBinding(claim, plan, current, row); fact.Status != app.TaskValidationReplayFail {
 		t.Fatalf("bound compiler failure = %q, want fail", fact.Status)
 	}
