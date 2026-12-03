@@ -398,6 +398,38 @@ func ValidTaskStepOutputCaptureRecordForStore(value TaskStepOutputCaptureRecord)
 	return validTaskStepOutputCaptureRecord(value)
 }
 
+// VerifyTaskStepOutputCaptureKey authenticates retained pages without exposing
+// their content or asserting that their historical authorization is current.
+func VerifyTaskStepOutputCaptureKey(sealer *Sealer, value TaskStepOutputCaptureRecord) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "historical supplemental output is invalid")
+	}
+	if sealer == nil || !validTaskStepOutputCaptureRecord(value) {
+		return invalid()
+	}
+	for _, stream := range []TaskStepOutputCaptureStreamRecord{value.Stdout, value.Stderr} {
+		digest := sha256.New()
+		for _, page := range stream.Pages {
+			plain, err := sealer.OpenWithAAD(page.Ciphertext, taskStepOutputCaptureAAD(page))
+			pageDigest := sha256.Sum256(plain)
+			if err != nil || len(plain) != page.PlaintextBytes || !equalByteSlices(pageDigest[:], page.PageSHA256) ||
+				!utf8.Valid(plain) || strings.ContainsRune(string(plain), '\x00') {
+				clear(plain)
+				return invalid()
+			}
+			if _, err := digest.Write(plain); err != nil {
+				clear(plain)
+				return invalid()
+			}
+			clear(plain)
+		}
+		if !equalByteSlices(digest.Sum(nil), stream.SHA256) {
+			return invalid()
+		}
+	}
+	return nil
+}
+
 // GetStepOutputCapturePage is an internal, read-only page primitive. It runs
 // the normal Task authorization and Workspace visibility checks for every
 // call, then binds the encrypted page to the current Task revision and step.

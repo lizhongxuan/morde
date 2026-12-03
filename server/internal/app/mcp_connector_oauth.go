@@ -380,4 +380,25 @@ func mcpConnectorOAuthFlowAAD(ownerID, connectorID, flowID string) []byte {
 	return []byte("morde:mcp-connector-oauth-flow:v1\x00" + ownerID + "\x00" + connectorID + "\x00" + flowID)
 }
 
+// VerifyMCPConnectorOAuthFlowKey authenticates a stored flow without consuming
+// it, contacting the provider, or returning the protected payload.
+func VerifyMCPConnectorOAuthFlowKey(sealer *Sealer, flow MCPConnectorOAuthFlow) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "stored MCP OAuth flow could not be authenticated")
+	}
+	if sealer == nil || !domain.ValidUserID(flow.OwnerID) || !domain.ValidMCPConnectorID(flow.ConnectorID) ||
+		len(flow.ID) != 25 || flow.ID[0] != 'o' || flow.ConnectorRevision < 1 || len(flow.StateHash) != sha256.Size ||
+		flow.ExpiresAt.IsZero() || len(flow.PayloadCipher) < 29 || len(flow.PayloadCipher) > 65536 {
+		return invalid()
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(flow.ID[1:]); err != nil {
+		return invalid()
+	}
+	plain, err := sealer.OpenWithAAD(flow.PayloadCipher, mcpConnectorOAuthFlowAAD(flow.OwnerID, flow.ConnectorID, flow.ID))
+	if err != nil || mcpconnector.ValidateConnectorOAuthFlowPayload(plain) != nil {
+		return invalid()
+	}
+	return nil
+}
+
 var _ connectorOAuthClient = (*mcpconnector.ConnectorOAuthClient)(nil)

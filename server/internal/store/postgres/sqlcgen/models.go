@@ -2757,6 +2757,12 @@ type TaskOperation struct {
 	ResultCleanupDeferred       bool               `json:"result_cleanup_deferred"`
 }
 
+type TaskOperationResultKeyBootstrap struct {
+	Singleton              bool   `json:"singleton"`
+	State                  string `json:"state"`
+	VerificationCiphertext []byte `json:"verification_ciphertext"`
+}
+
 type TaskOperationResultKeyGuard struct {
 	Singleton  bool   `json:"singleton"`
 	Ciphertext []byte `json:"ciphertext"`

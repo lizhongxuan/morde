@@ -935,6 +935,72 @@ func OpenTaskTerminalDeliveryReply(sealer *Sealer, claim TaskTerminalDeliveryCla
 	return reply, nil
 }
 
+// VerifyHistoricalTaskTerminalDeliveryKey authenticates a retained response
+// without publishing it or exposing its contents. Model records and usage must
+// come from the persisted, settled ledger for the same terminal delivery.
+func VerifyHistoricalTaskTerminalDeliveryKey(sealer *Sealer, claim TaskTerminalDeliveryClaim,
+	modelRecord *TaskTerminalDeliveryModelResponseRecord, usage ModelUsage) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "historical terminal delivery response cannot be authenticated")
+	}
+	if sealer == nil || claim.LeaseOwner != "" || !claim.LeaseExpiresAt.IsZero() {
+		return invalid()
+	}
+	switch claim.State {
+	case TaskTerminalDeliveryStatePublished:
+		if !domain.ValidMessageID(claim.PublishedMessageID) {
+			return invalid()
+		}
+	case TaskTerminalDeliveryStateReplyReady, TaskTerminalDeliveryStateInvalidated, "pending":
+		if claim.PublishedMessageID != "" {
+			return invalid()
+		}
+	default:
+		return invalid()
+	}
+	// Openers validate a reply-ready fence. The copy is only used for AEAD
+	// verification; no stored state or claim generation is changed.
+	claim.State, claim.PublishedMessageID = TaskTerminalDeliveryStateReplyReady, ""
+	if !ValidTaskTerminalDeliveryClaim(claim) {
+		return invalid()
+	}
+	if claim.ResponseKind == TaskTerminalDeliveryResponseModel || claim.ResponseKind == TaskTerminalDeliveryResponseLegacy {
+		if modelRecord == nil || !domain.ValidModelConnectionID(modelRecord.ModelID) || len(modelRecord.RequestDigest) != sha256.Size ||
+			!usage.Known || usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.InputTokens > 1<<53-1 || usage.OutputTokens > 1<<53-1 ||
+			!bytes.Equal(modelRecord.Ciphertext, claim.ResponseCiphertext) || !bytes.Equal(modelRecord.CiphertextSHA256, claim.ResponseSHA256) {
+			return invalid()
+		}
+	}
+	verifySystem := func() bool {
+		reply, err := OpenTaskTerminalDeliveryReply(sealer, claim)
+		return err == nil && reply.Kind == TaskTerminalDeliveryReplySystemState
+	}
+	verifyModel := func() bool {
+		if modelRecord == nil {
+			return false
+		}
+		response, err := openTaskTerminalDeliveryModelResponse(sealer, claim.modelFence(), *modelRecord, modelRecord.RequestDigest)
+		return err == nil && response.Usage == usage
+	}
+	switch claim.ResponseKind {
+	case TaskTerminalDeliveryResponseSystem:
+		if verifySystem() {
+			return nil
+		}
+	case TaskTerminalDeliveryResponseModel:
+		if verifyModel() {
+			return nil
+		}
+	case TaskTerminalDeliveryResponseLegacy:
+		// The migration did not record which of the two v1 formats was used.
+		// Require enough persisted information to test both, and no ambiguity.
+		if modelRecord != nil && verifySystem() != verifyModel() {
+			return nil
+		}
+	}
+	return invalid()
+}
+
 func validTaskTerminalDeliveryReply(reply TaskTerminalDeliveryReply) bool {
 	return (reply.Kind == TaskTerminalDeliveryReplyModel || reply.Kind == TaskTerminalDeliveryReplySystemState) &&
 		validBoundedTerminalDeliveryText(reply.Text, MaxTaskTerminalDeliveryReplyBytes)

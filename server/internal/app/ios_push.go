@@ -95,6 +95,26 @@ func iosPushTokenAAD(value IOSPushDevice) []byte {
 	return []byte("ios-push-v1\x00" + value.OwnerID + "\x00" + value.InstallationID + "\x00" + value.Environment)
 }
 
+// VerifyIOSPushDeviceKey authenticates a stored token without sending a push.
+func VerifyIOSPushDeviceKey(sealer *Sealer, value IOSPushDevice) error {
+	invalid := func() error { return domain.NewError(domain.CodeInvalidState, "historical iOS push device is invalid") }
+	if sealer == nil || !domain.ValidUserID(value.OwnerID) || !domain.ValidClientInstallationID(value.InstallationID) ||
+		!ValidIOSPushEnvironment(value.Environment) || len(value.TokenHash) != sha256.Size ||
+		len(value.TokenCiphertext) < 92 || len(value.TokenCiphertext) > 540 {
+		return invalid()
+	}
+	token, err := sealer.OpenWithAAD(value.TokenCiphertext, iosPushTokenAAD(value))
+	if err != nil {
+		return invalid()
+	}
+	defer clear(token)
+	digest := sha256.Sum256(token)
+	if !ValidIOSPushToken(string(token)) || !equalByteSlices(digest[:], value.TokenHash) {
+		return invalid()
+	}
+	return nil
+}
+
 func (s *IOSPushService) Register(ctx context.Context, principal identity.Principal, token, environment string) error {
 	if err := validateIOSPushPrincipal(principal); err != nil {
 		return err

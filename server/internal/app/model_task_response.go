@@ -25,6 +25,39 @@ type TaskModelResponseRecord struct {
 	Digest                []byte
 }
 
+// HistoricalTaskModelResponseIdentity contains persisted response identity
+// fields. The store must separately check their ledger and task associations.
+type HistoricalTaskModelResponseIdentity struct {
+	Fence             ModelTaskFence
+	OwnerID           string
+	ProjectID         string
+	PersonalModel     bool
+	ModelID           string
+	ProviderModel     string
+	ConnectionVersion time.Time
+	CallID            string
+	RequestDigest     []byte
+	Usage             ModelUsage
+	Budget            *HistoricalTaskModelBudgetIdentity
+	Recovery          *HistoricalTaskModelRecoveryIdentity
+}
+
+// The request digest is the final digest recorded by the preparation, not
+// the unavailable original provider projection digest.
+type HistoricalTaskModelBudgetIdentity struct {
+	PlanID          string
+	BudgetCallID    string
+	DSHCallID       string
+	ThroughSequence int64
+	RequestDigest   []byte
+}
+
+type HistoricalTaskModelRecoveryIdentity struct {
+	TaskRevision int64
+	Attempt      int
+	DSHCallID    string
+}
+
 type TaskModelResponseStore interface {
 	RecoverTaskModelResponse(context.Context, ModelCallReservation) (TaskModelResponseRecord, bool, error)
 }
@@ -197,11 +230,19 @@ func taskModelResponseAAD(reservation ModelCallReservation) (taskModelResponseId
 	if reservation.Task.RecoveryCallID != "" {
 		identity.TaskRevision = reservation.Task.TaskRevision
 	}
+	aad, err := taskModelResponseIdentityAAD(identity)
+	if err != nil {
+		return taskModelResponseIdentity{}, nil, err
+	}
+	return identity, aad, nil
+}
+
+func taskModelResponseIdentityAAD(identity taskModelResponseIdentity) ([]byte, error) {
 	aad, err := json.Marshal(identity)
 	if err != nil {
-		return taskModelResponseIdentity{}, nil, domain.NewError(domain.CodeInternal, "task model response identity could not be encoded")
+		return nil, domain.NewError(domain.CodeInternal, "task model response identity could not be encoded")
 	}
-	return identity, append([]byte("morde-task-model-response-v1\n"), aad...), nil
+	return append([]byte("morde-task-model-response-v1\n"), aad...), nil
 }
 
 func SealTaskModelResponse(sealer *Sealer, reservation ModelCallReservation, response ModelResponse) (TaskModelResponseRecord, error) {
@@ -252,26 +293,9 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 		record.ProviderReportedModel != "" && !ValidProviderReportedModel(record.ProviderReportedModel) {
 		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response provider identity is invalid")
 	}
-	plain, err := sealer.openWithAAD(record.Ciphertext, aad)
+	envelope, err := openTaskModelResponseEnvelope(sealer, record, identity, aad)
 	if err != nil {
-		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response could not be opened")
-	}
-	digest := sha256.Sum256(plain)
-	if !bytes.Equal(digest[:], record.Digest) {
-		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response digest changed")
-	}
-	var envelope taskModelResponseEnvelope
-	decoder := json.NewDecoder(bytes.NewReader(plain))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&envelope) != nil || envelope.Identity != identity || envelope.AgentInstanceID != record.AgentInstanceID ||
-		envelope.AgentGeneration != record.AgentGeneration || !utf8.ValidString(envelope.Response.Reasoning) ||
-		!validTaskModelReasoningSummary(envelope.Response.ReasoningSummary) ||
-		!utf8.ValidString(envelope.Response.Text) {
-		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response identity changed")
-	}
-	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
-		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response has trailing data")
+		return ModelResponse{}, err
 	}
 	response := ModelResponse{Reasoning: envelope.Response.Reasoning, ReasoningSummary: envelope.Response.ReasoningSummary,
 		Text:  envelope.Response.Text,
@@ -292,6 +316,137 @@ func OpenTaskModelResponse(sealer *Sealer, record TaskModelResponseRecord, reser
 		return ModelResponse{}, domain.NewError(domain.CodeInvalidState, "stored task model response provider identity changed")
 	}
 	return response, nil
+}
+
+func openTaskModelResponseEnvelope(sealer *Sealer, record TaskModelResponseRecord,
+	identity taskModelResponseIdentity, aad []byte) (taskModelResponseEnvelope, error) {
+	plain, err := sealer.openWithAAD(record.Ciphertext, aad)
+	if err != nil {
+		return taskModelResponseEnvelope{}, domain.NewError(domain.CodeInvalidState, "stored task model response could not be opened")
+	}
+	digest := sha256.Sum256(plain)
+	if !bytes.Equal(digest[:], record.Digest) {
+		return taskModelResponseEnvelope{}, domain.NewError(domain.CodeInvalidState, "stored task model response digest changed")
+	}
+	var envelope taskModelResponseEnvelope
+	decoder := json.NewDecoder(bytes.NewReader(plain))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&envelope) != nil || envelope.Identity != identity || envelope.AgentInstanceID != record.AgentInstanceID ||
+		envelope.AgentGeneration != record.AgentGeneration || !utf8.ValidString(envelope.Response.Reasoning) ||
+		!validTaskModelReasoningSummary(envelope.Response.ReasoningSummary) ||
+		!utf8.ValidString(envelope.Response.Text) {
+		return taskModelResponseEnvelope{}, domain.NewError(domain.CodeInvalidState, "stored task model response identity changed")
+	}
+	var trailing any
+	if decoder.Decode(&trailing) != io.EOF {
+		return taskModelResponseEnvelope{}, domain.NewError(domain.CodeInvalidState, "stored task model response has trailing data")
+	}
+	return envelope, nil
+}
+
+// VerifyHistoricalTaskModelResponseKey authenticates an existing response for
+// first-key verification. It does not return content or authorize a replay.
+func VerifyHistoricalTaskModelResponseKey(sealer *Sealer, record TaskModelResponseRecord,
+	stored HistoricalTaskModelResponseIdentity) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "historical task model response identity is invalid")
+	}
+	fence := stored.Fence
+	if sealer == nil || stored.OwnerID != fence.InitiatorID || !domain.ValidUserID(stored.OwnerID) ||
+		!domain.ValidUserID(fence.OwnerID) || !domain.ValidTaskID(fence.TaskID) ||
+		!domain.ValidModelConnectionID(stored.ModelID) || len(stored.RequestDigest) != sha256.Size ||
+		!stored.Usage.Known || stored.Usage.InputTokens < 0 || stored.Usage.OutputTokens < 0 ||
+		stored.ProviderModel == "" || len(stored.ProviderModel) > 256 || stored.ConnectionVersion.IsZero() ||
+		!idempotencyKeyPattern.MatchString(stored.CallID) || fence.LeaseOwner == "" || fence.LeaseVersion < 1 ||
+		fence.AgentGeneration < 1 || fence.AgentInstanceID == "" || len(fence.AgentInstanceID) > 128 ||
+		!dshModelIdentityPattern.MatchString(fence.AgentSessionID) ||
+		!dshModelIdentityPattern.MatchString(fence.AgentRootSessionID) || fence.AuthorizationVersion < 1 ||
+		fence.TaskRevision < 0 || fence.ThroughSequence < 0 || fence.EngineVersion == "" || fence.ProfileVersion == "" ||
+		record.AgentInstanceID != fence.AgentInstanceID || record.AgentGeneration != fence.AgentGeneration ||
+		len(record.Ciphertext) == 0 || len(record.Ciphertext) > MaxTaskModelResponseCiphertext || len(record.Digest) != sha256.Size ||
+		record.ProviderEndpoint != "" && taskValidationModelIdentityRouteKey(record.ProviderEndpoint) == "" ||
+		record.ProviderReportedModel != "" && !ValidProviderReportedModel(record.ProviderReportedModel) {
+		return invalid()
+	}
+	canonicalDSH, err := DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
+	if err != nil {
+		return invalid()
+	}
+	identity := taskModelResponseIdentity{Version: 1, OwnerID: stored.OwnerID, TaskOwnerID: fence.OwnerID,
+		TaskID: fence.TaskID, CallID: stored.CallID, RequestDigest: fmt.Sprintf("%x", stored.RequestDigest),
+		ModelID: stored.ModelID, ProviderModel: stored.ProviderModel,
+		ConnectionVersion: stored.ConnectionVersion.UTC().Format(time.RFC3339Nano),
+		ProjectID:         stored.ProjectID, PersonalModel: stored.PersonalModel,
+		AgentSessionID: fence.AgentSessionID, AgentRootSessionID: fence.AgentRootSessionID,
+		AuthorizationVersion: fence.AuthorizationVersion, ThroughSequence: fence.ThroughSequence,
+		EngineVersion: fence.EngineVersion, ProfileVersion: fence.ProfileVersion}
+	if stored.Recovery != nil {
+		recovery := stored.Recovery
+		ledgerID, dshID, err := TaskModelRecoveryAttemptIDs(fence.TaskID, recovery.TaskRevision,
+			canonicalDSH, fence.ThroughSequence, recovery.Attempt)
+		if err != nil || fence.AgentSessionID != fence.AgentRootSessionID || recovery.TaskRevision != fence.TaskRevision ||
+			ledgerID != stored.CallID || dshID != recovery.DSHCallID || fence.RecoveryCallID != stored.CallID ||
+			fence.RecoveryDSHCallID != recovery.DSHCallID {
+			return invalid()
+		}
+		identity.DSHCallID, identity.TaskRevision = recovery.DSHCallID, recovery.TaskRevision
+	} else if fence.RecoveryCallID != "" || fence.RecoveryDSHCallID != "" {
+		return invalid()
+	}
+	if stored.Budget != nil {
+		budget := stored.Budget
+		if len(budget.PlanID) < 8 || !ValidModelBudgetProtocolID(budget.PlanID) ||
+			len(budget.BudgetCallID) < 8 || !ValidModelBudgetProtocolID(budget.BudgetCallID) ||
+			!bytes.Equal(budget.RequestDigest, stored.RequestDigest) ||
+			budget.ThroughSequence < 0 || budget.ThroughSequence > fence.ThroughSequence {
+			return invalid()
+		}
+		if stored.Recovery != nil {
+			if budget.ThroughSequence != fence.ThroughSequence || budget.DSHCallID != stored.Recovery.DSHCallID {
+				return invalid()
+			}
+		} else {
+			preparedDSH, err := DSHModelCallID(fence.TaskID, fence.AgentSessionID, budget.ThroughSequence)
+			if err != nil || budget.DSHCallID != preparedDSH || stored.CallID != preparedDSH {
+				return invalid()
+			}
+			if canonicalDSH != stored.CallID {
+				identity.DSHCallID = canonicalDSH
+			}
+		}
+	} else if stored.Recovery == nil && stored.CallID != canonicalDSH {
+		return invalid()
+	}
+	verifyCandidate := func(candidate taskModelResponseIdentity) error {
+		aad, err := taskModelResponseIdentityAAD(candidate)
+		if err != nil {
+			return err
+		}
+		envelope, err := openTaskModelResponseEnvelope(sealer, record, candidate, aad)
+		if err != nil {
+			return err
+		}
+		if stored.Usage != envelope.Response.Usage {
+			return domain.NewError(domain.CodeInvalidState, "stored task model response usage changed")
+		}
+		if record.ProviderEndpoint != "" && record.ProviderEndpoint != envelope.Response.ProviderEndpoint ||
+			record.ProviderReportedModel != "" && record.ProviderReportedModel != envelope.Response.ProviderReportedModel {
+			return domain.NewError(domain.CodeInvalidState, "stored task model response provider identity changed")
+		}
+		return nil
+	}
+	if stored.Recovery != nil && stored.Recovery.Attempt == 1 && stored.Budget == nil {
+		// Migration 00267 changed recovery DSH identity; only an authenticated
+		// candidate proves which historical AAD was used.
+		currentErr := verifyCandidate(identity)
+		identity.DSHCallID = canonicalDSH
+		legacyErr := verifyCandidate(identity)
+		if (currentErr == nil) == (legacyErr == nil) {
+			return invalid()
+		}
+		return nil
+	}
+	return verifyCandidate(identity)
 }
 
 func validateTaskModelResponse(request ModelRequest, response ModelResponse) error {

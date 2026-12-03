@@ -432,6 +432,22 @@ func OpenConversationSummaryModelOutput(sealer *Sealer, ciphertext, digest []byt
 	return output, nil
 }
 
+// VerifyConversationSummaryModelOutputKey authenticates the stored model
+// output and settled usage without returning any decrypted summary text.
+func VerifyConversationSummaryModelOutputKey(sealer *Sealer, ciphertext, digest []byte,
+	identity ConversationSummaryIdentity, operationID, callID, modelID string, usage ModelUsage) error {
+	if !validConversationSummaryIdentity(identity) || !domain.ValidOperationID(operationID) ||
+		len(callID) < 8 || len(callID) > 128 || strings.TrimSpace(callID) != callID ||
+		!domain.ValidModelConnectionID(modelID) || !usage.Known || usage.InputTokens < 0 || usage.OutputTokens < 0 {
+		return domain.NewError(domain.CodeInvalidState, "historical conversation summary model result could not be verified")
+	}
+	output, err := OpenConversationSummaryModelOutput(sealer, ciphertext, digest, identity, operationID, callID, modelID)
+	if err != nil || output.Usage != usage {
+		return domain.NewError(domain.CodeInvalidState, "historical conversation summary model result could not be verified")
+	}
+	return nil
+}
+
 func SealConversationSummary(sealer *Sealer, document ConversationSummaryDocument) (StoredConversationSummary, error) {
 	if sealer == nil || !validConversationSummaryIdentity(document.Identity) || document.Version < 1 ||
 		!domain.ValidOperationID(document.OperationID) || !validConversationPredecessorSource(document.Predecessor) ||
@@ -489,6 +505,12 @@ func OpenConversationSummary(sealer *Sealer, stored StoredConversationSummary) (
 		return ConversationSummaryDocument{}, domain.NewError(domain.CodeInvalidState, "stored conversation summary sources do not match their proof")
 	}
 	return document, nil
+}
+
+// VerifyConversationSummaryKey checks a historical summary without returning it.
+func VerifyConversationSummaryKey(sealer *Sealer, stored StoredConversationSummary) error {
+	_, err := OpenConversationSummary(sealer, stored)
+	return err
 }
 
 func validConversationSummaryIdentity(value ConversationSummaryIdentity) bool {

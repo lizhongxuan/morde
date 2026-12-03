@@ -946,28 +946,70 @@ func (s *cloudDSHAccountRuntimeSession) admitTaskProcess(task *cloudDSHAccountTa
 	if json.Unmarshal(frame["container_pid"], &pid) != nil || pid < 1 || json.Unmarshal(frame["runtime_sequence"], &sequence) != nil || sequence != task.sequence {
 		return errors.New("account Agent Runtime Task process identity is invalid")
 	}
+	// Serialize Guardian operations for this task without blocking failure notifications.
+	if err := task.lockGuardian(task.ctx); err != nil {
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", err))
+		return nil
+	}
+	task.mu.Lock()
+	if task.guardianStopping || task.ctx.Err() != nil {
+		task.mu.Unlock()
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
+		return nil
+	}
 	guard := dshguardian.TaskProcessGuard{RuntimeFence: s.runtime.Fence, TaskFence: task.fence,
 		RuntimeContainerID: s.process.ContainerID, ContainerPID: pid, NonceSHA256: task.nonceSHA256, ExpiresAt: task.expiresAt}
+	task.mu.Unlock()
 	if err := s.manager.options.Guardian.ArmTaskProcess(task.ctx, guard); err != nil {
+		task.unlockGuardian()
 		task.fail(cloudDSHStartupFailure("task_guardian_arm", "guardian could not isolate the task process", err))
+		return nil
+	}
+	task.mu.Lock()
+	stopping := task.guardianStopping || task.ctx.Err() != nil
+	if stopping {
+		task.guard = &guard
+	}
+	task.mu.Unlock()
+	if stopping {
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
 		return nil
 	}
 	if err := s.manager.options.Guardian.StartedTaskProcess(task.ctx, guard); err != nil {
 		task.mu.Lock()
 		task.guard = &guard
 		task.mu.Unlock()
+		task.unlockGuardian()
 		task.fail(cloudDSHStartupFailure("task_guardian_started", "guardian could not verify the isolated task process", err))
 		return nil
 	}
 	task.mu.Lock()
 	task.guard = &guard
+	stopping = task.guardianStopping || task.ctx.Err() != nil
 	task.mu.Unlock()
+	if stopping {
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
+		return nil
+	}
 	admit := map[string]any{"type": "task_process_admit", "server_instance_id": s.runtime.Fence.ServiceInstanceID,
 		"runtime_id": s.runtime.Fence.RuntimeID, "runtime_generation": s.runtime.Fence.RuntimeGeneration,
 		"runtime_sequence": task.sequence, "task_id": task.fence.TaskID, "owner_id": task.fence.OwnerID,
 		"agent_id": task.fence.AgentInstanceID, "session_id": task.fence.AgentSessionID,
 		"generation": task.fence.AgentGeneration, "authorization_version": task.fence.AuthorizationVersion}
-	if err := s.input.WriteFrame(task.ctx, admit); err != nil {
+	done, err := s.input.writeTaskAdmission(task.ctx, task, admit)
+	if err != nil {
+		task.unlockGuardian()
+	} else {
+		select {
+		case err = <-done:
+		case <-task.ctx.Done():
+			err = context.Cause(task.ctx)
+		}
+	}
+	if err != nil {
 		task.fail(cloudDSHStartupFailure("task_process_admission_send", "account Agent Runtime could not admit the isolated Task process", err))
 	}
 	return nil
@@ -1111,7 +1153,15 @@ func (s *cloudDSHAccountRuntimeSession) renewTask(ctx context.Context, task *clo
 	if err := s.manager.renewAccountRuntime(ctx, s); err != nil {
 		return err
 	}
+	if err := task.lockGuardian(ctx); err != nil {
+		return fmt.Errorf("guardian task process renewal unavailable: %w", err)
+	}
+	defer task.unlockGuardian()
 	task.mu.Lock()
+	if task.guardianStopping {
+		task.mu.Unlock()
+		return errors.New("guardian task process is stopping")
+	}
 	guard := task.guard
 	if guard != nil {
 		updated := *guard
@@ -1130,6 +1180,13 @@ func (s *cloudDSHAccountRuntimeSession) renewTask(ctx context.Context, task *clo
 }
 
 func (s *cloudDSHAccountRuntimeSession) stopTask(ctx context.Context, task *cloudDSHAccountTask) error {
+	task.mu.Lock()
+	task.guardianStopping = true
+	task.mu.Unlock()
+	if err := task.lockGuardian(ctx); err != nil {
+		return fmt.Errorf("guardian task process stop unavailable: %w", err)
+	}
+	defer task.unlockGuardian()
 	task.mu.Lock()
 	guard := task.guard
 	task.mu.Unlock()
@@ -1196,19 +1253,44 @@ func (s *cloudDSHAccountRuntimeSession) stopTask(ctx context.Context, task *clou
 }
 
 type cloudDSHAccountTask struct {
-	ctx         context.Context
-	fence       app.AgentInstanceFence
-	sequence    int64
-	nonceSHA256 string
-	expiresAt   time.Time
-	mu          sync.Mutex
-	guard       *dshguardian.TaskProcessGuard
-	events      chan cloudDSHRead
-	started     chan error
-	failed      chan struct{}
-	terminal    bool // Protected by the account Runtime session mutex.
-	failure     error
+	ctx              context.Context
+	fence            app.AgentInstanceFence
+	sequence         int64
+	nonceSHA256      string
+	expiresAt        time.Time
+	guardianOnce     sync.Once
+	guardianLock     chan struct{}
+	guardianStopping bool // Protected by mu.
+	mu               sync.Mutex
+	guard            *dshguardian.TaskProcessGuard
+	events           chan cloudDSHRead
+	started          chan error
+	failed           chan struct{}
+	terminal         bool // Protected by the account Runtime session mutex.
+	failure          error
 }
+
+func (t *cloudDSHAccountTask) lockGuardian(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("guardian task process context is unavailable")
+	}
+	t.guardianOnce.Do(func() {
+		t.guardianLock = make(chan struct{}, 1)
+		t.guardianLock <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.guardianLock:
+		if err := ctx.Err(); err != nil {
+			t.unlockGuardian()
+			return err
+		}
+		return nil
+	}
+}
+
+func (t *cloudDSHAccountTask) unlockGuardian() { t.guardianLock <- struct{}{} }
 
 func (t *cloudDSHAccountTask) fail(err error) {
 	t.mu.Lock()
@@ -1363,6 +1445,49 @@ func (p *cloudDSHAccountTaskPipes) Close() error { return nil }
 type cloudDSHRuntimeInput struct {
 	mu     sync.Mutex
 	target io.WriteCloser
+}
+
+// writeTaskAdmission transfers the task's Guardian operation lock to the
+// writer until it actually finishes, even when the caller's context ends.
+func (w *cloudDSHRuntimeInput) writeTaskAdmission(ctx context.Context, task *cloudDSHAccountTask, frame any) (<-chan error, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(frame); err != nil || buffer.Len() > cloudDSHMaxFrame {
+		return nil, errors.New("dsh output frame is invalid")
+	}
+	encoded := buffer.Bytes()
+	done := make(chan error, 1)
+	go func() {
+		defer task.unlockGuardian()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		task.mu.Lock()
+		stopping := task.guardianStopping
+		task.mu.Unlock()
+		if err := context.Cause(ctx); err != nil {
+			done <- err
+			return
+		}
+		if stopping {
+			done <- errors.New("guardian task process is stopping")
+			return
+		}
+		for len(encoded) > 0 {
+			n, err := w.target.Write(encoded)
+			if err != nil {
+				done <- fmt.Errorf("dsh output connection failed: %w", err)
+				return
+			}
+			if n < 1 || n > len(encoded) {
+				done <- io.ErrShortWrite
+				return
+			}
+			encoded = encoded[n:]
+		}
+		done <- nil
+	}()
+	return done, nil
 }
 
 func (w *cloudDSHRuntimeInput) WriteFrame(ctx context.Context, frame any) error {

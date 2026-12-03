@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"morde/server/internal/app"
@@ -137,11 +138,12 @@ SET state='verified',verification_ciphertext=$1 WHERE singleton=true`, verifiedP
 	})
 }
 
-const operationResultKeySourceLock = `LOCK TABLE users, tasks, hosts, model_connections, mcp_connectors,
-mcp_connector_oauth_flows, task_agent_checkpoints, task_step_details, task_model_call_responses,
-task_validation_review_model_responses, task_terminal_delivery_outbox, task_step_output_capture_pages,
-ios_push_devices, conversation_coordinator_checkpoint_pages, conversation_summary_versions,
-conversation_compaction_operations, task_operations, task_mcp_connector_operations IN SHARE MODE`
+const operationResultKeySourceLock = `LOCK TABLE users, tasks, task_events, hosts, model_connections, mcp_connectors,
+mcp_connector_oauth_flows, task_agent_instances, task_agent_checkpoints, task_step_details, task_model_call_responses,
+model_call_ledger, model_budget_preparations, task_model_recovery_schedules,
+task_validation_reviews, task_validation_review_model_responses, task_terminal_delivery_outbox, task_step_output_captures, task_step_output_capture_pages,
+ios_push_devices, conversation_coordinator_checkpoint_heads, conversation_coordinator_checkpoint_pages, conversation_summary_versions,
+conversation_summary_sources, conversation_compaction_operations, task_operations, task_mcp_connector_operations IN SHARE MODE`
 
 const operationResultKeyFreshQuery = `SELECT
 NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM tasks)
@@ -169,22 +171,6 @@ func operationResultKeyUnverified() error {
 }
 
 func (s *Store) verifyHistoricalOperationResultKey(ctx context.Context, tx pgx.Tx) error {
-	var unsupported bool
-	if err := tx.QueryRow(ctx, `SELECT
-EXISTS (SELECT 1 FROM mcp_connector_oauth_flows)
-OR EXISTS (SELECT 1 FROM task_model_call_responses)
-OR EXISTS (SELECT 1 FROM task_validation_review_model_responses)
-OR EXISTS (SELECT 1 FROM task_terminal_delivery_outbox WHERE response_ciphertext IS NOT NULL)
-OR EXISTS (SELECT 1 FROM task_step_output_capture_pages)
-OR EXISTS (SELECT 1 FROM ios_push_devices)
-OR EXISTS (SELECT 1 FROM conversation_coordinator_checkpoint_pages)
-OR EXISTS (SELECT 1 FROM conversation_summary_versions)
-OR EXISTS (SELECT 1 FROM conversation_compaction_operations WHERE octet_length(response_ciphertext)>0)`).Scan(&unsupported); err != nil {
-		return fmt.Errorf("inspect historical key verification coverage: %w", err)
-	}
-	if unsupported {
-		return operationResultKeyUnverified()
-	}
 	sealer := s.operationResultSealer.Load()
 	rows, err := tx.Query(ctx, `SELECT api_key_cipher FROM model_connections ORDER BY id`)
 	if err != nil {
@@ -314,10 +300,208 @@ ORDER BY c.task_id,c.agent_session_id,c.through_seq`)
 	if err != nil {
 		return fmt.Errorf("iterate historical checkpoint encryption: %w", err)
 	}
+	modelAnchors, err := s.verifyHistoricalTaskModelResponseKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += modelAnchors
+	oauthAnchors, err := s.verifyHistoricalMCPConnectorOAuthFlowKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += oauthAnchors
+	clientAnchors, err := s.verifyHistoricalClientKey(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += clientAnchors
+	reviewAnchors, err := s.verifyHistoricalReviewModelResponseKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += reviewAnchors
+	terminalAnchors, err := s.verifyHistoricalTerminalDeliveryKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += terminalAnchors
+	coordinatorAnchors, err := s.verifyHistoricalConversationCoordinatorKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += coordinatorAnchors
+	compactionAnchors, err := s.verifyHistoricalConversationCompactionKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += compactionAnchors
 	if anchors == 0 {
 		return operationResultKeyUnverified()
 	}
 	return s.verifyHistoricalOperationResultEnvelopes(ctx, tx)
+}
+
+// verifyHistoricalTaskModelResponseKeys holds the first-key source locks and
+// authenticates every response against its own durable model identities.
+func (s *Store) verifyHistoricalTaskModelResponseKeys(ctx context.Context, tx pgx.Tx) (int, error) {
+	rows, err := tx.Query(ctx, `SELECT
+r.owner_id,r.source,r.call_id,r.task_id,r.task_owner_id,r.initiator_id,r.project_id,r.personal_model,
+r.agent_instance_id,r.agent_generation,r.agent_session_id,r.agent_root_session_id,r.lease_owner,r.lease_version,
+r.authorization_version,r.through_sequence,r.engine_version,r.profile_version,r.model_id,
+COALESCE(r.provider_endpoint,''),r.provider_model,COALESCE(r.provider_reported_model,''),r.connection_version,
+r.request_digest,r.response_ciphertext,r.response_digest,
+t.id IS NOT NULL,COALESCE(t.owner_id,''),COALESCE(t.initiator_id,''),COALESCE(t.project_id,''),
+i.task_id IS NOT NULL,COALESCE(i.owner_id,''),COALESCE(i.agent_instance_id,''),COALESCE(i.agent_session_id,''),
+COALESCE(i.lease_owner,''),COALESCE(i.lease_version,-1),COALESCE(i.auth_version,-1),
+COALESCE(i.engine_version,''),COALESCE(i.profile_version,''),
+l.owner_id IS NOT NULL,COALESCE(l.state,''),COALESCE(l.task_id,''),COALESCE(l.model_id,''),
+COALESCE(l.provider_model,''),COALESCE(l.personal_model,false),l.request_digest,
+COALESCE(l.reserved_tokens,-1),COALESCE(l.input_tokens,-1),COALESCE(l.output_tokens,-1),
+p.owner_id IS NOT NULL,COALESCE(p.task_id,''),COALESCE(p.task_revision,-1),COALESCE(p.lease_owner,''),
+COALESCE(p.lease_version,-1),COALESCE(p.agent_instance_id,''),COALESCE(p.agent_generation,-1),
+COALESCE(p.agent_session_id,''),COALESCE(p.agent_root_session_id,''),COALESCE(p.authorization_version,-1),
+COALESCE(p.engine_version,''),COALESCE(p.profile_version,''),COALESCE(p.through_sequence,-1),
+COALESCE(p.plan_id,''),COALESCE(p.budget_call_id,''),COALESCE(p.dsh_call_id,''),p.request_digest,
+COALESCE(p.model_id,''),COALESCE(p.provider_model,''),COALESCE(p.endpoint,''),
+COALESCE(p.connection_version,'epoch'::timestamptz),COALESCE(p.input_reserved_tokens,-1),
+COALESCE(p.send_tokens,-1),p.consumed_at IS NOT NULL,
+v.task_id IS NOT NULL,COALESCE(v.task_id,''),COALESCE(v.owner_id,''),COALESCE(v.initiator_id,''),
+COALESCE(v.task_revision,-1),COALESCE(v.authorization_version,-1),COALESCE(v.agent_instance_id,''),
+COALESCE(v.agent_generation,-1),COALESCE(v.agent_session_id,''),COALESCE(v.failed_call_id,''),
+COALESCE(v.failed_model_id,''),COALESCE(v.failed_through_seq,-1),COALESCE(v.engine_version,''),
+COALESCE(v.profile_version,''),COALESCE(v.recovery_call_id,''),COALESCE(v.recovery_dsh_call_id,''),
+COALESCE(v.attempt,0),COALESCE(v.state,''),COALESCE(v.failed_lease_owner,''),COALESCE(v.failed_lease_version,-1),
+old_i.task_id IS NOT NULL,COALESCE(old_i.owner_id,''),COALESCE(old_i.agent_instance_id,''),
+COALESCE(old_i.agent_session_id,''),COALESCE(old_i.lease_owner,''),COALESCE(old_i.lease_version,-1),
+COALESCE(old_i.auth_version,-1),COALESCE(old_i.engine_version,''),COALESCE(old_i.profile_version,'')
+FROM task_model_call_responses r
+LEFT JOIN tasks t ON t.id=r.task_id
+LEFT JOIN task_agent_instances i ON i.task_id=r.task_id AND i.agent_generation=r.agent_generation
+LEFT JOIN model_call_ledger l ON l.owner_id=r.owner_id AND l.source=r.source AND l.call_id=r.call_id
+LEFT JOIN model_budget_preparations p ON p.owner_id=r.owner_id AND p.source=r.source AND p.call_id=r.call_id
+LEFT JOIN task_model_recovery_schedules v ON v.owner_id=r.task_owner_id AND v.recovery_call_id=r.call_id
+LEFT JOIN task_agent_instances old_i ON old_i.task_id=v.task_id AND old_i.agent_generation=v.agent_generation
+ORDER BY r.owner_id,r.source,r.call_id`)
+	if err != nil {
+		return 0, fmt.Errorf("inspect historical task model response encryption: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var identity app.HistoricalTaskModelResponseIdentity
+		var record app.TaskModelResponseRecord
+		fence := &identity.Fence
+		var source, taskOwner, taskInitiator string
+		var hasTask bool
+		var currentOwner, currentInitiator, currentProject string
+		var hasInstance bool
+		var instanceOwner, instanceID, instanceSession, instanceLease, instanceEngine, instanceProfile string
+		var instanceLeaseVersion, instanceAuthorization int64
+		var hasLedger bool
+		var ledgerState, ledgerTask, ledgerModel, ledgerProvider string
+		var ledgerPersonal bool
+		var ledgerDigest []byte
+		var reserved, input, output int64
+		var hasBudget bool
+		var budgetTask, budgetLeaseOwner, budgetInstance, budgetSession, budgetRoot string
+		var budgetRevision, budgetLeaseVersion, budgetGeneration, budgetAuthorization, budgetThrough int64
+		var budgetEngine, budgetProfile, budgetModel, budgetProvider, budgetEndpoint string
+		var budgetConnection time.Time
+		var budgetInput, budgetSend int64
+		var budgetConsumed bool
+		budget := &app.HistoricalTaskModelBudgetIdentity{}
+		var hasRecovery bool
+		var recoveryTask, recoveryOwner, recoveryInitiator, recoveryInstance, recoverySession string
+		var recoveryAuthorization, recoveryGeneration, recoveryThrough int64
+		var recoveryFailedCall, recoveryFailedModel, recoveryEngine, recoveryProfile, recoveryCall, recoveryState string
+		var recoveryLease string
+		var recoveryLeaseVersion int64
+		var hasOldInstance bool
+		var oldOwner, oldID, oldSession, oldLease, oldEngine, oldProfile string
+		var oldLeaseVersion, oldAuthorization int64
+		recovery := &app.HistoricalTaskModelRecoveryIdentity{}
+		if err := rows.Scan(&identity.OwnerID, &source, &identity.CallID, &fence.TaskID, &taskOwner, &taskInitiator,
+			&identity.ProjectID, &identity.PersonalModel, &fence.AgentInstanceID, &fence.AgentGeneration,
+			&fence.AgentSessionID, &fence.AgentRootSessionID, &fence.LeaseOwner, &fence.LeaseVersion,
+			&fence.AuthorizationVersion, &fence.ThroughSequence, &fence.EngineVersion, &fence.ProfileVersion,
+			&identity.ModelID, &record.ProviderEndpoint, &identity.ProviderModel, &record.ProviderReportedModel,
+			&identity.ConnectionVersion, &identity.RequestDigest, &record.Ciphertext, &record.Digest,
+			&hasTask, &currentOwner, &currentInitiator, &currentProject,
+			&hasInstance, &instanceOwner, &instanceID, &instanceSession, &instanceLease, &instanceLeaseVersion,
+			&instanceAuthorization, &instanceEngine, &instanceProfile,
+			&hasLedger, &ledgerState, &ledgerTask, &ledgerModel, &ledgerProvider, &ledgerPersonal, &ledgerDigest,
+			&reserved, &input, &output,
+			&hasBudget, &budgetTask, &budgetRevision, &budgetLeaseOwner, &budgetLeaseVersion, &budgetInstance,
+			&budgetGeneration, &budgetSession, &budgetRoot, &budgetAuthorization, &budgetEngine, &budgetProfile,
+			&budgetThrough, &budget.PlanID, &budget.BudgetCallID, &budget.DSHCallID, &budget.RequestDigest,
+			&budgetModel, &budgetProvider, &budgetEndpoint, &budgetConnection, &budgetInput, &budgetSend, &budgetConsumed,
+			&hasRecovery, &recoveryTask, &recoveryOwner, &recoveryInitiator, &recovery.TaskRevision,
+			&recoveryAuthorization, &recoveryInstance, &recoveryGeneration, &recoverySession, &recoveryFailedCall,
+			&recoveryFailedModel, &recoveryThrough, &recoveryEngine, &recoveryProfile, &recoveryCall,
+			&recovery.DSHCallID, &recovery.Attempt, &recoveryState, &recoveryLease, &recoveryLeaseVersion,
+			&hasOldInstance, &oldOwner, &oldID, &oldSession, &oldLease, &oldLeaseVersion,
+			&oldAuthorization, &oldEngine, &oldProfile); err != nil {
+			return 0, fmt.Errorf("read historical task model response identity: %w", err)
+		}
+		fence.OwnerID, fence.InitiatorID = taskOwner, taskInitiator
+		record.AgentInstanceID, record.AgentGeneration = fence.AgentInstanceID, fence.AgentGeneration
+		identity.Usage = app.ModelUsage{Known: true, InputTokens: input, OutputTokens: output}
+		if source != string(app.ModelCallTask) || !hasTask || !hasInstance || !hasLedger ||
+			identity.OwnerID != taskInitiator || currentOwner != taskOwner || currentInitiator != taskInitiator ||
+			instanceOwner != taskOwner || instanceID != fence.AgentInstanceID || instanceSession != fence.AgentRootSessionID ||
+			instanceLease != fence.LeaseOwner || instanceLeaseVersion != fence.LeaseVersion ||
+			instanceAuthorization != fence.AuthorizationVersion || instanceEngine != fence.EngineVersion || instanceProfile != fence.ProfileVersion ||
+			currentProject != identity.ProjectID || ledgerState != "settled" || ledgerTask != fence.TaskID ||
+			ledgerModel != identity.ModelID || ledgerProvider != identity.ProviderModel ||
+			ledgerPersonal != identity.PersonalModel || !bytesEqual(ledgerDigest, identity.RequestDigest) ||
+			input < 0 || output < 0 || reserved < 1 {
+			return 0, operationResultKeyUnverified()
+		}
+		if hasBudget {
+			// A pre-provenance response can lack an endpoint. Compare only values
+			// actually recorded in both rows; key authentication makes no claim
+			// about an omitted endpoint.
+			if budgetTask != fence.TaskID || budgetLeaseOwner != fence.LeaseOwner || budgetLeaseVersion != fence.LeaseVersion ||
+				budgetInstance != fence.AgentInstanceID || budgetGeneration != fence.AgentGeneration ||
+				budgetSession != fence.AgentSessionID || budgetRoot != fence.AgentRootSessionID ||
+				budgetAuthorization != fence.AuthorizationVersion || budgetEngine != fence.EngineVersion ||
+				budgetProfile != fence.ProfileVersion || budgetModel != identity.ModelID ||
+				budgetProvider != identity.ProviderModel || record.ProviderEndpoint != "" && budgetEndpoint != record.ProviderEndpoint ||
+				!budgetConnection.Equal(identity.ConnectionVersion) || !budgetConsumed || budgetInput < 0 ||
+				budgetSend < 1 || budgetInput > reserved || budgetSend != reserved-budgetInput {
+				return 0, operationResultKeyUnverified()
+			}
+			budget.ThroughSequence = budgetThrough
+			identity.Budget = budget
+			fence.TaskRevision = budgetRevision
+		}
+		if hasRecovery {
+			failedCall, err := app.DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
+			if err != nil || recoveryTask != fence.TaskID || recoveryOwner != taskOwner || recoveryInitiator != taskInitiator ||
+				!hasOldInstance || oldOwner != recoveryOwner || oldID != recoveryInstance || oldSession != recoverySession ||
+				oldLease != recoveryLease || oldLeaseVersion != recoveryLeaseVersion || oldAuthorization != recoveryAuthorization ||
+				oldEngine != recoveryEngine || oldProfile != recoveryProfile ||
+				recoveryAuthorization != fence.AuthorizationVersion || recoverySession != fence.AgentSessionID ||
+				recoveryFailedCall != failedCall || recoveryFailedModel != identity.ModelID || recoveryThrough != fence.ThroughSequence ||
+				recoveryEngine != fence.EngineVersion || recoveryProfile != fence.ProfileVersion ||
+				recoveryGeneration >= fence.AgentGeneration || recoveryInstance == fence.AgentInstanceID || recoveryCall != identity.CallID ||
+				(recoveryState != "attempting" && recoveryState != "spent" && recoveryState != "completed" && recoveryState != "superseded") ||
+				hasBudget && recovery.TaskRevision != budgetRevision {
+				return 0, operationResultKeyUnverified()
+			}
+			fence.TaskRevision = recovery.TaskRevision
+			fence.RecoveryCallID, fence.RecoveryDSHCallID = recoveryCall, recovery.DSHCallID
+			identity.Recovery = recovery
+		}
+		if err := app.VerifyHistoricalTaskModelResponseKey(s.operationResultSealer.Load(), record, identity); err != nil {
+			return 0, operationResultKeyUnverified()
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate historical task model response encryption: %w", err)
+	}
+	return count, nil
 }
 
 func (s *Store) verifyHistoricalOperationResultEnvelopes(ctx context.Context, tx pgx.Tx) error {

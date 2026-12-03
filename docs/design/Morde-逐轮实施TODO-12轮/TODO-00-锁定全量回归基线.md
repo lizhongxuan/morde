@@ -17,6 +17,20 @@
 - [x] **00.3** 用 G13 固定修前提交 `2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab` 跑公开回放，原有用例通过，目标业务断言出现 `got "", want "[]"`，baseline 脚本应成功退出。[冻结清单](../../验证记录/fixtures/harness-first-two/FREEZE.md) §3 的“已修复提交”与[操作单](../../验证记录/fixtures/harness-first-two/G13-setup.md)及[回放脚本](../../验证记录/fixtures/harness-first-two/G13-public-replay.sh)冲突，以实测断言为准。
 - [x] **00.4** 为 08 的连续十次验证先登记任务类别、纳入顺序与成功判据。一次真实交办计一个样本，任务内重试另记。盘点 C07、G13 的执行者可读范围，正式交办前由归属轮实测评审资料和留出样本的隔离。
 
+## 本轮隔离复验（2026-12-03）
+
+固定候选 `2a33490a8ae53d9cd4e7f20dc6e8947536d20505`，在本机 PostgreSQL 16 执行 `GOFLAGS='-count=1 -json -p=2' make it`：4,843 个顶层测试通过、43 项条件跳过、0 失败；未配置 OpenSandbox 等外部条件，跳过不计为通过。[本地结果](../../../.local/todo01/integrated/server-it3.json) 当前后续新增了密钥初始化修复，必须在最终服务端版本重新复验适用项，不能把本次结果当作新代码的全套签收。
+
+加入首次密钥验证的候选 `95bb5bdbf3d6326ca9a90200233b6d480811e408` 已重跑同一 `make it`：4,860 通过、43 项条件跳过、0 失败；同版 `make test` 和 `make race` 各 3,653 通过、1,250 项跳过。[本地结果](../../../.local/todo01/integrated/server-it4.json) 后续仍在修改历史密文兼容，不能以此替代最终版本回归。
+
+候选 `a6264e2e22093bbbe9e74d127adab53420357ba7` 的 `make test` 和未接数据库的 `make race` 各 3,666 通过、1,275 跳过；接隔离 PostgreSQL 的定向 `-race` 为 112 通过、1 失败、无跳过，失败为 MCP 未知回执跨进程恢复期间的租约数据竞争。竞态与修复复验须保留在 01 的记录中，不能用未接数据库的 `make race` 覆盖这次失败。[定向记录](../../../.local/todo01/integrated/targeted-race6.json) · [常规记录](../../../.local/todo01/integrated/server-test6.json) · [竞态记录](../../../.local/todo01/integrated/server-race6.json)
+
+同一候选在隔离 PostgreSQL 16 上运行 `make it`，4,897 通过、44 条件跳过、0 失败。[全量记录](../../../.local/todo01/integrated/server-it6.json) 该候选与后述最新候选的产品代码仅 Worker 运行时文件不同，另有两个测试文件的回滚清理及新增 Worker 测试不同；最新 Worker 已单独复跑全包和重启专项，但不能把此次全量称为最新版本的同版全量。未配置的外部条件仍未验证。
+
+进一步的确定性红例分别阻塞共享输入锁和底层 pipe 写入：取消后 Guardian 已确认原任务停止，但释放阻塞后原启动帧仍被发送。两种场景证明的是迟到发帧，并未证明工具重复执行。修后实际写入完成前停止不能被确认，专项 `-race -count=20` 的 240 个测试和子项及原有共享 Runtime 5 项回归通过，真实 PostgreSQL/Node 重启 `-race -count=3` 通过。底层写入一旦开始无法撤销；停止等待超时按未确认处理，写入结束后可按原身份重试停止。[共享锁红例](../../../.local/todo01/worker-race-fix/late-lock-admission-red.jsonl) · [pipe 红例](../../../.local/todo01/worker-race-fix/late-admission-red.jsonl) · [修后专项](../../../.local/todo01/worker-race-fix/tracked-admission-race.jsonl) · [重启复验](../../../.local/todo01/worker-race-fix/tracked-restart-race.jsonl)
+
+当前候选 `8d4b891bc373a5340eef2f65dd78f14c52361810` 的服务端树为 `8a34912fe0d830e88e95b4d7ecd1dad9531ab6fe`。该版本 `make lint` 通过；Worker 全包在未接数据库的 `-race` 下 561 通过、67 条件跳过，接隔离 PostgreSQL 的常规运行 616 通过、12 条件跳过。实际 `make pc` 的三态、模拟过期/受限和重开通过，模型与状态变化均为本地夹具，三次启动各一条未归因的 503。[Worker 数据库回归](../../../.local/todo01/integrated/worker-it9.json) · [PC 记录](../../../.local/todo01/pc-candidate9/final-evidence.json)
+
 ## 首次基线表
 
 除特别标注外，预期均为当前已有检查通过，归属 00。Go 数字按顶层测试函数统计，子用例计入所属函数。各行可以重叠。
