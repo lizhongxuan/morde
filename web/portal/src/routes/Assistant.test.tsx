@@ -8161,6 +8161,204 @@ describe('Assistant durable tasks', () => {
     expect(activity).not.toHaveTextContent(/stale-path\.txt|实际改动超出|文件操作记录超出/u);
   });
 
+  const unfixedCandidateSummary = '文件已保存，但尚不能确认它们属于本次任务的最终交付版本。';
+  const unfixedResultStep: Task['steps'][number] = {
+    id: 's2345678', sequence: 4, attempt: 1, retryable: false, kind: 'result', status: 'succeeded',
+    title: 'Complete cloud task', summary: unfixedCandidateSummary, summary_truncated: false,
+    detail_state: 'not_recorded', created_at: timestamp,
+  };
+  const unfixedVerificationStep: Task['steps'][number] = {
+    ...unfixedResultStep, kind: 'verification', title: 'Verify cloud task output', task_revision: 2,
+  };
+  const unfixedTask = (step: Task['steps'][number] = unfixedResultStep): Task => ({
+    ...task, current_revision: 2, desired_revision: 2, current_step: step.id, event_sequence: 8,
+    result_message_published: true, steps: [step],
+  });
+  const unfixedReply = { ...reply, output_status: 'completed' as const, output_task_revision: 2,
+    output_result_event_sequence: 8 } as ConversationMessage;
+
+  it.each([['result', unfixedResultStep], ['verification', unfixedVerificationStep]] as const)(
+    'shows an unfixed candidate beside an already published reply and in %s work items', async (_kind, step) => {
+      const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+      const delivered = unfixedTask(step);
+      mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [delivered] });
+      vi.mocked(portalApi.task).mockResolvedValue(delivered);
+      renderPage();
+
+      expect(await screen.findByRole('article', { name: 'Morde 的回复' })).toHaveTextContent(unfixedReply.content);
+      expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toHaveTextContent(unfixedCandidateSummary);
+      const activity = await findTaskActivity(task.id);
+      const heading = activity.querySelector<HTMLElement>('.task-item-heading');
+      expect(heading).not.toBeNull();
+      expect(within(heading!).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+      expect(activity.querySelector('.task-activity-status')).toHaveTextContent('交付版本未固定');
+      expect(activity).toHaveTextContent(unfixedCandidateSummary);
+      if (step.kind === 'verification') {
+        const item = within(activity).getByRole('button', { name: '查看工作项：核对交付版本' });
+        expect(within(item).getByRole('img', { name: '待核对' })).toBeInTheDocument();
+        await userEvent.click(item);
+        expect(within(activity).getByRole('img', { name: '待核对' })).toBeInTheDocument();
+        expect(activity).toHaveTextContent(unfixedCandidateSummary);
+      }
+    },
+  );
+
+  it.each(['restricted', 'expired'] as const)(
+    'keeps the unfixed notice when only the step detail is %s', async (detailState) => {
+      const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+      const delivered = unfixedTask({ ...unfixedVerificationStep, detail_state: detailState });
+      mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [delivered] });
+      vi.mocked(portalApi.task).mockResolvedValue(delivered);
+      renderPage();
+
+      expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toHaveTextContent(unfixedCandidateSummary);
+      const activity = await findTaskActivity(task.id);
+      const heading = activity.querySelector<HTMLElement>('.task-item-heading');
+      expect(heading).not.toBeNull();
+      expect(within(heading!).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+    },
+  );
+
+  it.each(['same step', 'new revision'] as const)(
+    'removes an unfixed notice after a fixed result replaces it in the %s', async (change) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const delivered = unfixedTask(unfixedVerificationStep);
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [delivered] });
+    vi.mocked(portalApi.task).mockResolvedValue(delivered);
+    const { client } = renderPage();
+    expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toBeInTheDocument();
+
+    await act(async () => {
+      const fixed = change === 'same step'
+        ? { ...delivered, event_sequence: 9, steps: [{ ...unfixedVerificationStep, summary: 'The final Workspace output was verified.' }] }
+        : { ...delivered, event_sequence: 9, current_revision: 3, desired_revision: 3, current_step: 's3456789',
+          steps: [unfixedVerificationStep, { ...unfixedResultStep, id: 's3456789', sequence: 5,
+            summary: 'The cloud dsh session completed and its process tree stopped.' }] };
+      client.setQueryData(['task', task.id], fixed);
+    });
+
+    await waitFor(() => expect(screen.queryByRole('status', { name: '任务状态：交付版本未固定' })).not.toBeInTheDocument());
+    const activity = await findTaskActivity(task.id);
+    expect(activity).not.toHaveTextContent(unfixedCandidateSummary);
+    },
+  );
+
+  it('restores the unfixed notice from Task details after reopening the conversation', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const delivered = unfixedTask();
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [delivered] });
+    vi.mocked(portalApi.task).mockResolvedValue(delivered);
+    const first = renderPage();
+    expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toBeInTheDocument();
+    first.unmount();
+
+    renderPage();
+    expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toHaveTextContent(unfixedCandidateSummary);
+  });
+
+  it.each([
+    ['a running task', { status: 'running' }],
+    ['a different desired revision', { desired_revision: 3 }],
+    ['a missing current revision', { current_revision: undefined }],
+    ['a missing current step', { current_step: 's3456789' }],
+    ['a duplicate step identity', { steps: [unfixedVerificationStep, unfixedVerificationStep] }],
+    ['a stale verification revision', { steps: [{ ...unfixedVerificationStep, task_revision: 1 }] }],
+    ['an unbound verification revision', { steps: [{ ...unfixedVerificationStep, task_revision: undefined }] }],
+    ['a mismatched result revision', { steps: [{ ...unfixedResultStep, task_revision: 1 }] }],
+    ['a different kind', { steps: [{ ...unfixedVerificationStep, kind: 'progress' }] }],
+    ['a different title', { steps: [{ ...unfixedVerificationStep, title: '检查其他内容' }] }],
+    ['an unfinished step', { steps: [{ ...unfixedVerificationStep, status: 'unknown' }] }],
+    ['a truncated summary', { steps: [{ ...unfixedVerificationStep, summary_truncated: true }] }],
+    ['an appended summary', { steps: [{ ...unfixedVerificationStep, summary: `${unfixedCandidateSummary} token=fixture-secret` }] }],
+  ])('does not treat %s as a current unfixed candidate', async (_name, override) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const value = { ...unfixedTask(unfixedVerificationStep), ...override } as Task;
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [value] });
+    vi.mocked(portalApi.task).mockResolvedValue(value);
+    renderPage();
+
+    await screen.findByRole('article', { name: 'Morde 的回复' });
+    const activity = await findTaskActivity(task.id);
+    expect(screen.queryByRole('status', { name: '任务状态：交付版本未固定' })).not.toBeInTheDocument();
+    expect(activity).not.toHaveTextContent(unfixedCandidateSummary);
+    expect(activity).not.toHaveTextContent('fixture-secret');
+  });
+
+  it('keeps a failed tool and its failure reason when its summary resembles an unfixed candidate', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const failedStep: Task['steps'][number] = { ...unfixedVerificationStep, kind: 'tool', title: 'shell_exec',
+      tool_name: 'shell_exec', status: 'failed', failure_reason: 'tool_execution_failed', detail_state: 'available' };
+    const value = unfixedTask(failedStep);
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [value] });
+    vi.mocked(portalApi.task).mockResolvedValue(value);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const item = within(activity).getByRole('button', { name: '查看工作项：运行命令' });
+    expect(within(item).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(item).toHaveTextContent('工具执行已确认失败');
+    expect(item).not.toHaveTextContent('记录待核对');
+    expect(item).not.toHaveTextContent(unfixedCandidateSummary);
+    await userEvent.click(item);
+    expect(within(activity).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(activity).getByText('原因：工具执行已确认失败。')).toBeInTheDocument();
+  });
+
+  it('keeps a failed verification without a recorded reason as failed', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const failedStep: Task['steps'][number] = { ...unfixedVerificationStep, status: 'failed' };
+    const value = unfixedTask(failedStep);
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [value] });
+    vi.mocked(portalApi.task).mockResolvedValue(value);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const item = within(activity).getByRole('button', { name: '查看工作项：核对处理状态' });
+    expect(within(item).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(item).toHaveTextContent('此步骤执行失败');
+    expect(item).not.toHaveTextContent(unfixedCandidateSummary);
+    await userEvent.click(item);
+    expect(within(activity).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(activity).getByText('原因：步骤失败，但当前记录没有可确认的失败原因。')).toBeInTheDocument();
+  });
+
+  it('keeps a cancelled step cancelled when its summary resembles an unfixed candidate', async () => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const cancelledStep: Task['steps'][number] = { ...unfixedVerificationStep, status: 'cancelled' };
+    const value = unfixedTask(cancelledStep);
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [value] });
+    vi.mocked(portalApi.task).mockResolvedValue(value);
+    renderPage();
+
+    const activity = await findTaskActivity(task.id);
+    const item = within(activity).getByRole('button', { name: '查看工作项：核对处理状态' });
+    expect(within(item).getByRole('img', { name: '已取消' })).toBeInTheDocument();
+    expect(item).toHaveTextContent('此步骤已取消');
+    expect(item).not.toHaveTextContent(unfixedCandidateSummary);
+    await userEvent.click(item);
+    expect(within(activity).getByRole('img', { name: '已取消' })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['failed validation', { validation: { state: 'FAIL' } }, '检查未通过'],
+    ['failed result review', { result_review: { state: 'failed', source_task_id: task.id, source_task_revision: 2,
+      source_event_sequence: 8, reply_message_id: null, trigger_message_id: 'mreview01' } }, '未能回复'],
+  ])('keeps %s as a failed work-item state alongside the unfixed notice', async (_name, override, failureLabel) => {
+    const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+    const value = { ...unfixedTask(), ...override } as Task;
+    mockCommon({ conversations: [conversation], messages: [source, unfixedReply], tasks: [value] });
+    vi.mocked(portalApi.task).mockResolvedValue(value);
+    renderPage();
+
+    expect(await screen.findByRole('status', { name: '任务状态：交付版本未固定' })).toBeInTheDocument();
+    const activity = await findTaskActivity(task.id);
+    const heading = activity.querySelector<HTMLElement>('.task-item-heading');
+    expect(heading).not.toBeNull();
+    expect(within(heading!).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(activity.querySelector('.task-activity-status')).toHaveTextContent(failureLabel);
+    expect(activity).toHaveTextContent(unfixedCandidateSummary);
+  });
+
   it('explains when a model capacity wait is invalidated and paused', async () => {
     const source = { ...message, actor_id: authUser.id } as ConversationMessage;
     const pausedTask = {

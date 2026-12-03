@@ -288,7 +288,8 @@ func TestCloudTaskMCPUnknownOperationSurvivesNodeAndTaskWorkerRestart(t *testing
 		t.Fatalf("restarted TaskWorker/DSH Node signal = %+v; want waiting unknown without another call", secondSignal)
 	}
 	if err := secondProcess.wait(ctx); err != nil {
-		t.Fatalf("recovered Go TaskWorker process failed: %v", err)
+		output, _ := os.ReadFile(secondProcess.outputPath)
+		t.Fatalf("recovered Go TaskWorker process failed: %v; output=%s", err, output)
 	}
 
 	details, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)

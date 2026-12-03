@@ -359,7 +359,33 @@ function minimalDiffAttention(task: AssistantTaskStatusInput): AssistantTaskAtte
   return { kind: 'interrupted', label, detail, action: null };
 }
 
+const unfixedCandidateSummary = '文件已保存，但尚不能确认它们属于本次任务的最终交付版本。';
+
+function isCurrentUnfixedCandidateStep(task: AssistantTaskStatusInput, step: TaskStep): boolean {
+  if (task.status !== 'completed' || !Number.isSafeInteger(task.current_revision) || task.current_revision! < 0 ||
+      task.current_revision !== task.desired_revision || !task.current_step || step.id !== task.current_step ||
+      task.steps?.filter((item) => item.id === step.id).length !== 1 || step.status !== 'succeeded' ||
+      step.summary_truncated !== false || step.summary !== unfixedCandidateSummary) return false;
+  if (step.kind === 'result' && step.title === 'Complete cloud task') {
+    return step.task_revision == null || step.task_revision === task.current_revision;
+  }
+  return step.kind === 'verification' && step.title === 'Verify cloud task output' &&
+    step.task_revision === task.current_revision;
+}
+
+function hasUnfixedCandidateSummary(step: TaskStep): boolean {
+  return typeof step.summary === 'string' && step.summary.trim().startsWith(unfixedCandidateSummary);
+}
+
+function unfixedCandidateAttention(task: AssistantTaskStatusInput): AssistantTaskAttentionView | null {
+  const step = task.steps?.find((item) => item.id === task.current_step);
+  if (!step || !isCurrentUnfixedCandidateStep(task, step)) return null;
+  return { kind: 'result_unverified', label: '交付版本未固定', detail: unfixedCandidateSummary, action: null };
+}
+
 function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: string): AssistantTaskAttentionView | null {
+  const unfixedCandidate = unfixedCandidateAttention(task);
+  if (unfixedCandidate) return unfixedCandidate;
   const minimalDiff = minimalDiffAttention(task);
   if (minimalDiff) return minimalDiff;
   if (task.status === 'waiting_user' && task.waiting_reason === 'legacy_requirements_unresolved') {
@@ -2220,6 +2246,10 @@ function completedTaskPresentation(task: AssistantTaskStatusInput): { label: str
 }
 
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
+  if (unfixedCandidateAttention(task)) {
+    if (task.result_review?.state === 'failed') return '未能回复；交付版本未固定';
+    if (task.validation?.state === 'FAIL') return '检查未通过；交付版本未固定';
+  }
   const attention = taskAttentionPresentation(task, actorID);
   if (attention) return attention.label;
   switch (task.status) {
@@ -2237,6 +2267,9 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
 }
 
 function taskStatusMark(task: AssistantTaskStatusInput): TaskMark {
+  if (unfixedCandidateAttention(task)) {
+    return task.validation?.state === 'FAIL' || task.result_review?.state === 'failed' ? 'failed' : 'pending';
+  }
   return task.status === 'completed' ? completedTaskPresentation(task).mark : workItemMark(task.status);
 }
 
@@ -2337,6 +2370,8 @@ function taskActivityStepSummary(step: TaskStep): string {
   const source = summary || taskActivityStepTitle(step);
   if (step.title === '任务启动失败' && step.status === 'failed' && taskStartupFailureExplanations.has(summary)) return summary;
   if (step.status === 'failed' && step.failure_reason) return `操作失败 — ${taskStepFailureText(step)}`;
+  if (hasUnfixedCandidateSummary(step) && step.status === 'failed') return '此步骤执行失败，详细原因暂不可用。';
+  if (hasUnfixedCandidateSummary(step) && step.status === 'cancelled') return '此步骤已取消，未确认结果。';
   if ((step.kind === 'verification' || step.kind === 'verify') && step.title === '任务恢复失败') {
     return taskRecoveryFailureExplanations.has(summary) ? summary : '任务恢复未能完成，先前操作是否完成仍需核对。';
   }
@@ -5419,13 +5454,20 @@ export function Assistant() {
       : <p className="muted" role="status">正在读取任务工作过程…</p>;
 
     const scopeAttention = minimalDiffAttention(task);
+    const candidateAttention = unfixedCandidateAttention(task);
     if (taskDetailStepID) {
       const step = task.steps.find((item) => item.id === taskDetailStepID);
       if (!step) return <p className="muted" role="status">此工作项已不在当前任务记录中。</p>;
       const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
+      const candidateStep = candidateAttention && isCurrentUnfixedCandidateStep(task, step);
+      const unboundCandidateSummary = hasUnfixedCandidateSummary(step) && !candidateStep &&
+        step.status !== 'failed' && step.status !== 'cancelled';
       return <div className="task-work-step-detail" aria-label="工作项详情">
-        <TaskItemHeading title={scopeStep ? '核对改动范围' : taskActivityStepTitle(step)} state={workItemMark(step.status)} label={scopeStep ? '已暂停交付' : taskStepStatusText(step.status)}>
-          {step.status !== 'succeeded' && <span>{scopeStep ? '已暂停交付' : taskStepStatusText(step.status)}</span>}
+        <TaskItemHeading title={scopeStep ? '核对改动范围' : candidateStep ? '核对交付版本' : taskActivityStepTitle(step)}
+          state={candidateStep || unboundCandidateSummary ? 'pending' : workItemMark(step.status)}
+          label={scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}>
+          {(step.status !== 'succeeded' || candidateStep || unboundCandidateSummary) &&
+            <span>{scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}</span>}
           <time dateTime={step.created_at}>{formatDate(step.created_at)}</time>
         </TaskItemHeading>
         {step.status === 'failed' && !(step.title === '任务启动失败' && taskStartupFailureExplanations.has(step.summary.trim())) &&
@@ -5435,7 +5477,8 @@ export function Assistant() {
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
             serviceInstanceID={capabilities.data?.service_instance_id ?? ''} />
-          : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail : taskActivityStepSummary(step)).value}</p></div>}
+          : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail :
+            candidateStep ? candidateAttention.detail : unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : taskActivityStepSummary(step)).value}</p></div>}
       </div>;
     }
 
@@ -5453,14 +5496,21 @@ export function Assistant() {
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {
       const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
-      const stepTitleText = safeTaskActivityText(conversationTitleFromText(scopeStep ? '核对改动范围' : taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
-      const stepSummaryText = scopeStep ? '交付已暂停，展开查看范围说明。' : safeTaskActivityText(taskActivityStepSummary(step), 120).value;
+      const candidateStep = candidateAttention && isCurrentUnfixedCandidateStep(task, step);
+      const unboundCandidateSummary = hasUnfixedCandidateSummary(step) && !candidateStep &&
+        step.status !== 'failed' && step.status !== 'cancelled';
+      const stepTitleText = safeTaskActivityText(conversationTitleFromText(scopeStep ? '核对改动范围' :
+        candidateStep ? '核对交付版本' : taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
+      const stepSummaryText = scopeStep ? '交付已暂停，展开查看范围说明。' : candidateStep ? candidateAttention.detail :
+        unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : safeTaskActivityText(taskActivityStepSummary(step), 120).value;
       const unavailable = step.kind === 'tool' && step.detail_state && step.detail_state !== 'available'
         ? { expired: '工具记录已过期。', restricted: '当前权限不允许查看工具记录。', not_recorded: '没有保存工具记录。' }[step.detail_state]
         : null;
       const hasFailureReason = step.status === 'failed' && Boolean(step.failure_reason);
       return <TaskWorkRow taskID={task.id} recordID={step.id} kind="step" title={stepTitleText}
-        summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{ label: scopeStep ? '已暂停交付' : taskStepStatusText(step.status), style: scopeStep ? 'waiting_user' : step.status }}
+        summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{
+          label: scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status),
+          style: scopeStep || candidateStep || unboundCandidateSummary ? 'waiting_user' : step.status }}
         label={'查看工作项：' + stepTitleText} onOpen={unavailable && !hasFailureReason ? undefined : origin => {
           rememberWorkRow(origin);
           setTaskDetailActivityRecord(null);
@@ -5474,7 +5524,7 @@ export function Assistant() {
         <span className="task-activity-status">{taskStatusText(task, user?.id)}</span>
         <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
       </TaskItemHeading>
-      {scopeAttention && <p className="task-step-detail-message" role="status">{scopeAttention.detail}</p>}
+      {(scopeAttention || candidateAttention) && <p className="task-step-detail-message" role="status">{(scopeAttention || candidateAttention)!.detail}</p>}
       {['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
         <p role="status">连接中断，正在重连…</p>}
       <section className="task-detail-work" aria-label="任务工作项">
@@ -5798,7 +5848,7 @@ export function Assistant() {
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
                     !taskExternalWait &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
-                    !taskHasTerminalReply &&
+                    (!taskHasTerminalReply || unfixedCandidateAttention(messageTaskAttentionSource) !== null) &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
                   const showTaskExternalWait = Boolean(message.role === 'user' && messageTaskAttentionSource && taskExternalWait &&
                     !ambiguousAcknowledgementTaskIDs.has(messageTaskID) && !taskHasTerminalReply &&

@@ -351,6 +351,23 @@ func (s *Store) GetTask(ctx context.Context, id, ownerID string) (app.TaskDetail
 		if err != nil {
 			return fmt.Errorf("list task steps: %w", err)
 		}
+		if row.Status == string(task.StatusCompleted) && row.CurrentRevision == row.DesiredRevision && row.CurrentStep != "" {
+			unfixed, err := queries.HasCurrentTaskUnfixedCandidate(ctx, sqlcgen.HasCurrentTaskUnfixedCandidateParams{
+				TaskID: row.ID, TaskRevision: row.CurrentRevision, StepID: row.CurrentStep, Result: row.Result,
+			})
+			if err != nil {
+				return fmt.Errorf("read current Task Workspace candidate state: %w", err)
+			}
+			if unfixed {
+				for index := range steps {
+					if steps[index].ID == row.CurrentStep {
+						steps[index].Summary = app.TaskUnfixedWorkspaceCandidateSummary
+						steps[index].SummaryTruncated = false
+						break
+					}
+				}
+			}
+		}
 		agents, err := listTaskAgentExecutions(ctx, tx, row.ID, row.OwnerID)
 		if err != nil {
 			return fmt.Errorf("list task Agent executions: %w", err)

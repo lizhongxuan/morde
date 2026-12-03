@@ -1371,6 +1371,9 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		cloudDSHWorkspaceCompletionDetail(current, verification.WorkspaceReceipt, true, verification.Summary), "", "", artifacts, completionFence)
 }
 
+// TaskUnfixedWorkspaceCandidateSummary is the safe notice for an unproven final candidate.
+const TaskUnfixedWorkspaceCandidateSummary = "文件已保存，但尚不能确认它们属于本次任务的最终交付版本。"
+
 const (
 	cloudDSHMinimalDiffBase              = "实际改动超出了计划范围，已暂停交付。"
 	cloudDSHMinimalDiffPathsPrefix       = cloudDSHMinimalDiffBase + "涉及文件："
@@ -1561,6 +1564,11 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 			Event: task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
 		})
 		return err
+	}
+	if fields, ok := detail.(map[string]any); ok {
+		if state, _ := fields["workspace_candidate_state"].(string); state == "unfixed" {
+			step.Summary = TaskUnfixedWorkspaceCandidateSummary
+		}
 	}
 	usage = boundedTaskUsage(current, usage)
 	payload, err := agentStepEvent(step, usage, detail)
