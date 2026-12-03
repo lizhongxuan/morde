@@ -129,6 +129,36 @@ func TestGateTypeScriptLockMatchesDeclaredDependencies(t *testing.T) {
 	}
 }
 
+func TestGateTypeScriptInstalledPackageRoot(t *testing.T) {
+	nodeModules := "web/portal/node_modules"
+	for _, tc := range []struct {
+		dependency  string
+		packageDir  string
+		packageName string
+	}{
+		{"web/portal/node_modules/zod/v3/package.json", "web/portal/node_modules/zod", "zod"},
+		{"web/portal/node_modules/@types/aria-query/index.d.ts", "web/portal/node_modules/@types/aria-query", "@types/aria-query"},
+		{"web/portal/node_modules/outer/node_modules/@scope/inner/lib/index.d.ts", "web/portal/node_modules/outer/node_modules/@scope/inner", "@scope/inner"},
+		{"web/portal/node_modules/.pnpm/zod@4.0.0/node_modules/zod/v3/package.json", "web/portal/node_modules/.pnpm/zod@4.0.0/node_modules/zod", "zod"},
+	} {
+		packageDir, packageName, err := gateTypeScriptInstalledPackageRoot(nodeModules, tc.dependency)
+		if err != nil || packageDir != tc.packageDir || packageName != tc.packageName {
+			t.Errorf("package root for %q = (%q, %q, %v), want (%q, %q)", tc.dependency, packageDir, packageName, err, tc.packageDir, tc.packageName)
+		}
+	}
+	for _, dependency := range []string{
+		"web/portal/node_modules",
+		"web/portal/node_modules/@types/index.d.ts",
+		"web/portal/node_modules/.pnpm/zod/index.d.ts",
+		"web/portal/node_modules/../outside/index.d.ts",
+		"web/portal/src/index.d.ts",
+	} {
+		if _, _, err := gateTypeScriptInstalledPackageRoot(nodeModules, dependency); err == nil {
+			t.Errorf("invalid dependency package path accepted: %q", dependency)
+		}
+	}
+}
+
 func TestGateTypeScriptDependencyInventoryPinsInstalledBytes(t *testing.T) {
 	dir := t.TempDir()
 	cacheRoot := filepath.Join(t.TempDir(), "content-v2")
@@ -168,6 +198,16 @@ func TestGateTypeScriptDependencyInventoryPinsInstalledBytes(t *testing.T) {
 	if err != nil || secondEvidence.InventorySHA256 != inputs.InventorySHA256 || secondEvidence.Count != inputs.Count {
 		t.Fatalf("dependency input evidence is not stable: first=%+v second=%+v err=%v", inputs, secondEvidence, err)
 	}
+	namedRootIntegrity := gateTypeScriptWriteNPMCacheTarball(t, cacheRoot, []gateTypeScriptTestTarEntry{
+		{name: "fake/package.json", data: manifest},
+		{name: "fake/index.d.ts", data: declaration},
+	})
+	namedRootLock := []byte(gateTypeScriptTestLockWithFakeIntegrity(namedRootIntegrity))
+	namedRootEvidence, err := gateTypeScriptDependencyArchiveInputsTrusted(root,
+		[]string{filepath.Join(dir, "node_modules/fake/index.d.ts")}, dir, filepath.Join(dir, "node_modules"), namedRootLock, cacheRoot)
+	if err != nil || namedRootEvidence.Count != inputs.Count || !validShellSHA256(namedRootEvidence.InventorySHA256) {
+		t.Fatalf("SRI-backed dependency with a package-named archive root was rejected: evidence=%+v err=%v", namedRootEvidence, err)
+	}
 	write("node_modules/fake/index.d.ts", `export type Value = number;`)
 	second, _, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", lock)
 	if err != nil || second == first {
@@ -195,6 +235,9 @@ func TestGateTypeScriptDependencyArchiveSourceProofFailsClosed(t *testing.T) {
 		}},
 		{name: "duplicate tar entry", entries: func() []gateTypeScriptTestTarEntry {
 			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "package/index.d.ts", data: declaration})
+		}},
+		{name: "mixed tar roots", entries: func() []gateTypeScriptTestTarEntry {
+			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "other/LICENSE", data: []byte("license")})
 		}},
 		{name: "unlisted link entry", entries: func() []gateTypeScriptTestTarEntry {
 			return append(gateTypeScriptFakeArchiveEntries(manifest, declaration), gateTypeScriptTestTarEntry{name: "package/link.d.ts", typeflag: tar.TypeSymlink, data: []byte("index.d.ts")})

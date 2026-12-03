@@ -1173,10 +1173,16 @@ func gateTypeScriptDependencyArchiveInputsTrusted(root *os.Root, dependencies []
 			return evidence, fmt.Errorf("probe dependency bytes could not be read: %s: %w", dependency, errGateTypeScriptUnverified)
 		}
 
+		packageDir, packageName, packageErr := gateTypeScriptInstalledPackageRoot(nodeModulesRelative, dependencyRelative)
+		if packageErr != nil {
+			return evidence, fmt.Errorf("probe dependency package root is invalid: %s: %w", dependency, errGateTypeScriptUnverified)
+		}
 		var identity string
-		var packageDir string
 		var manifestBytes []byte
 		for dir := filepath.Dir(dependencyRelative); pathWithinRoot(nodeModulesRelative, dir); dir = filepath.Dir(dir) {
+			if dir != packageDir {
+				continue
+			}
 			manifest, readErr := gateTypeScriptReadFile(root, filepath.Join(dir, "package.json"), 1<<20)
 			if errors.Is(readErr, os.ErrNotExist) {
 				continue
@@ -1195,6 +1201,9 @@ func gateTypeScriptDependencyArchiveInputsTrusted(root *os.Root, dependencies []
 			if _, err := decoder.Token(); err != io.EOF || json.Unmarshal(manifest, &packageInfo) != nil ||
 				packageInfo.Name == "" || packageInfo.Version == "" || strings.ContainsAny(packageInfo.Name+packageInfo.Version, "\\\x00\r\n") {
 				return evidence, fmt.Errorf("package manifest identity is invalid: %s: %w", filepath.Join(dir, "package.json"), errGateTypeScriptUnverified)
+			}
+			if packageInfo.Name != packageName {
+				return evidence, fmt.Errorf("package manifest name does not match its node_modules path: %s: %w", filepath.Join(dir, "package.json"), errGateTypeScriptUnverified)
 			}
 			identity, packageDir, manifestBytes = packageInfo.Name+"@"+packageInfo.Version, dir, manifest
 			break
@@ -1356,6 +1365,7 @@ func gateTypeScriptVerifyNPMArchive(contentRoot string, expected *gateTypeScript
 		remaining[relative] = content
 	}
 	var packageManifest []byte
+	var archiveRoot string
 	entries := 0
 	for {
 		header, nextErr := archive.Next()
@@ -1380,16 +1390,24 @@ func gateTypeScriptVerifyNPMArchive(contentRoot string, expected *gateTypeScript
 		if header.Typeflag == tar.TypeDir && strings.HasSuffix(name, "/") {
 			name = strings.TrimSuffix(name, "/")
 		}
-		if name == "" || path.Clean(name) != name || name == "." || name == ".." || strings.HasPrefix(name, "../") ||
-			(name != "package" && !strings.HasPrefix(name, "package/")) || seen[name] {
+		if name == "" || path.Clean(name) != name || name == "." || name == ".." || strings.HasPrefix(name, "../") || seen[name] {
 			_ = compressed.Close()
 			return errGateTypeScriptUnverified
 		}
+		parts := strings.Split(name, "/")
+		rootName := parts[0]
+		if rootName == "" || rootName == "." || rootName == ".." ||
+			archiveRoot != "" && archiveRoot != rootName {
+			_ = compressed.Close()
+			return errGateTypeScriptUnverified
+		}
+		archiveRoot = rootName
 		seen[name] = true
-		relative := strings.TrimPrefix(name, "package/")
+		relative := strings.TrimPrefix(name, rootName)
+		relative = strings.TrimPrefix(relative, "/")
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if header.Size != 0 {
+			if header.Size != 0 || relative == "" && len(parts) != 1 {
 				_ = compressed.Close()
 				return errGateTypeScriptUnverified
 			}
@@ -1443,7 +1461,7 @@ func gateTypeScriptVerifyNPMArchive(contentRoot string, expected *gateTypeScript
 			return fmt.Errorf("tarball omits installed file: %s: %w", missing, errGateTypeScriptUnverified)
 		}
 	}
-	if len(packageManifest) == 0 {
+	if archiveRoot == "" || len(packageManifest) == 0 {
 		return fmt.Errorf("tarball has no package manifest: %w", errGateTypeScriptUnverified)
 	}
 	var packageInfo struct {
@@ -1477,6 +1495,43 @@ func gateTypeScriptLockPackageName(packagePath string) string {
 		return parts[0] + "/" + parts[1]
 	}
 	return parts[0]
+}
+
+func gateTypeScriptInstalledPackageRoot(nodeModulesRelative, dependencyRelative string) (string, string, error) {
+	if nodeModulesRelative == "" || filepath.IsAbs(nodeModulesRelative) || filepath.Clean(nodeModulesRelative) != nodeModulesRelative ||
+		dependencyRelative == "" || filepath.IsAbs(dependencyRelative) || filepath.Clean(dependencyRelative) != dependencyRelative ||
+		!pathWithinRoot(nodeModulesRelative, filepath.Dir(dependencyRelative)) {
+		return "", "", errGateTypeScriptUnverified
+	}
+	relative, err := filepath.Rel(nodeModulesRelative, dependencyRelative)
+	if err != nil || relative == "." || filepath.IsAbs(relative) || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", "", errGateTypeScriptUnverified
+	}
+	parts := strings.Split(filepath.ToSlash(relative), "/")
+	packageStart := 0
+	for index, part := range parts[:len(parts)-1] {
+		if part == "node_modules" {
+			packageStart = index + 1
+		}
+	}
+	if packageStart >= len(parts)-1 || parts[packageStart] == "" || strings.HasPrefix(parts[packageStart], ".") {
+		return "", "", errGateTypeScriptUnverified
+	}
+	packagePartCount := 1
+	packageName := parts[packageStart]
+	if strings.HasPrefix(packageName, "@") {
+		if len(packageName) == 1 || packageStart+1 >= len(parts)-1 || parts[packageStart+1] == "" ||
+			strings.HasPrefix(parts[packageStart+1], ".") {
+			return "", "", errGateTypeScriptUnverified
+		}
+		packageName += "/" + parts[packageStart+1]
+		packagePartCount = 2
+	}
+	packageDir := filepath.Join(nodeModulesRelative, filepath.FromSlash(strings.Join(parts[:packageStart+packagePartCount], "/")))
+	if !pathWithinRoot(nodeModulesRelative, packageDir) || packageDir == nodeModulesRelative {
+		return "", "", errGateTypeScriptUnverified
+	}
+	return packageDir, packageName, nil
 }
 
 // The fixed script records the exact project closure and dependency reads. Its
