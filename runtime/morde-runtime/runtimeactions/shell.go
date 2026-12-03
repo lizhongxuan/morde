@@ -62,23 +62,24 @@ func taskWorkspaceSnapshotSHA256WithScanner(ctx context.Context, root *os.Root,
 // no file names or contents. Legacy manifest fields remain decodable below,
 // but new results leave them empty so they are omitted from JSON.
 type shellTaskWorkspaceResult struct {
-	ExitCode                      int                          `json:"exit_code"`
-	Stdout                        string                       `json:"stdout"`
-	Stderr                        string                       `json:"stderr"`
-	StdoutTruncated               bool                         `json:"stdout_truncated"`
-	StderrTruncated               bool                         `json:"stderr_truncated"`
-	TimedOut                      bool                         `json:"timed_out"`
-	TaskID                        string                       `json:"task_id"`
-	WorkspaceID                   string                       `json:"workspace_id"`
-	BindingVersion                int64                        `json:"binding_version"`
-	WorkspaceViewID               string                       `json:"workspace_view_id"`
-	WorkspaceCheckpointRevision   *int64                       `json:"workspace_checkpoint_revision"`
-	WorkspaceManifestSHA256Before string                       `json:"workspace_manifest_sha256_before,omitempty"`
-	WorkspaceManifestSHA256After  string                       `json:"workspace_manifest_sha256_after,omitempty"`
-	WorkspaceSnapshotSHA256Before string                       `json:"workspace_snapshot_sha256_before"`
-	WorkspaceSnapshotSHA256After  string                       `json:"workspace_snapshot_sha256_after"`
-	CoverageReceipt               *shellRunnerCoverageReceipt  `json:"coverage_receipt,omitempty"`
-	ProjectGateReceipt            *contract.ProjectGateReceipt `json:"project_gate_receipt,omitempty"`
+	ExitCode                      int                                   `json:"exit_code"`
+	Stdout                        string                                `json:"stdout"`
+	Stderr                        string                                `json:"stderr"`
+	StdoutTruncated               bool                                  `json:"stdout_truncated"`
+	StderrTruncated               bool                                  `json:"stderr_truncated"`
+	TimedOut                      bool                                  `json:"timed_out"`
+	TaskID                        string                                `json:"task_id"`
+	WorkspaceID                   string                                `json:"workspace_id"`
+	BindingVersion                int64                                 `json:"binding_version"`
+	WorkspaceViewID               string                                `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision   *int64                                `json:"workspace_checkpoint_revision"`
+	WorkspaceManifestSHA256Before string                                `json:"workspace_manifest_sha256_before,omitempty"`
+	WorkspaceManifestSHA256After  string                                `json:"workspace_manifest_sha256_after,omitempty"`
+	WorkspaceSnapshotSHA256Before string                                `json:"workspace_snapshot_sha256_before"`
+	WorkspaceSnapshotSHA256After  string                                `json:"workspace_snapshot_sha256_after"`
+	CoverageReceipt               *shellRunnerCoverageReceipt           `json:"coverage_receipt,omitempty"`
+	ProjectGateReceipt            *contract.ProjectGateReceipt          `json:"project_gate_receipt,omitempty"`
+	ProjectGatePreflightReceipt   *contract.ProjectGatePreflightReceipt `json:"project_gate_preflight_receipt,omitempty"`
 }
 
 // shellRunnerCoverageReceipt is emitted only for the Runtime's direct, bounded

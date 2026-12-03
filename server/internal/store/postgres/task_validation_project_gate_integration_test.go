@@ -63,7 +63,8 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 	source := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage, MessageID: sourceID, ContentSHA256: hex.EncodeToString(sourceSHA[:])}
 	buildObligation := task.PlanVerificationObligation{Statement: "Run the project build", Kind: task.PlanVerificationCheckBuild, ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}, Source: source}
 	tsObligation := task.PlanVerificationObligation{Statement: "Run the project typecheck", Kind: task.PlanVerificationCheckTypecheck, ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"web/portal"}, Source: source}
-	for _, obligation := range []*task.PlanVerificationObligation{&buildObligation, &tsObligation} {
+	lintObligation := task.PlanVerificationObligation{Statement: "Run the project lint", Kind: task.PlanVerificationCheckLint, ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}, Source: source}
+	for _, obligation := range []*task.PlanVerificationObligation{&buildObligation, &tsObligation, &lintObligation} {
 		id, err := obligation.CanonicalID()
 		if err != nil {
 			t.Fatal(err)
@@ -74,12 +75,15 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		Command: "go build ./...", WorkingDirectory: "server", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}, RequirementIDs: []task.PlanVerificationRequirementID{buildObligation.ID}}
 	typecheck := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTypecheck, Basis: task.PlanVerificationCheckRequired,
 		Command: "npm run typecheck", WorkingDirectory: "web/portal", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"web/portal"}, RequirementIDs: []task.PlanVerificationRequirementID{tsObligation.ID}}
+	lint := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckLint, Basis: task.PlanVerificationCheckRequired,
+		Command: "make lint", WorkingDirectory: "server", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}, RequirementIDs: []task.PlanVerificationRequirementID{lintObligation.ID}}
 	plan := task.Plan{TaskRevision: *current.CurrentRevision, Revision: 1, Goal: "Fix requested work", Scope: "verify project candidate", VerificationMethod: "build and typecheck", CostEstimateState: "unknown",
 		FixPlan:             &task.FixPlan{ChangedFiles: []string{"report.txt"}, Risks: []string{"regression"}, Alternatives: []string{"revert"}},
-		RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{buildObligation, tsObligation}},
+		RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{buildObligation, tsObligation, lintObligation}},
 		Steps: []task.PlanStep{
 			{ID: "build", Title: "build", Status: task.PlanStepPending, VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &build},
 			{ID: "typecheck", Title: "typecheck", Status: task.PlanStepPending, VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &typecheck},
+			{ID: "lint", Title: "lint", Status: task.PlanStepPending, VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &lint},
 		}}
 	plan.RequirementManifest.Digest, err = plan.RequirementManifestDigest()
 	if err != nil {
@@ -99,14 +103,17 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 
 	contents := map[string][]byte{
 		"report.txt":                   []byte("candidate A\n"),
-		"server/Makefile":              []byte("build:\n\tgo build ./...\n"),
+		"server/Makefile":              []byte(".PHONY: build lint\nbuild:\n\tgo build ./...\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"),
+		"server/go.mod":                []byte("module example.com/server\n\ngo 1.24\n"),
+		"server/go.sum":                []byte("example.com/dependency v1.0.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"),
+		"server/.golangci.yml":         []byte("version: 2\nlinters:\n  default: standard\n"),
 		"web/portal/package.json":      []byte(`{"scripts":{"typecheck":"tsc -b --pretty false"}}`),
 		"web/portal/package-lock.json": []byte(`{"lockfileVersion":3,"packages":{"node_modules/typescript":{"version":"5.9.3","integrity":"sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="}}}`),
 	}
 	var sourceFiles []workspace.File
 	blocks := make(map[string][]byte)
 	fileHashes := make(map[string]string)
-	for _, filePath := range []string{"report.txt", "server/Makefile", "web/portal/package-lock.json", "web/portal/package.json"} {
+	for _, filePath := range []string{"report.txt", "server/Makefile", "server/go.mod", "server/go.sum", "server/.golangci.yml", "web/portal/package-lock.json", "web/portal/package.json"} {
 		body := contents[filePath]
 		sum := sha256.Sum256(body)
 		digest := hex.EncodeToString(sum[:])
@@ -160,9 +167,12 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		}
 		attestation.CheckID = checkID
 		if trusted {
-			filePath, runner, env, execution := "server/Makefile", contract.ProjectGateGoBuildRunner, contract.TrustedGoEnvironmentSHA256(), "go build -mod=readonly ./..."
-			if check.Kind == task.PlanVerificationCheckTypecheck {
+			filePath, runner, env, execution := "server/Makefile", contract.ProjectGateGoBuildRunner, contract.ProjectGateGoBuildEnvironmentSHA256(), "go build -mod=readonly ./..."
+			switch check.Kind {
+			case task.PlanVerificationCheckTypecheck:
 				filePath, runner, env, execution = "web/portal/package.json", contract.ProjectGateTypeScriptRunner, contract.ProjectGateTypeScriptEnvironmentSHA256(), contract.ProjectGateTypeScriptExecution
+			case task.PlanVerificationCheckLint:
+				filePath, runner, env, execution = "server/Makefile", contract.ProjectGateGoLintRunner, contract.ProjectGateGoLintEnvironmentSHA256(), "golangci-lint run ./cmd/... ./internal/... ./migrations"
 			}
 			receipt := contract.ProjectGateReceipt{Version: 1, Kind: string(check.Kind), RunnerContract: runner, ExecutionCommand: execution,
 				OperationID: created.ID, TaskID: current.ID, WorkspaceID: workspaceID, WorkspaceDirectory: current.ID + "/" + viewID,
@@ -171,6 +181,16 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 				WorkspaceSnapshotSHA256Before: snapshot, WorkspaceSnapshotSHA256After: snapshot,
 				EnvironmentSHA256: env, ToolchainSHA256: hashTextDigest("fixture toolchain"), DependencyLockSHA256: fileHashes["web/portal/package-lock.json"],
 				DependencyInventorySHA256: hashTextDigest("fixture dependencies"), DependencyCount: 1, TargetInventorySHA256: hashTextDigest("fixture targets"), TargetCount: 1, ExitCode: code}
+			if check.Kind == task.PlanVerificationCheckBuild || check.Kind == task.PlanVerificationCheckLint {
+				receipt.ModuleDefinitionSHA256, receipt.ModuleLockSHA256 = fileHashes["server/go.mod"], fileHashes["server/go.sum"]
+			}
+			if check.Kind == task.PlanVerificationCheckBuild {
+				receipt.CGOToolchainSHA256 = hashTextDigest("fixture cgo toolchain")
+			}
+			if check.Kind == task.PlanVerificationCheckLint {
+				receipt.ConfigurationPath, receipt.ConfigurationSHA256 = "server/.golangci.yml", fileHashes["server/.golangci.yml"]
+			}
+			receipt.Preflight = testProjectGatePreflightReceipt(t, receipt)
 			attestation.ProjectGate = &receipt
 			shell["project_gate_receipt"], err = json.Marshal(receipt)
 			if err != nil {
@@ -193,6 +213,7 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 	failed := createRun("failed_preflight", "build", build, inputRevision, 125, false)
 	_ = failed
 	tsRun := createRun("typecheck_a", "typecheck", typecheck, inputRevision, 0, true)
+	lintRun := createRun("lint_a", "lint", lint, inputRevision, 0, true)
 	service, _ := taskWorkspacePublishTestService(t, store)
 	cmd := app.TaskWorkspacePublishCommand{OwnerID: current.OwnerID, TaskID: current.ID, WorkspaceID: workspaceID, HostID: fixture.host.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version, BindingVersion: bindingVersion, InputRevision: inputRevision, BaseRevision: inputRevision, InputManifestSHA256: hex.EncodeToString(inputDigest), ViewID: viewID, HostFence: app.AgentHostFence{RuntimeGeneration: fixture.host.RuntimeGeneration, RuntimeInstanceID: fixture.host.RuntimeInstanceID, ControlVersion: fixture.host.ControlVersion, AIAllowed: true}, OperationKey: "task-workspace-publish:s1234567:" + workspaceID, RequestHash: hashBytes("publish-project-gate-a")}
 	if _, err := service.ReserveTaskWorkspacePublish(ctx, cmd); err != nil {
@@ -241,8 +262,8 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		return result
 	}
 	pending := replay()
-	if pending.State != app.TaskValidationReplayPending || len(pending.Checks) != 2 || pending.Checks[0].Status != app.TaskValidationReplayPending || pending.Checks[1].Status != app.TaskValidationReplayPass {
-		t.Fatalf("untrusted nonzero preflight should remain pending while typecheck passes: %+v", pending)
+	if pending.State != app.TaskValidationReplayPending || len(pending.Checks) != 3 || pending.Checks[0].Status != app.TaskValidationReplayPending || pending.Checks[1].Status != app.TaskValidationReplayPass || pending.Checks[2].Status != app.TaskValidationReplayPass {
+		t.Fatalf("untrusted nonzero preflight should remain pending while other checks pass: %+v", pending)
 	}
 	if _, err := store.pool.Exec(ctx, `UPDATE workspace_bindings SET applied_revision=$3 WHERE host_id=$1 AND workspace_id=$2 AND desired_revision=$3`, fixture.host.ID, workspaceID, published.PublishedRevision); err != nil {
 		t.Fatal(err)
@@ -251,7 +272,7 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 	buildRun := createRun("build_after_publication", "build", build, published.PublishedRevision, 0, true)
 	seedCandidateResult()
 	proof.Claim = claim
-	if got := replay(); got.State != app.TaskValidationReplayPass || got.Checks[0].OperationID != buildRun.id || got.Checks[1].OperationID != tsRun.id {
+	if got := replay(); got.State != app.TaskValidationReplayPass || got.Checks[0].OperationID != buildRun.id || got.Checks[1].OperationID != tsRun.id || got.Checks[2].OperationID != lintRun.id {
 		t.Fatalf("matching build and typecheck did not pass: %+v", got)
 	}
 
@@ -269,6 +290,9 @@ func TestPostgresProjectGateReplayUsesPublishedCandidate(t *testing.T) {
 		{"build empty target scope", buildRun, func(r *contract.ProjectGateReceipt) { r.TargetCount = 0 }},
 		{"typecheck definition digest", tsRun, func(r *contract.ProjectGateReceipt) { r.DefinitionSHA256 = hashTextDigest("different package") }},
 		{"typecheck lock digest", tsRun, func(r *contract.ProjectGateReceipt) { r.DependencyLockSHA256 = hashTextDigest("different lock") }},
+		{"lint config path", lintRun, func(r *contract.ProjectGateReceipt) { r.ConfigurationPath = "server/other.yml" }},
+		{"lint config digest", lintRun, func(r *contract.ProjectGateReceipt) { r.ConfigurationSHA256 = hashTextDigest("different lint config") }},
+		{"lint module lock", lintRun, func(r *contract.ProjectGateReceipt) { r.ModuleLockSHA256 = hashTextDigest("different go.sum") }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var shell map[string]json.RawMessage

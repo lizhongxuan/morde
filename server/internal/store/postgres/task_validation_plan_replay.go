@@ -575,14 +575,14 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 	}
 	projectGate := validTaskValidationProjectGateReceipt(taskValidationProjectGateReceipt(shell), *check, claim, current, row, shell)
 	if row.operationStatus == "failed" && (shell.ExitCode != 0 || shell.TimedOut) {
-		// A build or typecheck preflight can fail before the compiler runs.
+		// A build, typecheck, or lint preflight can fail before the checker runs.
 		// Only the structured runner receipt distinguishes that from a real
 		// failed check; unsupported or incomplete evidence remains pending.
-		if check.Kind != task.PlanVerificationCheckBuild && check.Kind != task.PlanVerificationCheckTypecheck || projectGate {
+		if !replayCheckRequiresProjectGate(check.Kind) || projectGate {
 			fact.Status = app.TaskValidationReplayFail
 		}
 	} else if row.operationStatus == "succeeded" && shell.ExitCode == 0 && !shell.TimedOut {
-		if check.Kind != task.PlanVerificationCheckBuild && check.Kind != task.PlanVerificationCheckTypecheck || projectGate {
+		if !replayCheckRequiresProjectGate(check.Kind) || projectGate {
 			fact.Status = app.TaskValidationReplayPass
 			fact.ActualCoverageVerified = projectGate || validTaskValidationRunnerCoverageReceipt(
 				shell.CoverageReceipt, *check, claim, current, row, shell)
@@ -610,6 +610,11 @@ func replayCheckFactFromBinding(claim app.TaskValidationReviewClaim, plan task.P
 		}
 	}
 	return fact
+}
+
+func replayCheckRequiresProjectGate(kind task.PlanVerificationCheckKind) bool {
+	return kind == task.PlanVerificationCheckBuild || kind == task.PlanVerificationCheckTypecheck ||
+		kind == task.PlanVerificationCheckLint
 }
 
 func taskValidationReplayShellResultFromJSON(raw string) (taskValidationReplayShellResult, bool) {

@@ -33,6 +33,8 @@ func ValidateProjectGateDefinition(kind, cwd, command, filePath string, content 
 		return command == "go build ./..." && filePath == path.Join(cwd, "Makefile") && validProjectBuildMakefile(content)
 	case "typecheck":
 		return command == "npm run typecheck" && filePath == path.Join(cwd, "package.json") && validProjectTypecheckPackage(content)
+	case "lint":
+		return command == "make lint" && filePath == path.Join(cwd, "Makefile") && validProjectLintMakefile(content)
 	default:
 		return false
 	}
@@ -74,16 +76,13 @@ func validProjectBuildMakefile(content []byte) bool {
 		if !strings.HasPrefix(line, "\t") && strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if containsMakeExpansion(line) {
-			return false
-		}
 		if strings.HasPrefix(line, "\t") {
 			if current == "" || current == ".PHONY" {
 				return false
 			}
 			if current == "build" {
 				buildRecipes++
-				if buildRecipes != 1 || trimmed != "go build ./..." {
+				if buildRecipes != 1 || containsMakeExpansion(line) || trimmed != "go build ./..." {
 					return false
 				}
 			}
@@ -115,6 +114,67 @@ func validProjectBuildMakefile(content []byte) bool {
 		current = name
 	}
 	return seen["build"] && buildRecipes == 1
+}
+
+// validProjectLintMakefile authenticates only the exact, phony lint target.
+// Other recipes may be arbitrary shell; they are never executed by this gate.
+// Top-level includes, variables, conditionals, target prerequisites, and
+// duplicate rules are rejected because they can alter make's selected recipe.
+func validProjectLintMakefile(content []byte) bool {
+	text := strings.ReplaceAll(string(content), "\r\n", "\n")
+	if strings.ContainsRune(text, '\r') {
+		return false
+	}
+	seen := make(map[string]bool)
+	phony := make(map[string]bool)
+	current := ""
+	lintRecipes := 0
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "\t") && strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "\t") {
+			if current == "" || current == ".PHONY" {
+				return false
+			}
+			if current == "lint" {
+				lintRecipes++
+				if lintRecipes != 1 || containsMakeExpansion(line) ||
+					trimmed != "go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations" {
+					return false
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, ".PHONY:") {
+			if seen[".PHONY"] || containsMakeExpansion(line) {
+				return false
+			}
+			seen[".PHONY"] = true
+			for _, name := range strings.Fields(strings.TrimPrefix(trimmed, ".PHONY:")) {
+				if !validMakeTargetName(name) || phony[name] {
+					return false
+				}
+				phony[name] = true
+			}
+			current = ".PHONY"
+			continue
+		}
+		if !strings.HasSuffix(trimmed, ":") || containsMakeExpansion(line) {
+			return false
+		}
+		name := strings.TrimSpace(strings.TrimSuffix(trimmed, ":"))
+		if !validMakeTargetName(name) || seen[name] {
+			return false
+		}
+		seen[name] = true
+		current = name
+	}
+	return seen["lint"] && phony["lint"] && lintRecipes == 1
 }
 
 func validMakeTargetName(value string) bool {

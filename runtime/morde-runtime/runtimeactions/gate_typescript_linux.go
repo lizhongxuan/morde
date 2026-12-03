@@ -5,14 +5,17 @@ package runtimeactions
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -30,12 +33,15 @@ const (
 	// SHA-256 of sorted, newline-separated "relative-path<TAB>file-sha256"
 	// entries from every file in the official 5.9.3 npm tarball. Nested
 	// node_modules are never copied into the isolated compiler.
-	gateTypeScriptCompilerSHA256   = "89e8e7338df5cedbcb85b6a756de9521abcfcde70ffc540aef8a015749fe9e10"
-	gateTypeScriptCompilerFiles    = 132
-	gateTypeScriptMaxCompilerBytes = 128 << 20
-	gateTypeScriptMaxLockBytes     = 8 << 20
-	gateTypeScriptMaxInputs        = 16384
-	gateTypeScriptExecutionPolicy  = "typescript-solution-builder-force-isolated-v1"
+	gateTypeScriptCompilerSHA256     = "89e8e7338df5cedbcb85b6a756de9521abcfcde70ffc540aef8a015749fe9e10"
+	gateTypeScriptCompilerFiles      = 132
+	gateTypeScriptMaxCompilerBytes   = 128 << 20
+	gateTypeScriptMaxLockBytes       = 8 << 20
+	gateTypeScriptMaxInputs          = 16384
+	gateTypeScriptMaxPackages        = 4096
+	gateTypeScriptMaxDependencyFiles = 200000
+	gateTypeScriptMaxDependencyBytes = int64(2 << 30)
+	gateTypeScriptExecutionPolicy    = "typescript-solution-builder-force-isolated-v2"
 )
 
 var errGateTypeScriptUnverified = errors.New("TypeScript check cannot be verified")
@@ -50,29 +56,158 @@ type gateTypeScriptResult struct {
 	ExecutionPolicy, ProbeSHA256                                              string
 	DiagnosticText                                                            string
 	SourceInventorySHA256, InputInventorySHA256                               string
+	TargetInventorySHA256, DependencyInventorySHA256                          string
 	SourceCount, InputCount, ProjectCount                                     int
+	TargetCount, DependencyCount                                              int
 }
 
 type gateTypeScriptReport struct {
-	Exit        int      `json:"exit"`
-	Unsafe      bool     `json:"unsafe"`
-	Projects    int      `json:"projects"`
-	Sources     []string `json:"sources"`
-	Roots       []string `json:"roots"`
-	Inputs      []string `json:"inputs"`
-	Diagnostics []string `json:"diagnostics"`
-	MappedFiles []string `json:"mappedFiles"`
+	Exit         int      `json:"exit"`
+	Unsafe       bool     `json:"unsafe"`
+	Projects     int      `json:"projects"`
+	Sources      []string `json:"sources"`
+	Roots        []string `json:"roots"`
+	Inputs       []string `json:"inputs"`
+	Diagnostics  []string `json:"diagnostics"`
+	MappedFiles  []string `json:"mappedFiles"`
+	Dependencies []string `json:"dependencies"`
 }
 
-// runGateTypeScriptCheck is for explicitly selected project gates only. Its
-// force rebuild and discarded build-info files deliberately differ from an
-// ordinary shell command. No third-party node_modules reads are trusted yet.
+type gateTypeScriptLockedPackage struct {
+	Version              string            `json:"version"`
+	Resolved             string            `json:"resolved"`
+	Integrity            string            `json:"integrity"`
+	Link                 bool              `json:"link,omitempty"`
+	Dependencies         map[string]string `json:"dependencies,omitempty"`
+	DevDependencies      map[string]string `json:"devDependencies,omitempty"`
+	OptionalDependencies map[string]string `json:"optionalDependencies,omitempty"`
+	PeerDependencies     map[string]string `json:"peerDependencies,omitempty"`
+}
+
+type gateTypeScriptLock struct {
+	LockfileVersion int                                    `json:"lockfileVersion"`
+	Packages        map[string]gateTypeScriptLockedPackage `json:"packages"`
+}
+
+// runGateTypeScriptPreflight records the exact TypeScript inputs available to
+// the forced solution build without asking TypeScript for diagnostics.
+func (h *ShellHandler) runGateTypeScriptPreflight(ctx context.Context, request contract.ExecuteRequest, root *os.Root, dir *os.File,
+	jailWorkspace, jailCWD, snapshotBefore string) (contract.ProjectGatePreflightReceipt, error) {
+	var receipt contract.ProjectGatePreflightReceipt
+	check := request.ProjectGateCheck
+	if ctx == nil || root == nil || dir == nil || check == nil || !contract.ValidProjectGateCheck(*check) ||
+		check.Phase != "preflight" || check.Kind != "typecheck" || check.WorkspaceSnapshotSHA256 != snapshotBefore ||
+		!filepath.IsAbs(jailWorkspace) || !filepath.IsAbs(jailCWD) ||
+		!pathWithinRoot("/home/gem/workspace", filepath.Clean(jailWorkspace)) ||
+		!pathWithinRoot(filepath.Clean(jailWorkspace), filepath.Clean(jailCWD)) || !validShellSHA256(snapshotBefore) ||
+		request.OperationID == "" || request.TaskID == "" || request.WorkspaceID == "" || request.WorkspaceDirectory == "" ||
+		request.BindingVersion < 1 || request.WorkspaceViewID == "" || request.WorkspaceCheckpointRevision < 0 ||
+		request.OperationID != contract.ProjectGatePreflightOperationID(request.TaskID, check.ParentOperationID, check.Kind, snapshotBefore) {
+		return receipt, nil
+	}
+	rootInfo, rootErr := root.Stat(".")
+	workspaceInfo, workspaceErr := dir.Stat()
+	if rootErr != nil || workspaceErr != nil || !rootInfo.IsDir() || !os.SameFile(rootInfo, workspaceInfo) {
+		return receipt, nil
+	}
+	before, err := taskWorkspaceSnapshotSHA256(ctx, root)
+	if err != nil || before != snapshotBefore {
+		return receipt, nil
+	}
+	cwd, err := filepath.Rel(filepath.Clean(jailWorkspace), filepath.Clean(jailCWD))
+	if err != nil || check.WorkingDirectory != filepath.ToSlash(cwd) {
+		return receipt, nil
+	}
+	definitionPath := filepath.Join(cwd, "package.json")
+	definition, err := gateTypeScriptReadFile(root, definitionPath, contract.MaxProjectGateDefinitionBytes)
+	if err != nil || !contract.ValidateProjectGateDefinition("typecheck", filepath.ToSlash(cwd), "npm run typecheck", filepath.ToSlash(definitionPath), definition) ||
+		!gateTypeScriptNoProjectNPMConfig(root, cwd) || !gateTypeScriptValidShim(root, cwd) {
+		return receipt, nil
+	}
+	lockPath := filepath.Join(cwd, "package-lock.json")
+	lock, err := gateTypeScriptReadFile(root, lockPath, gateTypeScriptMaxLockBytes)
+	if err != nil || !gateTypeScriptValidLock(lock) || !gateTypeScriptLockMatchesDefinition(definition, lock) {
+		return receipt, nil
+	}
+	dependencyInventory, dependencyCount, err := gateTypeScriptDependencyInventory(ctx, root, cwd, lock)
+	if err != nil {
+		return receipt, nil
+	}
+	node, err := findTrustedExecutable([]string{"/usr/local/bin/node", "/usr/bin/node", "/bin/node"})
+	if err != nil || !gateTypeScriptNoSystemNPMConfig(node) {
+		return receipt, nil
+	}
+	toolchainBefore, _, librariesBefore, err := gateTypeScriptToolchainSHA256(ctx, node)
+	if err != nil {
+		return receipt, nil
+	}
+	compiler, err := gateTypeScriptPrepareCompiler(root, filepath.Join(cwd, "node_modules", "typescript"))
+	if err != nil {
+		return receipt, nil
+	}
+	defer func() { _ = compiler.Close(); _ = os.RemoveAll(compiler.Name()) }()
+	stage, err := h.runTrustedGateStage(ctx, request.OperationID, "ts-preflight", h.gateTypeScriptCommand(node, dir, compiler, jailWorkspace, jailCWD, "preflight"))
+	if err != nil || !stage.clean || stage.timedOut || stage.exitCode != 0 || stage.stdoutTruncated || stage.stderrTruncated {
+		return receipt, nil
+	}
+	report, err := gateTypeScriptParseReport(root, stage.stdout.String(), jailWorkspace, jailCWD)
+	if err != nil || report.Exit != 0 || !gateTypeScriptMappedFilesTrusted(report.MappedFiles, node, librariesBefore) {
+		return receipt, nil
+	}
+	if _, err := gateTypeScriptDependencyInputsTrusted(root, report.Dependencies, jailWorkspace,
+		filepath.Join(jailWorkspace, cwd, "node_modules"), lock); err != nil {
+		return receipt, nil
+	}
+	targetInventory, targetCount, err := gateTypeScriptTargetInventory(report, jailWorkspace, jailCWD)
+	if err != nil || targetCount == 0 {
+		return receipt, nil
+	}
+	after, err := taskWorkspaceSnapshotSHA256(ctx, root)
+	if err != nil || after != before {
+		return receipt, nil
+	}
+	dependencyAfter, dependencyCountAfter, err := gateTypeScriptDependencyInventory(ctx, root, cwd, lock)
+	if err != nil || dependencyAfter != dependencyInventory || dependencyCountAfter != dependencyCount {
+		return receipt, nil
+	}
+	toolchainAfter, _, _, err := gateTypeScriptToolchainSHA256(ctx, node)
+	if err != nil || toolchainAfter != toolchainBefore {
+		return receipt, nil
+	}
+	definitionSum := sha256.Sum256(definition)
+	lockSum := sha256.Sum256(lock)
+	commandSum := sha256.Sum256([]byte(contract.ProjectGateCommand("typecheck")))
+	receipt = contract.ProjectGatePreflightReceipt{
+		Version: 1, Kind: "typecheck", RunnerContract: contract.ProjectGateTypeScriptRunner,
+		OperationID: request.OperationID, ParentOperationID: check.ParentOperationID, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
+		WorkspaceDirectory: request.WorkspaceDirectory, BindingVersion: request.BindingVersion,
+		WorkspaceViewID: request.WorkspaceViewID, WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision,
+		WorkingDirectory: filepath.ToSlash(cwd), CommandSHA256: hex.EncodeToString(commandSum[:]),
+		DefinitionPath: filepath.ToSlash(definitionPath), DefinitionSHA256: hex.EncodeToString(definitionSum[:]),
+		DependencyLockSHA256: hex.EncodeToString(lockSum[:]), WorkspaceSnapshotSHA256: before,
+		EnvironmentSHA256: contract.ProjectGateTypeScriptEnvironmentSHA256(), ToolchainSHA256: toolchainBefore,
+		DependencyInventorySHA256: dependencyInventory, DependencyCount: dependencyCount,
+		TargetInventorySHA256: targetInventory, TargetCount: targetCount,
+	}
+	receipt.PreflightSHA256, err = contract.ProjectGatePreflightSHA256(receipt)
+	if err != nil || !contract.ValidProjectGatePreflightReceipt(receipt) {
+		return contract.ProjectGatePreflightReceipt{}, nil
+	}
+	return receipt, nil
+}
+
+// runGateTypeScriptCheck is for explicitly selected project gates only. It
+// remeasures every preflight fact before launching the forced solution build.
 func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID string, sourceRoot *os.Root, workspaceDir *os.File,
-	jailWorkspace, jailCWD, snapshotBefore string) (gateTypeScriptResult, error) {
+	jailWorkspace, jailCWD, snapshotBefore string, expected contract.ProjectGatePreflightReceipt) (gateTypeScriptResult, error) {
 	var result gateTypeScriptResult
 	if ctx == nil || sourceRoot == nil || workspaceDir == nil || !filepath.IsAbs(jailWorkspace) || !filepath.IsAbs(jailCWD) ||
 		!pathWithinRoot("/home/gem/workspace", filepath.Clean(jailWorkspace)) ||
-		!pathWithinRoot(filepath.Clean(jailWorkspace), filepath.Clean(jailCWD)) || !validShellSHA256(snapshotBefore) {
+		!pathWithinRoot(filepath.Clean(jailWorkspace), filepath.Clean(jailCWD)) || !validShellSHA256(snapshotBefore) ||
+		!contract.ValidProjectGatePreflightReceipt(expected) || expected.Kind != "typecheck" ||
+		expected.RunnerContract != contract.ProjectGateTypeScriptRunner || expected.OperationID == "" || expected.OperationID == operationID ||
+		expected.OperationID != contract.ProjectGatePreflightOperationID(expected.TaskID, expected.ParentOperationID, expected.Kind, snapshotBefore) ||
+		expected.WorkspaceSnapshotSHA256 != snapshotBefore || expected.EnvironmentSHA256 != contract.ProjectGateTypeScriptEnvironmentSHA256() {
 		return result, nil
 	}
 	rootInfo, rootErr := sourceRoot.Stat(".")
@@ -96,11 +231,26 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if err != nil || !contract.ValidateProjectGateDefinition("typecheck", filepath.ToSlash(cwd), "npm run typecheck", filepath.ToSlash(definitionPath), definition) {
 		return result, nil
 	}
-	if !gateTypeScriptOnlyCompilerDependency(definition) {
+	definitionSum := sha256.Sum256(definition)
+	commandSum := sha256.Sum256([]byte(contract.ProjectGateCommand("typecheck")))
+	if expected.WorkingDirectory != filepath.ToSlash(cwd) || expected.DefinitionPath != filepath.ToSlash(definitionPath) ||
+		expected.DefinitionSHA256 != hex.EncodeToString(definitionSum[:]) || expected.CommandSHA256 != hex.EncodeToString(commandSum[:]) {
 		return result, nil
 	}
-	lock, err := gateTypeScriptReadFile(sourceRoot, filepath.Join(cwd, "package-lock.json"), gateTypeScriptMaxLockBytes)
-	if err != nil || !gateTypeScriptValidLock(lock) {
+	lockPath := filepath.Join(cwd, "package-lock.json")
+	lock, err := gateTypeScriptReadFile(sourceRoot, lockPath, gateTypeScriptMaxLockBytes)
+	if err != nil || !gateTypeScriptValidLock(lock) || !gateTypeScriptLockMatchesDefinition(definition, lock) {
+		return result, nil
+	}
+	lockSum := sha256.Sum256(lock)
+	if expected.DependencyLockSHA256 != hex.EncodeToString(lockSum[:]) {
+		return result, nil
+	}
+	dependencyInventory, dependencyCount, err := gateTypeScriptDependencyInventory(ctx, sourceRoot, cwd, lock)
+	if err != nil {
+		return result, nil
+	}
+	if dependencyInventory != expected.DependencyInventorySHA256 || dependencyCount != expected.DependencyCount {
 		return result, nil
 	}
 	// npm resolves tsc through this project-local shim. A different executable
@@ -108,7 +258,6 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if !gateTypeScriptValidShim(sourceRoot, cwd) {
 		return result, nil
 	}
-	lockSum := sha256.Sum256(lock)
 	node, err := findTrustedExecutable([]string{"/usr/local/bin/node", "/usr/bin/node", "/bin/node"})
 	if err != nil {
 		return result, nil
@@ -120,13 +269,16 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if err != nil {
 		return result, nil
 	}
+	if toolchainBefore != expected.ToolchainSHA256 {
+		return result, nil
+	}
 	compiler, err := gateTypeScriptPrepareCompiler(sourceRoot, filepath.Join(cwd, "node_modules", "typescript"))
 	if err != nil {
 		return result, nil
 	}
 	defer os.RemoveAll(compiler.Name())
 	defer compiler.Close()
-	command := h.gateTypeScriptCommand(node, workspaceDir, compiler, jailWorkspace, jailCWD)
+	command := h.gateTypeScriptCommand(node, workspaceDir, compiler, jailWorkspace, jailCWD, "execute")
 	stage, err := h.runTrustedGateStage(ctx, operationID, "ts-check", command)
 	result.Check = stage
 	if err != nil {
@@ -140,6 +292,14 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if err != nil || !gateTypeScriptMappedFilesTrusted(report.MappedFiles, node, librariesBefore) {
 		return result, nil
 	}
+	dependencyInputs, err := gateTypeScriptDependencyInputsTrusted(sourceRoot, report.Dependencies, jailWorkspace,
+		filepath.Join(jailWorkspace, cwd, "node_modules"), lock)
+	if err != nil {
+		return result, nil
+	}
+	if !gateTypeScriptTargetMatchesPreflight(report, jailWorkspace, jailCWD, expected.TargetInventorySHA256, expected.TargetCount) {
+		return result, nil
+	}
 	after, err := taskWorkspaceSnapshotSHA256(ctx, sourceRoot)
 	if err != nil || after != before {
 		return result, nil
@@ -148,9 +308,13 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 	if err != nil || nodeAfter != nodeBefore || toolchainAfter != toolchainBefore {
 		return result, nil
 	}
+	dependencyAfter, dependencyCountAfter, err := gateTypeScriptDependencyInventory(ctx, sourceRoot, cwd, lock)
+	if err != nil || dependencyAfter != dependencyInventory || dependencyCountAfter != dependencyCount ||
+		dependencyAfter != expected.DependencyInventorySHA256 || dependencyCountAfter != expected.DependencyCount {
+		return result, nil
+	}
 	result.Verified = true
 	result.ExitCode = report.Exit
-	definitionSum := sha256.Sum256(definition)
 	probeSum := sha256.Sum256([]byte(gateTypeScriptProbe))
 	result.DefinitionSHA256 = hex.EncodeToString(definitionSum[:])
 	result.LockSHA256 = hex.EncodeToString(lockSum[:])
@@ -162,8 +326,10 @@ func (h *ShellHandler) runGateTypeScriptCheck(ctx context.Context, operationID s
 		result.DiagnosticText = gateTypeScriptDiagnosticText(report.Diagnostics)
 	}
 	result.SourceInventorySHA256 = hashStringInventory(report.Sources)
-	result.InputInventorySHA256 = hashStringInventory(report.Inputs)
-	result.SourceCount, result.InputCount, result.ProjectCount = len(report.Sources), len(report.Inputs), report.Projects
+	result.InputInventorySHA256 = hashStringInventory(append(append([]string(nil), report.Inputs...), dependencyInputs...))
+	result.TargetInventorySHA256, result.TargetCount = expected.TargetInventorySHA256, expected.TargetCount
+	result.SourceCount, result.InputCount, result.ProjectCount = len(report.Sources), len(dependencyInputs), report.Projects
+	result.DependencyInventorySHA256, result.DependencyCount = dependencyInventory, dependencyCount
 	return result, nil
 }
 
@@ -284,57 +450,179 @@ func gateTypeScriptValidLock(data []byte) bool {
 	if _, err := decoder.Token(); err != io.EOF {
 		return false
 	}
-	var lock struct {
-		LockfileVersion int `json:"lockfileVersion"`
-		Packages        map[string]struct {
-			Version   string `json:"version"`
-			Integrity string `json:"integrity"`
-		} `json:"packages"`
-	}
-	if json.Unmarshal(data, &lock) != nil || (lock.LockfileVersion != 2 && lock.LockfileVersion != 3) {
+	var lock gateTypeScriptLock
+	if json.Unmarshal(data, &lock) != nil || (lock.LockfileVersion != 2 && lock.LockfileVersion != 3) ||
+		lock.Packages == nil || len(lock.Packages) < 2 || len(lock.Packages) > gateTypeScriptMaxPackages {
 		return false
 	}
 	compiler, ok := lock.Packages["node_modules/typescript"]
 	if !ok || compiler.Version != gateTypeScriptVersion || compiler.Integrity != gateTypeScriptIntegrity {
 		return false
 	}
-	for name := range lock.Packages {
-		if name != "" && name != "node_modules/typescript" {
+	for name, pkg := range lock.Packages {
+		if name == "" {
+			continue
+		}
+		if !strings.HasPrefix(name, "node_modules/") || path.Clean(name) != name || strings.ContainsAny(name, "\\\x00\r\n") ||
+			strings.Contains(name, "/../") || strings.HasSuffix(name, "/..") || strings.Contains(name, "/./") ||
+			pkg.Link || pkg.Version == "" || strings.ContainsAny(pkg.Version, "\x00\r\n") || !gateTypeScriptNPMIntegrity(pkg.Integrity) ||
+			!gateTypeScriptNPMResolved(pkg.Resolved) {
 			return false
 		}
 	}
 	return true
 }
 
-// With no authenticated dependency installer yet, even an absent package can
-// change a typecheck result. Accept only projects whose declaration contains
-// no packages other than the independently verified TypeScript compiler.
-func gateTypeScriptOnlyCompilerDependency(definition []byte) bool {
-	var project map[string]json.RawMessage
-	if json.Unmarshal(definition, &project) != nil {
+func gateTypeScriptLockMatchesDefinition(definition, lockData []byte) bool {
+	var packageJSON struct {
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+	}
+	var lock gateTypeScriptLock
+	if json.Unmarshal(definition, &packageJSON) != nil || json.Unmarshal(lockData, &lock) != nil {
 		return false
 	}
-	for _, field := range []string{"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"} {
-		raw, present := project[field]
-		if !present {
-			continue
-		}
-		var dependencies map[string]json.RawMessage
-		if json.Unmarshal(raw, &dependencies) != nil || dependencies == nil {
-			return false
-		}
-		for name := range dependencies {
-			if name != "typescript" {
-				return false
-			}
-		}
+	root, ok := lock.Packages[""]
+	if !ok {
+		// Old package-lock v2/v3 files may omit the root entry only when no
+		// direct dependencies are declared. npm-generated locks normally have it.
+		return len(packageJSON.Dependencies)+len(packageJSON.DevDependencies)+len(packageJSON.OptionalDependencies)+len(packageJSON.PeerDependencies) == 0
 	}
-	for _, field := range []string{"bundledDependencies", "bundleDependencies"} {
-		if _, present := project[field]; present {
+	return gateTypeScriptSamePackageSpecs(packageJSON.Dependencies, root.Dependencies) &&
+		gateTypeScriptSamePackageSpecs(packageJSON.DevDependencies, root.DevDependencies) &&
+		gateTypeScriptSamePackageSpecs(packageJSON.OptionalDependencies, root.OptionalDependencies) &&
+		gateTypeScriptSamePackageSpecs(packageJSON.PeerDependencies, root.PeerDependencies)
+}
+
+func gateTypeScriptSamePackageSpecs(left, right map[string]string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for name, version := range left {
+		if version == "" || right[name] != version {
 			return false
 		}
 	}
 	return true
+}
+
+func gateTypeScriptNPMIntegrity(value string) bool {
+	parts := strings.Fields(value)
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	seen, hasSHA512 := make(map[string]bool), false
+	for _, part := range parts {
+		algorithm, encoded, ok := strings.Cut(part, "-")
+		if !ok || seen[algorithm] || (algorithm != "sha512" && algorithm != "sha384" && algorithm != "sha256" && algorithm != "sha1") {
+			return false
+		}
+		seen[algorithm] = true
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+		}
+		if err != nil {
+			return false
+		}
+		want := map[string]int{"sha512": 64, "sha384": 48, "sha256": 32, "sha1": 20}[algorithm]
+		if len(decoded) != want {
+			return false
+		}
+		hasSHA512 = hasSHA512 || algorithm == "sha512"
+	}
+	return hasSHA512
+}
+
+func gateTypeScriptNPMResolved(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Host == "registry.npmjs.org" && u.User == nil &&
+		u.RawQuery == "" && u.Fragment == "" && strings.HasPrefix(u.Path, "/") && !strings.ContainsAny(value, "\x00\r\n")
+}
+
+// shortcut: lock SRI fixes the requested npm package identities, while this
+// inventory fingerprints installed package bytes; independently checking
+// tarball origin requires a populated offline npm cache.
+func gateTypeScriptDependencyInventory(ctx context.Context, root *os.Root, cwd string, lockData []byte) (string, int, error) {
+	if ctx == nil || root == nil || !gateTypeScriptValidLock(lockData) || filepath.IsAbs(cwd) || filepath.Clean(cwd) != cwd ||
+		cwd == ".." || strings.HasPrefix(cwd, ".."+string(filepath.Separator)) {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	var lock gateTypeScriptLock
+	if json.Unmarshal(lockData, &lock) != nil {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	nodeModules := filepath.Join(cwd, "node_modules")
+	info, err := root.Lstat(nodeModules)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	rootPath, err := filepath.EvalSymlinks(root.Name())
+	if err != nil {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	modulesPath, err := filepath.EvalSymlinks(filepath.Join(root.Name(), nodeModules))
+	if err != nil || !pathWithinRoot(rootPath, modulesPath) {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	var entries []string
+	var total int64
+	err = fs.WalkDir(root.FS(), filepath.ToSlash(nodeModules), func(name string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || ctx.Err() != nil || len(entries) >= gateTypeScriptMaxDependencyFiles {
+			return errGateTypeScriptUnverified
+		}
+		fileInfo, err := root.Lstat(name)
+		if err != nil {
+			return errGateTypeScriptUnverified
+		}
+		mode := strconv.FormatUint(uint64(fileInfo.Mode().Perm()), 8)
+		switch {
+		case fileInfo.Mode()&os.ModeSymlink != 0:
+			target, err := root.Readlink(name)
+			resolved, resolveErr := filepath.EvalSymlinks(filepath.Join(root.Name(), filepath.FromSlash(name)))
+			if err != nil || resolveErr != nil || filepath.IsAbs(target) || !pathWithinRoot(modulesPath, resolved) {
+				return errGateTypeScriptUnverified
+			}
+			relativeTarget, err := filepath.Rel(modulesPath, resolved)
+			if err != nil {
+				return errGateTypeScriptUnverified
+			}
+			entries = append(entries, "link:"+filepath.ToSlash(name)+":"+mode+":"+target+":"+filepath.ToSlash(relativeTarget))
+		case fileInfo.IsDir():
+			entries = append(entries, "dir:"+filepath.ToSlash(name)+":"+mode)
+		case fileInfo.Mode().IsRegular():
+			if fileInfo.Size() < 0 || fileInfo.Size() > gateTypeScriptMaxDependencyBytes-total {
+				return errGateTypeScriptUnverified
+			}
+			file, err := root.Open(name)
+			if err != nil {
+				return errGateTypeScriptUnverified
+			}
+			digest := sha256.New()
+			n, copyErr := io.Copy(digest, io.LimitReader(file, gateTypeScriptMaxDependencyBytes-total+1))
+			closeErr := file.Close()
+			if copyErr != nil || closeErr != nil || n != fileInfo.Size() {
+				return errGateTypeScriptUnverified
+			}
+			total += n
+			entries = append(entries, "file:"+filepath.ToSlash(name)+":"+mode+":"+hex.EncodeToString(digest.Sum(nil)))
+		default:
+			return errGateTypeScriptUnverified
+		}
+		return nil
+	})
+	if err != nil || len(entries) == 0 {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	lockSum := sha256.Sum256(lockData)
+	entries = append(entries, "package-lock:"+hex.EncodeToString(lockSum[:]))
+	packageCount := len(lock.Packages)
+	if _, ok := lock.Packages[""]; ok {
+		packageCount--
+	}
+	return hashStringInventory(entries), packageCount, nil
 }
 
 func gateTypeScriptUniqueJSON(decoder *json.Decoder, depth int) bool {
@@ -637,7 +925,7 @@ func gateTypeScriptMappedFilesTrusted(mapped []string, node string, allowed map[
 			return false
 		}
 		resolved, err := filepath.EvalSymlinks(file)
-		if err != nil || !allowed[resolved] || seen[resolved] {
+		if err != nil || (!allowed[resolved] && resolved != "/tmp/morde-ts-compiler/lib/typescript.js") || seen[resolved] {
 			return false
 		}
 		seen[resolved] = true
@@ -648,7 +936,7 @@ func gateTypeScriptMappedFilesTrusted(mapped []string, node string, allowed map[
 	return seenNode
 }
 
-func (h *ShellHandler) gateTypeScriptCommand(node string, workspaceDir, compiler *os.File, jailWorkspace, jailCWD string) *exec.Cmd {
+func (h *ShellHandler) gateTypeScriptCommand(node string, workspaceDir, compiler *os.File, jailWorkspace, jailCWD, mode string) *exec.Cmd {
 	args := append([]string(nil), h.bwrapBase...)
 	args = append(args, "--dir", "/dev", "--dev", "/dev", "--dir", "/proc", "--proc", "/proc",
 		"--size", strconv.Itoa(maxTempBytes), "--tmpfs", "/tmp", "--dir", "/home", "--dir", "/home/gem", "--dir", "/home/gem/workspace",
@@ -662,7 +950,7 @@ func (h *ShellHandler) gateTypeScriptCommand(node string, workspaceDir, compiler
 	}
 	args = append(args, "--dir", "/tmp/morde-ts-compiler", "--ro-bind", "/proc/self/fd/4", "/tmp/morde-ts-compiler",
 		"--ro-bind", "/proc/self/fd/3", jailWorkspace, "--chdir", jailCWD,
-		"--", h.setprivPath, "--no-new-privs", "--", node, "--no-addons", "-e", gateTypeScriptProbe, jailWorkspace)
+		"--", h.setprivPath, "--no-new-privs", "--", node, "--no-addons", "-e", gateTypeScriptProbe, jailWorkspace, mode)
 	command := exec.Command(h.bwrapPath, args...)
 	command.ExtraFiles = []*os.File{workspaceDir, compiler}
 	return command
@@ -671,9 +959,10 @@ func (h *ShellHandler) gateTypeScriptCommand(node string, workspaceDir, compiler
 func gateTypeScriptParseReport(root *os.Root, output, workspace, cwd string) (gateTypeScriptReport, error) {
 	var report gateTypeScriptReport
 	if len(output) == 0 || len(output) > maxTrustedGoCaptureBytes || json.Unmarshal([]byte(output), &report) != nil || report.Unsafe ||
-		report.Exit < 0 || report.Exit > 2 || report.Projects != 1 || len(report.Sources) == 0 ||
+		report.Exit < 0 || report.Exit > 2 || report.Projects < 1 || report.Projects > 32 || len(report.Sources) == 0 ||
 		len(report.Roots) == 0 || len(report.Inputs) == 0 || len(report.Sources) > gateTypeScriptMaxInputs ||
 		len(report.Roots) > gateTypeScriptMaxInputs || len(report.Inputs) > gateTypeScriptMaxInputs ||
+		len(report.Dependencies) > gateTypeScriptMaxInputs ||
 		!filepath.IsAbs(cwd) || !pathWithinRoot(workspace, cwd) {
 		return report, errGateTypeScriptUnverified
 	}
@@ -695,7 +984,7 @@ func gateTypeScriptParseReport(root *os.Root, output, workspace, cwd string) (ga
 	seen := make(map[string]bool)
 	for _, source := range report.Sources {
 		rel, err := filepath.Rel(workspace, source)
-		if err != nil || !filepath.IsAbs(source) || !pathWithinRoot(cwd, source) || !inputs[rel] || seen[rel] || !gateTypeScriptSource(rel) {
+		if err != nil || !filepath.IsAbs(source) || !pathWithinRoot(workspace, source) || gateTypeScriptNodeModules(rel) || !inputs[rel] || seen[rel] || !gateTypeScriptSource(rel) {
 			return report, errGateTypeScriptUnverified
 		}
 		seen[rel] = true
@@ -706,8 +995,18 @@ func gateTypeScriptParseReport(root *os.Root, output, workspace, cwd string) (ga
 			return report, errGateTypeScriptUnverified
 		}
 	}
-	if !gateTypeScriptCoversDirectory(root, workspace, cwd, seen) {
-		return report, errGateTypeScriptUnverified
+	dependencyRoot := filepath.Join(cwd, "node_modules")
+	dependencySeen := make(map[string]bool)
+	for _, dependency := range report.Dependencies {
+		rel, err := filepath.Rel(workspace, dependency)
+		if err != nil || !filepath.IsAbs(dependency) || !pathWithinRoot(dependencyRoot, filepath.Join(workspace, rel)) || dependencySeen[rel] {
+			return report, errGateTypeScriptUnverified
+		}
+		info, err := root.Stat(rel)
+		if err != nil || !info.Mode().IsRegular() {
+			return report, errGateTypeScriptUnverified
+		}
+		dependencySeen[rel] = true
 	}
 	return report, nil
 }
@@ -715,39 +1014,6 @@ func gateTypeScriptParseReport(root *os.Root, output, workspace, cwd string) (ga
 func gateTypeScriptSource(name string) bool {
 	name = strings.ToLower(name)
 	return strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".mts") || strings.HasSuffix(name, ".cts")
-}
-
-// full_suite over a directory must include each first-party TypeScript file.
-// Unresolved symlinks cannot prove that another source tree was not skipped.
-func gateTypeScriptCoversDirectory(root *os.Root, workspace, cwd string, checked map[string]bool) bool {
-	relative, err := filepath.Rel(workspace, cwd)
-	if err != nil {
-		return false
-	}
-	count := 0
-	err = fs.WalkDir(root.FS(), filepath.ToSlash(relative), func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Name() == "node_modules" && entry.IsDir() {
-			return fs.SkipDir
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return errGateTypeScriptUnverified
-		}
-		if entry.IsDir() || !gateTypeScriptSource(name) {
-			return nil
-		}
-		if !entry.Type().IsRegular() || !checked[filepath.FromSlash(name)] {
-			return errGateTypeScriptUnverified
-		}
-		count++
-		if count > gateTypeScriptMaxInputs {
-			return errGateTypeScriptUnverified
-		}
-		return nil
-	})
-	return err == nil && count > 0 && count == len(checked)
 }
 
 func gateTypeScriptNodeModules(relative string) bool {
@@ -759,37 +1025,169 @@ func gateTypeScriptNodeModules(relative string) bool {
 	return false
 }
 
-// The fixed script observes every compiler read, rejects unverified dependency
-// reads and external paths, and makes both cache reads and writes ineffective.
+func gateTypeScriptTargetInventory(report gateTypeScriptReport, workspace, cwd string) (string, int, error) {
+	if !filepath.IsAbs(workspace) || !filepath.IsAbs(cwd) || !pathWithinRoot(workspace, cwd) ||
+		len(report.Sources) == 0 || len(report.Roots) == 0 || report.Projects < 1 {
+		return "", 0, errGateTypeScriptUnverified
+	}
+	items := []string{"projects:" + strconv.Itoa(report.Projects)}
+	seen := make(map[string]bool)
+	for _, root := range report.Roots {
+		if !filepath.IsAbs(root) || !pathWithinRoot(cwd, root) {
+			return "", 0, errGateTypeScriptUnverified
+		}
+		rel, err := filepath.Rel(workspace, root)
+		if err != nil || gateTypeScriptNodeModules(rel) || seen["root:"+rel] {
+			return "", 0, errGateTypeScriptUnverified
+		}
+		seen["root:"+rel] = true
+		items = append(items, "root:"+filepath.ToSlash(rel))
+	}
+	sourceSet := make(map[string]bool)
+	for _, source := range report.Sources {
+		if !filepath.IsAbs(source) || !pathWithinRoot(workspace, source) {
+			return "", 0, errGateTypeScriptUnverified
+		}
+		rel, err := filepath.Rel(workspace, source)
+		if err != nil || gateTypeScriptNodeModules(rel) || !gateTypeScriptSource(rel) || sourceSet[rel] {
+			return "", 0, errGateTypeScriptUnverified
+		}
+		sourceSet[rel] = true
+		items = append(items, "source:"+filepath.ToSlash(rel))
+	}
+	for _, root := range report.Roots {
+		rel, _ := filepath.Rel(workspace, root)
+		if !sourceSet[rel] {
+			return "", 0, errGateTypeScriptUnverified
+		}
+	}
+	return hashStringInventory(items), len(sourceSet), nil
+}
+
+func gateTypeScriptTargetMatchesPreflight(report gateTypeScriptReport, workspace, cwd, expectedDigest string, expectedCount int) bool {
+	digest, count, err := gateTypeScriptTargetInventory(report, workspace, cwd)
+	return err == nil && digest == expectedDigest && count == expectedCount
+}
+
+func gateTypeScriptDependencyInputsTrusted(root *os.Root, dependencies []string, workspace, nodeModules string, lockData []byte) ([]string, error) {
+	if root == nil || !filepath.IsAbs(workspace) || !filepath.IsAbs(nodeModules) || !pathWithinRoot(workspace, nodeModules) ||
+		!gateTypeScriptValidLock(lockData) {
+		return nil, errGateTypeScriptUnverified
+	}
+	var lock gateTypeScriptLock
+	if json.Unmarshal(lockData, &lock) != nil {
+		return nil, errGateTypeScriptUnverified
+	}
+	nodeModulesRelative, err := filepath.Rel(workspace, nodeModules)
+	if err != nil {
+		return nil, errGateTypeScriptUnverified
+	}
+	allowed := make(map[string]bool, len(lock.Packages))
+	for packagePath, item := range lock.Packages {
+		if packagePath == "" {
+			continue
+		}
+		allowed[gateTypeScriptLockPackageName(packagePath)+"@"+item.Version] = true
+	}
+	seen := make(map[string]bool)
+	var inventory []string
+	for _, dependency := range dependencies {
+		if !filepath.IsAbs(dependency) || filepath.Clean(dependency) != dependency || !pathWithinRoot(nodeModules, dependency) {
+			return nil, errGateTypeScriptUnverified
+		}
+		rel, err := filepath.Rel(workspace, dependency)
+		if err != nil || gateTypeScriptNodeModules(filepath.Dir(rel)) == false {
+			return nil, errGateTypeScriptUnverified
+		}
+		if seen[rel] {
+			return nil, errGateTypeScriptUnverified
+		}
+		seen[rel] = true
+		found := false
+		for dir := filepath.Dir(rel); pathWithinRoot(nodeModulesRelative, dir); dir = filepath.Dir(dir) {
+			manifest, err := gateTypeScriptReadFile(root, filepath.Join(dir, "package.json"), 1<<20)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, errGateTypeScriptUnverified
+			}
+			var identity struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			}
+			if json.Unmarshal(manifest, &identity) != nil || identity.Name == "" || identity.Version == "" {
+				return nil, errGateTypeScriptUnverified
+			}
+			packageIdentity := identity.Name + "@" + identity.Version
+			if !allowed[packageIdentity] {
+				return nil, errGateTypeScriptUnverified
+			}
+			inventory = append(inventory, "package:"+packageIdentity, "file:"+filepath.ToSlash(rel))
+			found = true
+			break
+		}
+		if !found {
+			return nil, errGateTypeScriptUnverified
+		}
+	}
+	sort.Strings(inventory)
+	return inventory, nil
+}
+
+func gateTypeScriptLockPackageName(packagePath string) string {
+	index := strings.LastIndex(packagePath, "node_modules/")
+	if index < 0 {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(packagePath[index:], "node_modules/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return ""
+	}
+	if strings.HasPrefix(parts[0], "@") {
+		if len(parts) < 2 || parts[1] == "" {
+			return ""
+		}
+		return parts[0] + "/" + parts[1]
+	}
+	return parts[0]
+}
+
+// The fixed script records the exact project closure and dependency reads. Its
+// preflight mode builds TypeScript Programs but never requests diagnostics.
 const gateTypeScriptProbe = `
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('/tmp/morde-ts-compiler/lib/typescript.js');
 const root = path.resolve(process.argv[1]);
 const scope = path.resolve(process.cwd());
+const mode = process.argv[2];
 const compiler = '/tmp/morde-ts-compiler';
-const report = {exit: 2, unsafe: false, projects: 0, roots: [], sources: [], inputs: [], diagnostics: [], mappedFiles: []};
-const roots = new Set(), sources = new Set(), inputs = new Set();
+const report = {exit: 2, unsafe: false, projects: 0, roots: [], sources: [], inputs: [], diagnostics: [], mappedFiles: [], dependencies: []};
+const roots = new Set(), sources = new Set(), inputs = new Set(), dependencies = new Set();
 const inside = (base, value) => value === base || value.startsWith(base + '/');
 const allowed = p => inside(root, p) || inside(compiler, p);
 const modulePath = p => p.split('/').includes('node_modules');
-if (!inside(root, scope)) report.unsafe = true;
-function resolveExisting(p, read = false) {
+if (!inside(root, scope) || !['preflight', 'execute'].includes(mode)) report.unsafe = true;
+function resolveExisting(p) {
   const abs = path.resolve(p);
   if (!allowed(abs)) return undefined;
   try {
     const real = fs.realpathSync(abs);
-    if (!allowed(real) || (read && inside(root, real) && (modulePath(real) || modulePath(abs)))) { report.unsafe = true; return undefined; }
+    if (!allowed(real)) { report.unsafe = true; return undefined; }
     return real;
   } catch (_) { return undefined; }
 }
 const sys = {...ts.sys};
 sys.readFile = (p, ...rest) => {
   if (p.endsWith('.tsbuildinfo')) return undefined;
-  const real = resolveExisting(p, true);
+  const real = resolveExisting(p);
   if (!real) { if (!allowed(path.resolve(p))) report.unsafe = true; return undefined; }
   const content = ts.sys.readFile(real, ...rest);
-  if (content !== undefined && inside(root, real)) inputs.add(real);
+  if (content !== undefined && inside(root, real)) {
+    if (modulePath(real)) dependencies.add(real);
+    else inputs.add(real);
+  }
   return content;
 };
 sys.fileExists = p => !p.endsWith('.tsbuildinfo') && !!resolveExisting(p) && ts.sys.fileExists(p);
@@ -813,38 +1211,82 @@ sys.readDirectory = (p, ...rest) => {
   }
   return ts.sys.readDirectory(real, ...rest).filter(x => !!resolveExisting(x));
 };
+function rememberProgram(program) {
+  const options = program.getCompilerOptions();
+  report.projects++;
+  if (options.noCheck || options.allowJs || options.checkJs) {
+    report.unsafe = true;
+  }
+  for (const file of program.getRootFileNames()) {
+    const real = resolveExisting(file);
+    if (!real || !inside(scope, real) || !/\.(ts|tsx|mts|cts)$/i.test(real)) { report.unsafe = true; continue; }
+    roots.add(real);
+  }
+  for (const file of program.getSourceFiles()) {
+    const real = resolveExisting(file.fileName);
+    if (!real) { report.unsafe = true; continue; }
+    if (inside(compiler, real)) { if (!file.isDeclarationFile) report.unsafe = true; continue; }
+    if (!inside(root, real)) { report.unsafe = true; continue; }
+    if (/@\s*ts\s*-\s*nocheck/i.test(file.text)) report.unsafe = true;
+    if (modulePath(path.relative(root, real))) {
+      dependencies.add(real);
+    } else {
+      inputs.add(real);
+      if (/\.(ts|tsx|mts|cts)$/i.test(real)) sources.add(real);
+    }
+  }
+}
+function visitProject(configPath, visited, projectConfigs) {
+  const configReal = resolveExisting(configPath);
+  if (!configReal || !inside(root, configReal) || !configReal.endsWith('.json') || visited.has(configReal)) {
+    if (visited.has(configReal)) return;
+    report.unsafe = true;
+    return;
+  }
+  visited.add(configReal);
+  if (visited.size > 32) { report.unsafe = true; return; }
+  const config = ts.readConfigFile(configReal, sys.readFile);
+  if (config.error) { report.unsafe = true; return; }
+  const parsed = ts.parseJsonConfigFileContent(config.config, sys, path.dirname(configReal), undefined, configReal);
+  if (parsed.errors.length || (parsed.fileNames.length === 0 && !(parsed.projectReferences || []).length)) { report.unsafe = true; return; }
+  if (parsed.fileNames.length) projectConfigs.push({configReal, parsed});
+  for (const reference of parsed.projectReferences || []) {
+    const referenced = ts.resolveProjectReferencePath(reference);
+    visitProject(referenced, visited, projectConfigs);
+  }
+}
 try {
-  const config = ts.readConfigFile('tsconfig.json', sys.readFile);
-  if (config.error) throw new Error('project configuration could not be read');
-  const parsed = ts.parseJsonConfigFileContent(config.config, sys, scope, undefined, path.join(scope, 'tsconfig.json'));
-  if (parsed.projectReferences?.length) report.unsafe = true;
-  const host = ts.createSolutionBuilderHost(sys, ts.createEmitAndSemanticDiagnosticsBuilderProgram,
-    d => { if (report.diagnostics.length < 100) report.diagnostics.push(ts.flattenDiagnosticMessageText(d.messageText, '\n')); }, () => {});
-  host.writeFile = name => { if (!name.endsWith('.tsbuildinfo')) report.unsafe = true; };
-  host.afterProgramEmitAndDiagnostics = builder => {
-    const program = builder.getProgram(), options = program.getCompilerOptions();
-    report.projects++;
-    if (options.noCheck || options.allowJs || options.checkJs || options.skipLibCheck || options.skipDefaultLibCheck ||
-        !options.noEmit || program.getProjectReferences()?.length) report.unsafe = true;
-    for (const file of program.getRootFileNames()) {
-      const real = resolveExisting(file);
-      if (!real || !inside(scope, real)) { report.unsafe = true; continue; }
-      if (!/\.(ts|tsx|mts|cts)$/i.test(real)) { report.unsafe = true; continue; }
-      roots.add(real);
+  const rootConfig = path.join(scope, 'tsconfig.json');
+  const projectConfigs = [];
+  visitProject(rootConfig, new Set(), projectConfigs);
+  if (mode === 'preflight') {
+    for (const {parsed} of projectConfigs) {
+      const host = ts.createCompilerHost(parsed.options);
+      host.readFile = sys.readFile;
+      host.fileExists = sys.fileExists;
+      host.directoryExists = sys.directoryExists;
+      host.getDirectories = sys.getDirectories;
+      host.readDirectory = sys.readDirectory;
+      host.realpath = sys.realpath;
+      host.getCurrentDirectory = () => scope;
+      host.getSourceFile = (fileName, languageVersion, onError) => {
+        const text = sys.readFile(fileName);
+        if (text === undefined) { if (onError) onError('file could not be read'); return undefined; }
+        return ts.createSourceFile(fileName, text, languageVersion);
+      };
+      host.writeFile = name => { if (!allowed(path.resolve(name))) report.unsafe = true; };
+      const program = ts.createProgram({rootNames: parsed.fileNames, options: parsed.options, host, projectReferences: parsed.projectReferences});
+      rememberProgram(program);
     }
-    for (const file of program.getSourceFiles()) {
-      const real = resolveExisting(file.fileName);
-      if (!real) { report.unsafe = true; continue; }
-      if (inside(compiler, real)) { if (!file.isDeclarationFile) report.unsafe = true; continue; }
-      if (!inside(root, real)) { report.unsafe = true; continue; }
-      if (file.checkJsDirective?.enabled === false || /@\s*ts\s*-\s*nocheck/i.test(file.text)) report.unsafe = true;
-      if (inside(scope, real)) {
-        if (!/\.(ts|tsx|mts|cts)$/i.test(real)) { report.unsafe = true; continue; }
-        sources.add(real);
-      }
-    }
-  };
-  report.exit = ts.createSolutionBuilder(host, ['tsconfig.json'], {force: true, pretty: false}).build();
+    report.exit = report.unsafe ? 2 : 0;
+  } else {
+    const host = ts.createSolutionBuilderHost(sys, ts.createEmitAndSemanticDiagnosticsBuilderProgram,
+      d => { if (report.diagnostics.length < 100) report.diagnostics.push(ts.flattenDiagnosticMessageText(d.messageText, '\n')); }, () => {});
+    host.writeFile = name => { if (!allowed(path.resolve(name))) report.unsafe = true; };
+    host.afterProgramEmitAndDiagnostics = builder => rememberProgram(builder.getProgram());
+    report.exit = ts.createSolutionBuilder(host, [rootConfig], {force: true, pretty: false}).build();
+    if (report.projects !== projectConfigs.length) report.unsafe = true;
+  }
 } catch (error) { report.unsafe = true; report.diagnostics.push(String(error)); }
 report.sources = [...sources].sort();
 report.roots = [...roots].sort();

@@ -60,7 +60,6 @@ func TestProjectBuildDefinitionRejectsAmbiguityAndSubstitution(t *testing.T) {
 		{"extra shell command", "build:\n\tgo build ./... || true\n"},
 		{"empty successful command", "build:\n\ttrue\n"},
 		{"variable in recipe", "build:\n\t$(GO) build ./...\n"},
-		{"variable expansion in unrelated recipe", "other:\n\t$(shell touch bad)\nbuild:\n\tgo build ./...\n"},
 		{"variable in targets", "$(TARGET):\n\tgo build ./...\n"},
 		{"include", "include other.mk\nbuild:\n\tgo build ./...\n"},
 		{"optional include", "-include other.mk\nbuild:\n\tgo build ./...\n"},
@@ -80,6 +79,44 @@ func TestProjectBuildDefinitionRejectsAmbiguityAndSubstitution(t *testing.T) {
 				t.Fatal("ambiguous or unrelated build definition accepted")
 			}
 		})
+	}
+}
+
+func TestProjectLintDefinitionRejectsAmbiguousRecipeAndAcceptsActualMakefile(t *testing.T) {
+	cases := []struct{ name, content string }{
+		{"missing lint", "build:\n\tgo build ./...\n"},
+		{"not phony", "lint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"},
+		{"duplicate lint", ".PHONY: lint\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\nlint:\n\ttrue\n"},
+		{"empty lint", ".PHONY: lint\nlint:\n"},
+		{"recipe substitution", ".PHONY: lint\nlint:\n\t$(LINTER) run ./cmd/... ./internal/... ./migrations\n"},
+		{"wrong version", ".PHONY: lint\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./cmd/... ./internal/... ./migrations\n"},
+		{"scope changed", ".PHONY: lint\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...\n"},
+		{"prerequisite", ".PHONY: lint\nlint: prepare\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"},
+		{"include", "include extra.mk\n.PHONY: lint\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"},
+		{"duplicate phony", ".PHONY: lint\n.PHONY: lint\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if validProjectLintMakefile([]byte(tc.content)) {
+				t.Fatal("ambiguous or unrelated lint definition accepted")
+			}
+		})
+	}
+
+	content, err := os.ReadFile("../../../server/Makefile")
+	if err != nil {
+		t.Skip("repository project file is unavailable in this module-only environment")
+	}
+	if !ValidateProjectGateDefinition("lint", "server", "make lint", "server/Makefile", content) {
+		t.Fatal("actual server lint target rejected")
+	}
+	if !ValidateProjectGateDefinition("build", "server", "go build ./...", "server/Makefile", content) {
+		t.Fatal("actual server build target rejected because of unrelated recipes")
+	}
+
+	otherRecipe := ".PHONY: lint\nother:\n\t@echo $$HOME\nlint:\n\tgo run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./cmd/... ./internal/... ./migrations\n"
+	if !validProjectLintMakefile([]byte(otherRecipe)) {
+		t.Fatal("unselected unrelated recipe should not affect the authenticated lint target")
 	}
 }
 

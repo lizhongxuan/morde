@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/runtimeclient"
 )
@@ -26,6 +27,8 @@ func projectGatePlanScope(check *task.PlanVerificationCheck) (kind, cwd string, 
 		return "build", cwd, true
 	case check.Kind == task.PlanVerificationCheckTypecheck && check.Command == "npm run typecheck":
 		return "typecheck", cwd, true
+	case check.Kind == task.PlanVerificationCheckLint && cwd == "server" && check.Command == "make lint":
+		return "lint", cwd, true
 	default:
 		return "", "", false
 	}
@@ -44,10 +47,11 @@ func projectGateSelected(ctx context.Context, toolName, taskID string) bool {
 // dispatch. A missing or changed view cannot be replaced with an ordinary
 // shell exit code as gate evidence.
 func candidateProjectGateCheckRequest(ctx context.Context, current task.Task, preparation AgentToolPreparation,
-	session *RuntimeSession, viewID string, checkpoint int64, kind, cwd string) *runtimeclient.ProjectGateCheck {
+	session *RuntimeSession, viewID string, checkpoint int64, parentOperationID, kind, cwd string) *runtimeclient.ProjectGateCheck {
 	if session == nil || current.CurrentRevision == nil || current.InputRevision == nil || current.WorkspaceCheckpointRevision == nil ||
 		len(current.ContextDigest) != 32 || current.WorkspaceID == "" || preparation.WorkspaceID != current.WorkspaceID ||
-		preparation.BindingVersion < 1 || checkpoint != *current.WorkspaceCheckpointRevision || !taskWorkspaceViewIDPattern.MatchString(viewID) {
+		preparation.BindingVersion < 1 || checkpoint != *current.WorkspaceCheckpointRevision || !taskWorkspaceViewIDPattern.MatchString(viewID) ||
+		!domain.ValidOperationID(parentOperationID) {
 		return nil
 	}
 	page, err := session.taskWorkspaceGateSnapshot(ctx, current, preparation.BindingVersion, viewID)
@@ -57,6 +61,7 @@ func candidateProjectGateCheckRequest(ctx context.Context, current task.Task, pr
 		page.ViewID != viewID || !validSyncDigest(page.WorkspaceSnapshotSHA256) {
 		return nil
 	}
-	return &runtimeclient.ProjectGateCheck{Version: 1, Kind: kind, WorkingDirectory: cwd,
+	return &runtimeclient.ProjectGateCheck{Version: 2, Kind: kind, Phase: "preflight",
+		ParentOperationID: parentOperationID, WorkingDirectory: cwd,
 		WorkspaceSnapshotSHA256: page.WorkspaceSnapshotSHA256}
 }

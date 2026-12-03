@@ -24,6 +24,15 @@ type projectGateSnapshotTestStore struct {
 	startOnce     sync.Once
 }
 
+func bindProjectGatePreflight(t *testing.T, request *contract.ExecuteRequest, cwd string) {
+	t.Helper()
+	parentID := request.OperationID
+	snapshot := strings.Repeat("b", 64)
+	request.OperationID = contract.ProjectGatePreflightOperationID(request.TaskID, parentID, "build", snapshot)
+	request.ProjectGateCheck = &contract.ProjectGateCheck{Version: 2, Kind: "build", Phase: "preflight",
+		ParentOperationID: parentID, WorkingDirectory: cwd, WorkspaceSnapshotSHA256: snapshot}
+}
+
 func (s *projectGateSnapshotTestStore) ExportTaskWorkspaceManifestPage(ctx context.Context, request contract.TaskWorkspaceManifestRequest) (contract.TaskWorkspaceManifestResponse, error) {
 	s.manifestCalls.Add(1)
 	if request.GateSnapshotOnly && s.started != nil {
@@ -181,7 +190,7 @@ func TestProjectGateExecutionFencesOtherOperationsAndPreservesReplay(t *testing.
 	gate := workspaceReadRequest(fence, "ogateg01")
 	gate.Capability, gate.Action = "shell.exec", "run"
 	gate.Arguments = json.RawMessage(`{"workspace_id":"w1234567","command":"go build ./..."}`)
-	gate.ProjectGateCheck = &contract.ProjectGateCheck{Version: 1, Kind: "build", WorkingDirectory: ".", WorkspaceSnapshotSHA256: strings.Repeat("b", 64)}
+	bindProjectGatePreflight(t, &gate, ".")
 	gate.WorkspaceViewID = manifest.ViewID
 	first, err := manager.Submit(context.Background(), gate)
 	if err != nil {
@@ -256,7 +265,7 @@ func TestProjectGateWaitsForExistingOperationWithoutBreakingReplay(t *testing.T)
 	gate := workspaceReadRequest(fence, "ogateg02")
 	gate.Capability, gate.Action = "shell.exec", "run"
 	gate.Arguments = json.RawMessage(`{"workspace_id":"w1234567","command":"go build ./..."}`)
-	gate.ProjectGateCheck = &contract.ProjectGateCheck{Version: 1, Kind: "build", WorkingDirectory: ".", WorkspaceSnapshotSHA256: strings.Repeat("b", 64)}
+	bindProjectGatePreflight(t, &gate, ".")
 	if _, err := manager.Submit(context.Background(), gate); !errors.Is(err, ErrFenceRejected) {
 		t.Fatalf("gate while operation is active = %v, want fenced", err)
 	}

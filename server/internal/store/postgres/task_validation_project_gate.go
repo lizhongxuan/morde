@@ -27,7 +27,19 @@ func taskValidationProjectGateMatchesCandidate(receipt *contract.ProjectGateRece
 	if !regularFileMatches(receipt.DefinitionPath, receipt.DefinitionSHA256) {
 		return false
 	}
-	return receipt.Kind != "typecheck" || regularFileMatches(path.Join(receipt.WorkingDirectory, "package-lock.json"), receipt.DependencyLockSHA256)
+	switch receipt.Kind {
+	case "typecheck":
+		return regularFileMatches(path.Join(receipt.WorkingDirectory, "package-lock.json"), receipt.DependencyLockSHA256)
+	case "build":
+		return regularFileMatches(path.Join(receipt.WorkingDirectory, "go.mod"), receipt.ModuleDefinitionSHA256) &&
+			regularFileMatches(path.Join(receipt.WorkingDirectory, "go.sum"), receipt.ModuleLockSHA256)
+	case "lint":
+		return regularFileMatches(path.Join(receipt.WorkingDirectory, "go.mod"), receipt.ModuleDefinitionSHA256) &&
+			regularFileMatches(path.Join(receipt.WorkingDirectory, "go.sum"), receipt.ModuleLockSHA256) &&
+			regularFileMatches(receipt.ConfigurationPath, receipt.ConfigurationSHA256)
+	default:
+		return false
+	}
 }
 
 func taskValidationProjectGateReceipt(shell taskValidationReplayShellResult) *contract.ProjectGateReceipt {
@@ -61,7 +73,7 @@ func validTaskValidationProjectGateReceipt(receipt *contract.ProjectGateReceipt,
 	var definition string
 	switch {
 	case check.Kind == task.PlanVerificationCheckBuild && check.Command == "go build ./..." &&
-		receipt.RunnerContract == contract.ProjectGateGoBuildRunner && receipt.EnvironmentSHA256 == contract.TrustedGoEnvironmentSHA256() &&
+		receipt.RunnerContract == contract.ProjectGateGoBuildRunner && receipt.EnvironmentSHA256 == contract.ProjectGateGoBuildEnvironmentSHA256() &&
 		(receipt.ExecutionCommand == "go build -mod=readonly ./..." ||
 			receipt.ExecutionCommand == "go build -mod=readonly -o /tmp/morde-go-build-executable ./..."):
 		definition = path.Join(cwd, "Makefile")
@@ -69,6 +81,10 @@ func validTaskValidationProjectGateReceipt(receipt *contract.ProjectGateReceipt,
 		receipt.RunnerContract == contract.ProjectGateTypeScriptRunner && receipt.EnvironmentSHA256 == contract.ProjectGateTypeScriptEnvironmentSHA256() &&
 		receipt.ExecutionCommand == contract.ProjectGateTypeScriptExecution && validReplayDigest(receipt.DependencyLockSHA256):
 		definition = path.Join(cwd, "package.json")
+	case check.Kind == task.PlanVerificationCheckLint && check.Command == "make lint" && cwd == "server" &&
+		receipt.RunnerContract == contract.ProjectGateGoLintRunner && receipt.EnvironmentSHA256 == contract.ProjectGateGoLintEnvironmentSHA256() &&
+		receipt.ExecutionCommand == "golangci-lint run ./cmd/... ./internal/... ./migrations":
+		definition = path.Join(cwd, "Makefile")
 	default:
 		return false
 	}
@@ -82,9 +98,39 @@ func validTaskValidationProjectGateReceipt(receipt *contract.ProjectGateReceipt,
 		validReplayDigest(receipt.DefinitionSHA256) && validReplayDigest(receipt.ToolchainSHA256) &&
 		validReplayDigest(receipt.DependencyInventorySHA256) && receipt.DependencyCount > 0 &&
 		validReplayDigest(receipt.TargetInventorySHA256) && receipt.TargetCount > 0 &&
+		taskValidationProjectGatePreflightMatchesReceipt(receipt, row.executionID, current, row, shell) &&
 		validReplayDigest(receipt.WorkspaceSnapshotSHA256Before) &&
 		receipt.WorkspaceSnapshotSHA256Before == shell.WorkspaceSnapshotSHA256Before &&
 		receipt.WorkspaceSnapshotSHA256Before == receipt.WorkspaceSnapshotSHA256After &&
 		receipt.WorkspaceSnapshotSHA256After == shell.WorkspaceSnapshotSHA256After &&
 		receipt.ExitCode == shell.ExitCode && !shell.TimedOut
+}
+
+func taskValidationProjectGatePreflightMatchesReceipt(receipt *contract.ProjectGateReceipt, operationID string,
+	current taskValidationReplayTask, row taskValidationReplayBinding, shell taskValidationReplayShellResult) bool {
+	if receipt == nil || receipt.Preflight == nil {
+		return false
+	}
+	preflight := receipt.Preflight
+	return contract.ValidProjectGatePreflightReceipt(*preflight) &&
+		preflight.OperationID == contract.ProjectGatePreflightOperationID(receipt.TaskID, operationID, receipt.Kind, receipt.WorkspaceSnapshotSHA256Before) &&
+		preflight.ParentOperationID == operationID && preflight.Kind == receipt.Kind &&
+		preflight.TaskID == receipt.TaskID && preflight.TaskID == shell.TaskID &&
+		preflight.WorkspaceID == receipt.WorkspaceID && preflight.WorkspaceID == current.workspaceID &&
+		preflight.WorkspaceDirectory == receipt.WorkspaceDirectory &&
+		preflight.BindingVersion == receipt.BindingVersion && preflight.BindingVersion == row.operationBindingVersion &&
+		preflight.WorkspaceViewID == receipt.WorkspaceViewID && preflight.WorkspaceViewID == shell.WorkspaceViewID &&
+		shell.WorkspaceCheckpointRevision != nil &&
+		preflight.WorkspaceCheckpointRevision == receipt.WorkspaceCheckpointRevision &&
+		preflight.WorkspaceCheckpointRevision == *shell.WorkspaceCheckpointRevision &&
+		preflight.WorkingDirectory == receipt.WorkingDirectory && preflight.CommandSHA256 == receipt.CommandSHA256 &&
+		preflight.DefinitionPath == receipt.DefinitionPath && preflight.DefinitionSHA256 == receipt.DefinitionSHA256 &&
+		preflight.ConfigurationPath == receipt.ConfigurationPath && preflight.ConfigurationSHA256 == receipt.ConfigurationSHA256 &&
+		preflight.DependencyLockSHA256 == receipt.DependencyLockSHA256 &&
+		preflight.ModuleDefinitionSHA256 == receipt.ModuleDefinitionSHA256 && preflight.ModuleLockSHA256 == receipt.ModuleLockSHA256 &&
+		preflight.WorkspaceSnapshotSHA256 == receipt.WorkspaceSnapshotSHA256Before &&
+		preflight.EnvironmentSHA256 == receipt.EnvironmentSHA256 && preflight.ToolchainSHA256 == receipt.ToolchainSHA256 &&
+		preflight.CGOToolchainSHA256 == receipt.CGOToolchainSHA256 &&
+		preflight.DependencyInventorySHA256 == receipt.DependencyInventorySHA256 && preflight.DependencyCount == receipt.DependencyCount &&
+		preflight.TargetInventorySHA256 == receipt.TargetInventorySHA256 && preflight.TargetCount == receipt.TargetCount
 }

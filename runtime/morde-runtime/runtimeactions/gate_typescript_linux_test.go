@@ -20,17 +20,18 @@ import (
 )
 
 func TestGateTypeScriptLockRejectsAmbiguityAndUnpinnedCompiler(t *testing.T) {
-	valid := `{"lockfileVersion":3,"packages":{"node_modules/typescript":{"version":"5.9.3","integrity":"` + gateTypeScriptIntegrity + `"}}}`
+	valid := gateTypeScriptTestLock()
 	for _, tc := range []struct {
 		name, value string
 		valid       bool
 	}{
-		{"approved", valid, true},
-		{"wrong version", strings.Replace(valid, "5.9.3", "5.9.2", 1), false},
-		{"wrong integrity", strings.Replace(valid, gateTypeScriptIntegrity, "sha512-fake", 1), false},
+		{"approved full lock", valid, true},
+		{"wrong compiler version", strings.Replace(valid, `"node_modules/typescript":{"version":"5.9.3"`, `"node_modules/typescript":{"version":"5.9.2"`, 1), false},
+		{"wrong compiler integrity", strings.Replace(valid, gateTypeScriptIntegrity, "sha512-fake", 1), false},
 		{"duplicate", strings.Replace(valid, `"version":"5.9.3"`, `"version":"5.9.2","version":"5.9.3"`, 1), false},
 		{"trailing json", valid + `{}`, false},
-		{"unverified package", strings.Replace(valid, `"node_modules/typescript":`, `"node_modules/fake":{},"node_modules/typescript":`, 1), false},
+		{"missing resolved", strings.Replace(valid, `"resolved":"https://registry.npmjs.org/fake/-/fake-1.0.0.tgz",`, "", 1), false},
+		{"invalid package path", strings.Replace(valid, `"node_modules/fake"`, `"node_modules/../fake"`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := gateTypeScriptValidLock([]byte(tc.value)); got != tc.valid {
@@ -40,19 +41,110 @@ func TestGateTypeScriptLockRejectsAmbiguityAndUnpinnedCompiler(t *testing.T) {
 	}
 }
 
-func TestGateTypeScriptRequiresNoOtherDeclaredDependencies(t *testing.T) {
-	if !gateTypeScriptOnlyCompilerDependency([]byte(`{"devDependencies":{"typescript":"5.9.3"}}`)) {
-		t.Fatal("isolated compiler declaration rejected")
+func gateTypeScriptTestLock() string {
+	return `{"lockfileVersion":3,"packages":{"":{"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}},"node_modules/typescript":{"version":"5.9.3","resolved":"https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz","integrity":"` + gateTypeScriptIntegrity + `"},"node_modules/fake":{"version":"1.0.0","resolved":"https://registry.npmjs.org/fake/-/fake-1.0.0.tgz","integrity":"` + gateTypeScriptIntegrity + `"}}}`
+}
+
+func TestGateTypeScriptLockMatchesDeclaredDependencies(t *testing.T) {
+	lock := []byte(gateTypeScriptTestLock())
+	if !gateTypeScriptLockMatchesDefinition([]byte(`{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}}`), lock) {
+		t.Fatal("lock matching package definition was rejected")
 	}
-	for _, input := range []string{
-		`{"dependencies":{"react":"1.0.0"}}`,
-		`{"devDependencies":{"@types/node":"1.0.0"}}`,
-		`{"optionalDependencies":null}`,
-		`{"bundledDependencies":["anything"]}`,
-	} {
-		if gateTypeScriptOnlyCompilerDependency([]byte(input)) {
-			t.Fatalf("unverified dependencies accepted: %s", input)
+	if gateTypeScriptLockMatchesDefinition([]byte(`{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0","extra":"1.0.0"}}`), lock) {
+		t.Fatal("dependency missing from package-lock was accepted")
+	}
+}
+
+func TestGateTypeScriptDependencyInventoryPinsInstalledBytes(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		full := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
 		}
+		if err := os.WriteFile(full, []byte(value), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("node_modules/typescript/package.json", `{"name":"typescript","version":"5.9.3"}`)
+	write("node_modules/fake/package.json", `{"name":"fake","version":"1.0.0"}`)
+	write("node_modules/fake/index.d.ts", `export type Value = string;`)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock := []byte(gateTypeScriptTestLock())
+	first, count, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", lock)
+	if err != nil || count != 2 {
+		t.Fatalf("inventory failed: count=%d err=%v", count, err)
+	}
+	inputs, err := gateTypeScriptDependencyInputsTrusted(root, []string{filepath.Join(dir, "node_modules/fake/index.d.ts")}, dir, filepath.Join(dir, "node_modules"), lock)
+	if err != nil || len(inputs) != 2 {
+		t.Fatalf("locked dependency input was rejected: inputs=%v err=%v", inputs, err)
+	}
+	write("node_modules/fake/index.d.ts", `export type Value = number;`)
+	second, _, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", lock)
+	if err != nil || second == first {
+		t.Fatalf("installed byte change was not fingerprinted: first=%s second=%s err=%v", first, second, err)
+	}
+	if _, err := gateTypeScriptDependencyInputsTrusted(root, []string{filepath.Join(dir, "node_modules/extra/index.d.ts")}, dir,
+		filepath.Join(dir, "node_modules"), lock); err == nil {
+		t.Fatal("dependency without a package manifest was accepted")
+	}
+}
+
+func TestGateTypeScriptDependencyInventoryRejectsEscapingLinks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "typescript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "fake"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node_modules", "typescript", "package.json"), []byte(`{"name":"typescript","version":"5.9.3"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	external := filepath.Join(t.TempDir(), "outside.js")
+	if err := os.WriteFile(external, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(dir, "node_modules", "fake", "outside.js")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, _, err := gateTypeScriptDependencyInventory(context.Background(), root, ".", []byte(gateTypeScriptTestLock())); err == nil {
+		t.Fatal("dependency symlink escaping node_modules was accepted")
+	}
+}
+
+func TestGateTypeScriptTargetInventoryUsesConfiguredProjectSources(t *testing.T) {
+	workspace := "/workspace/candidate"
+	report := gateTypeScriptReport{
+		Projects: 2,
+		Roots:    []string{filepath.Join(workspace, "app/src/main.ts"), filepath.Join(workspace, "node/src/config.ts")},
+		Sources:  []string{filepath.Join(workspace, "app/src/main.ts"), filepath.Join(workspace, "node/src/config.ts")},
+	}
+	first, count, err := gateTypeScriptTargetInventory(report, workspace, workspace)
+	if err != nil || count != 2 {
+		t.Fatalf("configured sources were rejected: count=%d err=%v", count, err)
+	}
+	report.Sources = append(report.Sources, filepath.Join(workspace, "server/shared-types.ts"))
+	withImportedSource, importedCount, err := gateTypeScriptTargetInventory(report, workspace, workspace)
+	if err != nil || importedCount != 3 || withImportedSource == first {
+		t.Fatalf("an imported workspace source was omitted from the exact closure: count=%d err=%v", importedCount, err)
+	}
+	// This file is deliberately present in the repository but absent from the
+	// two referenced tsconfig projects, matching the Portal's excluded e2e tree.
+	report.Sources = append(report.Sources, filepath.Join(workspace, "app/e2e/example.spec.ts"))
+	second, _, err := gateTypeScriptTargetInventory(report, workspace, workspace)
+	if err != nil || second == first {
+		t.Fatalf("source inventory did not distinguish an added compiler input: err=%v", err)
 	}
 }
 
@@ -264,14 +356,15 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 		{"type error", `const count: number = "wrong";`, `{"compilerOptions":{"strict":true,"noEmit":true},"include":["src"]}`, 1, true, false, false, false},
 		{"noCheck", `const count: number = "wrong";`, `{"compilerOptions":{"strict":true,"noEmit":true,"noCheck":true},"include":["src"]}`, 0, false, false, false, false},
 		{"file nocheck", "\ufeff// \t@ts-nocheck\nconst count: number = \"wrong\";", `{"compilerOptions":{"strict":true,"noEmit":true},"include":["src"]}`, 0, false, false, false, false},
-		{"excluded source", `const count: number = 1;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, false, false, false, false},
-		{"excluded declaration", `const count: number = 1;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, false, false, false, false},
-		{"skipped declaration", `import { count } from './extra'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true},"files":["src/index.ts"]}`, 0, false, false, false, false},
+		{"excluded source", `const count: number = 1;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, true, false, false, false},
+		{"excluded declaration", `const count: number = 1;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, true, false, false, false},
+		{"skipLibCheck semantics", `import { count } from './extra'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true},"files":["src/index.ts"]}`, 0, true, false, false, false},
 		{"checked declaration", `import { count } from './extra'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, true, false, false, false},
 		{"imported source", `import { count } from './extra'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true},"files":["src/index.ts"]}`, 0, true, false, false, false},
 		{"references outside", `const count: number = 1;`, `{}`, 0, false, false, false, false},
 		{"empty", ``, `{"files":[]}`, 1, false, false, false, false},
-		{"third party", `import { count } from 'fake'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true,"moduleResolution":"node"},"include":["src"]}`, 0, false, true, false, false},
+		{"third party", `import { count } from 'fake'; const value: number = count;`, `{"compilerOptions":{"strict":true,"noEmit":true,"moduleResolution":"node"},"include":["src"]}`, 0, true, true, false, false},
+		{"solution references", ``, `{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.node.json"}]}`, 0, true, false, false, false},
 		{"escaping source", ``, `{"compilerOptions":{"noEmit":true},"files":["escape.ts"]}`, 1, false, false, true, false},
 		{"escaping glob", `const count: number = 1;`, `{"compilerOptions":{"noEmit":true},"include":["src","/usr/lib/**/*.ts"]}`, 0, false, false, false, false},
 		{"stale cache", `const count: number = "wrong";`, `{"compilerOptions":{"incremental":true,"strict":true,"noEmit":true,"tsBuildInfoFile":"state.tsbuildinfo"},"include":["src"]}`, 1, true, false, false, true},
@@ -299,7 +392,7 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 			if tc.name == "excluded declaration" {
 				write("src/extra.d.ts", `export type Invalid = UnknownType;`)
 			}
-			if tc.name == "skipped declaration" {
+			if tc.name == "skipLibCheck semantics" {
 				write("src/extra.d.ts", `export const count: UnknownType;`)
 			}
 			if tc.name == "checked declaration" {
@@ -314,6 +407,14 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 				write("b/tsconfig.json", `{"compilerOptions":{"noEmit":true,"composite":true},"files":["good.ts"]}`)
 				write("b/good.ts", `const count: number = 1;`)
 				workdir = filepath.Join(workspace, "a")
+			}
+			if tc.name == "solution references" {
+				write("tsconfig.app.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true},"include":["app/src"]}`)
+				write("tsconfig.node.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"types":[]},"include":["node/*.ts"]}`)
+				write("app/src/main.ts", `const appValue: number = 1;`)
+				write("app/e2e/excluded.spec.ts", `const excluded: number = "wrong";`)
+				write("node/vite.config.ts", `const viteValue: number = 2;`)
+				write("node/playwright.config.ts", `const playwrightValue: number = 3;`)
 			}
 			if tc.dependency {
 				write("node_modules/fake/index.d.ts", `export const count: number;`)
@@ -345,7 +446,17 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 					t.Fatalf("expected cached false success: %v: %s", err, output)
 				}
 			}
-			cmd := exec.Command(node, "--no-addons", "-e", gateTypeScriptProbe, workspace)
+			preflightCmd := exec.Command(node, "--no-addons", "-e", gateTypeScriptProbe, workspace, "preflight")
+			preflightCmd.Dir = workdir
+			preflightOutput, err := preflightCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Node preflight failed: %v: %s", err, preflightOutput)
+			}
+			var preflightReport gateTypeScriptReport
+			if err := json.Unmarshal(preflightOutput, &preflightReport); err != nil {
+				t.Fatalf("invalid preflight output: %v: %s", err, preflightOutput)
+			}
+			cmd := exec.Command(node, "--no-addons", "-e", gateTypeScriptProbe, workspace, "execute")
 			cmd.Dir = workdir
 			out, err := cmd.CombinedOutput()
 			if err != nil {
@@ -367,6 +478,21 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 			if (err == nil) != tc.verified {
 				t.Fatalf("verified = %v, report = %s", err == nil, out)
 			}
+			_, preflightErr := gateTypeScriptParseReport(workspaceRoot, string(preflightOutput), workspace, workdir)
+			if (preflightErr == nil) != tc.verified {
+				t.Fatalf("preflight verified = %v, report = %s", preflightErr == nil, preflightOutput)
+			}
+			if tc.verified {
+				preflightTarget, preflightCount, targetErr := gateTypeScriptTargetInventory(preflightReport, workspace, workdir)
+				if targetErr != nil || !gateTypeScriptTargetMatchesPreflight(report, workspace, workdir, preflightTarget, preflightCount) {
+					t.Fatalf("execute target inventory differs from preflight: %v", targetErr)
+				}
+			}
+			if tc.name == "solution references" {
+				if report.Projects != 2 || len(report.Sources) != 3 || strings.Contains(strings.Join(report.Sources, "\n"), "e2e") {
+					t.Fatalf("solution project scope drifted: projects=%d sources=%v", report.Projects, report.Sources)
+				}
+			}
 			if tc.verified && report.Exit != tc.exit {
 				t.Fatalf("exit = %d, want %d: %s", report.Exit, tc.exit, out)
 			}
@@ -381,6 +507,105 @@ func TestGateTypeScriptCompilerAndRealProbe(t *testing.T) {
 	if err != nil || toolchainBefore != toolchainAfter || nodeBefore != nodeAfter {
 		t.Fatalf("Node toolchain changed during checks: %v", err)
 	}
+}
+
+// Run against the local candidate workspace to prove that the preflight
+// project set matches the Portal's two-project tsc -b solution and leaves e2e
+// files outside its claimed scope. The caller mounts the tree read-only.
+func TestGateTypeScriptPortalProjectClosure(t *testing.T) {
+	workspace := os.Getenv("MORDE_TEST_TYPESCRIPT_WORKSPACE")
+	node := os.Getenv("MORDE_TEST_NODE")
+	if workspace == "" || node == "" {
+		t.Skip("read-only candidate workspace and Linux Node are required")
+	}
+	const portalRelative = "web/portal"
+	portal := filepath.Join(workspace, portalRelative)
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	definition, err := gateTypeScriptReadFile(root, filepath.Join(portalRelative, "package.json"), contract.MaxProjectGateDefinitionBytes)
+	if err != nil || !contract.ValidateProjectGateDefinition("typecheck", portalRelative, "npm run typecheck", filepath.Join(portalRelative, "package.json"), definition) {
+		t.Fatalf("Portal typecheck definition was not accepted: %v", err)
+	}
+	lock, err := gateTypeScriptReadFile(root, filepath.Join(portalRelative, "package-lock.json"), gateTypeScriptMaxLockBytes)
+	if err != nil || !gateTypeScriptValidLock(lock) || !gateTypeScriptLockMatchesDefinition(definition, lock) {
+		t.Fatalf("Portal package lock does not match its direct dependencies: %v", err)
+	}
+	if !gateTypeScriptValidShim(root, portalRelative) || !gateTypeScriptNoProjectNPMConfig(root, portalRelative) {
+		t.Fatal("Portal tsc shim or npm configuration is not trusted")
+	}
+	if _, _, err := gateTypeScriptDependencyInventory(context.Background(), root, portalRelative, lock); err != nil {
+		t.Fatalf("Portal installed dependency tree is not fingerprintable: %v", err)
+	}
+	compiler, err := gateTypeScriptPrepareCompiler(root, filepath.Join(portalRelative, "node_modules", "typescript"))
+	if err != nil {
+		t.Fatalf("Portal TypeScript compiler is not the pinned bundle: %v", err)
+	}
+	compilerPath := compiler.Name()
+	defer os.RemoveAll(compilerPath)
+	if err := compiler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const mountedCompiler = "/tmp/morde-ts-compiler"
+	if _, err := os.Lstat(mountedCompiler); err == nil {
+		t.Fatalf("probe compiler path already exists: %s", mountedCompiler)
+	}
+	if err := os.Rename(compilerPath, mountedCompiler); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(mountedCompiler)
+	toolchainBefore, _, libraries, err := gateTypeScriptToolchainSHA256(context.Background(), node)
+	if err != nil {
+		t.Fatalf("Node toolchain is not trusted: %v", err)
+	}
+	run := func(mode string) (gateTypeScriptReport, error) {
+		t.Helper()
+		cmd := exec.Command(node, "--no-addons", "-e", gateTypeScriptProbe, workspace, mode)
+		cmd.Dir = portal
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return gateTypeScriptReport{}, fmt.Errorf("node %s: %w: %s", mode, err, out)
+		}
+		if !gateTypeScriptMappedFilesTrusted(extractGateTypeScriptMappedFiles(out), node, libraries) {
+			return gateTypeScriptReport{}, fmt.Errorf("node %s mapped files are not trusted", mode)
+		}
+		return gateTypeScriptParseReport(root, string(out), workspace, portal)
+	}
+	preflight, err := run("preflight")
+	if err != nil || preflight.Exit != 0 || preflight.Projects != 2 {
+		t.Fatalf("Portal scope preflight failed: projects=%d exit=%d err=%v", preflight.Projects, preflight.Exit, err)
+	}
+	execute, err := run("execute")
+	if err != nil || execute.Exit != 0 || execute.Projects != 2 {
+		t.Fatalf("Portal solution check failed: projects=%d exit=%d unsafe=%v roots=%v sources=%v diagnostics=%q err=%v",
+			execute.Projects, execute.Exit, execute.Unsafe, execute.Roots, execute.Sources, execute.Diagnostics, err)
+	}
+	preflightTarget, preflightCount, err := gateTypeScriptTargetInventory(preflight, workspace, portal)
+	if err != nil || !gateTypeScriptTargetMatchesPreflight(execute, workspace, portal, preflightTarget, preflightCount) {
+		t.Fatalf("Portal preflight/execute scopes diverged: %v", err)
+	}
+	for _, source := range execute.Sources {
+		if strings.Contains(filepath.ToSlash(source), "/e2e/") {
+			t.Fatalf("out-of-scope e2e file was reported as checked: %s", source)
+		}
+	}
+	if _, err := gateTypeScriptDependencyInputsTrusted(root, execute.Dependencies, workspace, filepath.Join(portal, "node_modules"), lock); err != nil {
+		t.Fatalf("Portal TypeScript dependency inputs are not lock-bound: %v", err)
+	}
+	toolchainAfter, _, _, err := gateTypeScriptToolchainSHA256(context.Background(), node)
+	if err != nil || toolchainAfter != toolchainBefore {
+		t.Fatalf("Node toolchain changed during the Portal probe: %v", err)
+	}
+}
+
+func extractGateTypeScriptMappedFiles(output []byte) []string {
+	var report gateTypeScriptReport
+	if json.Unmarshal(output, &report) != nil {
+		return nil
+	}
+	return report.MappedFiles
 }
 
 // This opt-in test uses the actual ShellHandler, cgroup and bubblewrap. It
@@ -454,9 +679,10 @@ func TestGateTypeScriptShellHandlerIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	goodPackage := `{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3"}}`
+	goodPackage := `{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}}`
 	write("package.json", goodPackage)
-	write("package-lock.json", `{"lockfileVersion":3,"packages":{"node_modules/typescript":{"version":"5.9.3","integrity":"`+gateTypeScriptIntegrity+`"}}}`)
+	write("package-lock.json", gateTypeScriptTestLock())
+	write("node_modules/fake/package.json", `{"name":"fake","version":"1.0.0"}`)
 	write("tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true},"files":["index.ts"]}`)
 	write("index.ts", `const count: number = 1;`)
 	handler, err := NewShellHandler(ShellOptions{DefaultWorkDir: workDir})
@@ -481,28 +707,39 @@ func TestGateTypeScriptShellHandlerIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		nextOperation++
-		request := contract.ExecuteRequest{TaskID: taskID, WorkspaceID: workspaceID, WorkspaceDirectory: taskID + "/" + viewID,
-			BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 1, WorkspaceViewSnapshotSHA256: snapshot,
-			OperationID: fmt.Sprintf("o%07d", nextOperation), LeaseVersion: 1, Capability: shellCapability, Action: shellAction, Arguments: arguments}
+		parentOperation := fmt.Sprintf("o%07d", nextOperation)
+		makeRequest := func(operationID string, check *contract.ProjectGateCheck) contract.ExecuteRequest {
+			return contract.ExecuteRequest{TaskID: taskID, WorkspaceID: workspaceID, WorkspaceDirectory: taskID + "/" + viewID,
+				BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 1, WorkspaceViewSnapshotSHA256: snapshot,
+				OperationID: operationID, LeaseVersion: 1, Capability: shellCapability, Action: shellAction, Arguments: arguments, ProjectGateCheck: check}
+		}
+		decode := func(encoded []byte, err error) shellTaskWorkspaceResult {
+			if err != nil {
+				t.Fatalf("ShellHandler.Execute: %v", err)
+			}
+			var value shellTaskWorkspaceResult
+			if err := json.Unmarshal(encoded, &value); err != nil {
+				t.Fatal(err)
+			}
+			return value
+		}
 		if planned {
-			request.ProjectGateCheck = &contract.ProjectGateCheck{Version: 1, Kind: "typecheck", WorkingDirectory: "project", WorkspaceSnapshotSHA256: snapshot}
+			preflightID := contract.ProjectGatePreflightOperationID(taskID, parentOperation, "typecheck", snapshot)
+			preflightCheck := &contract.ProjectGateCheck{Version: 2, Kind: "typecheck", Phase: "preflight", ParentOperationID: parentOperation,
+				WorkingDirectory: "project", WorkspaceSnapshotSHA256: snapshot}
+			preflight := decode(handler.Execute(context.Background(), makeRequest(preflightID, preflightCheck)))
+			if preflight.ExitCode != 0 || preflight.ProjectGatePreflightReceipt == nil {
+				return preflight
+			}
+			executeCheck := &contract.ProjectGateCheck{Version: 2, Kind: "typecheck", Phase: "execute", ParentOperationID: parentOperation,
+				WorkingDirectory: "project", WorkspaceSnapshotSHA256: snapshot, Preflight: preflight.ProjectGatePreflightReceipt}
+			return decode(handler.Execute(context.Background(), makeRequest(parentOperation, executeCheck)))
 		}
-		encoded, err := handler.Execute(context.Background(), request)
-		if err != nil {
-			t.Fatalf("ShellHandler.Execute: %v", err)
-		}
-		var result shellTaskWorkspaceResult
-		if err := json.Unmarshal(encoded, &result); err != nil {
-			t.Fatal(err)
-		}
-		return result
+		return decode(handler.Execute(context.Background(), makeRequest(parentOperation, nil)))
 	}
 	debug := func() string {
 		t.Helper()
 		const debugOperation = "o9999999"
-		if err := handler.beginOperation(debugOperation); err != nil {
-			t.Fatal(err)
-		}
 		dir, err := root.Open(".")
 		if err != nil {
 			t.Fatal(err)
@@ -515,7 +752,23 @@ func TestGateTypeScriptShellHandlerIntegration(t *testing.T) {
 		jail := filepath.Join("/home/gem/workspace", workspaceID)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		checked, checkErr := handler.runGateTypeScriptCheck(ctx, debugOperation, root, dir, jail, filepath.Join(jail, "project"), snapshot)
+		preflightID := contract.ProjectGatePreflightOperationID(taskID, debugOperation, "typecheck", snapshot)
+		if err := handler.beginOperation(preflightID); err != nil {
+			t.Fatal(err)
+		}
+		request := contract.ExecuteRequest{TaskID: taskID, WorkspaceID: workspaceID, WorkspaceDirectory: taskID + "/" + viewID,
+			BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 1, OperationID: preflightID,
+			ProjectGateCheck: &contract.ProjectGateCheck{Version: 2, Kind: "typecheck", Phase: "preflight", ParentOperationID: debugOperation,
+				WorkingDirectory: "project", WorkspaceSnapshotSHA256: snapshot}}
+		preflight, preflightErr := handler.runGateTypeScriptPreflight(ctx, request, root, dir, jail, filepath.Join(jail, "project"), snapshot)
+		handler.completeOperation(preflightID)
+		if preflightErr != nil || !contract.ValidProjectGatePreflightReceipt(preflight) {
+			return fmt.Sprintf("preflight verified=false error=%v", preflightErr)
+		}
+		if err := handler.beginOperation(debugOperation); err != nil {
+			t.Fatal(err)
+		}
+		checked, checkErr := handler.runGateTypeScriptCheck(ctx, debugOperation, root, dir, jail, filepath.Join(jail, "project"), snapshot, preflight)
 		handler.completeOperation(debugOperation)
 		stdout, stderr := "", ""
 		if checked.Check.stdout != nil {
@@ -560,7 +813,7 @@ func TestGateTypeScriptShellHandlerIntegration(t *testing.T) {
 	if fake.ProjectGateReceipt != nil || fake.ExitCode != 125 {
 		t.Fatalf("fake script received gate evidence: %+v", fake)
 	}
-	write("package.json", `{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0"}}`)
+	write("package.json", `{"scripts":{"typecheck":"tsc -b --pretty false"},"devDependencies":{"typescript":"5.9.3","fake":"1.0.0","not-locked":"9.9.9"}}`)
 	untrusted := run("npm run typecheck", true)
 	if untrusted.ProjectGateReceipt != nil || untrusted.ExitCode != 125 {
 		t.Fatalf("unverified dependency received gate evidence: %+v", untrusted)

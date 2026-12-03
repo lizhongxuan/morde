@@ -975,6 +975,8 @@ func validateExecute(request ExecuteRequest) error {
 	}
 	if request.ProjectGateCheck != nil && (!contract.ValidProjectGateCheck(*request.ProjectGateCheck) ||
 		request.Capability != "shell.exec" || request.Action != "run" || request.WorkspaceViewID == "" ||
+		!contract.ProjectGateCheckMatchesOperation(*request.ProjectGateCheck, request.TaskID, request.OperationID,
+			request.WorkspaceID, request.BindingVersion, request.WorkspaceViewID, request.WorkspaceCheckpointRevision) ||
 		request.RegressionTestPair != nil || request.OutputCapture != nil) {
 		return invalidRequest()
 	}

@@ -619,7 +619,7 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 		if activity, ok := cloudDSHToolActivityFromContext(ctx); ok && activity.current.ID == current.ID {
 			if kind, cwd, selected := projectGatePlanScope(activity.verificationCheck); selected {
 				projectGate = candidateProjectGateCheckRequest(ctx, current, preparation, session, workspaceViewID,
-					workspaceCheckpointRevision, kind, cwd)
+					workspaceCheckpointRevision, request.OperationID, kind, cwd)
 				if projectGate == nil {
 					// The snapshot probe is read-only and the shell operation has
 					// not been sent. Do not turn a known pre-dispatch failure into
@@ -692,6 +692,32 @@ func (e *RuntimeToolExecutor) Execute(ctx context.Context, request AgentToolRequ
 		<-leaseKeeperDone
 	}()
 	var operation runtimeclient.Operation
+	if projectGate != nil {
+		preflightOperationID := contract.ProjectGatePreflightOperationID(current.ID, request.OperationID, projectGate.Kind,
+			projectGate.WorkspaceSnapshotSHA256)
+		preflightOperation, preflightErr := e.operations.ExecuteWithProjectGateCheck(operationCtx, session, current.ID, preflightOperationID,
+			current.Lease.Version, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,
+			workspaceViewID, workspaceCheckpointRevision, inputRevision, *projectGate)
+		if preflightErr != nil {
+			return AgentToolResult{Status: AgentToolUnknown}, nil
+		}
+		preflightOperation, preflightErr = e.operations.Poll(operationCtx, session, current.ID, preflightOperationID,
+			current.Lease.Version, preflightOperation)
+		if preflightErr != nil {
+			return AgentToolResult{Status: AgentToolUnknown}, nil
+		}
+		preflightReceipt, validPreflight := projectGatePreflightResult(preflightOperation, session.Fence, *projectGate,
+			preflightOperationID, current, runtimeWorkspaceID, runtimeBindingVersion, workspaceViewID, workspaceCheckpointRevision)
+		if !validPreflight {
+			// The Runtime probe is read-only. A missing or unsupported identity
+			// means the project check was not dispatched and must remain pending.
+			return AgentToolResult{Status: AgentToolFailed, Output: `{"error":"project_gate_unavailable"}`}, nil
+		}
+		executableGate := *projectGate
+		executableGate.Phase = "execute"
+		executableGate.Preflight = &preflightReceipt
+		projectGate = &executableGate
+	}
 	if runtimeCaptureIdentity != nil {
 		operation, err = e.operations.ExecuteWithSupplementalOutputCapture(operationCtx, session, current.ID, request.OperationID,
 			current.Lease.Version, mapping.capability, mapping.action, runtimeArguments, runtimeWorkspaceID, runtimeBindingVersion,

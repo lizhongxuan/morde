@@ -2010,6 +2010,8 @@ func normalizedRequest(request contract.ExecuteRequest) (json.RawMessage, string
 	}
 	if request.ProjectGateCheck != nil && (!contract.ValidProjectGateCheck(*request.ProjectGateCheck) ||
 		request.Capability != "shell.exec" || request.Action != "run" || request.WorkspaceViewID == "" ||
+		!contract.ProjectGateCheckMatchesOperation(*request.ProjectGateCheck, request.TaskID, request.OperationID,
+			request.WorkspaceID, request.BindingVersion, request.WorkspaceViewID, request.WorkspaceCheckpointRevision) ||
 		request.RegressionTestPair != nil || request.OutputCapture != nil) {
 		return nil, "", ErrInvalidRequest
 	}

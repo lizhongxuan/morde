@@ -3,11 +3,14 @@
 package runtimeactions
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,13 +60,13 @@ func TestGateGoBuildInventory(t *testing.T) {
 		}
 		return content.String()
 	}
-	inventory, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot)
+	inventory, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot, nil, false)
 	if err != nil || inventory.RootPackageCount != 1 || inventory.DependencyCount != 1 || len(inventory.RootPackagesSHA256) != 64 || len(inventory.DependenciesSHA256) != 64 {
 		t.Fatalf("valid package inventory = %+v, %v", inventory, err)
 	}
 	reordered := valid
 	reordered.GoFiles = []string{"two.go", "one.go"}
-	if got, err := gateGoBuildInventoryFromList(root, encode(reordered), jailWorkspace, jailCWD, goRoot); err != nil || !reflect.DeepEqual(got, inventory) {
+	if got, err := gateGoBuildInventoryFromList(root, encode(reordered), jailWorkspace, jailCWD, goRoot, nil, false); err != nil || !reflect.DeepEqual(got, inventory) {
 		t.Fatalf("file order changed the package inventory: %+v, %v", got, err)
 	}
 	for name, mutate := range map[string]func(*gateGoBuildListPackage){
@@ -89,7 +92,7 @@ func TestGateGoBuildInventory(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			pkg := valid
 			mutate(&pkg)
-			if got, err := gateGoBuildInventoryFromList(root, encode(pkg), jailWorkspace, jailCWD, goRoot); err == nil {
+			if got, err := gateGoBuildInventoryFromList(root, encode(pkg), jailWorkspace, jailCWD, goRoot, nil, false); err == nil {
 				t.Fatalf("unsupported inventory was accepted: %+v", got)
 			}
 		})
@@ -100,7 +103,7 @@ func TestGateGoBuildInventory(t *testing.T) {
 		"duplicate package": encode(valid, valid),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := gateGoBuildInventoryFromList(root, output, jailWorkspace, jailCWD, goRoot); err == nil {
+			if _, err := gateGoBuildInventoryFromList(root, output, jailWorkspace, jailCWD, goRoot, nil, false); err == nil {
 				t.Fatal("invalid package list was accepted")
 			}
 		})
@@ -128,7 +131,7 @@ func TestGateGoBuildInventory(t *testing.T) {
 	if err := os.Symlink("missing", vendor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot); err == nil {
+	if _, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot, nil, false); err == nil {
 		t.Fatal("vendored dependency symlink was accepted")
 	}
 	if err := os.Remove(vendor); err != nil {
@@ -137,8 +140,144 @@ func TestGateGoBuildInventory(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(workspace, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot); err == nil {
+	if _, err := gateGoBuildInventoryFromList(root, encode(valid), jailWorkspace, jailCWD, goRoot, nil, false); err == nil {
 		t.Fatal("workspace with an unbound VCS toolchain was accepted")
+	}
+}
+
+func TestGateGoBuildInventoryAuthenticatesExternalModuleAndCgo(t *testing.T) {
+	workspace := t.TempDir()
+	project := filepath.Join(workspace, "project")
+	gateGoBuildTestWrite(t, filepath.Join(project, "go.mod"), "module example.invalid/project\n")
+	gateGoBuildTestWrite(t, filepath.Join(project, "root.go"), "package project\n")
+	gateGoBuildTestWrite(t, filepath.Join(project, "cgo.go"), "package project\nimport \"C\"\n")
+	gateGoBuildTestWrite(t, filepath.Join(project, "native.c"), "int morde_value(void) { return 1; }\n")
+	gateGoBuildTestWrite(t, filepath.Join(project, "native.h"), "int morde_value(void);\n")
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const jailWorkspace, jailCWD, goRoot = "/home/gem/workspace/w1", "/home/gem/workspace/w1/project", "/usr/local/go"
+	const modulePath, version = "example.invalid/dep", "v1.2.3"
+	escapedPath, err := gateGoBuildEscapeModulePath(modulePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	escapedVersion, err := gateGoBuildEscapeModuleVersion(version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleDir := filepath.Join(gateGoBuildJailModuleCache, filepath.FromSlash(escapedPath)+"@"+escapedVersion)
+	module := gateGoBuildModule{Path: modulePath, Version: version, Dir: moduleDir, GoMod: filepath.Join(moduleDir, "go.mod")}
+	rootPackage := gateGoBuildListPackage{Dir: jailCWD, ImportPath: "example.invalid/project", Name: "project",
+		GoFiles: []string{"root.go"}, CgoFiles: []string{"cgo.go"}, CFiles: []string{"native.c"}, HFiles: []string{"native.h"},
+		Module: &gateGoBuildModule{Path: "example.invalid/project", Main: true, Dir: jailCWD, GoMod: jailCWD + "/go.mod"}}
+	dependency := gateGoBuildListPackage{Dir: moduleDir, ImportPath: modulePath + "/dep", Name: "dep", DepOnly: true,
+		GoFiles: []string{"dep.go"}, Module: &module}
+	plainRoot := rootPackage
+	plainRoot.CgoFiles, plainRoot.CFiles, plainRoot.HFiles = nil, nil, nil
+	encode := func(pkgs ...gateGoBuildListPackage) string {
+		t.Helper()
+		var content strings.Builder
+		encoder := json.NewEncoder(&content)
+		for _, pkg := range pkgs {
+			if err := encoder.Encode(pkg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return content.String()
+	}
+	modH1, zipH1 := "h1:"+base64.StdEncoding.EncodeToString(make([]byte, sha256.Size)), "h1:"+base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+	verified := gateGoBuildModuleSum{Path: modulePath, Version: version, GoModH1: modH1, ZipH1: zipH1, ModVerified: true, ZipVerified: true}
+	if _, err := gateGoBuildInventoryFromList(root, encode(plainRoot, dependency), jailWorkspace, jailCWD, goRoot,
+		map[string]gateGoBuildModuleSum{modulePath + "\x00" + version: verified}, false); err != nil {
+		t.Fatalf("authenticated external module without cgo accepted: %v", err)
+	}
+	if _, err := gateGoBuildInventoryFromList(root, encode(rootPackage), jailWorkspace, jailCWD, goRoot, nil, false); err == nil {
+		t.Fatal("selected cgo package accepted without system toolchain inventory")
+	}
+	cgoInventory, err := gateGoBuildInventoryFromList(root, encode(rootPackage), jailWorkspace, jailCWD, goRoot, nil, true)
+	if err != nil || cgoInventory.RootPackageCount != 1 || len(cgoInventory.DependenciesSHA256) != 64 {
+		t.Fatalf("cgo package with toolchain inventory rejected: %+v, %v", cgoInventory, err)
+	}
+	verified.ZipVerified = false
+	if _, err := gateGoBuildInventoryFromList(root, encode(plainRoot, dependency), jailWorkspace, jailCWD, goRoot,
+		map[string]gateGoBuildModuleSum{modulePath + "\x00" + version: verified}, true); err == nil {
+		t.Fatal("external module without a verified zip was accepted")
+	}
+}
+
+func TestGateGoBuildStagesOnlyGoSumAuthenticatedModuleContents(t *testing.T) {
+	const modulePath, version = "example.invalid/dep", "v1.2.3"
+	workspace := t.TempDir()
+	gateGoBuildTestWrite(t, filepath.Join(workspace, "project", "go.mod"), "module example.invalid/project\n")
+	cache := t.TempDir()
+	gateGoBuildTestWrite(t, filepath.Join(cache, "example.invalid", "dep", "@v", version+".mod"), "module example.invalid/dep\n")
+	modBytes, err := os.ReadFile(filepath.Join(cache, "example.invalid", "dep", "@v", version+".mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(cache, "example.invalid", "dep", "@v", version+".zip")
+	writeZip := func(source string) {
+		t.Helper()
+		file, err := os.Create(zipPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := zip.NewWriter(file)
+		entry, err := writer.Create(modulePath + "@" + version + "/dep.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(entry, source); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeZip("package dep\nconst Value = 1\n")
+	zipH1, _, _, err := gateGoBuildZipH1(context.Background(), zipPath, modulePath, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modH1 := gateGoBuildModuleFileH1(modBytes)
+	gateGoBuildTestWrite(t, filepath.Join(workspace, "project", "go.sum"), modulePath+" "+version+" "+zipH1+"\n"+
+		modulePath+" "+version+"/go.mod "+modH1+"\n")
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	proxy, err := gateGoBuildPrepareModuleProxy(context.Background(), root, "project", cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := proxy.Modules[modulePath+"\x00"+version]
+	if !entry.ModVerified || !entry.ZipVerified || len(proxy.SHA256) != 64 {
+		t.Fatalf("candidate-authenticated module was not staged: %+v", entry)
+	}
+	if _, err := os.Stat(filepath.Join(proxy.Directory, "example.invalid", "dep", "@v", version+".zip")); err != nil {
+		t.Fatalf("verified module zip missing from local proxy: %v", err)
+	}
+	_ = proxy.File.Close()
+	_ = os.RemoveAll(proxy.Directory)
+	writeZip("package dep\nconst Value = 2\n")
+	proxy, err = gateGoBuildPrepareModuleProxy(context.Background(), root, "project", cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = proxy.File.Close()
+		_ = os.RemoveAll(proxy.Directory)
+	}()
+	entry = proxy.Modules[modulePath+"\x00"+version]
+	if !entry.ModVerified || entry.ZipVerified {
+		t.Fatalf("cache zip not matching go.sum was treated as verified: %+v", entry)
 	}
 }
 
@@ -241,6 +380,54 @@ func TestGateGoBuildToolchainFingerprint(t *testing.T) {
 	}
 }
 
+func TestGateGoBuildCGOToolchainFingerprint(t *testing.T) {
+	if os.Getenv("MORDE_RUNTIME_GO_BUILD_CGO_FINGERPRINT") != "1" {
+		t.Skip("set MORDE_RUNTIME_GO_BUILD_CGO_FINGERPRINT=1 in the target Linux runtime")
+	}
+	first, err := gateGoBuildCGOToolchainSHA256(context.Background())
+	if err != nil || len(first) != 64 {
+		t.Fatalf("trusted cgo system inventory: %q, %v", first, err)
+	}
+	second, err := gateGoBuildCGOToolchainSHA256(context.Background())
+	if err != nil || second != first {
+		t.Fatalf("stable cgo system inventory: %q, %v", second, err)
+	}
+}
+
+func TestGateGoBuildActualServerModuleCache(t *testing.T) {
+	serverRoot := os.Getenv("MORDE_RUNTIME_GO_BUILD_SERVER_ROOT")
+	if serverRoot == "" {
+		t.Skip("set MORDE_RUNTIME_GO_BUILD_SERVER_ROOT to the read-only server module")
+	}
+	root, err := os.OpenRoot(serverRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	proxy, err := gateGoBuildPrepareModuleProxy(context.Background(), root, ".", "")
+	if err != nil {
+		t.Fatalf("server module cache inventory: %v", err)
+	}
+	defer func() {
+		_ = proxy.File.Close()
+		_ = os.RemoveAll(proxy.Directory)
+	}()
+	var authenticatedModules, authenticatedArchives int
+	for _, module := range proxy.Modules {
+		if module.ModVerified {
+			authenticatedModules++
+		}
+		if module.ModVerified && module.ZipVerified {
+			authenticatedArchives++
+		}
+	}
+	t.Logf("server go.sum modules=%d, cached candidate-hash-authenticated go.mod=%d, go.zip=%d",
+		len(proxy.Modules), authenticatedModules, authenticatedArchives)
+	if len(proxy.Modules) == 0 {
+		t.Fatal("server go.sum contains no modules to inventory")
+	}
+}
+
 func TestGateGoBuildRejectsMismatchedWorkspace(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
@@ -254,7 +441,7 @@ func TestGateGoBuildRejectsMismatchedWorkspace(t *testing.T) {
 	defer other.Close()
 	handler := &ShellHandler{goPath: "/usr/local/go/bin/go"}
 	result, err := handler.runGateGoBuild(context.Background(), "omismatch", root, other,
-		"/home/gem/workspace/w1", "/home/gem/workspace/w1", strings.Repeat("a", 64))
+		"/home/gem/workspace/w1", "/home/gem/workspace/w1", strings.Repeat("a", 64), contract.ProjectGatePreflightReceipt{})
 	if err != nil || result.Executed || result.Verified {
 		t.Fatalf("different candidate and mount were accepted: %+v, %v", result, err)
 	}
@@ -337,15 +524,32 @@ func TestGateGoBuildExecuteProjectGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := func(operationID, boundSnapshot string) contract.ExecuteRequest {
+	request := func(operationID string, boundSnapshot string, gate *contract.ProjectGateCheck) contract.ExecuteRequest {
 		return contract.ExecuteRequest{TaskID: taskID, WorkspaceID: workspaceID, BindingVersion: 1,
 			WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 1, WorkspaceDirectory: taskID + "/" + viewID,
-			OperationID: operationID, LeaseVersion: 1, Capability: shellCapability, Action: shellAction,
-			Arguments: arguments, ProjectGateCheck: &contract.ProjectGateCheck{Version: 1, Kind: "build", WorkingDirectory: "project", WorkspaceSnapshotSHA256: boundSnapshot}}
+			WorkspaceViewSnapshotSHA256: boundSnapshot,
+			OperationID:                 operationID, LeaseVersion: 1, Capability: shellCapability, Action: shellAction,
+			Arguments: arguments, ProjectGateCheck: gate}
 	}
 	execute := func(operationID, boundSnapshot string) shellTaskWorkspaceResult {
 		t.Helper()
-		encoded, err := handler.Execute(context.Background(), request(operationID, boundSnapshot))
+		preflightID := contract.ProjectGatePreflightOperationID(taskID, operationID, "build", boundSnapshot)
+		preflightCheck := &contract.ProjectGateCheck{Version: 2, Kind: "build", Phase: "preflight", ParentOperationID: operationID,
+			WorkingDirectory: "project", WorkspaceSnapshotSHA256: boundSnapshot}
+		preflightEncoded, err := handler.Execute(context.Background(), request(preflightID, boundSnapshot, preflightCheck))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var preflight shellTaskWorkspaceResult
+		if err := json.Unmarshal(preflightEncoded, &preflight); err != nil {
+			t.Fatal(err)
+		}
+		if preflight.ExitCode != 0 || preflight.ProjectGatePreflightReceipt == nil {
+			return preflight
+		}
+		executeCheck := &contract.ProjectGateCheck{Version: 2, Kind: "build", Phase: "execute", ParentOperationID: operationID,
+			WorkingDirectory: "project", WorkspaceSnapshotSHA256: boundSnapshot, Preflight: preflight.ProjectGatePreflightReceipt}
+		encoded, err := handler.Execute(context.Background(), request(operationID, boundSnapshot, executeCheck))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -365,7 +569,7 @@ func TestGateGoBuildExecuteProjectGate(t *testing.T) {
 		receipt.WorkspaceDirectory != taskID+"/"+viewID || receipt.BindingVersion != 1 ||
 		receipt.WorkspaceViewID != viewID || receipt.WorkspaceCheckpointRevision != 1 || receipt.WorkingDirectory != "project" ||
 		receipt.DefinitionPath != "project/Makefile" || receipt.DefinitionSHA256 != hex.EncodeToString(definitionHash[:]) ||
-		receipt.CommandSHA256 != hex.EncodeToString(commandHash[:]) || receipt.EnvironmentSHA256 != contract.TrustedGoEnvironmentSHA256() ||
+		receipt.CommandSHA256 != hex.EncodeToString(commandHash[:]) || receipt.EnvironmentSHA256 != contract.ProjectGateGoBuildEnvironmentSHA256() ||
 		receipt.WorkspaceSnapshotSHA256Before != before || receipt.WorkspaceSnapshotSHA256After != before || receipt.ExitCode != 0 ||
 		len(receipt.ToolchainSHA256) != 64 || len(receipt.TargetInventorySHA256) != 64 || len(receipt.DependencyInventorySHA256) != 64 ||
 		receipt.TargetCount == 0 || receipt.DependencyCount == 0 {
@@ -378,14 +582,16 @@ func TestGateGoBuildExecuteProjectGate(t *testing.T) {
 		failed.ProjectGateReceipt.WorkspaceSnapshotSHA256Before != badSnapshot {
 		t.Fatalf("compiler failure did not carry a bound failure receipt: %+v", failed)
 	}
-	if _, err := handler.Execute(context.Background(), request("ogatest1", strings.Repeat("b", 64))); !errors.Is(err, ErrInvalidShellRequest) {
+	stale := strings.Repeat("b", 64)
+	stalePreflight := &contract.ProjectGateCheck{Version: 2, Kind: "build", Phase: "preflight", ParentOperationID: "ogatest1",
+		WorkingDirectory: "project", WorkspaceSnapshotSHA256: stale}
+	if _, err := handler.Execute(context.Background(), request(contract.ProjectGatePreflightOperationID(taskID, "ogatest1", "build", stale), stale, stalePreflight)); !errors.Is(err, ErrInvalidShellRequest) {
 		t.Fatalf("stale candidate snapshot: %v", err)
 	}
 	if err := os.Remove(filepath.Join(project, "value.go")); err != nil {
 		t.Fatal(err)
 	}
-	ordinary := request("oordina1", snapshot())
-	ordinary.ProjectGateCheck = nil
+	ordinary := request("oordina1", snapshot(), nil)
 	encoded, err := handler.Execute(context.Background(), ordinary)
 	if err != nil {
 		t.Fatal(err)
@@ -447,7 +653,7 @@ func TestGateGoBuildIsolatedRunner(t *testing.T) {
 		{name: "directory symlink", source: "package project\nconst Value=1\n", linkDirectory: true},
 		{name: "empty module", source: ""},
 		{name: "unavailable external dependency", goMod: "module example.invalid/project\n\ngo 1.25\n\nrequire example.invalid/unknown v1.0.0\n", source: "package project\nimport _ \"example.invalid/unknown\"\n"},
-		{name: "cgo is unsupported", source: "package project\nimport \"C\"\n"},
+		{name: "cgo package is covered by the system fingerprint", source: "package project\nimport \"C\"\n", wantRun: true, wantChecked: true},
 		{name: "changed project definition", source: "package project\n", definition: "build:\n\tgo test ./...\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,7 +753,26 @@ func TestGateGoBuildIsolatedRunner(t *testing.T) {
 			}
 			defer handler.completeOperation(operationID)
 			jail := "/home/gem/workspace/w1234567"
-			got, err := handler.runGateGoBuild(ctx, operationID, root, dir, jail, jail+"/project", snapshot)
+			const taskID, workspaceID = "qbuild01", "wbuild01"
+			viewID := "v" + strings.Repeat("c", 64)
+			preflightID := contract.ProjectGatePreflightOperationID(taskID, operationID, "build", snapshot)
+			preflightRequest := contract.ExecuteRequest{TaskID: taskID, WorkspaceID: workspaceID, WorkspaceDirectory: taskID + "/" + viewID,
+				BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 1, OperationID: preflightID,
+				ProjectGateCheck: &contract.ProjectGateCheck{Version: 2, Kind: "build", Phase: "preflight", ParentOperationID: operationID,
+					WorkingDirectory: "project", WorkspaceSnapshotSHA256: snapshot}}
+			preflightOperationBegun := false
+			if err := handler.beginOperation(preflightID); err == nil {
+				preflightOperationBegun = true
+				defer handler.completeOperation(preflightID)
+			}
+			var preflight contract.ProjectGatePreflightReceipt
+			if preflightOperationBegun {
+				preflight, err = handler.runGateGoBuildPreflight(ctx, preflightRequest, root, dir, jail, jail+"/project", snapshot)
+			}
+			got, executeErr := handler.runGateGoBuild(ctx, operationID, root, dir, jail, jail+"/project", snapshot, preflight)
+			if err == nil {
+				err = executeErr
+			}
 			if err != nil || got.Executed != tc.wantRun || got.Verified != tc.wantChecked || got.Executed && got.Build.exitCode != tc.wantExit {
 				stderr := ""
 				if got.Build.stderr != nil {

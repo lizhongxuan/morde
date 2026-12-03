@@ -18,6 +18,7 @@ func TestProjectGatePlanScopeUsesWholeSelectedDirectory(t *testing.T) {
 	for _, check := range []task.PlanVerificationCheck{
 		{Kind: task.PlanVerificationCheckBuild, Command: "go build ./...", WorkingDirectory: "server", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}},
 		{Kind: task.PlanVerificationCheckTypecheck, Command: "npm run typecheck", WorkingDirectory: "web/portal", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"web/portal"}},
+		{Kind: task.PlanVerificationCheckLint, Command: "make lint", WorkingDirectory: "server", ScopeMode: task.PlanVerificationScopeFullSuite, CoveragePaths: []string{"server"}},
 	} {
 		_, _, ok := projectGatePlanScope(&check)
 		if !ok {
