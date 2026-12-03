@@ -52,6 +52,12 @@ func ConversationRouteInputFitsContextWindow(request ModelRequest, contextWindow
 	if contextWindowTokens < 4096 || contextWindowTokens > MaxModelContextWindowTokens || request.MaxOutputTokens < 1 {
 		return false
 	}
+	inputTokens, safetyMargin := conversationRouteContextBudget(request, contextWindowTokens)
+	return inputTokens+int64(request.MaxOutputTokens)+safetyMargin <= int64(contextWindowTokens)
+}
+
+// conversationRouteContextBudget is shared by route admission and long-reply planning.
+func conversationRouteContextBudget(request ModelRequest, contextWindowTokens int) (int64, int64) {
 	instructions := strings.Replace(request.Instructions, strings.TrimSpace(mordeSoulFile), "", 1)
 	inputTokens := conversationRouteTextTokenEstimate(instructions) + 4
 	for _, input := range request.Input {
@@ -74,7 +80,7 @@ func ConversationRouteInputFitsContextWindow(request ModelRequest, contextWindow
 		inputTokens += conversationRouteTextTokenEstimate(tool.Name+tool.Description+string(tool.Parameters)) + 8
 	}
 	headroom := min(4096, max(256, contextWindowTokens/8))
-	return inputTokens+int64(request.MaxOutputTokens+headroom+conversationRouteRuntimePromptReserveTokens) <= int64(contextWindowTokens)
+	return inputTokens, int64(headroom + conversationRouteRuntimePromptReserveTokens)
 }
 
 func conversationRouteTextTokenEstimate(value string) int64 {

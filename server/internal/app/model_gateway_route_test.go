@@ -752,3 +752,28 @@ func TestConversationRouteBudgetConservativelyHandlesMixedMessages(t *testing.T)
 		t.Fatal("one message combining Text and Parts must be rejected as ambiguous")
 	}
 }
+
+func TestGenerateConversationLongReplyShrinksToVerifiedContextWindow(t *testing.T) {
+	const window, modelOutputLimit, goal, minimum = 8192, 8192, 4096, 2048
+	claim, value := routeGatewayFixture()
+	claim.Input.ResponseMode = ConversationResponseLongForm
+	claim.Message.Content = strings.Repeat("x", 10000)
+	value.Content = claim.Message.Content
+	expected, err := ConversationLongReplyOutputTokens(value, claim.Message.Content, window, modelOutputLimit)
+	if err != nil || expected < minimum || expected >= goal {
+		t.Fatalf("invalid boundary fixture: output capacity=%d err=%v", expected, err)
+	}
+	store := &routeGatewayStoreTest{modelGatewayStoreTest: &modelGatewayStoreTest{}}
+	client := &modelGatewayClientTest{response: ModelResponse{Text: "A complete answer.", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 100, OutputTokens: 20}}}
+	service, _ := longReplyGatewayFixture(t, store, client, window, modelOutputLimit, goal, minimum, true)
+	decision, err := service.GenerateConversationLongReply(context.Background(), claim, value)
+	if err != nil || decision.Action != ConversationRouteReply || client.calls != 1 || store.begins != 1 {
+		t.Fatalf("a reply fitting the verified context was rejected: actual capacity=%d err=%v decision=%+v providerCalls=%d begins=%d", expected, err, decision, client.calls, store.begins)
+	}
+	plan := store.reservation.RouteOutputBudget
+	if client.request.MaxOutputTokens != expected || plan == nil || plan.ContextSafeTokens != int64(expected) || plan.SendTokens != int64(expected) ||
+		plan.ContextInputUpperBoundTokens+plan.ContextSafetyMarginTokens+plan.ContextSafeTokens != window ||
+		!ConversationRouteInputFitsContextWindow(client.request, window) {
+		t.Fatalf("the reply or its durable budget did not use the verified context limit: capacity=%d request=%d plan=%+v", expected, client.request.MaxOutputTokens, plan)
+	}
+}

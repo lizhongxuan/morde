@@ -56,31 +56,6 @@ func ConversationLongReplyModelRequest(value ConversationRouteContext, currentMe
 	return ModelRequest{Instructions: instructions, Input: input, MaxOutputTokens: maxOutputTokens}, nil
 }
 
-// conversationLongReplyContextBudget returns the same input estimate and
-// safety margin used by ConversationRouteInputFitsContextWindow. The separate
-// input reservation used by the call ledger remains byte-based and is stored
-// on the route output budget plan independently.
-func conversationLongReplyContextBudget(request ModelRequest, contextWindowTokens int) (int64, int64) {
-	instructions := strings.Replace(request.Instructions, strings.TrimSpace(mordeSoulFile), "", 1)
-	inputTokens := conversationRouteTextTokenEstimate(instructions) + 4
-	for _, input := range request.Input {
-		inputTokens += conversationRouteTextTokenEstimate(input.Text) + 8
-		inputTokens += conversationRouteTextTokenEstimate(input.Arguments) + conversationRouteTextTokenEstimate(input.Output)
-		for _, part := range input.Parts {
-			inputTokens += conversationRouteTextTokenEstimate(part.Text) + 4
-			if part.Image != nil {
-				inputTokens += agentImageTokenReserve
-			}
-		}
-		inputTokens += int64(len(input.Images)) * agentImageTokenReserve
-	}
-	for _, tool := range request.Tools {
-		inputTokens += conversationRouteTextTokenEstimate(tool.Name+tool.Description+string(tool.Parameters)) + 8
-	}
-	headroom := min(4096, max(256, contextWindowTokens/8))
-	return inputTokens, int64(headroom + conversationRouteRuntimePromptReserveTokens)
-}
-
 // ConversationLongReplyOutputTokens returns the largest output allowance that
 // fits the verified model window after accounting for this exact input and
 // the Gateway's fixed framing/headroom reserves.
