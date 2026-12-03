@@ -433,16 +433,16 @@ func TestGoTestRunParserReturnsExactFailureRootsAndSignature(t *testing.T) {
 
 func TestTrustedGoRunnerEnvironmentAndToolchainDigestsAreStable(t *testing.T) {
 	version := "go version go1.25.3 linux/amd64"
-	environment := trustedGoEnvironmentSHA256()
-	toolchain := trustedGoToolchainSHA256(version)
+	environment := contract.TrustedGoEnvironmentSHA256()
+	toolchain := contract.TrustedGoToolchainSHA256(version)
 	if len(environment) != sha256.Size*2 || len(toolchain) != sha256.Size*2 ||
-		environment != trustedGoEnvironmentSHA256() || toolchain != trustedGoToolchainSHA256(version) ||
-		toolchain == trustedGoToolchainSHA256("go version go1.25.4 linux/amd64") {
+		environment != contract.TrustedGoEnvironmentSHA256() || toolchain != contract.TrustedGoToolchainSHA256(version) ||
+		toolchain == contract.TrustedGoToolchainSHA256("go version go1.25.4 linux/amd64") {
 		t.Fatalf("runner identities are not stable or distinct: env=%q toolchain=%q", environment, toolchain)
 	}
 	var workEnvFound bool
-	for _, entry := range trustedGoEnvironmentContract {
-		if entry.name == "GOWORK" && entry.value == "off" {
+	for _, entry := range contract.TrustedGoEnvironment() {
+		if entry.Name == "GOWORK" && entry.Value == "off" {
 			workEnvFound = true
 		}
 	}

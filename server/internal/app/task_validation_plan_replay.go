@@ -307,7 +307,7 @@ func EvaluateTaskValidationPlanReplay(plan task.Plan, evidence *TaskValidationRe
 
 	hasUnknown, hasFailure := len(provided) != len(expected) || unresolvedPlanEvidence, false
 	var sharedWorkspaceID, sharedViewID, sharedManifest string
-	var sharedBindingVersion, sharedCheckpointRevision int64
+	var sharedBindingVersion int64
 	var sharedHostID, sharedHostInstanceID, sharedInputManifest string
 	var sharedHostGeneration, sharedControlVersion, sharedInputRevision int64
 	for _, item := range expected {
@@ -322,8 +322,8 @@ func EvaluateTaskValidationPlanReplay(plan task.Plan, evidence *TaskValidationRe
 		}
 		switch fact.Status {
 		case TaskValidationReplayFail:
-			if (fact.ExitCode != 0 || fact.TimedOut) && validSyncDigest(fact.WorkspaceSnapshotSHA256Before) &&
-				fact.WorkspaceSnapshotSHA256Before == fact.WorkspaceSnapshotSHA256After {
+			if (fact.ExitCode != 0 || fact.TimedOut) &&
+				taskValidationFinalWorkspaceSnapshotProofMatchesCheck(evidence.FinalWorkspaceSnapshotProof, fact) {
 				hasFailure = true
 			} else {
 				hasUnknown = true
@@ -336,12 +336,12 @@ func EvaluateTaskValidationPlanReplay(plan task.Plan, evidence *TaskValidationRe
 			}
 			if sharedWorkspaceID == "" {
 				sharedWorkspaceID, sharedViewID, sharedManifest = fact.WorkspaceID, fact.WorkspaceViewID, fact.WorkspaceSnapshotSHA256Before
-				sharedBindingVersion, sharedCheckpointRevision = fact.WorkspaceBindingVersion, fact.WorkspaceCheckpointRevision
+				sharedBindingVersion = fact.WorkspaceBindingVersion
 				sharedHostID, sharedHostGeneration, sharedHostInstanceID = fact.HostID, fact.HostRuntimeGeneration, fact.HostRuntimeInstanceID
 				sharedControlVersion, sharedInputRevision, sharedInputManifest = fact.HostControlVersion, fact.InputRevision, fact.InputManifestSHA256
 			} else if sharedWorkspaceID != fact.WorkspaceID || sharedViewID != fact.WorkspaceViewID ||
 				sharedManifest != fact.WorkspaceSnapshotSHA256Before || sharedBindingVersion != fact.WorkspaceBindingVersion ||
-				sharedCheckpointRevision != fact.WorkspaceCheckpointRevision || sharedHostID != fact.HostID ||
+				sharedHostID != fact.HostID ||
 				sharedHostGeneration != fact.HostRuntimeGeneration || sharedHostInstanceID != fact.HostRuntimeInstanceID ||
 				sharedControlVersion != fact.HostControlVersion || sharedInputRevision != fact.InputRevision ||
 				sharedInputManifest != fact.InputManifestSHA256 {
@@ -426,7 +426,15 @@ func ValidTaskValidationFinalWorkspaceSnapshotProof(claim TaskValidationReviewCl
 func TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim TaskValidationReviewClaim,
 	baseline TaskValidationReplaySnapshotBaseline, checks []TaskValidationReplayCheckEvidence,
 	proof *TaskValidationFinalWorkspaceSnapshotProof) bool {
-	if !ValidTaskValidationFinalWorkspaceSnapshotProof(claim, proof) || len(checks) == 0 ||
+	return TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline(claim, baseline, proof) &&
+		TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(proof, checks)
+}
+
+// TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline validates the
+// current snapshot independently of whether its checks have completed.
+func TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline(claim TaskValidationReviewClaim,
+	baseline TaskValidationReplaySnapshotBaseline, proof *TaskValidationFinalWorkspaceSnapshotProof) bool {
+	if !ValidTaskValidationFinalWorkspaceSnapshotProof(claim, proof) ||
 		baseline.OwnerID != claim.OwnerID || baseline.InitiatorID != claim.InitiatorID ||
 		baseline.ConversationID != claim.ConversationID || baseline.TaskID != claim.TaskID ||
 		baseline.TaskRevision != claim.TaskRevision || baseline.HostState != "running" || baseline.HostControlState != "ai" ||
@@ -437,7 +445,7 @@ func TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim TaskValidation
 		baseline.InputManifestSHA256 != proof.InputManifestSHA256 {
 		return false
 	}
-	return TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(proof, checks)
+	return true
 }
 
 // TaskValidationFinalWorkspaceSnapshotProofMatchesChecks binds every passed
@@ -448,18 +456,26 @@ func TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(proof *TaskValidatio
 		return false
 	}
 	for _, check := range checks {
-		if check.Status != TaskValidationReplayPass || check.TaskID != proof.Claim.TaskID || check.TaskRevision != proof.Claim.TaskRevision ||
-			check.HostID != proof.HostID || check.HostRuntimeGeneration != proof.RuntimeGeneration ||
-			check.HostRuntimeInstanceID != proof.RuntimeInstanceID || check.HostControlVersion != proof.ControlVersion ||
-			check.WorkspaceID != proof.WorkspaceID || check.WorkspaceBindingVersion != proof.BindingVersion ||
-			check.InputRevision != proof.InputRevision || check.InputManifestSHA256 != proof.InputManifestSHA256 ||
-			check.WorkspaceCheckpointRevision != proof.WorkspaceCheckpointRevision || check.WorkspaceViewID != proof.ViewID ||
-			check.WorkspaceSnapshotSHA256Before != check.WorkspaceSnapshotSHA256After ||
-			check.WorkspaceSnapshotSHA256After != proof.SnapshotSHA256 {
+		if check.Status != TaskValidationReplayPass || !taskValidationFinalWorkspaceSnapshotProofMatchesCheck(proof, check) {
 			return false
 		}
 	}
 	return true
+}
+
+func taskValidationFinalWorkspaceSnapshotProofMatchesCheck(proof *TaskValidationFinalWorkspaceSnapshotProof,
+	check TaskValidationReplayCheckEvidence) bool {
+	return proof != nil && ValidTaskValidationFinalWorkspaceSnapshotProof(proof.Claim, proof) && check.CandidatePublicationVerified &&
+		check.TaskID == proof.Claim.TaskID && check.TaskRevision == proof.Claim.TaskRevision &&
+		check.HostID == proof.HostID && check.HostRuntimeGeneration == proof.RuntimeGeneration &&
+		check.HostRuntimeInstanceID == proof.RuntimeInstanceID && check.HostControlVersion == proof.ControlVersion &&
+		check.WorkspaceID == proof.WorkspaceID && check.WorkspaceBindingVersion == proof.BindingVersion &&
+		check.InputRevision == proof.InputRevision && check.InputManifestSHA256 == proof.InputManifestSHA256 &&
+		check.WorkspaceCheckpointRevision >= proof.InputRevision && check.WorkspaceCheckpointRevision <= proof.WorkspaceCheckpointRevision &&
+		check.WorkspaceViewID == proof.ViewID &&
+		validSyncDigest(check.WorkspaceSnapshotSHA256Before) &&
+		check.WorkspaceSnapshotSHA256Before == check.WorkspaceSnapshotSHA256After &&
+		check.WorkspaceSnapshotSHA256After == proof.SnapshotSHA256
 }
 
 func sameTaskValidationReviewClaim(left, right TaskValidationReviewClaim) bool {

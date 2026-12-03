@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"time"
@@ -12,6 +13,10 @@ import (
 
 	"morde/server/internal/domain"
 )
+
+// ErrTaskValidationGatePending means the final candidate gate needs to be
+// checked again before an independent review can be finalized.
+var ErrTaskValidationGatePending = errors.New("task validation candidate gate is pending")
 
 type TaskValidationReviewClaim struct {
 	OwnerID             string
@@ -63,7 +68,10 @@ type TaskValidationReviewModel struct {
 }
 
 type TaskValidationReviewCompletion struct {
-	Claim                       TaskValidationReviewClaim
+	Claim TaskValidationReviewClaim
+	// GatePlanRevision binds a fix-task review to its authenticated pre-review
+	// gate. Nil means the review began without a FixPlan gate.
+	GatePlanRevision            *int64
 	SessionID                   string
 	ResponseText                string
 	ExecutionModel              TaskValidationReviewModel
@@ -271,6 +279,8 @@ func validTaskValidationReviewText(value string, limit int) bool {
 type TaskValidationReviewQueue interface {
 	ClaimTaskValidationReviews(context.Context, string, time.Duration, int32) ([]TaskValidationReviewClaim, error)
 	RetryTaskValidationReview(context.Context, TaskValidationReviewClaim, time.Duration) (bool, error)
+	EvaluateTaskValidationReviewGate(context.Context, TaskValidationReviewClaim, *TaskValidationFinalWorkspaceSnapshotProof) (*TaskValidationReplayEvidence, error)
+	DeferTaskValidationReviewForGate(context.Context, TaskValidationReviewClaim, time.Duration) (bool, error)
 	CompleteTaskValidationReview(context.Context, TaskValidationReviewCompletion) (bool, error)
 }
 

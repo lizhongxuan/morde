@@ -44,7 +44,7 @@ func (r *RuntimeTaskValidationFinalWorkspaceSnapshotReader) ReadTaskValidationFi
 		current.DesiredRevision == nil || *current.DesiredRevision != claim.TaskRevision {
 		return nil, nil, domain.NewError(domain.CodeInvalidArgument, "Task validation final Workspace snapshot identity is invalid")
 	}
-	check, ok := passingReplayCheck(replay)
+	check, ok := taskValidationSnapshotCheck(replay, current)
 	if !ok {
 		return nil, nil, nil
 	}
@@ -53,7 +53,8 @@ func (r *RuntimeTaskValidationFinalWorkspaceSnapshotReader) ReadTaskValidationFi
 		check.TaskID != current.ID || check.HostID != current.HostID || check.WorkspaceID != current.WorkspaceID ||
 		check.HostRuntimeGeneration < 1 || check.HostRuntimeInstanceID == "" || check.HostControlVersion < 0 ||
 		check.WorkspaceBindingVersion < 1 || check.InputRevision != *current.InputRevision ||
-		check.WorkspaceCheckpointRevision != *current.WorkspaceCheckpointRevision ||
+		!check.CandidatePublicationVerified || check.WorkspaceCheckpointRevision < *current.InputRevision ||
+		check.WorkspaceCheckpointRevision > *current.WorkspaceCheckpointRevision ||
 		check.InputManifestSHA256 != hex.EncodeToString(current.ContextDigest) ||
 		check.WorkspaceViewID == "" || !validSyncDigest(check.InputManifestSHA256) {
 		return nil, nil, domain.NewError(domain.CodeWorkspaceConflict, "Task validation check Workspace identity is incomplete")
@@ -125,11 +126,31 @@ func releaseTaskValidationWorkspaceSnapshotFence(ctx context.Context, release fu
 	return release(cleanupCtx)
 }
 
-func passingReplayCheck(replay *TaskValidationReplayEvidence) (TaskValidationReplayCheckEvidence, bool) {
+func taskValidationSnapshotCheck(replay *TaskValidationReplayEvidence, current task.Task) (TaskValidationReplayCheckEvidence, bool) {
+	if replay == nil || current.CurrentRevision == nil || current.InputRevision == nil ||
+		current.WorkspaceCheckpointRevision == nil || len(current.ContextDigest) != 32 {
+		return TaskValidationReplayCheckEvidence{}, false
+	}
 	for _, check := range replay.Checks {
-		if check.Status == TaskValidationReplayPass {
-			return check, true
+		if !check.CandidatePublicationVerified ||
+			check.Status != TaskValidationReplayPass && check.Status != TaskValidationReplayFail ||
+			check.ExitCode < 0 || check.ExitCode > 255 ||
+			check.Status == TaskValidationReplayPass && (check.ExitCode != 0 || check.TimedOut) ||
+			check.Status == TaskValidationReplayFail && check.ExitCode == 0 && !check.TimedOut ||
+			check.TaskID != current.ID || check.TaskRevision != *current.CurrentRevision ||
+			check.PlanRevision != replay.PlanRevision || check.HostID != current.HostID ||
+			check.HostRuntimeGeneration < 1 || !validReplayRuntimeInstanceID(check.HostRuntimeInstanceID) ||
+			check.HostControlVersion < 0 || check.WorkspaceID != current.WorkspaceID ||
+			check.WorkspaceBindingVersion < 1 || check.InputRevision != *current.InputRevision ||
+			check.WorkspaceCheckpointRevision < *current.InputRevision ||
+			check.WorkspaceCheckpointRevision > *current.WorkspaceCheckpointRevision ||
+			check.InputManifestSHA256 != hex.EncodeToString(current.ContextDigest) ||
+			!taskWorkspaceViewIDPattern.MatchString(check.WorkspaceViewID) ||
+			!validSyncDigest(check.WorkspaceSnapshotSHA256Before) ||
+			check.WorkspaceSnapshotSHA256Before != check.WorkspaceSnapshotSHA256After {
+			continue
 		}
+		return check, true
 	}
 	return TaskValidationReplayCheckEvidence{}, false
 }

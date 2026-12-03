@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"testing"
 
+	"morde-runtime/contract"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain/task"
 )
@@ -125,13 +127,39 @@ func TestTaskValidationRunnerCoverageReceiptFailsClosedOnIncompleteFacts(t *test
 	}
 }
 
+func TestTaskValidationRunnerCoverageRejectsMissingOrChangedEnvironmentIdentity(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeFullSuite,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	claim, current, row, shell, receipt := taskValidationRunnerCoverageFixture(check)
+	receipt.EnvironmentSHA256 = contract.TrustedGoEnvironmentSHA256()
+	receipt.ToolchainSHA256 = contract.TrustedGoToolchainSHA256(receipt.RunnerVersion)
+	for name, mutate := range map[string]func(*app.TaskValidationRunnerCoverageReceipt){
+		"missing environment": func(value *app.TaskValidationRunnerCoverageReceipt) { value.EnvironmentSHA256 = "" },
+		"changed environment": func(value *app.TaskValidationRunnerCoverageReceipt) {
+			value.EnvironmentSHA256 = hashTextDigest("other environment")
+		},
+		"missing toolchain": func(value *app.TaskValidationRunnerCoverageReceipt) { value.ToolchainSHA256 = "" },
+		"changed toolchain": func(value *app.TaskValidationRunnerCoverageReceipt) {
+			value.ToolchainSHA256 = hashTextDigest("other toolchain")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := receipt
+			mutate(&changed)
+			if validTaskValidationRunnerCoverageReceipt(&changed, check, claim, current, row, shell) {
+				t.Fatal("runner coverage accepted missing or mismatched environment identity")
+			}
+		})
+	}
+}
+
 func TestTaskValidationRegressionRunnerReceiptVerifiesBoundFailureFacts(t *testing.T) {
 	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, ScopeMode: task.PlanVerificationScopeFullSuite,
 		Command: "go test ./...", CoveragePaths: []string{"server"}}
 	claim, current, row, shell, receipt := taskValidationRunnerCoverageFixture(check)
 	receipt.TestDefinitionSHA256 = receipt.DiscoveredSourceInventorySHA256
-	receipt.EnvironmentSHA256 = hashTextDigest("fixed Go runner environment")
-	receipt.ToolchainSHA256 = taskValidationGoToolchainSHA256(receipt.RunnerVersion)
+	receipt.EnvironmentSHA256 = contract.TrustedGoEnvironmentSHA256()
+	receipt.ToolchainSHA256 = contract.TrustedGoToolchainSHA256(receipt.RunnerVersion)
 	receipt.PassedTestCount = 0
 	receipt.FailedTestCount = 1
 	receipt.PassedTestRootCount = 0
@@ -231,7 +259,9 @@ func taskValidationRunnerCoverageFixture(check task.PlanVerificationCheck) (app.
 	testInventory := hashTextDigest("test and example roots")
 	receipt := app.TaskValidationRunnerCoverageReceipt{
 		Version: 1, OperationID: row.executionID, Runner: "go", RunnerVersion: "go version go1.25.3 linux/amd64",
-		ScopeMode: string(check.ScopeMode), ScopeContract: taskValidationRunnerCoverageScopeContract,
+		EnvironmentSHA256: contract.TrustedGoEnvironmentSHA256(),
+		ToolchainSHA256:   contract.TrustedGoToolchainSHA256("go version go1.25.3 linux/amd64"),
+		ScopeMode:         string(check.ScopeMode), ScopeContract: taskValidationRunnerCoverageScopeContract,
 		PackageSelector: "./...", ExactCommandSHA256: hex.EncodeToString(commandDigest[:]),
 		TaskID: claim.TaskID, WorkspaceID: current.workspaceID,
 		WorkspaceDirectory: claim.TaskID + "/" + viewID, BindingVersion: row.operationBindingVersion,

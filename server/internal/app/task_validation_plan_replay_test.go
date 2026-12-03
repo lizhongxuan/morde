@@ -63,6 +63,161 @@ func TestEvaluateTaskValidationPlanReplayUsesTypedChecksAndWorkspaceSnapshot(t *
 	}
 }
 
+func TestEvaluateTaskValidationPlanReplayDoesNotAttributeFailureToAnotherCandidate(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	plan := task.Plan{TaskRevision: 4, Revision: 2, Goal: "Fix the bug", CostEstimateState: "unknown",
+		FixPlan: &task.FixPlan{}, Steps: []task.PlanStep{{ID: "verify", Title: "Verify", Status: task.PlanStepCompleted,
+			VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check}}}
+	current := taskValidationReplayCheckFixture(plan, "verify", check, 2)
+	staleFailure := current
+	staleFailure.Status, staleFailure.ExitCode = TaskValidationReplayFail, 1
+	staleFailure.WorkspaceSnapshotSHA256Before, staleFailure.WorkspaceSnapshotSHA256After = strings.Repeat("a", 64), strings.Repeat("a", 64)
+	evidence := &TaskValidationReplayEvidence{PlanRevision: plan.Revision, FinalWorkspaceSnapshotProof: taskValidationFinalWorkspaceProofFixture(current),
+		Checks: []TaskValidationReplayCheckEvidence{staleFailure}}
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("old candidate's failed check attributed to current candidate: got %q, want pending", got)
+	}
+	current.Status, current.ExitCode = TaskValidationReplayFail, 1
+	evidence.Checks[0] = current
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayFail {
+		t.Fatalf("current candidate's verified failure = %q, want fail", got)
+	}
+	for name, mutate := range map[string]func(*TaskValidationReplayCheckEvidence){
+		"task":       func(fact *TaskValidationReplayCheckEvidence) { fact.TaskID = "q7654321" },
+		"host":       func(fact *TaskValidationReplayCheckEvidence) { fact.HostID = "h7654321" },
+		"runtime":    func(fact *TaskValidationReplayCheckEvidence) { fact.HostRuntimeGeneration++ },
+		"workspace":  func(fact *TaskValidationReplayCheckEvidence) { fact.WorkspaceID = "w7654321" },
+		"binding":    func(fact *TaskValidationReplayCheckEvidence) { fact.WorkspaceBindingVersion++ },
+		"checkpoint": func(fact *TaskValidationReplayCheckEvidence) { fact.WorkspaceCheckpointRevision++ },
+		"view":       func(fact *TaskValidationReplayCheckEvidence) { fact.WorkspaceViewID = "v" + strings.Repeat("d", 64) },
+		"input":      func(fact *TaskValidationReplayCheckEvidence) { fact.InputRevision++ },
+		"snapshot changed": func(fact *TaskValidationReplayCheckEvidence) {
+			fact.WorkspaceSnapshotSHA256After = strings.Repeat("d", 64)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fact := current
+			mutate(&fact)
+			candidateEvidence := *evidence
+			candidateEvidence.Checks = []TaskValidationReplayCheckEvidence{fact}
+			if got := EvaluateTaskValidationPlanReplay(plan, &candidateEvidence); got != TaskValidationReplayPending {
+				t.Fatalf("failure with different %s = %q, want pending", name, got)
+			}
+		})
+	}
+}
+
+func TestEvaluateTaskValidationPlanReplayRequiresChecksForCurrentCandidateAndDefinition(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	plan := task.Plan{TaskRevision: 4, Revision: 2, Goal: "Fix the bug", CostEstimateState: "unknown",
+		FixPlan: &task.FixPlan{}, Steps: []task.PlanStep{
+			{ID: "unit", Title: "Unit tests", Status: task.PlanStepCompleted,
+				VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check},
+			{ID: "integration", Title: "Integration tests", Status: task.PlanStepCompleted,
+				VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check},
+		}}
+	a1 := taskValidationReplayCheckFixture(plan, "unit", check, 1)
+	a2 := taskValidationReplayCheckFixture(plan, "integration", check, 2)
+	a2.OperationID = "o7654321"
+	evidence := &TaskValidationReplayEvidence{PlanRevision: plan.Revision, RequirementSetVerified: true,
+		FinalWorkspaceSnapshotVerified: true, FinalWorkspaceSnapshotProof: taskValidationFinalWorkspaceProofFixture(a1),
+		Checks: []TaskValidationReplayCheckEvidence{a1, a2}}
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPass {
+		t.Fatalf("candidate A complete checks = %q, want pass", got)
+	}
+	b1, b2 := a1, a2
+	b1.OperationID, b2.OperationID = "o2345678", "o3456789"
+	b1.RunSequence, b2.RunSequence = 3, 4
+	b1.WorkspaceSnapshotSHA256Before, b1.WorkspaceSnapshotSHA256After = strings.Repeat("e", 64), strings.Repeat("e", 64)
+	b2.WorkspaceSnapshotSHA256Before, b2.WorkspaceSnapshotSHA256After = strings.Repeat("e", 64), strings.Repeat("e", 64)
+	evidence.FinalWorkspaceSnapshotProof = taskValidationFinalWorkspaceProofFixture(b1)
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("candidate A results against candidate B = %q, want pending", got)
+	}
+	evidence.Checks[0] = b1
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("candidate B partial checks = %q, want pending", got)
+	}
+	evidence.Checks[1] = b2
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPass {
+		t.Fatalf("candidate B complete checks = %q, want pass", got)
+	}
+	changedCheck := check
+	changedCheck.Command = "go test -race ./..."
+	changedPlan := plan
+	changedPlan.Steps = append([]task.PlanStep(nil), plan.Steps...)
+	changedPlan.Steps[0].VerificationCheck = &changedCheck
+	if got := EvaluateTaskValidationPlanReplay(changedPlan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("changed check definition with old results = %q, want pending", got)
+	}
+}
+
+func TestEvaluateTaskValidationPlanReplayAcceptsPublishedCandidateFromCheckedBase(t *testing.T) {
+	check := task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+		Command: "go test ./...", CoveragePaths: []string{"server"}}
+	plan := task.Plan{TaskRevision: 4, Revision: 2, Goal: "Fix the bug", CostEstimateState: "unknown",
+		FixPlan: &task.FixPlan{}, Steps: []task.PlanStep{
+			{ID: "unit", Title: "Unit tests", Status: task.PlanStepCompleted,
+				VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check},
+			{ID: "integration", Title: "Integration tests", Status: task.PlanStepCompleted,
+				VerificationApplicability: task.PlanVerificationApplicabilityCheck, VerificationCheck: &check},
+		}}
+	beforePublication := taskValidationReplayCheckFixture(plan, "unit", check, 1)
+	afterPublication := taskValidationReplayCheckFixture(plan, "integration", check, 2)
+	afterPublication.OperationID = "o7654321"
+	afterPublication.WorkspaceCheckpointRevision++
+	proof := taskValidationFinalWorkspaceProofFixture(afterPublication)
+	evidence := &TaskValidationReplayEvidence{PlanRevision: plan.Revision, RequirementSetVerified: true,
+		FinalWorkspaceSnapshotVerified: true, FinalWorkspaceSnapshotProof: proof,
+		Checks: []TaskValidationReplayCheckEvidence{beforePublication, afterPublication}}
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPass {
+		t.Fatalf("same published content checked before and after publication = %q, want pass", got)
+	}
+	evidence.Checks[0].CandidatePublicationVerified = false
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("unverified pre-publication check = %q, want pending", got)
+	}
+	evidence.Checks[0].CandidatePublicationVerified = true
+	evidence.Checks[1].CandidatePublicationVerified = false
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("unverified published-check identity = %q, want pending", got)
+	}
+	evidence.Checks[1].CandidatePublicationVerified = true
+	evidence.Checks[0].WorkspaceSnapshotSHA256Before, evidence.Checks[0].WorkspaceSnapshotSHA256After = strings.Repeat("a", 64), strings.Repeat("a", 64)
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("old candidate content with publication marker = %q, want pending", got)
+	}
+	evidence.Checks[0] = beforePublication
+	evidence.Checks[0].Status, evidence.Checks[0].ExitCode = TaskValidationReplayFail, 1
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayFail {
+		t.Fatalf("failure on checked published content = %q, want fail", got)
+	}
+	evidence.Checks[0].CandidatePublicationVerified = false
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("unverified failure = %q, want pending", got)
+	}
+}
+
+func TestTaskValidationCandidatePublicationMarkerIsNotSerialized(t *testing.T) {
+	fact := TaskValidationReplayCheckEvidence{CandidatePublicationVerified: true}
+	encoded, err := json.Marshal(fact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "CandidatePublicationVerified") || strings.Contains(string(encoded), "candidate_publication_verified") {
+		t.Fatal("server-only candidate publication marker was serialized")
+	}
+	var supplied TaskValidationReplayCheckEvidence
+	if err := json.Unmarshal([]byte(`{"CandidatePublicationVerified":true,"candidate_publication_verified":true}`), &supplied); err != nil {
+		t.Fatal(err)
+	}
+	if supplied.CandidatePublicationVerified {
+		t.Fatal("caller supplied candidate publication marker was accepted")
+	}
+}
+
 func TestEvaluateTaskValidationRedGreenPairRequiresBoundBaselineAndFinalCandidate(t *testing.T) {
 	pair := taskValidationRedGreenPairFixture(t)
 	if got := EvaluateTaskValidationRedGreenPair(pair); got != TaskValidationRedGreenPairRedToGreen {
@@ -263,6 +418,10 @@ func TestEvaluateTaskValidationPlanReplayReportsVerifiedFailureWithIncompleteReq
 	fact.Status, fact.ExitCode = TaskValidationReplayFail, 1
 	evidence := &TaskValidationReplayEvidence{PlanRevision: plan.Revision,
 		PlanStepsWithoutChecks: []string{"implement"}, Checks: []TaskValidationReplayCheckEvidence{fact}}
+	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayPending {
+		t.Fatalf("failed check without a current snapshot proof = %q, want pending", got)
+	}
+	evidence.FinalWorkspaceSnapshotProof = taskValidationFinalWorkspaceProofFixture(fact)
 	if got := EvaluateTaskValidationPlanReplay(plan, evidence); got != TaskValidationReplayFail {
 		t.Fatalf("verified failing check with an incomplete requirement set = %q, want fail", got)
 	}
@@ -394,6 +553,12 @@ func TestTaskValidationFinalWorkspaceProofRequiresExactClaimAndOperationFence(t 
 	if !TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, baseline, checks, proof) {
 		t.Fatal("matching final Workspace proof was rejected")
 	}
+	failedCheck := check
+	failedCheck.Status, failedCheck.ExitCode = TaskValidationReplayFail, 1
+	if !TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline(claim, baseline, proof) ||
+		TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, baseline, []TaskValidationReplayCheckEvidence{failedCheck}, proof) {
+		t.Fatal("current snapshot identity must be verifiable independently of check success")
+	}
 
 	changedClaim := claim
 	changedClaim.ClaimGeneration++
@@ -408,7 +573,8 @@ func TestTaskValidationFinalWorkspaceProofRequiresExactClaimAndOperationFence(t 
 	}
 	changedBaseline := baseline
 	changedBaseline.WorkspaceCheckpointRevision++
-	if TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, changedBaseline, checks, proof) {
+	if TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline(claim, changedBaseline, proof) ||
+		TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, changedBaseline, checks, proof) {
 		t.Fatal("proof for a stale Task checkpoint was accepted")
 	}
 }
@@ -603,9 +769,10 @@ func taskValidationReplayCheckFixture(plan task.Plan, checkID string, check task
 		CheckID: checkID, TaskID: "q1234567", Kind: check.Kind, Basis: check.Basis, ScopeMode: check.ScopeMode,
 		CoveragePaths: append([]string(nil), check.CoveragePaths...), Selectors: append([]string(nil), check.Selectors...),
 		RequirementIDs: append([]task.PlanVerificationRequirementID(nil), check.RequirementIDs...), RequirementSource: check.RequirementSource,
-		RequirementSourceVerified: check.Basis == task.PlanVerificationCheckRiskSelected,
-		ActualCoverageVerified:    true,
-		Status:                    TaskValidationReplayPass, TaskRevision: plan.TaskRevision, PlanRevision: plan.Revision,
+		RequirementSourceVerified:    check.Basis == task.PlanVerificationCheckRiskSelected,
+		ActualCoverageVerified:       true,
+		CandidatePublicationVerified: true,
+		Status:                       TaskValidationReplayPass, TaskRevision: plan.TaskRevision, PlanRevision: plan.Revision,
 		OperationID: "o1234567", CallID: "call-" + checkID, RequestSHA256: strings.Repeat("1", 64),
 		CommandSHA256: commandSHA, CheckSHA256: checkSHA, CoverageSHA256: coverageSHA, RunSequence: runSequence,
 		WorkspaceID: "w1234567", WorkspaceBindingVersion: 3, WorkspaceCheckpointRevision: 9,

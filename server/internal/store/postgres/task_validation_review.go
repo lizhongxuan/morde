@@ -110,6 +110,100 @@ WHERE task_id=$1 AND task_revision=$2 AND state='processing' AND lease_owner=$3 
 	return result.RowsAffected() == 1, nil
 }
 
+// Waiting for candidate evidence is not a failed independent review. Release
+// only this still-current claim and undo the attempt charged at claim time.
+func (s *Store) DeferTaskValidationReviewForGate(ctx context.Context, claim app.TaskValidationReviewClaim, delay time.Duration) (bool, error) {
+	if ctx == nil || !app.ValidTaskValidationReviewClaim(claim) || delay < 0 || delay > 30*time.Minute || delay%time.Second != 0 {
+		return false, domain.InvalidArgument("task_validation_review_claim", "Task validation review gate deferral is invalid")
+	}
+	var deferred bool
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		_, current, err := loadTaskValidationReviewScopeInTx(ctx, tx, claim)
+		if err != nil || !current {
+			return err
+		}
+		result, err := tx.Exec(ctx, `UPDATE task_validation_reviews review
+SET state='pending',attempts=review.attempts-1,
+    available_at=clock_timestamp()+($8::bigint*interval '1 second'),
+    lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp()
+WHERE review.task_id=$1 AND review.task_revision=$2 AND review.state='processing'
+  AND review.lease_owner=$3 AND review.claim_generation=$4 AND review.lease_expires_at>clock_timestamp()
+	  AND review.owner_id=$5 AND review.result_event_sequence=$6 AND review.result_sha256=$7 AND review.attempts>0`,
+			claim.TaskID, claim.TaskRevision, claim.LeaseOwner, claim.ClaimGeneration, claim.OwnerID,
+			claim.ResultEventSequence, claim.ResultSHA256, int64(delay/time.Second))
+		if err != nil {
+			return fmt.Errorf("defer Task validation review for candidate gate: %w", err)
+		}
+		deferred = result.RowsAffected() == 1
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return deferred, nil
+}
+
+// Re-evaluate H07 with the same current identity and authorization fences used
+// when completing the review. The snapshot remains provisional until the
+// completion transaction independently evaluates it again.
+func (s *Store) EvaluateTaskValidationReviewGate(ctx context.Context, claim app.TaskValidationReviewClaim,
+	proof *app.TaskValidationFinalWorkspaceSnapshotProof) (*app.TaskValidationReplayEvidence, error) {
+	if ctx == nil || !app.ValidTaskValidationReviewClaim(claim) {
+		return nil, domain.InvalidArgument("task_validation_review_claim", "Task validation review gate claim is invalid")
+	}
+	var evidence *app.TaskValidationReplayEvidence
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		projectFence, workspaceID, workspaceActorID, err := lockTaskValidationReviewWorkspaceFence(ctx, tx, claim.TaskID)
+		if err != nil {
+			return err
+		}
+		_, current, err := loadTaskValidationReviewScopeInTx(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return domain.NewError(domain.CodeConflict, "Task validation review claim is no longer current")
+		}
+		taskRow, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: claim.TaskID, OwnerID: claim.OwnerID})
+		if err != nil {
+			return fmt.Errorf("read Task authorization for validation gate: %w", err)
+		}
+		if taskRow.InitiatorID != workspaceActorID || taskRow.WorkspaceID.Valid && taskRow.WorkspaceID.String != workspaceID ||
+			!taskRow.WorkspaceID.Valid && workspaceID != "" {
+			return domain.NewError(domain.CodeConflict, "Task Workspace binding changed before validation gate")
+		}
+		if projectFence.projectID != "" {
+			if err := verifyProjectTaskWorkspaceFence(ctx, tx, claim.TaskID, projectFence); err != nil {
+				return err
+			}
+		}
+		authorized, err := requireCurrentTaskAuthorization(ctx, tx, taskRow)
+		if err != nil {
+			return err
+		}
+		if !authorized {
+			return domain.NewError(domain.CodeForbidden, "Task authorization is no longer current")
+		}
+		plan, err := latestTaskPlan(ctx, tx, claim.TaskID, claim.TaskRevision)
+		if err != nil {
+			return err
+		}
+		if plan == nil || plan.FixPlan == nil {
+			return nil
+		}
+		taskFacts, err := readTaskValidationReplayTask(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		evidence, err = s.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, taskFacts, proof)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return evidence, nil
+}
+
 func (s *Store) IsCurrentTaskValidationReviewClaim(ctx context.Context, claim app.TaskValidationReviewClaim) (bool, error) {
 	if ctx == nil || !app.ValidTaskValidationReviewClaim(claim) {
 		return false, domain.InvalidArgument("task_validation_review_claim", "Task validation review claim is invalid")
@@ -222,6 +316,43 @@ FOR UPDATE OF task`, claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.Resu
 		if !current {
 			return nil
 		}
+		// The reviewer may have run while the candidate or final Runtime
+		// snapshot changed. Re-evaluate before persisting any reviewed state;
+		// pending or failed checks remain retryable without consuming a review
+		// attempt or emitting a validation delivery.
+		plan, err := latestTaskPlan(ctx, tx, claim.TaskID, claim.TaskRevision)
+		if err != nil {
+			return err
+		}
+		if completion.GatePlanRevision != nil && (plan == nil || plan.FixPlan == nil || plan.Revision != *completion.GatePlanRevision) {
+			return app.ErrTaskValidationGatePending
+		}
+		if plan != nil && plan.FixPlan != nil {
+			if completion.GatePlanRevision == nil || plan.Revision != *completion.GatePlanRevision {
+				return app.ErrTaskValidationGatePending
+			}
+			hasTypedCheck := false
+			for _, step := range plan.Steps {
+				if step.VerificationCheck != nil {
+					hasTypedCheck = true
+					break
+				}
+			}
+			if !hasTypedCheck {
+				return app.ErrTaskValidationGatePending
+			}
+			currentFacts, err := readTaskValidationReplayTask(ctx, tx, claim)
+			if err != nil {
+				return err
+			}
+			replay, err := s.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, currentFacts, completion.FinalWorkspaceSnapshotProof)
+			if err != nil {
+				return err
+			}
+			if replay == nil || replay.State != app.TaskValidationReplayPass || !replay.FinalWorkspaceSnapshotVerified {
+				return app.ErrTaskValidationGatePending
+			}
+		}
 		if scope.ExecutionCallID == "" || completion.ExecutionModel.CallID != scope.ExecutionCallID {
 			return domain.NewError(domain.CodeConflict, "Task validation review is not bound to the current execution model response")
 		}
@@ -260,10 +391,31 @@ FOR UPDATE OF task`, claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.Resu
 		if err != nil || len(artifactContentEvidence) > app.MaxTaskValidationReviewArtifactProofBytes {
 			return domain.InvalidArgument("task_validation_review", "Task artifact content proof exceeds its limit")
 		}
+		// Only retain a proof that was used to authenticate a typed fix-task
+		// replay in this transaction. Legacy and non-fix reviews remain null.
+		var snapshotEvidence []byte
+		if completion.FinalWorkspaceSnapshotProof != nil && (facts.ReplayVerified || facts.ReplayFailed) {
+			plan, err := latestTaskPlan(ctx, tx, claim.TaskID, claim.TaskRevision)
+			if err != nil {
+				return err
+			}
+			if plan != nil && plan.FixPlan != nil {
+				for _, step := range plan.Steps {
+					if step.VerificationCheck != nil {
+						snapshotEvidence, err = json.Marshal(completion.FinalWorkspaceSnapshotProof)
+						if err != nil || len(snapshotEvidence) > 8192 {
+							return domain.InvalidArgument("task_validation_review", "Task final Workspace snapshot proof exceeds its limit")
+						}
+						break
+					}
+				}
+			}
+		}
 		updated, err := tx.Exec(ctx, `UPDATE task_validation_reviews review
 SET state='reviewed',lease_owner=NULL,lease_expires_at=NULL,
     validation_state=$25,
     artifact_content_evidence=$26::jsonb,
+    final_workspace_snapshot_proof=$27::jsonb,
     reviewer_session_id=$8,execution_model_id=$9,execution_connection_version=$10,execution_endpoint=$11,execution_configured_model=$12,
     execution_reported_model=$13,execution_model_family=$14,execution_catalog_version=$15,execution_model_call_id=$24,
     reviewer_model_id=$16,reviewer_connection_version=$17,reviewer_endpoint=$18,reviewer_configured_model=$19,reviewer_reported_model=$20,
@@ -288,7 +440,7 @@ WHERE review.task_id=$1 AND review.task_revision=$3 AND review.owner_id=$2
 			completion.ReviewerModel.Endpoint,
 			completion.ReviewerModel.ConfiguredModel, completion.ReviewerModel.ReportedModel,
 			completion.ReviewerModel.Identity.Family, completion.ReviewerModel.Identity.CatalogVersion, report,
-			completion.ExecutionModel.CallID, string(verdict.State), artifactContentEvidence)
+			completion.ExecutionModel.CallID, string(verdict.State), artifactContentEvidence, snapshotEvidence)
 		if err != nil {
 			return fmt.Errorf("complete Task validation review: %w", err)
 		}

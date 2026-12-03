@@ -674,13 +674,13 @@ type taskTerminalDeliveryValidationFacts struct {
 func (s *Store) readTaskTerminalDeliveryValidationFactsInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, result string) (taskTerminalDeliveryValidationFacts, error) {
 	var state string
-	var reportRaw, artifactProofsRaw []byte
-	err := tx.QueryRow(ctx, `SELECT validation_state,review_report,artifact_content_evidence
+	var reportRaw, artifactProofsRaw, snapshotProofRaw []byte
+	err := tx.QueryRow(ctx, `SELECT validation_state,review_report,artifact_content_evidence,final_workspace_snapshot_proof
 FROM task_validation_reviews
 WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=$4
   AND result_sha256=$5 AND claim_generation=$6 AND state='reviewed' FOR SHARE`,
 		claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.SourceEventSequence,
-		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reportRaw, &artifactProofsRaw)
+		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reportRaw, &artifactProofsRaw, &snapshotProofRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation source changed")
 	}
@@ -710,11 +710,37 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task validation artifact evidence has trailing data")
 	}
-	facts, err := s.loadTaskValidationVerdictFacts(ctx, tx,
-		app.TaskValidationReviewClaim{OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
-			TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, ResultEventSequence: claim.SourceEventSequence,
-			ResultSHA256: append([]byte(nil), claim.ResultSHA256...), ClaimGeneration: *claim.ValidationClaimGeneration,
-			LeaseOwner: "terminal-delivery-facts-reader"}, result, evidence, report, proofs)
+	if claim.ValidationClaimGeneration == nil {
+		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "Task validation generation is unavailable")
+	}
+	reviewClaim := app.TaskValidationReviewClaim{OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
+		TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, ResultEventSequence: claim.SourceEventSequence,
+		ResultSHA256: append([]byte(nil), claim.ResultSHA256...), ClaimGeneration: *claim.ValidationClaimGeneration,
+		LeaseOwner: "terminal-delivery-facts-reader"}
+	var snapshotProof *app.TaskValidationFinalWorkspaceSnapshotProof
+	if len(snapshotProofRaw) != 0 {
+		if len(snapshotProofRaw) > 8192 {
+			return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task final Workspace snapshot proof is invalid")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(snapshotProofRaw))
+		decoder.DisallowUnknownFields()
+		var value app.TaskValidationFinalWorkspaceSnapshotProof
+		if decoder.Decode(&value) != nil {
+			return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task final Workspace snapshot proof is invalid")
+		}
+		var trailing any
+		if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) ||
+			!app.ValidTaskValidationFinalWorkspaceSnapshotProof(value.Claim, &value) ||
+			value.Claim.OwnerID != reviewClaim.OwnerID || value.Claim.InitiatorID != reviewClaim.InitiatorID ||
+			value.Claim.ConversationID != reviewClaim.ConversationID || value.Claim.TaskID != reviewClaim.TaskID ||
+			value.Claim.TaskRevision != reviewClaim.TaskRevision || value.Claim.ResultEventSequence != reviewClaim.ResultEventSequence ||
+			!bytes.Equal(value.Claim.ResultSHA256, reviewClaim.ResultSHA256) || value.Claim.ClaimGeneration != reviewClaim.ClaimGeneration {
+			return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task final Workspace snapshot proof identity changed")
+		}
+		reviewClaim = value.Claim
+		snapshotProof = &value
+	}
+	facts, err := s.loadTaskValidationVerdictFacts(ctx, tx, reviewClaim, result, evidence, report, proofs, snapshotProof)
 	if err != nil {
 		return taskTerminalDeliveryValidationFacts{}, err
 	}
@@ -731,10 +757,6 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	if err != nil {
 		return taskTerminalDeliveryValidationFacts{}, fmt.Errorf("encode Task terminal delivery artifact evidence: %w", err)
 	}
-	reviewClaim := app.TaskValidationReviewClaim{OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
-		TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, ResultEventSequence: claim.SourceEventSequence,
-		ResultSHA256: append([]byte(nil), claim.ResultSHA256...), ClaimGeneration: *claim.ValidationClaimGeneration,
-		LeaseOwner: "terminal-delivery-facts-reader"}
 	verdictDigest, err := taskValidationDeliveryVerdictDigest(reviewClaim, verdict, evaluations, canonicalReport, canonicalProofs)
 	if err != nil || !bytes.Equal(verdictDigest, claim.VerdictSHA256) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation verdict digest changed")

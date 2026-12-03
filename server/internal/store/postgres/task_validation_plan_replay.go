@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"morde-runtime/contract"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -201,6 +203,10 @@ func (s *Store) loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx
 		return nil, err
 	}
 	evidence.RequirementSetVerified = requirementSetVerified
+	candidate, err := taskValidationCandidateForReplay(ctx, tx, claim, current)
+	if err != nil {
+		return nil, err
+	}
 	if err := appendTaskValidationClientObservations(ctx, tx, claim, current, plan, evidence); err != nil {
 		return nil, err
 	}
@@ -282,7 +288,27 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			// it cannot replace the candidate operation used for H07.
 			continue
 		}
-		fact := replayCheckFactFromBinding(claim, plan, current, row)
+		checkCurrent := current
+		candidateCheckpoint := candidate != nil && (row.operationCheckpoint == candidate.published.BaseRevision ||
+			row.operationCheckpoint == candidate.published.WorkspaceRevision)
+		if candidateCheckpoint {
+			checkCurrent.checkpointRevision.Int64 = row.operationCheckpoint
+		} else if candidate != nil && row.executionKind == "operation" && row.operationTaskRevision == claim.TaskRevision &&
+			row.operationWorkspaceID == current.workspaceID && row.operationCheckpoint >= 0 {
+			// This operation belongs to another Workspace revision, not the
+			// current candidate or the base used for its last publication.
+			continue
+		}
+		fact := replayCheckFactFromBinding(claim, plan, checkCurrent, row)
+		if candidateCheckpoint && (fact.Status == app.TaskValidationReplayPass || fact.Status == app.TaskValidationReplayFail) {
+			if fact.WorkspaceSnapshotSHA256Before == fact.WorkspaceSnapshotSHA256After &&
+				fact.WorkspaceSnapshotSHA256After != candidate.snapshot {
+				// Authenticated runs on other snapshots remain historical evidence.
+				continue
+			}
+			fact.CandidatePublicationVerified = fact.WorkspaceSnapshotSHA256Before == candidate.snapshot &&
+				fact.WorkspaceSnapshotSHA256After == candidate.snapshot
+		}
 		_, exists := latest[row.planStepID]
 		if exists {
 			previousSequence := latestSequence[row.planStepID]
@@ -324,7 +350,7 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			}
 		}
 	}
-	if finalProof != nil {
+	if finalProof != nil && candidate != nil && finalProof.SnapshotSHA256 == candidate.snapshot {
 		hostFence, err := readTaskValidationReplayHostFence(ctx, tx, current.hostID)
 		if err != nil {
 			return nil, err
@@ -338,9 +364,9 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			WorkspaceCheckpointRevision: current.checkpointRevision.Int64,
 			InputManifestSHA256:         hex.EncodeToString(current.contextDigest),
 		}
-		if app.TaskValidationFinalWorkspaceSnapshotProofMatchesReplay(claim, baseline, evidence.Checks, finalProof) {
-			evidence.FinalWorkspaceSnapshotVerified = true
+		if app.TaskValidationFinalWorkspaceSnapshotProofMatchesBaseline(claim, baseline, finalProof) {
 			evidence.FinalWorkspaceSnapshotProof = finalProof
+			evidence.FinalWorkspaceSnapshotVerified = app.TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(finalProof, evidence.Checks)
 			for index := range evidence.Checks {
 				runner := evidence.Checks[index].RegressionRunnerEvidence
 				if runner != nil && evidence.Checks[index].Status == app.TaskValidationReplayPass &&
@@ -1128,8 +1154,8 @@ func (s *Store) taskValidationRegressionPairReplay(ctx context.Context, tx pgx.T
 	if err != nil {
 		return nil, pending, false, nil
 	}
-	candidateManifestSHA, err := workspace.ManifestTreeWithMetadataSHA256(candidateFiles, emptyDirectories, directories)
-	if err != nil || candidateManifestSHA != finalProof.SnapshotSHA256 ||
+	candidateSnapshotSHA, err := taskValidationWorkspaceSnapshotSHA256(candidateFiles, emptyDirectories, directories)
+	if err != nil || candidateSnapshotSHA != finalProof.SnapshotSHA256 ||
 		!taskValidationPairOverlayMatchesCandidate(pair, packageSelector, candidateFiles, baselineSources) {
 		return nil, pending, false, nil
 	}
@@ -1245,7 +1271,7 @@ func validTaskValidationRegressionRunnerReceipt(receipt *app.TaskValidationRunne
 		!validReplayDigest(receipt.TestDefinitionSHA256) ||
 		receipt.TestDefinitionSHA256 != receipt.DiscoveredSourceInventorySHA256 ||
 		!validReplayDigest(receipt.EnvironmentSHA256) || !validReplayDigest(receipt.ToolchainSHA256) ||
-		receipt.ToolchainSHA256 != taskValidationGoToolchainSHA256(receipt.RunnerVersion) ||
+		receipt.ToolchainSHA256 != contract.TrustedGoToolchainSHA256(receipt.RunnerVersion) ||
 		receipt.ExecutedTestInventoryCount > maxTaskValidationRegressionTestEvents ||
 		receipt.DiscoveredTestInventoryCount > maxTaskValidationRegressionTestEvents ||
 		receipt.PassedTestRootCount > maxTaskValidationRegressionTestEvents ||
@@ -1276,6 +1302,8 @@ func validTaskValidationRunnerReceiptIdentity(receipt *app.TaskValidationRunnerC
 	if receipt == nil || check.Kind != task.PlanVerificationCheckTest || receipt.Version != 1 ||
 		receipt.OperationID == "" || receipt.OperationID != row.executionID || receipt.Runner != "go" ||
 		!validGoRunnerVersion(receipt.RunnerVersion) || receipt.ScopeContract != taskValidationRunnerCoverageScopeContract ||
+		receipt.EnvironmentSHA256 != contract.TrustedGoEnvironmentSHA256() ||
+		receipt.ToolchainSHA256 != contract.TrustedGoToolchainSHA256(receipt.RunnerVersion) ||
 		receipt.ScopeMode != string(check.ScopeMode) || !receipt.ParserComplete ||
 		receipt.TaskID != claim.TaskID || receipt.WorkspaceID != current.workspaceID ||
 		receipt.WorkspaceDirectory != claim.TaskID+"/"+receipt.WorkspaceViewID ||
@@ -1332,11 +1360,6 @@ func taskValidationPlanTargetedGoTestIdentity(check *task.PlanVerificationCheck)
 		return "", "", false
 	}
 	return testName, packageSelector, true
-}
-
-func taskValidationGoToolchainSHA256(version string) string {
-	digest := sha256.Sum256([]byte("morde.trusted-go-toolchain.v1\x00" + version))
-	return hex.EncodeToString(digest[:])
 }
 
 func validGoRunnerVersion(value string) bool {

@@ -3683,6 +3683,10 @@ func safeCloudDSHToolFailureResult(name string, result AgentToolResult) AgentToo
 	if name == runtimeToolShellExec {
 		var shell taskStepShellOutput
 		if decodeStrictRuntimeResult([]byte(result.Output), &shell) == nil && shell.ExitCode >= 0 && shell.ExitCode <= 255 {
+			var snapshotBefore, snapshotAfter string
+			if validSyncDigest(shell.WorkspaceSnapshotSHA256Before) && validSyncDigest(shell.WorkspaceSnapshotSHA256After) {
+				snapshotBefore, snapshotAfter = shell.WorkspaceSnapshotSHA256Before, shell.WorkspaceSnapshotSHA256After
+			}
 			canonical, err := json.Marshal(taskStepShellOutput{
 				ExitCode: shell.ExitCode, TimedOut: shell.TimedOut,
 				StdoutTruncated: shell.StdoutTruncated || shell.Stdout != "",
@@ -3691,6 +3695,7 @@ func safeCloudDSHToolFailureResult(name string, result AgentToolResult) AgentToo
 				WorkspaceViewID: shell.WorkspaceViewID, WorkspaceCheckpointRevision: shell.WorkspaceCheckpointRevision,
 				WorkspaceManifestSHA256Before: shell.WorkspaceManifestSHA256Before,
 				WorkspaceManifestSHA256After:  shell.WorkspaceManifestSHA256After, VerificationCheck: shell.VerificationCheck,
+				WorkspaceSnapshotSHA256Before: snapshotBefore, WorkspaceSnapshotSHA256After: snapshotAfter,
 			})
 			if err == nil {
 				result.Output = string(canonical)

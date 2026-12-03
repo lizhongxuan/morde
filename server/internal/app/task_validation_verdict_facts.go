@@ -327,6 +327,9 @@ type TaskValidationReplayCheckEvidence struct {
 	WorkspaceManifestSHA256After     string                                  `json:"workspace_manifest_sha256_after,omitempty"`
 	WorkspaceSnapshotSHA256Before    string                                  `json:"-"`
 	WorkspaceSnapshotSHA256After     string                                  `json:"-"`
+	// CandidatePublicationVerified is set only by Store after authenticating the
+	// current published candidate, its durable content and this exact run.
+	CandidatePublicationVerified bool `json:"-"`
 	// Runtime and input identity fields are server-only ledger baselines. The
 	// reviewer model does not need these values to assess the declared checks.
 	HostID                string `json:"-"`

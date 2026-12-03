@@ -6773,6 +6773,24 @@ describe('Assistant durable tasks', () => {
     }
   });
 
+  it.each(['pending', 'failed', 'passed'] as const)(
+    'keeps the original conversation free of gate check cards for %s', async (state) => {
+      const finished = { ...task, status: 'completed', current_revision: 2, desired_revision: 2,
+        result_message_published: true, validation_gate: { task_revision: 2, version: 2, state,
+          checks: [{ kind: 'test', state }] } } as unknown as Task;
+      const source = { ...message, actor_id: authUser.id } as ConversationMessage;
+      mockCommon({ conversations: [conversation], messages: [source, reply], tasks: [finished] });
+      vi.mocked(portalApi.task).mockResolvedValue(finished);
+      renderPage();
+
+      expect(await screen.findByText(reply.content)).toBeInTheDocument();
+      await findTaskActivity(task.id);
+      expect(screen.getByRole('textbox', { name: '消息内容' })).toBeEnabled();
+      expect(screen.queryByRole('status', { name: '上次检查记录' })).not.toBeInTheDocument();
+      expect(screen.queryByText('是否可以进入评审，仍需系统再次核验。')).not.toBeInTheDocument();
+    },
+  );
+
   it.each(['pending', 'FAIL', 'PASS', 'PASS+NOTES'] as const)(
     'shows a published reply, not a success or audit badge, for validation %s', async (state) => {
     const finished: Task = { ...task, status: 'completed', validation: { state },

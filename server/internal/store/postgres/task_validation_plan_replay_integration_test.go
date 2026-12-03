@@ -6,9 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	"morde-runtime/contract"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -227,24 +231,63 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, duplicateCreated.ID, string(conflictingBaselineResult)); err != nil {
 		t.Fatalf("store conflicting baseline failure signature: %v", err)
 	}
-	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
 	const overlayPath = "pair_test.go"
+	const completionStepID = "s1234567"
 	overlaySource := []byte("package postgres\n\nimport \"testing\"\n\nfunc TestAgentAuthoredRegression(t *testing.T) {}\n")
 	overlaySHA := sha256.Sum256(overlaySource)
 	overlayChunk := workspace.Chunk{SHA256: hex.EncodeToString(overlaySHA[:]), SizeBytes: int64(len(overlaySource))}
-	overlayChunks, err := json.Marshal([]workspace.Chunk{overlayChunk})
+	outputFiles, outputDirectories, publishManifest := taskWorkspacePublishSnapshot(t, []workspace.File{
+		{Path: "README.md", SizeBytes: 0, SHA256: hex.EncodeToString(readmeSHA256[:]), Mode: 420, Chunks: []workspace.Chunk{}},
+		{Path: overlayPath, SizeBytes: int64(len(overlaySource)), SHA256: hex.EncodeToString(overlaySHA[:]), Mode: 420, Chunks: []workspace.Chunk{overlayChunk}},
+	}, nil)
+	prePublishSnapshot, err := taskValidationWorkspaceSnapshotSHA256(outputFiles, nil, outputDirectories)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `INSERT INTO workspace_revision_files
-(workspace_id,valid_from_revision,file_path,folded_path,size_bytes,sha256,mode,kind,chunks,metadata_known)
-VALUES ($1,$2,$3,$3,$4,$5,420,'file',$6::jsonb,true)`, workspaceValue.ID, inputRevision+1,
-		overlayPath, len(overlaySource), hex.EncodeToString(overlaySHA[:]), overlayChunks); err != nil {
-		t.Fatalf("add one candidate-only Go test overlay source: %v", err)
+	viewID := "v" + strings.Repeat("0", 64)
+	preCall, preOperation := taskPlanStepOperationFixture(t, fixture, current.Task, "call_h07_pre_publish", "shell_exec", requestDigest)
+	preOperation.WorkspaceID, preOperation.BindingVersion = workspaceValue.ID, bindingVersion
+	preOperation.InputRevision, preOperation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
+	preCreated, replayed, err := fixture.route.store.CreateOperation(ctx, preOperation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create pre-publication check: replay=%t err=%v", replayed, err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE workspace_revisions SET file_count=2,total_bytes=$3
-WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(overlaySource)); err != nil {
-		t.Fatalf("update candidate Workspace revision totals for overlay source: %v", err)
+	commitToolCallStepForPlanBinding(t, fixture, current.Task, preCall, "h07-pre-publication-result")
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, preCreated,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, preCreated,
+		0, "", task.OperationSucceeded)); err != nil {
+		t.Fatal(err)
+	}
+	preResult := taskValidationPlanRunnerResult(t, check, plan, current.Task, preCreated.ID, requestDigest,
+		viewID, bindingVersion, inputRevision, prePublishSnapshot, 0, "")
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, preCreated.ID, string(preResult)); err != nil {
+		t.Fatal(err)
+	}
+	service, _ := taskWorkspacePublishTestService(t, fixture.route.store)
+	publishKey := "task-workspace-publish:" + completionStepID + ":" + workspaceValue.ID
+	publish := app.TaskWorkspacePublishCommand{OwnerID: current.Task.OwnerID, TaskID: current.Task.ID,
+		WorkspaceID: workspaceValue.ID, HostID: fixture.host.ID, LeaseOwner: current.Task.Lease.Owner,
+		LeaseVersion: current.Task.Lease.Version, BindingVersion: bindingVersion, InputRevision: inputRevision,
+		BaseRevision: inputRevision, InputManifestSHA256: hex.EncodeToString(inputDigest), ViewID: viewID,
+		HostFence: app.AgentHostFence{RuntimeGeneration: fixture.host.RuntimeGeneration,
+			RuntimeInstanceID: fixture.host.RuntimeInstanceID, ControlVersion: fixture.host.ControlVersion, AIAllowed: true},
+		OperationKey: publishKey, RequestHash: hashBytes("h07 actual publish")}
+	if _, err := service.ReserveTaskWorkspacePublish(ctx, publish); err != nil {
+		t.Fatalf("reserve real candidate publication: %v", err)
+	}
+	published, err := service.CommitTaskWorkspacePublish(ctx, publish, outputFiles, nil, outputDirectories, publishManifest,
+		func(_ context.Context, digest string) ([]byte, error) {
+			if digest != overlayChunk.SHA256 {
+				return nil, errors.New("unexpected candidate content block")
+			}
+			return append([]byte(nil), overlaySource...), nil
+		})
+	if err != nil || published.State != app.TaskWorkspacePublishSucceeded || published.BaseRevision != inputRevision ||
+		published.PublishedRevision != inputRevision+1 || published.ManifestSHA256 != publishManifest {
+		t.Fatalf("commit real candidate publication: receipt=%+v err=%v", published, err)
 	}
 	currentDetails, err := fixture.route.store.GetTask(ctx, current.Task.ID, current.Task.OwnerID)
 	if err != nil || currentDetails.Task.WorkspaceCheckpointRevision == nil || *currentDetails.Task.WorkspaceCheckpointRevision <= inputRevision {
@@ -281,7 +324,10 @@ WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(
 	coverageSHA := sha256.Sum256(coverageBytes)
 	checkpointRevision := *current.Task.WorkspaceCheckpointRevision
 	manifestDigest := taskValidationWorkspaceManifestSHA256(t, ctx, fixture.route.store.pool, workspaceValue.ID, checkpointRevision)
-	viewID := "v" + strings.Repeat("0", 64)
+	snapshotDigest := taskValidationWorkspaceSnapshotDigest(t, ctx, fixture.route.store.pool, workspaceValue.ID, checkpointRevision)
+	if snapshotDigest == manifestDigest {
+		t.Fatal("Runtime snapshot and publish-manifest digests must use their respective formats")
+	}
 	receipt := app.TaskValidationCheckExecutionReceipt{Version: 2, TaskRevision: plan.TaskRevision, PlanRevision: plan.Revision,
 		CheckID: "verify", Kind: string(check.Kind), Basis: string(check.Basis),
 		CommandSHA256: hex.EncodeToString(commandSHA[:]), CheckSHA256: hex.EncodeToString(checkSHA[:]),
@@ -290,7 +336,7 @@ WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(
 		"exit_code": 0, "timed_out": false, "stdout": "", "stderr": "", "stdout_truncated": false, "stderr_truncated": false,
 		"task_id": current.Task.ID, "workspace_id": workspaceValue.ID, "binding_version": bindingVersion,
 		"workspace_view_id": viewID, "workspace_checkpoint_revision": checkpointRevision,
-		"workspace_snapshot_sha256_before": manifestDigest, "workspace_snapshot_sha256_after": manifestDigest,
+		"workspace_snapshot_sha256_before": snapshotDigest, "workspace_snapshot_sha256_after": snapshotDigest,
 		"verification_check": receipt,
 	})
 	if err != nil {
@@ -380,10 +426,98 @@ SET result='',result_format='sealed_v1',result_ciphertext=$2,result_sha256=$3 WH
 	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, stale); err == nil || got != nil {
 		t.Fatalf("unexpected observation for a stale Task revision: evidence=%+v err=%v", got, err)
 	}
+	// The old run is already dispatched before completion, but its result can
+	// arrive after the newer candidate and its own check have been recorded.
+	oldCall, oldOperation := taskPlanStepOperationFixture(t, fixture, current.Task, "call_h07_late_old_candidate", "shell_exec", requestDigest)
+	oldOperation.WorkspaceID, oldOperation.BindingVersion = workspaceValue.ID, bindingVersion
+	oldOperation.InputRevision, oldOperation.WorkspaceCheckpointRevision = current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision
+	oldCreated, replayed, err := fixture.route.store.CreateOperation(ctx, oldOperation, current.Task.Lease.Owner)
+	if err != nil || replayed {
+		t.Fatalf("create late old-candidate operation: replay=%t err=%v", replayed, err)
+	}
+	commitToolCallStepForPlanBindingWithStatus(t, fixture, current.Task, oldCall, "h07-old-candidate-result", task.StepFailed, "")
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, oldCreated,
+		plan.Revision, "verify", task.OperationDispatched)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.UpdateOperation(ctx, taskPlanOperationUpdate(current.Task, fixture.host, oldCreated,
+		0, "", task.OperationFailed)); err != nil {
+		t.Fatal(err)
+	}
+	var oldFields map[string]any
+	if err := json.Unmarshal(runtimeResult, &oldFields); err != nil {
+		t.Fatal(err)
+	}
+	oldFields["exit_code"] = 1
+	oldFields["workspace_snapshot_sha256_before"] = hex.EncodeToString(hashBytes("old candidate A"))
+	oldFields["workspace_snapshot_sha256_after"] = oldFields["workspace_snapshot_sha256_before"]
+	oldResult, err := json.Marshal(oldFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, oldCreated.ID, string(oldResult)); err != nil {
+		t.Fatal(err)
+	}
 	claim := app.TaskValidationReviewClaim{TaskID: current.Task.ID, OwnerID: current.Task.OwnerID,
 		InitiatorID: current.Task.InitiatorID, ConversationID: current.Task.ConversationID,
 		TaskRevision: plan.TaskRevision, ResultEventSequence: 1, ResultSHA256: hashBytes("review result"),
 		ClaimGeneration: 1, LeaseOwner: "h07-review-worker"}
+	candidatePayload := seedTaskValidationReplayCandidate(t, ctx, fixture.route.store.pool, &claim,
+		current.Task.AgentGeneration, workspaceValue.ID, inputRevision, checkpointRevision, hex.EncodeToString(inputDigest), manifestDigest, completionStepID)
+	t.Run("candidate inputs stay locked through replay transaction", func(t *testing.T) {
+		tx, err := fixture.route.store.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		facts, err := readTaskValidationReplayTask(ctx, tx, claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate, err := taskValidationCandidateForReplay(ctx, tx, claim, facts)
+		if err != nil || candidate == nil {
+			t.Fatalf("lock authenticated candidate: candidate=%+v err=%v", candidate, err)
+		}
+		mutations := []struct {
+			name  string
+			query string
+			args  []any
+		}{
+			{"Workspace", `UPDATE workspaces SET revision=revision WHERE id=$1`, []any{workspaceValue.ID}},
+			{"Task", `UPDATE tasks SET current_step=current_step WHERE id=$1`, []any{claim.TaskID}},
+			{"result event", `UPDATE task_events SET payload=payload WHERE task_id=$1 AND sequence=$2`, []any{claim.TaskID, claim.ResultEventSequence}},
+			{"publication receipt", `UPDATE task_workspace_publish_receipts SET manifest_sha256=manifest_sha256 WHERE task_id=$1 AND operation_key=$2`, []any{claim.TaskID, publishKey}},
+			{"published revision", `UPDATE workspace_revisions SET file_count=file_count WHERE workspace_id=$1 AND revision=$2`, []any{workspaceValue.ID, checkpointRevision}},
+		}
+		for _, mutation := range mutations {
+			writer, err := fixture.route.store.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Exec(ctx, `SET LOCAL lock_timeout='100ms'`); err != nil {
+				t.Fatal(err)
+			}
+			_, err = writer.Exec(ctx, mutation.query, mutation.args...)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("%s mutation was not blocked during candidate verification: %v", mutation.name, err)
+			}
+			_ = writer.Rollback(ctx)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, mutation := range mutations {
+			writer, err := fixture.route.store.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Exec(ctx, mutation.query, mutation.args...); err != nil {
+				t.Fatalf("%s mutation remained blocked after replay ended: %v", mutation.name, err)
+			}
+			_ = writer.Rollback(ctx)
+		}
+	})
 	loadReplay := func(proofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) *app.TaskValidationReplayEvidence {
 		t.Helper()
 		tx, err := fixture.route.store.pool.Begin(ctx)
@@ -496,14 +630,14 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	coverageReceipt := app.TaskValidationRunnerCoverageReceipt{
 		Version: 1, OperationID: created.ID, Runner: "go", RunnerVersion: "go version go1.25.3 linux/amd64",
 		TestDefinitionSHA256: coverageInventoryDigest("go source inventory"),
-		EnvironmentSHA256:    coverageInventoryDigest("fixed trusted Go runner environment"),
-		ToolchainSHA256:      taskValidationGoToolchainSHA256("go version go1.25.3 linux/amd64"),
+		EnvironmentSHA256:    contract.TrustedGoEnvironmentSHA256(),
+		ToolchainSHA256:      contract.TrustedGoToolchainSHA256("go version go1.25.3 linux/amd64"),
 		ScopeMode:            string(task.PlanVerificationScopeTargeted), ScopeContract: taskValidationRunnerCoverageScopeContract,
 		PackageSelector: ".", TestSelector: "^" + testName + "$", ExactCommandSHA256: hex.EncodeToString(commandSHA[:]),
 		TaskID: current.Task.ID, WorkspaceID: workspaceValue.ID,
 		WorkspaceDirectory: current.Task.ID + "/" + viewID, BindingVersion: bindingVersion,
 		WorkspaceViewID: viewID, WorkspaceCheckpointRevision: &checkpointRevision, WorkspaceCWD: ".",
-		WorkspaceSnapshotSHA256Before: manifestDigest, WorkspaceSnapshotSHA256After: manifestDigest,
+		WorkspaceSnapshotSHA256Before: snapshotDigest, WorkspaceSnapshotSHA256After: snapshotDigest,
 		DiscoveredSourceInventorySHA256:  coverageInventoryDigest("go source inventory"),
 		DiscoveredSourceInventoryCount:   1,
 		DiscoveredPackageInventorySHA256: coverageInventoryDigest("discovered Go test packages"),
@@ -541,7 +675,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 			SizeBytes: int64(len(overlaySource)), Mode: 420, SHA256: hex.EncodeToString(overlaySHA[:]), Chunks: []workspace.Chunk{overlayChunk}}},
 		BaselineViewID: baselineViewID, BaselineCheckpointRevision: inputRevision, BaselineSnapshotSHA256: baselineSnapshotSHA,
 		BaselineRunner: &baselineRunner, CandidateViewID: viewID, CandidateCheckpointRevision: checkpointRevision,
-		CandidateSnapshotSHA256: manifestDigest, CandidateRunner: &coverageReceipt,
+		CandidateSnapshotSHA256: snapshotDigest, CandidateRunner: &coverageReceipt,
 	}
 	var coverageResultFields map[string]json.RawMessage
 	if err := json.Unmarshal(runtimeResult, &coverageResultFields); err != nil {
@@ -564,6 +698,17 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("store independently verifiable Go runner coverage receipt: %v", err)
 	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload='{"detail":{"workspace_candidate_state":"unfixed"}}'::jsonb
+WHERE task_id=$1 AND sequence=$2`, claim.TaskID, claim.ResultEventSequence); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadReplay(finalProof); got.State != app.TaskValidationReplayPending {
+		t.Fatalf("H07 accepted a Runtime snapshot without a published Task candidate: %+v", got)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload=$3::jsonb WHERE task_id=$1 AND sequence=$2`,
+		claim.TaskID, claim.ResultEventSequence, candidatePayload); err != nil {
+		t.Fatal(err)
+	}
 	verifiedCoverage := loadReplay(finalProof)
 	if verifiedCoverage.State != app.TaskValidationReplayPass || !verifiedCoverage.RequirementSetVerified ||
 		!verifiedCoverage.FinalWorkspaceSnapshotVerified || len(verifiedCoverage.Checks) != 1 ||
@@ -578,6 +723,90 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence == nil ||
 		verifiedCoverage.Checks[0].RegressionBaselineRunnerEvidence.FailureSignatureSHA256 != baselineFailureSHA {
 		t.Fatalf("one composite candidate operation should verify a red-to-green pair despite unrelated historical baseline operations: %+v", verifiedCoverage.Checks[0])
+	}
+	// Give the pre-publication operation its own coverage proof, retaining its
+	// original operation and checkpoint identity across the real publication.
+	preCoverage := coverageReceipt
+	preCoverage.OperationID = preCreated.ID
+	preCoverage.WorkspaceCheckpointRevision = &published.BaseRevision
+	var preResultFields map[string]json.RawMessage
+	if err := json.Unmarshal(preResult, &preResultFields); err != nil {
+		t.Fatal(err)
+	}
+	preCoverageJSON, err := json.Marshal(preCoverage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preResultFields["coverage_receipt"] = preCoverageJSON
+	preResultWithCoverage, err := json.Marshal(preResultFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, preCreated.ID, string(preResultWithCoverage)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_plan_step_execution_bindings SET plan_revision=$2
+WHERE execution_id=$1 AND task_id=$3`, created.ID, plan.Revision+100, claim.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	prePublishReplay := loadReplay(finalProof)
+	if prePublishReplay.State != app.TaskValidationReplayPass || len(prePublishReplay.Checks) != 1 ||
+		prePublishReplay.Checks[0].OperationID != preCreated.ID ||
+		prePublishReplay.Checks[0].WorkspaceCheckpointRevision != published.BaseRevision ||
+		!prePublishReplay.Checks[0].CandidatePublicationVerified {
+		t.Fatalf("check before actual publication did not bind to unchanged published candidate: %+v", prePublishReplay)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_plan_step_execution_bindings SET plan_revision=$2
+WHERE execution_id=$1 AND task_id=$3`, created.ID, plan.Revision, claim.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE workspace_revision_files SET mode=493
+WHERE workspace_id=$1 AND file_path=$2 AND valid_from_revision=$3`, workspaceValue.ID, overlayPath, checkpointRevision); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadReplay(finalProof); got.State != app.TaskValidationReplayPending || got.FinalWorkspaceSnapshotVerified {
+		t.Fatalf("Runtime snapshot different from the published candidate passed H07: %+v", got)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE workspace_revision_files SET mode=420
+WHERE workspace_id=$1 AND file_path=$2 AND valid_from_revision=$3`, workspaceValue.ID, overlayPath, checkpointRevision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$2
+WHERE task_id=$1 AND operation_key=$3`, claim.TaskID, hex.EncodeToString(hashBytes("wrong candidate")), publishKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadReplay(finalProof); got.State != app.TaskValidationReplayPending || got.FinalWorkspaceSnapshotVerified {
+		t.Fatalf("candidate without matching publication receipt passed H07: %+v", got)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$2
+WHERE task_id=$1 AND operation_key=$3`, claim.TaskID, manifestDigest, publishKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, oldCreated.ID, string(oldResult)); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadReplay(finalProof); got.State != app.TaskValidationReplayPass || len(got.Checks) != 1 || got.Checks[0].OperationID != created.ID {
+		t.Fatalf("late failed run for old candidate displaced the current candidate: %+v", got)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET status='succeeded' WHERE id=$1`, oldCreated.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_steps SET status='succeeded' WHERE task_id=$1 AND tool_call_key=$2`,
+		claim.TaskID, oldCall.CallKey); err != nil {
+		t.Fatal(err)
+	}
+	oldFields["exit_code"] = 0
+	oldPassedResult, err := json.Marshal(oldFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, oldCreated.ID, string(oldPassedResult)); err != nil {
+			t.Fatal(err)
+		}
+		if got := loadReplay(finalProof); got.State != app.TaskValidationReplayPass || len(got.Checks) != 1 || got.Checks[0].OperationID != created.ID {
+			t.Fatalf("late or redelivered PASS from old candidate displaced current candidate: %+v", got)
+		}
 	}
 	var sameCheckpointFields map[string]json.RawMessage
 	if err := json.Unmarshal(coverageResult, &sameCheckpointFields); err != nil {
@@ -613,10 +842,9 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	sameCheckpointProof := *finalProof
 	sameCheckpointProof.WorkspaceCheckpointRevision = sameCheckpoint
 	sameCheckpointReplay := loadReplay(&sameCheckpointProof)
-	if !sameCheckpointReplay.FinalWorkspaceSnapshotVerified || sameCheckpointReplay.State != app.TaskValidationReplayPass ||
-		len(sameCheckpointReplay.Checks) != 1 || sameCheckpointReplay.Checks[0].Status != app.TaskValidationReplayPass ||
-		sameCheckpointReplay.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending {
-		t.Fatalf("same-checkpoint baseline and candidate must keep H07 proof but leave pair pending: %+v", sameCheckpointReplay)
+	if sameCheckpointReplay.FinalWorkspaceSnapshotVerified || sameCheckpointReplay.State != app.TaskValidationReplayPending ||
+		len(sameCheckpointReplay.Checks) != 1 || sameCheckpointReplay.Checks[0].RegressionPairState != app.TaskValidationRedGreenPairPending {
+		t.Fatalf("a Task moved back before its published candidate must not verify H07: %+v", sameCheckpointReplay)
 	}
 	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`,
 		current.Task.ID, checkpointRevision); err != nil {
@@ -772,6 +1000,11 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, lateBaselineCreated.ID, string(lateBaselineResult)); err != nil {
 		t.Fatalf("persist later historical run on the pinned baseline checkpoint: %v", err)
 	}
+	// The fixture writes this historical operation after constructing the
+	// completion event; restore the completion step that owns its publication.
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET current_step=$2 WHERE id=$1`, claim.TaskID, completionStepID); err != nil {
+		t.Fatal(err)
+	}
 	lateBaselineReplay := loadReplay(finalProof)
 	if lateBaselineReplay.State != app.TaskValidationReplayPass || len(lateBaselineReplay.Checks) != 1 ||
 		lateBaselineReplay.Checks[0].Status != app.TaskValidationReplayPass ||
@@ -843,6 +1076,236 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		fixture.host.ID, checkFact.HostRuntimeInstanceID); err != nil {
 		t.Fatalf("restore Host Runtime fence: %v", err)
 	}
+	t.Run("review gate re-evaluates current candidate under active claim", func(t *testing.T) {
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET status='completed',result='review result' WHERE id=$1`, claim.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.route.store.pool.QueryRow(ctx, `INSERT INTO task_validation_reviews
+(task_id,owner_id,task_revision,result_event_sequence,result_sha256,state,attempts,claim_generation,lease_owner,lease_expires_at)
+VALUES ($1,$2,$3,$4,$5,'processing',1,$6,$7,clock_timestamp()+interval '1 minute') RETURNING lease_expires_at`,
+			claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.ResultEventSequence, claim.ResultSHA256,
+			claim.ClaimGeneration, claim.LeaseOwner).Scan(&claim.LeaseExpiresAt); err != nil {
+			t.Fatal(err)
+		}
+		finalProof.Claim = claim
+		got, err := fixture.route.store.EvaluateTaskValidationReviewGate(ctx, claim, finalProof)
+		if err != nil || got == nil || got.State != app.TaskValidationReplayPass || !got.FinalWorkspaceSnapshotVerified ||
+			len(got.Checks) != 1 || !got.Checks[0].CandidatePublicationVerified {
+			t.Fatalf("current published candidate gate: evidence=%+v err=%v", got, err)
+		}
+		if completed, err := fixture.route.store.CompleteTaskValidationReview(ctx, app.TaskValidationReviewCompletion{Claim: claim, GatePlanRevision: &plan.Revision}); completed || !errors.Is(err, app.ErrTaskValidationGatePending) {
+			t.Fatalf("review completed after losing final snapshot proof: completed=%v err=%v", completed, err)
+		}
+		if completed, err := fixture.route.store.CompleteTaskValidationReview(ctx, app.TaskValidationReviewCompletion{
+			Claim: claim, FinalWorkspaceSnapshotProof: finalProof}); completed || !errors.Is(err, app.ErrTaskValidationGatePending) {
+			t.Fatalf("review skipped a fix gate that appeared after preflight: completed=%v err=%v", completed, err)
+		}
+		var planSequence int64
+		var originalPlanEvent []byte
+		if err := fixture.route.store.pool.QueryRow(ctx, `SELECT sequence,payload FROM task_events WHERE task_id=$1
+AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, claim.TaskID).Scan(&planSequence, &originalPlanEvent); err != nil {
+			t.Fatal(err)
+		}
+		var planEvent appTaskPlanEvent
+		if err := json.Unmarshal(originalPlanEvent, &planEvent); err != nil {
+			t.Fatal(err)
+		}
+		withoutChecks := plan
+		withoutChecks.RequirementManifest = nil
+		withoutChecks.Steps = append([]task.PlanStep(nil), plan.Steps...)
+		withoutChecks.Steps[0].VerificationCheck = nil
+		withoutChecks.Steps[0].VerificationApplicability = task.PlanVerificationApplicabilityNotApplicable
+		if err := withoutChecks.Validate(); err != nil {
+			t.Fatalf("invalid no-check plan fixture: %v", err)
+		}
+		nonFix := withoutChecks
+		nonFix.FixPlan = nil
+		for _, changedPlan := range []task.Plan{withoutChecks, nonFix} {
+			planEvent.Plan = changedPlan
+			changedEvent, err := json.Marshal(planEvent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload=$3::jsonb WHERE task_id=$1 AND sequence=$2`,
+				claim.TaskID, planSequence, changedEvent); err != nil {
+				t.Fatal(err)
+			}
+			if completed, err := fixture.route.store.CompleteTaskValidationReview(ctx, app.TaskValidationReviewCompletion{
+				Claim: claim, GatePlanRevision: &plan.Revision, FinalWorkspaceSnapshotProof: finalProof}); completed || !errors.Is(err, app.ErrTaskValidationGatePending) {
+				t.Fatalf("review completed after the checked plan lost its fix gate: completed=%v err=%v", completed, err)
+			}
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload=$3::jsonb WHERE task_id=$1 AND sequence=$2`,
+			claim.TaskID, planSequence, originalPlanEvent); err != nil {
+			t.Fatal(err)
+		}
+		var tokenID string
+		if err := fixture.route.store.pool.QueryRow(ctx, `SELECT auth_token_id FROM tasks WHERE id=$1`, claim.TaskID).Scan(&tokenID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tokens SET revoked_at='epoch' WHERE id=$1`, tokenID); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := fixture.route.store.EvaluateTaskValidationReviewGate(ctx, claim, finalProof); err == nil || got != nil {
+			t.Fatalf("revoked authorization evaluated the gate: evidence=%+v err=%v", got, err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tokens SET revoked_at=NULL WHERE id=$1`, tokenID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$3
+WHERE task_id=$1 AND operation_key=$2`, claim.TaskID, publishKey, hex.EncodeToString(hashBytes("stale publication"))); err != nil {
+			t.Fatal(err)
+		}
+		if completed, err := fixture.route.store.CompleteTaskValidationReview(ctx, app.TaskValidationReviewCompletion{
+			Claim: claim, GatePlanRevision: &plan.Revision, FinalWorkspaceSnapshotProof: finalProof}); completed || !errors.Is(err, app.ErrTaskValidationGatePending) {
+			t.Fatalf("review completed after candidate publication changed: completed=%v err=%v", completed, err)
+		}
+		var reviewState string
+		var lateDeliveries int
+		if err := fixture.route.store.pool.QueryRow(ctx, `SELECT state,
+(SELECT count(*) FROM task_terminal_delivery_outbox WHERE task_id=$1 AND source_kind='late_validation')
+FROM task_validation_reviews WHERE task_id=$1`, claim.TaskID).Scan(&reviewState, &lateDeliveries); err != nil ||
+			reviewState != "processing" || lateDeliveries != 0 {
+			t.Fatalf("blocked gate changed review or emitted delivery: state=%q outbox=%d err=%v", reviewState, lateDeliveries, err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$3
+WHERE task_id=$1 AND operation_key=$2`, claim.TaskID, publishKey, manifestDigest); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.EvaluateTaskValidationReviewGate(ctx, claim, finalProof); err != nil {
+			t.Fatal(err)
+		}
+		wrongSnapshot := *finalProof
+		wrongSnapshot.SnapshotSHA256 = hex.EncodeToString(hashBytes("not the candidate"))
+		got, err = fixture.route.store.EvaluateTaskValidationReviewGate(ctx, claim, &wrongSnapshot)
+		if err != nil || got == nil || got.State != app.TaskValidationReplayPending || got.FinalWorkspaceSnapshotVerified {
+			t.Fatalf("changed snapshot escaped pre-review gate: evidence=%+v err=%v", got, err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload='{"detail":{"workspace_candidate_state":"unfixed"}}'::jsonb
+WHERE task_id=$1 AND sequence=$2`, claim.TaskID, claim.ResultEventSequence); err != nil {
+			t.Fatal(err)
+		}
+		got, err = fixture.route.store.EvaluateTaskValidationReviewGate(ctx, claim, finalProof)
+		if err != nil || got == nil || got.State != app.TaskValidationReplayPending {
+			t.Fatalf("unfixed candidate escaped pre-review gate: evidence=%+v err=%v", got, err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload=$3::jsonb WHERE task_id=$1 AND sequence=$2`,
+			claim.TaskID, claim.ResultEventSequence, candidatePayload); err != nil {
+			t.Fatal(err)
+		}
+		stale := claim
+		stale.ClaimGeneration++
+		if got, err := fixture.route.store.EvaluateTaskValidationReviewGate(ctx, stale, finalProof); err == nil || got != nil {
+			t.Fatalf("stale claim evaluated a candidate: evidence=%+v err=%v", got, err)
+		}
+	})
+	t.Run("late validation rechecks the stored snapshot against the current candidate", func(t *testing.T) {
+		var sourceSequence int64
+		if err := fixture.route.store.pool.QueryRow(ctx, `SELECT sequence FROM conversation_messages WHERE id=$1`, sourceMessageID).Scan(&sourceSequence); err != nil {
+			t.Fatal(err)
+		}
+		ref := app.TaskValidationEvidenceRefRecord{Kind: app.TaskValidationEvidenceSource, ID: sourceMessageID,
+			TaskRevision: claim.TaskRevision, Sequence: sourceSequence}
+		record := app.TaskValidationEvidenceRecord{TaskRevision: claim.TaskRevision, EventSequence: claim.ResultEventSequence,
+			ResultSHA256: hex.EncodeToString(claim.ResultSHA256), Claims: []app.TaskValidationEvidenceClaimRecord{{
+				ID: "c1", StartByte: 0, EndByte: int32(len("review result")), EvidenceRefs: []app.TaskValidationEvidenceRefRecord{ref},
+			}}}
+		if err := app.ValidateTaskValidationEvidenceRecord("review result", record); err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(candidatePayload, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["validation_evidence"] = record
+		payload, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_events SET payload=$3::jsonb WHERE task_id=$1 AND sequence=$2`,
+			claim.TaskID, claim.ResultEventSequence, payload); err != nil {
+			t.Fatal(err)
+		}
+		findings := make([]app.TaskValidationReviewFinding, 0, 7)
+		for _, id := range []app.TaskHardCheckID{app.TaskHardCheckConclusionFirst, app.TaskHardCheckEvidence, app.TaskHardCheckIndependent,
+			app.TaskHardCheckClarification, app.TaskHardCheckApproval, app.TaskHardCheckCorrection, app.TaskHardCheckReplay} {
+			findings = append(findings, app.TaskValidationReviewFinding{ID: id, Assessment: app.TaskValidationReviewSupports,
+				Rationale: "The cited task evidence supports this check.", EvidenceRefs: []app.TaskValidationEvidenceRefRecord{ref}})
+		}
+		report := app.TaskValidationReviewReport{Recommendation: app.TaskValidationPass,
+			Summary: "The result is supported by its evidence.", Findings: findings}
+		reportJSON, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := fixture.route.store.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence, err := loadTaskValidationEvidence(ctx, tx, claim.TaskID, claim.TaskRevision, "review result")
+		if err != nil || evidence == nil {
+			t.Fatalf("load evidence for stored review: evidence=%+v err=%v", evidence, err)
+		}
+		facts, err := fixture.route.store.loadTaskValidationVerdictFacts(ctx, tx, claim, "review result", evidence, report,
+			[]app.TaskValidationReviewArtifactContentProof{}, finalProof)
+		if err != nil || !facts.ReplayVerified {
+			t.Fatalf("published snapshot must verify before review: facts=%+v err=%v", facts, err)
+		}
+		evaluations := app.EvaluateTaskValidationReview(report, facts)
+		verdict := app.SummarizeTaskValidationEvaluations(evaluations)
+		digest, err := taskValidationDeliveryVerdictDigest(claim, verdict, evaluations, reportJSON, []byte(`[]`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Rollback(ctx)
+		proofJSON, err := json.Marshal(finalProof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_validation_reviews
+SET state='reviewed',lease_owner=NULL,lease_expires_at=NULL,validation_state=$2,reviewer_session_id='fixture_reviewer',
+execution_model_id='paaaaaaa',execution_connection_version=clock_timestamp(),execution_endpoint='http://fixture',
+execution_configured_model='fixture-execution',execution_reported_model='fixture-execution',execution_model_family='execution',
+execution_catalog_version='v1',execution_model_call_id='fixture-execution-call',reviewer_model_id='pbbbbbbb',
+reviewer_connection_version=clock_timestamp(),reviewer_endpoint='http://fixture',reviewer_configured_model='fixture-reviewer',
+reviewer_reported_model='fixture-reviewer',reviewer_model_family='reviewer',reviewer_catalog_version='v1',
+review_report=$3::jsonb,reviewed_at=clock_timestamp(),artifact_content_evidence='[]'::jsonb,final_workspace_snapshot_proof=$4::jsonb
+WHERE task_id=$1`, claim.TaskID, string(verdict.State), reportJSON, proofJSON); err != nil {
+			t.Fatal(err)
+		}
+		delivery := TaskTerminalDeliveryClaim{TaskID: claim.TaskID, OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID,
+			ConversationID: claim.ConversationID, TaskRevision: claim.TaskRevision, SourceEventSequence: claim.ResultEventSequence,
+			ResultSHA256: claim.ResultSHA256, ValidationClaimGeneration: &claim.ClaimGeneration, VerdictSHA256: digest}
+		read := func() error {
+			tx, err := fixture.route.store.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = fixture.route.store.readTaskTerminalDeliveryValidationFactsInTx(ctx, tx, delivery, "review result")
+			return err
+		}
+		if err := read(); err != nil {
+			t.Fatalf("unchanged reviewed candidate did not survive late validation recheck: %v", err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$3
+WHERE task_id=$1 AND operation_key=$2`, claim.TaskID, publishKey, hex.EncodeToString(hashBytes("changed publication"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := read(); err == nil {
+			t.Fatal("late validation trusted a proof whose candidate publication changed")
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_workspace_publish_receipts SET manifest_sha256=$3
+WHERE task_id=$1 AND operation_key=$2`, claim.TaskID, publishKey, manifestDigest); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_validation_reviews SET final_workspace_snapshot_proof=NULL WHERE task_id=$1`, claim.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		if err := read(); err == nil {
+			t.Fatal("legacy reviewed fix without a snapshot proof was falsely revalidated")
+		}
+	})
 	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE conversation_messages SET content=content||' changed'
 WHERE id=$1`, sourceMessageID); err != nil {
 		t.Fatal(err)
@@ -1004,6 +1467,47 @@ func taskValidationWorkspaceManifestSHA256(t *testing.T, ctx context.Context, po
 	return digest
 }
 
+func taskValidationWorkspaceSnapshotDigest(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
+	workspaceID string, revision int64) string {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	files, emptyDirectories, directories, err := loadWorkspaceRestoreSnapshot(ctx, tx, workspaceID, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := taskValidationWorkspaceSnapshotSHA256(files, emptyDirectories, directories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+func seedTaskValidationReplayCandidate(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
+	claim *app.TaskValidationReviewClaim, generation int64, workspaceID string, inputRevision, revision int64,
+	inputDigest, manifestDigest, stepID string) []byte {
+	t.Helper()
+	if err := pool.QueryRow(ctx, `UPDATE tasks SET current_step=$2,event_seq=event_seq+1 WHERE id=$1 RETURNING event_seq`,
+		claim.TaskID, stepID).Scan(&claim.ResultEventSequence); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]any{"detail": map[string]any{"workspace_candidate_state": "fixed",
+		"workspace_candidate": map[string]any{"task_revision": claim.TaskRevision, "agent_generation": generation,
+			"workspace_id": workspaceID, "input_revision": inputRevision, "input_manifest_sha256": inputDigest,
+			"base_revision": inputRevision, "workspace_revision": revision, "manifest_sha256": manifestDigest}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO task_events(task_id,sequence,event_type,payload,task_revision,result_content_sha256)
+VALUES ($1,$2,'task.result',$3::jsonb,$4,$5)`, claim.TaskID, claim.ResultEventSequence, payload, claim.TaskRevision, claim.ResultSHA256); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
 func taskValidationPlanRunnerResult(t *testing.T, check task.PlanVerificationCheck, plan task.Plan, current task.Task,
 	operationID string, requestDigest []byte, viewID string, bindingVersion, checkpointRevision int64, snapshotSHA256 string,
 	exitCode int, failureSignatureSHA256 string) []byte {
@@ -1025,8 +1529,8 @@ func taskValidationPlanRunnerResult(t *testing.T, check task.PlanVerificationChe
 	runnerVersion := "go version go1.25.3 linux/amd64"
 	coverage := app.TaskValidationRunnerCoverageReceipt{
 		Version: 1, OperationID: operationID, Runner: "go", RunnerVersion: runnerVersion,
-		TestDefinitionSHA256: definitionSHA, EnvironmentSHA256: hex.EncodeToString(hashBytes("fixed trusted Go runner environment")),
-		ToolchainSHA256: taskValidationGoToolchainSHA256(runnerVersion), ScopeMode: string(check.ScopeMode),
+		TestDefinitionSHA256: definitionSHA, EnvironmentSHA256: contract.TrustedGoEnvironmentSHA256(),
+		ToolchainSHA256: contract.TrustedGoToolchainSHA256(runnerVersion), ScopeMode: string(check.ScopeMode),
 		ScopeContract: taskValidationRunnerCoverageScopeContract, PackageSelector: "./...",
 		ExactCommandSHA256: hex.EncodeToString(commandSHA[:]), TaskID: current.ID,
 		WorkspaceID: current.WorkspaceID, WorkspaceDirectory: current.ID + "/" + viewID,

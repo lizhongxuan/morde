@@ -21,11 +21,19 @@ import (
 )
 
 type taskValidationReviewQueueStub struct {
-	claim      app.TaskValidationReviewClaim
-	claimed    bool
-	completion app.TaskValidationReviewCompletion
-	retried    bool
-	completed  bool
+	claim           app.TaskValidationReviewClaim
+	claimed         bool
+	completion      app.TaskValidationReviewCompletion
+	completionCalls int
+	completionErr   error
+	retried         bool
+	completed       bool
+	gate            *app.TaskValidationReplayEvidence
+	gateErr         error
+	gateCalls       int
+	deferCalls      int
+	deferErr        error
+	deferDenied     bool
 }
 
 func (s *taskValidationReviewQueueStub) ClaimTaskValidationReviews(_ context.Context, _ string, _ time.Duration, _ int32) ([]app.TaskValidationReviewClaim, error) {
@@ -41,8 +49,28 @@ func (s *taskValidationReviewQueueStub) RetryTaskValidationReview(context.Contex
 	return true, nil
 }
 
+func (s *taskValidationReviewQueueStub) EvaluateTaskValidationReviewGate(context.Context,
+	app.TaskValidationReviewClaim, *app.TaskValidationFinalWorkspaceSnapshotProof) (*app.TaskValidationReplayEvidence, error) {
+	s.gateCalls++
+	return s.gate, s.gateErr
+}
+
+func (s *taskValidationReviewQueueStub) DeferTaskValidationReviewForGate(context.Context,
+	app.TaskValidationReviewClaim, time.Duration) (bool, error) {
+	s.deferCalls++
+	if s.deferErr != nil || s.deferDenied {
+		return false, s.deferErr
+	}
+	s.claimed = false
+	return true, nil
+}
+
 func (s *taskValidationReviewQueueStub) CompleteTaskValidationReview(_ context.Context, value app.TaskValidationReviewCompletion) (bool, error) {
 	s.completion = value
+	s.completionCalls++
+	if s.completionErr != nil {
+		return false, s.completionErr
+	}
 	s.completed = true
 	return true, nil
 }
@@ -54,22 +82,32 @@ type taskValidationReviewSnapshotStub struct {
 }
 
 type taskValidationFinalWorkspaceSnapshotStub struct {
-	proof     *app.TaskValidationFinalWorkspaceSnapshotProof
-	calls     int
-	released  bool
-	completed func() bool
+	proof       *app.TaskValidationFinalWorkspaceSnapshotProof
+	calls       int
+	released    bool
+	releases    []bool
+	readErr     error
+	releaseErr  error
+	skipRelease bool
+	completed   func() bool
 }
 
 func (s *taskValidationFinalWorkspaceSnapshotStub) ReadTaskValidationFinalWorkspaceSnapshot(_ context.Context,
 	_ app.TaskValidationReviewClaim, _ task.Task, _ *app.TaskValidationReplayEvidence) (*app.TaskValidationFinalWorkspaceSnapshotProof, func(context.Context) error, error) {
 	s.calls++
+	readNumber := s.calls
+	if s.skipRelease {
+		return s.proof, nil, s.readErr
+	}
 	return s.proof, func(context.Context) error {
-		if s.completed != nil && !s.completed() {
+		completed := s.completed != nil && s.completed()
+		s.releases = append(s.releases, completed)
+		if s.completed != nil && readNumber > 1 && !completed {
 			return fmt.Errorf("Workspace snapshot fence released before review completion")
 		}
 		s.released = true
-		return nil
-	}, nil
+		return s.releaseErr
+	}, s.readErr
 }
 
 type reviewArtifactBody struct{ *bytes.Reader }
@@ -217,6 +255,207 @@ func mustJSON(value any) []byte {
 	return encoded
 }
 
+func taskValidationPassingGateFixture(proof *app.TaskValidationFinalWorkspaceSnapshotProof, planRevision int64) *app.TaskValidationReplayEvidence {
+	check := app.TaskValidationReplayCheckEvidence{CheckID: "verify", TaskID: proof.TaskID,
+		TaskRevision: proof.TaskRevision, PlanRevision: planRevision, Status: app.TaskValidationReplayPass,
+		RequirementSourceVerified: true, ActualCoverageVerified: true, CandidatePublicationVerified: true,
+		WorkspaceID: proof.WorkspaceID, WorkspaceBindingVersion: proof.BindingVersion,
+		WorkspaceCheckpointRevision: proof.WorkspaceCheckpointRevision, WorkspaceViewID: proof.ViewID,
+		WorkspaceSnapshotSHA256Before: proof.SnapshotSHA256, WorkspaceSnapshotSHA256After: proof.SnapshotSHA256,
+		HostID: proof.HostID, HostRuntimeGeneration: proof.RuntimeGeneration, HostRuntimeInstanceID: proof.RuntimeInstanceID,
+		HostControlVersion: proof.ControlVersion, InputRevision: proof.InputRevision, InputManifestSHA256: proof.InputManifestSHA256}
+	return &app.TaskValidationReplayEvidence{State: app.TaskValidationReplayPass, PlanRevision: planRevision,
+		RequirementSetVerified: true, FinalWorkspaceSnapshotVerified: true,
+		FinalWorkspaceSnapshotProof: proof, Checks: []app.TaskValidationReplayCheckEvidence{check}}
+}
+
+type taskValidationGateRuntimeStub struct {
+	starts               int
+	reader               *taskValidationFinalWorkspaceSnapshotStub
+	fenceReleasedAtStart bool
+}
+
+func (s *taskValidationGateRuntimeStub) StartTaskValidationReview(context.Context, app.TaskValidationReviewModelFence,
+	map[string]any) (*cloudDSHTaskValidationReview, error) {
+	s.starts++
+	s.fenceReleasedAtStart = s.reader != nil && s.reader.released
+	return nil, fmt.Errorf("synthetic reviewer stopped after start")
+}
+
+type taskValidationGateModelsStub struct {
+	taskValidationReviewModelsStub
+	resolves int
+}
+
+func (s *taskValidationGateModelsStub) ResolveTaskValidationReviewExecutionModel(context.Context,
+	app.TaskValidationReviewClaim) (app.TaskValidationReviewModel, error) {
+	s.resolves++
+	return s.execution, nil
+}
+
+func (s *taskValidationGateModelsStub) ResolveTaskValidationReviewModel(context.Context,
+	string, app.TaskValidationReviewModel) (string, error) {
+	s.resolves++
+	return s.reviewer.ConnectionID, nil
+}
+
+type taskValidationGateWorkerFixture struct {
+	worker   *TaskValidationReviewWorker
+	queue    *taskValidationReviewQueueStub
+	reader   *taskValidationFinalWorkspaceSnapshotStub
+	runtime  *taskValidationGateRuntimeStub
+	models   *taskValidationGateModelsStub
+	snapshot taskValidationReviewSnapshotStub
+}
+
+func newTaskValidationGateWorkerFixture(t *testing.T) *taskValidationGateWorkerFixture {
+	t.Helper()
+	result := "candidate ready for verification"
+	digest := sha256.Sum256([]byte(result))
+	claim := app.TaskValidationReviewClaim{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+		TaskID: "q1234567", TaskRevision: 4, ResultEventSequence: 9, ResultSHA256: digest[:], ClaimGeneration: 1,
+		LeaseOwner: "review-worker", LeaseExpiresAt: time.Now().Add(time.Minute)}
+	revision, inputRevision, checkpointRevision := int64(4), int64(0), int64(1)
+	proof := &app.TaskValidationFinalWorkspaceSnapshotProof{Claim: claim, TaskID: claim.TaskID, TaskRevision: claim.TaskRevision,
+		HostID: "h1234567", RuntimeGeneration: 1, RuntimeInstanceID: "runtime-instance", ControlVersion: 0,
+		WorkspaceID: "w1234567", BindingVersion: 1, InputRevision: inputRevision,
+		WorkspaceCheckpointRevision: checkpointRevision, InputManifestSHA256: strings.Repeat("a", 64),
+		ViewID: "v" + strings.Repeat("0", 64), SnapshotSHA256: strings.Repeat("b", 64)}
+	replay := &app.TaskValidationReplayEvidence{State: app.TaskValidationReplayPending, PlanRevision: 1,
+		Checks: []app.TaskValidationReplayCheckEvidence{{CheckID: "verify", Status: app.TaskValidationReplayPending}}}
+	fixture := &taskValidationGateWorkerFixture{queue: &taskValidationReviewQueueStub{claim: claim},
+		reader: &taskValidationFinalWorkspaceSnapshotStub{proof: proof}, runtime: &taskValidationGateRuntimeStub{},
+		models: &taskValidationGateModelsStub{taskValidationReviewModelsStub: taskValidationReviewModelsStub{
+			reviewer: app.TaskValidationReviewModel{ConnectionID: "p2234567"}}},
+		snapshot: taskValidationReviewSnapshotStub{details: app.TaskDetails{Task: task.Task{ID: claim.TaskID,
+			OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
+			HostID: proof.HostID, WorkspaceID: proof.WorkspaceID, InputRevision: &inputRevision,
+			WorkspaceCheckpointRevision: &checkpointRevision, ContextDigest: bytes.Repeat([]byte{0xaa}, 32),
+			Status: task.StatusCompleted, CurrentRevision: &revision, DesiredRevision: &revision,
+			Objective: "fix the issue", Result: result},
+			Plan: &task.Plan{FixPlan: &task.FixPlan{}}, ValidationReplayEvidence: replay}}}
+	fixture.runtime.reader = fixture.reader
+	fixture.queue.gate = taskValidationPassingGateFixture(proof, replay.PlanRevision)
+	worker, err := NewTaskValidationReviewWorker(TaskValidationReviewWorkerOptions{Queue: fixture.queue,
+		Snapshots: fixture.snapshot, FinalWorkspaceSnapshots: fixture.reader, AccountRuntime: fixture.runtime,
+		Models: fixture.models, WorkerID: "review-worker", LeaseDuration: time.Minute,
+		PollInterval: time.Second, MaxConcurrent: 1, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.worker = worker
+	return fixture
+}
+
+func TestTaskValidationReviewGateDefersPendingAndFailed(t *testing.T) {
+	for _, state := range []app.TaskValidationReplayState{app.TaskValidationReplayPending, app.TaskValidationReplayFail} {
+		t.Run(string(state), func(t *testing.T) {
+			fixture := newTaskValidationGateWorkerFixture(t)
+			fixture.queue.gate.State = state
+			found, err := fixture.worker.RunOnce(context.Background())
+			if err != nil || !found || fixture.queue.deferCalls != 1 || fixture.queue.retried || fixture.queue.completed ||
+				fixture.runtime.starts != 0 || fixture.models.resolves != 0 || !fixture.reader.released {
+				t.Fatalf("gate %q did not defer without starting review: found=%t err=%v queue=%+v starts=%d resolves=%d released=%t",
+					state, found, err, fixture.queue, fixture.runtime.starts, fixture.models.resolves, fixture.reader.released)
+			}
+		})
+	}
+}
+
+func TestTaskValidationReviewGateResumesWhenReady(t *testing.T) {
+	fixture := newTaskValidationGateWorkerFixture(t)
+	fixture.queue.gate.State = app.TaskValidationReplayPending
+	for attempt := 1; attempt <= 10; attempt++ {
+		if found, err := fixture.worker.RunOnce(context.Background()); err != nil || !found || fixture.runtime.starts != 0 ||
+			fixture.queue.deferCalls != attempt || fixture.queue.retried {
+			t.Fatalf("pending gate attempt %d was not deferred: found=%t err=%v starts=%d queue=%+v",
+				attempt, found, err, fixture.runtime.starts, fixture.queue)
+		}
+	}
+	fixture.queue.gate.State = app.TaskValidationReplayPass
+	fixture.reader.released = false
+	if found, err := fixture.worker.RunOnce(context.Background()); err == nil || !found || fixture.runtime.starts != 1 ||
+		fixture.models.resolves != 2 || !fixture.runtime.fenceReleasedAtStart || !fixture.queue.retried || fixture.queue.deferCalls != 10 {
+		t.Fatalf("ready gate did not start reviewer: found=%t err=%v starts=%d resolves=%d queue=%+v",
+			found, err, fixture.runtime.starts, fixture.models.resolves, fixture.queue)
+	}
+}
+
+func TestTaskValidationReviewGateRequiresCurrentVerifiedSnapshot(t *testing.T) {
+	for name, mutate := range map[string]func(*taskValidationGateWorkerFixture){
+		"missing reader":       func(f *taskValidationGateWorkerFixture) { f.worker.options.FinalWorkspaceSnapshots = nil },
+		"missing proof":        func(f *taskValidationGateWorkerFixture) { f.reader.proof = nil },
+		"missing release":      func(f *taskValidationGateWorkerFixture) { f.reader.skipRelease = true },
+		"snapshot read failed": func(f *taskValidationGateWorkerFixture) { f.reader.readErr = fmt.Errorf("synthetic snapshot failure") },
+		"snapshot release failed": func(f *taskValidationGateWorkerFixture) {
+			f.reader.releaseErr = fmt.Errorf("synthetic release failure")
+		},
+		"changed plan":            func(f *taskValidationGateWorkerFixture) { f.queue.gate.PlanRevision++ },
+		"missing requirements":    func(f *taskValidationGateWorkerFixture) { f.queue.gate.RequirementSetVerified = false },
+		"missing candidate proof": func(f *taskValidationGateWorkerFixture) { f.queue.gate.FinalWorkspaceSnapshotProof = nil },
+		"unverified candidate":    func(f *taskValidationGateWorkerFixture) { f.queue.gate.Checks[0].CandidatePublicationVerified = false },
+		"different candidate": func(f *taskValidationGateWorkerFixture) {
+			proof := *f.queue.gate.FinalWorkspaceSnapshotProof
+			proof.SnapshotSHA256 = strings.Repeat("c", 64)
+			f.queue.gate.FinalWorkspaceSnapshotProof = &proof
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newTaskValidationGateWorkerFixture(t)
+			mutate(fixture)
+			_, _ = fixture.worker.RunOnce(context.Background())
+			if fixture.queue.deferCalls != 1 || fixture.queue.retried || fixture.queue.completed ||
+				fixture.runtime.starts != 0 || fixture.models.resolves != 0 {
+				t.Fatalf("%s did not wait safely: queue=%+v starts=%d resolves=%d", name,
+					fixture.queue, fixture.runtime.starts, fixture.models.resolves)
+			}
+			if fixture.reader.calls > 0 && !fixture.reader.skipRelease && !fixture.reader.released {
+				t.Fatalf("%s did not release the acquired snapshot fence", name)
+			}
+		})
+	}
+}
+
+func TestTaskValidationReviewGateErrorsDoNotStartReviewer(t *testing.T) {
+	t.Run("evaluation error", func(t *testing.T) {
+		fixture := newTaskValidationGateWorkerFixture(t)
+		fixture.queue.gateErr = fmt.Errorf("synthetic Store failure")
+		if _, err := fixture.worker.RunOnce(context.Background()); err == nil || !fixture.queue.retried ||
+			fixture.queue.deferCalls != 0 || fixture.runtime.starts != 0 || !fixture.reader.released {
+			t.Fatalf("Store error did not retry safely: err=%v queue=%+v starts=%d released=%t", err,
+				fixture.queue, fixture.runtime.starts, fixture.reader.released)
+		}
+	})
+	for _, denied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("defer_denied_%t", denied), func(t *testing.T) {
+			fixture := newTaskValidationGateWorkerFixture(t)
+			fixture.queue.gate.State = app.TaskValidationReplayPending
+			if denied {
+				fixture.queue.deferDenied = true
+			} else {
+				fixture.queue.deferErr = fmt.Errorf("synthetic defer failure")
+			}
+			if _, err := fixture.worker.RunOnce(context.Background()); err == nil || fixture.queue.retried ||
+				fixture.runtime.starts != 0 || fixture.queue.completed || !fixture.reader.released {
+				t.Fatalf("defer failure did not remain safe: err=%v queue=%+v starts=%d", err, fixture.queue, fixture.runtime.starts)
+			}
+		})
+	}
+}
+
+func TestTaskValidationReviewWithoutFixGateUsesExistingPath(t *testing.T) {
+	fixture := newTaskValidationGateWorkerFixture(t)
+	fixture.snapshot.details.Plan = nil
+	fixture.snapshot.details.ValidationReplayEvidence = nil
+	fixture.worker.options.Snapshots = fixture.snapshot
+	fixture.worker.options.FinalWorkspaceSnapshots = nil
+	if found, err := fixture.worker.RunOnce(context.Background()); err == nil || !found || fixture.runtime.starts != 1 ||
+		fixture.models.resolves != 2 || fixture.queue.gateCalls != 0 || fixture.queue.deferCalls != 0 || !fixture.queue.retried {
+		t.Fatalf("non-code review path changed: found=%t err=%v starts=%d resolves=%d queue=%+v", found, err,
+			fixture.runtime.starts, fixture.models.resolves, fixture.queue)
+	}
+}
+
 func TestTaskValidationReviewWorkerCompletesToolFreeIndependentReview(t *testing.T) {
 	resultDigest := sha256.Sum256([]byte("verified result"))
 	ref := app.TaskValidationEvidenceRefRecord{Kind: app.TaskValidationEvidenceSource, ID: "m1234567", TaskRevision: 4, Sequence: 2}
@@ -264,6 +503,7 @@ func TestTaskValidationReviewWorkerCompletesToolFreeIndependentReview(t *testing
 		WorkspaceCheckpointRevision: checkpointRevision, InputManifestSHA256: strings.Repeat("a", 64),
 		ViewID: "v" + strings.Repeat("0", 64), SnapshotSHA256: strings.Repeat("b", 64),
 	}}
+	queue.gate = taskValidationPassingGateFixture(finalProofReader.proof, replay.PlanRevision)
 	finalProofReader.completed = func() bool { return queue.completed }
 	worker, err := NewTaskValidationReviewWorker(TaskValidationReviewWorkerOptions{Queue: queue,
 		Snapshots: taskValidationReviewSnapshotStub{details: app.TaskDetails{Task: task.Task{ID: claim.TaskID, OwnerID: claim.OwnerID,
@@ -286,7 +526,7 @@ func TestTaskValidationReviewWorkerCompletesToolFreeIndependentReview(t *testing
 	encodedInput, err := json.Marshal(input)
 	if err != nil || input.Replay == nil || input.Replay.FinalWorkspaceSnapshotProof != nil || finalProofReader.calls != 0 ||
 		bytes.Contains(encodedInput, []byte("final_workspace_snapshot_proof")) || bytes.Contains(encodedInput, []byte("runtime-instance")) {
-		t.Fatalf("review input replay = %+v, encoded=%s, reader_calls=%d err=%v; final Workspace proof must be read after model settlement and omitted from the model", input.Replay, encodedInput, finalProofReader.calls, err)
+		t.Fatalf("review input replay = %+v, encoded=%s, reader_calls=%d err=%v; Workspace proof must be omitted from the model", input.Replay, encodedInput, finalProofReader.calls, err)
 	}
 	found, err := worker.RunOnce(context.Background())
 	if err != nil || !found {
@@ -298,10 +538,160 @@ func TestTaskValidationReviewWorkerCompletesToolFreeIndependentReview(t *testing
 	if queue.completion.Report.Recommendation != app.TaskValidationPass || queue.completion.ReviewerModel.ThroughSequence != 0 {
 		t.Fatalf("unexpected completion: %#v", queue.completion)
 	}
-	if queue.completion.FinalWorkspaceSnapshotProof == nil || queue.completion.FinalWorkspaceSnapshotProof.SnapshotSHA256 != strings.Repeat("b", 64) ||
-		finalProofReader.calls != 1 || !queue.completed || !finalProofReader.released {
+	if queue.completion.GatePlanRevision == nil || *queue.completion.GatePlanRevision != replay.PlanRevision ||
+		queue.completion.FinalWorkspaceSnapshotProof == nil || queue.completion.FinalWorkspaceSnapshotProof.SnapshotSHA256 != strings.Repeat("b", 64) ||
+		finalProofReader.calls != 2 || len(finalProofReader.releases) != 2 || finalProofReader.releases[0] || !finalProofReader.releases[1] ||
+		queue.gateCalls != 1 || !queue.completed || !finalProofReader.released {
 		t.Fatalf("review completion omitted the independently read final Workspace proof or released its Runtime fence before durable completion: completion=%+v reader_calls=%d completed=%t released=%t",
 			queue.completion, finalProofReader.calls, queue.completed, finalProofReader.released)
+	}
+}
+
+type finalReviewSnapshotFaultStub struct {
+	proof    *app.TaskValidationFinalWorkspaceSnapshotProof
+	calls    int
+	releases int
+	fault    string
+}
+
+func (s *finalReviewSnapshotFaultStub) ReadTaskValidationFinalWorkspaceSnapshot(_ context.Context,
+	_ app.TaskValidationReviewClaim, _ task.Task, _ *app.TaskValidationReplayEvidence) (*app.TaskValidationFinalWorkspaceSnapshotProof, func(context.Context) error, error) {
+	s.calls++
+	release := func(context.Context) error { s.releases++; return nil }
+	if s.calls == 2 {
+		switch s.fault {
+		case "read failure":
+			return nil, release, fmt.Errorf("temporary runtime outage")
+		case "missing proof":
+			return nil, release, nil
+		case "missing release":
+			return s.proof, nil, nil
+		case "changed candidate":
+			proof := *s.proof
+			proof.SnapshotSHA256 = strings.Repeat("c", 64)
+			return &proof, release, nil
+		}
+	}
+	return s.proof, release, nil
+}
+
+type finalReviewTaskFaultStub struct {
+	taskValidationReviewSnapshotStub
+	calls        int
+	failAt       int
+	changePlanAt int
+}
+
+func (s *finalReviewTaskFaultStub) GetTaskValidationReviewSnapshot(ctx context.Context, claim app.TaskValidationReviewClaim) (app.TaskDetails, error) {
+	s.calls++
+	if s.calls == s.failAt {
+		return app.TaskDetails{}, fmt.Errorf("temporary Task snapshot outage")
+	}
+	if s.calls == s.changePlanAt {
+		details := s.details
+		replay := *details.ValidationReplayEvidence
+		replay.PlanRevision++
+		details.ValidationReplayEvidence = &replay
+		return details, nil
+	}
+	return s.taskValidationReviewSnapshotStub.GetTaskValidationReviewSnapshot(ctx, claim)
+}
+
+type countedReviewRuntimeStub struct {
+	taskValidationReviewRuntimeStub
+	starts int
+}
+
+func (s *countedReviewRuntimeStub) StartTaskValidationReview(ctx context.Context, fence app.TaskValidationReviewModelFence,
+	start map[string]any) (*cloudDSHTaskValidationReview, error) {
+	s.starts++
+	return s.taskValidationReviewRuntimeStub.StartTaskValidationReview(ctx, fence, start)
+}
+
+func newReviewCompletionGateFixture(t *testing.T) (*taskValidationGateWorkerFixture, *finalReviewSnapshotFaultStub,
+	*finalReviewTaskFaultStub, *countedReviewRuntimeStub) {
+	t.Helper()
+	f := newTaskValidationGateWorkerFixture(t)
+	findings := make([]app.TaskValidationReviewFinding, 0, 7)
+	for _, id := range []app.TaskHardCheckID{app.TaskHardCheckConclusionFirst, app.TaskHardCheckEvidence, app.TaskHardCheckIndependent,
+		app.TaskHardCheckClarification, app.TaskHardCheckApproval, app.TaskHardCheckCorrection, app.TaskHardCheckReplay} {
+		findings = append(findings, app.TaskValidationReviewFinding{ID: id, Assessment: app.TaskValidationReviewInsufficient,
+			Rationale: "Evidence is not yet sufficient."})
+	}
+	report, err := json.Marshal(app.TaskValidationReviewReport{Recommendation: app.TaskValidationFail,
+		Summary: "More evidence is needed.", Findings: findings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executionIdentity, ok := app.ResolveTaskValidationModelIdentity("https://api.openai.com/v1", "gpt-6-luna", "gpt-6-luna")
+	if !ok {
+		t.Fatal("test execution model identity unavailable")
+	}
+	reviewerIdentity, ok := app.ResolveTaskValidationModelIdentity("https://api.deepseek.com", "deepseek-flash", "deepseek-flash")
+	if !ok {
+		t.Fatal("test reviewer model identity unavailable")
+	}
+	execution := app.TaskValidationReviewModel{CallID: "mdl_execution", ConnectionID: "p1234567",
+		ConnectionVersion: time.Unix(100, 0).UTC(), Endpoint: "https://api.openai.com/v1", ConfiguredModel: "gpt-6-luna",
+		ReportedModel: "gpt-6-luna", Identity: executionIdentity, ResponseDigest: bytes.Repeat([]byte{0x56}, 32),
+		SessionID: "task-root-session", ThroughSequence: 7}
+	reviewer := app.TaskValidationReviewModel{ConnectionID: "p2234567", ConnectionVersion: time.Unix(200, 0).UTC(),
+		Endpoint: "https://api.deepseek.com", ConfiguredModel: "deepseek-flash", ReportedModel: "deepseek-flash",
+		Identity: reviewerIdentity, ResponseDigest: bytes.Repeat([]byte{0x78}, 32)}
+	reader := &finalReviewSnapshotFaultStub{proof: f.reader.proof}
+	snapshots := &finalReviewTaskFaultStub{taskValidationReviewSnapshotStub: f.snapshot}
+	runtime := &countedReviewRuntimeStub{taskValidationReviewRuntimeStub: taskValidationReviewRuntimeStub{
+		claim: f.queue.claim, result: string(report)}}
+	f.worker.options.FinalWorkspaceSnapshots = reader
+	f.worker.options.Snapshots = snapshots
+	f.worker.options.AccountRuntime = runtime
+	f.worker.options.Models = taskValidationReviewModelsStub{execution: execution, reviewer: reviewer, text: string(report)}
+	return f, reader, snapshots, runtime
+}
+
+func TestTaskValidationReviewFinalGateDefersAndRecovers(t *testing.T) {
+	for _, fault := range []string{"read failure", "missing proof", "missing release", "changed candidate", "Task snapshot failure", "changed plan", "Store gate pending"} {
+		t.Run(fault, func(t *testing.T) {
+			f, reader, snapshots, runtime := newReviewCompletionGateFixture(t)
+			switch fault {
+			case "Task snapshot failure":
+				snapshots.failAt = 3
+			case "changed plan":
+				snapshots.changePlanAt = 3
+			case "Store gate pending":
+				f.queue.completionErr = fmt.Errorf("candidate changed: %w", app.ErrTaskValidationGatePending)
+			default:
+				reader.fault = fault
+			}
+			found, _ := f.worker.RunOnce(context.Background())
+			wantCompleteCalls := 0
+			if fault == "Store gate pending" {
+				wantCompleteCalls = 1
+			}
+			if !found || runtime.starts != 1 || f.queue.completionCalls != wantCompleteCalls || f.queue.completed ||
+				f.queue.deferCalls != 1 || f.queue.retried {
+				t.Fatalf("final gate %q did not defer safely: found=%t starts=%d queue=%+v reader=%+v", fault, found, runtime.starts, f.queue, reader)
+			}
+			if fault != "missing release" && fault != "Task snapshot failure" && fault != "changed plan" && reader.releases != 2 {
+				t.Fatalf("final gate %q did not release both acquired fences: %+v", fault, reader)
+			}
+			reader.fault, snapshots.failAt, snapshots.changePlanAt, f.queue.completionErr = "", 0, 0, nil
+			if found, err := f.worker.RunOnce(context.Background()); err != nil || !found || !f.queue.completed ||
+				f.queue.retried || f.queue.deferCalls != 1 || runtime.starts != 2 {
+				t.Fatalf("review did not recover after %q: found=%t err=%v starts=%d queue=%+v", fault, found, err, runtime.starts, f.queue)
+			}
+		})
+	}
+}
+
+func TestTaskValidationReviewFinalGateDoesNotChangeNonFixCompletion(t *testing.T) {
+	f, _, snapshots, runtime := newReviewCompletionGateFixture(t)
+	snapshots.details.Plan = nil
+	snapshots.details.ValidationReplayEvidence = nil
+	f.worker.options.FinalWorkspaceSnapshots = nil
+	if found, err := f.worker.RunOnce(context.Background()); err != nil || !found || !f.queue.completed ||
+		f.queue.deferCalls != 0 || f.queue.gateCalls != 0 || f.queue.completion.GatePlanRevision != nil || runtime.starts != 1 {
+		t.Fatalf("non-fix review completion changed: found=%t err=%v starts=%d queue=%+v", found, err, runtime.starts, f.queue)
 	}
 }
 

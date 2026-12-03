@@ -565,9 +565,8 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 			return nil, ErrProcessDomainUnavailable
 		}
 	}
-	if request.RegressionTestPair != nil && timedOut {
-		// A preflight fallback still reports its timeout to the server as a
-		// valid failed shell result; it never carries a pair receipt.
+	if timedOut {
+		// The process tree is confirmed stopped; use a portable timeout exit code.
 		exitCode = 124
 	}
 	result := shellResult{
@@ -1046,53 +1045,13 @@ const maxTrustedGoPackages = 256
 const maxTrustedGoTestSources = 4096
 const maxTrustedGoCaptureBytes = 8 << 20
 
-var trustedGoEnvironmentContract = []struct{ name, value string }{
-	{name: "HOME", value: "/home/gem"},
-	{name: "XDG_CONFIG_HOME", value: "/home/gem/.config"},
-	{name: "USER", value: "gem"},
-	{name: "LOGNAME", value: "gem"},
-	{name: "SHELL", value: "/bin/bash"},
-	{name: "PATH", value: "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"},
-	{name: "LANG", value: "C.UTF-8"},
-	{name: "TERM", value: "xterm-256color"},
-	{name: "TZ", value: "Asia/Shanghai"},
-	{name: "TMPDIR", value: "/tmp"},
-	{name: "PWD", value: "<workspace-cwd>"},
-	{name: "GOENV", value: "off"},
-	{name: "GOWORK", value: "off"},
-	{name: "GOTOOLCHAIN", value: "local"},
-	{name: "GOPROXY", value: "off"},
-	{name: "GOSUMDB", value: "off"},
-	{name: "GOCACHE", value: "/tmp/morde-go-build-cache"},
-	{name: "GOPATH", value: "/tmp/morde-go-path"},
-	{name: "GOMODCACHE", value: "/tmp/morde-go-path/pkg/mod"},
-}
-
-const trustedGoTelemetryMode = "off\n"
-
-func trustedGoEnvironmentSHA256() string {
-	digest := sha256.New()
-	writeTaskWorkspaceManifestField(digest, 'v', []byte("morde.trusted-go-environment.v1"))
-	for _, entry := range trustedGoEnvironmentContract {
-		writeTaskWorkspaceManifestField(digest, 'n', []byte(entry.name))
-		writeTaskWorkspaceManifestField(digest, 'v', []byte(entry.value))
-	}
-	writeTaskWorkspaceManifestField(digest, 't', []byte(trustedGoTelemetryMode))
-	return hex.EncodeToString(digest.Sum(nil))
-}
-
-func trustedGoToolchainSHA256(version string) string {
-	digest := sha256.Sum256([]byte("morde.trusted-go-toolchain.v1\x00" + version))
-	return hex.EncodeToString(digest[:])
-}
-
 func appendTrustedGoEnvironment(args []string, cwd string) []string {
-	for _, entry := range trustedGoEnvironmentContract {
-		value := entry.value
-		if entry.name == "PWD" {
+	for _, entry := range contract.TrustedGoEnvironment() {
+		value := entry.Value
+		if entry.Name == "PWD" {
 			value = cwd
 		}
-		args = append(args, "--setenv", entry.name, value)
+		args = append(args, "--setenv", entry.Name, value)
 	}
 	return args
 }
@@ -1966,11 +1925,11 @@ func (h *ShellHandler) executeTrustedGoTestConfigured(ctx context.Context, reque
 	if err != nil || len(testDefinitionDigest) != sha256.Size {
 		return result, nil, nil
 	}
-	toolchainDigest := trustedGoToolchainSHA256(version)
+	toolchainDigest := contract.TrustedGoToolchainSHA256(version)
 	receipt := &shellRunnerCoverageReceipt{
 		Version: 1, Runner: "go", RunnerVersion: version, ScopeMode: spec.ScopeMode,
 		TestDefinitionSHA256: hex.EncodeToString(testDefinitionDigest),
-		EnvironmentSHA256:    trustedGoEnvironmentSHA256(), ToolchainSHA256: toolchainDigest,
+		EnvironmentSHA256:    contract.TrustedGoEnvironmentSHA256(), ToolchainSHA256: toolchainDigest,
 		ScopeContract:   "go_test_test_functions_only; examples/benchmarks/fuzz-target unsupported",
 		PackageSelector: spec.PackageSelector, TestSelector: spec.TestSelector,
 		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), ExitCode: testStage.exitCode, OperationID: request.OperationID,
@@ -2645,6 +2604,9 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		stage.timedOut = true
 	}
+	if stage.timedOut {
+		stage.exitCode = 124
+	}
 	if ctx.Err() != nil && !stage.timedOut {
 		return stage, ErrShellOperationCancelled
 	}
@@ -2684,7 +2646,7 @@ func openTrustedGoTelemetryMode() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, writeErr := io.WriteString(writer, trustedGoTelemetryMode)
+	_, writeErr := io.WriteString(writer, contract.TrustedGoTelemetryMode)
 	closeErr := writer.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = reader.Close()

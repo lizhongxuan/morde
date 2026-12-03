@@ -51,7 +51,8 @@ func TestRuntimeTaskValidationFinalWorkspaceSnapshotReaderBindsManifestToCheckFe
 		LeaseExpiresAt: time.Now().Add(time.Minute).UTC()}
 	replay := &TaskValidationReplayEvidence{PlanRevision: 1, Checks: []TaskValidationReplayCheckEvidence{{
 		CheckID: "verify", TaskID: current.ID, Status: TaskValidationReplayPass, TaskRevision: taskRevision,
-		PlanRevision: 1, HostID: current.HostID, HostRuntimeGeneration: session.Fence.RuntimeGeneration,
+		CandidatePublicationVerified: true,
+		PlanRevision:                 1, HostID: current.HostID, HostRuntimeGeneration: session.Fence.RuntimeGeneration,
 		HostRuntimeInstanceID: session.Fence.RuntimeInstanceID, HostControlVersion: session.Fence.ControlVersion,
 		WorkspaceID: current.WorkspaceID, WorkspaceBindingVersion: bindingVersion,
 		InputRevision: *current.InputRevision, InputManifestSHA256: hex.EncodeToString(current.ContextDigest),
@@ -96,6 +97,59 @@ func TestRuntimeTaskValidationFinalWorkspaceSnapshotReaderBindsManifestToCheckFe
 	}
 	if err := release(ctx); err != nil {
 		t.Fatalf("release final Task Workspace snapshot fence twice: %v", err)
+	}
+	failingReplay := *replay
+	failingReplay.Checks = append([]TaskValidationReplayCheckEvidence(nil), replay.Checks...)
+	failingReplay.Checks[0].Status = TaskValidationReplayFail
+	failingReplay.Checks[0].ExitCode = 1
+	failingProof, failingRelease, err := reader.ReadTaskValidationFinalWorkspaceSnapshot(ctx, claim, current, &failingReplay)
+	if err != nil || failingProof == nil || failingRelease == nil {
+		t.Fatalf("read final Workspace proof for a failed check: proof=%+v release=%t err=%v", failingProof, failingRelease != nil, err)
+	}
+	if failingProof.SnapshotSHA256 != checkSnapshot.WorkspaceSnapshotSHA256 {
+		t.Fatal("failed check proof did not identify the current candidate")
+	}
+	if err := failingRelease(ctx); err != nil {
+		t.Fatalf("release failed-check snapshot fence: %v", err)
+	}
+	stale := failingReplay.Checks[0]
+	stale.TaskRevision++
+	failingReplay.Checks = append([]TaskValidationReplayCheckEvidence{stale}, failingReplay.Checks...)
+	failingProof, failingRelease, err = reader.ReadTaskValidationFinalWorkspaceSnapshot(ctx, claim, current, &failingReplay)
+	if err != nil || failingProof == nil || failingRelease == nil {
+		t.Fatalf("a stale check masked the current candidate: proof=%+v release=%t err=%v", failingProof, failingRelease != nil, err)
+	}
+	if err := failingRelease(ctx); err != nil {
+		t.Fatalf("release current snapshot fence: %v", err)
+	}
+	advanced := current
+	advancedCheckpoint := *current.WorkspaceCheckpointRevision + 1
+	advanced.WorkspaceCheckpointRevision = &advancedCheckpoint
+	if _, ok := taskValidationSnapshotCheck(&failingReplay, advanced); !ok {
+		t.Fatal("authenticated pre-publication check was not eligible for final snapshot reading")
+	}
+	setRuntimeToolWorkspaceRevision(t, fixture, advancedCheckpoint)
+	if err := session.AdvanceTaskWorkspaceCheckpoint(ctx, advanced, bindingVersion); err != nil {
+		t.Fatalf("advance Runtime to the published checkpoint: %v", err)
+	}
+	advancedProof, advancedRelease, err := reader.ReadTaskValidationFinalWorkspaceSnapshot(ctx, claim, advanced, &failingReplay)
+	if err != nil || advancedProof == nil || advancedRelease == nil {
+		t.Fatalf("read published snapshot after an authenticated base check: proof=%+v release=%t err=%v", advancedProof, advancedRelease != nil, err)
+	}
+	if advancedProof.WorkspaceCheckpointRevision != advancedCheckpoint || advancedProof.ViewID != viewID ||
+		advancedProof.SnapshotSHA256 != checkSnapshot.WorkspaceSnapshotSHA256 {
+		t.Fatalf("published snapshot no longer matches the pre-publication check: %+v", advancedProof)
+	}
+	if err := advancedRelease(ctx); err != nil {
+		t.Fatalf("release published snapshot fence: %v", err)
+	}
+	unverifiedReplay := failingReplay
+	unverifiedReplay.Checks = append([]TaskValidationReplayCheckEvidence(nil), failingReplay.Checks...)
+	for index := range unverifiedReplay.Checks {
+		unverifiedReplay.Checks[index].CandidatePublicationVerified = false
+	}
+	if _, ok := taskValidationSnapshotCheck(&unverifiedReplay, advanced); ok {
+		t.Fatal("unverified pre-publication check was eligible for final snapshot reading")
 	}
 	wrongManifest := *proof
 	wrongManifest.SnapshotSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
