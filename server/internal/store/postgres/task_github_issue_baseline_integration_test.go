@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"morde/server/internal/app"
@@ -93,9 +95,178 @@ func TestPostgresTaskGitHubIssueBaselineAppendReplayAndRevalidate(t *testing.T) 
 	}
 	evidence := taskGitHubBaselineEvidence(t, fixture.running, workspaceValue, fixture.bindingVersion, grant, inputDigest,
 		commitSHA, rootTreeSHA, operations)
+	var storedResult, storedFormat string
+	var storedCiphertext, storedDigest []byte
+	if err := pool.QueryRow(ctx, `SELECT result,result_format,result_ciphertext,result_sha256
+FROM task_mcp_connector_operations WHERE id=$1`, operations[0].OperationID).
+		Scan(&storedResult, &storedFormat, &storedCiphertext, &storedDigest); err != nil {
+		t.Fatal(err)
+	}
+	if storedResult != "" || storedFormat != operationResultFormatSealedV1 || len(storedCiphertext) < 28 || len(storedDigest) != sha256.Size {
+		t.Fatal("Issue source operation is not stored as an authenticated encrypted result")
+	}
+	var operationKey string
+	if err := pool.QueryRow(ctx, `SELECT operation_key FROM task_mcp_connector_operations WHERE id=$1`, operations[0].OperationID).Scan(&operationKey); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := store.expireOperationResult(operationResultIdentity{Kind: operationResultKindMCP, OwnerID: owner.ID,
+		TaskID: fixture.running.ID, OperationID: operations[0].OperationID, OperationKey: operationKey,
+		RequestHash: operations[0].RequestSHA256}, operationResultEnvelope{Format: storedFormat, Legacy: storedResult,
+		Ciphertext: storedCiphertext, SHA256: storedDigest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An expiry that wins the Task lock must prevent a concurrent new baseline reference.
+	lock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(ctx) }()
+	if _, err := lock.Exec(ctx, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, fixture.running.ID); err != nil {
+		t.Fatal(err)
+	}
+	resultCh := make(chan error, 1)
+	go func() { _, _, err := store.RecordTaskGitHubIssueBaseline(ctx, evidence); resultCh <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-resultCh:
+			t.Fatalf("baseline write did not wait for the Task lock: %v", err)
+		default:
+		}
+		var waiting bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT id FROM tasks WHERE owner_id=%FOR UPDATE%')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("baseline write never reached the Task lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := lock.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operations[0].OperationID, expired.Format, expired.Ciphertext, expired.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-resultCh:
+		if !taskReplayOperationResultExpired(err) {
+			t.Fatalf("new Issue baseline did not report expired operation result: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("baseline write did not finish after expiry committed")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operations[0].OperationID, storedFormat, storedCiphertext, storedDigest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result_ciphertext=set_byte(result_ciphertext,0,get_byte(result_ciphertext,0) # 1) WHERE id=$1`, operations[0].OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.RecordTaskGitHubIssueBaseline(ctx, evidence); err == nil || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("recording accepted or hid a damaged MCP result: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET result_ciphertext=$2 WHERE id=$1`, operations[0].OperationID, storedCiphertext); err != nil {
+		t.Fatal(err)
+	}
 	stored, replayed, err := store.RecordTaskGitHubIssueBaseline(ctx, evidence)
 	if err != nil || replayed || !stored.Current || !sameTaskGitHubIssueBaseline(stored.Evidence, evidence) {
 		t.Fatalf("record baseline: replay=%t current=%t err=%v", replayed, stored.Current, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operations[0].OperationID, expired.Format, expired.Ciphertext, expired.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256); !taskReplayOperationResultExpired(err) {
+		t.Fatalf("baseline reload hid the expired MCP result: %v", err)
+	}
+	if _, err := store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0); !taskReplayOperationResultExpired(err) {
+		t.Fatalf("current baseline hid the expired MCP result: %v", err)
+	}
+	expiredClaim := app.TaskValidationReviewClaim{TaskID: fixture.running.ID, OwnerID: fixture.running.OwnerID,
+		InitiatorID: fixture.running.InitiatorID, ConversationID: fixture.running.ConversationID, TaskRevision: *fixture.running.CurrentRevision}
+	if err := store.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := readTaskValidationReplayTask(ctx, tx, expiredClaim)
+		if err != nil {
+			return err
+		}
+		_, err = store.readTaskValidationIssueBaselineReplay(ctx, tx, expiredClaim, current)
+		return err
+	}); !taskReplayOperationResultExpired(err) {
+		t.Fatalf("H07 baseline replay hid the expired MCP result: %v", err)
+	}
+	if err := store.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := lockTaskGitHubIssueBaselineTask(ctx, tx, owner.ID, fixture.running.ID, false)
+		if err != nil {
+			return err
+		}
+		return store.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, evidence, false)
+	}); !taskReplayOperationResultExpired(err) {
+		t.Fatalf("baseline revalidation hid the expired MCP result: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result_ciphertext=set_byte(result_ciphertext,0,get_byte(result_ciphertext,0) # 1) WHERE id=$1`, operations[0].OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256); err == nil || taskReplayOperationResultExpired(err) || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("baseline accepted an unauthenticated expiry proof: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operations[0].OperationID, storedFormat, storedCiphertext, storedDigest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result_ciphertext=set_byte(result_ciphertext,0,get_byte(result_ciphertext,0) # 1) WHERE id=$1`, operations[0].OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256); err == nil || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("baseline reload accepted or hid a damaged MCP result: %v", err)
+	}
+	if _, err := store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0); err == nil || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("current baseline accepted or hid a damaged MCP result: %v", err)
+	}
+	claim := app.TaskValidationReviewClaim{TaskID: fixture.running.ID, OwnerID: fixture.running.OwnerID,
+		InitiatorID: fixture.running.InitiatorID, ConversationID: fixture.running.ConversationID,
+		TaskRevision: *fixture.running.CurrentRevision}
+	if err := store.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := readTaskValidationReplayTask(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		_, err = store.readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
+		return err
+	}); err == nil || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("H07 baseline replay accepted or hid a damaged MCP result: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET result_ciphertext=$2 WHERE id=$1`, operations[0].OperationID, storedCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	withoutKey := New(pool)
+	if _, err := withoutKey.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256); err == nil || domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("baseline reload without a decryption key did not fail closed: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result=$2,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL WHERE id=$1`, operations[0].OperationID, string(operations[0].Result)); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := store.GetTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0, evidence.ReceiptSHA256)
+	if err != nil || !legacy.Current || !sameTaskGitHubIssueBaseline(legacy.Evidence, evidence) {
+		t.Fatalf("legacy MCP source changed baseline replay: current=%t err=%v", legacy.Current, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format='sealed_v1',result_ciphertext=$2,result_sha256=$3 WHERE id=$1`, operations[0].OperationID, storedCiphertext, storedDigest); err != nil {
+		t.Fatal(err)
 	}
 	currentBaseline, err := store.ReadCurrentTaskGitHubIssueBaseline(ctx, owner.ID, fixture.running.ID, 0)
 	if err != nil || !currentBaseline.Current || !sameTaskGitHubIssueBaseline(currentBaseline.Evidence, evidence) {

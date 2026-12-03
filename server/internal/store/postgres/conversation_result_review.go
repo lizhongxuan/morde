@@ -464,7 +464,7 @@ func conversationTaskResultReceiptWithDeliveryFacts(reply string, sources []app.
 	return summary + suffix
 }
 
-func publishConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, reply string) error {
+func (s *Store) publishConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, reply string) error {
 	if claim.Input.ResultReviewID == "" || !app.ValidConversationResultReviewReply(reply) {
 		return domain.InvalidArgument("result_review", "task result review reply is invalid")
 	}
@@ -525,7 +525,7 @@ WHERE message_id=$1 AND state='processing'`, replyMessageID); err != nil {
 			return err
 		}
 		validationStates = append(validationStates, state)
-		facts, err := conversationResultDeliveryFactsInTx(ctx, tx, claim.Message.OwnerID, source)
+		facts, err := s.conversationResultDeliveryFactsInTx(ctx, tx, claim.Message.OwnerID, source)
 		if err != nil {
 			return err
 		}

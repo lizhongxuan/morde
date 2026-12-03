@@ -57,7 +57,7 @@ WHERE task_id=$1 AND owner_id=$2 AND COALESCE(connector_id,'builtin:' || builtin
 				return err
 			}
 		}
-		stored, err := getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err := s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err == nil {
 			if !sameMCPConnectorOperationRequest(stored, value) {
 				return idempotencyConflict()
@@ -84,7 +84,7 @@ WHERE task_id=$1 AND owner_id=$2 AND COALESCE(connector_id,'builtin:' || builtin
 		if err := lockCurrentTaskMCPConnectorGrant(ctx, tx, value); err != nil {
 			return err
 		}
-		stored, err = getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err = s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err == nil {
 			if !sameMCPConnectorOperationRequest(stored, value) {
 				return idempotencyConflict()
@@ -126,29 +126,34 @@ WHERE task_id=$1 AND status='unknown')`, value.TaskID).Scan(&unknown); err != ni
 			return err
 		}
 		connectorID, builtinService := mcpOperationSourceColumns(value.ConnectorID)
+		emptyResult, err := s.encodeOperationResult(mcpOperationResultIdentity(value), "")
+		if err != nil {
+			return err
+		}
 		command, err := tx.Exec(ctx, `INSERT INTO task_mcp_connector_operations (
 id, task_id, owner_id, connector_id, builtin_service, connector_revision, credential_version, grant_version, lease_version,
 host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision,
 task_revision, call_id, approval_id, approval_version, approval_request_hash,
-operation_key, tool_name, request_hash, status
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'prepared')
+operation_key, tool_name, request_hash, status, result_format, result_ciphertext, result_sha256
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,'prepared',$23,$24,$25)
 ON CONFLICT (task_id, connector_id, builtin_service, operation_key) DO NOTHING`,
 			value.ID, value.TaskID, value.OwnerID, connectorID, builtinService, value.ConnectorRevision, value.CredentialVersion,
 			value.GrantVersion, value.LeaseVersion, value.HostID, value.WorkspaceID, value.BindingVersion,
 			taskUsageTokens(value.InputRevision), taskUsageTokens(value.WorkspaceCheckpointRevision), nullableMCPRevision(value.TaskRevision),
 			nullableString(value.CallID), nullableString(value.ApprovalID), nullableInt64(value.ApprovalID != "", value.ApprovalVersion),
-			value.ApprovalRequestHash, value.Key, value.ToolName, value.RequestHash)
+			value.ApprovalRequestHash, value.Key, value.ToolName, value.RequestHash,
+			emptyResult.Format, emptyResult.Ciphertext, emptyResult.SHA256)
 		if err != nil {
 			return fmt.Errorf("prepare MCP connector operation: %w", err)
 		}
 		if command.RowsAffected() == 1 {
-			result, err = getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+			result, err = s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 			if err != nil {
 				return fmt.Errorf("read prepared MCP connector operation: %w", err)
 			}
 			return nil
 		}
-		stored, err = getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err = s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err != nil {
 			return fmt.Errorf("read existing MCP connector operation: %w", err)
 		}
@@ -215,7 +220,7 @@ func (s *Store) MarkMCPConnectorOperationDispatched(ctx context.Context, value a
 		if err := lockCurrentTaskMCPConnectorGrant(ctx, tx, value); err != nil {
 			return err
 		}
-		stored, err := getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err := s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err != nil {
 			return fmt.Errorf("read MCP connector operation for dispatch: %w", err)
 		}
@@ -256,7 +261,7 @@ func (s *Store) MarkMCPConnectorOperationDispatched(ctx context.Context, value a
 			inputPending = true
 			return nil
 		}
-		if err := requireMCPConnectorDispatchCooldownElapsed(ctx, tx, stored); err != nil {
+		if err := s.requireMCPConnectorDispatchCooldownElapsed(ctx, tx, stored); err != nil {
 			return err
 		}
 		if _, err := admitMCPConnectorOperationTaskPlanStepInTx(ctx, tx, stored, value.PlanRevision, value.PlanStepID); err != nil {
@@ -283,9 +288,9 @@ WHERE id=$1 AND task_id=$2 AND owner_id=$3 AND COALESCE(connector_id, 'builtin:'
 // requireMCPConnectorDispatchCooldownElapsed prevents a new operation key
 // from skipping a proven Retry-After. The Task lease row is locked by the
 // caller; completing a previous dispatch also takes that lock.
-func requireMCPConnectorDispatchCooldownElapsed(ctx context.Context, tx pgx.Tx, operation app.MCPConnectorOperation) error {
+func (s *Store) requireMCPConnectorDispatchCooldownElapsed(ctx context.Context, tx pgx.Tx, operation app.MCPConnectorOperation) error {
 	connectorID, builtinService := mcpOperationSourceColumns(operation.ConnectorID)
-	rows, err := tx.Query(ctx, `SELECT result,updated_at,statement_timestamp()
+	rows, err := tx.Query(ctx, `SELECT id,owner_id,task_id,operation_key,request_hash,result,result_format,result_ciphertext,result_sha256,updated_at,statement_timestamp()
 FROM task_mcp_connector_operations
 WHERE task_id=$1 AND owner_id=$2 AND connector_id IS NOT DISTINCT FROM $3::text AND builtin_service IS NOT DISTINCT FROM $4::text
   AND connector_revision=$5 AND credential_version=$6 AND grant_version=$7 AND task_revision=$8
@@ -298,10 +303,18 @@ WHERE task_id=$1 AND owner_id=$2 AND connector_id IS NOT DISTINCT FROM $3::text 
 	defer rows.Close()
 	var latestUntil, observedAt time.Time
 	for rows.Next() {
-		var encoded string
+		var identity operationResultIdentity
+		var envelope operationResultEnvelope
 		var failedAt time.Time
-		if err := rows.Scan(&encoded, &failedAt, &observedAt); err != nil {
+		identity.Kind = operationResultKindMCP
+		if err := rows.Scan(&identity.OperationID, &identity.OwnerID, &identity.TaskID, &identity.OperationKey,
+			&identity.RequestHash, &envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256,
+			&failedAt, &observedAt); err != nil {
 			return fmt.Errorf("read MCP connector cooldown evidence: %w", err)
+		}
+		encoded, err := s.decodeOperationResult(identity, envelope)
+		if err != nil {
+			return fmt.Errorf("authenticate MCP connector cooldown evidence: %w", err)
 		}
 		if seconds, ok := app.MCPConnectorTerminalRetryAfterSeconds(encoded); ok {
 			until := failedAt.Add(time.Duration(seconds) * time.Second)
@@ -546,7 +559,7 @@ func (s *Store) CompleteMCPConnectorOperation(ctx context.Context, value app.MCP
 		if grantErr != nil && domain.CodeOf(grantErr) != domain.CodeForbidden {
 			return grantErr
 		}
-		stored, err := getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err := s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err != nil {
 			return fmt.Errorf("read MCP connector operation for completion: %w", err)
 		}
@@ -578,8 +591,14 @@ func (s *Store) CompleteMCPConnectorOperation(ctx context.Context, value app.MCP
 		if stored.Status != task.OperationDispatched || !task.CanTransitionOperation(stored.Status, status) {
 			return domain.NewError(domain.CodeConflict, "MCP connector operation is not dispatchable to a terminal result")
 		}
-		if err := tx.QueryRow(ctx, `UPDATE task_mcp_connector_operations SET status=$2, result=$3, updated_at=clock_timestamp()
-WHERE id=$1 AND status='dispatched' RETURNING updated_at`, stored.ID, string(status), output).Scan(&stored.UpdatedAt); err != nil {
+		envelope, err := s.encodeOperationResult(mcpOperationResultIdentity(stored), output)
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `UPDATE task_mcp_connector_operations
+SET status=$2,result='',result_format=$3,result_ciphertext=$4,result_sha256=$5,updated_at=clock_timestamp()
+WHERE id=$1 AND status='dispatched' RETURNING updated_at`, stored.ID, string(status), envelope.Format,
+			envelope.Ciphertext, envelope.SHA256).Scan(&stored.UpdatedAt); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeConflict, "MCP connector operation changed before completion")
 			}
@@ -600,7 +619,7 @@ func (s *Store) MarkMCPConnectorOperationUnknown(ctx context.Context, value app.
 		if err := lockMCPConnectorTask(ctx, tx, value.TaskID, value.OwnerID); err != nil {
 			return err
 		}
-		stored, err := getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
+		stored, err := s.getMCPConnectorOperationForUpdate(ctx, tx, value.OwnerID, value.TaskID, value.ConnectorID, value.Key)
 		if err != nil {
 			return fmt.Errorf("read MCP connector operation to mark unknown: %w", err)
 		}
@@ -613,8 +632,13 @@ func (s *Store) MarkMCPConnectorOperationUnknown(ctx context.Context, value app.
 		if stored.Status != task.OperationDispatched || !task.CanTransitionOperation(stored.Status, task.OperationUnknown) {
 			return domain.NewError(domain.CodeConflict, "MCP connector operation is not dispatched")
 		}
-		command, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='unknown', result=$2, updated_at=clock_timestamp()
-WHERE id=$1 AND status='dispatched'`, stored.ID, resultText)
+		envelope, err := s.encodeOperationResult(mcpOperationResultIdentity(stored), resultText)
+		if err != nil {
+			return err
+		}
+		command, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET status='unknown',result='',result_format=$2,result_ciphertext=$3,result_sha256=$4,updated_at=clock_timestamp()
+WHERE id=$1 AND status='dispatched'`, stored.ID, envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		if err != nil {
 			return fmt.Errorf("persist unknown MCP connector operation: %w", err)
 		}
@@ -630,19 +654,20 @@ func (s *Store) GetMCPConnectorOperation(ctx context.Context, ownerID, taskID, c
 		return app.MCPConnectorOperation{}, domain.InvalidArgument("operation", "MCP connector operation identity is invalid")
 	}
 	var result app.MCPConnectorOperation
+	var envelope operationResultEnvelope
 	var inputRevision, workspaceCheckpointRevision, taskRevision, approvalVersion pgtype.Int8
 	var callID, approvalID pgtype.Text
 	err := s.pool.QueryRow(ctx, `SELECT id, task_id, owner_id, COALESCE(connector_id, 'builtin:' || builtin_service), connector_revision, credential_version,
 grant_version, lease_version, host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision,
 task_revision, call_id, approval_id, approval_version, approval_request_hash,
-operation_key, tool_name, request_hash, status, cancel_requested, result, created_at, updated_at
+operation_key, tool_name, request_hash, status, cancel_requested, result, result_format, result_ciphertext, result_sha256, created_at, updated_at
 FROM task_mcp_connector_operations WHERE owner_id=$1 AND task_id=$2 AND COALESCE(connector_id, 'builtin:' || builtin_service)=$3 AND operation_key=$4`,
 		ownerID, taskID, connectorID, key).Scan(
 		&result.ID, &result.TaskID, &result.OwnerID, &result.ConnectorID, &result.ConnectorRevision, &result.CredentialVersion,
 		&result.GrantVersion, &result.LeaseVersion, &result.HostID, &result.WorkspaceID, &result.BindingVersion, &inputRevision,
 		&workspaceCheckpointRevision, &taskRevision, &callID, &approvalID, &approvalVersion, &result.ApprovalRequestHash,
 		&result.Key, &result.ToolName, &result.RequestHash, &result.Status, &result.CancelRequested,
-		&result.Result, &result.CreatedAt, &result.UpdatedAt)
+		&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &result.CreatedAt, &result.UpdatedAt)
 	if err != nil {
 		return app.MCPConnectorOperation{}, storeError("get MCP connector operation", "MCP connector operation", err)
 	}
@@ -652,6 +677,10 @@ FROM task_mcp_connector_operations WHERE owner_id=$1 AND task_id=$2 AND COALESCE
 	result.CallID, result.ApprovalID = callID.String, approvalID.String
 	if approvalVersion.Valid {
 		result.ApprovalVersion = approvalVersion.Int64
+	}
+	result.Result, err = s.decodeOperationResult(mcpOperationResultIdentity(result), envelope)
+	if err != nil {
+		return app.MCPConnectorOperation{}, fmt.Errorf("authenticate MCP connector operation result: %w", err)
 	}
 	return result, nil
 }
@@ -890,14 +919,15 @@ FOR SHARE OF g,actor_member,actor_user,connector_owner_member,connector_owner_us
 	return nil
 }
 
-func getMCPConnectorOperationForUpdate(ctx context.Context, tx pgx.Tx, ownerID, taskID, connectorID, key string) (app.MCPConnectorOperation, error) {
+func (s *Store) getMCPConnectorOperationForUpdate(ctx context.Context, tx pgx.Tx, ownerID, taskID, connectorID, key string) (app.MCPConnectorOperation, error) {
 	var result app.MCPConnectorOperation
+	var envelope operationResultEnvelope
 	var inputRevision, workspaceCheckpointRevision, taskRevision, approvalVersion pgtype.Int8
 	var callID, approvalID pgtype.Text
 	err := tx.QueryRow(ctx, `SELECT id, task_id, owner_id, COALESCE(connector_id, 'builtin:' || builtin_service), connector_revision, credential_version,
 grant_version, lease_version, host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision,
 task_revision, call_id, approval_id, approval_version, approval_request_hash,
-operation_key, tool_name, request_hash, status, cancel_requested, result, created_at, updated_at
+operation_key, tool_name, request_hash, status, cancel_requested, result, result_format, result_ciphertext, result_sha256, created_at, updated_at
 FROM task_mcp_connector_operations
 WHERE owner_id=$1 AND task_id=$2 AND COALESCE(connector_id, 'builtin:' || builtin_service)=$3 AND operation_key=$4 FOR UPDATE`,
 		ownerID, taskID, connectorID, key).Scan(
@@ -905,7 +935,10 @@ WHERE owner_id=$1 AND task_id=$2 AND COALESCE(connector_id, 'builtin:' || builti
 		&result.GrantVersion, &result.LeaseVersion, &result.HostID, &result.WorkspaceID, &result.BindingVersion, &inputRevision,
 		&workspaceCheckpointRevision, &taskRevision, &callID, &approvalID, &approvalVersion, &result.ApprovalRequestHash,
 		&result.Key, &result.ToolName, &result.RequestHash, &result.Status, &result.CancelRequested,
-		&result.Result, &result.CreatedAt, &result.UpdatedAt)
+		&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &result.CreatedAt, &result.UpdatedAt)
+	if err != nil {
+		return app.MCPConnectorOperation{}, err
+	}
 	result.InputRevision = int64Pointer(inputRevision)
 	result.WorkspaceCheckpointRevision = int64Pointer(workspaceCheckpointRevision)
 	result.TaskRevision = int64Pointer(taskRevision)
@@ -913,7 +946,11 @@ WHERE owner_id=$1 AND task_id=$2 AND COALESCE(connector_id, 'builtin:' || builti
 	if approvalVersion.Valid {
 		result.ApprovalVersion = approvalVersion.Int64
 	}
-	return result, err
+	result.Result, err = s.decodeOperationResult(mcpOperationResultIdentity(result), envelope)
+	if err != nil {
+		return app.MCPConnectorOperation{}, fmt.Errorf("authenticate MCP connector operation result: %w", err)
+	}
+	return result, nil
 }
 
 func validMCPConnectorOperation(value app.MCPConnectorOperation) bool {

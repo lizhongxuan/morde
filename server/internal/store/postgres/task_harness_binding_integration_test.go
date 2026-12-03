@@ -222,7 +222,7 @@ VALUES ($1,$2,$3,'tool',$4,'Run check','step',$5,$6,$7,'shell_exec',$8,'execute'
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	facts, err := loadTaskValidationVerdictFacts(ctx, tx, claim, "", nil, app.TaskValidationReviewReport{}, nil)
+	facts, err := store.loadTaskValidationVerdictFacts(ctx, tx, claim, "", nil, app.TaskValidationReviewReport{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ VALUES ($1,$2,$3,'tool',$4,'Run check','step',$5,$6,$7,'shell_exec',$8,'execute'
 		t.Fatal(err)
 	}
 	defer func() { _ = tx2.Rollback(ctx) }()
-	sameRevision, err := loadTaskValidationVerdictFacts(ctx, tx2, claim, "", nil, app.TaskValidationReviewReport{}, nil)
+	sameRevision, err := store.loadTaskValidationVerdictFacts(ctx, tx2, claim, "", nil, app.TaskValidationReviewReport{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

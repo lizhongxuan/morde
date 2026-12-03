@@ -1002,18 +1002,35 @@ func (s *TaskService) GetStepDetail(ctx context.Context, principal identity.Prin
 	if !domain.ValidStepID(stepID) {
 		return TaskStepDetail{}, domain.NewError(domain.CodeNotFound, "task step not found")
 	}
-	details, err := s.Get(ctx, principal, taskID)
-	if err != nil {
-		return TaskStepDetail{}, err
+	for attempt := 0; attempt < 2; attempt++ {
+		details, err := s.Get(ctx, principal, taskID)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		result, err := s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		if result.DetailState == "available" {
+			if confirmer, ok := s.store.(taskStepDetailReadConfirmer); ok {
+				confirmed, confirmErr := confirmer.ConfirmTaskStepDetailRead(ctx, principal, taskID, stepID, result.readSHA256, result.readWorkspaceID)
+				if confirmErr != nil {
+					return TaskStepDetail{}, confirmErr
+				}
+				if !confirmed {
+					continue
+				}
+			} else if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
+				return TaskStepDetail{}, err
+			}
+		} else if result.DetailState == "expired" && (result.ToolEvidence != nil || result.Execution != nil) {
+			if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
+				return TaskStepDetail{}, err
+			}
+		}
+		return result, nil
 	}
-	result, err := s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
-	if err != nil || result.DetailState != "available" {
-		return result, err
-	}
-	if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
-		return TaskStepDetail{}, err
-	}
-	return result, nil
+	return TaskStepDetail{}, domain.NewError(domain.CodeConflict, "task step detail changed during read")
 }
 
 func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal identity.Principal, details TaskDetails, taskID, stepID string) (TaskStepDetail, error) {
@@ -1032,7 +1049,7 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 	if result.DetailState == "" {
 		result.DetailState = "not_recorded"
 	}
-	if result.DetailState != "available" {
+	if result.DetailState != "available" && result.DetailState != "expired" {
 		return result, nil
 	}
 	reader, ok := s.store.(TaskStepDetailReader)
@@ -1055,7 +1072,8 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 	if err != nil {
 		return TaskStepDetail{}, err
 	}
-	workspaceEvidence := taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution)
+	workspaceEvidence := taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) ||
+		(result.DetailState == "expired" && document.ExecutionWorkspaceID != "")
 	for index := range document.SourceLocations {
 		source := document.SourceLocations[index]
 		expectedSourceID := taskStepSourceLocationID(record.OwnerID, taskID, stepID, record.TaskRevision, step.ToolCallKey, source)
@@ -1083,7 +1101,8 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 		}
 	}
-	if taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) {
+	if taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) ||
+		(result.DetailState == "expired" && document.ExecutionWorkspaceID != "") {
 		if document.ExecutionWorkspaceID == "" || document.ExecutionWorkspaceID != details.Task.WorkspaceID {
 			result.DetailState = "restricted"
 			return result, nil
@@ -1098,6 +1117,23 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			result.DetailState = "restricted"
 			return result, nil
 		}
+		result.readWorkspaceID = details.Task.WorkspaceID
+	}
+	result.readSHA256 = append([]byte(nil), record.SHA256...)
+	if result.DetailState == "expired" {
+		result.EventSequence = record.EventSequence
+		if document.Execution != nil && document.Execution.DurationMS != nil {
+			duration := *document.Execution.DurationMS
+			result.Execution = &TaskStepExecution{DurationMS: &duration}
+		}
+		result.ToolEvidence, err = s.projectStepToolEvidence(ctx, principal, details.Task, *step, record, document.ModelReference)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		if result.ToolEvidence != nil {
+			result.ToolEvidence.OriginalDetailSHA256 = document.OriginalDetailSHA256
+		}
+		return result, nil
 	}
 	if document.ContentEvidence == nil {
 		if len(record.ContentEvidenceSHA256) != 0 {

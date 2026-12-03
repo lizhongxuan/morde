@@ -136,7 +136,7 @@ func conversationResultTestFacts(t *testing.T, f resultAggregationFixture, value
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	facts, err := conversationResultDeliveryFactsInTx(ctx, tx, f.ownerID, app.ConversationTaskResultSource{
+	facts, err := f.store.conversationResultDeliveryFactsInTx(ctx, tx, f.ownerID, app.ConversationTaskResultSource{
 		TaskID: value.ID, TaskRevision: value.TaskRevision, EventSequence: value.EventSequence, Content: value.Content,
 	})
 	if err != nil {

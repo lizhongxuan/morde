@@ -281,6 +281,9 @@ type TaskStepDetailRecord struct {
 	Truncated             bool
 	ToolReceipt           *TaskStepToolReceipt
 	ToolStatus            task.StepStatus
+	ToolName              string
+	ToolCallKey           string
+	TaskWorkspaceID       string
 }
 
 type TaskStepShellExecutionEvidence struct {
@@ -353,6 +356,7 @@ type TaskStepDetailDocument struct {
 	Execution            *TaskStepExecution              `json:"execution,omitempty"`
 	ExecutionWorkspaceID string                          `json:"execution_workspace_id,omitempty"`
 	ModelReference       *TaskToolModelReference         `json:"model_reference,omitempty"`
+	OriginalDetailSHA256 string                          `json:"original_detail_sha256,omitempty"`
 }
 
 type TaskStepDetail struct {
@@ -370,6 +374,8 @@ type TaskStepDetail struct {
 	ContentEvidence *TaskStepContentEvidence        `json:"content_evidence,omitempty"`
 	SourceLocations []TaskStepSourceLocation        `json:"source_locations,omitempty"`
 	ToolEvidence    *TaskStepToolEvidence           `json:"tool_evidence,omitempty"`
+	readSHA256      []byte
+	readWorkspaceID string
 }
 
 type TaskStepDetailReader interface {

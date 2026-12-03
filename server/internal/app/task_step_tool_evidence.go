@@ -33,13 +33,14 @@ type TaskStepToolModelUsage struct {
 }
 
 type TaskStepToolEvidence struct {
-	CallID        string                  `json:"call_id"`
-	TaskRevision  int64                   `json:"task_revision"`
-	Attempt       int64                   `json:"attempt"`
-	Status        task.StepStatus         `json:"status"`
-	RequestSHA256 string                  `json:"request_sha256"`
-	Receipt       *TaskStepToolReceipt    `json:"receipt,omitempty"`
-	ModelUsage    *TaskStepToolModelUsage `json:"model_usage"`
+	CallID               string                  `json:"call_id"`
+	TaskRevision         int64                   `json:"task_revision"`
+	Attempt              int64                   `json:"attempt"`
+	Status               task.StepStatus         `json:"status"`
+	RequestSHA256        string                  `json:"request_sha256"`
+	Receipt              *TaskStepToolReceipt    `json:"receipt,omitempty"`
+	ModelUsage           *TaskStepToolModelUsage `json:"model_usage"`
+	OriginalDetailSHA256 string                  `json:"original_detail_sha256,omitempty"`
 }
 
 type taskStepToolModelUsageReader interface {

@@ -220,14 +220,9 @@ func testCloudDSHModelRecoveryAfterSettledSearch(t *testing.T, rejections int, a
 		t.Fatalf("initial DSH model calls did not advance after the search checkpoint: %#v", modelCalls)
 	}
 
-	var searchOperationCount int
-	var searchOperationState, searchOperationResult string
-	if err := pool.QueryRow(ctx, `SELECT count(*),max(status),max(result) FROM task_mcp_connector_operations
-WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, submitted.Task.ID, owner.ID).
-		Scan(&searchOperationCount, &searchOperationState, &searchOperationResult); err != nil || searchOperationCount != 1 ||
-		searchOperationState != string(task.OperationSucceeded) || !strings.Contains(searchOperationResult, "recovery.example.test/source") {
-		t.Fatalf("settled public search operation count=%d state=%q result=%q err=%v",
-			searchOperationCount, searchOperationState, searchOperationResult, err)
+	searchOperation := t07AssertAuthenticatedSearchOperation(t, ctx, store, pool, owner.ID, submitted.Task.ID)
+	if search.callCount() != 1 {
+		t.Fatalf("public search dispatched %d times before recovery, want exactly once", search.callCount())
 	}
 	failedCallID := modelCalls[1].call.CallID
 	failedLedgerCallID := failedCallID
@@ -392,9 +387,15 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, failedLedgerCallI
 	}
 	var finalSearchOperationCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_mcp_connector_operations
-WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search' AND status='succeeded'`, submitted.Task.ID, owner.ID).
+WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, submitted.Task.ID, owner.ID).
 		Scan(&finalSearchOperationCount); err != nil || finalSearchOperationCount != 1 {
-		t.Fatalf("successful public search operation count after recovery=%d err=%v", finalSearchOperationCount, err)
+		t.Fatalf("public search operation count after recovery=%d err=%v", finalSearchOperationCount, err)
+	}
+	finalSearchOperation, err := store.GetMCPConnectorOperation(ctx, owner.ID, submitted.Task.ID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(t07RecoverySearchCallID))
+	if err != nil || finalSearchOperation.ID != searchOperation.ID || finalSearchOperation.CallID != searchOperation.CallID ||
+		finalSearchOperation.Status != task.OperationSucceeded || finalSearchOperation.Result != searchOperation.Result {
+		t.Fatalf("recovery changed the original authenticated public search operation: %v", err)
 	}
 
 	completed, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
@@ -434,6 +435,40 @@ WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search' AND status='su
 	if resultEvents != 1 {
 		t.Fatalf("Task has %d terminal result events, want exactly one", resultEvents)
 	}
+}
+
+// t07AssertAuthenticatedSearchOperation checks both the stored envelope and
+// the exact result returned by the authenticated Store for this Task/call.
+func t07AssertAuthenticatedSearchOperation(t *testing.T, ctx context.Context, store app.MCPConnectorOperationStore,
+	pool *pgxpool.Pool, ownerID, taskID string) app.MCPConnectorOperation {
+	t.Helper()
+	var count, ciphertextBytes int
+	var storedID, storedKey, storedCallID, storedState, storedPlaintext, storedFormat string
+	if err := pool.QueryRow(ctx, `SELECT count(*),COALESCE(max(id),''),COALESCE(max(operation_key),''),COALESCE(max(call_id),''),
+COALESCE(max(status),''),COALESCE(max(result),''),COALESCE(max(result_format),''),COALESCE(max(octet_length(result_ciphertext)),0)
+FROM task_mcp_connector_operations WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, taskID, ownerID).
+		Scan(&count, &storedID, &storedKey, &storedCallID, &storedState, &storedPlaintext, &storedFormat, &ciphertextBytes); err != nil ||
+		count != 1 || storedCallID != t07RecoverySearchCallID || storedKey != app.AgentOperationKey(t07RecoverySearchCallID) ||
+		storedState != string(task.OperationSucceeded) || storedPlaintext != "" || storedFormat != "sealed_v1" || ciphertextBytes < 28 {
+		t.Fatalf("settled public search ledger count=%d state=%q format=%q ciphertext_bytes=%d err=%v",
+			count, storedState, storedFormat, ciphertextBytes, err)
+	}
+	operation, err := store.GetMCPConnectorOperation(ctx, ownerID, taskID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(t07RecoverySearchCallID))
+	if err != nil || operation.ID != storedID || operation.OwnerID != ownerID || operation.TaskID != taskID ||
+		operation.ConnectorID != app.BuiltinSearchMCPConnectorID || operation.Key != storedKey || operation.CallID != t07RecoverySearchCallID ||
+		operation.ToolName != "morde_web_search" || operation.Status != task.OperationSucceeded {
+		t.Fatalf("authenticated public search identity or state did not match the original call: %v", err)
+	}
+	var receipt struct {
+		IsError bool     `json:"is_error"`
+		Text    []string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(operation.Result), &receipt); err != nil || receipt.IsError ||
+		len(receipt.Text) != 1 || receipt.Text[0] != t07RecoverySearchResult {
+		t.Fatalf("authenticated public search receipt did not preserve the exact synthetic result: %v", err)
+	}
+	return operation
 }
 
 func requireT07LocalPostgres(t *testing.T) {

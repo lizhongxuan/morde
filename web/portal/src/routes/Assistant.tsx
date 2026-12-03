@@ -37,6 +37,7 @@ import { ScreenPagination } from '../components/ScreenPagination';
 import { TaskApprovalCard } from '../components/TaskApprovalCard';
 import { sha256Hex } from './personal-data-store';
 import { extractAssistantPDFArtifact } from './assistant-pdf';
+import { taskSearchQuery, taskSearchResults } from './task-search-results';
 import { assistantComposerDraftIdentity, AssistantDraftPreviewURLRegistry, assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
 import type { AssistantComposerDraft } from './assistant-drafts';
 import './AssistantSidebar.css';
@@ -97,7 +98,10 @@ function taskModelRecoveryRetryIsAvailable(task: AssistantTaskStatusInput): bool
 }
 type TaskStep = Task['steps'][number];
 type TaskStepDetail = Awaited<ReturnType<typeof portalApi.taskStepDetail>>;
-type TaskStepDetailWithExecution = Omit<TaskStepDetail, 'execution'> & { execution?: TaskStepDetail['execution'] | null };
+type TaskStepDetailWithExecution = Omit<TaskStepDetail, 'execution' | 'tool_evidence'> & {
+  execution?: TaskStepDetail['execution'] | null;
+  tool_evidence?: { status: NonNullable<TaskStepDetail['tool_evidence']>['status']; receipt?: { result_sha256?: string } };
+};
 type TaskStepSourceLocation = NonNullable<TaskStepDetail['source_locations']>[number];
 type TaskValidationClaim = NonNullable<Task['validation_detail']>['claims'][number];
 type TaskArtifact = Task['artifacts'][number];
@@ -1389,9 +1393,20 @@ function TaskStatusIcon({ state, label, hint = label, id }: { state: TaskMark; l
   </span>;
 }
 
-function TaskItemHeading({ title, state, label, children }: { title: string; state: TaskMark; label: string; children?: ReactNode }) {
+function TaskRunIndicator({ status, hint }: { status: string; hint: string }) {
+  const running = taskActivityIsExecuting(status);
+  return <span className={'task-run-indicator ' + (running ? 'is-running' : 'is-stopped')}
+    role="img" aria-label={running ? '运行中' : '未运行'} title={hint}>
+    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <circle className="task-run-track" cx="12" cy="12" r="8" />
+      <g className="task-run-orbit"><path d="M12 4a8 8 0 0 1 7.3 4.7" /><circle cx="12" cy="4" r="1.5" /></g>
+      <circle className="task-run-center" cx="12" cy="12" r="2" />
+    </svg>
+  </span>;
+}
+
+function TaskItemHeading({ title, label, children }: { title: string; label: string; children?: ReactNode }) {
   return <header className="task-item-heading">
-    <TaskStatusIcon state={state} label={label} />
     <h3 className="task-item-title" tabIndex={-1} aria-description={label}>{title}</h3>
     {children && <div className="task-item-meta">{children}</div>}
   </header>;
@@ -1662,7 +1677,7 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
             <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
         </>;
   return <section className={`task-step-detail${isMainAssistantMessage ? ' task-agent-message-detail' : ''}`} aria-label="Agent 记录详情">
-    <TaskItemHeading title={taskActivityRecordTitle(record.type)} label={state.label} state={workItemMark(state.style)}>
+    <TaskItemHeading title={taskActivityRecordTitle(record.type)} label={state.label}>
       {state.style !== 'succeeded' && state.label}
     </TaskItemHeading>
     {recordMessage}
@@ -1728,6 +1743,7 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
   const client = useQueryClient();
   const { notify, dismiss } = useToast();
   const [accessRevoked, setAccessRevoked] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const queryKey = useMemo(() => ['task-step-detail', actorID, serviceInstanceID, conversationID, task.id, step.id] as const,
     [actorID, conversationID, serviceInstanceID, step.id, task.id]);
   const revokeOutputAccess = useCallback(() => {
@@ -1740,8 +1756,18 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     queryFn: async ({ signal }) => {
       const result = await portalApi.taskStepDetail(task.id, step.id, signal) as TaskStepDetailWithExecution;
       if (result.task_id !== task.id || result.step_id !== step.id) throw new Error('详情身份不匹配');
-      return result.detail_state === 'available' ? result : { ...result, object: null, input: null, result: null,
-        execution: null, content_evidence: undefined };
+      if (result.detail_state === 'available') return result;
+      const expired = result.detail_state === 'expired';
+      const duration = result.execution?.duration_ms;
+      const evidence = result.tool_evidence;
+      const digest = evidence?.receipt?.result_sha256;
+      const receipt = expired && ['succeeded', 'failed'].includes(step.status) && evidence?.status === step.status &&
+        typeof digest === 'string' && /^[0-9a-f]{64}$/u.test(digest) ? { status: evidence.status, receipt: { result_sha256: digest } } : undefined;
+      return { task_id: result.task_id, step_id: result.step_id, event_sequence: result.event_sequence,
+        tool_name: '', detail_state: result.detail_state, object: null, input: null, result: null, truncated: false,
+        ...(expired && typeof duration === 'number' && Number.isSafeInteger(duration) && duration >= 0
+          ? { execution: { duration_ms: duration } } : {}),
+        ...(receipt ? { tool_evidence: receipt } : {}) };
     },
     enabled: Boolean(actorID && serviceInstanceID && conversationID) && !accessRevoked,
     retry: false,
@@ -1790,7 +1816,6 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
   const toolName = stepDetailToolName(step, data.tool_name);
   const object = stepDetailObject(step, data.object);
   if (data.detail_state === 'available' && data.event_sequence < task.event_sequence) return <p className="task-step-detail-message" role="status">正在读取详情…</p>;
-  const safeToolName = toolName ? safeTaskActivityText(toolName, 160) : null;
   const safeObject = object && object !== data.tool_name ? safeTaskActivityText(object) : null;
   const safeInput = data.input && !omittedToolInputs.has(data.input.trim()) ? safeTaskActivityText(data.input) : null;
   const safeResult = data.result !== null && step.status === 'succeeded' && !genericToolCompletion.test(data.result.trim())
@@ -1801,25 +1826,30 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     data.content_evidence.preview.length <= 4_096 && /^[0-9a-f]{64}$/u.test(data.content_evidence.sha256) &&
     typeof data.content_evidence.truncated === 'boolean' ? data.content_evidence : null;
   const safeContentEvidence = contentEvidence ? safeTaskActivityText(contentEvidence.preview, 4_096) : null;
+  const isWebSearch = ['morde_web_search', 'searxng_web_search'].includes(data.tool_name);
+  const searchResults = isWebSearch && safeContentEvidence
+    ? taskSearchResults(safeContentEvidence.value, contentEvidence?.truncated === true || safeContentEvidence.truncated) : [];
+  const searchQuery = isWebSearch && safeInput ? taskSearchQuery(safeInput.value) : null;
   const sourceLocations = data.detail_state === 'available' && step.status === 'succeeded' &&
     Array.isArray(data.source_locations) ? data.source_locations : [];
-  const execution = data.detail_state === 'available' && data.execution && !Array.isArray(data.execution) &&
+  const execution = (data.detail_state === 'available' || data.detail_state === 'expired') && data.execution && !Array.isArray(data.execution) &&
     typeof data.execution === 'object' ? data.execution : null;
   const isShell = data.tool_name === 'shell_exec';
   const executionText = (value: unknown) => typeof value === 'string' ? safeTaskActivityText(value, 8_192) : null;
   const executionNumber = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const location = executionText(execution?.location);
   const command = executionText(execution?.command);
-  const parameters = executionText(execution?.parameters);
-  const cwd = executionText(execution?.working_directory);
+  const location = isShell ? executionText(execution?.location) : null;
+  const cwd = isShell ? executionText(execution?.working_directory) : null;
   const confirmedResult = data.detail_state === 'available' && ['succeeded', 'failed'].includes(step.status);
+  const duration = executionNumber(execution?.duration_ms);
+  const toolEvidence = data.detail_state === 'available' || data.detail_state === 'expired' ? data.tool_evidence : undefined;
+  const receiptDigest = ['succeeded', 'failed'].includes(step.status) && toolEvidence?.status === step.status &&
+    toolEvidence.receipt?.result_sha256 && /^[0-9a-f]{64}$/u.test(toolEvidence.receipt.result_sha256)
+    ? toolEvidence.receipt.result_sha256 : null;
   const safeStdout = confirmedResult ? safeTaskStepOutput(execution?.stdout) : null;
   const safeStderr = confirmedResult ? safeTaskStepOutput(execution?.stderr) : null;
-  const duration = executionNumber(execution?.duration_ms);
-  const toolEvidence = data.detail_state === 'available' ? data.tool_evidence : undefined;
-  const receiptDigest = confirmedResult && toolEvidence?.status === step.status && toolEvidence.receipt?.result_sha256 &&
-    /^[0-9a-f]{64}$/u.test(toolEvidence.receipt.result_sha256) ? toolEvidence.receipt.result_sha256 : null;
-  const exitCode = executionNumber(execution?.exit_code);
+  const exitCode = confirmedResult ? executionNumber(execution?.exit_code) : null;
+  const timedOut = confirmedResult && execution?.timed_out === true;
   const stdoutBytes = executionNumber(execution?.stdout_total_bytes);
   const stderrBytes = executionNumber(execution?.stderr_total_bytes);
   const stdoutOmitted = executionNumber(execution?.stdout_omitted_bytes);
@@ -1830,41 +1860,46 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     execution?.stdout_detail_truncated === true || (stdoutOmitted ?? 0) > 0 || (stdoutBytes !== null && stdoutBytes > stdoutPrefixBytes));
   const canReadFullStderr = confirmedResult && isShell && Boolean(safeStderr?.truncated || execution?.stderr_truncated === true ||
     execution?.stderr_detail_truncated === true || (stderrOmitted ?? 0) > 0 || (stderrBytes !== null && stderrBytes > stderrPrefixBytes));
-  const extraToolName = safeToolName?.value !== taskActivityStepTitle(step) ? safeToolName?.value : null;
-  const truncated = data.truncated || [safeToolName, safeObject, safeInput, safeResult].some((field) => field?.truncated);
-  const hasExecutionRecord = location || parameters || cwd || duration !== null || exitCode !== null ||
-    typeof execution?.timed_out === 'boolean' || safeStdout || safeStderr || canReadFullStdout || canReadFullStderr ||
-    stdoutBytes !== null || stderrBytes !== null || command?.truncated;
-  const hasToolRecord = extraToolName || safeInput || contentEvidence || sourceLocations.length || hasExecutionRecord || receiptDigest;
+  const visibleInput = !isWebSearch && toolName !== '读取网页' ? safeInput : null;
+  const truncated = data.truncated || [safeObject, visibleInput, safeResult].some((field) => field?.truncated);
+  const hasExecutionResult = exitCode !== null || timedOut || safeStdout || safeStderr ||
+    canReadFullStdout || canReadFullStderr;
   return <div className="task-step-detail" aria-label="动作详情">
     {data.detail_state !== 'available' ? <p role="status">{unavailable[data.detail_state]}</p> : <>
-      {safeObject && <TaskToolField label={toolName === '读取网页' ? '页面地址' : '对象'} value={safeObject.value} />}
+      {searchQuery && <div className="task-search-query"><p>{searchQuery}</p></div>}
+      {searchResults.length > 0 ? <section className="task-search-results" aria-label="搜索结果">
+        <div className="task-search-results-heading"><h3>搜索结果</h3><span>{searchResults.length} 条</span></div>
+        <ol>{searchResults.map((result, index) => <li key={`${result.url ?? result.title}:${index}`}>
+          <details className="task-search-result">
+            <summary><span className="task-search-number">{index + 1}</span><span className="task-search-source">
+              <strong>{result.title}</strong><small>{result.host ?? '来源不可用'}</small></span><MordeIcon name="chevronRight" /></summary>
+            <div className="task-search-description"><p>{result.description ?? '未记录摘要。'}</p></div>
+          </details>
+        </li>)}</ol>
+        {contentEvidence?.truncated && <p className="task-step-detail-message">记录已截断，可能还有更多结果。</p>}
+      </section> : <>
+        {safeObject && <TaskToolField label={toolName === '读取网页' ? '页面地址' : '对象'} value={safeObject.value} />}
+        {safeContentEvidence && <TaskToolField label="网页摘录" value={safeContentEvidence.value} />}
+        {contentEvidence?.truncated && <p className="task-step-detail-message">网页摘录已截短。</p>}
+      </>}
       {command && <TaskToolField label="命令" value={command.value} />}
-      {safeContentEvidence && <TaskToolField label="网页摘录" value={safeContentEvidence.value} />}
+      {location && <TaskToolField label="执行位置" value={location.value} />}
+      {cwd && <TaskToolField label="工作目录" value={cwd.value} />}
+      {visibleInput && <TaskToolField label="输入" value={visibleInput.value} />}
       {!safeContentEvidence && safeResult && <TaskToolField label="结果" value={safeResult.value || '（空结果）'} />}
-      {contentEvidence?.truncated && <p className="task-step-detail-message">网页摘录已截短。</p>}
-      {isShell && !command && !hasExecutionRecord && <p>执行详情未记录或不可用。</p>}
-      {!safeObject && !command && !safeResult && !hasToolRecord && !isShell && <p>没有可展示的输入或结果。</p>}
-      {hasToolRecord ? <details className="task-tool-record">
-        <summary>查看工具记录</summary>
-        {extraToolName && <p><strong>工具</strong> {extraToolName}</p>}
-        {safeInput && <p><strong>输入</strong> {safeInput.value}</p>}
-        {safeContentEvidence && safeResult && safeResult.value !== safeContentEvidence.value && <p><strong>结果</strong> {safeResult.value || '（空结果）'}</p>}
-        {sourceLocations.length > 0 && <details className="task-step-web-evidence task-step-source-locations">
-          <summary>查看记录的位置</summary>
-          <ul>
-            {sourceLocations.map((source, index) => renderTaskStepSourceLocation(source, index))}
-          </ul>
-        </details>}
-        {contentEvidence && <p className="task-tool-digest"><strong>内容校验值 · SHA-256</strong><code>{contentEvidence.sha256}</code></p>}
-        {receiptDigest && <p className="task-tool-digest"><strong>执行回执校验值 · SHA-256</strong><code>{receiptDigest}</code></p>}
-        {execution ? <>
-          {location && <p><strong>执行位置</strong> {location.value}</p>}
-          {parameters && <p><strong>参数</strong> {parameters.value || '（空）'}</p>}
-          {cwd && <p><strong>工作目录</strong> {cwd.value}</p>}
-          {duration !== null && <p><strong>耗时</strong> {duration} 毫秒</p>}
+      {safeContentEvidence && safeResult && safeResult.value !== safeContentEvidence.value &&
+        <TaskToolField label="结果" value={safeResult.value || '（空结果）'} />}
+      {isShell && !command && !hasExecutionResult && <p>执行详情未记录或不可用。</p>}
+      {isWebSearch && !searchQuery && !safeObject && !safeContentEvidence && !safeResult && <p>没有可展示的搜索结果。</p>}
+      {!safeObject && !command && !safeResult && !safeContentEvidence && !visibleInput && !sourceLocations.length &&
+        !hasExecutionResult && !isShell && !isWebSearch && <p>没有可展示的输入或结果。</p>}
+      {!isWebSearch && sourceLocations.length > 0 && <details className="task-step-web-evidence task-step-source-locations">
+        <summary>查看记录的位置</summary>
+        <ul>{sourceLocations.map((source, index) => renderTaskStepSourceLocation(source, index))}</ul>
+      </details>}
+      {!isWebSearch && execution && hasExecutionResult ? <div className="task-execution-result">
           {exitCode !== null && <p><strong>退出码</strong> {exitCode}</p>}
-          {typeof execution.timed_out === 'boolean' && <p><strong>是否超时</strong> {execution.timed_out ? '是' : '否'}</p>}
+          {timedOut && <p role="status">执行已超时。</p>}
           {(safeStdout || canReadFullStdout) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
             step.id, task.current_revision ?? null, step.task_revision ?? null, 'stdout'])}
             label="标准输出" value={safeStdout?.value ?? ''} stream="stdout" canReadFullOutput={canReadFullStdout}
@@ -1874,7 +1909,6 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
             truncated={execution.stdout_truncated === true}
             runtimeTruncated={execution.stdout_runtime_truncated === true} detailTruncated={execution.stdout_detail_truncated === true}
             omittedBytes={stdoutOmitted} />}
-          {stdoutBytes !== null && <p><strong>标准输出字节数</strong> {stdoutBytes} 字节</p>}
           {(safeStderr || canReadFullStderr) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
             step.id, task.current_revision ?? null, step.task_revision ?? null, 'stderr'])}
             label="错误输出" value={safeStderr?.value ?? ''} stream="stderr" canReadFullOutput={canReadFullStderr}
@@ -1884,12 +1918,18 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
             truncated={execution.stderr_truncated === true}
             runtimeTruncated={execution.stderr_runtime_truncated === true} detailTruncated={execution.stderr_detail_truncated === true}
             omittedBytes={stderrOmitted} />}
-          {stderrBytes !== null && <p><strong>错误输出字节数</strong> {stderrBytes} 字节</p>}
-          {[location, command, parameters, cwd].some((field) => field?.truncated) && <p>执行信息在界面显示时截断。</p>}
-        </> : null}
-      </details> : null}
+      </div> : null}
+      {[command, location, cwd].some((field) => field?.truncated) && <p className="task-step-detail-message">执行信息在界面显示时截断。</p>}
       {truncated && <p className="task-step-detail-message">详情已截断。</p>}
     </>}
+    {(duration !== null || receiptDigest) && <details className="task-step-web-evidence"
+      onToggle={(event) => setEvidenceOpen(event.currentTarget.open)}>
+      <summary>查看执行依据</summary>
+      {evidenceOpen && <>
+        {duration !== null && <p><strong>耗时</strong> {duration} 毫秒</p>}
+        {receiptDigest && <><p>执行回执校验值 · SHA-256</p><pre>{receiptDigest}</pre></>}
+      </>}
+    </details>}
     {step.failure_reason === 'connector_rate_limited' && step.retry_after_at && Number.isFinite(Date.parse(step.retry_after_at)) && !step.retryable &&
       <p role="status">连接器限流，最早可在 {formatDate(step.retry_after_at)} 后手动重试。</p>}
   </div>;
@@ -2184,7 +2224,6 @@ function TaskRequirementRebaseReview({ task, actorID }: { task: Task; actorID: s
   return <div className="chat-message-row chat-message-row-assistant">
     <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
     <div className="chat-message-body">
-      <strong className="chat-message-author">Morde</strong>
       <section className="chat-approval" aria-label="确认任务变更">
         <div className="task-approval-card-heading"><h3>请确认任务变更</h3></div>
         {pendingChanges.map((item) => {
@@ -2264,13 +2303,6 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
     case 'cancelled': return '已取消';
     default: return '状态待确认';
   }
-}
-
-function taskStatusMark(task: AssistantTaskStatusInput): TaskMark {
-  if (unfixedCandidateAttention(task)) {
-    return task.validation?.state === 'FAIL' || task.result_review?.state === 'failed' ? 'failed' : 'pending';
-  }
-  return task.status === 'completed' ? completedTaskPresentation(task).mark : workItemMark(task.status);
 }
 
 function taskActivitySnippet(value: string, maximumCharacters: number): string | null {
@@ -2737,6 +2769,9 @@ export function Assistant() {
     taskID: string; record: TaskActivityRecord; actorID: string; serviceInstanceID: string;
   } | null>(null);
   const taskPanelDetail = useRef<HTMLDivElement>(null);
+  const taskPanelList = useRef<HTMLDivElement>(null);
+  const taskListAnchor = useRef<{ scope: string; top: number; rows: { id: string; offset: number }[] } | null>(null);
+  const [taskListPinnedRows, setTaskListPinnedRows] = useState<{ scope: string; ids: string[]; order: string[] } | null>(null);
   const workRowOrigin = useRef<{ id: string; top: number } | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
@@ -3457,7 +3492,8 @@ export function Assistant() {
   });
   const accountTasks = useQuery({
     queryKey: ['assistant-account-tasks'], queryFn: () => portalApi.tasks(),
-    enabled: taskPanelOpen && taskPanelTab === 'tasks', refetchInterval: 5000,
+    enabled: taskPanelOpen && taskPanelTab === 'tasks',
+    refetchInterval: (query) => assistantTaskListInterval(query.state.data?.items, isResourceNoLongerAccessible(query.state.error)),
   });
   const waitingAccountTasks = useQuery({
     queryKey: ['assistant-account-tasks', 'waiting_user'],
@@ -3481,9 +3517,12 @@ export function Assistant() {
   const taskPanelPreviewTaskIDs = new Set(taskPanelOpen && taskPanelTab === 'tasks'
     ? taskPanelSummaryItems.slice(0, visibleTaskPanelCount).filter((item) => assistantTaskPreviewNeedsDetail(item.status)).map((item) => item.id)
     : []);
+  const filePanelRecentTaskIDs = taskPanelOpen && taskPanelTab === 'files' ? recentConversationTaskItems.map((item) => item.id) : [];
+  // Recent finished tasks already have list summaries. Read their full records
+  // only for a conversation message, a selected task, or its files panel.
   const taskIDs = [...new Set([
     ...conversationTaskItems.map((item) => item.id),
-    ...recentConversationTaskItems.map((item) => item.id),
+    ...filePanelRecentTaskIDs,
     ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items.map((item) => item.id) ?? []),
     ...taskPanelPreviewTaskIDs,
@@ -3491,7 +3530,7 @@ export function Assistant() {
   ])];
   const currentConversationTaskIDs = new Set([
     ...conversationTaskItems.map((item) => item.id),
-    ...recentConversationTaskItems.map((item) => item.id),
+    ...filePanelRecentTaskIDs,
     ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items ?? []).filter((item) => item.conversation_id === conversationID).map((item) => item.id),
   ]);
@@ -3567,7 +3606,18 @@ export function Assistant() {
     currentConversationTaskIDs.has(taskIDs[index] ?? ''));
   const taskProgressNetworkReadError = taskQueries.some((query, index) => query.isError &&
     isTransientNetworkError(query.error) && currentConversationTaskIDs.has(taskIDs[index] ?? ''));
-  const visibleTaskPanelTasks = taskPanelTasks.slice(0, visibleTaskPanelCount);
+  const taskListScope = JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '']);
+  const pinnedList = taskListPinnedRows?.scope === taskListScope ? taskListPinnedRows : null;
+  const priorOrder = new Map(pinnedList?.order.map((id, index) => [id, index]) ?? []);
+  // Keep existing rows in place while reading; new tasks remain available above them.
+  const orderedTaskPanelTasks = pinnedList ? [...taskPanelTasks].sort((left, right) => {
+    const leftIndex = priorOrder.get(left.id);
+    const rightIndex = priorOrder.get(right.id);
+    return leftIndex === undefined ? (rightIndex === undefined ? 0 : -1)
+      : rightIndex === undefined ? 1 : leftIndex - rightIndex;
+  }) : taskPanelTasks;
+  const anchorIndex = Math.max(-1, ...(pinnedList?.ids ?? []).map((id) => orderedTaskPanelTasks.findIndex((item) => item.id === id)));
+  const visibleTaskPanelTasks = orderedTaskPanelTasks.slice(0, Math.max(visibleTaskPanelCount, anchorIndex + 1));
   const conversationFiles: ConversationFileItem[] = [
     ...conversationMessageItems.flatMap((item) => (item.attachment_ids ?? []).map((attachmentID, index) => ({
       kind: 'attachment' as const, key: `attachment:${item.id}:${attachmentID}`, attachmentID,
@@ -5293,7 +5343,7 @@ export function Assistant() {
     if (!clarificationDisplay) return null;
     return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的澄清回复">
         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-        <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+        <div className="chat-message-body">
           <section id={taskClarificationCardAnchorID(messageTaskID, clarificationDisplay.id, clarificationDisplay.version)} tabIndex={-1}
             className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
             <header className="task-approval-card-heading">
@@ -5464,7 +5514,6 @@ export function Assistant() {
         step.status !== 'failed' && step.status !== 'cancelled';
       return <div className="task-work-step-detail" aria-label="工作项详情">
         <TaskItemHeading title={scopeStep ? '核对改动范围' : candidateStep ? '核对交付版本' : taskActivityStepTitle(step)}
-          state={candidateStep || unboundCandidateSummary ? 'pending' : workItemMark(step.status)}
           label={scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}>
           {(step.status !== 'succeeded' || candidateStep || unboundCandidateSummary) &&
             <span>{scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}</span>}
@@ -5511,17 +5560,17 @@ export function Assistant() {
         summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{
           label: scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status),
           style: scopeStep || candidateStep || unboundCandidateSummary ? 'waiting_user' : step.status }}
-        label={'查看工作项：' + stepTitleText} onOpen={unavailable && !hasFailureReason ? undefined : origin => {
+        label={'查看工作项：' + stepTitleText} onOpen={unavailable && step.detail_state !== 'expired' && !hasFailureReason ? undefined : origin => {
           rememberWorkRow(origin);
           setTaskDetailActivityRecord(null);
           setTaskDetailStepID(step.id);
         }} />;
     };
     const title = taskPanelTitle(task);
-    const mark = taskStatusMark(task);
+    const headingStatus = taskStatusText(task, user?.id);
     return <section className="task-activity task-work-view" data-task-id={task.id} aria-label={'工作项：' + title}>
-      <TaskItemHeading title={title} state={mark} label={task.status === 'cancelled' ? '已取消' : taskMarks[mark].label}>
-        <span className="task-activity-status">{taskStatusText(task, user?.id)}</span>
+      <TaskItemHeading title={title} label={headingStatus}>
+        {headingStatus !== '已回复' && <span className="task-activity-status">{headingStatus}</span>}
         <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
       </TaskItemHeading>
       {(scopeAttention || candidateAttention) && <p className="task-step-detail-message" role="status">{(scopeAttention || candidateAttention)!.detail}</p>}
@@ -5548,24 +5597,62 @@ export function Assistant() {
     const current = task ?? summary;
     const statusText = taskStatusText(current, user?.id);
     const updatedAt = current.updated_at;
-    const state = taskStatusMark(current);
-    const markLabel = current.status === 'cancelled' ? statusText : taskMarks[state].label;
     return <article className="task-activity-card" data-task-id={summary.id} key={summary.id}>
       <button ref={(button) => { if (button) taskCardButtons.current.set(summary.id, button); else taskCardButtons.current.delete(summary.id); }}
         type="button" className="task-activity-card-button"
-        aria-label={`查看任务：${title}，${statusText}`} aria-description={markLabel !== statusText ? markLabel : undefined}
+        aria-label={`查看任务：${title}，${statusText}`}
         onClick={() => {
           setTaskDetailStepID(null);
           setTaskDetailActivityRecord(null);
           setTaskDetailTaskID(summary.id);
         }}>
-        <TaskStatusIcon state={state} label={markLabel} hint={markLabel === statusText ? statusText : markLabel + ' · ' + statusText} />
+        <TaskRunIndicator status={current.status} hint={statusText} />
         <span className="task-activity-card-copy"><strong>{title}</strong>
           <time dateTime={updatedAt}>{formatDate(updatedAt)}</time></span>
         <span className="task-work-arrow"><MordeIcon name="chevronRight" /></span>
       </button>
     </article>;
   };
+  const rememberTaskListPosition = () => {
+    const panel = taskPanelList.current;
+    if (!panel || taskDetailTaskID) return;
+    if (panel.scrollTop <= 1) {
+      taskListAnchor.current = null;
+      setTaskListPinnedRows((current) => current === null ? current : null);
+      return;
+    }
+    const bounds = panel.getBoundingClientRect();
+    const rows: { id: string; offset: number }[] = [];
+    for (const card of panel.querySelectorAll<HTMLElement>('.task-activity-card[data-task-id]')) {
+      const rect = card.getBoundingClientRect();
+      if (rect.top >= bounds.bottom) break;
+      if (rect.bottom > bounds.top && card.dataset.taskId) rows.push({ id: card.dataset.taskId, offset: rect.top - bounds.top });
+    }
+    taskListAnchor.current = { scope: taskListScope, top: panel.scrollTop, rows };
+    const ids = rows.map((row) => row.id);
+    const order = orderedTaskPanelTasks.map((item) => item.id);
+    setTaskListPinnedRows((current) => current?.scope === taskListScope && current.ids.length === ids.length &&
+      current.ids.every((id, index) => id === ids[index]) && current.order.length === order.length &&
+      current.order.every((id, index) => id === order[index]) ? current : { scope: taskListScope, ids, order });
+  };
+  const taskListRevision = JSON.stringify(visibleTaskPanelTasks.map((summary) => {
+    const current = allTasksByID.get(summary.id) ?? summary;
+    return [summary.id, current.status, current.updated_at, taskPanelTitle(current)];
+  }));
+  useLayoutEffect(() => {
+    const panel = taskPanelList.current;
+    const anchor = taskListAnchor.current;
+    if (!panel || !anchor || anchor.scope !== taskListScope || !taskPanelOpen || taskPanelTab !== 'tasks' || taskDetailTaskID) return;
+    const row = anchor.rows.find((item) => taskCardButtons.current.has(item.id));
+    const card = row && taskCardButtons.current.get(row.id)?.closest<HTMLElement>('.task-activity-card');
+    if (!row || !card) {
+      panel.scrollTop = anchor.top;
+      return;
+    }
+    const displacement = card.getBoundingClientRect().top - panel.getBoundingClientRect().top - row.offset;
+    if (Math.abs(displacement) > 0.5) panel.scrollTop += displacement;
+  }, [accountTasks.isError, accountTasks.isPending, capabilities.isPending, taskDetailTaskID, taskListRevision, taskListScope,
+    taskPanelOpen, taskPanelTab, taskProgressNetworkReadError, taskProgressReadError]);
   const selectedTaskSummary = taskDetailTaskID ? taskPanelTasks.find((item) => item.id === taskDetailTaskID) ?? null : null;
   const selectedTaskQuery = taskDetailTaskID ? taskQueries[taskIDs.indexOf(taskDetailTaskID)] : undefined;
   const mainConversationNeedsSelection = mainConversation.data?.status === 'selection_required';
@@ -5891,7 +5978,6 @@ export function Assistant() {
                     <div className={`chat-message-row chat-message-row-${message.role}`}>
                     {message.role === 'assistant' && <span className="assistant-logo assistant-logo-message" aria-hidden="true" />}
                     <div className="chat-message-body">
-                    {message.role === 'assistant' && <strong className="chat-message-author">Morde</strong>}
                     <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}`}
                       aria-label={message.role === 'assistant' ? 'Morde 的回复' : '你的消息'} tabIndex={0}>
                       {message.role === 'assistant' ? <ChatMarkdown content={message.content} />
@@ -5951,7 +6037,7 @@ export function Assistant() {
                       className="chat-message-row chat-message-row-assistant" role="group"
                       aria-label={`回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                      <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+                      <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
                           <strong className="chat-message-processing-title">{longReplyIsPartial ? '回复未完整生成' : longReplyIsCancelled ? '回复已取消' : longReplyIsCancelRequested ? '正在取消回复' : longReplyIsPending ? '回复等待处理' : '正在回复'}</strong>
                           {longReplyIsPartial && <p>已保存的部分内容仍保留在对话中。</p>}
@@ -5969,7 +6055,7 @@ export function Assistant() {
                     </div>}
                     {showRoutingFailure && <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的消息处理状态">
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                      <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+                      <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
                           <strong className="chat-message-processing-title">刚才没能处理你的消息</strong>
                           <p>{message.routing_failure_reason === 'message_too_long'
@@ -6002,7 +6088,7 @@ export function Assistant() {
                       messageTask.conversation_id === conversationID &&
                       <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的审批请求">
                         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                        <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+                        <div className="chat-message-body">
                           <div id={taskApprovalCardAnchorID(messageTask.id, messageTask.pending_request.id, messageTask.pending_request.version)}
                             className="task-action-anchor" tabIndex={-1}>
                             <TaskApprovalCard taskID={messageTask.id} approval={messageTask.pending_request} submitting={respondToApproval.isPending}
@@ -6178,8 +6264,7 @@ export function Assistant() {
         </section>
       </div>
       {taskPanelOpen && <aside id="assistant-task-panel" className="assistant-task-panel" aria-label="用户任务与文件侧边栏">
-        <header className={'task-panel-heading' + (taskPanelTab === 'tasks' ? ' task-list-heading' : '')} hidden={Boolean(outletContext) && taskPanelTab === 'tasks' && Boolean(taskDetailTaskID)}>
-          {outletContext && taskPanelTab === 'tasks' && <h2>任务动态</h2>}
+        {(!outletContext || taskPanelTab !== 'tasks') && <header className={'task-panel-heading' + (taskPanelTab === 'tasks' ? ' task-list-heading' : '')}>
           <nav className="task-panel-tabs" aria-label="侧边栏内容">
             <button type="button" aria-pressed={taskPanelTab === 'tasks'} className={taskPanelTab === 'tasks' ? 'is-selected' : ''}
               onClick={() => setTaskPanelTab('tasks')}>任务</button>
@@ -6202,7 +6287,7 @@ export function Assistant() {
             }}><MordeIcon name="refresh" /></button>}
             <button type="button" className="icon-button" aria-label="关闭侧边栏" onClick={closeTaskPanel}><MordeIcon name="cross" /></button>
           </div>
-        </header>
+        </header>}
         {conversationContentAccessRevoked && taskPanelTab === 'files' && <div className="loading-card" role="alert">
           当前会话内容暂不可访问。<button type="button" className="button button-small button-secondary" onClick={() => void messages.refetch()}>重试</button>
         </div>}
@@ -6225,7 +6310,8 @@ export function Assistant() {
               : selectedTaskQuery?.isPending || selectedTaskQuery?.isError ? <p className="muted" role="status">正在读取工作项…</p>
                 : <p className="muted" role="status">此任务已不在当前可见列表中，请刷新任务动态。</p>}
         </div>}
-        {taskPanelTab === 'tasks' && <div className="task-panel-list" hidden={Boolean(taskDetailTaskID)}>
+        {taskPanelTab === 'tasks' && <div className="task-panel-list task-panel-task-list" ref={taskPanelList}
+          onScroll={rememberTaskListPosition} hidden={Boolean(taskDetailTaskID)}>
           {capabilities.isPending && <p className="muted" role="status">正在确认账号与服务身份…</p>}
           {accountTasks.isPending && !accountTasks.data && <p className="muted" role="status">正在读取用户任务…</p>}
           {accountTasks.isError && !isTransientNetworkError(accountTasks.error) && <FloatingError className="error-inline" role="alert">用户任务暂不可用：{errorDetails(accountTasks.error).message}
@@ -6236,7 +6322,7 @@ export function Assistant() {
           {accountTasks.isSuccess && !visibleTaskPanelTasks.length && <p className="muted">当前账号还没有任务。</p>}
           {visibleTaskPanelTasks.length > 0 && <div className="task-panel-cards">{visibleTaskPanelTasks.map(renderTaskSummary)}</div>}
           {visibleTaskPanelTasks.length < taskPanelTasks.length && <button type="button" className="task-panel-load-more"
-            onClick={() => setVisibleTaskPanelCount((count) => Math.min(taskPanelTasks.length, count + 5))}>
+            onClick={() => { rememberTaskListPosition(); setVisibleTaskPanelCount((count) => Math.min(taskPanelTasks.length, Math.max(count, visibleTaskPanelTasks.length) + 5)); }}>
             更多任务 <span aria-hidden="true">↓</span>
           </button>}
         </div>}

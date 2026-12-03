@@ -1920,7 +1920,7 @@ func newF01TemporaryStore(t *testing.T) (*storepostgres.Store, *pgxpool.Pool) {
 		}
 		adminPool.Close()
 	})
-	return storepostgres.New(testPool), testPool
+	return newTestOperationResultStore(t, testPool), testPool
 }
 
 func createF01User(t *testing.T, ctx context.Context, store *storepostgres.Store) identity.User {

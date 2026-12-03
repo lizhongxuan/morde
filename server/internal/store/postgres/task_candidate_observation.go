@@ -382,7 +382,7 @@ JOIN task_plan_step_execution_bindings binding
  AND binding.agent_session_id=step.agent_session_id AND binding.call_id=step.tool_call_key
  AND binding.tool_name=step.tool_name AND binding.request_digest=step.request_digest
 JOIN task_operations operation ON operation.id=binding.execution_id AND operation.task_id=binding.task_id
-WHERE step.task_id=$1 AND step.id=$3 AND step.task_revision=$4 AND step.status='succeeded'
+WHERE step.task_id=$1 AND step.id=$3 AND step.task_revision=$4 AND step.status='succeeded' AND step.detail_state<>'expired'
   AND step.sequence>$6 AND step.agent_session_id=$7
   AND binding.authorization_version=$8
   AND operation.task_revision=$4 AND operation.call_id=binding.call_id AND operation.tool_name=binding.tool_name

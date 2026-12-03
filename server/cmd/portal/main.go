@@ -375,6 +375,12 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	if err := store.SetOperationResultSealer(sealer); err != nil {
+		return fmt.Errorf("initialize operation result encryption: %w", err)
+	}
+	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
+		return fmt.Errorf("verify operation result encryption identity: %w", err)
+	}
 	modelClient, err := model.NewResponsesClient(cfg.Models.AllowedHosts, cfg.Models.ProxyURL)
 	if err != nil {
 		return fmt.Errorf("initialize model client: %w", err)
@@ -1061,6 +1067,12 @@ func serve(ctx context.Context, configPath string) error {
 	outputCaptureCleanupCtx, stopOutputCaptureCleanup := context.WithCancel(ctx)
 	defer stopOutputCaptureCleanup()
 	go runTaskStepOutputCaptureCleanup(outputCaptureCleanupCtx, tasks, logger)
+	stepDetailCleanupCtx, stopStepDetailCleanup := context.WithCancel(ctx)
+	defer stopStepDetailCleanup()
+	go runTaskStepDetailCleanup(stepDetailCleanupCtx, tasks, logger)
+	operationResultCleanupCtx, stopOperationResultCleanup := context.WithCancel(ctx)
+	defer stopOperationResultCleanup()
+	go runTaskOperationResultMaintenance(operationResultCleanupCtx, store, logger)
 
 	if iosPushService != nil {
 		pushCtx, stopIOSPush := context.WithCancel(ctx)
@@ -1117,6 +1129,84 @@ func runTaskStepOutputCaptureCleanup(ctx context.Context, tasks *app.TaskService
 			}
 		} else if count > 0 && logger != nil {
 			logger.Info("Task supplemental output capture cleanup completed", zap.Int32("records", count))
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func runTaskStepDetailCleanup(ctx context.Context, tasks *app.TaskService, logger *zap.Logger) {
+	ticker := time.NewTicker(app.TaskStepDetailCleanupInterval)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		result, err := tasks.CleanupExpiredTaskStepDetails(cleanupCtx, app.TaskStepDetailCleanupBatch)
+		if err != nil && logger != nil {
+			logger.Warn("Task step detail cleanup failed", zap.Error(err))
+		} else if result.Expired > 0 && logger != nil {
+			logger.Info("Task step detail cleanup completed", zap.Int32("records", result.Expired))
+		}
+		if result.Skipped > 0 && logger != nil {
+			logger.Warn("Task step detail cleanup deferred unreadable records", zap.Int32("records", result.Skipped))
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+type taskOperationResultMaintainer interface {
+	BackfillLegacyHostOperationResults(context.Context, int32) (int32, error)
+	BackfillLegacyMCPOperationResults(context.Context, int32) (int32, error)
+	ExpireOperationResults(context.Context, int32) (int32, error)
+}
+
+func maintainTaskOperationResults(ctx context.Context, store taskOperationResultMaintainer) (int32, int32, error) {
+	const batchSize = 128
+	const maxBatches = 8
+	var converted int32
+	for batch := 0; batch < maxBatches; batch++ {
+		host, err := store.BackfillLegacyHostOperationResults(ctx, batchSize)
+		if err != nil {
+			return converted, 0, err
+		}
+		converted += host
+		mcp, err := store.BackfillLegacyMCPOperationResults(ctx, batchSize)
+		if err != nil {
+			return converted, 0, err
+		}
+		converted += mcp
+		if host == 0 && mcp == 0 {
+			break
+		}
+	}
+	expired, err := store.ExpireOperationResults(ctx, batchSize)
+	return converted, expired, err
+}
+
+func runTaskOperationResultMaintenance(ctx context.Context, store taskOperationResultMaintainer, logger *zap.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		maintenanceCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		converted, expired, err := maintainTaskOperationResults(maintenanceCtx, store)
+		if err != nil && logger != nil {
+			logger.Warn("Task operation result maintenance failed", zap.Error(err))
+		} else if (converted > 0 || expired > 0) && logger != nil {
+			logger.Info("Task operation result maintenance completed", zap.Int32("converted", converted), zap.Int32("expired", expired))
 		}
 		cancel()
 		select {

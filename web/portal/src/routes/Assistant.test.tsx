@@ -1351,7 +1351,7 @@ describe('Assistant durable tasks', () => {
     await user.click(recordedRow);
     const detail = await screen.findByRole('region', { name: 'Agent 记录详情' });
     const heading = within(detail).getByRole('heading', { name: '对话' });
-    expect(heading.previousElementSibling).toBe(within(detail).getByRole('img', { name: '已记录' }));
+    expect(within(heading.closest('header')!).queryByRole('img')).not.toBeInTheDocument();
     expect(heading).toHaveAccessibleDescription('已记录');
     expect(within(detail).queryByText('已记录')).not.toBeInTheDocument();
     await waitFor(() => expect(panel.scrollTop).toBe(0));
@@ -5507,7 +5507,7 @@ describe('Assistant durable tasks', () => {
     expect(workItem).toHaveTextContent('已取消');
     expect(workItem).toHaveAccessibleDescription('已取消');
     await user.click(workItem);
-    expect(await within(activity).findByRole('img', { name: '已取消' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { name: '运行命令' })).toHaveAccessibleDescription('已取消');
     expect(within(activity).queryByRole('button', { name: '重试失败步骤' })).not.toBeInTheDocument();
   });
 
@@ -5534,7 +5534,7 @@ describe('Assistant durable tasks', () => {
     expect(activity).not.toHaveTextContent(alias);
   });
 
-  it('shows authorized shell evidence and only reports known truncation counts', async () => {
+  it('shows authorized shell output and only reports known truncation counts', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
       steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
@@ -5553,13 +5553,13 @@ describe('Assistant durable tasks', () => {
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
 
-    expect(await within(activity).findByText('执行位置')).toBeInTheDocument();
+    expect(await within(activity).findByText('标准输出')).toBeVisible();
     expect(within(activity).getByText('命令').parentElement?.textContent).toContain('printf ok\nnext --token=[已隐藏]');
     expect(within(activity).getByText('标准输出').parentElement?.textContent).toContain('第一行\n第二行');
+    expect(within(activity).getByText('执行位置').parentElement).toHaveTextContent('测试电脑');
     expect(within(activity).getByText('工作目录').parentElement).toHaveTextContent('/workspace/project');
-    expect(within(activity).getByText('耗时').parentElement).toHaveTextContent('2275 毫秒');
     expect(within(activity).getByText('退出码').parentElement).toHaveTextContent('0');
-    expect(within(activity).getByText('是否超时').parentElement).toHaveTextContent('否');
+    expect(within(activity).queryByText('查看工具记录')).not.toBeInTheDocument();
     expect(within(activity).getByText('执行源头的标准输出已截断，后续输出没有进入任务结果。')).toBeInTheDocument();
     expect(activity).toHaveTextContent('已记录的错误输出详情受服务端保存上限限制，无法查看更长记录，省略 5 字节。');
     expect(within(activity).getByText('错误输出').parentElement).toHaveTextContent('（无输出）');
@@ -5587,29 +5587,30 @@ describe('Assistant durable tasks', () => {
     expect(activity).not.toHaveTextContent('执行源头的标准输出已截断');
   });
 
-  it('shows disclosed parameters for non-shell tools without inventing shell fields', async () => {
+  it('shows non-shell results without exposing technical parameters', async () => {
     const stepID = 's1234567';
     const runningTask: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 3,
       steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
-        title: 'Run cloud dsh MCP tool: morde_web_search', summary: '搜索完成', created_at: timestamp }] };
+        title: 'Run cloud dsh MCP tool: morde_web_read', summary: '读取完成', created_at: timestamp }] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(runningTask));
-    const response = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'morde_web_search',
+    const response = { task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'morde_web_read',
       detail_state: 'available' as const, object: '网页', input: null, result: '搜索完成', truncated: false,
       execution: { parameters: '{"query":"本地示例"}' } };
     vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue(response);
     const user = userEvent.setup();
     renderPage();
     const activity = await findTaskActivity(task.id);
-    await user.click(within(activity).getByRole('button', { name: '查看工作项：搜索网页' }));
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：读取网页' }));
 
-    expect(await within(activity).findByText('参数')).toBeInTheDocument();
-    expect(within(activity).getByText('参数').parentElement).toHaveTextContent('{"query":"本地示例"}');
+    expect(await within(activity).findByText('搜索完成')).toBeVisible();
+    expect(within(activity).queryByText('参数')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('查看工具记录')).not.toBeInTheDocument();
     expect(within(activity).queryByText('退出码')).not.toBeInTheDocument();
     expect(within(activity).queryByText('工作目录')).not.toBeInTheDocument();
   });
 
-  it('shows the web excerpt first and keeps technical evidence in the collapsed tool record', async () => {
+  it('shows a legacy search excerpt without exposing a technical record', async () => {
     const stepID = 's1234567';
     const preview = '页面标题与摘要。'.repeat(32) + 'https://example.test/article';
     const sha256 = 'a'.repeat(64);
@@ -5633,13 +5634,83 @@ describe('Assistant durable tasks', () => {
     await user.click(within(excerpt).getByText('展开全文'));
     expect(within(excerpt).getByText(preview)).toBeVisible();
     expect(within(activity).getByText('网页摘录已截短。')).toBeVisible();
-    const record = within(activity).getByText('查看工具记录').closest('details')!;
-    expect(record.open).toBe(false);
-    expect(record).not.toContainElement(excerpt);
     expect(activity).not.toHaveTextContent(/raw query parameters|result was saved/u);
-    await user.click(within(record).getByText('查看工具记录'));
-    expect(within(record).getByText(sha256)).toBeVisible();
+    expect(within(activity).queryByText('查看工具记录')).not.toBeInTheDocument();
+    expect(within(activity).queryByText(sha256)).not.toBeInTheDocument();
     expect(within(activity).queryByRole('link', { name: /example\.test/u })).not.toBeInTheDocument();
+  });
+
+  it('shows recorded search snippets in the sidebar without external links or a tool record', async () => {
+    const stepID = 's1234567';
+    const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+        title: 'Run cloud dsh MCP tool: morde_web_search', summary: '搜索完成', created_at: timestamp }] };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue({ task_id: task.id, step_id: stepID, event_sequence: 3,
+      tool_name: 'morde_web_search', detail_state: 'available', object: 'morde_web_search', input: 'News search: 微信 Linux (time range: week).',
+      result: 'The cloud dsh MCP tool completed and its result was saved.', truncated: false,
+      content_evidence: { sha256: 'a'.repeat(64), truncated: true, preview: [
+        'Title: 微信官方下载', 'Description: Official page', 'URL: https://example.test/download?platform=linux', '',
+        'Title: 重复结果', 'Description: Duplicate', 'URL: https://example.test/download?platform=linux', '',
+        'Title: 安装说明', 'Description: Guide', 'URL: https://guide.example.test/install', '',
+        'Title: 不安全地址', 'Description: Bad', 'URL: javascript:alert(1)', '',
+        'Title: 没有摘要的来源', 'Description:', 'URL: https://empty.example.test/', '',
+        'Title: 未完整记录的地址', 'Description: Partial', 'URL: https://example.test/part',
+      ].join('\n') } });
+    const openSearchResult = vi.fn().mockResolvedValue(undefined);
+    (window as Window & { morde?: unknown }).morde = { openSearchResult };
+    const user = userEvent.setup();
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：搜索网页' }));
+    expect(await within(activity).findByText('微信 Linux')).toBeVisible();
+    expect(within(activity).getByText('搜索结果')).toBeVisible();
+    expect(within(activity).queryByText('搜索关键词')).not.toBeInTheDocument();
+    const first = within(activity).getByText('微信官方下载').closest('summary')!;
+    const second = within(activity).getByText('安装说明').closest('summary')!;
+    expect(within(activity).getByText('Official page')).not.toBeVisible();
+    expect(within(activity).queryByText('重复结果')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('未完整记录的地址')).not.toBeInTheDocument();
+    expect(within(activity).getByText('记录已截断，可能还有更多结果。')).toBeVisible();
+    expect(within(activity).queryByText(/已阅读|已核实|参考了/)).not.toBeInTheDocument();
+    await user.click(first);
+    expect(within(activity).getByText('Official page')).toBeVisible();
+    expect(openSearchResult).not.toHaveBeenCalled();
+    await user.click(second);
+    expect(within(activity).getByText('Guide')).toBeVisible();
+    await user.click(within(activity).getByText('不安全地址').closest('summary')!);
+    expect(within(activity).getByText('Bad')).toBeVisible();
+    await user.click(within(activity).getByText('没有摘要的来源').closest('summary')!);
+    expect(within(activity).getByText('未记录摘要。')).toBeVisible();
+    expect(within(activity).queryByRole('link')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('搜索摘要')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('查看工具记录')).not.toBeInTheDocument();
+    expect(openSearchResult).not.toHaveBeenCalled();
+    delete (window as Window & { morde?: unknown }).morde;
+  });
+
+  it('keeps a web page excerpt visible without a tool-record disclosure', async () => {
+    const stepID = 's1234567';
+    const completedTask: Task = { ...task, status: 'completed', finished_at: timestamp, event_sequence: 3,
+      steps: [{ summary_truncated: false, id: stepID, sequence: 1, attempt: 1, retryable: false, kind: 'tool', status: 'succeeded',
+        title: 'Run cloud dsh MCP tool: morde_web_read', summary: '网页读取完成', created_at: timestamp }] };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(completedTask));
+    vi.spyOn(portalApi, 'taskStepDetail').mockResolvedValue({ task_id: task.id, step_id: stepID, event_sequence: 3,
+      tool_name: 'morde_web_read', detail_state: 'available', object: 'https://example.test/article',
+      input: 'Web request; raw query parameters and page contents are omitted.',
+      result: 'The cloud dsh MCP tool completed and its result was saved.', truncated: false,
+      content_evidence: { sha256: 'a'.repeat(64), preview: '网页中的实际内容。', truncated: false } });
+    const user = userEvent.setup();
+    renderPage();
+    const activity = await findTaskActivity(task.id);
+    await user.click(within(activity).getByRole('button', { name: '查看工作项：读取网页' }));
+
+    expect(await within(activity).findByText('网页中的实际内容。')).toBeVisible();
+    expect(within(activity).getByText('https://example.test/article')).toBeVisible();
+    expect(within(activity).queryByText('查看工具记录')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('a'.repeat(64))).not.toBeInTheDocument();
   });
 
   it('shows an HTTPS web request address without claiming that it is a verified source', async () => {
@@ -5661,7 +5732,6 @@ describe('Assistant durable tasks', () => {
     renderPage();
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：读取网页' }));
-    await user.click(await within(activity).findByText('查看工具记录'));
     await user.click(within(activity).getByText('查看记录的位置'));
 
     const requestLink = within(activity).getByRole('link', { name: 'https://example.test/article' });
@@ -5705,7 +5775,6 @@ describe('Assistant durable tasks', () => {
     renderPage();
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：读取网页' }));
-    await user.click(await within(activity).findByText('查看工具记录'));
     await user.click(within(activity).getByText('查看记录的位置'));
     expect(within(activity).getByText('该来源位置类型暂不支持展示。')).toBeInTheDocument();
     expect(within(activity).queryByText('javascript:should-not-render')).not.toBeInTheDocument();
@@ -5728,7 +5797,6 @@ describe('Assistant durable tasks', () => {
     renderPage();
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：搜索工作区文件' }));
-    await user.click(await within(activity).findByText('查看工具记录'));
     await user.click(within(activity).getByText('查看记录的位置'));
 
     expect(within(activity).getByText('工作区匹配位置')).toBeInTheDocument();
@@ -5759,7 +5827,6 @@ describe('Assistant durable tasks', () => {
     renderPage();
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：搜索工作区文件' }));
-    await user.click(await within(activity).findByText('查看工具记录'));
     await user.click(within(activity).getByText('查看记录的位置'));
 
     expect(within(activity).getByText('工作区位置暂不可用。')).toBeInTheDocument();
@@ -5841,7 +5908,7 @@ describe('Assistant durable tasks', () => {
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：搜索网页' }));
 
-    expect(await within(activity).findByRole('img', { name: '状态待确认' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('状态待确认');
     expect(within(activity).queryByText('网页摘录')).not.toBeInTheDocument();
     expect(within(activity).queryByText('不应展示的合成网页内容')).not.toBeInTheDocument();
   });
@@ -5888,7 +5955,6 @@ describe('Assistant durable tasks', () => {
     expect(within(activity).getByText('标准输出').parentElement?.textContent).not.toContain('x'.repeat(8_193));
     expect(within(activity).queryByText('退出码')).not.toBeInTheDocument();
     expect(within(activity).queryByText('是否超时')).not.toBeInTheDocument();
-    await user.click(within(activity).getByText('查看工具记录'));
     await user.click(disclosure);
     await waitFor(() => expect(disclosure.closest('details')).toHaveAttribute('open'));
     expect(within(activity).getByText((content) => content === 'x'.repeat(8_193))).toBeInTheDocument();
@@ -6184,25 +6250,33 @@ describe('Assistant durable tasks', () => {
       ] };
     mockCommon({ conversations: [conversation], messages: [message] });
     vi.spyOn(portalApi, 'task').mockResolvedValue(taskWithStepEvidence(taskWithUnconfirmedSteps));
-    vi.spyOn(portalApi, 'taskStepDetail').mockImplementation(async (_taskID, stepID) => ({
+    const read = vi.spyOn(portalApi, 'taskStepDetail').mockImplementation(async (_taskID, stepID) => ({
       task_id: task.id, step_id: stepID, event_sequence: 3, tool_name: 'shell_exec',
       detail_state: 'available' as const, object: null, input: null, result: null, truncated: false,
-      execution: { stdout: stepID === unknownStepID ? 'unknown-private-output' : 'cancelled-private-output' },
+      execution: { stdout: stepID === unknownStepID ? 'unknown-private-output' : 'cancelled-private-output', exit_code: 0, timed_out: true },
     }));
     const user = userEvent.setup();
     renderPage();
     const activity = await findTaskActivity(task.id);
 
     await user.click(activity.querySelector<HTMLElement>(`[data-task-step-id="${unknownStepID}"]`)!);
-    expect(await within(activity).findByRole('img', { name: '状态待确认' })).toBeInTheDocument();
+    await waitFor(() => expect(read).toHaveBeenCalledWith(task.id, unknownStepID, expect.any(AbortSignal)));
+    await within(activity).findByText('执行详情未记录或不可用。');
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('状态待确认');
     expect(within(activity).queryByText('unknown-private-output')).not.toBeInTheDocument();
     expect(within(activity).queryByText('查看完整已记录输出')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('退出码')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('执行已超时。')).not.toBeInTheDocument();
 
     await user.click(within(activity).getByRole('button', { name: '返回工作项' }));
     await user.click(activity.querySelector<HTMLElement>(`[data-task-step-id="${cancelledStepID}"]`)!);
-    expect(await within(activity).findByRole('img', { name: '已取消' })).toBeInTheDocument();
+    await waitFor(() => expect(read).toHaveBeenCalledWith(task.id, cancelledStepID, expect.any(AbortSignal)));
+    await within(activity).findByText('执行详情未记录或不可用。');
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('已取消');
     expect(within(activity).queryByText('cancelled-private-output')).not.toBeInTheDocument();
     expect(within(activity).queryByText('查看完整已记录输出')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('退出码')).not.toBeInTheDocument();
+    expect(within(activity).queryByText('执行已超时。')).not.toBeInTheDocument();
 
   });
 
@@ -6222,7 +6296,6 @@ describe('Assistant durable tasks', () => {
     renderPage();
     const activity = await findTaskActivity(task.id);
     await user.click(within(activity).getByRole('button', { name: '查看工作项：运行命令' }));
-    await user.click(await within(activity).findByText('查看工具记录'));
     const disclosure = await within(activity).findByText('查看完整已记录输出');
     await user.click(disclosure);
 
@@ -6444,23 +6517,23 @@ describe('Assistant durable tasks', () => {
     vi.mocked(portalApi.task).mockImplementation(async id => tasks.find(item => item.id === id)!);
     renderPage();
     await openTaskDynamics();
-    for (const [item, label] of [[done, '成功完成'], [failed, '失败'], [waiting, '待处理']] as const) {
+    for (const item of [done, failed, waiting]) {
       const row = await screen.findByRole('button', { name: new RegExp('查看任务：' + item.objective) });
-      expect(within(row).getByRole('img', { name: label })).toBeInTheDocument();
+      expect(within(row).getByRole('img', { name: '未运行' })).toHaveClass('is-stopped');
       expect(row.querySelector('small')).toBeNull();
       expect(within(row).queryByText(/^(任务中断|已中断|已回复|失败|待处理)$/u)).not.toBeInTheDocument();
     }
-    const taskRow = screen.getByRole('button', { name: /查看任务：读取页面标题/u });
-    const successGlyph = within(taskRow).getByRole('img', { name: '成功完成' }).querySelector('path')?.getAttribute('d');
-    expect(successGlyph).toBeTruthy();
     const finished = await findTaskActivity(done.id);
     const workRow = within(finished).getByRole('button', { name: '查看工作项：读取网页' });
-    expect(within(finished).getByRole('img', { name: '成功完成' }).querySelector('path')).toHaveAttribute('d', successGlyph);
-    expect(within(workRow).getByRole('img', { name: '已完成' }).querySelector('path')).toHaveAttribute('d', successGlyph);
+    expect(within(finished.querySelector('header.task-item-heading')!).queryByRole('img')).not.toBeInTheDocument();
+    expect(finished.querySelector('.task-activity-status')).toBeNull();
+    expect(within(workRow).getByRole('img', { name: '已完成' })).toBeInTheDocument();
     expect(finished.querySelector('[data-task-step-id="sresult1"]')).toBeInTheDocument();
     expect(finished.querySelector('[data-task-step-id="send0001"]')).toBeNull();
     await userEvent.click(workRow);
-    expect(within(finished).getByRole('img', { name: '已完成' }).querySelector('path')).toHaveAttribute('d', successGlyph);
+    const detailHeading = within(finished).getByRole('heading', { name: '读取网页' });
+    expect(detailHeading).toHaveAccessibleDescription('已完成');
+    expect(within(detailHeading.closest('header')!).queryByRole('img')).not.toBeInTheDocument();
     await userEvent.click(within(finished).getByRole('button', { name: '返回工作项' }));
     const empty = await findTaskActivity(failed.id);
     await waitFor(() => expect(empty.querySelector('.task-agent-group')).toBeNull());
@@ -6469,6 +6542,21 @@ describe('Assistant durable tasks', () => {
     const recovery = await findTaskActivity(waiting.id);
     expect(recovery.querySelector('[data-task-step-id="swait001"]')).toHaveTextContent('任务中断，暂时无法确认结果。');
     expect(recovery.querySelector('[data-task-step-id="smodel01"]')).toHaveTextContent('模型服务未返回可确认的结果。');
+  });
+
+  it('animates a task indicator only while the task is executing and stops after it finishes', async () => {
+    const running: Task = { ...task, status: 'running', result: null, finished_at: null, event_sequence: 1 };
+    mockCommon({ conversations: [conversation], messages: [message], tasks: [running] });
+    vi.mocked(portalApi.task).mockResolvedValue(running);
+    const { client } = renderPage();
+    await openTaskDynamics();
+    const row = await screen.findByRole('button', { name: /查看任务：.*执行中/u });
+    expect(within(row).getByRole('img', { name: '运行中' })).toHaveClass('is-running');
+    await act(async () => {
+      client.setQueryData(['task', running.id], { ...running, status: 'completed', event_sequence: 2, finished_at: timestamp });
+    });
+    await waitFor(() => expect(within(row).getByRole('img', { name: '未运行' })).toHaveClass('is-stopped'));
+    expect(within(row).getByRole('img', { name: '未运行' })).not.toHaveClass('is-running');
   });
 
   it('shows truthful task statuses, pins running tasks, and loads five more at a time', async () => {
@@ -6490,7 +6578,7 @@ describe('Assistant durable tasks', () => {
     expect(within(panel).getByRole('button', { name: /查看任务：任务 7，正在停止/ })).toBeInTheDocument();
     for (const id of ['q0000006', 'q0000007']) {
       const row = panel.querySelector<HTMLElement>('.task-activity-card[data-task-id="' + id + '"]')!;
-      expect(within(row).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+      expect(within(row).getByRole('img', { name: '运行中' })).toHaveClass('is-running');
     }
 
     await user.click(within(panel).getByRole('button', { name: /更多任务/ }));
@@ -6504,6 +6592,9 @@ describe('Assistant durable tasks', () => {
       const row = panel.querySelector<HTMLElement>(`.task-activity-card[data-task-id="${item.id}"]`);
       expect(row).not.toBeNull();
       expect(within(row!).getByRole('button')).toHaveAccessibleName(new RegExp(`，${labels[item.status]}$`));
+      const running = item.status === 'running' || item.status === 'cancelling';
+      expect(within(row!).getByRole('img', { name: running ? '运行中' : '未运行' }))
+        .toHaveClass(running ? 'is-running' : 'is-stopped');
     }
   });
 
@@ -6518,12 +6609,12 @@ describe('Assistant durable tasks', () => {
 
     await openTaskDynamics();
     const row = await screen.findByRole('button', { name: /查看任务：.*已回复/u });
-    expect(within(row).getByRole('img', { name: state === 'FAIL' ? '失败' : '成功完成' })).toBeInTheDocument();
+    expect(within(row).getByRole('img', { name: '未运行' })).toHaveClass('is-stopped');
     const detail = await findTaskActivity(task.id);
     expect(detail.querySelector('details.task-detail-work')).toBeNull();
     expect(detail.querySelector('[aria-label="任务工作项"]')).toBeInTheDocument();
-    expect(detail.querySelector('.task-activity-status')).toHaveTextContent('已回复');
-    expect(within(detail).getByRole('img', { name: state === 'FAIL' ? '失败' : '成功完成' })).toBeInTheDocument();
+    expect(detail.querySelector('.task-activity-status')).toBeNull();
+    expect(within(detail.querySelector('header.task-item-heading')!).queryByRole('img')).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByText(reviewed.content)).toBeInTheDocument());
   });
 
@@ -6537,9 +6628,9 @@ describe('Assistant durable tasks', () => {
 
     await openTaskDynamics();
     const row = await screen.findByRole('button', { name: /查看任务：.*已回复/u });
-    expect(within(row).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+    expect(within(row).getByRole('img', { name: '未运行' })).toHaveClass('is-stopped');
     const detail = await findTaskActivity(task.id);
-    expect(detail.querySelector('.task-activity-status')).toHaveTextContent('已回复');
+    expect(detail.querySelector('.task-activity-status')).toBeNull();
     expect(document.getElementById(`conversation-message-${encodeURIComponent(terminalReply.id)}`)).toHaveTextContent(terminalReply.content);
   });
 
@@ -6723,7 +6814,7 @@ describe('Assistant durable tasks', () => {
     expect(row).not.toHaveTextContent('H05-CHAT-ASSOC-2711');
     expect(row).not.toHaveTextContent('完整上下文');
     expect(row).not.toHaveTextContent('The model request could not be verified');
-    expect(within(row).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(row).getByRole('img', { name: '未运行' })).toHaveClass('is-stopped');
   });
 
   it('uses the user request preview as the title for a long-message Task', async () => {
@@ -6827,6 +6918,120 @@ describe('Assistant durable tasks', () => {
     await act(async () => { await client.invalidateQueries({ queryKey: ['task-step-detail'] }); });
     expect((await within(activity).findByText('结果')).parentElement).toHaveTextContent('新内容');
     expect(activity).not.toHaveTextContent('旧内容');
+  });
+
+  it('keeps the task being read in place when new tasks arrive ahead of it', async () => {
+    const history = Array.from({ length: 12 }, (_, index): Task => ({ ...task,
+      id: `q${String(index + 1).padStart(7, '0')}`, objective: `历史任务 ${index + 1}`, status: 'completed',
+      updated_at: new Date(Date.parse(timestamp) - index * 1_000).toISOString(),
+    }));
+    mockCommon({ conversations: [conversation], messages: [], tasks: history });
+    vi.mocked(portalApi.tasks).mockImplementation(async (options) => ({ items: options?.status ? [] : history, next_cursor: null }));
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    await openTaskDynamics();
+    await screen.findByText('历史任务 1');
+
+    const viewport = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-list:not([hidden])')!;
+    let top = 150;
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 100 },
+      scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = value; } },
+    });
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    const rect = (y: number, height: number) => ({ x: 0, y, top: y, bottom: y + height, left: 0, right: 300,
+      width: 300, height, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === viewport) return rect(100, 100);
+      if (this.classList.contains('task-activity-card')) {
+        const cards = [...viewport.querySelectorAll<HTMLElement>('.task-activity-card')];
+        return rect(100 + cards.indexOf(this) * 50 - top, 50);
+      }
+      return originalRect.call(this);
+    });
+    fireEvent.scroll(viewport);
+    await user.click(screen.getByRole('button', { name: /更多任务/ }));
+    await waitFor(() => expect(viewport.querySelectorAll('.task-activity-card')).toHaveLength(10));
+    expect(top).toBe(150);
+    top = 400;
+    fireEvent.scroll(viewport);
+    const reading = history.slice(8, 10);
+    reading.forEach((item) => expect(viewport.querySelector(`[data-task-id="${item.id}"]`)).not.toBeNull());
+
+    const newest = { ...history[0]!, id: 'q9999999', objective: '新任务',
+      updated_at: new Date(Date.parse(timestamp) + 1_000).toISOString() };
+    await act(async () => { client.setQueryData(['assistant-account-tasks'], { items: [newest, ...history], next_cursor: null }); });
+
+    await within(viewport).findByText('新任务');
+    reading.forEach((item) => expect(viewport.querySelector(`[data-task-id="${item.id}"]`)).not.toBeNull());
+    expect(top).toBe(450);
+
+    const promoted = { ...reading[0]!, display_title: '正在更新的历史任务 9',
+      updated_at: new Date(Date.parse(timestamp) + 3_000).toISOString() };
+    await act(async () => { client.setQueryData(['assistant-account-tasks'], {
+      items: [promoted, newest, ...history.filter((item) => item.id !== promoted.id)], next_cursor: null,
+    }); });
+    await within(viewport).findByText('正在更新的历史任务 9');
+    expect(top).toBe(450);
+    expect([...viewport.querySelectorAll('.task-activity-card')].findIndex((item) => item.getAttribute('data-task-id') === promoted.id)).toBe(9);
+
+    top = 0;
+    fireEvent.scroll(viewport);
+    await waitFor(() => expect(viewport.querySelector('.task-activity-card')).toHaveAttribute('data-task-id', promoted.id));
+    const later = { ...newest, id: 'q9999998', objective: '更新的任务',
+      updated_at: new Date(Date.parse(timestamp) + 4_000).toISOString() };
+    await act(async () => { client.setQueryData(['assistant-account-tasks'], {
+      items: [later, promoted, newest, ...history.filter((item) => item.id !== promoted.id)], next_cursor: null,
+    }); });
+    await within(viewport).findByText('更新的任务');
+    expect(top).toBe(0);
+  });
+
+  it('loads historical task details only when selected and keeps their work items separate', async () => {
+    const history = Array.from({ length: 20 }, (_, index): Task => ({
+      ...task, id: `q${String(index + 1).padStart(7, '0')}`, objective: `历史任务 ${index + 1}`, event_sequence: 3,
+      updated_at: new Date(Date.parse(timestamp) - index * 1_000).toISOString(),
+      steps: [taskToolStep(`s${String(index + 1).padStart(7, '0')}`, 1, {
+        title: index === 0 ? 'Run cloud dsh MCP tool: morde_web_search' : 'Run cloud dsh MCP tool: morde_web_read',
+      })],
+    }));
+    mockCommon({ conversations: [conversation], messages: [] });
+    vi.mocked(portalApi.conversationTasks).mockImplementation(async (_id, options) => ({
+      items: options?.view === 'recent' ? history : [], next_cursor: null, pending_count: 0,
+    }));
+    const readTask = vi.mocked(portalApi.task).mockImplementation(async (id) => taskWithStepEvidence(history.find(item => item.id === id)!));
+    renderPage();
+    await openTaskDynamics();
+    await screen.findByText('历史任务 1');
+    expect(readTask).not.toHaveBeenCalled();
+
+    const firstActivity = await findTaskActivity(history[0]!.id);
+    expect(await within(firstActivity).findByRole('button', { name: '查看工作项：搜索网页' })).toBeVisible();
+    expect(readTask.mock.calls.map(([id]) => id)).toEqual([history[0]!.id]);
+
+    const secondActivity = await findTaskActivity(history[1]!.id);
+    expect(await within(secondActivity).findByRole('button', { name: '查看工作项：读取网页' })).toBeVisible();
+    expect(within(secondActivity).queryByRole('button', { name: '查看工作项：搜索网页' })).not.toBeInTheDocument();
+    expect(readTask.mock.calls.map(([id]) => id)).toEqual([history[0]!.id, history[1]!.id]);
+  });
+
+  it('still loads historical task artifacts when the files panel is opened', async () => {
+    const historicalTask: Task = { ...task, id: 'q7654321', objective: '历史资料', current_revision: 1, desired_revision: 1,
+      artifacts: [{ id: 'a7654321', step_id: 's7654321', label: '历史设计方案.md', path: 'reports/design.md',
+        media_type: 'text/markdown', task_revision: 1, workspace_id: 'w7654321', workspace_revision: 4, size_bytes: 28,
+        sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp }] };
+    mockCommon({ conversations: [conversation], messages: [] });
+    vi.mocked(portalApi.conversationTasks).mockImplementation(async (_id, options) => ({
+      items: options?.view === 'recent' ? [historicalTask] : [], next_cursor: null, pending_count: 0,
+    }));
+    const readTask = vi.mocked(portalApi.task).mockResolvedValue(historicalTask);
+    renderPage();
+    await openTaskDynamics();
+    await screen.findByText('历史资料');
+    expect(readTask).not.toHaveBeenCalled();
+    await userEvent.setup().click(screen.getByRole('button', { name: '文件' }));
+    expect(await screen.findByText('历史设计方案.md')).toBeVisible();
+    expect(readTask).toHaveBeenCalledWith(historicalTask.id);
   });
 
   it('prioritizes the open task when more than four event streams are active', async () => {
@@ -7025,7 +7230,7 @@ describe('Assistant durable tasks', () => {
 
     await openTaskDynamics();
     const taskCard = document.querySelector<HTMLElement>(`[data-task-id="${starting.id}"].task-activity-card`)!;
-    await waitFor(() => expect(within(taskCard).getByRole('img', { name: '待处理' })).toBeInTheDocument());
+    await waitFor(() => expect(within(taskCard).getByRole('img', { name: '运行中' })).toHaveClass('is-running'));
     expect(taskCard.querySelector('small')).toBeNull();
     expect(within(taskCard).getByRole('button')).toHaveAccessibleName(/启动中/u);
     const activity = await findTaskActivity(task.id);
@@ -7396,7 +7601,7 @@ describe('Assistant durable tasks', () => {
     const recoveryItem = within(activity).getByRole('button', { name: '查看工作项：任务恢复' });
     expect(recoveryItem).toHaveTextContent('模型服务未返回可确认的结果');
     await userEvent.setup().click(recoveryItem);
-    expect(await within(activity).findByRole('img', { name: '状态待确认' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('状态待确认');
     expect(screen.queryByText(/category:/)).not.toBeInTheDocument();
     expect(screen.queryByText('Review cloud task recovery')).not.toBeInTheDocument();
     expect(screen.queryByRole('status', { name: 'Morde 的回复' })).not.toBeInTheDocument();
@@ -8190,14 +8395,15 @@ describe('Assistant durable tasks', () => {
       const activity = await findTaskActivity(task.id);
       const heading = activity.querySelector<HTMLElement>('.task-item-heading');
       expect(heading).not.toBeNull();
-      expect(within(heading!).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+      expect(within(heading!).queryByRole('img')).not.toBeInTheDocument();
+      expect(within(heading!).getByRole('heading')).toHaveAccessibleDescription('交付版本未固定');
       expect(activity.querySelector('.task-activity-status')).toHaveTextContent('交付版本未固定');
       expect(activity).toHaveTextContent(unfixedCandidateSummary);
       if (step.kind === 'verification') {
         const item = within(activity).getByRole('button', { name: '查看工作项：核对交付版本' });
         expect(within(item).getByRole('img', { name: '待核对' })).toBeInTheDocument();
         await userEvent.click(item);
-        expect(within(activity).getByRole('img', { name: '待核对' })).toBeInTheDocument();
+        expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('待核对');
         expect(activity).toHaveTextContent(unfixedCandidateSummary);
       }
     },
@@ -8215,7 +8421,8 @@ describe('Assistant durable tasks', () => {
       const activity = await findTaskActivity(task.id);
       const heading = activity.querySelector<HTMLElement>('.task-item-heading');
       expect(heading).not.toBeNull();
-      expect(within(heading!).getByRole('img', { name: '待处理' })).toBeInTheDocument();
+      expect(within(heading!).queryByRole('img')).not.toBeInTheDocument();
+      expect(within(heading!).getByRole('heading')).toHaveAccessibleDescription('交付版本未固定');
     },
   );
 
@@ -8300,7 +8507,7 @@ describe('Assistant durable tasks', () => {
     expect(item).not.toHaveTextContent('记录待核对');
     expect(item).not.toHaveTextContent(unfixedCandidateSummary);
     await userEvent.click(item);
-    expect(within(activity).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('失败');
     expect(within(activity).getByText('原因：工具执行已确认失败。')).toBeInTheDocument();
   });
 
@@ -8318,7 +8525,7 @@ describe('Assistant durable tasks', () => {
     expect(item).toHaveTextContent('此步骤执行失败');
     expect(item).not.toHaveTextContent(unfixedCandidateSummary);
     await userEvent.click(item);
-    expect(within(activity).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('失败');
     expect(within(activity).getByText('原因：步骤失败，但当前记录没有可确认的失败原因。')).toBeInTheDocument();
   });
 
@@ -8336,7 +8543,7 @@ describe('Assistant durable tasks', () => {
     expect(item).toHaveTextContent('此步骤已取消');
     expect(item).not.toHaveTextContent(unfixedCandidateSummary);
     await userEvent.click(item);
-    expect(within(activity).getByRole('img', { name: '已取消' })).toBeInTheDocument();
+    expect(within(activity).getByRole('heading', { level: 3 })).toHaveAccessibleDescription('已取消');
   });
 
   it.each([
@@ -8354,7 +8561,8 @@ describe('Assistant durable tasks', () => {
     const activity = await findTaskActivity(task.id);
     const heading = activity.querySelector<HTMLElement>('.task-item-heading');
     expect(heading).not.toBeNull();
-    expect(within(heading!).getByRole('img', { name: '失败' })).toBeInTheDocument();
+    expect(within(heading!).queryByRole('img')).not.toBeInTheDocument();
+    expect(within(heading!).getByRole('heading')).toHaveAccessibleDescription(new RegExp(failureLabel));
     expect(activity.querySelector('.task-activity-status')).toHaveTextContent(failureLabel);
     expect(activity).toHaveTextContent(unfixedCandidateSummary);
   });

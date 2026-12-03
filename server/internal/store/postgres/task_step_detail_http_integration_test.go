@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"morde/server/internal/api"
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/audit"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
@@ -88,6 +90,24 @@ WHERE id=$1 AND owner_id=$3`, fixture.request.Fence.TaskID, workspaceValue.ID, f
 			DetailCiphertext: ciphertext, DetailSHA256: detailDigest[:], DetailSizeBytes: int32(len(plain))},
 	}); err != nil {
 		t.Fatalf("persist task activity: %v", err)
+	}
+
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE workspaces SET state='copying' WHERE id=$1`, workspaceValue.ID); err != nil {
+		t.Fatalf("make Task Workspace unavailable: %v", err)
+	}
+	confirmed, err := fixture.store.ConfirmTaskStepDetailRead(ctx,
+		identity.Principal{UserID: current.Task.OwnerID, Kind: identity.KindSession},
+		current.Task.ID, stepID, detailDigest[:], workspaceValue.ID)
+	if err != nil || confirmed {
+		t.Fatalf("unavailable Workspace confirmed detail access: confirmed=%t err=%v", confirmed, err)
+	}
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE workspaces SET state='ready' WHERE id=$1`, workspaceValue.ID); err != nil {
+		t.Fatalf("restore Task Workspace: %v", err)
+	}
+	var readRecorded bool
+	if err := fixture.store.pool.QueryRow(ctx, `SELECT last_read_at IS NOT NULL FROM task_step_details WHERE task_id=$1 AND step_id=$2`,
+		current.Task.ID, stepID).Scan(&readRecorded); err != nil || readRecorded {
+		t.Fatalf("denied Workspace read recorded access: recorded=%t err=%v", readRecorded, err)
 	}
 
 	tasks, err := app.NewTaskService(fixture.store, k4FixtureAuthorization{}, k4FixtureModelCatalog{})
@@ -168,6 +188,12 @@ WHERE id=$1 AND owner_id=$3`, fixture.request.Fence.TaskID, workspaceValue.ID, f
 	if foreignEventsResponse.Code != http.StatusNotFound || strings.Contains(foreignEventsResponse.Body.String(), capturedOutput[:128]) ||
 		strings.Contains(foreignEventsResponse.Body.String(), document.Input) || strings.Contains(foreignEventsResponse.Body.String(), document.Result) {
 		t.Fatalf("foreign owner task event stream response=%d body=%s; want not found without private detail", foreignEventsResponse.Code, foreignEventsResponse.Body.String())
+	}
+	entries, err := fixture.store.ListAuditLogs(ctx, app.AuditFilter{Target: current.Task.ID, Action: string(audit.ActionTaskStepDetailRead), Limit: 10})
+	expectedAudit := audit.Entry{ActorID: current.Task.OwnerID, ActorKind: audit.ActorSession, Action: audit.ActionTaskStepDetailRead,
+		Target: current.Task.ID, Detail: map[string]any{"step_id": stepID}}
+	if err != nil || len(entries) != 1 || !reflect.DeepEqual(entries[0].Entry, expectedAudit) {
+		t.Fatalf("expected one authorized audit containing only task and step identifiers: count=%d err=%v", len(entries), err)
 	}
 }
 

@@ -18,6 +18,22 @@ import (
 	"morde/server/internal/domain/workspace"
 )
 
+func storeTaskValidationReplayTestHostResult(ctx context.Context, store *Store, operationID, plaintext string) error {
+	identity := operationResultIdentity{Kind: operationResultKindHost, OperationID: operationID}
+	if err := store.pool.QueryRow(ctx, `SELECT op.task_id,task.owner_id,op.operation_key,op.request_hash
+FROM task_operations op JOIN tasks task ON task.id=op.task_id WHERE op.id=$1`, operationID).
+		Scan(&identity.TaskID, &identity.OwnerID, &identity.OperationKey, &identity.RequestHash); err != nil {
+		return err
+	}
+	envelope, err := store.encodeOperationResult(identity, plaintext)
+	if err != nil {
+		return err
+	}
+	_, err = store.pool.Exec(ctx, `UPDATE task_operations SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operationID, envelope.Format, envelope.Ciphertext, envelope.SHA256)
+	return err
+}
+
 func TestPostgresTaskValidationPlanCheckReplayVerifiesReceiptAndSources(t *testing.T) {
 	route := newRouteActionsTestFixture(t)
 	ctx := context.Background()
@@ -186,7 +202,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	baselineResult := taskValidationPlanRunnerResult(t, check, plan, current.Task, baselineCreated.ID, requestDigest,
 		baselineViewID, bindingVersion, inputRevision, baselineSnapshotSHA, 1, baselineFailureSHA)
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, baselineCreated.ID, string(baselineResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, baselineCreated.ID, string(baselineResult)); err != nil {
 		t.Fatalf("store pinned baseline regression runner receipt: %v", err)
 	}
 	duplicateCallID := "call_h07_duplicate_baseline_shell_check"
@@ -208,7 +224,7 @@ WHERE task_id=$1 AND role='user' ORDER BY sequence LIMIT 1`, current.Task.ID).Sc
 	}
 	conflictingBaselineResult := taskValidationPlanRunnerResult(t, check, plan, current.Task, duplicateCreated.ID, requestDigest,
 		baselineViewID, bindingVersion, inputRevision, baselineSnapshotSHA, 1, hex.EncodeToString(hashBytes("different baseline failure signature")))
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, duplicateCreated.ID, string(conflictingBaselineResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, duplicateCreated.ID, string(conflictingBaselineResult)); err != nil {
 		t.Fatalf("store conflicting baseline failure signature: %v", err)
 	}
 	appendGitHubBaselineWorkspaceRevision(t, ctx, fixture.route.store.pool, workspaceValue.ID, current.Task.ID, inputRevision)
@@ -280,8 +296,73 @@ WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(runtimeResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(runtimeResult)); err != nil {
 		t.Fatalf("store typed test operation result: %v", err)
+	}
+	var storedResult, storedFormat string
+	var storedCiphertext, storedDigest []byte
+	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT result,result_format,result_ciphertext,result_sha256
+FROM task_operations WHERE id=$1`, created.ID).Scan(&storedResult, &storedFormat, &storedCiphertext, &storedDigest); err != nil {
+		t.Fatalf("read stored H07 result envelope: %v", err)
+	}
+	if storedResult != "" || storedFormat != operationResultFormatSealedV1 || len(storedCiphertext) < 28 || len(storedDigest) != sha256.Size {
+		t.Fatal("H07 result was not stored in an authenticated encrypted envelope")
+	}
+	expired, err := fixture.route.store.expireOperationResult(operationResultIdentity{Kind: operationResultKindHost,
+		OwnerID: current.Task.OwnerID, TaskID: current.Task.ID, OperationID: created.ID, OperationKey: created.Key,
+		RequestHash: created.RequestHash}, operationResultEnvelope{Format: storedFormat, Legacy: storedResult,
+		Ciphertext: storedCiphertext, SHA256: storedDigest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		created.ID, expired.Format, expired.Ciphertext, expired.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task); !taskReplayOperationResultExpired(err) || got != nil {
+		t.Fatalf("H07 did not report that the required Host result expired: evidence=%+v err=%v", got, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result_ciphertext=set_byte(result_ciphertext,0,get_byte(result_ciphertext,0) # 1) WHERE id=$1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task); err == nil || taskReplayOperationResultExpired(err) || got != nil {
+		t.Fatalf("H07 accepted an unauthenticated expiry proof: evidence=%+v err=%v", got, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		created.ID, storedFormat, storedCiphertext, storedDigest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result_ciphertext=set_byte(result_ciphertext,0,get_byte(result_ciphertext,0) # 1) WHERE id=$1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task); err == nil || got != nil {
+		t.Fatalf("H07 accepted a modified Host result: evidence=%+v err=%v", got, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result_ciphertext=$2 WHERE id=$1`, created.ID, storedCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result_sha256=set_byte(result_sha256,0,get_byte(result_sha256,0) # 1) WHERE id=$1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task); err == nil || got != nil {
+		t.Fatalf("H07 accepted a modified Host digest: evidence=%+v err=%v", got, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result=$2,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL WHERE id=$1`, created.ID, string(runtimeResult)); err != nil {
+		t.Fatal(err)
+	}
+	legacyObservation, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task)
+	if err != nil || legacyObservation == nil || len(legacyObservation.Checks) != 1 || legacyObservation.Checks[0].Observation != app.TaskValidationReplayPass {
+		t.Fatalf("H07 legacy plaintext result changed behavior: evidence=%+v err=%v", legacyObservation, err)
+	}
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations
+SET result='',result_format='sealed_v1',result_ciphertext=$2,result_sha256=$3 WHERE id=$1`, created.ID, storedCiphertext, storedDigest); err != nil {
+		t.Fatal(err)
 	}
 	after, err := fixture.route.store.ReadCloudDSHPlanVerification(ctx, current.Task)
 	if err != nil || after == nil || after.RequirementSetConfirmed || len(after.Checks) != 1 ||
@@ -318,7 +399,7 @@ WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(
 		if err != nil {
 			t.Fatalf("read current Task Workspace facts: %v", err)
 		}
-		evidence, err := loadTaskValidationPlanCheckReplay(ctx, tx, claim, *storedPlan, taskFacts, proofs...)
+		evidence, err := fixture.route.store.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *storedPlan, taskFacts, proofs...)
 		if err != nil {
 			t.Fatalf("read typed verification replay: %v", err)
 		}
@@ -341,13 +422,13 @@ WHERE workspace_id=$1 AND revision=$2`, workspaceValue.ID, inputRevision+1, len(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(legacyResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(legacyResult)); err != nil {
 		t.Fatalf("store legacy typed test operation result: %v", err)
 	}
 	if got := loadReplay(); len(got.Checks) != 1 || got.Checks[0].Status != app.TaskValidationReplayPending || got.State != app.TaskValidationReplayPending {
 		t.Fatalf("legacy check receipt without the shared snapshot digest = %+v; want pending", got)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(runtimeResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(runtimeResult)); err != nil {
 		t.Fatalf("restore shared-digest typed test operation result: %v", err)
 	}
 	for _, deliveryStatus := range []string{"pending", "unknown"} {
@@ -480,7 +561,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	if err != nil {
 		t.Fatalf("marshal operation result with runner coverage: %v", err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("store independently verifiable Go runner coverage receipt: %v", err)
 	}
 	verifiedCoverage := loadReplay(finalProof)
@@ -523,8 +604,10 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE tasks SET workspace_checkpoint_revision=$2 WHERE id=$1`, current.Task.ID, sameCheckpoint); err != nil {
 		t.Fatalf("temporarily set candidate Task to baseline checkpoint: %v", err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
-		created.ID, sameCheckpoint, string(sameCheckpointResult)); err != nil {
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2 WHERE id=$1`, created.ID, sameCheckpoint); err != nil {
+		t.Fatalf("temporarily bind candidate runner to baseline checkpoint: %v", err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(sameCheckpointResult)); err != nil {
 		t.Fatalf("temporarily bind candidate runner to baseline checkpoint: %v", err)
 	}
 	sameCheckpointProof := *finalProof
@@ -539,8 +622,10 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		current.Task.ID, checkpointRevision); err != nil {
 		t.Fatalf("restore candidate Task checkpoint after same-checkpoint case: %v", err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
-		created.ID, checkpointRevision, string(coverageResult)); err != nil {
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2 WHERE id=$1`, created.ID, checkpointRevision); err != nil {
+		t.Fatalf("restore candidate runner result after same-checkpoint case: %v", err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("restore candidate runner result after same-checkpoint case: %v", err)
 	}
 	var wrongViewFields map[string]json.RawMessage
@@ -561,7 +646,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(wrongViewJSON)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(wrongViewJSON)); err != nil {
 		t.Fatalf("set a non-pinned view on the composite pair receipt: %v", err)
 	}
 	wrongView := loadReplay(finalProof)
@@ -570,7 +655,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		wrongView.Checks[0].Status != app.TaskValidationReplayPass {
 		t.Fatalf("wrong baseline view must leave pair pending and preserve candidate H07 proof: %+v", wrongView)
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("restore valid composite pair receipt: %v", err)
 	}
 	for name, mutate := range map[string]func(*taskValidationRegressionTestPairReceipt){
@@ -603,7 +688,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(changedResult)); err != nil {
+			if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(changedResult)); err != nil {
 				t.Fatalf("store pair with changed exit code: %v", err)
 			}
 			got := loadReplay(finalProof)
@@ -614,7 +699,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 			}
 		})
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("restore pair result after exit code mismatch cases: %v", err)
 	}
 	var baselineRowID int64
@@ -681,8 +766,10 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 		t.Fatalf("settle later baseline-view operation: %v", err)
 	}
 	lateBaselineResult := append([]byte(nil), baselineResult...)
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2,result=$3 WHERE id=$1`,
-		lateBaselineCreated.ID, inputRevision, string(lateBaselineResult)); err != nil {
+	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET workspace_checkpoint_revision=$2 WHERE id=$1`, lateBaselineCreated.ID, inputRevision); err != nil {
+		t.Fatalf("persist later historical run on the pinned baseline checkpoint: %v", err)
+	}
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, lateBaselineCreated.ID, string(lateBaselineResult)); err != nil {
 		t.Fatalf("persist later historical run on the pinned baseline checkpoint: %v", err)
 	}
 	lateBaselineReplay := loadReplay(finalProof)
@@ -724,7 +811,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(changedResult)); err != nil {
+			if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(changedResult)); err != nil {
 				t.Fatalf("store changed coverage receipt: %v", err)
 			}
 			got := loadReplay(finalProof)
@@ -733,7 +820,7 @@ WHERE task_id=$1 AND event_type='task.plan' ORDER BY sequence DESC LIMIT 1`, cur
 			}
 		})
 	}
-	if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2 WHERE id=$1`, created.ID, string(coverageResult)); err != nil {
+	if err := storeTaskValidationReplayTestHostResult(ctx, fixture.route.store, created.ID, string(coverageResult)); err != nil {
 		t.Fatalf("restore trusted-shape runner coverage receipt after mismatch cases: %v", err)
 	}
 	changedManifest := *finalProof
@@ -1043,7 +1130,7 @@ func TestPostgresTaskValidationRequirementSetUsesLatestPlanAttestation(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		evidence, err := loadTaskValidationPlanCheckReplay(ctx, tx, claim, plan, taskFacts)
+		evidence, err := store.loadTaskValidationPlanCheckReplay(ctx, tx, claim, plan, taskFacts)
 		if err != nil || evidence == nil {
 			t.Fatalf("load requirement replay: evidence=%+v err=%v", evidence, err)
 		}

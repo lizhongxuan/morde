@@ -682,7 +682,7 @@ EXISTS(SELECT 1 FROM task_workspace_publish_receipts WHERE task_id=$1 AND owner_
 
 func failPreparedAgentToolOperations(ctx context.Context, tx pgx.Tx, taskID, ownerID, operationKey string) error {
 	var operationID string
-	updatedErr := tx.QueryRow(ctx, `UPDATE task_operations SET status='failed',external_id='',result=$3,updated_at=clock_timestamp()
+	updatedErr := tx.QueryRow(ctx, `UPDATE task_operations SET status='failed',external_id='',result=$3,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE task_id=$1 AND operation_key=$2 AND status='prepared' RETURNING id`, taskID, operationKey,
 		app.TaskAgentToolSupersededOperationResult).Scan(&operationID)
 	if updatedErr != nil && !errors.Is(updatedErr, pgx.ErrNoRows) {
@@ -702,7 +702,7 @@ WHERE task_id=$1 AND operation_key=$2 AND status='prepared' RETURNING id`, taskI
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='failed',result=$4,updated_at=clock_timestamp()
+	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='failed',result=$4,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND status='prepared'`, taskID, ownerID, operationKey,
 		app.TaskAgentToolSupersededOperationResult); err != nil {
 		return fmt.Errorf("mark prepared MCP operation superseded: %w", err)

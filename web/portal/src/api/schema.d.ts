@@ -10491,7 +10491,10 @@ export interface components {
             /** Format: int64 */
             event_sequence: number;
             tool_name: string;
-            /** @enum {string} */
+            /**
+             * @description When expired, the input and result bodies are unavailable; authorized readers may still receive the recorded duration and tool evidence. Restricted and not_recorded do not expose those fields.
+             * @enum {string}
+             */
             detail_state: "available" | "not_recorded" | "expired" | "restricted";
             object: string | null;
             input: string | null;
@@ -10513,6 +10516,8 @@ export interface components {
             status: components["schemas"]["TaskStepStatus"];
             /** @description Digest of the tool name and its canonical arguments. */
             request_sha256: string;
+            /** @description Digest of the encrypted detail's original plaintext before its body expired. */
+            original_detail_sha256?: string;
             receipt?: {
                 /** @enum {string} */
                 source: "host" | "mcp";

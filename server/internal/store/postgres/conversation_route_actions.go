@@ -1125,7 +1125,7 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision, "")
 		case app.ConversationRouteReply:
 			if current.Context.ResultReview != nil {
-				return publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
+				return s.publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
 			}
 			result, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied'
 WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='user' AND task_id IS NULL AND delivery_status='pending'`,

@@ -316,17 +316,25 @@ WHERE task_id=$1 AND call_id=$2`, fixture.task.ID, sourceCall.CallID); err != ni
 		successfulRetry.Attempt != 2 || successfulRetry.ToolCallKey != retryRequest.RetryCallID {
 		t.Fatalf("source/retry steps after connector success: source=%+v retry=%+v", retainedSource, successfulRetry)
 	}
-	var sourceLedgerStatus, retryLedgerStatus, retryLedgerResult string
+	var sourceLedgerStatus, retryLedgerStatus, retryLedgerResult, retryLedgerFormat, retryLedgerKey string
+	var retryLedgerCiphertext []byte
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT status FROM task_mcp_connector_operations WHERE task_id=$1 AND call_id=$2`,
 		fixture.task.ID, sourceCall.CallID).Scan(&sourceLedgerStatus); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT status,result FROM task_mcp_connector_operations WHERE task_id=$1 AND call_id=$2`,
-		fixture.task.ID, retryRequest.RetryCallID).Scan(&retryLedgerStatus, &retryLedgerResult); err != nil {
+	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT status,result,result_format,result_ciphertext,operation_key
+FROM task_mcp_connector_operations WHERE task_id=$1 AND call_id=$2`,
+		fixture.task.ID, retryRequest.RetryCallID).Scan(&retryLedgerStatus, &retryLedgerResult, &retryLedgerFormat, &retryLedgerCiphertext, &retryLedgerKey); err != nil {
 		t.Fatal(err)
 	}
-	if sourceLedgerStatus != string(task.OperationFailed) || retryLedgerStatus != string(task.OperationSucceeded) || !strings.Contains(retryLedgerResult, "synthetic connector result after retry") {
-		t.Fatalf("source/retry MCP ledger statuses/results=%s / %s %q", sourceLedgerStatus, retryLedgerStatus, retryLedgerResult)
+	if sourceLedgerStatus != string(task.OperationFailed) || retryLedgerStatus != string(task.OperationSucceeded) ||
+		retryLedgerResult != "" || retryLedgerFormat != "sealed_v1" || len(retryLedgerCiphertext) == 0 {
+		t.Fatalf("source/retry MCP ledger statuses=%s / %s, plaintext=%q, format=%s, ciphertext bytes=%d",
+			sourceLedgerStatus, retryLedgerStatus, retryLedgerResult, retryLedgerFormat, len(retryLedgerCiphertext))
+	}
+	storedRetry, err := fixture.route.store.GetMCPConnectorOperation(ctx, fixture.task.OwnerID, fixture.task.ID, connectorID, retryLedgerKey)
+	if err != nil || storedRetry.Status != task.OperationSucceeded || !strings.Contains(storedRetry.Result, "synthetic connector result after retry") {
+		t.Fatalf("authenticated MCP retry receipt=%+v err=%v", storedRetry, err)
 	}
 	var retryCount int
 	if err := fixture.route.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_steps WHERE task_id=$1 AND retry_of_step_id=$2`,

@@ -15,7 +15,7 @@ import (
 // readTaskValidationIssueBaselineReplay projects only a single immutable B01
 // receipt, revalidating the Task, Workspace input, current authorization, and
 // every approved operation in the same transaction as the typed replay read.
-func readTaskValidationIssueBaselineReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+func (s *Store) readTaskValidationIssueBaselineReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	current taskValidationReplayTask) (*app.TaskValidationIssueBaselineReplayEvidence, error) {
 	projection := &app.TaskValidationIssueBaselineReplayEvidence{State: app.TaskValidationIssueBaselineReplayPending}
 	if current.ownerID != claim.OwnerID || current.initiatorID != claim.InitiatorID ||
@@ -74,9 +74,9 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id FOR SHARE`, cl
 		return projection, nil
 	}
 
-	record, err := loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
+	record, err := s.loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
 	if err != nil {
-		if domain.CodeOf(err) == domain.CodeInvalidState {
+		if domain.CodeOf(err) == domain.CodeInvalidState && !taskReplayOperationResultExpired(err) {
 			projection.State = app.TaskValidationIssueBaselineReplayIncomplete
 			return projection, nil
 		}
@@ -96,8 +96,8 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id FOR SHARE`, cl
 	projection.CheckpointRevision = evidence.CheckpointRevision
 	projection.SourceContentVerified = evidence.MatchesSourceContent
 
-	if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, lockedTask, evidence, false); err != nil {
-		if baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState {
+	if err := s.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, lockedTask, evidence, false); err != nil {
+		if !taskReplayOperationResultExpired(err) && (baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState) {
 			projection.State = app.TaskValidationIssueBaselineReplayIncomplete
 			return projection, nil
 		}

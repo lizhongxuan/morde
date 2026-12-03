@@ -14,6 +14,23 @@ import (
 	"morde/server/internal/domain/task"
 )
 
+func storeTaskValidationReplayTestMCPResult(ctx context.Context, store *Store, operationID, plaintext string) error {
+	identity := operationResultIdentity{Kind: operationResultKindMCP, OperationID: operationID}
+	if err := store.pool.QueryRow(ctx, `SELECT task_id,owner_id,operation_key,request_hash
+FROM task_mcp_connector_operations WHERE id=$1`, operationID).
+		Scan(&identity.TaskID, &identity.OwnerID, &identity.OperationKey, &identity.RequestHash); err != nil {
+		return err
+	}
+	envelope, err := store.encodeOperationResult(identity, plaintext)
+	if err != nil {
+		return err
+	}
+	_, err = store.pool.Exec(ctx, `UPDATE task_mcp_connector_operations
+SET result='',result_format=$2,result_ciphertext=$3,result_sha256=$4 WHERE id=$1`,
+		operationID, envelope.Format, envelope.Ciphertext, envelope.SHA256)
+	return err
+}
+
 func TestPostgresTaskValidationReplayProjectsCurrentIssueBaseline(t *testing.T) {
 	store, pool := newTemporaryStore(t)
 	ctx := context.Background()
@@ -211,7 +228,7 @@ WHERE host_id=$1 AND workspace_id=$2`, fixture.hostID, workspaceValue.ID, eviden
 			}
 		},
 		"approved source result": func() {
-			if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET result=result||' changed' WHERE id=$1`, operations[2].OperationID); err != nil {
+			if err := storeTaskValidationReplayTestMCPResult(ctx, store, operations[2].OperationID, string(operations[2].Result)+" changed"); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -227,7 +244,7 @@ WHERE host_id=$1 AND workspace_id=$2`, fixture.hostID, workspaceValue.ID, eviden
 				fixture.running.ID, fixture.connectorID, schemaSHA[:]); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := pool.Exec(ctx, `UPDATE task_mcp_connector_operations SET result=$2 WHERE id=$1`, operations[2].OperationID, string(operations[2].Result)); err != nil {
+			if err := storeTaskValidationReplayTestMCPResult(ctx, store, operations[2].OperationID, string(operations[2].Result)); err != nil {
 				t.Fatal(err)
 			}
 		})

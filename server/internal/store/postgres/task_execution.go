@@ -347,7 +347,7 @@ func (s *Store) GetTask(ctx context.Context, id, ownerID string) (app.TaskDetail
 			}
 			scheduleObservation = &observation
 		}
-		steps, err := listTaskStepsWithActivity(ctx, tx, id)
+		steps, err := s.listTaskStepsWithActivity(ctx, tx, id)
 		if err != nil {
 			return fmt.Errorf("list task steps: %w", err)
 		}
@@ -674,18 +674,19 @@ ORDER BY wait_seq DESC LIMIT 1`, current.ID, current.OwnerID, *current.CurrentRe
 	return &wait, nil
 }
 
-func listTaskStepsWithActivity(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Step, error) {
+func (s *Store) listTaskStepsWithActivity(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Step, error) {
 	rows, err := tx.Query(ctx, `SELECT s.id,s.task_id,s.sequence,s.attempt_no,COALESCE(s.retry_of_step_id,''),s.kind,s.status,s.title,s.summary,s.summary_truncated,
 COALESCE(s.failure_reason,''),s.retryable,s.created_at,COALESCE(s.agent_session_id,''),s.task_revision,COALESCE(s.tool_call_key,''),
 COALESCE(s.tool_name,''),s.request_digest,COALESCE(s.phase,''),s.detail_state,
 COALESCE(mcp.status,''),COALESCE(mcp.call_id,''),COALESCE(mcp.connector_id,''),COALESCE(mcp.tool_name,''),mcp.request_hash,mcp.task_revision,mcp.result,mcp.updated_at,mcp.evidence_count,
+t.owner_id,mcp.id,mcp.operation_key,mcp.result_format,mcp.result_ciphertext,mcp.result_sha256,
 EXISTS (SELECT 1 FROM task_agent_instances ai WHERE ai.task_id=t.id AND ai.owner_id=t.owner_id
  AND ai.agent_generation=t.agent_generation AND ai.agent_instance_id=t.agent_instance_id AND ai.agent_session_id=t.agent_session_id
  AND ai.state='stopped' AND ((ai.stop_receipt IS NOT NULL AND ai.stop_receipt_digest=sha256(ai.stop_receipt))
    OR (ai.guardian_stop_attestation IS NOT NULL AND ai.guardian_stop_attestation_digest=sha256(ai.guardian_stop_attestation))))
 FROM task_steps s JOIN tasks t ON t.id=s.task_id
 LEFT JOIN LATERAL (
- SELECT status,call_id,connector_id,tool_name,request_hash,task_revision,result,updated_at,count(*) OVER() AS evidence_count
+ SELECT id,operation_key,status,call_id,connector_id,tool_name,request_hash,task_revision,result,result_format,result_ciphertext,result_sha256,updated_at,count(*) OVER() AS evidence_count
  FROM task_mcp_connector_operations
  WHERE task_id=s.task_id AND owner_id=t.owner_id AND call_id=s.tool_call_key
  ORDER BY updated_at DESC, id DESC LIMIT 1
@@ -700,6 +701,9 @@ WHERE s.task_id=$1 ORDER BY s.sequence`, taskID)
 		var step task.Step
 		var revision, mcpTaskRevision, mcpEvidenceCount pgtype.Int8
 		var mcpStatus, mcpCallID, mcpConnectorID, mcpToolName pgtype.Text
+		var ownerID string
+		var mcpOperationID, mcpOperationKey, mcpResultFormat pgtype.Text
+		var mcpCiphertext, mcpResultSHA []byte
 		var mcpRequestHash []byte
 		var mcpResult pgtype.Text
 		var mcpUpdatedAt pgtype.Timestamptz
@@ -708,6 +712,7 @@ WHERE s.task_id=$1 ORDER BY s.sequence`, taskID)
 			&step.Title, &step.Summary, &step.SummaryTruncated, &step.FailureReason, &step.Retryable, &step.CreatedAt, &step.AgentSessionID, &revision,
 			&step.ToolCallKey, &step.ToolName, &step.RequestDigest, &step.Phase, &step.DetailState,
 			&mcpStatus, &mcpCallID, &mcpConnectorID, &mcpToolName, &mcpRequestHash, &mcpTaskRevision, &mcpResult, &mcpUpdatedAt, &mcpEvidenceCount,
+			&ownerID, &mcpOperationID, &mcpOperationKey, &mcpResultFormat, &mcpCiphertext, &mcpResultSHA,
 			&agentStopConfirmed); err != nil {
 			return nil, err
 		}
@@ -722,8 +727,14 @@ WHERE s.task_id=$1 ORDER BY s.sequence`, taskID)
 				mcpCallID.Valid && mcpCallID.String == step.ToolCallKey && mcpConnectorID.Valid && mcpToolName.Valid &&
 				app.IsMCPConnectorOperationToolName(mcpToolName.String, mcpConnectorID.String) && len(mcpRequestHash) == 32 &&
 				mcpTaskRevision.Valid && revision.Valid && mcpTaskRevision.Int64 == revision.Int64 &&
-				len(step.RequestDigest) == 32 && mcpResult.Valid {
-				if seconds, ok := app.MCPConnectorTerminalRetryAfterSeconds(mcpResult.String); ok && mcpUpdatedAt.Valid {
+				len(step.RequestDigest) == 32 && mcpResult.Valid && mcpOperationID.Valid && mcpOperationKey.Valid && mcpResultFormat.Valid {
+				decoded, err := s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindMCP, OwnerID: ownerID,
+					TaskID: taskID, OperationID: mcpOperationID.String, OperationKey: mcpOperationKey.String, RequestHash: mcpRequestHash},
+					operationResultEnvelope{Format: mcpResultFormat.String, Legacy: mcpResult.String, Ciphertext: mcpCiphertext, SHA256: mcpResultSHA})
+				if err != nil {
+					return nil, fmt.Errorf("authenticate connector retry evidence: %w", err)
+				}
+				if seconds, ok := app.MCPConnectorTerminalRetryAfterSeconds(decoded); ok && mcpUpdatedAt.Valid {
 					retryAt := mcpUpdatedAt.Time.Add(time.Duration(seconds) * time.Second)
 					step.RetryAfterAt = &retryAt
 					step.Retryable = agentStopConfirmed && !retryAt.After(time.Now())
@@ -3202,9 +3213,12 @@ WHERE task_id=$1 AND agent_session_id=$2 AND tool_call_key=$3 FOR UPDATE`, curre
 				progress.Steps[toolStepIndex].Attempt, progress.Steps[toolStepIndex].RetryOfStepID = existingAttempt, existingRetryOf
 				// A replay does not measure the original dispatch. Keep the first
 				// terminal detail and its duration for the same confirmed outcome.
-				preserveReconciledToolDetail = call.Reconciled && existingDetailState == "available" &&
+				preserveReconciledToolDetail = call.Reconciled && (existingDetailState == "available" || existingDetailState == "expired") &&
 					existingStatus == progress.Steps[toolStepIndex].Status &&
 					(existingStatus == task.StepSucceeded || existingStatus == task.StepFailed)
+				if preserveReconciledToolDetail {
+					progress.Steps[toolStepIndex].DetailState = existingDetailState
+				}
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("read existing task tool call step: %w", err)
 			} else if progress.Steps[toolStepIndex].Attempt < 1 {
@@ -3243,7 +3257,7 @@ WHERE t.id=$1 AND t.owner_id=$2 AND ec.state='enabled' AND ec.epoch=t.execution_
 			}
 		}
 		if media := progress.TaskMediaApproval; media != nil {
-			if err := persistTaskMediaApprovalCommit(ctx, tx, current, progress, *media); err != nil {
+			if err := s.persistTaskMediaApprovalCommit(ctx, tx, current, progress, *media); err != nil {
 				return err
 			}
 		}
@@ -3596,7 +3610,7 @@ SELECT 1 FROM task_agent_sessions WHERE task_id=$1 AND step_id=$2 AND parent_ses
 					step.Phase != "execute" || !app.IsMCPConnectorStepRetryTool(step.ToolName) {
 					return domain.InvalidArgument("tool_call.failure", "connector rate-limit failure is not bound to its Task step")
 				}
-				if _, err := verifiedMCPConnectorRateLimitRetryAt(ctx, tx, current.OwnerID, current.ID, step); err != nil {
+				if _, err := s.verifiedMCPConnectorRateLimitRetryAt(ctx, tx, current.OwnerID, current.ID, step); err != nil {
 					return err
 				}
 			}
@@ -4164,7 +4178,7 @@ func validTaskToolCallFailureEvidence(call app.TaskToolCallProgress, step task.S
 	}
 }
 
-func persistTaskMediaApprovalCommit(ctx context.Context, tx pgx.Tx, current sqlcgen.Task, progress app.TaskProgress, media app.TaskMediaApprovalCommit) error {
+func (s *Store) persistTaskMediaApprovalCommit(ctx context.Context, tx pgx.Tx, current sqlcgen.Task, progress app.TaskProgress, media app.TaskMediaApprovalCommit) error {
 	pending := progress.PendingRequest
 	if pending == nil || pending.MediaPreviewOperationID != media.OperationID || pending.TaskID != current.ID ||
 		!validTaskMediaStagingCommand(app.CreateTaskMediaStagedObjectCommand{
@@ -4180,14 +4194,22 @@ func persistTaskMediaApprovalCommit(ctx context.Context, tx pgx.Tx, current sqlc
 	var operationID, storedKey, status, externalID, operationResult string
 	var requestHash []byte
 	var leaseVersion int64
-	err := tx.QueryRow(ctx, `SELECT id, operation_key, request_hash, lease_version, status, external_id, result
+	var envelope operationResultEnvelope
+	err := tx.QueryRow(ctx, `SELECT id, operation_key, request_hash, lease_version, status, external_id, result, result_format, result_ciphertext, result_sha256
 FROM task_operations WHERE task_id=$1 AND operation_key=$2 FOR UPDATE`, current.ID, operationKey).
-		Scan(&operationID, &storedKey, &requestHash, &leaseVersion, &status, &externalID, &operationResult)
+		Scan(&operationID, &storedKey, &requestHash, &leaseVersion, &status, &externalID, &operationResult, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.NewError(domain.CodeInvalidState, "task media operation is unavailable")
 	}
 	if err != nil {
 		return fmt.Errorf("lock task media operation: %w", err)
+	}
+	identity := operationResultIdentity{Kind: operationResultKindHost, OwnerID: current.OwnerID, TaskID: current.ID,
+		OperationID: operationID, OperationKey: storedKey, RequestHash: requestHash}
+	envelope.Legacy = operationResult
+	operationResult, err = s.decodeOperationResult(identity, envelope)
+	if err != nil {
+		return fmt.Errorf("authenticate task media operation result: %w", err)
 	}
 	if operationID != media.OperationID || storedKey != operationKey || !bytes.Equal(requestHash, pending.RequestHash) ||
 		leaseVersion > progress.LeaseVersion || (status != string(task.OperationDispatched) && status != string(task.OperationUnknown) && status != string(task.OperationSucceeded)) ||
@@ -4195,9 +4217,13 @@ FROM task_operations WHERE task_id=$1 AND operation_key=$2 FOR UPDATE`, current.
 		return domain.NewError(domain.CodeInvalidState, "task media operation binding changed")
 	}
 	if status != string(task.OperationSucceeded) {
-		updated, err := tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, lease_version=$6, updated_at=clock_timestamp()
+		envelope, err = s.encodeOperationResult(identity, media.OperationResult)
+		if err != nil {
+			return err
+		}
+		updated, err := tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, result_format=$9, result_ciphertext=$10, result_sha256=$11, lease_version=$6, updated_at=clock_timestamp()
 		WHERE id=$1 AND task_id=$2 AND status=$7 AND lease_version=$8`, operationID, current.ID, string(task.OperationSucceeded), media.ProviderOperationID,
-			media.OperationResult, progress.LeaseVersion, status, leaseVersion)
+			envelope.Legacy, progress.LeaseVersion, status, leaseVersion, envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		if err != nil {
 			return fmt.Errorf("complete task media operation: %w", err)
 		}
@@ -4492,7 +4518,7 @@ WHERE m.id=ANY($1::text[]) AND m.task_id=$2 AND m.owner_id=$3 AND m.conversation
 	}
 	if len(stepIDs) > 0 {
 		if err := read(app.TaskValidationEvidenceAction, `SELECT id,sequence,task_revision,COALESCE(tool_call_key,'')
-FROM task_steps WHERE task_id=$1 AND id=ANY($2::text[])`, taskID, stepIDs); err != nil {
+FROM task_steps WHERE task_id=$1 AND id=ANY($2::text[]) AND detail_state<>'expired'`, taskID, stepIDs); err != nil {
 			return nil, fmt.Errorf("resolve Task step evidence: %w", err)
 		}
 		shared := rowsByKind[app.TaskValidationEvidenceAction]
@@ -4522,7 +4548,7 @@ FROM task_steps st
 JOIN task_agent_sessions session ON session.task_id=st.task_id AND session.session_id=st.agent_session_id AND session.owner_id=$2
 JOIN task_agent_sessions root ON root.task_id=session.task_id AND root.session_id=$3 AND root.owner_id=$2 AND root.parent_session_id IS NULL
 WHERE st.task_id=$1 AND (session.session_id=root.session_id OR session.parent_session_id=root.session_id)
-  AND session.task_revision=$4 AND st.task_revision=$4 AND st.tool_call_key IS NOT NULL`,
+  AND session.task_revision=$4 AND st.task_revision=$4 AND st.tool_call_key IS NOT NULL AND st.detail_state<>'expired'`,
 			taskID, ownerID, agentSessionID, revision)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Task action call evidence: %w", err)
@@ -4816,7 +4842,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, value.TaskID).Scan(
 				return err
 			}
 		}
-		existing, err := loadOperationByKey(ctx, tx, value.TaskID, value.Key)
+		existing, err := s.loadOperationByKey(ctx, tx, value.TaskID, value.Key)
 		if err == nil {
 			if !equalOperationHash(existing.RequestHash, value.RequestHash) || existing.HostID != value.HostID ||
 				existing.WorkspaceID != value.WorkspaceID || existing.BindingVersion != value.BindingVersion ||
@@ -4842,14 +4868,20 @@ FROM tasks WHERE id=$1 FOR UPDATE`, value.TaskID).Scan(
 		if err := requireRunningTaskApplication(ctx, tx, row); err != nil {
 			return err
 		}
+		envelope, err := s.encodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+			TaskID: value.TaskID, OperationID: value.ID, OperationKey: value.Key, RequestHash: value.RequestHash}, value.Result)
+		if err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO task_operations
 (id, task_id, operation_key, request_hash, task_revision, call_id, tool_name, approval_id, approval_version, approval_request_hash,
- host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation, runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'prepared',$21,$22)`,
+ host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation, runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result, result_format, result_ciphertext, result_sha256)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'prepared',$21,$22,$23,$24,$25)`,
 			value.ID, value.TaskID, value.Key, value.RequestHash, taskUsageTokens(value.TaskRevision), nullableText(value.CallID), nullableText(value.ToolName),
 			nullableText(value.ApprovalID), taskUsageTokens(value.ApprovalVersion), value.ApprovalRequestHash, value.HostID, value.WorkspaceID,
 			value.BindingVersion, taskUsageTokens(value.InputRevision), taskUsageTokens(value.WorkspaceCheckpointRevision), value.RuntimeGeneration,
-			value.RuntimeInstanceID, value.ControlVersion, value.LeaseVersion, value.RuntimeLeaseVersion, value.ExternalID, value.Result)
+			value.RuntimeInstanceID, value.ControlVersion, value.LeaseVersion, value.RuntimeLeaseVersion, value.ExternalID,
+			envelope.Legacy, envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		if err != nil {
 			return fmt.Errorf("create prepared task operation: %w", err)
 		}
@@ -4864,7 +4896,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'
 		if err := insertTaskEvent(ctx, tx, task.Event{TaskID: value.TaskID, Sequence: sequence, Type: "task.operation", Payload: payload}); err != nil {
 			return err
 		}
-		result, err = loadOperationByKey(ctx, tx, value.TaskID, value.Key)
+		result, err = s.loadOperationByKey(ctx, tx, value.TaskID, value.Key)
 		if err != nil {
 			return fmt.Errorf("read created task operation: %w", err)
 		}
@@ -4959,7 +4991,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, update.TaskID).Scan(
 			authorizationDenied = true
 			return nil
 		}
-		operation, err := loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
+		operation, err := s.loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeNotFound, "task operation not found")
 		}
@@ -5059,7 +5091,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, update.TaskID).Scan(
 				if err := failPreparedAgentToolOperations(ctx, tx, row.ID, row.OwnerID, update.OperationKey); err != nil {
 					return err
 				}
-				result, err = loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
+				result, err = s.loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
 				if err != nil {
 					return fmt.Errorf("read superseded task operation: %w", err)
 				}
@@ -5078,7 +5110,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, update.TaskID).Scan(
 			current.DesiredRevision = &desiredRevision
 			var err error
 			if update.InternalPurpose == app.InternalOperationDispatchPurposeFileEvidenceRead {
-				err = admitCloudDSHInternalFileEvidenceReadDispatchInTx(ctx, tx, current, operation, update.EvidenceSources)
+				err = admitCloudDSHInternalFileEvidenceReadDispatchInTx(s, ctx, tx, current, operation, update.EvidenceSources)
 			} else {
 				err = admitCloudDSHTaskPlanStepOperationDispatchInTx(ctx, tx, current, operation,
 					update.PlanRevision, update.PlanStepID)
@@ -5099,6 +5131,14 @@ FROM tasks WHERE id=$1 FOR UPDATE`, update.TaskID).Scan(
 			conflict.Details["status"] = string(operation.Status)
 			return conflict
 		}
+		var envelope operationResultEnvelope
+		if !adoptingPrepared {
+			envelope, err = s.encodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+				TaskID: operation.TaskID, OperationID: operation.ID, OperationKey: operation.Key, RequestHash: operation.RequestHash}, update.Result)
+			if err != nil {
+				return err
+			}
+		}
 		if adoptingPrepared {
 			_, err = tx.Exec(ctx, `UPDATE task_operations SET lease_version=$2, runtime_generation=$3, runtime_instance_id=$4,
 control_version=$5, runtime_lease_version=$6, updated_at=clock_timestamp()
@@ -5106,18 +5146,21 @@ WHERE id=$1 AND task_id=$7 AND lease_version=$8 AND status='prepared'`, operatio
 				update.RuntimeGeneration, update.RuntimeInstanceID, update.ControlVersion, update.RuntimeLeaseVersion,
 				update.TaskID, operation.LeaseVersion)
 		} else if rearming {
-			_, err = tx.Exec(ctx, `UPDATE task_operations SET status='prepared', external_id='', result='', lease_version=$2,
+			_, err = tx.Exec(ctx, `UPDATE task_operations SET status='prepared', external_id='', result='', result_format=$8, result_ciphertext=$9, result_sha256=$10, lease_version=$2,
 runtime_generation=$3, runtime_instance_id=$4, control_version=$5, runtime_lease_version=$6, updated_at=clock_timestamp()
 WHERE id=$1 AND task_id=$7 AND lease_version=$2 AND status='unknown'`, operation.ID, update.LeaseVersion,
-				update.RuntimeGeneration, update.RuntimeInstanceID, update.ControlVersion, update.RuntimeLeaseVersion, update.TaskID)
+				update.RuntimeGeneration, update.RuntimeInstanceID, update.ControlVersion, update.RuntimeLeaseVersion, update.TaskID,
+				envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		} else if dispatching {
-			_, err = tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, lease_version=$6,
+			_, err = tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, result_format=$11, result_ciphertext=$12, result_sha256=$13, lease_version=$6,
 runtime_generation=$7, runtime_instance_id=$8, control_version=$9, runtime_lease_version=$10, updated_at=clock_timestamp()
-WHERE id=$1 AND task_id=$2 AND lease_version=$6 AND status='prepared'`, operation.ID, update.TaskID, string(update.Status), update.ExternalID, update.Result,
-				update.LeaseVersion, update.RuntimeGeneration, update.RuntimeInstanceID, update.ControlVersion, update.RuntimeLeaseVersion)
+WHERE id=$1 AND task_id=$2 AND lease_version=$6 AND status='prepared'`, operation.ID, update.TaskID, string(update.Status), update.ExternalID, envelope.Legacy,
+				update.LeaseVersion, update.RuntimeGeneration, update.RuntimeInstanceID, update.ControlVersion, update.RuntimeLeaseVersion,
+				envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		} else {
-			_, err = tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, lease_version=$6, updated_at=clock_timestamp()
-WHERE id=$1 AND task_id=$2 AND lease_version=$6`, operation.ID, update.TaskID, string(update.Status), update.ExternalID, update.Result, update.LeaseVersion)
+			_, err = tx.Exec(ctx, `UPDATE task_operations SET status=$3, external_id=$4, result=$5, result_format=$7, result_ciphertext=$8, result_sha256=$9, lease_version=$6, updated_at=clock_timestamp()
+WHERE id=$1 AND task_id=$2 AND lease_version=$6`, operation.ID, update.TaskID, string(update.Status), update.ExternalID, envelope.Legacy, update.LeaseVersion,
+				envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		}
 		if err != nil {
 			return fmt.Errorf("update task operation: %w", err)
@@ -5139,7 +5182,7 @@ WHERE id=$1 AND task_id=$2 AND lease_version=$6`, operation.ID, update.TaskID, s
 		if err := insertTaskEvent(ctx, tx, task.Event{TaskID: update.TaskID, Sequence: sequence, Type: "task.operation", Payload: payload}); err != nil {
 			return err
 		}
-		result, err = loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
+		result, err = s.loadOperationByKey(ctx, tx, update.TaskID, update.OperationKey)
 		if err != nil {
 			return fmt.Errorf("read updated task operation: %w", err)
 		}
@@ -5263,19 +5306,29 @@ func incrementTaskEventSequence(ctx context.Context, tx pgx.Tx, taskID string) (
 	return sequence, nil
 }
 
-func loadOperationByKey(ctx context.Context, tx pgx.Tx, taskID, operationKey string) (task.Operation, error) {
+func (s *Store) loadOperationByKey(ctx context.Context, tx pgx.Tx, taskID, operationKey string) (task.Operation, error) {
 	var row sqlcgen.TaskOperation
+	var ownerID string
+	var envelope operationResultEnvelope
 	var taskRevision, approvalVersion pgtype.Int8
 	var callID, toolName, approvalID pgtype.Text
 	var approvalRequestHash []byte
 	err := tx.QueryRow(ctx, `SELECT id, task_id, operation_key, request_hash, task_revision, call_id, tool_name, approval_id, approval_version, approval_request_hash,
-host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation, runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result, created_at, updated_at
+host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation, runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result,
+result_format, result_ciphertext, result_sha256, (SELECT owner_id FROM tasks WHERE id=task_operations.task_id), created_at, updated_at
 FROM task_operations WHERE task_id=$1 AND operation_key=$2`, taskID, operationKey).Scan(
 		&row.ID, &row.TaskID, &row.OperationKey, &row.RequestHash,
 		&taskRevision, &callID, &toolName, &approvalID, &approvalVersion, &approvalRequestHash,
 		&row.HostID, &row.WorkspaceID, &row.BindingVersion,
 		&row.InputRevision, &row.WorkspaceCheckpointRevision, &row.RuntimeGeneration, &row.RuntimeInstanceID, &row.ControlVersion,
-		&row.LeaseVersion, &row.RuntimeLeaseVersion, &row.Status, &row.ExternalID, &row.Result, &row.CreatedAt, &row.UpdatedAt)
+		&row.LeaseVersion, &row.RuntimeLeaseVersion, &row.Status, &row.ExternalID, &row.Result,
+		&envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &ownerID, &row.CreatedAt, &row.UpdatedAt)
+	if err != nil {
+		return task.Operation{}, err
+	}
+	envelope.Legacy = row.Result
+	row.Result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+		TaskID: row.TaskID, OperationID: row.ID, OperationKey: row.OperationKey, RequestHash: row.RequestHash}, envelope)
 	if err != nil {
 		return task.Operation{}, err
 	}

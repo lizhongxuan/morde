@@ -1118,7 +1118,7 @@ func admitCloudDSHTaskPlanStepHubOperationDispatchInTx(ctx context.Context, tx p
 // successful file_write sources. If a plan exists, every source must already
 // be bound and settled under the current plan revision. This operation itself
 // is not a model-selected plan step and receives no plan binding.
-func admitCloudDSHInternalFileEvidenceReadDispatchInTx(ctx context.Context, tx pgx.Tx, current task.Task,
+func admitCloudDSHInternalFileEvidenceReadDispatchInTx(s *Store, ctx context.Context, tx pgx.Tx, current task.Task,
 	operation task.Operation, sources []app.OperationEvidenceSource) error {
 	if current.CurrentRevision == nil || *current.CurrentRevision < 0 || current.DesiredRevision == nil ||
 		*current.DesiredRevision != *current.CurrentRevision {
@@ -1152,7 +1152,7 @@ func admitCloudDSHInternalFileEvidenceReadDispatchInTx(ctx context.Context, tx p
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 		}
 		seenSourceKeys[source.OperationKey] = struct{}{}
-		sourceOperation, err := loadOperationByKey(ctx, tx, current.ID, source.OperationKey)
+		sourceOperation, err := s.loadOperationByKey(ctx, tx, current.ID, source.OperationKey)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 		}

@@ -9,6 +9,12 @@ import (
 	"morde/server/internal/domain/identity"
 )
 
+// The store atomically rechecks the exact ciphertext and records its read so
+// an expiry transaction cannot win between decryption and disclosure.
+type taskStepDetailReadConfirmer interface {
+	ConfirmTaskStepDetailRead(context.Context, identity.Principal, string, string, []byte, string) (bool, error)
+}
+
 func (s *TaskService) auditTaskStepDetailRead(ctx context.Context, principal identity.Principal, taskID, stepID string) error {
 	writer, ok := s.store.(interface {
 		WriteAudit(context.Context, audit.Entry) error

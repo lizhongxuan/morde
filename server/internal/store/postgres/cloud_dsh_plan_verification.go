@@ -47,7 +47,7 @@ func (s *Store) ReadCloudDSHPlanVerification(ctx context.Context, value task.Tas
 		if err != nil || plan == nil || plan.FixPlan == nil {
 			return err
 		}
-		replay, err := loadTaskValidationPlanCheckReplay(ctx, tx, identity, *plan, facts)
+		replay, err := s.loadTaskValidationPlanCheckReplay(ctx, tx, identity, *plan, facts)
 		if err != nil {
 			return err
 		}

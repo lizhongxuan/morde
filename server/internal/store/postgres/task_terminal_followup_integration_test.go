@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"testing"
@@ -35,6 +36,27 @@ func TestConversationRouteCreatesIdempotentFollowupForTerminalTask(t *testing.T)
 VALUES ($1,$2,$3,'k1234567',NULL,1,0,1,1,'','',0,0,NULL,$4,'test.unknown',$5,'unknown')`, operationID,
 		priorTaskID, f.ownerID, "followup-unknown-"+operationID, operationDigest[:]); err != nil {
 		t.Fatalf("seed unresolved operation on original Task: %v", err)
+	}
+	expiredOperationID := mustID(t, domain.NewOperationID)
+	expiredKey := "followup-expired-" + expiredOperationID
+	expiredRequestHash := sha256.Sum256([]byte("previous completed operation"))
+	identity := operationResultIdentity{Kind: operationResultKindMCP, OwnerID: f.ownerID, TaskID: priorTaskID,
+		OperationID: expiredOperationID, OperationKey: expiredKey, RequestHash: expiredRequestHash[:]}
+	sealed, err := f.store.encodeOperationResult(identity, "synthetic previous tool result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := f.store.expireOperationResult(identity, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
+(id,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,lease_version,
+ host_id,workspace_id,binding_version,task_revision,call_id,operation_key,tool_name,request_hash,status,
+ result,result_format,result_ciphertext,result_sha256)
+VALUES ($1,$2,$3,'k1234567',NULL,1,0,1,1,'','',0,0,NULL,$4,'test.completed',$5,'succeeded','',$6,$7,$8)`,
+		expiredOperationID, priorTaskID, f.ownerID, expiredKey, expiredRequestHash[:], expired.Format, expired.Ciphertext, expired.SHA256); err != nil {
+		t.Fatalf("seed expired completed operation on original Task: %v", err)
 	}
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET status='completed',result='original terminal result',
 finished_at=clock_timestamp(),lease_owner='',lease_expires_at=NULL WHERE id=$1`, priorTaskID); err != nil {
@@ -87,6 +109,22 @@ WHERE task_id=$1 AND id=$2 AND status='unknown'`, priorTaskID, operationID).Scan
 	if priorStatus != "completed" || priorResult != "original terminal result" || unknownOperationCount != 1 {
 		t.Fatalf("creating follow-up changed original evidence: status=%q result=%q unknown_operations=%d",
 			priorStatus, priorResult, unknownOperationCount)
+	}
+	var expiredFormat, expiredBody string
+	var storedProof, storedDigest []byte
+	if err := f.store.pool.QueryRow(ctx, `SELECT result_format,result,result_ciphertext,result_sha256
+FROM task_mcp_connector_operations WHERE task_id=$1 AND id=$2`, priorTaskID, expiredOperationID).
+		Scan(&expiredFormat, &expiredBody, &storedProof, &storedDigest); err != nil {
+		t.Fatal(err)
+	}
+	if expiredFormat != operationResultFormatExpiredV1 || expiredBody != "" ||
+		!bytes.Equal(storedProof, expired.Ciphertext) || !bytes.Equal(storedDigest, expired.SHA256) {
+		t.Fatal("follow-up changed the original operation's expired proof")
+	}
+	var copiedOperations int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM task_mcp_connector_operations WHERE task_id=$1`, followupTaskID).
+		Scan(&copiedOperations); err != nil || copiedOperations != 0 {
+		t.Fatalf("follow-up copied prior operation evidence: count=%d err=%v", copiedOperations, err)
 	}
 
 	requestHash := sha256.Sum256([]byte(followupClientID))

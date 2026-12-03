@@ -23,7 +23,7 @@ func (s *Store) GetOperation(ctx context.Context, ownerID, taskID, key string) (
 	}
 	var result task.Operation
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		row, err := loadOwnedOperationByKey(ctx, tx, ownerID, taskID, key)
+		row, err := s.loadOwnedOperationByKey(ctx, tx, ownerID, taskID, key)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeNotFound, "task operation not found")
 		}
@@ -52,7 +52,8 @@ func (s *Store) ListUnknownOperations(ctx context.Context, ownerID, taskID strin
 			return missingTaskError()
 		}
 		rows, err := tx.Query(ctx, `SELECT o.id, o.task_id, o.operation_key, o.request_hash, o.host_id, o.workspace_id, o.binding_version, o.input_revision, o.workspace_checkpoint_revision,
-o.runtime_generation, o.runtime_instance_id, o.control_version, o.lease_version, o.runtime_lease_version, o.status, o.external_id, o.result, o.created_at, o.updated_at
+o.runtime_generation, o.runtime_instance_id, o.control_version, o.lease_version, o.runtime_lease_version, o.status, o.external_id, o.result,
+o.result_format, o.result_ciphertext, o.result_sha256, o.created_at, o.updated_at
 FROM task_operations o JOIN tasks t ON t.id=o.task_id
 WHERE o.task_id=$1 AND t.owner_id=$2 AND o.status='unknown'
 ORDER BY o.created_at, o.operation_key`, taskID, ownerID)
@@ -62,11 +63,18 @@ ORDER BY o.created_at, o.operation_key`, taskID, ownerID)
 		defer rows.Close()
 		for rows.Next() {
 			var row sqlcgen.TaskOperation
+			var envelope operationResultEnvelope
 			if err := rows.Scan(&row.ID, &row.TaskID, &row.OperationKey, &row.RequestHash, &row.HostID,
 				&row.WorkspaceID, &row.BindingVersion, &row.InputRevision, &row.WorkspaceCheckpointRevision, &row.RuntimeGeneration, &row.RuntimeInstanceID, &row.ControlVersion, &row.LeaseVersion,
 				&row.RuntimeLeaseVersion, &row.Status, &row.ExternalID,
-				&row.Result, &row.CreatedAt, &row.UpdatedAt); err != nil {
+				&row.Result, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &row.CreatedAt, &row.UpdatedAt); err != nil {
 				return fmt.Errorf("read unknown task operation: %w", err)
+			}
+			envelope.Legacy = row.Result
+			row.Result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+				TaskID: row.TaskID, OperationID: row.ID, OperationKey: row.OperationKey, RequestHash: row.RequestHash}, envelope)
+			if err != nil {
+				return fmt.Errorf("authenticate unknown task operation: %w", err)
 			}
 			result = append(result, taskOperationDomain(row))
 		}
@@ -579,20 +587,28 @@ func validateCompletedTaskArtifacts(ctx context.Context, tx pgx.Tx, ownerID, tas
 	return nil
 }
 
-func loadOwnedOperationByKey(ctx context.Context, tx pgx.Tx, ownerID, taskID, key string) (task.Operation, error) {
+func (s *Store) loadOwnedOperationByKey(ctx context.Context, tx pgx.Tx, ownerID, taskID, key string) (task.Operation, error) {
 	var row sqlcgen.TaskOperation
+	var envelope operationResultEnvelope
 	var taskRevision, approvalVersion pgtype.Int8
 	var callID, toolName, approvalID pgtype.Text
 	var approvalRequestHash []byte
 	err := tx.QueryRow(ctx, `SELECT o.id, o.task_id, o.operation_key, o.request_hash, o.task_revision, o.call_id, o.tool_name, o.approval_id, o.approval_version, o.approval_request_hash,
 o.host_id, o.workspace_id, o.binding_version, o.input_revision, o.workspace_checkpoint_revision,
-o.runtime_generation, o.runtime_instance_id, o.control_version, o.lease_version, o.runtime_lease_version, o.status, o.external_id, o.result, o.created_at, o.updated_at
+o.runtime_generation, o.runtime_instance_id, o.control_version, o.lease_version, o.runtime_lease_version, o.status, o.external_id, o.result,
+o.result_format, o.result_ciphertext, o.result_sha256, o.created_at, o.updated_at
 FROM task_operations o JOIN tasks t ON t.id=o.task_id
 WHERE t.owner_id=$1 AND o.task_id=$2 AND o.operation_key=$3`, ownerID, taskID, key).Scan(
 		&row.ID, &row.TaskID, &row.OperationKey, &row.RequestHash, &taskRevision, &callID, &toolName, &approvalID, &approvalVersion, &approvalRequestHash,
 		&row.HostID, &row.WorkspaceID, &row.BindingVersion, &row.InputRevision, &row.WorkspaceCheckpointRevision, &row.RuntimeGeneration,
 		&row.RuntimeInstanceID, &row.ControlVersion, &row.LeaseVersion, &row.RuntimeLeaseVersion, &row.Status,
-		&row.ExternalID, &row.Result, &row.CreatedAt, &row.UpdatedAt)
+		&row.ExternalID, &row.Result, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &row.CreatedAt, &row.UpdatedAt)
+	if err != nil {
+		return task.Operation{}, err
+	}
+	envelope.Legacy = row.Result
+	row.Result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+		TaskID: row.TaskID, OperationID: row.ID, OperationKey: row.OperationKey, RequestHash: row.RequestHash}, envelope)
 	if err != nil {
 		return task.Operation{}, err
 	}

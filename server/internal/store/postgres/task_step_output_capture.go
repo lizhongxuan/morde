@@ -26,6 +26,9 @@ func (s *Store) SaveTaskStepOutputCapture(ctx context.Context, value app.TaskSte
 		return domain.InvalidArgument("task_step_output_capture", "supplemental output capture is invalid")
 	}
 	return withTx(ctx, s.pool.Begin, func(tx pgx.Tx) error {
+		if err := lockTaskStepOutputCaptureTask(ctx, tx, value.Identity); err != nil {
+			return err
+		}
 		var lockedStepID string
 		if err := tx.QueryRow(ctx, `SELECT id FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`, value.Identity.TaskID, value.Identity.StepID).Scan(&lockedStepID); err != nil {
 			return domain.NewError(domain.CodeInvalidState, "supplemental output capture step is unavailable")
@@ -97,6 +100,9 @@ func (s *Store) SaveTaskStepOutputCaptureStatus(ctx context.Context, value app.T
 		return domain.InvalidArgument("task_step_output_capture_status", "supplemental output status is invalid")
 	}
 	return withTx(ctx, s.pool.Begin, func(tx pgx.Tx) error {
+		if err := lockTaskStepOutputCaptureTask(ctx, tx, value.Identity); err != nil {
+			return err
+		}
 		var lockedStepID string
 		if err := tx.QueryRow(ctx, `SELECT id FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`, value.Identity.TaskID, value.Identity.StepID).Scan(&lockedStepID); err != nil {
 			return domain.NewError(domain.CodeInvalidState, "supplemental output capture step is unavailable")
@@ -167,6 +173,15 @@ ON CONFLICT (task_id,step_id) DO UPDATE SET
 	})
 }
 
+// Match the Task -> step -> operation lock order used by evidence expiry.
+func lockTaskStepOutputCaptureTask(ctx context.Context, tx pgx.Tx, identity app.TaskStepOutputCaptureIdentity) error {
+	var taskID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, identity.TaskID, identity.OwnerID).Scan(&taskID); err != nil {
+		return domain.NewError(domain.CodeInvalidState, "supplemental output capture task is unavailable")
+	}
+	return nil
+}
+
 func verifyTaskStepOutputCaptureFence(ctx context.Context, tx pgx.Tx, identity app.TaskStepOutputCaptureIdentity) error {
 	var ownerID, initiatorID, taskWorkspaceID, taskWorkspaceOwnerID, projectID string
 	var authVersion, workspaceAuthVersion, taskRevision, desiredRevision, checkpointRevision int64
@@ -198,7 +213,7 @@ LEFT JOIN project_members pm ON pm.project_id=t.project_id AND pm.user_id=t.init
 LEFT JOIN project_resources pr ON pr.project_id=t.project_id AND pr.kind='workspace'
   AND pr.resource_id=t.workspace_id AND pr.workspace_id=t.workspace_id AND pr.active
 LEFT JOIN workspaces w ON w.id=t.workspace_id
-WHERE t.id=$1 AND t.owner_id=$2`, identity.TaskID, identity.OwnerID, identity.StepID, identity.OperationID).Scan(
+WHERE t.id=$1 AND t.owner_id=$2 AND op.result_format<>'expired_v1'`, identity.TaskID, identity.OwnerID, identity.StepID, identity.OperationID).Scan(
 		&ownerID, &initiatorID, &authVersion, &currentRevision, &desired, &currentWorkspace, &currentWorkspaceOwner, &currentCheckpoint, &projectID,
 		&taskProjectResourceVersion, &projectResourceVersion,
 		&memberVersion, &memberRole, &stepRevision, &stepCallID, &stepToolName, &stepPhase, &stepStatus,
@@ -404,7 +419,7 @@ func verifyTaskStepOutputCaptureOperationFence(ctx context.Context, tx pgx.Tx, i
 	err := tx.QueryRow(ctx, `SELECT st.task_revision,st.tool_call_key,st.tool_name,st.phase,st.status,
  op.task_revision,op.call_id,op.tool_name,op.workspace_id,op.binding_version,op.workspace_checkpoint_revision,op.status
 FROM task_steps st JOIN task_operations op ON op.task_id=st.task_id
-WHERE st.task_id=$1 AND st.id=$2 AND op.id=$3`, identity.TaskID, identity.StepID, identity.OperationID).Scan(
+WHERE st.task_id=$1 AND st.id=$2 AND op.id=$3 AND op.result_format<>'expired_v1'`, identity.TaskID, identity.StepID, identity.OperationID).Scan(
 		&stepRevision, &stepCallID, &stepToolName, &stepPhase, &stepStatus,
 		&operationRevision, &operationCallID, &operationToolName, &operationWorkspace, &operationBinding, &operationCheckpoint, &operationStatus)
 	if err != nil {

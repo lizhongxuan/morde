@@ -375,7 +375,7 @@ func TestCloudTaskMCPUnknownProcessRestartHelper(t *testing.T) {
 		t.Fatalf("connect MCP process-restart helper to isolated local PostgreSQL: %v", err)
 	}
 	defer pool.Close()
-	store := storepostgres.New(pool)
+	store := newTestOperationResultStore(t, pool)
 
 	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x39}, 32))
 	if err != nil {

@@ -19,7 +19,6 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
-	storepostgres "morde/server/internal/store/postgres"
 )
 
 const (
@@ -187,7 +186,7 @@ func TestTaskWorkerProcessRestartHelper(t *testing.T) {
 		t.Fatalf("connect TaskWorker helper to isolated local PostgreSQL database: %v", err)
 	}
 	defer pool.Close()
-	store := storepostgres.New(pool)
+	store := newTestOperationResultStore(t, pool)
 
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	defer stopWorker()

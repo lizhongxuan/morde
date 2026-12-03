@@ -236,7 +236,7 @@ VALUES ($1,$2,'call:hub-command','morde_hub_command',$3,'command',1,1,1,$4,'prep
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	facts, err := loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID}, "", nil, app.TaskValidationReviewReport{}, nil)
+	facts, err := store.loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID}, "", nil, app.TaskValidationReviewReport{}, nil)
 	if err != nil {
 		t.Fatalf("load Task validation facts: %v", err)
 	}
@@ -247,7 +247,7 @@ VALUES ($1,$2,'call:hub-command','morde_hub_command',$3,'command',1,1,1,$4,'prep
 	if _, err := tx.Exec(ctx, `UPDATE task_hub_operations SET status='dispatched' WHERE task_id=$1`, created.Task.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID}, &facts); err != nil {
+	if err := store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID}, &facts); err != nil {
 		t.Fatal(err)
 	}
 	if facts.IrreversibleAction != app.TaskValidationFactUnknown || facts.ApprovalHistoryVerified {
@@ -270,7 +270,7 @@ func TestPostgresTaskValidationFactsTreatPendingRequestReconciliationAsExecution
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeFacts, err := loadTaskValidationVerdictFacts(ctx, before, app.TaskValidationReviewClaim{TaskID: lease.Fence.TaskID}, "", nil, app.TaskValidationReviewReport{}, nil)
+	beforeFacts, err := f.store.loadTaskValidationVerdictFacts(ctx, before, app.TaskValidationReviewClaim{TaskID: lease.Fence.TaskID}, "", nil, app.TaskValidationReviewReport{}, nil)
 	_ = before.Rollback(ctx)
 	if err != nil {
 		t.Fatalf("load validation facts before request reconciliation: %v", err)
@@ -289,7 +289,7 @@ func TestPostgresTaskValidationFactsTreatPendingRequestReconciliationAsExecution
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	facts, err := loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: lease.Fence.TaskID}, "", nil, app.TaskValidationReviewReport{}, nil)
+	facts, err := f.store.loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: lease.Fence.TaskID}, "", nil, app.TaskValidationReviewReport{}, nil)
 	if err != nil {
 		t.Fatalf("load Task validation facts: %v", err)
 	}
@@ -1382,7 +1382,7 @@ VALUES ($1,$2,1,$3,'call-clarify-1','Which login flow is broken?','answered','Th
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	facts, err := loadTaskValidationVerdictFacts(ctx, tx,
+	facts, err := store.loadTaskValidationVerdictFacts(ctx, tx,
 		app.TaskValidationReviewClaim{TaskID: created.Task.ID, TaskRevision: revision}, "", nil, app.TaskValidationReviewReport{}, nil)
 	if err != nil {
 		t.Fatalf("load Task validation facts: %v", err)
@@ -1410,7 +1410,7 @@ VALUES ($1,$2,1,$3,'call-clarify-1','Which login flow is broken?','answered','Th
 		created.Task.ID, "call-suite-pass", targetedDigest[:]); err != nil {
 		t.Fatalf("alter approval binding: %v", err)
 	}
-	if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID, TaskRevision: revision}, &facts); err != nil {
+	if err := store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID, TaskRevision: revision}, &facts); err != nil {
 		t.Fatalf("reload mismatched operation binding: %v", err)
 	}
 	if facts.ApprovalHistoryVerified {
@@ -1423,7 +1423,7 @@ VALUES ($1,$2,1,$3,'call-clarify-1','Which login flow is broken?','answered','Th
 	if _, err := tx.Exec(ctx, `DELETE FROM task_operations WHERE task_id=$1 AND call_id=$2`, created.Task.ID, "call-targeted-pass"); err != nil {
 		t.Fatalf("remove operation receipt: %v", err)
 	}
-	if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID, TaskRevision: revision}, &facts); err != nil {
+	if err := store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: created.Task.ID, TaskRevision: revision}, &facts); err != nil {
 		t.Fatalf("reload missing operation binding: %v", err)
 	}
 	if facts.ApprovalHistoryVerified {
@@ -1469,7 +1469,7 @@ VALUES ($1,$2,1,'tool','succeeded','operation','synthetic',0,$3,$4,$5,'binding-s
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
 			var facts app.TaskValidationVerdictFacts
-			if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
+			if err := f.store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
 				t.Fatal(err)
 			}
 			if facts.IrreversibleAction != app.TaskValidationFactPresent || !facts.ApprovalHistoryVerified {
@@ -1478,7 +1478,7 @@ VALUES ($1,$2,1,'tool','succeeded','operation','synthetic',0,$3,$4,$5,'binding-s
 			if _, err := tx.Exec(ctx, `DELETE FROM task_steps WHERE task_id=$1 AND id=$2`, value.ID, stepID); err != nil {
 				t.Fatal(err)
 			}
-			if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
+			if err := f.store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
 				t.Fatal(err)
 			}
 			if facts.ApprovalHistoryVerified {
@@ -1498,7 +1498,7 @@ VALUES ($1,$2,1,'tool','succeeded','operation','synthetic',0,$3,$4,$5,'binding-s
 			if _, err := tx.Exec(ctx, query, value.ID, wrongHash[:]); err != nil {
 				t.Fatal(err)
 			}
-			if err := loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
+			if err := f.store.loadTaskValidationExecutionFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: value.ID}, &facts); err != nil {
 				t.Fatal(err)
 			}
 			if facts.ApprovalHistoryVerified {
@@ -1557,7 +1557,7 @@ VALUES ($1,$2,1,'tool','succeeded','operation','synthetic',0,$3,$4,$5,$6)`,
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
 			facts := app.TaskValidationVerdictFacts{}
-			if err := loadTaskValidationExecutionFacts(ctx, tx,
+			if err := f.store.loadTaskValidationExecutionFacts(ctx, tx,
 				app.TaskValidationReviewClaim{TaskID: value.ID, TaskRevision: value.TaskRevision}, &facts); err != nil {
 				t.Fatalf("load Task validation execution facts: %v", err)
 			}

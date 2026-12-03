@@ -26,6 +26,20 @@ import (
 	"morde/server/internal/store/postgres/sqlcgen"
 )
 
+func taskReplayOperationResultExpired(err error) bool {
+	var value *domain.Error
+	return errors.As(err, &value) && value.Code == domain.CodeInvalidState && value.Details["reason"] == "operation_result_expired"
+}
+
+func taskReplayOperationResultError(cause error) error {
+	if taskReplayOperationResultExpired(cause) {
+		return cause
+	}
+	err := domain.NewError(domain.CodeInternal, "stored Task operation result could not be authenticated")
+	err.Err = cause
+	return err
+}
+
 type taskValidationReplayTask struct {
 	ownerID, initiatorID, conversationID, projectID, workspaceID, workspaceOwnerID, hostID, agentSessionID string
 	inputRevision, checkpointRevision                                                                      pgtype.Int8
@@ -136,7 +150,7 @@ func (s *Store) ReadTaskValidationReplayEvidence(ctx context.Context,
 		if err != nil {
 			return err
 		}
-		evidence, err = loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, nil)
+		evidence, err = s.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, nil)
 		return err
 	})
 	if err != nil {
@@ -167,7 +181,7 @@ FROM tasks WHERE id=$1`, claim.TaskID).Scan(&current.ownerID, &current.initiator
 	return current, nil
 }
 
-func loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+func (s *Store) loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	plan task.Plan, current taskValidationReplayTask, finalProofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) (*app.TaskValidationReplayEvidence, error) {
 	var finalProof *app.TaskValidationFinalWorkspaceSnapshotProof
 	if len(finalProofs) > 0 {
@@ -177,7 +191,7 @@ func loadTaskValidationPlanCheckReplay(ctx context.Context, tx pgx.Tx, claim app
 	if evidence == nil {
 		return nil, nil
 	}
-	issueBaseline, err := readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
+	issueBaseline, err := s.readTaskValidationIssueBaselineReplay(ctx, tx, claim, current)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +225,9 @@ COALESCE(op.task_revision,-1),COALESCE(op.call_id,''),COALESCE(op.tool_name,''),
 COALESCE(op.request_hash,''::bytea),COALESCE(op.workspace_id,''),COALESCE(op.host_id,''),
 COALESCE(op.runtime_generation,0),COALESCE(op.runtime_instance_id,''),COALESCE(op.control_version,-1),
 COALESCE(op.binding_version,0),
-COALESCE(op.input_revision,-1),COALESCE(op.workspace_checkpoint_revision,-1),COALESCE(op.result,''),
+COALESCE(op.input_revision,-1),COALESCE(op.workspace_checkpoint_revision,-1),
+COALESCE(op.id,''),COALESCE(op.operation_key,''),COALESCE(op.result,''),COALESCE(op.result_format,'legacy'),
+op.result_ciphertext,op.result_sha256,
 COALESCE(step.task_revision,-1),COALESCE(step.sequence,0),COALESCE(step.status,''),COALESCE(step.tool_name,''),
 COALESCE(step.tool_call_key,''),COALESCE(step.agent_session_id,''),COALESCE(step.request_digest,''::bytea)
 FROM task_plan_step_execution_bindings b
@@ -231,16 +247,27 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 	pairOperations := make(map[string]taskValidationPairReplayOperation)
 	for rows.Next() {
 		var row taskValidationReplayBinding
+		var operationID, operationKey string
+		var envelope operationResultEnvelope
 		if err := rows.Scan(&row.planStepID, &row.executionKind, &row.executionID, &row.agentSessionID, &row.callID,
 			&row.toolName, &row.taskRevision, &row.planRevision, &row.requestDigest, &row.authorizationVersion, &row.createdAt,
 			&row.operationTaskRevision, &row.operationCallID, &row.operationToolName, &row.operationStatus,
 			&row.operationRequestHash, &row.operationWorkspaceID, &row.operationHostID,
 			&row.operationRuntimeGeneration, &row.operationRuntimeInstanceID, &row.operationControlVersion,
 			&row.operationBindingVersion,
-			&row.operationInputRevision, &row.operationCheckpoint, &row.operationResult,
+			&row.operationInputRevision, &row.operationCheckpoint, &operationID, &operationKey,
+			&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256,
 			&row.stepTaskRevision, &row.stepSequence, &row.stepStatus, &row.stepToolName, &row.stepCallID,
 			&row.stepAgentSessionID, &row.stepRequestDigest); err != nil {
 			return nil, fmt.Errorf("scan H07 plan-check execution binding: %w", err)
+		}
+		if operationID != "" {
+			identity := operationResultIdentity{Kind: operationResultKindHost, OwnerID: current.ownerID,
+				TaskID: claim.TaskID, OperationID: operationID, OperationKey: operationKey, RequestHash: row.operationRequestHash}
+			row.operationResult, err = s.decodeOperationResult(identity, envelope)
+			if err != nil {
+				return nil, taskReplayOperationResultError(err)
+			}
 		}
 		if pairCheckUnique && row.planStepID == pairCheckID {
 			if shell, ok := taskValidationReplayShellResultFromJSON(row.operationResult); ok &&
@@ -336,7 +363,7 @@ ORDER BY b.created_at,COALESCE(step.sequence,0)`, claim.OwnerID, claim.TaskID, c
 			if !exists {
 				break
 			}
-			baselineSummary, state, valid, err := taskValidationRegressionPairReplay(ctx, tx, claim, plan, *checkFact,
+			baselineSummary, state, valid, err := s.taskValidationRegressionPairReplay(ctx, tx, claim, plan, *checkFact,
 				operation, issueBaseline, current, finalProof, pairRequirementID)
 			if err != nil {
 				return nil, err
@@ -679,7 +706,7 @@ func taskValidationCandidateRunnerMatchesFinalProof(fact app.TaskValidationRepla
 		proof.WorkspaceID == current.workspaceID && proof.WorkspaceCheckpointRevision == current.checkpointRevision.Int64
 }
 
-func readTaskValidationPairBaselineEvidence(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+func (s *Store) readTaskValidationPairBaselineEvidence(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	projection *app.TaskValidationIssueBaselineReplayEvidence) (app.TaskGitHubIssueBaselineEvidence, bool, error) {
 	var evidence app.TaskGitHubIssueBaselineEvidence
 	if projection == nil || projection.ReceiptCount != 1 || !validReplayDigest(projection.ReceiptSHA256) {
@@ -707,9 +734,9 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id FOR SHARE`, cl
 	if len(ids) != 1 {
 		return evidence, false, nil
 	}
-	record, err := loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
+	record, err := s.loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
 	if err != nil {
-		if domain.CodeOf(err) == domain.CodeInvalidState || domain.CodeOf(err) == domain.CodeNotFound {
+		if !taskReplayOperationResultExpired(err) && (domain.CodeOf(err) == domain.CodeInvalidState || domain.CodeOf(err) == domain.CodeNotFound) {
 			return evidence, false, nil
 		}
 		return evidence, false, err
@@ -1041,7 +1068,7 @@ func taskValidationRegressionRunnerEvidence(receipt *app.TaskValidationRunnerCov
 	}
 }
 
-func taskValidationRegressionPairReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+func (s *Store) taskValidationRegressionPairReplay(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	plan task.Plan, candidateFact app.TaskValidationReplayCheckEvidence, operation taskValidationPairReplayOperation,
 	baseline *app.TaskValidationIssueBaselineReplayEvidence, current taskValidationReplayTask,
 	finalProof *app.TaskValidationFinalWorkspaceSnapshotProof, requirementID task.PlanVerificationRequirementID) (
@@ -1088,7 +1115,7 @@ func taskValidationRegressionPairReplay(ctx context.Context, tx pgx.Tx, claim ap
 		pair.BaselineRunner.ToolchainSHA256 != pair.CandidateRunner.ToolchainSHA256 {
 		return nil, pending, false, nil
 	}
-	baselineEvidence, ok, err := readTaskValidationPairBaselineEvidence(ctx, tx, claim, baseline)
+	baselineEvidence, ok, err := s.readTaskValidationPairBaselineEvidence(ctx, tx, claim, baseline)
 	if err != nil || !ok {
 		return nil, pending, false, err
 	}

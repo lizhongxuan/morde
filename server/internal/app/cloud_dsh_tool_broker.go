@@ -4124,7 +4124,7 @@ func (b *CloudDSHToolBroker) prepareTaskToolStep(ctx context.Context, current ta
 			return task.Step{}, nil, domain.NewError(domain.CodeIdempotencyConflict, "tool call identity was reused with different inputs")
 		}
 		step.ID, step.Sequence = existing.ID, existing.Sequence
-		if activity.call.TaskModelEvidence == nil && existing.DetailState == "available" {
+		if activity.call.TaskModelEvidence == nil && (existing.DetailState == "available" || existing.DetailState == "expired") {
 			activity.call.TaskModelEvidence = b.priorTaskStepModelReference(ctx, current, existing)
 		}
 		break

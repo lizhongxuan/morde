@@ -13860,7 +13860,10 @@ components:
         step_id: { $ref: '#/components/schemas/StepId' }
         event_sequence: { type: integer, format: int64, minimum: 0 }
         tool_name: { type: string, maxLength: 128 }
-        detail_state: { type: string, enum: [available, not_recorded, expired, restricted] }
+        detail_state:
+          type: string
+          enum: [available, not_recorded, expired, restricted]
+          description: When expired, the input and result bodies are unavailable; authorized readers may still receive the recorded duration and tool evidence. Restricted and not_recorded do not expose those fields.
         object: { type: [string, 'null'], maxLength: 8192 }
         input: { type: [string, 'null'], maxLength: 8192 }
         result: { type: [string, 'null'], maxLength: 8192 }
@@ -13885,6 +13888,7 @@ components:
         attempt: { type: integer, format: int64, minimum: 1 }
         status: { $ref: '#/components/schemas/TaskStepStatus' }
         request_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the tool name and its canonical arguments. }
+        original_detail_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the encrypted detail's original plaintext before its body expired. }
         receipt:
           type: object
           additionalProperties: false

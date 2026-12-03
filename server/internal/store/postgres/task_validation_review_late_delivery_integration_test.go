@@ -219,7 +219,7 @@ WHERE source.task_id=$1 AND source.state='pending' LIMIT 1) AND batch.state='pen
 		if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
 			return err
 		}
-		return publishConversationResultReviewInTx(ctx, tx, claim, resultReviewTestReply)
+		return store.publishConversationResultReviewInTx(ctx, tx, claim, resultReviewTestReply)
 	}); err != nil {
 		t.Fatalf("publish first Task result receipt: %v", err)
 	}
@@ -259,7 +259,7 @@ WHERE source.task_id=$1 AND source.state='pending' LIMIT 1) AND batch.state='pen
 	if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
 		t.Fatalf("lock concurrent first result review route: %v", err)
 	}
-	if err := publishConversationResultReviewInTx(ctx, tx, claim, resultReviewTestReply); err != nil {
+	if err := store.publishConversationResultReviewInTx(ctx, tx, claim, resultReviewTestReply); err != nil {
 		t.Fatalf("stage concurrent first result receipt: %v", err)
 	}
 	var publisherPID int32

@@ -127,7 +127,7 @@ func (s *Store) ReadTaskTerminalDeliverySourceFacts(ctx context.Context,
 			}
 			return nil
 		}
-		facts, err = readTaskTerminalDeliveryFactsInTx(ctx, tx, stored)
+		facts, err = s.readTaskTerminalDeliveryFactsInTx(ctx, tx, stored)
 		if err != nil {
 			return err
 		}
@@ -544,7 +544,7 @@ WHERE id=$1 AND (
 	return nil
 }
 
-func readTaskTerminalDeliveryFactsInTx(ctx context.Context, tx pgx.Tx,
+func (s *Store) readTaskTerminalDeliveryFactsInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim) (app.TaskTerminalDeliverySourceFacts, error) {
 	facts := app.TaskTerminalDeliverySourceFacts{Identity: appTaskTerminalDeliveryClaim(claim).TaskTerminalDeliveryIdentity}
 	var objective, result, status, waitingReason, modelID string
@@ -593,7 +593,7 @@ FOR SHARE OF task,event`, claim.TaskID, claim.OwnerID, claim.SourceEventSequence
 		facts.WaitingReason = safeTaskTerminalWaitingReason(waitingReason)
 		facts.RecoveryDiagnosis = app.TaskTerminalDeliveryRecoveryDiagnosisFromEvent(eventPayload, facts.ReadOnlyToolExecution)
 	case TaskTerminalDeliverySourceValidation:
-		validation, err := readTaskTerminalDeliveryValidationFactsInTx(ctx, tx, claim, result)
+		validation, err := s.readTaskTerminalDeliveryValidationFactsInTx(ctx, tx, claim, result)
 		if err != nil {
 			return app.TaskTerminalDeliverySourceFacts{}, err
 		}
@@ -671,7 +671,7 @@ type taskTerminalDeliveryValidationFacts struct {
 	Findings []app.TaskTerminalDeliveryFinding
 }
 
-func readTaskTerminalDeliveryValidationFactsInTx(ctx context.Context, tx pgx.Tx,
+func (s *Store) readTaskTerminalDeliveryValidationFactsInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, result string) (taskTerminalDeliveryValidationFacts, error) {
 	var state string
 	var reportRaw, artifactProofsRaw []byte
@@ -710,7 +710,7 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task validation artifact evidence has trailing data")
 	}
-	facts, err := loadTaskValidationVerdictFacts(ctx, tx,
+	facts, err := s.loadTaskValidationVerdictFacts(ctx, tx,
 		app.TaskValidationReviewClaim{OwnerID: claim.OwnerID, InitiatorID: claim.InitiatorID, ConversationID: claim.ConversationID,
 			TaskID: claim.TaskID, TaskRevision: claim.TaskRevision, ResultEventSequence: claim.SourceEventSequence,
 			ResultSHA256: append([]byte(nil), claim.ResultSHA256...), ClaimGeneration: *claim.ValidationClaimGeneration,

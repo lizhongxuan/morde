@@ -332,6 +332,7 @@ func TestCloudDSHModelRecoverySurvivesWorkerProcessRestart(t *testing.T) {
 		firstSignal.ModelCalls != 2 || firstSignal.SearchCalls != 1 {
 		t.Fatalf("first Worker process did not durably schedule the expected read-only recovery: %+v", firstSignal)
 	}
+	firstSearchOperation := t07AssertAuthenticatedSearchOperation(t, ctx, store, pool, owner.ID, submitted.Task.ID)
 	firstDetails, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
 	if err != nil || firstDetails.Task.Status != task.StatusQueued || firstDetails.Task.ModelRecovery == nil ||
 		firstDetails.Task.ModelRecovery.State != task.ModelRecoveryScheduled || firstDetails.Task.Lease.Owner != "" ||
@@ -382,14 +383,10 @@ func TestCloudDSHModelRecoverySurvivesWorkerProcessRestart(t *testing.T) {
 		completed.Task.ConversationID != submitted.Conversation.ID {
 		t.Fatalf("recovered Task terminal state=%+v err=%v", completed.Task, err)
 	}
-	var searchOperations int
-	var searchStatus, searchResult string
-	if err := pool.QueryRow(ctx, `SELECT count(*),max(status),max(result) FROM task_mcp_connector_operations
-		WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, submitted.Task.ID, owner.ID).
-		Scan(&searchOperations, &searchStatus, &searchResult); err != nil || searchOperations != 1 ||
-		searchStatus != string(task.OperationSucceeded) || !strings.Contains(searchResult, "recovery.example.test/source") {
-		t.Fatalf("durable public search operation count=%d status=%q result=%q err=%v",
-			searchOperations, searchStatus, searchResult, err)
+	restartedSearchOperation := t07AssertAuthenticatedSearchOperation(t, ctx, store, pool, owner.ID, submitted.Task.ID)
+	if restartedSearchOperation.ID != firstSearchOperation.ID || restartedSearchOperation.CallID != firstSearchOperation.CallID ||
+		restartedSearchOperation.Result != firstSearchOperation.Result || restartedSearchOperation.Status != firstSearchOperation.Status {
+		t.Fatal("restarted Worker did not retain the same authenticated public search operation")
 	}
 	callRecords := readT07ProcessRecoveryCalls(t, callsPath)
 	if len(callRecords) != 3 || callRecords[0].Mode != "schedule" || callRecords[1].Mode != "schedule" ||
@@ -467,7 +464,7 @@ func TestCloudDSHModelRecoveryProcessRestartHelper(t *testing.T) {
 		t.Fatalf("connect Worker helper to isolated local PostgreSQL: %v", err)
 	}
 	defer pool.Close()
-	store := storepostgres.New(pool)
+	store := newTestOperationResultStore(t, pool)
 	if _, err := store.GetTask(ctx, taskID, ownerID); err != nil {
 		t.Fatalf("load isolated recovery Task for Worker helper: %v", err)
 	}

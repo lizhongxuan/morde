@@ -338,7 +338,7 @@ WHERE task_id=$1 AND status='dispatched' AND cancel_requested=false`, taskID); e
 		if err != nil {
 			return fmt.Errorf("read task for stop worker: %w", err)
 		}
-		operations, err := listStopOperations(ctx, tx, taskID)
+		operations, err := s.listStopOperations(ctx, tx, taskID)
 		if err != nil {
 			return err
 		}
@@ -388,7 +388,7 @@ func (s *Store) SettleTaskStopOperation(ctx context.Context, taskID, stopID, wor
 			return err
 		}
 		var operation task.Operation
-		operation, err := loadOperationByID(ctx, tx, taskID, operationID)
+		operation, err := s.loadOperationByID(ctx, tx, taskID, operationID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeNotFound, "task operation not found")
 		}
@@ -425,8 +425,18 @@ FOR SHARE`, taskID, stopID, worker, version).Scan(&safeAfterReached)
 		if !task.CanTransitionOperation(operation.Status, status) {
 			return domain.NewError(domain.CodeConflict, "task operation cannot be settled to the requested status")
 		}
-		command, err := tx.Exec(ctx, `UPDATE task_operations SET status=$3, result=$4, updated_at=clock_timestamp()
-WHERE id=$1 AND task_id=$2 AND status=$5`, operation.ID, taskID, string(status), result, string(operation.Status))
+		var ownerID string
+		if err := tx.QueryRow(ctx, `SELECT owner_id FROM tasks WHERE id=$1`, taskID).Scan(&ownerID); err != nil {
+			return fmt.Errorf("read task owner for stopped operation: %w", err)
+		}
+		envelope, err := s.encodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+			TaskID: taskID, OperationID: operation.ID, OperationKey: operation.Key, RequestHash: operation.RequestHash}, result)
+		if err != nil {
+			return err
+		}
+		command, err := tx.Exec(ctx, `UPDATE task_operations SET status=$3, result=$4, result_format=$6, result_ciphertext=$7, result_sha256=$8, updated_at=clock_timestamp()
+WHERE id=$1 AND task_id=$2 AND status=$5`, operation.ID, taskID, string(status), envelope.Legacy, string(operation.Status),
+			envelope.Format, envelope.Ciphertext, envelope.SHA256)
 		if err != nil {
 			return fmt.Errorf("persist stopped operation settlement: %w", err)
 		}
@@ -477,11 +487,7 @@ FOR UPDATE`, taskID, stopID, worker, version).Scan(&action, &safeAfter); errors.
 		// At safe_after, a dispatched connector call can no longer be proven to
 		// have a live call manager. Preserve its uncertain outcome and reject any
 		// late result instead of claiming safe cancellation or replaying the call.
-		if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET status='unknown',
-    result=CASE WHEN result='' THEN 'MCP call outcome could not be confirmed during task stop recovery' ELSE result END,
-    updated_at=clock_timestamp()
-WHERE task_id=$1 AND status='dispatched'`, taskID); err != nil {
+		if err := s.markDispatchedMCPUnknownForStop(ctx, tx, taskID); err != nil {
 			return fmt.Errorf("mark dispatched MCP connector operations unknown during task stop: %w", err)
 		}
 		var activeCount int64
@@ -925,9 +931,10 @@ func countUnsettledTaskOperations(ctx context.Context, tx pgx.Tx, taskID string,
   (SELECT count(*) FROM task_mcp_connector_operations WHERE task_id=$1 AND status IN ('prepared','dispatched'))`, taskID).Scan(count)
 }
 
-func listStopOperations(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Operation, error) {
+func (s *Store) listStopOperations(ctx context.Context, tx pgx.Tx, taskID string) ([]task.Operation, error) {
 	rows, err := tx.Query(ctx, `SELECT id, task_id, operation_key, request_hash, host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation,
-runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result, created_at, updated_at
+runtime_instance_id, control_version, lease_version, runtime_lease_version, status, external_id, result,
+result_format, result_ciphertext, result_sha256, (SELECT owner_id FROM tasks WHERE id=task_operations.task_id), created_at, updated_at
 FROM task_operations WHERE task_id=$1 AND status IN ('prepared','dispatched','unknown') ORDER BY operation_key`, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("list task operations for stop: %w", err)
@@ -936,10 +943,19 @@ FROM task_operations WHERE task_id=$1 AND status IN ('prepared','dispatched','un
 	operations := make([]task.Operation, 0)
 	for rows.Next() {
 		var row sqlcgen.TaskOperation
+		var envelope operationResultEnvelope
+		var ownerID string
 		if err := rows.Scan(&row.ID, &row.TaskID, &row.OperationKey, &row.RequestHash, &row.HostID,
 			&row.WorkspaceID, &row.BindingVersion, &row.InputRevision, &row.WorkspaceCheckpointRevision, &row.RuntimeGeneration, &row.RuntimeInstanceID, &row.ControlVersion, &row.LeaseVersion,
-			&row.RuntimeLeaseVersion, &row.Status, &row.ExternalID, &row.Result, &row.CreatedAt, &row.UpdatedAt); err != nil {
+			&row.RuntimeLeaseVersion, &row.Status, &row.ExternalID, &row.Result,
+			&envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &ownerID, &row.CreatedAt, &row.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("read task operation for stop: %w", err)
+		}
+		envelope.Legacy = row.Result
+		row.Result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+			TaskID: row.TaskID, OperationID: row.ID, OperationKey: row.OperationKey, RequestHash: row.RequestHash}, envelope)
+		if err != nil {
+			return nil, fmt.Errorf("authenticate task operation for stop: %w", err)
 		}
 		operations = append(operations, taskOperationDomain(row))
 	}
@@ -949,15 +965,27 @@ FROM task_operations WHERE task_id=$1 AND status IN ('prepared','dispatched','un
 	return operations, nil
 }
 
-func loadOperationByID(ctx context.Context, tx pgx.Tx, taskID, operationID string) (task.Operation, error) {
+func (s *Store) loadOperationByID(ctx context.Context, tx pgx.Tx, taskID, operationID string) (task.Operation, error) {
 	var row sqlcgen.TaskOperation
+	var envelope operationResultEnvelope
+	var ownerID string
 	err := tx.QueryRow(ctx, `SELECT id, task_id, operation_key, request_hash, host_id, workspace_id, binding_version, input_revision, workspace_checkpoint_revision, runtime_generation, runtime_instance_id,
-control_version, lease_version, runtime_lease_version, status, external_id, result, created_at, updated_at
+control_version, lease_version, runtime_lease_version, status, external_id, result, result_format, result_ciphertext, result_sha256,
+(SELECT owner_id FROM tasks WHERE id=task_operations.task_id), created_at, updated_at
 FROM task_operations WHERE task_id=$1 AND id=$2`, taskID, operationID).Scan(
 		&row.ID, &row.TaskID, &row.OperationKey, &row.RequestHash, &row.HostID, &row.WorkspaceID, &row.BindingVersion,
 		&row.InputRevision, &row.WorkspaceCheckpointRevision, &row.RuntimeGeneration, &row.RuntimeInstanceID, &row.ControlVersion, &row.LeaseVersion, &row.RuntimeLeaseVersion,
-		&row.Status, &row.ExternalID, &row.Result, &row.CreatedAt, &row.UpdatedAt)
-	return taskOperationDomain(row), err
+		&row.Status, &row.ExternalID, &row.Result, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &ownerID, &row.CreatedAt, &row.UpdatedAt)
+	if err != nil {
+		return task.Operation{}, err
+	}
+	envelope.Legacy = row.Result
+	row.Result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindHost, OwnerID: ownerID,
+		TaskID: row.TaskID, OperationID: row.ID, OperationKey: row.OperationKey, RequestHash: row.RequestHash}, envelope)
+	if err != nil {
+		return task.Operation{}, err
+	}
+	return taskOperationDomain(row), nil
 }
 
 func validRequestedAction(action task.Action, expected task.Status) bool {

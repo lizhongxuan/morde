@@ -64,6 +64,9 @@ func validTaskStepDetailDocument(value TaskStepDetailDocument) bool {
 	if !validTaskToolModelReference(value.ModelReference) {
 		return false
 	}
+	if value.OriginalDetailSHA256 != "" && !validSyncDigest(value.OriginalDetailSHA256) {
+		return false
+	}
 	if value.Execution != nil && (value.Execution.Stdout != nil || value.Execution.Stderr != nil) && value.ShellExecution == nil {
 		return false
 	}

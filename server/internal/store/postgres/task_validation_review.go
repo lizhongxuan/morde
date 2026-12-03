@@ -232,7 +232,7 @@ FOR UPDATE OF task`, claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.Resu
 		if err := app.ValidateTaskValidationReviewCompletion(completion, evidence); err != nil {
 			return err
 		}
-		facts, err := loadTaskValidationVerdictFacts(ctx, tx, claim, result, evidence, completion.Report,
+		facts, err := s.loadTaskValidationVerdictFacts(ctx, tx, claim, result, evidence, completion.Report,
 			completion.ArtifactContentProofs, completion.FinalWorkspaceSnapshotProof)
 		if err != nil {
 			return err
@@ -410,7 +410,7 @@ ON CONFLICT DO NOTHING`, claim.TaskID, claim.OwnerID, claim.InitiatorID, claim.C
 	return nil
 }
 
-func loadTaskValidationVerdictFacts(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim, result string,
+func (s *Store) loadTaskValidationVerdictFacts(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim, result string,
 	evidence *app.TaskValidationEvidenceRecord, report app.TaskValidationReviewReport,
 	artifactProofs []app.TaskValidationReviewArtifactContentProof,
 	finalWorkspaceProofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) (app.TaskValidationVerdictFacts, error) {
@@ -484,7 +484,7 @@ WHERE st.task_id=$1 AND st.task_revision=$2 AND st.status='succeeded' AND st.det
 	}
 	if hasExecution {
 		facts.TaskExecution = app.TaskValidationFactPresent
-		if err := loadTaskValidationExecutionFacts(ctx, tx, claim, &facts, finalWorkspaceProof); err != nil {
+		if err := s.loadTaskValidationExecutionFacts(ctx, tx, claim, &facts, finalWorkspaceProof); err != nil {
 			return app.TaskValidationVerdictFacts{}, err
 		}
 	} else {
@@ -512,13 +512,13 @@ WHERE st.task_id=$1 AND st.task_revision=$2 AND st.status='succeeded' AND st.det
 //   - H07: fix-task replay remains pending without plan-revision, immutable
 //     Workspace-version, and coverage bindings; other tasks use the verified
 //     read-back compare.
-func loadTaskValidationExecutionFacts(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
+func (s *Store) loadTaskValidationExecutionFacts(ctx context.Context, tx pgx.Tx, claim app.TaskValidationReviewClaim,
 	facts *app.TaskValidationVerdictFacts, finalWorkspaceProofs ...*app.TaskValidationFinalWorkspaceSnapshotProof) error {
 	var finalWorkspaceProof *app.TaskValidationFinalWorkspaceSnapshotProof
 	if len(finalWorkspaceProofs) > 0 {
 		finalWorkspaceProof = finalWorkspaceProofs[0]
 	}
-	steps, err := listTaskStepsWithActivity(ctx, tx, claim.TaskID)
+	steps, err := s.listTaskStepsWithActivity(ctx, tx, claim.TaskID)
 	if err != nil {
 		return fmt.Errorf("read Task validation steps: %w", err)
 	}
@@ -580,7 +580,7 @@ func loadTaskValidationExecutionFacts(ctx context.Context, tx pgx.Tx, claim app.
 		if err != nil {
 			return err
 		}
-		replay, err := loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, finalWorkspaceProof)
+		replay, err := s.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current, finalWorkspaceProof)
 		if err != nil {
 			return err
 		}

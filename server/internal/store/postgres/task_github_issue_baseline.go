@@ -56,14 +56,14 @@ func (s *Store) RecordTaskGitHubIssueBaseline(ctx context.Context, value app.Tas
 		err = tx.QueryRow(ctx, `SELECT id FROM task_github_issue_baselines
 WHERE task_id=$1 AND task_revision=$2 AND receipt_sha256=$3`, value.TaskID, value.TaskRevision, value.ReceiptSHA256).Scan(&existingID)
 		if err == nil {
-			existing, loadErr := loadTaskGitHubIssueBaseline(ctx, tx, existingID)
+			existing, loadErr := s.loadTaskGitHubIssueBaseline(ctx, tx, existingID)
 			if loadErr != nil {
 				return loadErr
 			}
 			if !sameTaskGitHubIssueBaseline(existing.Evidence, value) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "Issue baseline receipt identity changed")
 			}
-			if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, existing.Evidence, false); err != nil {
+			if err := s.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, existing.Evidence, false); err != nil {
 				return err
 			}
 			result, replayed = app.StoredTaskGitHubIssueBaseline{Evidence: existing.Evidence, Current: true}, true
@@ -72,7 +72,7 @@ WHERE task_id=$1 AND task_revision=$2 AND receipt_sha256=$3`, value.TaskID, valu
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("check existing GitHub Issue baseline: %w", err)
 		}
-		if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, value, true); err != nil {
+		if err := s.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, value, true); err != nil {
 			return err
 		}
 		var copyRevision any
@@ -137,7 +137,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND receipt_sha256=$4`, ow
 			}
 			return fmt.Errorf("find GitHub Issue baseline: %w", err)
 		}
-		record, err := loadTaskGitHubIssueBaseline(ctx, tx, id)
+		record, err := s.loadTaskGitHubIssueBaseline(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -170,7 +170,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 AND receipt_sha256=$4`, ow
 			result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
 			return nil
 		}
-		if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
+		if err := s.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
 			if baselineStalenessError(err) {
 				result = app.StoredTaskGitHubIssueBaseline{Evidence: record.Evidence, Current: false}
 				return nil
@@ -215,7 +215,7 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id LIMIT 2 FOR SH
 		if len(ids) != 1 {
 			return nil
 		}
-		record, err := loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
+		record, err := s.loadTaskGitHubIssueBaseline(ctx, tx, ids[0])
 		if err != nil {
 			return err
 		}
@@ -244,8 +244,8 @@ WHERE owner_id=$1 AND task_id=$2 AND task_revision=$3 ORDER BY id LIMIT 2 FOR SH
 		if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != revision || *current.DesiredRevision != revision {
 			return nil
 		}
-		if err := verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
-			if baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState {
+		if err := s.verifyTaskGitHubIssueBaselineCurrent(ctx, tx, current, record.Evidence, false); err != nil {
+			if !taskReplayOperationResultExpired(err) && (baselineStalenessError(err) || domain.CodeOf(err) == domain.CodeInvalidState) {
 				return nil
 			}
 			return err
@@ -303,7 +303,7 @@ func lockTaskGitHubIssueBaselineTask(ctx context.Context, tx pgx.Tx, ownerID, ta
 	return taskDomain(row), nil
 }
 
-func verifyTaskGitHubIssueBaselineCurrent(ctx context.Context, tx pgx.Tx, current task.Task,
+func (s *Store) verifyTaskGitHubIssueBaselineCurrent(ctx context.Context, tx pgx.Tx, current task.Task,
 	value app.TaskGitHubIssueBaselineEvidence, creating bool) error {
 	workspaceOwner := current.WorkspaceOwnerID
 	if workspaceOwner == "" {
@@ -365,7 +365,7 @@ WHERE id=$1 FOR SHARE`, value.WorkspaceID).Scan(&workspaceOwnerID, &workspaceSta
 	if err := verifyCurrentGitHubIssueBaselineGrant(ctx, tx, current, value); err != nil {
 		return err
 	}
-	return verifyGitHubIssueBaselineOperations(ctx, tx, current, value)
+	return s.verifyGitHubIssueBaselineOperations(ctx, tx, current, value)
 }
 
 func verifyCurrentGitHubIssueBaselineGrant(ctx context.Context, tx pgx.Tx, current task.Task,
@@ -451,26 +451,36 @@ WHERE task_id=$1 AND owner_id=$2 AND connector_id=$3 AND grant_version=$4)`,
 	return nil
 }
 
-func verifyGitHubIssueBaselineOperations(ctx context.Context, tx pgx.Tx, current task.Task,
+func (s *Store) verifyGitHubIssueBaselineOperations(ctx context.Context, tx pgx.Tx, current task.Task,
 	value app.TaskGitHubIssueBaselineEvidence) error {
 	for _, evidence := range value.Operations {
 		var operation app.MCPConnectorOperation
+		var envelope operationResultEnvelope
 		var taskRevision, approvalVersion, inputRevision, checkpointRevision pgtype.Int8
 		var callID, approvalID pgtype.Text
 		err := tx.QueryRow(ctx, `SELECT id,task_id,owner_id,connector_id,operation_key,task_revision,call_id,approval_id,
  approval_version,approval_request_hash,tool_name,connector_revision,credential_version,grant_version,lease_version,
- host_id,workspace_id,binding_version,input_revision,workspace_checkpoint_revision,request_hash,status,cancel_requested,result
+ host_id,workspace_id,binding_version,input_revision,workspace_checkpoint_revision,request_hash,status,cancel_requested,
+ result,result_format,result_ciphertext,result_sha256
 FROM task_mcp_connector_operations WHERE id=$1 FOR SHARE`, evidence.OperationID).Scan(
 			&operation.ID, &operation.TaskID, &operation.OwnerID, &operation.ConnectorID, &operation.Key, &taskRevision,
 			&callID, &approvalID, &approvalVersion, &operation.ApprovalRequestHash, &operation.ToolName,
 			&operation.ConnectorRevision, &operation.CredentialVersion, &operation.GrantVersion, &operation.LeaseVersion,
 			&operation.HostID, &operation.WorkspaceID, &operation.BindingVersion, &inputRevision, &checkpointRevision,
-			&operation.RequestHash, &operation.Status, &operation.CancelRequested, &operation.Result)
+			&operation.RequestHash, &operation.Status, &operation.CancelRequested,
+			&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NewError(domain.CodeConflict, "GitHub Issue baseline MCP operation is unavailable")
 		}
 		if err != nil {
 			return fmt.Errorf("read GitHub Issue baseline MCP operation: %w", err)
+		}
+		if operation.TaskID != value.TaskID || operation.OwnerID != value.OwnerID || operation.ConnectorID != value.ConnectorID {
+			return domain.NewError(domain.CodeConflict, "GitHub Issue baseline MCP operation no longer matches its approved result")
+		}
+		operation.Result, err = s.decodeOperationResult(mcpOperationResultIdentity(operation), envelope)
+		if err != nil {
+			return taskReplayOperationResultError(err)
 		}
 		operation.TaskRevision = int64Pointer(taskRevision)
 		operation.InputRevision = int64Pointer(inputRevision)
@@ -502,7 +512,7 @@ FROM task_mcp_connector_operations WHERE id=$1 FOR SHARE`, evidence.OperationID)
 	return nil
 }
 
-func loadTaskGitHubIssueBaseline(ctx context.Context, tx pgx.Tx, id int64) (taskGitHubIssueBaselineRecord, error) {
+func (s *Store) loadTaskGitHubIssueBaseline(ctx context.Context, tx pgx.Tx, id int64) (taskGitHubIssueBaselineRecord, error) {
 	var result taskGitHubIssueBaselineRecord
 	evidence := &result.Evidence
 	var projectVersion pgtype.Int8
@@ -544,7 +554,9 @@ FROM task_github_issue_baselines WHERE id=$1`, id).Scan(
 	evidence.BaselineView = receiptView.WorkspaceCopy.BaselineView
 	rows, err := tx.Query(ctx, `SELECT evidence.operation_kind,evidence.source_path,evidence.operation_id,evidence.call_id,
  evidence.tool_name,evidence.request_sha256,evidence.approval_id,evidence.approval_version,
- evidence.approval_request_sha256,evidence.result_sha256,operation.result
+ evidence.approval_request_sha256,evidence.result_sha256,
+ operation.id,operation.owner_id,operation.task_id,operation.operation_key,operation.request_hash,
+ operation.result,operation.result_format,operation.result_ciphertext,operation.result_sha256
 FROM task_github_issue_baseline_operations evidence
 JOIN task_mcp_connector_operations operation ON operation.id=evidence.operation_id
 WHERE evidence.baseline_id=$1 ORDER BY evidence.ordinal`, id)
@@ -555,11 +567,19 @@ WHERE evidence.baseline_id=$1 ORDER BY evidence.ordinal`, id)
 	evidence.Operations = make([]app.TaskGitHubIssueBaselineOperation, 0, app.MaxTaskGitHubIssueBaselineReads)
 	for rows.Next() {
 		var operation app.TaskGitHubIssueBaselineOperation
-		var result string
+		var identity operationResultIdentity
+		var envelope operationResultEnvelope
 		if err := rows.Scan(&operation.Kind, &operation.Path, &operation.OperationID, &operation.CallID, &operation.ToolName,
 			&operation.RequestSHA256, &operation.ApprovalID, &operation.ApprovalVersion,
-			&operation.ApprovalRequestSHA256, &operation.ResultSHA256, &result); err != nil {
+			&operation.ApprovalRequestSHA256, &operation.ResultSHA256,
+			&identity.OperationID, &identity.OwnerID, &identity.TaskID, &identity.OperationKey, &identity.RequestHash,
+			&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256); err != nil {
 			return taskGitHubIssueBaselineRecord{}, fmt.Errorf("scan GitHub Issue baseline operation evidence: %w", err)
+		}
+		identity.Kind = operationResultKindMCP
+		result, err := s.decodeOperationResult(identity, envelope)
+		if err != nil {
+			return taskGitHubIssueBaselineRecord{}, taskReplayOperationResultError(err)
 		}
 		operation.Result = []byte(result)
 		evidence.Operations = append(evidence.Operations, operation)
