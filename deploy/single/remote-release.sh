@@ -16,8 +16,8 @@ Usage:
   remote-release.sh connect [options]
   remote-release.sh status  [options]
   remote-release.sh pull    [options]
-  remote-release.sh build   [options]
-  remote-release.sh deploy --backup BUNDLE_DIR [options]
+  remote-release.sh build   [--no-fetch] [options]
+  remote-release.sh deploy --backup BUNDLE_DIR [--no-fetch] [options]
   remote-release.sh logs [--lines N] [options]
 
 Options:
@@ -27,6 +27,7 @@ Options:
   --port NUMBER          SSH port (default: 22)
   --identity PATH        SSH private key (default: MORDE_SSH_KEY or ssh-agent)
   --backup PATH          Verified offline backup bundle required by deploy
+  --no-fetch             Use the last fetched origin/branch commit; no GitHub request
   --jobs NUMBER          Parallel Go jobs (default: 2)
   --lines NUMBER         Lines for logs (default: 100)
 
@@ -48,6 +49,7 @@ if [[ "$ACTION" == "-h" || "$ACTION" == "--help" ]]; then
 fi
 
 BACKUP=""
+NO_FETCH=0
 LINES=100
 while (($#)); do
   case "$1" in
@@ -57,6 +59,7 @@ while (($#)); do
     --port) (($# >= 2)) || die "--port needs a value"; SSH_PORT="$2"; shift 2 ;;
     --identity) (($# >= 2)) || die "--identity needs a value"; SSH_KEY="$2"; shift 2 ;;
     --backup) (($# >= 2)) || die "--backup needs a value"; BACKUP="$2"; shift 2 ;;
+    --no-fetch) NO_FETCH=1; shift ;;
     --jobs) (($# >= 2)) || die "--jobs needs a value"; BUILD_JOBS="$2"; shift 2 ;;
     --lines) (($# >= 2)) || die "--lines needs a value"; LINES="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -86,6 +89,9 @@ esac
 if [[ "$ACTION" == "deploy" && -z "$BACKUP" ]]; then
   die "deploy requires --backup pointing to a verified offline backup bundle"
 fi
+if [[ "$NO_FETCH" == "1" && "$ACTION" != "build" && "$ACTION" != "deploy" ]]; then
+  die "--no-fetch is valid only for build or deploy"
+fi
 
 command -v ssh >/dev/null 2>&1 || die "ssh is not installed"
 SSH_OPTS=(-p "$SSH_PORT" -o ConnectTimeout=10 \
@@ -104,7 +110,7 @@ if [[ "$ACTION" == "connect" ]]; then
 fi
 
 ssh "${SSH_OPTS[@]}" "$HOST" bash -s \
-  "$ACTION" "$BRANCH" "$SRC_DIR" "$REMOTE_BACKUP" "$LINES" "$BUILD_JOBS" <<'REMOTE'
+  "$ACTION" "$BRANCH" "$SRC_DIR" "$REMOTE_BACKUP" "$LINES" "$BUILD_JOBS" "$NO_FETCH" <<'REMOTE'
 set -euo pipefail
 action="$1"
 branch="$2"
@@ -116,6 +122,7 @@ if [[ "$backup_arg" != "-" ]]; then
 fi
 lines="$5"
 jobs="$6"
+no_fetch="$7"
 
 assert_clean_source() {
   cd "$src_dir"
@@ -128,7 +135,8 @@ assert_clean_source() {
 sync_source() {
   assert_clean_source
   printf 'Fetching origin/%s (timeout 180s)...\n' "$branch"
-  timeout 180s git -C "$src_dir" fetch --prune origin "$branch"
+  GIT_TERMINAL_PROMPT=0 timeout 180s git -c http.version=HTTP/1.1 \
+    -c http.connectTimeout=15 -C "$src_dir" fetch --prune origin "$branch"
   cd "$src_dir"
   git checkout -B "$branch" "origin/$branch"
   printf 'Source now at %s (%s)\n' "$branch" "$(git rev-parse --short HEAD)"
@@ -153,16 +161,32 @@ case "$action" in
     git status --short
     ;;
   build)
-    assert_clean_source
-    GOFLAGS="-p=$jobs" GOMAXPROCS="$jobs" \
-      bash "$src_dir/deploy/single/update.sh" --branch "$branch" --dry-run
+    if [[ "$no_fetch" == "0" ]]; then
+      sync_source
+    else
+      assert_clean_source
+      printf 'Using last fetched origin/%s; updater will verify the exact commit.\n' "$branch"
+    fi
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1 \
+      GIT_CONFIG_KEY_1=http.connectTimeout GIT_CONFIG_VALUE_1=15 \
+      GOFLAGS="-p=$jobs" GOMAXPROCS="$jobs" \
+      bash "$src_dir/deploy/single/update.sh" --branch "$branch" --no-fetch --dry-run
     ;;
   deploy)
-    assert_clean_source
+    if [[ "$no_fetch" == "0" ]]; then
+      sync_source
+    else
+      assert_clean_source
+      printf 'Using last fetched origin/%s; updater will verify the exact commit.\n' "$branch"
+    fi
     [[ -d "$backup" ]] || { echo "Backup bundle not found: $backup" >&2; exit 4; }
     python3 "$src_dir/deploy/single/backup/backup.py" verify --bundle "$backup"
-    GOFLAGS="-p=$jobs" GOMAXPROCS="$jobs" \
-      bash "$src_dir/deploy/single/update.sh" --branch "$branch"
+    GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1 \
+      GIT_CONFIG_KEY_1=http.connectTimeout GIT_CONFIG_VALUE_1=15 \
+      GOFLAGS="-p=$jobs" GOMAXPROCS="$jobs" \
+      bash "$src_dir/deploy/single/update.sh" --branch "$branch" --no-fetch
     ;;
   logs)
     journalctl -u morde-portal.service -n "$lines" --no-pager
