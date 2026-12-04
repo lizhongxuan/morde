@@ -102,6 +102,38 @@ Host 入口会在 Morde Runtime 进程意外退出后采用 1–30 秒有界退�
 
 验证脚本在 `verify/`。只配置指向本机的测试服务，使用合成数据；测试输出保存在本地。runsc 不可用或真实 OpenSandbox 缺失时，应记录未完成，禁止将 mock UI 结果当作真实主机验收。首版没有暂停/唤醒、直连令牌、公开预览、VSCode、通知及一键安装器。
 
+## 单机 release 发布工具
+
+仓库根目录的 `deploy/single/remote-release.sh` 在开发机上通过 SSH 操作单机部署。默认连接 `root@120.25.178.93`，从 GitHub 的 `release` 更新服务器 `/opt/morde-src`；可通过参数或环境变量覆盖目标。SSH 使用本机密钥或 ssh-agent，不在脚本中保存密码、令牌或 API Key。
+
+```sh
+deploy/single/remote-release.sh status
+deploy/single/remote-release.sh connect
+deploy/single/remote-release.sh pull
+deploy/single/remote-release.sh build
+deploy/single/remote-release.sh logs --lines 200
+```
+
+`pull` 会先检查服务器工作区没有已跟踪文件改动，再切换到指定分支的远端版本；不会清理未跟踪文件。若有已跟踪改动，命令会停止并保留现场。`build` 拉取分支后调用现有 `update.sh --dry-run`，完成构建、二进制校验和迁移状态检查，不执行迁移、不替换二进制、不重启服务。
+
+完整发布会执行数据库迁移并重启服务。先按本节后面的离线备份步骤创建并验证备份 bundle，再将服务器上的 bundle 路径传给工具：
+
+```sh
+BACKUP_BUNDLE=/var/backups/morde/morde-20261204T000000Z
+deploy/single/remote-release.sh deploy --backup "$BACKUP_BUNDLE"
+```
+
+工具会在发布前再次运行 `backup.py verify`；备份不存在或校验失败时停止。它不会自动创建备份，因为受支持的备份流程要求先停止所有数据库和工作区写入者。完整发布仍由 `update.sh` 执行，按其输出核对迁移、健康检查和回滚结果。该脚本不代表服务端或 PC 端功能验收。
+
+常用覆盖方式：
+
+```sh
+MORDE_SSH_KEY=~/.ssh/morde deploy/single/remote-release.sh status
+deploy/single/remote-release.sh status --host root@example.com --branch release
+```
+
+首次配置应把本机公钥安装到目标主机并验证 `connect`；不要把密码写入 shell 历史、脚本或仓库。
+
 ## Harness 可观测系统发布
 
 可观测系统继续运行在现有 Portal 与 PostgreSQL 上：不新增容器、服务、对外端口或数据库连接池。Portal 使用本地 OpenTelemetry Go SDK 和有界 PostgreSQL span exporter；span、消息关联和 trace 关联日志保留 7 天，DSH 事件只读现有加密 checkpoint，清理任务不会触碰 checkpoint。Span 队列上限 512、单批最多 128 spans、单 span payload 上限 64 KiB、单批 4 MiB；zap 日志镜像队列上限 512、单批最多 64 条、单条属性不超过 8 KiB。导出或日志写入失败时业务继续，管理页显示采集缺口。
