@@ -159,7 +159,7 @@ FOR UPDATE`, value.ID, value.OwnerID, value.InitiatorID, value.ProjectID, value.
 		if err := lockProjectRecoveryResources(ctx, tx, row); err != nil {
 			return err
 		}
-		result, err = readTaskConversationContextWithProjectLock(ctx, tx, current, true)
+		result, err = readTaskConversationContextWithProjectLock(ctx, tx, current, true, s.operationResultSealer.Load())
 		return err
 	})
 	if err != nil {

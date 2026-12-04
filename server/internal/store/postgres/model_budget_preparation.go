@@ -45,7 +45,7 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 		if err := discardExpiredModelBudgetPreparationForCall(ctx, tx, call); err != nil {
 			return err
 		}
-		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true); err != nil {
+		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {
@@ -99,7 +99,7 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 				Rate: *preparation.ProjectRate, ReservedMicros: reservedMicros, RequestDigest: projectDigest, AccountCall: call,
 			}
 		}
-		if err := reserveModelCallInTxWithState(ctx, tx, call, projectReservation, "prepared"); err != nil {
+		if err := reserveModelCallInTxWithState(ctx, tx, call, projectReservation, "prepared", s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		provider := modelBudgetProvider(call.ProviderEndpoint, preparation.ProjectRate)

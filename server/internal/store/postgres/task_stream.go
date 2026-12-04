@@ -194,6 +194,19 @@ WHERE task_id=$1 FOR UPDATE`, fence.TaskID).Scan(&previousID, &previousTurn, &pr
 		sameRevision := hasSnapshot && (previousRevision.Valid && previousRevision.Int64 == currentRevision ||
 			!previousRevision.Valid && currentRevision == 0)
 		continuation := sameRevision && previousID == delta.MessageID && previousTurn == delta.TurnID && status == string(app.AssistantMessageStreaming)
+		streamContent := delta.Text
+		if continuation {
+			identity := taskAssistantOutputIdentity("assistant_snapshot", fence.OwnerID, fence.TaskID, conversationID,
+				delta.MessageID, delta.TurnID, currentRevision)
+			previous, found, readErr := s.readTaskAssistantOutput(ctx, tx, identity, previousContent)
+			if readErr != nil {
+				return readErr
+			}
+			if !found {
+				return domain.NewError(domain.CodeInvalidState, "streaming assistant snapshot has no protected source")
+			}
+			streamContent = previous + delta.Text
+		}
 		if hasSnapshot && !continuation {
 			if sameRevision && !continuingVariant {
 				return nil
@@ -233,9 +246,18 @@ EXISTS (SELECT 1 FROM conversation_messages m JOIN conversation_message_routes r
 				return nil
 			}
 		}
+		messageIdentity := taskAssistantOutputIdentity("assistant_message", fence.OwnerID, fence.TaskID, conversationID,
+			delta.MessageID, "", currentRevision)
+		messageRecord, err := s.sealTaskAssistantOutput(messageIdentity, streamContent)
+		if err != nil {
+			return err
+		}
+		if err := s.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
+			return err
+		}
 		if !continuation {
 			message := conversation.Message{ID: delta.MessageID, ConversationID: conversationID, OwnerID: fence.OwnerID,
-				ActorID: fence.InitiatorID, Role: conversation.RoleAssistant, Content: delta.Text, TaskID: fence.TaskID}
+				ActorID: fence.InitiatorID, Role: conversation.RoleAssistant, Content: messageRecord.Projection, TaskID: fence.TaskID}
 			if err := insertMessage(ctx, tx, message); err != nil {
 				return err
 			}
@@ -252,12 +274,9 @@ WHERE id=$1 AND task_id=$3`, delta.MessageID, currentRevision, fence.TaskID); er
 				return fmt.Errorf("touch streamed conversation: %w", err)
 			}
 		} else {
-			if len(previousContent)+len(delta.Text) > app.MaxAssistantReplyBytes {
-				return domain.InvalidArgument("text_delta", "assistant reply exceeds the size limit")
-			}
-			updated, err := tx.Exec(ctx, `UPDATE conversation_messages SET content=content || $1
+			updated, err := tx.Exec(ctx, `UPDATE conversation_messages SET content=$1
 WHERE id=$2 AND task_id=$3 AND conversation_id=$4 AND owner_id=$5 AND actor_id=$6
- AND output_status='streaming' AND output_task_revision=$7 AND content=$8`, delta.Text, delta.MessageID,
+ AND output_status='streaming' AND output_task_revision=$7 AND content=$8`, messageRecord.Projection, delta.MessageID,
 				fence.TaskID, conversationID, fence.OwnerID, fence.InitiatorID, currentRevision, previousContent)
 			if err != nil {
 				return fmt.Errorf("append assistant stream message: %w", err)
@@ -266,7 +285,7 @@ WHERE id=$2 AND task_id=$3 AND conversation_id=$4 AND owner_id=$5 AND actor_id=$
 				return domain.NewError(domain.CodeInvalidState, "assistant stream message changed")
 			}
 		}
-		payload, err := json.Marshal(map[string]any{"role": "assistant", "message_id": delta.MessageID, "turn_id": delta.TurnID, "delta": delta.Text, "task_revision": currentRevision})
+		payload, err := json.Marshal(map[string]any{"role": "assistant", "message_id": delta.MessageID, "turn_id": delta.TurnID, "task_revision": currentRevision, "done": false})
 		if err != nil {
 			return fmt.Errorf("encode cloud dsh text delta: %w", err)
 		}
@@ -277,8 +296,9 @@ WHERE id=$2 AND task_id=$3 AND conversation_id=$4 AND owner_id=$5 AND actor_id=$
 		if err := insertTaskEvent(ctx, tx, task.Event{TaskID: fence.TaskID, Sequence: sequence, Type: "task.message", Payload: payload}); err != nil {
 			return err
 		}
-		if err := appendAssistantMessageSnapshot(ctx, tx, app.AssistantTextDelta{TaskID: fence.TaskID, LeaseOwner: fence.LeaseOwner,
-			LeaseVersion: fence.LeaseVersion, MessageID: delta.MessageID, TurnID: delta.TurnID, Delta: delta.Text}); err != nil {
+		if _, _, err := s.appendAssistantMessageSnapshot(ctx, tx, app.AssistantTextDelta{TaskID: fence.TaskID, LeaseOwner: fence.LeaseOwner,
+			LeaseVersion: fence.LeaseVersion, MessageID: delta.MessageID, TurnID: delta.TurnID, Delta: delta.Text},
+			fence.OwnerID, conversationID, currentRevision); err != nil {
 			return err
 		}
 		if err := recordAccountObjectChanges(ctx, tx,

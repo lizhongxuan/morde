@@ -143,7 +143,8 @@ mcp_connector_oauth_flows, task_agent_instances, task_agent_checkpoints, task_st
 model_call_ledger, model_budget_preparations, task_model_recovery_schedules,
 task_validation_reviews, task_validation_review_model_responses, task_terminal_delivery_outbox, task_step_output_captures, task_step_output_capture_pages,
 ios_push_devices, conversation_coordinator_checkpoint_heads, conversation_coordinator_checkpoint_pages, conversation_summary_versions,
-conversation_summary_sources, conversation_compaction_operations, task_operations, task_mcp_connector_operations IN SHARE MODE`
+conversation_summary_sources, conversation_compaction_operations, task_operations, task_mcp_connector_operations,
+task_assistant_output_records IN SHARE MODE`
 
 const operationResultKeyFreshQuery = `SELECT
 NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM tasks)
@@ -157,7 +158,8 @@ AND NOT EXISTS (SELECT 1 FROM task_step_output_capture_pages) AND NOT EXISTS (SE
 AND NOT EXISTS (SELECT 1 FROM conversation_coordinator_checkpoint_pages)
 AND NOT EXISTS (SELECT 1 FROM conversation_summary_versions)
 AND NOT EXISTS (SELECT 1 FROM conversation_compaction_operations WHERE octet_length(response_ciphertext)>0)
-AND NOT EXISTS (SELECT 1 FROM task_operations) AND NOT EXISTS (SELECT 1 FROM task_mcp_connector_operations)`
+AND NOT EXISTS (SELECT 1 FROM task_operations) AND NOT EXISTS (SELECT 1 FROM task_mcp_connector_operations)
+AND NOT EXISTS (SELECT 1 FROM task_assistant_output_records)`
 
 func operationResultKeyProofValid(sealer *app.Sealer, ciphertext []byte, aad string) bool {
 	plaintext, err := sealer.OpenWithAAD(ciphertext, []byte(aad))
@@ -335,10 +337,63 @@ ORDER BY c.task_id,c.agent_session_id,c.through_seq`)
 		return err
 	}
 	anchors += compactionAnchors
+	outputAnchors, err := s.verifyHistoricalTaskAssistantOutputKeys(ctx, tx)
+	if err != nil {
+		return err
+	}
+	anchors += outputAnchors
 	if anchors == 0 {
 		return operationResultKeyUnverified()
 	}
 	return s.verifyHistoricalOperationResultEnvelopes(ctx, tx)
+}
+
+func (s *Store) verifyHistoricalTaskAssistantOutputKeys(ctx context.Context, tx pgx.Tx) (int, error) {
+	rows, err := tx.Query(ctx, `SELECT owner_id,task_id,conversation_id,output_kind,object_id,turn_id,
+task_revision,state,output_ciphertext,output_sha256,projection_sha256 FROM task_assistant_output_records
+ORDER BY task_id,output_kind,object_id,task_revision`)
+	if err != nil {
+		return 0, fmt.Errorf("inspect historical Task assistant output encryption: %w", err)
+	}
+	verified := 0
+	for rows.Next() {
+		var identity app.TaskAssistantOutputIdentity
+		var objectID, state string
+		var ciphertext, digest, projectionDigest []byte
+		if err := rows.Scan(&identity.OwnerID, &identity.TaskID, &identity.ConversationID, &identity.Kind,
+			&objectID, &identity.TurnID, &identity.TaskRevision, &state, &ciphertext, &digest, &projectionDigest); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("read historical Task assistant output encryption: %w", err)
+		}
+		if identity.Kind != appTaskAssistantOutputKindResult {
+			identity.MessageID = objectID
+		}
+		if state == "expired_v1" {
+			if err := app.VerifyTaskAssistantOutputExpiryProof(s.operationResultSealer.Load(), identity,
+				ciphertext, digest, projectionDigest); err != nil {
+				rows.Close()
+				return 0, operationResultKeyUnverified()
+			}
+			verified++
+			continue
+		}
+		if state != taskAssistantOutputStateSealed {
+			rows.Close()
+			return 0, operationResultKeyUnverified()
+		}
+		if err := app.VerifyTaskAssistantOutputCiphertext(s.operationResultSealer.Load(), identity,
+			ciphertext, digest, projectionDigest); err != nil {
+			rows.Close()
+			return 0, operationResultKeyUnverified()
+		}
+		verified++
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, fmt.Errorf("iterate historical Task assistant output encryption: %w", err)
+	}
+	return verified, nil
 }
 
 // verifyHistoricalTaskModelResponseKeys holds the first-key source locks and

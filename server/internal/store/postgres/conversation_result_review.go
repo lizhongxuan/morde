@@ -34,7 +34,7 @@ type conversationReviewSourceIdentity struct {
 
 // enqueueConversationResultReviewInTx turns a durable Task result batch into a
 // hidden route event. The existing route worker and DSH coordinator own reply generation.
-func enqueueConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, messageID string) (bool, error) {
+func (s *Store) enqueueConversationResultReviewInTx(ctx context.Context, tx pgx.Tx, messageID string) (bool, error) {
 	var batch conversationResultBatch
 	var state, triggerMessageID string
 	err := tx.QueryRow(ctx, `SELECT b.message_id,b.service_instance_id::text,b.owner_id,b.actor_id,b.conversation_id,
@@ -90,16 +90,26 @@ FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$
 		if err != nil {
 			return false, fmt.Errorf("lock conversation result review task: %w", err)
 		}
-		digest := sha256.Sum256([]byte(source.Content))
 		if currentRevision != source.TaskRevision || desiredRevision != source.TaskRevision || status != string(task.StatusCompleted) ||
 			result != source.Content || turnID != source.TurnID || authVersion != source.AuthorizationVersion ||
-			batch.AuthorizationVersion != source.AuthorizationVersion || !dependenciesSatisfied || len(source.PayloadSHA256) != sha256.Size || !bytes.Equal(source.PayloadSHA256, digest[:]) {
+			batch.AuthorizationVersion != source.AuthorizationVersion || !dependenciesSatisfied || len(source.PayloadSHA256) != sha256.Size {
 			if _, err := tx.Exec(ctx, `UPDATE conversation_result_sources SET state='superseded'
 WHERE task_id=$1 AND task_revision=$2 AND state='pending'`, source.TaskID, source.TaskRevision); err != nil {
 				return false, fmt.Errorf("supersede stale conversation result review source: %w", err)
 			}
 			continue
 		}
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, batch.OwnerID, source.TaskID,
+			batch.ConversationID, "", source.TurnID, source.TaskRevision)
+		exact, found, err := s.readTaskAssistantOutput(ctx, tx, identity, source.Content)
+		if err != nil {
+			return false, fmt.Errorf("read protected conversation result review source: %w", err)
+		}
+		digest := sha256.Sum256([]byte(exact))
+		if !found || !bytes.Equal(source.PayloadSHA256, digest[:]) {
+			return false, domain.NewError(domain.CodeInvalidState, "conversation result review source is unavailable")
+		}
+		source.Content = exact
 		inputBytes += len(objective) + len(source.Content)
 		if inputBytes > app.MaxAssistantMessageBytes {
 			if _, err := tx.Exec(ctx, `UPDATE conversation_result_batches SET state='failed',updated_at=clock_timestamp()
@@ -165,7 +175,7 @@ WHERE message_id=$1 AND state='pending' AND trigger_message_id IS NULL`, batch.M
 	return true, nil
 }
 
-func loadConversationTaskResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) (*app.ConversationTaskResultReview, error) {
+func loadConversationTaskResultReviewInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, sealer *app.Sealer) (*app.ConversationTaskResultReview, error) {
 	if _, err := tx.Exec(ctx, `UPDATE conversation_result_sources source SET state='superseded'
 FROM task_outcome_publication_slots slot
 WHERE source.batch_message_id=$1 AND source.owner_id=$2 AND source.conversation_id=$3 AND source.actor_id=$4
@@ -175,8 +185,9 @@ WHERE source.batch_message_id=$1 AND source.owner_id=$2 AND source.conversation_
 		return nil, fmt.Errorf("supersede already published task result review sources: %w", err)
 	}
 	rows, err := tx.Query(ctx, `SELECT batch.retry_attempt,source.user_message_id,source.task_id,source.task_revision,source.event_sequence,
-source.authorization_version,source.turn_id,source.content,source.payload_sha256,task.objective,task.current_revision,
-task.desired_revision,task.status,task.result,COALESCE(task.current_step,''),task.auth_version,
+source.authorization_version,source.turn_id,source.content,source.payload_sha256,source.content_protected,task.result,task.objective,task.current_revision,
+task.desired_revision,task.status,COALESCE(task.current_step,''),task.auth_version,
+COALESCE(output.state,''),COALESCE(output.turn_id,''),COALESCE(output.output_ciphertext,''::bytea),COALESCE(output.output_sha256,''::bytea),COALESCE(output.projection_sha256,''::bytea),
 NOT EXISTS (SELECT 1 FROM task_dependencies dependency JOIN tasks prerequisite
   ON prerequisite.id=dependency.dependency_task_id AND prerequisite.owner_id=dependency.owner_id
     AND prerequisite.conversation_id=dependency.conversation_id
@@ -185,6 +196,9 @@ NOT EXISTS (SELECT 1 FROM task_dependencies dependency JOIN tasks prerequisite
     OR prerequisite.current_revision<>dependency.required_revision OR prerequisite.desired_revision<>dependency.required_revision))
 FROM conversation_result_batches batch JOIN conversation_result_sources source ON source.batch_message_id=batch.message_id
 JOIN tasks task ON task.id=source.task_id AND task.owner_id=source.owner_id AND task.conversation_id=source.conversation_id
+LEFT JOIN task_assistant_output_records output ON output.task_id=source.task_id AND output.owner_id=source.owner_id
+ AND output.conversation_id=source.conversation_id AND output.output_kind='task_result' AND output.object_id=''
+ AND output.task_revision=source.task_revision
 WHERE batch.message_id=$1 AND batch.trigger_message_id=$2 AND batch.state='processing' AND source.state='pending'
  AND NOT EXISTS (SELECT 1 FROM task_outcome_publication_slots slot WHERE slot.task_id=source.task_id
    AND slot.owner_id=source.owner_id AND slot.task_revision=source.task_revision
@@ -197,19 +211,40 @@ ORDER BY source.source_order FOR SHARE OF batch,source,task`, claim.Input.Result
 	stale := false
 	for rows.Next() {
 		var source app.ConversationTaskResultSource
-		var userMessageID, turnID, status, result, currentStep string
-		var payloadDigest []byte
+		var userMessageID, turnID, status, currentStep, sourceProjection, resultProjection, outputState, outputTurnID string
+		var payloadDigest, outputCiphertext, outputDigest, outputProjectionDigest []byte
 		var currentRevision, desiredRevision, authVersion int64
-		var dependenciesSatisfied bool
+		var sourceProtected, dependenciesSatisfied bool
 		if err := rows.Scan(&value.RetryAttempt, &userMessageID, &source.TaskID, &source.TaskRevision, &source.EventSequence,
-			&source.AuthorizationVersion, &turnID, &source.Content, &payloadDigest, &source.Objective,
-			&currentRevision, &desiredRevision, &status, &result, &currentStep, &authVersion, &dependenciesSatisfied); err != nil {
+			&source.AuthorizationVersion, &turnID, &sourceProjection, &payloadDigest, &sourceProtected, &resultProjection, &source.Objective,
+			&currentRevision, &desiredRevision, &status, &currentStep, &authVersion, &outputState, &outputTurnID,
+			&outputCiphertext, &outputDigest, &outputProjectionDigest, &dependenciesSatisfied); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("read task result review source: %w", err)
 		}
+		if resultProjection != sourceProjection {
+			stale = true
+			continue
+		}
+		resultIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, claim.Message.OwnerID, source.TaskID,
+			claim.Message.ConversationID, "", turnID, source.TaskRevision)
+		source.Content = sourceProjection
+		found := sourceProtected && outputState == taskAssistantOutputStateSealed && outputTurnID == turnID && sealer != nil
+		if found {
+			exact, openErr := app.OpenTaskAssistantOutput(sealer, resultIdentity, app.TaskAssistantOutputRecord{
+				Projection: resultProjection, Ciphertext: outputCiphertext, SHA256: outputDigest,
+				ProjectionSHA256: outputProjectionDigest,
+			})
+			if openErr != nil {
+				rows.Close()
+				return nil, fmt.Errorf("open protected task result review source: %w", openErr)
+			}
+			source.Content = exact
+		}
 		digest := sha256.Sum256([]byte(source.Content))
+		found = found && bytes.Equal(outputDigest, digest[:])
 		if !domain.ValidMessageID(userMessageID) || !domain.ValidStepID(turnID) || currentRevision != source.TaskRevision ||
-			desiredRevision != source.TaskRevision || status != string(task.StatusCompleted) || result != source.Content ||
+			desiredRevision != source.TaskRevision || status != string(task.StatusCompleted) || !found ||
 			currentStep != turnID || authVersion != source.AuthorizationVersion || source.AuthorizationVersion != claim.Authorization.Version ||
 			!dependenciesSatisfied || !bytes.Equal(payloadDigest, digest[:]) {
 			stale = true
@@ -293,8 +328,7 @@ WHERE batch.message_id=$7 FOR SHARE OF batch,message`, claim.ServiceInstanceID, 
 	if err != nil || !valid {
 		return domain.NewError(domain.CodeConflict, "task result review route is no longer current")
 	}
-	_, err = loadConversationTaskResultReviewInTx(ctx, tx, claim)
-	return err
+	return nil
 }
 
 func conversationTaskResultValidationStateInTx(ctx context.Context, tx pgx.Tx, ownerID string, source app.ConversationTaskResultSource) (app.TaskValidationState, error) {
@@ -468,7 +502,7 @@ func (s *Store) publishConversationResultReviewInTx(ctx context.Context, tx pgx.
 	if claim.Input.ResultReviewID == "" || !app.ValidConversationResultReviewReply(reply) {
 		return domain.InvalidArgument("result_review", "task result review reply is invalid")
 	}
-	review, err := loadConversationTaskResultReviewInTx(ctx, tx, claim)
+	review, err := loadConversationTaskResultReviewInTx(ctx, tx, claim, s.operationResultSealer.Load())
 	if err != nil {
 		return err
 	}

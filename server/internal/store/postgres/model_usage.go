@@ -28,7 +28,9 @@ func (s *Store) ReserveModelCall(ctx context.Context, request app.ModelCallReser
 		request.Source == app.ModelCallTerminalDelivery && !validTaskTerminalDeliveryModelCallReservation(request) {
 		return domain.InvalidArgument("model_call", "invalid model reservation")
 	}
-	return s.WithTx(ctx, func(tx pgx.Tx) error { return reserveModelCallInTx(ctx, tx, request, nil) })
+	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		return reserveModelCallInTx(ctx, tx, request, nil, s.operationResultSealer.Load())
+	})
 }
 
 func lockModelLedgerOwner(ctx context.Context, tx pgx.Tx, ownerID string) error {
@@ -61,12 +63,12 @@ func modelCallIsPersonal(ctx context.Context, tx pgx.Tx, ownerID string, source 
 }
 
 // reserveModelCallInTx records every call; only platform models reserve platform budgets.
-func reserveModelCallInTx(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, projectReservation *app.ProjectModelReservation) error {
-	return reserveModelCallInTxWithState(ctx, tx, request, projectReservation, "dispatched")
+func reserveModelCallInTx(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, projectReservation *app.ProjectModelReservation, sealers ...*app.Sealer) error {
+	return reserveModelCallInTxWithState(ctx, tx, request, projectReservation, "dispatched", sealers...)
 }
 
 func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation,
-	projectReservation *app.ProjectModelReservation, initialState string) error {
+	projectReservation *app.ProjectModelReservation, initialState string, sealers ...*app.Sealer) error {
 	if initialState != "prepared" && initialState != "dispatched" {
 		return domain.NewError(domain.CodeInvalidState, "model call reservation state is invalid")
 	}
@@ -86,7 +88,7 @@ func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.M
 		}
 	}
 	allowScheduledRecovery := initialState == "prepared"
-	if err := checkModelCallerWithScheduledRecovery(ctx, tx, request, allowScheduledRecovery); err != nil {
+	if err := checkModelCallerWithScheduledRecovery(ctx, tx, request, allowScheduledRecovery, sealers...); err != nil {
 		return err
 	}
 	if request.Source == app.ModelCallTask && request.Task != nil && request.Task.RecoveryCallID != "" {
@@ -431,7 +433,7 @@ func (s *Store) beginModelCallDispatch(ctx context.Context, request app.ModelCal
 				return err
 			}
 		}
-		if err := checkModelCaller(ctx, tx, request); err != nil {
+		if err := checkModelCaller(ctx, tx, request, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		projectID := request.ProjectID
@@ -718,7 +720,7 @@ func (s *Store) ValidateTaskModelDelivery(ctx context.Context, request app.Model
 		return domain.InvalidArgument("model_call", "task model delivery identity is invalid")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
-		return checkModelCaller(ctx, tx, request)
+		return checkModelCaller(ctx, tx, request, s.operationResultSealer.Load())
 	})
 }
 
@@ -741,13 +743,13 @@ func (s *Store) ValidateTaskModelRecoveryConfiguration(ctx context.Context, requ
 	})
 }
 
-func checkModelCaller(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation) error {
-	return checkModelCallerWithScheduledRecovery(ctx, tx, request, false)
+func checkModelCaller(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, sealers ...*app.Sealer) error {
+	return checkModelCallerWithScheduledRecovery(ctx, tx, request, false, sealers...)
 }
 
 // A budget hold may be prepared for a scheduled recovery. Actual dispatch
 // must still consume the specific attempt and pass the stricter caller check.
-func checkModelCallerWithScheduledRecovery(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, allowScheduledRecovery bool) error {
+func checkModelCallerWithScheduledRecovery(ctx context.Context, tx pgx.Tx, request app.ModelCallReservation, allowScheduledRecovery bool, sealers ...*app.Sealer) error {
 	var status, role string
 	userLock := " FOR SHARE"
 	if request.Source == app.ModelCallTask && request.Task != nil {
@@ -793,7 +795,11 @@ func checkModelCallerWithScheduledRecovery(ctx context.Context, tx pgx.Tx, reque
 		if request.Task != nil || request.Route == nil || request.Route.Claim.Message.ActorID != request.OwnerID {
 			return domain.NewError(domain.CodeUnauthenticated, "route model authorization is unavailable")
 		}
-		if err := checkConversationRouteModelFence(ctx, tx, *request.Route, request.ModelID); err != nil {
+		var sealer *app.Sealer
+		if len(sealers) > 0 {
+			sealer = sealers[0]
+		}
+		if err := checkConversationRouteModelFence(ctx, tx, *request.Route, request.ModelID, sealer); err != nil {
 			return err
 		}
 	case app.ModelCallCompaction:

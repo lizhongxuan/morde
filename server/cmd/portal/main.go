@@ -289,6 +289,9 @@ func serve(ctx context.Context, configPath string) error {
 	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
 		return fmt.Errorf("verify operation result encryption identity: %w", err)
 	}
+	if err := store.BackfillTaskAssistantOutputs(ctx); err != nil {
+		return fmt.Errorf("protect historical Task assistant outputs: %w", err)
+	}
 	if err := app.EnsureInitialAdmin(ctx, store); err != nil {
 		return fmt.Errorf("initialize administrator: %w", err)
 	}
@@ -1073,6 +1076,9 @@ func serve(ctx context.Context, configPath string) error {
 	operationResultCleanupCtx, stopOperationResultCleanup := context.WithCancel(ctx)
 	defer stopOperationResultCleanup()
 	go runTaskOperationResultMaintenance(operationResultCleanupCtx, store, logger)
+	assistantOutputCleanupCtx, stopAssistantOutputCleanup := context.WithCancel(ctx)
+	defer stopAssistantOutputCleanup()
+	go runTaskAssistantOutputCleanup(assistantOutputCleanupCtx, store, logger)
 
 	if iosPushService != nil {
 		pushCtx, stopIOSPush := context.WithCancel(ctx)
@@ -1207,6 +1213,35 @@ func runTaskOperationResultMaintenance(ctx context.Context, store taskOperationR
 			logger.Warn("Task operation result maintenance failed", zap.Error(err))
 		} else if (converted > 0 || expired > 0) && logger != nil {
 			logger.Info("Task operation result maintenance completed", zap.Int32("converted", converted), zap.Int32("expired", expired))
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+type taskAssistantOutputCleaner interface {
+	ExpireTaskAssistantOutputs(context.Context, int32) (int32, error)
+}
+
+const assistantOutputCleanupBatchSize int32 = 128
+
+func runTaskAssistantOutputCleanup(ctx context.Context, cleaner taskAssistantOutputCleaner, logger *zap.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		expired, err := cleaner.ExpireTaskAssistantOutputs(cleanupCtx, assistantOutputCleanupBatchSize)
+		if err != nil && logger != nil {
+			logger.Warn("Task assistant output cleanup failed", zap.Error(err))
+		} else if expired > 0 && logger != nil {
+			logger.Info("Task assistant output cleanup completed", zap.Int32("records", expired))
 		}
 		cancel()
 		select {

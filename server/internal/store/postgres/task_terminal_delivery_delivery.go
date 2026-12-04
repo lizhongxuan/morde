@@ -234,7 +234,7 @@ func (s *Store) PublishTaskTerminalDeliveryReply(ctx context.Context, ready app.
 				!bytes.Equal(stored.ResponseSHA256, requested.ResponseSHA256) {
 				return domain.NewError(domain.CodeIdempotencyConflict, "Task terminal delivery was published with another response")
 			}
-			matches, err := taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
+			matches, err := s.taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
 			if err != nil {
 				return err
 			}
@@ -299,7 +299,7 @@ WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha2
 			return nil
 		case taskOutcomePublicationReplay:
 			stored.PublishedMessageID = publication.MessageID
-			matches, err := taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
+			matches, err := s.taskTerminalDeliveryPublishedMessageMatchesInTx(ctx, tx, stored, content)
 			if err != nil {
 				return err
 			}
@@ -327,8 +327,17 @@ WHERE id=$1 AND state='reply_ready' AND response_ciphertext=$2 AND response_sha2
 		default:
 			return domain.NewError(domain.CodeConflict, "Task outcome publication disposition is invalid")
 		}
+		messageIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, stored.OwnerID, stored.TaskID,
+			stored.ConversationID, messageID, "", stored.TaskRevision)
+		messageRecord, err := s.sealTaskAssistantOutput(messageIdentity, content)
+		if err != nil {
+			return err
+		}
+		if err := s.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
+			return err
+		}
 		message := conversation.Message{ID: messageID, OwnerID: stored.OwnerID, ActorID: stored.InitiatorID,
-			ConversationID: stored.ConversationID, Role: conversation.RoleAssistant, Content: content,
+			ConversationID: stored.ConversationID, Role: conversation.RoleAssistant, Content: messageRecord.Projection,
 			TaskID: stored.TaskID, SourceKind: "task", DeliveryStatus: conversation.DeliveryApplied}
 		if err := insertMessage(ctx, tx, message); err != nil {
 			return err
@@ -920,19 +929,27 @@ WHERE id=$1 AND state='pending' AND response_ciphertext=$2 AND response_sha256=$
 	return nil
 }
 
-func taskTerminalDeliveryPublishedMessageMatchesInTx(ctx context.Context, tx pgx.Tx,
+func (s *Store) taskTerminalDeliveryPublishedMessageMatchesInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, content string) (bool, error) {
-	var matches bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (
- SELECT 1 FROM conversation_messages message
- WHERE message.id=$1 AND message.task_id=$2 AND message.owner_id=$3 AND message.actor_id=$4
-   AND message.conversation_id=$5 AND message.role='assistant' AND message.content=$6
-   AND message.source_kind='task' AND message.delivery_status='applied'
-)`, claim.PublishedMessageID, claim.TaskID, claim.OwnerID, claim.InitiatorID, claim.ConversationID, content).Scan(&matches)
+	var projection string
+	err := tx.QueryRow(ctx, `SELECT message.content FROM conversation_messages message
+WHERE message.id=$1 AND message.task_id=$2 AND message.owner_id=$3 AND message.actor_id=$4
+  AND message.conversation_id=$5 AND message.role='assistant'
+  AND message.source_kind='task' AND message.delivery_status='applied'`,
+		claim.PublishedMessageID, claim.TaskID, claim.OwnerID, claim.InitiatorID, claim.ConversationID).Scan(&projection)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("verify published Task terminal delivery message: %w", err)
 	}
-	return matches, nil
+	identity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, claim.OwnerID, claim.TaskID,
+		claim.ConversationID, claim.PublishedMessageID, "", claim.TaskRevision)
+	opened, found, err := s.readTaskAssistantOutput(ctx, tx, identity, projection)
+	if err != nil {
+		return false, err
+	}
+	return found && opened == content, nil
 }
 
 func validTerminalDeliveryMessage(content string) bool {

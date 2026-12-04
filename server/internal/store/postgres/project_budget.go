@@ -266,7 +266,7 @@ func (s *Store) ReserveProjectModelCall(ctx context.Context, reservation app.Pro
 		return app.ProjectModelReservation{}, false, domain.InvalidArgument("project_model_call", "project model call rate snapshot is invalid")
 	}
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		return reserveModelCallInTx(ctx, tx, call, &reservation)
+		return reserveModelCallInTx(ctx, tx, call, &reservation, s.operationResultSealer.Load())
 	})
 	if err != nil {
 		return app.ProjectModelReservation{}, false, err
@@ -462,7 +462,7 @@ func (s *Store) SettleProjectModelCall(ctx context.Context, settlement app.Settl
 			return storeError("lock project model settlement account budget", "model budget", err)
 		}
 		if settlement.TaskCall != nil && len(settlement.ResponseCiphertext) != 0 {
-			if err := checkModelCaller(ctx, tx, *settlement.TaskCall); err != nil {
+			if err := checkModelCaller(ctx, tx, *settlement.TaskCall, s.operationResultSealer.Load()); err != nil {
 				if !taskModelResponseFenceRejected(err) {
 					return err
 				}

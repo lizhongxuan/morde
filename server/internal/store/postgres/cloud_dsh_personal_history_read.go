@@ -16,7 +16,7 @@ import (
 )
 
 func requireCloudDSHPersonalHistoryReadFence(ctx context.Context, tx pgx.Tx, current task.Task, currentRevision int64,
-	progress app.TaskProgress) error {
+	progress app.TaskProgress, sealer ...*app.Sealer) error {
 	fence := progress.CloudDSHPersonalHistoryRead
 	if fence == nil || !app.ValidCloudDSHPersonalHistoryReadCommit(progress) || current.ProjectID != "" ||
 		current.InitiatorID != current.OwnerID || current.ExecutionLocation != "server" ||
@@ -25,7 +25,7 @@ func requireCloudDSHPersonalHistoryReadFence(ctx context.Context, tx pgx.Tx, cur
 		currentRevision != fence.TaskRevision {
 		return domain.NewError(domain.CodeInvalidState, "personal conversation history consent changed before result commit")
 	}
-	conversationContext, err := readTaskConversationContext(ctx, tx, current)
+	conversationContext, err := readTaskConversationContext(ctx, tx, current, sealer...)
 	if err != nil {
 		return err
 	}

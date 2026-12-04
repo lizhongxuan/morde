@@ -36,24 +36,33 @@ type conversationResultBatch struct {
 // after the conversation and Task are locked and task.result is inserted.
 // It returns false for an already visible stream, which must keep its existing
 // single-message path. A true result owns publication, including on replay.
-func queueConversationResultInTx(ctx context.Context, tx pgx.Tx, taskID string, revision, eventSequence int64, content string, window time.Duration) (bool, error) {
+func (s *Store) queueConversationResultInTx(ctx context.Context, tx pgx.Tx, taskID string, revision, eventSequence int64, content string, window time.Duration) (bool, error) {
 	if ctx == nil || tx == nil || !domain.ValidTaskID(taskID) || revision < 0 || eventSequence < 1 ||
 		window <= 0 || window > maxConversationResultWindow || strings.TrimSpace(content) == "" ||
 		len(content) > app.MaxAssistantMessageBytes || !utf8.ValidString(content) || strings.ContainsRune(content, '\x00') {
 		return false, domain.InvalidArgument("conversation_result", "task result identity or content is invalid")
 	}
-	var priorEvent int64
-	var priorContent string
+	var priorEvent, priorTaskRevision int64
+	var priorContent, priorOwnerID, priorConversationID, priorTurnID, priorProjection string
 	var priorDigest []byte
 	var priorAuthorizationVersion int64
 	var taskAuthorizationVersion int64
-	err := tx.QueryRow(ctx, `SELECT source.event_sequence,source.content,source.payload_sha256,source.authorization_version,task.auth_version
+	err := tx.QueryRow(ctx, `SELECT source.event_sequence,source.content,source.payload_sha256,source.authorization_version,task.auth_version,
+task.owner_id,task.conversation_id,COALESCE(task.current_step,''),task.current_revision,task.result
 FROM conversation_result_sources source JOIN tasks task ON task.id=source.task_id
 WHERE source.task_id=$1 AND source.task_revision=$2`, taskID, revision).
-		Scan(&priorEvent, &priorContent, &priorDigest, &priorAuthorizationVersion, &taskAuthorizationVersion)
+		Scan(&priorEvent, &priorContent, &priorDigest, &priorAuthorizationVersion, &taskAuthorizationVersion,
+			&priorOwnerID, &priorConversationID, &priorTurnID, &priorTaskRevision, &priorProjection)
 	if err == nil {
 		digest := sha256.Sum256([]byte(content))
-		if priorEvent != eventSequence || priorContent != content || !bytes.Equal(priorDigest, digest[:]) || priorAuthorizationVersion != taskAuthorizationVersion {
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, priorOwnerID, taskID, priorConversationID, "",
+			priorTurnID, priorTaskRevision)
+		priorExact, found, openErr := s.readTaskAssistantOutput(ctx, tx, identity, priorProjection)
+		if openErr != nil {
+			return false, openErr
+		}
+		if priorEvent != eventSequence || priorTaskRevision != revision || !found || priorExact != content || priorContent != priorProjection ||
+			!bytes.Equal(priorDigest, digest[:]) || priorAuthorizationVersion != taskAuthorizationVersion {
 			return false, domain.NewError(domain.CodeIdempotencyConflict, "task revision already has a different result")
 		}
 		return true, nil
@@ -71,7 +80,15 @@ FROM tasks t JOIN task_events e ON e.task_id=t.id AND e.sequence=$2 WHERE t.id=$
 		Scan(&batch.OwnerID, &batch.ActorID, &batch.ConversationID, &batch.ProjectID, &taskRevision, &desiredRevision,
 			&taskEventSequence, &storedContent, &status, &location, &turnID, &eventType, &batch.AuthorizationVersion, &resultAt)
 	if err != nil || status != "completed" || location != "server" || taskRevision != revision || desiredRevision != revision ||
-		taskEventSequence != eventSequence || eventType != "task.result" || storedContent != content || !domain.ValidStepID(turnID) {
+		taskEventSequence != eventSequence || eventType != "task.result" || !domain.ValidStepID(turnID) {
+		return false, domain.NewError(domain.CodeConflict, "task result revision or event is no longer current")
+	}
+	resultIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, batch.OwnerID, taskID, batch.ConversationID, "", turnID, revision)
+	storedExactContent, found, err := s.readTaskAssistantOutput(ctx, tx, resultIdentity, storedContent)
+	if err != nil {
+		return false, err
+	}
+	if !found || storedExactContent != content {
 		return false, domain.NewError(domain.CodeConflict, "task result revision or event is no longer current")
 	}
 	var streamContent, streamTurn, streamStatus string
@@ -118,7 +135,7 @@ WHERE batch_message_id=$1 AND state='pending'`, existingID).Scan(&count, &bytes)
 			return false, fmt.Errorf("measure pending conversation results: %w", err)
 		}
 		if !deadline.After(resultAt) || existingAuthorizationVersion != batch.AuthorizationVersion || count >= maxConversationResultSources || bytes+len(content)+2*count > app.MaxAssistantMessageBytes {
-			if _, err := enqueueConversationResultReviewInTx(ctx, tx, existingID); err != nil {
+			if _, err := s.enqueueConversationResultReviewInTx(ctx, tx, existingID); err != nil {
 				return false, err
 			}
 			existingID = ""
@@ -141,10 +158,10 @@ VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8)`, batch.MessageID, batch.ServiceInstanceI
 	}
 	payloadSHA256 := sha256.Sum256([]byte(content))
 	if _, err := tx.Exec(ctx, `INSERT INTO conversation_result_sources
-(batch_message_id,owner_id,actor_id,conversation_id,user_message_id,task_id,task_revision,event_sequence,turn_id,content,payload_sha256,authorization_version,source_order)
+(batch_message_id,owner_id,actor_id,conversation_id,user_message_id,task_id,task_revision,event_sequence,turn_id,content,payload_sha256,authorization_version,source_order,content_protected)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
- (SELECT COALESCE(max(source_order),0)+1 FROM conversation_result_sources WHERE batch_message_id=$1))`,
-		batch.MessageID, batch.OwnerID, batch.ActorID, batch.ConversationID, userMessageID, taskID, revision, eventSequence, turnID, content, payloadSHA256[:], batch.AuthorizationVersion); err != nil {
+ (SELECT COALESCE(max(source_order),0)+1 FROM conversation_result_sources WHERE batch_message_id=$1),true)`,
+		batch.MessageID, batch.OwnerID, batch.ActorID, batch.ConversationID, userMessageID, taskID, revision, eventSequence, turnID, storedContent, payloadSHA256[:], batch.AuthorizationVersion); err != nil {
 		return false, fmt.Errorf("persist conversation result source: %w", err)
 	}
 	var otherActive, deadlineExpired bool
@@ -154,7 +171,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
 		return false, fmt.Errorf("check active conversation tasks: %w", err)
 	}
 	if !otherActive || deadlineExpired {
-		if _, err := enqueueConversationResultReviewInTx(ctx, tx, batch.MessageID); err != nil {
+		if _, err := s.enqueueConversationResultReviewInTx(ctx, tx, batch.MessageID); err != nil {
 			return false, err
 		}
 	}
@@ -271,7 +288,7 @@ FROM conversation_result_batches b WHERE b.message_id=$1 AND b.service_instance_
 			if err != nil {
 				return fmt.Errorf("recheck ready conversation result review: %w", err)
 			}
-			didQueue, err = enqueueConversationResultReviewInTx(ctx, tx, batch.MessageID)
+			didQueue, err = s.enqueueConversationResultReviewInTx(ctx, tx, batch.MessageID)
 			return err
 		})
 		if err != nil {
@@ -319,9 +336,13 @@ func (s *Store) ListConversationResultSources(ctx context.Context, actorID, conv
 			conversationID, ownerID, projectID).Scan(&lockedID); err != nil {
 			return domain.NewError(domain.CodeNotFound, "conversation not found")
 		}
-		rows, err := tx.Query(ctx, `SELECT s.batch_message_id,s.user_message_id,s.task_id,s.task_revision,s.event_sequence,s.content
+		rows, err := tx.Query(ctx, `SELECT b.published_message_id,s.user_message_id,s.task_id,s.task_revision,s.event_sequence,s.content,
+s.owner_id,s.conversation_id,s.content_protected,output.state,output.turn_id,output.output_ciphertext,output.output_sha256,output.projection_sha256
 FROM conversation_result_sources s JOIN conversation_result_batches b ON b.message_id=s.batch_message_id
 JOIN service_identity i ON i.singleton=true AND i.instance_id=b.service_instance_id
+JOIN task_assistant_output_records output ON output.task_id=s.task_id AND output.owner_id=s.owner_id
+ AND output.conversation_id=s.conversation_id AND output.output_kind='task_result' AND output.object_id=''
+ AND output.task_revision=s.task_revision AND output.state IN ('sealed_v2','expired_v1')
 WHERE b.owner_id=$1 AND b.conversation_id=$2 AND b.state='published' AND s.state='published' AND b.published_message_id=ANY($3::text[])
 ORDER BY b.published_message_id,s.source_order`, ownerID, conversationID, messageIDs)
 		if err != nil {
@@ -330,9 +351,40 @@ ORDER BY b.published_message_id,s.source_order`, ownerID, conversationID, messag
 		defer rows.Close()
 		for rows.Next() {
 			var messageID string
+			var ownerID, sourceConversationID, outputState, turnID string
+			var sourceProtected bool
+			var outputCiphertext, outputDigest, outputProjectionDigest []byte
 			var source conversation.MessageSource
-			if err := rows.Scan(&messageID, &source.UserMessageID, &source.TaskID, &source.TaskRevision, &source.EventSequence, &source.Content); err != nil {
+			if err := rows.Scan(&messageID, &source.UserMessageID, &source.TaskID, &source.TaskRevision, &source.EventSequence,
+				&source.Content, &ownerID, &sourceConversationID, &sourceProtected, &outputState, &turnID, &outputCiphertext, &outputDigest, &outputProjectionDigest); err != nil {
 				return fmt.Errorf("read published conversation result source: %w", err)
+			}
+			if !sourceProtected || (outputState != taskAssistantOutputStateSealed && outputState != "expired_v1") {
+				return domain.NewError(domain.CodeInvalidState, "published conversation result source is unavailable")
+			}
+			identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, ownerID, source.TaskID,
+				sourceConversationID, "", turnID, source.TaskRevision)
+			sealer := s.operationResultSealer.Load()
+			if outputState == "expired_v1" {
+				// Published history retains its redacted projection after exact output
+				// expires; callers can still inspect which Task produced the source.
+				projectionDigest := sha256.Sum256([]byte(source.Content))
+				if sealer == nil || !bytes.Equal(projectionDigest[:], outputProjectionDigest) ||
+					app.VerifyTaskAssistantOutputExpiryProof(sealer, identity, outputCiphertext, outputDigest, outputProjectionDigest) != nil {
+					return domain.NewError(domain.CodeInvalidState, "expired published conversation result projection could not be authenticated")
+				}
+				result[messageID] = append(result[messageID], source)
+				continue
+			}
+			if sealer == nil {
+				return domain.NewError(domain.CodeInvalidState, "Task assistant output protection is unavailable")
+			}
+			source.Content, err = app.OpenTaskAssistantOutput(sealer, identity, app.TaskAssistantOutputRecord{
+				Projection: source.Content, Ciphertext: outputCiphertext, SHA256: outputDigest,
+				ProjectionSHA256: outputProjectionDigest,
+			})
+			if err != nil {
+				return fmt.Errorf("open published conversation result source: %w", err)
 			}
 			result[messageID] = append(result[messageID], source)
 		}

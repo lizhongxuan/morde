@@ -444,7 +444,7 @@ WHERE message_id=$1 RETURNING aggregation_deadline`, root.Message.ID).Scan(&root
 		if err := requireConversationRouteScope(ctx, tx, stop, identity.ScopeTaskControl); err != nil {
 			return err
 		}
-		current, err := loadConversationRouteSnapshotInTx(ctx, tx, stop, true)
+		current, err := loadConversationRouteSnapshotInTx(ctx, tx, stop, true, f.store.operationResultSealer.Load())
 		if err != nil {
 			return err
 		}

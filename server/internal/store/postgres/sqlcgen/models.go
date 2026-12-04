@@ -544,6 +544,7 @@ type ConversationResultSource struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	PayloadSha256        []byte             `json:"payload_sha256"`
 	AuthorizationVersion int64              `json:"authorization_version"`
+	ContentProtected     bool               `json:"content_protected"`
 }
 
 type ConversationRouteFileDeliveryClarification struct {
@@ -2215,6 +2216,23 @@ type TaskAssistantMessageSnapshot struct {
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 	TaskRevision        pgtype.Int8        `json:"task_revision"`
 	ResultEventSequence pgtype.Int8        `json:"result_event_sequence"`
+}
+
+type TaskAssistantOutputRecord struct {
+	TaskID           string             `json:"task_id"`
+	OwnerID          string             `json:"owner_id"`
+	ConversationID   string             `json:"conversation_id"`
+	OutputKind       string             `json:"output_kind"`
+	ObjectID         string             `json:"object_id"`
+	TurnID           string             `json:"turn_id"`
+	TaskRevision     int64              `json:"task_revision"`
+	State            string             `json:"state"`
+	OutputCiphertext []byte             `json:"output_ciphertext"`
+	OutputSha256     []byte             `json:"output_sha256"`
+	ProjectionSha256 []byte             `json:"projection_sha256"`
+	CleanupDeferred  bool               `json:"cleanup_deferred"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
 type TaskBatchItem struct {

@@ -302,11 +302,16 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, task
 		}
 		var conversationContext *task.ConversationContext
 		if taskRow.CheckpointThroughSeq < 0 || (!taskRow.ProjectID.Valid && taskRow.InitiatorID == taskRow.OwnerID) {
-			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow))
+			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow), s.operationResultSealer.Load())
 			if errors.Is(err, errTaskContextSnapshotUnavailable) {
 				const explanation = "此任务的历史上下文无法恢复，请重新发送消息。"
-				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=CASE WHEN result='' THEN $3 ELSE result || E'\n\n' || $3 END
-WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID, explanation); err != nil {
+				resultProjection, protectErr := s.appendTaskAssistantResultInTx(ctx, tx, taskOwnerID, taskRow.ID,
+					taskRow.ConversationID, taskRow.CurrentRevision, taskRow.CurrentStep, taskRow.Result, explanation)
+				if protectErr != nil {
+					return fmt.Errorf("protect unavailable conversation snapshot result: %w", protectErr)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=$3
+WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID, resultProjection); err != nil {
 					return fmt.Errorf("record unavailable conversation snapshot: %w", err)
 				}
 				if err := requestTaskCancellationForAuthorization(ctx, tx, taskID, taskOwnerID); err != nil {

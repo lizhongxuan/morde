@@ -755,7 +755,7 @@ func TestConversationRouteSelectsOlderCausallyValidSummaryAndRejectsStaleDispatc
 	fence := app.ConversationRouteModelFence{Claim: parent, Context: modelContext}
 	checkFence := func() error {
 		return f.store.WithTx(ctx, func(tx pgx.Tx) error {
-			return checkConversationRouteModelFence(ctx, tx, fence, "p1234567")
+			return checkConversationRouteModelFence(ctx, tx, fence, "p1234567", f.store.operationResultSealer.Load())
 		})
 	}
 	if err := checkFence(); err != nil {

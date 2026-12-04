@@ -179,7 +179,7 @@ func conversationRouteHistoryProjectionMatches(expected, actual []app.Conversati
 	return incomplete || index == len(expected)
 }
 
-func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.ConversationRouteModelFence, modelID string) error {
+func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.ConversationRouteModelFence, modelID string, sealer *app.Sealer) error {
 	claim, value := fence.Claim, fence.Context
 	if value.ActorID != claim.Message.ActorID || value.ReferenceTaskID != claim.Input.ReferenceTaskID ||
 		(value.ContentTruncated && len(value.ContentSources) == 0 && value.CurrentMessageID != claim.Message.ID) ||
@@ -197,7 +197,7 @@ func checkConversationRouteModelFence(ctx context.Context, tx pgx.Tx, fence app.
 	if err != nil || selected != modelID {
 		return domain.NewError(domain.CodeInvalidState, "route model selection changed")
 	}
-	snapshot, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true)
+	snapshot, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true, sealer)
 	if err != nil {
 		return err
 	}
@@ -540,7 +540,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 				unresolved = true
 				return nil
 			}
-			if err := checkModelCaller(ctx, tx, call); err != nil {
+			if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 				return err
 			}
 			if legacyPrior && state == "settled" {
@@ -558,7 +558,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 			if state == "settled" && phase == "normal" && attempt == 0 && priorAttempt == 0 && priorPhase == phase &&
 				strings.HasPrefix(call.CallID, "mdl_") && call.LegacyCallID != "" && priorCall == call.CallID &&
 				priorProject == call.ProjectID && priorModel == call.ModelID && priorVersion.Equal(call.ConnectionVersion) {
-				if err := checkModelCaller(ctx, tx, call); err != nil {
+				if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 					return err
 				}
 				var value app.ConversationRouteDecision
@@ -596,7 +596,7 @@ ORDER BY (state IN ('reserved','dispatched')) DESC,(phase=$3 AND attempt=$4) DES
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("find route model call: %w", err)
 		}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if call.Route.Claim.Input.ResponseMode == app.ConversationResponseLongForm {
@@ -612,7 +612,7 @@ WHERE message_id=$1 AND actor_id=$2 AND state='processing' AND lease_owner=$3 AN
 		if call.ProjectID != "" && !call.PersonalModel && projectCall == nil {
 			return app.ErrRouteProjectReservationRequired
 		}
-		if err := reserveModelCallInTx(ctx, tx, call, projectCall); err != nil {
+		if err := reserveModelCallInTx(ctx, tx, call, projectCall, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		args := []any{
@@ -880,7 +880,7 @@ func (s *Store) BeginConversationRouteModelCall(ctx context.Context, call app.Mo
 		if err := lockModelLedgerOwner(ctx, tx, call.OwnerID); err != nil {
 			return err
 		}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCaller(ctx, tx, call, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if call.Route.Claim.Input.ResponseMode == app.ConversationResponseLongForm {
@@ -1228,7 +1228,7 @@ func (s *Store) RecoverConversationCoordinatorModelOutput(ctx context.Context, f
 	var output string
 	stopReason := "stop"
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if err := checkConversationRouteModelFence(ctx, tx, fence, value.ModelID); err != nil {
+		if err := checkConversationRouteModelFence(ctx, tx, fence, value.ModelID, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		var state, modelID string

@@ -563,9 +563,17 @@ func (s *Store) ListMessages(ctx context.Context, ownerID, conversationID string
 			return app.MessagePage{}, domain.InvalidArgument("cursor", "message cursor is invalid")
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
+	readTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return app.MessagePage{}, fmt.Errorf("begin conversation message snapshot: %w", err)
+	}
+	defer func() { _ = readTx.Rollback(context.Background()) }()
+	rows, err := readTx.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
-m.created_at,m.model_id,m.source_kind,
+COALESCE(m.task_id,(SELECT protected.task_id FROM task_assistant_output_records protected
+ WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
+   AND protected.output_kind='assistant_message' AND protected.object_id=m.id
+ ORDER BY protected.task_revision DESC LIMIT 1),''),m.created_at,m.model_id,m.source_kind,
 m.source_exchange_id,m.requested_conversation_id,m.sequence,
 CASE WHEN r.duplicate_of_message_id IS NOT NULL THEN original_message.delivery_status ELSE m.delivery_status END,m.actor_id,
 COALESCE(r.client_message_id,''),COALESCE(r.duplicate_of_message_id,''),
@@ -577,7 +585,18 @@ COALESCE(r.agent_acknowledged,false),
 CASE WHEN m.output_status='streaming' AND NOT EXISTS (
  SELECT 1 FROM tasks live WHERE live.id=m.task_id AND live.status='running' AND live.lease_expires_at>clock_timestamp()
   AND live.current_revision=live.desired_revision AND live.current_revision=m.output_task_revision
-) THEN 'interrupted' ELSE COALESCE(m.output_status,'') END,m.output_task_revision,m.output_result_event_sequence,
+) THEN 'interrupted' ELSE COALESCE(m.output_status,'') END,
+m.output_task_revision,m.output_result_event_sequence,
+COALESCE(m.output_task_revision,
+ (SELECT protected.task_revision FROM task_assistant_output_records protected
+   WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
+     AND protected.output_kind='assistant_message' AND protected.object_id=m.id
+   ORDER BY protected.task_revision DESC LIMIT 1),
+ (SELECT result.task_revision FROM task_events result WHERE result.task_id=m.task_id
+   AND result.sequence=m.output_result_event_sequence AND result.event_type='task.result'),
+ (SELECT snapshot.task_revision FROM task_assistant_message_snapshots snapshot
+   WHERE snapshot.task_id=m.task_id AND snapshot.message_id=m.id AND snapshot.task_revision IS NOT NULL),
+ (SELECT current_task.current_revision FROM tasks current_task WHERE current_task.id=m.task_id),0),
 COALESCE(m.variant_group_id,CASE WHEN m.role='user' THEN m.id ELSE variant_input.group_id END,''),
 COALESCE(m.variant_version,CASE WHEN m.role='user' THEN 1 ELSE variant_input.variant_version END,1),
 COALESCE(m.variant_action,CASE WHEN m.role='user' THEN 'original' ELSE variant_input.variant_action END,'original'),
@@ -614,21 +633,24 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, before, limit+1)
 		return app.MessagePage{}, fmt.Errorf("list conversation messages: %w", err)
 	}
 	items := make([]conversation.Message, 0)
+	outputRevisions := make([]int64, 0)
+	outputTaskIDs := make([]string, 0)
 	for rows.Next() {
 		var row sqlcgen.ConversationMessage
+		var protectedTaskID string
 		var deliveryStatus, clientID, duplicateID, relatedTaskID, routingStatus, routingFailure, responseMode string
 		var agentAcknowledged bool
 		var outputStatus string
-		var outputRevision, outputEvent pgtype.Int8
+		var outputRevision, outputEvent, protectedRevision pgtype.Int8
 		var variantGroupID, variantAction string
 		var messageKind string
 		var variantVersion int64
 		var internalToolName, internalTaskStatus, internalStepStatus string
 		var internalDispatched, internalUnknown bool
 		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &messageKind, &row.Content, &row.TaskID,
-			&row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
+			&protectedTaskID, &row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
 			&row.Sequence, &deliveryStatus, &row.ActorID, &clientID, &duplicateID, &relatedTaskID, &routingStatus, &routingFailure, &responseMode,
-			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &variantGroupID, &variantVersion, &variantAction,
+			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &protectedRevision, &variantGroupID, &variantVersion, &variantAction,
 			&internalToolName, &internalTaskStatus, &internalStepStatus, &internalDispatched, &internalUnknown); err != nil {
 			rows.Close()
 			return app.MessagePage{}, fmt.Errorf("scan conversation message: %w", err)
@@ -647,12 +669,22 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, before, limit+1)
 		applyConversationOutputProjection(&message, outputStatus, outputRevision, outputEvent)
 		message.VariantGroupID, message.VariantVersion, message.VariantAction = variantGroupID, variantVersion, variantAction
 		items = append(items, message)
+		outputRevisions = append(outputRevisions, protectedRevision.Int64)
+		outputTaskIDs = append(outputTaskIDs, protectedTaskID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return app.MessagePage{}, fmt.Errorf("list conversation message rows: %w", err)
 	}
 	rows.Close()
+	for index := range items {
+		if err := s.openTaskAssistantMessage(ctx, readTx, &items[index], outputTaskIDs[index], outputRevisions[index]); err != nil {
+			return app.MessagePage{}, err
+		}
+	}
+	if err := readTx.Commit(ctx); err != nil {
+		return app.MessagePage{}, fmt.Errorf("commit conversation message snapshot: %w", err)
+	}
 	if err := s.attachConversationMessageAttachmentIDs(ctx, ownerID, conversationID, items); err != nil {
 		return app.MessagePage{}, err
 	}
@@ -686,9 +718,17 @@ func (s *Store) ListProjectConversationMessages(ctx context.Context, actorID, pr
 			return app.MessagePage{}, domain.InvalidArgument("cursor", "message cursor is invalid")
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
+	readTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return app.MessagePage{}, fmt.Errorf("begin project conversation message snapshot: %w", err)
+	}
+	defer func() { _ = readTx.Rollback(context.Background()) }()
+	rows, err := readTx.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
-m.created_at,m.model_id,m.source_kind,
+COALESCE(m.task_id,(SELECT protected.task_id FROM task_assistant_output_records protected
+ WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
+   AND protected.output_kind='assistant_message' AND protected.object_id=m.id
+ ORDER BY protected.task_revision DESC LIMIT 1),''),m.created_at,m.model_id,m.source_kind,
 m.source_exchange_id,m.requested_conversation_id,m.sequence,
 CASE WHEN r.duplicate_of_message_id IS NOT NULL THEN original_message.delivery_status ELSE m.delivery_status END,m.actor_id,
 CASE WHEN r.actor_id=$2 THEN COALESCE(r.client_message_id,'') ELSE '' END,
@@ -701,7 +741,18 @@ CASE WHEN r.actor_id=$2 THEN COALESCE(r.agent_acknowledged,false) ELSE false END
 CASE WHEN m.output_status='streaming' AND NOT EXISTS (
  SELECT 1 FROM tasks live WHERE live.id=m.task_id AND live.status='running' AND live.lease_expires_at>clock_timestamp()
   AND live.current_revision=live.desired_revision AND live.current_revision=m.output_task_revision
-) THEN 'interrupted' ELSE COALESCE(m.output_status,'') END,m.output_task_revision,m.output_result_event_sequence,
+) THEN 'interrupted' ELSE COALESCE(m.output_status,'') END,
+	m.output_task_revision,m.output_result_event_sequence,
+COALESCE(m.output_task_revision,
+ (SELECT protected.task_revision FROM task_assistant_output_records protected
+   WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
+     AND protected.output_kind='assistant_message' AND protected.object_id=m.id
+   ORDER BY protected.task_revision DESC LIMIT 1),
+ (SELECT result.task_revision FROM task_events result WHERE result.task_id=m.task_id
+   AND result.sequence=m.output_result_event_sequence AND result.event_type='task.result'),
+ (SELECT snapshot.task_revision FROM task_assistant_message_snapshots snapshot
+   WHERE snapshot.task_id=m.task_id AND snapshot.message_id=m.id AND snapshot.task_revision IS NOT NULL),
+	 (SELECT current_task.current_revision FROM tasks current_task WHERE current_task.id=m.task_id),0),
 COALESCE(m.variant_group_id,CASE WHEN m.role='user' THEN m.id ELSE variant_input.group_id END,''),
 COALESCE(m.variant_version,CASE WHEN m.role='user' THEN 1 ELSE variant_input.variant_version END,1),
 COALESCE(m.variant_action,CASE WHEN m.role='user' THEN 'original' ELSE variant_input.variant_action END,'original'),
@@ -740,21 +791,24 @@ ORDER BY m.sequence DESC LIMIT $5`, projectID, actorID, conversationID, before, 
 		return app.MessagePage{}, fmt.Errorf("list project conversation messages: %w", err)
 	}
 	items := make([]conversation.Message, 0)
+	outputRevisions := make([]int64, 0)
+	outputTaskIDs := make([]string, 0)
 	for rows.Next() {
 		var row sqlcgen.ConversationMessage
+		var protectedTaskID string
 		var clientID, duplicateID, relatedTaskID, routingStatus, routingFailure, responseMode string
 		var agentAcknowledged bool
 		var outputStatus string
-		var outputRevision, outputEvent pgtype.Int8
+		var outputRevision, outputEvent, protectedRevision pgtype.Int8
 		var variantGroupID, variantAction string
 		var messageKind string
 		var variantVersion int64
 		var internalToolName, internalTaskStatus, internalStepStatus string
 		var internalDispatched, internalUnknown bool
 		if err := rows.Scan(&row.ID, &row.ConversationID, &row.OwnerID, &row.Role, &messageKind, &row.Content, &row.TaskID,
-			&row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
+			&protectedTaskID, &row.CreatedAt, &row.ModelID, &row.SourceKind, &row.SourceExchangeID, &row.RequestedConversationID,
 			&row.Sequence, &row.DeliveryStatus, &row.ActorID, &clientID, &duplicateID, &relatedTaskID, &routingStatus, &routingFailure, &responseMode,
-			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &variantGroupID, &variantVersion, &variantAction,
+			&agentAcknowledged, &outputStatus, &outputRevision, &outputEvent, &protectedRevision, &variantGroupID, &variantVersion, &variantAction,
 			&internalToolName, &internalTaskStatus, &internalStepStatus, &internalDispatched, &internalUnknown); err != nil {
 			rows.Close()
 			return app.MessagePage{}, fmt.Errorf("scan project conversation message: %w", err)
@@ -773,12 +827,22 @@ ORDER BY m.sequence DESC LIMIT $5`, projectID, actorID, conversationID, before, 
 		applyConversationOutputProjection(&message, outputStatus, outputRevision, outputEvent)
 		message.VariantGroupID, message.VariantVersion, message.VariantAction = variantGroupID, variantVersion, variantAction
 		items = append(items, message)
+		outputRevisions = append(outputRevisions, protectedRevision.Int64)
+		outputTaskIDs = append(outputTaskIDs, protectedTaskID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return app.MessagePage{}, fmt.Errorf("iterate project conversation messages: %w", err)
 	}
 	rows.Close()
+	for index := range items {
+		if err := s.openTaskAssistantMessage(ctx, readTx, &items[index], outputTaskIDs[index], outputRevisions[index]); err != nil {
+			return app.MessagePage{}, err
+		}
+	}
+	if err := readTx.Commit(ctx); err != nil {
+		return app.MessagePage{}, fmt.Errorf("commit project conversation message snapshot: %w", err)
+	}
 	if err := s.attachProjectConversationMessageAttachmentIDs(ctx, actorID, projectID, conversationID, items); err != nil {
 		return app.MessagePage{}, err
 	}
@@ -844,6 +908,31 @@ func applyConversationOutputProjection(message *conversation.Message, status str
 	if event.Valid {
 		message.OutputResultEventSequence = &event.Int64
 	}
+}
+
+func (s *Store) openTaskAssistantMessage(ctx context.Context, queryer taskAssistantOutputQueryer,
+	message *conversation.Message, taskID string, revision int64) error {
+	if message == nil || message.Role != conversation.RoleAssistant || taskID == "" || revision < 0 {
+		return nil
+	}
+	// The Portal sets the sealer before serving requests. Keeping unprotected
+	// legacy behavior for stores without a configured sealer preserves storage
+	// fixtures which do not exercise production startup; production startup
+	// backfills these rows before handlers can run.
+	if s.operationResultSealer.Load() == nil {
+		return nil
+	}
+	identity := taskAssistantOutputIdentity("assistant_message", message.OwnerID, taskID,
+		message.ConversationID, message.ID, "", revision)
+	content, found, err := s.readTaskAssistantOutputProjection(ctx, queryer, identity, message.Content)
+	if err != nil {
+		return fmt.Errorf("open protected assistant conversation message: %w", err)
+	}
+	if !found {
+		return domain.NewError(domain.CodeInvalidState, "protected assistant conversation message is unavailable")
+	}
+	message.Content = content
+	return nil
 }
 
 func (s *Store) attachConversationResultSources(ctx context.Context, actorID, conversationID string, items []conversation.Message) error {
@@ -1206,7 +1295,7 @@ func (s *Store) SubmitTask(ctx context.Context, submission app.TaskSubmission) (
 				return fmt.Errorf("lock task conversation: %w", err)
 			}
 		}
-		_, contextManifest, err := captureTaskConversationContextForTask(ctx, tx, submission.Task)
+		_, contextManifest, err := captureTaskConversationContextForTask(ctx, tx, submission.Task, s.operationResultSealer.Load())
 		if err != nil {
 			return err
 		}

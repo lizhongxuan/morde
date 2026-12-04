@@ -334,6 +334,18 @@ func (s *Store) GetTask(ctx context.Context, id, ownerID string) (app.TaskDetail
 		if !row.ProjectID.Valid && row.InitiatorID != row.OwnerID {
 			return domain.NewError(domain.CodeUnauthenticated, "personal task authorization is unavailable")
 		}
+		if row.Result != "" && s.operationResultSealer.Load() != nil {
+			identity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, row.OwnerID, row.ID,
+				row.ConversationID, "", row.CurrentStep, row.CurrentRevision)
+			opened, found, err := s.readTaskAssistantOutputProjection(ctx, tx, identity, row.Result)
+			if err != nil {
+				return fmt.Errorf("open protected Task result: %w", err)
+			}
+			if !found {
+				return domain.NewError(domain.CodeInvalidState, "protected Task result is unavailable")
+			}
+			row.Result = opened
+		}
 		var observationJSON []byte
 		err = tx.QueryRow(ctx, `SELECT observation_spec FROM schedule_runs WHERE task_id=$1 AND observation_spec IS NOT NULL`, id).Scan(&observationJSON)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -480,7 +492,7 @@ FROM task_clarification_requests WHERE task_id=$1 ORDER BY version`, id)
 		if err != nil {
 			return err
 		}
-		assistantMessage, err := readAssistantMessageSnapshot(ctx, tx, row)
+		assistantMessage, err := s.readAssistantMessageSnapshot(ctx, tx, row)
 		if err != nil {
 			return err
 		}
@@ -976,14 +988,8 @@ func (s *Store) AppendAssistantTextDelta(ctx context.Context, delta app.Assistan
 		len(delta.Delta) > app.MaxAssistantMessageBytes || !utf8.ValidString(delta.Delta) || strings.ContainsRune(delta.Delta, '\x00') {
 		return task.Event{}, domain.InvalidArgument("text_delta", "assistant text delta is invalid")
 	}
-	payload, err := json.Marshal(map[string]string{
-		"role": "assistant", "message_id": delta.MessageID, "turn_id": delta.TurnID, "delta": delta.Delta,
-	})
-	if err != nil {
-		return task.Event{}, fmt.Errorf("encode assistant text delta: %w", err)
-	}
 	var result task.Event
-	err = s.WithTx(ctx, func(tx pgx.Tx) error {
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
 		var ownerID, initiatorID string
 		err := tx.QueryRow(ctx, `SELECT owner_id,initiator_id FROM tasks WHERE id=$1 AND status='running'
 AND lease_owner=$2 AND lease_version=$3 AND lease_expires_at > clock_timestamp()
@@ -1037,11 +1043,18 @@ AND lease_expires_at > clock_timestamp() AND current_revision=desired_revision R
 		if err != nil {
 			return fmt.Errorf("advance task event sequence for assistant text: %w", err)
 		}
+		payload, err := json.Marshal(map[string]any{
+			"role": "assistant", "message_id": delta.MessageID, "turn_id": delta.TurnID,
+			"task_revision": taskRow.CurrentRevision, "done": false,
+		})
+		if err != nil {
+			return fmt.Errorf("encode assistant text metadata: %w", err)
+		}
 		event := task.Event{TaskID: delta.TaskID, Sequence: sequence, Type: "task.message", Payload: payload}
 		if err := insertTaskEvent(ctx, tx, event); err != nil {
 			return err
 		}
-		if err := appendAssistantMessageSnapshot(ctx, tx, delta); err != nil {
+		if _, _, err := s.appendAssistantMessageSnapshot(ctx, tx, delta, ownerID, taskRow.ConversationID, taskRow.CurrentRevision); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `SELECT created_at FROM task_events WHERE task_id=$1 AND sequence=$2`, delta.TaskID, sequence).Scan(&event.CreatedAt); err != nil {
@@ -1053,7 +1066,7 @@ AND lease_expires_at > clock_timestamp() AND current_revision=desired_revision R
 	return result, err
 }
 
-func readAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, taskRow sqlcgen.Task) (*app.AssistantMessageSnapshot, error) {
+func (s *Store) readAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, taskRow sqlcgen.Task) (*app.AssistantMessageSnapshot, error) {
 	var messageID, turnID, content, rawStatus string
 	var sequence, taskRevision, resultEventSequence pgtype.Int8
 	var createdAt time.Time
@@ -1070,6 +1083,24 @@ WHERE snapshot.task_id=$1`, taskRow.ID, taskRow.ConversationID, taskRow.OwnerID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read assistant message snapshot: %w", err)
+	}
+	if content != "" {
+		revision := taskRow.CurrentRevision
+		if taskRevision.Valid {
+			revision = taskRevision.Int64
+		}
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindSnapshot, taskRow.OwnerID, taskRow.ID,
+			taskRow.ConversationID, messageID, turnID, revision)
+		if s.operationResultSealer.Load() != nil {
+			opened, found, err := s.readTaskAssistantOutputProjection(ctx, tx, identity, content)
+			if err != nil {
+				return nil, fmt.Errorf("open protected assistant message snapshot: %w", err)
+			}
+			if !found {
+				return nil, domain.NewError(domain.CodeInvalidState, "protected assistant message snapshot is unavailable")
+			}
+			content = opened
+		}
 	}
 	status := app.AssistantMessageStatus(rawStatus)
 	switch status {
@@ -1102,88 +1133,136 @@ FROM tasks WHERE id=$1`, taskRow.ID).Scan(&activeLease); err != nil {
 		TaskRevision: int64Pointer(taskRevision), ResultEventSequence: int64Pointer(resultEventSequence)}, nil
 }
 
-func appendAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, delta app.AssistantTextDelta) error {
+func (s *Store) appendAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, delta app.AssistantTextDelta,
+	ownerID, conversationID string, currentRevision int64) (string, app.TaskAssistantOutputRecord, error) {
 	var messageID, turnID, content, status string
 	var snapshotRevision pgtype.Int8
-	var currentRevision int64
-	if err := tx.QueryRow(ctx, `SELECT current_revision FROM tasks WHERE id=$1`, delta.TaskID).Scan(&currentRevision); err != nil {
-		return fmt.Errorf("read streaming Task revision: %w", err)
-	}
 	err := tx.QueryRow(ctx, `SELECT message_id, turn_id, content, status, task_revision
 FROM task_assistant_message_snapshots WHERE task_id=$1 FOR UPDATE`, delta.TaskID).
 		Scan(&messageID, &turnID, &content, &status, &snapshotRevision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		_, err := tx.Exec(ctx, `INSERT INTO task_assistant_message_snapshots
-(task_id, message_id, turn_id, content, status, task_revision)
-VALUES ($1,$2,$3,$4,'streaming',$5)`, delta.TaskID, delta.MessageID, delta.TurnID, delta.Delta, currentRevision)
-		if err != nil {
-			return fmt.Errorf("create assistant message snapshot: %w", err)
-		}
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("lock assistant message snapshot: %w", err)
-	}
-	if messageID == delta.MessageID {
+	snapshotMissing := errors.Is(err, pgx.ErrNoRows)
+	var exactContent string
+	if snapshotMissing {
+		exactContent = delta.Delta
+	} else if err != nil {
+		return "", app.TaskAssistantOutputRecord{}, fmt.Errorf("lock assistant message snapshot: %w", err)
+	} else if messageID == delta.MessageID {
 		if turnID != delta.TurnID || status != string(app.AssistantMessageStreaming) ||
 			(snapshotRevision.Valid && snapshotRevision.Int64 != currentRevision) || (!snapshotRevision.Valid && currentRevision != 0) {
-			return domain.NewError(domain.CodeInvalidState, "assistant message snapshot identity is already finalized")
+			return "", app.TaskAssistantOutputRecord{}, domain.NewError(domain.CodeInvalidState, "assistant message snapshot identity is already finalized")
 		}
-		if len(content)+len(delta.Delta) > app.MaxAssistantReplyBytes {
-			return domain.InvalidArgument("text_delta", "assistant message exceeds the size limit")
+		identity := taskAssistantOutputIdentity("assistant_snapshot", ownerID, delta.TaskID, conversationID,
+			delta.MessageID, delta.TurnID, currentRevision)
+		previous, found, readErr := s.readTaskAssistantOutput(ctx, tx, identity, content)
+		if readErr != nil {
+			return "", app.TaskAssistantOutputRecord{}, readErr
 		}
+		if !found {
+			return "", app.TaskAssistantOutputRecord{}, domain.NewError(domain.CodeInvalidState, "streaming assistant snapshot has no protected source")
+		}
+		exactContent = previous + delta.Delta
+	} else {
+		exactContent = delta.Delta
+	}
+	identity := taskAssistantOutputIdentity("assistant_snapshot", ownerID, delta.TaskID, conversationID,
+		delta.MessageID, delta.TurnID, currentRevision)
+	record, err := s.sealTaskAssistantOutput(identity, exactContent)
+	if err != nil {
+		return "", app.TaskAssistantOutputRecord{}, err
+	}
+	if err := s.saveTaskAssistantOutput(ctx, tx, identity, record); err != nil {
+		return "", app.TaskAssistantOutputRecord{}, err
+	}
+	if snapshotMissing {
+		// Re-read the task row state above so a concurrent completion cannot make
+		// an old stream snapshot active again.
+		if _, err := tx.Exec(ctx, `INSERT INTO task_assistant_message_snapshots
+(task_id,message_id,turn_id,content,status,task_revision)
+VALUES ($1,$2,$3,$4,'streaming',$5)`, delta.TaskID, delta.MessageID, delta.TurnID, record.Projection, currentRevision); err != nil {
+			return "", app.TaskAssistantOutputRecord{}, fmt.Errorf("create assistant message snapshot: %w", err)
+		}
+	} else if messageID == delta.MessageID {
 		if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots
-SET content=content || $2,task_revision=COALESCE(task_revision,$5),updated_at=clock_timestamp()
-WHERE task_id=$1 AND message_id=$3 AND turn_id=$4 AND status='streaming'`,
-			delta.TaskID, delta.Delta, delta.MessageID, delta.TurnID, currentRevision); err != nil {
-			return fmt.Errorf("append assistant message snapshot: %w", err)
+	SET content=$4,task_revision=COALESCE(task_revision,$5),updated_at=clock_timestamp()
+WHERE task_id=$1 AND message_id=$2 AND turn_id=$3 AND status='streaming' AND COALESCE(task_revision,0)=$5`,
+			delta.TaskID, delta.MessageID, delta.TurnID, record.Projection, currentRevision); err != nil {
+			return "", app.TaskAssistantOutputRecord{}, fmt.Errorf("append assistant message snapshot: %w", err)
 		}
-		return nil
+	} else {
+		if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots
+SET message_id=$2,turn_id=$3,content=$4,status='streaming',message_sequence=NULL,task_revision=$5,result_event_sequence=NULL,
+created_at=clock_timestamp(),updated_at=clock_timestamp()
+WHERE task_id=$1`, delta.TaskID, delta.MessageID, delta.TurnID, record.Projection, currentRevision); err != nil {
+			return "", app.TaskAssistantOutputRecord{}, fmt.Errorf("replace assistant message snapshot: %w", err)
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots
-SET message_id=$2, turn_id=$3, content=$4, status='streaming', message_sequence=NULL,task_revision=$5,result_event_sequence=NULL,
-created_at=clock_timestamp(), updated_at=clock_timestamp()
-WHERE task_id=$1`, delta.TaskID, delta.MessageID, delta.TurnID, delta.Delta, currentRevision); err != nil {
-		return fmt.Errorf("replace assistant message snapshot: %w", err)
-	}
-	return nil
+	return exactContent, record, nil
 }
 
-func completeAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, taskID, turnID string, message conversation.Message) error {
+func (s *Store) completeAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, taskID, turnID string,
+	currentRevision int64, message conversation.Message, exactContent string) (bool, error) {
 	var sequence int64
 	var createdAt time.Time
 	if err := tx.QueryRow(ctx, `SELECT sequence, created_at FROM conversation_messages
 WHERE id=$1 AND conversation_id=$2 AND owner_id=$3 AND task_id=$4`,
 		message.ID, message.ConversationID, message.OwnerID, taskID).Scan(&sequence, &createdAt); err != nil {
-		return fmt.Errorf("read completed assistant message metadata: %w", err)
+		return false, fmt.Errorf("read completed assistant message metadata: %w", err)
 	}
-	// A different turn cannot replace text that was already shown. Keep that
-	// snapshot interrupted while the independently committed message remains
-	// available from the conversation history.
-	if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots SET status='interrupted',updated_at=clock_timestamp()
-WHERE task_id=$1 AND status='streaming' AND content<>'' AND
- (message_id<>$2 OR turn_id<>$3 OR left($4,char_length(content))<>content)`,
-		taskID, message.ID, turnID, message.Content); err != nil {
-		return fmt.Errorf("preserve interrupted assistant message: %w", err)
+	var previousID, previousTurn, previousContent, previousStatus string
+	var previousRevision pgtype.Int8
+	readErr := tx.QueryRow(ctx, `SELECT message_id,turn_id,content,status,task_revision
+FROM task_assistant_message_snapshots WHERE task_id=$1 FOR UPDATE`, taskID).
+		Scan(&previousID, &previousTurn, &previousContent, &previousStatus, &previousRevision)
+	snapshotExists := readErr == nil
+	if readErr != nil && !errors.Is(readErr, pgx.ErrNoRows) {
+		return false, fmt.Errorf("read assistant snapshot before completion: %w", readErr)
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO task_assistant_message_snapshots
+	previousExact := previousContent
+	if snapshotExists && previousContent != "" {
+		revision := int64(0)
+		if previousRevision.Valid {
+			revision = previousRevision.Int64
+		}
+		identity := taskAssistantOutputIdentity("assistant_snapshot", message.OwnerID, taskID,
+			message.ConversationID, previousID, previousTurn, revision)
+		opened, found, err := s.readTaskAssistantOutput(ctx, tx, identity, previousContent)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, domain.NewError(domain.CodeInvalidState, "assistant snapshot has no protected source")
+		}
+		previousExact = opened
+	}
+	sameStream := snapshotExists && previousID == message.ID && previousTurn == turnID &&
+		(previousRevision.Valid && previousRevision.Int64 == currentRevision || !previousRevision.Valid && currentRevision == 0)
+	prefixCompatible := sameStream && previousContent != "" && strings.HasPrefix(exactContent, previousExact)
+	if snapshotExists && previousStatus == string(app.AssistantMessageStreaming) && previousContent != "" && !prefixCompatible {
+		if _, err := tx.Exec(ctx, `UPDATE task_assistant_message_snapshots SET status='interrupted',updated_at=clock_timestamp()
+WHERE task_id=$1 AND message_id=$2 AND turn_id=$3 AND status='streaming'`, taskID, previousID, previousTurn); err != nil {
+			return false, fmt.Errorf("preserve interrupted assistant message: %w", err)
+		}
+		previousStatus = string(app.AssistantMessageInterrupted)
+	}
+	// An interrupted, nonempty snapshot is replaced only when its authenticated
+	// exact source is a prefix of this completion or its old text was archived.
+	tag, err := tx.Exec(ctx, `INSERT INTO task_assistant_message_snapshots
 (task_id, message_id, turn_id, content, status, message_sequence, created_at, updated_at,task_revision,result_event_sequence)
 VALUES ($1,$2,$3,$4,'completed',$5,$6,clock_timestamp(),(SELECT current_revision FROM tasks WHERE id=$1),NULL)
 ON CONFLICT (task_id) DO UPDATE SET message_id=EXCLUDED.message_id, turn_id=EXCLUDED.turn_id,
 content=EXCLUDED.content, status='completed', message_sequence=EXCLUDED.message_sequence,
 created_at=EXCLUDED.created_at, updated_at=clock_timestamp(),task_revision=EXCLUDED.task_revision,result_event_sequence=NULL
 WHERE NOT (task_assistant_message_snapshots.status='interrupted' AND task_assistant_message_snapshots.content<>'' AND
- (task_assistant_message_snapshots.message_id<>EXCLUDED.message_id OR task_assistant_message_snapshots.turn_id<>EXCLUDED.turn_id OR
-  left(EXCLUDED.content,char_length(task_assistant_message_snapshots.content))<>task_assistant_message_snapshots.content))
+ NOT $7::boolean)
  OR EXISTS (SELECT 1 FROM conversation_messages archived
    WHERE archived.id=task_assistant_message_snapshots.message_id AND archived.task_id=task_assistant_message_snapshots.task_id
      AND archived.output_status='interrupted' AND archived.output_task_revision=task_assistant_message_snapshots.task_revision
      AND archived.content=task_assistant_message_snapshots.content)`,
-		taskID, message.ID, turnID, message.Content, sequence, createdAt)
+		taskID, message.ID, turnID, message.Content, sequence, createdAt, prefixCompatible)
 	if err != nil {
-		return fmt.Errorf("complete assistant message snapshot: %w", err)
+		return false, fmt.Errorf("complete assistant message snapshot: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() == 1, nil
 }
 
 func interruptAssistantMessageSnapshot(ctx context.Context, tx pgx.Tx, taskID, turnID string, allStreaming bool) error {
@@ -2080,11 +2159,16 @@ AND (lease_expires_at > clock_timestamp() OR EXISTS (
 		// original fixed context must also be restored on lease recovery so the
 		// runtime cannot silently skip its privacy validation.
 		if taskRow.CheckpointThroughSeq < 0 || (!taskRow.ProjectID.Valid && taskRow.InitiatorID == taskRow.OwnerID) {
-			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow))
+			conversationContext, err = readTaskConversationContext(ctx, tx, rowTaskDomain(taskRow), s.operationResultSealer.Load())
 			if errors.Is(err, errTaskContextSnapshotUnavailable) {
 				const explanation = "此任务的历史上下文无法恢复，请重新发送消息。"
-				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=CASE WHEN result='' THEN $3 ELSE result || E'\n\n' || $3 END
-WHERE id=$1 AND owner_id=$2`, id, taskOwnerID, explanation); err != nil {
+				resultProjection, protectErr := s.appendTaskAssistantResultInTx(ctx, tx, taskOwnerID, taskRow.ID,
+					taskRow.ConversationID, taskRow.CurrentRevision, taskRow.CurrentStep, taskRow.Result, explanation)
+				if protectErr != nil {
+					return fmt.Errorf("protect unavailable conversation snapshot result: %w", protectErr)
+				}
+				if _, err := tx.Exec(ctx, `UPDATE tasks SET result=$3
+WHERE id=$1 AND owner_id=$2`, id, taskOwnerID, resultProjection); err != nil {
 					return fmt.Errorf("record unavailable conversation snapshot: %w", err)
 				}
 				// Reuse the fenced stop path so old processes and uncertain operations settle safely.
@@ -3252,7 +3336,8 @@ WHERE t.id=$1 AND t.owner_id=$2 AND ec.state='enabled' AND ec.epoch=t.execution_
 			return nil
 		}
 		if progress.CloudDSHPersonalHistoryRead != nil {
-			if err := requireCloudDSHPersonalHistoryReadFence(ctx, tx, currentTask, currentRevision, progress); err != nil {
+			if err := requireCloudDSHPersonalHistoryReadFence(ctx, tx, currentTask, currentRevision, progress,
+				s.operationResultSealer.Load()); err != nil {
 				return err
 			}
 		}
@@ -3719,6 +3804,20 @@ WHERE s.task_id=$1 AND s.parent_session_id IS NOT NULL AND st.status IN ('queued
 		if current.ProjectID.Valid && current.WorkspaceOwnerID.Valid {
 			completionHostOwner = current.WorkspaceOwnerID.String
 		}
+		storedTaskResult := progress.Result
+		var taskResultRecord app.TaskAssistantOutputRecord
+		if progress.Result != "" {
+			identity := taskAssistantOutputIdentity("task_result", current.OwnerID, current.ID, current.ConversationID, "",
+				progress.CurrentStep, currentRevision)
+			taskResultRecord, err = s.sealTaskAssistantOutput(identity, progress.Result)
+			if err != nil {
+				return err
+			}
+			if err := s.saveTaskAssistantOutput(ctx, tx, identity, taskResultRecord); err != nil {
+				return err
+			}
+			storedTaskResult = taskResultRecord.Projection
+		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `WITH completion_clock AS MATERIALIZED (
   -- Align the final Host freshness check with the completion timestamp.
@@ -3743,7 +3842,7 @@ WHERE id=$1 AND lease_owner=$2 AND lease_version=$3
   ))
 RETURNING event_seq`,
 			progress.TaskID, progress.LeaseOwner, progress.LeaseVersion, string(progress.Status), progress.CurrentStep,
-			progress.Result, progress.WaitingReason, progress.Usage.ActiveSeconds, progress.Usage.ToolCalls,
+			storedTaskResult, progress.WaitingReason, progress.Usage.ActiveSeconds, progress.Usage.ToolCalls,
 			taskUsageTokens(progress.Usage.ModelTokens), finished, workspaceCompletionHeartbeatRequired,
 			current.HostID.String, completionHostOwner, workspaceRuntimeGeneration, host.RuntimeHeartbeatFreshness.Seconds()).Scan(&sequence)
 		if errors.Is(err, pgx.ErrNoRows) && workspaceCompletionHeartbeatRequired {
@@ -3948,15 +4047,39 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')`, clarific
 			if message.OwnerID != current.OwnerID || message.ActorID != current.InitiatorID || message.ConversationID != current.ConversationID {
 				return domain.InvalidArgument("assistant_message", "assistant message does not belong to the task")
 			}
-			if err := insertMessage(ctx, tx, *message); err != nil {
+			messageIdentity := taskAssistantOutputIdentity("assistant_message", current.OwnerID, current.ID,
+				current.ConversationID, message.ID, "", currentRevision)
+			messageRecord, err := s.sealTaskAssistantOutput(messageIdentity, message.Content)
+			if err != nil {
 				return err
 			}
-			if err := completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep, *message); err != nil {
+			if err := s.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
 				return err
+			}
+			storedMessage := *message
+			storedMessage.Content = messageRecord.Projection
+			if err := insertMessage(ctx, tx, storedMessage); err != nil {
+				return err
+			}
+			snapshotCompleted, err := s.completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep,
+				currentRevision, storedMessage, message.Content)
+			if err != nil {
+				return err
+			}
+			if snapshotCompleted {
+				snapshotIdentity := taskAssistantOutputIdentity("assistant_snapshot", current.OwnerID, current.ID,
+					current.ConversationID, message.ID, progress.CurrentStep, currentRevision)
+				snapshotRecord, err := s.sealTaskAssistantOutput(snapshotIdentity, message.Content)
+				if err != nil {
+					return err
+				}
+				if err := s.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotRecord); err != nil {
+					return err
+				}
 			}
 			messagePayload, err := json.Marshal(map[string]any{
 				"role": "assistant", "message_id": message.ID, "turn_id": progress.CurrentStep,
-				"content": message.Content, "done": true,
+				"task_revision": currentRevision, "done": true,
 			})
 			if err != nil {
 				return fmt.Errorf("encode completed assistant message event: %w", err)
@@ -4013,7 +4136,7 @@ ORDER BY variant_version DESC LIMIT 1`, progress.TaskID).Scan(&continuationOpera
 			queued := false
 			if automaticallyRouted && !continuingVariant {
 				var err error
-				queued, err = queueConversationResultInTx(ctx, tx, progress.TaskID, taskRevision, sequence, progress.Result, maxConversationResultWindow)
+				queued, err = s.queueConversationResultInTx(ctx, tx, progress.TaskID, taskRevision, sequence, progress.Result, maxConversationResultWindow)
 				if err != nil {
 					return err
 				}
@@ -4027,11 +4150,24 @@ WHERE task_id=$1 FOR UPDATE`, progress.TaskID).Scan(&snapshotID, &snapshotTurn, 
 					return fmt.Errorf("check completed assistant result: %w", snapshotErr)
 				}
 				sameRevision := snapshotRevision.Valid && snapshotRevision.Int64 == taskRevision || !snapshotRevision.Valid && taskRevision == 0
+				snapshotExactContent := snapshotContent
+				if snapshotErr == nil && sameRevision && snapshotContent != "" {
+					snapshotIdentity := taskAssistantOutputIdentity("assistant_snapshot", current.OwnerID, current.ID,
+						current.ConversationID, snapshotID, snapshotTurn, taskRevision)
+					opened, found, readErr := s.readTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotContent)
+					if readErr != nil {
+						return readErr
+					}
+					if !found {
+						return domain.NewError(domain.CodeInvalidState, "assistant snapshot has no protected source")
+					}
+					snapshotExactContent = opened
+				}
 				alreadySaved := snapshotErr == nil && sameRevision && snapshotStatus == string(app.AssistantMessageCompleted) &&
-					snapshotTurn == progress.CurrentStep && snapshotContent == progress.Result
+					snapshotTurn == progress.CurrentStep && snapshotExactContent == progress.Result
 				messageID := ""
 				if snapshotErr == nil && sameRevision && snapshotStatus == string(app.AssistantMessageInterrupted) &&
-					snapshotTurn == progress.CurrentStep && snapshotContent != "" && strings.HasPrefix(progress.Result, snapshotContent) && domain.ValidMessageID(snapshotID) {
+					snapshotTurn == progress.CurrentStep && snapshotExactContent != "" && strings.HasPrefix(progress.Result, snapshotExactContent) && domain.ValidMessageID(snapshotID) {
 					canCompleteSnapshot := !continuingVariant
 					if continuingVariant {
 						// A continuation can finish its own streamed vN+1 row, but it
@@ -4064,15 +4200,36 @@ WHERE id=$1 AND task_id=$2 AND variant_operation_id=$3 AND output_task_revision=
 					messageSourceKind = "conversation"
 					messageDeliveryStatus = conversation.DeliveryApplied
 				}
+				messageContent := progress.Result
+				var snapshotIdentity app.TaskAssistantOutputIdentity
+				var snapshotRecord app.TaskAssistantOutputRecord
+				if !internalTool {
+					messageIdentity := taskAssistantOutputIdentity("assistant_message", current.OwnerID, current.ID,
+						current.ConversationID, messageID, "", taskRevision)
+					messageRecord, err := s.sealTaskAssistantOutput(messageIdentity, progress.Result)
+					if err != nil {
+						return err
+					}
+					if err := s.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageRecord); err != nil {
+						return err
+					}
+					messageContent = messageRecord.Projection
+					snapshotIdentity = taskAssistantOutputIdentity("assistant_snapshot", current.OwnerID, current.ID,
+						current.ConversationID, messageID, progress.CurrentStep, taskRevision)
+					snapshotRecord, err = s.sealTaskAssistantOutput(snapshotIdentity, progress.Result)
+					if err != nil {
+						return err
+					}
+				}
 				message := conversation.Message{ID: messageID, ConversationID: current.ConversationID, OwnerID: current.OwnerID,
-					ActorID: current.InitiatorID, Role: conversation.RoleAssistant, Content: progress.Result, TaskID: messageTaskID, ModelID: current.ModelID,
+					ActorID: current.InitiatorID, Role: conversation.RoleAssistant, Content: messageContent, TaskID: messageTaskID, ModelID: current.ModelID,
 					SourceKind: messageSourceKind, DeliveryStatus: messageDeliveryStatus}
 				if !alreadySaved {
 					if messageID == snapshotID && snapshotID != "" {
 						updated, err := tx.Exec(ctx, `UPDATE conversation_messages SET content=$1,output_status='completed',output_result_event_sequence=$2
 WHERE id=$3 AND task_id=$4 AND conversation_id=$5 AND owner_id=$6 AND actor_id=$7
- AND output_status='interrupted' AND output_task_revision=$8 AND content=$9 AND left($1,char_length(content))=content`,
-							progress.Result, sequence, messageID, current.ID, current.ConversationID, current.OwnerID,
+ AND output_status='interrupted' AND output_task_revision=$8 AND content=$9`,
+							messageContent, sequence, messageID, current.ID, current.ConversationID, current.OwnerID,
 							current.InitiatorID, taskRevision, snapshotContent)
 						if err != nil {
 							return fmt.Errorf("complete assistant stream message: %w", err)
@@ -4095,8 +4252,15 @@ WHERE id=$3 AND task_id=$4 AND conversation_id=$5 AND owner_id=$6 AND actor_id=$
 						return err
 					}
 					if !internalTool {
-						if err := completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep, message); err != nil {
+						snapshotCompleted, err := s.completeAssistantMessageSnapshot(ctx, tx, progress.TaskID, progress.CurrentStep,
+							taskRevision, message, progress.Result)
+						if err != nil {
 							return err
+						}
+						if snapshotCompleted {
+							if err := s.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotRecord); err != nil {
+								return err
+							}
 						}
 					}
 				}

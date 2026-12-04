@@ -17,7 +17,7 @@ import (
 func conversationRouteMessageSourcesFenceError(ctx context.Context, f routeActionsTestFixture,
 	claim app.ConversationRouteClaim, value app.ConversationRouteContext) error {
 	return f.store.WithTx(ctx, func(tx pgx.Tx) error {
-		return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: value}, "p1234567")
+		return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: value}, "p1234567", f.store.operationResultSealer.Load())
 	})
 }
 

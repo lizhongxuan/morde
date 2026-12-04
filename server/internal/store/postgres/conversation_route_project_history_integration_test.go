@@ -161,7 +161,7 @@ VALUES ($1,1,'task.result','{}'::jsonb,0,sha256(convert_to('shared streamed answ
 	fence := app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}
 	checkFence := func() error {
 		return f.store.WithTx(ctx, func(tx pgx.Tx) error {
-			return checkConversationRouteModelFence(ctx, tx, fence, "p1234567")
+			return checkConversationRouteModelFence(ctx, tx, fence, "p1234567", f.store.operationResultSealer.Load())
 		})
 	}
 	if err := checkFence(); err != nil {
@@ -331,7 +331,7 @@ VALUES ('p1234567',$1,'synthetic','http://127.0.0.1','test',decode(repeat('01',2
 			}
 			snapshot.Context.ModelID = "p1234567"
 			if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-				return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567")
+				return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567", f.store.operationResultSealer.Load())
 			}); err != nil {
 				t.Fatalf("model fence rejected the verified unavailable reference: %v", err)
 			}
@@ -339,7 +339,7 @@ VALUES ('p1234567',$1,'synthetic','http://127.0.0.1','test',decode(repeat('01',2
 				t.Fatal(err)
 			}
 			if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
-				return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567")
+				return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: claim, Context: snapshot.Context}, "p1234567", f.store.operationResultSealer.Load())
 			}); domain.CodeOf(err) != domain.CodeConflict {
 				t.Fatalf("model fence accepted a changed reference state: %v", err)
 			}

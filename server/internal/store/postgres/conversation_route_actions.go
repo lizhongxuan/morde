@@ -146,7 +146,7 @@ func (s *Store) LoadConversationRouteSnapshot(ctx context.Context, claim app.Con
 			return err
 		}
 		var err error
-		snapshot, err = loadConversationRouteSnapshotInTx(ctx, tx, claim, false)
+		snapshot, err = loadConversationRouteSnapshotInTx(ctx, tx, claim, false, s.operationResultSealer.Load())
 		if err == nil && snapshot.ResultReviewSuperseded {
 			err = finishConversationRoute(ctx, tx, claim, "routed", "", "", true)
 		}
@@ -319,7 +319,7 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.role='assistant' AND (
 	return ids, nil
 }
 
-func loadConversationRouteSnapshotInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, lockTasks bool) (app.ConversationRouteSnapshot, error) {
+func loadConversationRouteSnapshotInTx(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, lockTasks bool, sealer *app.Sealer) (app.ConversationRouteSnapshot, error) {
 	value := app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: claim.Message.ActorID, RouteAttempt: claim.RouteAttempt,
 		Content: claim.Message.Content, TimeZone: claim.Input.TimeZone, ServerReceivedAt: claim.Message.CreatedAt,
 		ReferenceTaskID: claim.Input.ReferenceTaskID, CurrentMessageHasAttachments: len(claim.Input.ClientAttachmentIDs) != 0,
@@ -338,7 +338,7 @@ func loadConversationRouteSnapshotInTx(ctx context.Context, tx pgx.Tx, claim app
 	}
 	value.Context.ControlScopeDigest = controlScopeDigest
 	if claim.Input.ResultReviewID != "" {
-		resultReview, err := loadConversationTaskResultReviewInTx(ctx, tx, claim)
+		resultReview, err := loadConversationTaskResultReviewInTx(ctx, tx, claim, sealer)
 		if err != nil {
 			return app.ConversationRouteSnapshot{}, err
 		}
@@ -822,7 +822,7 @@ ORDER BY m.sequence,m.id LIMIT $7`, claim.ServiceInstanceID, claim.Message.Owner
 			return app.ConversationRouteSnapshot{}, fmt.Errorf("read linked conversation aggregation candidates: %w", err)
 		}
 	}
-	if value.Context.ResultReview == nil {
+	if claim.Input.ResultReviewID == "" && value.Context.ResultReview == nil {
 		stored, err := loadConversationRouteSummaryInTx(ctx, tx, claim, value.PreviousMessageID, excludedHistory)
 		if err != nil {
 			return app.ConversationRouteSnapshot{}, err
@@ -935,7 +935,7 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if decision.Cancelled {
 			return domain.NewError(domain.CodeConflict, "long-form cancellation has not been recorded")
 		}
-		current, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true)
+		current, err := loadConversationRouteSnapshotInTx(ctx, tx, claim, true, s.operationResultSealer.Load())
 		if err != nil {
 			return err
 		}
@@ -1119,10 +1119,10 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 			}
 			return createConversationRouteTask(ctx, tx, claim, routedContent, modelID, decision.DependencyTaskIDs,
 				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, decision.AcceptancePlan, nil,
-				followupOfTaskID)
+				followupOfTaskID, s.operationResultSealer.Load())
 		case app.ConversationRouteTool:
 			return createConversationRouteTask(ctx, tx, claim, current.Context.Content, modelID, nil,
-				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision, "")
+				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision, "", s.operationResultSealer.Load())
 		case app.ConversationRouteReply:
 			if current.Context.ResultReview != nil {
 				return s.publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
@@ -2182,7 +2182,7 @@ func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.Conve
 	dependencyTaskIDs []string, fileDeliveryIntent task.FileDeliveryIntent,
 	candidates []app.ConversationRouteCandidate, storedSummary *app.StoredConversationSummary,
 	agentToolProfile task.AgentToolProfile, taskTitle, acceptanceProposal string, internalTool *app.ConversationRouteDecision,
-	followupOfTaskID string) error {
+	followupOfTaskID string, sealer ...*app.Sealer) error {
 	if err := validateInitialRouteAttachments(ctx, tx, claim); err != nil {
 		return err
 	}
@@ -2285,7 +2285,7 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		return err
 	}
 	through := claim.Message.Sequence - 1
-	prior, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, through, nil, true)
+	prior, err := readTaskConversationContextMessages(ctx, tx, value.OwnerID, value.ConversationID, through, nil, true, sealer...)
 	if err != nil {
 		return err
 	}

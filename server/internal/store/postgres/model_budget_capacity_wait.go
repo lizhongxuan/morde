@@ -167,7 +167,7 @@ FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 FOR UPDATE`, fence.Ta
 			ProjectID: request.ProjectID, ModelID: request.ModelID, CallID: request.LedgerCallID,
 			DSHCallID: request.DSHCallID, BudgetCallID: request.BudgetCallID, ProviderModel: providerModel,
 			ConnectionVersion: connectionVersion, PersonalModel: false}
-		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true); err != nil {
+		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true, s.operationResultSealer.Load()); err != nil {
 			return err
 		}
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {

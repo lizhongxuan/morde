@@ -253,7 +253,7 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value.PendingPredecessor = &metadata
 	checkFence := func() error {
 		return f.store.WithTx(ctx, func(tx pgx.Tx) error {
-			return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: current, Context: value}, value.ModelID)
+			return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: current, Context: value}, value.ModelID, f.store.operationResultSealer.Load())
 		})
 	}
 	if err := checkFence(); err != nil {

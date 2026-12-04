@@ -474,6 +474,9 @@ VALUES ($1,$2,$3,'assistant',$4,$5,$6,'task',$7)`, messageID, source.Conversatio
 VALUES ($1,$2,$3,$4,'completed',$5)`, source.Task.ID, messageID, turnID, content, sequence); err != nil {
 		t.Fatalf("insert completed assistant snapshot: %v", err)
 	}
+	if err := store.BackfillTaskAssistantOutputs(ctx); err != nil {
+		t.Fatalf("protect legacy completed assistant context: %v", err)
+	}
 	return messageID
 }
 
@@ -501,6 +504,9 @@ VALUES ($1,$2,$3,'assistant',$4,$5,$6,'task',$7)`, messageID, source.Conversatio
 (task_id,message_id,turn_id,content,status,message_sequence)
 VALUES ($1,$2,$3,$4,'interrupted',NULL)`, source.Task.ID, messageID, turnID, content); err != nil {
 		t.Fatalf("insert interrupted assistant snapshot: %v", err)
+	}
+	if err := store.BackfillTaskAssistantOutputs(ctx); err != nil {
+		t.Fatalf("protect legacy interrupted assistant context: %v", err)
 	}
 }
 

@@ -682,7 +682,7 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 			if err := validateTask(taskValue); err != nil {
 				return err
 			}
-			_, contextManifest, err := captureTaskConversationContext(ctx, tx, value.OwnerID, conversationID)
+			_, contextManifest, err := captureTaskConversationContext(ctx, tx, value.OwnerID, conversationID, s.operationResultSealer.Load())
 			if err != nil {
 				return err
 			}
