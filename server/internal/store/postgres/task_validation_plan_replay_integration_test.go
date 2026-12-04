@@ -1253,7 +1253,7 @@ WHERE task_id=$1 AND sequence=$2`, claim.TaskID, claim.ResultEventSequence); err
 		}
 		evaluations := app.EvaluateTaskValidationReview(report, facts)
 		verdict := app.SummarizeTaskValidationEvaluations(evaluations)
-		digest, err := taskValidationDeliveryVerdictDigest(claim, verdict, evaluations, reportJSON, []byte(`[]`))
+		digest, err := taskValidationDeliveryVerdictDigest(claim, app.TaskValidationReviewCrossFamily, verdict, evaluations, reportJSON, []byte(`[]`))
 		if err != nil {
 			t.Fatal(err)
 		}

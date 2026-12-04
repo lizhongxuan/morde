@@ -101,17 +101,17 @@ func (s *ModelGatewayService) ResolveTaskValidationReviewExecutionModel(ctx cont
 }
 
 func (s *ModelGatewayService) ResolveTaskValidationReviewModel(ctx context.Context, ownerID string,
-	execution TaskValidationReviewModel) (string, error) {
+	execution TaskValidationReviewModel, allowSameModel bool) (TaskValidationReviewModelSelection, error) {
 	if ctx == nil || !domain.ValidUserID(ownerID) || !validTaskValidationReviewModel(execution) {
-		return "", domain.InvalidArgument("task_validation_review_model", "execution model identity is invalid")
+		return TaskValidationReviewModelSelection{}, domain.InvalidArgument("task_validation_review_model", "execution model identity is invalid")
 	}
 	selector, ok := s.models.(interface {
-		SelectIndependentTaskValidationReviewModel(context.Context, string, TaskValidationReviewModel) (string, error)
+		SelectIndependentTaskValidationReviewModel(context.Context, string, TaskValidationReviewModel, bool) (TaskValidationReviewModelSelection, error)
 	})
 	if !ok {
-		return "", domain.NewError(domain.CodeUnsupported, "Task validation review model catalog is unavailable")
+		return TaskValidationReviewModelSelection{}, domain.NewError(domain.CodeUnsupported, "Task validation review model catalog is unavailable")
 	}
-	return selector.SelectIndependentTaskValidationReviewModel(ctx, ownerID, execution)
+	return selector.SelectIndependentTaskValidationReviewModel(ctx, ownerID, execution, allowSameModel)
 }
 
 func taskValidationReviewModelFromResponse(connectionID string, connectionVersion time.Time, endpoint, configured, reported string,

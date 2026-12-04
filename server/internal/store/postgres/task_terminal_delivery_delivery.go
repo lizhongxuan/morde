@@ -674,13 +674,14 @@ type taskTerminalDeliveryValidationFacts struct {
 func (s *Store) readTaskTerminalDeliveryValidationFactsInTx(ctx context.Context, tx pgx.Tx,
 	claim TaskTerminalDeliveryClaim, result string) (taskTerminalDeliveryValidationFacts, error) {
 	var state string
+	var reviewMode string
 	var reportRaw, artifactProofsRaw, snapshotProofRaw []byte
-	err := tx.QueryRow(ctx, `SELECT validation_state,review_report,artifact_content_evidence,final_workspace_snapshot_proof
+	err := tx.QueryRow(ctx, `SELECT validation_state,review_mode,review_report,artifact_content_evidence,final_workspace_snapshot_proof
 FROM task_validation_reviews
 WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=$4
   AND result_sha256=$5 AND claim_generation=$6 AND state='reviewed' FOR SHARE`,
 		claim.TaskID, claim.OwnerID, claim.TaskRevision, claim.SourceEventSequence,
-		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reportRaw, &artifactProofsRaw, &snapshotProofRaw)
+		claim.ResultSHA256, claim.ValidationClaimGeneration).Scan(&state, &reviewMode, &reportRaw, &artifactProofsRaw, &snapshotProofRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation source changed")
 	}
@@ -688,7 +689,9 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 		return taskTerminalDeliveryValidationFacts{}, fmt.Errorf("read Task terminal delivery validation source: %w", err)
 	}
 	validationState := app.TaskValidationState(state)
-	if !app.ValidTaskValidationState(validationState) || len(reportRaw) == 0 || len(reportRaw) > app.MaxTaskValidationReviewReportBytes ||
+	if !app.ValidTaskValidationState(validationState) ||
+		(reviewMode != string(app.TaskValidationReviewSameModel) && reviewMode != string(app.TaskValidationReviewCrossFamily)) ||
+		len(reportRaw) == 0 || len(reportRaw) > app.MaxTaskValidationReviewReportBytes ||
 		len(artifactProofsRaw) == 0 || len(artifactProofsRaw) > app.MaxTaskValidationReviewArtifactProofBytes {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeInvalidState, "stored Task validation delivery facts are invalid")
 	}
@@ -757,7 +760,8 @@ WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND result_event_sequence=
 	if err != nil {
 		return taskTerminalDeliveryValidationFacts{}, fmt.Errorf("encode Task terminal delivery artifact evidence: %w", err)
 	}
-	verdictDigest, err := taskValidationDeliveryVerdictDigest(reviewClaim, verdict, evaluations, canonicalReport, canonicalProofs)
+	verdictDigest, err := taskValidationDeliveryVerdictDigest(reviewClaim, app.TaskValidationReviewMode(reviewMode), verdict, evaluations,
+		canonicalReport, canonicalProofs)
 	if err != nil || !bytes.Equal(verdictDigest, claim.VerdictSHA256) {
 		return taskTerminalDeliveryValidationFacts{}, domain.NewError(domain.CodeConflict, "Task validation verdict digest changed")
 	}

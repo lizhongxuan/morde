@@ -122,7 +122,7 @@ func TestParseTaskValidationReviewReportRejectsAmbiguousJSON(t *testing.T) {
 	}
 }
 
-func TestTaskValidationReviewCompletionRequiresCatalogVerifiedIndependentFamily(t *testing.T) {
+func TestTaskValidationReviewCompletionRequiresExplicitModeAndIndependentSession(t *testing.T) {
 	model := func(connectionID, endpoint, configured string) TaskValidationReviewModel {
 		identity, ok := ResolveTaskValidationModelIdentity(endpoint, configured, configured)
 		if !ok {
@@ -134,6 +134,7 @@ func TestTaskValidationReviewCompletionRequiresCatalogVerifiedIndependentFamily(
 	completion := TaskValidationReviewCompletion{
 		Claim: TaskValidationReviewClaim{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567", TaskID: "q1234567", TaskRevision: 4,
 			ResultEventSequence: 9, ResultSHA256: bytes.Repeat([]byte{0x12}, 32), ClaimGeneration: 1, LeaseOwner: "review-worker"},
+		ReviewMode:     TaskValidationReviewCrossFamily,
 		SessionID:      "review_session_1234567890",
 		ExecutionModel: model("p1234567", "https://api.openai.com/v1", "gpt-6-luna"),
 		ReviewerModel:  model("p2234567", "https://api.deepseek.com", "deepseek-flash"),
@@ -149,14 +150,30 @@ func TestTaskValidationReviewCompletionRequiresCatalogVerifiedIndependentFamily(
 	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err != nil {
 		t.Fatalf("valid independent review rejected: %v", err)
 	}
-	completion.ReviewerModel = model("p2234567", "https://api.openai.com/v1", "gpt-6.2-sol")
-	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err == nil {
-		t.Fatal("same-family reviewer accepted as independent")
+	completion.ReviewMode = TaskValidationReviewSameModel
+	completion.ReviewerModel = model("p2234567", "https://api.openai.com/v1", "gpt-6-luna")
+	completion.ReviewerModel.SessionID = completion.SessionID
+	completion.ResponseText = string(responseText)
+	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err != nil {
+		t.Fatalf("exact same-model reviewer in an independent session rejected: %v", err)
 	}
+	completion.ReviewerModel = model("p2234567", "https://api.openai.com/v1", "gpt-6.2-sol")
+	completion.ReviewerModel.SessionID = completion.SessionID
+	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err == nil {
+		t.Fatal("different same-family model accepted in same-model mode")
+	}
+	completion.ReviewMode = TaskValidationReviewCrossFamily
 	completion.ReviewerModel = model("p2234567", "https://api.deepseek.com", "deepseek-flash")
+	completion.ReviewerModel.SessionID = completion.SessionID
 	completion.ReviewerModel.Identity.Family = "openai-gpt6"
 	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err == nil {
 		t.Fatal("caller-supplied reviewer family bypassed the catalog")
+	}
+	completion.ReviewerModel.Identity, _ = ResolveTaskValidationModelIdentity("https://api.deepseek.com", "deepseek-flash", "deepseek-flash")
+	completion.ReviewerModel.SessionID = completion.ExecutionModel.SessionID
+	completion.SessionID = completion.ReviewerModel.SessionID
+	if err := ValidateTaskValidationReviewCompletion(completion, taskValidationReviewEvidenceFixture()); err == nil {
+		t.Fatal("review using the execution session was accepted")
 	}
 }
 

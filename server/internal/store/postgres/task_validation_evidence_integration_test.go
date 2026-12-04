@@ -443,6 +443,7 @@ func TestPostgresTaskValidationReviewCompletionRequiresLiveFencesAndPersistsIden
 	for _, model := range []struct{ id, name, endpoint, model string }{
 		{"p1234567", "review execution", "https://api.openai.com/v1", "gpt-6-luna"},
 		{"p2234567", "review reviewer", "https://api.deepseek.com", "deepseek-flash"},
+		{"p3234567", "same-model reviewer", "https://api.openai.com/v1", "gpt-6-luna"},
 	} {
 		if _, err := f.store.pool.Exec(ctx, `INSERT INTO model_connections
 (id,owner_id,name,base_url,model_name,api_key_cipher,checked_at,capability_text)
@@ -537,6 +538,16 @@ VALUES ($1,NULL,$2,$3,$4,decode(repeat('00',29),'hex'),clock_timestamp(),true)`,
 	}
 	completion = taskValidationReviewCompletionFixture(t, f.store, claims[0], current.ValidationEvidence)
 	completion.ExecutionModel = executionModel
+	completion.ReviewMode = app.TaskValidationReviewSameModel
+	var sameModelConnectionVersion time.Time
+	if err := f.store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id='p3234567'`).Scan(&sameModelConnectionVersion); err != nil {
+		t.Fatal(err)
+	}
+	completion.ReviewerModel = executionModel
+	completion.ReviewerModel.ConnectionID = "p3234567"
+	completion.ReviewerModel.ConnectionVersion = sameModelConnectionVersion
+	completion.ReviewerModel.CallID = ""
+	completion.ReviewerModel.ResponseDigest = nil
 	completion.Report.Findings[0].Assessment = app.TaskValidationReviewContradicts
 	completion.Report.Recommendation = app.TaskValidationFail
 	completion.ReviewerModel.SessionID = completion.SessionID
@@ -545,25 +556,34 @@ VALUES ($1,NULL,$2,$3,$4,decode(repeat('00',29),'hex'),clock_timestamp(),true)`,
 	if updated, err := f.store.CompleteTaskValidationReview(ctx, completion); err != nil || !updated {
 		t.Fatalf("complete review: updated=%v err=%v", updated, err)
 	}
-	var state, validationState, sessionID, executionFamily, reviewerFamily, reportSummary string
+	var state, validationState, reviewMode, sessionID, executionSessionID, executionFamily, reviewerFamily, reportSummary string
 	var storedSequence int64
 	var storedDigest []byte
 	var executionConnectionVersion, reviewerConnectionVersion time.Time
-	if err := f.store.pool.QueryRow(ctx, `SELECT state,validation_state,reviewer_session_id,execution_model_family,reviewer_model_family,
+	if err := f.store.pool.QueryRow(ctx, `SELECT state,validation_state,review_mode,reviewer_session_id,execution_session_id,
+execution_model_family,reviewer_model_family,
 review_report->>'summary',result_event_sequence,result_sha256,execution_connection_version,reviewer_connection_version
 FROM task_validation_reviews WHERE task_id=$1`, current.Task.ID).
-		Scan(&state, &validationState, &sessionID, &executionFamily, &reviewerFamily, &reportSummary, &storedSequence, &storedDigest,
+		Scan(&state, &validationState, &reviewMode, &sessionID, &executionSessionID, &executionFamily, &reviewerFamily, &reportSummary, &storedSequence, &storedDigest,
 			&executionConnectionVersion, &reviewerConnectionVersion); err != nil {
 		t.Fatal(err)
 	}
 	wantDigest := sha256.Sum256([]byte(result))
-	if state != "reviewed" || validationState != string(app.TaskValidationFail) || sessionID != completion.SessionID || executionFamily != "openai-gpt6" || reviewerFamily != "deepseek-v4" ||
+	if state != "reviewed" || validationState != string(app.TaskValidationFail) || reviewMode != string(app.TaskValidationReviewSameModel) ||
+		sessionID != completion.SessionID || executionSessionID != completion.ExecutionModel.SessionID || executionSessionID == sessionID ||
+		executionFamily != "openai-gpt6" || reviewerFamily != "openai-gpt6" ||
 		reportSummary != completion.Report.Summary || storedSequence != event.Sequence || !bytes.Equal(storedDigest, wantDigest[:]) ||
 		!executionConnectionVersion.Equal(completion.ExecutionModel.ConnectionVersion) ||
 		!reviewerConnectionVersion.Equal(completion.ReviewerModel.ConnectionVersion) {
-		t.Fatalf("persisted review identity/state mismatch: state=%q validation=%q session=%q families=%q/%q summary=%q seq=%d digest=%x versions=%v/%v",
-			state, validationState, sessionID, executionFamily, reviewerFamily, reportSummary, storedSequence, storedDigest,
+		t.Fatalf("persisted review identity/state mismatch: state=%q validation=%q mode=%q sessions=%q/%q families=%q/%q summary=%q seq=%d digest=%x versions=%v/%v",
+			state, validationState, reviewMode, executionSessionID, sessionID, executionFamily, reviewerFamily, reportSummary, storedSequence, storedDigest,
 			executionConnectionVersion, reviewerConnectionVersion)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_validation_reviews SET execution_session_id=reviewer_session_id WHERE task_id=$1`, current.Task.ID); err == nil {
+		t.Fatal("database accepted a same-model review that reused the execution session")
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_validation_reviews SET review_mode='cross_family' WHERE task_id=$1`, current.Task.ID); err == nil {
+		t.Fatal("database accepted a cross-family mode for same-family model identities")
 	}
 	details, err := f.store.GetTask(ctx, current.Task.ID, current.Task.OwnerID)
 	if err != nil || details.Validation.State != app.TaskValidationFail {
@@ -759,7 +779,7 @@ func taskValidationReviewCompletionFixture(t *testing.T, store *Store, claim app
 			Rationale: "The cited task evidence supports this check.", EvidenceRefs: []app.TaskValidationEvidenceRefRecord{ref}})
 	}
 	return app.TaskValidationReviewCompletion{
-		Claim: claim, SessionID: "review_session_1234567890",
+		Claim: claim, ReviewMode: app.TaskValidationReviewCrossFamily, SessionID: "review_session_1234567890",
 		ExecutionModel: app.TaskValidationReviewModel{ConnectionID: "p1234567", ConnectionVersion: executionConnectionVersion, Endpoint: "https://api.openai.com/v1",
 			ConfiguredModel: "gpt-6-luna", ReportedModel: "gpt-6-luna", Identity: identity("https://api.openai.com/v1", "gpt-6-luna")},
 		ReviewerModel: app.TaskValidationReviewModel{ConnectionID: "p2234567", ConnectionVersion: reviewerConnectionVersion, Endpoint: "https://api.deepseek.com",

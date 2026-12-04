@@ -3190,6 +3190,8 @@ type TaskValidationReview struct {
 	ValidationState             string             `json:"validation_state"`
 	ArtifactContentEvidence     []byte             `json:"artifact_content_evidence"`
 	FinalWorkspaceSnapshotProof []byte             `json:"final_workspace_snapshot_proof"`
+	ReviewMode                  string             `json:"review_mode"`
+	ExecutionSessionID          pgtype.Text        `json:"execution_session_id"`
 }
 
 type TaskValidationReviewModelResponse struct {
