@@ -37,7 +37,7 @@
   - 修改：`server/internal/app/cloud_dsh_skills.go`、`server/internal/worker/cloud_dsh_jobs.go`、DSH 子任务与结果回收。对照 Hermes 的按需加载和委派行为，复用现有 Skill 和 `dsh_delegate` / `dsh_job_*`。
   - 验收：主 Agent 并行协调两个互不冲突的子任务，读取并汇总实际结果；失败、截断和未知结果不冒充成功。子任务权限与预算不超出父任务，停止一个不误停其他任务；Skill 不扩大权限。
 
-- [ ] **T06（本地 PC/iOS 回归已完成；当前 PC 消息读取 409 的修复已进入 release、尚未部署；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
+- [ ] **T06（本地 PC/iOS 回归已完成；当前 PC 消息读取 409 的修复已进入 release、尚未部署；测试机备份配置不完整；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
   - 修改：本地隔离测试材料和本清单的验证记录。用 `make pc` 启动实际 `morde-pc`，连接回环服务和本机真实模型，验证普通对话、追问/纠正、工具失败、本地需求改动、缺陷修复和两个子 Agent 协作；另验证同账号 iOS 接续。
   - 验收：核心场景在同一候选上各运行三次，逐次记录自然度盲评、非必要追问、要求覆盖、真实完成情况、耗时和成本；核对产物及独立验证。C07/G13 本地素材可用时可作为样例；不能执行的项目如实记待验，整体验收保持待验，已完成的独立项照实记录。
   - 回归：运行 Runtime `npm test`；服务端运行 `make lint`、`make test race cover`、`make generate`，涉及 PostgreSQL 的改动另跑隔离数据库 `make it`；PC 和 iOS 分别运行对应测试。组件测试不替代真实客户端验收。
@@ -65,4 +65,6 @@
 - 2026-12-05 对“消息已受理但没有回复 / 当前状态不允许此操作”的后续修复：实际 PC 请求已到达 Portal，`GET /api/conversations/:id/messages` 返回 409。只读数据库核对发现一条旧 `task_start_plan` 助手消息缺少受保护输出记录。`release@57a8acdb` 在同一写事务中保护并保存新计划；缺记录时只返回安全的暂不可用提示，不回显旧版未保护正文。另修复 `model_budget_below_stage_minimum` 被终止处理的问题，让 DSH 可压缩上下文后重新申请预算，不提高预算上限。
   - 本地：Worker 定向测试通过；消息保护单测通过；两项 PostgreSQL 集成测试因未配置 `CH_TEST_DATABASE_URL` 跳过；Runtime 定向测试 4/4 通过；完整 Runtime 测试 360 通过、0 失败、1 跳过。
   - 测试服务器：Runtime 候选镜像在专用 DSH Engine 通过源码一致性核验；缓存预热后的 P0 smoke 为 5 通过、0 失败、5 环境例外；Linux Portal 候选构建、二进制校验及只读迁移检查通过（迁移 `313/313`）。
-  - 未部署：发布包要求经过验证的备份；服务器 `/var/backups/morde` 与系统目录同属 `/dev/vda3`，没有独立备份文件系统，因此未替换二进制、未执行迁移或重启。临时镜像配置已恢复，Portal 为 `active/ready=200`；T06 的真实 PC 复验仍待部署后完成。
+  - 再次复现：`make pc` 构建通过；实际 PC 右侧任务栏显示 DeepSeek Harness 查询“未能确认结果”，工作项“任务恢复”显示“模型服务未返回可确认的结果”，并持续显示“连接中断，正在重连…”。截图中的请求在服务端日志对应 `GET /api/conversations/:id/messages`、HTTP 409。服务端源码虽在 `57a8acdb`，运行中的 Portal 尚未包含该修复，因此用户当前会话仍会失败。
+  - 部署前置核查：Portal 当前为 `active/ready=200`，但 `/etc/cloudhost/cloudhost.env` 缺少部署 Compose 与 v4 备份流程要求的 `CH_POSTGRES_WAL_ARCHIVE_DIR`、`CH_WORKSPACE_SYNC_CURRENT_FILES_DIR`。`/var/backups/morde` 与系统目录都在 `/dev/vda3`；`/srv/morde-acceptance` 是由同一根盘文件支撑的 loop 设备，不是独立备份介质。虽然根盘尚有约 20 GiB 空间，仍不能依照仓库的受支持步骤生成并验证部署备份。
+  - 未部署：未替换二进制、未执行迁移或重启，也未绕过备份门禁；T06 的真实 PC 复验仍待补齐备份归档配置及独立备份介质、完成部署后再做。服务器缺少的环境键和磁盘现状已确认，不能把“release 已有修复”表述为“用户端已修复”。
