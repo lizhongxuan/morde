@@ -608,14 +608,29 @@ WHERE task_id=$1 AND source_kind='late_validation'`, current.Task.ID).Scan(&late
 	newRevision := *current.Task.CurrentRevision + 1
 	newResult := "A later Task revision is complete and has not been reviewed."
 	newDigest := sha256.Sum256([]byte(newResult))
-	var newSequence int64
-	if err := f.store.pool.QueryRow(ctx, `UPDATE tasks SET current_revision=$2,desired_revision=$2,event_seq=event_seq+1,
-result=$3,status='completed' WHERE id=$1 RETURNING event_seq`, current.Task.ID, newRevision, newResult).Scan(&newSequence); err != nil {
-		t.Fatalf("advance Task revision for projection regression: %v", err)
+	// New revision results must have the same protected record that the normal
+	// completion path persists; a bare SQL projection now fails closed on read.
+	newTurnID := mustID(t, domain.NewStepID)
+	newResultIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindResult, current.Task.OwnerID, current.Task.ID,
+		current.Task.ConversationID, "", newTurnID, newRevision)
+	newResultRecord, err := f.store.sealTaskAssistantOutput(newResultIdentity, newResult)
+	if err != nil {
+		t.Fatalf("seal later Task revision result: %v", err)
 	}
-	if _, err := f.store.pool.Exec(ctx, `INSERT INTO task_events(task_id,sequence,event_type,payload,task_revision,result_content_sha256)
-VALUES ($1,$2,'task.result','{"status":"completed"}'::jsonb,$3,$4)`, current.Task.ID, newSequence, newRevision, newDigest[:]); err != nil {
-		t.Fatalf("insert later revision result event: %v", err)
+	var newSequence int64
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := f.store.saveTaskAssistantOutput(ctx, tx, newResultIdentity, newResultRecord); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `UPDATE tasks SET current_revision=$2,desired_revision=$2,current_step=$3,event_seq=event_seq+1,
+result=$4,status='completed' WHERE id=$1 RETURNING event_seq`, current.Task.ID, newRevision, newTurnID, newResultRecord.Projection).Scan(&newSequence); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO task_events(task_id,sequence,event_type,payload,task_revision,result_content_sha256)
+VALUES ($1,$2,'task.result','{"status":"completed"}'::jsonb,$3,$4)`, current.Task.ID, newSequence, newRevision, newDigest[:])
+		return err
+	}); err != nil {
+		t.Fatalf("advance Task revision for projection regression: %v", err)
 	}
 	details, err = f.store.GetTask(ctx, current.Task.ID, current.Task.OwnerID)
 	if err != nil || details.Task.CurrentRevision == nil || *details.Task.CurrentRevision != newRevision || details.Validation.State != app.TaskValidationPending {
