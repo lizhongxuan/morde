@@ -37,7 +37,7 @@
   - 修改：`server/internal/app/cloud_dsh_skills.go`、`server/internal/worker/cloud_dsh_jobs.go`、DSH 子任务与结果回收。对照 Hermes 的按需加载和委派行为，复用现有 Skill 和 `dsh_delegate` / `dsh_job_*`。
   - 验收：主 Agent 并行协调两个互不冲突的子任务，读取并汇总实际结果；失败、截断和未知结果不冒充成功。子任务权限与预算不超出父任务，停止一个不误停其他任务；Skill 不扩大权限。
 
-- [ ] **T06（服务端版本推送/部署及实际客户端验收进行中，依赖 T01–T05）实际客户端与对照验收**
+- [ ] **T06（服务端已部署；PC 端到端被本机代理阻断，iOS 与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
   - 修改：本地隔离测试材料和本清单的验证记录。用 `make pc` 启动实际 `morde-pc`，连接回环服务和本机真实模型，验证普通对话、追问/纠正、工具失败、本地需求改动、缺陷修复和两个子 Agent 协作；另验证同账号 iOS 接续。
   - 验收：核心场景在同一候选上各运行三次，逐次记录自然度盲评、非必要追问、要求覆盖、真实完成情况、耗时和成本；核对产物及独立验证。C07/G13 本地素材可用时可作为样例；不能执行的项目如实记待验，整体验收保持待验，已完成的独立项照实记录。
   - 回归：运行 Runtime `npm test`；服务端运行 `make lint`、`make test race cover`、`make generate`，涉及 PostgreSQL 的改动另跑隔离数据库 `make it`；PC 和 iOS 分别运行对应测试。组件测试不替代真实客户端验收。
@@ -55,4 +55,6 @@
 - T05：审查确认 Skills 加载仍受 Task 的授权工具目录约束；子 Agent/持久任务有父任务边界、持久状态及结果回收。未重复实现已有能力。服务端 `make test` / `make race` / `make cover` 全量通过，真实 PC 上两个子 Agent 并行协作与产物核验待 T06。
 - 服务端验证：`cd server && make lint` 通过（0 issues）；`make test` 全量通过（app 37.358s、worker 88.439s）；`make race` 全量通过（app 71.368s、worker 100.695s）；`make cover` 通过（全仓 45.3%、app 71.5%、worker 75.1%）；`make build`、`make generate` 通过，SQLC 生成未产生额外差异。
 - Runtime 验证：`cd runtime/morde-cloud-runtime && npm test` 通过（360 项，0 失败）。
-- 未覆盖项：`make pc` 曾启动实际客户端，但会话续期提示阻止了发送消息；需部署后重试。iOS 客户端尚未验收；`CH_TEST_DATABASE_URL` 未配置，PostgreSQL 集成测试未运行；本地 Hermes 同条件对照未运行。不得将这些项目标为通过。
+- 部署验证：`release` 候选 `b1c0825d703c999c0b8ecfdff5e35e0f831c1355` 部署成功，Portal active，`/healthz=ok`、`/readyz=200`，数据库迁移从 307 到 313。服务器原 DSH 镜像的 `src/SOUL.md` 与 `src/engine.mjs` 含仓库外差异，部署校验因此先 fail-closed；按发布源码构建新镜像 `localhost:5000/morde-cloud-runtime@sha256:0333402b7c10d2468baa189b218fa4d9d719da7c26cba237ab1b6651bcc00046`，在宿主 Docker 与专用 DSH Engine 均通过 Runtime smoke，并保留 root-only 环境文件回滚副本。直接在专用 DSH Engine 构建因无 bridge 网络而失败；改用宿主 Docker 构建后通过本机 `localhost:5000` 注册表导入，未改 DSH 网络隔离。P0 部署门禁 10 项中 5 项通过、0 项失败、5 项按环境记 exception：T01/T26/T36 缺隔离测试库，T10 缺真实 PC 与模型，T43 缺真实 PC/DSH/隔离环境。
+- PC 客户端验收：部署后以 `make pc` 重建并重启实际 `morde-pc`；客户端保存的服务地址与测试 Portal 相同，但仍显示会话无法续期。Electron 日志显示 TLS 握手失败（`net_error -100`），Portal/Caddy 无对应 API 请求；本机 macOS HTTP/HTTPS/SOCKS 系统代理启用在 `127.0.0.1:7897`，经该代理对 Portal 的 `curl` 复现 TLS 失败，直连同一 `/healthz` 返回 200。没有发送对话消息；未更改本机代理或绕过它。故 PC 端到端验收待网络路径恢复后继续。
+- 未覆盖项：iOS 客户端尚未验收；`CH_TEST_DATABASE_URL` 未配置，PostgreSQL 集成测试未运行；本地 Hermes 同条件对照未运行；PC 普通对话、跨端接续、工具失败反馈、三次稳定性和真实双子 Agent 协作均未验收。不得将这些项目标为通过。
