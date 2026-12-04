@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"morde-runtime/contract"
 )
 
 const (
@@ -35,6 +37,8 @@ type taskStepShellOutput struct {
 	WorkspaceSnapshotSHA256After  string                               `json:"workspace_snapshot_sha256_after,omitempty"`
 	VerificationCheck             *TaskValidationCheckExecutionReceipt `json:"verification_check,omitempty"`
 	CoverageReceipt               *TaskValidationRunnerCoverageReceipt `json:"coverage_receipt,omitempty"`
+	ProjectGateReceipt            *contract.ProjectGateReceipt         `json:"project_gate_receipt,omitempty"`
+	RegressionTestPairReceipt     *TaskValidationRegressionPairReceipt `json:"regression_test_pair_receipt,omitempty"`
 }
 
 // TaskValidationCheckExecutionReceipt is written by the server-side tool
@@ -52,6 +56,11 @@ type TaskValidationCheckExecutionReceipt struct {
 	CheckSHA256    string `json:"check_sha256"`
 	CoverageSHA256 string `json:"coverage_sha256"`
 	RequestSHA256  string `json:"request_sha256"`
+	// RunnerCoverage carries the Runtime-produced receipt through the broker's
+	// failure redaction path. Store still authenticates it against the durable
+	// operation and plan-check bindings before exposing any regression facts.
+	RunnerCoverage *TaskValidationRunnerCoverageReceipt `json:"runner_coverage,omitempty"`
+	ProjectGate    *contract.ProjectGateReceipt         `json:"project_gate,omitempty"`
 }
 
 // TaskValidationRunnerCoverageReceipt carries the structured inventory and
@@ -63,11 +72,15 @@ type TaskValidationRunnerCoverageReceipt struct {
 	OperationID                      string `json:"operation_id"`
 	Runner                           string `json:"runner"`
 	RunnerVersion                    string `json:"runner_version"`
+	TestDefinitionSHA256             string `json:"test_definition_sha256,omitempty"`
+	EnvironmentSHA256                string `json:"environment_sha256,omitempty"`
+	ToolchainSHA256                  string `json:"toolchain_sha256,omitempty"`
 	ScopeMode                        string `json:"scope_mode"`
 	ScopeContract                    string `json:"scope_contract"`
 	PackageSelector                  string `json:"package_selector"`
 	TestSelector                     string `json:"test_selector"`
 	ExactCommandSHA256               string `json:"exact_command_sha256"`
+	ExitCode                         int    `json:"exit_code"`
 	TaskID                           string `json:"task_id"`
 	WorkspaceID                      string `json:"workspace_id"`
 	WorkspaceDirectory               string `json:"workspace_directory"`
@@ -90,7 +103,49 @@ type TaskValidationRunnerCoverageReceipt struct {
 	PassedTestCount                  int    `json:"passed_test_count"`
 	FailedTestCount                  int    `json:"failed_test_count"`
 	SkippedTestCount                 int    `json:"skipped_test_count"`
+	PassedTestRootCount              int    `json:"passed_test_root_count,omitempty"`
+	FailedTestRootCount              int    `json:"failed_test_root_count,omitempty"`
+	SkippedTestRootCount             int    `json:"skipped_test_root_count,omitempty"`
+	FailureSignatureSHA256           string `json:"failure_signature_sha256,omitempty"`
 	ParserComplete                   bool   `json:"parser_complete"`
+}
+
+// TaskValidationRegressionPairReceipt binds the Runtime's one-operation
+// baseline overlay and candidate run. Store still rebuilds trusted pair
+// evidence from the durable operation and B01 source records.
+type TaskValidationRegressionPairReceipt struct {
+	Version                     int                                   `json:"version"`
+	PairingReceiptSHA256        string                                `json:"pairing_receipt_sha256"`
+	PackageSelector             string                                `json:"package_selector"`
+	TestSelector                string                                `json:"test_selector"`
+	TargetTestName              string                                `json:"target_test_name"`
+	TargetTestPath              string                                `json:"target_test_path"`
+	TestDefinitionSHA256        string                                `json:"test_definition_sha256"`
+	OverlaySHA256               string                                `json:"overlay_sha256"`
+	OverlayFiles                []TaskValidationRegressionOverlayFile `json:"overlay_files"`
+	BaselineViewID              string                                `json:"baseline_view_id"`
+	BaselineCheckpointRevision  int64                                 `json:"baseline_checkpoint_revision"`
+	BaselineSnapshotSHA256      string                                `json:"baseline_snapshot_sha256"`
+	BaselineRunner              *TaskValidationRunnerCoverageReceipt  `json:"baseline_runner"`
+	CandidateViewID             string                                `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64                                 `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string                                `json:"candidate_snapshot_sha256"`
+	CandidateRunner             *TaskValidationRunnerCoverageReceipt  `json:"candidate_runner"`
+}
+
+type TaskValidationRegressionOverlayFile struct {
+	Path      string                                 `json:"path"`
+	Package   string                                 `json:"package"`
+	Kind      string                                 `json:"kind"`
+	SizeBytes int64                                  `json:"size_bytes"`
+	Mode      uint32                                 `json:"mode"`
+	SHA256    string                                 `json:"sha256"`
+	Chunks    []TaskValidationRegressionOverlayChunk `json:"chunks"`
+}
+
+type TaskValidationRegressionOverlayChunk struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 var taskStepSecretAssignment = regexp.MustCompile("(?i)((?:--)?(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|authorization|credential|client[_-]?secret|private[_-]?key|access[_-]?key|refresh[_-]?token)[\"']?\\s*(?:=|:|\\s)\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}&]+)")
@@ -99,7 +154,7 @@ var taskStepPrivateKey = regexp.MustCompile("(?s)-----BEGIN [A-Z ]*PRIVATE KEY--
 var taskStepWorkspaceQuerySecretAssignment = regexp.MustCompile(`(?i)(?:^|[\s,;?&._-])(?:--(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|authorization|credential|client[_-]?secret|private[_-]?key|access[_-]?key|refresh[_-]?token)\s+|(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|authorization|credential|client[_-]?secret|private[_-]?key|access[_-]?key|refresh[_-]?token)["']?\s*(?:=|:)\s*)(?:"[^"]*"|'[^']*'|[^\s,;}&]+)`)
 var taskStepSensitiveCommand = regexp.MustCompile(`(?i)(?:\b(?:printenv|env)\b|\b(?:aws\s+(?:configure|sts|iam|secretsmanager|sso)|gcloud\s+auth|az\s+account\s+get-access-token|security\s+find-generic-password|ssh-add\s+-L)\b|(?:^|[\s/])(?:\.env|\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.netrc|\.git-credentials|\.config/(?:gh|gcloud))(?:[./\s]|$)|(?:^|[\s/])[^\s]+\.(?:pem|p12|pfx|keystore|key)(?:[\s]|$)|\$\{?[a-z_][a-z0-9_]*(?:password|passwd|secret|token|key|credential))`)
 
-// Timing covers only a call actually dispatched to the Host, never recovery.
+// Timing covers calls to the execution adapter and excludes ledger recovery.
 func withTaskToolExecutionStart(ctx context.Context) context.Context {
 	activity, ok := cloudDSHToolActivityFromContext(ctx)
 	if !ok {
@@ -271,7 +326,8 @@ func taskToolExecutionWorkspaceID(activity cloudDSHToolActivity) string {
 	name := activity.call.Name
 	switch name {
 	case runtimeToolShellExec, runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind:
-	case cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+	case cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 	default:
 		return ""
 	}
@@ -295,7 +351,8 @@ func taskToolExecutionWorkspaceID(activity cloudDSHToolActivity) string {
 func taskToolExecutionParameters(name, raw string) string {
 	switch name {
 	case runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind,
-		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 	case runtimeToolBrowserOpenTab, runtimeToolBrowserNavigate, runtimeToolBrowserClick, runtimeToolBrowserType,
 		runtimeToolBrowserPressKey:
 	default:
@@ -305,10 +362,24 @@ func taskToolExecutionParameters(name, raw string) string {
 	if json.Unmarshal([]byte(raw), &fields) != nil {
 		return ""
 	}
+	var rangeStartByte, rangeMaxBytes int64
+	if name == cloudDSHWorkspaceReadRangeToolName {
+		path := decodeSafeString(fields["path"], 4096)
+		if len(fields["start_byte"]) == 0 || json.Unmarshal(fields["start_byte"], &rangeStartByte) != nil || rangeStartByte < 0 ||
+			validateCloudDSHWorkspacePath(path) != nil || cloudDSHWorkspacePathIsSensitive(path) {
+			return ""
+		}
+		if len(fields["max_bytes"]) > 0 && (json.Unmarshal(fields["max_bytes"], &rangeMaxBytes) != nil ||
+			rangeMaxBytes < 0 || rangeMaxBytes > cloudDSHWorkspaceReadRangeMaxBytes ||
+			rangeMaxBytes != 0 && rangeMaxBytes < utf8.UTFMax) {
+			return ""
+		}
+	}
 	selected := make(map[string]any)
 	switch name {
 	case runtimeToolFileRead, runtimeToolFileWrite, runtimeToolFileList, runtimeToolFileFind,
-		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceWriteToolName, cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
+		cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceWriteToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceSearchToolName:
 		if path := decodeSafeString(fields["path"], 2048); path != "" && !cloudDSHWorkspacePathIsSensitive(path) {
 			cleaned, _, _ := taskStepDisclosureText(path)
 			selected["path"] = cleaned
@@ -322,6 +393,12 @@ func taskToolExecutionParameters(name, raw string) string {
 			var number int64
 			if len(fields[key]) > 0 && json.Unmarshal(fields[key], &number) == nil && number > 0 {
 				selected[key] = number
+			}
+		}
+		if name == cloudDSHWorkspaceReadRangeToolName {
+			selected["start_byte"] = rangeStartByte
+			if len(fields["max_bytes"]) > 0 {
+				selected["max_bytes"] = rangeMaxBytes
 			}
 		}
 	case runtimeToolBrowserOpenTab, runtimeToolBrowserNavigate:

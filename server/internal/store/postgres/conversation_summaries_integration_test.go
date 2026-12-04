@@ -169,7 +169,26 @@ func TestConversationMessageAcceptanceContinuesDuringSummaryModelCall(t *testing
 func commitRouteTestSummary(t *testing.T, f routeActionsTestFixture, claim app.ConversationRouteClaim, baseline int64,
 	text string, sources []app.ConversationSummarySource, pendingPredecessor ...bool) {
 	t.Helper()
+	command := prepareRouteTestSummaryCommit(t, f, claim, baseline, text, sources, pendingPredecessor...)
+	if err := f.store.CommitConversationSummary(context.Background(), command); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func prepareRouteTestSummaryCommit(t *testing.T, f routeActionsTestFixture, claim app.ConversationRouteClaim, baseline int64,
+	text string, sources []app.ConversationSummarySource, pendingPredecessor ...bool) app.ConversationSummaryCommit {
+	t.Helper()
 	pending := len(pendingPredecessor) > 0 && pendingPredecessor[0]
+	var predecessor *app.ConversationPredecessorSource
+	if pending {
+		page, err := f.store.LoadConversationSummaryInputPage(context.Background(), app.ConversationSummaryInputPageRequest{
+			Claim: claim, ContextWindowTokens: 4096,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		predecessor = page.Predecessor
+	}
 	identity, err := app.ConversationSummaryScopeForClaim(claim)
 	if err != nil {
 		t.Fatal(err)
@@ -197,17 +216,15 @@ func commitRouteTestSummary(t *testing.T, f routeActionsTestFixture, claim app.C
 		t.Fatal(err)
 	}
 	sealed, err := app.SealConversationSummary(testConversationSummarySealer(t), app.ConversationSummaryDocument{
-		Identity: identity, Version: baseline + 1, OperationID: operationID, Text: text, Sources: sources,
+		Identity: identity, Version: baseline + 1, OperationID: operationID, Text: text, Sources: sources, Predecessor: predecessor,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.store.CommitConversationSummary(context.Background(), app.ConversationSummaryCommit{
+	return app.ConversationSummaryCommit{
 		Claim: claim, Identity: identity, OperationID: operationID, LeaseOwner: operation.LeaseOwner,
 		LeaseVersion: operation.LeaseVersion, BaselineVersion: baseline, PendingPredecessor: pending, SummarySHA256: sealed.SummarySHA256,
-		SourcesSHA256: sealed.SourcesSHA256, Ciphertext: sealed.Ciphertext, Sources: sealed.Sources,
-	}); err != nil {
-		t.Fatal(err)
+		SourcesSHA256: sealed.SourcesSHA256, Ciphertext: sealed.Ciphertext, Sources: sealed.Sources, Predecessor: predecessor,
 	}
 }
 

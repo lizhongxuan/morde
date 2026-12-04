@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -28,22 +27,6 @@ const (
 	agentStepSummaryMaxRunes    = 1024
 	agentUserVisibleResultBytes = MaxAssistantMessageBytes
 )
-
-func parseAgentClarificationQuestion(raw string) (string, error) {
-	arguments, err := validateAgentToolArguments(raw)
-	if err != nil {
-		return "", err
-	}
-	var request struct {
-		Question string `json:"question"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(arguments))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil || !validAgentClarificationQuestion(request.Question) {
-		return "", errors.New("clarification question is invalid")
-	}
-	return strings.TrimSpace(request.Question), nil
-}
 
 func validAgentClarificationQuestion(value string) bool {
 	return utf8.ValidString(value) && !strings.ContainsRune(value, '\x00') && strings.TrimSpace(value) != "" &&

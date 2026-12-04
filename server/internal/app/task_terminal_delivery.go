@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 const (
@@ -346,6 +347,9 @@ func validTerminalDeliveryStepCounts(counts TaskTerminalDeliveryStepCounts) bool
 }
 
 func validTerminalDeliveryFailureCode(value string) bool {
+	if IsCloudDSHFreshStartupFailure(value) {
+		return true
+	}
 	switch value {
 	case "provider_unavailable", "provider_timeout", "provider_rate_limited", "model_unavailable",
 		"model_output_invalid", "model_budget_exhausted", "tool_failed", "task_execution_failed", "unknown":
@@ -379,6 +383,22 @@ func TaskTerminalDeliveryFailureExplanation(code string) string {
 		return "某项操作失败；具体原因可在任务详情中查看。"
 	case "task_execution_failed":
 		return "任务执行未能完成；具体原因可在任务详情中查看。"
+	case AgentRecoveryReasonFreshWebModelToolsUnsupported:
+		return "当前模型的工具调用能力尚未确认可用，暂时无法联网查询；请检查模型连接或换用已确认支持工具的模型。"
+	case AgentRecoveryReasonFreshWebToolsDisabled:
+		return "本次使用的是仅文本模式，无法联网查询；请使用支持工具的模型重新发起。"
+	case AgentRecoveryReasonFreshWebToolsUnavailable:
+		return "网页搜索或读取工具当前不可用或未获授权，无法完成联网查询；请检查工具配置和权限。"
+	case AgentRecoveryReasonFreshWebCapabilityUnavailable:
+		return "无法核实当前模型的工具调用能力，暂时不能联网查询；请检查模型连接。"
+	case AgentRecoveryReasonFreshSelectedMCPToolCapacity:
+		return "这项任务需要的工具太多，所选连接器暂时无法加载，任务尚未开始。可以把依赖连接器的部分拆成一项单独的任务再试。"
+	case AgentRecoveryReasonFreshRuntimeStartFailed:
+		return "任务在开始前遇到问题，尚未开始执行；请稍后重试或联系管理员排查。"
+	case AgentRecoveryReasonFreshRuntimeStartInvalid:
+		return "任务启动信息未通过执行环境校验，请联系管理员检查服务和执行环境的版本。"
+	case AgentRecoveryReasonFreshRuntimeProtocolMismatch:
+		return "服务端和任务执行环境的版本不匹配，任务未能开始；请联系管理员更新并核对执行环境。"
 	case "unknown":
 		return "任务执行失败，但目前无法确认具体原因。"
 	default:
@@ -388,7 +408,7 @@ func TaskTerminalDeliveryFailureExplanation(code string) string {
 
 func validTerminalDeliveryWaitingReason(value string) bool {
 	switch value {
-	case "unknown_outcome", "reconciliation_required", "external_dependency":
+	case "unknown_outcome", "reconciliation_required", "external_dependency", task.WaitingReasonLegacyRequirementsUnresolved:
 		return true
 	default:
 		return false
@@ -402,6 +422,8 @@ func validTerminalDeliveryWaitingReason(value string) bool {
 // codes fail closed to reconciliation_required.
 func SafeTaskTerminalDeliveryWaitingReason(reason string) string {
 	switch reason {
+	case task.WaitingReasonLegacyRequirementsUnresolved:
+		return reason
 	case "tool_result_unknown", "mcp_result_unknown", "hub_action_unknown", "target_result_unknown", "unknown_outcome":
 		return "unknown_outcome"
 	case "reconciliation_required", "workspace_publish_pending", "dsh_recovery_unresolved", "mcp_connector_revoked":
@@ -423,6 +445,8 @@ func TaskTerminalDeliveryWaitingExplanation(reason string) string {
 		return ""
 	}
 	switch reason {
+	case task.WaitingReasonLegacyRequirementsUnresolved:
+		return "现有记录不足以核对哪些旧要求仍适用，范围不明确的工作已暂停。"
 	case "unknown_outcome":
 		return "系统无法确认上一步操作是否完成。"
 	case "reconciliation_required":
@@ -483,6 +507,14 @@ func taskTerminalDeliveryRecoveryDiagnosisFromEvent(payload []byte) string {
 				}
 			case AgentRecoveryReasonUnclassifiedRuntime:
 				return "执行会话在恢复时遇到运行时错误；现有记录没有更具体的原因。"
+			case AgentRecoveryReasonRuntimeStartInvalid:
+				if event.Reason == "dsh_recovery_unresolved" {
+					return terminalDeliveryRuntimeResumeInvalidDiagnosis
+				}
+			case AgentRecoveryReasonRuntimeProtocolMismatch:
+				if event.Reason == "dsh_recovery_unresolved" {
+					return terminalDeliveryRuntimeProtocolMismatchDiagnosis
+				}
 			}
 		}
 		return "执行在恢复检查阶段中断；现有记录无法确定更具体的原因。"
@@ -498,6 +530,17 @@ func taskTerminalDeliveryRecoveryDiagnosisFromEvent(payload []byte) string {
 	default:
 		return ""
 	}
+}
+
+// TaskTerminalDeliveryStoppedRecoveryProtocolMismatch identifies a known
+// incompatible Runtime without asserting the outcome of any earlier action.
+func TaskTerminalDeliveryStoppedRecoveryProtocolMismatch(facts TaskTerminalDeliverySourceFacts) bool {
+	if facts.Identity.SourceKind != TaskTerminalDeliverySourceWaiting || facts.TaskStatus != "waiting_user" ||
+		facts.WaitingReason != "reconciliation_required" {
+		return false
+	}
+	return facts.RecoveryDiagnosis == taskTerminalDeliveryRecoveryDiagnosisWithExecution(
+		terminalDeliveryRuntimeProtocolMismatchDiagnosis, facts.ReadOnlyToolExecution)
 }
 
 func taskTerminalDeliveryRecoveryDiagnosisWithExecution(diagnosis string,
@@ -620,6 +663,10 @@ func terminalDeliveryModelFailureDiagnosis(diagnostic AgentModelFailureDiagnosti
 
 const terminalDeliveryRuntimeStartupDiagnosis = "任务执行环境未能启动；本轮任务执行未发送模型或工具请求。"
 
+const terminalDeliveryRuntimeResumeInvalidDiagnosis = "任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。"
+
+const terminalDeliveryRuntimeProtocolMismatchDiagnosis = "任务恢复时发现服务端和执行环境的版本不匹配；先前操作是否完成仍需核对。请联系管理员检查并更新执行环境。"
+
 const terminalDeliveryTaskBudgetRefusalDiagnosis = "模型请求在派发前被任务预算检查拦截；所需的保守预算预留超过任务剩余额度。"
 
 const terminalDeliveryAdaptiveStageMinimumDiagnosis = "模型请求在发送前被拦截：可用额度不足以满足这一步的最低预算预留。"
@@ -651,6 +698,8 @@ func validTerminalDeliveryRecoveryDiagnosis(value string) bool {
 		terminalDeliveryToolTruncationDiagnosis,
 		terminalDeliveryNoVisibleResultDiagnosis,
 		terminalDeliveryRuntimeStartupDiagnosis,
+		terminalDeliveryRuntimeResumeInvalidDiagnosis,
+		terminalDeliveryRuntimeProtocolMismatchDiagnosis,
 		"发给模型服务的请求未通过校验。",
 		"当前配置的模型不可用。",
 		"模型服务拒绝了本次请求。",
@@ -884,6 +933,72 @@ func OpenTaskTerminalDeliveryReply(sealer *Sealer, claim TaskTerminalDeliveryCla
 		return TaskTerminalDeliveryReply{}, domain.NewError(domain.CodeInvalidState, "terminal delivery reply has trailing data")
 	}
 	return reply, nil
+}
+
+// VerifyHistoricalTaskTerminalDeliveryKey authenticates a retained response
+// without publishing it or exposing its contents. Model records and usage must
+// come from the persisted, settled ledger for the same terminal delivery.
+func VerifyHistoricalTaskTerminalDeliveryKey(sealer *Sealer, claim TaskTerminalDeliveryClaim,
+	modelRecord *TaskTerminalDeliveryModelResponseRecord, usage ModelUsage) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "historical terminal delivery response cannot be authenticated")
+	}
+	if sealer == nil || claim.LeaseOwner != "" || !claim.LeaseExpiresAt.IsZero() {
+		return invalid()
+	}
+	switch claim.State {
+	case TaskTerminalDeliveryStatePublished:
+		if !domain.ValidMessageID(claim.PublishedMessageID) {
+			return invalid()
+		}
+	case TaskTerminalDeliveryStateReplyReady, TaskTerminalDeliveryStateInvalidated, "pending":
+		if claim.PublishedMessageID != "" {
+			return invalid()
+		}
+	default:
+		return invalid()
+	}
+	// Openers validate a reply-ready fence. The copy is only used for AEAD
+	// verification; no stored state or claim generation is changed.
+	claim.State, claim.PublishedMessageID = TaskTerminalDeliveryStateReplyReady, ""
+	if !ValidTaskTerminalDeliveryClaim(claim) {
+		return invalid()
+	}
+	if claim.ResponseKind == TaskTerminalDeliveryResponseModel || claim.ResponseKind == TaskTerminalDeliveryResponseLegacy {
+		if modelRecord == nil || !domain.ValidModelConnectionID(modelRecord.ModelID) || len(modelRecord.RequestDigest) != sha256.Size ||
+			!usage.Known || usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.InputTokens > 1<<53-1 || usage.OutputTokens > 1<<53-1 ||
+			!bytes.Equal(modelRecord.Ciphertext, claim.ResponseCiphertext) || !bytes.Equal(modelRecord.CiphertextSHA256, claim.ResponseSHA256) {
+			return invalid()
+		}
+	}
+	verifySystem := func() bool {
+		reply, err := OpenTaskTerminalDeliveryReply(sealer, claim)
+		return err == nil && reply.Kind == TaskTerminalDeliveryReplySystemState
+	}
+	verifyModel := func() bool {
+		if modelRecord == nil {
+			return false
+		}
+		response, err := openTaskTerminalDeliveryModelResponse(sealer, claim.modelFence(), *modelRecord, modelRecord.RequestDigest)
+		return err == nil && response.Usage == usage
+	}
+	switch claim.ResponseKind {
+	case TaskTerminalDeliveryResponseSystem:
+		if verifySystem() {
+			return nil
+		}
+	case TaskTerminalDeliveryResponseModel:
+		if verifyModel() {
+			return nil
+		}
+	case TaskTerminalDeliveryResponseLegacy:
+		// The migration did not record which of the two v1 formats was used.
+		// Require enough persisted information to test both, and no ambiguity.
+		if modelRecord != nil && verifySystem() != verifyModel() {
+			return nil
+		}
+	}
+	return invalid()
 }
 
 func validTaskTerminalDeliveryReply(reply TaskTerminalDeliveryReply) bool {

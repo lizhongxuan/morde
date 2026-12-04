@@ -26,7 +26,6 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
-	storepostgres "morde/server/internal/store/postgres"
 )
 
 const (
@@ -522,7 +521,7 @@ func TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHel
 		t.Fatal("connect helper to isolated local PostgreSQL database")
 	}
 	defer pool.Close()
-	store := storepostgres.New(pool)
+	store := newTestOperationResultStore(t, pool)
 	claimed, found, err := store.ClaimNextTask(ctx, budgetCrashWorkerID, 2*time.Minute)
 	if err != nil || !found || claimed.ID != taskID {
 		t.Fatalf("claim adaptive budget process-crash Task: found=%t task=%q err=%v", found, claimed.ID, err)
@@ -731,9 +730,8 @@ func budgetCrashPortalModelRequest(client *http.Client, baseURL, host, sessionCr
 	if err != nil {
 		return 0, nil, err
 	}
-	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	return response.StatusCode, data, err
+	return response.StatusCode, data, errors.Join(err, response.Body.Close())
 }
 
 func writeBudgetCrashPortalConfig(t *testing.T, directory, dsn, modelProxyURL, openSandboxURL, apiAddress, gatewayAddress, metricsAddress string) string {

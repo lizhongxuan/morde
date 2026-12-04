@@ -121,7 +121,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, current.Task.ID, current.Task.OwnerID, stepID
 		var facts app.TaskValidationVerdictFacts
 		if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
 			var factErr error
-			facts, factErr = loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: current.Task.ID}, result, evidence, report, nil)
+			facts, factErr = f.store.loadTaskValidationVerdictFacts(ctx, tx, app.TaskValidationReviewClaim{TaskID: current.Task.ID}, result, evidence, report, nil)
 			return factErr
 		}); err != nil {
 			t.Fatal(err)

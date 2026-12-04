@@ -71,6 +71,22 @@ func TestTaskExecutionStoppedLogAddsOnlyModelBudgetEnvelopeCounts(t *testing.T) 
 	}
 }
 
+func TestTaskExecutionStoppedLogAddsSafeOutputSizingCounts(t *testing.T) {
+	err := domain.NewError(domain.CodeQuotaExceeded, "available model quota is too small")
+	err.Details["reason"] = app.TaskModelBudgetStageMinimumReason
+	err.Details["request_input_reserved_tokens"] = int64(31_000)
+	err.Details["available_output_tokens"] = int64(0)
+	err.Details["minimum_output_tokens"] = int64(2_048)
+	err.Details["private_prompt"] = "must not be logged"
+	core, logs := observer.New(zap.ErrorLevel)
+	zap.New(core).Error("task execution stopped", taskExecutionStoppedFields("q1234567", cloudDSHModelResultErrorFor(err))...)
+	fields := logs.All()[0].ContextMap()
+	if fields["request_input_reserved_tokens"] != int64(31_000) || fields["available_output_tokens"] != int64(0) ||
+		fields["minimum_output_tokens"] != int64(2_048) || containsTaskLogMarker(fields, "must not be logged") {
+		t.Fatalf("unsafe or incomplete output sizing diagnostics: %#v", fields)
+	}
+}
+
 func containsTaskLogMarker(fields map[string]interface{}, marker string) bool {
 	for _, value := range fields {
 		if fmt.Sprint(value) == marker {
@@ -83,12 +99,31 @@ func containsTaskLogMarker(fields map[string]interface{}, marker string) bool {
 type taskLeaseStoreStub struct {
 	claim               func(context.Context, string, time.Duration) (task.Task, bool, error)
 	claimWithOwnerLimit func(context.Context, string, time.Duration, int) (task.Task, bool, error)
+	claimDueWait        func(context.Context, app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error)
 	renew               func(context.Context, string, string, int64, time.Duration) (task.Task, error)
 	mu                  sync.Mutex
 	claims              int
+	dueClaims           int
 	renews              int
 	claimCalls          chan struct{}
+	dueClaimCalls       chan struct{}
 	renewCalls          chan struct{}
+}
+
+func (s *taskLeaseStoreStub) ClaimDueHarnessWait(ctx context.Context, request app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error) {
+	s.mu.Lock()
+	s.dueClaims++
+	s.mu.Unlock()
+	if s.dueClaimCalls != nil {
+		select {
+		case s.dueClaimCalls <- struct{}{}:
+		default:
+		}
+	}
+	if s.claimDueWait != nil {
+		return s.claimDueWait(ctx, request)
+	}
+	return app.TaskHarnessWaitClaim{}, false, nil
 }
 
 func (s *taskLeaseStoreStub) ClaimNextTask(ctx context.Context, workerID string, lease time.Duration) (task.Task, bool, error) {
@@ -146,6 +181,15 @@ func (s *taskLeaseStoreStub) counts() (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.claims, s.renews
+}
+
+type taskWaitSchedulerStore struct {
+	*taskLeaseStoreStub
+	due func(context.Context) (bool, error)
+}
+
+func (s *taskWaitSchedulerStore) ClaimDueWait(ctx context.Context) (bool, error) {
+	return s.due(ctx)
 }
 
 type taskExecutorFunc func(context.Context, task.Task) error
@@ -246,6 +290,82 @@ func waitTaskWorkerResult(t *testing.T, ch <-chan error) error {
 	}
 }
 
+func TestTaskWorkerClaimsDueHarnessWaitBeforeGenericClaim(t *testing.T) {
+	store := &taskLeaseStoreStub{dueClaimCalls: make(chan struct{}, 8), claimCalls: make(chan struct{}, 8)}
+	due := validTaskClaim("worker-test")
+	due.ID = "task-wait-1"
+	due.HarnessWaitResume = &task.HarnessWaitResume{
+		TaskRevision: 0, WaitSeq: 1, Reason: "waiting for the external report job",
+		NextCheckAt: time.Now().Add(-time.Minute), OnExpiry: "deliver_partial",
+	}
+	calls := 0
+	store.claimDueWait = func(_ context.Context, request app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error) {
+		calls++
+		if request.Worker != "worker-test" {
+			t.Errorf("due wait claim worker = %q, want worker-test", request.Worker)
+		}
+		if calls == 1 {
+			return app.TaskHarnessWaitClaim{Task: due}, true, nil
+		}
+		return app.TaskHarnessWaitClaim{}, false, nil
+	}
+	genericCalls := 0
+	store.claimWithOwnerLimit = func(context.Context, string, time.Duration, int) (task.Task, bool, error) {
+		genericCalls++
+		return task.Task{}, false, nil
+	}
+	got := make(chan task.Task, 1)
+	worker := newTestTaskWorker(t, store, taskExecutorFunc(func(_ context.Context, value task.Task) error {
+		got <- value
+		return nil
+	}), time.Second, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startTaskWorker(ctx, worker)
+	select {
+	case value := <-got:
+		if value.ID != "task-wait-1" || value.HarnessWaitResume == nil || value.HarnessWaitResume.WaitSeq != 1 {
+			t.Fatalf("executed due wait task = %#v", value)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor was not called for the due harness wait")
+	}
+	waitTaskWorkerSignal(t, store.claimCalls)
+	cancel()
+	if err := waitTaskWorkerResult(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if genericCalls < 1 {
+		t.Fatalf("generic claims = %d, want the worker to fall through to the generic claim after draining due waits", genericCalls)
+	}
+}
+
+func TestTaskWorkerRetriesDueHarnessWaitClaimError(t *testing.T) {
+	store := &taskLeaseStoreStub{dueClaimCalls: make(chan struct{}, 8), claimCalls: make(chan struct{}, 8)}
+	calls := 0
+	store.claimDueWait = func(context.Context, app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error) {
+		calls++
+		if calls == 1 {
+			return app.TaskHarnessWaitClaim{}, false, errors.New("temporary wait store failure")
+		}
+		return app.TaskHarnessWaitClaim{}, false, nil
+	}
+	worker := newTestTaskWorker(t, store, taskExecutorFunc(func(context.Context, task.Task) error {
+		t.Fatal("executor called without a due wait claim")
+		return nil
+	}), time.Second, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startTaskWorker(ctx, worker)
+	waitTaskWorkerSignal(t, store.dueClaimCalls)
+	waitTaskWorkerSignal(t, store.dueClaimCalls)
+	cancel()
+	if err := waitTaskWorkerResult(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if calls < 2 {
+		t.Fatalf("due wait claim calls = %d, want retry after error", calls)
+	}
+}
+
 func TestTaskWorkerPollWithoutTasksStopsOnCancellation(t *testing.T) {
 	store := &taskLeaseStoreStub{claimCalls: make(chan struct{}, 8)}
 	worker := newTestTaskWorker(t, store, taskExecutorFunc(func(context.Context, task.Task) error {
@@ -263,6 +383,53 @@ func TestTaskWorkerPollWithoutTasksStopsOnCancellation(t *testing.T) {
 	claims, renewals := store.counts()
 	if claims < 2 || renewals != 0 {
 		t.Fatalf("claim/renew counts = %d/%d, want repeated claims and no renewals", claims, renewals)
+	}
+}
+
+func TestTaskWorkerSchedulesDueWaitsWhileTaskSlotsAreBusy(t *testing.T) {
+	started := make(chan struct{})
+	schedulerCalled := make(chan struct{}, 1)
+	base := &taskLeaseStoreStub{}
+	base.claimWithOwnerLimit = func(_ context.Context, workerID string, _ time.Duration, _ int) (task.Task, bool, error) {
+		claims, _ := base.counts()
+		if claims == 1 {
+			return validTaskClaim(workerID), true, nil
+		}
+		return task.Task{}, false, nil
+	}
+	store := &taskWaitSchedulerStore{taskLeaseStoreStub: base, due: func(ctx context.Context) (bool, error) {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		select {
+		case schedulerCalled <- struct{}{}:
+		default:
+		}
+		return false, nil
+	}}
+	worker, err := NewTaskWorker(TaskWorkerOptions{
+		Store: store, Executor: taskExecutorFunc(func(ctx context.Context, _ task.Task) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}), WorkerID: "worker-test", LeaseDuration: time.Second, PollInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startTaskWorker(ctx, worker)
+	select {
+	case <-schedulerCalled:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("due wait scheduler did not run while the task executor occupied its slot")
+	}
+	cancel()
+	if err := waitTaskWorkerResult(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}
 }
 

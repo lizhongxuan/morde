@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -125,8 +126,8 @@ func TestDSHRepeatedSearchLeavesBudgetForThreeEvidenceReads(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), seen...)
 	mu.Unlock()
-	if len(got) != 4 || got[0] != "search" || got[3] != commit ||
-		!((got[1] == first && got[2] == old) || (got[1] == old && got[2] == first)) {
+	if !slices.Equal(got, []string{"search", first, old, commit}) &&
+		!slices.Equal(got, []string{"search", old, first, commit}) {
 		t.Fatalf("unexpected connector calls: %v", got)
 	}
 	if _, err := run.store.GetMCPConnectorOperation(context.Background(), run.ownerID, run.taskID, app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(duplicate)); domain.CodeOf(err) != domain.CodeNotFound {

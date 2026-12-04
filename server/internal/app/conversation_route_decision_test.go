@@ -151,6 +151,56 @@ func TestConversationRouteNewsPromptUsesValidatedResearchProfileMarker(t *testin
 	}
 }
 
+func TestConversationRouteIndependentLookupAfterFailedMessage(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "你看下最近AI有什么新闻",
+		PreviousMessageID: "m1234567", PreviousUnresolved: true, HistoryIncomplete: true,
+		CandidateSetIncomplete: true, RequestCandidateSetIncomplete: true}
+	output := `{"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"AI news","category":"news","time_range":"week"}}`
+	decision := ParseConversationRouteDecisionForContext(output, value)
+	if decision.Action != ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch ||
+		!ValidConversationRouteAgentToolProfile(decision, value) || decision.ToolName != "" || decision.ToolArguments != "" ||
+		ConversationRouteDirectToolContextEligible(value) {
+		t.Fatalf("self-contained lookup did not become restricted Task work: %+v", decision)
+	}
+	value.ReferenceTaskID = "q1234567"
+	if got := ParseConversationRouteDecisionForContext(output, value); got.Action != ConversationRouteClarify || got.AgentToolProfile != "" {
+		t.Fatalf("lookup marker superseded an explicit task reference: %+v", got)
+	}
+}
+
+func TestConversationRouteIncompleteHistoryStillOffersIndependentWebProfile(t *testing.T) {
+	value := ConversationRouteContext{ActorID: "u1234567", Content: "查阅 DeepSeek Harness 官方仓库 README",
+		PreviousUnresolved: true, HistoryIncomplete: true, CandidateSetIncomplete: true,
+		RequestCandidateSetIncomplete: true}
+	request, err := ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := legacyConversationRouteModelRequest(value, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, candidate := range map[string]ModelRequest{"current": request, "legacy": legacy} {
+		if !strings.Contains(candidate.Instructions, `"agent_tool_profile":"web_research"`) ||
+			!strings.Contains(candidate.Instructions, "independent") {
+			t.Fatalf("%s route omitted the self-contained web profile when prior history is incomplete", name)
+		}
+	}
+	decision := ParseConversationRouteDecisionForContext(
+		`{"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}`, value)
+	if !ValidConversationRouteAgentToolProfile(decision, value) {
+		t.Fatalf("independent web profile was rejected: %+v", decision)
+	}
+	value.CurrentMessageHasAttachments = true
+	request, err = ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(request.Instructions, `"agent_tool_profile":"web_research"`) {
+		t.Fatal("web-only profile was offered for an attachment request")
+	}
+}
+
 func TestConversationRouteFileDeliveryIntentIsStructuredAndActionScoped(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "请生成 PDF 文件并提供下载。",
 		Candidates: []ConversationRouteCandidate{{TaskID: "q1234567", InitiatorID: "u1234567", Status: task.StatusRunning, Revision: 4}}}
@@ -1223,9 +1273,10 @@ func TestConversationRouteWebLookupUsesTaskAgentAndSynthesis(t *testing.T) {
 		strings.Contains(request.Instructions, `one-call search`) {
 		t.Fatalf("DSH lookup handoff contract missing or direct shortcut still advertised: err=%v instructions=%s", err, request.Instructions)
 	}
-	if ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName,
-		json.RawMessage(`{"query":"AI news","category":"news","time_range":"day"}`)) {
-		t.Fatal("news search was allowed onto the one-call path that cannot read and verify source pages")
+	newsLookupArgs := json.RawMessage(`{"query":"AI news","category":"news","time_range":"day"}`)
+	if !ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, newsLookupArgs) ||
+		!ConversationRouteDirectToolRequiresTask(cloudDSHWebSearchToolName, newsLookupArgs) {
+		t.Fatal("valid news lookup arguments must be recoverable but require a DSH Task Agent")
 	}
 	newsAsDirectTool := ParseConversationRouteDecisionForContext(
 		`{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"AI news","category":"news","time_range":"day"}}`,
@@ -1234,8 +1285,9 @@ func TestConversationRouteWebLookupUsesTaskAgentAndSynthesis(t *testing.T) {
 		t.Fatalf("structured news search was not promoted to a source-verifying Task: %+v", newsAsDirectTool)
 	}
 	publisherLookupArgs := json.RawMessage(`{"query":"\"Example article\" Publisher","lookup_purpose":"publisher_verification"}`)
-	if ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, publisherLookupArgs) {
-		t.Fatal("publisher verification was allowed onto the one-call path without a Task Agent")
+	if !ValidConversationRouteDirectToolCall(cloudDSHWebSearchToolName, publisherLookupArgs) ||
+		!ConversationRouteDirectToolRequiresTask(cloudDSHWebSearchToolName, publisherLookupArgs) {
+		t.Fatal("publisher lookup arguments must be recoverable but require a DSH Task Agent")
 	}
 	publisherLookup := ParseConversationRouteDecisionForContext(
 		`{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"\"Example article\" Publisher","lookup_purpose":"publisher_verification"}}`,

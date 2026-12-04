@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 
 private final class IOS03NoRedirectURLSessionDelegate: NSObject, URLSessionTaskDelegate {
@@ -30,7 +31,239 @@ private func ios03HTTPResponseMatchesOrigin(_ response: HTTPURLResponse, origin:
         actual.user == nil && actual.password == nil
 }
 
+private final class IOS03LocalPortalStartup {
+    private let lock = NSLock()
+    private var resolvedPort: UInt16?
+    private var failure: String?
+
+    func resolve(_ port: NWEndpoint.Port?) {
+        lock.lock(); defer { lock.unlock() }
+        resolvedPort = port?.rawValue
+    }
+
+    func fail(_ error: NWError) {
+        lock.lock(); defer { lock.unlock() }
+        failure = String(describing: error)
+    }
+
+    func result() -> (UInt16?, String?) {
+        lock.lock(); defer { lock.unlock() }
+        return (resolvedPort, failure)
+    }
+}
+
+/// A simulator-local HTTP Portal fixture. The app's HTTPS URLProtocol fixture
+/// is not consistently consulted by the native login URLSession on current
+/// simulator runtimes, so these focused tests serve the same deterministic
+/// responses over the simulator's loopback interface instead.
+private final class IOS03ExternalWaitPortalFixture {
+    private struct Response {
+        let status: Int
+        let body: Data
+        let headers: [String: String]
+    }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "morde.ios03.external-wait-portal-fixture")
+    private(set) var origin = ""
+
+    init() throws {
+        let listener = try NWListener(using: .tcp, on: .any)
+        self.listener = listener
+        let started = DispatchSemaphore(value: 0)
+        let startup = IOS03LocalPortalStartup()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                startup.resolve(listener.port)
+                started.signal()
+            case .failed(let error):
+                startup.fail(error)
+                started.signal()
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.serve(connection)
+        }
+        listener.start(queue: queue)
+        guard started.wait(timeout: .now() + 5) == .success else {
+            listener.cancel()
+            throw NSError(domain: "MordeUITests.ExternalWaitFixture", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Timed out starting the simulator-local Portal fixture."])
+        }
+        let (port, failure) = startup.result()
+        guard let port, failure == nil else {
+            listener.cancel()
+            throw NSError(domain: "MordeUITests.ExternalWaitFixture", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not bind the simulator-local Portal fixture: \(failure ?? "no port")"])
+        }
+        origin = "http://127.0.0.1:\(port)"
+    }
+
+    func stop() { listener.cancel() }
+
+    private func serve(_ connection: NWConnection) {
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard case .ready = state, let self, let connection else { return }
+            self.receiveRequest(on: connection)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func receiveRequest(on connection: NWConnection, buffered: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self, weak connection] data, _, isComplete, error in
+            guard let self, let connection else { return }
+            var accumulated = buffered
+            if let data { accumulated.append(data) }
+            if let request = Self.parseRequest(accumulated) {
+                self.respond(to: request, on: connection)
+            } else if error != nil || isComplete || accumulated.count > 256 * 1024 {
+                connection.cancel()
+            } else {
+                self.receiveRequest(on: connection, buffered: accumulated)
+            }
+        }
+    }
+
+    private func respond(to request: (method: String, path: String), on connection: NWConnection) {
+        let response = Self.response(method: request.method, path: request.path)
+        let reason = response.status == 200 ? "OK" : "Not Found"
+        var headers = response.headers
+        headers["Content-Type"] = headers["Content-Type"] ?? "application/json"
+        headers["Content-Length"] = String(response.body.count)
+        headers["Connection"] = "close"
+        let headerText = (["HTTP/1.1 \(response.status) \(reason)"] +
+            headers.map { "\($0.key): \($0.value)" } + ["", ""]).joined(separator: "\r\n")
+        var bytes = Data(headerText.utf8)
+        bytes.append(response.body)
+        connection.send(content: bytes, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    private static func parseRequest(_ data: Data) -> (method: String, path: String)? {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let boundary = data.range(of: separator),
+              let headerText = String(data: data[..<boundary.lowerBound], encoding: .utf8),
+              let requestLine = headerText.components(separatedBy: "\r\n").first else { return nil }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        let contentLength = headerText.components(separatedBy: "\r\n").dropFirst().first { line in
+            line.lowercased().hasPrefix("content-length:")
+        }.flatMap { Int($0.components(separatedBy: ":").dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)) } ?? 0
+        guard data.count >= boundary.upperBound + contentLength else { return nil }
+        return (String(parts[0]), String(parts[1].split(separator: "?", maxSplits: 1).first ?? ""))
+    }
+
+    private static func json(_ value: Any) -> Data {
+        (try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8)
+    }
+
+    private static func page(_ items: [[String: Any]]) -> Data {
+        json(["items": items, "next_cursor": NSNull()])
+    }
+
+    private static func response(method: String, path: String) -> Response {
+        let emptyPage = page([])
+        if method == "GET", path == "/api/capabilities" {
+            return Response(status: 200, body: Data(#"{"service_instance_id":"00000000-0000-0000-0000-000000000001","api_version":"1","supported_features":["password_login","client_installations","ordered_client_login","task_api","cloud_tasks","workspace_sync"]}"#.utf8), headers: [:])
+        }
+        if method == "POST", path == "/api/auth/login" {
+            let body = Data(#"{"user":{"id":"u_localtest1","name":"morde-test-user"}}"#.utf8)
+            return Response(status: 200, body: body, headers: [
+                "Set-Cookie": "ch_portal=chs_t7654321_\(String(repeating: "A", count: 43)); Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT; HttpOnly; SameSite=Strict",
+            ])
+        }
+        if method == "POST", path == "/api/auth/client-login" {
+            let body = Data(#"{"installation_id":"i0000001","client_credential":"local-client-credential","client_expires_at":"2100-01-01T00:00:00Z","user":{"id":"u_localtest1","name":"morde-test-user"}}"#.utf8)
+            return Response(status: 200, body: body, headers: [:])
+        }
+        if method == "GET", path == "/api/me" {
+            return Response(status: 200, body: Data(#"{"id":"u_localtest1","name":"morde-test-user"}"#.utf8), headers: [:])
+        }
+        if (method == "GET" && path == "/api/me/main-conversation") ||
+            (method == "POST" && path == "/api/me/main-conversation/ensure") {
+            return Response(status: 200, body: Data(#"{"status":"ready","conversation_id":"c1234567","version":1}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/me/preferences" {
+            return Response(status: 200, body: Data(#"{"assistant_name":"morde","selected_model_id":null,"default_host_id":null,"updated_at":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/model-connections" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"p1234567","shared":true,"checked_at":"2026-11-04T00:00:00Z"}]}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/models" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"p1234567","name":"Local fixture model","capabilities":{"text":true,"tools":true}}],"default_model_configured":true,"default_model_id":"p1234567","configuration_status":"ready"}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"c1234567","host_id":null,"title":"Local external wait fixture","is_main":true}],"next_cursor":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations/c1234567/messages" {
+            return Response(status: 200, body: Data(#"{"items":[{"id":"m0000201","conversation_id":"c1234567","task_id":null,"role":"user","content":"Wait for the connector and demo workspace.","status":"completed","created_at":"2026-11-04T00:00:00Z"}],"next_cursor":null}"#.utf8), headers: [:])
+        }
+        if method == "GET", path == "/api/conversations/c1234567/tasks" || path == "/api/tasks" {
+            return Response(status: 200, body: page(tasks), headers: [:])
+        }
+        if method == "GET", let task = tasks.first(where: { item in
+            guard let id = item["id"] as? String else { return false }
+            return path == "/api/tasks/\(id)"
+        }) {
+            return Response(status: 200, body: json(task), headers: [:])
+        }
+        if method == "GET", path == "/api/hosts" || path == "/api/shared-hosts" ||
+            path == "/api/workspaces" || path == "/api/notifications" || path == "/api/projects" {
+            return Response(status: 200, body: emptyPage, headers: [:])
+        }
+        if method == "POST" {
+            return Response(status: 202, body: Data("{}".utf8), headers: [:])
+        }
+        return Response(status: 200, body: emptyPage, headers: [:])
+    }
+
+    private static let tasks: [[String: Any]] = {
+        let active: [String: Any] = [
+            "id": "q0000201", "conversation_id": "c1234567", "host_id": NSNull(),
+            "execution_location": "server", "workspace_id": NSNull(), "input_revision": NSNull(),
+            "objective": "Task A coordinator", "status": "queued", "event_sequence": 4,
+            "current_revision": 2, "desired_revision": 2, "current_revision_started": true,
+            "current_step": "Waiting for the connector and workspace conditions",
+            "waiting_reason": "external_conditions", "step_count": 0, "completed_step_count": 0,
+            "external_wait": [
+                "task_revision": 2, "wait_sequence": 17, "state": "active",
+                "requirements": ["Connector authorization is restored", "The demo workspace is available"],
+                "wake_event_types": ["connector_state_changed", "device_online", "external_confirmation",
+                                     "resource_changed", "workspace_changed"],
+                "recheck_at": "2030-04-05T06:07:08Z", "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "pause",
+            ],
+            "updated_at": "2026-11-04T00:00:00Z",
+        ]
+        let stale: [String: Any] = [
+            "id": "q0000202", "conversation_id": "c1234567", "host_id": NSNull(),
+            "execution_location": "server", "workspace_id": NSNull(), "input_revision": NSNull(),
+            "objective": "Task B research", "status": "queued", "event_sequence": 7,
+            "current_revision": 1, "desired_revision": 1, "current_revision_started": true,
+            "waiting_reason": "external_conditions", "step_count": 0, "completed_step_count": 0,
+            "external_wait": [
+                "task_revision": 0, "wait_sequence": 99, "state": "active",
+                "requirements": ["MISMATCHED REVISION MUST STAY HIDDEN"],
+                "wake_event_types": ["external_confirmation"], "recheck_at": NSNull(),
+                "expires_at": "2030-04-06T06:07:08Z", "expiry_action": "resume",
+            ],
+            "updated_at": "2026-11-04T00:00:00Z",
+        ]
+        return [active, stale]
+    }()
+}
+
 final class IOS03SimulatorAcceptanceUITests: XCTestCase {
+    private var externalWaitFixtureServer: IOS03ExternalWaitPortalFixture?
+
+    override func tearDown() {
+        externalWaitFixtureServer?.stop()
+        externalWaitFixtureServer = nil
+        super.tearDown()
+    }
+
     private struct TaskActivityConfiguration {
         let origin: URL
         let username: String
@@ -302,8 +535,11 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                                                       object: reject)
         XCTAssertEqual(XCTWaiter.wait(for: [approveRemoved, rejectRemoved], timeout: 30), .completed,
                        "After shared Host access is revoked, neither stale approval decision may remain available.")
-        XCTAssertTrue(taskStatus.label.contains("正在停止") || taskStatus.label.contains("已取消"),
-                      "The same Task must display its actual stopping state after the shared Host grant is revoked: \(taskStatus.label)")
+        let stopping = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@)", "正在停止", "已取消"),
+            object: taskStatus)
+        XCTAssertEqual(XCTWaiter.wait(for: [stopping], timeout: 20), .completed,
+                       "The same Task must display its authorized stopping state after the shared Host grant is revoked.")
         XCTAssertFalse(taskStatus.label.contains("等你审批"),
                        "A Task fenced by Host grant revocation must stop showing the approval wait.")
         XCTAssertFalse(taskStatus.label.contains("完成"),
@@ -529,14 +765,14 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(existingStep.waitForExistence(timeout: 20),
                       "The seeded Task step should be visible before advancing the fixture.")
 
-        let liveEventQuery = app.descendants(matching: .any).matching(NSPredicate(
+        let liveWorkItemQuery = app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
-            "morde.task.event.", fixture.progressTitle
+            "morde.taskDynamics.workItem.", fixture.progressTitle
         ))
         let liveStepQuery = app.staticTexts.matching(NSPredicate(
             format: "label == %@", fixture.progressTitle
         ))
-        guard !liveEventQuery.firstMatch.exists else {
+        guard !liveWorkItemQuery.firstMatch.exists else {
             XCTFail("The fixture progress event must be new for this Task.")
             return
         }
@@ -554,8 +790,8 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         try await advanceTaskActivityFixture(configuration: configuration, fixture: fixture,
                                              session: fixtureSession)
 
-        XCTAssertTrue(liveEventQuery.firstMatch.waitForExistence(timeout: 30),
-                      "The unique task.step SSE event should appear in the native task activity timeline.")
+        XCTAssertTrue(liveWorkItemQuery.firstMatch.waitForExistence(timeout: 30),
+                      "The new work item should appear in the native task detail after the SSE update.")
         XCTAssertTrue(liveStepQuery.firstMatch.waitForExistence(timeout: 30),
                       "The event snapshot should update the native Task step list.")
     }
@@ -1368,8 +1604,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                        "The revision message must stay attached to Task A.")
         print("C20_G2_GATE A_REVISED task=\(taskAID) desired_revision=\(number(revisedA["desired_revision"]) ?? 0) marker=C20-A-REV2")
 
-        assertChatLongPressMenuOffersStopTask(app, taskID: taskBID)
-        let stopB = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", taskBID)).firstMatch
+        let stopB = assertChatLongPressMenuOffersStopTask(app, taskID: taskBID)
         XCTAssertTrue(stopB.waitForExistence(timeout: 5))
         stopB.tap()
         let stoppingB = try await waitForTask(taskBID) {
@@ -2288,7 +2523,9 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-01-drawer-geometry-open")
         XCTAssertEqual(settings.frame.width, 38, accuracy: 1)
         XCTAssertEqual(newChat.frame.width, 38, accuracy: 1)
-        XCTAssertEqual(searchContainer.frame.height, 38, accuracy: 1)
+        XCTAssertEqual(searchContainer.frame.midY, settings.frame.midY, accuracy: 1)
+        XCTAssertEqual(searchContainer.frame.midY, newChat.frame.midY, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(search.frame.height, 38, "The editable hit target must cover the designed 38 pt capsule.")
 
         let firstPageConversation = app.buttons["morde.nav.drawer.conversation-c2345678"]
         XCTAssertTrue(firstPageConversation.waitForExistence(timeout: 10))
@@ -2307,7 +2544,9 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.buttons["项目"].exists)
         XCTAssertFalse(app.buttons["通知"].exists)
 
+        XCTAssertTrue(waitForHittable(search))
         search.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         search.typeText("Needle")
         for _ in 0..<5 where !secondPageConversation.exists {
             drawerScroll.swipeUp()
@@ -2357,7 +2596,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-        ])
+        ], resetExistingAccount: true)
 
         let composer = app.textFields["morde.chat.composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 15))
@@ -2384,10 +2623,11 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(source.label.contains("Raw child task result from local research."))
         attachScreen(app, named: "C20 concurrent tasks and source provenance")
 
-        app.buttons["morde.nav.tab.tasks"].tap()
-        let taskRow = app.buttons["morde.tasks.row.q0000201"]
-        XCTAssertTrue(taskRow.waitForExistence(timeout: 15))
-        taskRow.tap()
+        let coordinator = app.descendants(matching: .any).matching(identifier: "morde.chat.taskSummary")
+            .containing(.staticText, identifier: "morde.chat.task.validation.q0000201").firstMatch
+        let openCoordinator = coordinator.buttons["morde.taskDetail.open"]
+        XCTAssertTrue(openCoordinator.waitForExistence(timeout: 15))
+        openCoordinator.tap()
         XCTAssertTrue(app.descendants(matching: .any)["morde.task.dependencies"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["q0000202 · 所需修订 1"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["morde.task.childJobs"].exists)
@@ -2402,16 +2642,70 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "C20 task detail with K2 relationships")
     }
 
+    func testMordeChatShowsExternalWaitOutcomeInChinese() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ], useExternalWaitHTTPFixture: true)
+
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
+        XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
+                      "The current-revision external wait should be shown in the conversation Task card.")
+        for expected in [
+            "等待外部条件", "待满足条件：", "Connector authorization is restored",
+            "The demo workspace is available", "下次检查：", "连接器状态变化", "电脑重新上线",
+            "收到外部确认", "关联资源变化", "工作区变化", "等待期限：", "任务会暂停，由你决定是否继续。",
+        ] {
+            let text = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
+            XCTAssertTrue(text.waitForExistence(timeout: 10), "Expected external-wait detail: \(expected)")
+        }
+        let visibleLabels = app.staticTexts.allElementsBoundByIndex.map(\.label)
+        XCTAssertFalse(visibleLabels.contains("MISMATCHED REVISION MUST STAY HIDDEN"),
+                       "A stale external_wait revision must be omitted from the Task card.")
+        XCTAssertFalse(visibleLabels.contains(where: {
+            $0.contains("q0000201") || $0.contains("connector_state_changed") ||
+                $0.contains("wait_sequence") || $0.contains("task_revision")
+        }), "Internal task and event identifiers must not be presented to the user.")
+    }
+
+    func testMordeChatShowsExternalWaitOutcomeInEnglish() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskExternalWaitFixture",
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+        ], useExternalWaitHTTPFixture: true)
+
+        let waitCard = app.descendants(matching: .any)["morde.chat.task.externalWait"].firstMatch
+        XCTAssertTrue(waitCard.waitForExistence(timeout: 15),
+                      "The current-revision external wait should be shown in the conversation Task card.")
+        for expected in [
+            "Waiting for an external condition", "Blocked requirements:", "Connector authorization is restored",
+            "The demo workspace is available", "Next recheck:", "Connector status changed",
+            "Computer back online", "External confirmation received", "Related resource changed",
+            "Workspace changed", "Wait expires:", "you decide whether it continues.",
+        ] {
+            let text = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", expected)).firstMatch
+            XCTAssertTrue(text.waitForExistence(timeout: 10), "Expected external-wait detail: \(expected)")
+        }
+        let visibleLabels = app.staticTexts.allElementsBoundByIndex.map(\.label)
+        XCTAssertFalse(visibleLabels.contains("MISMATCHED REVISION MUST STAY HIDDEN"),
+                       "A stale external_wait revision must be omitted from the Task card.")
+        XCTAssertFalse(visibleLabels.contains(where: {
+            $0.contains("q0000201") || $0.contains("connector_state_changed") ||
+                $0.contains("wait_sequence") || $0.contains("task_revision")
+        }), "Internal task and event identifiers must not be presented to the user.")
+    }
+
     func testMordeStoppingTaskBLeavesTaskARunning() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-        ], resetExistingAccount: true)
+        ])
         XCTAssertTrue(app.staticTexts["Task A coordinator"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["Task B research"].exists)
 
-        assertChatLongPressMenuOffersStopTask(app, taskID: "q0000202")
-        let stopB = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "q0000202")).firstMatch
+        let stopB = assertChatLongPressMenuOffersStopTask(app, taskID: "q0000202")
         XCTAssertTrue(stopB.waitForExistence(timeout: 5))
         stopB.tap()
 
@@ -2421,12 +2715,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(taskAStatus.waitForExistence(timeout: 15))
         XCTAssertTrue(taskBStatus.waitForExistence(timeout: 15))
         let taskBStopped = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "停止"), object: taskBStatus)
+            predicate: NSPredicate(format: "label == %@", "已取消"), object: taskBStatus)
         XCTAssertEqual(XCTWaiter.wait(for: [taskBStopped], timeout: 15), .completed,
                        "The task list presents terminal Task B as stopped.")
         XCTAssertTrue(taskAStatus.label.contains("执行中"),
                       "Stopping Task B must leave Task A running.")
-        XCTAssertEqual(taskBStatus.label, "停止")
+        XCTAssertEqual(taskBStatus.label, "已取消")
     }
 
     func testMordeBusyConcurrentTasksAcceptIndependentMessage() {
@@ -2457,26 +2751,24 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         app.buttons["morde.nav.tab.approvals"].tap()
 
         let approval = app.buttons["mif.approval.approve.q0000101:r0000001:1"]
-        let count = app.staticTexts["mif.approval.count"]
+        let range = app.staticTexts["mif.approval.range"]
         XCTAssertTrue(approval.waitForExistence(timeout: 20))
-        XCTAssertTrue(count.label.contains("1"))
+        XCTAssertEqual(range.label, "1–1 / 1")
 
-        let remoteDecisionRefreshed = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "0"), object: count)
-        XCTAssertEqual(XCTWaiter.wait(for: [remoteDecisionRefreshed], timeout: 20), .completed,
-                       "The inbox should refresh a decision made on PC without leaving the screen.")
+        let empty = app.descendants(matching: .any)["mif.approval.empty.container"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 20),
+                      "The inbox should refresh a decision made on PC without leaving the screen.")
         XCTAssertFalse(approval.exists)
-        XCTAssertTrue(app.descendants(matching: .any)["mif.approval.empty.container"].exists)
+        XCTAssertFalse(range.exists)
     }
 
     func testMordeTaskDetailShowsRealStepsWithoutBudget() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesFixture"])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
-        attachScreen(app, named: "MDA-03-task-list-with-synthetic-running-task")
+        attachScreen(app, named: "Current conversation and running task")
         task.tap()
 
         XCTAssertTrue(app.staticTexts["morde.task.objective"].waitForExistence(timeout: 15))
@@ -2700,12 +2992,21 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskTerminalDetailsKeepStatusStepsAndApprovedActions() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
-        launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesStatusFixture"])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let completedTask = app.buttons["morde.tasks.row.q0000005"]
-        XCTAssertTrue(completedTask.waitForExistence(timeout: 15))
-        completedTask.tap()
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskPagesStatusFixture", "-morde.localTaskTerminalResultTransitionFixture",
+        ])
+        func openResult(_ taskID: String, status: String) {
+            let card = app.descendants(matching: .any).matching(identifier: "morde.chat.taskSummary")
+                .containing(.staticText, identifier: "morde.chat.task.validation.\(taskID)").firstMatch
+            let open = card.buttons["morde.taskDetail.open"]
+            XCTAssertTrue(open.waitForExistence(timeout: 15))
+            open.tap()
+            let settled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", status),
+                                                     object: app.staticTexts["morde.task.status"])
+            XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 20), .completed,
+                           "The already-open conversation task detail must show its verified terminal state.")
+        }
+        openResult("q0000005", status: "已完成")
 
         let completedStatus = app.staticTexts["morde.task.status"]
         XCTAssertTrue(completedStatus.waitForExistence(timeout: 15))
@@ -2721,9 +3022,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-04 completed task detail")
 
         app.buttons["morde.task.back"].tap()
-        let failedTask = app.buttons["morde.tasks.row.q0000006"]
-        XCTAssertTrue(failedTask.waitForExistence(timeout: 10))
-        failedTask.tap()
+        openResult("q0000006", status: "失败")
 
         let failedStatus = app.staticTexts["morde.task.status"]
         XCTAssertTrue(failedStatus.waitForExistence(timeout: 15))
@@ -2741,9 +3040,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-04 failed task detail with existing retry action")
 
         app.buttons["morde.task.back"].tap()
-        let cancelledTask = app.buttons["morde.tasks.row.q0000007"]
-        XCTAssertTrue(cancelledTask.waitForExistence(timeout: 10))
-        cancelledTask.tap()
+        openResult("q0000007", status: "已取消")
 
         let cancelledStatus = app.staticTexts["morde.task.status"]
         XCTAssertTrue(cancelledStatus.waitForExistence(timeout: 15))
@@ -2775,13 +3072,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(approvalTask.waitForExistence(timeout: 15))
         approvalTask.tap()
 
-        let approvalStatus = app.staticTexts["morde.task.status"]
+        let approvalStatus = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(approvalStatus.waitForExistence(timeout: 15))
         XCTAssertTrue(approvalStatus.label.contains("等你审批"))
         XCTAssertTrue(app.staticTexts["Review local change"].exists)
         XCTAssertTrue(app.buttons["morde.task.approval.reject.r0000001"].exists)
         XCTAssertTrue(app.buttons["morde.task.approval.approve.r0000001"].exists)
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.clarification.submit"].exists)
         attachScreen(app, named: "MDA-04 waiting approval task detail")
 
@@ -2790,7 +3086,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(clarificationTask.waitForExistence(timeout: 10))
         clarificationTask.tap()
 
-        let clarificationStatus = app.staticTexts["morde.task.status"]
+        let clarificationStatus = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(clarificationStatus.waitForExistence(timeout: 15))
         XCTAssertTrue(clarificationStatus.label.contains("等待你补充信息"))
         let question = app.staticTexts["morde.task.clarification.question"]
@@ -2803,7 +3099,6 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent"].exists,
                        "An ordinary clarification must remain text-only.")
         XCTAssertFalse(submit.isEnabled, "An empty answer must not be submitted.")
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
         answer.tap()
@@ -2811,7 +3106,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(submit.isEnabled, "A nonempty answer should enable the existing submit action.")
         attachScreen(app, named: "MDA-04 waiting clarification task detail")
         submit.tap()
-        let answeredStatus = app.staticTexts["morde.task.status"]
+        let answeredStatus = app.staticTexts["morde.taskDynamics.status"]
         let completed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
                                                   object: answeredStatus)
         XCTAssertEqual(XCTWaiter.wait(for: [completed], timeout: 15), .completed,
@@ -2826,6 +3121,18 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.tasks"].tap()
 
+        let submit = app.buttons["morde.task.clarification.submit"]
+        func selectIntent(_ option: XCUIElement, in picker: XCUIElement) {
+            for _ in 0..<2 {
+                if !option.exists { picker.tap() }
+                XCTAssertTrue(option.waitForExistence(timeout: 5))
+                option.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: submit)
+                if XCTWaiter.wait(for: [ready], timeout: 4) == .completed { return }
+            }
+            XCTFail("Sending the answer must become available after selecting a delivery intent.")
+        }
+
         let initialIntentTask = app.buttons["morde.tasks.row.q0000103"]
         XCTAssertTrue(initialIntentTask.waitForExistence(timeout: 15))
         initialIntentTask.tap()
@@ -2834,16 +3141,15 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let initialAnswer = app.textFields["morde.task.clarification.answer"]
         initialAnswer.tap()
         initialAnswer.typeText("Only a chat answer is needed.")
+        app.buttons["morde.task.clarification.keyboardDone"].tap()
         initialPicker.tap()
         let chatOnlyOption = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent.none"]
         XCTAssertTrue(chatOnlyOption.waitForExistence(timeout: 5))
-        chatOnlyOption.tap()
-        let initialSubmit = app.buttons["morde.task.clarification.submit"]
-        XCTAssertTrue(initialSubmit.isEnabled)
-        initialSubmit.tap()
+        selectIntent(chatOnlyOption, in: initialPicker)
+        submit.tap()
         let initialCompleted = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
-            object: app.staticTexts["morde.task.status"])
+            object: app.staticTexts["morde.taskDynamics.status"])
         XCTAssertEqual(XCTWaiter.wait(for: [initialCompleted], timeout: 15), .completed,
                        "The initial file-intent clarification must submit `none`.")
 
@@ -2851,7 +3157,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let routeTask = app.buttons["morde.tasks.row.q0000104"]
         XCTAssertTrue(routeTask.waitForExistence(timeout: 10))
         routeTask.tap()
-        XCTAssertTrue(app.staticTexts["morde.task.status"].label.contains("运行中"),
+        XCTAssertTrue(app.staticTexts["morde.taskDynamics.status"].label.contains("执行中"),
                       "The route update fixture should remain an active Task.")
         let routePicker = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent"]
         XCTAssertTrue(routePicker.waitForExistence(timeout: 10),
@@ -2859,16 +3165,15 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let routeAnswer = app.textFields["morde.task.clarification.answer"]
         routeAnswer.tap()
         routeAnswer.typeText("Please deliver a file.")
+        app.buttons["morde.task.clarification.keyboardDone"].tap()
         routePicker.tap()
         let deliverFileOption = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent.required"]
         XCTAssertTrue(deliverFileOption.waitForExistence(timeout: 5))
-        deliverFileOption.tap()
-        let routeSubmit = app.buttons["morde.task.clarification.submit"]
-        XCTAssertTrue(routeSubmit.isEnabled)
-        routeSubmit.tap()
+        selectIntent(deliverFileOption, in: routePicker)
+        submit.tap()
         let routeCompleted = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
-            object: app.staticTexts["morde.task.status"])
+            object: app.staticTexts["morde.taskDynamics.status"])
         XCTAssertEqual(XCTWaiter.wait(for: [routeCompleted], timeout: 15), .completed,
                        "The active route clarification must submit `required` with its exact call ID.")
 
@@ -2880,21 +3185,20 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(pausingPicker.waitForExistence(timeout: 10),
                       "A route file-delivery clarification must remain available while the Task is pausing.")
         XCTAssertTrue(app.staticTexts["morde.task.clarification.workspaceGuidance"].exists)
+        let pausingAnswer = app.textFields["morde.task.clarification.answer"]
+        pausingAnswer.tap()
+        pausingAnswer.typeText("No file is needed.")
+        app.buttons["morde.task.clarification.keyboardDone"].tap()
         pausingPicker.tap()
         XCTAssertFalse(app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent.required"].exists,
                        "File delivery must be unavailable without a bound Workspace.")
         let pausingNone = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent.none"]
         XCTAssertTrue(pausingNone.exists)
-        pausingNone.tap()
-        let pausingAnswer = app.textFields["morde.task.clarification.answer"]
-        pausingAnswer.tap()
-        pausingAnswer.typeText("No file is needed.")
-        let pausingSubmit = app.buttons["morde.task.clarification.submit"]
-        XCTAssertTrue(pausingSubmit.isEnabled)
-        pausingSubmit.tap()
+        selectIntent(pausingNone, in: pausingPicker)
+        submit.tap()
         let pausingCompleted = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
-            object: app.staticTexts["morde.task.status"])
+            object: app.staticTexts["morde.taskDynamics.status"])
         XCTAssertEqual(XCTWaiter.wait(for: [pausingCompleted], timeout: 15), .completed,
                        "The route clarification must remain answerable while the Task is pausing.")
 
@@ -2905,20 +3209,19 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let pausedPicker = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent"]
         XCTAssertTrue(pausedPicker.waitForExistence(timeout: 10),
                       "A route file-delivery clarification must remain available while the Task is paused.")
-        XCTAssertTrue(app.staticTexts["morde.task.status"].label.contains("暂停"))
+        XCTAssertTrue(app.staticTexts["morde.taskDynamics.status"].label.contains("暂停"))
         let pausedAnswer = app.textFields["morde.task.clarification.answer"]
         pausedAnswer.tap()
         pausedAnswer.typeText("Only a chat answer is needed.")
+        app.buttons["morde.task.clarification.keyboardDone"].tap()
         pausedPicker.tap()
         let pausedNone = app.descendants(matching: .any)["morde.task.clarification.fileDeliveryIntent.none"]
         XCTAssertTrue(pausedNone.waitForExistence(timeout: 5))
-        pausedNone.tap()
-        let pausedSubmit = app.buttons["morde.task.clarification.submit"]
-        XCTAssertTrue(pausedSubmit.isEnabled)
-        pausedSubmit.tap()
+        selectIntent(pausedNone, in: pausedPicker)
+        submit.tap()
         let pausedCompleted = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "label CONTAINS %@", "已完成"),
-            object: app.staticTexts["morde.task.status"])
+            object: app.staticTexts["morde.taskDynamics.status"])
         XCTAssertEqual(XCTWaiter.wait(for: [pausedCompleted], timeout: 15), .completed,
                        "The route clarification must remain answerable while the Task is paused.")
         app.terminate()
@@ -2926,13 +3229,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskFileFetchShowsSafeProgressAndDoesNotBlockIndependentMessages() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
-            "-morde.localTaskPagesFixture", "-morde.localTaskFileFetchFixture",
+            "-morde.localTaskPagesFixture", "-morde.localTaskFileFetchFixture", "-morde.localTaskSequentialSendFixture",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
-        ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        ], resetExistingAccount: true, localFixturePort: 49731)
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -2977,6 +3279,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         }
 
         app.buttons["morde.task.back"].tap()
+        app.buttons["morde.nav.tab.tasks"].tap()
         let otherTask = app.buttons["morde.tasks.row.q0000002"]
         XCTAssertTrue(otherTask.waitForExistence(timeout: 10),
                       "An offline file request must not lock the task list.")
@@ -2993,8 +3296,10 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         composer.tap()
         composer.typeText(independentMessage + "\n")
         XCTAssertTrue(app.staticTexts[independentMessage].waitForExistence(timeout: 20))
+        let accepted = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["Sent", "已发送"])).firstMatch
+        XCTAssertTrue(accepted.waitForExistence(timeout: 20), "The independent message must have a Portal receipt.")
 
-        app.buttons["morde.nav.tab.tasks"].tap()
+        app.buttons["morde.nav.tab.chat"].tap()
         XCTAssertTrue(task.waitForExistence(timeout: 10))
         task.tap()
         let scroll = app.scrollViews["morde.task.detailScroll"]
@@ -3029,22 +3334,43 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskDetailRequestsFixture",
             "-morde.localTaskPagesOtherWaitReasonFixture",
-        ])
+        ], resetExistingAccount: true)
         app.buttons["morde.nav.tab.tasks"].tap()
 
         let task = app.buttons["morde.tasks.row.q0000101"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
-        let status = app.staticTexts["morde.task.status"]
+        let status = app.staticTexts["morde.taskDynamics.status"]
         XCTAssertTrue(status.waitForExistence(timeout: 15))
         XCTAssertTrue(status.label.contains("操作结果待核对"))
-        XCTAssertTrue(status.label.contains("Review operation result"))
-        XCTAssertTrue(app.buttons["morde.task.action.cancel"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
         XCTAssertFalse(app.buttons["morde.task.clarification.submit"].exists)
         attachScreen(app, named: "MDA-04 task waiting for operation result review")
+    }
+
+    func testMordeRestrictedTaskHistoryKeepsAuthorizedStoppingStatus() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskPagesFixture", "-morde.localTaskPagesTaskDetailRequestsFixture",
+            "-morde.localStatusOnlyRevocationFixture", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ])
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let row = app.buttons["morde.tasks.row.q0000101"]
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+
+        let status = app.staticTexts["morde.taskDynamics.status"]
+        let stopped = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "正在停止"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [stopped], timeout: 20), .completed)
+        XCTAssertTrue(app.staticTexts["morde.task.activity.restricted"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["morde.task.objective"].label, "Local approval fixture")
+        XCTAssertFalse(app.descendants(matching: .any)["morde.task.loadError"].exists)
+        XCTAssertFalse(app.buttons["morde.task.approval.approve.r0000001"].exists)
+        XCTAssertFalse(app.buttons["morde.task.approval.reject.r0000001"].exists)
+        XCTAssertFalse(app.staticTexts["Accept the local fixture action?"].exists)
+        XCTAssertFalse(app.buttons["morde.task.action.cancel"].exists)
     }
 
     func testMordeTaskDetailShowsPermissionErrorWithoutTaskActions() {
@@ -3085,15 +3411,15 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
-            "-morde.localTaskPagesTimelineRecoveryFixture",
+            "-morde.localTaskPagesEventChainTimelineFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
+        app.buttons["morde.nav.tab.approvals"].tap()
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
+        let eventChain = app.buttons["mif.approval.timeline.q0000101"]
+        XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
+        eventChain.tap()
 
-        let task = app.buttons["morde.tasks.row.q0000101"]
-        XCTAssertTrue(task.waitForExistence(timeout: 15))
-        task.tap()
-
-        let timelineError = app.descendants(matching: .any)["morde.task.activity.timelineError"]
+        let timelineError = app.descendants(matching: .any)["morde.eventChain.timelineError"]
         XCTAssertTrue(timelineError.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["Retry loading"].exists,
                        "A task event connection failure must not add a retry button.")
@@ -3126,17 +3452,18 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
-            "-morde.localTaskPagesTimelineRecoveryFixture",
+            "-morde.localTaskPagesEventChainTimelineFixture",
             "-morde.localTaskPagesTimelineUnconfirmedFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
+        app.buttons["morde.nav.tab.approvals"].tap()
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
+        let eventChain = app.buttons["mif.approval.timeline.q0000101"]
+        XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
+        eventChain.tap()
 
-        let task = app.buttons["morde.tasks.row.q0000101"]
-        XCTAssertTrue(task.waitForExistence(timeout: 15))
-        task.tap()
-
-        let history = app.descendants(matching: .any)["morde.task.activity.unconfirmedHistory"]
+        let history = app.staticTexts["尚未确认任务事件历史。"]
         XCTAssertTrue(history.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["morde.eventChain.noHistory"].exists)
         XCTAssertFalse(app.buttons["Retry loading"].exists,
                        "Unconfirmed history remains an informational state without an extra button.")
         attachScreen(app, named: "MDA-04 unconfirmed task history without retry button")
@@ -3144,14 +3471,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskApprovalLocksTaskActionsWhileSubmitting() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000101"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskDetailRequestsFixture",
             "-morde.localTaskPagesApprovalDelayFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000101"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -3235,14 +3561,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskClarificationLocksTaskActionsWhileSubmitting() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000102"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskDetailRequestsFixture",
             "-morde.localTaskPagesClarificationDelayFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000102"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -3252,6 +3577,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertTrue(answer.waitForExistence(timeout: 15))
         answer.tap()
         answer.typeText("Synthetic response")
+        app.buttons["morde.task.clarification.keyboardDone"].tap()
         XCTAssertTrue(submit.isEnabled)
         XCTAssertTrue(cancel.exists)
         attachScreen(app, named: "MDA-04 waiting clarification actions before submission")
@@ -3324,13 +3650,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskDetailPauseLocksActionsAndRefreshesStatus() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskActionDelayFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -3357,13 +3682,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskDetailRetriesUnknownPauseThroughTheExistingAction() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskPagesTaskActionUnknownRetryFixture",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -3477,18 +3801,25 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let taskList = app.scrollViews["morde.tasks.list"]
         XCTAssertTrue(taskList.waitForExistence(timeout: 10))
         let expectedStatuses = [
-            ("q0000001", "已排队"), ("q0000002", "运行中"),
+            ("q0000001", "已排队"), ("q0000002", "执行中"),
             ("q0000003", "等你确认"), ("q0000004", "已暂停"),
             ("q0000005", "已完成"), ("q0000006", "任务失败"),
             ("q0000007", "已取消"), ("q0000008", "状态未知"),
         ]
+        let more = app.buttons["morde.tasks.more"]
+        func reveal(_ row: XCUIElement) {
+            for _ in 0..<12 where !row.exists {
+                if more.isHittable { more.tap() } else { taskList.swipeUp() }
+            }
+        }
         for (taskID, expectedLabel) in expectedStatuses {
             let status = app.staticTexts["morde.tasks.row.status.\(taskID)"]
-            for _ in 0..<10 where !status.exists { taskList.swipeUp() }
+            reveal(status)
             XCTAssertTrue(status.waitForExistence(timeout: 10), "Missing status for \(taskID)")
             XCTAssertEqual(status.label, expectedLabel, "Unexpected status for \(taskID)")
-            XCTAssertFalse(app.staticTexts["morde.tasks.row.detail.\(taskID)"].exists,
-                           "A zero-step summary must not add a false progress line.")
+            let summary = app.staticTexts["morde.tasks.row.detail.\(taskID)"]
+            XCTAssertEqual(summary.label, taskID == "q0000002" ? "正在处理你的请求。" : "没有记录的步骤",
+                           "A zero-step summary must describe the current state without inventing completed work.")
         }
         XCTAssertFalse(app.buttons["morde.task.action.pause"].exists)
         XCTAssertFalse(app.buttons["morde.task.action.resume"].exists)
@@ -3496,8 +3827,10 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-03-task-list-known-and-unknown-statuses")
 
         let lastTaskRow = app.buttons["morde.tasks.row.q0000020"]
-        for _ in 0..<12 { taskList.swipeUp() }
+        reveal(lastTaskRow)
+        for _ in 0..<3 { taskList.swipeUp() }
         XCTAssertTrue(lastTaskRow.waitForExistence(timeout: 5))
+        XCTAssertFalse(more.exists)
         let tabBarButton = app.buttons["morde.nav.tab.chat"]
         XCTAssertTrue(lastTaskRow.isHittable, "The last row should be visible after scrolling to the content end.")
         XCTAssertEqual(tabBarButton.frame.minY - 5 - lastTaskRow.frame.maxY, 30, accuracy: 3,
@@ -3513,12 +3846,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let taskList = app.scrollViews["morde.tasks.list"]
         XCTAssertTrue(taskList.waitForExistence(timeout: 10))
         XCTAssertFalse(app.descendants(matching: .any)["morde.tasks.empty"].exists)
-        XCTAssertFalse(app.buttons["morde.tasks.loadMore"].exists)
-
+        let more = app.buttons["morde.tasks.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        more.tap()
         let nextPageTask = app.buttons["morde.tasks.row.q0000001"]
-        for _ in 0..<10 where !nextPageTask.exists { taskList.swipeUp() }
         XCTAssertTrue(nextPageTask.waitForExistence(timeout: 15),
-                      "An empty cursor page should continue automatically without adding a load-more button.")
+                      "More tasks should use the server cursor even when the previous page was empty.")
+        XCTAssertFalse(more.exists)
     }
 
     func testMordeTaskListRecoversFromLoadFailureWithPullToRefresh() {
@@ -3582,6 +3916,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
         eventChain.tap()
@@ -3604,6 +3939,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
         eventChain.tap()
@@ -3636,6 +3972,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
         eventChain.tap()
@@ -3657,6 +3994,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
         eventChain.tap()
@@ -3678,6 +4016,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 15))
         eventChain.tap()
@@ -3707,12 +4046,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         signInLocalFixtureAccount(app, name: "account-a")
         app.buttons["morde.nav.tab.approvals"].tap()
 
-        let accountAEventChain = app.buttons.matching(NSPredicate(
-            format: "identifier == %@ AND label BEGINSWITH %@",
-            "mif.approval.card.q0000001:r0000001:1", "详情:"
-        )).firstMatch
-        XCTAssertTrue(accountAEventChain.waitForExistence(timeout: 15))
-        accountAEventChain.tap()
+        openApprovalDetails(app, taskID: "q0000001", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000001"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 10))
         eventChain.tap()
@@ -3727,12 +4061,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         signInLocalFixtureAccount(app, name: "account-b")
         app.buttons["morde.nav.tab.approvals"].tap()
 
-        let accountBEventChain = app.buttons.matching(NSPredicate(
-            format: "identifier == %@ AND label BEGINSWITH %@",
-            "mif.approval.card.q0000001:r0000001:1", "详情:"
-        )).firstMatch
-        XCTAssertTrue(accountBEventChain.waitForExistence(timeout: 15))
-        accountBEventChain.tap()
+        openApprovalDetails(app, taskID: "q0000001", requestID: "r0000001")
         XCTAssertTrue(eventChain.waitForExistence(timeout: 10))
         eventChain.tap()
         XCTAssertTrue(taskTitle.waitForExistence(timeout: 15))
@@ -3758,6 +4087,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["account-a-private-event"].exists)
     }
 
+    private func openApprovalDetails(_ app: XCUIApplication, taskID: String, requestID: String,
+                                     file: StaticString = #filePath, line: UInt = #line) {
+        let details = app.buttons["mif.approval.details.\(taskID):\(requestID):1"]
+        XCTAssertTrue(details.waitForExistence(timeout: 15), file: file, line: line)
+        details.tap()
+    }
+
     func testMordeApprovalInboxShowsOnlyConfirmedDecisions() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
@@ -3766,22 +4102,25 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
-        let count = app.staticTexts["mif.approval.count"]
-        XCTAssertTrue(count.waitForExistence(timeout: 20))
-        XCTAssertEqual(count.label, "1 件", "The compact header count should match the design label")
+        let range = app.staticTexts["mif.approval.range"]
+        XCTAssertTrue(range.waitForExistence(timeout: 20))
+        XCTAssertEqual(range.label, "1–1 / 1", "Exactly one confirmed approval is on this page.")
         XCTAssertTrue(app.buttons["mif.approval.reject.q0000101:r0000001:1"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["mif.approval.approve.q0000101:r0000001:1"].exists)
         XCTAssertFalse(app.descendants(matching: .any)["mif.approval.partial"].exists)
         attachScreen(app, named: "MDA-06-single-confirmed-approval-before-decision")
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertEqual(eventChain.label, "看事件链 ›")
+        app.buttons["关闭"].tap()
         let approve = app.buttons["mif.approval.approve.q0000101:r0000001:1"]
         approve.tap()
         let decisionSubmitted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
                                                           object: approve)
         XCTAssertEqual(XCTWaiter.wait(for: [decisionSubmitted], timeout: 10), .completed,
                        "The accepted decision should replace the response buttons while task status refreshes.")
-        XCTAssertTrue(eventChain.exists, "The event-chain link must remain available after a decision is submitted.")
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
+        XCTAssertTrue(eventChain.exists, "While the refreshed Task still reports this request pending, its event chain remains available.")
         eventChain.tap()
         XCTAssertEqual(app.staticTexts["morde.eventChain.taskTitle"].waitForExistence(timeout: 15), true)
         XCTAssertEqual(app.staticTexts["morde.eventChain.taskTitle"].label, "Local approval fixture")
@@ -3792,13 +4131,16 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         launchLocalChat(app, additionalArguments: ["-morde.localTaskPagesFixture"])
         app.buttons["morde.nav.tab.approvals"].tap()
 
+        openApprovalDetails(app, taskID: "q0000101", requestID: "r0000001")
         let eventChain = app.buttons["mif.approval.timeline.q0000101"]
         XCTAssertTrue(eventChain.waitForExistence(timeout: 20))
+        app.buttons["关闭"].tap()
         app.buttons["mif.approval.approve.q0000101:r0000001:1"].tap()
-        let linkHidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
-                                                   object: eventChain)
-        XCTAssertEqual(XCTWaiter.wait(for: [linkHidden], timeout: 15), .completed,
-                       "Hide the event-chain shortcut only after refreshed Task details confirm the approval is no longer pending.")
+        let empty = app.descendants(matching: .any)["mif.approval.empty.container"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 15),
+                      "The refreshed inbox should confirm there are no remaining requests.")
+        XCTAssertFalse(app.buttons["mif.approval.details.q0000101:r0000001:1"].exists)
+        XCTAssertFalse(eventChain.exists)
     }
 
     func testMordeApprovalCountIsHiddenWhenTaskDetailsArePartial() {
@@ -3810,7 +4152,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         app.buttons["morde.nav.tab.approvals"].tap()
 
         XCTAssertTrue(app.descendants(matching: .any)["mif.approval.partial"].waitForExistence(timeout: 20))
-        XCTAssertFalse(app.staticTexts["mif.approval.count"].exists,
+        XCTAssertFalse(app.staticTexts["mif.approval.range"].exists,
                        "A partial task-detail read must not be presented as a confirmed count.")
         XCTAssertTrue(app.buttons["mif.approval.approve.q0000101:r0000001:1"].exists)
         XCTAssertFalse(app.buttons.matching(
@@ -3827,7 +4169,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         app.buttons["morde.nav.tab.approvals"].tap()
 
         XCTAssertTrue(app.staticTexts["mif.approval.unconfirmed"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.staticTexts["mif.approval.count"].exists,
+        XCTAssertFalse(app.staticTexts["mif.approval.range"].exists,
                        "A failed approval-list request must not show a confirmed zero count.")
         XCTAssertFalse(app.descendants(matching: .any)["mif.approval.empty.container"].exists,
                        "An unavailable list must not be presented as a confirmed empty inbox.")
@@ -3845,11 +4187,10 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let refreshEnd = approvalsList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
         refreshStart.press(forDuration: 0.1, thenDragTo: refreshEnd)
 
-        let confirmedCount = app.staticTexts["mif.approval.count"]
-        XCTAssertTrue(confirmedCount.waitForExistence(timeout: 20),
-                      "Pull-to-refresh should recover the approval list after its first failed request.")
-        XCTAssertTrue(confirmedCount.label.contains("0"))
-        XCTAssertTrue(app.descendants(matching: .any)["mif.approval.empty.container"].exists)
+        let empty = app.descendants(matching: .any)["mif.approval.empty.container"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 20),
+                      "Pull-to-refresh should confirm an empty inbox after the first request failed.")
+        XCTAssertFalse(app.staticTexts["mif.approval.range"].exists)
         XCTAssertFalse(app.staticTexts["mif.approval.unconfirmed"].exists)
     }
 
@@ -3861,8 +4202,9 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         ])
         app.buttons["morde.nav.tab.approvals"].tap()
 
-        let mediaRequest = app.staticTexts["Save generated image?"]
+        let mediaRequest = app.buttons["mif.approval.details.q1234567:r1234567:1"]
         XCTAssertTrue(mediaRequest.waitForExistence(timeout: 20))
+        XCTAssertTrue(mediaRequest.label.contains("Save generated image?"))
         XCTAssertTrue(app.staticTexts[
             "媒体审批必须在带预览的任务视图中处理；此收件箱不支持批准或拒绝。"
         ].exists)
@@ -3872,8 +4214,10 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH %@", "mif.approval.reject.q1234567:")
         ).firstMatch.exists)
-        XCTAssertTrue(app.buttons["mif.approval.timeline.q1234567"].exists,
-                      "Only the existing event-chain route should remain visible from this inbox card.")
+        mediaRequest.tap()
+        XCTAssertTrue(app.buttons["mif.approval.timeline.q1234567"].exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "mif.approval.approve.")).firstMatch.exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "mif.approval.reject.")).firstMatch.exists)
         attachScreen(app, named: "MDA-06-media-approval-preview-required")
     }
 
@@ -3929,20 +4273,19 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         app.buttons["morde.nav.tab.approvals"].tap()
 
         let approve = app.buttons["mif.approval.approve.q1234567:r1234567:1"]
-        let count = app.staticTexts["mif.approval.count"]
+        let range = app.staticTexts["mif.approval.range"]
         XCTAssertTrue(approve.waitForExistence(timeout: 20))
-        XCTAssertTrue(count.label.contains("1"))
+        XCTAssertEqual(range.label, "1–1 / 1")
         approve.tap()
 
         let staleDecisionRemoved = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
                                                               object: approve)
         XCTAssertEqual(XCTWaiter.wait(for: [staleDecisionRemoved], timeout: 20), .completed,
                        "A version conflict followed by a completed task refresh must remove the stale decision.")
-        let zeroCount = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "0"),
-                                                   object: count)
-        XCTAssertEqual(XCTWaiter.wait(for: [zeroCount], timeout: 10), .completed,
-                       "The header count must reflect the refreshed server task state.")
-        XCTAssertTrue(app.descendants(matching: .any)["mif.approval.empty"].exists)
+        let empty = app.descendants(matching: .any)["mif.approval.empty.container"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 10),
+                      "The refreshed server task state should confirm an empty inbox.")
+        XCTAssertFalse(range.exists)
     }
 
     func testMordeApprovalDisablesBothDecisionsWhileSubmitting() {
@@ -4334,7 +4677,8 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         XCTAssertEqual(settingsTitle.frame.minX, back.frame.maxX + 10, accuracy: 1)
         XCTAssertEqual(app.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH %@", "morde.settings.row.")
-        ).count, 9)
+        ).count, 10)
+        XCTAssertTrue(app.buttons["morde.settings.row.personalMemory"].exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已用")).firstMatch.exists)
         let accountRow = app.buttons["morde.settings.row.account"]
         XCTAssertTrue(accountRow.exists)
@@ -4743,7 +5087,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
         let refreshError = app.descendants(matching: .any)["morde.resources.loadError"]
         XCTAssertTrue(refreshError.waitForExistence(timeout: 15))
-        let host = app.buttons["morde.resources.host.open.h0000001"]
+        let host = app.buttons["morde.resources.host.open.h0000008"]
         XCTAssertFalse(host.exists)
         let resourceList = app.scrollViews["morde.resources.scroll"]
         XCTAssertTrue(resourceList.exists)
@@ -5032,23 +5376,27 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "MDA-01-project-entry-removed-workitem-project-scope-retained")
     }
 
-    func testMordeEmptyComposerSendFocusesInput() {
+    func testMordeComposerOffersSendWhenTextIsEntered() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app)
 
         let composer = app.textFields["morde.chat.composer"]
         let send = app.buttons["morde.task.send"]
         XCTAssertTrue(composer.waitForExistence(timeout: 15))
+        let microphone = app.buttons["morde.chat.composer.mic"]
+        XCTAssertTrue(microphone.waitForExistence(timeout: 10))
+        XCTAssertFalse(send.exists, "A blank draft must not submit a message.")
+        composer.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        composer.typeText("Test draft")
         XCTAssertTrue(send.waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons["morde.chat.composer.mic"].exists,
-                       "Voice input is available from the long-press chat menu, not as an extra composer button.")
         XCTAssertTrue(send.isEnabled)
-        send.tap()
-
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10),
-                      "The design's empty send control should focus the composer without submitting an empty message.")
+        XCTAssertFalse(microphone.exists)
         XCTAssertFalse(app.descendants(matching: .any)["morde.chat.taskSummary"].exists)
-        attachScreen(app, named: "MDA-02 empty composer send")
+        composer.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Test draft".count))
+        XCTAssertTrue(microphone.waitForExistence(timeout: 5))
+        XCTAssertFalse(send.exists)
+        attachScreen(app, named: "MDA-02 empty composer")
     }
 
     func testMordeChatAttachmentLimitRejectsExpandedPDFSet() {
@@ -5099,7 +5447,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskSSEFixture", "-morde.localTaskSequentialSendFixture", "-morde.localTaskQueueFixture",
-        ], resetExistingAccount: true)
+        ], resetExistingAccount: true, localFixturePort: 49732)
 
         selectChatTaskTarget(app, taskID: "q1234567")
         XCTAssertEqual(app.staticTexts["morde.chat.header.status"].label, "进行中…",
@@ -5597,13 +5945,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskFileFetchShowsOfflineWaitProgressAndCancellation() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskFileFetchFixture",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -5654,6 +6002,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                        "The subsequent status projection should confirm cancellation.")
 
         app.buttons["morde.task.back"].tap()
+        app.buttons["morde.nav.tab.tasks"].tap()
         let otherTask = app.buttons["morde.tasks.row.q0000002"]
         XCTAssertTrue(otherTask.waitForExistence(timeout: 10),
                       "A waiting PC file request must not remove or block an independent Task.")
@@ -5661,13 +6010,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskFileFetchOpensVerifiedRawOnlyPDF() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskFileFetchFixture",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -5706,13 +6055,13 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     func testMordeTaskFileFetchRejectsTamperedContentAndDeletesRetainedCopy() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        app.launchEnvironment["MORDE_LOCAL_CONVERSATION_TASK_ID"] = "q0000001"
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskPagesFixture",
             "-morde.localTaskFileFetchFixture",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
         ])
-        app.buttons["morde.nav.tab.tasks"].tap()
-        let task = app.buttons["morde.tasks.row.q0000001"]
+        let task = app.buttons["morde.taskDetail.open"]
         XCTAssertTrue(task.waitForExistence(timeout: 15))
         task.tap()
 
@@ -5887,14 +6236,20 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         send.tap()
         XCTAssertTrue(app.staticTexts["Synthetic attachment request accepted."].waitForExistence(timeout: 30))
 
-        let attachmentIDs = app.staticTexts.matching(
-            NSPredicate(format: "label MATCHES %@", "[0-9a-f]{8}")
-        )
-        XCTAssertGreaterThan(attachmentIDs.count, 0,
-                             "The accepted image and PDF should retain opaque attachment references.")
-        XCTAssertEqual(app.buttons.matching(
-            NSPredicate(format: "label MATCHES %@", "[0-9a-f]{8}")
-        ).count, 0, "Attachments without current account library proof must not be tappable.")
+        app.buttons["morde.nav.tab.resources"].tap()
+        app.buttons["morde.nav.menu"].tap()
+        app.buttons["morde.nav.drawer.library"].tap()
+        app.buttons["morde.library.source.myUploads"].tap()
+        XCTAssertTrue(app.staticTexts["这一类暂时没有"].waitForExistence(timeout: 15),
+                      "My uploads must show its confirmed empty category after both records were removed.")
+        app.buttons["morde.nav.tab.chat"].tap()
+        let references = NSPredicate(format: "identifier MATCHES %@", "morde[.]chat[.]message[.]attachment[.]pa_[0-9a-f]{32}")
+        let acceptedAttachments = app.descendants(matching: .any).matching(references)
+        XCTAssertTrue(acceptedAttachments.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(Set(acceptedAttachments.allElementsBoundByIndex.map(\.identifier)).count, 2,
+                                    "The accepted image and PDF should retain distinct opaque attachment references.")
+        XCTAssertEqual(app.buttons.matching(references).count, 0,
+                       "Attachments without current account library proof must not be tappable.")
         XCTAssertFalse(app.descendants(matching: .any)["morde.attachment.preview.image"].exists)
         XCTAssertFalse(app.alerts["请求失败"].exists,
                        "Unavailable attachment metadata should not produce a preview or a false success alert.")
@@ -6077,12 +6432,12 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
                        "Account A's attachment must not appear in Account B's library.")
     }
 
-    func testMordePersonalAttachmentPreviewCancelsWhenSyncIsDisabledWhileLoading() {
+    func testMordePersonalAttachmentPreviewCancelsWhenLibraryReadIsRevokedWhileLoading() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localChatAttachmentFixture",
             "-morde.localChatAttachmentDownloadDelayFixture",
-            "-morde.localAttachmentPreviewSyncDisableFixture",
+            "-morde.localAttachmentPreviewReadRevokedFixture",
         ])
 
         XCTAssertTrue(app.staticTexts["fixture-image.jpg"].waitForExistence(timeout: 40))
@@ -6104,20 +6459,20 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         image.tap()
         let loadingPreview = app.descendants(matching: .any)["morde.attachment.preview.scroll"]
         XCTAssertTrue(loadingPreview.waitForExistence(timeout: 10),
-                      "The attachment should be loading before personal-data sync is disabled.")
+                      "The attachment should be loading before the library read is denied.")
 
         let previewClosed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
                                                       object: loadingPreview)
         XCTAssertEqual(XCTWaiter.wait(for: [previewClosed], timeout: 10), .completed,
-                       "Disabling personal-data sync should dismiss the protected preview immediately.")
+                       "Revoking library read access should dismiss the protected preview immediately.")
         XCTAssertTrue(app.staticTexts["不可用"].waitForExistence(timeout: 10),
-                      "The library should report unavailable while personal-data sync is disabled.")
+                      "The library should report unavailable when the server denies its read.")
 
         Thread.sleep(forTimeInterval: 3.5)
         XCTAssertFalse(app.alerts["请求失败"].exists,
-                       "A late download response after sync is disabled must not show a stale error.")
+                       "A late download response after read access is revoked must not show a stale error.")
         XCTAssertFalse(app.descendants(matching: .any)["morde.attachment.preview.image"].exists,
-                       "A disabled personal-data scope must not reopen its pending preview.")
+                       "A revoked library read must not reopen the pending preview.")
     }
 
     func testMordeLibraryShowsUnavailableInsteadOfEmptyWhenPersonalSyncFails() {
@@ -6656,9 +7011,24 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
     private func launchLocalChat(_ app: XCUIApplication, additionalArguments: [String] = [],
                                  loginName: String = "morde-design-test",
-                                 resetExistingAccount: Bool = false) {
-        // Keep fixture requests on loopback so a URLProtocol regression cannot reach a real Portal.
-        app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",
+                                 resetExistingAccount: Bool = false,
+                                 useExternalWaitHTTPFixture: Bool = false,
+                                 localFixturePort: Int = 49713) {
+        let localOrigin: String
+        if useExternalWaitHTTPFixture {
+            do {
+                let fixture = try IOS03ExternalWaitPortalFixture()
+                externalWaitFixtureServer = fixture
+                localOrigin = fixture.origin
+            } catch {
+                XCTFail("Could not start the simulator-local Portal fixture: \(error.localizedDescription)")
+                return
+            }
+        } else {
+            localOrigin = "https://127.0.0.1:\(localFixturePort)"
+        }
+        // Keep fixture requests on loopback so synthetic test credentials never reach a real Portal.
+        app.launchArguments = ["-morde.server", localOrigin, "-morde.localRegistrationStub",
                                "-morde.localRegistrationApproved", "-morde.localMainChatFixture"] + additionalArguments
         app.launch()
         if resetExistingAccount {
@@ -6731,23 +7101,40 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         let activeTask = app.descendants(matching: .any)["morde.chat.taskTarget.option.\(taskID)"]
         XCTAssertTrue(activeTask.waitForExistence(timeout: 10),
                       "The active conversation task should be selectable from Task options.")
-        activeTask.tap()
-        app.buttons["morde.chat.taskOptions.done"].tap()
-        XCTAssertFalse(app.descendants(matching: .any)["morde.chat.taskTarget"].exists,
+        let selected = NSPredicate(format: "value ENDSWITH %@", " · \(taskID)")
+        for _ in 0..<2 {
+            guard waitForHittable(activeTask) else { break }
+            activeTask.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            if XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: selected, object: target)],
+                              timeout: 4) == .completed { break }
+        }
+        XCTAssertTrue(selected.evaluate(with: target), "The selected conversation task must be reflected in Task options.")
+        XCTAssertTrue(waitForHittable(done))
+        done.tap()
+        let sheetClosed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: target)
+        XCTAssertEqual(XCTWaiter.wait(for: [sheetClosed], timeout: 10), .completed,
                        "Closing Task options should leave the composer free of a target button.")
     }
 
-    private func assertChatLongPressMenuOffersStopTask(_ app: XCUIApplication, taskID: String) {
+    @discardableResult
+    private func assertChatLongPressMenuOffersStopTask(_ app: XCUIApplication, taskID: String) -> XCUIElement {
         let actions = app.descendants(matching: .any)["morde.chat.actions"]
         XCTAssertTrue(actions.waitForExistence(timeout: 10))
         actions.press(forDuration: 1)
         let stopMenu = app.buttons["morde.chat.action.stopTask"]
         XCTAssertTrue(stopMenu.waitForExistence(timeout: 5),
                       "Stopping an active Task should remain available from the existing chat menu.")
-        stopMenu.tap()
-        let stopAction = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", taskID)).firstMatch
-        XCTAssertTrue(stopAction.waitForExistence(timeout: 5),
-                      "The menu should expose the matching active Task's stop action.")
+        let stopAction = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ OR (label ENDSWITH %@ AND (label BEGINSWITH %@ OR label BEGINSWITH %@))",
+            "morde.chat.action.stopTask.\(taskID)", " · \(taskID)", "停止", "Stop ")).firstMatch
+        for _ in 0..<2 where !stopAction.exists {
+            guard stopMenu.exists, stopMenu.isEnabled else { break }
+            // The system context-menu cell exposes its submenu as a trailing disclosure.
+            stopMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+            _ = stopAction.waitForExistence(timeout: 4)
+        }
+        XCTAssertTrue(stopAction.exists, "The menu should expose the matching active Task's stop action.")
+        return stopAction
     }
 
     private func signOutCurrentMordeAccount(_ app: XCUIApplication) {

@@ -34,8 +34,8 @@ func TestH01CurrentHistoryReadsAroundOldMessageWithBoundCursor(t *testing.T) {
 		suppressed:              map[string]struct{}{},
 	}
 	broker.store = &cloudDSHGoalTaskStore{cloudDSHBrokerTaskStore: baseStore}
-	// The current-history fixture wraps TaskStore while replacing only its message reader.
-	store := &h01CurrentHistoryTaskStore{TaskStore: broker.store, history: historyStore}
+	// The fixture wraps the broker store while replacing only its message reader.
+	store := &h01CurrentHistoryTaskStore{CloudDSHToolBrokerStore: broker.store, history: historyStore}
 	broker.store = store
 	first, err := broker.execute(context.Background(), claimed, ModelToolCall{CallID: "h01_anchor_first",
 		Name: cloudDSHCurrentHistorySearchToolName, Arguments: h01CurrentHistoryArguments(t, anchorID, "")}, false, nil)
@@ -89,7 +89,7 @@ func TestH01CurrentHistoryUnavailableAnchorDoesNotInventMessages(t *testing.T) {
 	}
 	historyStore := &cloudDSHHistoryTaskStore{cloudDSHBrokerTaskStore: baseStore,
 		messages: map[string]MessagePage{claimed.ConversationID: {Items: items}}, suppressed: map[string]struct{}{}}
-	broker.store = &h01CurrentHistoryTaskStore{TaskStore: broker.store, history: historyStore}
+	broker.store = &h01CurrentHistoryTaskStore{CloudDSHToolBrokerStore: broker.store, history: historyStore}
 	missingID, err := domain.NewMessageID()
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestH01CurrentHistoryUnavailableAnchorDoesNotInventMessages(t *testing.T) {
 }
 
 type h01CurrentHistoryTaskStore struct {
-	TaskStore
+	CloudDSHToolBrokerStore
 	history *cloudDSHHistoryTaskStore
 }
 

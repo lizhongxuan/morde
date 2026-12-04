@@ -123,7 +123,7 @@ FROM task_batch_items WHERE task_id = $1 ORDER BY created_at, id;
 
 -- name: ListTaskArtifacts :many
 SELECT id, task_id, step_id, label, path, media_type, created_at, batch_item_id, batch_attempt,
-       workspace_id, workspace_revision, size_bytes, sha256
+       workspace_id, workspace_revision, size_bytes, sha256, task_revision
 FROM task_artifacts WHERE task_id = $1 ORDER BY created_at, id;
 
 -- name: ListTaskEvents :many
@@ -131,3 +131,20 @@ SELECT * FROM task_events
 WHERE task_id = $1 AND sequence > $2
 ORDER BY sequence
 LIMIT $3;
+
+-- name: HasCurrentTaskUnfixedCandidate :one
+SELECT EXISTS (
+  SELECT 1
+  FROM (
+    SELECT payload, result_content_sha256
+    FROM task_events
+    WHERE task_id = sqlc.arg(task_id)
+      AND task_revision = sqlc.arg(task_revision)::bigint
+      AND event_type = 'task.result'
+    ORDER BY sequence DESC
+    LIMIT 1
+  ) AS latest_result
+  WHERE latest_result.payload->>'step_id' = sqlc.arg(step_id)::text
+    AND latest_result.payload->'detail'->>'workspace_candidate_state' = 'unfixed'
+    AND latest_result.result_content_sha256 = sha256(convert_to(sqlc.arg(result)::text, 'UTF8'))
+);

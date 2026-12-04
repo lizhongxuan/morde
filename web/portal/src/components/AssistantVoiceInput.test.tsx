@@ -227,9 +227,10 @@ describe('AssistantVoiceInput', () => {
     act(() => vi.advanceTimersByTime(5000));
     expect(screen.queryByRole('timer')).not.toBeInTheDocument();
     act(() => emit({ sessionID: 'native-session', event: 'listening' }));
-    expect(screen.getByRole('timer')).toHaveTextContent('00:00');
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('语音输入状态').textContent?.trim()).toBe('');
     act(() => vi.advanceTimersByTime(2300));
-    expect(screen.getByRole('timer')).toHaveTextContent('00:02');
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
     act(() => {
       emit({ sessionID: 'native-session', event: 'transcript', text: '临时片段', final: false });
       emit({ sessionID: 'native-session', event: 'transcript', text: '第一段', final: true });
@@ -283,7 +284,7 @@ describe('AssistantVoiceInput', () => {
     let acknowledge: ((value: { sessionID: string }) => void) | undefined;
     bridge.startVoiceRecognition.mockImplementation(() => new Promise((resolve) => { acknowledge = resolve; }));
     vi.useFakeTimers();
-    render(<AssistantVoiceInput onTranscript={vi.fn()} compact />);
+    render(<AssistantVoiceInput onTranscript={vi.fn()} />);
     await act(async () => {});
     fireEvent.click(screen.getByRole('button', { name: '开始语音输入' }));
     act(() => vi.advanceTimersByTime(5000));

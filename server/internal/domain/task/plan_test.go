@@ -1,6 +1,8 @@
 package task
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -26,6 +28,78 @@ func TestPlanValidate(t *testing.T) {
 			mutate(&value)
 			if err := value.Validate(); err == nil {
 				t.Fatal("invalid plan was accepted")
+			}
+		})
+	}
+}
+
+func productChangePlanForTest(designReviewOnly bool) *ProductChangePlan {
+	return &ProductChangePlan{
+		EntryPoint: "Projects > Data table", EntryPointEvidence: ProductChangeEvidenceObserved,
+		StateObservations: []ProductChangeStateObservation{
+			{State: ProductChangeStateLoading, Summary: "Rows show a loading indicator.", Evidence: ProductChangeEvidenceObserved},
+			{State: ProductChangeStateError, Summary: "A retry action appears after a request error.", Evidence: ProductChangeEvidenceInferred},
+			{State: ProductChangeStateOriginalEmpty, Summary: "The unfiltered table shows its first-use empty state.", Evidence: ProductChangeEvidenceNotChecked},
+			{State: ProductChangeStateFilteredNoMatch, Summary: "A filter with no matches has a distinct empty result.", Evidence: ProductChangeEvidenceObserved},
+		},
+		ReversibleAssumption: "The empty-state wording can change without changing stored data.",
+		ReversalPlan:         "Restore the previous component copy if the wording is unclear.",
+		MaterialDecision:     "Keep the first-use empty state separate from filtered no-results.",
+		DeliveryImpact:       "Add a distinct no-results state and focused regression coverage.",
+		DesignReviewOnly:     &designReviewOnly,
+	}
+}
+
+func TestPlanProductChangeBoundsStatesAndRoundTrip(t *testing.T) {
+	plan := Plan{TaskRevision: 1, Revision: 2, Goal: "Clarify empty states", CostEstimateState: "unknown",
+		ProductChange: productChangePlanForTest(false), Steps: []PlanStep{{ID: "review", Title: "Review states", Status: PlanStepPending}}}
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("valid product change plan rejected: %v", err)
+	}
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Plan
+	if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(decoded, plan) {
+		t.Fatalf("product change plan round-trip differs: decoded=%+v want=%+v err=%v", decoded.ProductChange, plan.ProductChange, err)
+	}
+
+	for name, mutate := range map[string]func(*ProductChangePlan){
+		"entry point upper bound": func(value *ProductChangePlan) {
+			value.EntryPoint = strings.Repeat("x", MaxProductChangeEntryPointBytes+1)
+		},
+		"entry evidence enum": func(value *ProductChangePlan) { value.EntryPointEvidence = "claimed_by_user" },
+		"summary upper bound": func(value *ProductChangePlan) {
+			value.StateObservations[0].Summary = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"state enum":        func(value *ProductChangePlan) { value.StateObservations[0].State = "no_data" },
+		"evidence enum":     func(value *ProductChangePlan) { value.StateObservations[1].Evidence = "verified_by_server" },
+		"duplicate state":   func(value *ProductChangePlan) { value.StateObservations[1].State = ProductChangeStateLoading },
+		"incomplete states": func(value *ProductChangePlan) { value.StateObservations = value.StateObservations[:3] },
+		"assumption upper bound": func(value *ProductChangePlan) {
+			value.ReversibleAssumption = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"missing reversal": func(value *ProductChangePlan) { value.ReversalPlan = "" },
+		"reversal upper bound": func(value *ProductChangePlan) {
+			value.ReversalPlan = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"decision upper bound": func(value *ProductChangePlan) {
+			value.MaterialDecision = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"impact upper bound": func(value *ProductChangePlan) {
+			value.DeliveryImpact = strings.Repeat("x", MaxProductChangeTextBytes+1)
+		},
+		"missing plan mode": func(value *ProductChangePlan) { value.DesignReviewOnly = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := *productChangePlanForTest(false)
+			invalid.StateObservations = append([]ProductChangeStateObservation(nil), invalid.StateObservations...)
+			mutate(&invalid)
+			candidate := plan
+			candidate.ProductChange = &invalid
+			if err := candidate.Validate(); err == nil {
+				t.Fatal("invalid product change plan was accepted")
 			}
 		})
 	}
@@ -181,6 +255,8 @@ func TestPlanSubmissionInputAllowsUnhashedRequirementLocators(t *testing.T) {
 		"history search result": {Kind: PlanVerificationRequirementUserMessage, Locator: PlanVerificationRequirementHistorySearchResultLocator,
 			HistoryResultToken: "signed.history.result.token"},
 		"project snapshot locator": {Kind: PlanVerificationRequirementProjectFile, WorkspacePath: "AGENTS.md", WorkspaceRevision: &workspaceRevision},
+		"successful task attachment read": {Kind: PlanVerificationRequirementTaskAttachment,
+			Locator: PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: "pa_0123456789abcdef0123456789abcdef"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			check := &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
@@ -259,6 +335,59 @@ func TestPlanSubmissionInputAllowsUnhashedRequirementLocators(t *testing.T) {
 			t.Fatalf("canonical server-resolved plan rejected: %v", err)
 		}
 	})
+}
+
+func TestPlanTaskAttachmentRequirementSourceValidation(t *testing.T) {
+	attachmentID := "pa_0123456789abcdef0123456789abcdef"
+	page := 3
+	input := PlanVerificationRequirementSource{Kind: PlanVerificationRequirementTaskAttachment,
+		Locator: PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: attachmentID, AttachmentPage: &page}
+	plan := Plan{TaskRevision: 1, Revision: 1, Goal: "Check design input", CostEstimateState: "unknown", FixPlan: &FixPlan{},
+		Steps: []PlanStep{{ID: "verify", Title: "Verify the design requirement", Status: PlanStepPending,
+			VerificationApplicability: PlanVerificationApplicabilityCheck,
+			VerificationCheck: &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
+				Command: "go test ./...", CoveragePaths: []string{"server"}, RequirementSource: &input}}}}
+	if err := plan.ValidateSubmissionInput(); err != nil {
+		t.Fatalf("valid attachment source locator rejected: %v", err)
+	}
+	if err := plan.ValidateSubmission(); err == nil {
+		t.Fatal("unresolved attachment locator was accepted as a persisted plan")
+	}
+
+	canonical := PlanVerificationRequirementSource{Kind: PlanVerificationRequirementTaskAttachment,
+		AttachmentID: attachmentID, AttachmentPage: &page, ParentAttachmentID: "pca_1123456789abcdef0123456789abcdef",
+		ReadCallID: "read-design-page-3", ContentSHA256: strings.Repeat("a", 64)}
+	check := *plan.Steps[0].VerificationCheck
+	check.RequirementSource = &canonical
+	plan.Steps[0].VerificationCheck = &check
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("valid canonical attachment source rejected: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*PlanVerificationRequirementSource){
+		"untrusted digest":  func(source *PlanVerificationRequirementSource) { source.ContentSHA256 = strings.Repeat("A", 64) },
+		"missing read call": func(source *PlanVerificationRequirementSource) { source.ReadCallID = "" },
+		"invalid parent ID": func(source *PlanVerificationRequirementSource) {
+			source.ParentAttachmentID = "pa_1123456789abcdef0123456789abcdef"
+		},
+		"page out of range": func(source *PlanVerificationRequirementSource) {
+			value := MaxPlanVerificationAttachmentPage + 1
+			source.AttachmentPage = &value
+		},
+	} {
+		t.Run("reject canonical "+name, func(t *testing.T) {
+			source := canonical
+			mutate(&source)
+			badPlan := plan
+			badPlan.Steps = append([]PlanStep(nil), plan.Steps...)
+			badCheck := *plan.Steps[0].VerificationCheck
+			badCheck.RequirementSource = &source
+			badPlan.Steps[0].VerificationCheck = &badCheck
+			if err := badPlan.Validate(); err == nil {
+				t.Fatal("invalid canonical attachment source was accepted")
+			}
+		})
+	}
 }
 
 func TestPlanRequirementManifestInputAndCanonicalDigest(t *testing.T) {
@@ -396,5 +525,178 @@ func TestPlanRequirementManifestInputUsesLocalRefsAndRejectsModelIdentity(t *tes
 				t.Fatal("model-supplied manifest identity was accepted without App canonicalization")
 			}
 		})
+	}
+}
+
+func TestPlanRequirementRebaseValidatesAllActions(t *testing.T) {
+	base, priorID, currentID := planWithRequirementRebaseFixture(t)
+	for _, test := range []struct {
+		name       string
+		action     PlanRequirementRebaseAction
+		currentIDs []PlanVerificationRequirementID
+	}{
+		{name: "preserve", action: PlanRequirementRebasePreserve, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "reverify", action: PlanRequirementRebaseReverify, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "redo", action: PlanRequirementRebaseRedo, currentIDs: []PlanVerificationRequirementID{currentID}},
+		{name: "remove", action: PlanRequirementRebaseRemove, currentIDs: []PlanVerificationRequirementID{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plan := clonePlanWithRequirementRebase(base)
+			plan.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{{
+				PriorRequirementID: priorID, Action: test.action,
+				CurrentRequirementIDs: append([]PlanVerificationRequirementID(nil), test.currentIDs...),
+			}}
+			if err := plan.Validate(); err != nil {
+				t.Fatalf("valid %s rebase rejected: %v", test.name, err)
+			}
+		})
+	}
+}
+
+func TestPlanRequirementRedoOfSameObligationNeedsNoConfirmation(t *testing.T) {
+	base, _, currentID := planWithRequirementRebaseFixture(t)
+	disposition := PlanRequirementRebaseDisposition{PriorRequirementID: currentID, Action: PlanRequirementRebaseRedo,
+		CurrentRequirementIDs: []PlanVerificationRequirementID{currentID}}
+	base.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{disposition}
+	if err := base.Validate(); err != nil || disposition.NeedsConfirmation() {
+		t.Fatalf("redo of the identical canonical obligation must remain valid without confirmation: %v", err)
+	}
+}
+
+func TestPlanRequirementRebaseRejectsInvalidMappings(t *testing.T) {
+	base, priorID, currentID := planWithRequirementRebaseFixture(t)
+	mutations := map[string]func(*Plan){
+		"unsupported version":           func(plan *Plan) { plan.RequirementRebase.Version = 2 },
+		"prior revision is current":     func(plan *Plan) { plan.RequirementRebase.PriorTaskRevision = plan.TaskRevision },
+		"prior plan revision invalid":   func(plan *Plan) { plan.RequirementRebase.PriorPlanRevision = 0 },
+		"invalid prior manifest digest": func(plan *Plan) { plan.RequirementRebase.PriorManifestSHA256 = "bad" },
+		"invalid prior requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].PriorRequirementID = "rq_bad"
+		},
+		"duplicate prior requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions = append(plan.RequirementRebase.Dispositions,
+				PlanRequirementRebaseDisposition{PriorRequirementID: priorID, Action: PlanRequirementRebaseRemove,
+					CurrentRequirementIDs: []PlanVerificationRequirementID{}})
+		},
+		"invalid current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{"rq_bad"}
+		},
+		"duplicate current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{currentID, currentID}
+		},
+		"unknown current requirement ID": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{
+				PlanVerificationRequirementID("rq_" + strings.Repeat("b", 64)),
+			}
+		},
+		"removed requirement has target": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].Action = PlanRequirementRebaseRemove
+		},
+		"active disposition has no target": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs = []PlanVerificationRequirementID{}
+		},
+		"unknown action": func(plan *Plan) { plan.RequirementRebase.Dispositions[0].Action = "carry" },
+		"too many dispositions": func(plan *Plan) {
+			plan.RequirementRebase.Dispositions = make([]PlanRequirementRebaseDisposition, MaxPlanRequirementRebaseItems+1)
+		},
+		"rebase without current manifest": func(plan *Plan) { plan.RequirementManifest = nil },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			plan := clonePlanWithRequirementRebase(base)
+			plan.RequirementRebase.Dispositions = []PlanRequirementRebaseDisposition{{
+				PriorRequirementID: priorID, Action: PlanRequirementRebaseReverify,
+				CurrentRequirementIDs: []PlanVerificationRequirementID{currentID},
+			}}
+			mutate(&plan)
+			if err := plan.Validate(); err == nil {
+				t.Fatal("invalid requirement rebase was accepted")
+			}
+		})
+	}
+}
+
+func planWithRequirementRebaseFixture(t *testing.T) (Plan, PlanVerificationRequirementID, PlanVerificationRequirementID) {
+	t.Helper()
+	current := PlanVerificationObligation{Statement: "Run the complete test suite", Kind: PlanVerificationCheckTest,
+		ScopeMode: PlanVerificationScopeFullSuite, CoveragePaths: []string{"."},
+		Source: PlanVerificationRequirementSource{Kind: PlanVerificationRequirementUserMessage,
+			MessageID: "m1234567", ContentSHA256: strings.Repeat("a", 64)}}
+	id, err := current.CanonicalID()
+	if err != nil {
+		t.Fatalf("canonical current requirement ID: %v", err)
+	}
+	current.ID = PlanVerificationRequirementID(id)
+	plan := Plan{TaskRevision: 2, Revision: 1, Goal: "Fix behavior", CostEstimateState: "unknown",
+		RequirementManifest: &PlanVerificationRequirementManifest{Version: 1, Obligations: []PlanVerificationObligation{current}},
+		RequirementRebase: &PlanRequirementRebase{Version: 1, PriorTaskRevision: 1, PriorPlanRevision: 3,
+			PriorManifestSHA256: strings.Repeat("b", 64), Dispositions: []PlanRequirementRebaseDisposition{}},
+		Steps: []PlanStep{{ID: "verify", Title: "Run complete test suite", Status: PlanStepPending,
+			VerificationApplicability: PlanVerificationApplicabilityCheck,
+			VerificationCheck: &PlanVerificationCheck{Kind: PlanVerificationCheckTest, Basis: PlanVerificationCheckRequired,
+				Command: "go test ./...", ScopeMode: PlanVerificationScopeFullSuite, CoveragePaths: []string{"."},
+				RequirementIDs: []PlanVerificationRequirementID{current.ID}}}}}
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatalf("compute current manifest digest: %v", err)
+	}
+	plan.RequirementManifest.Digest = digest
+	priorID := PlanVerificationRequirementID("rq_" + strings.Repeat("c", 64))
+	return plan, priorID, current.ID
+}
+
+func clonePlanWithRequirementRebase(value Plan) Plan {
+	clone := value
+	if value.RequirementManifest != nil {
+		manifest := *value.RequirementManifest
+		manifest.Obligations = append([]PlanVerificationObligation(nil), value.RequirementManifest.Obligations...)
+		clone.RequirementManifest = &manifest
+	}
+	clone.Steps = append([]PlanStep(nil), value.Steps...)
+	if value.Steps[0].VerificationCheck != nil {
+		check := *value.Steps[0].VerificationCheck
+		check.RequirementIDs = append([]PlanVerificationRequirementID(nil), check.RequirementIDs...)
+		clone.Steps[0].VerificationCheck = &check
+	}
+	if value.RequirementRebase != nil {
+		rebase := *value.RequirementRebase
+		rebase.Dispositions = append([]PlanRequirementRebaseDisposition(nil), value.RequirementRebase.Dispositions...)
+		clone.RequirementRebase = &rebase
+	}
+	return clone
+}
+
+func TestPlanVerificationWorkingDirectoryValidationAndLegacyEncoding(t *testing.T) {
+	check := PlanVerificationCheck{Kind: PlanVerificationCheckBuild, Basis: PlanVerificationCheckRiskSelected,
+		Command: "go build ./...", CoveragePaths: []string{"server"}}
+	plan := Plan{TaskRevision: 1, Revision: 1, Goal: "Build", CostEstimateState: "unknown",
+		Steps: []PlanStep{{ID: "build", Title: "Build", Status: PlanStepPending, VerificationCheck: &check}}}
+	for _, cwd := range []string{"", ".", "server", "web/portal", "space name/project"} {
+		t.Run("valid "+cwd, func(t *testing.T) {
+			check.WorkingDirectory = cwd
+			if err := plan.Validate(); err != nil {
+				t.Fatalf("canonical directory %q rejected: %v", cwd, err)
+			}
+		})
+	}
+	for _, cwd := range []string{"/server", "../server", "./server", "server/../other", "server//other", "server/", `server\other`, "server\x00", "server\x01", "server\nother", "CON", strings.Repeat("a", 513)} {
+		t.Run("invalid "+cwd, func(t *testing.T) {
+			check.WorkingDirectory = cwd
+			if err := plan.Validate(); err == nil {
+				t.Fatalf("invalid directory %q accepted", cwd)
+			}
+		})
+	}
+	check.WorkingDirectory = ""
+	encoded, err := json.Marshal(check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"]}` {
+		t.Fatalf("legacy root JSON identity changed: %s", encoded)
+	}
+	var legacy PlanVerificationCheck
+	if err := json.Unmarshal(encoded, &legacy); err != nil || legacy.WorkingDirectory != "" {
+		t.Fatalf("legacy root plan did not round-trip: %+v, %v", legacy, err)
 	}
 }

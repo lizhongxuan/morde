@@ -330,7 +330,7 @@ func projectWorkItemPrincipalProjectAndItemID(c *gin.Context) (identity.Principa
 	if !ok {
 		return identity.Principal{}, "", "", false
 	}
-	itemID, ok := safeID(c, "work_item_id", project.ValidID)
+	itemID, ok := safeIDParam(c, "work_item_id", "work_item_id", project.ValidID)
 	if !ok {
 		return identity.Principal{}, "", "", false
 	}

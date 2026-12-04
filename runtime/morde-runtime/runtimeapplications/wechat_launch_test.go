@@ -53,6 +53,16 @@ func TestLaunchIsDurableIdempotentAndStoppedOnlyAfterEmptyReceipt(t *testing.T) 
 	if domain.stopCount() != 1 {
 		t.Fatalf("stop calls = %d, want one", domain.stopCount())
 	}
+	workersDone := make(chan struct{})
+	go func() {
+		installer.launchWorkers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("launch cleanup worker did not finish")
+	}
 	if domain.removeCount() != 1 {
 		t.Fatalf("empty cgroup cleanup calls = %d, want one", domain.removeCount())
 	}

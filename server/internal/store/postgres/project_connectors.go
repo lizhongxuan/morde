@@ -190,7 +190,7 @@ WHERE project_id=$1 AND connector_id=$2 AND connector_owner_id=$3 AND revoked_at
 			return fmt.Errorf("revoke project Task MCP connector grants: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET status='cancelled',result='project connector authorization revoked before dispatch',updated_at=clock_timestamp()
+SET status='cancelled',result='project connector authorization revoked before dispatch',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 FROM tasks t
 WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1 AND o.connector_id=$2
   AND o.status='prepared' AND EXISTS (
@@ -201,7 +201,7 @@ WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1 AND o.connect
 			return fmt.Errorf("cancel prepared project MCP operations: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET cancel_requested=true,result='project connector authorization revoked while call was in flight',updated_at=clock_timestamp()
+SET cancel_requested=true,result='project connector authorization revoked while call was in flight',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 FROM tasks t
 WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1 AND o.connector_id=$2
   AND o.status='dispatched' AND EXISTS (
@@ -267,7 +267,7 @@ WHERE g.task_id=t.id AND g.owner_id=t.owner_id AND g.project_id=$1
 		return fmt.Errorf("revoke removed member project Task connector grants: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET status='cancelled',result='project connector authorization revoked before dispatch',updated_at=clock_timestamp()
+SET status='cancelled',result='project connector authorization revoked before dispatch',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 FROM tasks t
 WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1
   AND (t.initiator_id=$2 OR EXISTS (
@@ -278,7 +278,7 @@ WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1
 		return fmt.Errorf("cancel prepared project connector operations after member removal: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET cancel_requested=true,result='project connector authorization revoked while call was in flight',updated_at=clock_timestamp()
+SET cancel_requested=true,result='project connector authorization revoked while call was in flight',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 FROM tasks t
 WHERE o.task_id=t.id AND o.owner_id=t.owner_id AND t.project_id=$1
   AND (t.initiator_id=$2 OR EXISTS (
@@ -303,7 +303,7 @@ WHERE connector_owner_id=$1 AND connector_id=$2 AND project_id IS NOT NULL AND r
 		return fmt.Errorf("revoke project Task grants for deleted MCP connector: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET status='cancelled',result='project connector was deleted before dispatch',updated_at=clock_timestamp()
+SET status='cancelled',result='project connector was deleted before dispatch',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE o.connector_id=$2 AND o.status='prepared' AND EXISTS (
   SELECT 1 FROM task_mcp_connector_grants g
   WHERE g.task_id=o.task_id AND g.owner_id=o.owner_id AND g.connector_id=o.connector_id
@@ -312,7 +312,7 @@ WHERE o.connector_id=$2 AND o.status='prepared' AND EXISTS (
 		return fmt.Errorf("cancel project connector operations before dispatch: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations o
-SET cancel_requested=true,result='project connector was deleted while call was in flight',updated_at=clock_timestamp()
+SET cancel_requested=true,result='project connector was deleted while call was in flight',result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE o.connector_id=$2 AND o.status='dispatched' AND EXISTS (
   SELECT 1 FROM task_mcp_connector_grants g
   WHERE g.task_id=o.task_id AND g.owner_id=o.owner_id AND g.connector_id=o.connector_id

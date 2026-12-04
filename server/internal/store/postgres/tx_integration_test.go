@@ -840,7 +840,18 @@ func newTemporaryStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		}
 		adminPool.Close()
 	})
-	return New(testPool), testPool
+	store := New(testPool)
+	sealer, err := app.NewSealer(make([]byte, 32))
+	if err != nil {
+		t.Fatalf("initialize operation result test sealer: %v", err)
+	}
+	if err := store.SetOperationResultSealer(sealer); err != nil {
+		t.Fatalf("configure operation result test sealer: %v", err)
+	}
+	if err := store.EnsureOperationResultSealerIdentity(ctx); err != nil {
+		t.Fatalf("verify operation result test sealer: %v", err)
+	}
+	return store, testPool
 }
 
 func createTestUser(t *testing.T, store *Store, quotaHosts, quotaCPU, quotaMemory int) identity.User {

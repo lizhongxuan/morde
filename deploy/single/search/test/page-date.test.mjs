@@ -10,7 +10,7 @@ import test from "node:test";
 import { createUrlReaderLookup } from "../node_modules/mcp-searxng/dist/proxy.js";
 import { assertUrlAllowed, URL_SECURITY_POLICY_DNS_ERROR } from "../node_modules/mcp-searxng/dist/url-security.js";
 import { extractPageDateMetadata } from "../patches/page-date.mjs";
-import { applyPatch, GITHUB_CODE_VIEW_MARKER, HTTPS_REDIRECT_MARKER, PATCH_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
+import { applyPatch, GITHUB_API_FALLBACK_MARKER, GITHUB_CODE_VIEW_MARKER, HTTPS_REDIRECT_MARKER, PAGE_ENCODING_MARKER, PATCH_MARKER, patchUrlReader } from "../apply-mcp-searxng-patch.mjs";
 
 test("extracts and normalizes article publication metadata", () => {
   const result = extractPageDateMetadata(`
@@ -80,6 +80,22 @@ test("patched web_url_read preserves date metadata from a local HTML fixture", a
     if (request.url === "/short") {
       return response.end('<body><article><p>Stub.</p></article><section>Fallback page content.</section></body>');
     }
+    if (request.url === "/nonarticle") {
+      return response.end(`<html><body><nav>${"Site navigation ".repeat(200)}</nav>
+        <div class="news-content"><h1>Local dated news</h1><div>2026年11月30日 15:19</div>
+        <div><p>${"First synthetic news paragraph. ".repeat(5)}</p><p>${"Second synthetic news paragraph. ".repeat(5)}</p></div>
+        </div></body></html>`);
+    }
+    if (request.url === "/gb2312") {
+      response.setHeader("content-type", "text/html");
+      const headline = Buffer.from("c8cbb9a4d6c7c4dcd0c2cec5", "hex");
+      const body = Buffer.from("c8cbb9a4d6c7c4dcd5fdcec4c4dac8dd", "hex");
+      return response.end(Buffer.concat([
+        Buffer.from('<html><head><meta charset="gb2312"></head><body><article><h1>'), headline,
+        Buffer.from('</h1><time>2026-11-30</time><p>'), ...Array(12).fill(body),
+        Buffer.from('</p></article></body></html>'),
+      ]));
+    }
     response.end(`<html><head><meta property="article:published_time" content="2026-11-06"></head><body>
       <nav>${"Site navigation ".repeat(150)}</nav><main><article><h1>Local test article</h1>
       <p>${"Fixture body with substantive source text. ".repeat(4)}</p><pre><code>echo Morde</code></pre>
@@ -99,6 +115,15 @@ test("patched web_url_read preserves date metadata from a local HTML fixture", a
   assert.doesNotMatch(markdown, /Site navigation|Hidden HTML/u);
   const fallback = await fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/short`, 3000);
   assert.match(fallback, /Fallback page content/u);
+  const dated = await fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/nonarticle`, 3000, { maxLength: 1200 });
+  assert.match(dated, /Local dated news/u);
+  assert.match(dated, /2026年11月30日/u);
+  assert.match(dated, /First synthetic news paragraph/u);
+  assert.doesNotMatch(dated, /Site navigation/u);
+  const gb2312 = await fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/gb2312`, 3000, { maxLength: 1200 });
+  assert.match(gb2312, /人工智能新闻/u);
+  assert.match(gb2312, /人工智能正文内容/u);
+  assert.doesNotMatch(gb2312, /\uFFFD/u);
   await assert.rejects(
     fetchAndConvertToMarkdown({ sendLoggingMessage: async () => {} }, `http://127.0.0.1:${address.port}/redirect`, 3000),
     /Insecure URL redirect blocked/u,
@@ -158,15 +183,30 @@ test("patches only the pinned upstream conversion and is idempotent", () => {
     "    assertUrlAllowed(next);",
     "    return next;",
     "}",
+    "function decode(response, result) { return {",
+    '        text: new TextDecoder("utf-8").decode(result.bytes),',
+    "}; }",
+    "async function read() {",
+    '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
+    '        cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
+    '        skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,',
+    '    });',
+    "}",
   ].join("\n");
   const patched = patchUrlReader(source);
   assert.match(patched, new RegExp(PATCH_MARKER));
   assert.match(patched, /extractPageDateMetadata\(read\.text\)/u);
   assert.match(patched, new RegExp(HTTPS_REDIRECT_MARKER));
   assert.match(patched, new RegExp(GITHUB_CODE_VIEW_MARKER));
+  assert.match(patched, new RegExp(GITHUB_API_FALLBACK_MARKER));
+  assert.match(patched, new RegExp(PAGE_ENCODING_MARKER));
+  assert.match(patched, /decodePageText\(result\.bytes, response\.headers\.get\("content-type"\)\)/u);
   assert.match(patched, /extractGitHubCodeView\(read\.text, response\.url\)/u);
   assert.match(patched, /next\.protocol !== "https:"/u);
   assert.equal(patchUrlReader(patched), patched);
+  assert.throws(() => patchUrlReader(patched.replace('extractGitHubAPIFile(json, parsedUrl.href)', 'other(json)')), /fallback is incomplete/u);
+  assert.throws(() => patchUrlReader(patched.replace('decodePageText(result.bytes, response.headers.get("content-type"))',
+    'new TextDecoder("utf-8").decode(result.bytes)')), /encoding patch is incomplete/u);
   const previousPatch = source.replace('import { NodeHtmlMarkdown } from "node-html-markdown";',
     'import { NodeHtmlMarkdown } from "node-html-markdown";\nimport { extractPageDateMetadata } from "../../../patches/page-date.mjs"; // MORDE_PAGE_DATE_METADATA_PATCH_V1')
     .replace('    return { kind: "markdown", text: convertText(read.text, type, attempt.url) };',
@@ -186,8 +226,10 @@ test("patcher verifies the exact package version and updates the installed URL r
   const packageRoot = path.join(tempRoot, "node_modules", "mcp-searxng");
   await mkdir(path.join(tempRoot, "patches"), { recursive: true });
   await writeFile(path.join(tempRoot, "patches", "page-date.mjs"), "export function extractPageDateMetadata() {}\n");
-  await writeFile(path.join(tempRoot, "patches", "article-content.mjs"), "export function extractArticleHTML() {}\n");
-  await writeFile(path.join(tempRoot, "patches", "github-code-view.mjs"), "export function extractGitHubCodeView() {}\n");
+  const articleHelper = path.join(tempRoot, "patches", "article-content.mjs");
+  await writeFile(articleHelper, "export function extractArticleHTML() {}\n");
+  await writeFile(path.join(tempRoot, "patches", "page-encoding.mjs"), "export function decodePageText() {}\n");
+  await writeFile(path.join(tempRoot, "patches", "github-code-view.mjs"), "export function extractGitHubCodeView() {}\nexport function githubFileAPIURL() {}\nexport function extractGitHubAPIFile() {}\n");
   const dist = path.join(packageRoot, "dist");
   await mkdir(dist, { recursive: true });
   await writeFile(path.join(packageRoot, "package.json"), JSON.stringify({ name: "mcp-searxng", version: "2.10.0" }));
@@ -202,8 +244,19 @@ test("patcher verifies the exact package version and updates the installed URL r
     "    assertUrlAllowed(next);",
     "    return next;",
     "}",
+    "function decode(response, result) { return {",
+    '        text: new TextDecoder("utf-8").decode(result.bytes),',
+    "}; }",
+    "async function read() {",
+    '    return await convertUrlAttempt(mcpServer, parsedUrl, timeoutMs, paginationOptions, signal, {',
+    '        cacheKey: url, shouldCacheResult: browserSolverConfigs.length === 0,',
+    '        skipHead: browserSolverConfigs.length > 0, maxContentLengthBytes,',
+    '    });',
+    "}",
   ].join("\n"));
 
+  await assert.rejects(applyPatch(packageRoot), /article helper is missing or invalid/u);
+  await writeFile(articleHelper, "// MORDE_DATED_NEWS_CONTENT_V1\nexport function extractArticleHTML() {}\n");
   await applyPatch(packageRoot);
   const patched = await readFile(readerPath, "utf8");
   assert.match(patched, new RegExp(PATCH_MARKER));

@@ -16,7 +16,7 @@ func TestCloudDSHTaskPlanDefinitionAndEventFence(t *testing.T) {
 		{ID: "verify", Title: "Run focused tests", Status: task.PlanStepPending,
 			VerificationCheck: &task.PlanVerificationCheck{Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
 				Command: "go test ./server/internal/app -run TestReport", CoveragePaths: []string{"server/internal/app"}}},
-	}}
+	}, ProductChange: appProductChangePlanForTest(true)}
 	commit := CloudDSHTaskPlanCommit{TaskID: "q1234567", OwnerID: "u1234567", AgentSessionID: "session-plan",
 		AuthorizationVersion: 3, CallID: "call-plan", Plan: plan}
 	commit.FingerprintSHA256 = cloudDSHTaskPlanFingerprint(commit)

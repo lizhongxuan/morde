@@ -75,6 +75,21 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 	if attention := s.taskModelRecoveryAttention(ctx, principal, value); attention != nil {
 		return attention
 	}
+	// A step-scoped gate leaves its Task running so independent work can
+	// continue. Surface its exact pending request while preserving the running
+	// status and lease; the response transaction still validates the gate fence.
+	if value.Status == task.StatusRunning && s.taskControlAvailable(ctx, principal, value.HostID) {
+		if currentPendingApproval(details) {
+			action := TaskAttentionActionApprove
+			return &TaskAttention{Kind: TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action,
+				EventSequence: value.EventSequence}
+		}
+		if currentPendingClarification(details) {
+			action := TaskAttentionActionClarify
+			return &TaskAttention{Kind: TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &action,
+				EventSequence: value.EventSequence}
+		}
+	}
 	budgetPaused := value.Status == task.StatusPaused && (value.WaitingReason == TaskModelBudgetCapacityExpiredReason ||
 		value.WaitingReason == TaskModelBudgetCapacityExhaustedReason || value.WaitingReason == TaskModelBudgetCapacityInvalidatedReason)
 	if value.Status != task.StatusWaitingUser && value.Status != task.StatusFailed && !budgetPaused {
@@ -83,6 +98,10 @@ func (s *TaskService) taskAttention(ctx context.Context, principal identity.Prin
 	attention := &TaskAttention{EventSequence: value.EventSequence}
 	if value.Status == task.StatusWaitingUser && value.WaitingReason == TaskModelBudgetCapacityWaitReason {
 		attention.Kind, attention.Reason = TaskAttentionRecovering, TaskModelBudgetCapacityWaitReason
+		return attention
+	}
+	if value.Status == task.StatusWaitingUser && value.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+		attention.Kind, attention.Reason = TaskAttentionInterrupted, "unknown"
 		return attention
 	}
 	if budgetPaused {
@@ -165,9 +184,19 @@ func (s *TaskService) taskControlAvailable(ctx context.Context, principal identi
 func currentPendingApproval(details TaskDetails) bool {
 	value := details.Task
 	request := details.PendingRequest
-	if value.Status != task.StatusWaitingUser || value.WaitingReason != "approval_required" || request == nil ||
-		request.TaskID != value.ID || request.Status != task.PendingRequestPending ||
+	if request == nil || request.TaskID != value.ID || request.Status != task.PendingRequestPending ||
 		(request.ExpiresAt != nil && !request.ExpiresAt.After(time.Now())) {
+		return false
+	}
+	if request.WaitScope == task.WaitScopeStep {
+		currentGate := stepUserGateIsCurrent(details, request.BlockedStepID, request.TaskRevision, "tool")
+		activeGate := value.Status == task.StatusRunning || parkedStepGateIsCurrent(details, request.BlockedStepID,
+			request.TaskRevision, "approval_required", "tool")
+		return activeGate && currentGate &&
+			request.Kind == "approval" && request.CallID != "" && request.ToolName != "" && request.OperationKey != "" &&
+			len(request.RequestHash) == 32
+	}
+	if value.Status != task.StatusWaitingUser || value.WaitingReason != "approval_required" {
 		return false
 	}
 	if value.CurrentRevision != nil {
@@ -178,6 +207,11 @@ func currentPendingApproval(details TaskDetails) bool {
 
 func currentPendingClarification(details TaskDetails) bool {
 	value := details.Task
+	for _, request := range details.ClarificationRequests {
+		if currentStepClarification(details, request) {
+			return true
+		}
+	}
 	if value.Status != task.StatusWaitingUser || value.WaitingReason != "clarification_required" || value.CurrentStep == "" {
 		return false
 	}
@@ -193,7 +227,8 @@ func currentPendingClarification(details TaskDetails) bool {
 		return false
 	}
 	for _, request := range details.ClarificationRequests {
-		if request.Status != task.ClarificationPending || request.TaskID != value.ID || request.Question == "" || request.RespondedAt != nil {
+		if request.Status != task.ClarificationPending || request.TaskID != value.ID || request.Question == "" || request.RespondedAt != nil ||
+			request.WaitScope == task.WaitScopeStep {
 			continue
 		}
 		var sourceStep *task.Step
@@ -216,6 +251,57 @@ func currentPendingClarification(details TaskDetails) bool {
 		return true
 	}
 	return false
+}
+
+func currentStepClarification(details TaskDetails, request task.ClarificationRequest) bool {
+	value := details.Task
+	activeGate := value.Status == task.StatusRunning || parkedStepGateIsCurrent(details, request.BlockedStepID,
+		request.TaskRevision, "clarification_required", "clarification")
+	if !activeGate || request.Status != task.ClarificationPending || request.TaskID != value.ID ||
+		request.Question == "" || request.WaitScope != task.WaitScopeStep || request.Answer != "" || request.RespondedAt != nil ||
+		request.CallID == "" || request.ToolName == "" || request.OperationKey == "" ||
+		len(request.RequestHash) != 32 || !stepUserGateIsCurrent(details, request.BlockedStepID, request.TaskRevision, "clarification") {
+		return false
+	}
+	gateSequence := gateStepSequence(details.Steps, request.BlockedStepID)
+	for _, step := range details.Steps {
+		if step.ID == request.ModelStepID && step.TaskID == value.ID && step.Kind == "model" &&
+			step.Status == task.StepSucceeded && step.Sequence < gateSequence && step.TaskRevision != nil &&
+			value.CurrentRevision != nil && *step.TaskRevision == *value.CurrentRevision {
+			return true
+		}
+	}
+	return false
+}
+
+func parkedStepGateIsCurrent(details TaskDetails, stepID string, revision *int64, waitingReason, kind string) bool {
+	value := details.Task
+	return value.Status == task.StatusWaitingUser && value.WaitingReason == waitingReason && value.CurrentStep == stepID &&
+		value.Lease.Owner == "" && value.Lease.ExpiresAt == nil && stepUserGateIsCurrent(details, stepID, revision, kind)
+}
+
+func stepUserGateIsCurrent(details TaskDetails, stepID string, revision *int64, kind string) bool {
+	value := details.Task
+	if stepID == "" || revision == nil || value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*revision != *value.CurrentRevision || *value.CurrentRevision != *value.DesiredRevision {
+		return false
+	}
+	for _, step := range details.Steps {
+		if step.ID == stepID && step.TaskID == value.ID && step.Kind == kind && step.Status == task.StepWaitingUser &&
+			step.TaskRevision != nil && *step.TaskRevision == *revision {
+			return true
+		}
+	}
+	return false
+}
+
+func gateStepSequence(steps []task.Step, stepID string) int64 {
+	for _, step := range steps {
+		if step.ID == stepID {
+			return step.Sequence
+		}
+	}
+	return -1
 }
 
 func taskHasUnverifiedOutcome(details TaskDetails) bool {

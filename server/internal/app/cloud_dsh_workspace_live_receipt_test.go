@@ -84,9 +84,9 @@ func configureCloudDSHLiveReceiptTest(t *testing.T, fixture *runtimeToolExecutor
 	root string, fault *cloudDSHLiveReceiptFaultStore) *cloudDSHLiveCountingDirectory {
 	t.Helper()
 	directory := &cloudDSHLiveCountingDirectory{cloudDSHLiveWorkspaceDirectory: cloudDSHLiveWorkspaceDirectory{root: root}}
-	fixture.executor.workspaces.currentDirectory = directory
-	fixture.executor.workspaces.liveDirectorySource = true
-	fixture.executor.workspaces.store = fault
+	fixture.executor.workspaces.(*WorkspaceSyncService).currentDirectory = directory
+	fixture.executor.workspaces.(*WorkspaceSyncService).liveDirectorySource = true
+	fixture.executor.workspaces.(*WorkspaceSyncService).store = fault
 	return directory
 }
 
@@ -171,7 +171,7 @@ func TestCloudDSHLiveWorkspaceWriteSnapshotFailureAfterWriteStaysUnknownAndRepla
 	root := t.TempDir()
 	directory := configureCloudDSHLiveReceiptTest(t, fixture, base, root, fault)
 	snapshotDirectory := &cloudDSHLiveSnapshotFailDirectory{cloudDSHLiveCountingDirectory: directory, failAfterWrite: true}
-	fixture.executor.workspaces.currentDirectory = snapshotDirectory
+	fixture.executor.workspaces.(*WorkspaceSyncService).currentDirectory = snapshotDirectory
 	call := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "live-write-snapshot-failure", cloudDSHWorkspaceWriteArguments{
 		ExpectedRevision: 0, Path: "reports/live-snapshot-recovery.txt", Content: "written before snapshot failed",
 	})

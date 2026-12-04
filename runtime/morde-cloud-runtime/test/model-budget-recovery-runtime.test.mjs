@@ -4,7 +4,7 @@ import test from 'node:test'
 import { modelCallID, modelRecoveryCallIDs, validStart } from '../src/engine.mjs'
 import { WorkerIPC } from '../src/ipc.mjs'
 
-function recoveryFrame(overrides = {}) {
+function recoveryFrame(attempt = 1) {
   const base = {
     type: 'start', version: 1,
     task_id: 'budget_task_123', owner_id: 'budget_owner_123', agent_id: 'budget_agent_123',
@@ -14,12 +14,13 @@ function recoveryFrame(overrides = {}) {
     checkpoint_through_seq: 9, checkpoint_sha256: 'ab'.repeat(32),
   }
   const failedCallID = modelCallID(base.task_id, base.session_id, base.checkpoint_through_seq)
-  const ids = modelRecoveryCallIDs(base.task_id, base.task_revision, failedCallID, base.checkpoint_through_seq)
+  const ids = modelRecoveryCallIDs(base.task_id, base.task_revision, failedCallID, base.checkpoint_through_seq, attempt)
   return {
     ...base,
     model_recovery: {
       task_id: base.task_id,
       task_revision: base.task_revision,
+      attempt,
       session_id: base.session_id,
       authorization_version: base.authorization_version,
       checkpoint_through_seq: base.checkpoint_through_seq,
@@ -28,7 +29,6 @@ function recoveryFrame(overrides = {}) {
       recovery_dsh_call_id: ids.dshCallID,
       recovery_call_id: ids.ledgerCallID,
     },
-    ...overrides,
   }
 }
 
@@ -67,10 +67,20 @@ test('recovery start binds the exact Task checkpoint and distinct DSH and ledger
   const badRevision = structuredClone(start)
   badRevision.model_recovery.task_revision++
   assert.equal(validStart(badRevision), false)
+
+  const retry = recoveryFrame(2)
+  assert.equal(validStart(retry), true)
+  assert.equal(retry.model_recovery.failed_call_id, start.model_recovery.failed_call_id)
+  assert.notEqual(retry.model_recovery.recovery_call_id, start.model_recovery.recovery_call_id)
+  assert.notEqual(retry.model_recovery.recovery_dsh_call_id, start.model_recovery.recovery_dsh_call_id)
+  retry.model_recovery.attempt = 3
+  assert.equal(validStart(retry), false)
+  retry.model_recovery.attempt = 1
+  assert.equal(validStart(retry), false)
 })
 
 test('recovery budget plan and final model frame use the authorized recovery DSH identity', async () => {
-  const start = recoveryFrame()
+  const start = recoveryFrame(2)
   const identity = Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
     .map(key => [key, start[key]]))
   const input = new PassThrough()

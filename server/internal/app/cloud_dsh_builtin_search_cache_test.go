@@ -128,3 +128,66 @@ func TestCloudDSHBuiltinSearchCacheSkipsErrorsEmptyResultsAndCancelledCalls(t *t
 		t.Fatalf("cancelled result was cached: calls=%d, want 2", delegate.callCalls)
 	}
 }
+
+type fallbackSearchClient struct {
+	requests  []json.RawMessage
+	results   []MCPConnectorToolResult
+	secondErr error
+}
+
+func (c *fallbackSearchClient) ListTools(context.Context, string, http.Header) ([]MCPConnectorToolDefinition, error) {
+	return nil, nil
+}
+
+func (c *fallbackSearchClient) CallTool(_ context.Context, _ string, _ http.Header, _ string, arguments json.RawMessage) (MCPConnectorToolResult, error) {
+	c.requests = append(c.requests, append(json.RawMessage(nil), arguments...))
+	if len(c.requests) == 2 && c.secondErr != nil {
+		return MCPConnectorToolResult{}, c.secondErr
+	}
+	return c.results[min(len(c.requests)-1, len(c.results)-1)], nil
+}
+
+func TestBuiltinNewsFallbackUsesGeneralCandidatesAfterCleanEmpty(t *testing.T) {
+	empty := MCPConnectorToolResult{Text: []string{`🔍 No results found for "!mgn AI news". Try different search terms or check if SearXNG search engines are working.`}}
+	for _, tc := range []struct {
+		name          string
+		first, second MCPConnectorToolResult
+		secondErr     error
+		wantCalls     int
+		want          string
+	}{
+		{name: "general candidates", first: empty, second: MCPConnectorToolResult{Text: []string{"Title: Report\nURL: https://example.com/report"}}, wantCalls: 2, want: "Title: Report\nURL: https://example.com/report"},
+		{name: "both empty", first: empty, second: MCPConnectorToolResult{Text: []string{`🔍 No results found for "AI news". Try different search terms or check if SearXNG search engines are working.`}}, wantCalls: 2, want: `🔍 No results found for "AI news". Try different search terms or check if SearXNG search engines are working.`},
+		{name: "fallback transport failure", first: empty, secondErr: errors.New("temporary failure"), wantCalls: 2, want: `🔍 No results found for "AI news". Try different search terms or check if SearXNG search engines are working.`},
+		{name: "primary candidates", first: MCPConnectorToolResult{Text: []string{"Title: Primary"}}, wantCalls: 1, want: "Title: Primary"},
+		{name: "primary failure", first: MCPConnectorToolResult{IsError: true, Text: []string{"blocked"}}, wantCalls: 1, want: "blocked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delegate := &fallbackSearchClient{results: []MCPConnectorToolResult{tc.first, tc.second}, secondErr: tc.secondErr}
+			client := cloudDSHCachedBuiltinSearchClient{delegate: delegate, cache: newCloudDSHBuiltinSearchCache(),
+				task: task.Task{ID: "task", OwnerID: "owner", Authorization: task.Authorization{Version: 1}}, newsQuery: "AI news"}
+			result, err := client.CallTool(context.Background(), "", nil, "searxng_web_search", json.RawMessage(`{"query":"!mgn AI news","time_range":"week","num_results":3}`))
+			if err != nil || len(delegate.requests) != tc.wantCalls || len(result.Text) != 1 || result.Text[0] != tc.want {
+				t.Fatalf("unexpected fallback result: %#v calls=%d err=%v", result, len(delegate.requests), err)
+			}
+			if tc.wantCalls == 2 {
+				var fallback map[string]any
+				if json.Unmarshal(delegate.requests[1], &fallback) != nil || fallback["query"] != "AI news" || fallback["time_range"] != "week" || fallback["num_results"] != float64(3) {
+					t.Fatalf("fallback changed filters: %s", delegate.requests[1])
+				}
+			}
+			if tc.name == "general candidates" {
+				replayed, replayErr := client.CallTool(context.Background(), "", nil, "searxng_web_search", json.RawMessage(`{"query":"!mgn AI news","time_range":"week","num_results":3}`))
+				if replayErr != nil || len(delegate.requests) != 2 || len(replayed.Text) != 1 || replayed.Text[0] != tc.want {
+					t.Fatalf("fallback cache replay: %#v calls=%d err=%v", replayed, len(delegate.requests), replayErr)
+				}
+			}
+		})
+	}
+	delegate := &fallbackSearchClient{results: []MCPConnectorToolResult{empty}}
+	revoked := errors.New("authorization revoked")
+	client := cloudDSHCachedBuiltinSearchClient{delegate: delegate, newsQuery: "AI news", reauthorize: func(context.Context) error { return revoked }}
+	if _, err := client.CallTool(context.Background(), "", nil, "searxng_web_search", json.RawMessage(`{"query":"!mgn AI news"}`)); !errors.Is(err, revoked) || len(delegate.requests) != 1 {
+		t.Fatalf("fallback proceeded after authorization changed: calls=%d err=%v", len(delegate.requests), err)
+	}
+}

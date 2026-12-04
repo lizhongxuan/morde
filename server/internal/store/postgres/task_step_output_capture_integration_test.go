@@ -188,6 +188,31 @@ FROM stamp WHERE task_id=$1 AND step_id=$2`, current.ID, truncatedStepID); err !
 		t.Fatalf("expired output rows remain: receipts=%d pages=%d statuses=%d err=%v", remainingReceipts,
 			remainingPages, remainingStatuses, err)
 	}
+
+	// A fresh capture cannot resurrect or attach output to an expired operation.
+	for _, operation := range []task.Operation{operation, truncatedOperation} {
+		var envelope operationResultEnvelope
+		if err := fixture.route.store.pool.QueryRow(ctx, `SELECT result,result_format,result_ciphertext,result_sha256
+FROM task_operations WHERE id=$1`, operation.ID).Scan(&envelope.Legacy, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256); err != nil {
+			t.Fatal(err)
+		}
+		proof, err := fixture.route.store.expireOperationResult(operationResultIdentity{Kind: operationResultKindHost,
+			OwnerID: current.OwnerID, TaskID: current.ID, OperationID: operation.ID, OperationKey: operation.Key,
+			RequestHash: operation.RequestHash}, envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_operations SET result=$2,result_format=$3,
+result_ciphertext=$4,result_sha256=$5 WHERE id=$1`, operation.ID, proof.Legacy, proof.Format, proof.Ciphertext, proof.SHA256); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fixture.route.store.SaveTaskStepOutputCapture(ctx, record); domain.CodeOf(err) != domain.CodeInvalidState {
+		t.Fatalf("capture after operation result expiry = %v; want invalid state", err)
+	}
+	if err := fixture.route.store.SaveTaskStepOutputCaptureStatus(ctx, statusRecord); domain.CodeOf(err) != domain.CodeInvalidState {
+		t.Fatalf("capture status after operation result expiry = %v; want invalid state", err)
+	}
 }
 
 func TestPostgresTaskStepOutputCaptureRechecksProjectMemberRevocation(t *testing.T) {
@@ -393,6 +418,15 @@ input_revision=$4,workspace_checkpoint_revision=$4,context_digest=$5 WHERE id=$1
 	payload := []byte(strings.Repeat("x", app.TaskStepOutputCaptureMaxBytes))
 	viewID := "v" + strings.Repeat("a", 64)
 	buildRecord := func(callID string) app.TaskStepOutputCaptureRecord {
+		// The fixture writes tens of megabytes. Renew the real leases as a
+		// worker would, so slow storage does not turn this quota test into an
+		// unrelated Agent lease-expiry test.
+		if _, err := fixture.route.store.RenewTaskLease(ctx, fixture.task.ID, fixture.fence.LeaseOwner, fixture.fence.LeaseVersion, app.MaxAgentLease); err != nil {
+			t.Fatalf("renew Task lease for output receipt %s: %v", callID, err)
+		}
+		if _, err := fixture.route.store.RenewAgentInstance(ctx, fixture.fence, app.MaxAgentLease); err != nil {
+			t.Fatalf("renew Agent lease for output receipt %s: %v", callID, err)
+		}
 		current, err := fixture.route.store.GetTask(ctx, fixture.task.ID, fixture.task.OwnerID)
 		if err != nil {
 			t.Fatalf("reload Task for output receipt %s: %v", callID, err)

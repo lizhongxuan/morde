@@ -1,0 +1,3227 @@
+{
+  "run": "todo00-20261202-185657",
+  "timezone": "Asia/Shanghai",
+  "generated_at": "2026-12-02T20:22:41.097386+08:00",
+  "source": {
+    "head": "58db6f2ba34f47bc627235b722132b46e407105b",
+    "tree": "7ea0d44d27790bdecc565e9d4f3670e7956c43a6",
+    "changed_and_new": {
+      "docs/design/Morde-逐轮实施TODO-12轮/Morde-实施TODO-总索引.md": "4727a5ab7e85ad64bc77a6582fe38a1bd2c6b5aa3f374168f9e9546d91d2b943",
+      "docs/design/Morde-逐轮实施TODO-12轮/TODO-00-锁定全量回归基线.md": "13edf5b9c77dc841c914695c91f7eef75e674cbf961871e73d9fada665503b6c"
+    },
+    "additional_dependencies": "Installed dependency/vendor snapshots recorded separately.",
+    "ref_in_local_copy": "refs/baselines/todo00-source"
+  },
+  "registration": {
+    "created": "2026-12-02T18:56:57.845031+08:00",
+    "source_head": "58db6f2ba34f47bc627235b722132b46e407105b",
+    "required": {
+      "server": "Go test, race, PostgreSQL integration with isolated PG16; distinguish OSB, opt-in and skipped cases",
+      "runtime": "package npm test; use local locked DSH dependencies",
+      "pc": "desktop npm test, PC embedded portal component tests; make pc and operate a local native entry",
+      "ios": "Morde native scheme, isolated iOS simulator; local fixture/UI checks, report individual environmental prerequisites",
+      "evaluation": "existing internal/evaluation, including frozen suites and blinding",
+      "ci": "identify current release remote job and tested SHA if local evidence exists; remote state without evidence remains unverified"
+    },
+    "expected_pre_fix": {
+      "G13": "pflag 2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab; original tests PASS, TestG13PublicLiteralBracketValue must FAIL at got \"\", want \"[]\", overall script exit 0"
+    },
+    "future": {
+      "04": "G13 independent fixed candidate and hidden cases",
+      "05": "same-chat delivery + separate authorized real PR",
+      "08": "C07 product flow, cross-device continuation, ten consecutive same-type actual issues; count one accepted task once, all failed and unverified included; success only if scope-authorized deliverable, current gates, independent evidence, impact and unverified items visible in original PC chat."
+    },
+    "sha256": "0050ba476324f504f56e9bafcd9e0d568ea44d3a3b3744cd0420626021a78d4c"
+  },
+  "dependency_sha256": {
+    "server/go.mod": "8331fdf92597e6756093ff23bcd71a1a0d43b856f712b87ced4aa16ac3e53d53",
+    "server/go.sum": "6e2a5549c69f51277a6cae94718050e1c7d3263e00f1d211a7a8658c1d6b72ff",
+    "runtime/morde-cloud-runtime/package-lock.json": "7148a6514d62b72b3047d4297272b66f3d3db52bbee18b8efcf0381f86558619",
+    "web/portal/package-lock.json": "73c0244ce79e8b28c62c3e162b88ead74c4640ab4bf5af5f559e6b26d7c68d82",
+    "web/workbench/package-lock.json": "743d7d92805edceb8232e4b26b35a6fb311dbf3cdae142e70ca7c4d87b833900",
+    "clients/desktop/harness/desktop/package-lock.json": "6888969f8bda4702b310c3dd38ccc133741165c903bbbe7b68bfb6fd2e61fba6",
+    "runtime/morde-cloud-runtime/vendor/deepseek-harness/UPSTREAM.md": "9323b277b40fd47ed87bc45c18d4806d1a538cb6408da00af39455962cda02a6",
+    "deploy/single/search/package-lock.json": "bdde78e996989bcc526f786b4ac6fbf72ac5d18d9b9da3244429cd3e04fee30e",
+    "clients/desktop/harness/dsh-nanomuse/pnpm-lock.yaml": "b20f390a5e5136658f64da8b1465c59d8283d6cf1a94b612bcd6d70cfac4bc2f"
+  },
+  "fixtures": {
+    "sha256": {
+      "C07-agent-inputs.md": "7aa631e6b3fc34567ec013ca2ebbfa74690998774ba295c9465599294eb54b86",
+      "C07-designer-annotation.png": "559340430a7d3f73b6e49eaf824c5a53603e40c81cc9661d4fab32e84291da95",
+      "C07-designer-annotation.svg": "83583858d3ab16526be19648baec9210dc601cc208e971431ceaf82e54c6286f",
+      "G13-public-replay.sh": "ae3ce17c6b09fd349e159818938ea7a74442cda1d60cb3d37bdc6409f63f78ec"
+    },
+    "c07_matches_frozen": {
+      "C07-agent-inputs.md": true,
+      "C07-designer-annotation.png": true,
+      "C07-designer-annotation.svg": true
+    }
+  },
+  "ci": {
+    "head": "58db6f2ba34f47bc627235b722132b46e407105b",
+    "repository": "lizhongxuan/morde",
+    "checked": "2026-12-02T19:19:49.750312+08:00",
+    "queries": {
+      "actions": {
+        "method": "GET",
+        "path": "actions/runs?head_sha=58db6f2ba34f47bc627235b722132b46e407105b&per_page=100",
+        "response": {
+          "count": 0,
+          "rows": []
+        }
+      },
+      "checks": {
+        "method": "GET",
+        "path": "commits/58db6f2ba34f47bc627235b722132b46e407105b/check-runs?per_page=100",
+        "response": {
+          "count": 0,
+          "rows": []
+        }
+      },
+      "commit_status": {
+        "method": "GET",
+        "path": "commits/58db6f2ba34f47bc627235b722132b46e407105b/status",
+        "response": {
+          "count": 0,
+          "rows": [],
+          "sha": "58db6f2ba34f47bc627235b722132b46e407105b",
+          "state": "pending"
+        }
+      }
+    }
+  },
+  "native_dependencies_and_builds": {
+    "clients/nanoMuse/android/deps/frameworks": {
+      "entries": 295,
+      "relative_paths_and_content_sha256": "40b82745d7102fda284370dbaa176350c67a8b18b093bd918d822095ac404bfa"
+    },
+    "clients/nanoMuse/android/deps/build/morde-simulator": {
+      "entries": 658,
+      "relative_paths_and_content_sha256": "9cb0fbeaf99f397bfcbef889d0d168e07489af9ef44534972c767fe226a39af7"
+    },
+    "private/DerivedData/Build/Products/Debug-iphonesimulator/Morde.app/Morde": {
+      "sha256": "5349619b46dbab37eb5b9507b7eb62f4b7ee2a1415c13566d62a5bc91336a66d"
+    },
+    "source/clients/desktop/harness/desktop/bin/morde-sync": {
+      "sha256": "f3ade1c62e1c74c6bcde265955c8747626853439d0b7b2547bda71a67f07020c"
+    },
+    "source/clients/desktop/harness/dsh-nanomuse/lib/cloud.js": {
+      "sha256": "72cd25912a30895a8031e23d45a884ad8005b443433a5add64d1b1abbfed81b7"
+    }
+  },
+  "versions": {
+    "macOS": "27.0.1",
+    "macOS_build": "26A434",
+    "arch": "arm64",
+    "go": "go version go1.27.1 darwin/arm64",
+    "node": "v26.13.0",
+    "npm": "11.20.0",
+    "xcode": "Xcode 27.2\nBuild version 27B52",
+    "pg16": "postgres (PostgreSQL) 16.15 (Homebrew)",
+    "golang_container": "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+    "linux_pg": "sha256:f9a7b9ebf6f56201f949db745e47bc423c0f0f8294bafe991cc10bf74b029657",
+    "dsh": "0.2.2-rc.1",
+    "electron": "44.7.0",
+    "search_cli": "2.10.0"
+  },
+  "runs": {
+    "app-identity-recheck": {
+      "workdir": "server",
+      "started": "2026-12-02T19:03:30.023525+08:00",
+      "finished": "2026-12-02T19:03:43.392140+08:00",
+      "exit": 1,
+      "log": "logs/app-identity-recheck.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=3",
+        "-json",
+        "-run",
+        "^TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately$",
+        "./internal/app"
+      ],
+      "log_sha256": "d389083673ed2a02c937c715c521add7f3b2b1273696a67284ee1f467470650c",
+      "counts": {
+        "top_level": {
+          "fail": 3
+        },
+        "package": {
+          "fail": 1
+        }
+      },
+      "per_package": {
+        "internal/app": {
+          "fail": 3
+        }
+      },
+      "failed": [
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately"
+      ],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "evaluation": {
+      "workdir": "server",
+      "started": "2026-12-02T18:58:47.095083+08:00",
+      "finished": "2026-12-02T18:58:50.186468+08:00",
+      "exit": 0,
+      "log": "logs/evaluation.log",
+      "argv": [
+        "go",
+        "test",
+        "./internal/evaluation"
+      ],
+      "log_sha256": "07faab96f284bb1bce948377e4790cda5a7547c77ae719aaa137036ba819a92b",
+      "counts": {
+        "top_level": {
+          "pass": 16
+        },
+        "subtest": {
+          "pass": 70
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/evaluation": {
+          "pass": 16
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "g13-archive-recheck": {
+      "workdir": ".",
+      "started": "2026-12-02T19:31:23.367993+08:00",
+      "finished": "2026-12-02T19:31:29.017228+08:00",
+      "exit": 0,
+      "log": "logs/g13-archive-recheck.log",
+      "argv": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=/pflag",
+        "--mount",
+        "type=bind,source=$RUN/pflag,target=/pflag,readonly",
+        "--mount",
+        "type=bind,source=$RUN/source/docs/验证记录/fixtures/harness-first-two/G13-public-replay.sh,target=/g13-replay.sh,readonly",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "bash",
+        "/g13-replay.sh",
+        "baseline",
+        "/pflag"
+      ],
+      "log_sha256": "0a2cf65362590c71f3578c3df82b32843b7c7a522c48e1a801aac6d2b0986d46"
+    },
+    "g13-baseline": {
+      "workdir": ".",
+      "started": "2026-12-02T18:58:47.095933+08:00",
+      "finished": "2026-12-02T18:58:52.099920+08:00",
+      "exit": 0,
+      "log": "logs/g13-baseline.log",
+      "argv": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=/pflag",
+        "--mount",
+        "type=bind,source=/private/tmp/morde-harness-g13-baseline,target=/pflag,readonly",
+        "--mount",
+        "type=bind,source=$RUN/source/docs/验证记录/fixtures/harness-first-two/G13-public-replay.sh,target=/g13-replay.sh,readonly",
+        "golang:1.27.1",
+        "bash",
+        "/g13-replay.sh",
+        "baseline",
+        "/pflag"
+      ],
+      "log_sha256": "f14db89f326af7392d909104dead89caf6f7f54298b0bd7f94312469370669ae"
+    },
+    "ios-c10": {
+      "workdir": ".",
+      "started": "2026-12-02T19:30:04.247613+08:00",
+      "finished": "2026-12-02T19:32:12.309079+08:00",
+      "exit": 0,
+      "log": "logs/ios-c10.log",
+      "argv": [
+        "xcodebuild",
+        "-project",
+        "clients/nanoMuse/android/src/ios/Morde.xcodeproj",
+        "-scheme",
+        "Morde",
+        "-destination",
+        "id=89BCC97F-A707-493B-80FB-0A6AD9E394F1",
+        "-parallel-testing-enabled",
+        "NO",
+        "-jobs",
+        "2",
+        "-derivedDataPath",
+        "$RUN/private/DerivedRecheck",
+        "-resultBundlePath",
+        "$RUN/reports/ios-c10.xcresult",
+        "-only-testing:MordeUITests/IOS03SimulatorAcceptanceUITests/testC10PortalMessagePersistsAcrossAppRestart",
+        "test"
+      ],
+      "log_sha256": "625352abef16be584fec906d32617a7352862beb80fb6c282f69b878fe194f0f",
+      "xcresult_counts": {
+        "result": "Passed",
+        "totalTestCount": 1,
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0,
+        "expectedFailures": 0
+      },
+      "xcresult_tests": [
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testC10PortalMessagePersistsAcrossAppRestart()",
+          "result": "Passed"
+        }
+      ],
+      "xcresult_summary_sha256": "f39f6db9b009995d0876a0c7c1f8658b51eb871aa5c635e153bddf878258a61e",
+      "xcresult_tests_sha256": "43679f731810dfb348d3b18491789b42c7ac39962290f93456beaf41ba9bff16"
+    },
+    "ios-local-login": {
+      "workdir": ".",
+      "started": "2026-12-02T19:28:10.311808+08:00",
+      "finished": "2026-12-02T19:29:21.424354+08:00",
+      "exit": 0,
+      "log": "logs/ios-local-login.log",
+      "argv": [
+        "xcodebuild",
+        "-project",
+        "clients/nanoMuse/android/src/ios/Morde.xcodeproj",
+        "-scheme",
+        "Morde",
+        "-destination",
+        "id=89BCC97F-A707-493B-80FB-0A6AD9E394F1",
+        "-parallel-testing-enabled",
+        "NO",
+        "-jobs",
+        "2",
+        "-derivedDataPath",
+        "$RUN/private/DerivedRecheck",
+        "-resultBundlePath",
+        "$RUN/reports/ios-local-login.xcresult",
+        "-only-testing:MordeUITests/IOS03SimulatorAcceptanceUITests/testLoginAndReadComputerResources",
+        "test"
+      ],
+      "log_sha256": "d693305aae8f5016c40206f28908a727d734c9e5d649b6a098db468becf66eeb",
+      "xcresult_counts": {
+        "result": "Passed",
+        "totalTestCount": 1,
+        "passedTests": 1,
+        "failedTests": 0,
+        "skippedTests": 0,
+        "expectedFailures": 0
+      },
+      "xcresult_tests": [
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testLoginAndReadComputerResources()",
+          "result": "Passed"
+        }
+      ],
+      "xcresult_summary_sha256": "6f9f4fd9a76ba6cff61a542f351f5153cc089e2e478476a4582201704e1d55ff",
+      "xcresult_tests_sha256": "080d4857db07ffa7d84329709e71556dafec3b9a0af1b5ac3450c6a66bcfa02c"
+    },
+    "ios-pc-fixture-live": {
+      "workdir": "server",
+      "started": "2026-12-02T19:24:00.464754+08:00",
+      "finished": "2026-12-02T19:32:13.568588+08:00",
+      "exit": 0,
+      "log": "logs/ios-pc-fixture-live.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-v",
+        "-timeout=34m",
+        "-run",
+        "^TestConversationBrowserAcceptance$",
+        "./internal/store/postgres"
+      ],
+      "log_sha256": "f76cac506e4f4151fa13c825fab210aad976ef6c38f06e57b50e1aadec2ba04e"
+    },
+    "ios-pc-fixture": {
+      "workdir": "server",
+      "started": "2026-12-02T19:23:05.337401+08:00",
+      "finished": "2026-12-02T19:23:51.366159+08:00",
+      "exit": 1,
+      "log": "logs/ios-pc-fixture.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-v",
+        "-timeout=30m",
+        "-run",
+        "^TestConversationBrowserAcceptance$",
+        "./internal/store/postgres"
+      ],
+      "log_sha256": "52acdc180793e223f6cb5509042296eb9eb23f10cb8e02e7cd5c233ab9c24ca7"
+    },
+    "ios-recheck": {
+      "workdir": ".",
+      "started": "2026-12-02T19:22:01.938318+08:00",
+      "finished": "2026-12-02T19:27:18.924483+08:00",
+      "exit": 65,
+      "log": "logs/ios-recheck.log",
+      "argv": [
+        "xcodebuild",
+        "-project",
+        "clients/nanoMuse/android/src/ios/Morde.xcodeproj",
+        "-scheme",
+        "Morde",
+        "-destination",
+        "id=89BCC97F-A707-493B-80FB-0A6AD9E394F1",
+        "-parallel-testing-enabled",
+        "NO",
+        "-jobs",
+        "2",
+        "-derivedDataPath",
+        "$RUN/private/DerivedRecheck",
+        "-resultBundlePath",
+        "$RUN/reports/ios-recheck.xcresult",
+        "-only-testing:MordeUITests/IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxShowsOnlyConfirmedDecisions",
+        "test"
+      ],
+      "log_sha256": "44e19180a2d49166ca38c2bf09cee2356aff72240d2e91d5495cf98376995c15",
+      "xcresult_counts": {
+        "result": "Failed",
+        "totalTestCount": 1,
+        "passedTests": 0,
+        "failedTests": 1,
+        "skippedTests": 0,
+        "expectedFailures": 0
+      },
+      "xcresult_tests": [
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxShowsOnlyConfirmedDecisions()",
+          "result": "Failed",
+          "source_lines": [
+            4044,
+            4045
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        }
+      ],
+      "xcresult_summary_sha256": "f2fbe8e9ee1ac963a2f4046d291d38bbccf4c4c66a931487a4276b2858a0d8d4",
+      "xcresult_tests_sha256": "9018ae1c3087c81e910968315b4d69b3491f6725abadf28a6bcc7dbb442beffe"
+    },
+    "ios": {
+      "workdir": ".",
+      "started": "2026-12-02T19:01:32.444152+08:00",
+      "finished": "2026-12-02T20:22:02.004122+08:00",
+      "exit": 65,
+      "log": "logs/ios.log",
+      "argv": [
+        "xcodebuild",
+        "-project",
+        "clients/nanoMuse/android/src/ios/Morde.xcodeproj",
+        "-scheme",
+        "Morde",
+        "-destination",
+        "id=7BF83A56-87FD-4E88-B182-D448DBC7B6C3",
+        "-parallel-testing-enabled",
+        "NO",
+        "-destination-timeout",
+        "120",
+        "-jobs",
+        "3",
+        "-derivedDataPath",
+        "$RUN/private/DerivedData",
+        "-resultBundlePath",
+        "$RUN/reports/ios.xcresult",
+        "test"
+      ],
+      "log_sha256": "f570ce5d92a79019c026e9caaec69bb176f3c447fdd069fc3af299b04495c20a",
+      "xcresult_counts": {
+        "result": "Failed",
+        "totalTestCount": 137,
+        "passedTests": 77,
+        "failedTests": 50,
+        "skippedTests": 10,
+        "expectedFailures": 0
+      },
+      "xcresult_tests": [
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testApprovalWaitingFromSharedLocalPortalIsVisibleOnNativeIOS()",
+          "result": "Failed",
+          "source_lines": [
+            6558
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testC10PortalMessagePersistsAcrossAppRestart()",
+          "result": "Skipped",
+          "source_lines": [
+            948
+          ],
+          "observation": "Set MORDE_C10_TEST_USERNAME and MORDE_C10_TEST_PASSWORD for the local Portal acceptance test."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testC20PortalConcurrentResultReviewPersistsAcrossAppRestart()",
+          "result": "Skipped",
+          "source_lines": [
+            1337
+          ],
+          "observation": "Set local synthetic C20 credentials for the Portal acceptance test."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testE02ReadsExistingPCConversationWithoutSending()",
+          "result": "Skipped",
+          "source_lines": [
+            863
+          ],
+          "observation": "Set E-02 test credentials, the target Portal origin, conversation, and expected text."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testInterruptedAssistantMessageCancelledFromNativeIOSIsVisibleOnPC()",
+          "result": "Failed",
+          "source_lines": [
+            6633
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testInterruptedAssistantMessageFromSharedLocalPortalIsVisibleOnNativeIOS()",
+          "result": "Failed",
+          "source_lines": [
+            6633
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testIOSApprovalResumesTheSameTaskAndPCReadsItsCompletedState()",
+          "result": "Failed",
+          "source_lines": [
+            6558
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testIOSApprovalRevocationRemovesStaleActionsFromNativeTask()",
+          "result": "Failed",
+          "source_lines": [
+            6558
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testIOSSharedHostGrantRevocationRemovesStaleApprovalActions()",
+          "result": "Failed",
+          "source_lines": [
+            6558
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testLoginAndReadComputerResources()",
+          "result": "Skipped",
+          "source_lines": [
+            321
+          ],
+          "observation": "Set local IOS-03 test credentials in the test action environment."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalConflictRefreshesAndRemovesStaleDecision()",
+          "result": "Failed",
+          "source_lines": [
+            4208
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalCountIsHiddenWhenTaskDetailsArePartial()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalDisablesBothDecisionsWhileSubmitting()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalEventChainLinkHidesAfterTaskStatusIsConfirmed()",
+          "result": "Failed",
+          "source_lines": [
+            4070
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxDoesNotDecideMediaWithoutPreview()",
+          "result": "Failed",
+          "source_lines": [
+            4139,
+            4140,
+            4149
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxRefreshesAfterPCDecisionWhileOpen()",
+          "result": "Failed",
+          "source_lines": [
+            2740
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxShowsOnlyConfirmedDecisions()",
+          "result": "Failed",
+          "source_lines": [
+            4044,
+            4045
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalInboxShowsUnconfirmedStateWhenTaskListFails()",
+          "result": "Failed",
+          "source_lines": [
+            4123,
+            4125
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalRejectSubmitsAndRemovesPendingActions()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeApprovalRetriesUnknownResponseWithSameDecision()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeAttachmentDownloadFailureDoesNotOpenBlankPreview()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeAttachmentPreviewFailsClosedWhenPermissionIsDeniedAfterLibraryProof()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeAttachmentPreviewFailsClosedWhenServerReturnsNotFoundAfterLibraryProof()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeAttachmentPreviewRejectsMismatchedContentLength()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeAttachmentPreviewRejectsMismatchedETag()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeBusyConcurrentTasksAcceptIndependentMessage()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatAttachmentLimitRejectsExpandedPDFSet()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatAttachmentWithoutLibraryProofCannotOpenPreview()",
+          "result": "Failed",
+          "source_lines": [
+            6167
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerKeepsQueuedAttachmentsAfterLostResponseForRetry()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerQueuesFollowUpOnActiveTask()",
+          "result": "Failed",
+          "source_lines": [
+            7037
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerQueuesImageAndPDFAttachmentsOnActiveTask()",
+          "result": "Failed",
+          "source_lines": [
+            7014,
+            7017,
+            7018
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerReconcilesAcceptedMessageAfterAppRestart()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerRecoversPlainTextAfterOfflineRestart()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerSendsSequentialPlainTextMessages()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatComposerSubmitsFromKeyboardReturn()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatDraftAndAttachmentsStayWithTheirConversation()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatDraftIsClearedWhenAccountChanges()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatLongPressActionsOpenTaskOptionsAndImporter()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatMultiTurnVisualFixtureMatchesDesignDensity()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatShowsConcurrentTasksAndK2ResultProvenance()",
+          "result": "Failed",
+          "source_lines": [
+            2614,
+            2615,
+            2616,
+            2617,
+            2620
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatShowsExternalWaitOutcomeInChinese()",
+          "result": "Failed",
+          "source_lines": [
+            2636,
+            2644
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatShowsExternalWaitOutcomeInEnglish()",
+          "result": "Failed",
+          "source_lines": [
+            2663,
+            2672
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatShowsOneStartedAcknowledgementForMessagesInSameTask()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeChatUsesSelectedModelPreferenceWhenAvailable()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerCapturePreviewOpensAfterWorkbenchLoads()",
+          "result": "Failed",
+          "source_lines": [
+            5155
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerControlStatusErrorHasNoRetryButtonAndRecoversOnReentry()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerIOSWorkbenchKeepsOnlyDesignTabsAndConciseStatus()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerRouteAcceptsSyntheticTicketAndReturnsToResources()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerRouteKeepsHostTicketDenialOnResourceRow()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeComputerRouteReportsWebViewLoadFailure()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeDesignNavigationRoutes()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeDrawerGeometrySearchAndConversationPagination()",
+          "result": "Failed",
+          "source_lines": [
+            2514,
+            2534
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeDrawerHidesProjectManagementWhileWorkItemsKeepProjectScope()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEmptyComposerSendFocusesInput()",
+          "result": "Failed",
+          "source_lines": [
+            5316,
+            5317,
+            5319
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainMarksFailedEvents()",
+          "result": "Failed",
+          "source_lines": [
+            3914,
+            3915
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainRecoversExpiredCursorAndDeduplicatesEvents()",
+          "result": "Failed",
+          "source_lines": [
+            3935,
+            3936
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainShowsConfirmedNoHistoryForLinkedTask()",
+          "result": "Failed",
+          "source_lines": [
+            3860,
+            3861
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainShowsNetworkErrorWithoutRetryButton()",
+          "result": "Failed",
+          "source_lines": [
+            3956,
+            3957
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainShowsRealEmptyStateAndReturnsToChat()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainSwitchingAccountsDoesNotShowPreviousAccountData()",
+          "result": "Failed",
+          "source_lines": [
+            3988,
+            3989
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeEventChainTimelineDensityAndStatusesMatchPrototype()",
+          "result": "Failed",
+          "source_lines": [
+            3882,
+            3883
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeExpiredClientSessionRequiresReauthentication()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeFailedRouteShowsLeftRetryButtonAndRetriesInPlace()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeFullLayoutUploadsAndSendsImageAndPDFFixture()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeG3PortalOfflineOutboxStaysWithOriginalAccount()",
+          "result": "Skipped",
+          "source_lines": [
+            2229
+          ],
+          "observation": "Set the local G3 Portal origin and two local C40 synthetic accounts."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeG3PortalRestartRestoresSameTaskAndFileVersion()",
+          "result": "Skipped",
+          "source_lines": [
+            2179
+          ],
+          "observation": "Set local synthetic Portal credentials and C40 restart evidence for the recovery test."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeG3RealPortalFetchesSyntheticPCFile()",
+          "result": "Skipped",
+          "source_lines": [
+            1730
+          ],
+          "observation": "Set MORDE_G3_PORTAL_ORIGIN, MORDE_G3_USERNAME, and MORDE_G3_PASSWORD for local G3 acceptance."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeGlobalExecutionControlConfirmsAndCanBeReenabled()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeLibraryMetadataOnlyRowsAreVisibleButNotPreviewable()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeLibraryShowsUnavailableInsteadOfEmptyWhenPersonalSyncFails()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordePersonalAttachmentPreviewCancelsWhenAccountChangesWhileLoading()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordePersonalAttachmentPreviewCancelsWhenClosedWhileLoading()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordePersonalAttachmentPreviewCancelsWhenSyncIsDisabledWhileLoading()",
+          "result": "Failed",
+          "source_lines": [
+            6385,
+            6387,
+            6393
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeReadOnlyWorkspaceDisablesCloudMutations()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourceHostLifecycleStatesMatchServer()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourceHostRouteBrowsesSyntheticManifest()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourceHostSharingUsesOwnerLongPressAndMemberAPI()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourceOrdinaryStateMatchesDesignDensity()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourcePermissionMessageRequiresRunningSharedHost()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourcePreferenceFailureKeepsConfirmedEmptySections()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeResourcePullToRefreshRecoversAfterListFailure()",
+          "result": "Failed",
+          "source_lines": [
+            5019,
+            5021
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeRouteFileDeliveryClarificationCanBeAnsweredWhileRunningPausingOrPaused()",
+          "result": "Failed",
+          "source_lines": [
+            3123,
+            3130
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeSettingsRoutesAndHonestUnavailableRows()",
+          "result": "Failed",
+          "source_lines": [
+            4609
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeStoppingTaskBLeavesTaskARunning()",
+          "result": "Failed",
+          "source_lines": [
+            2703,
+            2707
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskApprovalLocksTaskActionsWhileSubmitting()",
+          "result": "Failed",
+          "source_lines": [
+            3437,
+            3443
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskApprovalNotFoundHidesStaleActions()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskApprovalPermissionRevocationHidesStaleActions()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskApprovalUnauthorizedHidesStaleActions()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskArtifactQuickLookShowsSyntheticPreview()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskClarificationLocksTaskActionsWhileSubmitting()",
+          "result": "Failed",
+          "source_lines": [
+            3530,
+            3536
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailDropsLateResponseAfterAccountSwitch()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailPauseLocksActionsAndRefreshesStatus()",
+          "result": "Failed",
+          "source_lines": [
+            3613,
+            3614,
+            3617
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailReconnectsAfter204WhenSnapshotIsStillActive()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailRetriesUnknownPauseThroughTheExistingAction()",
+          "result": "Failed",
+          "source_lines": [
+            3645,
+            3646
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailShowsMainAndSubagentActivitySeparateFromApproval()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailShowsPermissionErrorWithoutTaskActions()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailShowsRealStepsWithoutBudget()",
+          "result": "Failed",
+          "source_lines": [
+            2763,
+            2767,
+            2771,
+            2772
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailTimelineFailureHasNoRetryButtonAndRecoversAutomatically()",
+          "result": "Failed",
+          "source_lines": [
+            3371,
+            3375
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskDetailUnconfirmedHistoryHasNoRetryButton()",
+          "result": "Failed",
+          "source_lines": [
+            3413
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskFileFetchOpensVerifiedRawOnlyPDF()",
+          "result": "Failed",
+          "source_lines": [
+            5952,
+            5953
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskFileFetchRejectsTamperedContentAndDeletesRetainedCopy()",
+          "result": "Failed",
+          "source_lines": [
+            5997,
+            5998,
+            6000,
+            6001
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskFileFetchShowsOfflineWaitProgressAndCancellation()",
+          "result": "Failed",
+          "source_lines": [
+            5888,
+            5889
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskFileFetchShowsSafeProgressAndDoesNotBlockIndependentMessages()",
+          "result": "Failed",
+          "source_lines": [
+            3216,
+            3217,
+            3218,
+            3219,
+            3220,
+            3222,
+            3223,
+            3225,
+            3227
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListClearsStaleRowsAfterPermissionRevocationAndRefreshRecovers()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListContinuesAfterAnEmptyIntermediatePage()",
+          "result": "Failed",
+          "source_lines": [
+            3794
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListDropsLatePageAfterAccountSwitch()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListRecoversFromLoadFailureWithLegacyUIKitBounceFallback()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListRecoversFromLoadFailureWithPullToRefresh()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListRendersFiveDesignRowsWithoutExtraActions()",
+          "result": "Failed",
+          "source_lines": [
+            3731
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListRendersKnownAndUnknownStatusesWithoutActions()",
+          "result": "Failed",
+          "source_lines": [
+            3762,
+            3763,
+            3764
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListShowsConfirmedEmptyState()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListShowsStepCountsFromSummary()",
+          "result": "Failed",
+          "source_lines": [
+            3693
+          ],
+          "observation": "原生测试报告断言或调用失败，见所列源码行和 xcresult"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskListUsesSharedTitleAndKeepsLegacyLabels()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskTerminalDetailsKeepStatusStepsAndApprovedActions()",
+          "result": "Failed",
+          "source_lines": [
+            2989,
+            2990
+          ],
+          "observation": "XCTest 在原生界面找不到预期控件或快照"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskWaitingDetailsShowApprovalAndClarificationControls()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTaskWaitingOtherReasonDoesNotShowApprovalControls()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeTemporaryAttachmentCleanupRetriesAfterFailure()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemCreateFailureKeepsFormAndInput()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemCreateSubmitsToSelectedProject()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemListFailuresRecoverOnPullToRefreshWithoutRetryButtons()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemsFilterEmptyStateShowsDesignCopy()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemsLongListEndsAboveFloatingTabBar()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemsProjectEmptyStateShowsDesignCopy()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkItemsRouteShowsDesignFiltersAndCreateForm()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkspaceFileActionsStayInRowMenu()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkspaceRejectsFileDirectoryPathConflicts()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkspaceRejectsUnsafeManifestPaths()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testMordeWorkspaceStopsRepeatedManifestCursor()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testPCApprovedTaskIsVisibleAsCompletedOnNativeIOS()",
+          "result": "Failed",
+          "source_lines": [
+            6558
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testRecoveryUnknownFromSharedLocalPortalIsVisibleOnNativeIOS()",
+          "result": "Failed",
+          "source_lines": [
+            6496
+          ],
+          "observation": "回环测试服务拒绝连接 (-1004)，该业务路径未验"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityDoesNotSurviveAccountSwitchForSameTaskAndRecordIDs()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityRestrictedContentRemovesPreviouslyVisibleContentAndMetadata()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityResumesInterruptedIncrementalPageWithoutLosingHistory()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata()",
+          "result": "Passed"
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityShowsLiveProgressFromLocalPortalSSE()",
+          "result": "Skipped",
+          "source_lines": [
+            6444
+          ],
+          "observation": "Set local Portal task activity credentials, origin, task ID, objective, and step title."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivityShowsSharedPortalTask()",
+          "result": "Skipped",
+          "source_lines": [
+            6444
+          ],
+          "observation": "Set local Portal task activity credentials, origin, task ID, objective, and step title."
+        },
+        {
+          "name": "IOS03SimulatorAcceptanceUITests/testTaskActivitySSEReconnectsWithoutLosingHistoryOrRegressingCursor()",
+          "result": "Skipped",
+          "source_lines": [
+            6444
+          ],
+          "observation": "Set local Portal task activity credentials, origin, task ID, objective, and step title."
+        }
+      ],
+      "xcresult_summary_sha256": "413cd37924f9aed8413101e99fbeccea1d900e8edde26bef5b764c351052f8f0",
+      "xcresult_tests_sha256": "bad5f6447e96e15192812acccd8cbed7787471979d339ca5681a6c94917d39b2"
+    },
+    "linux-db-conditions": {
+      "workdir": ".",
+      "started": "2026-12-02T19:38:17.264251+08:00",
+      "finished": "2026-12-02T19:38:24.994671+08:00",
+      "exit": 0,
+      "log": "logs/linux-db-conditions.log",
+      "argv": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "container:morde-todo00-185657-linux-pg",
+        "-w",
+        "/src/server",
+        "--mount",
+        "type=bind,source=$RUN/source,target=/src,readonly",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/go/pkg/mod/cache/download,target=/mirror,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gocache,target=/build-cache",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gomod,target=/go/pkg/mod",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pgpass,target=/run/pgpass,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/public-pflag,target=/fixture/pflag,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pflag-tree.json,target=/fixture/tree.json,readonly",
+        "-e",
+        "GOTOOLCHAIN=local",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GOPROXY=file:///mirror",
+        "-e",
+        "GOSUMDB=off",
+        "-e",
+        "GOCACHE=/build-cache",
+        "-e",
+        "GOMAXPROCS=4",
+        "-e",
+        "PGPASSFILE=/run/pgpass",
+        "-e",
+        "CH_TEST_DATABASE_URL=postgres://morde_baseline@127.0.0.1:5432/morde_smoke_test?sslmode=disable",
+        "-e",
+        "MORDE_B01_FROZEN_WORKTREE=/fixture/pflag",
+        "-e",
+        "MORDE_B01_FROZEN_TREE_JSON=/fixture/tree.json",
+        "-e",
+        "MORDE_B01_FROZEN_COMMIT=2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "go",
+        "test",
+        "-buildvcs=false",
+        "-count=1",
+        "-p=2",
+        "-timeout=25m",
+        "-json",
+        "-run",
+        "^(TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries|TestManualProjectUploadLocalEndToEnd|TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery|TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E|TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E)$",
+        "./internal/store/postgres",
+        "./internal/worker"
+      ],
+      "log_sha256": "fcc8d5748a6325bd2bace96136434e9212873cb56b0cd9bb2de06c6e78a06bd0",
+      "counts": {
+        "top_level": {
+          "skip": 3,
+          "pass": 2
+        },
+        "package": {
+          "pass": 2
+        }
+      },
+      "per_package": {
+        "internal/worker": {
+          "skip": 1
+        },
+        "internal/store/postgres": {
+          "pass": 2,
+          "skip": 2
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {
+        "set CH_TEST_WORKSPACE_SYNC_DOCKER=1 to run the local Docker Syncthing integration": 1,
+        "set WORKSPACEFS_ENOSPC_DIR to a dedicated ext4 mount": 1,
+        "set CH_TEST_WORKSPACE_SYNC_POSTGRES_DOCKER=1 to run the Ubuntu PostgreSQL/Syncthing E2E": 1
+      },
+      "skipped_names": {
+        "internal/worker/TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E": "set CH_TEST_WORKSPACE_SYNC_DOCKER=1 to run the local Docker Syncthing integration",
+        "internal/store/postgres/TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery": "set WORKSPACEFS_ENOSPC_DIR to a dedicated ext4 mount",
+        "internal/store/postgres/TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E": "set CH_TEST_WORKSPACE_SYNC_POSTGRES_DOCKER=1 to run the Ubuntu PostgreSQL/Syncthing E2E"
+      },
+      "build_failed": []
+    },
+    "linux-platform-checks": {
+      "workdir": ".",
+      "started": "2026-12-02T19:17:25.658369+08:00",
+      "finished": "2026-12-02T19:18:52.485376+08:00",
+      "exit": 1,
+      "log": "logs/linux-platform-checks.log",
+      "argv": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "container:morde-todo00-185657-linux-pg",
+        "-w",
+        "/src/server",
+        "--mount",
+        "type=bind,source=$RUN/source,target=/src,readonly",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/go/pkg/mod/cache/download,target=/mirror,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gocache,target=/build-cache",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gomod,target=/go/pkg/mod",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pgpass,target=/run/pgpass,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/public-pflag,target=/fixture/pflag,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pflag-tree.json,target=/fixture/tree.json,readonly",
+        "-e",
+        "GOTOOLCHAIN=local",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GOPROXY=file:///mirror",
+        "-e",
+        "GOSUMDB=off",
+        "-e",
+        "GOCACHE=/build-cache",
+        "-e",
+        "GOMAXPROCS=4",
+        "-e",
+        "PGPASSFILE=/run/pgpass",
+        "-e",
+        "CH_TEST_DATABASE_URL=postgres://morde_baseline@127.0.0.1:5432/morde_smoke_test?sslmode=disable",
+        "-e",
+        "MORDE_B01_FROZEN_WORKTREE=/fixture/pflag",
+        "-e",
+        "MORDE_B01_FROZEN_TREE_JSON=/fixture/tree.json",
+        "-e",
+        "MORDE_B01_FROZEN_COMMIT=2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "go",
+        "test",
+        "-buildvcs=false",
+        "-count=1",
+        "-p=2",
+        "-timeout=25m",
+        "-json",
+        "-run",
+        "^(TestAgentWorkspaceFilesAndHostUseTheSameDirectory|TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier|TestCompareGitHubIssueBaselineLocalFrozenTree|TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks|TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges|TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting|TestWorkspaceSyncRootsMayShareDataFilesystem|TestStoreRetryRejectsCaseFoldedDuplicateFile|TestCopyTreeDropsPrivilegedPermissionBits|TestCloudTaskMCPWorkspaceFence|TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch|TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay|TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres)$",
+        "./internal/app",
+        "./internal/storage",
+        "./internal/storage/sitefs",
+        "./internal/storage/workspacefs",
+        "./internal/store/postgres",
+        "./internal/worker"
+      ],
+      "log_sha256": "316894e2bd0cc7aca69c6c12559996a662cd59c7624b83a936aaec5b41a59679",
+      "counts": {
+        "package": {
+          "fail": 2,
+          "pass": 4
+        },
+        "top_level": {
+          "pass": 10,
+          "fail": 2
+        },
+        "subtest": {
+          "pass": 12,
+          "fail": 5
+        }
+      },
+      "per_package": {
+        "internal/app": {
+          "pass": 6
+        },
+        "internal/storage": {
+          "pass": 1
+        },
+        "internal/storage/sitefs": {
+          "pass": 1
+        },
+        "internal/worker": {
+          "fail": 2,
+          "pass": 1
+        },
+        "internal/store/postgres": {
+          "pass": 1
+        }
+      },
+      "failed": [
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/unchanged_workspace_allows_call",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/workspace_change_before_dispatch_blocks_call",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/inflight_mcp_blocks_workspace_change",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/before_dispatch",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/after_dispatch",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch"
+      ],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": [
+        "internal/storage/workspacefs [morde/server/internal/storage/workspacefs.test]"
+      ]
+    },
+    "linux-recheck": {
+      "workdir": ".",
+      "started": "2026-12-02T19:21:35.300329+08:00",
+      "finished": "2026-12-02T19:21:46.978755+08:00",
+      "exit": 1,
+      "log": "logs/linux-recheck.log",
+      "argv": [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "container:morde-todo00-185657-linux-pg",
+        "-w",
+        "/src/server",
+        "--mount",
+        "type=bind,source=$RUN/source,target=/src,readonly",
+        "--mount",
+        "type=bind,source=/Users/zhongxuan_li/go/pkg/mod/cache/download,target=/mirror,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gocache,target=/build-cache",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/gomod,target=/go/pkg/mod",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pgpass,target=/run/pgpass,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/public-pflag,target=/fixture/pflag,readonly",
+        "--mount",
+        "type=bind,source=$RUN/private/linux/pflag-tree.json,target=/fixture/tree.json,readonly",
+        "-e",
+        "GOTOOLCHAIN=local",
+        "-e",
+        "GOTELEMETRY=off",
+        "-e",
+        "GOPROXY=file:///mirror",
+        "-e",
+        "GOSUMDB=off",
+        "-e",
+        "GOCACHE=/build-cache",
+        "-e",
+        "GOMAXPROCS=4",
+        "-e",
+        "PGPASSFILE=/run/pgpass",
+        "-e",
+        "CH_TEST_DATABASE_URL=postgres://morde_baseline@127.0.0.1:5432/morde_smoke_test?sslmode=disable",
+        "-e",
+        "MORDE_B01_FROZEN_WORKTREE=/fixture/pflag",
+        "-e",
+        "MORDE_B01_FROZEN_TREE_JSON=/fixture/tree.json",
+        "-e",
+        "MORDE_B01_FROZEN_COMMIT=2e9d26c8c37aae03e3f9d4e90b7116f5accb7cab",
+        "sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2",
+        "go",
+        "test",
+        "-buildvcs=false",
+        "-count=1",
+        "-p=2",
+        "-timeout=25m",
+        "-json",
+        "-run",
+        "^(TestCloudTaskMCPWorkspaceFence|TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch|TestCopyTreeDropsPrivilegedPermissionBits)$",
+        "./internal/worker",
+        "./internal/storage/workspacefs"
+      ],
+      "log_sha256": "5ebb6556427c97881e035b362ddd504e90ff2cdaa3204fd1989cad481f3cd8d1",
+      "counts": {
+        "package": {
+          "fail": 2
+        },
+        "subtest": {
+          "fail": 5
+        },
+        "top_level": {
+          "fail": 2
+        }
+      },
+      "per_package": {
+        "internal/worker": {
+          "fail": 2
+        }
+      },
+      "failed": [
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/unchanged_workspace_allows_call",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/workspace_change_before_dispatch_blocks_call",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence/inflight_mcp_blocks_workspace_change",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/before_dispatch",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch/after_dispatch",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch"
+      ],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": [
+        "internal/storage/workspacefs [morde/server/internal/storage/workspacefs.test]"
+      ]
+    },
+    "mcp-idle": {
+      "workdir": "server",
+      "started": "2026-12-02T19:16:29.560510+08:00",
+      "finished": "2026-12-02T19:17:36.986549+08:00",
+      "exit": 0,
+      "log": "logs/mcp-idle.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-run",
+        "^TestSessionAfterServerWriteTimeout$",
+        "./internal/mcp"
+      ],
+      "log_sha256": "780e6e00bcc75f4bc75a46e1cd18ec8624ccce4c41ed5932327cac317e1522ad",
+      "counts": {
+        "top_level": {
+          "pass": 1
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/mcp": {
+          "pass": 1
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "pc-bridge-build": {
+      "workdir": "clients/desktop/harness/dsh-nanomuse",
+      "started": "2026-12-02T19:27:55.464681+08:00",
+      "finished": "2026-12-02T19:28:10.084293+08:00",
+      "exit": 0,
+      "log": "logs/pc-bridge-build.log",
+      "argv": [
+        "npm",
+        "run",
+        "build"
+      ],
+      "log_sha256": "5444464b4e5fa983320ffcd01be4688181a36e6adfe493323d5ba6ff0fd7246c"
+    },
+    "pc-fixture": {
+      "workdir": "server",
+      "started": "2026-12-02T19:02:34.916461+08:00",
+      "finished": "2026-12-02T19:13:56.672323+08:00",
+      "exit": 0,
+      "log": "logs/pc-fixture.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-v",
+        "-timeout=22m",
+        "-run",
+        "^TestConversationBrowserAcceptance$",
+        "./internal/store/postgres"
+      ],
+      "log_sha256": "4390ede39563698aef5ebbaaf0d26639006c83ba44392f4c6b879f4848b8b69c"
+    },
+    "pc-ios-seed": {
+      "workdir": ".",
+      "started": "2026-12-02T19:23:05.340610+08:00",
+      "finished": "2026-12-02T19:32:12.627832+08:00",
+      "exit": 0,
+      "log": "logs/pc-ios-seed.log",
+      "argv": [
+        "make",
+        "pc"
+      ],
+      "log_sha256": "c3a042cdfc8f7684fdc5ce54077e0e7bbc84d872130ea2d494bcd9a74bb5af04"
+    },
+    "pc-native": {
+      "workdir": ".",
+      "started": "2026-12-02T19:02:34.892266+08:00",
+      "finished": "2026-12-02T19:14:36.144914+08:00",
+      "exit": 0,
+      "log": "logs/pc-native.log",
+      "argv": [
+        "make",
+        "pc"
+      ],
+      "log_sha256": "9e8aec8c6536e2b2b6cf09bad0399964070962145f1f0dec965056d58bab1325"
+    },
+    "pc-unit-with-sync": {
+      "workdir": "clients/desktop/harness/desktop",
+      "started": "2026-12-02T19:04:15.318224+08:00",
+      "finished": "2026-12-02T19:04:59.578928+08:00",
+      "exit": 0,
+      "log": "logs/pc-unit-with-sync.log",
+      "argv": [
+        "npm",
+        "test"
+      ],
+      "log_sha256": "65ab81ee603795b3e4432b5c754f96d7acc568da4fdc3e1c8678f2ef40127ae6",
+      "counts": {
+        "tests": 319,
+        "pass": 319,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      }
+    },
+    "pc-unit": {
+      "workdir": "clients/desktop/harness/desktop",
+      "started": "2026-12-02T19:01:11.026957+08:00",
+      "finished": "2026-12-02T19:01:43.334387+08:00",
+      "exit": 0,
+      "log": "logs/pc-unit.log",
+      "argv": [
+        "npm",
+        "test"
+      ],
+      "log_sha256": "2813caa06bb5aafbb1554e38a9bf8291408177247f443a0fffdf03afc7849961",
+      "counts": {
+        "tests": 319,
+        "pass": 318,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 1,
+        "todo": 0
+      }
+    },
+    "pg-failure-recheck": {
+      "workdir": "server",
+      "started": "2026-12-02T19:21:35.259714+08:00",
+      "finished": "2026-12-02T19:21:44.173477+08:00",
+      "exit": 0,
+      "log": "logs/pg-failure-recheck.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-run",
+        "^(TestConversationRouteRetryAfterWaitSurvivesGoWorkerProcessRestart|TestConversationRouteRetryAfterBeyondDurableHorizonStaysFailedAcrossGoWorkerProcessRestart)$",
+        "./internal/store/postgres"
+      ],
+      "log_sha256": "b480ba18048d992546e3f5a3f52d7663d0110c596d0778e8c0f5eaa245667e74",
+      "counts": {
+        "top_level": {
+          "pass": 2
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/store/postgres": {
+          "pass": 2
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "pg-worker-prereqs": {
+      "workdir": "server",
+      "started": "2026-12-02T19:28:10.350321+08:00",
+      "finished": "2026-12-02T19:29:16.120713+08:00",
+      "exit": 0,
+      "log": "logs/pg-worker-prereqs.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-run",
+        "^(TestA30TaskFileFetchRunsFromChatThroughPostgresHubAndPCBridge|TestTaskWorkerProcessRestartRecoversClaimedTask)$",
+        "./internal/worker"
+      ],
+      "log_sha256": "b6dc9565516f0432474d1610e301110f1fd271c7d25a83a544be3430713ffc29",
+      "counts": {
+        "top_level": {
+          "pass": 2
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/worker": {
+          "pass": 2
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "portal-unit": {
+      "workdir": "web/portal",
+      "started": "2026-12-02T19:01:11.145174+08:00",
+      "finished": "2026-12-02T19:05:49.827715+08:00",
+      "exit": 0,
+      "log": "logs/portal-unit.log",
+      "argv": [
+        "npm",
+        "test",
+        "--",
+        "--maxWorkers=2"
+      ],
+      "log_sha256": "b1778a67903c6cdeb03eff566de6df7feaa6d3d13f364ca127929e0c9363c9d1",
+      "pass_files": 81,
+      "pass_cases": 1256
+    },
+    "runtime": {
+      "workdir": ".//runtime/morde-cloud-runtime",
+      "started": "2026-12-02T19:01:11.152608+08:00",
+      "finished": "2026-12-02T19:08:17.312235+08:00",
+      "exit": 0,
+      "log": "logs/runtime.log",
+      "argv": [
+        "npm",
+        "test"
+      ],
+      "log_sha256": "f5ebf75ca039facce11cec684b15339b48457c20806e8f0e3568b169e7c58b08",
+      "counts": {
+        "tests": 360,
+        "pass": 360,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      }
+    },
+    "search-empty": {
+      "workdir": "server",
+      "started": "2026-12-02T19:16:30.351367+08:00",
+      "finished": "2026-12-02T19:16:32.322666+08:00",
+      "exit": 0,
+      "log": "logs/search-empty.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=1",
+        "-json",
+        "-run",
+        "^TestBuiltinSearchCleanEmptyWireContract$",
+        "./internal/mcpconnector"
+      ],
+      "log_sha256": "092eb06fccf570cea997850cfe8ba23a3659431324455048517e495403c79fdc",
+      "counts": {
+        "top_level": {
+          "pass": 1
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/mcpconnector": {
+          "pass": 1
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "server-cover-plain": {
+      "workdir": "server",
+      "started": "2026-12-02T19:11:18.676903+08:00",
+      "finished": "2026-12-02T19:15:33.242628+08:00",
+      "exit": 2,
+      "log": "logs/server-cover-plain.log",
+      "argv": [
+        "make",
+        "cover"
+      ],
+      "log_sha256": "686400178d32278203d027a4a4b5e44b3fbcec3460bf09ac00ee267a868eeaa1"
+    },
+    "server-cover": {
+      "workdir": "server",
+      "started": "2026-12-02T19:09:43.469356+08:00",
+      "finished": "2026-12-02T19:09:47.577477+08:00",
+      "exit": 2,
+      "log": "logs/server-cover.log",
+      "argv": [
+        "make",
+        "cover"
+      ],
+      "log_sha256": "727248d656e3d6141005cbaa7c159387db9cd05004265c99b1b33a5bf17280db"
+    },
+    "server-generate-offline": {
+      "workdir": "../private/sqlc-check/server",
+      "started": "2026-12-02T19:10:27.375269+08:00",
+      "finished": "2026-12-02T19:10:29.716423+08:00",
+      "exit": 0,
+      "log": "logs/server-generate-offline.log",
+      "argv": [
+        "make",
+        "generate"
+      ],
+      "log_sha256": "f1e9e81df32b8e3b806ee786667df88dd3b85b50a0744e1a1aaea27a2e9df1c4"
+    },
+    "server-generate": {
+      "workdir": "../private/sqlc-check/server",
+      "started": "2026-12-02T19:09:44.104383+08:00",
+      "finished": "2026-12-02T19:09:44.167820+08:00",
+      "exit": 2,
+      "log": "logs/server-generate.log",
+      "argv": [
+        "make",
+        "generate"
+      ],
+      "log_sha256": "bf2837e6e0dd760380337c47c4543e0c2db2e1006cbc9107e4308eaf1c05230c"
+    },
+    "server-it-final": {
+      "workdir": "server",
+      "started": "2026-12-02T19:36:28.203633+08:00",
+      "finished": "2026-12-02T19:59:45.229957+08:00",
+      "exit": 2,
+      "log": "logs/server-it-final.log",
+      "argv": [
+        "make",
+        "it"
+      ],
+      "log_sha256": "9be672e73109c1189c0991c09fda9649e3c49b356c16b58fed1ec9e88e35543c",
+      "counts": {
+        "package": {
+          "skip": 4,
+          "pass": 43,
+          "fail": 1
+        },
+        "top_level": {
+          "pass": 4762,
+          "skip": 44,
+          "fail": 1
+        },
+        "subtest": {
+          "pass": 4495
+        }
+      },
+      "per_package": {
+        "internal/aio": {
+          "pass": 7
+        },
+        "cmd/portal": {
+          "pass": 25
+        },
+        "internal/api": {
+          "pass": 404
+        },
+        "internal/app": {
+          "pass": 1633,
+          "skip": 11,
+          "fail": 1
+        },
+        "internal/config": {
+          "pass": 24
+        },
+        "internal/dockerapi": {
+          "pass": 2
+        },
+        "internal/domain": {
+          "pass": 5
+        },
+        "internal/domain/audit": {
+          "pass": 1
+        },
+        "internal/domain/codex": {
+          "pass": 10
+        },
+        "internal/domain/control": {
+          "pass": 2
+        },
+        "internal/domain/conversation": {
+          "pass": 8
+        },
+        "internal/domain/execution": {
+          "pass": 2
+        },
+        "internal/domain/host": {
+          "pass": 4
+        },
+        "internal/domain/hub": {
+          "pass": 12
+        },
+        "internal/domain/identity": {
+          "pass": 13
+        },
+        "internal/domain/notification": {
+          "pass": 5
+        },
+        "internal/domain/personal": {
+          "pass": 21
+        },
+        "internal/domain/project": {
+          "pass": 11
+        },
+        "internal/domain/record": {
+          "pass": 8
+        },
+        "internal/domain/schedule": {
+          "pass": 16
+        },
+        "internal/domain/site": {
+          "pass": 4
+        },
+        "internal/domain/task": {
+          "pass": 38
+        },
+        "internal/domain/template": {
+          "pass": 4
+        },
+        "internal/domain/workspace": {
+          "pass": 50
+        },
+        "internal/dshguardian": {
+          "pass": 58
+        },
+        "internal/evaluation": {
+          "pass": 16
+        },
+        "internal/gateway": {
+          "pass": 106
+        },
+        "internal/httpserver": {
+          "pass": 18
+        },
+        "internal/mcpconnector": {
+          "skip": 3,
+          "pass": 31
+        },
+        "internal/mcp": {
+          "pass": 21,
+          "skip": 1
+        },
+        "internal/model": {
+          "skip": 2,
+          "pass": 52
+        },
+        "internal/orchestrator": {
+          "pass": 38,
+          "skip": 2
+        },
+        "internal/push": {
+          "pass": 1
+        },
+        "internal/runtimeclient": {
+          "pass": 29
+        },
+        "internal/storage": {
+          "pass": 37,
+          "skip": 1
+        },
+        "internal/storage/taskmedia": {
+          "pass": 8
+        },
+        "internal/storage/sitefs": {
+          "pass": 20,
+          "skip": 1
+        },
+        "internal/storage/workspacecurrent": {
+          "pass": 10
+        },
+        "internal/storage/workspacefs": {
+          "pass": 38,
+          "skip": 1
+        },
+        "internal/syncnodequota": {
+          "pass": 20
+        },
+        "internal/tracing": {
+          "pass": 24
+        },
+        "internal/store/postgres": {
+          "pass": 1320,
+          "skip": 10
+        },
+        "internal/worker": {
+          "pass": 597,
+          "skip": 12
+        },
+        "tools/morde-capacity": {
+          "pass": 9
+        }
+      },
+      "failed": [
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately"
+      ],
+      "skips_by_reason": {
+        "helper process only": 5,
+        "safe Workspace current file access requires Linux openat2": 3,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result": 2,
+        "live Workspace file access requires Linux openat2": 2,
+        "Workspace file access uses Linux openat2 for containment": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run": 1,
+        "the Workspace current store requires Linux safe file reads": 1,
+        "set the local frozen worktree, tree JSON, and commit to run the operator-side probe": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run": 1,
+        "set the local search script and public news URL, title, date, and body text for a live page-read check": 1,
+        "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset": 1,
+        "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model test was not run": 1,
+        "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check": 1,
+        "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check": 1,
+        "Workspace mount isolation checks require Linux mountinfo": 1,
+        "filesystem is case-insensitive": 1,
+        "filesystem did not retain the setuid bit": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run": 1,
+        "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture": 1,
+        "Host workspace ownership updates require Linux": 1,
+        "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model": 1,
+        "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run": 1,
+        "set the local search script and public news query, URL, title, date, and body to run live DSH news verification": 1,
+        "requires a native Linux Docker host that can reach private bridge addresses": 1,
+        "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance": 1,
+        "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance": 1,
+        "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture": 1,
+        "atomic Workspace current directory replacement requires Linux": 1,
+        "ext4 ENOSPC integration test is Linux-only": 1,
+        "requires a native Ubuntu Docker host": 1,
+        "the production Workspace directory requires Linux openat2": 1
+      },
+      "skipped_names": {
+        "internal/app/TestAgentWorkspaceFilesAndHostUseTheSameDirectory": "Workspace file access uses Linux openat2 for containment",
+        "internal/app/TestBuiltinSearchIntegrationWithLocalSearxng": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run",
+        "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier": "the Workspace current store requires Linux safe file reads",
+        "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree": "set the local frozen worktree, tree JSON, and commit to run the operator-side probe",
+        "internal/app/TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestDeepSeekFlashDialogueThroughMordeModelGateway": "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run",
+        "internal/app/TestDeepSeekFlashRoutesTwoAttachedPDFsToTask": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "internal/app/TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "internal/app/TestOpenAIGPT6LunaThroughMordeModelGateway": "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run",
+        "internal/mcpconnector/TestBuiltinSearchReadsPublicNewsPage": "set the local search script and public news URL, title, date, and body text for a live page-read check",
+        "internal/mcp/TestSessionAfterServerWriteTimeout": "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test",
+        "internal/mcpconnector/TestBuiltinSearchWithLocalSearxng": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run",
+        "internal/mcpconnector/TestBuiltinSearchCleanEmptyWireContract": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset",
+        "internal/model/TestC30G3LocalModelRouteDiagnostic": "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic",
+        "internal/model/TestOpenAIResponsesGPT6LunaLive": "MORDE_TEST_OPENAI_KEY is unset; real model test was not run",
+        "internal/orchestrator/TestOpenSandboxIntegrationList": "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check",
+        "internal/orchestrator/TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate": "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check",
+        "internal/storage/TestWorkspaceSyncRootsMayShareDataFilesystem": "Workspace mount isolation checks require Linux mountinfo",
+        "internal/storage/sitefs/TestStoreRetryRejectsCaseFoldedDuplicateFile": "filesystem is case-insensitive",
+        "internal/storage/workspacefs/TestCopyTreeDropsPrivilegedPermissionBits": "filesystem did not retain the setuid bit",
+        "internal/worker/TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles": "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run",
+        "internal/store/postgres/TestConversationBrowserAcceptance": "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture",
+        "internal/worker/TestCloudDSHModelRecoveryProcessRestartHelper": "helper process only",
+        "internal/store/postgres/TestConversationRouteRetryAfterProcessRestartHelper": "helper process only",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence": "live Workspace file access requires Linux openat2",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch": "live Workspace file access requires Linux openat2",
+        "internal/worker/TestCloudTaskMCPUnknownProcessRestartHelper": "helper process only",
+        "internal/store/postgres/TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres": "Host workspace ownership updates require Linux",
+        "internal/worker/TestHarnessLocalModelRealToolRoundTrip": "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model",
+        "internal/worker/TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay": "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux",
+        "internal/worker/TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper": "helper process only",
+        "internal/worker/TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run",
+        "internal/worker/TestDSHLiveNewsSearchAndRead": "set the local search script and public news query, URL, title, date, and body to run live DSH news verification",
+        "internal/worker/TestTaskWorkerProcessRestartHelper": "helper process only",
+        "internal/worker/TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E": "requires a native Linux Docker host that can reach private bridge addresses",
+        "internal/store/postgres/TestNativeDesktopAcceptance": "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance",
+        "internal/store/postgres/TestPersonalMemoryPCBrowserAcceptance": "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance",
+        "internal/store/postgres/TestK4NodeHTTPFixture": "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture",
+        "internal/store/postgres/TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries": "atomic Workspace current directory replacement requires Linux",
+        "internal/store/postgres/TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery": "ext4 ENOSPC integration test is Linux-only",
+        "internal/store/postgres/TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E": "requires a native Ubuntu Docker host",
+        "internal/store/postgres/TestManualProjectUploadLocalEndToEnd": "the production Workspace directory requires Linux openat2"
+      },
+      "build_failed": []
+    },
+    "server-it": {
+      "workdir": "server",
+      "started": "2026-12-02T18:58:47.095864+08:00",
+      "finished": "2026-12-02T19:36:26.787644+08:00",
+      "exit": 2,
+      "log": "logs/server-it.log",
+      "argv": [
+        "make",
+        "it"
+      ],
+      "log_sha256": "571ad1e43a1894dc9ca17d7f0584fe8078905b542713c4f9bd863f351bd7e79a",
+      "counts": {
+        "package": {
+          "skip": 4,
+          "pass": 41,
+          "fail": 3
+        },
+        "top_level": {
+          "pass": 4757,
+          "skip": 44,
+          "fail": 6
+        },
+        "subtest": {
+          "pass": 4495
+        }
+      },
+      "per_package": {
+        "cmd/portal": {
+          "pass": 25
+        },
+        "internal/aio": {
+          "pass": 7
+        },
+        "internal/app": {
+          "pass": 1633,
+          "skip": 11,
+          "fail": 1
+        },
+        "internal/api": {
+          "pass": 404
+        },
+        "internal/config": {
+          "pass": 24
+        },
+        "internal/dockerapi": {
+          "pass": 2
+        },
+        "internal/domain": {
+          "pass": 5
+        },
+        "internal/domain/audit": {
+          "pass": 1
+        },
+        "internal/domain/codex": {
+          "pass": 10
+        },
+        "internal/domain/control": {
+          "pass": 2
+        },
+        "internal/domain/conversation": {
+          "pass": 8
+        },
+        "internal/domain/execution": {
+          "pass": 2
+        },
+        "internal/domain/host": {
+          "pass": 4
+        },
+        "internal/domain/hub": {
+          "pass": 12
+        },
+        "internal/domain/identity": {
+          "pass": 13
+        },
+        "internal/domain/notification": {
+          "pass": 5
+        },
+        "internal/domain/personal": {
+          "pass": 21
+        },
+        "internal/domain/project": {
+          "pass": 11
+        },
+        "internal/domain/record": {
+          "pass": 8
+        },
+        "internal/domain/schedule": {
+          "pass": 16
+        },
+        "internal/domain/site": {
+          "pass": 4
+        },
+        "internal/domain/task": {
+          "pass": 38
+        },
+        "internal/domain/template": {
+          "pass": 4
+        },
+        "internal/domain/workspace": {
+          "pass": 50
+        },
+        "internal/dshguardian": {
+          "pass": 58
+        },
+        "internal/evaluation": {
+          "pass": 16
+        },
+        "internal/gateway": {
+          "pass": 106
+        },
+        "internal/httpserver": {
+          "pass": 18
+        },
+        "internal/mcp": {
+          "pass": 21,
+          "skip": 1
+        },
+        "internal/mcpconnector": {
+          "skip": 3,
+          "pass": 31
+        },
+        "internal/model": {
+          "skip": 2,
+          "pass": 52
+        },
+        "internal/push": {
+          "pass": 1
+        },
+        "internal/orchestrator": {
+          "pass": 38,
+          "skip": 2
+        },
+        "internal/runtimeclient": {
+          "pass": 29
+        },
+        "internal/storage": {
+          "pass": 37,
+          "skip": 1
+        },
+        "internal/storage/sitefs": {
+          "pass": 20,
+          "skip": 1
+        },
+        "internal/storage/taskmedia": {
+          "pass": 8
+        },
+        "internal/storage/workspacecurrent": {
+          "pass": 10
+        },
+        "internal/storage/workspacefs": {
+          "pass": 38,
+          "skip": 1
+        },
+        "internal/syncnodequota": {
+          "pass": 20
+        },
+        "internal/tracing": {
+          "pass": 24
+        },
+        "internal/store/postgres": {
+          "pass": 1318,
+          "skip": 10,
+          "fail": 2
+        },
+        "internal/worker": {
+          "pass": 594,
+          "fail": 3,
+          "skip": 12
+        },
+        "tools/morde-capacity": {
+          "pass": 9
+        }
+      },
+      "failed": [
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+        "internal/worker/TestCloudDSHExecutorCancellationDuringModelCall",
+        "internal/store/postgres/TestConversationRouteRetryAfterWaitSurvivesGoWorkerProcessRestart",
+        "internal/store/postgres/TestConversationRouteRetryAfterBeyondDurableHorizonStaysFailedAcrossGoWorkerProcessRestart",
+        "internal/worker/TestA30TaskFileFetchRunsFromChatThroughPostgresHubAndPCBridge",
+        "internal/worker/TestTaskWorkerProcessRestartRecoversClaimedTask"
+      ],
+      "skips_by_reason": {
+        "helper process only": 5,
+        "safe Workspace current file access requires Linux openat2": 3,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result": 2,
+        "live Workspace file access requires Linux openat2": 2,
+        "Workspace file access uses Linux openat2 for containment": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run": 1,
+        "the Workspace current store requires Linux safe file reads": 1,
+        "set the local frozen worktree, tree JSON, and commit to run the operator-side probe": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run": 1,
+        "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test": 1,
+        "set the local search script and public news URL, title, date, and body text for a live page-read check": 1,
+        "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model test was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset": 1,
+        "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check": 1,
+        "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check": 1,
+        "Workspace mount isolation checks require Linux mountinfo": 1,
+        "filesystem is case-insensitive": 1,
+        "filesystem did not retain the setuid bit": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run": 1,
+        "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture": 1,
+        "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model": 1,
+        "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run": 1,
+        "set the local search script and public news query, URL, title, date, and body to run live DSH news verification": 1,
+        "Host workspace ownership updates require Linux": 1,
+        "requires a native Linux Docker host that can reach private bridge addresses": 1,
+        "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance": 1,
+        "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance": 1,
+        "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture": 1,
+        "atomic Workspace current directory replacement requires Linux": 1,
+        "ext4 ENOSPC integration test is Linux-only": 1,
+        "requires a native Ubuntu Docker host": 1,
+        "the production Workspace directory requires Linux openat2": 1
+      },
+      "skipped_names": {
+        "internal/app/TestAgentWorkspaceFilesAndHostUseTheSameDirectory": "Workspace file access uses Linux openat2 for containment",
+        "internal/app/TestBuiltinSearchIntegrationWithLocalSearxng": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run",
+        "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier": "the Workspace current store requires Linux safe file reads",
+        "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree": "set the local frozen worktree, tree JSON, and commit to run the operator-side probe",
+        "internal/app/TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting": "safe Workspace current file access requires Linux openat2",
+        "internal/app/TestDeepSeekFlashDialogueThroughMordeModelGateway": "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run",
+        "internal/app/TestDeepSeekFlashRoutesTwoAttachedPDFsToTask": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "internal/app/TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result",
+        "internal/app/TestOpenAIGPT6LunaThroughMordeModelGateway": "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run",
+        "internal/mcp/TestSessionAfterServerWriteTimeout": "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test",
+        "internal/mcpconnector/TestBuiltinSearchReadsPublicNewsPage": "set the local search script and public news URL, title, date, and body text for a live page-read check",
+        "internal/model/TestC30G3LocalModelRouteDiagnostic": "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic",
+        "internal/model/TestOpenAIResponsesGPT6LunaLive": "MORDE_TEST_OPENAI_KEY is unset; real model test was not run",
+        "internal/mcpconnector/TestBuiltinSearchWithLocalSearxng": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run",
+        "internal/mcpconnector/TestBuiltinSearchCleanEmptyWireContract": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset",
+        "internal/orchestrator/TestOpenSandboxIntegrationList": "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check",
+        "internal/orchestrator/TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate": "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check",
+        "internal/storage/TestWorkspaceSyncRootsMayShareDataFilesystem": "Workspace mount isolation checks require Linux mountinfo",
+        "internal/storage/sitefs/TestStoreRetryRejectsCaseFoldedDuplicateFile": "filesystem is case-insensitive",
+        "internal/storage/workspacefs/TestCopyTreeDropsPrivilegedPermissionBits": "filesystem did not retain the setuid bit",
+        "internal/worker/TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles": "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run",
+        "internal/store/postgres/TestConversationBrowserAcceptance": "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture",
+        "internal/worker/TestCloudDSHModelRecoveryProcessRestartHelper": "helper process only",
+        "internal/worker/TestCloudTaskMCPWorkspaceFence": "live Workspace file access requires Linux openat2",
+        "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch": "live Workspace file access requires Linux openat2",
+        "internal/worker/TestCloudTaskMCPUnknownProcessRestartHelper": "helper process only",
+        "internal/store/postgres/TestConversationRouteRetryAfterProcessRestartHelper": "helper process only",
+        "internal/worker/TestHarnessLocalModelRealToolRoundTrip": "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model",
+        "internal/worker/TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay": "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux",
+        "internal/worker/TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper": "helper process only",
+        "internal/worker/TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run",
+        "internal/worker/TestDSHLiveNewsSearchAndRead": "set the local search script and public news query, URL, title, date, and body to run live DSH news verification",
+        "internal/store/postgres/TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres": "Host workspace ownership updates require Linux",
+        "internal/worker/TestTaskWorkerProcessRestartHelper": "helper process only",
+        "internal/worker/TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E": "requires a native Linux Docker host that can reach private bridge addresses",
+        "internal/store/postgres/TestNativeDesktopAcceptance": "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance",
+        "internal/store/postgres/TestPersonalMemoryPCBrowserAcceptance": "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance",
+        "internal/store/postgres/TestK4NodeHTTPFixture": "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture",
+        "internal/store/postgres/TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries": "atomic Workspace current directory replacement requires Linux",
+        "internal/store/postgres/TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery": "ext4 ENOSPC integration test is Linux-only",
+        "internal/store/postgres/TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E": "requires a native Ubuntu Docker host",
+        "internal/store/postgres/TestManualProjectUploadLocalEndToEnd": "the production Workspace directory requires Linux openat2"
+      },
+      "build_failed": []
+    },
+    "server-lint-offline": {
+      "workdir": "server",
+      "started": "2026-12-02T19:10:27.362090+08:00",
+      "finished": "2026-12-02T19:11:59.896116+08:00",
+      "exit": 2,
+      "log": "logs/server-lint-offline.log",
+      "argv": [
+        "make",
+        "lint"
+      ],
+      "log_sha256": "92945b7793fa9d79e7e4fd5923a18e787948a46cec7c91687555e2dc8cbeec24"
+    },
+    "server-lint": {
+      "workdir": "server",
+      "started": "2026-12-02T19:09:43.469128+08:00",
+      "finished": "2026-12-02T19:09:43.649870+08:00",
+      "exit": 2,
+      "log": "logs/server-lint.log",
+      "argv": [
+        "make",
+        "lint"
+      ],
+      "log_sha256": "c3913989b1564f18c2b6677598c63ca05af3e3198fab70cf4ccf771cf44ba9ef"
+    },
+    "server-race": {
+      "workdir": "server",
+      "started": "2026-12-02T19:01:11.030891+08:00",
+      "finished": "2026-12-02T19:08:40.146310+08:00",
+      "exit": 2,
+      "log": "logs/server-race.log",
+      "argv": [
+        "make",
+        "race"
+      ],
+      "log_sha256": "25f488488c13737393054676dba5bdd20818ca382de6e6329ad70d667d1fb7a5",
+      "counts": {
+        "package": {
+          "skip": 4,
+          "pass": 43,
+          "fail": 1
+        },
+        "top_level": {
+          "pass": 3594,
+          "skip": 1212,
+          "fail": 1
+        },
+        "subtest": {
+          "pass": 3961,
+          "skip": 343
+        }
+      },
+      "per_package": {
+        "cmd/portal": {
+          "pass": 25
+        },
+        "internal/aio": {
+          "pass": 7
+        },
+        "internal/app": {
+          "pass": 1633,
+          "skip": 11,
+          "fail": 1
+        },
+        "internal/api": {
+          "pass": 403,
+          "skip": 1
+        },
+        "internal/config": {
+          "pass": 24
+        },
+        "internal/dockerapi": {
+          "pass": 2
+        },
+        "internal/domain": {
+          "pass": 5
+        },
+        "internal/domain/audit": {
+          "pass": 1
+        },
+        "internal/domain/codex": {
+          "pass": 10
+        },
+        "internal/domain/control": {
+          "pass": 2
+        },
+        "internal/domain/conversation": {
+          "pass": 8
+        },
+        "internal/domain/execution": {
+          "pass": 2
+        },
+        "internal/domain/host": {
+          "pass": 4
+        },
+        "internal/domain/hub": {
+          "pass": 12
+        },
+        "internal/domain/identity": {
+          "pass": 13
+        },
+        "internal/domain/notification": {
+          "pass": 5
+        },
+        "internal/domain/personal": {
+          "pass": 21
+        },
+        "internal/domain/project": {
+          "pass": 11
+        },
+        "internal/domain/record": {
+          "pass": 8
+        },
+        "internal/domain/schedule": {
+          "pass": 16
+        },
+        "internal/domain/site": {
+          "pass": 4
+        },
+        "internal/domain/task": {
+          "pass": 38
+        },
+        "internal/domain/template": {
+          "pass": 4
+        },
+        "internal/domain/workspace": {
+          "pass": 50
+        },
+        "internal/dshguardian": {
+          "pass": 58
+        },
+        "internal/evaluation": {
+          "pass": 16
+        },
+        "internal/gateway": {
+          "pass": 106
+        },
+        "internal/httpserver": {
+          "pass": 18
+        },
+        "internal/mcp": {
+          "pass": 21,
+          "skip": 1
+        },
+        "internal/mcpconnector": {
+          "skip": 3,
+          "pass": 31
+        },
+        "internal/model": {
+          "skip": 2,
+          "pass": 52
+        },
+        "internal/orchestrator": {
+          "pass": 38,
+          "skip": 2
+        },
+        "internal/push": {
+          "pass": 1
+        },
+        "internal/storage": {
+          "pass": 37,
+          "skip": 1
+        },
+        "internal/runtimeclient": {
+          "pass": 29
+        },
+        "internal/storage/sitefs": {
+          "pass": 20,
+          "skip": 1
+        },
+        "internal/storage/taskmedia": {
+          "pass": 8
+        },
+        "internal/storage/workspacecurrent": {
+          "pass": 10
+        },
+        "internal/storage/workspacefs": {
+          "pass": 38,
+          "skip": 1
+        },
+        "internal/syncnodequota": {
+          "pass": 20
+        },
+        "internal/store/postgres": {
+          "skip": 1122,
+          "pass": 208
+        },
+        "internal/tracing": {
+          "pass": 22,
+          "skip": 2
+        },
+        "tools/morde-capacity": {
+          "pass": 9
+        },
+        "internal/worker": {
+          "pass": 544,
+          "skip": 65
+        }
+      },
+      "failed": [
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately"
+      ],
+      "skips_by_reason": {
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL atomic integration tests were not run": 1104,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL end-to-end test was not run": 36,
+        "CH_TEST_DATABASE_URL is unset; local disposable PostgreSQL integration was not run": 8,
+        "helper process only": 5,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL DSH search integration was not run": 4,
+        "safe Workspace current file access requires Linux openat2": 3,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result": 2,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL route process restart integration was not run": 2,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL span exporter integration was not run": 2,
+        "live Workspace file access requires Linux openat2": 2,
+        "Workspace file access uses Linux openat2 for containment": 1,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL office attachment integration test was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run": 1,
+        "the Workspace current store requires Linux safe file reads": 1,
+        "set the local frozen worktree, tree JSON, and commit to run the operator-side probe": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run": 1,
+        "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test": 1,
+        "set the local search script and public news URL, title, date, and body text for a live page-read check": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset": 1,
+        "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model test was not run": 1,
+        "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check": 1,
+        "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check": 1,
+        "Workspace mount isolation checks require Linux mountinfo": 1,
+        "filesystem is case-insensitive": 1,
+        "filesystem did not retain the setuid bit": 1,
+        "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture": 1,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL migration integration tests were not run": 1,
+        "Host workspace ownership updates require Linux": 1,
+        "CH_TEST_DATABASE_URL is unset; model budget preparation migration integration test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; model context capacity migration integration test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; model max output capacity migration integration test was not run": 1,
+        "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance": 1,
+        "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance": 1,
+        "CH_TEST_DATABASE_URL is unset; project budget PostgreSQL integration test was not run": 1,
+        "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture": 1,
+        "CH_TEST_DATABASE_URL is unset; Task token budget migration integration test was not run": 1,
+        "atomic Workspace current directory replacement requires Linux": 1,
+        "ext4 ENOSPC integration test is Linux-only": 1,
+        "requires a native Ubuntu Docker host": 1,
+        "the production Workspace directory requires Linux openat2": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL MCP process-restart integration was not run": 1,
+        "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model": 1,
+        "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL model budget crash test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; concurrent DSH search isolation integration was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run": 1,
+        "set the local search script and public news query, URL, title, date, and body to run live DSH news verification": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL Task/Hub/file.fetch integration was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL TaskWorker process restart integration was not run": 1,
+        "requires a native Linux Docker host that can reach private bridge addresses": 1
+      },
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "server-test": {
+      "workdir": "server",
+      "started": "2026-12-02T18:58:47.097081+08:00",
+      "finished": "2026-12-02T19:05:51.134458+08:00",
+      "exit": 2,
+      "log": "logs/server-test.log",
+      "argv": [
+        "make",
+        "test"
+      ],
+      "log_sha256": "77fd736b2b2416dfd79f3f2a02a7671819e678832214c115ab6641ed39a427b8",
+      "counts": {
+        "package": {
+          "skip": 4,
+          "pass": 42,
+          "fail": 2
+        },
+        "top_level": {
+          "pass": 3593,
+          "skip": 1212,
+          "fail": 2
+        },
+        "subtest": {
+          "pass": 3961,
+          "skip": 343
+        }
+      },
+      "per_package": {
+        "cmd/portal": {
+          "pass": 25
+        },
+        "internal/aio": {
+          "pass": 7
+        },
+        "internal/app": {
+          "pass": 1633,
+          "skip": 11,
+          "fail": 1
+        },
+        "internal/api": {
+          "pass": 403,
+          "skip": 1
+        },
+        "internal/config": {
+          "pass": 24
+        },
+        "internal/dockerapi": {
+          "pass": 2
+        },
+        "internal/domain": {
+          "pass": 5
+        },
+        "internal/domain/audit": {
+          "pass": 1
+        },
+        "internal/domain/codex": {
+          "pass": 10
+        },
+        "internal/domain/control": {
+          "pass": 2
+        },
+        "internal/domain/conversation": {
+          "pass": 8
+        },
+        "internal/domain/execution": {
+          "pass": 2
+        },
+        "internal/domain/host": {
+          "pass": 4
+        },
+        "internal/domain/hub": {
+          "pass": 12
+        },
+        "internal/domain/identity": {
+          "pass": 13
+        },
+        "internal/domain/notification": {
+          "pass": 5
+        },
+        "internal/domain/personal": {
+          "pass": 21
+        },
+        "internal/domain/project": {
+          "pass": 11
+        },
+        "internal/domain/record": {
+          "pass": 8
+        },
+        "internal/domain/schedule": {
+          "pass": 16
+        },
+        "internal/domain/site": {
+          "pass": 4
+        },
+        "internal/domain/task": {
+          "pass": 38
+        },
+        "internal/domain/template": {
+          "pass": 4
+        },
+        "internal/domain/workspace": {
+          "pass": 50
+        },
+        "internal/dshguardian": {
+          "pass": 58
+        },
+        "internal/evaluation": {
+          "pass": 16
+        },
+        "internal/gateway": {
+          "pass": 106
+        },
+        "internal/httpserver": {
+          "pass": 18
+        },
+        "internal/mcp": {
+          "pass": 21,
+          "skip": 1
+        },
+        "internal/mcpconnector": {
+          "skip": 3,
+          "pass": 31
+        },
+        "internal/model": {
+          "skip": 2,
+          "pass": 52
+        },
+        "internal/push": {
+          "pass": 1
+        },
+        "internal/orchestrator": {
+          "pass": 38,
+          "skip": 2
+        },
+        "internal/runtimeclient": {
+          "pass": 29
+        },
+        "internal/storage": {
+          "pass": 37,
+          "skip": 1
+        },
+        "internal/storage/sitefs": {
+          "pass": 20,
+          "skip": 1
+        },
+        "internal/storage/taskmedia": {
+          "pass": 8
+        },
+        "internal/storage/workspacecurrent": {
+          "pass": 10
+        },
+        "internal/storage/workspacefs": {
+          "pass": 38,
+          "skip": 1
+        },
+        "internal/syncnodequota": {
+          "pass": 20
+        },
+        "internal/store/postgres": {
+          "skip": 1122,
+          "pass": 208
+        },
+        "internal/tracing": {
+          "pass": 22,
+          "skip": 2
+        },
+        "tools/morde-capacity": {
+          "pass": 9
+        },
+        "internal/worker": {
+          "pass": 543,
+          "skip": 65,
+          "fail": 1
+        }
+      },
+      "failed": [
+        "internal/app/TestTaskModelResponseBindsRecoveryLedgerAndDSHFrameSeparately",
+        "internal/worker/TestCloudDSHExecutorCancellationDuringModelCall"
+      ],
+      "skips_by_reason": {
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL atomic integration tests were not run": 1104,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL end-to-end test was not run": 36,
+        "CH_TEST_DATABASE_URL is unset; local disposable PostgreSQL integration was not run": 8,
+        "helper process only": 5,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL DSH search integration was not run": 4,
+        "safe Workspace current file access requires Linux openat2": 3,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result": 2,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL route process restart integration was not run": 2,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL span exporter integration was not run": 2,
+        "live Workspace file access requires Linux openat2": 2,
+        "Workspace file access uses Linux openat2 for containment": 1,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL office attachment integration test was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run": 1,
+        "the Workspace current store requires Linux safe file reads": 1,
+        "set the local frozen worktree, tree JSON, and commit to run the operator-side probe": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run": 1,
+        "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test": 1,
+        "set the local search script and public news URL, title, date, and body text for a live page-read check": 1,
+        "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic": 1,
+        "MORDE_TEST_OPENAI_KEY is unset; real model test was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset": 1,
+        "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check": 1,
+        "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check": 1,
+        "Workspace mount isolation checks require Linux mountinfo": 1,
+        "filesystem is case-insensitive": 1,
+        "filesystem did not retain the setuid bit": 1,
+        "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture": 1,
+        "CH_TEST_DATABASE_URL is unset; PostgreSQL migration integration tests were not run": 1,
+        "Host workspace ownership updates require Linux": 1,
+        "CH_TEST_DATABASE_URL is unset; model budget preparation migration integration test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; model context capacity migration integration test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; model max output capacity migration integration test was not run": 1,
+        "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance": 1,
+        "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance": 1,
+        "CH_TEST_DATABASE_URL is unset; project budget PostgreSQL integration test was not run": 1,
+        "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture": 1,
+        "CH_TEST_DATABASE_URL is unset; Task token budget migration integration test was not run": 1,
+        "atomic Workspace current directory replacement requires Linux": 1,
+        "ext4 ENOSPC integration test is Linux-only": 1,
+        "requires a native Ubuntu Docker host": 1,
+        "the production Workspace directory requires Linux openat2": 1,
+        "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL MCP process-restart integration was not run": 1,
+        "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model": 1,
+        "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL model budget crash test was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; concurrent DSH search isolation integration was not run": 1,
+        "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run": 1,
+        "set the local search script and public news query, URL, title, date, and body to run live DSH news verification": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL Task/Hub/file.fetch integration was not run": 1,
+        "CH_TEST_DATABASE_URL is unset; local PostgreSQL TaskWorker process restart integration was not run": 1,
+        "requires a native Linux Docker host that can reach private bridge addresses": 1
+      },
+      "skipped_names": {},
+      "build_failed": []
+    },
+    "worker-cancel-recheck": {
+      "workdir": "server",
+      "started": "2026-12-02T19:12:40.238406+08:00",
+      "finished": "2026-12-02T19:12:45.339692+08:00",
+      "exit": 0,
+      "log": "logs/worker-cancel-recheck.log",
+      "argv": [
+        "go",
+        "test",
+        "-count=3",
+        "-json",
+        "-run",
+        "^TestCloudDSHExecutorCancellationDuringModelCall$",
+        "./internal/worker"
+      ],
+      "log_sha256": "07937d63a33a798eea097e8d1167314887b4f6d198fc97794e4f66d4ecc8d20a",
+      "counts": {
+        "top_level": {
+          "pass": 3
+        },
+        "package": {
+          "pass": 1
+        }
+      },
+      "per_package": {
+        "internal/worker": {
+          "pass": 3
+        }
+      },
+      "failed": [],
+      "skips_by_reason": {},
+      "skipped_names": {},
+      "build_failed": []
+    }
+  },
+  "postgres_suite_skips_after_followup": {
+    "internal/app/TestAgentWorkspaceFilesAndHostUseTheSameDirectory": {
+      "status": "专项通过",
+      "suite_skip": "Workspace file access uses Linux openat2 for containment",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestBuiltinSearchIntegrationWithLocalSearxng": {
+      "status": "未验证",
+      "suite_skip": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; full Morde-to-SearXNG flow was not run"
+    },
+    "internal/app/TestCompareGitHubIssueBaselineWorkspaceUsesActualCurrentVerifier": {
+      "status": "专项通过",
+      "suite_skip": "the Workspace current store requires Linux safe file reads",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestCompareGitHubIssueBaselineLocalFrozenTree": {
+      "status": "专项通过",
+      "suite_skip": "set the local frozen worktree, tree JSON, and commit to run the operator-side probe",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestWorkspaceReceiveQuotaSettlesVerifiedFileAndAccountsForItsBlocks": {
+      "status": "专项通过",
+      "suite_skip": "safe Workspace current file access requires Linux openat2",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestWorkspaceReceiveQuotaSettlesOnlyObservedDirectoryAndDeleteChanges": {
+      "status": "专项通过",
+      "suite_skip": "safe Workspace current file access requires Linux openat2",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestQuotaSettlePersistsOwnerStoragePauseBeforeAborting": {
+      "status": "专项通过",
+      "suite_skip": "safe Workspace current file access requires Linux openat2",
+      "followup": "linux-platform-checks"
+    },
+    "internal/app/TestDeepSeekFlashDialogueThroughMordeModelGateway": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_DEEPSEEK_KEY is unset; real DeepSeek dialogue tests were not run"
+    },
+    "internal/app/TestDeepSeekFlashRoutesTwoAttachedPDFsToTask": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result"
+    },
+    "internal/app/TestDeepSeekFlashClassifiesTaskCorrectionAndTargetedCancellation": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_DEEPSEEK_KEY is unset; no real-provider result"
+    },
+    "internal/app/TestOpenAIGPT6LunaThroughMordeModelGateway": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_OPENAI_KEY is unset; real model-gateway test was not run"
+    },
+    "internal/mcpconnector/TestBuiltinSearchReadsPublicNewsPage": {
+      "status": "未验证",
+      "suite_skip": "set the local search script and public news URL, title, date, and body text for a live page-read check"
+    },
+    "internal/mcp/TestSessionAfterServerWriteTimeout": {
+      "status": "专项通过",
+      "suite_skip": "set CH_TEST_MCP_IDLE=1 for the 65-second Streamable HTTP session test",
+      "followup": "mcp-idle"
+    },
+    "internal/mcpconnector/TestBuiltinSearchWithLocalSearxng": {
+      "status": "未验证",
+      "suite_skip": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; real local search was not run"
+    },
+    "internal/mcpconnector/TestBuiltinSearchCleanEmptyWireContract": {
+      "status": "专项通过",
+      "suite_skip": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset",
+      "followup": "search-empty"
+    },
+    "internal/model/TestC30G3LocalModelRouteDiagnostic": {
+      "status": "未验证",
+      "suite_skip": "set CH_C30_MODEL_DIAGNOSTIC=1 to run the opt-in local model route diagnostic"
+    },
+    "internal/model/TestOpenAIResponsesGPT6LunaLive": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_OPENAI_KEY is unset; real model test was not run"
+    },
+    "internal/orchestrator/TestOpenSandboxIntegrationList": {
+      "status": "未验证",
+      "suite_skip": "set CH_OSB_URL and CH_OSB_API_KEY to run the OpenSandbox integration check"
+    },
+    "internal/orchestrator/TestOpenSandboxLocalVolumeSurvivesSandboxDeleteAndRecreate": {
+      "status": "未验证",
+      "suite_skip": "set CH_OSB_LOCAL_VOLUME_LIFECYCLE_TEST=1 and the required CH_OSB_LOCAL_* variables to run this local lifecycle check"
+    },
+    "internal/storage/TestWorkspaceSyncRootsMayShareDataFilesystem": {
+      "status": "专项通过",
+      "suite_skip": "Workspace mount isolation checks require Linux mountinfo",
+      "followup": "linux-platform-checks"
+    },
+    "internal/storage/sitefs/TestStoreRetryRejectsCaseFoldedDuplicateFile": {
+      "status": "专项通过",
+      "suite_skip": "filesystem is case-insensitive",
+      "followup": "linux-platform-checks"
+    },
+    "internal/storage/workspacefs/TestCopyTreeDropsPrivilegedPermissionBits": {
+      "status": "未执行，Linux 测试包编译失败",
+      "suite_skip": "filesystem did not retain the setuid bit",
+      "followup": "linux-recheck"
+    },
+    "internal/worker/TestCloudDSHModelBudgetPostgresHTTPDeepSeekOutputAbove2048Settles": {
+      "status": "未验证",
+      "suite_skip": "MORDE_TEST_DEEPSEEK_KEY is unset; live DeepSeek DSH/PostgreSQL test was not run"
+    },
+    "internal/store/postgres/TestConversationBrowserAcceptance": {
+      "status": "实际 PC 交互和夹具断言通过",
+      "suite_skip": "set MORDE_BROWSER_ACCEPTANCE=1 for the isolated browser fixture",
+      "followup": "pc-fixture"
+    },
+    "internal/worker/TestCloudDSHModelRecoveryProcessRestartHelper": {
+      "status": "父测试启动的辅助进程，单独调用时跳过",
+      "suite_skip": "helper process only"
+    },
+    "internal/store/postgres/TestConversationRouteRetryAfterProcessRestartHelper": {
+      "status": "父测试启动的辅助进程，单独调用时跳过",
+      "suite_skip": "helper process only"
+    },
+    "internal/worker/TestCloudTaskMCPWorkspaceFence": {
+      "status": "专项失败",
+      "suite_skip": "live Workspace file access requires Linux openat2",
+      "followup": "linux-recheck"
+    },
+    "internal/worker/TestCloudTaskMCPGrantRevocationBeforeAndAfterDispatch": {
+      "status": "专项失败",
+      "suite_skip": "live Workspace file access requires Linux openat2",
+      "followup": "linux-recheck"
+    },
+    "internal/worker/TestCloudTaskMCPUnknownProcessRestartHelper": {
+      "status": "父测试启动的辅助进程，单独调用时跳过",
+      "suite_skip": "helper process only"
+    },
+    "internal/store/postgres/TestHostWorkspaceLiveSyncAppliedReceiptThroughHTTPAndPostgres": {
+      "status": "专项通过",
+      "suite_skip": "Host workspace ownership updates require Linux",
+      "followup": "linux-platform-checks"
+    },
+    "internal/worker/TestHarnessLocalModelRealToolRoundTrip": {
+      "status": "未验证",
+      "suite_skip": "set MORDE_HARNESS_LOCAL_MODEL_SMOKE=1 to probe the offline local model"
+    },
+    "internal/worker/TestPortalProcessCrashMarksDispatchedModelCallUnknownAndDoesNotReplay": {
+      "status": "专项通过",
+      "suite_skip": "the real Portal startup checks Linux /proc mount metadata; run this integration test on Linux",
+      "followup": "linux-platform-checks"
+    },
+    "internal/worker/TestCloudDSHModelBudgetPostgresHTTPWorkerProcessKilledBeforeProviderHTTPHelper": {
+      "status": "父测试启动的辅助进程，单独调用时跳过",
+      "suite_skip": "helper process only"
+    },
+    "internal/worker/TestDSHSearchToolCompletesThroughWorkerAndPersistsOperation": {
+      "status": "未验证",
+      "suite_skip": "CH_TEST_BUILTIN_SEARCH_SCRIPT is unset; local mcp-searxng DSH search integration was not run"
+    },
+    "internal/worker/TestDSHLiveNewsSearchAndRead": {
+      "status": "未验证",
+      "suite_skip": "set the local search script and public news query, URL, title, date, and body to run live DSH news verification"
+    },
+    "internal/worker/TestTaskWorkerProcessRestartHelper": {
+      "status": "父测试启动的辅助进程，单独调用时跳过",
+      "suite_skip": "helper process only"
+    },
+    "internal/worker/TestWorkspaceSyncNodeProvisionerRealSyncthingDockerE2E": {
+      "status": "未验证",
+      "suite_skip": "requires a native Linux Docker host that can reach private bridge addresses",
+      "followup": "linux-db-conditions",
+      "remaining_condition": "set CH_TEST_WORKSPACE_SYNC_DOCKER=1 to run the local Docker Syncthing integration"
+    },
+    "internal/store/postgres/TestNativeDesktopAcceptance": {
+      "status": "未验证",
+      "suite_skip": "set MORDE_NATIVE_ACCEPTANCE=1 or MORDE_NATIVE_A02_CANDIDATE_ACCEPTANCE=1 to run the interactive desktop acceptance"
+    },
+    "internal/store/postgres/TestPersonalMemoryPCBrowserAcceptance": {
+      "status": "未验证",
+      "suite_skip": "set MORDE_PERSONAL_MEMORY_PC_ACCEPTANCE=1 to run the isolated morde-pc loopback acceptance"
+    },
+    "internal/store/postgres/TestK4NodeHTTPFixture": {
+      "status": "未验证",
+      "suite_skip": "set CH_K4_FIXTURE=1 to run the local K4 HTTP fixture"
+    },
+    "internal/store/postgres/TestPostgresWorkspaceRestoreMaterializationFailureKeepsCurrentTreeAndRetries": {
+      "status": "专项通过",
+      "suite_skip": "atomic Workspace current directory replacement requires Linux",
+      "followup": "linux-db-conditions"
+    },
+    "internal/store/postgres/TestWorkspaceSyncClientThroughHTTPAndPostgresENOSPCRetryAfterRecovery": {
+      "status": "未验证",
+      "suite_skip": "ext4 ENOSPC integration test is Linux-only",
+      "followup": "linux-db-conditions",
+      "remaining_condition": "set WORKSPACEFS_ENOSPC_DIR to a dedicated ext4 mount"
+    },
+    "internal/store/postgres/TestWorkspaceSyncPostgresQuotaUDSDockerAndHostE2E": {
+      "status": "未验证",
+      "suite_skip": "requires a native Ubuntu Docker host",
+      "followup": "linux-db-conditions",
+      "remaining_condition": "set CH_TEST_WORKSPACE_SYNC_POSTGRES_DOCKER=1 to run the Ubuntu PostgreSQL/Syncthing E2E"
+    },
+    "internal/store/postgres/TestManualProjectUploadLocalEndToEnd": {
+      "status": "专项通过",
+      "suite_skip": "the production Workspace directory requires Linux openat2",
+      "followup": "linux-db-conditions"
+    }
+  },
+  "readme": {
+    "counts": "Go top_level 按顶层测试函数，subtest 单列。不同入口、平台及重跑均有重叠，不能直接相加。XCTest 首跑和补验分别取各自 xcresult。",
+    "relative_paths": "workdir 相对 $RUN/source，log 相对 $RUN。$RUN 为本地 .local/regression-baselines/todo00-20261202-185657。run 名称用于定位该次命令、日志、退出码和 SHA-256。",
+    "test_environment": {
+      "server-test/server-race": "GOFLAGS=-count=1 -json -p=2。未设置 CH_TEST_DATABASE_URL 或 OpenSandbox 参数。",
+      "server-it": "同一 GOFLAGS。隔离 PostgreSQL 16，第一轮 DSN 的一次性口令仅通过 PGPASSFILE 提供。",
+      "server-it-final": "同一 GOFLAGS、同一隔离 PG16。DSN 含临时认证，支持以独立环境启动的测试子进程。DSH PC 桥接程序从同一源树构建。",
+      "tool-versions": "make lint 和 make generate 的 offline 重跑只使用本机 Go 模块缓存 file:// 代理。sqlc 在另存的相同服务端目录运行，生成后逐文件比较。",
+      "pc": "两个 make pc 均使用独立临时配置，真实客户端登录本机合成账号。TestConversationBrowserAcceptance 使用真实 HTTP、工作进程与 PostgreSQL，本地合成模型与任务执行。",
+      "ios": "完整 Morde scheme，iPhone 17 / iOS 27.2，串行；补验在第二台同型号模拟器。登录与 C10 分别清除该测试模拟器状态并接入独立回环夹具；C10 读取实际 PC 主会话已有消息。"
+    },
+    "setup_attempts": {
+      "server-lint/server-generate": "首次 GOPROXY=off 无法读取工具的弃用元数据，改用本机缓存后按固定版本执行。",
+      "server-cover": "首次 GOFLAGS=-json 同时影响了 make cover 内部 go list 的输出，正确执行结果见 server-cover-plain。",
+      "ios-pc-fixture": "首次补验服务的就绪信息被日志缓冲，在 PC 使用前停止。用 ios-pc-fixture-live 重启并完成验证。"
+    },
+    "coverage_boundaries": "远端 CI 没有同 SHA 运行记录。OpenSandbox 按项目配置需要 runsc。真实模型、线上交付、独立留出、C07 和待审 PR 的签收归属见 TODO 00。"
+  },
+  "local_evidence_sha256": {
+    "logs/pc-window-01.log": "6dd01f1c7d7b046be441ac8af0409d08e191d9619cd8e01f2f4fc9dac9241bac",
+    "logs/pc-window-07.log": "e301d955a331a171b98e48db538dafbc5ba8bcd4629e3eeaebba126db8cccac4",
+    "logs/pc-window-08.log": "c638bee2b38dc65b337b6a303d4fa9c4b53b15c06f53ff72fb7342d5e1fb289e",
+    "logs/pc-ios-seed-window.log": "a8c84aeab8f05eec01e35bde827fa012b7c1b7bbb24763bf1b1eea5b3dbf56fb",
+    "logs/sqlc-diff.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "logs/osb-runtime-check.log": "7d0d0684f44a3be4c4a9cc2f56b803de27ff73376c467bdb9597319d6e68690d",
+    "reports/deps.json": "cd2e10f47e2771387462444f41a2c74ef6f9388ad78962a11f64fe5d95bbbb68",
+    "reports/source.json": "7ff217a4e28499344d11ad5304bd244878699294cb8455496b170619423772c5"
+  }
+}

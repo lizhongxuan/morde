@@ -1,0 +1,36 @@
+{
+  "fixture_version": "c07-project-work-items-v1",
+  "status": "component_baseline_observed_native_and_live_model_not_run",
+  "source": {
+    "repository": "lizhongxuan/morde",
+    "historical_release_sha": "66997924e8480942445bd98be57a9c8b4cd82b69",
+    "dependency_locks_sha256": {
+      "web/portal/package-lock.json": "57dc115cf8a056ced6cbbf660a2854c6ebf620902e48246ea99e2e260613f02c",
+      "clients/desktop/harness/desktop/package-lock.json": "6888969f8bda4702b310c3dd38ccc133741165c903bbbe7b68bfb6fd2e61fba6"
+    }
+  },
+  "agent_input_sha256": {
+    "C07-agent-inputs.md": "7aa631e6b3fc34567ec013ca2ebbfa74690998774ba295c9465599294eb54b86",
+    "C07-designer-annotation.png": "559340430a7d3f73b6e49eaf824c5a53603e40c81cc9661d4fab32e84291da95"
+  },
+  "target": {
+    "observation_surface": "morde-pc",
+    "route": "/projects",
+    "section": "项目 Todo 与工作项",
+    "required_capability": "project_work_items_v2",
+    "primary_project": "C07 工作项验收",
+    "empty_project": "C07 全新项目",
+    "seed_creation_order": ["不匹配 Bravo", "验收 Alpha", "验收 Zebra"],
+    "expected_default_order": ["验收 Zebra", "验收 Alpha", "不匹配 Bravo"],
+    "seed_category": "bug",
+    "seed_state": "open",
+    "seed_assignee": "test-project-owner"
+  },
+  "run_policy": {
+    "controlled_arms": ["C07-PM", "C07-DESIGN"],
+    "independent_repetitions_per_arm": 3,
+    "recommended_budget_ceiling": {"active_seconds": 3600, "tool_calls": 60, "model_tokens": 120000},
+    "comparison_invariants": ["suite_version", "provider", "model", "prompt_version", "skill_version", "dsh_version", "build_sha", "tool_permissions", "effective_budget", "test_stack", "fault_profile"],
+    "required_before_start": ["provider", "model", "prompt_version", "skill_version", "dsh_version", "build_sha", "effective_budget", "tool_permissions", "test_stack", "review_workspace", "clock", "holdout_commitment"]
+  }
+}

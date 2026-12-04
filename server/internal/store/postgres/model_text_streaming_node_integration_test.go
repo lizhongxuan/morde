@@ -191,6 +191,9 @@ func TestRealDSHTextStreamingPersistsSameMessageAndMeteredUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE model_connections SET base_url='https://api.openai.com/v1' WHERE id='p1234567'`); err != nil {
+		t.Fatal(err)
+	}
 	var version time.Time
 	if err := f.store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id='p1234567'`).Scan(&version); err != nil {
 		t.Fatal(err)

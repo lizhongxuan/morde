@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
+
+	"morde/server/internal/app"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
@@ -110,5 +114,127 @@ ORDER BY sequence ASC,id ASC LIMIT 1`, current.ID, current.OwnerID, current.Conv
 		task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementProjectFile,
 			WorkspacePath: "AGENTS.md", WorkspaceRevision: &revision, ContentSHA256: strings.Repeat("1", 64)}); domain.CodeOf(err) != domain.CodeUnsupported {
 		t.Fatalf("unreadable immutable project source error = %v; want unsupported/fail-closed", err)
+	}
+}
+
+// The formal plan resolver must agree with the persisted initial receipt, not
+// silently infer a different source when the routed receipt cannot be verified.
+func TestRoutedTaskPlanRequiresCanonicalInitialReceipt(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const content = "Verify the project list restores after clearing the filter."
+	claim := f.receive(t, "plan-source-original-receipt", content, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteNew, ExplicitNew: true,
+		AcceptancePlan: "Check the empty state first.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, found, err := f.store.ClaimNextTask(ctx, "plan-source-worker", 25*time.Second)
+	if err != nil || !found {
+		t.Fatalf("claim task: found=%t err=%v", found, err)
+	}
+	nonce := make([]byte, 32)
+	nonce[0] = 1
+	lease, _, err := f.store.StartAgentInstance(ctx, app.AgentInstanceStart{
+		Fence: app.AgentInstanceFence{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID,
+			AgentInstanceID: "plan-source-agent", AgentSessionID: "plan-source-session", SupervisorID: "plan-source-supervisor",
+			LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version, AuthorizationVersion: current.Authorization.Version,
+			EngineVersion: "0.2.0-rc.2", ProfileVersion: "v1"}, SupervisorNonce: nonce, LeaseDuration: 25 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locator := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		Locator: task.PlanVerificationRequirementCurrentTaskInputLocator}
+	got, err := f.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, details.Task, locator)
+	digest := sha256.Sum256([]byte(content))
+	if err != nil || got.MessageID != claim.Message.ID || got.ContentSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("resolve canonical request: source=%+v err=%v", got, err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events SET payload=jsonb_set(payload,
+'{conversation_context,origin_message_id}',to_jsonb($2::text)) WHERE task_id=$1 AND sequence=1`,
+		current.ID, mustID(t, domain.NewMessageID)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, details.Task, locator); err == nil {
+		t.Fatalf("formal plan accepted an origin that disagrees with the stored receipt: %+v", got)
+	}
+}
+
+func TestPostgresTaskPlanRequirementSourceRequiresSuccessfulCurrentTaskAttachmentRead(t *testing.T) {
+	fixture := newAgentLifecycleFixture(t)
+	ctx := context.Background()
+	lease, _, err := fixture.service.Start(ctx, fixture.request)
+	if err != nil {
+		t.Fatalf("start Task Agent: %v", err)
+	}
+	details, err := fixture.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || details.Task.CurrentRevision == nil || details.Task.AgentSessionID == "" {
+		t.Fatalf("load running Task: task=%+v err=%v", details.Task, err)
+	}
+	current := details.Task
+	attachmentID := "pa_0123456789abcdef0123456789abcdef"
+	page := 3
+	input := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+		Locator: task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: attachmentID, AttachmentPage: &page}
+	if _, err := fixture.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, current, input); domain.CodeOf(err) != domain.CodeNotFound {
+		t.Fatalf("attachment source without a successful read receipt resolved: %v", err)
+	}
+
+	const callID = "read-design-page-3"
+	const toolName = "morde_read_task_attachment"
+	contentDigest := sha256.Sum256([]byte("validated design page bytes"))
+	requestDigest := sha256.Sum256([]byte(`{"attachment_id":"` + attachmentID + `","page":3}`))
+	stepID := mustID(t, domain.NewStepID)
+	sequence := int64(1)
+	for _, step := range details.Steps {
+		if step.Sequence >= sequence {
+			sequence = step.Sequence + 1
+		}
+	}
+	step := task.Step{ID: stepID, TaskID: current.ID, Sequence: sequence, Kind: "tool", Status: task.StepSucceeded,
+		Title: "Read design attachment", Summary: "Read an authorized design page."}
+	usage := current.Usage
+	usage.ToolCalls++
+	payload, err := json.Marshal(map[string]any{
+		"step_id": step.ID, "sequence": step.Sequence, "kind": step.Kind, "status": step.Status,
+		"title": step.Title, "summary": step.Summary, "usage_tool_calls": usage.ToolCalls,
+		"detail": map[string]any{"tool": toolName, "call_id": callID, "task_revision": *current.CurrentRevision,
+			"attachment_id": attachmentID, "media_type": "image/png", "pdf_page": page, "read_status": "succeeded",
+			"attachment_sha256": hex.EncodeToString(contentDigest[:])},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := app.TaskProgress{TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		Status: task.StatusRunning, CurrentStep: step.ID, Usage: usage, Steps: []task.Step{step},
+		ToolCall: &app.TaskToolCallProgress{AgentSessionID: current.AgentSessionID, AgentInstanceID: current.AgentInstanceID,
+			AgentGeneration: current.AgentGeneration, AuthorizationVersion: current.Authorization.Version, TaskRevision: *current.CurrentRevision,
+			CallKey: callID, ToolName: toolName, RequestDigest: requestDigest[:], Phase: "execute", DetailState: "not_recorded"},
+		Event: task.Event{TaskID: current.ID, Type: "task.step", Payload: payload}}
+	if _, err := fixture.store.CommitTaskProgress(ctx, progress); err != nil {
+		t.Fatalf("persist successful attachment read receipt: %v", err)
+	}
+	resolved, err := fixture.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, current, input)
+	if err != nil || resolved.Kind != task.PlanVerificationRequirementTaskAttachment || resolved.Locator != "" ||
+		resolved.AttachmentID != attachmentID || resolved.AttachmentPage == nil || *resolved.AttachmentPage != page ||
+		resolved.ReadCallID != callID || resolved.ContentSHA256 != hex.EncodeToString(contentDigest[:]) {
+		t.Fatalf("resolved attachment source = %+v err=%v", resolved, err)
+	}
+
+	wrongPage := page + 1
+	input.AttachmentPage = &wrongPage
+	if _, err := fixture.store.ResolveCloudDSHTaskPlanRequirementSource(ctx, current, input); domain.CodeOf(err) != domain.CodeNotFound {
+		t.Fatalf("different attachment page reused an unrelated read receipt: %v", err)
 	}
 }

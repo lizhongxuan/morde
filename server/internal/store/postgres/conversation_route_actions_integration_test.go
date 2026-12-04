@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -174,10 +177,19 @@ func (f routeActionsTestFixture) receive(t *testing.T, clientID, content string,
 func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
-	claim := f.receive(t, "route-web-research-profile-001", "搜索今天一条科技新闻并核实来源。", app.ConversationRoutingInput{})
+	previous := f.receive(t, "route-web-research-prior-001", "查阅公开仓库的 README", app.ConversationRoutingInput{})
+	if err := f.store.FailConversationRoute(ctx, previous, "runtime_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	claim := f.receive(t, "route-web-research-profile-001", "搜索今天一条科技新闻并核实来源。", app.ConversationRoutingInput{
+		PreviousClientMessageID: previous.Message.ClientMessageID,
+	})
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !snapshot.Context.PreviousUnresolved || snapshot.PreviousMissing {
+		t.Fatal("expected the linked failed request to be present and unresolved")
 	}
 	// The real Route Worker selects the requested model before applying its decision.
 	snapshot.Context.ModelID = claim.Input.ModelID
@@ -490,17 +502,25 @@ WHERE owner_id=$1 AND source='task' AND call_id='revision-unknown-call'`, f.owne
 	if _, err := f.store.pool.Exec(ctx, `UPDATE task_revision_intents SET available_after=clock_timestamp() WHERE task_id=$1`, taskID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET result='stale result from an earlier revision' WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
 	if applied, err := f.store.ApplyNextConversationTaskRevision(ctx); err != nil || !applied {
 		t.Fatalf("confirmed revision was not queued: applied=%t err=%v", applied, err)
 	}
 	var pending, waiting int
+	var currentResult string
 	if err := f.store.pool.QueryRow(ctx, `SELECT t.status,t.current_revision,t.desired_revision,
  (SELECT count(*) FROM conversation_messages m WHERE m.task_id=t.id AND m.id=ANY($2::text[]) AND m.delivery_status='pending'),
- (SELECT count(*) FROM conversation_message_routes r WHERE r.message_id=ANY($2::text[]) AND r.state='waiting_adjustment')
+	 (SELECT count(*) FROM conversation_message_routes r WHERE r.message_id=ANY($2::text[]) AND r.state='waiting_adjustment'),t.result
 FROM tasks t WHERE t.id=$1`, taskID, []string{second.Message.ID, third.Message.ID}).
-		Scan(&taskStatus, &currentRevision, &desiredRevision, &pending, &waiting); err != nil ||
+		Scan(&taskStatus, &currentRevision, &desiredRevision, &pending, &waiting, &currentResult); err != nil ||
 		taskStatus != string(task.StatusQueued) || currentRevision != 2 || desiredRevision != 2 || pending != 2 || waiting != 2 {
-		t.Fatalf("revision queued or acknowledged incorrectly: status=%s current=%d desired=%d pending=%d waiting=%d err=%v", taskStatus, currentRevision, desiredRevision, pending, waiting, err)
+		t.Fatalf("revision queued or acknowledged incorrectly: status=%s current=%d desired=%d pending=%d waiting=%d result=%q err=%v",
+			taskStatus, currentRevision, desiredRevision, pending, waiting, currentResult, err)
+	}
+	if currentResult != "" {
+		t.Fatalf("new revision retained a prior candidate as its current result: %q", currentResult)
 	}
 }
 
@@ -1552,7 +1572,7 @@ func TestConversationRouteRetryReusesMessageAndFencesIdempotency(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
 	claim := f.receive(t, "route-retry-001", "Keep this message", app.ConversationRoutingInput{})
-	if err := f.store.FailConversationRoute(ctx, claim, "model_unavailable"); err != nil {
+	if err := f.store.FailConversationRoute(ctx, claim, "runtime_unavailable"); err != nil {
 		t.Fatal(err)
 	}
 	assertProjection := func(status conversation.RoutingStatus, reason conversation.RoutingFailureReason) {
@@ -1566,7 +1586,7 @@ func TestConversationRouteRetryReusesMessageAndFencesIdempotency(t *testing.T) {
 			t.Fatalf("message lookup projection = %+v, found=%t err=%v", message, found, err)
 		}
 	}
-	assertProjection(conversation.RoutingFailed, "model_unavailable")
+	assertProjection(conversation.RoutingFailed, "runtime_unavailable")
 	principal := identity.Principal{UserID: f.ownerID, Role: identity.RoleUser, Kind: identity.KindSession, TokenID: f.authorization.TokenID}
 	retry := func(key string) error {
 		return f.store.RetryConversationRoute(ctx, principal, "", f.conversation.ID, claim.Message.ID, f.instanceID, key)
@@ -1925,5 +1945,96 @@ FROM conversation_message_routes r JOIN conversation_messages m ON m.id=r.messag
 		Scan(&duplicateOf, &state, &deliveryStatus); err != nil || duplicateOf != nil || state != "pending" || deliveryStatus != "pending" {
 		t.Fatalf("oversized supplement was not released for its own route: duplicate_of=%v state=%s delivery=%s err=%v",
 			duplicateOf, state, deliveryStatus, err)
+	}
+}
+
+func TestConversationRouteBindsInitialRequestAndReplayToOneTask(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const clientID = "harness-task-origin-replay"
+	const content = "Prepare a reviewable change for the empty state."
+	claim := f.receive(t, clientID, content, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew, ExplicitNew: true}); err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(clientID))
+	replayed, _, err := f.store.AcceptConversationMessage(ctx, app.ConversationMessageReceipt{
+		Message: conversation.Message{ID: mustID(t, domain.NewMessageID), OwnerID: f.ownerID, ActorID: f.ownerID,
+			ConversationID: claim.Message.ConversationID, Role: conversation.RoleUser, Content: content},
+		ServiceInstanceID: f.instanceID, ClientID: clientID, RequestHash: hash[:], Input: claim.Input, Authorization: f.authorization,
+	})
+	if err != nil || replayed.ID != claim.Message.ID {
+		t.Fatalf("request replay did not return its original receipt: id=%s err=%v", replayed.ID, err)
+	}
+	var count int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE conversation_id=$1`, claim.Message.ConversationID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("Task count = %d, want one; err=%v", count, err)
+	}
+	value, found, err := f.store.ClaimNextTask(ctx, "harness-origin-worker", time.Minute)
+	if err != nil || !found || value.ConversationContext == nil {
+		t.Fatalf("claim routed Task: found=%t err=%v", found, err)
+	}
+	var origin string
+	if err := f.store.pool.QueryRow(ctx, `SELECT COALESCE(payload#>>'{conversation_context,origin_message_id}', '') FROM task_events WHERE task_id=$1 AND sequence=1`, value.ID).Scan(&origin); err != nil {
+		t.Fatal(err)
+	}
+	if origin != claim.Message.ID {
+		t.Fatalf("bound origin = %q, want original receipt %q", origin, claim.Message.ID)
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events SET payload=jsonb_set(payload,'{conversation_context,origin_message_id}',to_jsonb($2::text)) WHERE task_id=$1 AND sequence=1`,
+		value.ID, mustID(t, domain.NewMessageID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		_, err := readTaskConversationContext(ctx, tx, value)
+		return err
+	}); !errors.Is(err, errTaskContextSnapshotUnavailable) {
+		t.Fatalf("context accepted a mismatched origin: %v", err)
+	}
+}
+
+func TestConversationRouteBindsAcceptanceProposalToInitialTask(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	claim := f.receive(t, "harness-acceptance-proposal", "Prepare a reviewable change for the empty list.", app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = claim.Input.ModelID
+	const proposal = "Check the normal list, the filtered empty state, and the recovery action."
+	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteNew, ExplicitNew: true, AcceptancePlan: proposal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, found, err := f.store.ClaimNextTask(ctx, "harness-proposal-worker", time.Minute)
+	if err != nil || !found || claimed.ConversationContext == nil {
+		t.Fatalf("claim routed Task: found=%t err=%v", found, err)
+	}
+	var stored string
+	if err := f.store.pool.QueryRow(ctx, `SELECT COALESCE(payload#>>'{conversation_context,initial_acceptance_proposal}', '') FROM task_events WHERE task_id=$1 AND sequence=1`, claimed.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != proposal || claimed.ConversationContext.InitialAcceptanceProposal != proposal {
+		t.Fatalf("acceptance proposal did not round trip: stored=%q read=%q", stored, claimed.ConversationContext.InitialAcceptanceProposal)
+	}
+	if claimed.Objective != claim.Message.Content || claimed.WorkspaceID != "" || claimed.HostID != "" {
+		t.Fatal("the proposal altered the request or widened resource selection")
+	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_events
+SET payload=payload #- '{conversation_context,origin_message_id}' WHERE task_id=$1 AND sequence=1`, claimed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		_, err := readTaskConversationContext(ctx, tx, claimed)
+		return err
+	}); !errors.Is(err, errTaskContextSnapshotUnavailable) {
+		t.Fatalf("unbound proposal was accepted: %v", err)
 	}
 }

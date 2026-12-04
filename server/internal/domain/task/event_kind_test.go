@@ -49,6 +49,7 @@ func TestProjectTaskEventKind(t *testing.T) {
 		{name: "batch item failed is failure", eventType: "task.batch_item", payload: `{"status":"failed"}`, want: EventKindFailure, wantOK: true},
 		{name: "batch item missing status has no kind", eventType: "task.batch_item", payload: `{}`},
 		{name: "waiting user is approval", eventType: "task.waiting_user", payload: `{}`, want: EventKindApproval, wantOK: true},
+		{name: "step waiting user is approval", eventType: "task.step_waiting_user", payload: `{}`, want: EventKindApproval, wantOK: true},
 		{name: "result has no kind", eventType: "task.result", payload: `{"status":"completed"}`},
 		{name: "message has no kind", eventType: "task.message", payload: `{}`},
 		{name: "response has no kind", eventType: "task.response", payload: `{}`},

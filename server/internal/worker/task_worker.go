@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -34,6 +35,19 @@ const taskAgentStallNoticeAfter = 2 * app.MaxAgentLease
 // to read the Task. Implementations coordinate competing workers in storage.
 type TaskApprovalExpiryStore interface {
 	ExpireNextPendingRequest(context.Context) (bool, error)
+}
+
+// TaskHarnessWaitClaimer claims one due Harness wait (or one wait woken by
+// an event) and resumes its Task from the registered checkpoint. Stores
+// that do not implement it simply never surface due waits to this worker.
+type TaskHarnessWaitClaimer interface {
+	ClaimDueHarnessWait(context.Context, app.TaskHarnessWaitClaimRequest) (app.TaskHarnessWaitClaim, bool, error)
+}
+
+// TaskWaitSchedulerStore advances one due external-condition wait before the
+// normal Task claim. Store implementations use durable rows and database time.
+type TaskWaitSchedulerStore interface {
+	ClaimDueWait(context.Context) (bool, error)
 }
 
 type TaskExecutor interface {
@@ -76,6 +90,7 @@ type TaskWorker struct {
 	metrics                    *taskClaimMetrics
 	runMu                      sync.Mutex
 	started                    bool
+	lastHarnessWaitPoll        atomic.Int64
 }
 
 func NewTaskWorker(options TaskWorkerOptions) (*TaskWorker, error) {
@@ -168,6 +183,13 @@ func (w *TaskWorker) Run(ctx context.Context) (runErr error) {
 			w.runApprovalExpiryLoopRecovering(runCtx, expirer)
 		}()
 	}
+	if scheduler, ok := w.store.(TaskWaitSchedulerStore); ok {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			w.runTaskWaitLoopRecovering(runCtx, scheduler)
+		}()
+	}
 	for range w.maxConcurrentTasks {
 		go func() {
 			defer workers.Done()
@@ -221,6 +243,39 @@ func (w *TaskWorker) runApprovalExpiryLoop(ctx context.Context, expirer TaskAppr
 	}
 }
 
+func (w *TaskWorker) runTaskWaitLoopRecovering(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+	for ctx.Err() == nil {
+		panicked := func() (panicked bool) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					w.logger.Error("task wait loop panicked", zap.String("worker_id", w.workerID), zap.ByteString("stack", debug.Stack()))
+					panicked = true
+				}
+			}()
+			w.runTaskWaitLoop(ctx, scheduler)
+			return false
+		}()
+		if !panicked || !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
+func (w *TaskWorker) runTaskWaitLoop(ctx context.Context, scheduler TaskWaitSchedulerStore) {
+	for ctx.Err() == nil {
+		handled, err := scheduler.ClaimDueWait(ctx)
+		if err != nil && ctx.Err() == nil {
+			w.logger.Warn("advance due task wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		}
+		if handled && err == nil {
+			continue
+		}
+		if !waitTaskWorker(ctx, w.pollInterval) {
+			return
+		}
+	}
+}
+
 func (w *TaskWorker) runClaimLoopRecovering(ctx context.Context) {
 	for ctx.Err() == nil {
 		panicked := func() (panicked bool) {
@@ -239,6 +294,61 @@ func (w *TaskWorker) runClaimLoopRecovering(ctx context.Context) {
 	}
 }
 
+// claimDueHarnessWait claims and runs one due Harness wait when the store
+// supports it. It reports whether the iteration is handled: a claimed wait
+// was executed, the claim failed and the worker already waited, or the
+// context ended. False means no wait was due and the caller should fall
+// through to the generic claim.
+// harnessWaitPollInterval caps how often the claim loop scans for due
+// Harness waits. The claim loop ticks every PollInterval (5ms in the
+// e2e test) on every claim goroutine, and an unthrottled scan is a DB
+// transaction per tick on top of the generic claim and the task-wait
+// loop; under a loaded DB that starves the lease-renewal window and
+// runClaimed cancels the running execution on a failed renewal.
+// Harness waits resolve on seconds-scale deadlines, so polling every
+// 100ms preserves resume behaviour.
+const harnessWaitPollInterval = 100 * time.Millisecond
+
+func (w *TaskWorker) claimDueHarnessWait(ctx context.Context) bool {
+	now := time.Now().UnixNano()
+	last := w.lastHarnessWaitPoll.Load()
+	if last != 0 && now-last < int64(harnessWaitPollInterval) {
+		return false
+	}
+	if !w.lastHarnessWaitPoll.CompareAndSwap(last, now) {
+		return false
+	}
+	claimer, ok := w.store.(TaskHarnessWaitClaimer)
+	if !ok {
+		return false
+	}
+	claim, claimed, err := claimer.ClaimDueHarnessWait(ctx, app.TaskHarnessWaitClaimRequest{Worker: w.workerID, LeaseDuration: w.leaseDuration})
+	if ctx.Err() != nil {
+		return true
+	}
+	if err != nil {
+		w.logger.Error("claim due harness wait failed", zap.String("error_type", fmt.Sprintf("%T", err)))
+		waitTaskWorker(ctx, w.pollInterval)
+		return true
+	}
+	if !claimed {
+		return false
+	}
+	if !w.validClaim(claim.Task) {
+		w.logger.Error("due harness wait claim returned an invalid lease", zap.String("task_id", claim.Task.ID))
+		waitTaskWorker(ctx, w.pollInterval)
+		return true
+	}
+	w.metrics.observeClaim(claim.Task, time.Now())
+	if err := w.runClaimed(ctx, claim.Task); err != nil && ctx.Err() == nil {
+		if !errors.Is(err, errTaskExecutorPanicked) {
+			w.logger.Error("task execution stopped", taskExecutionStoppedFields(claim.Task.ID, err)...)
+		}
+		waitTaskWorker(ctx, w.pollInterval)
+	}
+	return true
+}
+
 func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		if w.internalToolExecutor != nil {
@@ -248,6 +358,9 @@ func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 			} else if published {
 				continue
 			}
+		}
+		if w.claimDueHarnessWait(ctx) {
+			continue
 		}
 		claimed, ok, err := w.store.ClaimNextTaskWithOwnerLimit(ctx, w.workerID, w.leaseDuration, w.maxConcurrentTasksPerOwner)
 		if ctx.Err() != nil {
@@ -287,6 +400,18 @@ func (w *TaskWorker) runClaimLoop(ctx context.Context) {
 
 func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 	fields := []zap.Field{zap.String("task_id", taskID), zap.String("error_type", fmt.Sprintf("%T", err))}
+	var startupFailure interface {
+		RecoveryDiagnostic() app.AgentRecoveryDiagnostic
+	}
+	if errors.As(err, &startupFailure) {
+		diagnostic := startupFailure.RecoveryDiagnostic()
+		if diagnostic.Stage == app.AgentRecoveryStageCloudDSHStartup && app.IsCloudDSHFreshStartupFailure(diagnostic.ReasonCode) {
+			fields = append(fields, zap.String("failure_stage", diagnostic.Stage), zap.String("failure_reason", diagnostic.ReasonCode))
+			if cloudDSHValidRuntimeStartupStage(diagnostic.FailureStage) || cloudDSHValidPreModelFailureStage(cloudDSHPreModelFailureStage(diagnostic.FailureStage)) {
+				fields = append(fields, zap.String("failure_code", diagnostic.FailureStage))
+			}
+		}
+	}
 	var modelFailure cloudDSHModelFailureDiagnosticSource
 	if errors.As(err, &modelFailure) {
 		diagnostic := modelFailure.ModelFailureDiagnostic()
@@ -324,6 +449,16 @@ func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 				}
 			}
 		}
+		if diagnostic.ReasonCode == app.TaskModelBudgetStageMinimumReason {
+			var modelErr *domain.Error
+			if errors.As(err, &modelErr) && modelErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
+				for _, name := range []string{"request_input_reserved_tokens", "available_output_tokens", "minimum_output_tokens"} {
+					if tokens, ok := modelErr.Details[name].(int64); ok && tokens >= 0 {
+						fields = append(fields, zap.Int64(name, tokens))
+					}
+				}
+			}
+		}
 	}
 	var toolFailure interface {
 		ToolExecutionDiagnostic() cloudDSHToolExecutionDiagnostic
@@ -349,9 +484,26 @@ func taskExecutionStoppedFields(taskID string, err error) []zap.Field {
 	}
 	var staged interface{ RuntimeStartupStage() string }
 	if errors.As(err, &staged) {
-		fields = append(fields, zap.String("runtime_startup_stage", staged.RuntimeStartupStage()))
+		if stage := staged.RuntimeStartupStage(); cloudDSHValidRuntimeStartupStage(stage) {
+			fields = append(fields, zap.String("runtime_startup_stage", stage))
+		}
 	}
 	return fields
+}
+
+func cloudDSHValidRuntimeStartupStage(stage string) bool {
+	switch stage {
+	case "runtime_control_read", "runtime_control_ready", "runtime_control_start", "runtime_control_start_validation",
+		"runtime_handshake_response", "runtime_handshake_timeout", "runtime_handshake_write", "runtime_process_pipes", "runtime_protocol_mismatch",
+		"runtime_supervisor_start", "stale_runtime_recovery", "task_child_start_failed", "task_guardian_arm",
+		"task_guardian_started", "task_process_admission_rejected", "task_process_admission_send",
+		"task_protocol_admission_rejected", "task_protocol_start_invalid", "task_start_frame_invalid", "task_start_frame_send",
+		"container_attach", "container_create", "container_preflight", "container_preflight_cleanup", "container_start",
+		"container_started_inspect", "guardian_arm", "guardian_arm_cleanup", "guardian_started", "image_validation",
+		"launch_identity", "script_path", "startup_expired", "workspace_mount":
+		return true
+	}
+	return false
 }
 
 func (w *TaskWorker) validClaim(value task.Task) bool {
@@ -360,6 +512,15 @@ func (w *TaskWorker) validClaim(value task.Task) bool {
 }
 
 func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
+	if resume := claimed.HarnessWaitResume; resume != nil {
+		// The resumed Task restarts from the checkpoint its wait was
+		// registered against; the executor re-reads the current revision,
+		// authorization and budget from the claim. A past-deadline resume
+		// carries the wait's pre-stored expiry policy for that round.
+		w.logger.Info("task resumed from harness wait", zap.String("task_id", claimed.ID),
+			zap.Int64("wait_seq", resume.WaitSeq), zap.Bool("past_deadline", resume.PastDeadline),
+			zap.String("on_expiry", resume.OnExpiry), zap.String("consumed_via", resume.ConsumedVia))
+	}
 	executeCtx, cancelExecute := context.WithCancelCause(ctx)
 	executeCtx = app.WithModelTaskLifecycle(executeCtx, ctx)
 	defer cancelExecute(context.Canceled)

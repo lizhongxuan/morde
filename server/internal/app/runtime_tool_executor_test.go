@@ -2116,8 +2116,8 @@ func TestRuntimeToolExecutorPublishesBinaryTaskWorkspaceOutputFromSharedLiveWork
 
 	filePath := "exports/quarterly.xlsx"
 	liveRoot := t.TempDir()
-	fixture.executor.workspaces.liveDirectorySource = true
-	if err := fixture.executor.workspaces.SetWorkspaceCurrentDirectory(cloudDSHLiveWorkspaceDirectory{root: liveRoot}); err != nil {
+	fixture.executor.workspaces.(*WorkspaceSyncService).liveDirectorySource = true
+	if err := fixture.executor.workspaces.(*WorkspaceSyncService).SetWorkspaceCurrentDirectory(cloudDSHLiveWorkspaceDirectory{root: liveRoot}); err != nil {
 		t.Fatal(err)
 	}
 	privateView := filepath.Join(fixture.workspaceRoot, ".morde-task-views", request.Task.ID, testTaskWorkspaceViewID(request.Task, request.WorkspaceID, preparation.BindingVersion), "workspace")
@@ -2200,7 +2200,7 @@ func TestRuntimeToolExecutorWorkspaceOutputDiffRejectsUnsafeCandidates(t *testin
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newRuntimeToolExecutorFixture(t, nil)
 			if test.quota > 0 {
-				fixture.executor.workspaces.maxOwnerBytes = test.quota
+				fixture.executor.workspaces.(*WorkspaceSyncService).maxOwnerBytes = test.quota
 			}
 			artifacts, err := fixture.executor.workspaceOutputDeltaArtifacts(context.Background(), fixture.store.details.Task, 0, test.files, nil)
 			if err == nil || len(artifacts) != 0 {
@@ -2550,6 +2550,13 @@ type runtimeToolTaskStore struct {
 	failNextDispatch          bool
 	failNextSucceededUpdate   bool
 	workspaceConflictOnCreate bool
+}
+
+func (*runtimeToolTaskStore) AdmitAgentToolCall(ctx context.Context, _ ModelToolCall, _ bool) (AgentToolCallAdmission, error) {
+	if err := ctx.Err(); err != nil {
+		return AgentToolCallAdmission{}, err
+	}
+	return AgentToolCallAdmission{Status: AgentToolCallAdmitted}, nil
 }
 
 func (s *runtimeToolTaskStore) GetTask(ctx context.Context, id, ownerID string) (TaskDetails, error) {

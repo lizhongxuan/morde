@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/task"
 )
 
 func TestConversationSummaryInputPagesKeepLongSourcesAndExcludeSuppressedDescendants(t *testing.T) {
@@ -156,6 +162,271 @@ func TestConversationSummaryInputIncludesUnresolvedPredecessorWithoutMarkingItCo
 		t.Fatal(err)
 	}
 	commitRouteTestSummary(t, f, current, page.Head.Version, "材料请求仍待用户确认。", proofs, page.PendingPredecessor)
+}
+
+func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const previousClient = "summary-original-predecessor"
+	const requirement = "提交之前必须由蓝组复核。"
+	const summary = "材料请求仍待用户确认。"
+	original := strings.Repeat("历史内容。", 2601) + requirement + strings.Repeat("继续处理。", 2600)
+	previous := f.receive(t, previousClient, original, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.ApplyConversationRoute(ctx, previous, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteClarify, Question: "请确认处理范围。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := f.receive(t, "summary-original-current", "继续处理，保留原先的提交限制。", app.ConversationRoutingInput{
+		PreviousClientMessageID: previousClient,
+	})
+	page, err := f.store.LoadConversationSummaryInputPage(ctx, app.ConversationSummaryInputPageRequest{
+		Claim: current, ContextWindowTokens: 32_768,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := page.Predecessor
+	digest := sha256.Sum256([]byte(original))
+	if !page.PendingPredecessor || quote == nil || quote.MessageID != previous.Message.ID ||
+		quote.Sequence != previous.Message.Sequence || quote.SHA256 != hex.EncodeToString(digest[:]) ||
+		quote.ContentBytes != int64(len(original)) || !quote.Truncated || quote.StartByte <= 0 ||
+		quote.EndByte >= quote.ContentBytes || quote.EndByte <= quote.StartByte ||
+		len(quote.Quote) > app.MaxConversationPredecessorQuoteBytes || !utf8.ValidString(quote.Quote) ||
+		original[quote.StartByte:quote.EndByte] != quote.Quote || !strings.Contains(quote.Quote, requirement) {
+		t.Fatalf("pending original does not match its bounded UTF-8 range: %+v", quote)
+	}
+	baseline := page.Head.Version
+	sources := page.Sources
+	for page.Next != nil {
+		page, err = f.store.LoadConversationSummaryInputPage(ctx, app.ConversationSummaryInputPageRequest{
+			Claim: current, ContextWindowTokens: 32_768, Cursor: page.Next,
+		})
+		if err != nil || page.Predecessor == nil || *page.Predecessor != *quote {
+			t.Fatalf("original changed across pages: err=%v", err)
+		}
+		sources = append(sources, page.Sources...)
+	}
+	proofs, err := app.ConversationSummaryPromptProofs(sources)
+	if err != nil || len(proofs) < 2 || proofs[0].ID != quote.MessageID {
+		t.Fatalf("long original and its following clarification need separate input proofs: count=%d err=%v", len(proofs), err)
+	}
+	commitRouteTestSummary(t, f, current, baseline, summary, proofs[:1], page.PendingPredecessor)
+	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, current)
+	if err != nil || snapshot.Summary == nil {
+		t.Fatalf("load committed summary: present=%t err=%v", snapshot.Summary != nil, err)
+	}
+	document, err := app.OpenConversationSummary(testConversationSummarySealer(t), *snapshot.Summary)
+	if err != nil || document.Text != summary || document.Predecessor == nil || *document.Predecessor != *quote ||
+		bytes.Contains(snapshot.Summary.Ciphertext, []byte(requirement)) {
+		t.Fatalf("summary did not retain the independently sealed original: has original=%t err=%v", document.Predecessor != nil, err)
+	}
+	page, err = f.store.LoadConversationSummaryInputPage(ctx, app.ConversationSummaryInputPageRequest{
+		Claim: current, ContextWindowTokens: 32_768,
+	})
+	if err != nil || page.Head.Version != 1 || page.Predecessor == nil || *page.Predecessor != *quote || len(page.Sources) == 0 {
+		t.Fatalf("subsequent compaction pages changed the original after its covered rows were removed: version=%d sources=%d err=%v",
+			page.Head.Version, len(page.Sources), err)
+	}
+	for _, source := range page.Sources {
+		if source.Source.ID == quote.MessageID {
+			t.Fatal("covered original should not be sent to the model again as a summary input")
+		}
+	}
+	value := snapshot.Context
+	value.SummaryText = document.Text
+	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, snapshot.Summary.Sources)
+	request, err := app.ConversationRouteModelRequest(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(request.Input[0].Text, requirement) || !strings.Contains(request.Input[0].Text, `"history_incomplete":true`) ||
+		!strings.Contains(request.Instructions, "morde_current_conversation_history_search") {
+		t.Fatalf("routing lost the middle constraint from %s after the summary omitted it", previous.Message.ID)
+	}
+	value.HistoryIncomplete, value.ModelID = true, current.Input.ModelID
+	metadata := value.PendingPredecessor.WithoutQuote()
+	value.PendingPredecessor = &metadata
+	checkFence := func() error {
+		return f.store.WithTx(ctx, func(tx pgx.Tx) error {
+			return checkConversationRouteModelFence(ctx, tx, app.ConversationRouteModelFence{Claim: current, Context: value}, value.ModelID)
+		})
+	}
+	if err := checkFence(); err != nil {
+		t.Fatalf("verified metadata-only projection rejected: %v", err)
+	}
+	metadata.SHA256 = strings.Repeat("a", 64)
+	if err := checkFence(); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("tampered original proof did not fail authorization: %v", err)
+	}
+	metadata = quote.WithoutQuote()
+	const nextSummary = "前序要求仍待确认，澄清已发送。"
+	commitRouteTestSummary(t, f, current, page.Head.Version, nextSummary, proofs, page.PendingPredecessor)
+	newSnapshot, err := f.store.LoadConversationRouteSnapshot(ctx, current)
+	if err != nil || newSnapshot.Summary == nil || newSnapshot.Summary.Version != 2 {
+		t.Fatalf("repeated compaction did not advance the summary: err=%v", err)
+	}
+	document, err = app.OpenConversationSummary(testConversationSummarySealer(t), *newSnapshot.Summary)
+	if err != nil || document.Text != nextSummary || document.Predecessor == nil || *document.Predecessor != *quote {
+		t.Fatalf("repeated compaction changed the original: err=%v", err)
+	}
+	if err := checkFence(); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("prior summary version remained dispatchable: %v", err)
+	}
+	value = newSnapshot.Context
+	value.HistoryIncomplete, value.ModelID, value.SummaryText = true, current.Input.ModelID, document.Text
+	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, newSnapshot.Summary.Sources)
+	value.PendingPredecessor = &metadata
+	if err := checkFence(); err != nil {
+		t.Fatalf("updated summary version did not authorize the unchanged proof: %v", err)
+	}
+	failed := prepareRouteTestSummaryCommit(t, f, current, newSnapshot.Summary.Version, "不应发布的摘要。", proofs, true)
+	if failed.Predecessor == nil {
+		t.Fatal("replacement summary did not obtain its original source proof")
+	}
+	failed.Predecessor.SHA256 = strings.Repeat("a", 64)
+	if err := f.store.CommitConversationSummary(ctx, failed); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("summary with changed predecessor proof should be rejected: %v", err)
+	}
+	if err := f.store.ReleaseConversationSummaryOperation(ctx, app.ConversationSummaryOperationRelease{
+		Claim: current, OperationID: failed.OperationID, LeaseOwner: failed.LeaseOwner, LeaseVersion: failed.LeaseVersion, State: "failed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFence(); err != nil {
+		t.Fatalf("failed compaction changed the prior valid summary: %v", err)
+	}
+	if _, err := f.store.pool.Exec(ctx, `INSERT INTO personal_history_suppressions(service_instance_id,owner_id,message_id)
+ VALUES ($1::uuid,$2,$3)`, f.instanceID, f.ownerID, previous.Message.ID); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, current)
+	if err != nil || snapshot.Summary != nil || snapshot.Context.PendingPredecessor != nil || !snapshot.Context.PendingPredecessorUnavailable {
+		t.Fatalf("suppressed predecessor survived the authorization reread: summary=%t quote=%t unavailable=%t err=%v", snapshot.Summary != nil,
+			snapshot.Context.PendingPredecessor != nil, snapshot.Context.PendingPredecessorUnavailable, err)
+	}
+	if err := checkFence(); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("pre-suppression route evidence remained dispatchable: %v", err)
+	}
+	request, err = app.ConversationRouteModelRequest(snapshot.Context)
+	if err != nil || !strings.Contains(request.Input[0].Text, `"pending_predecessor_unavailable":true`) ||
+		strings.Contains(request.Input[0].Text, "历史内容。") || strings.Contains(request.Input[0].Text, requirement) {
+		t.Fatalf("suppressed predecessor was projected through another route field or lacked the missing-evidence signal: err=%v", err)
+	}
+	var persisted string
+	if err := f.store.pool.QueryRow(ctx, `SELECT content FROM conversation_messages WHERE id=$1`, previous.Message.ID).Scan(&persisted); err != nil || persisted != original {
+		t.Fatalf("summary changed the original message: err=%v", err)
+	}
+}
+
+func TestConversationRoutePendingOriginalFollowsTaskRevision(t *testing.T) {
+	f := newRouteActionsTestFixture(t)
+	ctx := context.Background()
+	const oldRequest = "报告完成后提交给蓝组。"
+	const newRequest = "改成提交给红组。"
+	root := f.receive(t, "pending-original-root", oldRequest, app.ConversationRoutingInput{})
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = root.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, root, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteNew}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, found, err := f.store.ClaimNextTask(ctx, "pending-original-task", time.Minute)
+	if err != nil || !found || claimed.Status != task.StatusRunning {
+		t.Fatalf("claim predecessor Task: found=%t status=%s err=%v", found, claimed.Status, err)
+	}
+	follow := f.receive(t, "pending-original-old-follow", "这份报告继续处理。", app.ConversationRoutingInput{
+		PreviousClientMessageID: root.Message.ClientMessageID,
+	})
+	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, follow)
+	if err != nil || snapshot.Context.PendingPredecessor == nil || snapshot.Context.PendingPredecessor.Quote != oldRequest ||
+		snapshot.Context.PendingPredecessor.TaskID != claimed.ID || snapshot.Context.PendingPredecessor.TaskRevision != 0 {
+		t.Fatalf("current Task did not expose its original request: predecessor=%+v err=%v", snapshot.Context.PendingPredecessor, err)
+	}
+	update := f.receive(t, "pending-original-change", newRequest, app.ConversationRoutingInput{ReferenceTaskID: claimed.ID})
+	change, err := f.store.LoadConversationRouteSnapshot(ctx, update)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change.Context.ModelID = update.Input.ModelID
+	if err := f.store.ApplyConversationRoute(ctx, update, change, app.ConversationRouteDecision{
+		Action: app.ConversationRouteUpdate, TaskID: claimed.ID, ExpectedRevision: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := f.store.LoadConversationRouteSnapshot(ctx, follow)
+	if err != nil || stale.Context.PendingPredecessor != nil || !stale.Context.PendingPredecessorUnavailable {
+		t.Fatalf("superseded Task revision supplied a live quote: predecessor=%+v unavailable=%t err=%v",
+			stale.Context.PendingPredecessor, stale.Context.PendingPredecessorUnavailable, err)
+	}
+	request, err := app.ConversationRouteModelRequest(stale.Context)
+	if err != nil || strings.Contains(request.Input[0].Text, oldRequest) {
+		t.Fatalf("stale original remained in the pending route prompt: err=%v", err)
+	}
+	follow = f.receive(t, "pending-original-new-follow", "按修改继续。", app.ConversationRoutingInput{
+		PreviousClientMessageID: update.Message.ClientMessageID,
+	})
+	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, follow)
+	quote := snapshot.Context.PendingPredecessor
+	if err != nil || quote == nil || quote.MessageID != update.Message.ID || quote.Quote != newRequest ||
+		quote.TaskID != claimed.ID || quote.TaskRevision != 1 {
+		t.Fatalf("revised request was not available from its active intent: quote=%+v err=%v", quote, err)
+	}
+}
+
+func TestProjectConversationPendingOriginalRejectsOtherActor(t *testing.T) {
+	f := newProjectAttachmentFixture(t)
+	ctx := context.Background()
+	const secret = "仅发给项目所有者的待确认要求"
+	issue := func(actor identity.Principal, clientID, previousClientID, content string) app.ConversationRouteClaim {
+		t.Helper()
+		token, err := f.store.GetTokenByID(ctx, actor.TokenID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte(clientID))
+		message, _, err := f.store.AcceptConversationMessage(ctx, app.ConversationMessageReceipt{
+			Message: conversation.Message{ID: mustID(t, domain.NewMessageID), OwnerID: f.owner.UserID, ActorID: actor.UserID,
+				ConversationID: f.conversationID, Role: conversation.RoleUser, Content: content},
+			ServiceInstanceID: f.instanceID, ClientID: clientID, RequestHash: digest[:],
+			Input:         app.ConversationRoutingInput{ProjectID: f.projectID, PreviousClientMessageID: previousClientID},
+			Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: token.ID, Version: 1, ExpiresAt: &token.ExpiresAt},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claimCausalMessage(t, f.store, message.ID)
+	}
+	previous := issue(f.owner, "other-actor-pending-original", "", secret)
+	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.ApplyConversationRoute(ctx, previous, snapshot, app.ConversationRouteDecision{
+		Action: app.ConversationRouteClarify, Question: "请确认交付范围。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current := issue(f.member, "other-actor-pending-follow", previous.Message.ClientMessageID, "按之前的要求继续。")
+	snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, current)
+	if err != nil || !snapshot.PreviousMissing || snapshot.Context.PendingPredecessor != nil {
+		t.Fatalf("pending original crossed actor scope: missing=%t quote=%t err=%v",
+			snapshot.PreviousMissing, snapshot.Context.PendingPredecessor != nil, err)
+	}
+	request, err := app.ConversationRouteModelRequest(snapshot.Context)
+	if err != nil || strings.Contains(request.Input[0].Text, secret) || strings.Contains(request.Input[0].Text, previous.Message.ID) {
+		t.Fatalf("routing exposed the original or its identity to a different actor: err=%v", err)
+	}
+	page, err := f.store.LoadConversationSummaryInputPage(ctx, app.ConversationSummaryInputPageRequest{Claim: current, ContextWindowTokens: 4096})
+	if domain.CodeOf(err) != domain.CodeConflict || page.Predecessor != nil {
+		t.Fatalf("summary read did not fail closed for the other actor: quote=%t err=%v", page.Predecessor != nil, err)
+	}
 }
 
 func TestProjectConversationSummaryInputSharesOnlyProvenMemberHistory(t *testing.T) {

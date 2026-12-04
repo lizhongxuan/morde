@@ -85,12 +85,3 @@ func agentFileEvidencePaths(evidence []AgentFileEvidence) []string {
 	}
 	return paths
 }
-
-// verifiedArtifactPaths extracts the written paths from verified artifacts.
-func verifiedArtifactPaths(artifacts []AgentVerifiedArtifact) []string {
-	paths := make([]string, 0, len(artifacts))
-	for _, item := range artifacts {
-		paths = append(paths, item.Path)
-	}
-	return paths
-}

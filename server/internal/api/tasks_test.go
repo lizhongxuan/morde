@@ -722,6 +722,34 @@ func TestTaskResponseIncludesBatchAttemptAndArtifactAssociation(t *testing.T) {
 	}
 }
 
+func TestTaskResponseIncludesVersionedFormalOutcomeReference(t *testing.T) {
+	revision := int64(3)
+	current := apiTestTask()
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	value := app.TaskDetails{Task: current, Outcome: &app.TaskOutcome{
+		TaskRevision: revision, Kind: app.TaskOutcomeKindFinal, MessageID: "m1234567",
+	}}
+	view, err := toTaskResponse(value)
+	if err != nil || view.Outcome == nil || view.Outcome.Version != 1 || view.Outcome.State != "published" ||
+		view.Outcome.TaskRevision != revision || view.Outcome.Kind != string(app.TaskOutcomeKindFinal) || view.Outcome.MessageID != "m1234567" {
+		t.Fatalf("formal Task outcome response = %#v err=%v", view.Outcome, err)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil || !strings.Contains(string(encoded), `"outcome":{"version":1,"state":"published","task_revision":3,"kind":"final","message_id":"m1234567"}`) {
+		t.Fatalf("versioned formal outcome was not encoded: %s err=%v", encoded, err)
+	}
+
+	value.Outcome.TaskRevision++
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("stale outcome revision was accepted: %v", err)
+	}
+	value.Outcome.TaskRevision = revision
+	value.Outcome.Kind = "unknown"
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("unknown outcome kind was accepted: %v", err)
+	}
+}
+
 func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing.T) {
 	current := apiTestTask()
 	current.EventSequence = 7
@@ -739,6 +767,110 @@ func TestTaskResponseIncludesCurrentAttentionAndRejectsStaleAttention(t *testing
 	attention.EventSequence++
 	if _, err := toTaskResponse(app.TaskDetails{Task: current, Attention: attention}); domain.CodeOf(err) != domain.CodeInternal {
 		t.Fatalf("stale attention response error = %v, want internal", err)
+	}
+}
+
+func TestTaskResponseProjectsRunningStepScopedApprovalAndClarification(t *testing.T) {
+	revision := int64(4)
+	now := time.Now().UTC()
+	current := apiTestTask()
+	current.Status = task.StatusRunning
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	action := app.TaskAttentionActionApprove
+	steps := []task.Step{{ID: "s2345678", TaskID: current.ID, Sequence: 2, Kind: "tool", Status: task.StepWaitingUser,
+		Title: "Wait for approval", Summary: "Approve the exact action.", TaskRevision: &revision, CreatedAt: now}}
+	pending := &task.PendingRequest{ID: "r1234567", TaskID: current.ID, Version: 3, WaitScope: task.WaitScopeStep,
+		BlockedStepID: "s2345678", TaskRevision: &revision, Kind: "approval", Title: "Write file", Object: "report.txt",
+		Content: "Create report.txt", Impact: "The authorized workspace will change.", CallID: "call-1", ToolName: "workspace_write",
+		OperationKey: "op:call-1", RequestHash: make([]byte, 32), Status: task.PendingRequestPending,
+		CreatedAt: now}
+	view, err := toTaskResponse(app.TaskDetails{Task: current, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: current.EventSequence}})
+	if err != nil || view.Status != task.StatusRunning || view.PendingRequest == nil || view.PendingRequest.WaitScope != task.WaitScopeStep ||
+		view.PendingRequest.BlockedStepID != "s2345678" || view.PendingRequest.TaskRevision == nil || *view.PendingRequest.TaskRevision != revision {
+		t.Fatalf("running step approval response = %#v err=%v", view.PendingRequest, err)
+	}
+	parkedTask := current
+	parkedTask.Status, parkedTask.WaitingReason, parkedTask.CurrentStep = task.StatusWaitingUser, "approval_required", "s2345678"
+	view, err = toTaskResponse(app.TaskDetails{Task: parkedTask, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: parkedTask.EventSequence}})
+	if err != nil || view.Status != task.StatusWaitingUser || view.PendingRequest == nil || view.PendingRequest.WaitScope != task.WaitScopeStep {
+		t.Fatalf("parked step approval response = %#v err=%v", view.PendingRequest, err)
+	}
+	parkedTask.CurrentStep = "s8765432"
+	if _, err := toTaskResponse(app.TaskDetails{Task: parkedTask, Steps: steps, PendingRequest: pending,
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "approval_required", Action: &action, EventSequence: parkedTask.EventSequence}}); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("parked approval bound to another step was accepted: %v", err)
+	}
+
+	clarifyAction := app.TaskAttentionActionClarify
+	clarificationSteps := []task.Step{
+		{ID: "s1234567", TaskID: current.ID, Sequence: 1, Kind: "model", Status: task.StepSucceeded, TaskRevision: &revision, CreatedAt: now},
+		{ID: "s2345678", TaskID: current.ID, Sequence: 2, Kind: "clarification", Status: task.StepWaitingUser,
+			Title: "Wait for answer", Summary: "Which source should I use?", TaskRevision: &revision, CreatedAt: now},
+	}
+	clarification := task.ClarificationRequest{ID: "r7654321", TaskID: current.ID, Version: 2, ModelStepID: "s1234567",
+		WaitScope: task.WaitScopeStep, BlockedStepID: "s2345678", TaskRevision: &revision, CallID: "call-2", ToolName: "ask_user",
+		RequestHash: make([]byte, 32), OperationKey: "op:call-2",
+		Question: "Which source should I use?", Status: task.ClarificationPending, CreatedAt: now}
+	view, err = toTaskResponse(app.TaskDetails{Task: current, Steps: clarificationSteps, ClarificationRequests: []task.ClarificationRequest{clarification},
+		Attention: &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &clarifyAction, EventSequence: current.EventSequence}})
+	if err != nil || view.Status != task.StatusRunning || view.ClarificationRequest == nil ||
+		view.ClarificationRequest.WaitScope != task.WaitScopeStep || view.ClarificationRequest.BlockedStepID != "s2345678" ||
+		view.ClarificationRequest.TaskRevision == nil || *view.ClarificationRequest.TaskRevision != revision {
+		t.Fatalf("running step clarification response = %#v err=%v", view.ClarificationRequest, err)
+	}
+	parkedClarificationTask := current
+	parkedClarificationTask.Status, parkedClarificationTask.WaitingReason, parkedClarificationTask.CurrentStep = task.StatusWaitingUser, "clarification_required", "s2345678"
+	view, err = toTaskResponse(app.TaskDetails{Task: parkedClarificationTask, Steps: clarificationSteps,
+		ClarificationRequests: []task.ClarificationRequest{clarification},
+		Attention:             &app.TaskAttention{Kind: app.TaskAttentionNeedsUserAction, Reason: "clarification_required", Action: &clarifyAction, EventSequence: parkedClarificationTask.EventSequence}})
+	if err != nil || view.Status != task.StatusWaitingUser || view.ClarificationRequest == nil || view.ClarificationRequest.WaitScope != task.WaitScopeStep {
+		t.Fatalf("parked step clarification response = %#v err=%v", view.ClarificationRequest, err)
+	}
+}
+
+func TestTaskResponseIncludesFencedExternalWaitOutcomeWithoutInternalIDs(t *testing.T) {
+	revision := int64(2)
+	current := apiTestTask()
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	current.Status, current.WaitingReason = task.StatusQueued, task.WaitingReasonExternalConditions
+	recheckAt := time.Now().UTC().Add(30 * time.Minute)
+	view, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: &app.TaskExternalWaitOutcome{
+		TaskRevision: revision, WaitSequence: 3, State: task.WaitStateActive,
+		Requirements: []string{"Confirm the preview is usable."}, WakeEventTypes: []string{"device_online"},
+		RecheckAt: &recheckAt, ExpiresAt: recheckAt.Add(time.Hour), ExpiryAction: task.WaitExpiryResume,
+	}})
+	if err != nil || view.ExternalWait == nil || view.ExternalWait.TaskRevision != revision ||
+		view.ExternalWait.Requirements[0] != "Confirm the preview is usable." || view.ExternalWait.State != task.WaitStateActive {
+		t.Fatalf("external wait response = %#v err=%v", view.ExternalWait, err)
+	}
+	encoded, err := json.Marshal(view)
+	if err != nil || !strings.Contains(string(encoded), `"external_wait":{"task_revision":2`) ||
+		!strings.Contains(string(encoded), `"recheck_at":`) || !strings.Contains(string(encoded), `"expiry_action":"resume"`) ||
+		strings.Contains(string(encoded), "internal_call") || strings.Contains(string(encoded), "internal_operation") ||
+		strings.Contains(string(encoded), "rq_internal") {
+		t.Fatalf("external wait API contract = %s err=%v", encoded, err)
+	}
+
+	current.Status, current.WaitingReason = task.StatusPaused, task.WaitingReasonExternalConditionsExpired
+	expiredOutcome := &app.TaskExternalWaitOutcome{
+		TaskRevision: revision, WaitSequence: 3, State: task.WaitStateExpired,
+		Requirements: []string{"Confirm the preview is usable."}, WakeEventTypes: []string{"device_online"},
+		ExpiresAt: recheckAt.Add(time.Hour), ExpiryAction: task.WaitExpiryPause,
+	}
+	view, err = toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome})
+	if err != nil || view.ExternalWait == nil || view.ExternalWait.State != task.WaitStateExpired {
+		t.Fatalf("expired external wait API response = %#v err=%v", view.ExternalWait, err)
+	}
+	restricted, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome, ReadRestricted: true})
+	if err != nil || restricted.ExternalWait != nil {
+		t.Fatalf("restricted Task response exposed external wait = %#v err=%v", restricted.ExternalWait, err)
+	}
+
+	current.Status, current.WaitingReason = task.StatusRunning, ""
+	if _, err := toTaskResponse(app.TaskDetails{Task: current, ExternalWait: expiredOutcome}); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("stale external wait API response error = %v, want internal", err)
 	}
 }
 
@@ -829,11 +961,17 @@ func TestTaskResponseIncludesVerifiedArtifactWorkspaceProof(t *testing.T) {
 		t.Fatalf("verified artifact response = %#v, err=%v", view.Artifacts, err)
 	}
 	artifact := view.Artifacts[0]
-	if !artifact.Verified || artifact.WorkspaceID == nil || *artifact.WorkspaceID != current.WorkspaceID ||
+	if artifact.TaskRevision != 0 || !artifact.Verified || artifact.WorkspaceID == nil || *artifact.WorkspaceID != current.WorkspaceID ||
 		artifact.WorkspaceRevision == nil || *artifact.WorkspaceRevision != 4 || artifact.SizeBytes == nil || *artifact.SizeBytes != 12 ||
 		artifact.SHA256 == nil || *artifact.SHA256 != digest {
 		t.Fatalf("artifact proof response = %#v", artifact)
 	}
+
+	value.Artifacts[0].TaskRevision = -1
+	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("artifact with negative Task revision was accepted: %v", err)
+	}
+	value.Artifacts[0].TaskRevision = 0
 
 	value.Artifacts[0].SHA256 = ""
 	if _, err := toTaskResponse(value); domain.CodeOf(err) != domain.CodeInternal {
@@ -979,7 +1117,11 @@ func TestTaskResponseIncludesResultRevisionEvidence(t *testing.T) {
 func TestTaskResponseIncludesOnlyActivePendingApproval(t *testing.T) {
 	now := time.Now().UTC()
 	value := app.TaskDetails{
-		Task: func() task.Task { result := apiTestTask(); result.Status = task.StatusWaitingUser; return result }(),
+		Task: func() task.Task {
+			result := apiTestTask()
+			result.Status, result.WaitingReason = task.StatusWaitingUser, "approval_required"
+			return result
+		}(),
 		PendingRequest: &task.PendingRequest{
 			ID: "r1234567", TaskID: "q1234567", Version: 2, Kind: "approval", Title: "Approve file upload",
 			Object: "report.txt", Content: "Upload this report?", Impact: "The file will leave this Host.",
@@ -1017,7 +1159,11 @@ func TestTaskResponseIncludesPendingApprovalEvidenceFields(t *testing.T) {
 	now := time.Now().UTC()
 	totalCost := int64(12345)
 	value := app.TaskDetails{
-		Task: func() task.Task { result := apiTestTask(); result.Status = task.StatusWaitingUser; return result }(),
+		Task: func() task.Task {
+			result := apiTestTask()
+			result.Status, result.WaitingReason = task.StatusWaitingUser, "approval_required"
+			return result
+		}(),
 		PendingRequest: &task.PendingRequest{
 			ID: "r1234567", TaskID: "q1234567", Version: 2, Kind: "approval", Title: "Approve file upload",
 			Object: "report.txt", Content: "Upload this report?", Impact: "The file will leave this Host.",
@@ -1199,9 +1345,26 @@ func TestTaskPendingRequestOpenAPIIncludesDisclosureAvailability(t *testing.T) {
 		"required: [id, version, status, kind, title, object, content, impact, disclosures, expires_at]",
 		"disclosures: { $ref: '#/components/schemas/TaskApprovalDisclosures' }",
 		"expires_at: { type: [string, 'null']",
+		"wait_scope: { type: string, enum: [whole, step]",
+		"blocked_step_id: { $ref: '#/components/schemas/StepId'",
+		"task_revision: { type: integer, format: int64, minimum: 0",
 	} {
 		if !strings.Contains(pending, required) {
 			t.Fatalf("Portal OpenAPI TaskPendingRequest omits %q", required)
+		}
+	}
+	clarificationStart := strings.Index(contract, "    TaskClarificationRequest:\n")
+	if clarificationStart < 0 {
+		t.Fatal("Portal OpenAPI TaskClarificationRequest schema is missing")
+	}
+	clarificationEnd := strings.Index(contract[clarificationStart+1:], "\n    TaskClarificationQuestionGroup:\n")
+	if clarificationEnd < 0 {
+		t.Fatal("Portal OpenAPI TaskClarificationRequest schema is missing or unbounded")
+	}
+	clarification := contract[clarificationStart : clarificationStart+1+clarificationEnd]
+	for _, required := range []string{"wait_scope: { type: string, enum: [whole, step]", "blocked_step_id:", "task_revision:"} {
+		if !strings.Contains(clarification, required) {
+			t.Fatalf("Portal OpenAPI TaskClarificationRequest omits %q", required)
 		}
 	}
 	for _, required := range []string{
@@ -1738,6 +1901,52 @@ func TestTaskValidationEvidenceIsDetailOnlyAndBoundToResult(t *testing.T) {
 	evidence.TaskRevision = 1
 	if _, err := toTaskResponse(app.TaskDetails{Task: current, ValidationEvidence: evidence}); domain.CodeOf(err) != domain.CodeInternal {
 		t.Fatalf("stale Task validation evidence error = %v, want internal", err)
+	}
+}
+
+func TestTaskResponseCarriesHarnessWaitOutcome(t *testing.T) {
+	value := apiTestTask()
+	value.Status = task.StatusQueued
+	value.WaitingReason = "harness_wait"
+	revision := int64(0)
+	value.CurrentRevision = &revision
+	value.DesiredRevision = &revision
+	nextCheck := time.Now().UTC().Add(15 * time.Minute)
+	details := app.TaskDetails{Task: value, HarnessWait: &app.TaskHarnessWaitOutcome{
+		TaskID: "q1234567", TaskRevision: 0, WaitSeq: 1,
+		Reason: "waiting for the external report job", ExternalRef: "report-job-1",
+		NextCheckAt: nextCheck, OnExpiry: app.TaskHarnessWaitOnExpiryDeliverPartial,
+		State: app.TaskHarnessWaitStateWaiting,
+	}}
+	response, err := toTaskResponse(details)
+	if err != nil {
+		t.Fatalf("Task response with harness wait outcome: %v", err)
+	}
+	if response.HarnessWait == nil || response.HarnessWait.Reason != "waiting for the external report job" ||
+		response.HarnessWait.ExternalRef != "report-job-1" || !response.HarnessWait.NextCheckAt.Equal(nextCheck) ||
+		response.HarnessWait.WaitSeq != 1 || response.HarnessWait.OnExpiry != "deliver_partial" {
+		t.Fatalf("Task harness wait outcome = %#v", response.HarnessWait)
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil || !strings.Contains(string(encoded), `"harness_wait"`) || !strings.Contains(string(encoded), `"next_check_at"`) {
+		t.Fatalf("Task response JSON omitted harness wait outcome: %s err=%v", encoded, err)
+	}
+}
+
+func TestTaskResponseRejectsHarnessWaitOutcomeForAnotherTask(t *testing.T) {
+	value := apiTestTask()
+	value.Status = task.StatusQueued
+	value.WaitingReason = "harness_wait"
+	revision := int64(0)
+	value.CurrentRevision = &revision
+	value.DesiredRevision = &revision
+	details := app.TaskDetails{Task: value, HarnessWait: &app.TaskHarnessWaitOutcome{
+		TaskID: "q7654321", TaskRevision: 0, WaitSeq: 1, Reason: "waiting for the external report job",
+		NextCheckAt: time.Now().UTC().Add(15 * time.Minute), OnExpiry: app.TaskHarnessWaitOnExpiryDeliverPartial,
+		State: app.TaskHarnessWaitStateWaiting,
+	}}
+	if _, err := toTaskResponse(details); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("harness wait outcome for another task: err=%v, want internal", err)
 	}
 }
 

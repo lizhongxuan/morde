@@ -41,9 +41,11 @@ type cloudDSHBuiltinSearchCache struct {
 }
 
 type cloudDSHCachedBuiltinSearchClient struct {
-	delegate MCPConnectorToolClient
-	cache    *cloudDSHBuiltinSearchCache
-	task     task.Task
+	delegate    MCPConnectorToolClient
+	cache       *cloudDSHBuiltinSearchCache
+	task        task.Task
+	newsQuery   string
+	reauthorize func(context.Context) error
 }
 
 func newCloudDSHBuiltinSearchCache() *cloudDSHBuiltinSearchCache {
@@ -145,7 +147,57 @@ func (c cloudDSHCachedBuiltinSearchClient) CallTool(ctx context.Context, endpoin
 	if err := ctx.Err(); err != nil {
 		return MCPConnectorToolResult{}, err
 	}
-	if toolName != "searxng_web_search" || c.cache == nil {
+	if toolName != "searxng_web_search" {
+		return c.delegate.CallTool(ctx, endpoint, headers, toolName, arguments)
+	}
+	result, err := c.callSearch(ctx, endpoint, headers, toolName, arguments)
+	if err != nil || c.newsQuery == "" {
+		return result, err
+	}
+	var input map[string]json.RawMessage
+	var query string
+	if json.Unmarshal(arguments, &input) != nil || json.Unmarshal(input["query"], &query) != nil ||
+		query != "!mgn "+c.newsQuery || !cloudDSHCleanEmptySearchResult(result, query) {
+		return result, nil
+	}
+	// A clean empty news-widget response is not a finding. Try the configured
+	// general engines with the same query and recency filter; the Agent still
+	// has to read publisher pages and verify their dates.
+	if c.reauthorize != nil {
+		if err := c.reauthorize(ctx); err != nil {
+			return MCPConnectorToolResult{}, err
+		}
+	}
+	input["query"], _ = json.Marshal(c.newsQuery)
+	fallbackArguments, err := json.Marshal(input)
+	if err == nil {
+		fallback, fallbackErr := c.callSearch(ctx, endpoint, headers, toolName, fallbackArguments)
+		if ctx.Err() != nil {
+			return MCPConnectorToolResult{}, ctx.Err()
+		}
+		if fallbackErr == nil && !fallback.IsError && !fallback.UnsupportedContent && len(fallback.Text) > 0 &&
+			!cloudDSHCleanEmptySearchResult(fallback, c.newsQuery) {
+			return fallback, nil
+		}
+	}
+	// Keep the exact original query in the empty result so DSH and the Worker
+	// can distinguish it from a successful search with candidates.
+	result.Text = []string{cloudDSHEmptySearchMessage(c.newsQuery)}
+	return result, nil
+}
+
+func cloudDSHEmptySearchMessage(query string) string {
+	return "🔍 No results found for \"" + query + "\". Try different search terms or check if SearXNG search engines are working."
+}
+
+func cloudDSHCleanEmptySearchResult(result MCPConnectorToolResult, query string) bool {
+	return !result.IsError && !result.UnsupportedContent && len(result.Text) == 1 && len(result.StructuredContent) == 0 &&
+		len(result.Images) == 0 && len(result.Resources) == 0 && result.Text[0] == cloudDSHEmptySearchMessage(query)
+}
+
+func (c cloudDSHCachedBuiltinSearchClient) callSearch(ctx context.Context, endpoint string, headers http.Header, toolName string,
+	arguments json.RawMessage) (MCPConnectorToolResult, error) {
+	if c.cache == nil {
 		return c.delegate.CallTool(ctx, endpoint, headers, toolName, arguments)
 	}
 	key := c.cache.key(c.task, toolName, arguments)

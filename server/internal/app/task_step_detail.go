@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
 
@@ -60,6 +61,12 @@ func validTaskStepDetailDocument(value TaskStepDetailDocument) bool {
 	if !validTaskStepExecution(value.Execution) {
 		return false
 	}
+	if !validTaskToolModelReference(value.ModelReference) {
+		return false
+	}
+	if value.OriginalDetailSHA256 != "" && !validSyncDigest(value.OriginalDetailSHA256) {
+		return false
+	}
 	if value.Execution != nil && (value.Execution.Stdout != nil || value.Execution.Stderr != nil) && value.ShellExecution == nil {
 		return false
 	}
@@ -93,6 +100,35 @@ func sealTaskStepDetail(sealer *Sealer, ownerID, taskID, stepID string, revision
 	return ciphertext, digest[:], int32(len(plain)), nil
 }
 
+func openTaskStepDetail(sealer *Sealer, record TaskStepDetailRecord) (TaskStepDetailDocument, error) {
+	plain, err := sealer.OpenWithAAD(record.Ciphertext, taskStepDetailAAD(record.OwnerID, record.TaskID, record.StepID, record.TaskRevision))
+	if err != nil || len(plain) != int(record.SizeBytes) || !bytes.Equal(sha256Bytes(plain), record.SHA256) {
+		return TaskStepDetailDocument{}, domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
+	}
+	var document TaskStepDetailDocument
+	decoder := json.NewDecoder(bytes.NewReader(plain))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&document) != nil || !validTaskStepDetailDocument(document) {
+		return TaskStepDetailDocument{}, domain.NewError(domain.CodeInvalidState, "task step detail document is invalid")
+	}
+	return document, nil
+}
+
+// VerifyTaskStepDetailKey authenticates historical detail without returning its body.
+func VerifyTaskStepDetailKey(sealer *Sealer, record TaskStepDetailRecord) error {
+	if sealer == nil || !validTaskStepDetailRecord(record, record.OwnerID, record.TaskID, record.StepID, record.TaskRevision) {
+		return domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
+	}
+	_, err := openTaskStepDetail(sealer, record)
+	return err
+}
+
+func validTaskStepDetailRecord(record TaskStepDetailRecord, ownerID, taskID, stepID string, revision int64) bool {
+	return record.TaskID == taskID && record.OwnerID == ownerID && record.StepID == stepID && record.TaskRevision == revision &&
+		len(record.Ciphertext) >= 29 && len(record.Ciphertext) <= MaxTaskStepDetailCiphertextBytes &&
+		record.SizeBytes >= 1 && record.SizeBytes <= MaxTaskStepDetailPayloadBytes && len(record.SHA256) == sha256.Size
+}
+
 type cloudDSHToolActivityKey struct{}
 
 type cloudDSHToolActivity struct {
@@ -105,6 +141,7 @@ type cloudDSHToolActivity struct {
 	shellOutput              *taskStepShellOutput
 	executionStart           time.Time
 	executionMS              *int64
+	reconciled               bool
 	contentEvidence          *TaskStepContentEvidence
 	sourceLocations          []TaskStepSourceLocation
 	phaseOverride            string
@@ -119,6 +156,7 @@ const maxTaskStepContentEvidencePreviewBytes = 4096
 const (
 	taskStepSourceLocationKindPublicWebPage        = "public_web_page"
 	taskStepSourceLocationKindWorkspaceFile        = "workspace_file"
+	taskStepSourceLocationKindWorkspaceFileRange   = "workspace_file_range"
 	taskStepSourceLocationKindWorkspaceSearchMatch = "workspace_search_match"
 	taskStepSourceLocationStateRequestedURIOnly    = "requested_uri_only"
 	taskStepSourceLocationStateWorkspaceRevision   = "immutable_workspace_revision"
@@ -197,6 +235,15 @@ func cloudDSHToolActivityFromContext(ctx context.Context) (cloudDSHToolActivity,
 	return value, ok
 }
 
+func withReconciledTaskToolActivity(ctx context.Context) context.Context {
+	activity, ok := cloudDSHToolActivityFromContext(ctx)
+	if !ok {
+		return ctx
+	}
+	activity.reconciled = true
+	return context.WithValue(ctx, cloudDSHToolActivityKey{}, activity)
+}
+
 func withTaskToolResultEvidence(ctx context.Context, phase, failureReason string) context.Context {
 	activity, ok := cloudDSHToolActivityFromContext(ctx)
 	if !ok {
@@ -265,20 +312,29 @@ func withTaskToolWorkspaceSourceLocations(ctx context.Context, current task.Task
 func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToolResult, current task.Task) []TaskStepSourceLocation {
 	if result.Status != AgentToolSucceeded || current.WorkspaceID == "" || current.WorkspaceCheckpointRevision == nil ||
 		current.InputRevision == nil || *current.WorkspaceCheckpointRevision < *current.InputRevision ||
-		(name != cloudDSHWorkspaceReadToolName && name != cloudDSHWorkspaceSearchToolName) {
+		(name != cloudDSHWorkspaceReadToolName && name != cloudDSHWorkspaceReadRangeToolName && name != cloudDSHWorkspaceSearchToolName) {
 		return nil
 	}
-	arguments, err := validateAgentToolArguments(rawArguments)
+	_, err := validateAgentToolArguments(rawArguments)
 	if err != nil {
 		return nil
 	}
+	planArguments, planErr := extractCloudDSHPlanStepArguments(rawArguments)
+	if planErr != nil {
+		return nil
+	}
+	arguments := planArguments.BusinessArgs
 	var expectedRevision int64
+	var ok bool
 	if name == cloudDSHWorkspaceReadToolName {
 		var request cloudDSHWorkspaceReadArguments
 		if decodeStrictRuntimeResult(arguments, &request) != nil {
 			return nil
 		}
-		expectedRevision = request.ExpectedRevision
+		expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+		if !ok {
+			return nil
+		}
 		if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
 			return nil
 		}
@@ -306,11 +362,59 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 		}
 		return []TaskStepSourceLocation{location}
 	}
+	if name == cloudDSHWorkspaceReadRangeToolName {
+		var request cloudDSHWorkspaceReadRangeArguments
+		if decodeStrictRuntimeResult(arguments, &request) != nil {
+			return nil
+		}
+		expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+		if !ok {
+			return nil
+		}
+		if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
+			return nil
+		}
+		if request.MaxBytes == 0 {
+			request.MaxBytes = cloudDSHWorkspaceReadRangeMaxBytes
+		}
+		if request.MaxBytes < utf8.UTFMax || request.MaxBytes > cloudDSHWorkspaceReadRangeMaxBytes || request.StartByte < 0 {
+			return nil
+		}
+		var output cloudDSHWorkspaceReadRangeOutput
+		if decodeStrictRuntimeResult([]byte(result.Output), &output) != nil || output.WorkspaceID != current.WorkspaceID ||
+			output.Revision != expectedRevision || output.Path != request.Path || output.SizeBytes < 0 ||
+			output.SizeBytes > cloudDSHWorkspaceReadRangeMaxFileBytes || !validSyncDigest(output.FileSHA256) ||
+			!validSyncDigest(output.RangeSHA256) || output.RequestedStart != request.StartByte || request.StartByte > output.SizeBytes ||
+			output.EndByteExclusive <= output.StartByte || output.StartByte < request.StartByte ||
+			output.StartByte > request.StartByte+utf8.UTFMax-1 ||
+			output.StartByte > min(output.SizeBytes, request.StartByte+int64(request.MaxBytes)) ||
+			output.EndByteExclusive > min(output.SizeBytes, request.StartByte+int64(request.MaxBytes)) || output.EndByteExclusive > output.SizeBytes ||
+			int64(len(output.Content)) != output.EndByteExclusive-output.StartByte || !utf8.ValidString(output.Content) ||
+			sha256Hex([]byte(output.Content)) != output.RangeSHA256 {
+			return nil
+		}
+		state := taskStepWorkspaceSourceState(output.SourceMode, output.ManifestSHA256)
+		if state == "" {
+			return nil
+		}
+		workspaceRevision := output.Revision
+		startByte, endByte := output.StartByte, output.EndByteExclusive
+		location := TaskStepSourceLocation{Kind: taskStepSourceLocationKindWorkspaceFileRange, WorkspaceID: output.WorkspaceID,
+			Revision: &workspaceRevision, Path: output.Path, StartByte: &startByte, EndByteExclusive: &endByte,
+			ManifestSHA256: output.ManifestSHA256, FileSHA256: output.FileSHA256, State: state, ContentSHA256: output.RangeSHA256}
+		if !validTaskStepSourceLocationFields(location) {
+			return nil
+		}
+		return []TaskStepSourceLocation{location}
+	}
 	var request cloudDSHWorkspaceSearchArguments
 	if decodeStrictRuntimeResult(arguments, &request) != nil {
 		return nil
 	}
-	expectedRevision = request.ExpectedRevision
+	expectedRevision, ok = taskToolWorkspaceObservationRevision(request.ExpectedRevision, current)
+	if !ok {
+		return nil
+	}
 	if expectedRevision < *current.InputRevision || expectedRevision > *current.WorkspaceCheckpointRevision {
 		return nil
 	}
@@ -350,6 +454,16 @@ func taskToolWorkspaceSourceLocations(name, rawArguments string, result AgentToo
 	return locations
 }
 
+func taskToolWorkspaceObservationRevision(requested int64, current task.Task) (int64, bool) {
+	if requested == cloudDSHWorkspaceLatestRevision {
+		if current.WorkspaceCheckpointRevision == nil || *current.WorkspaceCheckpointRevision < 0 {
+			return 0, false
+		}
+		return *current.WorkspaceCheckpointRevision, true
+	}
+	return requested, requested >= 0
+}
+
 func taskStepWorkspaceSourceState(sourceMode, manifestSHA256 string) string {
 	switch sourceMode {
 	case cloudDSHWorkspaceSourceModeImmutableRevision:
@@ -376,8 +490,9 @@ func validTaskStepSourceLocationFields(source TaskStepSourceLocation) bool {
 	case taskStepSourceLocationKindPublicWebPage:
 		canonical, ok := canonicalTaskStepPublicHTTPSURI(source.URI)
 		return ok && canonical == source.URI && source.State == taskStepSourceLocationStateRequestedURIOnly &&
-			source.WorkspaceID == "" && source.Revision == nil && source.Path == "" && source.Line == nil && source.ManifestSHA256 == ""
-	case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceSearchMatch:
+			source.WorkspaceID == "" && source.Revision == nil && source.Path == "" && source.Line == nil &&
+			source.StartByte == nil && source.EndByteExclusive == nil && source.ManifestSHA256 == "" && source.FileSHA256 == ""
+	case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceFileRange, taskStepSourceLocationKindWorkspaceSearchMatch:
 		if source.URI != "" || !validRuntimeWorkspaceID(source.WorkspaceID) || source.Revision == nil || *source.Revision < 0 ||
 			validateCloudDSHWorkspacePath(source.Path) != nil || cloudDSHWorkspacePathIsSensitive(source.Path) {
 			return false
@@ -394,10 +509,15 @@ func validTaskStepSourceLocationFields(source TaskStepSourceLocation) bool {
 		default:
 			return false
 		}
-		if source.Kind == taskStepSourceLocationKindWorkspaceFile {
-			return source.Line == nil
+		switch source.Kind {
+		case taskStepSourceLocationKindWorkspaceFile:
+			return source.Line == nil && source.StartByte == nil && source.EndByteExclusive == nil && source.FileSHA256 == ""
+		case taskStepSourceLocationKindWorkspaceFileRange:
+			return source.Line == nil && source.StartByte != nil && source.EndByteExclusive != nil && *source.StartByte >= 0 &&
+				*source.EndByteExclusive > *source.StartByte && validSyncDigest(source.FileSHA256)
+		default:
+			return source.Line != nil && *source.Line > 0 && source.StartByte == nil && source.EndByteExclusive == nil && source.FileSHA256 == ""
 		}
-		return source.Line != nil && *source.Line > 0
 	default:
 		return false
 	}
@@ -474,7 +594,7 @@ func taskToolContentEvidence(name string, result AgentToolResult) *TaskStepConte
 		content.Write(output.StructuredContent)
 	}
 	full := content.String()
-	if full == "" || cloudDSHHistoryCredentialPattern.MatchString(full) {
+	if _, redacted := taskStepSanitizedText(full); full == "" || redacted {
 		return nil
 	}
 	preview := full
@@ -520,6 +640,9 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 	detail := TaskStepDetailDocument{Object: object, Input: taskToolInputSummary(activity.call.Name, activity.call.Arguments),
 		Result: taskToolResultSummary(step), ShellExecution: activity.shellExecution, ContentEvidence: activity.contentEvidence,
 		SourceLocations: activity.sourceLocations, Execution: execution, ExecutionWorkspaceID: taskToolExecutionWorkspaceID(activity)}
+	if ref := activity.call.TaskModelEvidence; ref != nil && ref.TaskRevision == *activity.current.CurrentRevision && validTaskToolModelReference(ref) {
+		detail.ModelReference = ref
+	}
 	for index := range detail.SourceLocations {
 		detail.SourceLocations[index].ID = taskStepSourceLocationID(activity.current.OwnerID, activity.current.ID, step.ID,
 			*activity.current.CurrentRevision, activity.call.CallID, detail.SourceLocations[index])
@@ -528,6 +651,9 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 		}
 	}
 	truncated := executionTruncated
+	detail.Object, _ = taskStepSanitizedText(detail.Object)
+	detail.Input, _ = taskStepSanitizedText(detail.Input)
+	detail.Result, _ = taskStepSanitizedText(detail.Result)
 	detail.Object, truncated = truncateTaskDetail(detail.Object, truncated)
 	detail.Input, truncated = truncateTaskDetail(detail.Input, truncated)
 	detail.Result, truncated = truncateTaskDetail(detail.Result, truncated)
@@ -542,7 +668,7 @@ func taskToolCallProgress(activity cloudDSHToolActivity, step task.Step) (*TaskT
 		AgentGeneration: fence.AgentGeneration, AuthorizationVersion: fence.AuthorizationVersion,
 		TaskRevision: *activity.current.CurrentRevision, CallKey: activity.call.CallID, ToolName: activity.call.Name,
 		RequestDigest: append([]byte(nil), activity.digest...), Phase: phase, DetailState: "not_recorded",
-		Truncated: truncated}
+		Truncated: truncated, Reconciled: activity.reconciled}
 	if activity.contentEvidence != nil {
 		contentDigest, err := hex.DecodeString(activity.contentEvidence.SHA256)
 		if err != nil || len(contentDigest) != sha256.Size {

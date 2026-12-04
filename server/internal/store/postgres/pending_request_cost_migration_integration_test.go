@@ -21,6 +21,20 @@ import (
 func TestPendingRequestCostMigrationRepairsAppliedVersionSchemaDrift(t *testing.T) {
 	store, pool := newTemporaryStore(t)
 	ctx := context.Background()
+	// Seed the existing Task while the complete schema is present. Current
+	// SubmitTask writes message_kind, which was added after migration 248, so it
+	// cannot be used to create the legacy row after the downgrade below.
+	owner := createPreRetirementTestUser(t, store, 8, 20_000, 40_000)
+	hostValue := createRunningControlHost(t, ctx, store, owner.ID, "ai", 0)
+	legacySubmission := newTestTaskSubmission(t, owner.ID, hostValue.ID, "pending-cost-column-legacy", "review legacy approval")
+	legacyTask, err := store.SubmitTask(ctx, legacySubmission)
+	if err != nil {
+		t.Fatalf("submit legacy approval Task before schema downgrade: %v", err)
+	}
+	legacyClaimed, legacyFound, err := store.ClaimNextTask(ctx, "pending-cost-legacy-worker", time.Minute)
+	if err != nil || !legacyFound || legacyClaimed.ID != legacyTask.Task.ID {
+		t.Fatalf("claim legacy Task before schema downgrade = %q, %t, %v", legacyClaimed.ID, legacyFound, err)
+	}
 	provider, closeProvider, err := newMigrationProvider(pool)
 	if err != nil {
 		t.Fatal(err)
@@ -30,17 +44,6 @@ func TestPendingRequestCostMigrationRepairsAppliedVersionSchemaDrift(t *testing.
 		t.Fatalf("prepare schema at migration 248: %v", err)
 	}
 	closeProvider()
-	owner := createPreRetirementTestUser(t, store, 8, 20_000, 40_000)
-	hostValue := createRunningControlHost(t, ctx, store, owner.ID, "ai", 0)
-	legacySubmission := newTestTaskSubmission(t, owner.ID, hostValue.ID, "pending-cost-column-legacy", "review legacy approval")
-	legacyTask, err := store.SubmitTask(ctx, legacySubmission)
-	if err != nil {
-		t.Fatalf("submit legacy approval Task before schema repair: %v", err)
-	}
-	legacyClaimed, legacyFound, err := store.ClaimNextTask(ctx, "pending-cost-legacy-worker", time.Minute)
-	if err != nil || !legacyFound || legacyClaimed.ID != legacyTask.Task.ID {
-		t.Fatalf("claim legacy Task before schema repair = %q, %t, %v", legacyClaimed.ID, legacyFound, err)
-	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE task_pending_requests
 DROP CONSTRAINT IF EXISTS task_pending_requests_this_cost_micros_check,
 DROP COLUMN IF EXISTS this_cost_micros,

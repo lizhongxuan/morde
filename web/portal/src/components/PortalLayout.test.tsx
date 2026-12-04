@@ -33,7 +33,7 @@ describe('PortalLayout', () => {
     expect(within(workNavigation).queryByRole('link', { name: '本机项目' })).not.toBeInTheDocument();
     expect(within(workNavigation).queryByRole('link', { name: 'Codex 会话' })).not.toBeInTheDocument();
     expect(within(workNavigation).getByRole('link', { name: '对话' })).toHaveAttribute('href', '/assistant');
-    expect(within(workNavigation).queryByRole('link', { name: '项目' })).not.toBeInTheDocument();
+    expect(within(workNavigation).getByRole('link', { name: '项目' })).toHaveAttribute('href', '/projects');
     expect(within(workNavigation).queryByRole('link', { name: '个人数据' })).not.toBeInTheDocument();
     expect(within(workNavigation).getByRole('link', { name: '目标' })).toHaveAttribute('href', '/goals?view=goals');
     expect(within(workNavigation).getByRole('link', { name: '定时计划' })).toHaveAttribute('href', '/goals?view=schedules');
@@ -209,6 +209,14 @@ describe('PortalLayout', () => {
     fireEvent.click(screen.getByRole('button', { name: '展开侧边栏' }));
     expect(screen.getByRole('button', { name: '折叠侧边栏' })).toHaveAttribute('aria-expanded', 'true');
     expect(shell).not.toHaveClass('morde-shell-context-collapsed');
+  });
+
+  it('shows projects in the main navigation for ordinary users', () => {
+    renderPortalLayout('/projects?project=jproject1');
+    const workNavigation = screen.getByRole('navigation', { name: '工作导航' });
+    const projectLink = within(workNavigation).getByRole('link', { name: '项目' });
+    expect(projectLink).toHaveAttribute('href', '/projects');
+    expect(projectLink).toHaveAttribute('aria-current', 'page');
   });
 
   it('does not advertise projects to administrator accounts', () => {

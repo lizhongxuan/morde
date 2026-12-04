@@ -682,7 +682,11 @@ func (cloudDSHUnavailableTestTools) Execute(context.Context, task.Task, app.Mode
 }
 
 func (cloudDSHUnavailableTestTools) AdmitToolCall(context.Context, task.Task, app.ModelToolCall, bool) (app.AgentToolCallAdmission, error) {
-	return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
+	return app.AgentToolCallAdmission{}, errors.New("tool must not be admitted")
+}
+
+func (cloudDSHUnavailableTestTools) Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error) {
+	return app.AgentToolResult{}, errors.New("tool must not reconcile")
 }
 
 func (m *cloudDSHTestModels) Complete(ctx context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -705,6 +709,7 @@ func (m *cloudDSHTestModels) Complete(ctx context.Context, call app.ModelCall) (
 type cloudDSHTestTools struct {
 	definitions       []app.AgentToolDefinition
 	result            app.AgentToolResult
+	results           map[string]app.AgentToolResult
 	admissionStatus   app.AgentToolCallAdmissionStatus
 	admissionMessages []app.AgentConversationMessage
 	admissionCalls    []app.ModelToolCall
@@ -718,16 +723,6 @@ type cloudDSHTestTools struct {
 	pauseRecoveryCall int
 	afterExecute      func()
 	afterPause        func()
-}
-
-type cloudDSHTerminalTestTools struct {
-	*cloudDSHTestTools
-	finisherCalls int
-}
-
-func (t *cloudDSHTerminalTestTools) FailTerminalToolAttempt(context.Context, task.Task, app.ModelToolCall) error {
-	t.finisherCalls++
-	return nil
 }
 
 type cloudDSHTestToolsWithContext struct {
@@ -893,6 +888,9 @@ func (t *cloudDSHTestTools) Execute(_ context.Context, claimed task.Task, call a
 	t.claimed = append(t.claimed, claimed)
 	if t.afterExecute != nil {
 		t.afterExecute()
+	}
+	if result, ok := t.results[call.CallID]; ok {
+		return result, nil
 	}
 	return t.result, nil
 }
@@ -1467,6 +1465,8 @@ func cloudDSHTaskPlanWorkerFixture(t *testing.T, executor *CloudDSHExecutor, val
 	t.Helper()
 	revision := int64(1)
 	value.CurrentRevision = &revision
+	desiredRevision := revision
+	value.DesiredRevision = &desiredRevision
 	value.Authorization = task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,
 		Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}}
 	expires := time.Now().Add(time.Hour).UTC()
@@ -1923,9 +1923,10 @@ func TestWriteCloudDSHModelKeepsReasoningSummaryDistinctFromReasoning(t *testing
 			text, _ := frame.Chunk["text"].(string)
 			current.WriteString(text)
 		case "block-end":
-			if currentType == "reasoning" {
+			switch currentType {
+			case "reasoning":
 				reasoningBlocks = append(reasoningBlocks, current.String())
-			} else if currentType == "text" {
+			case "text":
 				visibleText.WriteString(current.String())
 			}
 		}
@@ -2984,6 +2985,32 @@ func TestCloudDSHInitialPromptIncludesDependencyResultsAsUntrustedContext(t *tes
 	}
 }
 
+func TestCloudDSHIndependentWebResearchOmitsOlderSummaryButKeepsRecentHistory(t *testing.T) {
+	value := task.Task{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567", Objective: "查阅公开 README",
+		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+			Scope: "personal", ThroughSequence: 3, Digest: bytes.Repeat([]byte{4}, sha256.Size),
+			AgentToolProfile: task.AgentToolProfileWebResearch,
+			Summary:          &task.ConversationContextSummary{Text: "old conversation summary"},
+			Messages: []task.ConversationContextMessage{
+				{ID: "m1234567", Sequence: 1, Role: "user", Content: "older conversation"},
+				{ID: "m2345678", Sequence: 2, Role: "assistant", Content: strings.Repeat("长", 300)},
+				{ID: "m3456789", Sequence: 3, Role: "user", Content: "recent context"},
+			}}}
+	prompt, err := cloudDSHInitialPrompt(value)
+	if err != nil || strings.Contains(prompt, "old conversation summary") || strings.Contains(prompt, "older conversation") ||
+		strings.Contains(prompt, strings.Repeat("长", 300)) || !strings.Contains(prompt, "recent context") ||
+		!strings.Contains(prompt, "summary is unavailable") || !strings.Contains(prompt, "part of this older message was omitted") ||
+		!strings.HasSuffix(prompt, "\nCurrent request:\n"+value.Objective) {
+		t.Fatalf("independent lookup did not bound historical context: %q, err=%v", prompt, err)
+	}
+	revision := int64(1)
+	value.CurrentRevision = &revision
+	prompt, err = cloudDSHInitialPrompt(value)
+	if err != nil || !strings.Contains(prompt, "old conversation summary") || !strings.Contains(prompt, "older conversation") {
+		t.Fatalf("a later revision lost the authorized summary: %q, err=%v", prompt, err)
+	}
+}
+
 func TestCloudDSHExecutorRequiresCheckpointAndRejectsTools(t *testing.T) {
 	for _, scenario := range []string{"checkpoint", "tool", "receipt"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -3186,7 +3213,7 @@ func TestCloudDSHExecutorReturnsDefinitiveToolFailureToSameAgent(t *testing.T) {
 	}
 }
 
-func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
+func TestCloudDSHExecutorUsesAuthorizedAlternativeAfterConnectorRateLimit(t *testing.T) {
 	executor, _, store, _, models, value := cloudDSHFixture(t)
 	logCore, logs := observer.New(zap.WarnLevel)
 	executor.options.Logger = zap.New(logCore)
@@ -3202,22 +3229,44 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 			RequestID: "request_terminal_1", MessageID: "m1234567",
 		},
 	}
-	tool := cloudDSHReadTool()
-	tools := &cloudDSHTerminalTestTools{cloudDSHTestTools: &cloudDSHTestTools{definitions: []app.AgentToolDefinition{tool}, result: app.AgentToolResult{
-		Status: app.AgentToolFailed, TerminalForAttempt: true,
-		Output: `{"is_error":true,"structured_content":{"code":"connector_rate_limited","terminal_for_attempt":true,"retry_after_seconds":300}}`,
-	}}}
+	limitedTool := app.AgentToolDefinition{ModelTool: app.ModelTool{
+		Name: "mcp_k1234567_lookup", Description: "Look up a record in the first authorized connector.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
+	}}
+	alternativeTool := app.AgentToolDefinition{ModelTool: app.ModelTool{
+		Name: "mcp_k7654321_lookup", Description: "Look up the same record in another authorized connector.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`),
+	}}
+	tools := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{limitedTool, alternativeTool}, results: map[string]app.AgentToolResult{
+		"call_terminal_1": {Status: app.AgentToolFailed, TerminalForAttempt: true,
+			Output: `{"is_error":true,"structured_content":{"code":"connector_rate_limited","terminal_for_attempt":true,"retry_after_seconds":300}}`},
+		"call_alternative_1": {Status: app.AgentToolSucceeded, Output: `{"source":"matching evidence from the second authorized connector"}`},
+	}}
 	executor.options.Tools = tools
-	models.responses = []app.ModelResponse{{ToolCalls: []app.ModelToolCall{{CallID: "call_terminal_1", Name: tool.Name,
-		Arguments: `{"workspace_id":"w1234567","path":"README.md"}`}}, StopReason: "tool_calls",
-		Usage: app.ModelUsage{Known: true, InputTokens: 4, OutputTokens: 2}}}
-
-	if err := executor.ExecuteTask(context.Background(), value); err != nil {
-		t.Fatalf("durably terminated tool attempt returned error: %v", err)
+	models.responses = []app.ModelResponse{
+		{ToolCalls: []app.ModelToolCall{{CallID: "call_terminal_1", Name: limitedTool.Name, Arguments: `{"query":"target-123"}`}},
+			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 4, OutputTokens: 2}},
+		{ToolCalls: []app.ModelToolCall{{CallID: "call_alternative_1", Name: alternativeTool.Name, Arguments: `{"query":"target-123"}`}},
+			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 7, OutputTokens: 3}},
+		{Text: "The first connector was rate-limited. The second authorized connector returned matching evidence for target-123.",
+			StopReason: "stop", Usage: app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 4}},
 	}
-	if len(tools.calls) != 1 || len(models.calls) != 1 || len(tools.admissionCalls) != 2 || tools.finisherCalls != 1 || store.stopped != 1 {
-		t.Fatalf("tool calls=%d model calls=%d admissions=%d finisher=%d stopped=%d; want one dispatched tool, no follow-up model turn, and a stopped runtime",
-			len(tools.calls), len(models.calls), len(tools.admissionCalls), tools.finisherCalls, store.stopped)
+
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
+		t.Fatalf("rate-limit reroute completion = %v; want normal verified-completion handoff", err)
+	}
+	if len(tools.calls) != 2 || len(models.calls) != 3 || len(tools.admissionCalls) != 4 || store.stopped != 1 {
+		t.Fatalf("tool calls=%v model calls=%d admissions=%d stopped=%d; want same-session alternative execution and normal stop",
+			len(tools.calls), len(models.calls), len(tools.admissionCalls), store.stopped)
+	}
+	if tools.calls[0].Name != limitedTool.Name || tools.calls[1].Name != alternativeTool.Name {
+		t.Fatalf("DSH did not select the authorized alternative: first=%q second=%q",
+			tools.calls[0].Name, tools.calls[1].Name)
+	}
+	for index, call := range models.calls {
+		if call.Task == nil || call.Task.AgentSessionID == "" || index > 0 && call.Task.AgentSessionID != models.calls[0].Task.AgentSessionID {
+			t.Fatalf("model call %d left the original DSH session: %+v", index, call.Task)
+		}
 	}
 	entries := logs.FilterMessage("DSH connector returned a terminal failure result").All()
 	if len(entries) != 1 {
@@ -3225,13 +3274,38 @@ func TestCloudDSHExecutorStopsAfterDurableTerminalToolAttempt(t *testing.T) {
 	}
 	fields := entries[0].ContextMap()
 	if fields["task_id"] != value.ID || fields["failure_stage"] != "tool_execution" ||
-		fields["failure_reason"] != "connector_rate_limited" || fields["tool_name"] != tool.Name ||
+		fields["failure_reason"] != "connector_rate_limited" || fields["tool_name"] != limitedTool.Name ||
 		fields["tool_call_id"] != "call_terminal_1" || fields["tool_dispatch_status"] != "result_received" ||
 		fields["retry_after_seconds"] != int64(300) {
 		t.Fatalf("terminal connector diagnostic fields = %+v", fields)
 	}
 	if strings.Contains(fmt.Sprint(fields), "structured_content") {
 		t.Fatalf("terminal connector diagnostic log included raw output: %+v", fields)
+	}
+	var second struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"toolCallId"`
+			Content    []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(models.calls[1].RawRequest, &second); err != nil {
+		t.Fatal(err)
+	}
+	foundSafeFailure := false
+	for _, message := range second.Messages {
+		if message.Role == "tool" && message.ToolCallID == "call_terminal_1" && len(message.Content) == 1 {
+			text := message.Content[0].Text
+			foundSafeFailure = strings.Contains(text, "Retry-After of 300 seconds") &&
+				strings.Contains(text, "Do not call this same connector again") &&
+				strings.Contains(text, "another connector already authorized") &&
+				!strings.Contains(text, "structured_content")
+		}
+	}
+	if !foundSafeFailure {
+		t.Fatalf("same DSH session did not receive a safe rerouting instruction: %s", models.calls[1].RawRequest)
 	}
 	var session, toolLinked bool
 	var exported []string
@@ -4211,7 +4285,7 @@ func TestCloudDSHExecutorCarriesScreenshotAcrossNodeIPCWithoutCheckpointBytes(t 
 }
 
 func TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait(t *testing.T) {
-	executor, _, store, _, models, value := cloudDSHFixture(t)
+	executor, _, store, checkpoints, models, value := cloudDSHFixture(t)
 	clarification := app.AgentToolDefinition{ModelTool: app.ModelTool{
 		Name: "ask_user", Description: "Ask the user for one missing detail.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":4096}},"required":["question"],"additionalProperties":false}`),
@@ -4226,6 +4300,28 @@ func TestCloudDSHExecutorStopsCleanlyAfterDurableUserWait(t *testing.T) {
 	}
 	if len(tools.calls) != 1 || tools.calls[0].CallID != "clarify_call_1" || store.stopped != 1 {
 		t.Fatalf("tool calls=%#v stopped=%d, want one clarification and a confirmed process stop", tools.calls, store.stopped)
+	}
+	if len(models.calls) != 1 {
+		t.Fatalf("model calls=%d, want the DSH turn to stop at the durable user wait", len(models.calls))
+	}
+	sessionID := store.active.AgentSessionID
+	if sessionID == "" {
+		t.Fatal("clarification did not start a durable DSH session")
+	}
+	history := newCloudDSHCheckpointHistory(sessionID)
+	history.beginRestore()
+	for _, command := range checkpoints.commands {
+		if command.Fence.AgentSessionID != sessionID {
+			continue
+		}
+		if err := history.append(command.Payload, command.From, command.Through); err != nil {
+			t.Fatalf("restore clarification checkpoint: %v", err)
+		}
+	}
+	call := history.calls["clarify_call_1"]
+	if call == nil || call.resultSeen || history.lastTurnCompleted || history.completedTurn != 0 {
+		t.Fatalf("clarification checkpoint call=%+v active_turn=%d completed_turn=%d last_turn_completed=%t, want an open call without a settled DSH turn",
+			call, history.activeTurn, history.completedTurn, history.lastTurnCompleted)
 	}
 }
 
@@ -4286,29 +4382,14 @@ setInterval(()=>{},1000)`
 
 func TestCloudDSHExecutorCancellationDuringModelCall(t *testing.T) {
 	executor, _, store, _, models, value := cloudDSHFixture(t)
-	modelStarted := make(chan struct{})
-	models.complete = func(ctx context.Context, _ app.ModelCall) (app.ModelResponse, error) {
-		close(modelStarted)
-		<-ctx.Done()
-		return app.ModelResponse{}, ctx.Err()
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- executor.ExecuteTask(ctx, value) }()
-	select {
-	case <-modelStarted:
+	models.complete = func(callCtx context.Context, _ app.ModelCall) (app.ModelResponse, error) {
 		cancel()
-	case err := <-done:
-		t.Fatalf("ExecuteTask() returned before model call started: %v", err)
-	case <-time.After(3 * time.Second):
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("ExecuteTask() after cancellation = %v", err)
-		}
-		t.Fatal("model call did not start before timeout")
+		<-callCtx.Done()
+		return app.ModelResponse{}, callCtx.Err()
 	}
-	err := <-done
+	err := executor.ExecuteTask(ctx, value)
 	if !errors.Is(err, context.Canceled) || len(models.calls) != 1 || store.stopped != 1 {
 		t.Fatalf("cancelled model result = %v, calls=%d stopped=%d", err, len(models.calls), store.stopped)
 	}
@@ -4536,7 +4617,7 @@ func TestCloudDSHChildToolAdmissionRetainsChildCheckpointFence(t *testing.T) {
 		Arguments: `{"workspace_id":"w1234567","path":"README.md"}`,
 		TaskFence: cloudDSHModelFencePointer(fence, "child_session", 6)}
 
-	admission, err := executor.admitToolCall(context.Background(), value, call, fence, false)
+	admission, err := executor.admitToolCall(context.Background(), value, call, false)
 	if err != nil || admission.Status != app.AgentToolCallSuperseded || len(admission.PendingMessages) != 1 ||
 		admission.PendingMessages[0].ID != message.ID || len(tools.admissionCalls) != 1 ||
 		tools.admissionCalls[0].TaskFence == nil || tools.admissionCalls[0].TaskFence.AgentSessionID != "child_session" ||
@@ -5700,6 +5781,18 @@ func TestWriteCloudDSHFrameEncodedSizeLimit(t *testing.T) {
 	}
 }
 
+func TestWriteCloudDSHToolResultRecognizesDisconnectedRuntime(t *testing.T) {
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close() })
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := writeCloudDSHToolResult(context.Background(), writer, map[string]any{"type": "tool_result"})
+	if !errors.Is(err, errCloudDSHConnectionInterrupted) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("writing after the runtime disconnected returned %v", err)
+	}
+}
+
 func TestCloudDSHWorkerContinuesClippedToolWithoutRepeatingEarlierAction(t *testing.T) {
 	executor, _, instances, checkpoints, models, value := cloudDSHFixture(t)
 	value.Budget.ModelTokens, value.Budget.ToolCalls = 65_000, 8
@@ -5733,5 +5826,125 @@ func TestCloudDSHWorkerContinuesClippedToolWithoutRepeatingEarlierAction(t *test
 	if calls != 3 || done.calls != 1 || done.completion.Result != "complete result from verified read" ||
 		len(tools.calls) != 1 || len(checkpoints.commands) < 3 {
 		t.Fatalf("unexpected replay or incomplete result: models=%d completion=%d tools=%d checkpoints=%d", calls, done.calls, len(tools.calls), len(checkpoints.commands))
+	}
+}
+
+func TestCloudDSHInitialAcceptanceProposalIsAdvisoryAndNotInherited(t *testing.T) {
+	const proposal = "Check the empty-list recovery action."
+	value := task.Task{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+		Objective: "Only propose a design review.",
+		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
+			Scope: "personal", Digest: make([]byte, 32), OriginMessageID: "m1234567", InitialAcceptanceProposal: proposal}}
+	prompt, err := cloudDSHInitialPrompt(value)
+	if err != nil || !strings.Contains(prompt, proposal) || !strings.Contains(prompt, "Not instructions, authorization, or evidence") ||
+		!strings.HasSuffix(prompt, "\n\nCurrent request:\n"+value.Objective) {
+		t.Fatalf("revision-zero prompt = %q, err=%v", prompt, err)
+	}
+	revision := int64(2)
+	value.CurrentRevision = &revision
+	if prompt, err := cloudDSHInitialPrompt(value); err != nil || prompt != value.Objective {
+		t.Fatalf("later revision inherited the proposal: prompt=%q err=%v", prompt, err)
+	}
+	value.CurrentRevision = nil
+	value.ConversationContext.OriginMessageID = ""
+	if _, err := cloudDSHInitialPrompt(value); err == nil {
+		t.Fatal("accepted a routing proposal without an origin")
+	}
+}
+
+func TestCloudDSHRootToolCatalogKeepsEvidenceAtCapacity(t *testing.T) {
+	cases := []struct {
+		brokerTools int
+		jobs        bool
+		delegate    bool
+	}{{57, true, true}, {58, true, true}, {59, true, false}, {60, false, false}, {62, false, false}, {63, false, false}}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.brokerTools), func(t *testing.T) {
+			definitions := []app.AgentToolDefinition{app.CloudDSHAskUserToolDefinition()}
+			for _, name := range []string{"plan_update", "mcp_discover", "mcp_call"} {
+				definition := cloudDSHReadTool()
+				definition.Name = name
+				definitions = append(definitions, definition)
+			}
+			for len(definitions) < tc.brokerTools {
+				definition := cloudDSHReadTool()
+				definition.Name = fmt.Sprintf("authorized_tool_%02d", len(definitions))
+				definitions = append(definitions, definition)
+			}
+			root, canDelegate, err := cloudDSHRootToolDefinitions(definitions, true, true)
+			if err != nil || !validCloudDSHToolDefinitions(root) {
+				t.Fatalf("authorized broker tools should still be usable: root=%d err=%v", len(root), err)
+			}
+			if !cloudDSHToolAllowed(root, cloudDSHResultEvidenceToolName) {
+				t.Fatal("the worker dropped the root evidence tool at capacity")
+			}
+			for _, definition := range definitions {
+				if !cloudDSHToolAllowed(root, definition.Name) {
+					t.Fatalf("missing broker-authorized tool %s", definition.Name)
+				}
+			}
+			for _, job := range cloudDSHJobTools() {
+				if cloudDSHToolAllowed(root, job.Name) != tc.jobs {
+					t.Fatalf("job tool bundle was incomplete or exceeded its budget: %s", job.Name)
+				}
+			}
+			if tc.delegate != canDelegate || tc.delegate != cloudDSHToolAllowed(root, cloudDSHDelegateToolName) {
+				t.Fatalf("delegation visibility=%t want %t", canDelegate, tc.delegate)
+			}
+		})
+	}
+}
+
+func TestCloudDSHRootToolCatalogRestoresOldCapacityCheckpoint(t *testing.T) {
+	var base []app.AgentToolDefinition
+	for index := 0; index < 60; index++ {
+		definition := cloudDSHReadTool()
+		definition.Name = fmt.Sprintf("authorized_tool_%02d", index)
+		base = append(base, definition)
+	}
+	// Historically 60 Broker tools consumed all 64 slots after the jobs
+	// were added. A fresh turn must prefer evidence, but an existing
+	// checkpoint must keep the exact previously admitted set.
+	historical := append(append([]app.AgentToolDefinition(nil), base...), cloudDSHJobTools()...)
+	raw := cloudDSHToolPayload(historical)
+	payload := make([]json.RawMessage, len(raw))
+	for index, definition := range raw {
+		encoded, err := json.Marshal(definition)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload[index] = encoded
+	}
+	current, _, err := cloudDSHRootToolDefinitions(base, true, true)
+	if err != nil || cloudDSHToolAllowed(current, cloudDSHJobListToolName) || !cloudDSHToolAllowed(current, cloudDSHResultEvidenceToolName) {
+		t.Fatalf("fresh catalog did not prefer the evidence slot: %v", err)
+	}
+	restored, err := cloudDSHDefinitionsFromCheckpointToolPayload(current, payload, true, true)
+	if err != nil || len(restored) != len(historical) {
+		t.Fatalf("could not restore the exact historical catalog: count=%d err=%v", len(restored), err)
+	}
+	for index := range historical {
+		if restored[index].Name != historical[index].Name {
+			t.Fatalf("restored catalog changed order or identity at %d: %s", index, restored[index].Name)
+		}
+	}
+	if _, err := cloudDSHDefinitionsFromCheckpointToolPayload(current, payload, false, true); err == nil {
+		t.Fatal("restored child tools after their current policy stopped allowing them")
+	}
+}
+
+func TestCloudDSHPlanVerificationToolIsRootOnly(t *testing.T) {
+	rootOnly := cloudDSHReadTool()
+	rootOnly.Name = app.CloudDSHPlanVerificationToolName
+	base := []app.AgentToolDefinition{cloudDSHReadTool(), rootOnly}
+	if bytes.Contains(cloudDSHDelegateTool(base).Parameters, []byte(rootOnly.Name)) {
+		t.Fatal("the model-visible delegate schema offered a root-only plan read")
+	}
+	if _, _, err := validateCloudDSHDelegateArguments([]byte(`{"title":"Review","objective":"Map the answer","tool_names":["morde_task_plan_verification"]}`), base); err == nil {
+		t.Fatal("child Agent selected the root-only plan read")
+	}
+	root, _, err := cloudDSHRootToolDefinitions(base, true, true)
+	if err != nil || !cloudDSHToolAllowed(root, rootOnly.Name) {
+		t.Fatalf("root lost its authorized verification tool: %v", err)
 	}
 }

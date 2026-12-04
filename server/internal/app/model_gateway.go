@@ -83,13 +83,9 @@ type ModelCall struct {
 	ImageResolver               TaskModelImageResolver
 	Request                     ModelRequest
 	ReplayTaskModelResponseOnly bool
-	// BoundedWebResearch is set only by the Worker from the persisted Task
-	// tool profile, never parsed from a DSH/provider frame.
-	BoundedWebResearch bool
 	// AllowTaskTextContinuation is set by the durable root runner, not the model.
 	AllowTaskTextContinuation        bool
 	AllowTaskOutputLimitContinuation bool
-	webResearchNoThink               bool
 }
 
 type ModelCallReservation struct {
@@ -181,6 +177,7 @@ type ModelCallSettlement struct {
 type TaskModelNoDispatchEvidence struct {
 	TaskFence     ModelTaskFence
 	CallID        string
+	LedgerCallID  string
 	ModelID       string
 	RequestDigest []byte
 	UsageKnown    bool
@@ -196,17 +193,20 @@ const (
 )
 
 // TaskModelRecoveryFailureEvidence is bounded proof that a model call failed
-// in a way that can be considered once by the read-only recovery path.
+// in a way that can be considered by the read-only recovery path.
 type TaskModelRecoveryFailureEvidence struct {
-	Kind              TaskModelRecoveryFailureKind
-	TaskFence         ModelTaskFence
-	CallID            string
-	ModelID           string
-	RequestDigest     []byte
-	UsageKnown        bool
-	InputTokens       int64
-	OutputTokens      int64
-	ProviderErrorKind ModelClientErrorKind
+	Kind                            TaskModelRecoveryFailureKind
+	TaskFence                       ModelTaskFence
+	CallID                          string
+	LedgerCallID                    string
+	ModelID                         string
+	RequestDigest                   []byte
+	UsageKnown                      bool
+	InputTokens                     int64
+	OutputTokens                    int64
+	ProviderErrorKind               ModelClientErrorKind
+	RetryAfter                      time.Duration
+	RetryAfterExceedsDurableHorizon bool
 }
 
 type TaskModelRecoveryFailure interface {
@@ -238,8 +238,9 @@ func (e *TaskModelNoDispatchError) TaskModelRecoveryFailureEvidence() TaskModelR
 		return TaskModelRecoveryFailureEvidence{}
 	}
 	return TaskModelRecoveryFailureEvidence{Kind: TaskModelRecoveryFailureNoDispatch, TaskFence: e.evidence.TaskFence,
-		CallID: e.evidence.CallID, ModelID: e.evidence.ModelID, RequestDigest: append([]byte(nil), e.evidence.RequestDigest...),
-		UsageKnown: e.evidence.UsageKnown, InputTokens: e.evidence.InputTokens,
+		CallID: e.evidence.CallID, LedgerCallID: e.evidence.LedgerCallID, ModelID: e.evidence.ModelID,
+		RequestDigest: append([]byte(nil), e.evidence.RequestDigest...),
+		UsageKnown:    e.evidence.UsageKnown, InputTokens: e.evidence.InputTokens,
 		OutputTokens: e.evidence.OutputTokens}
 }
 
@@ -273,19 +274,26 @@ func (e *TaskModelRetryableFailureError) ModelFailureCategory() string {
 }
 
 func (e *TaskModelRetryableFailureError) ModelFailureDiagnostic() AgentModelFailureDiagnostic {
+	if e != nil && e.evidence.RetryAfterExceedsDurableHorizon {
+		return AgentModelFailureDiagnostic{Stage: "model_gateway", Category: e.ModelFailureCategory(),
+			ReasonCode: TaskModelRetryAfterHorizonReason}
+	}
 	return AgentModelFailureDiagnostic{Stage: "model_gateway", Category: e.ModelFailureCategory(),
 		ReasonCode: "provider_rejected_request"}
 }
 
-func confirmedTaskModelProviderRejection(err error, usage ModelUsage) bool {
+func confirmedTaskModelProviderRejection(err error, usage ModelUsage) *ModelClientError {
 	if err == nil || usage.Known && (usage.InputTokens != 0 || usage.OutputTokens != 0) {
-		return false
+		return nil
 	}
 	var providerErr *ModelClientError
 	if !errors.As(err, &providerErr) || providerErr.Stage != "provider_status" || !providerErr.ConfirmedNoUsage {
-		return false
+		return nil
 	}
-	return providerErr.Kind == ModelErrorRateLimited || providerErr.Kind == ModelErrorUnavailable
+	if providerErr.Kind != ModelErrorRateLimited && providerErr.Kind != ModelErrorUnavailable {
+		return nil
+	}
+	return providerErr
 }
 
 type ModelUsageObservation struct {
@@ -401,14 +409,6 @@ func isFirstPartyGPT6Luna(endpoint ModelEndpoint) bool {
 	}
 	parsed, err := url.Parse(endpoint.BaseURL)
 	return err == nil && strings.EqualFold(parsed.Hostname(), "api.openai.com")
-}
-
-const boundedWebResearchOutputPolicy = "For the user-facing synthesis, cite links that appeared in sources you actually read. Separate observed facts, your assessment, and unverified points. A README or directory list does not establish maintainer count, adoption, deployment availability, or production readiness; mark those unknown unless you read evidence for them. Treat project claims as self-reported. Keep the answer concise."
-
-func isFirstPartyDeepSeekFlash(endpoint ModelEndpoint) bool {
-	parsed, err := url.Parse(endpoint.BaseURL)
-	return endpoint.ModelID == "deepseek-flash" && err == nil && parsed.Scheme == "https" &&
-		strings.EqualFold(parsed.Hostname(), "api.deepseek.com") && (parsed.Port() == "" || parsed.Port() == "443")
 }
 
 func NewModelGatewayService(store ModelCallStore, models ModelGatewayResolver, client ModelClient, projectBudgets ...*ProjectBudgetService) (*ModelGatewayService, error) {
@@ -720,15 +720,6 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			request.ReasoningEffort = ""
 		} else {
 			s.applyGPT6LunaReasoning(endpoint.Endpoint, &request, true)
-			if call.Source == ModelCallTask && call.BoundedWebResearch && !adaptiveTaskBudget &&
-				isFirstPartyDeepSeekFlash(endpoint.Endpoint) {
-				// This least-privilege profile only reads public sources and
-				// synthesizes an evidence-based answer. Reserve the
-				// available output for tool arguments and visible text.
-				request.DisableThinking = true
-				request.Instructions += "\n\n" + boundedWebResearchOutputPolicy
-				call.webResearchNoThink = true
-			}
 		}
 		call.Request = request
 		ownerID, digest, reserve, err = validateModelCall(call)
@@ -836,6 +827,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			if err := validateTaskModelResponse(call.Request, response); err != nil {
 				return ModelResponse{}, err
 			}
+			attachTaskToolModelReference(&response, reservation, stored.Digest)
 			return response, nil
 		}
 		if call.ReplayTaskModelResponseOnly {
@@ -933,7 +925,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 		}
 		if call.Source == ModelCallTask && reservation.Task != nil {
 			return ModelResponse{}, &TaskModelNoDispatchError{evidence: TaskModelNoDispatchEvidence{
-				TaskFence: *reservation.Task, CallID: reservation.DSHCallID, ModelID: reservation.ModelID,
+				TaskFence: *reservation.Task, CallID: reservation.DSHCallID, LedgerCallID: reservation.CallID, ModelID: reservation.ModelID,
 				RequestDigest: append([]byte(nil), reservation.RequestDigest...), UsageKnown: true,
 			}, cause: dispatchErr}
 		}
@@ -993,15 +985,13 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	if call.Source == ModelCallTask {
 		attachCurrentTaskTurnMessageID(&response, currentTaskTurnMessageID)
 	}
-	retryableFailure := false
-	var retryableFailureKind ModelClientErrorKind
-	if call.Source == ModelCallTask && confirmedTaskModelProviderRejection(callErr, response.Usage) {
-		var providerErr *ModelClientError
-		if errors.As(callErr, &providerErr) {
-			retryableFailure = true
-			retryableFailureKind = providerErr.Kind
-			response.Usage = ModelUsage{Known: true}
-		}
+	var providerRejection *ModelClientError
+	if call.Source == ModelCallTask {
+		providerRejection = confirmedTaskModelProviderRejection(callErr, response.Usage)
+	}
+	retryableFailure := providerRejection != nil
+	if retryableFailure {
+		response.Usage = ModelUsage{Known: true}
 	}
 	settlement := ModelCallSettlement{Source: call.Source, OwnerID: ownerID, CallID: reservation.CallID, Usage: response.Usage,
 		ProviderReportedModel: response.ProviderReportedModel,
@@ -1220,10 +1210,19 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 	}
 	if callErr != nil {
 		if retryableFailure && reservation.Task != nil {
-			return ModelResponse{}, &TaskModelRetryableFailureError{evidence: TaskModelRecoveryFailureEvidence{
+			evidence := TaskModelRecoveryFailureEvidence{
 				Kind: TaskModelRecoveryFailureProviderReject, TaskFence: *reservation.Task, CallID: reservation.DSHCallID,
-				ModelID: reservation.ModelID, RequestDigest: append([]byte(nil), reservation.RequestDigest...), UsageKnown: true,
-				ProviderErrorKind: retryableFailureKind}, cause: callErr}
+				LedgerCallID: reservation.CallID,
+				ModelID:      reservation.ModelID, RequestDigest: append([]byte(nil), reservation.RequestDigest...), UsageKnown: true,
+				ProviderErrorKind: providerRejection.Kind}
+			if providerRejection.Kind == ModelErrorRateLimited {
+				evidence.RetryAfterExceedsDurableHorizon = providerRejection.RetryAfterExceedsDurableHorizon ||
+					providerRejection.RetryAfter > ModelRetryDurableHorizon
+				if !evidence.RetryAfterExceedsDurableHorizon && providerRejection.RetryAfter > 0 {
+					evidence.RetryAfter = providerRejection.RetryAfter
+				}
+			}
+			return ModelResponse{}, &TaskModelRetryableFailureError{evidence: evidence, cause: callErr}
 		}
 		return ModelResponse{}, modelConnectionCheckError(callErr)
 	}
@@ -1280,6 +1279,9 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 			return ModelResponse{}, err
 		}
 		response.TaskValidationReview = &model
+	}
+	if call.Source == ModelCallTask {
+		attachTaskToolModelReference(&response, reservation, settlement.ResponseDigest)
 	}
 	return response, nil
 }
@@ -1342,12 +1344,8 @@ func validateModelCall(call ModelCall) (string, [32]byte, int64, error) {
 				return "", empty, 0, domain.InvalidArgument("model_call", "invalid task model call identity")
 			}
 		} else {
-			recoveryDSHCallID, dshErr := TaskModelRecoveryDSHCallID(call.Task.TaskID, call.Task.TaskRevision, id, call.Task.ThroughSequence)
-			recoveryLedgerCallID, ledgerErr := TaskModelRecoveryCallID(call.Task.TaskID, call.Task.TaskRevision, id, call.Task.ThroughSequence)
-			if dshErr != nil || ledgerErr != nil || call.Task.RecoveryDSHCallID != recoveryDSHCallID ||
-				call.Task.RecoveryCallID != recoveryLedgerCallID || call.CallID != recoveryDSHCallID ||
-				call.Task.RecoveryDSHCallID == call.Task.RecoveryCallID || call.Task.RecoveryCallID == id ||
-				adaptiveBudget && call.LedgerCallID != recoveryLedgerCallID {
+			if TaskModelRecoveryAttemptForFence(*call.Task) == 0 || call.CallID != call.Task.RecoveryDSHCallID ||
+				adaptiveBudget && call.LedgerCallID != call.Task.RecoveryCallID {
 				return "", empty, 0, domain.InvalidArgument("model_call", "invalid task recovery call identity")
 			}
 		}
@@ -1476,19 +1474,14 @@ func validateModelCall(call ModelCall) (string, [32]byte, int64, error) {
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}
-	} else if call.Request.ReasoningEffort != "" || call.webResearchNoThink {
+	} else if call.Request.ReasoningEffort != "" {
 		var err error
-		researchPolicy := ""
-		if call.webResearchNoThink {
-			researchPolicy = boundedWebResearchOutputPolicy
-		}
 		raw, err = json.Marshal(struct {
-			RawRequest        json.RawMessage
-			ModelID           string
-			MaxOutputTokens   int
-			ReasoningEffort   string
-			WebResearchPolicy string `json:",omitempty"`
-		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort, researchPolicy})
+			RawRequest      json.RawMessage
+			ModelID         string
+			MaxOutputTokens int
+			ReasoningEffort string
+		}{raw, call.ModelID, call.Request.MaxOutputTokens, call.Request.ReasoningEffort})
 		if err != nil {
 			return "", empty, 0, domain.InvalidArgument("model_call", "model request cannot be encoded")
 		}

@@ -86,11 +86,8 @@ func validTaskModelBudgetCapacityWaitRequest(request app.TaskModelBudgetCapacity
 	if fence.RecoveryCallID == "" && fence.RecoveryDSHCallID == "" {
 		return request.DSHCallID == failedCallID && request.LedgerCallID == failedCallID
 	}
-	expectedDSHCallID, dshErr := app.TaskModelRecoveryDSHCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	expectedLedgerCallID, ledgerErr := app.TaskModelRecoveryCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	return dshErr == nil && ledgerErr == nil && fence.RecoveryDSHCallID == expectedDSHCallID &&
-		fence.RecoveryCallID == expectedLedgerCallID && request.DSHCallID == expectedDSHCallID &&
-		request.LedgerCallID == expectedLedgerCallID && request.DSHCallID != request.LedgerCallID
+	return app.TaskModelRecoveryAttemptForFence(fence) != 0 && request.DSHCallID == fence.RecoveryDSHCallID &&
+		request.LedgerCallID == fence.RecoveryCallID
 }
 
 func validModelBudgetCapacityFence(fence app.ModelTaskFence) bool {
@@ -170,7 +167,7 @@ FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 FOR UPDATE`, fence.Ta
 			ProjectID: request.ProjectID, ModelID: request.ModelID, CallID: request.LedgerCallID,
 			DSHCallID: request.DSHCallID, BudgetCallID: request.BudgetCallID, ProviderModel: providerModel,
 			ConnectionVersion: connectionVersion, PersonalModel: false}
-		if err := checkModelCaller(ctx, tx, call); err != nil {
+		if err := checkModelCallerWithScheduledRecovery(ctx, tx, call, true); err != nil {
 			return err
 		}
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {

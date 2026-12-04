@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -111,6 +112,51 @@ func (b *CloudDSHToolBroker) executeBuiltinSearch(ctx context.Context, claimed t
 	if err != nil {
 		return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
 	}
+	newsQuery := ""
+	if call.Name == cloudDSHWebSearchToolName {
+		var search struct {
+			Query    string `json:"query"`
+			Category string `json:"category"`
+		}
+		if json.Unmarshal([]byte(call.Arguments), &search) == nil && search.Category == "news" {
+			newsQuery = strings.TrimSpace(search.Query)
+		}
+	}
+	// Older initial web-research operations included a smaller candidate count
+	// in the connector request. Recover the original request identity if its
+	// ledger proves it was already dispatched; never issue it a second time.
+	if recovering && call.Name == cloudDSHWebSearchToolName && current.ConversationContext != nil &&
+		current.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearch &&
+		(current.CurrentRevision == nil || *current.CurrentRevision == 0) {
+		if operations, ok := b.store.(MCPConnectorOperationStore); ok {
+			operation, lookupErr := operations.GetMCPConnectorOperation(ctx, current.OwnerID, current.ID,
+				BuiltinSearchMCPConnectorID, agentOperationKey(call.CallID))
+			if lookupErr != nil && domain.CodeOf(lookupErr) != domain.CodeNotFound {
+				return AgentToolResult{}, lookupErr
+			}
+			if lookupErr == nil {
+				var legacy map[string]json.RawMessage
+				if json.Unmarshal(arguments, &legacy) != nil || legacy == nil {
+					return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+				}
+				legacy["num_results"] = json.RawMessage("3")
+				if newsQuery != "" {
+					legacy["num_results"] = json.RawMessage("5")
+				}
+				legacyArguments, marshalErr := json.Marshal(legacy)
+				if marshalErr != nil {
+					return AgentToolResult{}, domain.InvalidArgument("tool_call.arguments", "built-in search arguments are invalid")
+				}
+				legacyHash, hashErr := agentOperationHash(call.Name, legacyArguments)
+				if hashErr != nil {
+					return AgentToolResult{}, hashErr
+				}
+				if bytes.Equal(operation.RequestHash, legacyHash[:]) {
+					arguments = legacyArguments
+				}
+			}
+		}
+	}
 	taskContextLimit := 0
 	if call.Name == cloudDSHWebReadToolName {
 		taskContextLimit = cloudDSHBuiltinWebReadContextLimit
@@ -118,7 +164,8 @@ func (b *CloudDSHToolBroker) executeBuiltinSearch(ctx context.Context, claimed t
 	source := cloudDSHMCPExecutionSource{
 		connectorID: BuiltinSearchMCPConnectorID, connectorRevision: 1, grantVersion: current.Authorization.Version,
 		scope: identity.ScopeTaskSubmit, remoteTool: remoteTool, taskContextLimit: taskContextLimit,
-		client: cloudDSHCachedBuiltinSearchClient{delegate: b.builtinSearch, cache: b.builtinSearchCache, task: current},
+		client: cloudDSHCachedBuiltinSearchClient{delegate: b.builtinSearch, cache: b.builtinSearchCache, task: current, newsQuery: newsQuery,
+			reauthorize: func(ctx context.Context) error { return b.authorizeBuiltinSearch(ctx, current) }},
 		headers: func(ctx context.Context) (http.Header, error) {
 			return nil, b.authorizeBuiltinSearch(ctx, current)
 		},

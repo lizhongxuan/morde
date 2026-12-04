@@ -1427,6 +1427,27 @@ func (model browserAcceptanceModel) Complete(ctx context.Context, request app.Mo
 					return app.ModelResponse{Text: `{"action":"stop_all"}`, StopReason: "stop",
 						Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
 				}
+				if target, ok := strings.CutPrefix(input.Message, "停止 "); ok && domain.ValidTaskID(target) {
+					interruptedCandidates := 0
+					var activeTarget bool
+					for _, candidate := range input.Tasks {
+						if candidate.Objective != browserActivityObjectives["interrupted"] {
+							continue
+						}
+						interruptedCandidates++
+						if candidate.TaskID == target && candidate.Status == task.StatusRunning {
+							activeTarget = true
+						}
+					}
+					if interruptedCandidates > 0 {
+						decision := `{"action":"clarify","question":"要停止哪一项正在进行的任务？"}`
+						if interruptedCandidates == 1 && activeTarget {
+							decision = fmt.Sprintf(`{"action":"stop","task_id":%q}`, target)
+						}
+						return app.ModelResponse{Text: decision, StopReason: "stop",
+							Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
+					}
+				}
 				if input.Message == browserActivityCompletionRaceSteer {
 					for _, candidate := range input.Tasks {
 						if candidate.Objective != browserActivityObjectives["completion-race"] || candidate.Status != task.StatusRunning {
@@ -2113,6 +2134,45 @@ func TestBrowserActivityInterruptedVerifyEndpoint(t *testing.T) {
 	}
 }
 
+func TestBrowserAcceptanceModelInterruptedStop(t *testing.T) {
+	const targetID, siblingID = "q1234567", "q7654321"
+	candidates := []app.ConversationRouteCandidate{
+		{TaskID: siblingID, Objective: browserActivityObjectives["stream"], Status: task.StatusRunning},
+		{TaskID: targetID, Objective: browserActivityObjectives["interrupted"], Status: task.StatusRunning},
+	}
+	for _, test := range []struct {
+		name, target, wantAction, wantTask string
+		activeTasks                        []app.ConversationRouteCandidate
+	}{
+		{"streaming target", targetID, "stop", targetID, candidates},
+		{"different task", siblingID, "clarify", "", candidates},
+		{"other scenario", siblingID, "new", "", candidates[:1]},
+		{"duplicate fixture objectives", targetID, "clarify", "", []app.ConversationRouteCandidate{
+			candidates[1], {TaskID: siblingID, Objective: candidates[1].Objective, Status: task.StatusRunning},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input, err := json.Marshal(map[string]any{"message": "停止 " + test.target, "active_tasks": test.activeTasks})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := (browserAcceptanceModel{}).Complete(t.Context(), app.ModelRequest{
+				Instructions: "Classify the latest request", Input: []app.ModelInput{{Text: string(input)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decision struct {
+				Action string `json:"action"`
+				TaskID string `json:"task_id"`
+			}
+			if err := json.Unmarshal([]byte(result.Text), &decision); err != nil || decision.Action != test.wantAction || decision.TaskID != test.wantTask {
+				t.Fatalf("stop decision = %s, err=%v, want %s on %q", result.Text, err, test.wantAction, test.wantTask)
+			}
+		})
+	}
+}
+
 func (a *browserAcceptanceActivity) ExecuteTask(ctx context.Context, current task.Task) error {
 	if current.Objective == browserActivityObjectives["mcp-retry"] {
 		fmt.Printf("LOCAL_MCP_RETRY_EXECUTE status=%s step_retry=%t\n", current.Status, current.StepRetry != nil)
@@ -2394,6 +2454,39 @@ func (a *browserAcceptanceActivity) commitClarificationContinuation(ctx context.
 	return nil
 }
 
+func (a *browserAcceptanceActivity) persistSyntheticMCPRetrySuccess(ctx context.Context, current task.Task,
+	intent *task.StepRetryIntent) error {
+	operationID, err := domain.NewOperationID()
+	if err != nil {
+		return err
+	}
+	operationResult := `{"is_error":false,"text":["synthetic connector result after explicit retry"]}`
+	operationKey := app.AgentOperationKey(intent.RetryCallID)
+	envelope, err := a.store.encodeOperationResult(operationResultIdentity{Kind: operationResultKindMCP,
+		OwnerID: current.OwnerID, TaskID: current.ID, OperationID: operationID, OperationKey: operationKey,
+		RequestHash: intent.RequestDigest}, operationResult)
+	if err != nil {
+		return fmt.Errorf("seal synthetic MCP retry operation: %w", err)
+	}
+	inserted, err := a.store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
+(id,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,lease_version,
+host_id,workspace_id,binding_version,task_revision,call_id,operation_key,tool_name,request_hash,status,result,
+result_format,result_ciphertext,result_sha256)
+SELECT $1,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,$2,
+host_id,workspace_id,binding_version,$3,$4,$5,tool_name,request_hash,'succeeded','',$6,$7,$8
+FROM task_mcp_connector_operations WHERE task_id=$9 AND owner_id=$10 AND call_id=$11 AND status='failed'
+AND request_hash=$12`, operationID, current.Lease.Version, intent.TaskRevision, intent.RetryCallID,
+		operationKey, envelope.Format, envelope.Ciphertext, envelope.SHA256, current.ID, current.OwnerID,
+		intent.SourceCallID, intent.RequestDigest)
+	if err != nil {
+		return fmt.Errorf("persist one synthetic successful MCP retry operation: %w", err)
+	}
+	if inserted.RowsAffected() != 1 {
+		return fmt.Errorf("synthetic MCP retry operation rows inserted=%d, want exactly one", inserted.RowsAffected())
+	}
+	return nil
+}
+
 func (a *browserAcceptanceActivity) startMCPRetryExecution(ctx context.Context, current task.Task) (app.AgentInstanceLease, task.Task, error) {
 	if current.StepRetry == nil || current.StepRetry.TaskID != current.ID || current.StepRetry.OwnerID != current.OwnerID ||
 		current.StepRetry.AgentSessionID != current.AgentSessionID || current.StepRetry.RetryCallID == "" {
@@ -2485,25 +2578,8 @@ func (a *browserAcceptanceActivity) commitMCPRetrySuccessOutcome(ctx context.Con
 	if len(intent.RequestDigest) != sha256.Size {
 		return errors.New("synthetic MCP retry request digest is invalid")
 	}
-	operationID, err := domain.NewOperationID()
-	if err != nil {
+	if err := a.persistSyntheticMCPRetrySuccess(ctx, current, intent); err != nil {
 		return err
-	}
-	operationResult := `{"is_error":false,"text":["synthetic connector result after explicit retry"]}`
-	inserted, err := a.store.pool.Exec(ctx, `INSERT INTO task_mcp_connector_operations
-(id,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,lease_version,
-host_id,workspace_id,binding_version,task_revision,call_id,operation_key,tool_name,request_hash,status,result)
-SELECT $1,task_id,owner_id,connector_id,builtin_service,connector_revision,credential_version,grant_version,$2,
-host_id,workspace_id,binding_version,$3,$4,$5,tool_name,request_hash,'succeeded',$6
-FROM task_mcp_connector_operations WHERE task_id=$7 AND owner_id=$8 AND call_id=$9 AND status='failed'
-AND request_hash=$10`, operationID, current.Lease.Version, intent.TaskRevision, intent.RetryCallID,
-		app.AgentOperationKey(intent.RetryCallID), operationResult, current.ID, current.OwnerID, intent.SourceCallID,
-		intent.RequestDigest)
-	if err != nil {
-		return fmt.Errorf("persist one synthetic successful MCP retry operation: %w", err)
-	}
-	if inserted.RowsAffected() != 1 {
-		return fmt.Errorf("synthetic MCP retry operation rows inserted=%d, want exactly one", inserted.RowsAffected())
 	}
 	a.mu.Lock()
 	run.mcpRetryDispatchCount++
@@ -3327,6 +3403,10 @@ func (a *browserAcceptanceActivity) serveControl(w http.ResponseWriter, r *http.
 		return
 	}
 	if len(parts) == 1 && parts[0] == "status" && r.Method == http.MethodGet {
+		if err := a.observeInterruptedChatStop(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		a.mu.Lock()
 		runs := make([]browserActivityRunView, 0, len(a.runs))
 		for _, run := range a.runs {
@@ -3803,8 +3883,51 @@ func (a *browserAcceptanceActivity) serveTaskAction(w http.ResponseWriter, r *ht
 }
 
 func (a *browserAcceptanceActivity) confirmInterruptedCancellation(taskID string, responseBody []byte) error {
+	var response struct {
+		TaskID string      `json:"task_id"`
+		Status task.Status `json:"status"`
+	}
+	if err := json.Unmarshal(responseBody, &response); err != nil || response.TaskID != taskID ||
+		(response.Status != task.StatusCancelling && response.Status != task.StatusCancelled) {
+		return fmt.Errorf("cancel action returned an unexpected Task state: task=%s status=%s", response.TaskID, response.Status)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.recordInterruptedCancellation(ctx, taskID, response.Status)
+}
+
+func (a *browserAcceptanceActivity) observeInterruptedChatStop(ctx context.Context) error {
 	a.mu.Lock()
 	run := a.runs["interrupted"]
+	if run == nil || run.stage != "streaming" || run.streamMessageID == "" {
+		a.mu.Unlock()
+		return nil
+	}
+	current := run.current
+	a.mu.Unlock()
+
+	// A chat receipt precedes routing. Only an applied stop on this Task can advance the fixture.
+	var routed bool
+	if err := a.store.pool.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM conversation_messages m JOIN conversation_message_routes r ON r.message_id=m.id
+WHERE m.owner_id=$1 AND m.actor_id=$2 AND m.conversation_id=$3 AND m.task_id=$4
+  AND m.role='user' AND m.content=$5 AND m.delivery_status='applied' AND r.state='routed')`,
+		current.OwnerID, current.InitiatorID, current.ConversationID, current.ID, "停止 "+current.ID).Scan(&routed); err != nil {
+		return fmt.Errorf("read routed interrupted Task stop: %w", err)
+	}
+	if !routed {
+		return nil
+	}
+	return a.recordInterruptedCancellation(ctx, current.ID, task.StatusCancelling)
+}
+
+func (a *browserAcceptanceActivity) recordInterruptedCancellation(ctx context.Context, taskID string, expectedStatus task.Status) error {
+	a.mu.Lock()
+	run := a.runs["interrupted"]
+	if run != nil && run.current.ID == taskID && run.stage == "interrupted" {
+		a.mu.Unlock()
+		return nil
+	}
 	if run == nil || run.current.ID != taskID || run.stage != "streaming" || run.streamMessageID == "" {
 		a.mu.Unlock()
 		return errors.New("cancel did not target the active interrupted-stream fixture")
@@ -3812,24 +3935,14 @@ func (a *browserAcceptanceActivity) confirmInterruptedCancellation(taskID string
 	current, messageID := run.current, run.streamMessageID
 	a.mu.Unlock()
 
-	var response struct {
-		TaskID string `json:"task_id"`
-		Status string `json:"status"`
-	}
-	if err := json.Unmarshal(responseBody, &response); err != nil || response.TaskID != taskID ||
-		(response.Status != string(task.StatusCancelling) && response.Status != string(task.StatusCancelled)) {
-		return fmt.Errorf("cancel action returned an unexpected Task state: task=%s status=%s", response.TaskID, response.Status)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var persistedStatus string
-	if err := a.store.pool.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1 AND initiator_id=$2`,
-		taskID, current.InitiatorID).Scan(&persistedStatus); err != nil {
+	details, err := a.store.GetTask(ctx, taskID, current.InitiatorID)
+	if err != nil {
 		return fmt.Errorf("read interrupted Task state after cancel: %w", err)
 	}
-	if (persistedStatus != string(task.StatusCancelling) && persistedStatus != string(task.StatusCancelled)) ||
-		(response.Status != persistedStatus && persistedStatus != string(task.StatusCancelled)) {
-		return fmt.Errorf("cancelled stream Task state is inconsistent: response=%s persisted=%s", response.Status, persistedStatus)
+	persistedStatus := details.Task.Status
+	if (persistedStatus != expectedStatus && persistedStatus != task.StatusCancelled) ||
+		details.StopRequest == nil || details.StopRequest.Action != task.ActionCancel {
+		return fmt.Errorf("interrupted Task has no matching cancellation: expected=%s persisted=%s", expectedStatus, persistedStatus)
 	}
 
 	var storedTaskID, role, content, outputStatus string
@@ -3858,7 +3971,7 @@ FROM task_assistant_message_snapshots WHERE task_id=$1`, taskID).
 	}
 	a.mu.Lock()
 	if run := a.runs["interrupted"]; run != nil && run.current.ID == taskID {
-		run.stage, run.stopStatus = "interrupted", persistedStatus
+		run.stage, run.stopStatus = "interrupted", string(persistedStatus)
 	}
 	a.mu.Unlock()
 	return nil
@@ -3871,6 +3984,8 @@ func (a *browserAcceptanceActivity) serveMessageSnapshot(w http.ResponseWriter, 
 		client := "browser"
 		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			client = "ios"
+		} else if cookie, err := r.Cookie("ch_portal"); err != nil || cookie.Value == "" {
+			client = "other"
 		}
 		var page struct {
 			Items []struct {
@@ -3884,24 +3999,19 @@ func (a *browserAcceptanceActivity) serveMessageSnapshot(w http.ResponseWriter, 
 		if json.Unmarshal(recorder.Body.Bytes(), &page) == nil {
 			a.mu.Lock()
 			run := a.runs["interrupted"]
-			taskID := ""
-			if run != nil && run.stage == "interrupted" {
-				taskID = run.current.ID
-			}
-			a.mu.Unlock()
-			if taskID != "" {
+			if run != nil && run.streamMessageID != "" {
 				for _, item := range page.Items {
-					if item.TaskID != taskID {
+					if item.TaskID != run.current.ID || item.ID != run.streamMessageID || item.Role != string(conversation.RoleAssistant) {
 						continue
 					}
-					a.mu.Lock()
 					a.messageSnapshots = append(a.messageSnapshots, browserActivityMessageSnapshotRequest{
 						Client: client, TaskID: item.TaskID, MessageID: item.ID, StatusCode: recorder.Code,
 						Role: item.Role, Content: item.Content, OutputStatus: item.OutputStatus,
 					})
-					a.mu.Unlock()
+					break
 				}
 			}
+			a.mu.Unlock()
 		}
 	}
 	for key, values := range recorder.Header() {
@@ -4691,6 +4801,9 @@ WHERE message.id=$1 AND message.task_id=$2 AND message.role='user' AND message.c
 }
 
 func (a *browserAcceptanceActivity) verifyInterrupted(ctx context.Context) error {
+	if err := a.observeInterruptedChatStop(ctx); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	run := a.runs["interrupted"]
 	if run == nil {
@@ -5325,24 +5438,32 @@ FROM task_mcp_connector_operations WHERE task_id=$1`, current.ID, source.ToolCal
 		return fmt.Errorf("MCP retry duplicated or lost an operation: retry steps=%d ledger rows=%d source failures=%d retry successes=%d retry rows=%d synthetic dispatches=%d",
 			attemptCount, operationCount, sourceOperationCount, successfulRetryOperationCount, retryOperationCount, dispatchCount)
 	}
-	var sourceStatus, retryStatus, sourceConnectorID, retryConnectorID, retryOperationKey, retryResult string
+	var sourceStatus, retryStatus, sourceConnectorID, retryConnectorID, retryOperationKey, retryResult, retryResultFormat string
 	var sourceDigest, retryDigest []byte
+	var retryResultCiphertext []byte
 	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id FROM task_mcp_connector_operations
 WHERE task_id=$1 AND call_id=$2`, current.ID, source.ToolCallKey).
 		Scan(&sourceStatus, &sourceDigest, &sourceConnectorID); err != nil {
 		return fmt.Errorf("read source MCP failure ledger: %w", err)
 	}
-	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id,operation_key,result
+	if err := a.store.pool.QueryRow(ctx, `SELECT status,request_hash,connector_id,operation_key,result,result_format,result_ciphertext
 FROM task_mcp_connector_operations WHERE task_id=$1 AND call_id=$2`, current.ID, retryCallID).
-		Scan(&retryStatus, &retryDigest, &retryConnectorID, &retryOperationKey, &retryResult); err != nil {
+		Scan(&retryStatus, &retryDigest, &retryConnectorID, &retryOperationKey, &retryResult, &retryResultFormat, &retryResultCiphertext); err != nil {
 		return fmt.Errorf("read successful MCP retry ledger: %w", err)
+	}
+	if retryResult != "" || retryResultFormat != "sealed_v1" || len(retryResultCiphertext) == 0 {
+		return errors.New("successful MCP retry result was not stored as authenticated ciphertext")
+	}
+	storedRetry, err := a.store.GetMCPConnectorOperation(ctx, current.OwnerID, current.ID, retryConnectorID, retryOperationKey)
+	if err != nil {
+		return fmt.Errorf("read authenticated MCP retry result: %w", err)
 	}
 	if sourceStatus != "failed" || retryStatus != "succeeded" || sourceConnectorID != retryConnectorID ||
 		!bytes.Equal(sourceDigest, source.RequestDigest) || !bytes.Equal(retryDigest, attempt.RequestDigest) ||
-		retryOperationKey != app.AgentOperationKey(retryCallID) ||
-		retryResult != `{"is_error":false,"text":["synthetic connector result after explicit retry"]}` {
+		retryOperationKey != app.AgentOperationKey(retryCallID) || storedRetry.Status != task.OperationSucceeded ||
+		storedRetry.Result != `{"is_error":false,"text":["synthetic connector result after explicit retry"]}` {
 		return fmt.Errorf("MCP source/retry operation ledger evidence is inconsistent: source=%s retry=%s connectors_match=%t key=%q result=%q",
-			sourceStatus, retryStatus, sourceConnectorID == retryConnectorID, retryOperationKey, retryResult)
+			sourceStatus, retryStatus, sourceConnectorID == retryConnectorID, retryOperationKey, storedRetry.Result)
 	}
 	return nil
 }

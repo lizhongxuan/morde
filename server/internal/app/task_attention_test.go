@@ -94,6 +94,85 @@ func TestTaskGetClassifiesOnlyCurrentAuthorizedRequestsAsUserAction(t *testing.T
 	}
 }
 
+func TestRunningTaskAttentionExposesOnlyCurrentStepGates(t *testing.T) {
+	revision := int64(4)
+	requestRevision := revision
+	stepApproval := task.PendingRequest{ID: "r1234567", TaskID: "q1234567", Version: 2, WaitScope: task.WaitScopeStep,
+		BlockedStepID: "s2345678", OperationKey: "op:call-1", TaskRevision: &requestRevision,
+		Kind: "approval", CallID: "call-1", ToolName: "workspace_write", RequestHash: make([]byte, 32),
+		Status: task.PendingRequestPending, CreatedAt: time.Now().UTC()}
+	stepClarification := task.ClarificationRequest{ID: "r7654321", TaskID: "q1234567", Version: 1,
+		ModelStepID: "s1234567", WaitScope: task.WaitScopeStep, BlockedStepID: "s2345678", TaskRevision: &requestRevision,
+		CallID: "call-1", ToolName: "ask_user", RequestHash: make([]byte, 32), OperationKey: "op:call-1",
+		Question: "Which source should I use?", Status: task.ClarificationPending, CreatedAt: time.Now().UTC()}
+	steps := []task.Step{
+		{ID: "s1234567", TaskID: "q1234567", Sequence: 1, Kind: "model", Status: task.StepSucceeded, TaskRevision: &revision},
+		{ID: "s2345678", TaskID: "q1234567", Sequence: 2, Kind: "tool", Status: task.StepWaitingUser, TaskRevision: &revision},
+	}
+	for _, test := range []struct {
+		name       string
+		details    TaskDetails
+		wantAction TaskAttentionAction
+	}{
+		{name: "step approval while independent work continues", details: TaskDetails{Task: attentionTask(revision, task.StatusRunning, ""),
+			PendingRequest: &stepApproval, Steps: steps}, wantAction: TaskAttentionActionApprove},
+		{name: "step clarification while independent work continues", details: TaskDetails{Task: attentionTask(revision, task.StatusRunning, ""),
+			ClarificationRequests: []task.ClarificationRequest{stepClarification},
+			Steps: []task.Step{
+				{ID: "s1234567", TaskID: "q1234567", Sequence: 1, Kind: "model", Status: task.StepSucceeded, TaskRevision: &revision},
+				{ID: "s2345678", TaskID: "q1234567", Sequence: 2, Kind: "clarification", Status: task.StepWaitingUser, TaskRevision: &revision},
+			}}, wantAction: TaskAttentionActionClarify},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.details.Task.DesiredRevision = &revision
+			service := &TaskService{executionAuthorizer: &taskApprovalScopeAuthorizer{denyControlHost: "h9999999"}}
+			attention := service.taskAttention(context.Background(), taskTestPrincipal(), test.details)
+			if attention == nil || attention.Kind != TaskAttentionNeedsUserAction || attention.Action == nil || *attention.Action != test.wantAction ||
+				attention.EventSequence != test.details.Task.EventSequence || !ValidTaskAttention(attention, test.details.Task.EventSequence) {
+				t.Fatalf("Task attention = %#v, want actionable %q at event %d", attention, test.wantAction, test.details.Task.EventSequence)
+			}
+		})
+	}
+
+	stale := stepApproval
+	oldRevision := revision - 1
+	stale.TaskRevision = &oldRevision
+	service := &TaskService{executionAuthorizer: &taskApprovalScopeAuthorizer{denyControlHost: "h9999999"}}
+	value := attentionTask(revision, task.StatusRunning, "")
+	value.DesiredRevision = &revision
+	if got := service.taskAttention(context.Background(), taskTestPrincipal(), TaskDetails{Task: value,
+		PendingRequest: &stale, Steps: steps}); got != nil {
+		t.Fatalf("stale step gate exposed user action: %#v", got)
+	}
+
+	parkedApprovalTask := attentionTask(revision, task.StatusWaitingUser, "approval_required")
+	parkedApprovalTask.DesiredRevision = &revision
+	parkedApprovalTask.CurrentStep = "s2345678"
+	parkedApproval := service.taskAttention(context.Background(), taskTestPrincipal(), TaskDetails{Task: parkedApprovalTask,
+		PendingRequest: &stepApproval, Steps: steps})
+	if parkedApproval == nil || parkedApproval.Action == nil || *parkedApproval.Action != TaskAttentionActionApprove {
+		t.Fatalf("parked current step approval was not actionable: %#v", parkedApproval)
+	}
+	wrongParkedApprovalTask := parkedApprovalTask
+	wrongParkedApprovalTask.CurrentStep = "s8765432"
+	if got := service.taskAttention(context.Background(), taskTestPrincipal(), TaskDetails{Task: wrongParkedApprovalTask,
+		PendingRequest: &stepApproval, Steps: steps}); got != nil && got.Action != nil {
+		t.Fatalf("parked approval for another current step exposed user action: %#v", got)
+	}
+
+	parkedClarificationTask := attentionTask(revision, task.StatusWaitingUser, "clarification_required")
+	parkedClarificationTask.DesiredRevision = &revision
+	parkedClarificationTask.CurrentStep = "s2345678"
+	parkedClarification := service.taskAttention(context.Background(), taskTestPrincipal(), TaskDetails{Task: parkedClarificationTask,
+		ClarificationRequests: []task.ClarificationRequest{stepClarification}, Steps: []task.Step{
+			{ID: "s1234567", TaskID: "q1234567", Sequence: 1, Kind: "model", Status: task.StepSucceeded, TaskRevision: &revision},
+			{ID: "s2345678", TaskID: "q1234567", Sequence: 2, Kind: "clarification", Status: task.StepWaitingUser, TaskRevision: &revision},
+		}})
+	if parkedClarification == nil || parkedClarification.Action == nil || *parkedClarification.Action != TaskAttentionActionClarify {
+		t.Fatalf("parked current step clarification was not actionable: %#v", parkedClarification)
+	}
+}
+
 func TestTaskAttentionKeepsUnknownOutcomesAndNoScheduleConservative(t *testing.T) {
 	revision := int64(1)
 	service := &TaskService{}
@@ -238,11 +317,12 @@ func attentionRecoveryIntent(value task.Task, state task.ModelRecoveryState) tas
 	recoveryCallID, _ := TaskModelRecoveryCallID(value.ID, *value.CurrentRevision, callID, 5)
 	recoveryDSHCallID, _ := TaskModelRecoveryDSHCallID(value.ID, *value.CurrentRevision, callID, 5)
 	return task.ModelRecoveryIntent{TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
-		TaskRevision: *value.CurrentRevision, AuthorizationVersion: value.Authorization.Version, AgentInstanceID: "agent_123",
+		TaskRevision: *value.CurrentRevision, Attempt: 1, AuthorizationVersion: value.Authorization.Version, AgentInstanceID: "agent_123",
 		AgentGeneration: 2, AgentSessionID: "session_123", FailedLeaseOwner: "worker-1", FailedLeaseVersion: 4,
-		EngineVersion: "engine", ProfileVersion: "profile", FailedCallID: callID, FailedModelID: "p1234567",
+		EngineVersion: "engine", ProfileVersion: "profile", FailedCallID: callID, FailedLedgerCallID: callID, FailedModelID: "p1234567",
 		FailedRequestDigest: make([]byte, 32), FailedThroughSequence: 5,
 		CheckpointThroughSequence: 5, CheckpointDigest: make([]byte, 32), ToolsetDigest: make([]byte, 32),
+		ResumeThroughSequence: 5, ResumeDigest: make([]byte, 32),
 		RecoveryCallID: recoveryCallID, RecoveryDSHCallID: recoveryDSHCallID, State: state, EventSequence: value.EventSequence}
 }
 

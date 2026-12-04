@@ -166,6 +166,9 @@ type AgentToolDefinition struct {
 	RequiredScope     identity.Scope
 	MCPConnectorID    string
 	MCPRemoteToolName string
+	// WaitCapable marks tools whose call must be checkpointed before dispatch
+	// because they may durably release the Task lease while waiting.
+	WaitCapable bool
 }
 
 type AgentToolPreparationStatus string
@@ -204,16 +207,33 @@ const (
 	AgentToolFailed    AgentToolResultStatus = "failed"
 	AgentToolUnknown   AgentToolResultStatus = "unknown"
 	AgentToolNeedsUser AgentToolResultStatus = "needs_user"
+	// AgentToolDeferred records a durable approval or clarification gate while
+	// allowing DSH to continue with independent authorized work.
+	AgentToolDeferred AgentToolResultStatus = "deferred"
 	// AgentToolNotFound means an exact fenced runtime query confirmed that the
 	// persisted operation ID has no runtime journal row. The caller may rearm
 	// only that same Morde operation ID before dispatching it again.
 	AgentToolNotFound AgentToolResultStatus = "not_found"
 )
 
+type AgentToolDeferredGate struct {
+	RequestID      string
+	RequestVersion int64
+	RequestKind    string
+	TaskRevision   int64
+	StepID         string
+	CallID         string
+	ToolName       string
+	RequestHash    []byte
+	OperationKey   string
+	OperationID    string
+}
+
 type AgentToolResult struct {
 	Status              AgentToolResultStatus
 	TerminalForAttempt  bool
 	WaitingReason       string
+	DeferredGate        *AgentToolDeferredGate
 	ExternalID          string
 	Output              string
 	Images              []ModelImage
@@ -239,24 +259,30 @@ type AgentModelFailureDiagnostic struct {
 	Reason FailoverReason
 }
 
-// AgentRecoveryDiagnostic contains only allowlisted facts about an unresolved
-// restored DSH run. It must never carry the underlying runtime error.
+// AgentRecoveryDiagnostic contains only allowlisted facts about a DSH startup
+// or unresolved restored run. It must never carry the underlying error.
 type AgentRecoveryDiagnostic struct {
-	Stage      string
-	ReasonCode string
+	Stage        string
+	ReasonCode   string
+	FailureStage string
 }
 
 const (
 	AgentRecoveryStageCloudDSHRun                       = "cloud_dsh_run"
+	AgentRecoveryStageCloudDSHStartup                   = "cloud_dsh_startup"
 	AgentRecoveryReasonUnclassifiedRuntime              = "unclassified_recovery_error"
 	AgentRecoveryReasonRuntimeStartFailedBeforeDispatch = "runtime_start_failed_before_dispatch"
+	AgentRecoveryReasonRuntimeStartInvalid              = "runtime_start_invalid"
+	AgentRecoveryReasonRuntimeProtocolMismatch          = "runtime_protocol_mismatch"
+	AgentRecoveryReasonFreshWebModelToolsUnsupported    = "fresh_web_model_tools_unsupported"
+	AgentRecoveryReasonFreshWebToolsDisabled            = "fresh_web_tools_disabled"
+	AgentRecoveryReasonFreshWebToolsUnavailable         = "fresh_web_tools_unavailable"
+	AgentRecoveryReasonFreshWebCapabilityUnavailable    = "fresh_web_capability_unavailable"
+	AgentRecoveryReasonFreshSelectedMCPToolCapacity     = "fresh_selected_mcp_tool_capacity"
+	AgentRecoveryReasonFreshRuntimeStartFailed          = "fresh_runtime_start_failed"
+	AgentRecoveryReasonFreshRuntimeStartInvalid         = "fresh_runtime_start_invalid"
+	AgentRecoveryReasonFreshRuntimeProtocolMismatch     = "fresh_runtime_protocol_mismatch"
 )
-
-// AgentToolTerminalAttemptFinisher durably closes a Task after the worker has
-// resolved the DSH request that produced a terminal tool result.
-type AgentToolTerminalAttemptFinisher interface {
-	FailTerminalToolAttempt(context.Context, task.Task, ModelToolCall) error
-}
 
 type AgentVerificationRequest struct {
 	Task                task.Task
@@ -343,6 +369,7 @@ type AgentVerificationResult struct {
 	ObservationFingerprint string
 	ObservationISODate     string
 	Artifacts              []AgentVerifiedArtifact
+	WorkspaceReceipt       *TaskWorkspacePublishReceipt
 }
 
 func validAgentObservationFingerprint(value string) bool {
@@ -378,6 +405,11 @@ func AgentOperationKey(callID string) string {
 	return "agent:" + hex.EncodeToString(sum[:])
 }
 
+// AgentToolCallRequestDigest is the digest used to bind a tool call to its durable step.
+func AgentToolCallRequestDigest(call ModelToolCall) ([32]byte, error) {
+	return agentOperationHash(call.Name, json.RawMessage(call.Arguments))
+}
+
 func agentOperationHash(name string, arguments json.RawMessage) ([32]byte, error) {
 	encoded, err := json.Marshal(struct {
 		Name      string          `json:"name"`
@@ -392,6 +424,12 @@ func agentOperationHash(name string, arguments json.RawMessage) ([32]byte, error
 func validateAgentVerificationArtifacts(result AgentVerificationResult) error {
 	if len(result.Artifacts) > maxAgentVerifiedArtifacts || (result.Status != AgentVerified && len(result.Artifacts) != 0) {
 		return errors.New("verification artifacts are not valid for this result")
+	}
+	if receipt := result.WorkspaceReceipt; receipt != nil &&
+		(result.Status != AgentVerified || receipt.State != TaskWorkspacePublishSucceeded ||
+			!domain.ValidWorkspaceID(receipt.WorkspaceID) || receipt.BaseRevision < 0 ||
+			receipt.PublishedRevision <= receipt.BaseRevision || !validSyncDigest(receipt.ManifestSHA256)) {
+		return errors.New("verification Workspace receipt is invalid for this result")
 	}
 	seen := make(map[string]struct{}, len(result.Artifacts))
 	for _, artifact := range result.Artifacts {

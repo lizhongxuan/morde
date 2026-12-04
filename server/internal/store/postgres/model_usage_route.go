@@ -214,6 +214,27 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND attempt=$3
 			return fmt.Errorf("read authorized route repair state: %w", err)
 		}
 	}
+	if value.FailureDiagnosis != nil {
+		if claim.Input.ResultReviewID != "" || claim.RouteAttempt < 1 {
+			return domain.NewError(domain.CodeConflict, "authorized route failure diagnosis changed")
+		}
+		var outputCategory string
+		err := tx.QueryRow(ctx, `SELECT decision->>'invalid_output_category' FROM conversation_route_model_calls
+WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND attempt=$3
+ AND decision->>'invalid_output'='true'`, claim.Message.ID, claim.Message.ActorID, claim.RouteAttempt).
+			Scan(&outputCategory)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeConflict, "authorized route failure diagnosis changed")
+		}
+		if err != nil {
+			return fmt.Errorf("read authorized route failure diagnosis: %w", err)
+		}
+		diagnosis := app.ConversationRouteFailureDiagnosis{Code: "invalid_model_output", OutputCategory: outputCategory}
+		if !app.ValidConversationRouteFailureDiagnosis(diagnosis) || *value.FailureDiagnosis != diagnosis {
+			return domain.NewError(domain.CodeConflict, "authorized route failure diagnosis changed")
+		}
+		expected.FailureDiagnosis = &diagnosis
+	}
 	if value.SummaryVersion > 0 {
 		if snapshot.Summary == nil || snapshot.Summary.Version != value.SummaryVersion ||
 			!bytes.Equal(snapshot.Summary.SummarySHA256, value.SummarySHA256) ||
@@ -296,6 +317,10 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND attempt=$3
 	expected.TaskCandidateSetIncomplete = value.TaskCandidateSetIncomplete
 	expected.RequestCandidateSetIncomplete = value.RequestCandidateSetIncomplete
 	expected.HistoryIncomplete = expected.HistoryIncomplete || value.HistoryIncomplete
+	if expected.PendingPredecessor != nil && value.PendingPredecessor != nil && value.HistoryIncomplete &&
+		expected.PendingPredecessor.WithoutQuote() == *value.PendingPredecessor {
+		expected.PendingPredecessor = value.PendingPredecessor
+	}
 	if !conversationRouteHistoryProjectionMatches(expected.History, value.History, value.HistoryIncomplete) {
 		return domain.NewError(domain.CodeConflict, "authorized route history changed")
 	}
@@ -1138,6 +1163,7 @@ func validStoredRouteDecision(value app.ConversationRouteDecision, context app.C
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 &&
 			value.Question == "" && value.Reply == "" && len(value.DependencyTaskIDs) == 0 && len(value.AggregateMessageIDs) == 0 &&
 			app.ConversationRouteDirectToolContextEligible(context) &&
+			!app.ConversationRouteDirectToolRequiresTask(value.ToolName, json.RawMessage(value.ToolArguments)) &&
 			app.ValidConversationRouteDirectToolCall(value.ToolName, json.RawMessage(value.ToolArguments))
 	case app.ConversationRouteClarify:
 		return !value.Acknowledge && value.TaskID == "" && value.TargetMessageID == "" && !value.ExplicitNew && value.ExpectedRevision == 0 && value.Reply == "" && len(value.DependencyTaskIDs) == 0 &&

@@ -632,6 +632,165 @@ func TestTaskWorkspacePublishCommitsCheckpointAndBlocksNewOperations(t *testing.
 	}
 }
 
+func TestTaskWorkspacePublishCandidateTransactionRollsBackInjectedChangeFailure(t *testing.T) {
+	store, _ := newTemporaryStore(t)
+	ctx := context.Background()
+	_, workspaceValue, _, claimed, command := newTaskWorkspacePublishTask(t, ctx, store, "task-publish-candidate-rollback")
+	service, _ := taskWorkspacePublishTestService(t, store)
+	blockContents := make(map[string][]byte)
+	makeChunkedFile := func(path string, parts ...[]byte) workspace.File {
+		content := bytes.Join(parts, nil)
+		file := syncTestFile(path, content)
+		file.Chunks = make([]workspace.Chunk, 0, len(parts))
+		for _, part := range parts {
+			if len(part) == 0 {
+				continue
+			}
+			digest := sha256.Sum256(part)
+			sha := hex.EncodeToString(digest[:])
+			file.Chunks = append(file.Chunks, workspace.Chunk{SHA256: sha, SizeBytes: int64(len(part))})
+			blockContents[sha] = append([]byte(nil), part...)
+		}
+		return file
+	}
+	prefix := bytes.Repeat([]byte("a"), 1<<20)
+	patched := makeChunkedFile("src/large.go", prefix, []byte("replacement"), bytes.Repeat([]byte("z"), 1<<20))
+	failing := makeChunkedFile("src/fail.txt", []byte("this event insert will fail"))
+	files, directories, manifestSHA := taskWorkspacePublishSnapshot(t, []workspace.File{patched, failing}, nil)
+	if _, err := store.pool.Exec(ctx, `ALTER TABLE workspace_changes ADD CONSTRAINT test_task_publish_candidate_failure CHECK (file_path <> 'src/fail.txt')`); err != nil {
+		t.Fatalf("install candidate publish failure constraint: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = store.pool.Exec(context.Background(), `ALTER TABLE workspace_changes DROP CONSTRAINT IF EXISTS test_task_publish_candidate_failure`)
+	})
+	if receipt, err := service.ReserveTaskWorkspacePublish(ctx, command); err != nil || receipt.State != app.TaskWorkspacePublishPending {
+		t.Fatalf("reserve candidate before injected failure = %#v, %v", receipt, err)
+	}
+	readBlock := func(_ context.Context, digest string) ([]byte, error) {
+		data, ok := blockContents[digest]
+		if !ok {
+			return nil, domain.NewError(domain.CodeNotFound, "candidate block not found")
+		}
+		return append([]byte(nil), data...), nil
+	}
+	if _, err := service.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA, readBlock); err == nil {
+		t.Fatal("candidate publish with the injected change failure unexpectedly succeeded")
+	}
+	if _, err := store.pool.Exec(ctx, `ALTER TABLE workspace_changes DROP CONSTRAINT test_task_publish_candidate_failure`); err != nil {
+		t.Fatalf("remove candidate publish failure constraint: %v", err)
+	}
+	workspaceAfterFailure, err := store.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterFailure.Revision != 0 || workspaceAfterFailure.UsedBytes != 0 {
+		t.Fatalf("Workspace after candidate publish rollback = %#v, %v", workspaceAfterFailure, err)
+	}
+	page, err := store.GetWorkspaceManifestPage(ctx, workspaceValue.ID, 0, "", "", 10)
+	if err != nil || len(page.Files) != 0 {
+		t.Fatalf("base manifest after candidate publish rollback = %#v, %v", page, err)
+	}
+	var revisionOneCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM workspace_revisions WHERE workspace_id=$1 AND revision=1`, workspaceValue.ID).Scan(&revisionOneCount); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := store.FindTaskWorkspacePublishReceipt(ctx, command.OwnerID, command.TaskID, command.WorkspaceID, command.OperationKey)
+	if err != nil || receipt.State != app.TaskWorkspacePublishPending || revisionOneCount != 0 {
+		t.Fatalf("candidate publish left a partial committed state: receipt=%#v revision-one=%d err=%v", receipt, revisionOneCount, err)
+	}
+	details, err := store.GetTask(ctx, claimed.ID, claimed.OwnerID)
+	if err != nil || details.Task.WorkspaceCheckpointRevision == nil || *details.Task.WorkspaceCheckpointRevision != 0 || len(details.Artifacts) != 0 {
+		t.Fatalf("Task after candidate publish rollback = %#v, err=%v", details, err)
+	}
+
+	committed, err := service.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA, readBlock)
+	if err != nil || committed.State != app.TaskWorkspacePublishSucceeded || committed.PublishedRevision != 1 {
+		t.Fatalf("same candidate retry after rollback = %#v, %v", committed, err)
+	}
+	page, err = store.GetWorkspaceManifestPage(ctx, workspaceValue.ID, committed.PublishedRevision, "", "", 10)
+	if err != nil || len(page.Files) != 2 || page.Files[0].Path != "src/fail.txt" || page.Files[1].Path != "src/large.go" ||
+		page.Files[1].SHA256 != patched.SHA256 || len(page.Files[1].Chunks) != 3 {
+		t.Fatalf("retried candidate manifest = %#v, %v", page, err)
+	}
+}
+
+func TestTaskWorkspacePublishPendingReceiptRecoversAfterPostgresConnectionRestart(t *testing.T) {
+	store, pool := newTemporaryStore(t)
+	ctx := context.Background()
+	_, workspaceValue, _, claimed, command := newTaskWorkspacePublishTask(t, ctx, store, "pending-publish-recovery")
+	service, blocks := taskWorkspacePublishTestService(t, store)
+
+	content := []byte("candidate block persisted before the interrupted publish")
+	file := syncTestFile("reports/recovered.txt", content)
+	files, directories, manifestSHA := taskWorkspacePublishSnapshot(t, []workspace.File{file}, nil)
+	reserved, err := service.ReserveTaskWorkspacePublish(ctx, command)
+	if err != nil || reserved.State != app.TaskWorkspacePublishPending {
+		t.Fatalf("reserve candidate before interrupted publish = %#v, %v", reserved, err)
+	}
+
+	// Simulate an interrupted attempt after the immutable block reached durable storage,
+	// but before its reservation was finalized and the Workspace transaction ran.
+	interruptedCtx, cancel := context.WithCancel(ctx)
+	_, interruptedErr := service.CommitTaskWorkspacePublish(interruptedCtx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			cancel()
+			return append([]byte(nil), content...), nil
+		})
+	cancel()
+	if interruptedErr == nil {
+		t.Fatal("interrupted publish unexpectedly completed")
+	}
+	pending, err := service.GetTaskWorkspacePublishReceipt(ctx, command)
+	if err != nil || pending.State != app.TaskWorkspacePublishPending {
+		t.Fatalf("receipt after interrupted publish = %#v, %v; want pending", pending, err)
+	}
+	workspaceAfterInterruption, err := store.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterInterruption.Revision != command.BaseRevision {
+		t.Fatalf("Workspace after interrupted publish = %#v, %v", workspaceAfterInterruption, err)
+	}
+
+	// Reopen PostgreSQL and construct a fresh service, leaving only the durable
+	// receipt, block store, and original operation key available for recovery.
+	reopenConfig := pool.Config().Copy()
+	pool.Close()
+	reopenedPool, err := pgxpool.NewWithConfig(ctx, reopenConfig)
+	if err != nil {
+		t.Fatalf("reopen PostgreSQL after interrupted publish: %v", err)
+	}
+	t.Cleanup(func() { reopenedPool.Close() })
+	reopenedStore := New(reopenedPool)
+	reopenedService, err := app.NewWorkspaceSyncService(reopenedStore, blocks, workspace.MaxSyncManifestBytes, syncTestOwnerQuotaBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := reopenedService.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			t.Fatal("recovery reread a block that was already durably stored")
+			return nil, nil
+		})
+	if err != nil || recovered.State != app.TaskWorkspacePublishSucceeded || recovered.PublishedRevision != command.BaseRevision+1 ||
+		recovered.ManifestSHA256 != manifestSHA {
+		t.Fatalf("recovered publish = %#v, %v", recovered, err)
+	}
+	workspaceAfterRecovery, err := reopenedStore.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterRecovery.Revision != recovered.PublishedRevision {
+		t.Fatalf("Workspace after recovered publish = %#v, %v", workspaceAfterRecovery, err)
+	}
+	details, err := reopenedStore.GetTask(ctx, claimed.ID, claimed.OwnerID)
+	if err != nil || details.Task.WorkspaceCheckpointRevision == nil || *details.Task.WorkspaceCheckpointRevision != recovered.PublishedRevision {
+		t.Fatalf("Task checkpoint after recovered publish = %#v, %v", details.Task.WorkspaceCheckpointRevision, err)
+	}
+	replayed, err := reopenedService.CommitTaskWorkspacePublish(ctx, command, files, nil, directories, manifestSHA,
+		func(context.Context, string) ([]byte, error) {
+			t.Fatal("committed operation replay reread its input block")
+			return nil, nil
+		})
+	if err != nil || !reflect.DeepEqual(replayed, recovered) {
+		t.Fatalf("same-key replay after recovery = %#v, %v; recovered=%#v", replayed, err, recovered)
+	}
+	workspaceAfterReplay, err := reopenedStore.GetWorkspace(ctx, workspaceValue.ID)
+	if err != nil || workspaceAfterReplay.Revision != recovered.PublishedRevision {
+		t.Fatalf("Workspace after recovered replay = %#v, %v", workspaceAfterReplay, err)
+	}
+}
+
 func TestTaskWorkspacePublishedArtifactPersistsAcrossPostgresConnectionRestartForOwner(t *testing.T) {
 	store, pool := newTemporaryStore(t)
 	ctx := context.Background()

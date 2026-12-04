@@ -5880,6 +5880,43 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/requirement-rebase/confirm:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+    post:
+      tags: [Tasks]
+      operationId: confirmTaskRequirementRebaseDisposition
+      summary: Confirm one exact redo or remove disposition
+      description: Requires an authenticated Task reader and an Idempotency-Key. The action and target IDs are always derived from the current persisted plan; the client selects only one prior requirement ID. The server rechecks the current Task and plan revisions, plan event sequence, prior and current manifest digests, actor, authorization version, and disposition digest in the write transaction. Any Task revision, plan event, authorization, action, or target change invalidates the confirmation.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - name: If-Match
+          in: header
+          required: true
+          description: Strong quoted lowercase SHA-256 ETag of this actor's exact current disposition, returned in Task.requirement_rebase_review.dispositions[].disposition_digest.
+          schema: { type: string, pattern: '^"[0-9a-f]{64}"$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskRequirementRebaseConfirmationRequest' }
+      responses:
+        '200':
+          description: Persisted user confirmation for one exact redo/remove item.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+            ETag: { schema: { type: string, pattern: '^"[0-9a-f]{64}"$' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskRequirementRebaseConfirmation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
   /api/tasks/{id}/artifacts/{artifact_id}/content:
     parameters:
       - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/TaskId' } }
@@ -5921,7 +5958,7 @@ paths:
       security: [{ portalSession: [] }, { clientCredential: [] }]
       responses:
         '200':
-          description: Encrypted-at-rest, permission-checked activity projection; responses are never shared-cacheable.
+          description: Encrypted-at-rest, permission-checked activity projection. Access to available detail is audited, and responses are never shared-cacheable.
           headers:
             Cache-Control: { schema: { type: string, const: no-store } }
           content:
@@ -6396,6 +6433,69 @@ paths:
             schema: { $ref: '#/components/schemas/TaskPCDeliveryObservationRequest' }
       responses:
         '204': { description: The PC-visible observation was recorded idempotently. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/candidate-observations:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+    post:
+      tags: [Tasks]
+      operationId: recordTaskCandidateObservation
+      summary: Record an authenticated client's observation of the current Task candidate
+      description: Records a bounded user/client assertion, not a trusted runner result or server verification verdict. The request must use the authenticated user's active installed client session; the body Task ID must match the path. The server derives observer and installation identity, then transactionally binds evidence to the exact current Task/plan requirement and Workspace manifest. Client build identity remains client_reported_unverified. Replaying a client_event_id with identical content returns the original observation.
+      security: [{ portalSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskCandidateObservationRequest' }
+      responses:
+        '201':
+          description: A new client observation was persisted.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationPostResponse' }
+        '200':
+          description: An identical client_event_id replay returned the original observation.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationPostResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      tags: [Tasks]
+      operationId: listCurrentTaskCandidateObservations
+      summary: List observations for one exact current Task and plan revision
+      description: Requires the authenticated user's active installed client session. Only observations whose Task revision, plan revision, requirement manifest and Workspace snapshot still match are returned; stale observations are omitted. The response contains at most the 100 newest observations and reports whether additional current-candidate observations were truncated. Results remain client assertions and do not prove a trusted runner or verified UI behavior.
+      security: [{ portalSession: [] }]
+      parameters:
+        - name: task_revision
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: plan_revision
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: Current observation assertions for the exact candidate fence.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskCandidateObservationListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -13088,7 +13188,7 @@ components:
         client_message_id: { type: string, pattern: '^[A-Za-z0-9._~-]{8,128}$' }
         response_mode: { type: string, enum: [short, long_form], description: Requested direct-reply mode for this user message; legacy messages may omit it. }
         routing_status: { type: string, enum: [pending, processing, cancel_requested, routed, waiting_user, waiting_adjustment, partial, cancelled, failed] }
-        routing_failure_reason: { type: string, enum: [model_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long] }
+        routing_failure_reason: { type: string, enum: [model_unavailable, runtime_unavailable, routing_context_unavailable, routing_action_unavailable, message_too_long] }
         agent_acknowledged: { type: boolean, description: True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. }
         tool_activity: { $ref: '#/components/schemas/ConversationToolActivity' }
         output_status: { type: string, enum: [streaming, interrupted, completed], description: Status of a persisted streamed assistant message. }
@@ -13389,6 +13489,17 @@ components:
         source_event_sequence: { type: integer, format: int64, minimum: 1 }
         trigger_message_id: { oneOf: [{ $ref: '#/components/schemas/MessageId' }, { type: 'null' }] }
         reply_message_id: { oneOf: [{ $ref: '#/components/schemas/MessageId' }, { type: 'null' }] }
+    TaskOutcome:
+      type: object
+      additionalProperties: false
+      required: [version, state, task_revision, kind, message_id]
+      description: Versioned reference to the current revision's formally published assistant message. The body remains in the authorized original conversation.
+      properties:
+        version: { type: integer, const: 1 }
+        state: { type: string, const: published }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        kind: { type: string, enum: [stage, final], description: Stage is a terminal state reply; final is the reviewed conversation result. }
+        message_id: { $ref: '#/components/schemas/MessageId' }
     TaskValidationSummary:
       type: object
       additionalProperties: false
@@ -13519,6 +13630,7 @@ components:
             kind: { type: string, enum: [test, build, lint, typecheck, other] }
             basis: { type: string, enum: [required, risk_selected], description: Required checks cite an explicit user message or project file; risk_selected checks are chosen for this task. }
             command: { type: string, minLength: 1, maxLength: 1024 }
+            working_directory: { type: string, minLength: 1, maxLength: 512, description: Canonical Workspace-relative working directory; '.' is the root. Omission preserves the legacy root behavior. }
             scope_mode: { type: string, enum: [full_suite, targeted] }
             coverage_paths: { type: array, minItems: 1, maxItems: 8, items: { type: string, minLength: 1, maxLength: 512 } }
             selectors: { type: array, maxItems: 8, items: { type: string, maxLength: 256 } }
@@ -13528,16 +13640,21 @@ components:
               additionalProperties: false
               required: [kind, content_sha256]
               properties:
-                kind: { type: string, enum: [user_message, project_file] }
+                kind: { type: string, enum: [user_message, project_file, task_attachment] }
                 message_id: { type: string, pattern: '^m[a-z0-9]{7}$' }
                 workspace_path: { type: string, maxLength: 512 }
                 workspace_revision: { type: integer, format: int64, minimum: 0 }
+                attachment_id: { type: string, pattern: '^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$' }
+                attachment_page: { type: integer, minimum: 1, maximum: 100 }
+                parent_attachment_id: { type: string, pattern: '^pca_[a-f0-9]{32}$' }
+                read_call_id: { type: string, minLength: 1, maxLength: 256 }
                 content_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Canonical digest stored in the plan; new plan-tool submissions have the server resolve the source and compute this value. }
     TaskPlanRequirementSource:
       description: Canonical persisted source identity. Submission-only locator/token fields are never stored in a Plan event.
       oneOf:
         - $ref: '#/components/schemas/TaskPlanUserMessageRequirementSource'
         - $ref: '#/components/schemas/TaskPlanProjectFileRequirementSource'
+        - $ref: '#/components/schemas/TaskPlanTaskAttachmentRequirementSource'
     TaskPlanUserMessageRequirementSource:
       type: object
       additionalProperties: false
@@ -13554,6 +13671,17 @@ components:
         kind: { type: string, const: project_file }
         workspace_path: { type: string, minLength: 1, maxLength: 512 }
         workspace_revision: { type: integer, format: int64, minimum: 0 }
+        content_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+    TaskPlanTaskAttachmentRequirementSource:
+      type: object
+      additionalProperties: false
+      required: [kind, attachment_id, read_call_id, content_sha256]
+      properties:
+        kind: { type: string, const: task_attachment }
+        attachment_id: { type: string, pattern: '^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$' }
+        attachment_page: { type: integer, minimum: 1, maximum: 100 }
+        parent_attachment_id: { type: string, pattern: '^pca_[a-f0-9]{32}$' }
+        read_call_id: { type: string, minLength: 1, maxLength: 256 }
         content_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     TaskPlanRequirementObligation:
       type: object
@@ -13586,7 +13714,26 @@ components:
         cost_estimate_state: { type: string, const: unknown, description: Cost is unknown unless an independently verified estimate is later provided. }
         steps: { type: array, minItems: 1, maxItems: 32, items: { $ref: '#/components/schemas/TaskPlanStep' } }
         requirement_manifest: { $ref: '#/components/schemas/TaskPlanRequirementManifest' }
+        requirement_rebase: { $ref: '#/components/schemas/TaskPlanRequirementRebase' }
         created_at: { type: string, format: date-time }
+    TaskPlanRequirementRebase:
+      type: object
+      additionalProperties: false
+      required: [version, prior_task_revision, prior_plan_revision, prior_manifest_sha256, dispositions]
+      properties:
+        version: { type: integer, const: 1 }
+        prior_task_revision: { type: integer, format: int64, minimum: 0 }
+        prior_plan_revision: { type: integer, format: int64, minimum: 1 }
+        prior_manifest_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        dispositions: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/TaskPlanRequirementRebaseDisposition' } }
+    TaskPlanRequirementRebaseDisposition:
+      type: object
+      additionalProperties: false
+      required: [prior_requirement_id, action, current_requirement_ids]
+      properties:
+        prior_requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        action: { type: string, enum: [preserve, reverify, redo, remove] }
+        current_requirement_ids: { type: array, maxItems: 32, items: { type: string, pattern: '^rq_[0-9a-f]{64}$' } }
     TaskRequirementManifestConfirmationRequest:
       type: object
       additionalProperties: false
@@ -13608,6 +13755,66 @@ components:
         requirements_complete_attested: { type: boolean, const: true }
         attested_at: { type: string, format: date-time }
         confirmed_at: { type: string, format: date-time }
+    TaskRequirementRebaseConfirmationRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_task_revision, expected_plan_revision, expected_plan_event_sequence, prior_requirement_id]
+      properties:
+        expected_task_revision: { type: integer, format: int64, minimum: 0 }
+        expected_plan_revision: { type: integer, format: int64, minimum: 1 }
+        expected_plan_event_sequence: { type: integer, format: int64, minimum: 1 }
+        prior_requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$', description: Selects one prior item. Action and target IDs are reloaded from the current plan. }
+    TaskRequirementRebaseConfirmation:
+      type: object
+      required: [task_id, task_revision, plan_revision, plan_event_sequence, prior_task_revision, prior_plan_revision, prior_manifest_digest, current_manifest_digest, prior_requirement_id, action, current_requirement_ids, disposition_digest, confirmed_at]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        plan_revision: { type: integer, format: int64, minimum: 1 }
+        plan_event_sequence: { type: integer, format: int64, minimum: 1 }
+        prior_task_revision: { type: integer, format: int64, minimum: 0 }
+        prior_plan_revision: { type: integer, format: int64, minimum: 1 }
+        prior_manifest_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        current_manifest_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        prior_requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        action: { type: string, enum: [redo, remove] }
+        current_requirement_ids: { type: array, maxItems: 32, items: { type: string, pattern: '^rq_[0-9a-f]{64}$' } }
+        disposition_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        confirmed_at: { type: string, format: date-time }
+    TaskRequirementRebaseTargetReview:
+      type: object
+      additionalProperties: false
+      required: [id, statement]
+      properties:
+        id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        statement: { type: string, minLength: 1, maxLength: 512 }
+    TaskRequirementRebaseDispositionReview:
+      type: object
+      additionalProperties: false
+      required: [prior_requirement_id, prior_statement, action, current_requirements, requires_confirmation, confirmed]
+      properties:
+        prior_requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        prior_statement: { type: string, minLength: 1, maxLength: 512 }
+        action: { type: string, enum: [preserve, reverify, redo, remove] }
+        current_requirements: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/TaskRequirementRebaseTargetReview' } }
+        requires_confirmation: { type: boolean, description: True for a material change or withdrawal of an obligation. Running the exact same obligation again does not require confirmation. }
+        confirmed: { type: boolean, description: True when an authenticated decision covers this obligation change in the current task and authorization revision. A plan-only update that preserves the decision can retain it. }
+        confirmed_at: { type: string, format: date-time }
+        disposition_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+    TaskRequirementRebaseReview:
+      type: object
+      additionalProperties: false
+      required: [version, current_task_revision, current_plan_revision, plan_event_sequence, prior_task_revision, prior_plan_revision, prior_manifest_digest, current_manifest_digest, dispositions]
+      properties:
+        version: { type: integer, const: 1 }
+        current_task_revision: { type: integer, format: int64, minimum: 0 }
+        current_plan_revision: { type: integer, format: int64, minimum: 1 }
+        plan_event_sequence: { type: integer, format: int64, minimum: 1 }
+        prior_task_revision: { type: integer, format: int64, minimum: 0 }
+        prior_plan_revision: { type: integer, format: int64, minimum: 1 }
+        prior_manifest_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        current_manifest_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        dispositions: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/TaskRequirementRebaseDispositionReview' } }
     TaskStepRetryRequest:
       type: object
       additionalProperties: false
@@ -13654,12 +13861,16 @@ components:
         step_id: { $ref: '#/components/schemas/StepId' }
         event_sequence: { type: integer, format: int64, minimum: 0 }
         tool_name: { type: string, maxLength: 128 }
-        detail_state: { type: string, enum: [available, not_recorded, expired, restricted] }
+        detail_state:
+          type: string
+          enum: [available, not_recorded, expired, restricted]
+          description: When expired, the input and result bodies are unavailable; authorized readers may still receive the recorded duration and tool evidence. Restricted and not_recorded do not expose those fields.
         object: { type: [string, 'null'], maxLength: 8192 }
         input: { type: [string, 'null'], maxLength: 8192 }
         result: { type: [string, 'null'], maxLength: 8192 }
         truncated: { type: boolean }
         execution: { $ref: '#/components/schemas/TaskStepExecution' }
+        tool_evidence: { $ref: '#/components/schemas/TaskStepToolEvidence' }
         content_evidence:
           $ref: '#/components/schemas/TaskStepContentEvidence'
         source_locations:
@@ -13667,6 +13878,39 @@ components:
           maxItems: 30
           description: Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict.
           items: { $ref: '#/components/schemas/TaskStepSourceLocation' }
+    TaskStepToolEvidence:
+      type: object
+      additionalProperties: false
+      description: A single request bound to the Task step and its recorded outcome. Operation evidence is omitted when absent or ambiguous.
+      required: [call_id, task_revision, attempt, status, request_sha256, model_usage]
+      properties:
+        call_id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        attempt: { type: integer, format: int64, minimum: 1 }
+        status: { $ref: '#/components/schemas/TaskStepStatus' }
+        request_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the tool name and its canonical arguments. }
+        original_detail_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the encrypted detail's original plaintext before its body expired. }
+        receipt:
+          type: object
+          additionalProperties: false
+          required: [source, operation_id]
+          properties:
+            source: { type: string, enum: [host, mcp] }
+            operation_id: { type: string, pattern: '^o[a-z0-9]{7}$' }
+            result_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the settled result in the operation journal. Omitted for an unknown outcome. }
+        model_usage:
+          description: Null when exact attribution is unavailable or the reader is outside the ledger's scope. Tools issued by one model response share the same usage.
+          oneOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [ledger_call_id, response_sha256, task_revision, input_tokens, output_tokens]
+              properties:
+                ledger_call_id: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+                response_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                task_revision: { type: integer, format: int64, minimum: 0 }
+                input_tokens: { type: integer, format: int64, minimum: 0 }
+                output_tokens: { type: integer, format: int64, minimum: 0 }
     TaskActivityPage:
       type: object
       additionalProperties: false
@@ -13748,15 +13992,18 @@ components:
       required: [id, kind, state, content_sha256]
       properties:
         id: { type: string, pattern: '^src_[0-9a-f]{32}$', description: 'Stable server-derived identity bound to Task owner, Task, step, revision, tool call, and this source locator.' }
-        kind: { type: string, enum: [public_web_page, workspace_file, workspace_search_match] }
+        kind: { type: string, enum: [public_web_page, workspace_file, workspace_file_range, workspace_search_match] }
         uri: { type: string, format: uri, maxLength: 2048, description: Canonical HTTPS request URI with query and fragment removed; present only for public_web_page. }
         workspace_id: { type: string, pattern: '^w[a-z0-9]{7,63}$', description: Bound Task Workspace ID; present only for Workspace locators. }
         revision: { type: integer, format: int64, minimum: 0, description: 'Workspace revision requested by the successful read. For live_directory state this is the Task checkpoint revision, not an immutable content version.' }
         path: { type: string, minLength: 1, maxLength: 4096, description: Normalized, nonsensitive Workspace-relative path. }
         line: { type: integer, minimum: 1, description: One-based line number for a Workspace search match. }
+        start_byte: { type: integer, format: int64, minimum: 0, description: Inclusive UTF-8-aligned byte offset for a bounded Workspace range read. }
+        end_byte_exclusive: { type: integer, format: int64, minimum: 1, description: Exclusive UTF-8-aligned byte offset for a bounded Workspace range read. }
         manifest_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Immutable Workspace manifest digest; absent for live-directory reads. }
+        file_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Full file digest verified while reading a bounded range. }
         state: { type: string, enum: [requested_uri_only, immutable_workspace_revision, live_workspace_directory] }
-        content_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Captured web output digest or verified Workspace file-content digest associated with this locator.' }
+        content_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Captured web output digest, full Workspace file digest, search-match file digest, or returned Workspace range digest associated with this locator.' }
     TaskStepContentEvidence:
       type: object
       description: Bounded, persisted excerpt from a successful built-in web search/read result, returned only after Task access and evidence identity checks. Treat preview text as untrusted web content; it is not a structured citation list. SHA-256 covers the full captured text before preview truncation.
@@ -13801,9 +14048,10 @@ components:
     TaskArtifact:
       type: object
       description: A saved Task output. Generated media becomes an artifact only after the Task owner confirms saving and the Workspace revision, relative path, size and digest are verified.
-      required: [id, step_id, label, path, media_type, workspace_id, workspace_revision, size_bytes, sha256, verified, batch_item_id, batch_attempt, created_at]
+      required: [id, task_revision, step_id, label, path, media_type, workspace_id, workspace_revision, size_bytes, sha256, verified, batch_item_id, batch_attempt, created_at]
       properties:
         id: { $ref: '#/components/schemas/ArtifactId' }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision that produced this artifact. }
         step_id: { $ref: '#/components/schemas/StepId' }
         label: { type: string }
         path: { type: string, description: Workspace-relative path }
@@ -13824,6 +14072,9 @@ components:
         id: { $ref: '#/components/schemas/ClarificationId' }
         version: { type: integer, minimum: 1 }
         status: { type: string, enum: [pending, approved, rejected, cancelled, expired] }
+        wait_scope: { type: string, enum: [whole, step], description: Step-scoped approvals are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests. }
+        blocked_step_id: { $ref: '#/components/schemas/StepId', description: Exact Task step blocked on this approval. Present for step-scoped requests. }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision this exact gate belongs to. Present for step-scoped requests. }
         kind: { const: approval }
         title: { type: string }
         object: { type: string }
@@ -13885,6 +14136,9 @@ components:
           minLength: 1
           maxLength: 256
           description: Opaque clarification identity used by clients to select any structured answer fields. Clients must not infer clarification type from question text.
+        wait_scope: { type: string, enum: [whole, step], description: Step-scoped clarifications are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests. }
+        blocked_step_id: { $ref: '#/components/schemas/StepId', description: Exact Task step blocked on this clarification. Present for step-scoped requests. }
+        task_revision: { type: integer, format: int64, minimum: 0, description: Task revision this exact gate belongs to. Present for step-scoped requests. }
         question_group:
           oneOf:
             - { $ref: '#/components/schemas/TaskClarificationQuestionGroup' }
@@ -14058,6 +14312,80 @@ components:
       properties:
         message_id: { $ref: '#/components/schemas/MessageId' }
         task_revision: { type: integer, format: int64, minimum: 0, description: Exact revision represented by the completed assistant message. }
+    TaskCandidateObservationEvidenceRef:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, id]
+          properties:
+            kind: { type: string, const: artifact }
+            id: { $ref: '#/components/schemas/ArtifactId' }
+        - type: object
+          additionalProperties: false
+          required: [kind, id]
+          properties:
+            kind: { type: string, const: step }
+            id: { $ref: '#/components/schemas/StepId' }
+    TaskCandidateObservationRequest:
+      type: object
+      additionalProperties: false
+      required: [task_id, task_revision, plan_revision, requirement_id, client_event_id, client_build_identity, surface, input_action, expected_postcondition, observed_result, evidence_ref]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        plan_revision: { type: integer, format: int64, minimum: 1 }
+        requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        client_event_id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$' }
+        client_build_identity: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:+-]+$' }
+        surface: { type: string, minLength: 1, maxLength: 128 }
+        input_action: { type: string, minLength: 1, maxLength: 2048 }
+        expected_postcondition: { type: string, minLength: 1, maxLength: 2048 }
+        observed_result: { type: string, enum: [pass, fail, inconclusive] }
+        evidence_ref: { $ref: '#/components/schemas/TaskCandidateObservationEvidenceRef' }
+    TaskCandidateObservation:
+      type: object
+      additionalProperties: false
+      required: [id, task_id, owner_id, observer_id, client_installation_id, client_platform, task_revision, plan_revision, requirement_id, requirement_manifest_sha256, workspace_id, workspace_revision, workspace_manifest_sha256, client_event_id, client_build_identity, client_build_identity_status, surface, input_action, expected_postcondition, observed_result, evidence_ref, source, observed_at]
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        owner_id: { $ref: '#/components/schemas/UserId' }
+        observer_id: { $ref: '#/components/schemas/UserId' }
+        client_installation_id: { $ref: '#/components/schemas/ClientInstallationId' }
+        client_platform: { type: string, const: desktop, description: Candidate UI observation is currently restricted to the Morde PC client. }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        plan_revision: { type: integer, format: int64, minimum: 1 }
+        requirement_id: { type: string, pattern: '^rq_[0-9a-f]{64}$' }
+        requirement_manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        workspace_id: { $ref: '#/components/schemas/WorkspaceId' }
+        workspace_revision: { type: integer, format: int64, minimum: 0 }
+        workspace_manifest_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        client_event_id: { type: string, minLength: 1, maxLength: 128 }
+        client_build_identity: { type: string, minLength: 1, maxLength: 128 }
+        client_build_identity_status: { type: string, const: client_reported_unverified }
+        surface: { type: string, minLength: 1, maxLength: 128 }
+        input_action: { type: string, minLength: 1, maxLength: 2048 }
+        expected_postcondition: { type: string, minLength: 1, maxLength: 2048 }
+        observed_result: { type: string, enum: [pass, fail, inconclusive] }
+        evidence_ref: { $ref: '#/components/schemas/TaskCandidateObservationEvidenceRef' }
+        source: { type: string, const: user_client_observation }
+        observed_at: { type: string, format: date-time }
+    TaskCandidateObservationPostResponse:
+      type: object
+      additionalProperties: false
+      required: [item, replayed]
+      properties:
+        item: { $ref: '#/components/schemas/TaskCandidateObservation' }
+        replayed: { type: boolean }
+    TaskCandidateObservationListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, truncated]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TaskCandidateObservation' }
+        truncated: { type: boolean, description: True when more current-candidate observations exist beyond the response limit. }
     TaskWorkbenchObservationSnapshot:
       type: object
       additionalProperties: false
@@ -14113,20 +14441,50 @@ components:
             current_revision_started: { type: boolean, description: True only after the current Task revision's root Agent has durably begun a turn; also compare current_revision and desired_revision before showing it for a pending change. }
             result_message_pending: { type: boolean, description: A completed result is being held for a conversation reply; do not display it as a separate final message until published. }
             result_message_published: { type: boolean, description: The final result is published as a conversation message with sources; use that message rather than displaying a separate Task result. }
+            outcome: { $ref: '#/components/schemas/TaskOutcome', description: Optional current-revision formal message reference. Open the referenced message only through the authorized original conversation API. }
             waiting_reason: { type: [string, 'null'], description: 'Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available.' }
+            external_wait: { $ref: '#/components/schemas/TaskExternalWaitOutcome', description: Current durable external wait details for the authorized Task owner. Requirement text is resolved from the current plan; internal call, operation, and requirement identifiers are omitted. }
             steps: { type: array, items: { $ref: '#/components/schemas/TaskStep' } }
             plan: { oneOf: [{ $ref: '#/components/schemas/TaskPlan' }, { type: 'null' }], description: Latest advisory plan for the current Task revision. It never grants authorization; prior revisions remain in the task event history. }
             plan_event_sequence: { type: integer, format: int64, minimum: 1, description: Durable Task event sequence for the current plan, used as a confirmation precondition. }
             requirement_manifest_confirmation: { $ref: '#/components/schemas/TaskRequirementManifestStatus', description: Present only for a current plan manifest with a matching authenticated user completeness attestation. }
+            requirement_rebase_review: { $ref: '#/components/schemas/TaskRequirementRebaseReview', description: Present for an authorized current plan rebased from a prior manifest. redo/remove entries expose the exact prior-to-current mapping and per-item user confirmation status. }
             billing: { $ref: '#/components/schemas/TaskBilling', description: Task-scoped model call totals from the authorized account/project usage ledger. Costs retain currency and rate snapshot versions; unknown, estimates and BYOK remain distinct. }
             agents: { type: array, items: { $ref: '#/components/schemas/TaskAgentExecution' } }
             batch_items: { type: array, items: { $ref: '#/components/schemas/TaskBatchItem' } }
             artifacts: { type: array, items: { $ref: '#/components/schemas/TaskArtifact' } }
             pending_request: { oneOf: [{ $ref: '#/components/schemas/TaskPendingRequest' }, { type: 'null' }] }
+            harness_wait: { $ref: '#/components/schemas/TaskHarnessWait', description: Present only while the Task is queued under a persistent Harness wait. Names what is waited on and when it is next re-checked; clients must not infer a user action from it. }
             clarification_request: { oneOf: [{ $ref: '#/components/schemas/TaskClarificationRequest' }, { type: 'null' }] }
             stop_request: { oneOf: [{ $ref: '#/components/schemas/TaskStopRequest' }, { type: 'null' }] }
             assistant_message: { oneOf: [{ $ref: '#/components/schemas/TaskAssistantMessage' }, { type: 'null' }] }
             finished_at: { type: [string, 'null'], format: date-time }
+    TaskHarnessWait:
+      type: object
+      additionalProperties: false
+      required: [task_revision, wait_seq, reason, next_check_at, on_expiry, state]
+      properties:
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_seq: { type: integer, format: int64, minimum: 1 }
+        reason: { type: string, maxLength: 256, description: What the Task is waiting on, in the server's words. }
+        external_ref: { type: string, maxLength: 512, description: External job or callback reference, when one exists. }
+        next_check_at: { type: string, format: date-time, description: When the server next re-checks the wait, without any client heartbeat. }
+        deadline_at: { type: string, format: date-time, description: Deadline after which the pre-stored expiry policy applies on resume, when one was set. }
+        on_expiry: { type: string, enum: [deliver_partial, keep_waiting, fail] }
+        state: { type: string, const: waiting }
+    TaskExternalWaitOutcome:
+      type: object
+      additionalProperties: false
+      required: [task_revision, wait_sequence, state, requirements, wake_event_types, recheck_at, expires_at, expiry_action]
+      properties:
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_sequence: { type: integer, format: int64, minimum: 1 }
+        state: { type: string, enum: [active, ready, expired] }
+        requirements: { type: array, minItems: 1, maxItems: 64, items: { type: string, minLength: 1, maxLength: 2048 } }
+        wake_event_types: { type: array, minItems: 1, maxItems: 5, uniqueItems: true, items: { type: string, enum: [connector_state_changed, device_online, external_confirmation, resource_changed, workspace_changed] } }
+        recheck_at: { type: [string, 'null'], format: date-time }
+        expires_at: { type: string, format: date-time }
+        expiry_action: { type: string, enum: [resume, pause] }
     TaskAttention:
       type: object
       additionalProperties: false

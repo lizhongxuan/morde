@@ -57,6 +57,10 @@ type TaskRequirementConfirmationService interface {
 	ConfirmTaskRequirementManifest(context.Context, identity.Principal, string, app.TaskRequirementManifestConfirmationInput) (app.TaskRequirementManifestConfirmation, error)
 }
 
+type TaskRequirementRebaseConfirmationService interface {
+	ConfirmTaskRequirementRebaseDisposition(context.Context, identity.Principal, string, app.TaskRequirementRebaseConfirmationInput) (app.TaskRequirementRebaseConfirmation, error)
+}
+
 type TaskFileFetchQueryService interface {
 	GetTaskFileFetch(context.Context, identity.Principal, string, string) (app.TaskFileFetch, error)
 }
@@ -221,6 +225,14 @@ type taskValidationResponse struct {
 	State app.TaskValidationState `json:"state"`
 }
 
+type taskOutcomeResponse struct {
+	Version      int    `json:"version"`
+	State        string `json:"state"`
+	TaskRevision int64  `json:"task_revision"`
+	Kind         string `json:"kind"`
+	MessageID    string `json:"message_id"`
+}
+
 type taskConversationTargetResponse struct {
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id"`
@@ -237,26 +249,80 @@ type taskResponse struct {
 	CurrentRevisionStarted          *bool                                  `json:"current_revision_started,omitempty"`
 	ResultMessagePending            bool                                   `json:"result_message_pending,omitempty"`
 	ResultMessagePublished          bool                                   `json:"result_message_published,omitempty"`
+	Outcome                         *taskOutcomeResponse                   `json:"outcome,omitempty"`
 	WaitingReason                   *string                                `json:"waiting_reason"`
 	Steps                           []taskStepResponse                     `json:"steps"`
 	Agents                          []taskAgentResponse                    `json:"agents,omitempty"`
 	BatchItems                      []taskBatchItemResponse                `json:"batch_items"`
 	Artifacts                       []taskArtifactResponse                 `json:"artifacts"`
 	PendingRequest                  *taskPendingRequestResponse            `json:"pending_request"`
+	HarnessWait                     *taskHarnessWaitResponse               `json:"harness_wait,omitempty"`
 	ClarificationRequest            *taskClarificationRequestResponse      `json:"clarification_request"`
 	StopRequest                     *taskStopRequestResponse               `json:"stop_request"`
+	ExternalWait                    *taskExternalWaitOutcomeResponse       `json:"external_wait,omitempty"`
 	AssistantMessage                *taskAssistantMessageResponse          `json:"assistant_message"`
 	FinishedAt                      *time.Time                             `json:"finished_at"`
 	Plan                            *task.Plan                             `json:"plan,omitempty"`
 	PlanEventSequence               *int64                                 `json:"plan_event_sequence,omitempty"`
 	RequirementManifestConfirmation *taskRequirementManifestStatusResponse `json:"requirement_manifest_confirmation,omitempty"`
+	RequirementRebaseReview         *taskRequirementRebaseReviewResponse   `json:"requirement_rebase_review,omitempty"`
 	Billing                         *taskBillingResponse                   `json:"billing,omitempty"`
+}
+
+type taskHarnessWaitResponse struct {
+	TaskRevision int64      `json:"task_revision"`
+	WaitSeq      int64      `json:"wait_seq"`
+	Reason       string     `json:"reason"`
+	ExternalRef  string     `json:"external_ref,omitempty"`
+	NextCheckAt  time.Time  `json:"next_check_at"`
+	DeadlineAt   *time.Time `json:"deadline_at,omitempty"`
+	OnExpiry     string     `json:"on_expiry"`
+	State        string     `json:"state"`
 }
 
 type taskRequirementManifestStatusResponse struct {
 	ManifestDigest               string     `json:"manifest_digest"`
 	RequirementsCompleteAttested bool       `json:"requirements_complete_attested"`
 	AttestedAt                   *time.Time `json:"attested_at,omitempty"`
+}
+
+type taskRequirementRebaseTargetReviewResponse struct {
+	ID        task.PlanVerificationRequirementID `json:"id"`
+	Statement string                             `json:"statement"`
+}
+
+type taskRequirementRebaseDispositionReviewResponse struct {
+	PriorRequirementID   task.PlanVerificationRequirementID          `json:"prior_requirement_id"`
+	PriorStatement       string                                      `json:"prior_statement"`
+	Action               task.PlanRequirementRebaseAction            `json:"action"`
+	CurrentRequirements  []taskRequirementRebaseTargetReviewResponse `json:"current_requirements"`
+	RequiresConfirmation bool                                        `json:"requires_confirmation"`
+	Confirmed            bool                                        `json:"confirmed"`
+	ConfirmedAt          *time.Time                                  `json:"confirmed_at,omitempty"`
+	DispositionDigest    string                                      `json:"disposition_digest,omitempty"`
+}
+
+type taskRequirementRebaseReviewResponse struct {
+	Version               int                                              `json:"version"`
+	CurrentTaskRevision   int64                                            `json:"current_task_revision"`
+	CurrentPlanRevision   int64                                            `json:"current_plan_revision"`
+	PlanEventSequence     int64                                            `json:"plan_event_sequence"`
+	PriorTaskRevision     int64                                            `json:"prior_task_revision"`
+	PriorPlanRevision     int64                                            `json:"prior_plan_revision"`
+	PriorManifestDigest   string                                           `json:"prior_manifest_digest"`
+	CurrentManifestDigest string                                           `json:"current_manifest_digest"`
+	Dispositions          []taskRequirementRebaseDispositionReviewResponse `json:"dispositions"`
+}
+
+type taskExternalWaitOutcomeResponse struct {
+	TaskRevision   int64                 `json:"task_revision"`
+	WaitSequence   int64                 `json:"wait_sequence"`
+	State          task.WaitState        `json:"state"`
+	Requirements   []string              `json:"requirements"`
+	WakeEventTypes []string              `json:"wake_event_types"`
+	RecheckAt      *time.Time            `json:"recheck_at"`
+	ExpiresAt      time.Time             `json:"expires_at"`
+	ExpiryAction   task.WaitExpiryAction `json:"expiry_action"`
 }
 
 type taskFileFetchResponse struct {
@@ -331,6 +397,9 @@ type taskPendingRequestResponse struct {
 	ID                      string                          `json:"id"`
 	Version                 int64                           `json:"version"`
 	Status                  string                          `json:"status"`
+	WaitScope               string                          `json:"wait_scope,omitempty"`
+	BlockedStepID           string                          `json:"blocked_step_id,omitempty"`
+	TaskRevision            *int64                          `json:"task_revision,omitempty"`
 	Kind                    string                          `json:"kind"`
 	Title                   string                          `json:"title"`
 	Object                  string                          `json:"object"`
@@ -455,6 +524,9 @@ type taskClarificationRequestResponse struct {
 	Version       int64                                   `json:"version"`
 	Question      string                                  `json:"question"`
 	CallID        string                                  `json:"call_id"`
+	WaitScope     string                                  `json:"wait_scope,omitempty"`
+	BlockedStepID string                                  `json:"blocked_step_id,omitempty"`
+	TaskRevision  *int64                                  `json:"task_revision,omitempty"`
 	QuestionGroup *taskClarificationQuestionGroupResponse `json:"question_group,omitempty"`
 }
 
@@ -622,6 +694,7 @@ type taskBatchItemResponse struct {
 
 type taskArtifactResponse struct {
 	ID                string    `json:"id"`
+	TaskRevision      int64     `json:"task_revision"`
 	StepID            string    `json:"step_id"`
 	Label             string    `json:"label"`
 	Path              string    `json:"path"`
@@ -744,6 +817,29 @@ type taskRequirementManifestConfirmationResponse struct {
 	ConfirmedAt                  time.Time  `json:"confirmed_at"`
 }
 
+type taskRequirementRebaseConfirmationRequest struct {
+	TaskRevision       int64                              `json:"expected_task_revision"`
+	PlanRevision       int64                              `json:"expected_plan_revision"`
+	PlanEventSequence  int64                              `json:"expected_plan_event_sequence"`
+	PriorRequirementID task.PlanVerificationRequirementID `json:"prior_requirement_id"`
+}
+
+type taskRequirementRebaseConfirmationResponse struct {
+	TaskID                string                               `json:"task_id"`
+	TaskRevision          int64                                `json:"task_revision"`
+	PlanRevision          int64                                `json:"plan_revision"`
+	PlanEventSequence     int64                                `json:"plan_event_sequence"`
+	PriorTaskRevision     int64                                `json:"prior_task_revision"`
+	PriorPlanRevision     int64                                `json:"prior_plan_revision"`
+	PriorManifestDigest   string                               `json:"prior_manifest_digest"`
+	CurrentManifestDigest string                               `json:"current_manifest_digest"`
+	PriorRequirementID    task.PlanVerificationRequirementID   `json:"prior_requirement_id"`
+	Action                task.PlanRequirementRebaseAction     `json:"action"`
+	CurrentRequirementIDs []task.PlanVerificationRequirementID `json:"current_requirement_ids"`
+	DispositionDigest     string                               `json:"disposition_digest"`
+	ConfirmedAt           time.Time                            `json:"confirmed_at"`
+}
+
 func (h *api) registerTasks(group *gin.RouterGroup, service TaskService) {
 	if service == nil {
 		return
@@ -757,6 +853,9 @@ func (h *api) registerTasks(group *gin.RouterGroup, service TaskService) {
 	group.GET("/tasks/:id", h.getTask(service))
 	if confirmationService, ok := service.(TaskRequirementConfirmationService); ok {
 		group.POST("/tasks/:id/requirement-manifest/confirm", h.confirmTaskRequirementManifest(confirmationService))
+	}
+	if rebaseConfirmationService, ok := service.(TaskRequirementRebaseConfirmationService); ok {
+		group.POST("/tasks/:id/requirement-rebase/confirm", h.confirmTaskRequirementRebaseDisposition(rebaseConfirmationService))
 	}
 	if detailService, ok := service.(TaskStepDetailService); ok {
 		group.GET("/tasks/:id/steps/:step_id", h.getTaskStepDetail(detailService))
@@ -845,7 +944,7 @@ func (h *api) confirmTaskRequirementManifest(service TaskRequirementConfirmation
 		ifMatchValues := c.Request.Header.Values("If-Match")
 		manifestDigest, validIfMatch := "", false
 		if len(ifMatchValues) == 1 {
-			manifestDigest, validIfMatch = taskRequirementManifestDigestIfMatch(ifMatchValues[0])
+			manifestDigest, validIfMatch = taskSHA256IfMatch(ifMatchValues[0])
 		}
 		if !validIfMatch {
 			writeError(c, domain.InvalidArgument("If-Match", "a strong quoted manifest SHA-256 precondition is required"))
@@ -884,7 +983,70 @@ func (h *api) confirmTaskRequirementManifest(service TaskRequirementConfirmation
 	}
 }
 
-func taskRequirementManifestDigestIfMatch(value string) (string, bool) {
+func (h *api) confirmTaskRequirementRebaseDisposition(service TaskRequirementRebaseConfirmationService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.RawQuery != "" {
+			writeError(c, domain.InvalidArgument("request", "task requirement rebase confirmation does not accept a query string"))
+			return
+		}
+		principal, ok := principalFrom(c)
+		if !ok {
+			unauthenticated(c)
+			return
+		}
+		taskID, ok := safeID(c, "id", domain.ValidTaskID)
+		if !ok {
+			return
+		}
+		var request taskRequirementRebaseConfirmationRequest
+		if !decodeStrictJSON(c, &request) {
+			return
+		}
+		ifMatchValues := c.Request.Header.Values("If-Match")
+		dispositionDigest, validIfMatch := "", false
+		if len(ifMatchValues) == 1 {
+			dispositionDigest, validIfMatch = taskSHA256IfMatch(ifMatchValues[0])
+		}
+		if !validIfMatch {
+			writeError(c, domain.InvalidArgument("If-Match", "a strong quoted disposition SHA-256 precondition is required"))
+			return
+		}
+		idempotencyKey := c.GetHeader("Idempotency-Key")
+		if idempotencyKey == "" {
+			writeError(c, domain.InvalidArgument("Idempotency-Key", "an idempotency key is required"))
+			return
+		}
+		confirmation, err := service.ConfirmTaskRequirementRebaseDisposition(c.Request.Context(), principal, taskID,
+			app.TaskRequirementRebaseConfirmationInput{TaskRevision: request.TaskRevision, PlanRevision: request.PlanRevision,
+				PlanEventSequence: request.PlanEventSequence, PriorRequirementID: request.PriorRequirementID,
+				DispositionDigest: dispositionDigest, IdempotencyKey: idempotencyKey})
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if confirmation.TaskID != taskID || confirmation.TaskRevision != request.TaskRevision ||
+			confirmation.PlanRevision != request.PlanRevision || confirmation.PlanEventSequence != request.PlanEventSequence ||
+			confirmation.PriorRequirementID != request.PriorRequirementID || confirmation.DispositionDigest != dispositionDigest ||
+			(confirmation.Action != task.PlanRequirementRebaseRedo && confirmation.Action != task.PlanRequirementRebaseRemove) ||
+			confirmation.ConfirmedAt.IsZero() || !validTaskRequirementRebaseResponseIDs(confirmation.CurrentRequirementIDs, confirmation.Action) {
+			writeError(c, domain.NewError(domain.CodeInternal, "task requirement rebase confirmation is invalid"))
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("Pragma", "no-cache")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("ETag", `"`+confirmation.DispositionDigest+`"`)
+		c.JSON(http.StatusOK, taskRequirementRebaseConfirmationResponse{TaskID: confirmation.TaskID,
+			TaskRevision: confirmation.TaskRevision, PlanRevision: confirmation.PlanRevision,
+			PlanEventSequence: confirmation.PlanEventSequence, PriorTaskRevision: confirmation.PriorTaskRevision,
+			PriorPlanRevision: confirmation.PriorPlanRevision, PriorManifestDigest: confirmation.PriorManifestDigest,
+			CurrentManifestDigest: confirmation.CurrentManifestDigest, PriorRequirementID: confirmation.PriorRequirementID,
+			Action: confirmation.Action, CurrentRequirementIDs: confirmation.CurrentRequirementIDs,
+			DispositionDigest: confirmation.DispositionDigest, ConfirmedAt: confirmation.ConfirmedAt})
+	}
+}
+
+func taskSHA256IfMatch(value string) (string, bool) {
 	if len(value) != 66 || value[0] != '"' || value[len(value)-1] != '"' {
 		return "", false
 	}
@@ -894,6 +1056,31 @@ func taskRequirementManifestDigestIfMatch(value string) (string, bool) {
 		return "", false
 	}
 	return digest, true
+}
+
+func validTaskRequirementRebaseResponseIDs(values []task.PlanVerificationRequirementID, action task.PlanRequirementRebaseAction) bool {
+	if len(values) > task.MaxPlanRequirementRebaseItems ||
+		(action == task.PlanRequirementRebaseRemove && len(values) != 0) ||
+		((action == task.PlanRequirementRebasePreserve || action == task.PlanRequirementRebaseReverify || action == task.PlanRequirementRebaseRedo) && len(values) == 0) ||
+		(action != task.PlanRequirementRebasePreserve && action != task.PlanRequirementRebaseReverify &&
+			action != task.PlanRequirementRebaseRedo && action != task.PlanRequirementRebaseRemove) {
+		return false
+	}
+	seen := make(map[task.PlanVerificationRequirementID]struct{}, len(values))
+	for _, value := range values {
+		raw := string(value)
+		if len(raw) != 67 || raw[:3] != "rq_" {
+			return false
+		}
+		if _, err := hex.DecodeString(raw[3:]); err != nil {
+			return false
+		}
+		if _, exists := seen[value]; exists {
+			return false
+		}
+		seen[value] = struct{}{}
+	}
+	return true
 }
 
 func (h *api) getTaskStepDetail(service TaskStepDetailService) gin.HandlerFunc {
@@ -1801,6 +1988,73 @@ func toTaskBillingResponse(value *app.TaskBilling) (*taskBillingResponse, error)
 	return result, nil
 }
 
+func toTaskRequirementRebaseReviewResponse(value app.TaskDetails) (*taskRequirementRebaseReviewResponse, error) {
+	review := value.RequirementRebaseReview
+	if review == nil || value.Task.CurrentRevision == nil || value.Plan == nil || value.PlanEventSequence == nil ||
+		value.PreviousRevisionPlan == nil || value.PreviousRevisionPlan.RequirementManifest == nil ||
+		value.Plan.RequirementManifest == nil || value.Plan.RequirementRebase == nil ||
+		review.Version != 1 || review.CurrentTaskRevision != *value.Task.CurrentRevision ||
+		review.CurrentPlanRevision != value.Plan.Revision || review.PlanEventSequence != *value.PlanEventSequence ||
+		review.PriorTaskRevision != value.PreviousRevisionPlan.TaskRevision || review.PriorPlanRevision != value.PreviousRevisionPlan.Revision ||
+		len(review.Dispositions) != len(value.Plan.RequirementRebase.Dispositions) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	priorDigest, priorErr := value.PreviousRevisionPlan.RequirementManifestDigest()
+	currentDigest, currentErr := value.Plan.RequirementManifestDigest()
+	if priorErr != nil || currentErr != nil || priorDigest != review.PriorManifestDigest || currentDigest != review.CurrentManifestDigest ||
+		!validTaskSHA256Digest(review.PriorManifestDigest) || !validTaskSHA256Digest(review.CurrentManifestDigest) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	priorByID := make(map[task.PlanVerificationRequirementID]string, len(value.PreviousRevisionPlan.RequirementManifest.Obligations))
+	currentByID := make(map[task.PlanVerificationRequirementID]string, len(value.Plan.RequirementManifest.Obligations))
+	for _, item := range value.PreviousRevisionPlan.RequirementManifest.Obligations {
+		priorByID[item.ID] = item.Statement
+	}
+	for _, item := range value.Plan.RequirementManifest.Obligations {
+		currentByID[item.ID] = item.Statement
+	}
+	dispositionByID := make(map[task.PlanVerificationRequirementID]task.PlanRequirementRebaseDisposition, len(value.Plan.RequirementRebase.Dispositions))
+	for _, disposition := range value.Plan.RequirementRebase.Dispositions {
+		dispositionByID[disposition.PriorRequirementID] = disposition
+	}
+	result := &taskRequirementRebaseReviewResponse{Version: review.Version, CurrentTaskRevision: review.CurrentTaskRevision,
+		CurrentPlanRevision: review.CurrentPlanRevision, PlanEventSequence: review.PlanEventSequence,
+		PriorTaskRevision: review.PriorTaskRevision, PriorPlanRevision: review.PriorPlanRevision,
+		PriorManifestDigest: review.PriorManifestDigest, CurrentManifestDigest: review.CurrentManifestDigest,
+		Dispositions: make([]taskRequirementRebaseDispositionReviewResponse, 0, len(review.Dispositions))}
+	for _, item := range review.Dispositions {
+		disposition, exists := dispositionByID[item.PriorRequirementID]
+		if !exists || item.PriorStatement != priorByID[item.PriorRequirementID] || item.Action != disposition.Action ||
+			!validTaskRequirementRebaseResponseIDs(disposition.CurrentRequirementIDs, disposition.Action) ||
+			len(item.CurrentRequirements) != len(disposition.CurrentRequirementIDs) {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		requiresConfirmation := disposition.NeedsConfirmation()
+		if item.RequiresConfirmation != requiresConfirmation || item.Confirmed && (!requiresConfirmation || item.ConfirmedAt == nil || item.ConfirmedAt.IsZero()) ||
+			!item.Confirmed && item.ConfirmedAt != nil || requiresConfirmation && !validTaskSHA256Digest(item.DispositionDigest) ||
+			!requiresConfirmation && item.DispositionDigest != "" {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		entry := taskRequirementRebaseDispositionReviewResponse{PriorRequirementID: item.PriorRequirementID,
+			PriorStatement: item.PriorStatement, Action: item.Action, CurrentRequirements: make([]taskRequirementRebaseTargetReviewResponse, 0, len(item.CurrentRequirements)),
+			RequiresConfirmation: item.RequiresConfirmation, Confirmed: item.Confirmed, ConfirmedAt: item.ConfirmedAt,
+			DispositionDigest: item.DispositionDigest}
+		for index, target := range item.CurrentRequirements {
+			if target.ID != disposition.CurrentRequirementIDs[index] || target.Statement != currentByID[target.ID] {
+				return nil, domain.NewError(domain.CodeInternal, "internal error")
+			}
+			entry.CurrentRequirements = append(entry.CurrentRequirements, taskRequirementRebaseTargetReviewResponse{ID: target.ID, Statement: target.Statement})
+		}
+		result.Dispositions = append(result.Dispositions, entry)
+	}
+	return result, nil
+}
+
+func validTaskSHA256Digest(value string) bool {
+	_, ok := taskSHA256IfMatch(`"` + value + `"`)
+	return ok
+}
+
 func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 	taskSummary := value.Task
 	taskSummary.StepCount, taskSummary.CompletedStepCount = task.StepCounts(value.Steps)
@@ -1821,13 +2075,29 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 	if err != nil {
 		return taskResponse{}, err
 	}
+	externalWait, err := toTaskExternalWaitOutcomeResponse(value.ExternalWait, value.Task)
+	if err != nil {
+		return taskResponse{}, err
+	}
+	if value.ReadRestricted {
+		externalWait = nil
+	}
 	response := taskResponse{
 		taskSummaryResponse: summary, EventSequence: value.Task.EventSequence, Attention: value.Attention,
 		Result: stringPointer(value.Task.Result), CurrentRevisionStarted: value.CurrentRevisionStarted, ResultMessagePending: value.ResultMessagePending,
 		ResultMessagePublished: value.ResultMessagePublished, WaitingReason: stringPointer(value.Task.WaitingReason),
 		Steps: make([]taskStepResponse, 0, len(value.Steps)), Agents: make([]taskAgentResponse, 0, len(value.Agents)), BatchItems: make([]taskBatchItemResponse, 0, len(value.BatchItems)),
 		Artifacts: make([]taskArtifactResponse, 0, len(value.Artifacts)), FinishedAt: value.Task.FinishedAt, Plan: value.Plan,
-		PlanEventSequence: value.PlanEventSequence, Billing: billing,
+		PlanEventSequence: value.PlanEventSequence, Billing: billing, ExternalWait: externalWait,
+	}
+	if outcome := value.Outcome; outcome != nil {
+		if value.Task.CurrentRevision == nil || outcome.TaskRevision != *value.Task.CurrentRevision ||
+			(outcome.Kind != app.TaskOutcomeKindStage && outcome.Kind != app.TaskOutcomeKindFinal) ||
+			!domain.ValidMessageID(outcome.MessageID) {
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		response.Outcome = &taskOutcomeResponse{Version: 1, State: "published", TaskRevision: outcome.TaskRevision,
+			Kind: string(outcome.Kind), MessageID: outcome.MessageID}
 	}
 	if value.RequirementManifestConfirmation != nil {
 		if value.Plan == nil || value.Plan.RequirementManifest == nil || !value.RequirementManifestConfirmation.RequirementsCompleteAttested ||
@@ -1838,6 +2108,13 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			ManifestDigest:               value.RequirementManifestConfirmation.ManifestDigest,
 			RequirementsCompleteAttested: true, AttestedAt: value.RequirementManifestConfirmation.AttestedAt,
 		}
+	}
+	if value.RequirementRebaseReview != nil && !value.ReadRestricted {
+		review, reviewErr := toTaskRequirementRebaseReviewResponse(value)
+		if reviewErr != nil {
+			return taskResponse{}, reviewErr
+		}
+		response.RequirementRebaseReview = review
 	}
 	if evidence := value.ValidationEvidence; evidence != nil {
 		if value.Task.CurrentRevision == nil || evidence.TaskRevision != *value.Task.CurrentRevision || evidence.EventSequence > value.Task.EventSequence ||
@@ -1881,9 +2158,15 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		} else {
 			active := pendingStatus == "pending"
 			disclosures := unknownTaskApprovalDisclosures()
-			if (active && value.Task.Status != task.StatusWaitingUser) ||
+			wholeTaskGate := active && value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "approval_required" &&
+				pending.WaitScope != task.WaitScopeStep
+			stepGate := active && pending.WaitScope == task.WaitScopeStep &&
+				(value.Task.Status == task.StatusRunning && currentAPIStepGate(value.Task, value.Steps, pending.BlockedStepID, pending.TaskRevision, "tool") ||
+					currentAPIParkedStepGate(value.Task, value.Steps, pending.BlockedStepID, pending.TaskRevision, "approval_required", "tool"))
+			if (active && !wholeTaskGate && !stepGate) ||
 				!domain.ValidPendingRequestID(pending.ID) || pending.TaskID != value.Task.ID || pending.Version < 1 || pending.Kind != "approval" ||
 				(pending.ExpiresAt != nil && pending.ExpiresAt.IsZero()) ||
+				(stepGate && (pending.CallID == "" || pending.ToolName == "" || pending.OperationKey == "" || len(pending.RequestHash) != 32)) ||
 				(pending.MediaPreviewOperationID != "" && !domain.ValidOperationID(pending.MediaPreviewOperationID)) ||
 				!validTaskText(pending.Title, 512) || !validTaskText(pending.Object, 512) || !validTaskText(pending.Content, 512) || !validTaskText(pending.Impact, 512) ||
 				!validTaskApprovalEvidenceFields(pending) ||
@@ -1891,7 +2174,8 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 				return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 			}
 			response.PendingRequest = &taskPendingRequestResponse{
-				ID: pending.ID, Version: pending.Version, Status: pendingStatus, Kind: pending.Kind, Title: pending.Title,
+				ID: pending.ID, Version: pending.Version, Status: pendingStatus, WaitScope: pending.WaitScope,
+				BlockedStepID: pending.BlockedStepID, TaskRevision: pending.TaskRevision, Kind: pending.Kind, Title: pending.Title,
 				Object: pending.Object, Content: pending.Content, Impact: pending.Impact,
 				Disclosures: disclosures, ExpiresAt: pending.ExpiresAt, MediaPreviewOperationID: pending.MediaPreviewOperationID,
 				EvidencePointer: pending.EvidencePointer, ThisCostMicros: pending.ThisCostMicros,
@@ -1900,18 +2184,42 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			}
 		}
 	}
+	if wait := value.HarnessWait; wait != nil {
+		if wait.TaskID != value.Task.ID || value.Task.CurrentRevision == nil || wait.TaskRevision != *value.Task.CurrentRevision ||
+			wait.WaitSeq < 1 || strings.TrimSpace(wait.Reason) == "" || wait.NextCheckAt.IsZero() ||
+			wait.State != app.TaskHarnessWaitStateWaiting {
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		switch wait.OnExpiry {
+		case app.TaskHarnessWaitOnExpiryDeliverPartial, app.TaskHarnessWaitOnExpiryKeepWaiting, app.TaskHarnessWaitOnExpiryFail:
+		default:
+			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
+		}
+		response.HarnessWait = &taskHarnessWaitResponse{
+			TaskRevision: wait.TaskRevision, WaitSeq: wait.WaitSeq, Reason: wait.Reason,
+			ExternalRef: wait.ExternalRef, NextCheckAt: wait.NextCheckAt, DeadlineAt: wait.DeadlineAt,
+			OnExpiry: string(wait.OnExpiry), State: string(wait.State),
+		}
+	}
 	for _, clarification := range value.ClarificationRequests {
 		if clarification.Status != task.ClarificationPending {
 			continue
 		}
 		routeFileDeliveryClarification := clarification.CallID == task.RouteFileDeliveryIntentClarificationCallID
-		waitingStatusValid := value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "clarification_required"
+		waitingStatusValid := value.Task.Status == task.StatusWaitingUser && value.Task.WaitingReason == "clarification_required" &&
+			clarification.WaitScope != task.WaitScopeStep
+		stepStatusValid := value.Task.Status == task.StatusRunning && clarification.WaitScope == task.WaitScopeStep &&
+			currentAPIStepGate(value.Task, value.Steps, clarification.BlockedStepID, clarification.TaskRevision, "clarification")
+		parkedStepStatusValid := clarification.WaitScope == task.WaitScopeStep &&
+			currentAPIParkedStepGate(value.Task, value.Steps, clarification.BlockedStepID, clarification.TaskRevision, "clarification_required", "clarification")
 		routeStatusValid := routeFileDeliveryClarification && (value.Task.Status == task.StatusPausing || value.Task.Status == task.StatusPaused) &&
 			value.Task.WaitingReason == ""
-		if (!waitingStatusValid && !routeStatusValid) ||
+		if (!waitingStatusValid && !stepStatusValid && !parkedStepStatusValid && !routeStatusValid) ||
 			!domain.ValidPendingRequestID(clarification.ID) || clarification.TaskID != value.Task.ID || clarification.Version < 1 ||
 			!domain.ValidStepID(clarification.ModelStepID) || clarification.CallID == "" || len(clarification.CallID) > 256 ||
-			!validTaskText(clarification.Question, 4096) || clarification.Answer != "" || clarification.RespondedAt != nil {
+			!validTaskText(clarification.Question, 4096) || clarification.Answer != "" || clarification.RespondedAt != nil ||
+			((stepStatusValid || parkedStepStatusValid) && (clarification.CallID == app.FileDeliveryIntentClarificationCallID || routeFileDeliveryClarification ||
+				clarification.ToolName == "" || clarification.OperationKey == "" || len(clarification.RequestHash) != 32)) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 		}
 		if len(clarification.Questions) > 0 {
@@ -1935,7 +2243,8 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			}
 			response.ClarificationRequest = &taskClarificationRequestResponse{
 				ID: clarification.ID, Version: clarification.Version, Question: clarification.Question,
-				CallID: clarification.CallID, QuestionGroup: group,
+				CallID: clarification.CallID, WaitScope: clarification.WaitScope,
+				BlockedStepID: clarification.BlockedStepID, TaskRevision: clarification.TaskRevision, QuestionGroup: group,
 			}
 			continue
 		}
@@ -1944,6 +2253,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		}
 		response.ClarificationRequest = &taskClarificationRequestResponse{
 			ID: clarification.ID, Version: clarification.Version, Question: clarification.Question, CallID: clarification.CallID,
+			WaitScope: clarification.WaitScope, BlockedStepID: clarification.BlockedStepID, TaskRevision: clarification.TaskRevision,
 		}
 	}
 	if stop := value.StopRequest; stop != nil {
@@ -2053,7 +2363,7 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 		batchItemIDs[item.ID] = struct{}{}
 	}
 	for _, artifact := range value.Artifacts {
-		if !domain.ValidArtifactID(artifact.ID) || !domain.ValidStepID(artifact.StepID) || artifact.TaskID != value.Task.ID || artifact.Label == "" || artifact.Path == "" || artifact.MediaType == "" || artifact.CreatedAt.IsZero() ||
+		if !domain.ValidArtifactID(artifact.ID) || artifact.TaskRevision < 0 || !domain.ValidStepID(artifact.StepID) || artifact.TaskID != value.Task.ID || artifact.Label == "" || artifact.Path == "" || artifact.MediaType == "" || artifact.CreatedAt.IsZero() ||
 			(artifact.BatchItemID == "" && artifact.BatchAttempt != 0) ||
 			(artifact.BatchItemID != "" && (!domain.ValidBatchItemID(artifact.BatchItemID) || artifact.BatchAttempt < 1)) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
@@ -2075,13 +2385,78 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			workspaceRevision, sizeBytes = &revision, &size
 		}
 		response.Artifacts = append(response.Artifacts, taskArtifactResponse{
-			ID: artifact.ID, StepID: artifact.StepID, Label: artifact.Label, Path: artifact.Path,
+			ID: artifact.ID, TaskRevision: artifact.TaskRevision, StepID: artifact.StepID, Label: artifact.Label, Path: artifact.Path,
 			MediaType: artifact.MediaType, WorkspaceID: workspaceID, WorkspaceRevision: workspaceRevision, SizeBytes: sizeBytes,
 			SHA256: sha256, Verified: proofPresent,
 			BatchItemID: stringPointer(artifact.BatchItemID), BatchAttempt: artifact.BatchAttempt, CreatedAt: artifact.CreatedAt,
 		})
 	}
 	return response, nil
+}
+
+func currentAPIStepGate(value task.Task, steps []task.Step, stepID string, revision *int64, kind string) bool {
+	if stepID == "" || revision == nil || value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*revision != *value.CurrentRevision || *value.CurrentRevision != *value.DesiredRevision {
+		return false
+	}
+	for _, step := range steps {
+		if step.ID == stepID && step.TaskID == value.ID && step.Kind == kind && step.Status == task.StepWaitingUser &&
+			step.TaskRevision != nil && *step.TaskRevision == *revision {
+			return true
+		}
+	}
+	return false
+}
+
+func currentAPIParkedStepGate(value task.Task, steps []task.Step, stepID string, revision *int64, waitingReason, kind string) bool {
+	return value.Status == task.StatusWaitingUser && value.WaitingReason == waitingReason && value.CurrentStep == stepID &&
+		value.Lease.Owner == "" && value.Lease.ExpiresAt == nil && currentAPIStepGate(value, steps, stepID, revision, kind)
+}
+
+func toTaskExternalWaitOutcomeResponse(value *app.TaskExternalWaitOutcome, current task.Task) (*taskExternalWaitOutcomeResponse, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *current.DesiredRevision ||
+		value.TaskRevision != *current.CurrentRevision || value.WaitSequence < 1 || value.ExpiresAt.IsZero() ||
+		len(value.Requirements) == 0 || len(value.Requirements) > 64 || len(value.WakeEventTypes) == 0 || len(value.WakeEventTypes) > 5 ||
+		(value.RecheckAt != nil && value.RecheckAt.After(value.ExpiresAt)) {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	switch current.WaitingReason {
+	case task.WaitingReasonExternalConditions:
+		if current.Status != task.StatusQueued || (value.State != task.WaitStateActive && value.State != task.WaitStateReady) {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	case task.WaitingReasonExternalConditionsExpired:
+		if current.Status != task.StatusPaused || value.State != task.WaitStateExpired || value.ExpiryAction != task.WaitExpiryPause {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	default:
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	for _, requirement := range value.Requirements {
+		if strings.TrimSpace(requirement) == "" || !utf8.ValidString(requirement) || utf8.RuneCountInString(requirement) > 2048 || strings.ContainsRune(requirement, '\x00') {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	}
+	allowedEventTypes := map[string]struct{}{
+		"connector_state_changed": {}, "device_online": {}, "external_confirmation": {},
+		"resource_changed": {}, "workspace_changed": {},
+	}
+	for _, eventType := range value.WakeEventTypes {
+		if _, ok := allowedEventTypes[eventType]; !ok {
+			return nil, domain.NewError(domain.CodeInternal, "internal error")
+		}
+	}
+	if value.ExpiryAction != task.WaitExpiryResume && value.ExpiryAction != task.WaitExpiryPause {
+		return nil, domain.NewError(domain.CodeInternal, "internal error")
+	}
+	return &taskExternalWaitOutcomeResponse{
+		TaskRevision: value.TaskRevision, WaitSequence: value.WaitSequence, State: value.State,
+		Requirements: append([]string(nil), value.Requirements...), WakeEventTypes: append([]string(nil), value.WakeEventTypes...),
+		RecheckAt: value.RecheckAt, ExpiresAt: value.ExpiresAt, ExpiryAction: value.ExpiryAction,
+	}, nil
 }
 
 func requestBudget(c *gin.Context, request *taskBudgetRequest) (task.Budget, bool) {

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -40,6 +41,30 @@ type cloudDSHBrokerTaskStore struct {
 	planReadAdmissionError  error
 	planReadSettlementError error
 	planReadSettledDigests  map[string][]byte
+}
+
+func TestCloudDSHToolBrokerRequiresAdmissionStore(t *testing.T) {
+	store := struct{ TaskStore }{TaskStore: &runtimeToolTaskStore{}}
+	if _, err := NewCloudDSHToolBroker(store, &RuntimeToolExecutor{}, nil, nil); err == nil {
+		t.Fatal("broker accepted a store without atomic tool-call admission")
+	}
+	var nilStore *runtimeToolTaskStore
+	if _, err := NewCloudDSHToolBroker(nilStore, &RuntimeToolExecutor{}, nil, nil); err == nil {
+		t.Fatal("broker accepted a nil tool-call admission store")
+	}
+}
+
+func bindCloudDSHStepGateTestCall(current *task.Task, call *ModelToolCall) {
+	if current == nil || call == nil || current.CurrentRevision == nil {
+		return
+	}
+	current.AgentInstanceID, current.AgentGeneration, current.AgentSessionID = "agent-gate-test", 1, "session-gate-test"
+	current.Authorization.Version = 1
+	call.TaskFence = &ModelTaskFence{TaskID: current.ID, OwnerID: current.OwnerID, InitiatorID: current.InitiatorID,
+		TaskRevision: *current.CurrentRevision, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		AgentInstanceID: current.AgentInstanceID, AgentGeneration: current.AgentGeneration,
+		AgentSessionID: current.AgentSessionID, AgentRootSessionID: current.AgentSessionID,
+		AuthorizationVersion: current.Authorization.Version}
 }
 
 type cloudDSHPlanReadRecord struct {
@@ -228,7 +253,7 @@ func TestCloudDSHPlanMetadataIsExposedOnlyOnDirectReadTools(t *testing.T) {
 		cloudDSHSkillReadToolName, cloudDSHTaskAttachmentReadToolName,
 		cloudDSHConversationHistorySearchToolName, cloudDSHRecentHistorySummaryToolName,
 		cloudDSHCurrentHistorySearchToolName, cloudDSHCurrentMessageReadToolName, cloudDSHCurrentMessageSearchToolName,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceSearchToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceSearchToolName,
 		cloudDSHImpactMapToolName, cloudDSHGoalListToolName, cloudDSHScheduleListToolName, cloudDSHScheduleRunsToolName,
 	}
 	readNames = append(readNames, hubReadNames...)
@@ -402,6 +427,102 @@ func TestCloudDSHPlanStepReadAdmissionAndSettlement(t *testing.T) {
 			t.Fatalf("changed replay = %#v, %v settlements=%d; want unknown/conflict without replacing original receipt", replayed, replayErr, len(store.planReadSettlements))
 		}
 	})
+}
+
+func TestDesignReviewOnlyPlanBlocksWritesKeepsReadsAndUsesCurrentRevision(t *testing.T) {
+	_, store, broker, workspaceStore, current := newCloudDSHT08WorkspaceBroker(t)
+	current.AgentInstanceID, current.AgentGeneration, current.AgentSessionID = "agent-design-review", 1, "session-design-review"
+	plan := task.Plan{TaskRevision: *current.CurrentRevision, Revision: 1, Goal: "Review the table states",
+		Scope: "Data table entry and empty-state design", VerificationMethod: "Inspect the states and run focused tests",
+		CostEstimateState: "unknown", ProductChange: appProductChangePlanForTest(true),
+		Steps: []task.PlanStep{{ID: "review", Title: "Review UI states", Status: task.PlanStepPending,
+			CompletionCriteria: []string{"all four states and delivery decision are recorded"}}}}
+	store.details.Task, store.details.Plan = current, &plan
+
+	write := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "design-review-write-blocked", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0, Path: "reports/design.md", Content: "A design draft",
+	})
+	bindCloudDSHStepGateTestCall(&current, &write)
+	store.details.Task = current
+	if _, err := broker.Execute(context.Background(), current, write); domain.CodeOf(err) != domain.CodeForbidden ||
+		workspaceStore.commits != 0 || workspaceStore.workspace.Revision != 0 {
+		t.Fatalf("design-review-only plan allowed a project write: err=%v commits=%d revision=%d",
+			err, workspaceStore.commits, workspaceStore.workspace.Revision)
+	}
+	wait := ModelToolCall{CallID: "design-review-wait-blocked", Name: CloudDSHTaskWaitToolName, Arguments: `{}`}
+	bindCloudDSHStepGateTestCall(&current, &wait)
+	store.details.Task = current
+	if _, err := broker.Execute(context.Background(), current, wait); domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("design-review-only plan allowed a stateful wait action: %v", err)
+	}
+
+	read := ModelToolCall{CallID: "design-review-workspace-read", Name: cloudDSHWorkspaceListToolName,
+		Arguments: `{"expected_revision":0,"limit":10,"morde_plan_step_id":"review","morde_plan_revision":1}`}
+	bindCloudDSHStepGateTestCall(&current, &read)
+	store.details.Task = current
+	result, err := broker.Execute(context.Background(), current, read)
+	if err != nil || result.Status != AgentToolSucceeded || workspaceStore.commits != 0 {
+		t.Fatalf("design-review-only plan blocked a read: result=%#v err=%v commits=%d", result, err, workspaceStore.commits)
+	}
+
+	// A new plan revision is authoritative for the next Broker call.
+	current = store.details.Task
+	next := plan
+	next.Revision = 2
+	next.ProductChange = appProductChangePlanForTest(false)
+	store.details.Plan = &next
+	revisedWrite := workspaceToolCall(t, cloudDSHWorkspaceWriteToolName, "design-review-write-after-revision", cloudDSHWorkspaceWriteArguments{
+		ExpectedRevision: 0, Path: "reports/design.md", Content: "A design draft",
+	})
+	bindCloudDSHStepGateTestCall(&current, &revisedWrite)
+	store.details.Task = current
+	revisedResult, err := broker.Execute(context.Background(), current, revisedWrite)
+	if err != nil || revisedResult.Status != AgentToolNeedsUser || store.details.PendingRequest == nil || workspaceStore.commits != 0 {
+		t.Fatalf("new non-review-only revision was not used for write admission: result=%#v err=%v pending=%#v commits=%d",
+			revisedResult, err, store.details.PendingRequest, workspaceStore.commits)
+	}
+}
+
+func TestDesignReviewOnlyAllowsOnlyCurrentTypedTestCheckForShell(t *testing.T) {
+	checkpoint := int64(0)
+	current := task.Task{CurrentRevision: int64Pointer(1), WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint}
+	plan := task.Plan{TaskRevision: 1, Revision: 3, Steps: []task.PlanStep{{ID: "verify", Title: "Run focused tests",
+		Status: task.PlanStepPending, VerificationCheck: &task.PlanVerificationCheck{
+			Kind: task.PlanVerificationCheckTest, Basis: task.PlanVerificationCheckRiskSelected,
+			Command: "go test ./...", CoveragePaths: []string{"."},
+		}}}}
+	details := TaskDetails{Task: current, Plan: &plan}
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "verify", PlanRevision: 3}
+	call := ModelToolCall{Name: runtimeToolShellExec, Arguments: `{"workspace_id":"w1234567","command":"go test ./..."}`}
+	broker := &CloudDSHToolBroker{}
+	if !broker.designReviewOnlyToolAllowed(context.Background(), details, call, metadata) {
+		t.Fatal("exact current typed test check was blocked in design-review-only mode")
+	}
+	call.Arguments = `{"workspace_id":"w1234567","command":"rm -rf output"}`
+	if broker.designReviewOnlyToolAllowed(context.Background(), details, call, metadata) {
+		t.Fatal("unplanned shell command was admitted in design-review-only mode")
+	}
+}
+
+func TestDesignReviewOnlyRejectsExternalWriteToolsAndKeepsReadAllowlist(t *testing.T) {
+	broker := &CloudDSHToolBroker{}
+	details := TaskDetails{}
+	for _, name := range []string{cloudDSHWorkspaceWriteToolName, runtimeToolFileWrite, runtimeToolBrowserType,
+		cloudDSHPersonalUpdateToolName, cloudDSHGoalCreateToolName, cloudDSHScheduleActionToolName,
+		hubTaskToolName("morde_hub_command", "i7654321", 5), cloudDSHMCPCallToolName} {
+		call := ModelToolCall{Name: name, Arguments: `{}`}
+		if broker.designReviewOnlyToolAllowed(context.Background(), details, call, cloudDSHPlanStepArguments{}) {
+			t.Errorf("potentially mutating tool %q was allowed", name)
+		}
+	}
+	for _, name := range []string{cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHImpactMapToolName,
+		cloudDSHWebSearchToolName, cloudDSHWebReadToolName, cloudDSHMCPDiscoverToolName,
+		hubTaskToolName("morde_hub_files", "i7654321", 5)} {
+		call := ModelToolCall{Name: name, Arguments: `{}`}
+		if !broker.designReviewOnlyToolAllowed(context.Background(), details, call, cloudDSHPlanStepArguments{}) {
+			t.Errorf("read-only design tool %q was blocked", name)
+		}
+	}
 }
 
 func TestCloudDSHPlanStepReadResultDigestIncludesImages(t *testing.T) {
@@ -1133,7 +1254,10 @@ func TestCloudDSHToolBrokerAllowsTaskProgressAfterClaim(t *testing.T) {
 	}
 }
 
-func TestSelectedMCPDefinitionsDoNotDisplaceCurrentMessageSearch(t *testing.T) {
+func TestSelectedMCPDefinitionsRespectToolCapacity(t *testing.T) {
+	ctx := context.Background()
+	client := &cloudDSHMCPClientStub{}
+	broker, store, claimed := selectedMCPTestFixture(t, client)
 	definitions := []AgentToolDefinition{
 		{ModelTool: ModelTool{Name: cloudDSHCurrentHistorySearchToolName}},
 		{ModelTool: ModelTool{Name: cloudDSHCurrentMessageReadToolName}},
@@ -1142,18 +1266,35 @@ func TestSelectedMCPDefinitionsDoNotDisplaceCurrentMessageSearch(t *testing.T) {
 	for index := 0; len(definitions) < maxCloudDSHToolDefinitions-1; index++ {
 		definitions = append(definitions, AgentToolDefinition{ModelTool: ModelTool{Name: fmt.Sprintf("optional_%02d", index)}})
 	}
-	selectedMCP := []AgentToolDefinition{
-		{ModelTool: ModelTool{Name: cloudDSHMCPDiscoverToolName}},
-		{ModelTool: ModelTool{Name: cloudDSHMCPCallToolName}},
+	selectedMCP := broker.selectedMCPDefinitions(claimed)
+	fits := append([]AgentToolDefinition(nil), definitions[:len(definitions)-2]...)
+	got, err := broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, fits, selectedMCP)
+	if err != nil || len(got)+1 != maxCloudDSHToolDefinitions ||
+		!containsAgentTool(got, cloudDSHMCPDiscoverToolName) || !containsAgentTool(got, cloudDSHMCPCallToolName) {
+		t.Fatalf("both selected MCP tools should fit alongside the clarification slot: size=%d err=%v", len(got), err)
 	}
-	got := appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
-	if len(got) != len(definitions) || !containsAgentTool(got, cloudDSHCurrentHistorySearchToolName) ||
-		!containsAgentTool(got, cloudDSHCurrentMessageReadToolName) || !containsAgentTool(got, cloudDSHCurrentMessageSearchToolName) ||
-		containsAgentTool(got, cloudDSHMCPDiscoverToolName) || containsAgentTool(got, cloudDSHMCPCallToolName) {
-		t.Fatalf("optional MCP definitions displaced required history tools at capacity: got=%d history=%t read=%t search=%t MCP=%t/%t",
-			len(got), containsAgentTool(got, cloudDSHCurrentHistorySearchToolName), containsAgentTool(got, cloudDSHCurrentMessageReadToolName),
-			containsAgentTool(got, cloudDSHCurrentMessageSearchToolName),
-			containsAgentTool(got, cloudDSHMCPDiscoverToolName), containsAgentTool(got, cloudDSHMCPCallToolName))
+	for _, count := range []int{len(definitions) - 1, len(definitions)} {
+		got, err := broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions[:count], selectedMCP)
+		if len(got) != 0 || !errors.Is(err, ErrCloudDSHSelectedMCPToolCapacity) {
+			t.Fatalf("selected MCP should report capacity with %d required tools: size=%d err=%v", count, len(got), err)
+		}
+	}
+
+	resumed := claimed
+	resumed.CheckpointThroughSequence = 2
+	resumed.CheckpointDigest = bytes.Repeat([]byte{1}, sha256.Size)
+	got, err = broker.appendSelectedMCPDefinitionsWithinLimit(ctx, resumed, definitions, selectedMCP)
+	if err != nil || !reflect.DeepEqual(got, definitions) {
+		t.Fatalf("legacy capacity checkpoint should keep its tools: size=%d err=%v", len(got), err)
+	}
+
+	store.grants = nil
+	got, err = broker.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
+	if err != nil || !reflect.DeepEqual(got, definitions) {
+		t.Fatalf("unused MCP tools should yield to required tools: size=%d err=%v", len(got), err)
+	}
+	if client.listCalls != 0 || client.callCalls != 0 {
+		t.Fatal("local catalog assembly must not contact the connector")
 	}
 }
 
@@ -1672,7 +1813,7 @@ func TestCloudDSHProjectSkillUsesTaskInitiatorForHostAuthorization(t *testing.T)
 
 func TestCloudDSHSkillCatalogEmbedsEveryBuiltinWithFixedMetadata(t *testing.T) {
 	definition := cloudDSHSkillReadDefinition(true)
-	if len(cloudDSHSkillCatalog) != 29 || len(definition.Description) > 2048 ||
+	if len(cloudDSHSkillCatalog) != 31 || len(definition.Description) > 2048 ||
 		!strings.Contains(definition.Description, "Morde skill by ID") ||
 		strings.Contains(definition.Description, "Legacy Muse") || strings.Contains(definition.Description, "nanoMuse skill") {
 		t.Fatalf("skill catalog does not expose all built-ins: count=%d descriptionBytes=%d hasSkillByID=%v hasLegacy=%v hasNanoMuse=%v",
@@ -1783,13 +1924,15 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	claimed := store.details.Task
 	call := ModelToolCall{CallID: "call_dsh_clarify", Name: agentAskUserToolName,
 		Arguments: `{"question":"Which environment should I use?"}`}
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	first, err := broker.Execute(context.Background(), claimed, call)
-	if err != nil || first.Status != AgentToolNeedsUser {
+	if err != nil || first.Status != AgentToolNeedsUser || first.DeferredGate == nil {
 		t.Fatalf("clarification result = %#v, err=%v; want waiting user", first, err)
 	}
 	details, err := store.GetTask(context.Background(), claimed.ID, claimed.OwnerID)
-	if err != nil || details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" ||
-		details.Task.Lease.Owner != "" || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 || len(details.Steps) != 2 {
+	if err != nil || details.Task.Status != task.StatusRunning || details.Task.WaitingReason != "" ||
+		details.Task.Lease.Owner != claimed.Lease.Owner || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 || len(details.Steps) != 2 {
 		t.Fatalf("persisted clarification state = %#v, err=%v", details, err)
 	}
 	for _, step := range details.Steps {
@@ -1801,11 +1944,12 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	if request.TaskID != claimed.ID || request.CallID != call.CallID || request.Question != "Which environment should I use?" ||
 		request.Status != task.ClarificationPending || request.ModelStepID != details.Steps[0].ID ||
 		details.Steps[0].Kind != "model" || details.Steps[1].Kind != "clarification" || details.Steps[1].Status != task.StepWaitingUser ||
-		len(store.events) != 1 || store.events[0].Type != "task.waiting_user" {
+		request.WaitScope != task.WaitScopeStep || request.BlockedStepID != details.Steps[1].ID ||
+		len(store.events) != 1 || store.events[0].Type != "task.step_waiting_user" || len(store.toolCalls) != 1 {
 		t.Fatalf("clarification request/steps/event = %#v / %#v / %#v", request, details.Steps, store.events)
 	}
 	pending, err := broker.Reconcile(context.Background(), claimed, call, nil)
-	if err != nil || pending.Status != AgentToolNeedsUser || len(store.operations) != 0 {
+	if err != nil || pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || len(store.operations) != 0 {
 		t.Fatalf("pending clarification reconcile = %#v, err=%v; operations=%#v", pending, err, store.operations)
 	}
 	store.mu.Lock()
@@ -1819,6 +1963,8 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesClarification(t *testing.T) {
 	store.details.Task.Lease = task.Lease{Owner: "worker-2", Version: claimed.Lease.Version + 1, ExpiresAt: &expires}
 	resumed := store.details.Task
 	store.mu.Unlock()
+	bindCloudDSHStepGateTestCall(&resumed, &call)
+	store.details.Task = resumed
 	answer, err := broker.Reconcile(context.Background(), resumed, call, nil)
 	if err != nil || answer.Status != AgentToolSucceeded || answer.Output != "Use staging." ||
 		store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
@@ -1839,24 +1985,27 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesStructuredClarification(t *testi
 	}
 	call := ModelToolCall{CallID: "call_dsh_group", Name: agentAskUserToolName, Arguments: `{"question":null,"questions":[{"id":"environment","prompt":"Which environment should I use?","type":"single_choice","required":true,"allow_skip":false,"options":[{"id":"staging","label":"Staging"},{"id":"production","label":"Production"}]},{"id":"notes","prompt":"Any other constraints?","type":"free_text","required":false,"allow_skip":true,"options":[]}]}`}
 	claimed := store.details.Task
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	first, err := broker.Execute(context.Background(), claimed, call)
-	if err != nil || first.Status != AgentToolNeedsUser {
+	if err != nil || first.Status != AgentToolNeedsUser || first.DeferredGate == nil {
 		t.Fatalf("structured clarification result = %#v, err=%v; want waiting user", first, err)
 	}
 	details, err := store.GetTask(context.Background(), claimed.ID, claimed.OwnerID)
-	if err != nil || details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" ||
-		details.Task.Lease.Owner != "" || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 {
+	if err != nil || details.Task.Status != task.StatusRunning || details.Task.WaitingReason != "" ||
+		details.Task.Lease.Owner != claimed.Lease.Owner || details.Task.Usage.ToolCalls != 4 || len(details.ClarificationRequests) != 1 {
 		t.Fatalf("persisted structured clarification state = %#v, err=%v", details, err)
 	}
 	request := details.ClarificationRequests[0]
 	if request.TaskID != claimed.ID || request.CallID != call.CallID || request.Version != 1 ||
 		request.Question != "Which environment should I use?" || request.AnswerFormat != task.ClarificationAnswerStructured ||
 		request.Status != task.ClarificationPending || len(request.Questions) != 2 || request.Questions[0].ID != "environment" ||
-		request.Questions[1].ID != "notes" || request.Questions[1].Options == nil || len(details.ClarificationRequests) != 1 {
+		request.Questions[1].ID != "notes" || request.Questions[1].Options == nil || request.WaitScope != task.WaitScopeStep ||
+		len(details.ClarificationRequests) != 1 {
 		t.Fatalf("structured clarification request = %#v", request)
 	}
 	pending, err := broker.Reconcile(context.Background(), claimed, call, nil)
-	if err != nil || pending.Status != AgentToolNeedsUser || store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
+	if err != nil || pending.Status != AgentToolNeedsUser || pending.DeferredGate == nil || store.details.Task.Usage.ToolCalls != 4 || len(store.operations) != 0 {
 		t.Fatalf("pending structured clarification reconcile = %#v, err=%v; task=%#v operations=%#v",
 			pending, err, store.details.Task, store.operations)
 	}
@@ -1884,6 +2033,8 @@ func TestCloudDSHToolBrokerPersistsAndReconcilesStructuredClarification(t *testi
 	store.details.Task.Lease = task.Lease{Owner: "worker-2", Version: claimed.Lease.Version + 1, ExpiresAt: &expires}
 	resumed := store.details.Task
 	store.mu.Unlock()
+	bindCloudDSHStepGateTestCall(&resumed, &call)
+	store.details.Task = resumed
 	for range 2 {
 		answerResult, err := broker.Reconcile(context.Background(), resumed, call, nil)
 		if err != nil || answerResult.Status != AgentToolSucceeded || answerResult.Output != string(answerBytes) {
@@ -2572,11 +2723,16 @@ func TestCloudDSHToolBrokerClarificationDoesNotRunHostTool(t *testing.T) {
 	if !foundClarification {
 		t.Fatal("Host task did not expose ask_user")
 	}
-	result, err := broker.Execute(context.Background(), store.details.Task, ModelToolCall{
+	current := store.details.Task
+	call := ModelToolCall{
 		CallID: "call_dsh_host_clarify", Name: agentAskUserToolName,
 		Arguments: `{"question":"Which environment should I use?"}`,
-	})
-	if err != nil || result.Status != AgentToolNeedsUser || fixture.handlers["window.list"].calls.Load() != 0 || len(store.operations) != 0 {
+	}
+	bindCloudDSHStepGateTestCall(&current, &call)
+	store.details.Task = current
+	result, err := broker.Execute(context.Background(), current, call)
+	if err != nil || result.Status != AgentToolNeedsUser || result.DeferredGate == nil ||
+		fixture.handlers["window.list"].calls.Load() != 0 || len(store.operations) != 0 || store.details.Task.Status != task.StatusRunning {
 		t.Fatalf("Host clarification = %#v, err=%v; host calls=%d operations=%#v",
 			result, err, fixture.handlers["window.list"].calls.Load(), store.operations)
 	}
@@ -3452,5 +3608,87 @@ func cloudDSHCompletionFor(value task.Task, result string, inputs []ModelInput) 
 		AuthorizationVersion: value.Authorization.Version, AgentSessionID: value.AgentSessionID,
 		CheckpointThroughSequence: value.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), value.CheckpointDigest...),
 		Result: result, Inputs: inputs,
+	}
+}
+
+func TestOptionalWorkspaceRangeDoesNotDisplaceExistingCatalog(t *testing.T) {
+	for _, size := range []int{61, 62, 63} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			rangeTool := cloudDSHWorkspaceRangeToolDefinition("")
+			definitions := []AgentToolDefinition{
+				{ModelTool: ModelTool{Name: cloudDSHTaskPlanToolName}},
+				rangeTool,
+			}
+			for len(definitions) <= size {
+				definitions = append(definitions, AgentToolDefinition{ModelTool: ModelTool{Name: fmt.Sprintf("existing_%02d", len(definitions))}})
+			}
+			base, extra := takeCloudDSHOptionalWorkspaceRange(definitions)
+			original := append([]AgentToolDefinition(nil), base...)
+			if extra == nil || extra.Name != rangeTool.Name || len(base) != size {
+				t.Fatalf("optional range misidentified: baseline=%d range=%+v", len(base), extra)
+			}
+			got := appendCloudDSHOptionalWorkspaceRange(base, extra)
+			if !reflect.DeepEqual(got[:len(original)], original) ||
+				containsAgentTool(got, rangeTool.Name) != (size == 61) {
+				t.Fatalf("required tools changed or range consumed a reserved slot: count=%d", len(got))
+			}
+		})
+	}
+}
+
+func TestVerificationCheckBindsPlannedWorkingDirectory(t *testing.T) {
+	var check task.PlanVerificationCheck
+	if err := json.Unmarshal([]byte(`{"kind":"build","basis":"risk_selected","command":"go build ./...","coverage_paths":["server"],"working_directory":"server"}`), &check); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := int64(0)
+	details := TaskDetails{Task: task.Task{WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint},
+		Plan: &task.Plan{Steps: []task.PlanStep{{ID: "build", VerificationCheck: &check}}}}
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "build"}
+	call := ModelToolCall{Name: runtimeToolShellExec, Arguments: `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/home/gem/workspace/w1234567/server"}`}
+	if _, err := cloudDSHVerificationCheckForCall(details, metadata, call); err != nil {
+		t.Fatalf("planned build in its exact Workspace subdirectory rejected: %v", err)
+	}
+}
+
+func TestVerificationCheckWorkingDirectoryAdmission(t *testing.T) {
+	checkpoint := int64(0)
+	metadata := cloudDSHPlanStepArguments{HasStepID: true, StepID: "build"}
+	cases := []struct {
+		name, workingDirectory, command, arguments string
+		want                                       bool
+	}{
+		{"legacy root", "", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, true},
+		{"explicit root", ".", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, true},
+		{"root explicit cwd denied", ".", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/a/w1234567"}`, false},
+		{"valid subdir", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/server"}`, true},
+		{"nested subdir", "web/portal", "npm run typecheck", `{"workspace_id":"w1234567","command":"npm run typecheck","cwd":"/other/prefix/w1234567/web/portal"}`, true},
+		{"missing cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./..."}`, false},
+		{"empty cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":""}`, false},
+		{"relative cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"w1234567/server"}`, false},
+		{"wrong workspace suffix", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w7654321/server"}`, false},
+		{"wrong directory", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/other"}`, false},
+		{"extra directory", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/server/other"}`, false},
+		{"noncanonical cwd", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/workspaces/w1234567/other/../server"}`, false},
+		{"double slash", "server", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host//w1234567/server"}`, false},
+		{"escaped plan cwd", "server/../other", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","cwd":"/host/w1234567/other"}`, false},
+		{"case spoof field", "", "go build ./...", `{"workspace_id":"w1234567","command":"go build ./...","CWD":"/host/w1234567"}`, false},
+		{"go test remains root only", "server", "go test ./...", `{"workspace_id":"w1234567","command":"go test ./...","cwd":"/host/w1234567/server"}`, false},
+		{"go test root", "", "go test ./...", `{"workspace_id":"w1234567","command":"go test ./..."}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			check := &task.PlanVerificationCheck{Kind: task.PlanVerificationCheckBuild, Basis: task.PlanVerificationCheckRiskSelected,
+				Command: tc.command, CoveragePaths: []string{"."}, WorkingDirectory: tc.workingDirectory}
+			if strings.HasPrefix(tc.command, "go test ") {
+				check.Kind = task.PlanVerificationCheckTest
+			}
+			details := TaskDetails{Task: task.Task{WorkspaceID: "w1234567", WorkspaceCheckpointRevision: &checkpoint},
+				Plan: &task.Plan{Steps: []task.PlanStep{{ID: "build", VerificationCheck: check}}}}
+			got, err := cloudDSHVerificationCheckForCall(details, metadata, ModelToolCall{Name: runtimeToolShellExec, Arguments: tc.arguments})
+			if (err == nil && got != nil) != tc.want {
+				t.Fatalf("working directory admission got check=%+v error=%v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }

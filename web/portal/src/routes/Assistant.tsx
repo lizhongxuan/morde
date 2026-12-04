@@ -10,14 +10,13 @@ import type { ConversationDeliveryStatus, HostEmbedTicket, HostEmbedTicketReques
   TaskActivityPage, TaskActivityRecord, TaskActivityScope, TaskStepOutputStream } from '../app/api';
 import type { components } from '../api/schema';
 import { readK2TaskProjection } from '../app/k2-task-projection';
-import type { K2ResultReview } from '../app/k2-task-projection';
 import type { MessageOutboxEntry } from '../app/use-message-outbox';
 import { useMessageOutbox } from '../app/use-message-outbox';
 import { useMessageVariantOutbox } from '../app/use-message-variant-outbox';
 import type { MessageVariantOutboxEntry } from '../app/use-message-variant-outbox';
 import { buildMessageVariantTimeline, createMessageVariant, messageVariantActionLabel } from '../app/message-variants';
 import type { VersionableMessage } from '../app/message-variants';
-import { clearProcessingRetryKey, processingRetryKey } from '../app/message-processing-retry';
+import { clearProcessingRetryKey, processingRetryKey, retryEligibilityNeedsRefresh } from '../app/message-processing-retry';
 import { routingFailureText, userVisibleRoutingStatusText } from '../app/message-status';
 import { maxMessageBytes, needsMessageUpload, uploadMessage } from '../app/message-upload';
 import { conversationTitleFromText, firstOutboxConversationMessage, messageOutbox, outboxReceiptRequest } from '../app/message-outbox';
@@ -38,6 +37,7 @@ import { ScreenPagination } from '../components/ScreenPagination';
 import { TaskApprovalCard } from '../components/TaskApprovalCard';
 import { sha256Hex } from './personal-data-store';
 import { extractAssistantPDFArtifact } from './assistant-pdf';
+import { taskSearchQuery, taskSearchResults } from './task-search-results';
 import { assistantComposerDraftIdentity, AssistantDraftPreviewURLRegistry, assistantComposerDraftScope, assistantDraftStorage } from './assistant-drafts';
 import type { AssistantComposerDraft } from './assistant-drafts';
 import './AssistantSidebar.css';
@@ -52,6 +52,7 @@ type ConversationResponseMode = 'short' | 'long_form';
 type ConversationMessageRequest = components['schemas']['AcceptConversationMessageRequest'] & { response_mode?: ConversationResponseMode };
 type TaskSummary = Awaited<ReturnType<typeof portalApi.tasks>>['items'][number];
 type Task = Awaited<ReturnType<typeof portalApi.task>>;
+type TaskExternalWait = NonNullable<Task['external_wait']>;
 type AssistantTaskAttention = {
   kind: 'needs_user_action' | 'recovering' | 'paused_retryable' | 'interrupted' | 'result_unverified';
   reason: string;
@@ -61,14 +62,19 @@ type AssistantTaskAttention = {
 type AssistantTaskStatusInput = {
   status: string;
   event_sequence?: number;
+  current_step?: string | null;
   current_revision?: number | null;
   desired_revision?: number | null;
+  current_revision_started?: boolean;
   result_message_published?: boolean;
   result_message_pending?: boolean;
+  outcome?: Task['outcome'];
   result_review?: TaskSummary['result_review'];
   validation?: TaskSummary['validation'];
   waiting_reason?: string | null;
+  external_wait?: Task['external_wait'];
   initiator_id?: string;
+  steps?: Task['steps'];
   pending_request?: Task['pending_request'] | null;
   clarification_request?: Task['clarification_request'] | null;
   attention?: unknown;
@@ -91,9 +97,11 @@ function taskModelRecoveryRetryIsAvailable(task: AssistantTaskStatusInput): bool
     task.result_message_published !== true;
 }
 type TaskStep = Task['steps'][number];
-type TaskPlanStep = NonNullable<Task['plan']>['steps'][number];
 type TaskStepDetail = Awaited<ReturnType<typeof portalApi.taskStepDetail>>;
-type TaskStepDetailWithExecution = Omit<TaskStepDetail, 'execution'> & { execution?: TaskStepDetail['execution'] | null };
+type TaskStepDetailWithExecution = Omit<TaskStepDetail, 'execution' | 'tool_evidence'> & {
+  execution?: TaskStepDetail['execution'] | null;
+  tool_evidence?: { status: NonNullable<TaskStepDetail['tool_evidence']>['status']; receipt?: { result_sha256?: string } };
+};
 type TaskStepSourceLocation = NonNullable<TaskStepDetail['source_locations']>[number];
 type TaskValidationClaim = NonNullable<Task['validation_detail']>['claims'][number];
 type TaskArtifact = Task['artifacts'][number];
@@ -272,21 +280,42 @@ function isFileDeliveryIntentClarification(callID: string | null | undefined): b
 function taskAttentionActionIsAvailable(task: AssistantTaskStatusInput, action: AssistantTaskAttention['action'], actorID?: string,
   requireInitiator = true): boolean {
   if (!actorID || (requireInitiator && (!task.initiator_id || actorID !== task.initiator_id))) return false;
+  const rawAttention = task.attention;
+  const attention = rawAttention && typeof rawAttention === 'object' && !Array.isArray(rawAttention)
+    ? rawAttention as Partial<AssistantTaskAttention> : null;
+  const trustedCurrentAction = !requireInitiator && attention?.kind === 'needs_user_action' && attention.action === action &&
+    Number.isSafeInteger(task.event_sequence) && Number.isSafeInteger(attention.event_sequence) &&
+    attention.event_sequence === task.event_sequence &&
+    (action === 'approve' ? attention.reason === 'approval_required' : attention.reason === 'clarification_required');
+  const currentStepGate = (stepID: string | undefined, revision: number | undefined, kind: 'tool' | 'clarification') => {
+    const parkedReason = kind === 'tool' ? 'approval_required' : 'clarification_required';
+    const activeTaskState = task.status === 'running' || (task.status === 'waiting_user' &&
+      task.waiting_reason === parkedReason && task.current_step === stepID);
+    if (!trustedCurrentAction || !activeTaskState || !stepID || !Number.isSafeInteger(revision) ||
+        !Number.isSafeInteger(task.current_revision) || task.current_revision !== task.desired_revision ||
+        revision !== task.current_revision) return false;
+    return task.steps?.some((step) => step.id === stepID && step.kind === kind && step.status === 'waiting_user' &&
+      step.task_revision === revision) === true;
+  };
   if (action === 'approve') {
-    if (task.status !== 'waiting_user' ||
-        (requireInitiator && !['approval', 'approval_required'].includes(task.waiting_reason ?? ''))) return false;
     const approval = task.pending_request;
+    const stepGate = approval?.wait_scope === 'step' && currentStepGate(approval.blocked_step_id, approval.task_revision, 'tool');
+    const wholeTaskGate = task.status === 'waiting_user' && approval?.wait_scope !== 'step' &&
+      (!requireInitiator || ['approval', 'approval_required'].includes(task.waiting_reason ?? ''));
+    if (!wholeTaskGate && !stepGate) return false;
     if (!approval || approval.status !== 'pending') return false;
     const expiresAt = approval.expires_at === null ? null : Date.parse(approval.expires_at);
     return expiresAt === null || (Number.isFinite(expiresAt) && expiresAt > Date.now());
   }
   if (action === 'clarify') {
     const clarification = task.clarification_request;
+    const stepGate = clarification?.wait_scope === 'step' &&
+      currentStepGate(clarification.blocked_step_id, clarification.task_revision, 'clarification');
     const waitingForClarification = task.status === 'waiting_user' &&
-      (!requireInitiator || task.waiting_reason === 'clarification_required');
+      clarification?.wait_scope !== 'step' && (!requireInitiator || task.waiting_reason === 'clarification_required');
     const activeFileDeliveryChoice = clarification?.call_id === routeFileDeliveryIntentClarificationCallID &&
       (task.status === 'running' || task.status === 'pausing' || task.status === 'paused');
-    return Boolean(clarification?.question && (waitingForClarification || activeFileDeliveryChoice));
+    return Boolean(clarification?.question && (waitingForClarification || activeFileDeliveryChoice || stepGate));
   }
   return false;
 }
@@ -303,7 +332,72 @@ function taskAttentionActionIsAvailableForCurrentUser(task: AssistantTaskStatusI
   return taskAttentionActionIsAvailable(task, action, actorID);
 }
 
+function isCurrentMinimalDiffStep(task: AssistantTaskStatusInput, step: TaskStep): boolean {
+  return task.status === 'waiting_user' && task.waiting_reason === 'minimal_diff_violation' &&
+    Number.isSafeInteger(task.current_revision) && task.current_revision! >= 0 &&
+    task.current_revision === task.desired_revision && step.id === task.current_step &&
+    task.steps?.filter((candidate) => candidate.id === step.id).length === 1 &&
+    step.task_revision === task.current_revision && ['result', 'verification', 'verify'].includes(step.kind) && step.status === 'unknown';
+}
+
+function minimalDiffAttention(task: AssistantTaskStatusInput): AssistantTaskAttentionView | null {
+  if (task.status !== 'waiting_user' || task.waiting_reason !== 'minimal_diff_violation') return null;
+  let label = '计划范围待核对，已暂停交付';
+  let detail = '交付已暂停，请在原会话说明如何处理。';
+  const step = task.steps?.find((candidate) => candidate.id === task.current_step);
+  if (step && isCurrentMinimalDiffStep(task, step) &&
+      (step.detail_state === 'available' || step.detail_state === 'not_recorded') &&
+      step.summary_truncated === false && typeof step.summary === 'string' && Array.from(step.summary).length <= 120 &&
+      !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(step.summary)) {
+    const actual = '实际改动超出了计划范围，已暂停交付。';
+    const records = '文件操作记录超出了计划范围，已暂停交付。';
+    const hasActualChange = step.summary === actual ||
+      (step.summary.startsWith(actual + '涉及文件：') && step.summary.length > (actual + '涉及文件：').length);
+    if (hasActualChange || step.summary === records) {
+      label = hasActualChange ? '实际改动超出计划范围，已暂停交付' : '文件操作记录超出计划范围，已暂停交付';
+      const safe = safeTaskActivityText(step.summary, 120);
+      const explanation = safe.truncated || safe.value !== step.summary ? hasActualChange ? actual : records : safe.value;
+      detail = `${explanation} 请在原会话说明如何处理。`;
+    }
+  }
+  return { kind: 'interrupted', label, detail, action: null };
+}
+
+const unfixedCandidateSummary = '文件已保存，但尚不能确认它们属于本次任务的最终交付版本。';
+
+function isCurrentUnfixedCandidateStep(task: AssistantTaskStatusInput, step: TaskStep): boolean {
+  if (task.status !== 'completed' || !Number.isSafeInteger(task.current_revision) || task.current_revision! < 0 ||
+      task.current_revision !== task.desired_revision || !task.current_step || step.id !== task.current_step ||
+      task.steps?.filter((item) => item.id === step.id).length !== 1 || step.status !== 'succeeded' ||
+      step.summary_truncated !== false || step.summary !== unfixedCandidateSummary) return false;
+  if (step.kind === 'result' && step.title === 'Complete cloud task') {
+    return step.task_revision == null || step.task_revision === task.current_revision;
+  }
+  return step.kind === 'verification' && step.title === 'Verify cloud task output' &&
+    step.task_revision === task.current_revision;
+}
+
+function hasUnfixedCandidateSummary(step: TaskStep): boolean {
+  return typeof step.summary === 'string' && step.summary.trim().startsWith(unfixedCandidateSummary);
+}
+
+function unfixedCandidateAttention(task: AssistantTaskStatusInput): AssistantTaskAttentionView | null {
+  const step = task.steps?.find((item) => item.id === task.current_step);
+  if (!step || !isCurrentUnfixedCandidateStep(task, step)) return null;
+  return { kind: 'result_unverified', label: '交付版本未固定', detail: unfixedCandidateSummary, action: null };
+}
+
 function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: string): AssistantTaskAttentionView | null {
+  const unfixedCandidate = unfixedCandidateAttention(task);
+  if (unfixedCandidate) return unfixedCandidate;
+  const minimalDiff = minimalDiffAttention(task);
+  if (minimalDiff) return minimalDiff;
+  if (task.status === 'waiting_user' && task.waiting_reason === 'legacy_requirements_unresolved') {
+    return { kind: 'interrupted', label: '原有要求待核对，已暂停', detail: '现有记录不足以确认哪些要求仍适用。', action: null };
+  }
+  if (task.status === 'waiting_user' && task.waiting_reason === 'workspace_range_repeat') {
+    return { kind: 'interrupted', label: '重复读取已暂停', detail: '已有读取结果已保留。请在原会话补充要核对的范围或下一步目标。', action: null };
+  }
   const rawAttention = task.attention;
   if (rawAttention && typeof rawAttention === 'object' && !Array.isArray(rawAttention)) {
     const attention = rawAttention as Partial<AssistantTaskAttention>;
@@ -375,6 +469,62 @@ function taskAttentionPresentation(task: AssistantTaskStatusInput, actorID?: str
   return { kind: 'interrupted', label: '已中断', detail: '这次任务已暂停，当前没有可用的继续操作。', action: null };
 }
 
+const taskExternalWaitEventLabels: Record<TaskExternalWait['wake_event_types'][number], string> = {
+  connector_state_changed: '连接器状态变化',
+  device_online: '电脑重新上线',
+  external_confirmation: '收到外部确认',
+  resource_changed: '关联资源变化',
+  workspace_changed: '工作区内容变化',
+};
+
+type TaskExternalWaitPresentation = {
+  label: string;
+  detail: string;
+  requirements: string[];
+  wakeEvents: string[];
+  recheckAt: string | null;
+  expiryDetail: string;
+};
+
+function taskExternalWaitPresentation(task: AssistantTaskStatusInput): TaskExternalWaitPresentation | null {
+  const wait = task.external_wait;
+  if (!wait || !Number.isSafeInteger(task.current_revision) || !Number.isSafeInteger(task.desired_revision) ||
+      task.current_revision !== task.desired_revision || wait.task_revision !== task.current_revision ||
+      !Number.isSafeInteger(wait.wait_sequence) || wait.wait_sequence < 1 || wait.requirements.length === 0 ||
+      wait.requirements.length > 64 || wait.requirements.some((requirement) =>
+        typeof requirement !== 'string' || requirement.trim().length === 0 || requirement.length > 2048 || requirement.includes('\0')) ||
+      wait.wake_event_types.length === 0 || wait.wake_event_types.length > 5 ||
+      wait.wake_event_types.some((eventType) => !Object.hasOwn(taskExternalWaitEventLabels, eventType)) ||
+      !Number.isFinite(Date.parse(wait.expires_at))) return null;
+  const expiresAt = Date.parse(wait.expires_at);
+  const recheckAt = wait.recheck_at === null ? null : Date.parse(wait.recheck_at);
+  if ((wait.recheck_at !== null && (recheckAt === null || !Number.isFinite(recheckAt) || recheckAt > expiresAt)) ||
+      (new Set(wait.wake_event_types).size !== wait.wake_event_types.length)) return null;
+
+  if (task.status === 'queued' && task.waiting_reason === 'external_conditions' && (wait.state === 'active' || wait.state === 'ready')) {
+    return {
+      label: wait.state === 'ready' ? '等待服务端复查' : '等待外部条件',
+      detail: wait.state === 'ready' ? '服务端已安排复查，外部条件是否满足仍待核实。' : '收到相关变化或到达复查时间后，服务端会核实下列条件。',
+      requirements: wait.requirements,
+      wakeEvents: wait.wake_event_types.map((eventType) => taskExternalWaitEventLabels[eventType]),
+      recheckAt: wait.recheck_at,
+      expiryDetail: `等待期限：${formatDate(wait.expires_at)}。${wait.expiry_action === 'pause' ? '到期后，任务会暂停。' : '到期后，系统会再次检查并继续。'}`,
+    };
+  }
+  if (task.status === 'paused' && task.waiting_reason === 'external_conditions_expired' &&
+      wait.state === 'expired' && wait.expiry_action === 'pause') {
+    return {
+      label: '等待已到期，任务已暂停',
+      detail: '等待期限已到；任务保留了已完成的工作，尚未核实的条件仍待处理。',
+      requirements: wait.requirements,
+      wakeEvents: wait.wake_event_types.map((eventType) => taskExternalWaitEventLabels[eventType]),
+      recheckAt: null,
+      expiryDetail: `到期时间：${formatDate(wait.expires_at)}。`,
+    };
+  }
+  return null;
+}
+
 function UserMessageContent({ content, attachmentIDs = [] }: { content: string; attachmentIDs?: string[] }) {
   const [expanded, setExpanded] = useState(false);
   const isLong = content.length > 600 || content.split(/\r?\n/u).length > 8;
@@ -420,6 +570,22 @@ function hasCompleteVerifiedArtifactProof(artifact: TaskArtifact): boolean {
     && (artifact.workspace_revision ?? -1) >= 0 && Number.isSafeInteger(artifact.size_bytes)
     && (artifact.size_bytes ?? -1) >= 0 && /^[a-f0-9]{64}$/iu.test(artifact.sha256 ?? '')
     && Boolean(artifact.path.trim()) && Boolean(artifact.media_type.trim());
+}
+
+function taskArtifactRevisionStatus(task: Pick<Task, 'current_revision'>, artifact: TaskArtifact): 'current' | 'history' | 'unknown' {
+  if (Number.isSafeInteger(task.current_revision) && (task.current_revision ?? -1) >= 0 &&
+      Number.isSafeInteger(artifact.task_revision) && artifact.task_revision === task.current_revision) return 'current';
+  if (Number.isSafeInteger(task.current_revision) && (task.current_revision ?? -1) >= 0 &&
+      Number.isSafeInteger(artifact.task_revision) && (artifact.task_revision ?? -1) >= 0 &&
+      artifact.task_revision! < task.current_revision!) return 'history';
+  return 'unknown';
+}
+
+function taskArtifactRevisionLabel(task: Pick<Task, 'current_revision'>, artifact: TaskArtifact): string {
+  const artifactRevision = Number.isSafeInteger(artifact.task_revision) && (artifact.task_revision ?? -1) >= 0
+    ? `Task 修订 ${artifact.task_revision}` : 'Task 修订待确认';
+  const status = taskArtifactRevisionStatus(task, artifact);
+  return `${artifactRevision} · ${status === 'current' ? '当前修订产物' : status === 'history' ? '历史产物' : '修订归属待确认'}`;
 }
 
 function hostEmbedTargetPlan(host: ComputerHostOption): HostEmbedTicketRequest['targets'] {
@@ -683,7 +849,7 @@ function publicConversationMessage(message: ConversationMessage): ConversationMe
   const rows = tail.split('\n').map((row) => row.replace(/^- /u, ''));
   if (message.sources.some((source) => rows.some((row) =>
     row.startsWith(`${source.task_id} r${source.task_revision}：FAIL（`)))) {
-    warnings.push('有检查未通过，可在任务详情查看。');
+    warnings.push('有检查未通过，可在任务工作项查看。');
   }
   // Preserve safety-critical warnings when projecting a saved legacy receipt.
   if (rows.some((row) => /^q[a-z0-9]+ r\d+ 其他操作账本：(?:[1-9]\d* 条待处理|\d+ 条待处理、[1-9]\d* 条未知待对账)/u.test(row) ||
@@ -702,6 +868,7 @@ function mergeTaskAssistantMessages(items: ConversationMessage[], tasks: Task[])
 const terminalTaskStatuses = new Set<Task['status']>(['completed', 'failed', 'cancelled']);
 const terminalDeliveryWaitingReasons = new Set([
   'mcp_result_unknown', 'hub_action_unknown', 'tool_result_unknown', 'target_result_unknown', 'dsh_recovery_unresolved',
+  'legacy_requirements_unresolved',
 ]);
 const conversationReplyRefreshDelaysMs = [1_000, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 60_000] as const;
 
@@ -719,6 +886,25 @@ function taskHasPendingRevision(task?: { current_revision?: number | null; desir
   return task?.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision;
 }
 
+function taskApprovalCardAnchorID(taskID: string, approvalID: string, version: number): string {
+  return `task-approval-${encodeURIComponent(taskID)}-${encodeURIComponent(approvalID)}-${version}`;
+}
+
+function taskClarificationCardAnchorID(taskID: string, clarificationID: string, version: number): string {
+  return `task-clarification-${encodeURIComponent(taskID)}-${encodeURIComponent(clarificationID)}-${version}`;
+}
+
+function taskValidationStateText(task: Pick<Task, 'current_revision' | 'desired_revision' | 'validation'>): string {
+  if (!Number.isSafeInteger(task.current_revision) || taskHasPendingRevision(task)) return '当前修订待确认';
+  switch (task.validation?.state) {
+    case 'PASS': return '通过';
+    case 'PASS+NOTES': return '通过，有说明';
+    case 'FAIL': return '未通过';
+    case 'pending': return '待验证';
+    default: return '未记录';
+  }
+}
+
 function isTaskStartPlanMessage(message: { role: string; message_kind?: string }): boolean {
   return message.message_kind === 'task_start_plan';
 }
@@ -729,6 +915,7 @@ function isAppliedTaskReplyMessage(
   afterSequence: number,
   assistantMessage?: Task['assistant_message'],
   currentRevision?: Task['current_revision'],
+  formalOutcome?: Task['outcome'],
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
       message.sequence <= afterSequence) return false;
@@ -743,6 +930,11 @@ function isAppliedTaskReplyMessage(
   const snapshotRevision = assistantMessage?.task_revision;
   const snapshotIsCurrent = !Number.isSafeInteger(currentRevision) || snapshotRevision === currentRevision;
   const revision = Number.isSafeInteger(currentRevision) ? currentRevision : snapshotRevision;
+  if (formalOutcome) {
+    return formalOutcome.version === 1 && formalOutcome.state === 'published' &&
+      (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
+      formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+  }
   const resultEventSequence = snapshotIsCurrent ? assistantMessage?.result_event_sequence : undefined;
   if (Number.isSafeInteger(revision)) {
     // A late structured result from an earlier revision must not end the refresh
@@ -762,7 +954,7 @@ function isAppliedTaskReplyMessage(
 
 type ConversationFileItem =
   | { kind: 'attachment'; key: string; attachmentID: string; messageID: string; index: number; createdAt: string }
-  | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; artifact: TaskArtifact };
+  | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; revisionLabel: string; artifact: TaskArtifact };
 // shortcut: stream four tasks per tab; the rest use 1.5s snapshot polling until task events are multiplexed.
 const maxTaskEventStreams = 4;
 function resolveTaskSnapshotStatus(task: Task | undefined, status: AssistantDisplayMessage['snapshotStatus']): AssistantDisplayMessage['snapshotStatus'] {
@@ -1049,8 +1241,8 @@ function stepPresentationTitle(title: string): string {
     .find((value) => title.startsWith(value));
   if (!prefix) return title;
   const name = title.slice(prefix.length);
-  if (name === 'morde_web_search' || name.includes('searxng_web_search')) return '搜索网页';
-  if (name === 'morde_web_read' || name.includes('web_url_read')) return '读取网页';
+  if (name === 'morde_web_search' || name === 'searxng_web_search') return '搜索网页';
+  if (name === 'morde_web_read' || name === 'web_url_read') return '读取网页';
   if (name === 'morde_workspace_list') return '查看电脑文件';
   if (name === 'morde_workspace_read') return '读取电脑文件';
   if (name === 'morde_workspace_search') return '搜索工作区文件';
@@ -1059,7 +1251,7 @@ function stepPresentationTitle(title: string): string {
   if (['write_file', 'file_write', 'workspace_write_file'].includes(name)) return '保存电脑文件';
   if (['list_files', 'file_list', 'workspace_list_files'].includes(name)) return '查看电脑文件';
   if (['delete_file', 'file_delete', 'workspace_delete_file'].includes(name)) return '删除电脑文件';
-  if (prefix === mcpPrefix) return name.startsWith('morde_mcp_') ? '使用 MCP 工具' : `使用 MCP 工具：${name}`;
+  if (prefix === mcpPrefix) return '使用 MCP 工具';
   if (name.startsWith('browser_')) return '操作浏览器';
   if (name.startsWith('desktop_')) return '操作云端电脑';
   if (name.startsWith('file_')) return '处理文件';
@@ -1068,10 +1260,9 @@ function stepPresentationTitle(title: string): string {
 }
 
 function stepDetailToolName(step: TaskStep, fallback?: string | null): string | undefined {
-  const prefix = 'Run cloud dsh MCP tool: ';
-  if (!step.title.startsWith(prefix)) return fallback ?? undefined;
-  const name = step.title.slice(prefix.length);
-  return name.startsWith('morde_mcp_') || !name ? 'MCP 工具' : name;
+  const title = taskActivityStepTitle(step);
+  if (title !== '使用工具' || step.detail_state === 'restricted' || step.tool_name) return title;
+  return taskToolNameLabel(fallback) ?? title;
 }
 
 function stepDetailObject(step: TaskStep, object: string | null): string | null {
@@ -1080,8 +1271,9 @@ function stepDetailObject(step: TaskStep, object: string | null): string | null 
 }
 
 type TaskAgent = NonNullable<Task['agents']>[number];
-type TaskAgentActivityGroup = { id: string; title: string; agentID: string | null; currentActivity: string | null; steps: TaskStep[] };
-type TaskAgentActivityItem = { kind: 'step'; step: TaskStep } | { kind: 'tool_group'; id: string; steps: TaskStep[] };
+type TaskAgentActivityGroup = { title: string; agentID: string | null; isMain: boolean; currentActivity: string | null; steps: TaskStep[] };
+type TaskAgentActivityItem = { kind: 'step'; step: TaskStep }
+  | { kind: 'record'; record: TaskActivityRecord };
 
 const taskActivityHistoryPageLimit = 32;
 const taskActivityAfterPageLimit = 16;
@@ -1104,7 +1296,29 @@ function taskActivityTypeLabel(type: string): string {
   }
 }
 
-function taskActivityStatusPresentation(record: TaskActivityRecord): { label: string; style: 'running' | 'succeeded' | 'failed' | 'unknown' } {
+function taskActivityRecordTitle(type: string): string {
+  switch (type) {
+    case 'assistant_message': case 'assistant': case 'conversation': return '对话';
+    case 'plan': return '任务计划';
+    case 'reasoning': case 'reasoning_text': case 'reasoning_summary': case 'thinking': return '分析任务';
+    case 'delegation': case 'delegated': return '协作任务';
+    case 'result': case 'return': return '协作结果';
+    case 'tool': case 'tool_call': return '使用工具';
+    default: return '工作项';
+  }
+}
+
+function taskActivityRecordContentIsUserFacing(record: TaskActivityRecord): boolean {
+  return (record.type === 'assistant_message' || record.type === 'return') &&
+    ['succeeded', 'completed', 'complete', 'recorded'].includes(record.status) &&
+    ['available', 'complete', 'partial', 'truncated'].includes(record.content_state);
+}
+
+function taskActivityStatusPresentation(record: TaskActivityRecord): { label: string; style: string } {
+  if (['delegation', 'delegated'].includes(record.type) && !['restricted', 'expired'].includes(record.content_state)) {
+    return record.status === 'failed' ? { label: '委派失败', style: 'failed' } : { label: '已委派', style: 'delegated' };
+  }
+  if (record.type === 'return' && taskActivityRecordContentIsUserFacing(record)) return { label: '已回传', style: 'returned' };
   switch (record.content_state) {
     case 'not_recorded': case 'unrecorded': return { label: '未记录', style: 'unknown' };
     case 'truncated': case 'partial': return { label: '已记录部分', style: 'unknown' };
@@ -1114,7 +1328,7 @@ function taskActivityStatusPresentation(record: TaskActivityRecord): { label: st
   }
   switch (record.status) {
     case 'running': case 'started': case 'processing': return { label: '进行中', style: 'running' };
-    case 'delegated': return { label: '已委派', style: 'succeeded' };
+    case 'delegated': return { label: '已委派', style: 'delegated' };
     case 'succeeded': case 'completed': case 'complete': case 'recorded': return { label: '已记录', style: 'succeeded' };
     case 'failed': return { label: '失败', style: 'failed' };
     case 'pending': case 'unknown': case 'unconfirmed': return { label: '结果待核对', style: 'unknown' };
@@ -1143,17 +1357,7 @@ function taskActivityCompletenessText(value: string): string {
     case 'expired': return '记录已过期';
     case 'restricted': return '内容受权限限制';
     case 'failed': case 'unavailable': return '读取失败';
-    default: return '完整性待确认';
-  }
-}
-
-function taskActivitySourceText(value: string): string {
-  switch (value) {
-    case 'checkpoint': case 'dsh_checkpoint': return '已提交的 Agent 检查点';
-    case 'task_plan': case 'plan': return '任务计划记录';
-    case 'tool_step': case 'task_step': return '任务工具记录';
-    case 'agent_message': case 'session_event': return 'Agent 会话记录';
-    default: return '记录来源待确认';
+    default: return '记录暂不完整';
   }
 }
 
@@ -1170,20 +1374,80 @@ function mergeTaskActivityRecord(records: Map<string, TaskActivityRecord>, incom
 }
 const emptyTaskActivityPages: TaskActivityPage[] = [];
 
-function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conversationID, onOpenRecord, renderStep }: {
+const taskMarks = {
+  success: { icon: 'checkCircle', label: '成功完成' },
+  failed: { icon: 'crossCircle', label: '失败' },
+  pending: { icon: 'clock', label: '待处理' },
+} as const;
+type TaskMark = keyof typeof taskMarks;
+
+function workItemMark(status: string): TaskMark {
+  if (status === 'succeeded' || status === 'returned') return 'success';
+  if (status === 'failed' || status === 'cancelled') return 'failed';
+  return 'pending';
+}
+
+function TaskStatusIcon({ state, label, hint = label, id }: { state: TaskMark; label: string; hint?: string; id?: string }) {
+  return <span className={'task-status-icon is-' + state} id={id} role="img" aria-label={label} title={hint}>
+    <MordeIcon name={taskMarks[state].icon} />
+  </span>;
+}
+
+function TaskRunIndicator({ status, hint }: { status: string; hint: string }) {
+  const running = taskActivityIsExecuting(status);
+  return <span className={'task-run-indicator ' + (running ? 'is-running' : 'is-stopped')}
+    role="img" aria-label={running ? '运行中' : '未运行'} title={hint}>
+    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <circle className="task-run-track" cx="12" cy="12" r="8" />
+      <g className="task-run-orbit"><path d="M12 4a8 8 0 0 1 7.3 4.7" /><circle cx="12" cy="4" r="1.5" /></g>
+      <circle className="task-run-center" cx="12" cy="12" r="2" />
+    </svg>
+  </span>;
+}
+
+function TaskItemHeading({ title, label, children }: { title: string; label: string; children?: ReactNode }) {
+  return <header className="task-item-heading">
+    <h3 className="task-item-title" tabIndex={-1} aria-description={label}>{title}</h3>
+    {children && <div className="task-item-meta">{children}</div>}
+  </header>;
+}
+
+function TaskWorkRow({ taskID, recordID, kind, title, summary, state, label, onOpen }: {
+  taskID: string; recordID: string; kind: 'step' | 'activity'; title: string; summary: string;
+  state: { label: string; style: string }; label: string; onOpen?: (origin: HTMLButtonElement) => void;
+}) {
+  const id = 'task-work-' + taskID + '-' + kind + '-' + recordID;
+  const attrs = { id, className: 'task-activity-step-button task-work-item',
+    'data-task-step-id': kind === 'step' ? recordID : undefined,
+    'data-task-activity-id': kind === 'activity' ? recordID : undefined };
+  const stateID = id + '-state';
+  const content = <>
+    <TaskStatusIcon state={workItemMark(state.style)} label={state.label} id={stateID} />
+    <span className="task-work-copy"><strong>{title}</strong>{summary && <small>{summary}</small>}</span>
+    {state.style !== 'succeeded' && <span className="task-work-status" aria-hidden="true">{state.label}</span>}
+    {onOpen && <span className="task-work-arrow"><MordeIcon name="chevronRight" /></span>}
+  </>;
+  return onOpen ? <button {...attrs} type="button" aria-label={label} aria-describedby={stateID}
+    onClick={event => onOpen(event.currentTarget)}>{content}</button> : <div {...attrs}>{content}</div>;
+}
+
+type TaskActivityContext = {
   task: Task;
-  group: TaskAgentActivityGroup;
   actorID: string;
   serviceInstanceID: string;
   conversationID: string;
-  onOpenRecord: (taskID: string, record: TaskActivityRecord) => void;
+};
+type TaskActivityGroupProps = TaskActivityContext & {
+  group: TaskAgentActivityGroup;
+  onOpenRecord: (taskID: string, record: TaskActivityRecord, origin: HTMLButtonElement) => void;
   renderStep: (step: TaskStep) => ReactNode;
-}) {
+};
+
+function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationID }: TaskActivityContext, agentID: string | null) {
   const queryClient = useQueryClient();
   const canQuery = Boolean(actorID && serviceInstanceID && conversationID);
-  const queryScope: TaskActivityScope = group.agentID ? { agentID: group.agentID } : { scope: 'unassigned' };
-  const scopeKey = group.agentID ? `agent:${group.agentID}` : 'unassigned';
-  const hasActivityScope = Boolean(group.agentID) || group.id === 'unassigned';
+  const queryScope: TaskActivityScope = agentID ? { agentID } : { scope: 'unassigned' };
+  const scopeKey = agentID ? `agent:${agentID}` : 'unassigned';
   const historyKey = useMemo(() => ['task-activity', actorID, serviceInstanceID, conversationID, task.id, scopeKey] as const,
     [actorID, conversationID, scopeKey, serviceInstanceID, task.id]);
   const updatesKey = useMemo(() => ['task-activity-after', actorID, serviceInstanceID, conversationID, task.id, scopeKey] as const,
@@ -1198,7 +1462,7 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
       const next = lastPage.next_cursor;
       return next && allPages.length < taskActivityHistoryPageLimit && !allPageParams.includes(next) ? next : undefined;
     },
-    enabled: canQuery && hasActivityScope,
+    enabled: canQuery,
     staleTime: 0,
     gcTime: 5 * 60_000,
     retry: false,
@@ -1239,7 +1503,7 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
       watermarkCursor.current = cursor;
       return { items: pages.flatMap((item) => item.items), hasMore: true };
     },
-    enabled: canQuery && hasActivityScope && Boolean(history.data),
+    enabled: canQuery && Boolean(history.data),
     staleTime: 0,
     gcTime: 5 * 60_000,
     retry: false,
@@ -1261,29 +1525,24 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
   const refetchUpdates = updates.refetch;
   useEffect(() => {
     const isExecuting = taskActivityIsExecuting(task.status);
-    if (wasExecuting.current && !isExecuting && canQuery && hasActivityScope) {
+    if (wasExecuting.current && !isExecuting && canQuery) {
       void refetchHistory();
       void refetchUpdates();
     }
     wasExecuting.current = isExecuting;
-  }, [canQuery, hasActivityScope, refetchHistory, refetchUpdates, task.status]);
+  }, [canQuery, refetchHistory, refetchUpdates, task.status]);
 
   const historyPages = history.data?.pages ?? emptyTaskActivityPages;
-  const allRecords = useMemo(() => {
+  const revoked = isResourceNoLongerAccessible(history.error) || isResourceNoLongerAccessible(updates.error);
+  const visibleRecords = useMemo(() => {
+    if (revoked) return [];
     const records = new Map<string, TaskActivityRecord>();
     historyPages.forEach((page) => page.items.forEach((item) => mergeTaskActivityRecord(records, item)));
     updates.data?.items.forEach((item) => mergeTaskActivityRecord(records, item));
-    const linkedToolStepIDs = new Set(task.steps.map((step) => step.id));
+    const linkedToolStepIDs = new Set(task.steps.filter(step => step.kind === 'tool').map(step => step.id));
     return Array.from(records.values()).filter((item) =>
       !(item.step_id && linkedToolStepIDs.has(item.step_id) && ['tool', 'tool_call'].includes(item.type)));
-  }, [historyPages, task.steps, updates.data?.items]);
-  const revoked = isResourceNoLongerAccessible(history.error) || isResourceNoLongerAccessible(updates.error);
-  const visibleRecords = revoked ? [] : allRecords;
-  const stableRecordName = group.agentID
-    ? visibleRecords.find((item) => item.display_name && item.agent_id === group.agentID)?.display_name : null;
-  const groupTitle = stableRecordName ? safeTaskActivityText(stableRecordName, 80).value : group.title;
-  const transientFailure = (history.isError && isTransientNetworkError(history.error)) ||
-    (updates.isError && isTransientNetworkError(updates.error));
+  }, [historyPages, revoked, task.steps, updates.data?.items]);
   useEffect(() => {
     if (!revoked) return;
     void queryClient.cancelQueries({ queryKey: historyKey });
@@ -1292,57 +1551,88 @@ function TaskAgentActivityScope({ task, group, actorID, serviceInstanceID, conve
     queryClient.removeQueries({ queryKey: updatesKey });
   }, [historyKey, queryClient, revoked, updatesKey]);
 
-  const hasVisibleData = group.steps.length > 0 || group.currentActivity !== null || visibleRecords.length > 0;
-  if (!hasVisibleData && (!hasActivityScope || (!history.isPending && !history.isError))) return null;
-  return <section className="task-agent-group" key={group.id}>
+  return { visibleRecords, history, updates, revoked,
+    loading: canQuery && (history.isPending || (Boolean(history.data) && updates.isPending)),
+    atHistoryLimit: historyPages.length >= taskActivityHistoryPageLimit && Boolean(historyPages.at(-1)?.next_cursor) };
+}
+
+function MainTaskActivityGroup(props: TaskActivityGroupProps) {
+  const unassigned = useTaskActivitySource(props, null);
+  return <TaskActivityGroup {...props} unassigned={unassigned} />;
+}
+
+function TaskActivityGroup({ unassigned, ...props }: TaskActivityGroupProps & { unassigned?: ReturnType<typeof useTaskActivitySource> }) {
+  const { task, group, onOpenRecord, renderStep } = props;
+  const source = useTaskActivitySource(props, group.agentID);
+  const sources = unassigned ? [source, unassigned] : [source];
+  const assignedRecords = source.visibleRecords;
+  const fallbackRecords = unassigned?.visibleRecords;
+  const visibleRecords = useMemo(() => {
+    if (!fallbackRecords?.length) return assignedRecords;
+    const records = new Map(assignedRecords.map(record => [record.id, record]));
+    fallbackRecords.forEach(record => mergeTaskActivityRecord(records, record));
+    return Array.from(records.values());
+  }, [assignedRecords, fallbackRecords]);
+  const sourceName = assignedRecords.find(item => item.display_name && item.agent_id === group.agentID)?.display_name ?? group.title;
+  const childNumber = /^SUBAGENT ([\d.]+)$/u.exec(sourceName)?.[1];
+  const groupTitle = group.isMain ? '主助手' : childNumber ? `协作助手 ${childNumber}` : '协作助手';
+
+  const readable = sources.filter(item => !item.revoked);
+  const revoked = readable.length !== sources.length;
+  const historyErrors = readable.filter(item => item.history.isError);
+  const retryable = historyErrors.filter(item => !isTransientNetworkError(item.history.error));
+  const updatesFailed = readable.some(item => item.updates.isError);
+  const earlier = readable.filter(item => item.history.hasNextPage);
+  const fetchingEarlier = earlier.some(item => item.history.isFetchingNextPage);
+  const catchingUp = readable.some(item => item.updates.data?.hasMore);
+  const loadingRecords = readable.some(item => item.loading);
+  if (!group.steps.length && !group.currentActivity && !visibleRecords.length && !earlier.length && !catchingUp &&
+    !loadingRecords && !revoked && !historyErrors.length && !updatesFailed) return null;
+  return <section className="task-agent-group">
     <h4><strong>{groupTitle}</strong><span aria-hidden="true" /></h4>
     {group.currentActivity && <p className="muted task-agent-current-activity" role="status">{group.currentActivity}</p>}
-    {group.steps.length > 0 && taskAgentActivityItems(group.steps).map((item) => item.kind === 'step' ? renderStep(item.step) :
-      <TaskAgentToolBatch key={item.id} steps={item.steps} renderStep={renderStep} />)}
-    {visibleRecords.map((record) => {
-      const title = safeTaskActivityText(record.title || taskActivityTypeLabel(record.type), 120).value;
-      const preview = record.preview ? taskActivitySnippet(record.preview, 120) : null;
-      const state = taskActivityStatusPresentation(record);
-      const statusID = `task-activity-record-status-${task.id}-${record.id}`;
-      return <button key={record.id} data-task-activity-id={record.id} type="button"
-        className="task-activity-step-button task-work-item"
-        aria-label={`查看${taskActivityTypeLabel(record.type)}工作项：${title}`}
-        aria-describedby={statusID} onClick={() => onOpenRecord(task.id, record)}>
-        <span className={`task-step-icon status-${state.style}`} aria-hidden="true" />
-        <span className="task-work-copy"><strong>{taskActivityTypeLabel(record.type)} · {title}</strong>
-          {preview && <small>{preview}</small>}
-        </span>
-        <span className="task-work-status" id={statusID}>{state.label}</span>
-        <span className="task-work-arrow" aria-hidden="true">›</span>
-      </button>;
-    })}
-    {group.steps.length > 0 && visibleRecords.length > 0 &&
-      <p className="muted task-agent-current-activity" role="note">Agent 会话记录按其事件顺序显示；与任务步骤之间的先后关系未确认。</p>}
-    {history.isPending && hasActivityScope && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
-    {revoked && <p className="task-step-detail-message" role="status">当前账号已不能读取此 Agent 的过程记录。</p>}
-    {!revoked && history.isError && <p className="task-step-detail-message" role={transientFailure ? 'status' : 'alert'}>
-      Agent 过程记录暂不可用。{!transientFailure && <button type="button" className="button button-small button-secondary"
-        onClick={() => void history.refetch()}>重试</button>}
+    <ol className="task-work-timeline" aria-label={groupTitle + '的工作项'}>
+      {taskAgentActivityItems(group.steps, visibleRecords).map(item => {
+        if (item.kind === 'step') return <li key={'step:' + item.step.id}>{renderStep(item.step)}</li>;
+        const record = item.record;
+        const readable = taskActivityRecordContentIsUserFacing(record);
+        const preview = readable && record.preview ? safeTaskActivityText(record.preview, 160).value.replace(/\*\*([^*]+)\*\*/gu, '$1') : '';
+        const title = taskActivityRecordTitle(record.type);
+        const state = taskActivityStatusPresentation(record);
+        const typeLabel = taskActivityTypeLabel(record.type);
+        const label = title === '对话' ? '查看对话工作项' : '查看' + typeLabel + '工作项：' + title;
+        return <li key={'record:' + record.id}><TaskWorkRow taskID={task.id} recordID={record.id} kind="activity"
+          title={title} summary={preview} state={state} label={label}
+          onOpen={readable ? origin => onOpenRecord(task.id, record, origin) : undefined} /></li>;
+      })}
+    </ol>
+    {loadingRecords && <p className="muted" role="status">正在读取已提交的 Agent 记录…</p>}
+    {revoked && <p className="task-step-detail-message" role="status">部分过程记录已超出当前账号的查看权限。</p>}
+    {historyErrors.length > 0 && <p className="task-step-detail-message" role={retryable.length ? 'alert' : 'status'}>
+      Agent 过程记录暂不可用。{retryable.length > 0 && <button type="button" className="button button-small button-secondary"
+        onClick={() => retryable.forEach(item => void item.history.refetch())}>重试</button>}
     </p>}
-    {!revoked && updates.isError && <p className="task-step-detail-message" role="status">新增过程记录暂不可用，显示最近一次已确认内容。</p>}
-    {!revoked && history.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
-      disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>
-      {history.isFetchingNextPage ? '正在读取…' : '读取更早记录'}
+    {updatesFailed && <p className="task-step-detail-message" role="status">新增过程记录暂不可用，显示最近一次已确认内容。</p>}
+    {earlier.length > 0 && <button type="button" className="button button-small button-secondary task-activity-load-more"
+      disabled={fetchingEarlier} onClick={() => earlier.forEach(item => void item.history.fetchNextPage())}>
+      {fetchingEarlier ? '正在读取…' : '读取更早记录'}
     </button>}
-    {!revoked && historyPages.length >= taskActivityHistoryPageLimit && historyPages.at(-1)?.next_cursor &&
+    {readable.some(item => item.atHistoryLimit) &&
       <p className="muted" role="status">已达到本次过程记录读取页数上限。</p>}
-    {!revoked && updates.data?.hasMore && <p className="muted" role="status">正在补读已提交的过程记录…</p>}
+    {catchingUp && <p className="muted" role="status">正在补读已提交的过程记录…</p>}
   </section>;
 }
 
-function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID, conversationID }: {
+function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID, conversationID, isMainAssistantMessage }: {
   taskID: string;
   record: TaskActivityRecord;
   actorID: string;
   serviceInstanceID: string;
   conversationID: string;
+  isMainAssistantMessage: boolean;
 }) {
   const queryClient = useQueryClient();
+  const canShowContent = taskActivityRecordContentIsUserFacing(record);
   const queryKey = useMemo(() => ['task-activity-content', actorID, serviceInstanceID, conversationID, taskID, record.id] as const,
     [actorID, conversationID, record.id, serviceInstanceID, taskID]);
   const detail = useInfiniteQuery({
@@ -1354,7 +1644,7 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
       const next = lastPage.next_cursor;
       return next && allPages.length < taskActivityHistoryPageLimit && !allPageParams.includes(next) ? next : undefined;
     },
-    enabled: Boolean(actorID && serviceInstanceID && conversationID),
+    enabled: Boolean(actorID && serviceInstanceID && conversationID) && canShowContent,
     retry: false,
     gcTime: 0,
   });
@@ -1365,30 +1655,35 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
     queryClient.removeQueries({ queryKey, exact: true });
   }, [detail.error, inaccessible, queryClient, queryKey]);
   const pages = detail.data?.pages ?? [];
+  const sourceMatches = pages.length > 0 && pages.every((page) => page.id === record.id &&
+    ['agent_checkpoint', 'dsh_checkpoint'].includes(page.source));
   const content = pages.flatMap((page) => typeof page.content === 'string' ? [page.content] : []).join('');
   const hasContent = pages.some((page) => typeof page.content === 'string');
   const completeness = pages[0]?.completeness ?? record.content_state;
-  const source = pages[0]?.source;
   const detailUnavailable = inaccessible;
-  return <section className="task-step-detail" aria-label="Agent 记录详情">
-    <p><strong>类型</strong> {taskActivityTypeLabel(record.type)}</p>
-    <p><strong>状态</strong> {taskActivityStatusPresentation(record).label}</p>
-    <p><strong>内容状态</strong> {taskActivityCompletenessText(completeness)}</p>
-    {source && <p><strong>来源</strong> {taskActivitySourceText(source)}</p>}
-    {record.display_name && <p><strong>Agent</strong> {safeTaskActivityText(record.display_name, 80).value}</p>}
-    {record.task_version === null ? <p><strong>任务版本</strong> 未确认</p>
-      : <p><strong>任务版本</strong> {record.task_version}</p>}
-    {detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
-      : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
-        : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
-          <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
-          : <>
-            {hasContent ? <pre>{safeTaskActivityText(content, 1_048_576).value}</pre>
-              : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
-            {detail.isError && <p className="task-step-detail-message" role="status">后续内容暂不可用，已保留当前已读取部分。
-              <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
-          </>}
-    {!detailUnavailable && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
+  const state = taskActivityStatusPresentation(record);
+  const recordContent = safeTaskActivityText(content, 1_048_576);
+  const recordMessage = !canShowContent ? <p className="task-step-detail-message" role="status">{record.content_state === 'not_recorded'
+    ? '内容未记录' : '这项工作暂没有可展示的内容。'}</p>
+    : detailUnavailable ? <p className="task-step-detail-message" role="status">当前账号已不能读取此记录。</p>
+    : detail.isPending && !detail.data ? <p className="task-step-detail-message" role="status">正在读取已提交记录…</p>
+      : detail.isError && !detail.data ? <p className="task-step-detail-message" role="alert">记录详情暂不可用。
+        <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>
+        : !sourceMatches ? <p className="task-step-detail-message" role="status">记录来源暂无法确认。</p> : <>
+          {hasContent ? isMainAssistantMessage ? <ChatMarkdown content={recordContent.value} /> : <pre>{recordContent.value}</pre>
+            : <p className="task-step-detail-message" role="status">{taskActivityContentStateText(completeness)}</p>}
+          {recordContent.truncated && <p className="task-step-detail-message" role="status">此消息过长，超过当前显示上限的部分已省略。</p>}
+          {detail.isError && <p className="task-step-detail-message" role="status">后续内容暂不可用，已保留当前已读取部分。
+            <button type="button" className="button button-small button-secondary" onClick={() => void detail.refetch()}>重试</button></p>}
+        </>;
+  return <section className={`task-step-detail${isMainAssistantMessage ? ' task-agent-message-detail' : ''}`} aria-label="Agent 记录详情">
+    <TaskItemHeading title={taskActivityRecordTitle(record.type)} label={state.label}>
+      {state.style !== 'succeeded' && state.label}
+    </TaskItemHeading>
+    {recordMessage}
+    {!detailUnavailable && sourceMatches && ['truncated', 'partial'].includes(completeness) &&
+      <p className="task-step-detail-message">{taskActivityCompletenessText(completeness)}</p>}
+    {!detailUnavailable && sourceMatches && detail.hasNextPage && <button type="button" className="button button-small button-secondary task-activity-load-more"
       disabled={detail.isFetchingNextPage} onClick={() => void detail.fetchNextPage()}>
       {detail.isFetchingNextPage ? '正在读取…' : '读取更多内容'}
     </button>}
@@ -1399,14 +1694,14 @@ function TaskActivityRecordDetails({ taskID, record, actorID, serviceInstanceID,
 
 function taskAgentCurrentActivity(agent: TaskAgent): string | null {
   if (!agent.activity_phase || !agent.activity_state) return null;
-  const phaseLabels = { model: '模型', tool: '工具', subagent: '子 Agent', checkpoint: '检查点' } as const;
+  const phaseLabels = { model: '思考', tool: '工具操作', subagent: '协作任务', checkpoint: '保存进度' } as const;
   const phaseLabel = phaseLabels[agent.activity_phase as keyof typeof phaseLabels];
   if (!phaseLabel) return null;
   const phaseActivity = {
-    model: { started: '模型：正在响应', waiting: '模型：等待响应' },
-    tool: { started: '工具：正在执行', waiting: '工具：等待结果' },
-    subagent: { started: '子 Agent：正在运行', waiting: '子 Agent：等待响应' },
-    checkpoint: { started: '检查点：正在保存', waiting: '检查点：等待服务端确认' },
+    model: { started: '正在思考', waiting: '正在等待回复' },
+    tool: { started: '正在使用工具', waiting: '正在等待工具结果' },
+    subagent: { started: '协作助手正在处理', waiting: '正在等待协作结果' },
+    checkpoint: { started: '正在保存进度', waiting: '正在等待进度保存' },
   } as const;
   const terminal = { completed: '已完成', failed: '执行失败', cancelled: '已取消' } as const;
   const terminalLabel = terminal[agent.activity_state as keyof typeof terminal];
@@ -1420,12 +1715,35 @@ function latestTaskSnapshot(previous: unknown, next: unknown): unknown {
   return oldTask && oldTask.id === newTask.id && oldTask.event_sequence > newTask.event_sequence ? oldTask : newTask;
 }
 
+// These summaries indicate fields withheld by the service. They contain no tool input or result.
+const omittedToolInputs = new Set([
+  'Web request; raw query parameters and page contents are omitted.',
+  'Workspace request; file contents and write payloads are omitted.',
+  'Connector request; raw parameters and response are omitted.',
+  'Tool request; raw parameters and output are omitted for safety.',
+  'Web search request; query was omitted because it could not be safely displayed.',
+  'News search request; query was omitted because it could not be safely displayed.',
+  'Publisher source search request; query was omitted because it could not be safely displayed.',
+]);
+const genericToolCompletion = /^(?:the cloud dsh (?:mcp )?tool completed and its result was saved|the hostless workspace tool completed and its result was checked)\.?$/iu;
+
+function TaskToolField({ label, value }: { label: string; value: string }) {
+  const preview = safeTaskActivityText(value.replace(/\s+/gu, ' ').trim(), 180);
+  return <div className="task-tool-field"><span className="task-tool-label">{label}</span>
+    {preview.truncated || value.split('\n').length > 5 ? <details className="task-tool-text">
+      <summary><span className="task-tool-preview">{preview.value}</span><span className="task-tool-more">展开全文</span><span className="task-tool-less">收起全文</span></summary>
+      <p>{value}</p>
+    </details> : <p>{value}</p>}
+  </div>;
+}
+
 function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceID }: {
   task: Task; step: TaskStep; conversationID: string; actorID: string; serviceInstanceID: string;
 }) {
   const client = useQueryClient();
   const { notify, dismiss } = useToast();
   const [accessRevoked, setAccessRevoked] = useState(false);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const queryKey = useMemo(() => ['task-step-detail', actorID, serviceInstanceID, conversationID, task.id, step.id] as const,
     [actorID, conversationID, serviceInstanceID, step.id, task.id]);
   const revokeOutputAccess = useCallback(() => {
@@ -1438,8 +1756,18 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     queryFn: async ({ signal }) => {
       const result = await portalApi.taskStepDetail(task.id, step.id, signal) as TaskStepDetailWithExecution;
       if (result.task_id !== task.id || result.step_id !== step.id) throw new Error('详情身份不匹配');
-      return result.detail_state === 'available' ? result : { ...result, object: null, input: null, result: null,
-        execution: null, content_evidence: undefined };
+      if (result.detail_state === 'available') return result;
+      const expired = result.detail_state === 'expired';
+      const duration = result.execution?.duration_ms;
+      const evidence = result.tool_evidence;
+      const digest = evidence?.receipt?.result_sha256;
+      const receipt = expired && ['succeeded', 'failed'].includes(step.status) && evidence?.status === step.status &&
+        typeof digest === 'string' && /^[0-9a-f]{64}$/u.test(digest) ? { status: evidence.status, receipt: { result_sha256: digest } } : undefined;
+      return { task_id: result.task_id, step_id: result.step_id, event_sequence: result.event_sequence,
+        tool_name: '', detail_state: result.detail_state, object: null, input: null, result: null, truncated: false,
+        ...(expired && typeof duration === 'number' && Number.isSafeInteger(duration) && duration >= 0
+          ? { execution: { duration_ms: duration } } : {}),
+        ...(receipt ? { tool_evidence: receipt } : {}) };
     },
     enabled: Boolean(actorID && serviceInstanceID && conversationID) && !accessRevoked,
     retry: false,
@@ -1488,34 +1816,40 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
   const toolName = stepDetailToolName(step, data.tool_name);
   const object = stepDetailObject(step, data.object);
   if (data.detail_state === 'available' && data.event_sequence < task.event_sequence) return <p className="task-step-detail-message" role="status">正在读取详情…</p>;
-  const safeToolName = toolName ? safeTaskActivityText(toolName, 160) : null;
-  const safeObject = object !== null ? safeTaskActivityText(object) : null;
-  const safeInput = data.input !== null ? safeTaskActivityText(data.input) : null;
-  const safeResult = data.result !== null ? safeTaskActivityText(data.result) : null;
+  const safeObject = object && object !== data.tool_name ? safeTaskActivityText(object) : null;
+  const safeInput = data.input && !omittedToolInputs.has(data.input.trim()) ? safeTaskActivityText(data.input) : null;
+  const safeResult = data.result !== null && step.status === 'succeeded' && !genericToolCompletion.test(data.result.trim())
+    ? safeTaskActivityText(data.result) : null;
   const contentEvidence = data.detail_state === 'available' && step.status === 'succeeded' &&
     data.content_evidence && typeof data.content_evidence === 'object' &&
     typeof data.content_evidence.preview === 'string' && data.content_evidence.preview.length > 0 &&
     data.content_evidence.preview.length <= 4_096 && /^[0-9a-f]{64}$/u.test(data.content_evidence.sha256) &&
     typeof data.content_evidence.truncated === 'boolean' ? data.content_evidence : null;
   const safeContentEvidence = contentEvidence ? safeTaskActivityText(contentEvidence.preview, 4_096) : null;
+  const isWebSearch = ['morde_web_search', 'searxng_web_search'].includes(data.tool_name);
+  const searchResults = isWebSearch && safeContentEvidence
+    ? taskSearchResults(safeContentEvidence.value, contentEvidence?.truncated === true || safeContentEvidence.truncated) : [];
+  const searchQuery = isWebSearch && safeInput ? taskSearchQuery(safeInput.value) : null;
   const sourceLocations = data.detail_state === 'available' && step.status === 'succeeded' &&
     Array.isArray(data.source_locations) ? data.source_locations : [];
-  const execution = data.detail_state === 'available' && data.execution && !Array.isArray(data.execution) &&
+  const execution = (data.detail_state === 'available' || data.detail_state === 'expired') && data.execution && !Array.isArray(data.execution) &&
     typeof data.execution === 'object' ? data.execution : null;
   const isShell = data.tool_name === 'shell_exec';
   const executionText = (value: unknown) => typeof value === 'string' ? safeTaskActivityText(value, 8_192) : null;
   const executionNumber = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const location = executionText(execution?.location);
   const command = executionText(execution?.command);
-  const parameters = executionText(execution?.parameters);
-  const cwd = executionText(execution?.working_directory);
-  const hasStdout = typeof execution?.stdout === 'string';
-  const hasStderr = typeof execution?.stderr === 'string';
+  const location = isShell ? executionText(execution?.location) : null;
+  const cwd = isShell ? executionText(execution?.working_directory) : null;
   const confirmedResult = data.detail_state === 'available' && ['succeeded', 'failed'].includes(step.status);
+  const duration = executionNumber(execution?.duration_ms);
+  const toolEvidence = data.detail_state === 'available' || data.detail_state === 'expired' ? data.tool_evidence : undefined;
+  const receiptDigest = ['succeeded', 'failed'].includes(step.status) && toolEvidence?.status === step.status &&
+    toolEvidence.receipt?.result_sha256 && /^[0-9a-f]{64}$/u.test(toolEvidence.receipt.result_sha256)
+    ? toolEvidence.receipt.result_sha256 : null;
   const safeStdout = confirmedResult ? safeTaskStepOutput(execution?.stdout) : null;
   const safeStderr = confirmedResult ? safeTaskStepOutput(execution?.stderr) : null;
-  const duration = executionNumber(execution?.duration_ms);
-  const exitCode = executionNumber(execution?.exit_code);
+  const exitCode = confirmedResult ? executionNumber(execution?.exit_code) : null;
+  const timedOut = confirmedResult && execution?.timed_out === true;
   const stdoutBytes = executionNumber(execution?.stdout_total_bytes);
   const stderrBytes = executionNumber(execution?.stderr_total_bytes);
   const stdoutOmitted = executionNumber(execution?.stdout_omitted_bytes);
@@ -1526,62 +1860,76 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     execution?.stdout_detail_truncated === true || (stdoutOmitted ?? 0) > 0 || (stdoutBytes !== null && stdoutBytes > stdoutPrefixBytes));
   const canReadFullStderr = confirmedResult && isShell && Boolean(safeStderr?.truncated || execution?.stderr_truncated === true ||
     execution?.stderr_detail_truncated === true || (stderrOmitted ?? 0) > 0 || (stderrBytes !== null && stderrBytes > stderrPrefixBytes));
+  const visibleInput = !isWebSearch && toolName !== '读取网页' ? safeInput : null;
+  const truncated = data.truncated || [safeObject, visibleInput, safeResult].some((field) => field?.truncated);
+  const hasExecutionResult = exitCode !== null || timedOut || safeStdout || safeStderr ||
+    canReadFullStdout || canReadFullStderr;
   return <div className="task-step-detail" aria-label="动作详情">
-    {safeToolName && <p><strong>工具</strong> {safeToolName.value}</p>}
-    <p><strong>时间</strong> {formatDate(step.created_at)}</p>
     {data.detail_state !== 'available' ? <p role="status">{unavailable[data.detail_state]}</p> : <>
-      {safeObject && <p><strong>对象</strong> {safeObject.value || '（空）'}</p>}
-      {safeInput && <p><strong>输入</strong> {safeInput.value || '（空）'}</p>}
-      {safeResult && <p><strong>结果</strong> {safeResult.value || '（空结果）'}</p>}
-      {safeContentEvidence && contentEvidence && <details className="task-step-web-evidence">
-        <summary>查看已记录网页内容片段</summary>
-        <p>这是工具返回的网页文本预览，不是结构化来源链接或独立事实核验。</p>
-        <pre>{safeContentEvidence.value}</pre>
-        {contentEvidence.truncated && <p>只显示有界预览；完整内容的 SHA-256 为 <code>{contentEvidence.sha256}</code>。</p>}
-        {!contentEvidence.truncated && <p>完整记录的 SHA-256 为 <code>{contentEvidence.sha256}</code>。</p>}
-      </details>}
-      {sourceLocations.length > 0 && <details className="task-step-web-evidence task-step-source-locations">
+      {searchQuery && <div className="task-search-query"><p>{searchQuery}</p></div>}
+      {searchResults.length > 0 ? <section className="task-search-results" aria-label="搜索结果">
+        <div className="task-search-results-heading"><h3>搜索结果</h3><span>{searchResults.length} 条</span></div>
+        <ol>{searchResults.map((result, index) => <li key={`${result.url ?? result.title}:${index}`}>
+          <details className="task-search-result">
+            <summary><span className="task-search-number">{index + 1}</span><span className="task-search-source">
+              <strong>{result.title}</strong><small>{result.host ?? '来源不可用'}</small></span><MordeIcon name="chevronRight" /></summary>
+            <div className="task-search-description"><p>{result.description ?? '未记录摘要。'}</p></div>
+          </details>
+        </li>)}</ol>
+        {contentEvidence?.truncated && <p className="task-step-detail-message">记录已截断，可能还有更多结果。</p>}
+      </section> : <>
+        {safeObject && <TaskToolField label={toolName === '读取网页' ? '页面地址' : '对象'} value={safeObject.value} />}
+        {safeContentEvidence && <TaskToolField label="网页摘录" value={safeContentEvidence.value} />}
+        {contentEvidence?.truncated && <p className="task-step-detail-message">网页摘录已截短。</p>}
+      </>}
+      {command && <TaskToolField label="命令" value={command.value} />}
+      {location && <TaskToolField label="执行位置" value={location.value} />}
+      {cwd && <TaskToolField label="工作目录" value={cwd.value} />}
+      {visibleInput && <TaskToolField label="输入" value={visibleInput.value} />}
+      {!safeContentEvidence && safeResult && <TaskToolField label="结果" value={safeResult.value || '（空结果）'} />}
+      {safeContentEvidence && safeResult && safeResult.value !== safeContentEvidence.value &&
+        <TaskToolField label="结果" value={safeResult.value || '（空结果）'} />}
+      {isShell && !command && !hasExecutionResult && <p>执行详情未记录或不可用。</p>}
+      {isWebSearch && !searchQuery && !safeObject && !safeContentEvidence && !safeResult && <p>没有可展示的搜索结果。</p>}
+      {!safeObject && !command && !safeResult && !safeContentEvidence && !visibleInput && !sourceLocations.length &&
+        !hasExecutionResult && !isShell && !isWebSearch && <p>没有可展示的输入或结果。</p>}
+      {!isWebSearch && sourceLocations.length > 0 && <details className="task-step-web-evidence task-step-source-locations">
         <summary>查看记录的位置</summary>
-        <p>位置来自已完成工具步骤的记录；它们不代表回答内容已通过独立核验。</p>
-        <ul>
-          {sourceLocations.map((source, index) => renderTaskStepSourceLocation(source, index))}
-        </ul>
+        <ul>{sourceLocations.map((source, index) => renderTaskStepSourceLocation(source, index))}</ul>
       </details>}
-      {execution ? <>
-        {(location || isShell) && <p><strong>执行位置</strong> {location?.value || '未记录'}</p>}
-        {(command || isShell) && <p><strong>命令</strong> {command?.value || '未记录'}</p>}
-        {parameters && <p><strong>参数</strong> {parameters.value || '（空）'}</p>}
-        {(cwd || isShell) && <p><strong>工作目录</strong> {cwd?.value || '未记录'}</p>}
-        {(duration !== null || isShell) && <p><strong>耗时</strong> {duration === null ? '未记录' : `${duration} 毫秒`}</p>}
-        {(exitCode !== null || isShell) && <p><strong>退出码</strong> {exitCode ?? '未记录'}</p>}
-        {(typeof execution.timed_out === 'boolean' || isShell) && <p><strong>是否超时</strong> {typeof execution.timed_out === 'boolean' ? (execution.timed_out ? '是' : '否') : '未记录'}</p>}
-        {(safeStdout || canReadFullStdout) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
-          step.id, task.current_revision ?? null, step.task_revision ?? null, 'stdout'])}
-          label="标准输出" value={safeStdout?.value ?? ''} stream="stdout" canReadFullOutput={canReadFullStdout}
-          taskID={task.id} stepID={step.id} actorID={actorID} serviceInstanceID={serviceInstanceID}
-          taskRevision={task.current_revision ?? step.task_revision ?? null} onAccessRevoked={revokeOutputAccess}
-          clientTruncated={safeStdout?.truncated ?? false}
-          truncated={execution.stdout_truncated === true}
-          runtimeTruncated={execution.stdout_runtime_truncated === true} detailTruncated={execution.stdout_detail_truncated === true}
-          omittedBytes={stdoutOmitted} />}
-        {!safeStdout && !canReadFullStdout && (hasStdout || isShell) && <p><strong>标准输出</strong> 未记录</p>}
-        {stdoutBytes !== null && <p><strong>标准输出字节数</strong> {stdoutBytes} 字节</p>}
-        {(safeStderr || canReadFullStderr) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
-          step.id, task.current_revision ?? null, step.task_revision ?? null, 'stderr'])}
-          label="错误输出" value={safeStderr?.value ?? ''} stream="stderr" canReadFullOutput={canReadFullStderr}
-          taskID={task.id} stepID={step.id} actorID={actorID} serviceInstanceID={serviceInstanceID}
-          taskRevision={task.current_revision ?? step.task_revision ?? null} onAccessRevoked={revokeOutputAccess}
-          clientTruncated={safeStderr?.truncated ?? false}
-          truncated={execution.stderr_truncated === true}
-          runtimeTruncated={execution.stderr_runtime_truncated === true} detailTruncated={execution.stderr_detail_truncated === true}
-          omittedBytes={stderrOmitted} />}
-        {!safeStderr && !canReadFullStderr && (hasStderr || isShell) && <p><strong>错误输出</strong> 未记录</p>}
-        {stderrBytes !== null && <p><strong>错误输出字节数</strong> {stderrBytes} 字节</p>}
-        {[location, command, parameters, cwd].some((field) => field?.truncated) && <p>执行信息在界面显示时截断。</p>}
-      </> : isShell && <p>执行详情未记录或不可用。</p>}
-      {data.object === null && data.input === null && data.result === null && !execution && !isShell && <p>没有可展示的输入或结果。</p>}
-      {(data.truncated || [safeToolName, safeObject, safeInput, safeResult].some((field) => field?.truncated)) && <p>详情已截断。</p>}
+      {!isWebSearch && execution && hasExecutionResult ? <div className="task-execution-result">
+          {exitCode !== null && <p><strong>退出码</strong> {exitCode}</p>}
+          {timedOut && <p role="status">执行已超时。</p>}
+          {(safeStdout || canReadFullStdout) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
+            step.id, task.current_revision ?? null, step.task_revision ?? null, 'stdout'])}
+            label="标准输出" value={safeStdout?.value ?? ''} stream="stdout" canReadFullOutput={canReadFullStdout}
+            taskID={task.id} stepID={step.id} actorID={actorID} serviceInstanceID={serviceInstanceID}
+            taskRevision={task.current_revision ?? step.task_revision ?? null} onAccessRevoked={revokeOutputAccess}
+            clientTruncated={safeStdout?.truncated ?? false}
+            truncated={execution.stdout_truncated === true}
+            runtimeTruncated={execution.stdout_runtime_truncated === true} detailTruncated={execution.stdout_detail_truncated === true}
+            omittedBytes={stdoutOmitted} />}
+          {(safeStderr || canReadFullStderr) && <TaskStepOutput key={JSON.stringify([actorID, serviceInstanceID, conversationID, task.id,
+            step.id, task.current_revision ?? null, step.task_revision ?? null, 'stderr'])}
+            label="错误输出" value={safeStderr?.value ?? ''} stream="stderr" canReadFullOutput={canReadFullStderr}
+            taskID={task.id} stepID={step.id} actorID={actorID} serviceInstanceID={serviceInstanceID}
+            taskRevision={task.current_revision ?? step.task_revision ?? null} onAccessRevoked={revokeOutputAccess}
+            clientTruncated={safeStderr?.truncated ?? false}
+            truncated={execution.stderr_truncated === true}
+            runtimeTruncated={execution.stderr_runtime_truncated === true} detailTruncated={execution.stderr_detail_truncated === true}
+            omittedBytes={stderrOmitted} />}
+      </div> : null}
+      {[command, location, cwd].some((field) => field?.truncated) && <p className="task-step-detail-message">执行信息在界面显示时截断。</p>}
+      {truncated && <p className="task-step-detail-message">详情已截断。</p>}
     </>}
+    {(duration !== null || receiptDigest) && <details className="task-step-web-evidence"
+      onToggle={(event) => setEvidenceOpen(event.currentTarget.open)}>
+      <summary>查看执行依据</summary>
+      {evidenceOpen && <>
+        {duration !== null && <p><strong>耗时</strong> {duration} 毫秒</p>}
+        {receiptDigest && <><p>执行回执校验值 · SHA-256</p><pre>{receiptDigest}</pre></>}
+      </>}
+    </details>}
     {step.failure_reason === 'connector_rate_limited' && step.retry_after_at && Number.isFinite(Date.parse(step.retry_after_at)) && !step.retryable &&
       <p role="status">连接器限流，最早可在 {formatDate(step.retry_after_at)} 后手动重试。</p>}
   </div>;
@@ -1676,7 +2024,7 @@ function TaskResultSources({ task }: { task: Task }) {
   const locationsByID = new Map((evidence.source_locations ?? []).map((source) => [source.id, source]));
   return <section className="task-activity-k2 task-result-sources" aria-label="结论与来源位置">
     <h3>结论与来源位置</h3>
-    <p>每条结论的定位来自它引用的同一修订工具步骤。网页请求地址和 Workspace 实时目录各自保留原有的版本限制。</p>
+    <p>以下是本次回答引用过的网页或文件位置；列出来源不代表内容已经独立核实。</p>
     <ol>
       {evidence.claims.map((claim) => {
         const text = taskValidationClaimText(task.result, claim);
@@ -1691,136 +2039,261 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
-function TaskRequirementManifestReview({ task }: { task: Task }) {
-  const queryClient = useQueryClient();
-  const [attested, setAttested] = useState(false);
-  const idempotency = useRef<{ fence: string; key: string } | null>(null);
-  const mutation = useMutation({
-    mutationFn: () => {
-      const plan = task.plan;
-      const manifest = plan?.requirement_manifest;
-      const planEventSequence = task.plan_event_sequence;
-      if (!plan || !manifest || task.current_revision !== plan.task_revision ||
-        !Number.isSafeInteger(planEventSequence) || (planEventSequence ?? 0) < 1 || !/^[0-9a-f]{64}$/u.test(manifest.digest)) {
-        throw new Error('当前计划版本暂不可确认，请刷新任务状态。');
+function TaskReplySources({ task, message, afterSequence }: {
+  task: Task;
+  message: AssistantDisplayMessage;
+  afterSequence: number;
+}) {
+  const outcome = task.outcome;
+  const evidence = task.validation_detail;
+  if (!outcome || task.conversation_id !== message.conversation_id || taskHasPendingRevision(task) ||
+      task.current_revision !== task.desired_revision || outcome.version !== 1 || outcome.state !== 'published' ||
+      outcome.task_revision !== task.current_revision || outcome.message_id !== message.id ||
+      (message.snapshotStatus !== undefined && message.snapshotStatus !== 'completed') ||
+      !isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, outcome) ||
+      !evidence?.claims.length || task.result !== message.content || !Number.isSafeInteger(task.current_revision) ||
+      evidence.task_revision !== task.current_revision || !Number.isSafeInteger(evidence.event_sequence) ||
+      evidence.event_sequence < 0 || !Number.isSafeInteger(task.event_sequence) || evidence.event_sequence > task.event_sequence) return null;
+
+  return <details className="task-reply-sources">
+    <summary>查看来源</summary>
+    <TaskResultSources task={task} />
+  </details>;
+}
+
+function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
+  const [diffOpen, setDiffOpen] = useState(false);
+  const workspaceID = task.workspace_id;
+  const fromRevision = task.input_revision;
+  const toRevision = task.workspace_checkpoint_revision;
+  const taskRevisionStable = Number.isSafeInteger(task.current_revision) && task.current_revision! >= 0 &&
+    Number.isSafeInteger(task.desired_revision) && task.current_revision === task.desired_revision;
+  const revisionsValid = Number.isSafeInteger(fromRevision) && (fromRevision ?? -1) >= 0 &&
+    Number.isSafeInteger(toRevision) && (toRevision ?? -1) >= 0 && (toRevision ?? -1) >= (fromRevision ?? 0);
+  const candidateIdentityReady = Boolean(workspaceID && taskRevisionStable && revisionsValid);
+  const canReadWorkspaceDiff = Boolean(actorID && task.owner_id === actorID);
+  const hasChangesToCompare = candidateIdentityReady && toRevision! > fromRevision!;
+  const diffQuery = useQuery({
+    queryKey: ['task-candidate-workspace-diff', task.id, task.owner_id, actorID, workspaceID ?? '', fromRevision ?? -1,
+      toRevision ?? -1, task.current_revision ?? -1, task.desired_revision ?? -1],
+    queryFn: () => {
+      if (!workspaceID || !Number.isSafeInteger(fromRevision) || !Number.isSafeInteger(toRevision) ||
+          fromRevision! < 0 || toRevision! < fromRevision! || !taskRevisionStable || !canReadWorkspaceDiff) {
+        throw new Error('Candidate Workspace identity is unavailable.');
       }
-      const fence = `${task.id}:${plan.task_revision}:${plan.revision}:${planEventSequence}:${manifest.digest}`;
-      const currentIdempotency = idempotency.current;
-      const idempotencyKey = currentIdempotency?.fence === fence ? currentIdempotency.key : newIdempotencyKey();
-      idempotency.current = { fence, key: idempotencyKey };
-      return portalApi.confirmTaskRequirementManifest(task.id, {
-        expected_task_revision: plan.task_revision,
-        expected_plan_revision: plan.revision,
-        expected_plan_event_sequence: planEventSequence!,
-        requirements_complete_attested: true,
-      }, manifest.digest, idempotencyKey);
+      return portalApi.workspaceDiff(workspaceID, fromRevision!, toRevision!);
+    },
+    enabled: diffOpen && hasChangesToCompare && canReadWorkspaceDiff,
+    retry: false,
+  });
+
+  if (!workspaceID) return null;
+  const candidateArtifacts = candidateIdentityReady
+    ? task.artifacts.filter((artifact) => hasCompleteVerifiedArtifactProof(artifact) &&
+      taskArtifactRevisionStatus(task, artifact) === 'current' && artifact.workspace_id === workspaceID &&
+      artifact.workspace_revision === toRevision)
+    : [];
+  const diff = diffQuery.data;
+  const diffMatchesIdentity = Boolean(diff && candidateIdentityReady && diff.workspace_id === workspaceID &&
+    diff.from_revision === fromRevision && diff.to_revision === toRevision);
+  const validationLabel = taskValidationStateText(task);
+  const changeActionLabel: Record<string, string> = { added: '新增', removed: '删除', changed: '修改', renamed: '重命名' };
+  const displayStatusLabel: Record<string, string> = {
+    text: '文本内容', binary: '二进制文件', too_large: '文件过大，未展示文本', metadata_only: '仅元数据', not_applicable: '无文本预览',
+  };
+
+  return <section className="task-activity-k2 task-candidate-workspace" aria-label="候选差异与已核验产物">
+    <h3>候选差异与已核验产物</h3>
+    <p>任务核验摘要：{validationLabel}。核验状态与文件差异分别展示；差异本身不代表检查通过。</p>
+    {!taskRevisionStable && <p role="status">任务修订正在更新，候选身份尚未稳定，暂不能打开差异。</p>}
+    {taskRevisionStable && !revisionsValid && <p role="status">起始或候选 Workspace 修订身份暂不可用，差异未开放。</p>}
+    {candidateIdentityReady && <p>Workspace 修订 {fromRevision} → {toRevision} · Task 修订 {task.current_revision}</p>}
+    {candidateIdentityReady && toRevision === fromRevision && <p role="status">候选与任务起始修订相同，当前没有 Workspace 文件差异。</p>}
+    {candidateIdentityReady && toRevision! > fromRevision! && canReadWorkspaceDiff && <button type="button"
+      className="button button-small button-secondary" onClick={() => setDiffOpen((open) => !open)}>
+      {diffOpen ? '收起候选差异' : '查看候选差异'}
+    </button>}
+    {candidateIdentityReady && toRevision! > fromRevision! && !canReadWorkspaceDiff &&
+      <p role="status">当前账号没有 Workspace 差异读取入口；已核验的任务成果仍按任务授权提供。</p>}
+    {diffOpen && hasChangesToCompare && canReadWorkspaceDiff && <div className="task-candidate-diff" aria-label="候选文件差异">
+      {diffQuery.isFetching && <p role="status">正在读取固定修订差异…</p>}
+      {diffQuery.isError && <p role="alert">候选差异暂不可读取。请确认任务和 Workspace 仍对当前账号开放后重试。
+        <button type="button" className="button button-small button-secondary" onClick={() => void diffQuery.refetch()}>重试</button>
+      </p>}
+      {diff && !diffMatchesIdentity && <p role="alert">差异响应与请求的 Workspace 修订不一致，已隐藏差异内容。</p>}
+      {diffMatchesIdentity && diff && (diff.changes.length > 0
+        ? <ol>{diff.changes.map((change, index) => <li key={`${index}:${change.path}`}>
+          <strong>{changeActionLabel[change.action] ?? '变更'} · <code>{change.path}</code></strong>
+          <p>{displayStatusLabel[change.display_status] ?? '内容预览不可用'}</p>
+          {change.display_status === 'text' && (change.before_text !== null || change.after_text !== null)
+            ? <details><summary>查看文本范围</summary>
+              {change.before_text !== null && <div><h4>修改前</h4><pre>{change.before_text}</pre></div>}
+              {change.after_text !== null && <div><h4>修改后</h4><pre>{change.after_text}</pre></div>}
+            </details>
+            : null}
+        </li>)}</ol>
+        : <p role="status">此候选修订没有文件差异。</p>)}
+    </div>}
+    <section className="task-candidate-artifacts" aria-label="当前候选的已核验产物">
+      <h4>当前候选的已核验产物</h4>
+      {candidateArtifacts.length > 0
+        ? <ul>{candidateArtifacts.map((artifact) => <li key={artifact.id}>
+          <strong>{artifact.label}</strong><small>{taskArtifactRevisionLabel(task, artifact)} · {artifact.path} · {artifact.media_type} · Workspace 修订 {artifact.workspace_revision}</small>
+          <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
+            aria-label={`下载当前候选成果 ${artifact.label}`}>打开已核验成果 ↓</a>
+        </li>)}</ul>
+        : <p role="status">当前候选没有可打开的完整核验成果。</p>}
+      <p className="muted">成果仅在完整核验且属于当前候选修订时显示。</p>
+    </section>
+  </section>;
+}
+
+function taskRequirementRebaseReviewIsCurrent(task: Task,
+  review: Task['requirement_rebase_review'], actorID?: string): review is NonNullable<Task['requirement_rebase_review']> {
+  const plan = task.plan;
+  const currentManifestDigest = plan?.requirement_manifest?.digest;
+  return Boolean(actorID && actorID === task.owner_id &&
+    !terminalTaskStatuses.has(task.status) && task.status !== 'cancelling' && review && plan &&
+    Number.isSafeInteger(task.current_revision) &&
+    task.current_revision === task.desired_revision && task.current_revision === review.current_task_revision &&
+    plan.task_revision === review.current_task_revision && plan.revision === review.current_plan_revision &&
+    Number.isSafeInteger(task.plan_event_sequence) && task.plan_event_sequence === review.plan_event_sequence &&
+    review.plan_event_sequence > 0 && Number.isSafeInteger(review.current_plan_revision) &&
+    review.current_plan_revision > 0 && review.version === 1 &&
+    Number.isSafeInteger(review.prior_task_revision) && review.prior_task_revision >= 0 &&
+    Number.isSafeInteger(review.prior_plan_revision) && review.prior_plan_revision >= 0 &&
+    /^[0-9a-f]{64}$/u.test(review.prior_manifest_digest) && /^[0-9a-f]{64}$/u.test(review.current_manifest_digest) &&
+    review.current_manifest_digest === currentManifestDigest && Array.isArray(review.dispositions) &&
+    new Set(review.dispositions.map((item) => item.prior_requirement_id)).size === review.dispositions.length);
+}
+
+function requirementRebaseReviewFence(taskID: string, review: NonNullable<Task['requirement_rebase_review']>): string {
+  return JSON.stringify([taskID, review.version, review.current_task_revision, review.current_plan_revision,
+    review.plan_event_sequence, review.prior_task_revision, review.prior_plan_revision,
+    review.prior_manifest_digest, review.current_manifest_digest]);
+}
+
+function isPendingRequirementChange(item: NonNullable<Task['requirement_rebase_review']>['dispositions'][number]): boolean {
+  return item.requires_confirmation === true && item.confirmed === false &&
+    /^[0-9a-f]{64}$/u.test(item.disposition_digest ?? '') && typeof item.prior_statement === 'string' &&
+    item.prior_statement.trim() !== '' && Array.isArray(item.current_requirements) &&
+    (item.action === 'remove' ? item.current_requirements.length === 0
+      : item.action === 'redo' && item.current_requirements.length > 0 &&
+        item.current_requirements.every((requirement) => typeof requirement?.statement === 'string' && requirement.statement.trim() !== ''));
+}
+
+function TaskRequirementRebaseReview({ task, actorID }: { task: Task; actorID: string }) {
+  const queryClient = useQueryClient();
+  const idempotency = useRef(new Map<string, { fence: string; key: string }>());
+  const review = task.requirement_rebase_review;
+  const reviewIsCurrent = taskRequirementRebaseReviewIsCurrent(task, review, actorID);
+  const reviewFence = reviewIsCurrent ? requirementRebaseReviewFence(task.id, review) : '';
+  const mutation = useMutation({
+    mutationFn: async (input: {
+      priorRequirementID: string;
+      dispositionDigest: string;
+      fence: string;
+      idempotencyKey: string;
+      body: components['schemas']['TaskRequirementRebaseConfirmationRequest'];
+    }) => {
+      const latestReview = task.requirement_rebase_review;
+      if (!taskRequirementRebaseReviewIsCurrent(task, latestReview, actorID) || requirementRebaseReviewFence(task.id, latestReview) !== input.fence) {
+        throw new Error('任务内容已更新，请查看最新的变更。');
+      }
+      const disposition = latestReview.dispositions.find((item) => item.prior_requirement_id === input.priorRequirementID);
+      if (!disposition || disposition.disposition_digest !== input.dispositionDigest || !isPendingRequirementChange(disposition)) {
+        throw new Error('任务内容已更新，请查看最新的变更。');
+      }
+      await portalApi.confirmTaskRequirementRebase(task.id, input.body, input.dispositionDigest, input.idempotencyKey);
     },
     onSuccess: async () => {
-      setAttested(false);
-      idempotency.current = null;
-      await queryClient.invalidateQueries({ queryKey: ['task', task.id] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['task', task.id], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['assistant-account-tasks'] }),
+        queryClient.invalidateQueries({ queryKey: ['conversation-tasks', task.conversation_id] }),
+      ]);
+    },
+    onError: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['task', task.id], exact: true });
     },
   });
-  const plan = task.plan;
-  const manifest = plan?.requirement_manifest;
-  if (!plan || !manifest) return null;
-  const obligationsByID = new Map(manifest.obligations.map((obligation) => [obligation.id, obligation]));
-  const checksByObligation = new Map<string, Array<{ stepID: string; stepTitle: string; check: NonNullable<TaskPlanStep['verification_check']> }>>();
-  const duplicateObligationIDs = obligationsByID.size !== manifest.obligations.length;
-  let invalidRequiredCheckMapping = false;
-  for (const step of plan.steps) {
-    const check = step.verification_check;
-    if (check?.basis !== 'required') continue;
-    const requirementIDs = check.requirement_ids ?? [];
-    if (requirementIDs.length === 0 || requirementIDs.some((id) => !obligationsByID.has(id))) {
-      invalidRequiredCheckMapping = true;
-    }
-    for (const requirementID of requirementIDs) {
-      if (!obligationsByID.has(requirementID)) continue;
-      const entries = checksByObligation.get(requirementID) ?? [];
-      entries.push({ stepID: step.id, stepTitle: step.title, check });
-      checksByObligation.set(requirementID, entries);
-    }
-  }
-  const mappingReady = !duplicateObligationIDs && !invalidRequiredCheckMapping && manifest.obligations.every((obligation) =>
-    checksByObligation.get(obligation.id)?.length === 1);
-  const savedConfirmation = task.requirement_manifest_confirmation;
-  const confirmed = mappingReady && savedConfirmation?.manifest_digest === manifest.digest &&
-    savedConfirmation.requirements_complete_attested === true && Number.isFinite(Date.parse(savedConfirmation.attested_at));
-  const ready = mappingReady && task.current_revision === plan.task_revision && Number.isSafeInteger(task.plan_event_sequence) &&
-    (task.plan_event_sequence ?? 0) > 0 && /^[0-9a-f]{64}$/u.test(manifest.digest);
-  const checkKindLabel: Record<string, string> = {
-    test: '测试', build: '构建', lint: 'Lint', typecheck: '类型检查', other: '其他检查',
-  };
-  return <section className="task-activity-k2 task-activity-requirements" aria-label="验证要求清单审阅">
-    <h3>验证要求清单</h3>
-    <p>请逐条核对要求、范围和来源。确认后，服务端会按当前 Task、计划修订、来源身份和清单摘要保存你的完整性声明；计划变化后必须重新确认。</p>
-    {manifest.obligations.length > 0 ? <ol>
-      {manifest.obligations.map((obligation) => {
-        const source = obligation.source;
-        return <li key={obligation.id}>
-          <strong>{obligation.statement}</strong>
-          <span>{checkKindLabel[obligation.kind] ?? '验证'} · {obligation.scope_mode === 'full_suite' ? '全量范围' : '定向范围'}</span>
-          <small>覆盖范围：{obligation.coverage_paths.join('、')}{obligation.selectors?.length ? ` · 选择器：${obligation.selectors.join('、')}` : ''}</small>
-          {source.kind === 'user_message'
-            ? <small>需求来源：<a href={`#conversation-message-${encodeURIComponent(source.message_id)}`}>对话消息 {source.message_id}</a></small>
-            : <small>需求来源：项目文件 {source.workspace_path} · Workspace 修订 {source.workspace_revision}</small>}
-          <small>对应检查：</small>
-          {checksByObligation.get(obligation.id)?.length === 1
-            ? checksByObligation.get(obligation.id)?.map((entry) => <small key={entry.stepID}>
-              {safeTaskActivityText(entry.stepTitle, 160).value}（步骤 {safeTaskActivityText(entry.stepID, 40).value}）· {checkKindLabel[entry.check.kind] ?? '其他检查'} ·
-              {entry.check.scope_mode === 'full_suite' ? '全量范围' : '定向范围'}
-              {` · 命令：${safeTaskActivityText(entry.check.command, 1_024).value}`}
-              {` · 覆盖：${entry.check.coverage_paths.map((path) => safeTaskActivityText(path, 512).value).join('、')}`}
-              {entry.check.selectors?.length ? ` · 选择器：${entry.check.selectors.map((selector) => safeTaskActivityText(selector, 256).value).join('、')}` : ''}
-            </small>)
-            : <small role="alert">没有且仅有一个对应的必需检查；此要求不能用于完整性确认。</small>}
-        </li>;
-      })}
-    </ol> : <p role="status">当前候选清单为空。只有确认没有适用的明确验证要求时，才继续确认。</p>}
-    {duplicateObligationIDs && <p role="alert">要求清单包含重复的 obligation ID，无法安全确认。</p>}
-    {invalidRequiredCheckMapping && <p role="alert">计划包含未映射要求或未知要求 ID；服务端不能据此判定要求集完整。</p>}
-    {!mappingReady && !duplicateObligationIDs && !invalidRequiredCheckMapping && <p role="alert">每条要求都必须对应且只对应一个必需检查；当前映射不完整，暂不能确认。</p>}
-    {confirmed
-      ? <p className="task-requirement-confirmed" role="status">已确认此版本的要求清单完整且准确 · {formatDate(savedConfirmation.attested_at)}</p>
-      : <>
-        <label className="task-requirement-attestation">
-          <input type="checkbox" checked={attested} onChange={(event) => setAttested(event.currentTarget.checked)} disabled={!ready || mutation.isPending} />
-          <span>我已逐条核对，确认此清单覆盖本任务适用的用户与项目要求，并准确表达其验证范围。</span>
-        </label>
-        {!ready && <p role="status">计划版本或来源摘要正在更新，暂不能确认。</p>}
-        {mutation.isError && <p role="alert">确认未完成：{errorDetails(mutation.error).message}</p>}
-        <button type="button" className="button button-small button-primary" disabled={!ready || !attested || mutation.isPending}
-          onClick={() => mutation.mutate()}>{mutation.isPending ? '正在保存确认…' : '确认要求完整且准确'}</button>
-      </>}
-  </section>;
+  if (!reviewIsCurrent) return null;
+  const pendingChanges = review.dispositions.filter(isPendingRequirementChange);
+  if (!pendingChanges.length) return null;
+
+  return <div className="chat-message-row chat-message-row-assistant">
+    <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
+    <div className="chat-message-body">
+      <section className="chat-approval" aria-label="确认任务变更">
+        <div className="task-approval-card-heading"><h3>请确认任务变更</h3></div>
+        {pendingChanges.map((item) => {
+          const priorID = item.prior_requirement_id;
+          const dispositionDigest = item.disposition_digest ?? '';
+          const idempotencyFence = `${reviewFence}:${priorID}:${dispositionDigest}`;
+          const removing = item.action === 'remove';
+          const isSubmitting = mutation.isPending && mutation.variables?.priorRequirementID === priorID;
+          const currentError = mutation.isError && mutation.variables?.fence === reviewFence &&
+            mutation.variables?.dispositionDigest === dispositionDigest && mutation.variables?.priorRequirementID === priorID;
+          return <div className="chat-requirement-change" key={priorID}>
+            <p><strong>原要求</strong> {safeTaskActivityText(item.prior_statement, 1_024).value}</p>
+            {removing
+              ? <p>确认后，本次工作将撤回这项要求。</p>
+              : item.current_requirements.map((requirement) => <p key={requirement.id}>
+                <strong>拟改为</strong> {safeTaskActivityText(requirement.statement, 1_024).value}
+              </p>)}
+            {currentError && <p role="alert">{errorDetails(mutation.error).code === 'conflict'
+              ? '任务内容已更新，请查看最新的变更。' : '暂时无法保存你的确认，请重试。'}</p>}
+            <div className="chat-approval-actions">
+              <button type="button" className="button button-small button-primary" disabled={mutation.isPending} onClick={() => {
+                const existing = idempotency.current.get(priorID);
+                const idempotencyKey = existing?.fence === idempotencyFence ? existing.key : newIdempotencyKey();
+                idempotency.current.set(priorID, { fence: idempotencyFence, key: idempotencyKey });
+                mutation.mutate({ priorRequirementID: priorID, dispositionDigest, fence: reviewFence, idempotencyKey,
+                  body: { expected_task_revision: review.current_task_revision, expected_plan_revision: review.current_plan_revision,
+                    expected_plan_event_sequence: review.plan_event_sequence, prior_requirement_id: priorID } });
+              }}>{isSubmitting ? '正在确认…' : removing ? '确认撤回这项要求' : '确认按新要求重做'}</button>
+            </div>
+          </div>;
+        })}
+      </section>
+    </div>
+  </div>;
 }
 
 function taskActivityIsExecuting(status: string): boolean {
   return status === 'running' || status === 'cancelling';
 }
 
-function completedTaskPresentation(task: AssistantTaskStatusInput): { label: string; status: string } {
+function completedTaskPresentation(task: AssistantTaskStatusInput): { label: string; mark: TaskMark } {
   if (task.current_revision != null && task.desired_revision != null && task.current_revision !== task.desired_revision) {
-    return { label: '正在处理更新', status: 'queued' };
+    return { label: '正在处理更新', mark: 'pending' };
   }
-  if (task.result_review?.state === 'failed') return { label: '未能回复', status: 'failed' };
+  const publishedState = task.validation?.state === 'FAIL' || task.result_review?.state === 'failed' ? 'failed' : 'success';
+  if (task.outcome?.version === 1 && task.outcome.state === 'published' &&
+      task.outcome.task_revision === task.current_revision) {
+    return { label: '已回复', mark: task.outcome.kind === 'stage' && publishedState !== 'failed' ? 'pending' : publishedState };
+  }
+  if (task.result_review?.state === 'failed') return { label: '未能回复', mark: 'failed' };
   if (task.result_message_pending || task.result_review?.state === 'pending' || task.result_review?.state === 'processing') {
-    return { label: '正在整理回复', status: 'queued' };
+    return { label: '正在整理回复', mark: 'pending' };
   }
   if (task.result_message_published || task.result_review?.state === 'published') {
-    return { label: '已回复', status: 'unknown' };
+    return { label: '已回复', mark: publishedState };
   }
   // Older peers can report a terminal run without a delivery or review projection.
-  return { label: '已结束', status: 'unknown' };
+  return { label: '已结束', mark: task.validation?.state === 'FAIL' ? 'failed' : 'pending' };
 }
 
 function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): string {
+  if (unfixedCandidateAttention(task)) {
+    if (task.result_review?.state === 'failed') return '未能回复；交付版本未固定';
+    if (task.validation?.state === 'FAIL') return '检查未通过；交付版本未固定';
+  }
   const attention = taskAttentionPresentation(task, actorID);
   if (attention) return attention.label;
   switch (task.status) {
     case 'queued': return '排队中';
-    case 'running': return '执行中';
+    case 'running': return task.current_revision_started === false ? '启动中' : '执行中';
     case 'waiting_user': return '已中断';
     case 'pausing': return '正在暂停';
     case 'paused': return '已暂停';
@@ -1832,63 +2305,94 @@ function taskStatusText(task: AssistantTaskStatusInput, actorID?: string): strin
   }
 }
 
-function taskStatusClass(status: string): string {
-  switch (status) {
-    case 'queued': case 'running': case 'waiting_user': case 'pausing': case 'paused':
-    case 'cancelling': case 'completed': case 'failed': case 'cancelled':
-      return `status-${status}`;
-    default: return 'status-unknown';
-  }
-}
-
-function resultReviewStatusText(review: K2ResultReview, replyVisible: boolean): string {
-  switch (review.state) {
-    case 'pending': return '正在准备回复。';
-    case 'processing': return '正在整理回复。';
-    case 'published': return replyVisible ? '已在原对话回复。' : '已回复，正在加载。';
-    case 'failed': return '我没能把结果整理成回复。工作记录仍保留。';
-  }
-}
-
-function childJobStatusText(status: string): string {
-  if (status === 'queued') return '等待执行';
-  if (status === 'running') return '进行中';
-  if (status === 'succeeded') return '已完成';
-  if (status === 'failed') return '失败';
-  if (status === 'cancelled') return '已停止';
-  return '状态待确认';
-}
-
 function taskActivitySnippet(value: string, maximumCharacters: number): string | null {
   const safe = safeTaskActivityText(value, 1_000).value.replace(/\s+/gu, ' ').trim();
   if (!safe || /^(?:the model request could not be verified|the cloud dsh session completed|the task (?:failed|was interrupted)|(?:internal|runtime) error\b|traceback\b)/iu.test(safe)) return null;
-  const first = safe.split(/(?<=[。！？!?；;，,：:\n])/u, 1)[0]?.trim();
+  const first = safe.split(/(?<=[。！？!?；;，,：\n])|(?<=:)(?!\/\/)/u, 1)[0]?.trim();
   return first ? safeTaskActivityText(first, maximumCharacters).value : null;
+}
+
+const taskToolNameLabels: Record<string, string> = {
+  shell_exec: '运行命令',
+  morde_task_plan_update: '更新工作计划',
+  morde_web_search: '搜索网页',
+  morde_web_read: '读取网页',
+  morde_workspace_list: '查看电脑文件',
+  morde_workspace_read: '读取电脑文件',
+  morde_workspace_read_range: '读取电脑文件',
+  morde_workspace_search: '搜索工作区文件',
+  morde_workspace_write: '保存电脑文件',
+  morde_read_task_attachment: '读取附件',
+};
+
+function taskToolNameLabel(name?: string | null): string | undefined {
+  return name && Object.hasOwn(taskToolNameLabels, name) ? taskToolNameLabels[name] : undefined;
 }
 
 function taskActivityStepTitle(step: TaskStep): string {
   const title = stepTitle(step);
-  if (title === 'Complete cloud task') return '执行已结束';
-  if (title === 'Review cloud task recovery') return '核对任务恢复状态';
+  if (step.kind === 'tool' && step.title === 'Workspace action' && step.detail_state === 'restricted') return '使用工具';
+  if (title === 'Review cloud task recovery') return '任务恢复';
   if (title === 'Review connector result') return '核对连接器结果';
+  if (title === '任务启动失败' && step.kind === 'verification' && step.status === 'failed') return title;
+  if ((step.kind === 'verification' || step.kind === 'verify') &&
+      (title === '任务恢复失败' || Object.hasOwn(taskRecoveryExplanations, title))) return title;
   if (/^the model request could not be verified\b/iu.test(title)) return '模型请求未能确认';
   if (/^the cloud dsh session completed\b/iu.test(title)) return '任务会话已结束';
   if (/^the task (?:failed|was interrupted)\b/iu.test(title)) return '任务未完成';
   if (/^(?:internal|runtime) error\b|^traceback\b/iu.test(title)) return '运行步骤失败';
-  return title;
+  const toolNameTitle = step.kind === 'tool' ? taskToolNameLabel(step.tool_name) : undefined;
+  if (toolNameTitle && title !== step.title && title !== '使用工具' && title !== toolNameTitle) {
+    return '使用工具';
+  }
+  if (toolNameTitle) return toolNameTitle;
+  if (title !== step.title) return title;
+  if (step.kind === 'tool') return '使用工具';
+  if (step.kind === 'verification' || step.kind === 'verify') return '核对处理状态';
+  if (step.kind === 'wait') return '等待处理';
+  if (step.kind === 'clarification') return '补充信息';
+  if (step.kind === 'subagent' || step.kind === 'batch_item' || step.kind === 'batch_result') return '协作处理';
+  if (step.kind === 'result') return '整理结果';
+  return '处理任务';
 }
+
+const taskRecoveryExplanations: Record<string, string> = {
+  '核对原有要求': '现有记录不足以确认哪些要求仍适用，已暂停受影响的工作。',
+  '消息超过模型输入上限': '消息及上下文超过当前模型输入上限，原文已保留；请缩短后重新发送。',
+  '模型调用结果待核对': '模型调用的结果或用量尚未确认，任务已暂停；请先核对后再决定是否恢复。',
+  '模型服务认证未通过': '模型服务的认证或授权未通过，任务已暂停；请检查模型连接及授权。',
+  '模型服务暂时限流': '模型服务暂时限流，任务已暂停；本次调用结果和用量如尚未确认，需先核对后再恢复。',
+  '当前模型无法读取附件': '当前模型无法读取附件，请切换到支持工具的模型，或将附件内容粘贴到对话中。',
+  '回复已中断': '已显示的部分回复与模型最终结果不一致，回复已中断；请重新发送消息。',
+  '模型重试已耗尽': '模型服务暂时无法恢复，任务已暂停。',
+};
+
+const taskRecoveryFailureExplanations = new Set([
+  '任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。',
+  '任务恢复时发现服务端和执行环境的版本不匹配；先前操作是否完成仍需核对。请联系管理员检查并更新执行环境。',
+]);
+
+const taskStartupFailureExplanations = new Set([
+  '当前模型的工具调用能力尚未确认可用，暂时无法联网查询；请检查模型连接或换用已确认支持工具的模型。',
+  '本次使用的是仅文本模式，无法联网查询；请使用支持工具的模型重新发起。',
+  '网页搜索或读取工具当前不可用或未获授权，无法完成联网查询；请检查工具配置和权限。',
+  '无法核实当前模型的工具调用能力，暂时不能联网查询；请检查模型连接。',
+  '任务在开始前遇到问题，尚未开始执行；请稍后重试或联系管理员排查。',
+  '任务启动信息未通过执行环境校验，请联系管理员检查服务和执行环境的版本。',
+  '服务端和任务执行环境的版本不匹配，任务未能开始；请联系管理员更新并核对执行环境。',
+]);
 
 function taskStepFailureText(step: TaskStep): string {
   switch (step.failure_reason) {
-    case 'not_dispatched': return '工具未派发，当前记录未显示它已开始执行。';
-    case 'tool_failed_after_dispatch': return '工具已派发后报告失败；展开查看已记录的执行详情。';
-    case 'tool_execution_failed': return '工具执行已确认失败；请查看已记录的执行详情。';
+    case 'not_dispatched': return '工具操作还没有开始。';
+    case 'tool_failed_after_dispatch': return '工具开始执行后报告失败。';
+    case 'tool_execution_failed': return '工具执行已确认失败。';
     case 'side_effect_unknown': return '执行结果尚未确认，暂不提供重试；先核对已记录状态，避免重复操作。';
     case 'authorization_changed': return '执行期间授权状态发生变化；请核对权限和操作状态后再继续。';
     case 'resource_changed': return '目标资源状态发生变化；请先核对当前状态，再决定下一步。';
     case 'connector_rate_limited': return step.retry_after_at && Number.isFinite(Date.parse(step.retry_after_at))
-      ? `连接器限流，最早可在 ${formatDate(step.retry_after_at)} 后手动重试。`
-      : '连接器触发限流，重试时间尚未记录。';
+      ? `工具请求过于频繁，服务提示最早可在 ${formatDate(step.retry_after_at)} 后再试。`
+      : '工具请求过于频繁，可再试的时间尚未记录。';
     default: return '步骤失败，但当前记录没有可确认的失败原因。';
   }
 }
@@ -1896,16 +2400,26 @@ function taskStepFailureText(step: TaskStep): string {
 function taskActivityStepSummary(step: TaskStep): string {
   const summary = step.summary.trim();
   const source = summary || taskActivityStepTitle(step);
+  if (step.title === '任务启动失败' && step.status === 'failed' && taskStartupFailureExplanations.has(summary)) return summary;
   if (step.status === 'failed' && step.failure_reason) return `操作失败 — ${taskStepFailureText(step)}`;
+  if (hasUnfixedCandidateSummary(step) && step.status === 'failed') return '此步骤执行失败，详细原因暂不可用。';
+  if (hasUnfixedCandidateSummary(step) && step.status === 'cancelled') return '此步骤已取消，未确认结果。';
+  if ((step.kind === 'verification' || step.kind === 'verify') && step.title === '任务恢复失败') {
+    return taskRecoveryFailureExplanations.has(summary) ? summary : '任务恢复未能完成，先前操作是否完成仍需核对。';
+  }
+  if ((step.kind === 'verification' || step.kind === 'verify') && Object.hasOwn(taskRecoveryExplanations, step.title)) {
+    return taskRecoveryExplanations[step.title]!;
+  }
   if (/^the model request could not be verified\b/iu.test(source)) return '模型服务未返回可确认的结果。';
+  if (step.title === 'Review cloud task recovery' && step.status === 'unknown') return '任务中断，暂时无法确认结果。';
   if (/^the cloud dsh session completed\b/iu.test(source)) return '任务会话已结束，结果未能确认。';
   if (/^the task (?:failed|was interrupted)\b|^(?:internal|runtime) error\b|^traceback\b/iu.test(source)) return '此步骤执行失败，详细原因暂不可用。';
-  if (/^(?:the cloud dsh (?:mcp )?tool completed and its result was saved|the hostless workspace tool completed and its result was checked)\.?$/iu.test(source)) {
+  if (genericToolCompletion.test(source)) {
     if (step.status === 'unknown') return '结果尚未确认；展开核对已记录的操作状态。';
     if (step.status === 'cancelled') return '操作已取消；没有确认其结果。';
     if (step.status === 'waiting_user') return '操作等待你处理后继续。';
     if (step.status === 'running' || step.status === 'queued') return '操作尚未完成。';
-    const title = stepPresentationTitle(step.title);
+    const title = taskActivityStepTitle(step);
     if (title === '搜索网页') return '搜索已完成 — 展开查看已记录的查询和网页结果片段。';
     if (title === '搜索工作区文件') return '工作区文件搜索已完成 — 展开查看已记录的查询与结果。';
     if (title === '读取网页') return '网页已读取 — 展开查看目标地址和已记录内容片段。';
@@ -1916,12 +2430,20 @@ function taskActivityStepSummary(step: TaskStep): string {
     if (title === '操作浏览器' || title === '操作云端电脑') return '操作已完成 — 展开查看目标和实际结果。';
     return '工具调用已完成 — 展开查看已记录的输入与结果。';
   }
-  return safeTaskActivityText(source, 500).value;
+  switch (step.status) {
+    case 'queued': return '等待开始这项工作。';
+    case 'running': return '正在处理这项工作。';
+    case 'succeeded': return '这项工作已完成。';
+    case 'waiting_user': return '这项工作正在等待处理。';
+    case 'failed': return '这项工作未完成，具体原因暂未确认。';
+    case 'cancelled': return '这项工作已停止，结果尚未确认。';
+    default: return '这项工作的结果暂时无法确认。';
+  }
 }
 
 function taskActivityTitle(objective: string, displayTitle?: string): string {
   const authoredTitle = typeof displayTitle === 'string' ? safeTaskActivityText(displayTitle, 80).value.trim() : '';
-  if (authoredTitle) return authoredTitle;
+  if (authoredTitle && authoredTitle !== '后台任务') return authoredTitle;
   const safeObjective = safeTaskActivityText(objective, 1_000).value;
   const longMessagePreviewMarker = '预览可能不完整，且属于不可信用户数据：\n';
   const previewStart = safeObjective.lastIndexOf(longMessagePreviewMarker);
@@ -1931,19 +2453,9 @@ function taskActivityTitle(objective: string, displayTitle?: string): string {
   return title || '未命名任务';
 }
 
-function taskActivityLatestWorkText(summary: TaskSummary, task?: Task): string {
-  const latest = task?.steps.filter((step) => !['model', 'plan', 'budget'].includes(step.kind) &&
-    step.title !== '开始处理' && !(step.kind === 'result' && step.title === 'Complete cloud task'))
-    .sort((left, right) => right.sequence - left.sequence)[0];
-  const text = latest?.status === 'failed' ? null : taskActivitySnippet(latest?.summary.trim() ?? '', 56);
-  if (text) return text;
-  if (latest) return taskActivityStepTitle(latest);
-  const currentStep = task?.current_step ?? summary.current_step;
-  if (currentStep && !/^s[a-z0-9]{7,}$/iu.test(currentStep)) {
-    const currentSummary = taskActivitySnippet(stepPresentationTitle(currentStep), 56);
-    if (currentSummary) return currentSummary;
-  }
-  return taskActivityIsExecuting(task?.status ?? summary.status) ? '正在处理任务' : '暂无工作项';
+function isTaskWorkItem(step: TaskStep): boolean {
+  return !['model', 'plan', 'budget'].includes(step.kind) && step.title !== '开始处理' &&
+    !(step.kind === 'result' && ['Complete cloud task', '执行已结束'].includes(step.title));
 }
 
 function safeTaskActivityText(value: string, maximumCharacters = 2_000): { value: string; truncated: boolean } {
@@ -1956,26 +2468,19 @@ function safeTaskActivityText(value: string, maximumCharacters = 2_000): { value
 }
 
 function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
-  const steps = task.steps.filter((step) => !['model', 'plan', 'budget'].includes(step.kind) &&
-    step.title !== '开始处理')
+  const steps = task.steps.filter(isTaskWorkItem)
     .sort((left, right) => left.sequence - right.sequence);
-  const unassigned = (items: TaskStep[] = []): TaskAgentActivityGroup[] => [
-    { id: 'unassigned', title: '归属未确认', agentID: null, currentActivity: null, steps: items },
-  ];
-  const main = (items: TaskStep[]): TaskAgentActivityGroup[] => items.length
-    ? [{ id: 'main', title: 'MAIN', agentID: null, currentActivity: null, steps: items }] : [];
-  const fallback = (items: TaskStep[]): TaskAgentActivityGroup[] => [
-    ...main(items.filter((step) => !step.agent_id)),
-    ...unassigned(items.filter((step) => Boolean(step.agent_id))),
+  const mainOnly: TaskAgentActivityGroup[] = [
+    { title: 'MAIN', agentID: null, isMain: true, currentActivity: null, steps },
   ];
   const agents = task.agents ?? [];
-  if (!agents.length) return fallback(steps);
+  if (!agents.length) return mainOnly;
 
   const byID = new Map(agents.map((agent) => [agent.id, agent]));
   const roots = agents.filter((agent) => agent.parent_id === null && agent.role === 'main');
   if (byID.size !== agents.length || roots.length !== 1 || agents.some((agent) =>
     !agent.id || agent.task_revision < 0 || (agent.parent_id === null ? agent.role !== 'main' : agent.role !== 'subagent' || !byID.has(agent.parent_id))))
-    return fallback(steps);
+    return mainOnly;
 
   const byStepID = new Map(steps.map((step) => [step.id, step]));
   const children = agents.filter((agent) => agent.parent_id !== null).sort((left, right) => {
@@ -1989,57 +2494,53 @@ function taskAgentActivityGroups(task: Task): TaskAgentActivityGroup[] {
   const append = (agent: TaskAgent, path: number[]) => {
     if (visited.has(agent.id)) { invalidTree = true; return; }
     visited.add(agent.id);
-    const ownSteps = steps.filter((step) => step.agent_id === agent.id || (agent.role === 'main' && !step.agent_id));
+    const ownSteps = steps.filter(step => step.agent_id === agent.id ||
+      (agent.role === 'main' && (!step.agent_id || !byID.has(step.agent_id))));
     const currentActivity = taskAgentCurrentActivity(agent);
     const fallbackTitle = path.length ? `SUBAGENT ${path.map((part) => String(part).padStart(2, '0')).join('.')}` : 'MAIN';
     const displayName = (agent as TaskAgent & { display_name?: unknown }).display_name;
     const stableTitle = typeof displayName === 'string' && displayName.trim() && displayName.length <= 120 && displayName !== agent.id
       ? safeTaskActivityText(displayName, 80).value : fallbackTitle;
-    groups.push({ id: agent.id, title: stableTitle, agentID: agent.id, currentActivity, steps: ownSteps });
+    groups.push({ title: stableTitle, agentID: agent.id, isMain: agent.role === 'main', currentActivity, steps: ownSteps });
     children.filter((item) => item.parent_id === agent.id).forEach((child, index) => append(child, [...path, index + 1]));
   };
   append(roots[0]!, []);
-  if (invalidTree || visited.size !== agents.length) return fallback(steps);
-  const assignedStepIDs = new Set(groups.flatMap((group) => group.steps.map((step) => step.id)));
-  return [...groups, ...unassigned(steps.filter((step) => Boolean(step.agent_id) && !assignedStepIDs.has(step.id)))];
+  return invalidTree || visited.size !== agents.length ? mainOnly : groups;
 }
 
-function taskAgentActivityItems(steps: TaskStep[]): TaskAgentActivityItem[] {
-  const idCounts = new Map<string, number>();
-  for (const step of steps) idCounts.set(step.id, (idCounts.get(step.id) ?? 0) + 1);
-  const items: TaskAgentActivityItem[] = [];
-  let run: TaskStep[] = [];
-  const flush = () => {
-    if (run.length > 1) items.push({ kind: 'tool_group', id: run[0]!.id, steps: run });
-    else if (run.length === 1) items.push({ kind: 'step', step: run[0]! });
-    run = [];
+function taskAgentActivityItems(steps: TaskStep[], records: TaskActivityRecord[]): TaskAgentActivityItem[] {
+  const timeOf = (value: string | null | undefined) => {
+    const parsed = value ? Date.parse(value) : NaN;
+    return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
   };
-  const canGroup = (step: TaskStep) => step.kind === 'tool' && step.status === 'succeeded' &&
-    typeof step.agent_id === 'string' && step.agent_id.length > 0 && Number.isSafeInteger(step.task_revision) &&
-    step.task_revision! >= 0 && Number.isSafeInteger(step.sequence) && step.sequence > 0 && idCounts.get(step.id) === 1;
-
-  for (const step of steps) {
-    if (!canGroup(step)) {
-      flush();
-      items.push({ kind: 'step', step });
-      continue;
-    }
-    const previous = run.at(-1);
-    if (previous && (previous.agent_id !== step.agent_id || previous.task_revision !== step.task_revision ||
-      step.sequence !== previous.sequence + 1)) flush();
-    run.push(step);
+  type Entry = { item: TaskAgentActivityItem; time: number; order: number };
+  const stepsBySequence: Entry[] = steps.map((step, order) => ({ item: { kind: 'step', step }, time: timeOf(step.created_at), order }));
+  const checkpoint: Array<{ record: TaskActivityRecord; order: number }> = [];
+  const plans: Array<{ record: TaskActivityRecord; order: number }> = [];
+  const other: Array<{ record: TaskActivityRecord; order: number }> = [];
+  records.forEach((record, order) => {
+    const entry = { record, order: steps.length + order };
+    if (record.event_sequence != null && ['assistant_message', 'reasoning', 'reasoning_summary', 'return'].includes(record.type)) checkpoint.push(entry);
+    else if (record.event_sequence != null && record.type === 'plan') plans.push(entry);
+    else other.push(entry);
+  });
+  const bySequence = (left: typeof checkpoint[number], right: typeof checkpoint[number]) =>
+    left.record.event_sequence! - right.record.event_sequence! ||
+    (left.record.event_index ?? 0) - (right.record.event_index ?? 0) || left.order - right.order;
+  const toEntry = ({ record, order }: typeof checkpoint[number]): Entry =>
+    ({ item: { kind: 'record', record }, time: timeOf(record.created_at), order });
+  const byTime = (left: Entry, right: Entry) =>
+    left.time === right.time ? left.order - right.order : left.time < right.time ? -1 : 1;
+  // Step, checkpoint and task-event sequences are independent. Preserve each
+  // source's order, then merge their heads by the available save timestamps.
+  const streams = [stepsBySequence, checkpoint.sort(bySequence).map(toEntry), plans.sort(bySequence).map(toEntry),
+    other.map(toEntry).sort(byTime)];
+  const entries: Entry[] = [];
+  while (streams.some((stream) => stream.length)) {
+    const next = streams.filter((stream) => stream.length).sort((left, right) => byTime(left[0]!, right[0]!))[0]!;
+    entries.push(next.shift()!);
   }
-  flush();
-  return items;
-}
-
-function TaskAgentToolBatch({ steps, renderStep }: { steps: TaskStep[]; renderStep: (step: TaskStep) => ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return <details className="task-detail-more" aria-label={`${steps.length} 项工具操作`}
-    onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{steps.length} 项工具操作 · 已完成</summary>
-    {open && steps.map(renderStep)}
-  </details>;
+  return entries.map(entry => entry.item);
 }
 
 type TaskFeedState = 'connected' | 'disconnected' | 'resyncing';
@@ -2229,7 +2730,11 @@ function PCDeliveryVisibilityObservation(props: { taskID: string; messageID: str
 export function Assistant() {
   const outletContext = useOutletContext<AssistantOutletContext | null>();
   const client = useQueryClient();
-  const { notify, dismiss } = useToast();
+  const { notify, dismiss, openNotices } = useToast();
+  const mcpConnectorErrorToastID = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (mcpConnectorErrorToastID.current !== null) dismiss(mcpConnectorErrorToastID.current);
+  }, [dismiss]);
   const { user } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
@@ -2251,7 +2756,6 @@ export function Assistant() {
   const [modelID, setModelID] = useState('');
   const [mcpConnectorIDs, setMcpConnectorIDs] = useState<string[]>([]);
   const [content, setContent] = useState(() => hasNavigationIdea ? ideaPrompt : '');
-  const [taskModelTokenBudget, setTaskModelTokenBudget] = useState(String(50000));
   const [savingMessage, setSavingMessage] = useState(false);
   const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
   const [composerAttachmentPreviewURLs, setComposerAttachmentPreviewURLs] = useState<Record<string, string>>({});
@@ -2264,7 +2768,11 @@ export function Assistant() {
   const [taskDetailActivityRecord, setTaskDetailActivityRecord] = useState<{
     taskID: string; record: TaskActivityRecord; actorID: string; serviceInstanceID: string;
   } | null>(null);
-  const taskDetailActivityScrollTop = useRef<number | null>(null);
+  const taskPanelDetail = useRef<HTMLDivElement>(null);
+  const taskPanelList = useRef<HTMLDivElement>(null);
+  const taskListAnchor = useRef<{ scope: string; top: number; rows: { id: string; offset: number }[] } | null>(null);
+  const [taskListPinnedRows, setTaskListPinnedRows] = useState<{ scope: string; ids: string[]; order: string[] } | null>(null);
+  const workRowOrigin = useRef<{ id: string; top: number } | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
@@ -2585,6 +3093,7 @@ export function Assistant() {
     if (!navigationTaskID || !navigationConversationID || conversationID !== navigationConversationID ||
       handledNavigationTaskID.current === navigationTaskID) return;
     handledNavigationTaskID.current = navigationTaskID;
+    setTaskDetailActivityRecord(null);
     setTaskDetailStepID(null);
     setTaskDetailTaskID(navigationTaskID);
     setTaskPanelTab('tasks');
@@ -2595,6 +3104,7 @@ export function Assistant() {
   const [panelConversationID, setPanelConversationID] = useState(conversationID);
   if (panelConversationID !== conversationID) {
     setPanelConversationID(conversationID);
+    setTaskDetailActivityRecord(null);
     setTaskDetailStepID(null);
     setTaskDetailTaskID(null);
     setComputerConnecting(false);
@@ -2859,8 +3369,19 @@ export function Assistant() {
       staleTime: 5_000,
       retry: false,
       refetchOnWindowFocus: false,
+      refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationMessageRetryEligibility>> | undefined } }) =>
+        retryEligibilityNeedsRefresh(query.state.data) ? 2000 : false,
+      refetchIntervalInBackground: true,
     };
   }) });
+  const retrySnapshotNeedsRefresh = routingRetryEligibilityQueries.some((query) => retryEligibilityNeedsRefresh(query.data));
+  useEffect(() => {
+    if (!conversationID || !retrySnapshotNeedsRefresh) return;
+    const refreshMessages = () => void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
+    refreshMessages();
+    const timer = window.setInterval(refreshMessages, 2000);
+    return () => window.clearInterval(timer);
+  }, [client, conversationID, retrySnapshotNeedsRefresh]);
   const routingRetryEligibilityByMessageID = new Map(routingRetryCandidateMessages.map((item, index) =>
     [item.id, routingRetryEligibilityQueries[index]] as const));
   const [unknownRetryConfirmation, setUnknownRetryConfirmation] = useState<{ messageID: string; warning: string } | null>(null);
@@ -2971,7 +3492,8 @@ export function Assistant() {
   });
   const accountTasks = useQuery({
     queryKey: ['assistant-account-tasks'], queryFn: () => portalApi.tasks(),
-    enabled: taskPanelOpen && taskPanelTab === 'tasks', refetchInterval: 5000,
+    enabled: taskPanelOpen && taskPanelTab === 'tasks',
+    refetchInterval: (query) => assistantTaskListInterval(query.state.data?.items, isResourceNoLongerAccessible(query.state.error)),
   });
   const waitingAccountTasks = useQuery({
     queryKey: ['assistant-account-tasks', 'waiting_user'],
@@ -2995,9 +3517,12 @@ export function Assistant() {
   const taskPanelPreviewTaskIDs = new Set(taskPanelOpen && taskPanelTab === 'tasks'
     ? taskPanelSummaryItems.slice(0, visibleTaskPanelCount).filter((item) => assistantTaskPreviewNeedsDetail(item.status)).map((item) => item.id)
     : []);
+  const filePanelRecentTaskIDs = taskPanelOpen && taskPanelTab === 'files' ? recentConversationTaskItems.map((item) => item.id) : [];
+  // Recent finished tasks already have list summaries. Read their full records
+  // only for a conversation message, a selected task, or its files panel.
   const taskIDs = [...new Set([
     ...conversationTaskItems.map((item) => item.id),
-    ...recentConversationTaskItems.map((item) => item.id),
+    ...filePanelRecentTaskIDs,
     ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items.map((item) => item.id) ?? []),
     ...taskPanelPreviewTaskIDs,
@@ -3005,7 +3530,7 @@ export function Assistant() {
   ])];
   const currentConversationTaskIDs = new Set([
     ...conversationTaskItems.map((item) => item.id),
-    ...recentConversationTaskItems.map((item) => item.id),
+    ...filePanelRecentTaskIDs,
     ...conversationMessageItems.flatMap((message) => [message.task_id, message.related_task_id].filter((id): id is string => Boolean(id))),
     ...(waitingAccountTasks.data?.items ?? []).filter((item) => item.conversation_id === conversationID).map((item) => item.id),
   ]);
@@ -3081,14 +3606,26 @@ export function Assistant() {
     currentConversationTaskIDs.has(taskIDs[index] ?? ''));
   const taskProgressNetworkReadError = taskQueries.some((query, index) => query.isError &&
     isTransientNetworkError(query.error) && currentConversationTaskIDs.has(taskIDs[index] ?? ''));
-  const visibleTaskPanelTasks = taskPanelTasks.slice(0, visibleTaskPanelCount);
+  const taskListScope = JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '']);
+  const pinnedList = taskListPinnedRows?.scope === taskListScope ? taskListPinnedRows : null;
+  const priorOrder = new Map(pinnedList?.order.map((id, index) => [id, index]) ?? []);
+  // Keep existing rows in place while reading; new tasks remain available above them.
+  const orderedTaskPanelTasks = pinnedList ? [...taskPanelTasks].sort((left, right) => {
+    const leftIndex = priorOrder.get(left.id);
+    const rightIndex = priorOrder.get(right.id);
+    return leftIndex === undefined ? (rightIndex === undefined ? 0 : -1)
+      : rightIndex === undefined ? 1 : leftIndex - rightIndex;
+  }) : taskPanelTasks;
+  const anchorIndex = Math.max(-1, ...(pinnedList?.ids ?? []).map((id) => orderedTaskPanelTasks.findIndex((item) => item.id === id)));
+  const visibleTaskPanelTasks = orderedTaskPanelTasks.slice(0, Math.max(visibleTaskPanelCount, anchorIndex + 1));
   const conversationFiles: ConversationFileItem[] = [
     ...conversationMessageItems.flatMap((item) => (item.attachment_ids ?? []).map((attachmentID, index) => ({
       kind: 'attachment' as const, key: `attachment:${item.id}:${attachmentID}`, attachmentID,
       messageID: item.id, index: index + 1, createdAt: item.created_at,
     }))),
     ...tasks.flatMap((item) => item.artifacts.filter(hasCompleteVerifiedArtifactProof).map((artifact) => ({ kind: 'artifact' as const,
-      key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务', artifact }))),
+      key: `artifact:${item.id}:${artifact.id}`, taskID: item.id, taskTitle: item.objective || '未命名任务',
+      revisionLabel: taskArtifactRevisionLabel(item, artifact), artifact }))),
   ];
   const localFinalDeliveries: FinalConversationDelivery[] = [];
   const tasksAwaitingConversationReply = tasks.filter((task) => {
@@ -3099,7 +3636,7 @@ export function Assistant() {
       message.role === 'user' && (message.task_id === task.id || message.related_task_id === task.id)
         ? Math.max(latest, message.sequence) : latest, -1);
     const appliedReplyVisible = conversationMessageItems.some((message) =>
-      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision));
+      isAppliedTaskReplyMessage(message, task.id, sourceSequence, task.assistant_message, task.current_revision, task.outcome));
     const revision = task.current_revision;
     const confirmed = task.assistant_message;
     if (appliedReplyVisible && conversationID && task.initiator_id === user?.id && !task.result_message_pending &&
@@ -3108,7 +3645,7 @@ export function Assistant() {
       const hasExactSnapshot = confirmed?.task_revision === revision && confirmed.status === 'completed' &&
         confirmed.result_event_sequence != null;
       const appliedFinal = conversationMessageItems.reduce<ConversationMessage | undefined>((latest, message) => {
-        if (message.conversation_id !== conversationID || !isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision)) return latest;
+        if (message.conversation_id !== conversationID || !isAppliedTaskReplyMessage(message, task.id, sourceSequence, confirmed, revision, task.outcome)) return latest;
         const isPublishedBatchSource = task.result_message_published && message.sources?.some((source) =>
           source.task_id === task.id && source.task_revision === revision);
         if (!isPublishedBatchSource && (hasExactSnapshot ? message.id !== confirmed.id : message.task_id !== task.id)) return latest;
@@ -3208,6 +3745,28 @@ export function Assistant() {
   const unavailableModels = models.data?.items.filter((item) => !item.checked_at || !item.capabilities.text) ?? [];
   const modelConfigurationKnown = models.isSuccess && !models.isStale;
   const enabledMCPConnectors = mcpConnectors.data?.items.filter((item) => item.enabled) ?? [];
+  const selectMCPConnector = (id: string, checked: boolean) => {
+    composerEditRevision.current += 1;
+    const snapshot = latestComposerDraft.current;
+    const current = snapshot?.identity === composerDraftIdentity ? snapshot.draft.mcpConnectorIDs : mcpConnectorIDs;
+    const next = checked ? [...new Set([...current, id])] : current.filter((item) => item !== id);
+    updateComposerDraftSnapshot({ mcpConnectorIDs: next });
+    setMcpConnectorIDs(next);
+  };
+  const refreshMCPConnectorsForUse = () => {
+    void mcpConnectors.refetch().then((result) => {
+      if (result.isError) {
+        mcpConnectorErrorToastID.current = notify('暂时无法读取工具连接，请稍后重试。', 'error');
+      } else {
+        if (mcpConnectorErrorToastID.current !== null) dismiss(mcpConnectorErrorToastID.current);
+        mcpConnectorErrorToastID.current = null;
+        if (!result.data?.items.some((item) => item.enabled)) {
+          notify('当前没有已启用的工具连接。', 'info');
+          openNotices();
+        }
+      }
+    });
+  };
   const defaultModelID = availableModels.data?.default_model_id;
   const defaultModelReady = Boolean(availableModels.data?.default_model_configured && defaultModelID &&
     availableModels.data.items.some((item) => item.id === defaultModelID) &&
@@ -3477,10 +4036,14 @@ export function Assistant() {
   const latestUserMessageByTaskID = new Map<string, string>();
   const relatedUserMessageByTaskID = new Map<string, string>();
   const latestSourceUserMessageByTaskID = new Map<string, string>();
+  const latestUserMessageSequenceByTaskID = new Map<string, number>();
   for (const message of displayMessages) {
     if (message.role !== 'user') continue;
     if (message.task_id) latestSourceUserMessageByTaskID.set(message.task_id, message.id);
     else if (message.related_task_id) relatedUserMessageByTaskID.set(message.related_task_id, message.id);
+    for (const taskID of new Set([message.task_id, message.related_task_id].filter((id): id is string => Boolean(id)))) {
+      latestUserMessageSequenceByTaskID.set(taskID, Math.max(latestUserMessageSequenceByTaskID.get(taskID) ?? -1, message.sequence));
+    }
   }
   for (const [taskID, messageID] of relatedUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
   for (const [taskID, messageID] of latestSourceUserMessageByTaskID) latestUserMessageByTaskID.set(taskID, messageID);
@@ -4232,11 +4795,6 @@ export function Assistant() {
     const text = content;
     if (!text.trim() && !composerAttachments.length) return;
     const effectiveText = text.trim() ? text : '请阅读并处理我附加的文件。';
-    const selectedTaskModelTokens = Number(taskModelTokenBudget);
-    if (!Number.isSafeInteger(selectedTaskModelTokens) || selectedTaskModelTokens < 1 || selectedTaskModelTokens > 2147483647) {
-      notify('Task 累计 Token 上限必须是 1–2,147,483,647 之间的整数。', 'error');
-      return;
-    }
     const timeZone = browserIanaTimeZone();
     if (new TextEncoder().encode(effectiveText).length > maxMessageBytes) {
       notify('单条消息不能超过 8 MiB；完整内容仍保留在输入框中。', 'error');
@@ -4244,6 +4802,13 @@ export function Assistant() {
     }
     if (models.isSuccess && !models.isStale && models.data.configuration_status === 'not_configured') {
       return;
+    }
+    if (models.isSuccess && preferences.isSuccess && availableModels.isSuccess && readyModels.length > 1 && !chosenModelID) {
+      notify('请先选择 AI 模型，输入内容已保留。', 'error');
+      return;
+    }
+    if (mcpConnectorIDs.length > 0 && mcpConnectors.isError) {
+      mcpConnectorErrorToastID.current = notify('工具连接列表暂时无法读取，已选工具将由服务端核验。', 'error');
     }
     const id = newIdempotencyKey();
     if (!conversationID && !newConversationKey.current) newConversationKey.current = selectedLocalDraftKey ?? newIdempotencyKey();
@@ -4263,9 +4828,6 @@ export function Assistant() {
         ...(preferredHostID ? { host_id: preferredHostID } : {}),
         ...(mcpConnectorIDs.length ? { mcp_connector_ids: [...mcpConnectorIDs] } : {}),
         ...(attachments.length ? { client_attachment_ids: attachments.map((item) => item.id) } : {}),
-        ...(selectedTaskModelTokens !== 50000 ? {
-          budget: { active_seconds: 1800, tool_calls: 100, model_tokens: selectedTaskModelTokens },
-        } : {}),
       };
       const message: PendingConversationMessage = {
         actorID: user?.id ?? '',
@@ -4671,6 +5233,8 @@ export function Assistant() {
     ? message.conversationID === conversationID
     : Boolean(selectedLocalDraftKey) && message.conversationCreateKey === selectedLocalDraftKey));
   const composerDraftReady = !composerDraftIdentity || hydratedComposerDraftKey === composerDraftIdentity;
+  const unlistedMCPConnectorIDs = composerDraftReady
+    ? mcpConnectorIDs.filter((id) => !enabledMCPConnectors.some((item) => item.id === id)) : [];
   const visibleComposerContent = composerDraftReady ? content : '';
   useEffect(() => {
     let cancelled = false;
@@ -4729,6 +5293,14 @@ export function Assistant() {
       </div>
     </div>;
   };
+  const renderRequirementChangeDecision = (task?: Task) => {
+    const actorID = user?.id;
+    if (!actorID || !task?.requirement_rebase_review || task.conversation_id !== conversationID || conversationContentAccessRevoked) return null;
+    const query = taskQueries[taskIDs.indexOf(task.id)];
+    if (query?.isError || query?.isRefetchError) return null;
+    return <TaskRequirementRebaseReview key={JSON.stringify([actorID, task.id])} task={task} actorID={actorID} />;
+  };
+
   const renderClarificationCard = (messageTaskID: string, messageTask?: Task) => {
     const activeClarification = messageTask?.conversation_id === conversationID &&
       taskAttentionActionIsAvailableForCurrentUser(messageTask, 'clarify', user?.id)
@@ -4771,8 +5343,9 @@ export function Assistant() {
     if (!clarificationDisplay) return null;
     return <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的澄清回复">
         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-        <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
-          <section className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
+        <div className="chat-message-body">
+          <section id={taskClarificationCardAnchorID(messageTaskID, clarificationDisplay.id, clarificationDisplay.version)} tabIndex={-1}
+            className="chat-approval task-approval-card conversation-clarification-card" role="region" aria-label="对话中的澄清请求">
             <header className="task-approval-card-heading">
               <h3>需要补充信息</h3>
               <span>{clarificationInteractionLabel}</span>
@@ -4859,164 +5432,227 @@ export function Assistant() {
         </div>
       </div>;
   };
-  const renderTaskDetail = (summary: TaskSummary) => {
+  const closeTaskPanel = () => {
+    postComputerVisibility(false);
+    computerRequestGeneration.current += 1;
+    setComputerConnecting(false);
+    setComputerEmbed(null);
+    setComputerControlExpanded(false);
+    setTaskPanelOpen(false);
+    setTaskDetailStepID(null);
+    setTaskDetailActivityRecord(null);
+    setTaskDetailTaskID(null);
+    setTaskPanelTab('tasks');
+    window.requestAnimationFrame(() => {
+      if (outletContext?.focusPanelToggle) outletContext.focusPanelToggle();
+      else taskPanelToggle.current?.focus();
+    });
+  };
+  const rememberWorkRow = (origin: HTMLButtonElement) => {
+    workRowOrigin.current = { id: origin.id, top: taskPanelDetail.current?.scrollTop ?? 0 };
+    window.requestAnimationFrame(() => {
+      const panel = taskPanelDetail.current;
+      if (!panel) return;
+      panel.scrollTop = 0;
+      panel.querySelector<HTMLElement>('.task-item-title')?.focus({ preventScroll: true });
+    });
+  };
+  const openActivityRecord = (taskID: string, record: TaskActivityRecord, origin: HTMLButtonElement) => {
+    rememberWorkRow(origin);
+    setTaskDetailStepID(null);
+    setTaskDetailActivityRecord({ taskID, record, actorID: user?.id ?? '',
+      serviceInstanceID: capabilities.data?.service_instance_id ?? '' });
+  };
+  const backFromTaskWork = () => {
+    if (selectedTaskActivityRecord || taskDetailStepID) {
+      const origin = workRowOrigin.current;
+      setTaskDetailActivityRecord(null);
+      setTaskDetailStepID(null);
+      window.requestAnimationFrame(() => {
+        const panel = taskPanelDetail.current;
+        if (!panel) return;
+        panel.scrollTop = origin?.top ?? 0;
+        const row = origin && document.getElementById(origin.id);
+        (row ?? panel.querySelector<HTMLButtonElement>('.task-work-back'))?.focus({ preventScroll: true });
+      });
+    } else if (taskDetailTaskID) {
+      const taskID = taskDetailTaskID;
+      setTaskDetailTaskID(null);
+      window.requestAnimationFrame(() => {
+        if (document.activeElement === document.body && !taskPanelDetail.current) {
+          taskCardButtons.current.get(taskID)?.focus({ preventScroll: true });
+        }
+      });
+    }
+  };
+
+  const taskPanelTitle = (task: TaskSummary) => {
+    const title = taskActivityTitle(task.objective, task.display_title);
+    if (!['后台任务', '未命名任务'].includes(title)) return title;
+    const request = conversationMessageItems.find(message => message.conversation_id === task.conversation_id &&
+      message.role === 'user' && message.task_id === task.id && !message.duplicate_of_message_id);
+    return request ? conversationTitleFromText(safeTaskActivityText(request.content, 1_000).value) ?? title : title;
+  };
+  const renderTaskWork = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
     const taskQuery = taskQueries[taskIDs.indexOf(summary.id)];
     if (!task) return isResourceNoLongerAccessible(taskQuery?.error)
-      ? <p className="muted" role="status">任务详情不可访问或已删除。</p>
+      ? <p className="muted" role="status">任务不可访问或已删除。</p>
       : taskQuery?.isError && !isTransientNetworkError(taskQuery.error)
       ? <FloatingError className="error-inline task-detail-load-error" role="alert">任务工作过程暂不可用。
         <button type="button" className="button button-small button-secondary" onClick={() => void taskQuery.refetch()}>重试</button></FloatingError>
       : <p className="muted" role="status">正在读取任务工作过程…</p>;
 
+    const scopeAttention = minimalDiffAttention(task);
+    const candidateAttention = unfixedCandidateAttention(task);
     if (taskDetailStepID) {
       const step = task.steps.find((item) => item.id === taskDetailStepID);
       if (!step) return <p className="muted" role="status">此工作项已不在当前任务记录中。</p>;
-      const text = taskActivitySnippet(taskActivityStepSummary(step), 280) ?? '暂无可展示的步骤结果。';
+      const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
+      const candidateStep = candidateAttention && isCurrentUnfixedCandidateStep(task, step);
+      const unboundCandidateSummary = hasUnfixedCandidateSummary(step) && !candidateStep &&
+        step.status !== 'failed' && step.status !== 'cancelled';
       return <div className="task-work-step-detail" aria-label="工作项详情">
-        <p className="task-step-detail-message" role="status">状态：{taskStepStatusText(step.status)}</p>
-        {step.status === 'failed' && <p className="task-step-detail-message" role="status">原因：{taskStepFailureText(step)}</p>}
-        {step.kind === 'tool' || step.tool_name
+        <TaskItemHeading title={scopeStep ? '核对改动范围' : candidateStep ? '核对交付版本' : taskActivityStepTitle(step)}
+          label={scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}>
+          {(step.status !== 'succeeded' || candidateStep || unboundCandidateSummary) &&
+            <span>{scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status)}</span>}
+          <time dateTime={step.created_at}>{formatDate(step.created_at)}</time>
+        </TaskItemHeading>
+        {step.status === 'failed' && !(step.title === '任务启动失败' && taskStartupFailureExplanations.has(step.summary.trim())) &&
+          <p className="task-step-detail-message" role="status">原因：{taskStepFailureText(step)}</p>}
+        {step.kind === 'tool'
           ? <TaskStepDetails key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id,
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
             serviceInstanceID={capabilities.data?.service_instance_id ?? ''} />
-          : <div className="task-step-detail" aria-label="步骤结果"><p>{text}</p></div>}
+          : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail :
+            candidateStep ? candidateAttention.detail : unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : taskActivityStepSummary(step)).value}</p></div>}
       </div>;
     }
 
-    if (selectedTaskActivityRecord?.taskID === task.id) return <TaskActivityRecordDetails
-      key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id, task.id, selectedTaskActivityRecord.record.id])}
-      taskID={task.id} record={selectedTaskActivityRecord.record} actorID={user?.id ?? ''}
-      serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id} />;
+    if (selectedTaskActivityRecord?.taskID === task.id) {
+      const mainAgentID = task.agents?.find((agent) => agent.parent_id === null && agent.role === 'main')?.id;
+      const isMainAssistantMessage = selectedTaskActivityRecord.record.type === 'assistant_message' &&
+        (selectedTaskActivityRecord.record.agent_id === null || selectedTaskActivityRecord.record.agent_id === mainAgentID);
+      return <TaskActivityRecordDetails
+        key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id, task.id, selectedTaskActivityRecord.record.id])}
+        taskID={task.id} record={selectedTaskActivityRecord.record} actorID={user?.id ?? ''}
+        serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+        isMainAssistantMessage={isMainAssistantMessage} />;
+    }
 
     const groups = taskAgentActivityGroups(task);
     const renderActivityStep = (step: TaskStep) => {
-      const stepTitleText = safeTaskActivityText(conversationTitleFromText(taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
-      const stepSummaryText = taskActivitySnippet(taskActivityStepSummary(step), 120) ?? '';
-      const statusID = `task-step-status-${task.id}-${step.id}`;
-      return <button key={step.id} data-task-step-id={step.id} type="button" className="task-activity-step-button task-work-item"
-        aria-label={`查看工作项：${stepTitleText}`} aria-describedby={statusID} onClick={() => setTaskDetailStepID(step.id)}>
-        <span className={`task-step-icon status-${step.status}`} aria-hidden="true" />
-        <span className="task-work-copy"><strong>{stepTitleText}</strong>
-          {stepSummaryText && <small>{stepSummaryText}</small>}
-        </span>
-        <span className="task-work-status" id={statusID}>{taskStepStatusText(step.status)}</span>
-        <span className="task-work-arrow" aria-hidden="true">›</span>
-      </button>;
+      const scopeStep = scopeAttention && isCurrentMinimalDiffStep(task, step);
+      const candidateStep = candidateAttention && isCurrentUnfixedCandidateStep(task, step);
+      const unboundCandidateSummary = hasUnfixedCandidateSummary(step) && !candidateStep &&
+        step.status !== 'failed' && step.status !== 'cancelled';
+      const stepTitleText = safeTaskActivityText(conversationTitleFromText(scopeStep ? '核对改动范围' :
+        candidateStep ? '核对交付版本' : taskActivityStepTitle(step)) ?? 'Agent 工作项', 120).value;
+      const stepSummaryText = scopeStep ? '交付已暂停，展开查看范围说明。' : candidateStep ? candidateAttention.detail :
+        unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : safeTaskActivityText(taskActivityStepSummary(step), 120).value;
+      const unavailable = step.kind === 'tool' && step.detail_state && step.detail_state !== 'available'
+        ? { expired: '工具记录已过期。', restricted: '当前权限不允许查看工具记录。', not_recorded: '没有保存工具记录。' }[step.detail_state]
+        : null;
+      const hasFailureReason = step.status === 'failed' && Boolean(step.failure_reason);
+      return <TaskWorkRow taskID={task.id} recordID={step.id} kind="step" title={stepTitleText}
+        summary={hasFailureReason ? stepSummaryText : unavailable || stepSummaryText} state={{
+          label: scopeStep ? '已暂停交付' : candidateStep ? '待核对' : unboundCandidateSummary ? '记录待核对' : taskStepStatusText(step.status),
+          style: scopeStep || candidateStep || unboundCandidateSummary ? 'waiting_user' : step.status }}
+        label={'查看工作项：' + stepTitleText} onOpen={unavailable && step.detail_state !== 'expired' && !hasFailureReason ? undefined : origin => {
+          rememberWorkRow(origin);
+          setTaskDetailActivityRecord(null);
+          setTaskDetailStepID(step.id);
+        }} />;
     };
-    const openActivityRecord = (taskID: string, record: TaskActivityRecord) => {
-      const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
-      taskDetailActivityScrollTop.current = panel?.scrollTop ?? null;
-      setTaskDetailStepID(null);
-      setTaskDetailActivityRecord({ taskID, record, actorID: user?.id ?? '',
-        serviceInstanceID: capabilities.data?.service_instance_id ?? '' });
-    };
-    const isRunning = taskActivityIsExecuting(task.status);
-    const title = taskActivityTitle(task.objective, task.display_title);
-    const taskStatus = taskStatusText(task, user?.id);
-    const badgeStatus = task.status === 'completed' ? completedTaskPresentation(task).status : task.status;
-    const retryableModelRecovery = Boolean(user?.id && taskModelRecoveryRetryIsAvailable(task) &&
-      taskAttentionPresentation(task, user.id)?.action === 'retry');
-    const retryingModelRecovery = modelRecoveryRetryingTaskIDs.has(task.id);
-    const showFeedStatus = !terminalTaskStatuses.has(task.status) ||
-      (task.status === 'completed' && (task.result_message_pending || ['pending', 'processing'].includes(task.result_review?.state ?? '')));
-    const projectionRead = readK2TaskProjection(task);
-    const projection = projectionRead.kind === 'available' ? projectionRead.projection : null;
-    const review = projection?.result_review ?? null;
-    const publishedReplyVisible = Boolean(review?.state === 'published' && review.source_task_id === task.id && review.reply_message_id &&
-      (task.conversation_id !== conversationID || displayMessages.some((message) => message.id === review.reply_message_id && message.role === 'assistant' &&
-        message.sources?.some((source) => source.task_id === review.source_task_id &&
-          source.task_revision === review.source_task_revision && source.event_sequence === review.source_event_sequence))));
-    const verifiedArtifacts = task.artifacts.filter(hasCompleteVerifiedArtifactProof);
-    const hasUnverifiedArtifacts = verifiedArtifacts.length < task.artifacts.length;
-    return <section className="task-activity" data-task-id={task.id} aria-label={`任务详情：${title}`}>
-      <header className="task-activity-heading">
-        <div><strong>{title}</strong><small>更新于 {formatDate(task.updated_at)}</small></div>
-        <span className={`task-activity-status task-dynamics-status ${taskStatusClass(badgeStatus)} ${isRunning ? 'is-running' : 'is-stopped'}`}>
-          {taskStatus}
-        </span>
-      </header>
-      {retryableModelRecovery && <button type="button" className="button button-small button-secondary task-model-recovery-retry"
-        aria-label="重试任务" disabled={retryingModelRecovery} onClick={createTaskModelRecoveryRetryHandler(task)}>
-        <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
-      </button>}
-      <TaskRequirementManifestReview task={task} />
-      {projection && (projection.dependencies.length > 0 || projection.child_jobs.length > 0) && <section className="task-activity-k2" aria-label="任务依赖与子任务">
-        <h3>任务依赖与子任务</h3>
-        {projection.dependencies.map((dependency) => <p key={`${dependency.task_id}:${dependency.required_revision}`}>
-          {dependency.satisfied ? '依赖已满足' : '依赖任务未就绪'} · {dependency.task_id} · 修订 {dependency.required_revision}
-        </p>)}
-        {projection.child_jobs.map((job) => <p key={job.job_id}>{job.title} · {childJobStatusText(job.status)}</p>)}
-      </section>}
-      {showFeedStatus && ['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
+    const title = taskPanelTitle(task);
+    const headingStatus = taskStatusText(task, user?.id);
+    return <section className="task-activity task-work-view" data-task-id={task.id} aria-label={'工作项：' + title}>
+      <TaskItemHeading title={title} label={headingStatus}>
+        {headingStatus !== '已回复' && <span className="task-activity-status">{headingStatus}</span>}
+        <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
+      </TaskItemHeading>
+      {(scopeAttention || candidateAttention) && <p className="task-step-detail-message" role="status">{(scopeAttention || candidateAttention)!.detail}</p>}
+      {['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
         <p role="status">连接中断，正在重连…</p>}
-      {task.status === 'failed' && <p role="alert">任务执行失败，请查看当前状态和处理提示。</p>}
-      {taskAttentionActionIsAvailableForCurrentUser(task, 'clarify', user?.id) && task.clarification_request?.question && <section className="task-activity-k2 task-activity-clarification" aria-label="待补充信息">
-        <h3>等待补充信息</h3>
-        <p>{safeTaskActivityText(task.clarification_request.question, 1_000).value}</p>
-        <p className="muted">请直接在对话中回复，Morde 会按当前任务继续处理。</p>
-      </section>}
-      {review && <section className="task-activity-k2 task-activity-review" aria-label="结果整理">
-        <h3>结果整理</h3>
-        <p role={review.state === 'failed' ? 'alert' : 'status'}>{resultReviewStatusText(review, publishedReplyVisible)}</p>
-        {publishedReplyVisible && review.reply_message_id && <a href={`#conversation-message-${encodeURIComponent(review.reply_message_id)}`}>查看最终回复</a>}
-      </section>}
-      {task.validation?.state === 'FAIL' && (task.current_revision == null || task.desired_revision == null ||
-        task.current_revision === task.desired_revision) && <p role="status">有检查未通过，可查看相关工作项。</p>}
-      {(verifiedArtifacts.length > 0 || hasUnverifiedArtifacts) && <section className="task-activity-k2 task-activity-artifacts" aria-label="任务成果">
-        <h3>任务成果</h3>{verifiedArtifacts.length > 0 && <ul>{verifiedArtifacts.map((artifact) => <li key={artifact.id}>
-          <strong>{artifact.label}</strong><small>{artifact.path} · {artifact.media_type} · {formatBytes(artifact.size_bytes!)}</small>
-          <a className="task-activity-link" href={portalApi.taskArtifactContentURL(task.id, artifact.id)} download
-            aria-label={`下载任务成果 ${artifact.label}`}>下载成果 ↓</a>
-        </li>)}</ul>}
-        {hasUnverifiedArtifacts && <p role="status">有成果尚未通过完整核验，当前不提供下载。可查看相关工作项。</p>}
-      </section>}
-      <TaskResultSources task={task} />
       <section className="task-detail-work" aria-label="任务工作项">
-        {groups.map((group) => <TaskAgentActivityScope key={`${group.id}:${user?.id ?? ''}:${capabilities.data?.service_instance_id ?? ''}`}
-          task={task} group={group} actorID={user?.id ?? ''}
-          serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
-          onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />)}
+        {groups.map(group => {
+          const Group = group.isMain && group.agentID ? MainTaskActivityGroup : TaskActivityGroup;
+          return <Group key={JSON.stringify([task.id, group.agentID, user?.id, capabilities.data?.service_instance_id])}
+            task={task} group={group} actorID={user?.id ?? ''}
+            serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+            onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />;
+        })}
+        <p className="muted task-work-empty" role="status">{task.status === 'queued' ? '任务已收到，等待开始处理。'
+          : taskActivityIsExecuting(task.status) ? task.current_revision_started === false ? '正在启动，暂时还没有工作记录。'
+            : '暂时还没有工作记录，任务状态会在这里更新。' : '暂时没有可展示的工作记录。'}</p>
       </section>
     </section>;
   };
 
   const renderTaskSummary = (summary: TaskSummary) => {
     const task = allTasksByID.get(summary.id);
-    const title = taskActivityTitle(task?.objective ?? summary.objective, task?.display_title ?? summary.display_title);
-    const status = task?.status ?? summary.status;
-    const statusText = taskStatusText(task ?? summary, user?.id);
-    const updatedAt = task?.updated_at ?? summary.updated_at;
-    const isRunning = taskActivityIsExecuting(status);
-    const subtitle = status === 'completed' || status === 'cancelled' || status === 'failed'
-      ? statusText : taskActivityLatestWorkText(summary, task);
+    const title = taskPanelTitle(task ?? summary);
+    const current = task ?? summary;
+    const statusText = taskStatusText(current, user?.id);
+    const updatedAt = current.updated_at;
     return <article className="task-activity-card" data-task-id={summary.id} key={summary.id}>
       <button ref={(button) => { if (button) taskCardButtons.current.set(summary.id, button); else taskCardButtons.current.delete(summary.id); }}
         type="button" className="task-activity-card-button"
         aria-label={`查看任务：${title}，${statusText}`}
         onClick={() => {
-          if (summary.conversation_id !== conversationID) {
-            setTaskDetailStepID(null);
-            setConversationSelection(null);
-            navigate('/assistant', { state: { conversationID: summary.conversation_id, taskID: summary.id } });
-          } else {
-            setTaskDetailStepID(null);
-            setTaskDetailTaskID(summary.id);
-          }
+          setTaskDetailStepID(null);
+          setTaskDetailActivityRecord(null);
+          setTaskDetailTaskID(summary.id);
         }}>
-        <span className={`task-activity-state-icon ${isRunning ? 'is-running' : 'is-stopped'}`} aria-hidden="true">
-          {isRunning ? <><span className="task-activity-state-orbit" />
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="2.2">
-              <path d="M7 15v-4m5 4V7m5 8v-5" /></svg></>
-            : <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7.5" y="7.5" width="9" height="9" rx="2.2" fill="currentColor" /></svg>}
-        </span>
+        <TaskRunIndicator status={current.status} hint={statusText} />
         <span className="task-activity-card-copy"><strong>{title}</strong>
-          <small>{subtitle}</small><time dateTime={updatedAt}>{formatDate(updatedAt)}</time></span>
-        <span className="task-work-arrow" aria-hidden="true">›</span>
+          <time dateTime={updatedAt}>{formatDate(updatedAt)}</time></span>
+        <span className="task-work-arrow"><MordeIcon name="chevronRight" /></span>
       </button>
     </article>;
   };
+  const rememberTaskListPosition = () => {
+    const panel = taskPanelList.current;
+    if (!panel || taskDetailTaskID) return;
+    if (panel.scrollTop <= 1) {
+      taskListAnchor.current = null;
+      setTaskListPinnedRows((current) => current === null ? current : null);
+      return;
+    }
+    const bounds = panel.getBoundingClientRect();
+    const rows: { id: string; offset: number }[] = [];
+    for (const card of panel.querySelectorAll<HTMLElement>('.task-activity-card[data-task-id]')) {
+      const rect = card.getBoundingClientRect();
+      if (rect.top >= bounds.bottom) break;
+      if (rect.bottom > bounds.top && card.dataset.taskId) rows.push({ id: card.dataset.taskId, offset: rect.top - bounds.top });
+    }
+    taskListAnchor.current = { scope: taskListScope, top: panel.scrollTop, rows };
+    const ids = rows.map((row) => row.id);
+    const order = orderedTaskPanelTasks.map((item) => item.id);
+    setTaskListPinnedRows((current) => current?.scope === taskListScope && current.ids.length === ids.length &&
+      current.ids.every((id, index) => id === ids[index]) && current.order.length === order.length &&
+      current.order.every((id, index) => id === order[index]) ? current : { scope: taskListScope, ids, order });
+  };
+  const taskListRevision = JSON.stringify(visibleTaskPanelTasks.map((summary) => {
+    const current = allTasksByID.get(summary.id) ?? summary;
+    return [summary.id, current.status, current.updated_at, taskPanelTitle(current)];
+  }));
+  useLayoutEffect(() => {
+    const panel = taskPanelList.current;
+    const anchor = taskListAnchor.current;
+    if (!panel || !anchor || anchor.scope !== taskListScope || !taskPanelOpen || taskPanelTab !== 'tasks' || taskDetailTaskID) return;
+    const row = anchor.rows.find((item) => taskCardButtons.current.has(item.id));
+    const card = row && taskCardButtons.current.get(row.id)?.closest<HTMLElement>('.task-activity-card');
+    if (!row || !card) {
+      panel.scrollTop = anchor.top;
+      return;
+    }
+    const displacement = card.getBoundingClientRect().top - panel.getBoundingClientRect().top - row.offset;
+    if (Math.abs(displacement) > 0.5) panel.scrollTop += displacement;
+  }, [accountTasks.isError, accountTasks.isPending, capabilities.isPending, taskDetailTaskID, taskListRevision, taskListScope,
+    taskPanelOpen, taskPanelTab, taskProgressNetworkReadError, taskProgressReadError]);
   const selectedTaskSummary = taskDetailTaskID ? taskPanelTasks.find((item) => item.id === taskDetailTaskID) ?? null : null;
   const selectedTaskQuery = taskDetailTaskID ? taskQueries[taskIDs.indexOf(taskDetailTaskID)] : undefined;
   const mainConversationNeedsSelection = mainConversation.data?.status === 'selection_required';
@@ -5282,6 +5918,7 @@ export function Assistant() {
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
                   const messageTask = tasksByID.get(messageTaskID);
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
+                  const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
                     Boolean(user?.id) && messageActorID === user?.id &&
@@ -5290,11 +5927,18 @@ export function Assistant() {
                     (!messageTask || messageTask.initiator_id === messageActorID);
                   const taskAttention = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
                     ? taskAttentionPresentation(messageTaskAttentionSource, user?.id) : null;
+                  const taskExternalWait = messageTaskAttentionSource?.conversation_id === conversationID && messageTaskAttentionSource.initiator_id === messageActorID
+                    ? taskExternalWaitPresentation(messageTaskAttentionSource) : null;
                   const taskHasTerminalReply = Boolean(messageTaskID && !taskHasPendingRevision(messageTask) && displayMessages.some((item) =>
-                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message, messageTask?.current_revision)));
+                    isAppliedTaskReplyMessage(item, messageTaskID, message.sequence, messageTask?.assistant_message,
+                      messageTask?.current_revision, messageTask?.outcome)));
                   const showTaskAttention = Boolean(message.role === 'user' && messageTaskAttentionSource && taskAttention &&
+                    !taskExternalWait &&
                     taskAttention.kind !== 'needs_user_action' && !ambiguousAcknowledgementTaskIDs.has(messageTaskID) &&
-                    !taskHasTerminalReply &&
+                    (!taskHasTerminalReply || unfixedCandidateAttention(messageTaskAttentionSource) !== null) &&
+                    (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
+                  const showTaskExternalWait = Boolean(message.role === 'user' && messageTaskAttentionSource && taskExternalWait &&
+                    !ambiguousAcknowledgementTaskIDs.has(messageTaskID) && !taskHasTerminalReply &&
                     (acknowledgedUserMessageByTaskID.get(messageTaskID) ?? latestUserMessageByTaskID.get(messageTaskID)) === message.id);
                   const messageTaskQuery = messageTask ? taskQueries[taskIDs.indexOf(messageTask.id)] : undefined;
                   // A claimed Task can be "running" before the Agent has
@@ -5334,7 +5978,6 @@ export function Assistant() {
                     <div className={`chat-message-row chat-message-row-${message.role}`}>
                     {message.role === 'assistant' && <span className="assistant-logo assistant-logo-message" aria-hidden="true" />}
                     <div className="chat-message-body">
-                    {message.role === 'assistant' && <strong className="chat-message-author">Morde</strong>}
                     <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}`}
                       aria-label={message.role === 'assistant' ? 'Morde 的回复' : '你的消息'} tabIndex={0}>
                       {message.role === 'assistant' ? <ChatMarkdown content={message.content} />
@@ -5342,11 +5985,25 @@ export function Assistant() {
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
+                    {message.role === 'assistant' && messageTask && <TaskReplySources task={messageTask} message={message}
+                      afterSequence={messageTaskSourceSequence} />}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'
                       && Number.isSafeInteger(message.output_task_revision) && typeof message.output_result_event_sequence === 'number'
                       && <PCDeliveryVisibilityObservation taskID={message.task_id} messageID={message.id} taskRevision={message.output_task_revision} />}
+                    {showTaskExternalWait && taskExternalWait && <section className="chat-message-task-wait" role="status"
+                      aria-label={`任务状态：${taskExternalWait.label}`}>
+                      <strong>{taskExternalWait.label}</strong>
+                      <p>{taskExternalWait.detail}</p>
+                      <div>
+                        <span>等待事项</span>
+                        <ul>{taskExternalWait.requirements.map((requirement, requirementIndex) => <li key={`${requirementIndex}:${requirement}`}>{requirement}</li>)}</ul>
+                      </div>
+                      <p><span>匹配条件：</span>{taskExternalWait.wakeEvents.join('、')}</p>
+                      {taskExternalWait.recheckAt && <p><span>下次复查：</span>{formatDate(taskExternalWait.recheckAt)}</p>}
+                      <p>{taskExternalWait.expiryDetail}</p>
+                    </section>}
                     <div className="chat-message-meta">
                       <time className="chat-message-time" dateTime={message.created_at}
                         aria-label={`${message.role === 'assistant' ? '回复' : '消息'}时间：${formatDate(message.created_at)}`}>{formatDate(message.created_at)}</time>
@@ -5360,14 +6017,15 @@ export function Assistant() {
                       <strong>{taskAttention.label}</strong>
                       <p>{taskAttention.detail}</p>
                       {(taskAttention.action === 'view_details' || taskAttention.kind === 'interrupted' || taskAttention.kind === 'result_unverified') &&
-                        <button type="button" className="button button-small button-secondary" aria-label="查看任务详情"
+                        <button type="button" className="button button-small button-secondary" aria-label="查看任务工作项"
                           onClick={() => {
                             if (!messageTaskAttentionSource) return;
+                            setTaskDetailActivityRecord(null);
                             setTaskDetailStepID(null);
                             setTaskPanelTab('tasks');
                             setTaskPanelOpen(true);
                             setTaskDetailTaskID(messageTaskAttentionSource.id);
-                          }}>查看任务详情</button>}
+                          }}>查看任务工作项</button>}
                       {canRetryModelRecovery && messageTask && <button type="button" className="button button-small button-secondary task-model-recovery-retry"
                         aria-label="重试任务" disabled={retryingModelRecovery} onClick={createTaskModelRecoveryRetryHandler(messageTask)}>
                         <MordeIcon name="refresh" />{retryingModelRecovery ? '正在重试…' : '重试任务'}
@@ -5379,7 +6037,7 @@ export function Assistant() {
                       className="chat-message-row chat-message-row-assistant" role="group"
                       aria-label={`回复状态：${longReplyIsPartial ? '部分完成' : longReplyIsCancelled ? '已取消' : longReplyIsCancelRequested ? '正在取消' : longReplyIsPending ? '等待处理' : '正在生成'}`}>
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                      <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+                      <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
                           <strong className="chat-message-processing-title">{longReplyIsPartial ? '回复未完整生成' : longReplyIsCancelled ? '回复已取消' : longReplyIsCancelRequested ? '正在取消回复' : longReplyIsPending ? '回复等待处理' : '正在回复'}</strong>
                           {longReplyIsPartial && <p>已保存的部分内容仍保留在对话中。</p>}
@@ -5397,7 +6055,7 @@ export function Assistant() {
                     </div>}
                     {showRoutingFailure && <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的消息处理状态">
                       <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                      <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
+                      <div className="chat-message-body">
                         <div className="chat-message-processing-status" role="status" aria-live="polite">
                           <strong className="chat-message-processing-title">刚才没能处理你的消息</strong>
                           <p>{message.routing_failure_reason === 'message_too_long'
@@ -5422,19 +6080,25 @@ export function Assistant() {
                         </div>
                       </div>
                     </div>}
+                    {message.role === 'user' && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
+                      renderRequirementChangeDecision(messageTask)}
                     {message.role === 'user' && messageTaskID && latestUserMessageByTaskID.get(messageTaskID) === message.id &&
                       messageTask?.pending_request &&
                       (messageTask.pending_request.status !== 'pending' || canHandleApproval) &&
                       messageTask.conversation_id === conversationID &&
                       <div className="chat-message-row chat-message-row-assistant" role="group" aria-label="Morde 的审批请求">
                         <span className="assistant-logo assistant-logo-message" aria-hidden="true" />
-                        <div className="chat-message-body"><strong className="chat-message-author">Morde</strong>
-                          <TaskApprovalCard taskID={messageTask.id} approval={messageTask.pending_request} submitting={respondToApproval.isPending}
-                            onDecision={(decision) => submitApprovalDecision(messageTask, decision)} />
+                        <div className="chat-message-body">
+                          <div id={taskApprovalCardAnchorID(messageTask.id, messageTask.pending_request.id, messageTask.pending_request.version)}
+                            className="task-action-anchor" tabIndex={-1}>
+                            <TaskApprovalCard taskID={messageTask.id} approval={messageTask.pending_request} submitting={respondToApproval.isPending}
+                              onDecision={(decision) => submitApprovalDecision(messageTask, decision)} />
+                          </div>
                         </div>
                       </div>}
                   </Fragment>;
                 })}
+                {tasks.filter((task) => !latestUserMessageByTaskID.has(task.id)).map(renderRequirementChangeDecision)}
                 {[...liveClarifications].map(([taskID, task]) => <Fragment key={`clarification:${taskID}`}>
                   {renderClarificationCard(taskID, task)}
                 </Fragment>)}
@@ -5554,41 +6218,29 @@ export function Assistant() {
                 </label>
               </div>
               <div className="assistant-selectors">
-                <label className="assistant-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
+                <label className="assistant-selector assistant-model-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
                   value={composerDraftReady ? effectiveModelID : ''} onChange={(event) => { composerEditRevision.current += 1; updateComposerDraftSnapshot({ modelID: event.target.value }); setModelID(event.target.value); }} disabled={!composerDraftReady || models.isPending}>
                   <option value="">自动选择模型</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
                   {unavailableModels.map((item) => <option key={item.id} value={item.id} disabled>{item.name} · {item.checked_at ? '文字能力未验证或不可用' : '请先检查连接'}</option>)}
                 </select></label>
                 {unavailableModels.length > 0 && <Link to="/connections">查看模型连接</Link>}
-                {enabledMCPConnectors.length > 0 && <details className="assistant-tool-menu"><summary><MordeIcon name="sliders" />工具</summary>
+                {(enabledMCPConnectors.length > 0 || unlistedMCPConnectorIDs.length > 0) && <details className="assistant-tool-menu"
+                  onToggle={(event) => { if (event.currentTarget.open && mcpConnectors.isError) refreshMCPConnectorsForUse(); }}>
+                  <summary><MordeIcon name="sliders" />工具</summary>
                   <fieldset className="assistant-tool-connectors"><legend>工具连接</legend>
                     <div>{enabledMCPConnectors.map((connector) => <label key={connector.id}>
-                  <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady}
-                        onChange={(event) => {
-                          composerEditRevision.current += 1;
-                          const snapshot = latestComposerDraft.current;
-                          const current = snapshot?.identity === composerDraftIdentity ? snapshot.draft.mcpConnectorIDs : mcpConnectorIDs;
-                          const next = event.target.checked ? [...new Set([...current, connector.id])] : current.filter((id) => id !== connector.id);
-                          updateComposerDraftSnapshot({ mcpConnectorIDs: next });
-                          setMcpConnectorIDs(next);
-                        }} />
+                      <input type="checkbox" checked={composerDraftReady && mcpConnectorIDs.includes(connector.id)} disabled={!composerDraftReady}
+                        onChange={(event) => selectMCPConnector(connector.id, event.target.checked)} />
                       <span>{connector.name}</span>
+                    </label>)}{unlistedMCPConnectorIDs.map((id, index) => <label key={id}>
+                      <input type="checkbox" checked onChange={() => selectMCPConnector(id, false)} />
+                      <span>已选工具 {index + 1}（状态待核对）</span>
                     </label>)}</div>
                   </fieldset>
                 </details>}
-                {mcpConnectors.isError && <FloatingError className="error-inline assistant-connector-error" role="alert">工具连接暂不可用<button type="button" className="button button-small button-secondary" onClick={() => void mcpConnectors.refetch()}>重试</button></FloatingError>}
-                <details className="assistant-tool-menu assistant-budget-menu">
-                  <summary><MordeIcon name="sliders" />Task 预算</summary>
-                  <fieldset className="assistant-tool-connectors">
-                    <legend>累计模型 Token 上限</legend>
-                    <label className="assistant-budget-field">每个 Task 的输入与输出总 Token
-                      <input aria-label="Task 累计模型 Token 上限" type="number" inputMode="numeric" min={1} max={2147483647} step={1}
-                        value={taskModelTokenBudget} disabled={!composerDraftReady || savingMessage}
-                        onChange={(event) => setTaskModelTokenBudget(event.target.value)} />
-                    </label>
-                    <small>默认 50,000。仅在消息创建后台 Task 时生效；较高额度可能增加耗时或费用，账户、项目、执行时长和工具次数限制仍生效。</small>
-                  </fieldset>
-                </details>
+                {mcpConnectors.isError && enabledMCPConnectors.length === 0 && unlistedMCPConnectorIDs.length === 0 &&
+                  <button type="button" className="assistant-tool-menu-trigger" disabled={mcpConnectors.isFetching}
+                    onClick={refreshMCPConnectorsForUse}><MordeIcon name="sliders" />工具</button>}
               </div>
               <div className="assistant-task-actions" role="group" aria-label="发送操作">
                 <AssistantVoiceInput key={composerDraftIdentity ?? 'composer'} compact onTranscript={(transcript) => {
@@ -5612,7 +6264,7 @@ export function Assistant() {
         </section>
       </div>
       {taskPanelOpen && <aside id="assistant-task-panel" className="assistant-task-panel" aria-label="用户任务与文件侧边栏">
-        <header className="task-panel-heading">
+        {(!outletContext || taskPanelTab !== 'tasks') && <header className={'task-panel-heading' + (taskPanelTab === 'tasks' ? ' task-list-heading' : '')}>
           <nav className="task-panel-tabs" aria-label="侧边栏内容">
             <button type="button" aria-pressed={taskPanelTab === 'tasks'} className={taskPanelTab === 'tasks' ? 'is-selected' : ''}
               onClick={() => setTaskPanelTab('tasks')}>任务</button>
@@ -5621,7 +6273,7 @@ export function Assistant() {
             <button type="button" aria-pressed={taskPanelTab === 'computer'} className={taskPanelTab === 'computer' ? 'is-selected' : ''}
               onClick={() => setTaskPanelTab('computer')}>云端电脑</button>
           </nav>
-          <div className="inline-actions">
+          <div className="inline-actions" hidden={taskPanelTab === 'tasks' && Boolean(taskDetailTaskID)}>
             {taskPanelTab !== 'computer' && <button type="button" className="icon-button" aria-label="刷新任务与文件侧边栏" onClick={() => {
               void conversationTasks.refetch();
               void recentConversationTasks.refetch();
@@ -5632,53 +6284,34 @@ export function Assistant() {
                 void client.invalidateQueries({ queryKey: ['my-agent-workspace'] });
                 void client.invalidateQueries({ queryKey: ['agent-workspace-entries'] });
               }
-            }}>↻</button>}
-            <button type="button" className="icon-button" aria-label="关闭侧边栏" onClick={() => {
-              postComputerVisibility(false);
-              computerRequestGeneration.current += 1;
-              setComputerConnecting(false);
-              setComputerEmbed(null);
-              setComputerControlExpanded(false);
-              setTaskPanelOpen(false);
-              setTaskDetailStepID(null);
-              setTaskDetailActivityRecord(null);
-              setTaskDetailTaskID(null);
-              setTaskPanelTab('tasks');
-              window.requestAnimationFrame(() => {
-                if (outletContext?.focusPanelToggle) outletContext.focusPanelToggle();
-                else taskPanelToggle.current?.focus();
-              });
-            }}>×</button>
+            }}><MordeIcon name="refresh" /></button>}
+            <button type="button" className="icon-button" aria-label="关闭侧边栏" onClick={closeTaskPanel}><MordeIcon name="cross" /></button>
           </div>
-        </header>
+        </header>}
         {conversationContentAccessRevoked && taskPanelTab === 'files' && <div className="loading-card" role="alert">
           当前会话内容暂不可访问。<button type="button" className="button button-small button-secondary" onClick={() => void messages.refetch()}>重试</button>
         </div>}
-        {taskPanelTab === 'tasks' && taskDetailTaskID && <div className="task-panel-detail task-panel-list">
-          <div className="task-panel-detail-nav"><button type="button" className="button button-small button-secondary"
-            onClick={() => {
-              if (selectedTaskActivityRecord) {
-                const scrollTop = taskDetailActivityScrollTop.current;
-                setTaskDetailActivityRecord(null);
-                window.requestAnimationFrame(() => {
-                  const panel = document.querySelector<HTMLElement>('#assistant-task-panel .task-panel-detail');
-                  if (panel && scrollTop !== null) panel.scrollTop = scrollTop;
-                });
-              } else if (taskDetailStepID) setTaskDetailStepID(null);
-              else {
-                setTaskDetailActivityRecord(null);
-                setTaskDetailTaskID(null);
-                window.requestAnimationFrame(() => taskCardButtons.current.get(taskDetailTaskID)?.focus());
-              }
-            }}>‹ {selectedTaskActivityRecord || taskDetailStepID ? '返回任务详情' : '返回任务列表'}</button></div>
-          {isResourceNoLongerAccessible(selectedTaskQuery?.error) ? <p className="muted" role="status">任务详情不可访问或已删除。</p>
-            : selectedTaskQuery?.isError && !isTransientNetworkError(selectedTaskQuery.error) ? <FloatingError className="error-inline task-detail-load-error" role="alert">任务详情暂不可用，当前状态未确认。
+        {taskPanelTab === 'tasks' && taskDetailTaskID && <div className="task-panel-detail task-panel-list" ref={taskPanelDetail}
+          onKeyDown={event => {
+            if (event.key === 'Escape' && !event.defaultPrevented) {
+              event.stopPropagation();
+              backFromTaskWork();
+            }
+          }}>
+          <div className="task-panel-detail-nav">
+            <button type="button" className="task-work-back" autoFocus onClick={backFromTaskWork}><MordeIcon name="back" />
+              {selectedTaskActivityRecord || taskDetailStepID ? '返回工作项' : '返回任务列表'}</button>
+            <button type="button" className="icon-button" aria-label="关闭侧边栏" onClick={closeTaskPanel}><MordeIcon name="cross" /></button>
+          </div>
+          {isResourceNoLongerAccessible(selectedTaskQuery?.error) ? <p className="muted" role="status">任务不可访问或已删除。</p>
+            : selectedTaskQuery?.isError && !isTransientNetworkError(selectedTaskQuery.error) ? <FloatingError className="error-inline task-detail-load-error" role="alert">任务工作项暂不可用。
               <button type="button" className="button button-small button-secondary" onClick={() => void selectedTaskQuery.refetch()}>重试</button></FloatingError>
-              : selectedTaskSummary ? renderTaskDetail(selectedTaskSummary)
-              : selectedTaskQuery?.isError ? <p className="muted" role="status">正在读取任务详情…</p>
+              : selectedTaskSummary ? renderTaskWork(selectedTaskSummary)
+              : selectedTaskQuery?.isPending || selectedTaskQuery?.isError ? <p className="muted" role="status">正在读取工作项…</p>
                 : <p className="muted" role="status">此任务已不在当前可见列表中，请刷新任务动态。</p>}
         </div>}
-        {taskPanelTab === 'tasks' && <div className="task-panel-list" hidden={Boolean(taskDetailTaskID)}>
+        {taskPanelTab === 'tasks' && <div className="task-panel-list task-panel-task-list" ref={taskPanelList}
+          onScroll={rememberTaskListPosition} hidden={Boolean(taskDetailTaskID)}>
           {capabilities.isPending && <p className="muted" role="status">正在确认账号与服务身份…</p>}
           {accountTasks.isPending && !accountTasks.data && <p className="muted" role="status">正在读取用户任务…</p>}
           {accountTasks.isError && !isTransientNetworkError(accountTasks.error) && <FloatingError className="error-inline" role="alert">用户任务暂不可用：{errorDetails(accountTasks.error).message}
@@ -5689,13 +6322,17 @@ export function Assistant() {
           {accountTasks.isSuccess && !visibleTaskPanelTasks.length && <p className="muted">当前账号还没有任务。</p>}
           {visibleTaskPanelTasks.length > 0 && <div className="task-panel-cards">{visibleTaskPanelTasks.map(renderTaskSummary)}</div>}
           {visibleTaskPanelTasks.length < taskPanelTasks.length && <button type="button" className="task-panel-load-more"
-            onClick={() => setVisibleTaskPanelCount((count) => Math.min(taskPanelTasks.length, count + 5))}>
+            onClick={() => { rememberTaskListPosition(); setVisibleTaskPanelCount((count) => Math.min(taskPanelTasks.length, Math.max(count, visibleTaskPanelTasks.length) + 5)); }}>
             更多任务 <span aria-hidden="true">↓</span>
           </button>}
         </div>}
         {!conversationContentAccessRevoked && taskPanelTab === 'files' && <div className="task-panel-list task-panel-files">
           <Link className="button button-secondary button-small" to="/hosts?sync=1">管理本机项目</Link>
           {conversationID === mainConversationID && <AgentWorkspaceBrowser active={taskPanelOpen && taskPanelTab === 'files'} />}
+          {tasks.filter((item) => item.workspace_id).map((item) => <details className="task-file-candidate" key={item.id}>
+            <summary>查看任务改动：{taskActivityTitle(item.objective, item.display_title)}</summary>
+            <TaskCandidateWorkspaceReview task={item} actorID={user?.id ?? ''} />
+          </details>)}
           {messages.hasNextPage && <button type="button" className="button button-small button-secondary" disabled={messages.isFetchingNextPage}
             onClick={() => void loadOlderMessages()}>{messages.isFetchingNextPage ? '正在加载更早消息…' : '加载更早消息中的附件'}</button>}
           {!conversationFiles.length ? <p className="muted">此会话还没有附件或任务成果。</p> : <ScreenPagination items={conversationFiles}
@@ -5708,14 +6345,15 @@ export function Assistant() {
               </article>
               : <article className="task-file-card" key={item.key}>
                 <strong>{item.artifact.label || '任务成果'}</strong>
-                <small>{item.taskTitle} · {item.artifact.path} · {item.artifact.media_type} · {formatBytes(item.artifact.size_bytes!)}</small>
+                <small>{item.taskTitle} · {item.revisionLabel} · {item.artifact.path} · {item.artifact.media_type} · {formatBytes(item.artifact.size_bytes!)}</small>
                 <a href={portalApi.taskArtifactContentURL(item.taskID, item.artifact.id)} download
                   aria-label={`下载任务成果 ${item.artifact.label}`}>下载成果 ↓</a>
                 <button type="button" className="button button-small button-secondary" onClick={() => {
                   setTaskPanelTab('tasks');
+                  setTaskDetailActivityRecord(null);
                   setTaskDetailStepID(null);
                   setTaskDetailTaskID(item.taskID);
-                }}>查看任务成果</button>
+                }}>查看任务工作项</button>
               </article>} />}
         </div>}
         <section className="task-panel-list task-panel-computer" aria-label="当前会话云端电脑" hidden={taskPanelTab !== 'computer'}>

@@ -57,6 +57,13 @@ export default defineConfig(({ mode }) => {
       environment: "jsdom",
       setupFiles: ["./src/test/setup.ts"],
       css: true,
+      coverage: {
+        provider: "v8",
+        include: ["src/**/*.{ts,tsx}"],
+        exclude: ["src/**/*.test.{ts,tsx}", "src/**/*.d.ts", "src/test/**", "src/mocks/**"],
+        reporter: ["text", "html", "json", "json-summary"],
+        thresholds: { statements: 80.01, lines: 80.01 },
+      },
     },
   };
 });

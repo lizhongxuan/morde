@@ -284,12 +284,12 @@ RETURNING task_id, owner_id, connector_owner_id, COALESCE(project_id,''), COALES
 			return fmt.Errorf("revoke task MCP connector grant: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET status='cancelled', result='connector grant revoked before dispatch', updated_at=clock_timestamp()
+SET status='cancelled', result='connector grant revoked before dispatch', result_format='legacy', result_ciphertext=NULL, result_sha256=NULL, updated_at=clock_timestamp()
 WHERE owner_id=$1 AND task_id=$2 AND connector_id=$3 AND status='prepared'`, ownerID, taskID, connectorID); err != nil {
 			return fmt.Errorf("cancel prepared MCP operations after grant revocation: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET cancel_requested=true, result='connector grant revoked while call was in flight', updated_at=clock_timestamp()
+SET cancel_requested=true, result='connector grant revoked while call was in flight', result_format='legacy', result_ciphertext=NULL, result_sha256=NULL, updated_at=clock_timestamp()
 WHERE owner_id=$1 AND task_id=$2 AND connector_id=$3 AND status='dispatched'`, ownerID, taskID, connectorID); err != nil {
 			return fmt.Errorf("request cancellation of in-flight MCP operations after grant revocation: %w", err)
 		}

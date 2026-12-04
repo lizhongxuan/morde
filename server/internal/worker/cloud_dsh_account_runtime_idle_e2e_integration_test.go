@@ -126,8 +126,14 @@ func TestAccountRuntimeRecoversFailedStartAcrossManagerRestart(t *testing.T) {
 	// An incomplete supervisor response is persisted as failed, so recovery must
 	// require a full Guardian stop attestation before replacing the Runtime.
 	restarted := newManager(&signedRuntimeRecoverySupervisor{accountRuntimeSupervisorStub: &accountRuntimeSupervisorStub{}, key: privateKey})
-	if _, err := restarted.Acquire(ctx, owner.ID, conversationID); err == nil || err.Error() != "account Agent Runtime lease is active in another worker" {
-		t.Fatalf("failed Runtime replacement while the lease is active: err=%v", err)
+	blocked, err := restarted.Acquire(ctx, owner.ID, conversationID)
+	if blocked != nil || cloudDSHSafeRuntimeStartupStage(err) != "stale_runtime_recovery" {
+		t.Fatalf("failed Runtime replacement while the lease is active: session=%v err=%v", blocked, err)
+	}
+	stillFailed, found, err := control.Get(ctx, conversationID)
+	if err != nil || !found || stillFailed.State != app.AccountAgentRuntimeFailed || stillFailed.Fence != old.Fence ||
+		!stillFailed.LeaseExpiresAt.Equal(old.LeaseExpiresAt) || len(guardian.runtimeProofAcks) != 0 {
+		t.Fatalf("active failed Runtime changed before recovery: runtime=%+v found=%t err=%v", stillFailed, found, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE account_agent_runtimes SET lease_expires_at=clock_timestamp()-interval '1 second'
 WHERE service_instance_id=$1::uuid AND owner_id=$2 AND runtime_id=$3`,

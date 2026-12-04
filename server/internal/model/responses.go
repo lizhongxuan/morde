@@ -56,7 +56,7 @@ var (
 	errResponseRead             = errors.New("could not read model provider response")
 )
 
-const maxProviderDurableRetryAfter = 24 * time.Hour
+const maxProviderDurableRetryAfter = app.ModelRetryDurableHorizon
 
 // ResponsesClient calls allowed model providers without following redirects
 // or allowing requests to resolve to non-public addresses.
@@ -167,7 +167,7 @@ func (c *ResponsesClient) complete(ctx context.Context, request app.ModelRequest
 	responseReceivedAt := time.Now()
 	idleBody := newIdleTimeoutResponseBody(resp.Body, c.bodyIdleTimeout, cancelRequest)
 	resp.Body = idleBody
-	defer func() { _ = idleBody.Close() }()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		responseBody, err := readResponseBody(resp.Body, maxResponseBytes)

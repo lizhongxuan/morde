@@ -165,7 +165,8 @@ func TestProjectWorkItemRoutesForwardPageCreateAndMutationContracts(t *testing.T
 
 	claimed := projectWorkItemAPIRequest(router, http.MethodPost, "/api/projects/j1234567/work-items/j7654321/claim",
 		`{"expected_version":3}`, "work-item-claim-01")
-	if claimed.Code != http.StatusOK || service.expected != 3 || service.key != "work-item-claim-01" || service.calls["claim"] != 1 {
+	if claimed.Code != http.StatusOK || service.projectID != item.ProjectID || service.itemID != item.ID ||
+		service.expected != 3 || service.key != "work-item-claim-01" || service.calls["claim"] != 1 {
 		t.Fatalf("claim = %d %s service=%#v", claimed.Code, claimed.Body, service)
 	}
 
@@ -207,7 +208,7 @@ func TestProjectWorkItemRoutesBindUnassignedReadsToExplicitOptIn(t *testing.T) {
 		t.Fatalf("default list = %d %s page=%#v service=%#v err=%v", listed.Code, listed.Body, page, service, err)
 	}
 	defaultRead := projectWorkItemAPIRequest(router, http.MethodGet, "/api/projects/j1234567/work-items/j7654321", "", "")
-	if defaultRead.Code != http.StatusOK || service.getIncludeUnassigned {
+	if defaultRead.Code != http.StatusOK || service.projectID != item.ProjectID || service.itemID != item.ID || service.getIncludeUnassigned {
 		t.Fatalf("default get = %d %s service=%#v", defaultRead.Code, defaultRead.Body, service)
 	}
 	service.item = item

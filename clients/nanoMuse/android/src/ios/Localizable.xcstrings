@@ -1,6 +1,76 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Original requirement" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Ursprüngliche Anforderung" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Original requirement" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Requisito original" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Exigence initiale" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "元の要件" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "기존 요구사항" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Исходное требование" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "原要求" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "原要求" } }
+      }
+    },
+    "Proposed requirements" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Vorgeschlagene Anforderungen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Proposed requirements" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Requisitos propuestos" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Exigences proposées" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "変更案" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "제안된 요구사항" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Предлагаемые требования" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "建议改为" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "建議改為" } }
+      }
+    },
+    "Use the new requirements" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Neue Anforderungen verwenden" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use the new requirements" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Aplicar los nuevos requisitos" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Suivre les nouvelles exigences" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "新しい要件で進める" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "새 요구사항으로 진행" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Применить новые требования" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "按新要求执行" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "按新要求執行" } }
+      }
+    },
+    "Drop this requirement" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Diese Anforderung streichen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Drop this requirement" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Quitar este requisito" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Retirer cette exigence" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "この要件を取り下げる" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "이 요구사항 철회" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Убрать это требование" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "撤回这项要求" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "撤回這項要求" } }
+      }
+    },
+    "The proposal has changed. Review it again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Der Vorschlag wurde geändert. Bitte prüfe ihn erneut." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "The proposal has changed. Review it again." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "La propuesta ha cambiado. Revísala de nuevo." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "La proposition a changé. Vérifiez-la à nouveau." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "提案が更新されました。内容をもう一度確認してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "제안이 변경되었습니다. 다시 확인해 주세요." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Предложение изменилось. Проверьте его снова." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "变更内容已更新，请重新查看。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "變更內容已更新，請重新查看。" } }
+      }
+    },
     "iPhone system notifications" : {
       "extractionState" : "manual",
       "localizations" : {

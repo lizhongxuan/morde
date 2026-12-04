@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +36,14 @@ const (
 // DSH runtime, PostgreSQL task/checkpoint/model ledgers, and the worker claim
 // transition. The provider and public search adapter are synthetic and local.
 func TestCloudDSHModelRecoveryResumesAfterSettledSearch(t *testing.T) {
+	t.Run("one_rejection", func(t *testing.T) { testCloudDSHModelRecoveryAfterSettledSearch(t, 1, false) })
+	t.Run("two_rejections", func(t *testing.T) { testCloudDSHModelRecoveryAfterSettledSearch(t, 2, false) })
+	t.Run("three_rejections", func(t *testing.T) { testCloudDSHModelRecoveryAfterSettledSearch(t, 3, false) })
+	t.Run("two_rejections_adaptive_budget", func(t *testing.T) { testCloudDSHModelRecoveryAfterSettledSearch(t, 2, true) })
+}
+
+func testCloudDSHModelRecoveryAfterSettledSearch(t *testing.T, rejections int, adaptiveBudget bool) {
+	t.Helper()
 	requireT07LocalPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()
@@ -63,17 +73,19 @@ func TestCloudDSHModelRecoveryResumesAfterSettledSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := &t07RecoveryProvider{}
+	provider := newT07RecoveryProvider(t, rejections)
 	modelKey, err := sealer.Seal([]byte("t07-local-synthetic-model-key"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	window := 32_768
+	maxOutput := 2048
 	connection, err := store.CreateModelConnection(ctx, app.ModelConnectionRecord{
 		ID: "p1234567", OwnerID: owner.ID, Name: "T07 local synthetic model",
 		BaseURL: "https://models.example.invalid/v1", ModelName: "t07-synthetic-model",
 		ContextWindowTokens: &window, ContextWindowOverrideTokens: &window,
 		ContextWindowSource: app.ModelContextWindowLegacyManual, APIKeyCipher: modelKey,
+		MaxOutputTokens: &maxOutput, MaxOutputOverrideTokens: &maxOutput, MaxOutputSource: app.ModelMaxOutputOverride,
 	})
 	if err != nil {
 		t.Fatalf("create local synthetic model connection: %v", err)
@@ -94,6 +106,21 @@ func TestCloudDSHModelRecoveryResumesAfterSettledSearch(t *testing.T) {
 	}
 	if err := gateway.SetModelResponseSealer(sealer); err != nil {
 		t.Fatal(err)
+	}
+	var planner CloudDSHModelBudgetPlanner
+	if adaptiveBudget {
+		var stages []app.ModelOutputBudgetStageDefinition
+		for _, stage := range []string{"root_text_only", "tool_step", "subtask", "summary", "long_form", "text_continuation"} {
+			stages = append(stages, app.ModelOutputBudgetStageDefinition{Stage: stage, GoalTokens: int64(maxOutput), MinimumTokens: 64})
+		}
+		if err := gateway.SetModelOutputBudgetStrategy(app.ModelOutputBudgetStrategyDefinition{Version: "recovery-http-adaptive",
+			Models: []app.ModelOutputBudgetModelDefinition{{BaseURL: connection.BaseURL, Model: connection.ModelName, Stages: stages}}}); err != nil {
+			t.Fatal(err)
+		}
+		planner, err = NewCloudDSHModelBudgetPlanner(gateway)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	models := &t07RecoveryRecordingGateway{inner: gateway}
 
@@ -159,7 +186,7 @@ func TestCloudDSHModelRecoveryResumesAfterSettledSearch(t *testing.T) {
 		t.Helper()
 		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 			SupervisorID: supervisorID, AccountRuntimes: accountRuntimes, Instances: instances,
-			Checkpoints: checkpoints, Models: models, ToolCapabilities: gateway,
+			Checkpoints: checkpoints, Models: models, ToolCapabilities: gateway, ModelBudgetPlanner: planner,
 			Tools: tools, Completion: broker,
 		})
 		if err != nil {
@@ -193,19 +220,22 @@ func TestCloudDSHModelRecoveryResumesAfterSettledSearch(t *testing.T) {
 		t.Fatalf("initial DSH model calls did not advance after the search checkpoint: %#v", modelCalls)
 	}
 
-	var searchOperationCount int
-	var searchOperationState, searchOperationResult string
-	if err := pool.QueryRow(ctx, `SELECT count(*),max(status),max(result) FROM task_mcp_connector_operations
-WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, submitted.Task.ID, owner.ID).
-		Scan(&searchOperationCount, &searchOperationState, &searchOperationResult); err != nil || searchOperationCount != 1 ||
-		searchOperationState != string(task.OperationSucceeded) || !strings.Contains(searchOperationResult, "recovery.example.test/source") {
-		t.Fatalf("settled public search operation count=%d state=%q result=%q err=%v",
-			searchOperationCount, searchOperationState, searchOperationResult, err)
+	searchOperation := t07AssertAuthenticatedSearchOperation(t, ctx, store, pool, owner.ID, submitted.Task.ID)
+	if search.callCount() != 1 {
+		t.Fatalf("public search dispatched %d times before recovery, want exactly once", search.callCount())
+	}
+	failedCallID := modelCalls[1].call.CallID
+	failedLedgerCallID := failedCallID
+	if adaptiveBudget {
+		failedLedgerCallID = modelCalls[1].call.LedgerCallID
+		if failedLedgerCallID == "" || modelCalls[1].call.BudgetPlanID == "" {
+			t.Fatal("adaptive model call did not have a signed budget plan and ledger identity")
+		}
 	}
 	var failedLedgerState string
 	var failedInputTokens, failedOutputTokens int64
 	if err := pool.QueryRow(ctx, `SELECT state,input_tokens,output_tokens FROM model_call_ledger
-WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].call.CallID).
+WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, failedLedgerCallID).
 		Scan(&failedLedgerState, &failedInputTokens, &failedOutputTokens); err != nil || failedLedgerState != "settled" ||
 		failedInputTokens != 0 || failedOutputTokens != 0 {
 		t.Fatalf("transient model failure ledger state=%q usage=%d/%d err=%v", failedLedgerState,
@@ -213,14 +243,14 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].cal
 	}
 	var failedResponseRows int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_model_call_responses
-WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].call.CallID).Scan(&failedResponseRows); err != nil || failedResponseRows != 0 {
+WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, failedLedgerCallID).Scan(&failedResponseRows); err != nil || failedResponseRows != 0 {
 		t.Fatalf("transient failed model call response rows=%d err=%v", failedResponseRows, err)
 	}
 
 	afterFailure, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
 	if err != nil || afterFailure.Task.Status != task.StatusQueued || afterFailure.Task.ModelRecovery == nil ||
 		afterFailure.Task.ModelRecovery.State != task.ModelRecoveryScheduled ||
-		afterFailure.Task.ModelRecovery.FailedCallID != modelCalls[1].call.CallID ||
+		afterFailure.Task.ModelRecovery.FailedCallID != failedCallID || afterFailure.Task.ModelRecovery.FailedLedgerCallID != failedLedgerCallID ||
 		afterFailure.Task.ModelRecovery.CheckpointThroughSequence != modelCalls[1].call.Task.ThroughSequence ||
 		afterFailure.Task.CheckpointThroughSequence != afterFailure.Task.ModelRecovery.CheckpointThroughSequence ||
 		len(afterFailure.Task.ModelRecovery.CheckpointDigest) != 32 || len(afterFailure.Task.ModelRecovery.ToolsetDigest) != 32 {
@@ -232,13 +262,66 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].cal
 	}
 
 	secondWorkerID := "t07-model-recovery-worker-two"
+	if _, found, err := store.ClaimNextTask(ctx, "t07-model-recovery-early-worker", time.Minute); err != nil || found {
+		t.Fatalf("worker could claim recovery during Retry-After: found=%t err=%v", found, err)
+	}
+	timer := time.NewTimer(provider.retryAfter + 25*time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-timer.C:
+	}
 	secondClaim, found, err := store.ClaimNextTask(ctx, secondWorkerID, time.Minute)
 	if err != nil || !found || secondClaim.ID != submitted.Task.ID || secondClaim.ModelRecovery == nil ||
 		secondClaim.ModelRecovery.State != task.ModelRecoveryScheduled || secondClaim.Lease.Owner != secondWorkerID ||
 		secondClaim.Lease.Version <= firstClaim.Lease.Version || secondClaim.ConversationID != submitted.Conversation.ID {
 		t.Fatalf("second worker did not reclaim the same queued recovery Task: task=%+v found=%t err=%v", secondClaim, found, err)
 	}
-	if err := makeExecutor().ExecuteTask(ctx, secondClaim); err != nil {
+	runErr := makeExecutor().ExecuteTask(ctx, secondClaim)
+	finalClaim := secondClaim
+	if rejections > 1 {
+		if runErr == nil {
+			t.Fatal("the first recovery unexpectedly succeeded after the second rejection")
+		}
+		waiting, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
+		if err != nil || waiting.Task.ModelRecovery == nil || waiting.Task.Status != task.StatusQueued ||
+			waiting.Task.ModelRecovery.State != task.ModelRecoveryScheduled ||
+			waiting.Task.ModelRecovery.RecoveryCallID == secondClaim.ModelRecovery.RecoveryCallID ||
+			!bytes.Equal(waiting.Task.ModelRecovery.CheckpointDigest, secondClaim.ModelRecovery.CheckpointDigest) {
+			t.Fatalf("second rejection did not schedule another attempt at the same checkpoint: status=%s checkpoint=%d recovery=%+v get=%v run=%v frames=%v",
+				waiting.Task.Status, waiting.Task.CheckpointThroughSequence, waiting.Task.ModelRecovery, err, runErr, t07RecoveryRuntimeSummary([]byte(supervisor.output())))
+		}
+		if _, found, err := store.ClaimNextTask(ctx, "t07-model-recovery-early-worker", time.Minute); err != nil || found {
+			t.Fatalf("worker could claim the second recovery during Retry-After: found=%t err=%v", found, err)
+		}
+		timer := time.NewTimer(provider.retryAfter + 25*time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-timer.C:
+		}
+		var found bool
+		finalClaim, found, err = store.ClaimNextTask(ctx, "t07-model-recovery-worker-three", time.Minute)
+		if err != nil || !found || finalClaim.ID != submitted.Task.ID || finalClaim.ModelRecovery == nil {
+			t.Fatalf("third Worker did not claim the second attempt: found=%t err=%v", found, err)
+		}
+		runErr = makeExecutor().ExecuteTask(ctx, finalClaim)
+	}
+	if rejections == 3 {
+		paused, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
+		if err != nil || runErr == nil || paused.Task.Status != task.StatusWaitingUser || paused.Task.ModelRecovery == nil ||
+			paused.Task.ModelRecovery.State != task.ModelRecoverySpent || len(provider.snapshot()) != 4 || search.callCount() != 1 {
+			t.Fatalf("persistent rejection escaped the recovery limit: status=%s provider=%d search=%d get=%v run=%v",
+				paused.Task.Status, len(provider.snapshot()), search.callCount(), err, runErr)
+		}
+		if _, found, err := store.ClaimNextTask(ctx, "t07-model-recovery-extra-worker", time.Minute); err != nil || found {
+			t.Fatalf("worker could claim a third recovery: found=%t err=%v", found, err)
+		}
+		return
+	}
+	if err := runErr; err != nil {
 		afterRecoveryFailure, _ := store.GetTask(ctx, submitted.Task.ID, owner.ID)
 		recoveryState := "missing"
 		if afterRecoveryFailure.Task.ModelRecovery != nil {
@@ -274,17 +357,29 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].cal
 
 	providerCalls = provider.snapshot()
 	modelCalls = models.snapshot()
-	if len(providerCalls) != 3 || len(modelCalls) != 3 || providerCalls[2].err != nil || !providerCalls[2].sawSearchResult {
+	wantCalls := rejections + 2
+	if len(providerCalls) != wantCalls || len(modelCalls) != wantCalls || providerCalls[wantCalls-1].err != nil ||
+		!providerCalls[wantCalls-1].sawSearchResult {
 		t.Fatalf("resumed DSH provider/model calls: provider=%v model_calls=%d", t07RecoveryProviderSummary(providerCalls), len(modelCalls))
 	}
-	recoveryCall := modelCalls[2].call
+	dispatched := provider.dispatches()
+	if len(dispatched) != wantCalls {
+		t.Fatalf("loopback provider received %d HTTP calls, want %d", len(dispatched), wantCalls)
+	}
+	for index := 1; index <= rejections; index++ {
+		if wait := dispatched[index+1].Sub(dispatched[index]); wait < provider.retryAfter {
+			t.Fatalf("HTTP retry %d arrived after %s, before Retry-After %s", index, wait, provider.retryAfter)
+		}
+		t.Logf("loopback HTTP retry %d arrived %s after rejection", index, dispatched[index+1].Sub(dispatched[index]).Round(time.Millisecond))
+	}
+	recoveryCall := modelCalls[wantCalls-1].call
 	if recoveryCall.Task == nil || recoveryCall.Task.TaskID != submitted.Task.ID ||
 		recoveryCall.Task.RecoveryCallID == "" || recoveryCall.Task.RecoveryDSHCallID == "" ||
 		recoveryCall.CallID != recoveryCall.Task.RecoveryDSHCallID ||
 		recoveryCall.Task.RecoveryCallID == modelCalls[1].call.CallID ||
 		recoveryCall.Task.AgentSessionID != modelCalls[1].call.Task.AgentSessionID ||
 		recoveryCall.Task.AgentGeneration <= modelCalls[1].call.Task.AgentGeneration ||
-		recoveryCall.Task.LeaseVersion != secondClaim.Lease.Version {
+		recoveryCall.Task.LeaseVersion != finalClaim.Lease.Version {
 		t.Fatalf("recovery model call did not resume the original root session under the new lease: %+v", recoveryCall)
 	}
 	if got := search.callCount(); got != 1 {
@@ -292,13 +387,20 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, owner.ID, modelCalls[1].cal
 	}
 	var finalSearchOperationCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_mcp_connector_operations
-WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search' AND status='succeeded'`, submitted.Task.ID, owner.ID).
+WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, submitted.Task.ID, owner.ID).
 		Scan(&finalSearchOperationCount); err != nil || finalSearchOperationCount != 1 {
-		t.Fatalf("successful public search operation count after recovery=%d err=%v", finalSearchOperationCount, err)
+		t.Fatalf("public search operation count after recovery=%d err=%v", finalSearchOperationCount, err)
+	}
+	finalSearchOperation, err := store.GetMCPConnectorOperation(ctx, owner.ID, submitted.Task.ID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(t07RecoverySearchCallID))
+	if err != nil || finalSearchOperation.ID != searchOperation.ID || finalSearchOperation.CallID != searchOperation.CallID ||
+		finalSearchOperation.Status != task.OperationSucceeded || finalSearchOperation.Result != searchOperation.Result {
+		t.Fatalf("recovery changed the original authenticated public search operation: %v", err)
 	}
 
 	completed, err := store.GetTask(ctx, submitted.Task.ID, owner.ID)
 	if err != nil || completed.Task.Status != task.StatusCompleted || completed.Task.Result != t07RecoveryFinalResult ||
+		completed.Task.ModelRecovery == nil || completed.Task.ModelRecovery.State != task.ModelRecoveryCompleted ||
 		completed.Task.ConversationID != submitted.Conversation.ID {
 		t.Fatalf("completed recovery Task status=%s result=%q conversation_match=%t err=%v",
 			completed.Task.Status, completed.Task.Result, completed.Task.ConversationID == submitted.Conversation.ID, err)
@@ -335,6 +437,40 @@ WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search' AND status='su
 	}
 }
 
+// t07AssertAuthenticatedSearchOperation checks both the stored envelope and
+// the exact result returned by the authenticated Store for this Task/call.
+func t07AssertAuthenticatedSearchOperation(t *testing.T, ctx context.Context, store app.MCPConnectorOperationStore,
+	pool *pgxpool.Pool, ownerID, taskID string) app.MCPConnectorOperation {
+	t.Helper()
+	var count, ciphertextBytes int
+	var storedID, storedKey, storedCallID, storedState, storedPlaintext, storedFormat string
+	if err := pool.QueryRow(ctx, `SELECT count(*),COALESCE(max(id),''),COALESCE(max(operation_key),''),COALESCE(max(call_id),''),
+COALESCE(max(status),''),COALESCE(max(result),''),COALESCE(max(result_format),''),COALESCE(max(octet_length(result_ciphertext)),0)
+FROM task_mcp_connector_operations WHERE task_id=$1 AND owner_id=$2 AND tool_name='morde_web_search'`, taskID, ownerID).
+		Scan(&count, &storedID, &storedKey, &storedCallID, &storedState, &storedPlaintext, &storedFormat, &ciphertextBytes); err != nil ||
+		count != 1 || storedCallID != t07RecoverySearchCallID || storedKey != app.AgentOperationKey(t07RecoverySearchCallID) ||
+		storedState != string(task.OperationSucceeded) || storedPlaintext != "" || storedFormat != "sealed_v1" || ciphertextBytes < 28 {
+		t.Fatalf("settled public search ledger count=%d state=%q format=%q ciphertext_bytes=%d err=%v",
+			count, storedState, storedFormat, ciphertextBytes, err)
+	}
+	operation, err := store.GetMCPConnectorOperation(ctx, ownerID, taskID,
+		app.BuiltinSearchMCPConnectorID, app.AgentOperationKey(t07RecoverySearchCallID))
+	if err != nil || operation.ID != storedID || operation.OwnerID != ownerID || operation.TaskID != taskID ||
+		operation.ConnectorID != app.BuiltinSearchMCPConnectorID || operation.Key != storedKey || operation.CallID != t07RecoverySearchCallID ||
+		operation.ToolName != "morde_web_search" || operation.Status != task.OperationSucceeded {
+		t.Fatalf("authenticated public search identity or state did not match the original call: %v", err)
+	}
+	var receipt struct {
+		IsError bool     `json:"is_error"`
+		Text    []string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(operation.Result), &receipt); err != nil || receipt.IsError ||
+		len(receipt.Text) != 1 || receipt.Text[0] != t07RecoverySearchResult {
+		t.Fatalf("authenticated public search receipt did not preserve the exact synthetic result: %v", err)
+	}
+	return operation
+}
+
 func requireT07LocalPostgres(t *testing.T) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("CH_TEST_DATABASE_URL"))
@@ -357,14 +493,56 @@ type t07RecoveryProviderCall struct {
 }
 
 type t07RecoveryProvider struct {
-	mu    sync.Mutex
-	calls []t07RecoveryProviderCall
+	mu         sync.Mutex
+	calls      []t07RecoveryProviderCall
+	requests   []time.Time
+	retryAfter time.Duration
+	rejections int
+	endpoint   *httptest.Server
+}
+
+func newT07RecoveryProvider(t *testing.T, rejections int) *t07RecoveryProvider {
+	t.Helper()
+	provider := &t07RecoveryProvider{retryAfter: 2 * time.Second, rejections: rejections}
+	provider.endpoint = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost || request.URL.Path != "/responses" {
+			http.Error(writer, "unexpected loopback model request", http.StatusBadRequest)
+			return
+		}
+		provider.mu.Lock()
+		provider.requests = append(provider.requests, time.Now())
+		number := len(provider.requests)
+		provider.mu.Unlock()
+		if number >= 2 && number <= 1+rejections {
+			writer.Header().Set("Retry-After", "2")
+			writer.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(provider.endpoint.Close)
+	return provider
+}
+
+func (p *t07RecoveryProvider) dispatches() []time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]time.Time(nil), p.requests...)
 }
 
 func (p *t07RecoveryProvider) Complete(ctx context.Context, request app.ModelRequest) (app.ModelResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return app.ModelResponse{}, err
 	}
+	wireRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint.URL+"/responses", nil)
+	if err != nil {
+		return app.ModelResponse{}, err
+	}
+	wireResponse, err := p.endpoint.Client().Do(wireRequest)
+	if err != nil {
+		return app.ModelResponse{}, err
+	}
+	defer func() { _ = wireResponse.Body.Close() }()
 	p.mu.Lock()
 	callNumber := len(p.calls) + 1
 	p.mu.Unlock()
@@ -378,8 +556,8 @@ func (p *t07RecoveryProvider) Complete(ctx context.Context, request app.ModelReq
 	call := t07RecoveryProviderCall{sawSearchResult: sawSearch}
 	usage := app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 4}
 	var response app.ModelResponse
-	switch callNumber {
-	case 1:
+	switch {
+	case callNumber == 1:
 		if !toolOffered(request.Tools, "morde_web_search") {
 			call.err = errors.New("synthetic model did not receive public search tool")
 			break
@@ -387,13 +565,18 @@ func (p *t07RecoveryProvider) Complete(ctx context.Context, request app.ModelReq
 		response = app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: t07RecoverySearchCallID,
 			Name: "morde_web_search", Arguments: `{"query":"synthetic public recovery evidence"}`}},
 			StopReason: "tool_calls", Usage: usage, ProviderReportedModel: "t07-synthetic-model"}
-	case 2:
+	case callNumber <= 1+max(1, p.rejections):
 		if !sawSearch {
 			call.err = errors.New("model request after search omitted the settled result")
 			break
 		}
-		call.err = &app.ModelClientError{Kind: app.ModelErrorRateLimited, Stage: "provider_status", ConfirmedNoUsage: true}
-	case 3:
+		seconds, err := strconv.Atoi(wireResponse.Header.Get("Retry-After"))
+		if wireResponse.StatusCode != http.StatusTooManyRequests || err != nil || seconds <= 0 {
+			call.err = errors.New("synthetic provider omitted the HTTP rejection or Retry-After")
+			break
+		}
+		call.err = &app.ModelClientError{Kind: app.ModelErrorRateLimited, Stage: "provider_status", ConfirmedNoUsage: true, RetryAfter: time.Duration(seconds) * time.Second}
+	case callNumber == 2+max(1, p.rejections):
 		if !sawSearch {
 			call.err = errors.New("recovered model request omitted the persisted search result")
 			break
@@ -612,6 +795,7 @@ func t07RecoveryRuntimeSummary(output []byte) []string {
 		TaskID    string `json:"task_id"`
 		SessionID string `json:"session_id"`
 		CallID    string `json:"call_id"`
+		Payload   string `json:"payload"`
 	}
 	var summary []string
 	for _, line := range bytes.Split(output, []byte{'\n'}) {
@@ -620,6 +804,18 @@ func t07RecoveryRuntimeSummary(output []byte) []string {
 			continue
 		}
 		switch value.Type {
+		case "checkpoint":
+			var page struct {
+				Events []struct {
+					Type    string          `json:"type"`
+					Surface json.RawMessage `json:"surfaceOp"`
+				} `json:"events"`
+			}
+			if json.Unmarshal([]byte(value.Payload), &page) == nil {
+				for _, event := range page.Events {
+					summary = append(summary, fmt.Sprintf("checkpoint=%d event=%s surface=%s", value.Through, event.Type, event.Surface))
+				}
+			}
 		case "model", "tool_call", "protocol_error", "task_failed":
 			summary = append(summary, fmt.Sprintf("type=%s id=%s through=%d call_id=%s code=%s task=%s session=%s",
 				value.Type, value.ID, value.Through, value.CallID, value.Code, value.TaskID, value.SessionID))

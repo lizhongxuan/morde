@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -23,6 +24,7 @@ type Store struct {
 	pool                                *pgxpool.Pool
 	q                                   *sqlcgen.Queries
 	workflowTraceTaskProcessSnapshotter WorkflowTraceTaskProcessSnapshotReader
+	operationResultSealer               atomic.Pointer[app.Sealer]
 }
 
 func New(pool *pgxpool.Pool) *Store {

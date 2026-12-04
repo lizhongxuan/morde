@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 
@@ -92,7 +93,7 @@ WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='norma
  AND call.state='settled' AND call.decision->>'Action'='new' AND route.state='routed'
  AND COALESCE(call.decision->>'AcceptancePlan','')<>''`, taskID, sourceMessageID).
 		Scan(&plan, &conversationID, &ownerID, &actorID, &clientMessageID)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {

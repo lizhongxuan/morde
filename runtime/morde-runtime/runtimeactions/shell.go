@@ -62,22 +62,24 @@ func taskWorkspaceSnapshotSHA256WithScanner(ctx context.Context, root *os.Root,
 // no file names or contents. Legacy manifest fields remain decodable below,
 // but new results leave them empty so they are omitted from JSON.
 type shellTaskWorkspaceResult struct {
-	ExitCode                      int                         `json:"exit_code"`
-	Stdout                        string                      `json:"stdout"`
-	Stderr                        string                      `json:"stderr"`
-	StdoutTruncated               bool                        `json:"stdout_truncated"`
-	StderrTruncated               bool                        `json:"stderr_truncated"`
-	TimedOut                      bool                        `json:"timed_out"`
-	TaskID                        string                      `json:"task_id"`
-	WorkspaceID                   string                      `json:"workspace_id"`
-	BindingVersion                int64                       `json:"binding_version"`
-	WorkspaceViewID               string                      `json:"workspace_view_id"`
-	WorkspaceCheckpointRevision   *int64                      `json:"workspace_checkpoint_revision"`
-	WorkspaceManifestSHA256Before string                      `json:"workspace_manifest_sha256_before,omitempty"`
-	WorkspaceManifestSHA256After  string                      `json:"workspace_manifest_sha256_after,omitempty"`
-	WorkspaceSnapshotSHA256Before string                      `json:"workspace_snapshot_sha256_before"`
-	WorkspaceSnapshotSHA256After  string                      `json:"workspace_snapshot_sha256_after"`
-	CoverageReceipt               *shellRunnerCoverageReceipt `json:"coverage_receipt,omitempty"`
+	ExitCode                      int                                   `json:"exit_code"`
+	Stdout                        string                                `json:"stdout"`
+	Stderr                        string                                `json:"stderr"`
+	StdoutTruncated               bool                                  `json:"stdout_truncated"`
+	StderrTruncated               bool                                  `json:"stderr_truncated"`
+	TimedOut                      bool                                  `json:"timed_out"`
+	TaskID                        string                                `json:"task_id"`
+	WorkspaceID                   string                                `json:"workspace_id"`
+	BindingVersion                int64                                 `json:"binding_version"`
+	WorkspaceViewID               string                                `json:"workspace_view_id"`
+	WorkspaceCheckpointRevision   *int64                                `json:"workspace_checkpoint_revision"`
+	WorkspaceManifestSHA256Before string                                `json:"workspace_manifest_sha256_before,omitempty"`
+	WorkspaceManifestSHA256After  string                                `json:"workspace_manifest_sha256_after,omitempty"`
+	WorkspaceSnapshotSHA256Before string                                `json:"workspace_snapshot_sha256_before"`
+	WorkspaceSnapshotSHA256After  string                                `json:"workspace_snapshot_sha256_after"`
+	CoverageReceipt               *shellRunnerCoverageReceipt           `json:"coverage_receipt,omitempty"`
+	ProjectGateReceipt            *contract.ProjectGateReceipt          `json:"project_gate_receipt,omitempty"`
+	ProjectGatePreflightReceipt   *contract.ProjectGatePreflightReceipt `json:"project_gate_preflight_receipt,omitempty"`
 }
 
 // shellRunnerCoverageReceipt is emitted only for the Runtime's direct, bounded
@@ -89,11 +91,15 @@ type shellRunnerCoverageReceipt struct {
 	Version                          int    `json:"version"`
 	Runner                           string `json:"runner"`
 	RunnerVersion                    string `json:"runner_version"`
+	TestDefinitionSHA256             string `json:"test_definition_sha256"`
+	EnvironmentSHA256                string `json:"environment_sha256"`
+	ToolchainSHA256                  string `json:"toolchain_sha256"`
 	ScopeMode                        string `json:"scope_mode"`
 	ScopeContract                    string `json:"scope_contract"`
 	PackageSelector                  string `json:"package_selector"`
 	TestSelector                     string `json:"test_selector,omitempty"`
 	ExactCommandSHA256               string `json:"exact_command_sha256"`
+	ExitCode                         int    `json:"exit_code"`
 	OperationID                      string `json:"operation_id"`
 	TaskID                           string `json:"task_id"`
 	WorkspaceID                      string `json:"workspace_id"`
@@ -117,6 +123,10 @@ type shellRunnerCoverageReceipt struct {
 	PassedTestCount                  int    `json:"passed_test_count"`
 	FailedTestCount                  int    `json:"failed_test_count"`
 	SkippedTestCount                 int    `json:"skipped_test_count"`
+	PassedTestRootCount              int    `json:"passed_test_root_count"`
+	FailedTestRootCount              int    `json:"failed_test_root_count"`
+	SkippedTestRootCount             int    `json:"skipped_test_root_count"`
+	FailureSignatureSHA256           string `json:"failure_signature_sha256,omitempty"`
 	ParserComplete                   bool   `json:"parser_complete"`
 }
 

@@ -106,6 +106,21 @@ type ResultReview struct {
 	ReplyMessageID      *string
 }
 
+type TaskOutcomeKind string
+
+const (
+	TaskOutcomeKindStage TaskOutcomeKind = "stage"
+	TaskOutcomeKindFinal TaskOutcomeKind = "final"
+)
+
+// TaskOutcome identifies the one currently published assistant message for a
+// Task revision. The conversation remains the source for the message body.
+type TaskOutcome struct {
+	TaskRevision int64
+	Kind         TaskOutcomeKind
+	MessageID    string
+}
+
 type TaskK2Projection struct {
 	Dependencies []Dependency
 	ChildJobs    []ChildJob
@@ -114,30 +129,39 @@ type TaskK2Projection struct {
 }
 
 type TaskDetails struct {
-	Task                            task.Task
-	ReadRestricted                  bool // Status remains readable, but operational details and chat navigation are withheld.
-	Attention                       *TaskAttention
-	Dependencies                    []Dependency
-	ChildJobs                       []ChildJob
-	ResultReview                    *ResultReview
-	Validation                      TaskValidationSummary
-	ValidationEvidence              *TaskValidationEvidenceRecord
-	AssistantMessage                *AssistantMessageSnapshot
-	CurrentRevisionStarted          *bool
-	ResultMessagePending            bool
-	ResultMessagePublished          bool
-	ScheduleObservation             *schedule.ObservationSpec
-	Steps                           []task.Step
-	Agents                          []TaskAgentExecution
-	BatchItems                      []task.BatchItem
-	Artifacts                       []task.Artifact
-	PendingRequest                  *task.PendingRequest
-	ClarificationRequests           []task.ClarificationRequest
-	StopRequest                     *task.StopRequest
-	StopOperationIDs                []string
-	Plan                            *task.Plan
+	Task                   task.Task
+	ReadRestricted         bool // Status remains readable, but operational details and chat navigation are withheld.
+	Attention              *TaskAttention
+	Dependencies           []Dependency
+	ChildJobs              []ChildJob
+	ResultReview           *ResultReview
+	Outcome                *TaskOutcome
+	Validation             TaskValidationSummary
+	ValidationEvidence     *TaskValidationEvidenceRecord
+	AssistantMessage       *AssistantMessageSnapshot
+	CurrentRevisionStarted *bool
+	ResultMessagePending   bool
+	ResultMessagePublished bool
+	ScheduleObservation    *schedule.ObservationSpec
+	Steps                  []task.Step
+	Agents                 []TaskAgentExecution
+	BatchItems             []task.BatchItem
+	Artifacts              []task.Artifact
+	PendingRequest         *task.PendingRequest
+	HarnessWait            *TaskHarnessWaitOutcome
+	ClarificationRequests  []task.ClarificationRequest
+	StopRequest            *task.StopRequest
+	StopOperationIDs       []string
+	Plan                   *task.Plan
+	// PreviousRevisionPlan is internal execution context for requirement
+	// rebasing. It is never returned in the public Task response; old evidence
+	// is historical and cannot satisfy the current revision.
+	PreviousRevisionPlan            *task.Plan `json:"-"`
 	PlanEventSequence               *int64
 	RequirementManifestConfirmation *TaskRequirementManifestConfirmation
+	RequirementRebaseReview         *TaskRequirementRebaseReview
+	LegacyVerificationPlanPreserved bool `json:"-"`
+	ExternalWait                    *TaskExternalWaitOutcome
 	ValidationReplayEvidence        *TaskValidationReplayEvidence `json:"-"`
 	Billing                         *TaskBilling
 }
@@ -255,6 +279,11 @@ type TaskStepDetailRecord struct {
 	ContentEvidenceSHA256 []byte
 	SizeBytes             int32
 	Truncated             bool
+	ToolReceipt           *TaskStepToolReceipt
+	ToolStatus            task.StepStatus
+	ToolName              string
+	ToolCallKey           string
+	TaskWorkspaceID       string
 }
 
 type TaskStepShellExecutionEvidence struct {
@@ -278,16 +307,19 @@ type TaskStepContentEvidence struct {
 // A requested_uri_only web entry records the submitted URL, not the redirect
 // target or an independently verified page version.
 type TaskStepSourceLocation struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	URI            string `json:"uri,omitempty"`
-	WorkspaceID    string `json:"workspace_id,omitempty"`
-	Revision       *int64 `json:"revision,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Line           *int   `json:"line,omitempty"`
-	ManifestSHA256 string `json:"manifest_sha256,omitempty"`
-	State          string `json:"state"`
-	ContentSHA256  string `json:"content_sha256"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	URI              string `json:"uri,omitempty"`
+	WorkspaceID      string `json:"workspace_id,omitempty"`
+	Revision         *int64 `json:"revision,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Line             *int   `json:"line,omitempty"`
+	StartByte        *int64 `json:"start_byte,omitempty"`
+	EndByteExclusive *int64 `json:"end_byte_exclusive,omitempty"`
+	ManifestSHA256   string `json:"manifest_sha256,omitempty"`
+	FileSHA256       string `json:"file_sha256,omitempty"`
+	State            string `json:"state"`
+	ContentSHA256    string `json:"content_sha256"`
 }
 
 // TaskStepExecution contains only bounded, redacted details visible to the
@@ -323,6 +355,8 @@ type TaskStepDetailDocument struct {
 	SourceLocations      []TaskStepSourceLocation        `json:"source_locations,omitempty"`
 	Execution            *TaskStepExecution              `json:"execution,omitempty"`
 	ExecutionWorkspaceID string                          `json:"execution_workspace_id,omitempty"`
+	ModelReference       *TaskToolModelReference         `json:"model_reference,omitempty"`
+	OriginalDetailSHA256 string                          `json:"original_detail_sha256,omitempty"`
 }
 
 type TaskStepDetail struct {
@@ -339,6 +373,9 @@ type TaskStepDetail struct {
 	ShellExecution  *TaskStepShellExecutionEvidence `json:"-"`
 	ContentEvidence *TaskStepContentEvidence        `json:"content_evidence,omitempty"`
 	SourceLocations []TaskStepSourceLocation        `json:"source_locations,omitempty"`
+	ToolEvidence    *TaskStepToolEvidence           `json:"tool_evidence,omitempty"`
+	readSHA256      []byte
+	readWorkspaceID string
 }
 
 type TaskStepDetailReader interface {
@@ -410,6 +447,13 @@ type TaskStepRetryIntentConsumer interface {
 	ConsumeTaskStepRetryIntent(context.Context, task.StepRetryIntent, AgentInstanceFence) error
 }
 
+// TaskPendingGateParkingStore optionally parks a still-running Task when the
+// runtime has no independent work left beside one exact pending step gate.
+// Implementations must recheck the complete Task and lease fence atomically.
+type TaskPendingGateParkingStore interface {
+	ParkTaskForPendingGate(context.Context, task.Task, string, int64) error
+}
+
 type TaskToolCallProgress struct {
 	AgentSessionID        string
 	AgentInstanceID       string
@@ -428,6 +472,7 @@ type TaskToolCallProgress struct {
 	ContentEvidenceSHA256 []byte
 	DetailSizeBytes       int32
 	Truncated             bool
+	Reconciled            bool
 }
 
 // TaskAgentCompletionFence binds a terminal DSH result to the exact root
@@ -509,22 +554,28 @@ type TaskSubmissionResult struct {
 }
 
 type TaskProgress struct {
-	TaskID                      string
-	LeaseOwner                  string
-	LeaseVersion                int64
-	Status                      task.Status
-	CurrentStep                 string
-	Result                      string
-	WaitingReason               string
-	Usage                       task.Usage
-	ObservationFingerprint      string
-	ObservationISODate          string
-	Steps                       []task.Step
-	ToolCall                    *TaskToolCallProgress
-	AgentCompletionFence        *TaskAgentCompletionFence
-	Artifacts                   []task.Artifact
-	Event                       task.Event
+	TaskID                 string
+	LeaseOwner             string
+	LeaseVersion           int64
+	Status                 task.Status
+	CurrentStep            string
+	Result                 string
+	WaitingReason          string
+	Usage                  task.Usage
+	ObservationFingerprint string
+	ObservationISODate     string
+	Steps                  []task.Step
+	ToolCall               *TaskToolCallProgress
+	AgentCompletionFence   *TaskAgentCompletionFence
+	FreshStartupFence      *TaskFreshStartupFence
+	StoppedRecoveryFence   *TaskStoppedRecoveryFence
+	Artifacts              []task.Artifact
+	Event                  task.Event
+	// PendingRequest and ClarificationRequest default to whole-task waits for
+	// legacy callers. A request with WaitScope=step is persisted beside its
+	// blocked Task Step while the Task keeps its active lease.
 	PendingRequest              *task.PendingRequest
+	HarnessWaitRelease          *TaskHarnessWaitRelease
 	TaskMediaApproval           *TaskMediaApprovalCommit
 	ClarificationRequest        *task.ClarificationRequest
 	AssistantMessage            *conversation.Message
@@ -534,6 +585,30 @@ type TaskProgress struct {
 	CloudDSHPersonalMutation    *CloudDSHPersonalMutationCommit
 	CloudDSHPersonalHistoryRead *CloudDSHPersonalHistoryReadCommit
 	CloudDSHTaskPlan            *CloudDSHTaskPlanCommit
+
+	WorkspaceRangeRepeatPause *TaskWorkspaceRangeRepeatPause
+}
+
+// TaskFreshStartupFence binds a confirmed pre-dispatch failure to the exact
+// fresh Agent identity. The Store independently checks the stopped receipt and
+// absence of model, checkpoint, and operation records in the same transaction.
+type TaskFreshStartupFence struct {
+	AgentInstanceID      string
+	AgentGeneration      int64
+	AgentSessionID       string
+	AuthorizationVersion int64
+}
+
+// TaskStoppedRecoveryFence keeps an earlier attempt's outcome unknown while
+// allowing a protocol failure to be reported after its Agent stop is proven.
+type TaskStoppedRecoveryFence struct {
+	AgentInstanceID           string
+	AgentGeneration           int64
+	AgentSessionID            string
+	AuthorizationVersion      int64
+	TaskRevision              int64
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
 }
 
 // CloudDSHPlanStepReadStore brackets a direct read-only tool call with a
@@ -675,39 +750,83 @@ type TaskWorkspaceViewDeletionStore interface {
 	CompleteTaskWorkspaceViewDeletion(context.Context, string, string, int64, string, string) (TaskWorkspaceViewDeletion, error)
 }
 
-// TaskStore owns atomic task submission, per-task event sequencing and worker leases.
-type TaskStore interface {
+type TaskConversationMessageStore interface {
+	ListMessages(context.Context, string, string, PageRequest) (MessagePage, error)
+	ListProjectConversationMessages(context.Context, string, string, string, PageRequest) (MessagePage, error)
+}
+
+// ConversationStore contains only the personal and project conversation
+// operations used by ConversationService. Project reads remain actor scoped.
+type ConversationStore interface {
+	TaskConversationMessageStore
 	CreateConversation(context.Context, conversation.Conversation, IdempotencyRecord) (conversation.Conversation, bool, error)
 	GetConversation(context.Context, string, string) (conversation.Conversation, error)
 	ListConversations(context.Context, string, []string, PageRequest) (ConversationPage, error)
-	ListMessages(context.Context, string, string, PageRequest) (MessagePage, error)
-	// Project conversation operations must scope both by projectID and the
-	// actor's current membership, even when the caller has already checked access.
+	// Project operations scope both by project ID and the actor's current membership.
 	CreateProjectConversation(context.Context, string, conversation.Conversation, IdempotencyRecord) (conversation.Conversation, bool, error)
 	GetProjectConversation(context.Context, string, string, string) (conversation.Conversation, error)
 	ListProjectConversations(context.Context, string, string, PageRequest) (ConversationPage, error)
-	ListProjectConversationMessages(context.Context, string, string, string, PageRequest) (MessagePage, error)
-	SubmitTask(context.Context, TaskSubmission) (TaskSubmissionResult, error)
+}
+
+type TaskReader interface {
 	GetTask(context.Context, string, string) (TaskDetails, error)
-	ListTasks(context.Context, string, TaskListRequest) (TaskPage, error)
-	ListConversationTasks(context.Context, string, string, string, []string, ConversationTaskView, PageRequest) (TaskPage, error)
-	ListTaskEvents(context.Context, string, string, int64, int32) ([]task.Event, error)
-	GetTaskEventPage(context.Context, string, string, int64, int32) (TaskEventPage, error)
-	ClaimNextTask(context.Context, string, time.Duration) (task.Task, bool, error)
-	RenewTaskLease(context.Context, string, string, int64, time.Duration) (task.Task, error)
-	AppendAssistantTextDelta(context.Context, AssistantTextDelta) (task.Event, error)
+}
+
+// TaskProgressStore commits a progress transition and its steps and events in
+// the same existing transaction.
+type TaskProgressStore interface {
 	CommitTaskProgress(context.Context, TaskProgress) (task.Event, error)
+}
+
+// TaskOperationStore is the durable ledger used to dispatch and reconcile work.
+type TaskOperationStore interface {
 	CreateOperation(context.Context, task.Operation, string) (task.Operation, bool, error)
 	GetOperation(context.Context, string, string, string) (task.Operation, error)
-	// ListUnknownOperations returns operations that must be reconciled before retrying external work.
-	ListUnknownOperations(context.Context, string, string) ([]task.Operation, error)
 	UpdateOperation(context.Context, OperationUpdate) (task.Operation, error)
-	UpdateBatchItem(context.Context, string, task.BatchItem, string, int64) (task.BatchItem, error)
+}
+
+type TaskServiceStore interface {
+	TaskReader
+	TaskConversationMessageStore
+	GetConversation(context.Context, string, string) (conversation.Conversation, error)
+	GetProjectConversation(context.Context, string, string, string) (conversation.Conversation, error)
+	SubmitTask(context.Context, TaskSubmission) (TaskSubmissionResult, error)
+	ListTasks(context.Context, string, TaskListRequest) (TaskPage, error)
+	ListConversationTasks(context.Context, string, string, string, []string, ConversationTaskView, PageRequest) (TaskPage, error)
+	GetTaskEventPage(context.Context, string, string, int64, int32) (TaskEventPage, error)
 	RetryFailedBatchItem(context.Context, IdempotencyRecord, string, string) error
 	RespondToPendingRequest(context.Context, IdempotencyRecord, string, string, int64, task.PendingDecision) error
 	AnswerClarificationRequest(context.Context, IdempotencyRecord, string, string, int64, string, task.FileDeliveryIntent, string) error
-	// RecordValidatedArtifact persists batch artifact proof after the caller reads it back from a committed Workspace revision.
+}
+
+type CloudDSHToolBrokerStore interface {
+	TaskReader
+	TaskProgressStore
+	TaskOperationStore
+	TaskConversationMessageStore
+	ListConversations(context.Context, string, []string, PageRequest) (ConversationPage, error)
+}
+
+type RuntimeToolTaskStore interface {
+	TaskReader
+	TaskOperationStore
+	RenewTaskLease(context.Context, string, string, int64, time.Duration) (task.Task, error)
+	// RecordValidatedArtifact persists proof read back from a committed Workspace revision.
 	RecordValidatedArtifact(context.Context, string, task.Artifact, string, int64) (task.Artifact, error)
+}
+
+// TaskStore owns atomic task submission, per-task event sequencing and worker leases.
+type TaskStore interface {
+	ConversationStore
+	TaskServiceStore
+	TaskProgressStore
+	RuntimeToolTaskStore
+	ListTaskEvents(context.Context, string, string, int64, int32) ([]task.Event, error)
+	ClaimNextTask(context.Context, string, time.Duration) (task.Task, bool, error)
+	AppendAssistantTextDelta(context.Context, AssistantTextDelta) (task.Event, error)
+	// ListUnknownOperations returns operations that must be reconciled before retrying external work.
+	ListUnknownOperations(context.Context, string, string) ([]task.Operation, error)
+	UpdateBatchItem(context.Context, string, task.BatchItem, string, int64) (task.BatchItem, error)
 }
 
 // TaskApprovalQueryStore lists approval snapshots only within the actor's

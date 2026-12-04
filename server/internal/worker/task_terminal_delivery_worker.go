@@ -13,6 +13,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 type TaskTerminalDeliveryModelGateway interface {
@@ -132,6 +133,23 @@ func (w *TaskTerminalDeliveryWorker) deliverClaim(ctx context.Context, claim app
 		return errors.New("verified Task terminal delivery source facts are invalid")
 	}
 	logger.Info("task terminal delivery source facts loaded", zap.String("stage", stage), zap.String("status", "verified"))
+	if facts.Identity.SourceKind == app.TaskTerminalDeliverySourceFailure && app.IsCloudDSHFreshStartupFailure(facts.FailureCode) {
+		// The failure and its no-dispatch boundary are already recorded; the
+		// explanation must not depend on the same unavailable environment.
+		stage = "persist_verified_startup_failure"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
+	if app.TaskTerminalDeliveryStoppedRecoveryProtocolMismatch(facts) {
+		// The stopped-Agent receipt authorizes this conservative explanation;
+		// the previous operation's outcome remains unknown and is not retried.
+		stage = "persist_stopped_recovery_mismatch"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
+	if facts.Identity.SourceKind == app.TaskTerminalDeliverySourceWaiting &&
+		facts.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+		stage = "persist_legacy_requirements_notice"
+		return w.persistAndPublishSystemState(workCtx, claim, facts, logger)
+	}
 	if app.TaskTerminalDeliveryBudgetRefusalWasNotDispatched(facts) {
 		// The ledger already establishes why this Task stopped. Do not make
 		// notifying the user depend on a model binding, budget, or recovery.
@@ -346,6 +364,8 @@ func (w *TaskTerminalDeliveryWorker) publishReadyWithLogger(ctx context.Context,
 		status := "already_published"
 		if published {
 			status = "published"
+		} else if messageID == "" {
+			status = "not_published"
 		}
 		logger.Info("task terminal assistant response publication completed", zap.String("stage", stage),
 			zap.String("status", status), zap.String("message_id", messageID))
@@ -390,6 +410,9 @@ func terminalDeliverySystemStateReply(facts app.TaskTerminalDeliverySourceFacts)
 	case app.TaskTerminalDeliverySourceCancellation:
 		return "任务已停止；未完成的部分没有交付。可以查看任务详情。"
 	case app.TaskTerminalDeliverySourceWaiting:
+		if facts.WaitingReason == task.WaitingReasonLegacyRequirementsUnresolved {
+			return app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason) + "已有工作记录仍可在任务详情查看。"
+		}
 		diagnosis := facts.RecoveryDiagnosis
 		if diagnosis == "" {
 			diagnosis = app.TaskTerminalDeliveryWaitingExplanation(facts.WaitingReason)

@@ -75,14 +75,19 @@ const task = {
   created_at: '2026-11-02T00:00:00Z', updated_at: '2026-11-02T00:00:00Z',
 };
 
-function renderProjects() {
+function renderProjects(entry = '/projects') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  const result = render(<QueryClientProvider client={client}><ToastProvider><ToastNoticeCenter autoOpenErrors={false} /><MemoryRouter><Projects /></MemoryRouter></ToastProvider></QueryClientProvider>);
+  const result = render(<QueryClientProvider client={client}><ToastProvider><ToastNoticeCenter autoOpenErrors={false} /><MemoryRouter initialEntries={[entry]}><Projects /></MemoryRouter></ToastProvider></QueryClientProvider>);
   return { ...result, client };
 }
 
 async function openProject() {
   await userEvent.setup().click(await screen.findByRole('button', { name: '查看项目 交付协作' }));
+}
+
+async function openProjectSection(name: string, user = userEvent.setup()) {
+  await user.click(await screen.findByRole('tab', { name }));
+  return screen.getByRole('tabpanel', { name });
 }
 
 describe('Projects API integration', () => {
@@ -193,6 +198,26 @@ describe('Projects API integration', () => {
     await openProject();
 
     expect(await screen.findByText(projectHistoryMessage.content)).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Morde 正在思考' })).not.toBeInTheDocument();
+  });
+
+  it('shows the verified repeat pause on the original project prompt', async () => {
+    const summary = '重复读取没有新结果。已保留读取结果和其他已完成步骤。任务已暂停，请补充要核对的范围。';
+    const current = { ...task, id: projectHistoryMessage.task_id!, conversation_id: projectConversation.id,
+      status: 'waiting_user' as const, waiting_reason: 'workspace_range_repeat', current_step: 'srepeat1' };
+    vi.mocked(projectApi.tasks).mockResolvedValue([current]);
+    vi.mocked(portalApi.task).mockResolvedValue({
+      ...current, event_sequence: 9, result: null, pending_request: null, clarification_request: null, stop_request: null,
+      assistant_message: null, finished_at: null, attention: null,
+      steps: [{ id: current.current_step, sequence: 1, attempt: 1, kind: 'verification', status: 'waiting_user',
+        title: '重复读取无新结果', summary, summary_truncated: false, retryable: false, created_at: current.created_at }],
+      artifacts: [], batch_items: [],
+    });
+    renderProjects();
+    await openProject();
+
+    const original = (await screen.findByText(projectHistoryMessage.content)).closest('article');
+    expect(await within(original!).findByText(summary)).toHaveAttribute('role', 'status');
     expect(screen.queryByRole('status', { name: 'Morde 正在思考' })).not.toBeInTheDocument();
   });
 
@@ -483,26 +508,31 @@ describe('Projects API integration', () => {
   });
 
   it('loads server state, keeps unknown usage visible, and creates a project through the API', async () => {
-    const create = vi.spyOn(projectApi, 'createProject').mockResolvedValue({ ...project, id: 'jcreated1', name: '新客户项目' });
+    const created = { ...project, id: 'jcreated1', name: '新客户项目' };
+    const create = vi.spyOn(projectApi, 'createProject').mockResolvedValue(created);
+    vi.mocked(projectApi.getProject).mockImplementation(async (id) => id === created.id ? created : project);
     const user = userEvent.setup();
     renderProjects();
 
     expect(await screen.findByRole('heading', { name: '我的项目' })).toBeInTheDocument();
     await openProject();
-    expect(screen.queryByRole('heading', { name: 'Muse 项目能力演示' })).not.toBeInTheDocument();
+    await openProjectSection('工作项', user);
     expect(await screen.findByRole('heading', { name: '验证发布' })).toBeInTheDocument();
-    expect(screen.getByText(/存在未知费用/)).toBeInTheDocument();
-    expect(screen.getByText('unknown')).toBeInTheDocument();
+    await openProjectSection('预算', user);
+    expect(await screen.findByText(/存在未知费用/)).toBeInTheDocument();
+    expect(await screen.findByText('费用待确认')).toBeInTheDocument();
     expect(projectApi.projects).toHaveBeenCalled();
     expect(projectApi.getProject).toHaveBeenCalledWith(project.id);
 
-    await user.click(screen.getByRole('button', { name: '← 返回项目' }));
-    await user.click(screen.getByRole('button', { name: '＋ 创建项目' }));
-    await user.type(screen.getByLabelText('新项目名称'), '新客户项目');
-    await user.type(screen.getByLabelText('项目说明'), '试点协作');
-    await user.click(screen.getByRole('button', { name: '创建项目' }));
-    await screen.findByText('服务端已确认创建项目。');
+    await user.click(screen.getByRole('button', { name: '返回项目列表' }));
+    await user.click(screen.getByRole('button', { name: '新建项目' }));
+    const dialog = screen.getByRole('dialog', { name: '新建项目' });
+    await user.type(within(dialog).getByLabelText('项目名称'), '新客户项目');
+    await user.type(within(dialog).getByLabelText('项目说明（可选）'), '试点协作');
+    await user.click(within(dialog).getByRole('button', { name: '创建项目' }));
+    await screen.findByText('项目已创建。');
     expect(create).toHaveBeenCalledWith({ name: '新客户项目', description: '试点协作' }, expect.any(String));
+    expect(await screen.findByRole('heading', { name: '新客户项目' })).toBeInTheDocument();
   });
 
   it('opens a project from the list and returns without changing project data', async () => {
@@ -514,13 +544,13 @@ describe('Projects API integration', () => {
     await user.click(await screen.findByRole('button', { name: '查看项目 交付协作' }));
     expect(await screen.findByRole('region', { name: '项目详情' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '我的项目' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '← 返回项目' }));
+    await user.click(screen.getByRole('button', { name: '返回项目列表' }));
     expect(screen.getByRole('heading', { name: '我的项目' })).toBeInTheDocument();
     expect(create).not.toHaveBeenCalled();
   });
 
   it('paginates projects and keeps the project action available on later pages', async () => {
-    const projects = Array.from({ length: 4 }, (_, index) => ({
+    const projects = Array.from({ length: 10 }, (_, index) => ({
       ...project, id: `jproject${index + 1}`, name: `项目 ${index + 1}`,
     }));
     vi.mocked(projectApi.projects).mockResolvedValue(projects);
@@ -528,14 +558,52 @@ describe('Projects API integration', () => {
     renderProjects();
 
     expect(await screen.findByRole('button', { name: '查看项目 项目 1' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '查看项目 项目 4' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看项目 项目 10' })).not.toBeInTheDocument();
     const list = screen.getByRole('region', { name: '项目列表' });
     await user.click(within(list).getByRole('button', { name: '下一页' }));
-    const lastProject = await within(list).findByRole('button', { name: '查看项目 项目 4' });
+    const lastProject = await within(list).findByRole('button', { name: '查看项目 项目 10' });
     await user.click(lastProject);
 
     expect(await screen.findByRole('region', { name: '项目详情' })).toBeInTheDocument();
-    expect(projectApi.getProject).toHaveBeenCalledWith('jproject4');
+    expect(projectApi.getProject).toHaveBeenCalledWith('jproject10');
+  });
+
+  it('searches by name or description and restores focus after canceling project creation', async () => {
+    vi.mocked(projectApi.projects).mockResolvedValue([project, { ...project, id: 'jproject2', name: '财务', description: '季度 Pilot' }]);
+    const user = userEvent.setup();
+    renderProjects();
+
+    const search = await screen.findByRole('searchbox', { name: '搜索项目' });
+    expect(projectApi.getProject).not.toHaveBeenCalled();
+    await user.type(search, 'pilot');
+    expect(screen.getByRole('button', { name: '查看项目 财务' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看项目 交付协作' })).not.toBeInTheDocument();
+    await user.type(search, 'X');
+    expect(screen.getByRole('heading', { name: '没有匹配的项目' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(screen.getByRole('button', { name: '查看项目 交付协作' })).toBeInTheDocument();
+
+    const create = screen.getByRole('button', { name: '新建项目' });
+    await user.click(create);
+    expect(within(screen.getByRole('dialog')).getByLabelText('项目名称')).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(create).toHaveFocus();
+  });
+
+  it('opens a linked project section and supports keyboard tab navigation', async () => {
+    const user = userEvent.setup();
+    renderProjects(`/projects?project=${project.id}&tab=resources`);
+
+    await screen.findByRole('tabpanel', { name: '资源' });
+    const tab = screen.getByRole('tab', { name: '资源', selected: true });
+    tab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tab', { name: '成员', selected: true })).toHaveFocus();
+    expect(screen.getByRole('tabpanel', { name: '成员' })).toBeInTheDocument();
+    expect(screen.queryByRole('tabpanel', { name: '资源' })).not.toBeInTheDocument();
+    await user.keyboard('{Home}');
+    expect(screen.getByRole('tab', { name: '共享对话', selected: true })).toHaveFocus();
   });
 
   it('creates a shared project conversation and selects the returned conversation', async () => {
@@ -550,10 +618,10 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    await user.type(screen.getByLabelText('新共享对话标题（可选）'), '上线排查');
+    await user.click(await screen.findByRole('button', { name: '新建对话' }));
+    await user.type(screen.getByLabelText('对话标题（可选）'), '上线排查');
     await user.click(screen.getByRole('button', { name: '创建共享对话' }));
-    await screen.findByText('服务端已创建项目共享对话；尚未启动 Task。');
+    await screen.findByText('共享对话已创建。');
     expect(create).toHaveBeenCalledWith(project.id, { title: '上线排查' }, expect.any(String));
     expect(await screen.findByRole('option', { name: '上线排查' })).toBeInTheDocument();
   });
@@ -562,9 +630,9 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
     const message = await screen.findByRole('article', { name: '项目对话消息' });
-    expect(within(message).getByText(`执行者 ${owner.user_id} · 对话创建者 ${projectConversation.owner_id}`)).toBeInTheDocument();
+    expect(within(message).getByText('发起人 你')).toHaveAttribute('title', `执行者 ${owner.user_id} · 对话创建者 ${projectConversation.owner_id}`);
     expect(within(message).getByText('已发送')).toBeInTheDocument();
-    expect(within(message).getByText('Task qhistory1 · 状态 未知')).toBeInTheDocument();
+    expect(within(message).getByText('任务 · 状态待确认')).toBeInTheDocument();
     expect(within(message).getByText('上一位成员提交的提示')).toBeInTheDocument();
   });
 
@@ -577,7 +645,7 @@ describe('Projects API integration', () => {
     await openProject();
 
     const duplicate = await screen.findByRole('article', { name: '项目对话消息' });
-    expect(within(duplicate).getByText(`重复请求 · 原消息 moriginal1 · Task ${task.id} · 状态 ${task.status}`)).toBeInTheDocument();
+    expect(within(duplicate).getByText(`重复请求 · 原消息 moriginal1 · 关联任务${task.id} · 执行已结束`)).toBeInTheDocument();
     expect(within(duplicate).queryByText('等待补充或确认')).not.toBeInTheDocument();
     expect(within(duplicate).queryByRole('button', { name: '重试处理' })).not.toBeInTheDocument();
   });
@@ -587,7 +655,7 @@ describe('Projects API integration', () => {
     vi.mocked(projectApi.projectConversationMessages).mockResolvedValueOnce([{ ...projectHistoryMessage, task_id: task.id }]);
     renderProjects();
     await openProject();
-    expect(await screen.findByText(/Task t0000001 · 状态 completed · 已完成 2 \/ 4 步/)).toBeInTheDocument();
+    expect(await screen.findByText(/任务 · 执行已结束 · 已完成 2 \/ 4 步/)).toBeInTheDocument();
   });
 
   it('renders combined project replies by source and links each segment to its member message', async () => {
@@ -702,16 +770,14 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    await user.type(screen.getByLabelText('提交到共享对话的提示'), '检查当前发布状态');
+    await user.type(await screen.findByLabelText('提交到共享对话的提示'), '检查当前发布状态');
     await user.click(screen.getByRole('button', { name: '发送消息' }));
 
-    expect(await screen.findByText('服务端已受理消息，等待分流。')).toBeInTheDocument();
+    expect(await screen.findByText('消息已发送。')).toBeInTheDocument();
     expect(append).toHaveBeenCalledWith(project.id, projectConversation.id, expect.objectContaining({
       client_message_id: expect.any(String), model_id: modelConnection.id, content: '检查当前发布状态',
     }), expect.any(String), readyCapabilities.service_instance_id, owner.user_id);
-    expect(screen.getByText(/消息受理不代表任务已开始或预算已预留/)).toBeInTheDocument();
-    expect(screen.getByText(/此处展示服务端返回的预算与账本状态/)).toBeInTheDocument();
+    expect(screen.queryByRole('tabpanel', { name: '预算' })).not.toBeInTheDocument();
   });
 
   it('offers explicit voice input in the shared conversation composer without sending automatically', async () => {
@@ -723,6 +789,26 @@ describe('Projects API integration', () => {
     expect(screen.getByRole('button', { name: '开始语音输入' })).toBeInTheDocument();
     expect(prompt).toHaveValue('');
     expect(append).not.toHaveBeenCalled();
+  });
+
+  it('keeps unsent drafts separate when switching shared conversations', async () => {
+    const secondConversation = { ...projectConversation, id: 'cproj002', title: '另一个协作对话' };
+    vi.mocked(projectApi.projectConversations).mockResolvedValue([projectConversation, secondConversation]);
+    const user = userEvent.setup();
+    renderProjects();
+    await openProject();
+    const prompt = await screen.findByLabelText('提交到共享对话的提示');
+    const chooser = screen.getByRole('combobox', { name: '选择共享对话' });
+
+    await user.type(prompt, '第一段草稿');
+    await user.selectOptions(chooser, secondConversation.id);
+    expect(prompt).toHaveValue('');
+    await user.type(prompt, '第二段草稿');
+    await user.selectOptions(chooser, projectConversation.id);
+    expect(prompt).toHaveValue('第一段草稿');
+    await user.selectOptions(chooser, secondConversation.id);
+    expect(prompt).toHaveValue('第二段草稿');
+    expect(projectApi.acceptProjectConversationMessage).not.toHaveBeenCalled();
   });
 
   it('accepts project messages concurrently while preserving their predecessor link', async () => {
@@ -754,10 +840,9 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    expect(screen.getByText(/本机 MSW 只模拟消息接收/)).toBeInTheDocument();
-    expect(screen.getByText(/本机 MSW 只展示合成预算归因/)).toBeInTheDocument();
-    expect(screen.queryByText(/消息受理不代表任务已开始或预算已预留/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/本机 MSW 只模拟消息接收/)).toBeInTheDocument();
+    await openProjectSection('预算');
+    expect(await screen.findByText(/本机 MSW 只展示合成预算归因/)).toBeInTheDocument();
   });
 
   it('allows sending while project execution capability is unavailable', async () => {
@@ -767,8 +852,6 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    expect(screen.getByText(/消息受理不代表任务已开始或预算已预留/)).toBeInTheDocument();
     expect(await screen.findByText(/消息仍可先发送或保存在本机/)).toBeInTheDocument();
     await user.type(screen.getByLabelText('提交到共享对话的提示'), '检查当前发布状态');
     await user.click(screen.getByRole('button', { name: '发送消息' }));
@@ -785,7 +868,7 @@ describe('Projects API integration', () => {
     await user.click(screen.getByRole('button', { name: '发送消息' }));
     await waitFor(() => expect(accept).toHaveBeenCalledOnce());
     expect(await screen.findByText(/服务端尚未确认支持对话自动处理；仍会尝试发送/)).toBeInTheDocument();
-    expect(await screen.findByText('服务端已受理消息，等待分流。')).toBeInTheDocument();
+    expect(await screen.findByText('消息已发送。')).toBeInTheDocument();
     expect(accept.mock.calls[0]?.[2].content).toBe('项目待发送消息');
     await waitFor(() => expect(screen.getByLabelText('提交到共享对话的提示')).toHaveValue(''));
     await user.type(screen.getByLabelText('提交到共享对话的提示'), '下一条项目消息');
@@ -821,14 +904,14 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
+    await user.click(await screen.findByText('执行设置'));
     await user.selectOptions(screen.getByLabelText('文本模型'), alternateModelConnection.id);
     await user.selectOptions(screen.getByLabelText('目标电脑（可选）'), hostID);
-    await user.selectOptions(screen.getByLabelText('输入 Workspace（可选）'), workspaceID);
+    await user.selectOptions(screen.getByLabelText('输入工作区（可选）'), workspaceID);
     await user.type(screen.getByLabelText('提交到共享对话的提示'), '检查当前发布状态');
     await user.click(screen.getByRole('button', { name: '发送消息' }));
 
-    await screen.findByText('服务端已受理消息，等待分流。');
+    await screen.findByText('消息已发送。');
     expect(append).toHaveBeenCalledWith(project.id, projectConversation.id, expect.objectContaining({
       client_message_id: expect.any(String), model_id: alternateModelConnection.id, content: '检查当前发布状态', host_id: hostID, workspace_id: workspaceID,
     }), expect.any(String), readyCapabilities.service_instance_id, owner.user_id);
@@ -856,6 +939,7 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
+    await openProjectSection('资源', user);
     await user.click(await screen.findByRole('button', { name: '查看文件目录' }));
     expect(await screen.findByText('src/main.go')).toBeInTheDocument();
     expect(screen.getByText('src/current').parentElement).toHaveTextContent('符号链接');
@@ -880,8 +964,7 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    const prompt = screen.getByLabelText('提交到共享对话的提示');
+    const prompt = await screen.findByLabelText('提交到共享对话的提示');
     await user.type(prompt, '检查当前发布状态');
     await user.click(screen.getByRole('button', { name: '发送消息' }));
 
@@ -889,7 +972,7 @@ describe('Projects API integration', () => {
     expect(prompt).toHaveValue('');
     expect(prompt).toBeEnabled();
     await user.click(screen.getByRole('button', { name: '核对并重试' }));
-    await screen.findByText('服务端已受理消息，等待分流。');
+    await screen.findByText('消息已发送。');
     expect(append).toHaveBeenCalledTimes(2);
     expect(append.mock.calls[1]?.[0]).toBe(append.mock.calls[0]?.[0]);
     expect(append.mock.calls[1]?.[1]).toBe(append.mock.calls[0]?.[1]);
@@ -909,8 +992,7 @@ describe('Projects API integration', () => {
     const { client } = renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '项目共享 AI 对话' });
-    const prompt = screen.getByLabelText('提交到共享对话的提示');
+    const prompt = await screen.findByLabelText('提交到共享对话的提示');
     await user.type(prompt, '检查当前发布状态');
     await user.click(screen.getByRole('button', { name: '发送消息' }));
     const retry = await screen.findByRole('button', { name: '核对并重试' });
@@ -922,7 +1004,7 @@ describe('Projects API integration', () => {
     expect(retry).toBeEnabled();
 
     await user.click(retry);
-    await screen.findByText('服务端已受理消息，等待分流。');
+    await screen.findByText('消息已发送。');
     expect(append).toHaveBeenCalledTimes(2);
     expect(append.mock.calls[1]?.[2]).toEqual(append.mock.calls[0]?.[2]);
     expect(append.mock.calls[1]?.[3]).toBe(append.mock.calls[0]?.[3]);
@@ -936,13 +1018,15 @@ describe('Projects API integration', () => {
     const user = userEvent.setup();
     renderProjects();
 
-    const incoming = (await screen.findByRole('heading', { name: `项目 ${project.id}` })).closest('article');
+    await user.click(await screen.findByRole('button', { name: /项目邀请/ }));
+    const incoming = (await screen.findByRole('heading', { name: project.name })).closest('article');
     expect(incoming).not.toBeNull();
     await user.click(within(incoming!).getByRole('button', { name: '接受邀请' }));
     await screen.findByText('服务端已确认接受邀请并建立成员关系。');
     expect(accept).toHaveBeenCalledWith(invitation.id, expect.any(String));
-    await openProject();
+    await openProjectSection('成员', user);
 
+    await user.click(screen.getByRole('button', { name: '邀请成员' }));
     await user.type(screen.getByLabelText('被邀请账号 ID'), 'uuser001');
     await user.click(screen.getByRole('button', { name: '创建邀请' }));
     await screen.findByText('服务端已创建待接受邀请；这不会发送邮件。');
@@ -954,8 +1038,9 @@ describe('Projects API integration', () => {
     await screen.findByText('服务端已确认撤回邀请。');
     expect(revoke).toHaveBeenCalledWith(project.id, invitation.id, { expected_version: invitation.version }, expect.any(String));
 
-    await user.selectOptions(screen.getByLabelText('移交负责人给已接受成员'), teammate.user_id);
     await user.click(screen.getByRole('button', { name: '移交负责人' }));
+    await user.selectOptions(screen.getByLabelText('新的负责人'), teammate.user_id);
+    await user.click(screen.getByRole('button', { name: '确认移交' }));
     await screen.findByText('服务端已确认负责人移交。');
     expect(transfer).toHaveBeenCalledWith(project.id, { user_id: teammate.user_id, expected_version: project.version }, expect.any(String));
   });
@@ -986,24 +1071,28 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
-    await screen.findByRole('heading', { name: '验证发布' });
+    await openProjectSection('预算', user);
+    await user.click(await screen.findByRole('button', { name: '修改预算' }));
     await user.clear(screen.getByLabelText('预算限额（主币种单位，最多 6 位小数）'));
     await user.type(screen.getByLabelText('预算限额（主币种单位，最多 6 位小数）'), '12.5');
     await user.click(screen.getByRole('button', { name: '保存预算' }));
     await screen.findByText('服务端已确认预算更新。');
     expect(setBudget).toHaveBeenCalledWith(project.id, { currency: 'USD', limit_micros: 12_500_000, expected_version: budget.version }, expect.any(String));
 
+    await openProjectSection('工作项', user);
+    await user.click(await screen.findByRole('button', { name: '新建工作项' }));
     await user.type(screen.getByLabelText('工作项标题'), '部署验收');
     expect(screen.queryByLabelText('类型')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '待认领' })).not.toBeInTheDocument();
-    await user.type(screen.getByLabelText('说明'), '确认已保存版本');
+    await user.type(screen.getByLabelText('说明（可选）'), '确认已保存版本');
     await user.type(screen.getByLabelText('验收标准（每行一项）'), '版本可读取');
     await user.click(screen.getByRole('button', { name: '创建工作项' }));
-    await screen.findByText('服务端已创建工作项；没有因此启动 Task。');
+    await screen.findByText('工作项已创建。');
     expect(createWorkItem).toHaveBeenCalledWith(project.id, { title: '部署验收', description: '确认已保存版本', acceptance_criteria: ['版本可读取'] }, expect.any(String));
 
     const itemCard = screen.getByRole('heading', { name: '验证发布' }).closest('article');
     expect(itemCard).not.toBeNull();
+    await user.click(within(itemCard!).getByText('详情与操作'));
     await user.type(within(itemCard!).getByLabelText('阻塞原因'), '等待审批');
     await user.click(within(itemCard!).getByRole('button', { name: '阻塞工作项' }));
     await screen.findByText('服务端已确认工作项进入阻塞状态。');
@@ -1012,12 +1101,12 @@ describe('Projects API integration', () => {
     await screen.findByText('服务端已确认恢复工作项。');
     expect(resume).toHaveBeenCalledWith(project.id, workItem.id, { expected_version: 2 }, expect.any(String));
 
-    await user.selectOptions(within(itemCard!).getByLabelText('关联已有 Task'), task.id);
-    await user.click(within(itemCard!).getByRole('button', { name: '关联 Task' }));
+    await user.selectOptions(within(itemCard!).getByLabelText('关联已有任务'), task.id);
+    await user.click(within(itemCard!).getByRole('button', { name: '关联任务' }));
     await screen.findByText('服务端已确认 Task 关联。');
     expect(link).toHaveBeenCalledWith(project.id, workItem.id, { task_id: task.id, expected_version: 3 }, expect.any(String));
 
-    await user.type(within(itemCard!).getByLabelText('已保存 Workspace ID'), 'w0000001');
+    await user.type(within(itemCard!).getByLabelText('已保存工作区 ID'), 'w0000001');
     await user.type(within(itemCard!).getByLabelText('已保存版本号'), '7');
     await user.click(within(itemCard!).getByRole('button', { name: '提交交付证据' }));
     await screen.findByText(/交付校验暂不可用/);
@@ -1027,27 +1116,29 @@ describe('Projects API integration', () => {
   });
 
   it('paginates project work items while keeping actions available on the selected page', async () => {
-    const items = Array.from({ length: 4 }, (_, index) => ({
+    const items = Array.from({ length: 7 }, (_, index) => ({
       ...workItem, id: `w000000${index + 1}`, title: `工作项 ${index + 1}`,
     }));
     vi.mocked(projectApi.workItems).mockResolvedValue(items);
-    const block = vi.spyOn(projectApi, 'blockWorkItem').mockResolvedValue({ ...items[1]!, state: 'blocked', blocked_reason: '等待审批', version: 2 });
+    const block = vi.spyOn(projectApi, 'blockWorkItem').mockResolvedValue({ ...items[6]!, state: 'blocked', blocked_reason: '等待审批', version: 2 });
     const user = userEvent.setup();
     renderProjects();
     await openProject();
 
+    await openProjectSection('工作项', user);
     expect(await screen.findByRole('heading', { name: '工作项 1' })).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: '工作项 2' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '工作项 7' })).not.toBeInTheDocument();
     const list = screen.getByRole('region', { name: '项目工作项' });
     await user.click(within(list).getByRole('button', { name: '下一页' }));
-    const card = screen.getByRole('heading', { name: '工作项 2' }).closest('article');
+    const card = screen.getByRole('heading', { name: '工作项 7' }).closest('article');
     expect(card).not.toBeNull();
+    await user.click(within(card!).getByText('详情与操作'));
     await user.type(within(card!).getByLabelText('阻塞原因'), '等待审批');
     await user.click(within(card!).getByRole('button', { name: '阻塞工作项' }));
 
     await screen.findByText('服务端已确认工作项进入阻塞状态。');
-    expect(block).toHaveBeenCalledWith(project.id, items[1]!.id,
-      { blocked_reason: '等待审批', expected_version: items[1]!.version }, expect.any(String));
+    expect(block).toHaveBeenCalledWith(project.id, items[6]!.id,
+      { blocked_reason: '等待审批', expected_version: items[6]!.version }, expect.any(String));
   });
 
   it('enables category filters and claims only returned unassigned work items when v2 is advertised', async () => {
@@ -1068,6 +1159,7 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
+    await openProjectSection('工作项', user);
     expect(await screen.findByRole('button', { name: '待认领' })).toBeInTheDocument();
     await waitFor(() => expect(projectApi.workItems).toHaveBeenCalledWith(project.id, true));
     expect(screen.getByText('已交付')).toBeInTheDocument();
@@ -1085,10 +1177,11 @@ describe('Projects API integration', () => {
     expect(claim).toHaveBeenCalledWith(project.id, unclaimedBug.id, { expected_version: 1 }, expect.any(String));
 
     await user.click(screen.getByRole('button', { name: '全部' }));
+    await user.click(screen.getByRole('button', { name: '新建工作项' }));
     await user.selectOptions(screen.getByLabelText('类型'), 'request');
     await user.type(screen.getByLabelText('工作项标题'), '新需求');
     await user.click(screen.getByRole('button', { name: '创建工作项' }));
-    await screen.findByText('服务端已创建工作项；没有因此启动 Task。');
+    await screen.findByText('工作项已创建。');
     expect(create).toHaveBeenCalledWith(project.id, { title: '新需求', category: 'request', unassigned: true }, expect.any(String));
   });
 
@@ -1102,6 +1195,7 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
+    await openProjectSection('工作项', user);
     await user.click(await screen.findByRole('button', { name: '待认领' }));
     const itemCard = screen.getByRole('heading', { name: '只读可见的未认领项' }).closest('article');
     expect(itemCard).not.toBeNull();
@@ -1117,7 +1211,9 @@ describe('Projects API integration', () => {
     renderProjects();
     await openProject();
 
+    await openProjectSection('工作项', user);
     await screen.findByRole('heading', { name: '验证发布' });
+    await user.click(await screen.findByRole('button', { name: '新建工作项' }));
     await user.type(screen.getByLabelText('工作项标题'), '待确认任务');
     await user.click(screen.getByRole('button', { name: '创建工作项' }));
     expect(await screen.findByRole('button', { name: '正在创建…' })).toBeDisabled();
@@ -1128,7 +1224,7 @@ describe('Projects API integration', () => {
     expect(screen.queryByRole('heading', { name: '待确认任务' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '创建工作项' }));
-    await screen.findByText('服务端已创建工作项；没有因此启动 Task。');
+    await screen.findByText('工作项已创建。');
     await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
     expect(create.mock.calls[0]?.[2]).toBe(create.mock.calls[1]?.[2]);
   });

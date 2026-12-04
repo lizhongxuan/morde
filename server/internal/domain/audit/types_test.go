@@ -8,7 +8,7 @@ func TestActionValid(t *testing.T) {
 		ActionHostCreate, ActionHostDelete, ActionHostRenew, ActionHostEnter,
 		ActionHostApplicationInstall,
 		ActionHostApplicationLaunch, ActionHostApplicationStop,
-		ActionCodexProfileConnection,
+		ActionCodexProfileConnection, ActionTaskStepDetailRead,
 		ActionModelBudgetUpdate, ActionModelDefaultUpdate,
 		ActionAPIKeyCreate, ActionAPIKeyDelete,
 		ActionWorkspaceDelete, ActionUserCreate, ActionUserUpdate, ActionMCPCall,

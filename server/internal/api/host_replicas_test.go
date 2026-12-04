@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/workspace"
 )
@@ -21,10 +22,22 @@ type hostReplicaServiceStub struct {
 	projectReceipt   workspace.SyncHostApplication
 	projectReport    workspace.HostProjectUploadApplicationReport
 	projectCalls     int
+	authErr          error
+	scopeErr         error
+	mutation         hostReplicaMutation
+}
+
+type hostReplicaMutation struct {
+	action      string
+	principal   identity.Principal
+	workspaceID string
+	version     int64
+	sessionID   string
+	revision    int64
 }
 
 func (s *hostReplicaServiceStub) Authenticate(context.Context, string, int64, string) (identity.Principal, error) {
-	return s.principal, nil
+	return s.principal, s.authErr
 }
 
 func (s *hostReplicaServiceStub) AuthenticateWorkspace(context.Context, string) (identity.Principal, error) {
@@ -33,7 +46,7 @@ func (s *hostReplicaServiceStub) AuthenticateWorkspace(context.Context, string) 
 
 func (s *hostReplicaServiceStub) ScopeWorkspace(_ context.Context, principal identity.Principal, workspaceID string, version int64) (identity.Principal, error) {
 	principal.ReplicaWorkspaceID, principal.BindingVersion = workspaceID, version
-	return principal, nil
+	return principal, s.scopeErr
 }
 
 func (s *hostReplicaServiceStub) ListBindings(context.Context, identity.Principal) ([]workspace.Binding, error) {
@@ -44,15 +57,18 @@ func (s *hostReplicaServiceStub) CredentialForBinding(context.Context, identity.
 	return "credential", nil
 }
 
-func (s *hostReplicaServiceStub) RecordAppliedRevision(context.Context, identity.Principal, string, int64, string, int64) (workspace.Binding, error) {
+func (s *hostReplicaServiceStub) RecordAppliedRevision(_ context.Context, principal identity.Principal, workspaceID string, version int64, sessionID string, revision int64) (workspace.Binding, error) {
+	s.mutation = hostReplicaMutation{action: "apply", principal: principal, workspaceID: workspaceID, version: version, sessionID: sessionID, revision: revision}
 	return s.binding, nil
 }
 
-func (s *hostReplicaServiceStub) ActivateBinding(context.Context, identity.Principal, string, int64) (workspace.Binding, error) {
+func (s *hostReplicaServiceStub) ActivateBinding(_ context.Context, principal identity.Principal, workspaceID string, version int64) (workspace.Binding, error) {
+	s.mutation = hostReplicaMutation{action: "activate", principal: principal, workspaceID: workspaceID, version: version}
 	return s.binding, nil
 }
 
-func (s *hostReplicaServiceStub) CompleteUnbinding(context.Context, identity.Principal, string, int64, int64) (workspace.Binding, error) {
+func (s *hostReplicaServiceStub) CompleteUnbinding(_ context.Context, principal identity.Principal, workspaceID string, version, revision int64) (workspace.Binding, error) {
+	s.mutation = hostReplicaMutation{action: "detach", principal: principal, workspaceID: workspaceID, version: version, revision: revision}
 	return s.binding, nil
 }
 
@@ -140,6 +156,117 @@ func TestHostReplicaBindingsIncludePendingProjectUploadApplications(t *testing.T
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Items) != 1 ||
 		len(result.Items[0].ProjectUploadApplications) != 1 || result.Items[0].ProjectUploadApplications[0].SessionID != "p1234567" {
 		t.Fatalf("list Host bindings project applications = %#v, err=%v", result, err)
+	}
+}
+
+func TestHostReplicaBindingLifecycleRequiresCurrentScope(t *testing.T) {
+	const authorization = "Bearer runtime-credential"
+	const bindingPath = "/api/host-replicas/" + testHostID + "/generations/3/workspaces/" + testWorkspaceID + "/bindings/2"
+	services := newServices()
+	replica := &hostReplicaServiceStub{
+		principal: identity.Principal{UserID: testUserID, Kind: identity.KindHostReplica, HostScope: testHostID, HostGeneration: 3},
+		binding:   services.hosts.item.Workspaces[0],
+	}
+	replica.binding.BindingVersion = 2
+	services.hostReplica = replica
+	router := newRouter(t, services, Options{})
+	for _, tc := range []struct {
+		name          string
+		path          string
+		body          string
+		authorization string
+		authErr       error
+		scopeErr      error
+		status        int
+	}{
+		{name: "missing authorization", path: bindingPath + "/activate", status: http.StatusUnauthorized},
+		{name: "invalid generation", path: strings.Replace(bindingPath, "/generations/3/", "/generations/0/", 1) + "/activate", authorization: authorization, status: http.StatusBadRequest},
+		{name: "invalid version", path: strings.Replace(bindingPath, "/bindings/2", "/bindings/0", 1) + "/activate", authorization: authorization, status: http.StatusBadRequest},
+		{name: "revoked credential", path: bindingPath + "/activate", authorization: authorization, authErr: domain.NewError(domain.CodeUnauthenticated, "stale credential"), status: http.StatusUnauthorized},
+		{name: "stale binding", path: bindingPath + "/activate", authorization: authorization, scopeErr: domain.NewError(domain.CodeConflict, "binding changed"), status: http.StatusConflict},
+		{name: "invalid detach checkpoint", path: bindingPath + "/detached", body: `{"checkpoint_revision":-1}`, authorization: authorization, status: http.StatusBadRequest},
+		{name: "multiple detach bodies", path: bindingPath + "/detached", body: `{"checkpoint_revision":2} {}`, authorization: authorization, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replica.authErr, replica.scopeErr = tc.authErr, tc.scopeErr
+			response := request(router, http.MethodPost, tc.path, tc.body, tc.authorization, "")
+			if response.Code != tc.status || replica.mutation.action != "" {
+				t.Fatalf("binding mutation=%+v, response=%d %s, want %d", replica.mutation, response.Code, response.Body, tc.status)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		endpoint string
+		action   string
+		body     string
+		revision int64
+	}{
+		{endpoint: "activate", action: "activate"},
+		{endpoint: "detached", action: "detach", body: `{"checkpoint_revision":7}`, revision: 7},
+	} {
+		response := request(router, http.MethodPost, bindingPath+"/"+tc.endpoint, tc.body, authorization, "")
+		var result hostReplicaBindingResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK ||
+			result.BindingVersion != 2 || result.WorkspaceID != testWorkspaceID || result.SyncConflicts == nil || result.SyncCredential != "" {
+			t.Fatalf("%s response=%d %s, decoded=%+v, err=%v", tc.endpoint, response.Code, response.Body, result, err)
+		}
+		call := replica.mutation
+		if call.action != tc.action || call.principal.HostScope != testHostID || call.principal.HostGeneration != 3 ||
+			call.principal.ReplicaWorkspaceID != testWorkspaceID || call.principal.BindingVersion != 2 || call.workspaceID != testWorkspaceID ||
+			call.version != 2 || call.revision != tc.revision {
+			t.Fatalf("%s reached mutation without binding scope: %+v", tc.endpoint, call)
+		}
+	}
+}
+
+func TestHostReplicaAppliedRevisionRequiresCompletedDownloadReceipt(t *testing.T) {
+	const sessionID = "p1234567"
+	const receiptPath = "/api/host-replicas/" + testHostID + "/generations/3/workspaces/" + testWorkspaceID + "/bindings/2/applied"
+	const body = `{"session_id":"p1234567","applied_revision":7}`
+	services := newServices()
+	replica := &hostReplicaServiceStub{
+		principal: identity.Principal{UserID: testUserID, Kind: identity.KindHostReplica, HostScope: testHostID, HostGeneration: 3},
+		binding:   services.hosts.item.Workspaces[0],
+	}
+	replica.binding.BindingVersion, replica.binding.AppliedRevision = 2, 7
+	services.hostReplica = replica
+	completed := workspace.SyncSession{ID: sessionID, TargetRevision: 7, Direction: workspace.SyncDownload, Policy: workspace.SyncFillMissing, State: workspace.SyncCompleted}
+	sync := &workspaceSyncServiceStub{}
+	deps := services.deps()
+	deps.WorkspaceSync = sync
+	router, err := New(deps, validOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*workspace.SyncSession)
+	}{
+		{name: "unfinished", change: func(s *workspace.SyncSession) { s.State = workspace.SyncPlanned }},
+		{name: "wrong direction", change: func(s *workspace.SyncSession) { s.Direction = workspace.SyncUpload }},
+		{name: "incompatible policy", change: func(s *workspace.SyncSession) { s.Policy = workspace.SyncCompareMerge }},
+		{name: "wrong revision", change: func(s *workspace.SyncSession) { s.TargetRevision = 6 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sync.session = completed
+			tc.change(&sync.session)
+			response := request(router, http.MethodPost, receiptPath, body, "Bearer runtime-credential", "")
+			if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"code":"workspace_conflict"`) || replica.mutation.action != "" {
+				t.Fatalf("ineligible receipt mutated binding: call=%+v, response=%d %s", replica.mutation, response.Code, response.Body)
+			}
+		})
+	}
+	sync.session = completed
+	response := request(router, http.MethodPost, receiptPath, body, "Bearer runtime-credential", "")
+	var result hostReplicaBindingResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK || result.AppliedRevision != 7 || result.BindingVersion != 2 {
+		t.Fatalf("valid receipt response=%d %s, decoded=%+v, err=%v", response.Code, response.Body, result, err)
+	}
+	call := replica.mutation
+	if call.action != "apply" || call.sessionID != sessionID || call.revision != 7 || call.workspaceID != testWorkspaceID || call.version != 2 ||
+		sync.sessionID != sessionID || sync.workspaceID != testWorkspaceID || sync.principal.BindingVersion != 2 ||
+		call.principal.Kind != identity.KindHostReplica || call.principal.HostGeneration != 3 {
+		t.Fatalf("applied revision did not stay scoped to its binding and receipt: call=%+v, session=%q, workspace=%q", call, sync.sessionID, sync.workspaceID)
 	}
 }
 

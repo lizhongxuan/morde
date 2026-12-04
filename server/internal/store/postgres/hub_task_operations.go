@@ -133,6 +133,11 @@ func (s *Store) MarkTaskHubOperationDispatched(ctx context.Context, value app.Ta
 		if stored.Status != task.OperationPrepared {
 			return domain.NewError(domain.CodeConflict, "Hub Task operation is no longer prepared")
 		}
+		if !app.CloudDSHRequirementRebaseReadOnlyTool(stored.ToolName) {
+			if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, taskDomain(row)); err != nil {
+				return err
+			}
+		}
 		supersedingMessages, err = pendingTaskAgentToolMessagesForOperation(ctx, tx, value.TaskID, value.OwnerID, value.Key)
 		if err != nil {
 			return err

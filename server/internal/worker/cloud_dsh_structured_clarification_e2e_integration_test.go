@@ -224,9 +224,13 @@ func TestCloudDSHStructuredClarificationResumesAfterWorkerRestart(t *testing.T) 
 		t.Fatalf("Broker did not reconcile the same original structured ask_user call exactly once: %#v", toolCalls)
 	}
 	modelCalls := model.snapshot()
-	if len(modelCalls) != 2 || modelCalls[0].task.AgentSessionID == "" || modelCalls[0].task.AgentSessionID != modelCalls[1].task.AgentSessionID ||
-		modelCalls[0].task.TaskID != submitted.Task.ID || modelCalls[1].task.TaskID != submitted.Task.ID {
-		t.Fatalf("DSH model calls did not resume the same Task session: %#v", modelCalls)
+	if len(modelCalls) != 3 {
+		t.Fatalf("model reached %d rounds, want request, pending gate and resolved gate", len(modelCalls))
+	}
+	for _, call := range modelCalls {
+		if call.task.TaskID != submitted.Task.ID || call.task.AgentSessionID != paused.Task.AgentSessionID {
+			t.Fatalf("DSH model calls did not resume the same Task session: %#v", modelCalls)
+		}
 	}
 
 	clarificationRows := 0
@@ -391,6 +395,9 @@ func (model *m06StructuredClarificationModel) Complete(ctx context.Context, call
 			Content    []struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			Source struct {
+				Plugin string `json:"plugin"`
+			} `json:"source"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(call.RawRequest, &request); err != nil {
@@ -434,15 +441,22 @@ func (model *m06StructuredClarificationModel) Complete(ctx context.Context, call
 		return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: config.callID,
 			Name: "ask_user", Arguments: config.arguments}}, StopReason: "tool_calls",
 			Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
-	case 2:
-		answerSeen := false
+	case 2, 3:
+		answerSeen, waitSeen := false, false
 		for _, message := range request.Messages {
-			if message.Role != "tool" || message.ToolCallID != config.callID {
+			originalTool := message.Role == "tool" && message.ToolCallID == config.callID
+			resolvedGate := message.Role == "user" && message.Source.Plugin == "morde-gate-resolution"
+			if !originalTool && !resolvedGate {
 				continue
 			}
 			for _, content := range message.Content {
-				answerSeen = answerSeen || strings.Contains(content.Text, config.answerMarker)
+				answerSeen = answerSeen || config.answerMarker != "" && strings.Contains(content.Text, config.answerMarker)
+				waitSeen = waitSeen || originalTool && strings.Contains(content.Text, "This clarification is waiting for your response.")
 			}
+		}
+		if round == 2 && waitSeen && !answerSeen {
+			return app.ModelResponse{Text: "Waiting for the user's answer.", StopReason: "stop",
+				Usage: app.ModelUsage{Known: true, InputTokens: 9, OutputTokens: 4}}, nil
 		}
 		if !answerSeen {
 			return app.ModelResponse{}, fmt.Errorf("recovered DSH request for Task %s did not receive the persisted answer %q",
@@ -695,8 +709,8 @@ func TestCloudDSHStructuredClarificationCancelDoesNotResumeAskUser(t *testing.T)
 	if calls := harness.broker.snapshot(); len(calls) != 1 || calls[0].reconciled || calls[0].callID != callID {
 		t.Fatalf("cancelled Task resumed the original ask_user call: %#v", calls)
 	}
-	if calls := harness.model.snapshot(); len(calls) != 1 || calls[0].task.TaskID != submitted.Task.ID {
-		t.Fatalf("cancelled Task reached the model %d times; want only its initial ask_user call", len(calls))
+	if calls := harness.model.snapshot(); len(calls) != 2 || calls[0].task.TaskID != submitted.Task.ID || calls[1].task.TaskID != submitted.Task.ID {
+		t.Fatalf("cancelled Task reached the model %d times; want only the request and pending gate rounds", len(calls))
 	}
 	var requestStatus string
 	if err := harness.pool.QueryRow(ctx, `SELECT status FROM task_clarification_requests WHERE task_id=$1 AND call_id=$2`,
@@ -758,9 +772,9 @@ func TestCloudDSHStructuredClarificationConcurrentTasksStayIsolated(t *testing.T
 	for _, call := range modelCalls {
 		modelSessions[call.task.TaskID] = append(modelSessions[call.task.TaskID], call.task.AgentSessionID)
 	}
-	if len(modelCalls) != 4 || len(modelSessions[first.Task.ID]) != 2 || len(modelSessions[second.Task.ID]) != 2 ||
-		modelSessions[first.Task.ID][0] != modelSessions[first.Task.ID][1] ||
-		modelSessions[second.Task.ID][0] != modelSessions[second.Task.ID][1] ||
+	if len(modelCalls) != 6 || len(modelSessions[first.Task.ID]) != 3 || len(modelSessions[second.Task.ID]) != 3 ||
+		modelSessions[first.Task.ID][0] != modelSessions[first.Task.ID][1] || modelSessions[first.Task.ID][0] != modelSessions[first.Task.ID][2] ||
+		modelSessions[second.Task.ID][0] != modelSessions[second.Task.ID][1] || modelSessions[second.Task.ID][0] != modelSessions[second.Task.ID][2] ||
 		modelSessions[first.Task.ID][0] == modelSessions[second.Task.ID][0] {
 		t.Fatalf("concurrent model request fences are not Task/session isolated: %#v", modelSessions)
 	}
@@ -796,7 +810,7 @@ func TestCloudDSHLegacyAskUserCheckpointResumesAfterWorkerRestart(t *testing.T) 
 	callID := "m06_legacy_ask_" + submitted.Task.ID
 	harness.model.register(submitted.Task.ID, harness.owner.ID, callID, `{"question":"Which environment should I use?"}`,
 		"production", "The user selected production.")
-	legacyCheckpoints := &m06LegacyAskUserCheckpointStore{CloudDSHCheckpoints: harness.checkpoints}
+	legacyCheckpoints := &m06LegacyAskUserCheckpointStore{AgentCheckpointService: harness.checkpoints}
 	firstWorker := harness.newWorker(t, "m06-legacy-clarification-worker-one", 1, 1, legacyCheckpoints)
 	stopFirst, firstDone := startM06Worker(t, ctx, firstWorker)
 	paused := waitM06ClarificationTask(t, ctx, harness.store, submitted.Task.ID, harness.owner.ID, task.StatusWaitingUser)
@@ -827,13 +841,14 @@ func TestCloudDSHLegacyAskUserCheckpointResumesAfterWorkerRestart(t *testing.T) 
 		calls[1].result.Output != "production" {
 		t.Fatalf("legacy pinned ask_user call did not reconcile under its original CallID: %#v", calls)
 	}
-	if calls := harness.model.snapshot(); len(calls) != 2 || calls[0].task.AgentSessionID != calls[1].task.AgentSessionID {
+	if calls := harness.model.snapshot(); len(calls) != 3 || calls[0].task.AgentSessionID != calls[1].task.AgentSessionID ||
+		calls[0].task.AgentSessionID != calls[2].task.AgentSessionID {
 		t.Fatalf("legacy checkpoint did not resume the original DSH session: %#v", calls)
 	}
 }
 
 type m06LegacyAskUserCheckpointStore struct {
-	CloudDSHCheckpoints
+	*app.AgentCheckpointService
 	mu               sync.Mutex
 	legacyWriteCount int
 }
@@ -851,7 +866,7 @@ func (checkpoints *m06LegacyAskUserCheckpointStore) Save(ctx context.Context, co
 		checkpoints.legacyWriteCount += replacements
 		checkpoints.mu.Unlock()
 	}
-	return checkpoints.CloudDSHCheckpoints.Save(ctx, command)
+	return checkpoints.AgentCheckpointService.Save(ctx, command)
 }
 
 func (checkpoints *m06LegacyAskUserCheckpointStore) legacyWritesCount() int {

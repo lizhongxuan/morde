@@ -413,6 +413,16 @@ func mcpConnectorCredentialAAD(ownerID, connectorID string, credentialVersion in
 	return []byte("morde:mcp-connector-credential:v1\x00" + ownerID + "\x00" + connectorID + "\x00" + strconv.FormatInt(credentialVersion, 10))
 }
 
+// VerifyMCPConnectorCredentialKey authenticates a stored credential without returning it.
+func VerifyMCPConnectorCredentialKey(sealer *Sealer, record MCPConnectorRecord) error {
+	if sealer == nil || !domain.ValidUserID(record.OwnerID) || !domain.ValidMCPConnectorID(record.ID) ||
+		record.CredentialVersion < 1 || len(record.CredentialCipher) < 29 || len(record.CredentialCipher) > mcpConnectorCredentialMaxBytes+28 {
+		return domain.NewError(domain.CodeInvalidState, "MCP connector credential integrity check failed")
+	}
+	_, err := (&MCPConnectorService{sealer: sealer}).openMCPConnectorCredential(record)
+	return err
+}
+
 func mcpConnectorAudit(ownerID string, action audit.Action, connectorID string, detail map[string]any) audit.Entry {
 	return audit.Entry{ActorID: ownerID, ActorKind: audit.ActorSession, Action: action, Target: connectorID, Detail: detail}
 }

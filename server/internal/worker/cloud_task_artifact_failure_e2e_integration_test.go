@@ -38,6 +38,14 @@ type artifactCommitFailOnceStore struct {
 	fired atomic.Bool
 }
 
+func (s *artifactCommitFailOnceStore) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, recovering bool) (app.AgentToolCallAdmission, error) {
+	store, ok := s.TaskStore.(app.AgentToolCallAdmissionStore)
+	if !ok {
+		return app.AgentToolCallAdmission{}, errors.New("test admission store is unavailable")
+	}
+	return store.AdmitAgentToolCall(ctx, call, recovering)
+}
+
 func (s *artifactCommitFailOnceStore) CommitTaskProgress(ctx context.Context, progress app.TaskProgress) (task.Event, error) {
 	if progress.Status == task.StatusCompleted && len(progress.Artifacts) > 0 && s.fired.CompareAndSwap(false, true) {
 		return task.Event{}, errInjectedCloudArtifactCommit

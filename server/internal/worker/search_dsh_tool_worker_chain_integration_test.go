@@ -345,6 +345,7 @@ type searchDSHNewsModel struct {
 	searchSeen          bool
 	pageDateSeen        bool
 	expectSearchFailure bool
+	live                *searchDSHLiveNews
 }
 
 func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -383,6 +384,14 @@ func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall)
 		if !toolOffered("morde_web_search") || !toolOffered("morde_web_read") {
 			return app.ModelResponse{}, errors.New("Morde news search and page-read tools were not offered to DSH")
 		}
+		if model.live != nil {
+			arguments, err := json.Marshal(map[string]string{"query": model.live.query, "category": "news", "time_range": "week"})
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: searchDSHNewsSearchCallID, Name: "morde_web_search",
+				Arguments: string(arguments)}}, StopReason: "tool_calls", Usage: usage}, nil
+		}
 		return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: searchDSHNewsSearchCallID, Name: "morde_web_search",
 			Arguments: `{"query":"synthetic recent AI research news","time_range":"week"}`}}, StopReason: "tool_calls", Usage: usage}, nil
 	case 2:
@@ -391,7 +400,9 @@ func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall)
 				if message.Role != "tool" || message.ToolCallID != searchDSHNewsSearchCallID {
 					continue
 				}
-				if model.expectSearchFailure {
+				if model.live != nil {
+					model.searchSeen = model.searchSeen || strings.Contains(content.Text, model.live.url)
+				} else if model.expectSearchFailure {
 					model.searchSeen = model.searchSeen || (strings.Contains(content.Text, "upstream_tool_error") &&
 						!strings.Contains(content.Text, searchDSHConfirmedSearchFailure))
 				} else {
@@ -403,11 +414,24 @@ func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall)
 		if !model.searchSeen || !toolOffered("morde_web_read") {
 			return app.ModelResponse{}, errors.New("exact dated search result was not returned before source-page read")
 		}
+		if model.live != nil {
+			arguments, err := json.Marshal(map[string]string{"url": model.live.url})
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: searchDSHNewsReadCallID, Name: "morde_web_read",
+				Arguments: string(arguments)}}, StopReason: "tool_calls", Usage: usage}, nil
+		}
 		return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: searchDSHNewsReadCallID, Name: "morde_web_read",
 			Arguments: `{"url":"` + searchDSHNewsURL + `"}`}}, StopReason: "tool_calls", Usage: usage}, nil
 	case 3:
 		for _, message := range request.Messages {
 			for _, content := range message.Content {
+				if model.live != nil && message.Role == "tool" && message.ToolCallID == searchDSHNewsReadCallID &&
+					strings.Contains(content.Text, model.live.title) && strings.Contains(content.Text, model.live.date) &&
+					strings.Contains(content.Text, model.live.body) && !strings.ContainsRune(content.Text, '\uFFFD') {
+					model.pageDateSeen = true
+				}
 				if message.Role == "tool" && message.ToolCallID == searchDSHNewsReadCallID &&
 					strings.Contains(content.Text, searchDSHNewsURL) && strings.Contains(content.Text, "2026-11-07") &&
 					strings.Contains(content.Text, "A lab announced a new research system") {
@@ -417,6 +441,9 @@ func (model *searchDSHNewsModel) Complete(_ context.Context, call app.ModelCall)
 		}
 		if !model.pageDateSeen {
 			return app.ModelResponse{}, errors.New("dated source page was not returned to the final DSH model turn")
+		}
+		if model.live != nil {
+			return app.ModelResponse{Text: model.live.answer(), StopReason: "stop", Usage: usage}, nil
 		}
 		return app.ModelResponse{Text: searchDSHNewsAnswer, StopReason: "stop", Usage: usage}, nil
 	default:

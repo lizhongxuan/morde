@@ -45,7 +45,7 @@ func (s *NotificationService) ProcessPending(ctx context.Context, limit int32) (
 	processed := 0
 	for _, event := range events {
 		id := ""
-		if event.NotificationEnabled && (event.Type == "task.result" || event.Type == "task.waiting_user") {
+		if event.NotificationEnabled && (event.Type == "task.result" || event.Type == "task.waiting_user" || event.Type == "task.step_waiting_user") {
 			id, err = notification.NewID()
 			if err != nil {
 				return processed, err

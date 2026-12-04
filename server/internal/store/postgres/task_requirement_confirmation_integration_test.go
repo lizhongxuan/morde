@@ -171,3 +171,56 @@ ORDER BY sequence ASC,id ASC LIMIT 1`, current.Task.ID, current.Task.OwnerID, cu
 	}
 	return current.Task, event.Sequence, digest
 }
+
+func TestPostgresTaskRequirementConfirmationStopsProjectingWhenUserRevisesRequest(t *testing.T) {
+	ctx := context.Background()
+	fixture := createS03RunningAgentTaskForRequest(t, newRouteActionsTestFixture(t), "requirement-confirm-user-revision", false,
+		"Verify the list restores after clearing the filter.", "")
+	store := fixture.route.store
+	current, eventSequence, digest := commitRequirementManifestPlan(t, fixture, 1, "requirement-confirm-user-revision-plan")
+	revision := *current.CurrentRevision
+	command := taskRequirementConfirmationCommand(current.ID, current.OwnerID, revision, 1, eventSequence, digest,
+		"confirm-before-conversation-revision")
+	if _, err := store.ConfirmTaskRequirementManifest(ctx, command); err != nil {
+		t.Fatal(err)
+	}
+	read := func() app.TaskDetails {
+		t.Helper()
+		details, err := store.GetTask(ctx, current.ID, current.OwnerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return details
+	}
+	if got := read(); got.RequirementManifestConfirmation == nil || got.RequirementManifestConfirmation.ManifestDigest != digest {
+		t.Fatalf("before revision the correctly confirmed manifest must be visible: %+v", got.RequirementManifestConfirmation)
+	}
+	// Read via the same task detail projection as a client reconnecting
+	// between the user's update and the asynchronous stop confirmation.
+	change := fixture.route.receive(t, "requirement-confirm-user-revision-change",
+		"Change the requirement: preserve the sort order and skip the filter-reset check.",
+		app.ConversationRoutingInput{ReferenceTaskID: current.ID})
+	snapshot, err := store.LoadConversationRouteSnapshot(ctx, change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Context.ModelID = "p1234567"
+	if err := store.ApplyConversationRoute(ctx, change, snapshot, app.ConversationRouteDecision{Action: app.ConversationRouteUpdate,
+		TaskID: current.ID, ExpectedRevision: revision}); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	if got.Task.Status != task.StatusPausing || got.Task.CurrentRevision == nil || *got.Task.CurrentRevision != revision ||
+		got.Task.DesiredRevision == nil || *got.Task.DesiredRevision != revision+1 {
+		t.Fatalf("user update did not begin the actual Task revision transition: %+v", got.Task)
+	}
+	if _, err := store.ConfirmTaskRequirementManifest(ctx, command); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("old write-side confirmation must be rejected as soon as the user revises the task: %v", err)
+	}
+	if got.RequirementManifestConfirmation != nil {
+		t.Fatalf("a reconnect still sees the superseded requirements as confirmed: %+v", got.RequirementManifestConfirmation)
+	}
+	if got.Plan == nil || got.Plan.Revision != 1 {
+		t.Fatal("hiding current confirmation unexpectedly removed the plan's historical context")
+	}
+}

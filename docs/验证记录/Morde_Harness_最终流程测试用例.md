@@ -2892,3 +2892,10 @@ Tokenizer 与 token 统计来源：
 - **基线**：`release@f534772`。JS `trim` 与 Go `strings.TrimSpace` 对 BOM / NEL 的定义不同，DSH 发出的摘要可与 Worker 从检查点重算的摘要不一致，导致实际成功的子结果被拒绝。同一实际 DSH 入口测试在基线复现两种不一致：BOM 字符丢失、前缀 NEL 导致错误截断；普通文本及原样截断前缀对照通过。
 - **修复与回归**：复用 Worker 的 Unicode White_Space 定义，并统一 IPC 结算超时摘要的去空白逻辑。参数测试用实际 DSH 子进程、替身模型及本地 IPC 对端，确认四种输入的摘要和截断标记均符合预期，父会话只在结算确认后收到结果。同步旧测试夹具到已有的 `after_offset` 和截断标记协议，不改变生产协议。
 - **边界**：无生产访问、未部署；未运行实际 Go Portal Worker、真实模型或 PC/iOS 真机。OpenClaw 的[父会话交付说明](https://docs.openclaw.ai/tools/subagents/announce)仅作行为对照。
+
+### 新闻搜索与原文读取复验（2026-12-02）
+
+- **成果基线：**`133a73e46e8215a82023a1e12e96688b2dcba052`；正文提取 `article-content.mjs` SHA-256 为 `fe7c344ab391b4af9af84336527147fd16f5c317e8d4f8201aa271c61b434b25`，编码处理 `page-encoding.mjs` 为 `d671b3466af7b265a9d8af8c124fe87e1708d9d22a19f271ba52297916834ef3`，MCP 客户端 `builtin_search.go` 为 `287f1de7529dfcd0cb5830b158e86a6b073bd8a2e05c549504f14fc81cb136a8`。
+- **复现与修复：**某新闻页没有 `article` 标签，原读取器前多个窗口只有站点导航；另一新闻页声明 GB2312，原读取器产生乱码。本机补丁在唯一、带日期和足够正文的内容区优先提取，并按网页声明解码。旧正文辅助文件会被识别，网页读取拒绝继续使用旧实现；搜索与普通服务不会因此被主动关闭。
+- **验证：**22 项搜索补丁测试、Go MCP `-race`、`go vet` 和三个隔离 PostgreSQL 的 DSH 搜索/读取/失败回退用例通过。实际 Go MCP 读取[中新网原文](https://www.chinanews.com/gn/2026/11-30/10740096.shtml)及[央广网原文](https://news.cnr.cn/native/gd/20261128/t20261128_527886218.shtml)，均在首个窗口返回预期标题、正文和日期且无乱码。`TestDSHLiveNewsSearchAndRead` 通过回环连接现有搜索服务，以真实 DSH、MCP、搜索和原文读取验证结果进入模型步骤并持久记录；**模型是测试替身**。
+- **未完成：**实际 PC 已验证未选默认模型时提示并保留草稿，但新闻请求仍因目标服务的旧 DSH 镜像不能完成握手。运行中的服务和其搜索依赖尚未应用本次修复，未验证真实模型返回新闻；不得将以上本地或替身测试记作 PC 端到端通过。

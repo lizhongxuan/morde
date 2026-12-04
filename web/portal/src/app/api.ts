@@ -11,6 +11,32 @@ const taskMediaPreviewTypes = new Set([
 ]);
 const maxTaskMediaPreviewBytes = 300 * 1024 * 1024;
 
+function readTaskCandidateObservation(value: unknown, taskID: string, taskRevision: number, planRevision: number): TaskCandidateObservation {
+  if (!value || typeof value !== 'object') throw new Error('候选观察记录格式无效。');
+  const item = value as Record<string, unknown>;
+  const evidence = item.evidence_ref as Record<string, unknown> | undefined;
+  const observedAt = item.observed_at;
+  if (!Number.isSafeInteger(item.id) || (item.id as number) < 1 || item.task_id !== taskID ||
+    typeof item.owner_id !== 'string' || !item.owner_id || typeof item.observer_id !== 'string' || !item.observer_id ||
+    typeof item.client_installation_id !== 'string' || !item.client_installation_id || item.client_platform !== 'desktop' ||
+    item.task_revision !== taskRevision || item.plan_revision !== planRevision || typeof item.requirement_id !== 'string' || !item.requirement_id ||
+    typeof item.requirement_manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(item.requirement_manifest_sha256) ||
+    typeof item.workspace_id !== 'string' || !item.workspace_id || !Number.isSafeInteger(item.workspace_revision) || (item.workspace_revision as number) < 0 ||
+    typeof item.workspace_manifest_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(item.workspace_manifest_sha256) ||
+    typeof item.client_event_id !== 'string' || item.client_event_id.length < 1 || item.client_event_id.length > 128 ||
+    typeof item.client_build_identity !== 'string' || item.client_build_identity.length < 1 || item.client_build_identity.length > 128 ||
+    item.client_build_identity_status !== 'client_reported_unverified' || typeof item.surface !== 'string' ||
+    item.surface.length < 1 || item.surface.length > 128 || typeof item.input_action !== 'string' ||
+    item.input_action.length < 1 || item.input_action.length > 2048 || typeof item.expected_postcondition !== 'string' ||
+    item.expected_postcondition.length < 1 || item.expected_postcondition.length > 2048 ||
+    (item.observed_result !== 'pass' && item.observed_result !== 'fail' && item.observed_result !== 'inconclusive') ||
+    !evidence || (evidence.kind !== 'artifact' && evidence.kind !== 'step') || typeof evidence.id !== 'string' || !evidence.id ||
+    item.source !== 'user_client_observation' || typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt))) {
+    throw new Error('候选观察记录与请求的 Task、计划或客户端观察契约不一致。');
+  }
+  return value as TaskCandidateObservation;
+}
+
 function personalIdentityHeaders(serviceInstanceID?: string, actorID?: string) {
   if (Boolean(serviceInstanceID) !== Boolean(actorID)) throw new Error('个人数据操作必须同时提供服务实例和账号身份。');
   return serviceInstanceID && actorID ? {
@@ -31,6 +57,12 @@ export type MainConversation = {
 };
 export type ConversationDeliveryStatus = components['schemas']['ConversationMessage']['delivery_status'];
 export type TaskWorkbenchObservationTicket = components['schemas']['TaskWorkbenchObservationTicket'];
+export type TaskCandidateObservationResult = components['schemas']['TaskCandidateObservation']['observed_result'];
+export type TaskCandidateObservationEvidenceRef = components['schemas']['TaskCandidateObservationEvidenceRef'];
+export type TaskCandidateObservationRequest = components['schemas']['TaskCandidateObservationRequest'];
+export type TaskCandidateObservation = components['schemas']['TaskCandidateObservation'];
+export type TaskCandidateObservationList = components['schemas']['TaskCandidateObservationListResponse'];
+export type TaskCandidateObservationReceipt = components['schemas']['TaskCandidateObservationPostResponse'];
 export type TaskStepOutputStream = 'stdout' | 'stderr';
 export type TaskStepOutputPage = {
   state: 'complete';
@@ -450,6 +482,34 @@ export const portalApi = {
     throw new Error('任务页数超过读取上限');
   },
   task: async (id: string) => unwrapApiResponse(await api.GET('/api/tasks/{id}', { params: { path: { id } } })),
+  taskCandidateObservations: async (id: string, taskRevision: number, planRevision: number): Promise<TaskCandidateObservationList> => {
+    const query = new URLSearchParams({ task_revision: String(taskRevision), plan_revision: String(planRevision) });
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/candidate-observations?${query}`, {
+      cache: 'no-store', headers: { accept: 'application/json' },
+    });
+    if (!response.ok) await throwResponseError(response);
+    const value = await response.json() as unknown;
+    if (!value || typeof value !== 'object' || !Array.isArray((value as { items?: unknown }).items) ||
+      typeof (value as { truncated?: unknown }).truncated !== 'boolean') {
+      throw new Error('候选观察列表格式无效。');
+    }
+    const items = (value as { items: unknown[] }).items.map((item) => readTaskCandidateObservation(item, id, taskRevision, planRevision));
+    return { items, truncated: (value as { truncated: boolean }).truncated };
+  },
+  recordTaskCandidateObservation: async (id: string,
+    request: TaskCandidateObservationRequest): Promise<TaskCandidateObservationReceipt> => {
+    if (request.task_id !== id) throw new Error('候选观察的任务身份与请求路径不一致。');
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/candidate-observations`, {
+      method: 'POST', body: JSON.stringify(request),
+    });
+    if (!response.ok) await throwResponseError(response);
+    const value = await response.json() as unknown;
+    if (!value || typeof value !== 'object' || typeof (value as { replayed?: unknown }).replayed !== 'boolean') {
+      throw new Error('候选观察回执格式无效。');
+    }
+    const receipt = value as { item?: unknown; replayed: boolean };
+    return { item: readTaskCandidateObservation(receipt.item, id, request.task_revision, request.plan_revision), replayed: receipt.replayed };
+  },
   taskActivityPage: async (id: string, scope: TaskActivityScope, options: { cursor?: string; afterCursor?: string } = {}, signal?: AbortSignal) => {
     if (Boolean(options.cursor) && Boolean(options.afterCursor)) throw new Error('任务活动分页游标不能同时使用。');
     const query = new URLSearchParams('agentID' in scope ? { agent_id: scope.agentID } : { scope: 'unassigned' });
@@ -467,18 +527,17 @@ export const portalApi = {
     });
     return readTaskActivityContentPage(response, recordID);
   },
-  confirmTaskRequirementManifest: async (id: string,
-    body: components['schemas']['TaskRequirementManifestConfirmationRequest'], manifestDigest: string, idempotencyKey: string) => {
-    const confirmation = unwrapApiResponse(await api.POST('/api/tasks/{id}/requirement-manifest/confirm', {
-      params: { path: { id }, header: { 'Idempotency-Key': idempotencyKey, 'If-Match': `"${manifestDigest}"` } }, body,
-    }));
-    if (confirmation.task_id !== id || confirmation.task_revision !== body.expected_task_revision ||
-      confirmation.plan_revision !== body.expected_plan_revision || confirmation.plan_event_sequence !== body.expected_plan_event_sequence ||
-      confirmation.manifest_digest !== manifestDigest || confirmation.requirements_complete_attested !== true ||
-      !Number.isFinite(Date.parse(confirmation.attested_at)) || !Number.isFinite(Date.parse(confirmation.confirmed_at))) {
-      throw new Error('服务端没有确认当前任务要求清单，请重新读取任务状态。');
-    }
-    return confirmation;
+  confirmTaskRequirementRebase: async (id: string,
+    body: components['schemas']['TaskRequirementRebaseConfirmationRequest'], dispositionDigest: string, idempotencyKey: string): Promise<void> => {
+    if (!/^[0-9a-f]{64}$/u.test(dispositionDigest)) throw new Error('要求修订确认摘要无效。');
+    if (!idempotencyKey.trim()) throw new Error('要求修订确认缺少幂等键。');
+    const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/requirement-rebase/confirm`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey, 'If-Match': `"${dispositionDigest}"` },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) await throwResponseError(response);
+    await response.arrayBuffer();
   },
   taskApprovals: async (options: { conversationID?: string; cursor?: string } = {}): Promise<components['schemas']['TaskApprovalPage']> =>
     unwrapApiResponse(await api.GET('/api/me/task-approvals', { params: { query: {

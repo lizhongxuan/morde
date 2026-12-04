@@ -235,6 +235,10 @@ WHERE message_id=$1 AND state='processing' AND lease_owner=$4 AND lease_version=
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
 		}
+		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+			return err
+		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err
 		}
@@ -398,6 +402,20 @@ SELECT COALESCE(bool_or(c.client_id=$5),false) OR COALESCE(bool_and(c.previous_i
 	if err != nil {
 		return app.ConversationRouteSnapshot{}, err
 	}
+	var predecessor conversationSummaryPredecessor
+	if claim.Input.ResultReviewID == "" && !value.PreviousMissing && !value.PreviousCycle {
+		predecessor, err = readConversationSummaryPredecessor(ctx, tx, claim, descendants)
+		if err != nil {
+			return app.ConversationRouteSnapshot{}, err
+		}
+		value.Context.PendingPredecessor = predecessor.source
+		value.Context.PendingPredecessorUnavailable = predecessor.pending && predecessor.source == nil
+	}
+	excludedHistory := predecessor.excludeUnavailableSource(descendants)
+	var unavailablePredecessorID string
+	if value.Context.PendingPredecessorUnavailable {
+		unavailablePredecessorID = predecessor.messageID
+	}
 	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,COALESCE(m.task_id,''),COALESCE(m.output_task_revision,0),
 COALESCE(m.output_result_event_sequence,0),m.role,COALESCE(m.message_kind,''),
  CASE WHEN octet_length(m.content)<=4096 THEN m.content ELSE left(m.content,511)||E'\n…\n'||right(m.content,511) END,
@@ -405,6 +423,8 @@ COALESCE(m.output_result_event_sequence,0),m.role,COALESCE(m.message_kind,''),
 LEFT JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
 WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence<$3 AND m.source_kind NOT IN ('task_result_review','conversation_variant_input')
  AND m.id<>ALL($7::text[])
+ AND NOT EXISTS (SELECT 1 FROM personal_history_suppressions suppressed
+  WHERE suppressed.service_instance_id=$5::uuid AND suppressed.owner_id=m.owner_id AND suppressed.message_id=m.id)
  AND ($8::text='' OR COALESCE(m.variant_group_id,CASE WHEN m.role='user' THEN m.id ELSE (
    SELECT COALESCE(origin.variant_group_id,origin.id) FROM conversation_messages origin
    WHERE origin.owner_id=m.owner_id AND origin.conversation_id=m.conversation_id AND origin.actor_id=m.actor_id
@@ -437,7 +457,7 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence<$3 AND m.source_kind
     AND (`+projectSharedHistoryEvidenceSQL+`))
  )
 ORDER BY m.sequence DESC LIMIT 8`, claim.Message.OwnerID, claim.Message.ConversationID, claim.Message.Sequence, claim.Message.ActorID,
-		claim.ServiceInstanceID, claim.Input.ProjectID, descendants, claim.Input.VariantGroupID, claim.Input.ResultReviewID)
+		claim.ServiceInstanceID, claim.Input.ProjectID, excludedHistory, claim.Input.VariantGroupID, claim.Input.ResultReviewID)
 	if err != nil {
 		return app.ConversationRouteSnapshot{}, fmt.Errorf("read route history: %w", err)
 	}
@@ -470,6 +490,8 @@ COALESCE(m.output_result_event_sequence,0),m.role,
 WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence<$3 AND m.role='assistant'
  AND m.source_kind NOT IN ('history_import','legacy_instant') AND m.delivery_status='applied'
  AND m.id<>ALL($7::text[])
+ AND NOT EXISTS (SELECT 1 FROM personal_history_suppressions suppressed
+  WHERE suppressed.service_instance_id=$5::uuid AND suppressed.owner_id=m.owner_id AND suppressed.message_id=m.id)
  AND ($8::text='' OR COALESCE(m.variant_group_id,(
    SELECT COALESCE(origin.variant_group_id,origin.id) FROM conversation_messages origin
    WHERE origin.owner_id=m.owner_id AND origin.conversation_id=m.conversation_id AND origin.actor_id=m.actor_id
@@ -491,7 +513,7 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence<$3 AND m.role='assis
     WHERE project_scope.id=m.conversation_id AND project_scope.owner_id=m.owner_id AND project_scope.project_id=$6)
     AND (`+projectSharedHistoryEvidenceSQL+`)))
 ORDER BY m.sequence DESC LIMIT 4`, claim.Message.OwnerID, claim.Message.ConversationID, claim.Message.Sequence,
-		claim.Message.ActorID, claim.ServiceInstanceID, claim.Input.ProjectID, descendants, claim.Input.VariantGroupID)
+		claim.Message.ActorID, claim.ServiceInstanceID, claim.Input.ProjectID, excludedHistory, claim.Input.VariantGroupID)
 	if err != nil {
 		return app.ConversationRouteSnapshot{}, fmt.Errorf("read recent published Task results: %w", err)
 	}
@@ -541,6 +563,8 @@ WHERE source.batch_message_id=ANY($1::text[]) AND source.owner_id=$2 AND source.
  AND origin.delivery_status='applied' AND origin.source_kind NOT IN ('history_import','legacy_instant')
  AND ($7::text='' OR COALESCE(origin.variant_group_id,origin.id)<>$7)
  AND origin.id<>ALL($6::text[])
+ AND NOT EXISTS (SELECT 1 FROM personal_history_suppressions suppressed
+  WHERE suppressed.service_instance_id=$5::uuid AND suppressed.owner_id=origin.owner_id AND suppressed.message_id=origin.id)
  AND (origin.id=source.user_message_id OR origin.sequence=(
    SELECT min(initial.sequence) FROM conversation_messages initial
    WHERE initial.task_id=source.task_id AND initial.owner_id=source.owner_id
@@ -548,7 +572,7 @@ WHERE source.batch_message_id=ANY($1::text[]) AND source.owner_id=$2 AND source.
     AND initial.role='user' AND initial.delivery_status='applied'
     AND initial.source_kind NOT IN ('history_import','legacy_instant')))
 ORDER BY origin.sequence`, publishedResultIDs, claim.Message.OwnerID, claim.Message.ActorID,
-			claim.Message.ConversationID, claim.ServiceInstanceID, descendants, claim.Input.VariantGroupID)
+			claim.Message.ConversationID, claim.ServiceInstanceID, excludedHistory, claim.Input.VariantGroupID)
 		if err != nil {
 			return app.ConversationRouteSnapshot{}, fmt.Errorf("read published Task source requests: %w", err)
 		}
@@ -576,15 +600,17 @@ ORDER BY origin.sequence`, publishedResultIDs, claim.Message.OwnerID, claim.Mess
 	sort.Slice(value.Context.History, func(i, j int) bool {
 		return value.Context.History[i].Sequence < value.Context.History[j].Sequence
 	})
-	if value.PreviousSequence > claim.Message.Sequence && !value.PreviousCycle {
+	if value.PreviousSequence > claim.Message.Sequence && !value.PreviousCycle && !value.Context.PendingPredecessorUnavailable {
 		var item app.ConversationRouteHistory
 		var role string
 		err := tx.QueryRow(ctx, `SELECT id,sequence,COALESCE(task_id,''),COALESCE(output_task_revision,0),
 COALESCE(output_result_event_sequence,0),role,
  CASE WHEN octet_length(content)<=4096 THEN content ELSE left(content,511)||E'\n…\n'||right(content,511) END,
  octet_length(content),sha256(convert_to(content,'UTF8')),octet_length(content)>4096 FROM conversation_messages
-WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='user'`,
-			value.PreviousMessageID, claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID).
+WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='user'
+ AND NOT EXISTS (SELECT 1 FROM personal_history_suppressions suppressed
+  WHERE suppressed.service_instance_id=$5::uuid AND suppressed.owner_id=$2 AND suppressed.message_id=$1)`,
+			value.PreviousMessageID, claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID, claim.ServiceInstanceID).
 			Scan(&item.MessageID, &item.Sequence, &item.TaskID, &item.TaskRevision, &item.EventSequence, &role,
 				&item.Content, &item.ContentBytes, &item.SourceSHA256, &item.Truncated)
 		if err == nil {
@@ -675,7 +701,9 @@ JOIN conversation_messages m ON m.id=r.message_id AND m.owner_id=r.owner_id AND 
  AND m.conversation_id=r.conversation_id
 LEFT JOIN tasks t ON t.id=m.task_id AND t.owner_id=m.owner_id AND t.conversation_id=m.conversation_id
 WHERE r.service_instance_id=$1::uuid AND r.owner_id=$2 AND r.actor_id=$3 AND r.conversation_id=$4
- AND r.message_id<>$5 AND r.duplicate_of_message_id IS NULL
+ AND r.message_id<>$5 AND r.message_id<>$12 AND r.duplicate_of_message_id IS NULL
+ AND NOT EXISTS (SELECT 1 FROM personal_history_suppressions suppressed
+  WHERE suppressed.service_instance_id=r.service_instance_id AND suppressed.owner_id=m.owner_id AND suppressed.message_id=m.id)
  AND ($11::text='' OR COALESCE(m.variant_group_id,m.id)<>$11)
  AND (m.sequence<$6 OR r.client_message_id=$7 OR r.message_id=(
    SELECT prior.duplicate_of_message_id FROM conversation_message_routes prior
@@ -690,7 +718,7 @@ ORDER BY CASE WHEN r.client_message_id=$7 THEN 0 ELSE 1 END,
  OR t.status IN ('queued','running','waiting_user','pausing','paused','cancelling') THEN 0 ELSE 1 END,
 		m.sequence DESC LIMIT 101`, claim.ServiceInstanceID, claim.Message.OwnerID, claim.Message.ActorID,
 		claim.Message.ConversationID, claim.Message.ID, claim.Message.Sequence, claim.Input.PreviousClientMessageID,
-		claim.Message.CreatedAt, claim.Input.ResultReviewID, claim.AggregationStartedAt, claim.Input.VariantGroupID)
+		claim.Message.CreatedAt, claim.Input.ResultReviewID, claim.AggregationStartedAt, claim.Input.VariantGroupID, unavailablePredecessorID)
 	if err != nil {
 		return app.ConversationRouteSnapshot{}, fmt.Errorf("read prior conversation route candidates: %w", err)
 	}
@@ -795,7 +823,7 @@ ORDER BY m.sequence,m.id LIMIT $7`, claim.ServiceInstanceID, claim.Message.Owner
 		}
 	}
 	if value.Context.ResultReview == nil {
-		stored, err := loadConversationRouteSummaryInTx(ctx, tx, claim, value.PreviousMessageID, descendants)
+		stored, err := loadConversationRouteSummaryInTx(ctx, tx, claim, value.PreviousMessageID, excludedHistory)
 		if err != nil {
 			return app.ConversationRouteSnapshot{}, err
 		}
@@ -972,7 +1000,8 @@ WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_i
 		if decision.Action == app.ConversationRouteTool {
 			if decision.Acknowledge || decision.TaskID != "" || decision.TargetMessageID != "" || decision.ExplicitNew ||
 				decision.ExpectedRevision != 0 || decision.Question != "" || len(decision.DependencyTaskIDs) != 0 ||
-				len(decision.AggregateMessageIDs) != 0 || !app.ValidConversationRouteDirectToolCall(decision.ToolName, []byte(decision.ToolArguments)) {
+				len(decision.AggregateMessageIDs) != 0 || !app.ValidConversationRouteDirectToolCall(decision.ToolName, []byte(decision.ToolArguments)) ||
+				app.ConversationRouteDirectToolRequiresTask(decision.ToolName, []byte(decision.ToolArguments)) {
 				return domain.InvalidArgument("route_decision", "direct route tool call is invalid")
 			}
 		} else if decision.ToolName != "" || decision.ToolArguments != "" {
@@ -1081,14 +1110,22 @@ WHERE message_id=$1 AND actor_id=$2 AND phase='missing_predecessor' AND state='s
 					return err
 				}
 			}
+			var followupOfTaskID string
+			if decision.ExplicitNew && current.PreviousRoutingState == "routed" {
+				followupOfTaskID, err = terminalConversationFollowupParent(ctx, tx, claim, current.PreviousTaskID)
+				if err != nil {
+					return err
+				}
+			}
 			return createConversationRouteTask(ctx, tx, claim, routedContent, modelID, decision.DependencyTaskIDs,
-				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, nil)
+				decision.FileDeliveryIntent, current.Context.Candidates, current.Summary, decision.AgentToolProfile, decision.TaskTitle, decision.AcceptancePlan, nil,
+				followupOfTaskID)
 		case app.ConversationRouteTool:
 			return createConversationRouteTask(ctx, tx, claim, current.Context.Content, modelID, nil,
-				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", &decision)
+				task.FileDeliveryNone, current.Context.Candidates, current.Summary, "", "", "", &decision, "")
 		case app.ConversationRouteReply:
 			if current.Context.ResultReview != nil {
-				return publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
+				return s.publishConversationResultReviewInTx(ctx, tx, claim, decision.Reply)
 			}
 			result, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied'
 WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='user' AND task_id IS NULL AND delivery_status='pending'`,
@@ -2121,10 +2158,31 @@ WHERE id=$1 AND owner_id=$2 AND actor_id=$3 AND conversation_id=$4 AND role='use
 	return true, nil
 }
 
+// harnessBindingRequiredOutputs turns the initial acceptance proposal into
+// the binding's required outputs. The proposal is advice, not a verified
+// requirement list: it stays unresolved until a plan expresses it as
+// requirements with sources and acceptance checks.
+func harnessBindingRequiredOutputs(acceptanceProposal string) []string {
+	if strings.TrimSpace(acceptanceProposal) == "" {
+		return nil
+	}
+	return []string{acceptanceProposal}
+}
+
+// harnessBindingAllowedEffects is the effect ceiling for the routed Task:
+// file delivery may write, anything else starts read-only.
+func harnessBindingAllowedEffects(fileIntent task.FileDeliveryIntent) []string {
+	if fileIntent == task.FileDeliveryRequired {
+		return []string{"read", "write"}
+	}
+	return []string{"read"}
+}
+
 func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim, routedContent string, modelID string,
 	dependencyTaskIDs []string, fileDeliveryIntent task.FileDeliveryIntent,
 	candidates []app.ConversationRouteCandidate, storedSummary *app.StoredConversationSummary,
-	agentToolProfile task.AgentToolProfile, taskTitle string, internalTool *app.ConversationRouteDecision) error {
+	agentToolProfile task.AgentToolProfile, taskTitle, acceptanceProposal string, internalTool *app.ConversationRouteDecision,
+	followupOfTaskID string) error {
 	if err := validateInitialRouteAttachments(ctx, tx, claim); err != nil {
 		return err
 	}
@@ -2267,6 +2325,10 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		ConversationID: value.ConversationID, Scope: contextValue.Scope, ThroughSequence: through,
 		MessageCount: len(ids), MessageIDs: ids, DigestSHA256: hex.EncodeToString(contextValue.Digest),
 		AgentToolProfile: agentToolProfile, Summary: contextValue.Summary}
+	if internalTool == nil {
+		manifest.OriginMessageID = claim.Message.ID
+		manifest.InitialAcceptanceProposal = acceptanceProposal
+	}
 	if internalTool == nil && claim.Message.Content != "" && routedContent == claim.Message.Content && objective != routedContent {
 		manifest.CurrentMessageSource, err = app.BuildConversationMessageSourceManifest(claim.Message.ID, claim.Message.Sequence, claim.Message.Content)
 		if err != nil {
@@ -2293,6 +2355,18 @@ FROM model_connections WHERE id=$1 FOR SHARE`, modelID, claim.Message.ActorID).S
 		return err
 	}
 	if err := insertTask(ctx, tx, value, 1, gate.epoch); err != nil {
+		return err
+	}
+	// A routed Task starts at revision 0. Its Harness binding is seeded in
+	// this same transaction so the Task never exists without a binding to
+	// resolve its requirements and resources against.
+	if err := insertHarnessBindingInTx(ctx, tx, harnessBindingSeed{taskID: value.ID, taskRevision: 0,
+		intent: objective, requiredOutputs: harnessBindingRequiredOutputs(acceptanceProposal),
+		originMessageID: claim.Message.ID, originMessageSequence: claim.Message.Sequence,
+		authorizationVersion: claim.Authorization.Version, projectID: claim.Input.ProjectID,
+		workspaceID: workspaceID, workspaceInputRevision: inputRevision,
+		workspaceProjectResourceVersion: workspaceProjectResourceVersion, contextDigest: contextDigest,
+		attachmentIDs: claim.Input.ClientAttachmentIDs, allowedEffects: harnessBindingAllowedEffects(fileIntent)}); err != nil {
 		return err
 	}
 	if err := insertInitialFileDeliveryClarification(ctx, tx, initialSubmission); err != nil {
@@ -2343,8 +2417,46 @@ FROM conversation_message_routes WHERE message_id=$1 AND owner_id=$2 AND actor_i
 	if internalTool != nil {
 		return finishConversationRoute(ctx, tx, claim, "routed", "", "", true)
 	}
-	return finishConversationRoute(ctx, tx, claim, "routed", "", taskID,
-		len(claim.Input.ClientAttachmentIDs) == 0 && !reclassifyingDirectReply)
+	if err := finishConversationRoute(ctx, tx, claim, "routed", "", taskID,
+		len(claim.Input.ClientAttachmentIDs) == 0 && !reclassifyingDirectReply); err != nil {
+		return err
+	}
+	if followupOfTaskID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO task_followup_links
+(source_message_id,owner_id,initiator_id,conversation_id,previous_task_id,followup_task_id)
+VALUES ($1,$2,$3,$4,$5,$6)`, claim.Message.ID, claim.Message.OwnerID, claim.Message.ActorID,
+			claim.Message.ConversationID, followupOfTaskID, taskID); err != nil {
+			return fmt.Errorf("persist terminal Task follow-up association: %w", err)
+		}
+	}
+	return nil
+}
+
+// terminalConversationFollowupParent locks the causal predecessor and only
+// links a new Task when that predecessor was already terminal at route commit.
+// Unknown operations and results remain attached to their original Task.
+func terminalConversationFollowupParent(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim,
+	previousTaskID string) (string, error) {
+	if previousTaskID == "" {
+		return "", nil
+	}
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM tasks
+WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND conversation_id=$4
+ AND project_id IS NOT DISTINCT FROM NULLIF($5,'') FOR UPDATE`, previousTaskID, claim.Message.OwnerID,
+		claim.Message.ActorID, claim.Message.ConversationID, claim.Input.ProjectID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lock predecessor Task for follow-up: %w", err)
+	}
+	switch task.Status(status) {
+	case task.StatusCompleted, task.StatusFailed, task.StatusCancelled:
+		return previousTaskID, nil
+	default:
+		return "", nil
+	}
 }
 
 func validateConversationRouteWorkspaceInputSnapshot(ctx context.Context, tx pgx.Tx, claim app.ConversationRouteClaim) (string, *int64, error) {
@@ -2812,6 +2924,10 @@ lease_owner='',lease_expires_at=NULL,lease_version=lease_version+1,
 failure_reason='',awaiting_predecessor=false,updated_at=clock_timestamp() WHERE message_id=$1`, claim.Message.ID, state); err != nil {
 		return fmt.Errorf("complete conversation route: %w", err)
 	}
+	if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+		claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+		return err
+	}
 	if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 		return err
 	}
@@ -2855,10 +2971,13 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND actor_id=$3 AND conversat
 }
 
 func (s *Store) FailConversationRoute(ctx context.Context, claim app.ConversationRouteClaim, reason string) error {
-	if reason != "model_unavailable" && reason != "routing_context_unavailable" && reason != "routing_action_unavailable" && reason != "message_too_long" {
+	if !conversation.RoutingFailureReason(reason).Valid() {
 		return domain.InvalidArgument("route_failure", "invalid conversation route failure")
 	}
 	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
+			return err
+		}
 		var taskIDs []string
 		if claim.Input.ResultReviewID != "" {
 			var reviewState string
@@ -2890,6 +3009,10 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 				if _, err := tx.Exec(ctx, `UPDATE conversation_messages SET delivery_status='applied' WHERE id=$1`, claim.Message.ID); err != nil {
 					return fmt.Errorf("finish superseded task result review trigger: %w", err)
 				}
+				if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+					claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+					return err
+				}
 				return recordTaskResultReviewChanges(ctx, tx, claim, taskIDs)
 			}
 		}
@@ -2905,6 +3028,10 @@ FROM service_identity i WHERE i.singleton=true AND i.instance_id=r.service_insta
 		}
 		if result.RowsAffected() != 1 {
 			return domain.NewError(domain.CodeConflict, "conversation route lease is no longer current")
+		}
+		if err := wakeDeferredTaskTerminalDeliveriesForConversationRouteInTx(ctx, tx,
+			claim.Message.OwnerID, claim.Message.ActorID, claim.Message.ConversationID); err != nil {
+			return err
 		}
 		if err := syncConversationDuplicateMessages(ctx, tx, claim.Message.ID); err != nil {
 			return err

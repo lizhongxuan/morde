@@ -33,6 +33,66 @@ func TestCloudDSHRuntimeStartupErrorKeepsSafeStage(t *testing.T) {
 	}
 }
 
+func TestAccountRuntimeReadyRequiresTaskProtocolRevision(t *testing.T) {
+	runtime := app.AccountAgentRuntime{Fence: app.AccountAgentRuntimeFence{
+		ServiceInstanceID: "123e4567-e89b-12d3-a456-426614174000", OwnerID: "u1234567",
+		RuntimeID: "runtime_123", RuntimeGeneration: 3}, MaxConcurrentTasks: 2}
+	base := map[string]any{"type": "runtime_ready", "version": 1,
+		"server_instance_id": runtime.Fence.ServiceInstanceID, "owner_id": runtime.Fence.OwnerID,
+		"runtime_id": runtime.Fence.RuntimeID, "runtime_generation": runtime.Fence.RuntimeGeneration,
+		"max_concurrent_tasks": runtime.MaxConcurrentTasks, "engine_version": cloudDSHEngineVersion}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   bool
+		stage  string
+	}{
+		{name: "current", mutate: func(f map[string]any) { f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion }, want: true},
+		{name: "legacy absent", mutate: func(map[string]any) {}, stage: "runtime_protocol_mismatch"},
+		{name: "legacy revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 2 }, stage: "runtime_protocol_mismatch"},
+		{name: "future revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion + 1 }, stage: "runtime_protocol_mismatch"},
+		{name: "string revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = "2" }, stage: "runtime_handshake_response"},
+		{name: "null revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = nil }, stage: "runtime_handshake_response"},
+		{name: "zero revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 0 }, stage: "runtime_handshake_response"},
+		{name: "wrong owner", mutate: func(f map[string]any) {
+			f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion
+			f["owner_id"] = "u7654321"
+		}, stage: "runtime_handshake_response"},
+		{name: "wrong generation", mutate: func(f map[string]any) {
+			f["runtime_protocol_version"] = cloudDSHAccountRuntimeProtocolVersion
+			f["runtime_generation"] = 4
+		}, stage: "runtime_handshake_response"},
+		{name: "wrong identity with legacy revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 1; f["owner_id"] = "u7654321" }, stage: "runtime_handshake_response"},
+		{name: "unknown field", mutate: func(f map[string]any) { f["unexpected"] = true }, stage: "runtime_handshake_response"},
+		{name: "case alias", mutate: func(f map[string]any) { f["RUNTIME_PROTOCOL_VERSION"] = 2 }, stage: "runtime_handshake_response"},
+		{name: "wrong engine", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 1; f["engine_version"] = "different" }, stage: "runtime_handshake_response"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := make(map[string]any, len(base)+1)
+			for key, value := range base {
+				frame[key] = value
+			}
+			tc.mutate(frame)
+			raw, err := json.Marshal(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := validAccountRuntimeReady(raw, runtime); got != tc.want {
+				t.Fatalf("validAccountRuntimeReady = %t, want %t", got, tc.want)
+			}
+			if got := accountRuntimeReadyFailureStage(raw, runtime); got != tc.stage {
+				t.Fatalf("accountRuntimeReadyFailureStage = %q, want %q", got, tc.stage)
+			}
+		})
+	}
+	for _, raw := range []string{`{"type":`, `null`, `{"runtime_protocol_version":2,"runtime_protocol_version":2}`} {
+		if got := accountRuntimeReadyFailureStage([]byte(raw), runtime); got != "runtime_handshake_response" {
+			t.Fatalf("malformed/duplicate ready frame stage = %q", got)
+		}
+	}
+}
+
 type accountRuntimeControlStub struct {
 	runtime                app.AccountAgentRuntime
 	candidates             []app.AccountAgentRuntimeStopIdentity
@@ -276,6 +336,8 @@ func (s *accountRuntimeTaskStopperStub) MarkAccountAgentTaskStopAttestationAckno
 type accountRuntimeSupervisorStub struct {
 	mu             sync.Mutex
 	admitted       bool
+	taskStarts     int
+	readyMutation  func(map[string]any)
 	recoverErr     error
 	recoverAborted bool
 	incomplete     bool
@@ -360,10 +422,18 @@ func (s *accountRuntimeSupervisorStub) StartAccountRuntime(_ context.Context, fe
 			}
 			switch frame["type"] {
 			case "runtime_start":
-				_ = json.NewEncoder(runtimeOutput).Encode(map[string]any{"type": "runtime_ready", "version": 1,
+				ready := map[string]any{"type": "runtime_ready", "version": 1,
 					"server_instance_id": fence.ServiceInstanceID, "owner_id": fence.OwnerID, "runtime_id": fence.RuntimeID,
-					"runtime_generation": fence.RuntimeGeneration, "max_concurrent_tasks": frame["max_concurrent_tasks"], "engine_version": cloudDSHEngineVersion})
+					"runtime_generation": fence.RuntimeGeneration, "max_concurrent_tasks": frame["max_concurrent_tasks"],
+					"engine_version": cloudDSHEngineVersion, "runtime_protocol_version": cloudDSHAccountRuntimeProtocolVersion}
+				if s.readyMutation != nil {
+					s.readyMutation(ready)
+				}
+				_ = json.NewEncoder(runtimeOutput).Encode(ready)
 			case "task_start":
+				s.mu.Lock()
+				s.taskStarts++
+				s.mu.Unlock()
 				ready := map[string]any{"type": "task_process_ready", "server_instance_id": fence.ServiceInstanceID,
 					"owner_id": fence.OwnerID, "runtime_id": fence.RuntimeID, "runtime_generation": fence.RuntimeGeneration,
 					"runtime_sequence": frame["runtime_sequence"], "task_id": frame["task_id"], "agent_id": frame["agent_id"],
@@ -387,6 +457,53 @@ func (s *accountRuntimeSupervisorStub) StartAccountRuntime(_ context.Context, fe
 		Input: portalInput, Output: portalOutput}, nil
 }
 
+func TestAccountRuntimeRejectsIncompatibleHandshakeBeforeTaskStarts(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(map[string]any)
+		stage  string
+	}{
+		{name: "legacy ready", mutate: func(f map[string]any) { delete(f, "runtime_protocol_version") }, stage: "runtime_protocol_mismatch"},
+		{name: "older revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = 1 }, stage: "runtime_protocol_mismatch"},
+		{name: "malformed revision", mutate: func(f map[string]any) { f["runtime_protocol_version"] = "2" }, stage: "runtime_handshake_response"},
+		{name: "wrong identity", mutate: func(f map[string]any) { delete(f, "runtime_protocol_version"); f["owner_id"] = "u7654321" }, stage: "runtime_handshake_response"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			control := &accountRuntimeControlStub{}
+			supervisor := &accountRuntimeSupervisorStub{readyMutation: tt.mutate}
+			manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
+				Control: control, Supervisor: supervisor, Guardian: &accountRuntimeGuardianStub{},
+				StopVerifier: accountRuntimeStopVerifierStub{}, TaskStopper: &accountRuntimeTaskStopperStub{},
+				LeaseOwner: "worker-runtime", MaxTasks: 2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			session, err := manager.Acquire(ctx, "u1234567", "c1234567")
+			if session != nil {
+				_ = session.process.Input.Close()
+				_ = session.process.Output.Close()
+			}
+			var diagnostic interface{ RuntimeStartupStage() string }
+			if err == nil || !errors.As(err, &diagnostic) || diagnostic.RuntimeStartupStage() != tt.stage {
+				t.Fatalf("startup error = %v, want stage %s", err, tt.stage)
+			}
+			if session != nil || control.runtime.State != app.AccountAgentRuntimeFailed || control.failureMarks != 1 ||
+				manager.sessions["c1234567"] != nil {
+				t.Fatalf("incompatible Runtime became available: session=%v state=%s failureMarks=%d", session != nil, control.runtime.State, control.failureMarks)
+			}
+			supervisor.mu.Lock()
+			starts := supervisor.taskStarts
+			supervisor.mu.Unlock()
+			if starts != 0 {
+				t.Fatalf("incompatible Runtime received %d Task starts", starts)
+			}
+		})
+	}
+}
+
 func TestAccountAgentRuntimeRejectsIncompleteSupervisorProcess(t *testing.T) {
 	control := &accountRuntimeControlStub{}
 	manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
@@ -403,6 +520,39 @@ func TestAccountAgentRuntimeRejectsIncompleteSupervisorProcess(t *testing.T) {
 	if control.runtime.State != app.AccountAgentRuntimeFailed || control.failureMarks != 1 {
 		t.Fatalf("failed startup state=%q marks=%d, want failed/1", control.runtime.State, control.failureMarks)
 	}
+}
+
+func TestAccountRuntimeAfterFailedHandshakeRemainsUnavailableUntilLeaseExpires(t *testing.T) {
+	control := &accountRuntimeControlStub{}
+	supervisor := &accountRuntimeSupervisorStub{readyMutation: func(frame map[string]any) {
+		delete(frame, "runtime_protocol_version")
+	}}
+	manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
+		Control: control, Supervisor: supervisor, Guardian: &accountRuntimeGuardianStub{},
+		StopVerifier: accountRuntimeStopVerifierStub{}, TaskStopper: &accountRuntimeTaskStopperStub{},
+		LeaseOwner: "worker-runtime", MaxTasks: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := manager.Acquire(ctx, "u1234567", "c1234567"); cloudDSHSafeRuntimeStartupStage(err) != "runtime_protocol_mismatch" {
+		t.Fatalf("initial handshake: %v", err)
+	}
+	fence := control.runtime.Fence
+	if _, err := manager.Acquire(ctx, "u1234567", "c1234567"); cloudDSHSafeRuntimeStartupStage(err) != "stale_runtime_recovery" ||
+		control.runtime.Fence != fence || control.stopProofs != 0 || supervisor.taskStarts != 0 {
+		t.Fatalf("second acquisition lost the startup failure or replaced an active lease: %v", err)
+	}
+	control.runtime.LeaseExpiresAt = time.Now().Add(-time.Second)
+	supervisor.readyMutation = nil
+	session, err := manager.Acquire(ctx, "u1234567", "c1234567")
+	if err != nil || session == nil || session.runtime.Fence == fence || control.stopProofs != 1 {
+		t.Fatalf("compatible runtime did not recover after verified stop: session=%v err=%v", session != nil, err)
+	}
+	defer func() { _ = session.process.Input.Close() }()
+	defer func() { _ = session.process.Output.Close() }()
 }
 
 func TestAccountAgentRuntimeSessionsAreIsolatedByConversation(t *testing.T) {
@@ -1300,6 +1450,7 @@ func TestCloudDSHAccountTaskStartProfileAllowlist(t *testing.T) {
 	}{
 		{name: "ordinary task omits profile", want: true},
 		{name: "persisted web research profile", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "web_research" }, want: true},
+		{name: "current Harness binding", mutate: func(frame map[string]any) { frame["harness_binding"] = map[string]any{"version": 1} }, want: true},
 		{name: "empty profile is not serialized", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "" }},
 		{name: "forged profile", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = "all_tools" }},
 		{name: "wrong profile type", mutate: func(frame map[string]any) { frame["agent_tool_profile"] = map[string]any{"name": "web_research"} }},

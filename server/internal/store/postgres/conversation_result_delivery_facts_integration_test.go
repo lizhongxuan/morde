@@ -136,7 +136,7 @@ func conversationResultTestFacts(t *testing.T, f resultAggregationFixture, value
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	facts, err := conversationResultDeliveryFactsInTx(ctx, tx, f.ownerID, app.ConversationTaskResultSource{
+	facts, err := f.store.conversationResultDeliveryFactsInTx(ctx, tx, f.ownerID, app.ConversationTaskResultSource{
 		TaskID: value.ID, TaskRevision: value.TaskRevision, EventSequence: value.EventSequence, Content: value.Content,
 	})
 	if err != nil {
@@ -509,8 +509,8 @@ VALUES ($1,$2,1,'tool','succeeded','artifact step','test artifact')`, stepID, va
 		t.Fatalf("insert artifact step: %v", err)
 	}
 	path := "secret/private/never-include.txt"
-	if _, err := f.store.pool.Exec(context.Background(), `INSERT INTO task_artifacts(id,task_id,step_id,label,path,media_type)
-VALUES ($1,$2,$3,'artifact',$4,'text/plain')`, mustID(t, domain.NewArtifactID), value.ID, stepID, path); err != nil {
+	if _, err := f.store.pool.Exec(context.Background(), `INSERT INTO task_artifacts(id,task_id,step_id,label,path,media_type,task_revision)
+VALUES ($1,$2,$3,'artifact',$4,'text/plain',$5)`, mustID(t, domain.NewArtifactID), value.ID, stepID, path, value.TaskRevision); err != nil {
 		t.Fatalf("insert legacy Task artifact reference: %v", err)
 	}
 	receipt := conversationResultTestReceipt(value, conversationResultTestFacts(t, f, value))

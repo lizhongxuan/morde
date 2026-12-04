@@ -35,17 +35,19 @@ import (
 )
 
 const (
-	cgroup2SuperMagic    = 0x63677270
-	defaultCgroupRoot    = "/sys/fs/cgroup"
-	cgroupName           = "morde-runtime-shell"
-	maxPIDsPerAction     = 128
-	maxParallelShells    = 2
-	maxTrackedOperations = 1 << 16
-	maxMemoryPerAction   = 1 << 30
-	maxOutputBytes       = 512 << 10
-	maxTempBytes         = 64 << 20
-	cpuQuota             = "50000 100000"
-	maxStopCleanup       = 5 * time.Second
+	cgroup2SuperMagic     = 0x63677270
+	defaultCgroupRoot     = "/sys/fs/cgroup"
+	cgroupName            = "morde-runtime-shell"
+	maxPIDsPerAction      = 128
+	maxParallelShells     = 2
+	maxTrackedOperations  = 1 << 16
+	maxMemoryPerAction    = 1 << 30
+	maxOutputBytes        = 512 << 10
+	maxTempBytes          = 64 << 20
+	maxTrustedGoTempBytes = 512 << 20
+	cpuQuota              = "50000 100000"
+	maxStopCleanup        = 5 * time.Second
+	maxTrustedGoExitWait  = 500 * time.Millisecond
 )
 
 type operationPhase uint8
@@ -208,12 +210,105 @@ func (h *ShellHandler) Action() string { return shellAction }
 
 func (h *ShellHandler) SupportsSupplementalOutputCapture() bool { return true }
 
+func (h *ShellHandler) SupportsReadOnlyTaskWorkspaceBaseline() bool { return h.goPath != "" }
+
+type regressionTestPairCommand struct {
+	spec              shellGoTestSpec
+	requestedSelector string
+	vetOff            bool
+	countOne          bool
+	verbose           bool
+}
+
+var errRegressionPairUnavailable = errors.New("regression pair preflight unavailable")
+
+// parseRegressionTestPairCommand keeps pair execution on the typed Go test
+// path for one literal test and one package. Selectors are parsed as data,
+// never passed through a shell, and both executions force -count=1.
+func parseRegressionTestPairCommand(command string) (regressionTestPairCommand, bool) {
+	fields := strings.Fields(command)
+	if strings.Join(fields, " ") != command || len(fields) < 3 || len(fields) > 10 || fields[0] != "go" || fields[1] != "test" {
+		return regressionTestPairCommand{}, false
+	}
+	var selector string
+	packageSelector := "."
+	var haveRun, havePackage, haveCount, haveVet, haveVerbose bool
+	for i := 2; i < len(fields); i++ {
+		field := fields[i]
+		switch {
+		case field == "-run" || strings.HasPrefix(field, "-run="):
+			if haveRun {
+				return regressionTestPairCommand{}, false
+			}
+			haveRun = true
+			if field == "-run" {
+				i++
+				if i >= len(fields) {
+					return regressionTestPairCommand{}, false
+				}
+				selector = fields[i]
+			} else {
+				selector = strings.TrimPrefix(field, "-run=")
+			}
+		case field == "-count=1" || field == "-count":
+			if haveCount {
+				return regressionTestPairCommand{}, false
+			}
+			haveCount = true
+			if field == "-count" {
+				i++
+				if i >= len(fields) || fields[i] != "1" {
+					return regressionTestPairCommand{}, false
+				}
+			}
+		case field == "-vet=off":
+			if haveVet {
+				return regressionTestPairCommand{}, false
+			}
+			haveVet = true
+		case field == "-v":
+			if haveVerbose {
+				return regressionTestPairCommand{}, false
+			}
+			haveVerbose = true
+		case !strings.HasPrefix(field, "-") && !havePackage:
+			if !validGoTestPackageSelector(field) {
+				return regressionTestPairCommand{}, false
+			}
+			packageSelector, havePackage = field, true
+		default:
+			return regressionTestPairCommand{}, false
+		}
+	}
+	if !haveRun {
+		return regressionTestPairCommand{}, false
+	}
+	if len(selector) >= 2 && (selector[0] == '\'' && selector[len(selector)-1] == '\'' ||
+		selector[0] == '"' && selector[len(selector)-1] == '"') {
+		selector = selector[1 : len(selector)-1]
+	}
+	name := selector
+	if strings.HasPrefix(name, "^") && strings.HasSuffix(name, "$") {
+		name = strings.TrimSuffix(strings.TrimPrefix(name, "^"), "$")
+	}
+	if len(name) > 256 {
+		return regressionTestPairCommand{}, false
+	}
+	canonical := "go test -run=^" + name + "$ " + packageSelector
+	spec, ok := parseShellGoTestSpec(canonical)
+	if !ok || spec.ScopeMode != "targeted" || spec.TestSelector != "^"+name+"$" {
+		return regressionTestPairCommand{}, false
+	}
+	return regressionTestPairCommand{spec: spec, requestedSelector: selector, vetOff: haveVet, countOne: true, verbose: haveVerbose}, true
+}
+
 func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequest) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if request.Capability != shellCapability || request.Action != shellAction || !validOperationID(request.OperationID) ||
 		!validWorkspaceDirectory(request.WorkspaceID) || request.BindingVersion < 1 ||
+		(request.WorkspaceViewRole != "" && request.WorkspaceViewRole != contract.WorkspaceViewRoleBaseline) ||
 		(request.WorkspaceViewID == "" && request.WorkspaceDirectory != request.WorkspaceID) ||
 		(request.WorkspaceViewID != "" && (!validTaskWorkspaceDirectory(request.TaskID, request.WorkspaceViewID) || request.WorkspaceDirectory != request.TaskID+"/"+request.WorkspaceViewID)) {
 		return nil, ErrInvalidShellRequest
@@ -227,11 +322,33 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	if err != nil {
 		return nil, err
 	}
+	baselineRole := request.WorkspaceViewRole == contract.WorkspaceViewRoleBaseline
+	trustedSpec, trustedCommand := parseShellGoTestSpec(args.Command)
+	var pairCommand regressionTestPairCommand
+	if request.RegressionTestPair != nil {
+		var pairCommandOK bool
+		pairCommand, pairCommandOK = parseRegressionTestPairCommand(args.Command)
+		if !pairCommandOK {
+			return nil, ErrInvalidShellRequest
+		}
+		trustedSpec, trustedCommand = pairCommand.spec, true
+	}
+	if request.RegressionTestPair == nil && request.RegressionTestPairIdentity != nil {
+		return nil, ErrInvalidShellRequest
+	}
+	if baselineRole && (!trustedCommand || h.goPath == "" || request.WorkspaceViewID == "" || !validShellSHA256(request.WorkspaceViewSnapshotSHA256)) {
+		return nil, ErrInvalidShellRequest
+	}
+	if request.RegressionTestPair != nil && (baselineRole || h.goPath == "" || request.WorkspaceViewID == "" ||
+		request.RegressionTestPairIdentity == nil || !validRegressionTestPairRequestIdentity(request) ||
+		!validShellSHA256(request.WorkspaceViewSnapshotSHA256)) {
+		return nil, ErrInvalidShellRequest
+	}
 	var workspaceRoot *os.Root
 	if request.WorkspaceViewID == "" {
 		workspaceRoot, err = h.ensureWorkspaceDirectory(request.WorkspaceDirectory)
 	} else {
-		workspaceRoot, err = h.ensureTaskWorkspaceDirectory(request.TaskID, request.WorkspaceViewID)
+		workspaceRoot, err = h.ensureTaskWorkspaceDirectoryRole(request.TaskID, request.WorkspaceViewID, baselineRole)
 	}
 	if err != nil {
 		return nil, ErrInvalidShellRequest
@@ -266,59 +383,106 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	if relErr != nil || relativeCWD == ".." || strings.HasPrefix(relativeCWD, ".."+string(filepath.Separator)) || statErr != nil || !info.IsDir() {
 		return nil, ErrInvalidShellRequest
 	}
+	if baselineRole && relativeCWD != "." {
+		return nil, ErrInvalidShellRequest
+	}
+	if request.RegressionTestPair != nil && (relativeCWD != "." || request.Capability != shellCapability || request.Action != shellAction) {
+		return nil, ErrInvalidShellRequest
+	}
 	jailWorkspace := filepath.Join("/home/gem/workspace", request.WorkspaceID)
 	jailCWD := filepath.Join(jailWorkspace, relativeCWD)
-	operationContext, cancel := context.WithTimeout(ctx, timeout)
+	operationStarted := time.Now()
+	operationTimeout := shellOperationTimeout(args, timeout, h.maxTimeout, request.RegressionTestPair != nil)
+	operationContext, cancel := context.WithDeadline(ctx, operationStarted.Add(operationTimeout))
 	defer cancel()
 
 	select {
 	case h.parallel <- struct{}{}:
 		defer func() { <-h.parallel }()
 	case <-operationContext.Done():
+		if request.RegressionTestPair != nil {
+			return regressionPairExecutionResult(operationContext, nil, operationContext.Err())
+		}
 		return shellResultIfTimedOut(operationContext)
 	}
 	if operationContext.Err() != nil {
+		if request.RegressionTestPair != nil {
+			return regressionPairExecutionResult(operationContext, nil, operationContext.Err())
+		}
 		return shellResultIfTimedOut(operationContext)
 	}
 	workspaceSnapshotBefore := ""
 	if request.WorkspaceViewID != "" {
 		workspaceSnapshotBefore, err = taskWorkspaceSnapshotSHA256(operationContext, workspaceRoot)
 		if err != nil {
+			if request.RegressionTestPair != nil && operationContext.Err() != nil {
+				return regressionPairExecutionResult(operationContext, nil, err)
+			}
 			return nil, fmt.Errorf("scan Task Workspace snapshot before shell execution: %w", err)
+		}
+		if baselineRole && workspaceSnapshotBefore != request.WorkspaceViewSnapshotSHA256 {
+			return nil, ErrInvalidShellRequest
 		}
 	}
 	captureSink := contract.SupplementalOutputSinkFromContext(operationContext)
-	if spec, recognized := parseShellGoTestSpec(args.Command); recognized && h.goPath != "" &&
+	if request.ProjectGateCheck != nil {
+		if captureSink != nil {
+			captureSink.MarkSupplementalOutputUnsupported("project_gate_runner")
+		}
+		return h.executeProjectGate(operationContext, request, args.Command, workspaceRoot, workspaceDir,
+			jailWorkspace, jailCWD, relativeCWD, workspaceSnapshotBefore)
+	}
+	if spec, recognized := trustedSpec, trustedCommand; recognized && h.goPath != "" &&
 		request.WorkspaceViewID != "" && relativeCWD == "." {
 		if captureSink != nil {
 			captureSink.MarkSupplementalOutputUnsupported("trusted_go_runner")
 		}
-		result, receipt, runErr := h.executeTrustedGoTest(operationContext, request, args.Command, spec,
-			workspaceRoot, workspaceDir, jailWorkspace, jailCWD, workspaceSnapshotBefore)
-		if runErr != nil {
-			return nil, runErr
+		if request.RegressionTestPair != nil {
+			paired, pairErr := h.executeRegressionTestPair(operationContext, request, args.Command, pairCommand, workspaceRoot, workspaceDir,
+				workspaceSnapshotBefore, jailWorkspace, jailCWD)
+			paired, pairErr = regressionPairExecutionResult(operationContext, paired, pairErr)
+			if !errors.Is(pairErr, errRegressionPairUnavailable) {
+				return paired, pairErr
+			}
+			// Preflight has not executed tests. Preserve the requested ordinary
+			// command and its original total timeout if a pair cannot be proven.
+			fallbackContext, cancelFallback := shellFallbackContext(operationContext, operationStarted, timeout)
+			defer cancelFallback()
+			operationContext = fallbackContext
+			if !h.prepareAfterRegressionPairPreflight(request.OperationID) {
+				return nil, ErrShellOperationCancelled
+			}
+		} else {
+			result, receipt, runErr := h.executeTrustedGoTest(operationContext, request, args.Command, spec,
+				workspaceRoot, workspaceDir, jailWorkspace, jailCWD, workspaceSnapshotBefore)
+			if runErr != nil {
+				return nil, runErr
+			}
+			workspaceSnapshotAfter, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, workspaceRoot)
+			if snapshotErr != nil {
+				return nil, fmt.Errorf("scan Task Workspace snapshot after shell execution: %w", snapshotErr)
+			}
+			if baselineRole && workspaceSnapshotAfter != request.WorkspaceViewSnapshotSHA256 {
+				return nil, ErrInvalidShellRequest
+			}
+			if receipt != nil {
+				receipt.WorkspaceSnapshotSHA256After = workspaceSnapshotAfter
+			}
+			revision := request.WorkspaceCheckpointRevision
+			encoded, marshalErr := json.Marshal(shellTaskWorkspaceResult{
+				ExitCode: result.ExitCode, Stdout: result.Stdout, Stderr: result.Stderr,
+				StdoutTruncated: result.StdoutTruncated, StderrTruncated: result.StderrTruncated,
+				TimedOut: result.TimedOut, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
+				BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+				WorkspaceCheckpointRevision:   &revision,
+				WorkspaceSnapshotSHA256Before: workspaceSnapshotBefore, WorkspaceSnapshotSHA256After: workspaceSnapshotAfter,
+				CoverageReceipt: receipt,
+			})
+			if marshalErr != nil {
+				return nil, ErrProcessDomainUnavailable
+			}
+			return encoded, nil
 		}
-		workspaceSnapshotAfter, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, workspaceRoot)
-		if snapshotErr != nil {
-			return nil, fmt.Errorf("scan Task Workspace snapshot after shell execution: %w", snapshotErr)
-		}
-		if receipt != nil {
-			receipt.WorkspaceSnapshotSHA256After = workspaceSnapshotAfter
-		}
-		revision := request.WorkspaceCheckpointRevision
-		encoded, marshalErr := json.Marshal(shellTaskWorkspaceResult{
-			ExitCode: result.ExitCode, Stdout: result.Stdout, Stderr: result.Stderr,
-			StdoutTruncated: result.StdoutTruncated, StderrTruncated: result.StderrTruncated,
-			TimedOut: result.TimedOut, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
-			BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
-			WorkspaceCheckpointRevision:   &revision,
-			WorkspaceSnapshotSHA256Before: workspaceSnapshotBefore, WorkspaceSnapshotSHA256After: workspaceSnapshotAfter,
-			CoverageReceipt: receipt,
-		})
-		if marshalErr != nil {
-			return nil, ErrProcessDomainUnavailable
-		}
-		return encoded, nil
 	}
 
 	operationID := request.OperationID
@@ -330,6 +494,9 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 	}
 	if operationContext.Err() != nil {
 		h.mu.Unlock()
+		if request.RegressionTestPair != nil {
+			return regressionPairExecutionResult(operationContext, nil, operationContext.Err())
+		}
 		return shellResultIfTimedOut(operationContext)
 	}
 	if err := createOperationGroup(groupPath); err != nil {
@@ -405,6 +572,10 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 			return nil, ErrProcessDomainUnavailable
 		}
 	}
+	if timedOut {
+		// The process tree is confirmed stopped; use a portable timeout exit code.
+		exitCode = 124
+	}
 	result := shellResult{
 		ExitCode: exitCode, Stdout: stdout.String(), Stderr: stderr.String(),
 		StdoutTruncated: stdout.truncated, StderrTruncated: stderr.truncated,
@@ -432,6 +603,32 @@ func (h *ShellHandler) Execute(ctx context.Context, request contract.ExecuteRequ
 		return nil, ErrProcessDomainUnavailable
 	}
 	return encoded, nil
+}
+
+// Only a server-authorized pair without an explicit timeout needs a larger
+// default for the two cold-cache test runs. All values remain capped by the
+// configured ShellHandler maximum.
+func shellOperationTimeout(args shellArguments, ordinaryTimeout, maxTimeout time.Duration, pair bool) time.Duration {
+	if pair && args.Timeout == 0 {
+		return maxTimeout
+	}
+	return ordinaryTimeout
+}
+
+func shellFallbackContext(parent context.Context, started time.Time, ordinaryTimeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(parent, started.Add(ordinaryTimeout))
+}
+
+func regressionPairExecutionResult(ctx context.Context, result json.RawMessage, err error) (json.RawMessage, error) {
+	if ctx.Err() == nil {
+		return result, err
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, ErrShellOperationCancelled
+	}
+	// A server accepts the conventional non-negative exit code and propagates
+	// timed_out, while no partial candidate or baseline fact becomes a pair.
+	return json.Marshal(shellResult{ExitCode: 124, TimedOut: true})
 }
 
 const taskWorkspaceManifestDomain = "morde-task-workspace-manifest-v1"
@@ -646,6 +843,14 @@ func validTaskWorkspaceDirectory(taskID, viewID string) bool {
 	return true
 }
 
+func validShellSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(decoded) == value
+}
+
 func validIdentifier(value string, prefix byte) bool {
 	if len(value) != 8 || value[0] != prefix {
 		return false
@@ -712,6 +917,10 @@ func (h *ShellHandler) ensureWorkspaceDirectory(directory string) (*os.Root, err
 }
 
 func (h *ShellHandler) ensureTaskWorkspaceDirectory(taskID, viewID string) (*os.Root, error) {
+	return h.ensureTaskWorkspaceDirectoryRole(taskID, viewID, false)
+}
+
+func (h *ShellHandler) ensureTaskWorkspaceDirectoryRole(taskID, viewID string, readOnly bool) (*os.Root, error) {
 	if h.workspaceRoot == nil || !validTaskWorkspaceDirectory(taskID, viewID) {
 		return nil, ErrInvalidShellRequest
 	}
@@ -743,7 +952,11 @@ func (h *ShellHandler) ensureTaskWorkspaceDirectory(taskID, viewID string) (*os.
 	}
 	openedInfo, err := viewRoot.Stat(".")
 	stat, ok := openedInfo.Sys().(*syscall.Stat_t)
-	if err != nil || !ok || stat.Uid != h.credential.Uid || stat.Gid != h.credential.Gid || openedInfo.Mode().Perm()&0o770 != 0o770 {
+	ownerOK := ok && stat.Uid == h.credential.Uid && stat.Gid == h.credential.Gid && openedInfo.Mode().Perm()&0o770 == 0o770
+	if readOnly {
+		ownerOK = ok && stat.Uid == 0 && stat.Gid == h.credential.Gid && openedInfo.Mode().Perm()&0o222 == 0 && openedInfo.Mode().Perm()&0o050 == 0o050
+	}
+	if err != nil || !ownerOK || !openedInfo.IsDir() || openedInfo.Mode()&os.ModeSymlink != 0 {
 		_ = viewRoot.Close()
 		return nil, ErrInvalidShellRequest
 	}
@@ -785,6 +998,12 @@ func (h *ShellHandler) Stop(ctx context.Context, operation contract.Operation) (
 
 func (h *ShellHandler) command(args shellArguments, workspaceDir *os.File, jailWorkspace, jailCWD string) *exec.Cmd {
 	commandArgs := append([]string(nil), h.bwrapBase...)
+	shellPath := "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+	if filepath.Dir(h.goPath) == "/usr/local/go/bin" {
+		// NewShellHandler has already verified this optional executable. Keep
+		// the original Go command usable when paired preflight falls back.
+		shellPath = "/usr/local/go/bin:" + shellPath
+	}
 	commandArgs = append(commandArgs,
 		"--dir", "/dev", "--dev", "/dev",
 		"--dir", "/proc", "--proc", "/proc",
@@ -797,7 +1016,7 @@ func (h *ShellHandler) command(args shellArguments, workspaceDir *os.File, jailW
 		"--setenv", "USER", "gem",
 		"--setenv", "LOGNAME", "gem",
 		"--setenv", "SHELL", "/bin/bash",
-		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+		"--setenv", "PATH", shellPath,
 		"--setenv", "LANG", "C.UTF-8",
 		"--setenv", "TERM", "xterm-256color",
 		"--setenv", "TZ", "Asia/Shanghai",
@@ -811,7 +1030,7 @@ func (h *ShellHandler) command(args shellArguments, workspaceDir *os.File, jailW
 		commandArgs = append(commandArgs, "--dir", parent)
 	}
 	commandArgs = append(commandArgs, "--bind", "/proc/self/fd/3", jailWorkspace,
-		"--", h.setprivPath, "--no-new-privs", "--", "/bin/bash", "-c", args.Command)
+		"--chdir", jailCWD, "--", h.setprivPath, "--no-new-privs", "--", "/bin/bash", "-c", args.Command)
 	command := exec.Command(h.bwrapPath, commandArgs...)
 	command.ExtraFiles = []*os.File{workspaceDir}
 	return command
@@ -832,6 +1051,17 @@ type shellGoStageResult struct {
 const maxTrustedGoPackages = 256
 const maxTrustedGoTestSources = 4096
 const maxTrustedGoCaptureBytes = 8 << 20
+
+func appendTrustedGoEnvironment(args []string, cwd string) []string {
+	for _, entry := range contract.TrustedGoEnvironment() {
+		value := entry.Value
+		if entry.Name == "PWD" {
+			value = cwd
+		}
+		args = append(args, "--setenv", entry.Name, value)
+	}
+	return args
+}
 
 func newShellGoStageResult(visibleLimit, captureLimit int) shellGoStageResult {
 	captureBudget := &outputBudget{limit: captureLimit}
@@ -860,6 +1090,7 @@ type goListPackage struct {
 	ImportPath   string
 	Dir          string
 	Name         string
+	GoFiles      []string
 	TestGoFiles  []string
 	XTestGoFiles []string
 	Incomplete   bool
@@ -870,6 +1101,7 @@ type goListPackage struct {
 type goPackageInventory struct {
 	importPath   string
 	relativeDir  string
+	goFiles      []string
 	testGoFiles  []string
 	xTestGoFiles []string
 }
@@ -877,6 +1109,72 @@ type goPackageInventory struct {
 type goSourceInventory struct {
 	all         map[string]goPackageInventory
 	testBearing map[string]bool
+}
+
+type regressionTestOverlayFile struct {
+	Path      string                       `json:"path"`
+	Package   string                       `json:"package"`
+	Kind      string                       `json:"kind"`
+	SizeBytes int64                        `json:"size_bytes"`
+	Mode      uint32                       `json:"mode"`
+	SHA256    string                       `json:"sha256"`
+	Chunks    []regressionTestOverlayChunk `json:"chunks"`
+}
+
+type regressionTestOverlayChunk struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+type regressionTestOverlayDigestFile struct {
+	Path      string `json:"path"`
+	Package   string `json:"package"`
+	Kind      string `json:"kind"`
+	SizeBytes int64  `json:"size_bytes"`
+	Mode      uint32 `json:"mode"`
+	SHA256    string `json:"sha256"`
+}
+
+type regressionTestPairReceipt struct {
+	Version                     int                         `json:"version"`
+	PairingReceiptSHA256        string                      `json:"pairing_receipt_sha256"`
+	PackageSelector             string                      `json:"package_selector"`
+	TestSelector                string                      `json:"test_selector"`
+	TargetTestName              string                      `json:"target_test_name"`
+	TargetTestPath              string                      `json:"target_test_path"`
+	TestDefinitionSHA256        string                      `json:"test_definition_sha256"`
+	OverlaySHA256               string                      `json:"overlay_sha256"`
+	OverlayFiles                []regressionTestOverlayFile `json:"overlay_files"`
+	BaselineViewID              string                      `json:"baseline_view_id"`
+	BaselineCheckpointRevision  int64                       `json:"baseline_checkpoint_revision"`
+	BaselineSnapshotSHA256      string                      `json:"baseline_snapshot_sha256"`
+	BaselineRunner              *shellRunnerCoverageReceipt `json:"baseline_runner"`
+	CandidateViewID             string                      `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64                       `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string                      `json:"candidate_snapshot_sha256"`
+	CandidateRunner             *shellRunnerCoverageReceipt `json:"candidate_runner"`
+}
+
+type regressionTestOverlayMount struct {
+	candidateDir *os.File
+	overlayDir   *os.File
+	manifestPath string
+}
+
+type regressionTestOverlayManifest struct {
+	Replace map[string]string `json:"Replace"`
+}
+
+type regressionTestOverlayBuild struct {
+	manifest regressionTestOverlayManifest
+	files    []regressionTestOverlayFile
+	digest   string
+	bytes    []byte
+}
+
+type regressionTestPairWorkspaceResult struct {
+	shellTaskWorkspaceResult
+	RegressionTestPairReceipt *regressionTestPairReceipt `json:"regression_test_pair_receipt,omitempty"`
 }
 
 type goTestEvent struct {
@@ -887,13 +1185,21 @@ type goTestEvent struct {
 }
 
 type goTestEventStats struct {
-	passed  int
-	failed  int
-	skipped int
+	passed                 int
+	failed                 int
+	skipped                int
+	passedRoots            int
+	failedRoots            int
+	skippedRoots           int
+	failureSignatureSHA256 string
 }
 
 func successfulTrustedGoStage(stage shellGoStageResult) bool {
-	return stage.exitCode == 0 && !stage.timedOut && stage.clean &&
+	return stage.exitCode == 0 && completeTrustedGoStage(stage)
+}
+
+func completeTrustedGoStage(stage shellGoStageResult) bool {
+	return !stage.timedOut && stage.clean &&
 		!stage.stdoutTruncated && !stage.stderrTruncated && !stage.stdout.truncated && !stage.stderr.truncated
 }
 
@@ -922,6 +1228,10 @@ func parseTrustedGoVersion(stdout, stderr string, exitCode int, stdoutTruncated,
 }
 
 func parseGoSourceInventory(output, jailWorkspace, jailCWD string) (goSourceInventory, string, int, bool) {
+	return parseGoSourceInventoryInternal(output, jailWorkspace, jailCWD, false)
+}
+
+func parseGoSourceInventoryInternal(output, jailWorkspace, jailCWD string, allowNoTests bool) (goSourceInventory, string, int, bool) {
 	inventory := goSourceInventory{all: make(map[string]goPackageInventory), testBearing: make(map[string]bool)}
 	decoder := json.NewDecoder(strings.NewReader(output))
 	for {
@@ -943,18 +1253,23 @@ func parseGoSourceInventory(output, jailWorkspace, jailCWD string) (goSourceInve
 			!pathWithinRoot(jailWorkspace, cleanDir) {
 			return goSourceInventory{}, "", 0, false
 		}
+		if err := validGoListFiles(listed.GoFiles); err != nil {
+			return goSourceInventory{}, "", 0, false
+		}
 		if err := validGoListFiles(listed.TestGoFiles); err != nil {
 			return goSourceInventory{}, "", 0, false
 		}
 		if err := validGoListFiles(listed.XTestGoFiles); err != nil {
 			return goSourceInventory{}, "", 0, false
 		}
+		listed.GoFiles = append([]string(nil), listed.GoFiles...)
 		listed.TestGoFiles = append([]string(nil), listed.TestGoFiles...)
 		listed.XTestGoFiles = append([]string(nil), listed.XTestGoFiles...)
+		sort.Strings(listed.GoFiles)
 		sort.Strings(listed.TestGoFiles)
 		sort.Strings(listed.XTestGoFiles)
 		packageInventory := goPackageInventory{importPath: listed.ImportPath, relativeDir: filepath.ToSlash(relativeDir),
-			testGoFiles: listed.TestGoFiles, xTestGoFiles: listed.XTestGoFiles}
+			goFiles: listed.GoFiles, testGoFiles: listed.TestGoFiles, xTestGoFiles: listed.XTestGoFiles}
 		inventory.all[listed.ImportPath] = packageInventory
 		if len(listed.TestGoFiles)+len(listed.XTestGoFiles) > 0 {
 			inventory.testBearing[listed.ImportPath] = true
@@ -976,7 +1291,7 @@ func parseGoSourceInventory(output, jailWorkspace, jailCWD string) (goSourceInve
 			sourceCount++
 		}
 	}
-	if sourceCount == 0 || sourceCount > maxTrustedGoTestSources {
+	if sourceCount == 0 && !allowNoTests || sourceCount > maxTrustedGoTestSources {
 		return goSourceInventory{}, "", 0, false
 	}
 	return inventory, hashStringInventory(sourceItems), sourceCount, true
@@ -1147,6 +1462,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 	packageTerminal := make(map[string]string)
 	packageStarted := make(map[string]bool)
 	testState := make(map[string]string)
+	testOutput := make(map[string][]string)
 	stats := goTestEventStats{}
 	decoder := json.NewDecoder(strings.NewReader(output))
 	for {
@@ -1179,7 +1495,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			case "output":
 				line := strings.TrimSuffix(event.Output, "\n")
 				if !strings.HasSuffix(event.Output, "\n") || strings.Count(event.Output, "\n") != 1 || strings.Contains(event.Output, "\r") ||
-					!(line == "PASS" || isGoTestSummaryLine(line, event.Package, true)) {
+					!(line == "PASS" || line == "FAIL" || isGoTestSummaryLine(line, event.Package, true)) {
 					return nil, nil, stats, false
 				}
 			case "pass":
@@ -1193,7 +1509,10 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 				}
 				packageTerminal[event.Package] = "skip"
 			case "fail":
-				return nil, nil, stats, false
+				if packageTerminal[event.Package] != "" {
+					return nil, nil, stats, false
+				}
+				packageTerminal[event.Package] = "fail"
 			default:
 				return nil, nil, stats, false
 			}
@@ -1236,6 +1555,7 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			if testState[key] != "running" && testState[key] != "paused" {
 				return nil, nil, stats, false
 			}
+			testOutput[key] = append(testOutput[key], event.Output)
 		case "pass":
 			if testState[key] != "running" && testState[key] != "paused" {
 				return nil, nil, stats, false
@@ -1263,10 +1583,31 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 			return nil, nil, stats, false
 		}
 	}
+	failedRootsByPackage := make(map[string]int)
+	for key, state := range testState {
+		packagePath, testName, found := strings.Cut(key, "\x00")
+		if !found || strings.Contains(testName, "/") {
+			continue
+		}
+		switch state {
+		case "pass":
+			stats.passedRoots++
+		case "fail":
+			stats.failedRoots++
+			failedRootsByPackage[packagePath]++
+		case "skip":
+			stats.skippedRoots++
+		default:
+			return nil, nil, stats, false
+		}
+	}
 	for packagePath := range source.all {
 		terminal := packageTerminal[packagePath]
 		if source.testBearing[packagePath] {
-			if terminal != "pass" || !sameStringSet(mapKeysBool(discovered[packagePath]), mapKeysBool(executed[packagePath])) {
+			if (terminal != "pass" && terminal != "skip" && terminal != "fail") ||
+				terminal == "fail" && failedRootsByPackage[packagePath] == 0 ||
+				terminal != "fail" && failedRootsByPackage[packagePath] > 0 ||
+				!sameStringSet(mapKeysBool(discovered[packagePath]), mapKeysBool(executed[packagePath])) {
 				return nil, nil, stats, false
 			}
 		} else if terminal != "pass" && terminal != "skip" {
@@ -1284,6 +1625,13 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 	if !sameStringSet(packageTerminalIDs, sourcePackageIDs) {
 		return nil, nil, stats, false
 	}
+	if stats.failedRoots > 0 {
+		failureSignature, complete := goTestFailureSignature(testState, testOutput)
+		if !complete {
+			return nil, nil, stats, false
+		}
+		stats.failureSignatureSHA256 = failureSignature
+	}
 	observedTestPackages := make(map[string]bool)
 	for packagePath := range packageTerminal {
 		if source.testBearing[packagePath] {
@@ -1291,6 +1639,34 @@ func parseGoTestRun(output string, discovered map[string]map[string]bool, source
 		}
 	}
 	return executed, observedTestPackages, stats, true
+}
+
+func goTestFailureSignature(testState map[string]string, testOutput map[string][]string) (string, bool) {
+	failedKeys := make([]string, 0)
+	for key, state := range testState {
+		if state == "fail" {
+			failedKeys = append(failedKeys, key)
+		}
+	}
+	if len(failedKeys) == 0 {
+		return "", false
+	}
+	sort.Strings(failedKeys)
+	digest := sha256.New()
+	writeTaskWorkspaceManifestField(digest, 'v', []byte("morde.go.test.failure.v1"))
+	for _, key := range failedKeys {
+		packagePath, testName, found := strings.Cut(key, "\x00")
+		outputs := testOutput[key]
+		if !found || len(outputs) == 0 {
+			return "", false
+		}
+		writeTaskWorkspaceManifestField(digest, 'p', []byte(packagePath))
+		writeTaskWorkspaceManifestField(digest, 't', []byte(testName))
+		for _, output := range outputs {
+			writeTaskWorkspaceManifestField(digest, 'o', []byte(output))
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil)), true
 }
 
 func selectGoTestRoot(discovered map[string]map[string]bool, testName string) map[string]map[string]bool {
@@ -1308,9 +1684,9 @@ func isGoTestSummaryLine(line, packagePath string, includePass bool) bool {
 		return true
 	}
 	fields := strings.Fields(line)
-	if len(fields) == 3 && fields[0] == "ok" && fields[1] == packagePath {
-		_, err := time.ParseDuration(fields[2])
-		return err == nil
+	if len(fields) == 3 && (fields[0] == "ok" || fields[0] == "FAIL") && fields[1] == packagePath {
+		elapsed, err := time.ParseDuration(fields[2])
+		return err == nil && elapsed >= 0
 	}
 	if len(fields) >= 5 && fields[0] == "?" && fields[1] == packagePath && strings.Join(fields[2:], " ") == "[no test files]" {
 		return true
@@ -1376,56 +1752,97 @@ func hashStringInventory(items []string) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
+// goCommand runs verification against a read-only Task view so tests cannot
+// mutate the source whose identity the runner reports.
 func (h *ShellHandler) goCommand(argv []string, workspaceDir *os.File, jailWorkspace, jailCWD string) *exec.Cmd {
+	return h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, nil, nil)
+}
+
+func (h *ShellHandler) goCommandWithRegressionOverlay(argv []string, workspaceDir *os.File, jailWorkspace, jailCWD string,
+	overlay *regressionTestOverlayMount, telemetryMode *os.File) *exec.Cmd {
 	commandArgs := append([]string(nil), h.bwrapBase...)
 	commandArgs = append(commandArgs,
 		"--dir", "/dev", "--dev", "/dev",
 		"--dir", "/proc", "--proc", "/proc",
-		"--size", strconv.Itoa(maxTempBytes), "--tmpfs", "/tmp",
+		"--size", strconv.Itoa(maxTrustedGoTempBytes), "--tmpfs", "/tmp",
 		"--dir", "/run", "--tmpfs", "/run",
 		"--dir", "/var", "--dir", "/var/tmp", "--tmpfs", "/var/tmp",
 		"--dir", "/home", "--dir", "/home/gem", "--dir", "/home/gem/workspace",
 		"--clearenv",
-		"--setenv", "HOME", "/home/gem",
-		"--setenv", "USER", "gem",
-		"--setenv", "LOGNAME", "gem",
-		"--setenv", "SHELL", "/bin/bash",
-		"--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
-		"--setenv", "LANG", "C.UTF-8",
-		"--setenv", "TERM", "xterm-256color",
-		"--setenv", "TZ", "Asia/Shanghai",
-		"--setenv", "TMPDIR", "/tmp",
-		"--setenv", "PWD", jailCWD,
-		"--setenv", "GOENV", "off",
-		"--setenv", "GOTOOLCHAIN", "local",
-		"--setenv", "GOPROXY", "off",
-		"--setenv", "GOSUMDB", "off",
-		"--setenv", "GOCACHE", "/tmp/morde-go-build-cache",
-		"--setenv", "GOPATH", "/tmp/morde-go-path",
-		"--setenv", "GOMODCACHE", "/tmp/morde-go-path/pkg/mod",
 	)
+	commandArgs = appendTrustedGoEnvironment(commandArgs, jailCWD)
+	extraFiles := []*os.File{workspaceDir}
+	if overlay != nil {
+		commandArgs = append(commandArgs,
+			"--dir", "/tmp/morde-regression-candidate",
+			"--ro-bind", "/proc/self/fd/4", "/tmp/morde-regression-candidate",
+			"--dir", "/tmp/morde-regression-overlay",
+			"--ro-bind", "/proc/self/fd/5", "/tmp/morde-regression-overlay")
+		extraFiles = append(extraFiles, overlay.candidateDir, overlay.overlayDir)
+	}
+	if telemetryMode != nil {
+		// Do not consult the Host user's config or start Go's telemetry sidecar.
+		// Bubblewrap consumes the inherited pipe into a read-only mode file.
+		commandArgs = append(commandArgs,
+			"--dir", "/home/gem/.config", "--dir", "/home/gem/.config/go",
+			"--dir", "/home/gem/.config/go/telemetry",
+			"--ro-bind-data", strconv.Itoa(3+len(extraFiles)), "/home/gem/.config/go/telemetry/mode")
+		extraFiles = append(extraFiles, telemetryMode)
+	}
 	relativeJail, _ := filepath.Rel("/home/gem/workspace", jailWorkspace)
 	parent := "/home/gem/workspace"
 	for _, component := range strings.Split(relativeJail, string(filepath.Separator)) {
 		parent = filepath.Join(parent, component)
 		commandArgs = append(commandArgs, "--dir", parent)
 	}
-	commandArgs = append(commandArgs, "--bind", "/proc/self/fd/3", jailWorkspace,
+	commandArgs = append(commandArgs, "--ro-bind", "/proc/self/fd/3", jailWorkspace,
 		"--chdir", jailCWD, "--", h.setprivPath, "--no-new-privs", "--", h.goPath)
 	commandArgs = append(commandArgs, argv...)
 	command := exec.Command(h.bwrapPath, commandArgs...)
-	command.ExtraFiles = []*os.File{workspaceDir}
+	command.ExtraFiles = extraFiles
 	return command
 }
 
 func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
-	spec shellGoTestSpec, workspaceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string) (shellResult, *shellRunnerCoverageReceipt, error) {
+	spec shellGoTestSpec, sourceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string) (shellResult, *shellRunnerCoverageReceipt, error) {
+	return h.executeTrustedGoTestConfigured(ctx, request, exactCommand, spec, sourceRoot, workspaceDir,
+		jailWorkspace, jailCWD, snapshotBefore, nil, "", nil, false, false, false)
+}
+
+func (h *ShellHandler) executeTrustedGoTestConfigured(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
+	spec shellGoTestSpec, sourceRoot *os.Root, workspaceDir *os.File, jailWorkspace, jailCWD, snapshotBefore string,
+	overlay *regressionTestOverlayMount, stagePrefix string, expectedInventory *goSourceInventory,
+	vetOff, countOne, verbose bool) (shellResult, *shellRunnerCoverageReceipt, error) {
 	noReceipt := func(stage shellGoStageResult) (shellResult, *shellRunnerCoverageReceipt, error) {
 		return shellResult{ExitCode: stage.exitCode, Stdout: stage.visibleStdout.String(), Stderr: stage.visibleStderr.String(),
 			StdoutTruncated: stage.visibleStdout.truncated, StderrTruncated: stage.visibleStderr.truncated, TimedOut: stage.timedOut}, nil, nil
 	}
 	run := func(name string, argv []string) (shellGoStageResult, error) {
-		return h.runTrustedGoStage(ctx, request.OperationID, name, argv, workspaceDir, jailWorkspace, jailCWD)
+		// Trusted verification may inspect an immutable candidate or baseline,
+		// but it must not mutate either source while collecting evidence.
+		return h.runTrustedGoStage(ctx, request.OperationID, stagePrefix+name, argv, workspaceDir, jailWorkspace, jailCWD, overlay)
+	}
+	buildTestArgs := func(withJSON bool) []string {
+		argv := []string{"test"}
+		if withJSON {
+			argv = append(argv, "-json")
+		}
+		if vetOff {
+			argv = append(argv, "-vet=off")
+		}
+		if countOne {
+			argv = append(argv, "-count=1")
+		}
+		if verbose {
+			argv = append(argv, "-v")
+		}
+		if overlay != nil {
+			argv = append(argv, "-overlay="+overlay.manifestPath)
+		}
+		if spec.TestSelector != "" {
+			argv = append(argv, "-run="+spec.TestSelector)
+		}
+		return append(argv, spec.PackageSelector)
 	}
 	runWithoutReceipt := func() (shellResult, *shellRunnerCoverageReceipt, error) {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1434,12 +1851,7 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		if ctx.Err() != nil {
 			return shellResult{}, nil, ErrShellOperationCancelled
 		}
-		argv := []string{"test", "-json"}
-		if spec.TestSelector != "" {
-			argv = append(argv, "-run="+spec.TestSelector)
-		}
-		argv = append(argv, spec.PackageSelector)
-		stage, err := run("execute-tests", argv)
+		stage, err := run("execute-tests", buildTestArgs(true))
 		if err != nil {
 			return shellResult{}, nil, err
 		}
@@ -1454,7 +1866,12 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if !versionOK {
 		return runWithoutReceipt()
 	}
-	listStage, err := run("packages", []string{"list", "-json", spec.PackageSelector})
+	listArgs := []string{"list", "-json"}
+	if overlay != nil {
+		listArgs = append(listArgs, "-overlay="+overlay.manifestPath)
+	}
+	listArgs = append(listArgs, spec.PackageSelector)
+	listStage, err := run("packages", listArgs)
 	if err != nil {
 		return shellResult{}, nil, err
 	}
@@ -1462,10 +1879,11 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		return runWithoutReceipt()
 	}
 	sourceInventory, _, _, inventoryOK := parseGoSourceInventory(listStage.stdout.String(), jailWorkspace, jailCWD)
-	if !inventoryOK || len(sourceInventory.testBearing) == 0 || spec.ScopeMode == "targeted" && len(sourceInventory.all) != 1 {
+	if !inventoryOK || len(sourceInventory.testBearing) == 0 || spec.ScopeMode == "targeted" && len(sourceInventory.all) != 1 ||
+		expectedInventory != nil && !sameGoTestFileInventory(*expectedInventory, sourceInventory) {
 		return runWithoutReceipt()
 	}
-	discoveredTests, sourceSHA, sourceCount, sourceFilesOK := scanGoTestSourceFiles(workspaceRoot, sourceInventory)
+	discoveredTests, sourceSHA, sourceCount, sourceFilesOK := scanGoTestSourceFiles(sourceRoot, sourceInventory)
 	if !sourceFilesOK || len(sourceInventory.testBearing) == 0 {
 		return runWithoutReceipt()
 	}
@@ -1483,22 +1901,19 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if len(discoveredTestIDs) == 0 {
 		return runWithoutReceipt()
 	}
-	runArgs := []string{"test", "-json"}
-	if spec.TestSelector != "" {
-		runArgs = append(runArgs, "-run="+spec.TestSelector)
-	}
-	runArgs = append(runArgs, spec.PackageSelector)
-	testStage, err := run("execute-tests", runArgs)
+	testStage, err := run("execute-tests", buildTestArgs(true))
 	if err != nil {
 		return shellResult{}, nil, err
 	}
 	result := shellResult{ExitCode: testStage.exitCode, Stdout: testStage.visibleStdout.String(), Stderr: testStage.visibleStderr.String(),
 		StdoutTruncated: testStage.visibleStdout.truncated, StderrTruncated: testStage.visibleStderr.truncated, TimedOut: testStage.timedOut}
-	if !successfulTrustedGoStage(testStage) {
+	if !completeTrustedGoStage(testStage) {
 		return result, nil, nil
 	}
 	executedTests, executedPackages, testStats, runOK := parseGoTestRun(testStage.stdout.String(), discoveredTests, sourceInventory)
-	if !runOK || len(executedTests) == 0 || len(executedPackages) == 0 || testStats.failed != 0 || testStats.skipped != 0 {
+	if !runOK || len(executedTests) == 0 || len(executedPackages) == 0 ||
+		(testStats.failedRoots > 0) != (testStage.exitCode != 0) ||
+		testStats.failedRoots > 0 && testStats.failureSignatureSHA256 == "" {
 		return result, nil, nil
 	}
 	executedTestIDs := flattenGoTestInventory(executedTests)
@@ -1507,17 +1922,24 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 	if !sameStringSet(discoveredTestIDs, executedTestIDs) || !sameStringSet(discoveredPackageIDs, executedPackageIDs) {
 		return result, nil, nil
 	}
-	postTests, postSourceSHA, postSourceCount, postSourcesOK := scanGoTestSourceFiles(workspaceRoot, sourceInventory)
+	postTests, postSourceSHA, postSourceCount, postSourcesOK := scanGoTestSourceFiles(sourceRoot, sourceInventory)
 	if !postSourcesOK || postSourceSHA != sourceSHA || postSourceCount != sourceCount ||
-		!sameStringSet(discoveredTestIDs, flattenGoTestInventory(postTests)) {
+		!sameGoTestSelectionAfterScan(discoveredTestIDs, postTests, spec.TestSelector) {
 		return result, nil, nil
 	}
 	commandDigest := sha256.Sum256([]byte(exactCommand))
+	testDefinitionDigest, err := hex.DecodeString(sourceSHA)
+	if err != nil || len(testDefinitionDigest) != sha256.Size {
+		return result, nil, nil
+	}
+	toolchainDigest := contract.TrustedGoToolchainSHA256(version)
 	receipt := &shellRunnerCoverageReceipt{
 		Version: 1, Runner: "go", RunnerVersion: version, ScopeMode: spec.ScopeMode,
+		TestDefinitionSHA256: hex.EncodeToString(testDefinitionDigest),
+		EnvironmentSHA256:    contract.TrustedGoEnvironmentSHA256(), ToolchainSHA256: toolchainDigest,
 		ScopeContract:   "go_test_test_functions_only; examples/benchmarks/fuzz-target unsupported",
 		PackageSelector: spec.PackageSelector, TestSelector: spec.TestSelector,
-		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), OperationID: request.OperationID,
+		ExactCommandSHA256: hex.EncodeToString(commandDigest[:]), ExitCode: testStage.exitCode, OperationID: request.OperationID,
 		TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
 		WorkspaceDirectory: request.WorkspaceDirectory, BindingVersion: request.BindingVersion,
 		WorkspaceViewID: request.WorkspaceViewID, WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision,
@@ -1528,18 +1950,588 @@ func (h *ShellHandler) executeTrustedGoTest(ctx context.Context, request contrac
 		DiscoveredTestInventorySHA256: hashStringInventory(discoveredTestIDs), DiscoveredTestInventoryCount: len(discoveredTestIDs),
 		ExecutedTestInventorySHA256: hashStringInventory(executedTestIDs), ExecutedTestInventoryCount: len(executedTestIDs),
 		PassedTestCount: testStats.passed, FailedTestCount: testStats.failed, SkippedTestCount: testStats.skipped,
+		PassedTestRootCount: testStats.passedRoots, FailedTestRootCount: testStats.failedRoots,
+		SkippedTestRootCount: testStats.skippedRoots, FailureSignatureSHA256: testStats.failureSignatureSHA256,
 		ParserComplete: true,
 	}
 	return result, receipt, nil
 }
 
+func sameGoTestSelectionAfterScan(discovered []string, postTests map[string]map[string]bool, selector string) bool {
+	if selector != "" {
+		name := strings.TrimSuffix(strings.TrimPrefix(selector, "^"), "$")
+		postTests = selectGoTestRoot(postTests, name)
+	}
+	return sameStringSet(discovered, flattenGoTestInventory(postTests))
+}
+
+const (
+	maxRegressionTestOverlayFiles               = 4096
+	maxRegressionTestOverlayBytes         int64 = 64 << 20
+	maxRegressionTestOverlayFileBytes     int64 = 4 << 20
+	maxRegressionTestOverlayManifestBytes       = 1 << 20
+)
+
+func validRegressionTestPairRequestIdentity(request contract.ExecuteRequest) bool {
+	pair, identity := request.RegressionTestPair, request.RegressionTestPairIdentity
+	return pair != nil && identity != nil && contract.ValidRegressionTestPairRequest(*pair) &&
+		identity.BaselineViewID == pair.BaselineViewID && identity.BaselineSnapshotSHA256 == pair.BaselineSnapshotSHA256 &&
+		identity.PairingReceiptSHA256 == pair.PairingReceiptSHA256 && identity.CandidateViewID == pair.CandidateViewID &&
+		identity.CandidateCheckpointRevision == pair.CandidateCheckpointRevision && identity.CandidateSnapshotSHA256 == pair.CandidateSnapshotSHA256 &&
+		identity.BaselineViewID != identity.CandidateViewID && identity.BaselineCheckpointRevision >= 0 &&
+		identity.BaselineCheckpointRevision < identity.CandidateCheckpointRevision &&
+		request.WorkspaceViewID == identity.CandidateViewID && request.WorkspaceCheckpointRevision == identity.CandidateCheckpointRevision &&
+		request.WorkspaceViewSnapshotSHA256 == identity.CandidateSnapshotSHA256 &&
+		validShellSHA256(identity.BaselineSnapshotSHA256) && validShellSHA256(identity.PairingReceiptSHA256) &&
+		validShellSHA256(identity.CandidateSnapshotSHA256)
+}
+
+func (h *ShellHandler) executeRegressionTestPair(ctx context.Context, request contract.ExecuteRequest, exactCommand string,
+	commandSpec regressionTestPairCommand, candidateRoot *os.Root, candidateDir *os.File, candidateSnapshotBefore, jailWorkspace, jailCWD string) (json.RawMessage, error) {
+	identity := request.RegressionTestPairIdentity
+	if !validRegressionTestPairRequestIdentity(request) || commandSpec.spec.ScopeMode != "targeted" || commandSpec.spec.TestSelector == "" ||
+		strings.TrimSuffix(strings.TrimPrefix(commandSpec.spec.TestSelector, "^"), "$") == "" {
+		return nil, ErrInvalidShellRequest
+	}
+	if candidateSnapshotBefore != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	baselineRoot, err := h.ensureTaskWorkspaceDirectoryRole(request.TaskID, identity.BaselineViewID, true)
+	if err != nil {
+		return nil, ErrInvalidShellRequest
+	}
+	defer baselineRoot.Close()
+	baselineDir, err := baselineRoot.Open(".")
+	if err != nil {
+		return nil, ErrInvalidShellRequest
+	}
+	defer baselineDir.Close()
+	baselineSnapshotBefore, err := taskWorkspaceSnapshotSHA256(ctx, baselineRoot)
+	if err != nil || baselineSnapshotBefore != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+
+	baselineRequest := request
+	baselineRequest.WorkspaceViewID = identity.BaselineViewID
+	baselineRequest.WorkspaceCheckpointRevision = identity.BaselineCheckpointRevision
+	baselineRequest.WorkspaceViewSnapshotSHA256 = identity.BaselineSnapshotSHA256
+	baselineRequest.WorkspaceDirectory = request.TaskID + "/" + identity.BaselineViewID
+	baselineRequest.WorkspaceViewRole = contract.WorkspaceViewRoleBaseline
+
+	candidateInventory, candidateOK, err := h.trustedGoListInventory(ctx, request, "pair-preflight-candidate", candidateDir, jailWorkspace, jailCWD, nil, commandSpec.spec.PackageSelector, false)
+	if err != nil {
+		return nil, err
+	}
+	baselineInventory, baselineOK, err := h.trustedGoListInventory(ctx, baselineRequest, "pair-preflight-baseline", baselineDir, jailWorkspace, jailCWD, nil, commandSpec.spec.PackageSelector, true)
+	if err != nil {
+		return nil, err
+	}
+	if !candidateOK || !baselineOK || len(candidateInventory.all) != 1 || len(baselineInventory.all) != 1 ||
+		len(candidateInventory.testBearing) != 1 {
+		return nil, errRegressionPairUnavailable
+	}
+	testName := strings.TrimSuffix(strings.TrimPrefix(commandSpec.spec.TestSelector, "^"), "$")
+	candidateTests, candidateDefinitionSHA, candidateTestCount, candidateTestsOK := scanGoTestSourceFiles(candidateRoot, candidateInventory)
+	if !candidateTestsOK || candidateTestCount == 0 {
+		return nil, errRegressionPairUnavailable
+	}
+	targets := flattenGoTestInventory(selectGoTestRoot(candidateTests, testName))
+	if len(targets) != 1 || targets[0] != onlyInventoryTestID(candidateInventory, testName) ||
+		!regressionPairSelectorMatchesOnlyTarget(candidateTests, commandSpec.requestedSelector, testName) {
+		return nil, errRegressionPairUnavailable
+	}
+	overlayBuild, overlayOK := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidateInventory, baselineInventory, jailWorkspace)
+	if !overlayOK || len(overlayBuild.files) != candidateTestCount {
+		return nil, errRegressionPairUnavailable
+	}
+	targetPath, candidateDeclaration, foundTarget, targetOK := regressionPairTestDeclaration(candidateRoot, candidateInventory, testName)
+	_, baselineDeclaration, foundBaseline, baselineTargetOK := regressionPairTestDeclaration(baselineRoot, baselineInventory, testName)
+	if !targetOK || !foundTarget || !baselineTargetOK || foundBaseline && baselineDeclaration == candidateDeclaration {
+		return nil, errRegressionPairUnavailable
+	}
+	if candidateSnapshot, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, candidateRoot); snapshotErr != nil || candidateSnapshot != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	if baselineSnapshot, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, baselineRoot); snapshotErr != nil || baselineSnapshot != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+
+	overlayHostDir, err := os.MkdirTemp("", "morde-regression-overlay-")
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	defer os.RemoveAll(overlayHostDir)
+	if err := os.Chmod(overlayHostDir, 0o755); err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	overlayManifestHostPath := filepath.Join(overlayHostDir, "overlay.json")
+	manifestFile, err := os.OpenFile(overlayManifestHostPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	_, writeErr := manifestFile.Write(overlayBuild.bytes)
+	closeErr := manifestFile.Close()
+	if writeErr != nil || closeErr != nil || os.Chmod(overlayManifestHostPath, 0o444) != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	overlayDir, err := os.Open(overlayHostDir)
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	defer overlayDir.Close()
+	overlay := &regressionTestOverlayMount{
+		candidateDir: candidateDir, overlayDir: overlayDir,
+		manifestPath: "/tmp/morde-regression-overlay/overlay.json",
+	}
+
+	candidateResult, candidateReceipt, err := h.executeTrustedGoTestConfigured(ctx, request, exactCommand, commandSpec.spec,
+		candidateRoot, candidateDir, jailWorkspace, jailCWD, identity.CandidateSnapshotSHA256, nil,
+		"pair-candidate-", &candidateInventory, commandSpec.vetOff, commandSpec.countOne, commandSpec.verbose)
+	if err != nil {
+		return nil, err
+	}
+	candidateOnly := func() (json.RawMessage, error) {
+		candidateAfter, snapshotErr := taskWorkspaceSnapshotSHA256(ctx, candidateRoot)
+		if snapshotErr != nil || candidateAfter != identity.CandidateSnapshotSHA256 {
+			return nil, ErrInvalidShellRequest
+		}
+		if candidateReceipt != nil {
+			candidateReceipt.WorkspaceSnapshotSHA256After = candidateAfter
+		}
+		revision := request.WorkspaceCheckpointRevision
+		encoded, marshalErr := json.Marshal(shellTaskWorkspaceResult{ExitCode: candidateResult.ExitCode,
+			Stdout: candidateResult.Stdout, Stderr: candidateResult.Stderr, StdoutTruncated: candidateResult.StdoutTruncated,
+			StderrTruncated: candidateResult.StderrTruncated, TimedOut: candidateResult.TimedOut, TaskID: request.TaskID,
+			WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+			WorkspaceCheckpointRevision: &revision, WorkspaceSnapshotSHA256Before: candidateSnapshotBefore,
+			WorkspaceSnapshotSHA256After: candidateAfter, CoverageReceipt: candidateReceipt})
+		if marshalErr != nil {
+			return nil, ErrProcessDomainUnavailable
+		}
+		return encoded, nil
+	}
+	if candidateReceipt == nil {
+		return candidateOnly()
+	}
+	baselineResult, baselineReceipt, err := h.executeTrustedGoTestConfigured(ctx, baselineRequest, exactCommand, commandSpec.spec,
+		candidateRoot, baselineDir, jailWorkspace, jailCWD, identity.BaselineSnapshotSHA256, overlay,
+		"pair-baseline-", &candidateInventory, commandSpec.vetOff, commandSpec.countOne, commandSpec.verbose)
+	if err != nil {
+		return nil, err
+	}
+	if baselineReceipt == nil {
+		return candidateOnly()
+	}
+	candidateSnapshotAfter, err := taskWorkspaceSnapshotSHA256(ctx, candidateRoot)
+	if err != nil || candidateSnapshotAfter != identity.CandidateSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	baselineSnapshotAfter, err := taskWorkspaceSnapshotSHA256(ctx, baselineRoot)
+	if err != nil || baselineSnapshotAfter != identity.BaselineSnapshotSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	if !setRegressionTestPairRunnerPostSnapshots(candidateReceipt, baselineReceipt, candidateSnapshotAfter, baselineSnapshotAfter) ||
+		!validRegressionTestPairRunnerReceipt(candidateReceipt, commandSpec.spec, targets[0], candidateDefinitionSHA) ||
+		!validRegressionTestPairRunnerReceipt(baselineReceipt, commandSpec.spec, targets[0], candidateDefinitionSHA) ||
+		candidateReceipt.TestDefinitionSHA256 != baselineReceipt.TestDefinitionSHA256 ||
+		candidateReceipt.EnvironmentSHA256 != baselineReceipt.EnvironmentSHA256 || candidateReceipt.ToolchainSHA256 != baselineReceipt.ToolchainSHA256 ||
+		candidateReceipt.ExactCommandSHA256 != baselineReceipt.ExactCommandSHA256 {
+		return nil, ErrInvalidShellRequest
+	}
+	postOverlayBuild, postOverlayOK := buildRegressionTestOverlay(candidateRoot, baselineRoot, candidateInventory, baselineInventory, jailWorkspace)
+	if !postOverlayOK || postOverlayBuild.digest != overlayBuild.digest || !sameRegressionOverlayFiles(postOverlayBuild.files, overlayBuild.files) {
+		return nil, ErrInvalidShellRequest
+	}
+	manifestAfter, err := os.ReadFile(overlayManifestHostPath)
+	if err != nil || string(manifestAfter) != string(overlayBuild.bytes) {
+		return nil, ErrInvalidShellRequest
+	}
+
+	revision := request.WorkspaceCheckpointRevision
+	encoded, err := json.Marshal(regressionTestPairWorkspaceResult{
+		shellTaskWorkspaceResult: shellTaskWorkspaceResult{
+			ExitCode: candidateResult.ExitCode, Stdout: candidateResult.Stdout, Stderr: candidateResult.Stderr,
+			StdoutTruncated: candidateResult.StdoutTruncated, StderrTruncated: candidateResult.StderrTruncated,
+			TimedOut: candidateResult.TimedOut, TaskID: request.TaskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+			WorkspaceCheckpointRevision: &revision, WorkspaceSnapshotSHA256Before: candidateSnapshotBefore,
+			WorkspaceSnapshotSHA256After: candidateSnapshotAfter, CoverageReceipt: candidateReceipt,
+		},
+		RegressionTestPairReceipt: &regressionTestPairReceipt{
+			Version: 1, PairingReceiptSHA256: identity.PairingReceiptSHA256,
+			PackageSelector: commandSpec.spec.PackageSelector, TestSelector: commandSpec.spec.TestSelector,
+			TargetTestName: testName, TargetTestPath: targetPath, TestDefinitionSHA256: overlayBuild.digest,
+			OverlaySHA256: overlayBuild.digest, OverlayFiles: overlayBuild.files,
+			BaselineViewID: identity.BaselineViewID, BaselineCheckpointRevision: identity.BaselineCheckpointRevision,
+			BaselineSnapshotSHA256: identity.BaselineSnapshotSHA256, BaselineRunner: baselineReceipt,
+			CandidateViewID: identity.CandidateViewID, CandidateCheckpointRevision: identity.CandidateCheckpointRevision,
+			CandidateSnapshotSHA256: identity.CandidateSnapshotSHA256, CandidateRunner: candidateReceipt,
+		},
+	})
+	if err != nil {
+		return nil, ErrProcessDomainUnavailable
+	}
+	_ = baselineResult // The baseline outcome is represented by its structured runner receipt.
+	return encoded, nil
+}
+
+func (h *ShellHandler) trustedGoListInventory(ctx context.Context, request contract.ExecuteRequest, stageName string,
+	workspaceDir *os.File, jailWorkspace, jailCWD string, overlay *regressionTestOverlayMount, packageSelector string, allowNoTests bool) (goSourceInventory, bool, error) {
+	stage, err := h.runTrustedGoStage(ctx, request.OperationID, stageName, []string{"list", "-json", packageSelector},
+		workspaceDir, jailWorkspace, jailCWD, overlay)
+	if err != nil {
+		return goSourceInventory{}, false, err
+	}
+	if !successfulTrustedGoStage(stage) {
+		return goSourceInventory{}, false, nil
+	}
+	inventory, _, _, ok := parseGoSourceInventoryInternal(stage.stdout.String(), jailWorkspace, jailCWD, allowNoTests)
+	return inventory, ok, nil
+}
+
+func regressionPairSelectorMatchesOnlyTarget(tests map[string]map[string]bool, selector, target string) bool {
+	anchored := selector == "^"+target+"$"
+	if !anchored && selector != target {
+		return false
+	}
+	matches := 0
+	for _, names := range tests {
+		for name := range names {
+			if anchored && name == target || !anchored && strings.Contains(name, target) {
+				matches++
+			}
+		}
+	}
+	return matches == 1
+}
+
+// The candidate's selected test must actually be new or changed, rather than
+// letting an unrelated edited test file confer authorship on an old test.
+func regressionPairTestDeclaration(root *os.Root, inventory goSourceInventory, target string) (string, string, bool, bool) {
+	if root == nil || !validGoTestName(target) {
+		return "", "", false, false
+	}
+	var targetPath, targetDigest string
+	found := false
+	for _, pkg := range inventory.all {
+		files := append(append([]string(nil), pkg.testGoFiles...), pkg.xTestGoFiles...)
+		for _, name := range files {
+			relative := filepath.Join(pkg.relativeDir, name)
+			info, ok := regularTaskWorkspaceFile(root, relative)
+			if !ok || info.Size() < 0 || info.Size() > 8<<20 {
+				return "", "", false, false
+			}
+			file, err := root.Open(relative)
+			if err != nil {
+				return "", "", false, false
+			}
+			contents, readErr := io.ReadAll(io.LimitReader(file, 8<<20+1))
+			opened, statErr := file.Stat()
+			closeErr := file.Close()
+			after, pathOK := regularTaskWorkspaceFile(root, relative)
+			if readErr != nil || statErr != nil || closeErr != nil || !pathOK || int64(len(contents)) != info.Size() ||
+				!sameTaskWorkspaceManifestStat(info, opened) || !sameTaskWorkspaceManifestStat(info, after) {
+				return "", "", false, false
+			}
+			fileSet := token.NewFileSet()
+			parsed, parseErr := parser.ParseFile(fileSet, relative, contents, parser.AllErrors)
+			if parseErr != nil {
+				return "", "", false, false
+			}
+			aliases, dotTesting, aliasesOK := goTestingImportAliases(parsed)
+			if !aliasesOK {
+				return "", "", false, false
+			}
+			for _, declaration := range parsed.Decls {
+				function, ok := declaration.(*ast.FuncDecl)
+				if !ok || function.Recv != nil || function.Name == nil || function.Name.Name != target {
+					continue
+				}
+				if found || !validGoTestFunctionSignature(function, "T", aliases, dotTesting) {
+					return "", "", false, false
+				}
+				start, end := fileSet.Position(function.Pos()).Offset, fileSet.Position(function.End()).Offset
+				if start < 0 || end <= start || end > len(contents) {
+					return "", "", false, false
+				}
+				digest := sha256.Sum256(contents[start:end])
+				targetPath, targetDigest, found = filepath.ToSlash(relative), hex.EncodeToString(digest[:]), true
+			}
+		}
+	}
+	return targetPath, targetDigest, found, true
+}
+
+func validRegressionTestPairRunnerReceipt(receipt *shellRunnerCoverageReceipt, spec shellGoTestSpec, testID, definitionSHA string) bool {
+	return receipt != nil && receipt.Version == 1 && receipt.Runner == "go" && receipt.ScopeMode == "targeted" &&
+		receipt.PackageSelector == spec.PackageSelector && receipt.TestSelector == spec.TestSelector &&
+		receipt.TestDefinitionSHA256 == definitionSHA && receipt.ParserComplete &&
+		validShellSHA256(receipt.WorkspaceSnapshotSHA256Before) &&
+		receipt.WorkspaceSnapshotSHA256After == receipt.WorkspaceSnapshotSHA256Before &&
+		receipt.DiscoveredTestInventoryCount == 1 && receipt.ExecutedTestInventoryCount == 1 &&
+		receipt.DiscoveredTestInventorySHA256 == hashStringInventory([]string{testID}) &&
+		receipt.DiscoveredTestInventorySHA256 == receipt.ExecutedTestInventorySHA256 &&
+		receipt.PassedTestRootCount+receipt.FailedTestRootCount == 1 && receipt.SkippedTestCount == 0 && receipt.SkippedTestRootCount == 0 &&
+		validShellSHA256(receipt.DiscoveredTestInventorySHA256) && validShellSHA256(receipt.EnvironmentSHA256) &&
+		validShellSHA256(receipt.ToolchainSHA256) && validShellSHA256(receipt.ExactCommandSHA256)
+}
+
+func setRegressionTestPairRunnerPostSnapshots(candidate, baseline *shellRunnerCoverageReceipt, candidateSnapshot, baselineSnapshot string) bool {
+	if candidate == nil || baseline == nil || !validShellSHA256(candidateSnapshot) || !validShellSHA256(baselineSnapshot) ||
+		candidate.WorkspaceSnapshotSHA256Before != candidateSnapshot || baseline.WorkspaceSnapshotSHA256Before != baselineSnapshot {
+		return false
+	}
+	candidate.WorkspaceSnapshotSHA256After = candidateSnapshot
+	baseline.WorkspaceSnapshotSHA256After = baselineSnapshot
+	return true
+}
+
+func onlyInventoryTestID(inventory goSourceInventory, testName string) string {
+	ids := make([]string, 0, len(inventory.all))
+	for packagePath := range inventory.testBearing {
+		ids = append(ids, packagePath+"\x00"+testName)
+	}
+	if len(ids) != 1 {
+		return ""
+	}
+	return ids[0]
+}
+
+func sameGoTestFileInventory(expected, actual goSourceInventory) bool {
+	if len(expected.all) != len(actual.all) || len(expected.testBearing) != len(actual.testBearing) {
+		return false
+	}
+	for importPath, left := range expected.all {
+		right, ok := actual.all[importPath]
+		if !ok || left.relativeDir != right.relativeDir || !sameStringSet(left.testGoFiles, right.testGoFiles) ||
+			!sameStringSet(left.xTestGoFiles, right.xTestGoFiles) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildRegressionTestOverlay(candidateRoot, baselineRoot *os.Root, candidate, baseline goSourceInventory, jailWorkspace string) (regressionTestOverlayBuild, bool) {
+	if candidateRoot == nil || baselineRoot == nil || len(candidate.all) != 1 || len(baseline.all) != 1 ||
+		len(candidate.testBearing) != 1 || !filepath.IsAbs(jailWorkspace) ||
+		!pathWithinRoot("/home/gem/workspace", jailWorkspace) {
+		return regressionTestOverlayBuild{}, false
+	}
+	var candidatePackage, baselinePackage goPackageInventory
+	for _, item := range candidate.all {
+		candidatePackage = item
+	}
+	for _, item := range baseline.all {
+		baselinePackage = item
+	}
+	if candidatePackage.importPath == "" || candidatePackage.importPath != baselinePackage.importPath || candidatePackage.relativeDir != baselinePackage.relativeDir {
+		return regressionTestOverlayBuild{}, false
+	}
+	candidateFiles := make(map[string]string)
+	candidateKinds := make(map[string]string)
+	for _, item := range []struct {
+		kind  string
+		files []string
+	}{{kind: "test", files: candidatePackage.testGoFiles}, {kind: "xtest", files: candidatePackage.xTestGoFiles}} {
+		for _, name := range item.files {
+			if !validRegressionTestFilename(name) {
+				return regressionTestOverlayBuild{}, false
+			}
+			if _, duplicate := candidateFiles[name]; duplicate {
+				return regressionTestOverlayBuild{}, false
+			}
+			candidateFiles[name] = filepath.Join(candidatePackage.relativeDir, name)
+			candidateKinds[name] = item.kind
+		}
+	}
+	baselineTests := make(map[string]bool)
+	for _, name := range append(append([]string(nil), baselinePackage.testGoFiles...), baselinePackage.xTestGoFiles...) {
+		if !validRegressionTestFilename(name) {
+			return regressionTestOverlayBuild{}, false
+		}
+		baselineTests[name] = true
+	}
+	baselineRegular := make(map[string]bool, len(baselinePackage.goFiles))
+	for _, name := range baselinePackage.goFiles {
+		baselineRegular[filepath.Join(baselinePackage.relativeDir, name)] = true
+	}
+	manifest := regressionTestOverlayManifest{Replace: make(map[string]string)}
+	for name := range baselineTests {
+		if _, replaced := candidateFiles[name]; !replaced {
+			baseRel := filepath.Join(baselinePackage.relativeDir, name)
+			if _, ok := regularTaskWorkspaceFile(baselineRoot, baseRel); !ok {
+				return regressionTestOverlayBuild{}, false
+			}
+			manifest.Replace[filepath.Join(jailWorkspace, baseRel)] = ""
+		}
+	}
+	files := make([]regressionTestOverlayFile, 0, len(candidateFiles))
+	var totalBytes int64
+	names := make([]string, 0, len(candidateFiles))
+	for name := range candidateFiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		relative := candidateFiles[name]
+		if !validRegressionTestRelativePath(relative) || baselineRegular[relative] {
+			return regressionTestOverlayBuild{}, false
+		}
+		if baselineTests[name] {
+			baselineRel := filepath.Join(baselinePackage.relativeDir, name)
+			if _, ok := regularTaskWorkspaceFile(baselineRoot, baselineRel); !ok {
+				return regressionTestOverlayBuild{}, false
+			}
+		} else if !taskWorkspacePathAbsent(baselineRoot, relative) {
+			return regressionTestOverlayBuild{}, false
+		}
+		fileInfo, fileOK := regularTaskWorkspaceFile(candidateRoot, relative)
+		if !fileOK || fileInfo.Size() <= 0 || fileInfo.Size() > maxRegressionTestOverlayFileBytes {
+			return regressionTestOverlayBuild{}, false
+		}
+		file, err := candidateRoot.Open(relative)
+		if err != nil {
+			return regressionTestOverlayBuild{}, false
+		}
+		openedInfo, statErr := file.Stat()
+		if statErr != nil || !sameTaskWorkspaceManifestStat(fileInfo, openedInfo) {
+			_ = file.Close()
+			return regressionTestOverlayBuild{}, false
+		}
+		hasher := sha256.New()
+		readSize, copyErr := io.CopyN(hasher, file, fileInfo.Size()+1)
+		readInfo, readStatErr := file.Stat()
+		closeErr := file.Close()
+		pathInfo, pathOK := regularTaskWorkspaceFile(candidateRoot, relative)
+		if copyErr != nil && !errors.Is(copyErr, io.EOF) || closeErr != nil || readStatErr != nil || !pathOK ||
+			readSize != fileInfo.Size() || !sameTaskWorkspaceManifestStat(fileInfo, readInfo) || !sameTaskWorkspaceManifestStat(fileInfo, pathInfo) {
+			return regressionTestOverlayBuild{}, false
+		}
+		totalBytes += readSize
+		if totalBytes > maxRegressionTestOverlayBytes {
+			return regressionTestOverlayBuild{}, false
+		}
+		digest := hex.EncodeToString(hasher.Sum(nil))
+		kind := candidateKinds[name]
+		files = append(files, regressionTestOverlayFile{
+			Path: filepath.ToSlash(relative), Package: candidatePackage.importPath, Kind: kind,
+			SizeBytes: readSize, Mode: uint32(fileInfo.Mode().Perm()), SHA256: digest,
+			Chunks: []regressionTestOverlayChunk{{SHA256: digest, SizeBytes: readSize}},
+		})
+		baseKey := filepath.Join(jailWorkspace, baselinePackage.relativeDir, name)
+		candidateValue := filepath.ToSlash(filepath.Join("/tmp/morde-regression-candidate", relative))
+		manifest.Replace[baseKey] = candidateValue
+	}
+	if len(files) == 0 || len(files) > maxRegressionTestOverlayFiles {
+		return regressionTestOverlayBuild{}, false
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	digestFiles := make([]regressionTestOverlayDigestFile, len(files))
+	for index, file := range files {
+		digestFiles[index] = regressionTestOverlayDigestFile{Path: file.Path, Package: file.Package, Kind: file.Kind,
+			SizeBytes: file.SizeBytes, Mode: file.Mode, SHA256: file.SHA256}
+	}
+	digestJSON, err := json.Marshal(digestFiles)
+	if err != nil {
+		return regressionTestOverlayBuild{}, false
+	}
+	digest := sha256.Sum256(digestJSON)
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil || len(manifestJSON) > maxRegressionTestOverlayManifestBytes {
+		return regressionTestOverlayBuild{}, false
+	}
+	return regressionTestOverlayBuild{manifest: manifest, files: files, digest: hex.EncodeToString(digest[:]), bytes: manifestJSON}, true
+}
+
+func validRegressionTestFilename(value string) bool {
+	return value != "" && filepath.Base(value) == value && strings.HasSuffix(value, "_test.go") &&
+		!strings.ContainsAny(value, "/\\\x00") && value != "." && value != ".."
+}
+
+func validRegressionTestRelativePath(value string) bool {
+	clean := filepath.Clean(value)
+	return value != "" && !filepath.IsAbs(value) && clean != "." && clean != ".." &&
+		!strings.HasPrefix(clean, ".."+string(filepath.Separator)) && !strings.ContainsAny(value, "\\\x00")
+}
+
+func regularTaskWorkspaceFile(root *os.Root, relative string) (os.FileInfo, bool) {
+	if root == nil || !validRegressionTestRelativePath(relative) {
+		return nil, false
+	}
+	clean := filepath.Clean(relative)
+	components := strings.Split(clean, string(filepath.Separator))
+	for index := range components {
+		current := filepath.Join(components[:index+1]...)
+		info, err := root.Lstat(current)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return nil, false
+		}
+		if index < len(components)-1 && !info.IsDir() {
+			return nil, false
+		}
+		if index == len(components)-1 && !info.Mode().IsRegular() {
+			return nil, false
+		}
+		if index == len(components)-1 {
+			return info, true
+		}
+	}
+	return nil, false
+}
+
+func taskWorkspacePathAbsent(root *os.Root, relative string) bool {
+	if root == nil || !validRegressionTestRelativePath(relative) {
+		return false
+	}
+	components := strings.Split(filepath.Clean(relative), string(filepath.Separator))
+	for index := range components {
+		current := filepath.Join(components[:index+1]...)
+		info, err := root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return index == len(components)-1
+		}
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || index < len(components)-1 && !info.IsDir() {
+			return false
+		}
+		if index == len(components)-1 {
+			return false
+		}
+	}
+	return false
+}
+
+func sameRegressionOverlayFiles(left, right []regressionTestOverlayFile) bool {
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
+}
+
 func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stageName string, argv []string,
-	workspaceDir *os.File, jailWorkspace, jailCWD string) (shellGoStageResult, error) {
+	workspaceDir *os.File, jailWorkspace, jailCWD string, overlay *regressionTestOverlayMount) (shellGoStageResult, error) {
+	if ctx.Err() != nil {
+		return newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes), ErrShellOperationCancelled
+	}
+	telemetryMode, err := openTrustedGoTelemetryMode()
+	if err != nil {
+		return newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes), ErrProcessDomainUnavailable
+	}
+	defer telemetryMode.Close()
+	command := h.goCommandWithRegressionOverlay(argv, workspaceDir, jailWorkspace, jailCWD, overlay, telemetryMode)
+	return h.runTrustedGateStage(ctx, operationID, "go-"+stageName, command)
+}
+
+// runTrustedGateStage starts one preconfigured verification command inside the
+// same process fence used by the Go test runner. Callers must construct the
+// isolated command and validate its inputs and output before accepting evidence.
+func (h *ShellHandler) runTrustedGateStage(ctx context.Context, operationID, stageName string, command *exec.Cmd) (shellGoStageResult, error) {
 	stage := newShellGoStageResult(h.outputLimit, maxTrustedGoCaptureBytes)
 	if ctx.Err() != nil {
 		return stage, ErrShellOperationCancelled
 	}
-	groupPath := h.groupPath(operationID + "-go-" + stageName)
+	if command == nil || stageName == "" {
+		return stage, ErrProcessDomainUnavailable
+	}
+	groupPath := h.groupPath(operationID + "-" + stageName)
 	h.mu.Lock()
 	state, exists := h.operations[operationID]
 	if !exists || state.phase == operationStopRequested || state.phase == operationStoppedBeforeExecute || state.phase == operationComplete {
@@ -1554,7 +2546,6 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 		h.mu.Unlock()
 		return stage, ErrProcessDomainUnavailable
 	}
-	command := h.goCommand(argv, workspaceDir, jailWorkspace, jailCWD)
 	command.Dir = string(filepath.Separator)
 	command.Env = []string{"PATH=/usr/bin:/bin"}
 	command.Stdout = stage.stdoutWriter()
@@ -1600,9 +2591,11 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 			waitFailure = true
 		}
 	}
-	populated, populatedErr := cgroupPopulated(filepath.Join(groupPath, "cgroup.events"))
-	stage.clean = populatedErr == nil && !populated && ctx.Err() == nil && !waitFailure
-	if populatedErr != nil || populated || ctx.Err() != nil || waitFailure {
+	exitCtx, cancelExit := context.WithTimeout(ctx, maxTrustedGoExitWait)
+	empty := !waitFailure && waitForNaturalCgroupExit(exitCtx, filepath.Join(groupPath, "cgroup.events"), h.pollInterval)
+	cancelExit()
+	stage.clean = empty && ctx.Err() == nil && !waitFailure
+	if !stage.clean {
 		h.killUntilEmpty(groupPath)
 	} else {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), maxStopCleanup)
@@ -1617,6 +2610,9 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 	stage.stderrTruncated = stage.stderr.truncated
 	h.mu.Lock()
 	state = h.operations[operationID]
+	if state.phase != operationRunning {
+		stage.clean = false
+	}
 	if state.groupPath == groupPath {
 		state.groupPath = ""
 		h.operations[operationID] = state
@@ -1625,10 +2621,58 @@ func (h *ShellHandler) runTrustedGoStage(ctx context.Context, operationID, stage
 	if waitFailure {
 		return stage, ErrProcessDomainUnavailable
 	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		stage.timedOut = true
+	}
+	if stage.timedOut {
+		stage.exitCode = 124
+	}
 	if ctx.Err() != nil && !stage.timedOut {
 		return stage, ErrShellOperationCancelled
 	}
 	return stage, nil
+}
+
+// A Go subprocess may close its output and exit just after the Go command.
+// Only an observed empty cgroup permits evidence. A timeout or read error
+// falls back to kill-and-cleanup and never yields a clean receipt.
+func waitForNaturalCgroupExit(ctx context.Context, eventsPath string, interval time.Duration) bool {
+	if interval <= 0 || interval > 25*time.Millisecond {
+		interval = 25 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		populated, err := cgroupPopulated(eventsPath)
+		if err != nil {
+			return false
+		}
+		if !populated {
+			return ctx.Err() == nil
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+func openTrustedGoTelemetryMode() (*os.File, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	_, writeErr := io.WriteString(writer, contract.TrustedGoTelemetryMode)
+	closeErr := writer.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = reader.Close()
+		return nil, ErrProcessDomainUnavailable
+	}
+	return reader, nil
 }
 
 func (h *ShellHandler) groupPath(operationID string) string {
@@ -1670,6 +2714,20 @@ func (h *ShellHandler) completeOperation(id string) {
 func (h *ShellHandler) operationMayStartLocked(id string) bool {
 	state, exists := h.operations[id]
 	return exists && state.phase == operationPreparing
+}
+
+// A completed preflight has no running cgroup. Do not undo a concurrent stop
+// while restoring the original command's launch state.
+func (h *ShellHandler) prepareAfterRegressionPairPreflight(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state, exists := h.operations[id]
+	if !exists || state.groupPath != "" || (state.phase != operationPreparing && state.phase != operationRunning) {
+		return false
+	}
+	state.phase = operationPreparing
+	h.operations[id] = state
+	return true
 }
 
 func (h *ShellHandler) requestStop(id string) (string, bool) {

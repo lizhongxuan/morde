@@ -97,6 +97,9 @@ type cloudDSHRuntimeStartupError struct {
 	err     error
 }
 
+// This is the account Runtime wire contract, independent of checkpoint engine version.
+const cloudDSHAccountRuntimeProtocolVersion = 3
+
 func (e *cloudDSHRuntimeStartupError) Error() string               { return e.message }
 func (e *cloudDSHRuntimeStartupError) Unwrap() error               { return e.err }
 func (e *cloudDSHRuntimeStartupError) RuntimeStartupStage() string { return e.stage }
@@ -178,6 +181,11 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 	}
 	if found && current.State != app.AccountAgentRuntimeStopped {
 		if current.State != app.AccountAgentRuntimeStopping && time.Until(current.LeaseExpiresAt) > 0 {
+			// A failed start keeps its lease until Guardian can attest the stop.
+			// A subsequent coordinator can still use the text-only fallback.
+			if current.State == app.AccountAgentRuntimeFailed && current.FailureReason == execution.RuntimeFailureStartup {
+				return nil, cloudDSHStartupFailure("stale_runtime_recovery", "previous account Agent Runtime startup failed and is awaiting recovery", nil)
+			}
 			return nil, errors.New("account Agent Runtime lease is active in another worker")
 		}
 		if err := m.stopUnattachedRuntime(ctx, current.Fence); err != nil {
@@ -240,10 +248,14 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 		_ = process.Output.Close()
 		return nil, failStartup(cloudDSHStartupFailure("runtime_handshake_timeout", "account Agent Runtime handshake did not complete", ctx.Err()))
 	case item := <-frames:
-		if item.err != nil || !validAccountRuntimeReady(item.frame, runtime) {
+		stage := "runtime_handshake_response"
+		if item.err == nil {
+			stage = accountRuntimeReadyFailureStage(item.frame, runtime)
+		}
+		if stage != "" {
 			_ = process.Input.Close()
 			_ = process.Output.Close()
-			return nil, failStartup(cloudDSHStartupFailure("runtime_handshake_response", "account Agent Runtime handshake is invalid", item.err))
+			return nil, failStartup(cloudDSHStartupFailure(stage, "account Agent Runtime handshake is invalid or incompatible", item.err))
 		}
 	}
 	ready, err := m.options.Control.Ready(ctx, runtime.Fence)
@@ -266,31 +278,63 @@ func (m *CloudDSHAccountRuntimeManager) Acquire(ctx context.Context, ownerID, co
 }
 
 func validAccountRuntimeReady(raw []byte, runtime app.AccountAgentRuntime) bool {
+	return accountRuntimeReadyFailureStage(raw, runtime) == ""
+}
+
+func accountRuntimeReadyFailureStage(raw []byte, runtime app.AccountAgentRuntime) string {
+	const invalid = "runtime_handshake_response"
+	const mismatch = "runtime_protocol_mismatch"
 	if !uniqueCloudDSHJSON(raw) {
-		return false
+		return invalid
 	}
 	var frame struct {
-		Type       string `json:"type"`
-		Version    int    `json:"version"`
-		ServerID   string `json:"server_instance_id"`
-		OwnerID    string `json:"owner_id"`
-		RuntimeID  string `json:"runtime_id"`
-		Generation int64  `json:"runtime_generation"`
-		MaxTasks   int    `json:"max_concurrent_tasks"`
-		Engine     string `json:"engine_version"`
+		Type       string          `json:"type"`
+		Version    int             `json:"version"`
+		ServerID   string          `json:"server_instance_id"`
+		OwnerID    string          `json:"owner_id"`
+		RuntimeID  string          `json:"runtime_id"`
+		Generation int64           `json:"runtime_generation"`
+		MaxTasks   int             `json:"max_concurrent_tasks"`
+		Engine     string          `json:"engine_version"`
+		Protocol   json.RawMessage `json:"runtime_protocol_version"`
 	}
 	var keys map[string]json.RawMessage
-	if json.Unmarshal(raw, &keys) != nil || len(keys) != 8 {
-		return false
+	expectedKeys := []string{"type", "version", "server_instance_id", "owner_id", "runtime_id", "runtime_generation",
+		"max_concurrent_tasks", "engine_version"}
+	if json.Unmarshal(raw, &keys) != nil || (len(keys) != len(expectedKeys) && len(keys) != len(expectedKeys)+1) {
+		return invalid
+	}
+	for _, key := range expectedKeys {
+		if _, ok := keys[key]; !ok {
+			return invalid
+		}
+	}
+	_, hasProtocol := keys["runtime_protocol_version"]
+	if len(keys) == len(expectedKeys)+1 && !hasProtocol {
+		return invalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&frame) != nil {
-		return false
+		return invalid
 	}
-	return frame.Type == "runtime_ready" && frame.Version == 1 && frame.ServerID == runtime.Fence.ServiceInstanceID &&
-		frame.OwnerID == runtime.Fence.OwnerID && frame.RuntimeID == runtime.Fence.RuntimeID &&
-		frame.Generation == runtime.Fence.RuntimeGeneration && frame.MaxTasks == runtime.MaxConcurrentTasks && frame.Engine == cloudDSHEngineVersion
+	if frame.Type != "runtime_ready" || frame.Version != 1 || frame.ServerID != runtime.Fence.ServiceInstanceID ||
+		frame.OwnerID != runtime.Fence.OwnerID || frame.RuntimeID != runtime.Fence.RuntimeID ||
+		frame.Generation != runtime.Fence.RuntimeGeneration || frame.MaxTasks != runtime.MaxConcurrentTasks ||
+		frame.Engine != cloudDSHEngineVersion {
+		return invalid
+	}
+	if !hasProtocol {
+		return mismatch
+	}
+	var protocol int
+	if json.Unmarshal(frame.Protocol, &protocol) != nil || protocol < 1 {
+		return invalid
+	}
+	if protocol != cloudDSHAccountRuntimeProtocolVersion {
+		return mismatch
+	}
+	return ""
 }
 
 func (m *CloudDSHAccountRuntimeManager) stopUnattachedRuntime(ctx context.Context, fence app.AccountAgentRuntimeFence) error {
@@ -902,28 +946,70 @@ func (s *cloudDSHAccountRuntimeSession) admitTaskProcess(task *cloudDSHAccountTa
 	if json.Unmarshal(frame["container_pid"], &pid) != nil || pid < 1 || json.Unmarshal(frame["runtime_sequence"], &sequence) != nil || sequence != task.sequence {
 		return errors.New("account Agent Runtime Task process identity is invalid")
 	}
+	// Serialize Guardian operations for this task without blocking failure notifications.
+	if err := task.lockGuardian(task.ctx); err != nil {
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", err))
+		return nil
+	}
+	task.mu.Lock()
+	if task.guardianStopping || task.ctx.Err() != nil {
+		task.mu.Unlock()
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
+		return nil
+	}
 	guard := dshguardian.TaskProcessGuard{RuntimeFence: s.runtime.Fence, TaskFence: task.fence,
 		RuntimeContainerID: s.process.ContainerID, ContainerPID: pid, NonceSHA256: task.nonceSHA256, ExpiresAt: task.expiresAt}
+	task.mu.Unlock()
 	if err := s.manager.options.Guardian.ArmTaskProcess(task.ctx, guard); err != nil {
+		task.unlockGuardian()
 		task.fail(cloudDSHStartupFailure("task_guardian_arm", "guardian could not isolate the task process", err))
+		return nil
+	}
+	task.mu.Lock()
+	stopping := task.guardianStopping || task.ctx.Err() != nil
+	if stopping {
+		task.guard = &guard
+	}
+	task.mu.Unlock()
+	if stopping {
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
 		return nil
 	}
 	if err := s.manager.options.Guardian.StartedTaskProcess(task.ctx, guard); err != nil {
 		task.mu.Lock()
 		task.guard = &guard
 		task.mu.Unlock()
+		task.unlockGuardian()
 		task.fail(cloudDSHStartupFailure("task_guardian_started", "guardian could not verify the isolated task process", err))
 		return nil
 	}
 	task.mu.Lock()
 	task.guard = &guard
+	stopping = task.guardianStopping || task.ctx.Err() != nil
 	task.mu.Unlock()
+	if stopping {
+		task.unlockGuardian()
+		task.fail(cloudDSHStartupFailure("task_guardian_stopping", "task process admission was stopped", nil))
+		return nil
+	}
 	admit := map[string]any{"type": "task_process_admit", "server_instance_id": s.runtime.Fence.ServiceInstanceID,
 		"runtime_id": s.runtime.Fence.RuntimeID, "runtime_generation": s.runtime.Fence.RuntimeGeneration,
 		"runtime_sequence": task.sequence, "task_id": task.fence.TaskID, "owner_id": task.fence.OwnerID,
 		"agent_id": task.fence.AgentInstanceID, "session_id": task.fence.AgentSessionID,
 		"generation": task.fence.AgentGeneration, "authorization_version": task.fence.AuthorizationVersion}
-	if err := s.input.WriteFrame(task.ctx, admit); err != nil {
+	done, err := s.input.writeTaskAdmission(task.ctx, task, admit)
+	if err != nil {
+		task.unlockGuardian()
+	} else {
+		select {
+		case err = <-done:
+		case <-task.ctx.Done():
+			err = context.Cause(task.ctx)
+		}
+	}
+	if err != nil {
 		task.fail(cloudDSHStartupFailure("task_process_admission_send", "account Agent Runtime could not admit the isolated Task process", err))
 	}
 	return nil
@@ -1067,7 +1153,15 @@ func (s *cloudDSHAccountRuntimeSession) renewTask(ctx context.Context, task *clo
 	if err := s.manager.renewAccountRuntime(ctx, s); err != nil {
 		return err
 	}
+	if err := task.lockGuardian(ctx); err != nil {
+		return fmt.Errorf("guardian task process renewal unavailable: %w", err)
+	}
+	defer task.unlockGuardian()
 	task.mu.Lock()
+	if task.guardianStopping {
+		task.mu.Unlock()
+		return errors.New("guardian task process is stopping")
+	}
 	guard := task.guard
 	if guard != nil {
 		updated := *guard
@@ -1086,6 +1180,13 @@ func (s *cloudDSHAccountRuntimeSession) renewTask(ctx context.Context, task *clo
 }
 
 func (s *cloudDSHAccountRuntimeSession) stopTask(ctx context.Context, task *cloudDSHAccountTask) error {
+	task.mu.Lock()
+	task.guardianStopping = true
+	task.mu.Unlock()
+	if err := task.lockGuardian(ctx); err != nil {
+		return fmt.Errorf("guardian task process stop unavailable: %w", err)
+	}
+	defer task.unlockGuardian()
 	task.mu.Lock()
 	guard := task.guard
 	task.mu.Unlock()
@@ -1152,19 +1253,44 @@ func (s *cloudDSHAccountRuntimeSession) stopTask(ctx context.Context, task *clou
 }
 
 type cloudDSHAccountTask struct {
-	ctx         context.Context
-	fence       app.AgentInstanceFence
-	sequence    int64
-	nonceSHA256 string
-	expiresAt   time.Time
-	mu          sync.Mutex
-	guard       *dshguardian.TaskProcessGuard
-	events      chan cloudDSHRead
-	started     chan error
-	failed      chan struct{}
-	terminal    bool // Protected by the account Runtime session mutex.
-	failure     error
+	ctx              context.Context
+	fence            app.AgentInstanceFence
+	sequence         int64
+	nonceSHA256      string
+	expiresAt        time.Time
+	guardianOnce     sync.Once
+	guardianLock     chan struct{}
+	guardianStopping bool // Protected by mu.
+	mu               sync.Mutex
+	guard            *dshguardian.TaskProcessGuard
+	events           chan cloudDSHRead
+	started          chan error
+	failed           chan struct{}
+	terminal         bool // Protected by the account Runtime session mutex.
+	failure          error
 }
+
+func (t *cloudDSHAccountTask) lockGuardian(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("guardian task process context is unavailable")
+	}
+	t.guardianOnce.Do(func() {
+		t.guardianLock = make(chan struct{}, 1)
+		t.guardianLock <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.guardianLock:
+		if err := ctx.Err(); err != nil {
+			t.unlockGuardian()
+			return err
+		}
+		return nil
+	}
+}
+
+func (t *cloudDSHAccountTask) unlockGuardian() { t.guardianLock <- struct{}{} }
 
 func (t *cloudDSHAccountTask) fail(err error) {
 	t.mu.Lock()
@@ -1203,6 +1329,7 @@ var cloudDSHAccountTaskStartKeys = map[string]struct{}{
 	"prompt": {}, "initial_message": {}, "initial_context": {}, "revision_messages": {}, "resume": {},
 	"checkpoint_through_seq": {}, "checkpoint_sha256": {}, "max_tokens": {}, "context_window_tokens": {},
 	"background_jobs": {}, "step_retry": {}, "model_budget_admission": {}, "model_recovery": {}, "agent_tool_profile": {},
+	"harness_binding": {},
 }
 
 func validCloudDSHAccountTaskStartFrame(frame map[string]any) bool {
@@ -1318,6 +1445,49 @@ func (p *cloudDSHAccountTaskPipes) Close() error { return nil }
 type cloudDSHRuntimeInput struct {
 	mu     sync.Mutex
 	target io.WriteCloser
+}
+
+// writeTaskAdmission transfers the task's Guardian operation lock to the
+// writer until it actually finishes, even when the caller's context ends.
+func (w *cloudDSHRuntimeInput) writeTaskAdmission(ctx context.Context, task *cloudDSHAccountTask, frame any) (<-chan error, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(frame); err != nil || buffer.Len() > cloudDSHMaxFrame {
+		return nil, errors.New("dsh output frame is invalid")
+	}
+	encoded := buffer.Bytes()
+	done := make(chan error, 1)
+	go func() {
+		defer task.unlockGuardian()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		task.mu.Lock()
+		stopping := task.guardianStopping
+		task.mu.Unlock()
+		if err := context.Cause(ctx); err != nil {
+			done <- err
+			return
+		}
+		if stopping {
+			done <- errors.New("guardian task process is stopping")
+			return
+		}
+		for len(encoded) > 0 {
+			n, err := w.target.Write(encoded)
+			if err != nil {
+				done <- fmt.Errorf("dsh output connection failed: %w", err)
+				return
+			}
+			if n < 1 || n > len(encoded) {
+				done <- io.ErrShortWrite
+				return
+			}
+			encoded = encoded[n:]
+		}
+		done <- nil
+	}()
+	return done, nil
 }
 
 func (w *cloudDSHRuntimeInput) WriteFrame(ctx context.Context, frame any) error {

@@ -25,7 +25,7 @@ func TestDurableRecoveredToolAdmissionRebindsCheckpointUnderNewAgentGeneration(t
 	recovered.ThroughSequence = 15
 	if err := fixture.route.store.WithTx(ctx, func(tx pgx.Tx) error {
 		return persistTaskAgentToolCallAdmission(ctx, tx, recovered, app.AgentOperationKey(callID),
-			recovered.AgentRootSessionID, recovered.ThroughSequence, true)
+			recovered.AgentRootSessionID, recovered.ThroughSequence, true, false)
 	}); err != nil {
 		t.Fatalf("rebind a durable recovered tool admission: %v", err)
 	}
@@ -45,8 +45,8 @@ through_sequence,root_through_sequence FROM task_agent_tool_call_admissions WHER
 	}
 
 	for name, testCase := range map[string]struct {
-		fence          app.ModelTaskFence
-		allowRebind    bool
+		fence       app.ModelTaskFence
+		allowRebind bool
 	}{
 		"changed session remains rejected": {fence: func() app.ModelTaskFence {
 			value := recovered
@@ -72,7 +72,7 @@ through_sequence,root_through_sequence FROM task_agent_tool_call_admissions WHER
 		t.Run(name, func(t *testing.T) {
 			err := fixture.route.store.WithTx(ctx, func(tx pgx.Tx) error {
 				return persistTaskAgentToolCallAdmission(ctx, tx, testCase.fence, app.AgentOperationKey(callID),
-					recovered.AgentRootSessionID, testCase.fence.ThroughSequence, testCase.allowRebind)
+					recovered.AgentRootSessionID, testCase.fence.ThroughSequence, testCase.allowRebind, false)
 			})
 			if domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 				t.Fatalf("unproven admission rebind error = %v; want idempotency conflict", err)

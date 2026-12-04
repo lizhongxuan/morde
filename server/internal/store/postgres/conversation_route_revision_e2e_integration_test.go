@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os/exec"
@@ -298,8 +299,13 @@ func TestConversationRevisionStopsRealAgentAndRestartsWithLatestMessages(t *test
 	}
 	assertStarted(true)
 	var changes []string
+	const replayedRevisionClientID = "revision-e2e-003"
 	for index, text := range []string{"Only include revenue", "Use Chinese headings"} {
-		message := f.receive(t, "revision-e2e-00"+string(rune('2'+index)), text, app.ConversationRoutingInput{ReferenceTaskID: taskID})
+		clientID := "revision-e2e-002"
+		if index == 1 {
+			clientID = replayedRevisionClientID
+		}
+		message := f.receive(t, clientID, text, app.ConversationRoutingInput{ReferenceTaskID: taskID})
 		snapshot, err = f.store.LoadConversationRouteSnapshot(ctx, message)
 		if err != nil || len(snapshot.Context.Candidates) != 1 {
 			t.Fatalf("revision snapshot: %+v err=%v", snapshot, err)
@@ -506,5 +512,55 @@ FROM task_revision_starts WHERE task_id=$1`, taskID).Scan(&initialStarts, &skipp
 		if finalMessages != 1 {
 			t.Fatalf("reconnect attempt %d: got %d final task sources, want one", attempt, finalMessages)
 		}
+	}
+
+	// Replaying the receipt for the second revision after it has already been
+	// delivered must return the same message and must not enqueue another route
+	// or Task execution.
+	replaySource, found, err := f.store.FindConversationMessageByClientID(ctx, f.ownerID, "", f.conversation.ID,
+		replayedRevisionClientID, f.instanceID)
+	if err != nil || !found || replaySource.ID != changes[1] || replaySource.Content != "Use Chinese headings" {
+		t.Fatalf("find second revision before receipt replay: message=%+v found=%t err=%v", replaySource, found, err)
+	}
+	replayMessage := replaySource
+	replayMessage.TaskID = "" // AcceptConversationMessage only permits an unassociated candidate message.
+	replayHash := sha256.Sum256([]byte(replayedRevisionClientID))
+	replayed, replayedReceipt, err := f.store.AcceptConversationMessage(ctx, app.ConversationMessageReceipt{
+		Message: replayMessage, ServiceInstanceID: f.instanceID, ClientID: replayedRevisionClientID,
+		RequestHash: replayHash[:], Input: app.ConversationRoutingInput{ReferenceTaskID: taskID,
+			ModelID: "p1234567", Budget: task.Budget{ActiveSeconds: 120, ToolCalls: 5, ModelTokens: 1000}},
+		Authorization: f.authorization,
+	})
+	if err != nil || !replayedReceipt || replayed.ID != changes[1] || string(replayed.DeliveryStatus) != "applied" {
+		t.Fatalf("second revision receipt replay: message=%+v replayed=%t err=%v", replayed, replayedReceipt, err)
+	}
+	var receiptCount, appliedCount, routedCount int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE m.delivery_status='applied'),
+count(*) FILTER (WHERE r.state='routed') FROM conversation_message_routes r
+JOIN conversation_messages m ON m.id=r.message_id
+WHERE r.actor_id=$1 AND r.conversation_id=$2 AND r.client_message_id=$3`,
+		f.ownerID, f.conversation.ID, replayedRevisionClientID).Scan(&receiptCount, &appliedCount, &routedCount); err != nil ||
+		receiptCount != 1 || appliedCount != 1 || routedCount != 1 {
+		t.Fatalf("second revision receipt after replay: receipts=%d applied=%d routed=%d err=%v",
+			receiptCount, appliedCount, routedCount, err)
+	}
+	var currentRevision, desiredRevision int64
+	var revisionIntentCount, latestStartCount int
+	if err := f.store.pool.QueryRow(ctx, `SELECT t.current_revision,t.desired_revision,
+(SELECT count(*) FROM task_revision_intents i WHERE i.task_id=t.id),
+(SELECT count(*) FROM task_revision_starts s WHERE s.task_id=t.id AND s.revision=2)
+FROM tasks t WHERE t.id=$1`, taskID).Scan(&currentRevision, &desiredRevision, &revisionIntentCount, &latestStartCount); err != nil ||
+		currentRevision != 2 || desiredRevision != 2 || revisionIntentCount != 2 || latestStartCount != 1 {
+		t.Fatalf("Task revision state after receipt replay: current=%d desired=%d intents=%d rev2 starts=%d err=%v",
+			currentRevision, desiredRevision, revisionIntentCount, latestStartCount, err)
+	}
+	model.mu.Lock()
+	modelCallCount := len(model.calls)
+	model.mu.Unlock()
+	if modelCallCount != 3 {
+		t.Fatalf("receipt replay repeated model execution: calls=%d, want 3", modelCallCount)
+	}
+	if _, found, err := f.store.ClaimNextTask(ctx, "revision-replay-worker", 5*time.Minute); err != nil || found {
+		t.Fatalf("receipt replay queued another Task execution: found=%t err=%v", found, err)
 	}
 }

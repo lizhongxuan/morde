@@ -8,9 +8,11 @@
 
 本地验证可先运行 `curl -fsSG --data-urlencode 'q=latest AI news' --data-urlencode 'format=json' http://127.0.0.1:8189/search`，再在 `server/` 运行 `CH_TEST_BUILTIN_SEARCH_SCRIPT="$(cd .. && pwd)/deploy/single/search/node_modules/mcp-searxng/dist/cli.js" go test ./internal/mcpconnector -run TestBuiltinSearchWithLocalSearxng -count=1`。若需验证完整新闻发现、精确标题/发布方查找、发布方正文与日期候选，可在 `server/` 运行 `CH_TEST_BUILTIN_SEARCH_SCRIPT=<本机 mcp-searxng cli.js 绝对路径> go test ./internal/app -run '^TestBuiltinSearchIntegrationWithLocalSearxng$' -count=1 -v`；配置此集成环境后，找不到直接来源或正文不含相同日期候选会使测试失败，不能用聚合链接或跳过子测试获得 PASS。测试只发送合成搜索词，不发送本地文件。
 
+普通网页查询同时启用 SearXNG 的 360 和 Yandex 通用搜索，与其他通用搜索引擎一起提供候选。候选页面仍需由 Agent 读取并核实，搜索结果为空时应如实报告。
+
 ## 当前本地 Lima 虚拟机
 
-当前 `morde-f01-u2604` 是 arm64 Ubuntu 26.04，软件源提供 Node.js 22.22.1；实际版本需在安装时再次确认。Portal 使用 `mordeportal` 账号，不能遍历 macOS 用户的 Desktop，因此其脚本应安装在 `mordeportal` 可读、由管理员管理的目录，如 `/opt/morde-search/node_modules/mcp-searxng/dist/cli.js`。在虚拟机安装 Node.js 22+ 和 npm 后，应将本目录的 `package.json`、`package-lock.json`、`apply-mcp-searxng-patch.mjs` 与 `patches/` 目录（含 `page-date.mjs` 和 `github-code-view.mjs`） 放在 `/opt/morde-search`，执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` 和 `node /opt/morde-search/apply-mcp-searxng-patch.mjs`，并检查 Portal 账号对安装目录有读取和遍历权限；不要以 Portal 服务账号写入依赖。Morde patcher 会核对上游包名、版本和源码锚点，版本不匹配时拒绝修改。
+当前 `morde-f01-u2604` 是 arm64 Ubuntu 26.04，软件源提供 Node.js 22.22.1；实际版本需在安装时再次确认。Portal 使用 `mordeportal` 账号，不能遍历 macOS 用户的 Desktop，因此其脚本应安装在 `mordeportal` 可读、由管理员管理的目录，如 `/opt/morde-search/node_modules/mcp-searxng/dist/cli.js`。在虚拟机安装 Node.js 22+ 和 npm 后，应将本目录的 `package.json`、`package-lock.json`、`apply-mcp-searxng-patch.mjs` 与完整 `patches/` 目录放在 `/opt/morde-search`，执行 `npm ci --omit=dev --ignore-scripts --no-audit --no-fund` 和 `node /opt/morde-search/apply-mcp-searxng-patch.mjs`，并检查 Portal 账号对安装目录有读取和遍历权限；不要以 Portal 服务账号写入依赖。Morde patcher 会核对上游包名、版本和源码锚点，版本不匹配时拒绝修改；缺少正文或编码补丁时，Portal 会拒绝网页读取但不因此阻止服务启动，安装补丁并重启后恢复读取。搜索能否使用仍取决于其脚本和依赖是否完整。
 
 本地补丁回归：在本目录运行 `npm run test:morde-patches`，仅使用离线 HTML fixture；它不访问网页或发送文件。
 
@@ -32,6 +34,8 @@ Portal 配置模板默认启用内置搜索；启用前必须完成 SearXNG、No
 
 ## 普通网页的正文优先提取
 
-参考 [OpenClaw 的正文提取与回退](https://github.com/openclaw/openclaw/blob/ec90f8b46052de1536506bbebcb26f302552235b/src/agents/tools/web-fetch-utils.ts#L561)，在原有 `web_url_read` 后处理内优先转换唯一且有正文的 HTML `article`。保留标题、代码块、表格和原有未验证日期候选；弱信号、多文章或提取失败时退回原整页转换。GitHub 的仓库、分支、提交固定链接和源码匹配仍优先，不增加搜索依赖、出站请求、外部提取服务或权限。URL 与重定向校验、原始内容检查、分页和取消边界保持不变。新增解析使用上游已经锁定的 `node-html-parser` 版本，无运行脚本。
+参考 [OpenClaw 的正文提取与回退](https://github.com/openclaw/openclaw/blob/ec90f8b46052de1536506bbebcb26f302552235b/src/agents/tools/web-fetch-utils.ts#L561)，在原有 `web_url_read` 后处理内优先转换唯一且有正文的 HTML `article`。没有 `article` 标签时，仅在页面存在唯一的带日期标题和足够正文的内容区时提取；弱信号、多文章或提取失败时退回原整页转换。读取 HTML 时优先使用 HTTP 声明的字符集，否则识别前 4096 字节内的 HTML 字符集声明；不支持的声明会报错，避免把乱码当作正文。保留标题、代码块、表格和原有未验证日期候选，仍由 Agent 核实发布日期。GitHub 的仓库、分支、提交固定链接和源码匹配仍优先，不增加搜索依赖、出站请求、外部提取服务或权限。URL 与重定向校验、原始内容检查、分页和取消边界保持不变。新增解析使用上游已经锁定的 `node-html-parser` 版本，无运行脚本。
 
-`npm run test:morde-patches` 以本地 HTML fixture 验证导航不会挤占正文、代码和日期仍可读、短 stub 回退、GitHub 固定分支及拒绝非 HTTPS 跳转/私网策略；它不等同于 PC 的模型选择或工具调用端到端验收。
+`npm run test:morde-patches` 以本地 HTML fixture 验证导航不会挤占正文、中文编码和日期可读、短 stub 回退、GitHub 固定分支及拒绝非 HTTPS 跳转/私网策略。也可设置 `CH_TEST_BUILTIN_SEARCH_SCRIPT`、`CH_TEST_NEWS_SOURCE_URL`、`CH_TEST_NEWS_SOURCE_TITLE`、`CH_TEST_NEWS_SOURCE_DATE` 和 `CH_TEST_NEWS_SOURCE_BODY`，运行 `go test ./internal/mcpconnector -run '^TestBuiltinSearchReadsPublicNewsPage$' -count=1` 验证指定的公开新闻原文；该测试会访问指定 URL。这些检查不等同于 PC 的模型选择或工具调用端到端验收。
+
+在此基础上配置隔离的本机 `CH_TEST_DATABASE_URL`、可通过 `127.0.0.1:8189` 访问的搜索服务，以及 `CH_TEST_LIVE_NEWS_QUERY`，可运行 `go test ./internal/worker -run '^TestDSHLiveNewsSearchAndRead$' -count=1`：它检查真实 DSH、MCP、搜索结果和原文是否贯通并记录操作。该用例的模型是测试替身，不证明真实模型或 PC 对话成功。

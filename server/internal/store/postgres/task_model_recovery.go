@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -61,9 +62,9 @@ func (s *Store) ScheduleTaskModelRecovery(ctx context.Context, command app.TaskM
 		}
 		locked, err := lockAuthorizedAgentTask(ctx, tx, fence)
 		if err != nil {
-			if replayedIntent, found, replayErr := loadTaskModelRecoveryIntent(ctx, tx, command.Task.ID, ownerID, intent.TaskRevision, true); replayErr != nil {
+			if replayedIntent, found, replayErr := readTaskModelRecoveryIntent(ctx, tx, command.Task.ID, ownerID, intent.TaskRevision, intent.Attempt, true); replayErr != nil {
 				return errors.Join(err, replayErr)
-			} else if found && matchesTaskModelRecoveryCommand(replayedIntent, command, intent.RecoveryCallID) &&
+			} else if found && sameTaskModelRecoveryIntent(replayedIntent, intent) && replayedIntent.Automatic == intent.Automatic &&
 				validTaskModelRecoveryReplayState(ctx, tx, replayedIntent) {
 				result, accepted = replayedIntent, true
 				return nil
@@ -72,7 +73,7 @@ func (s *Store) ScheduleTaskModelRecovery(ctx context.Context, command app.TaskM
 		}
 		if locked.InitiatorID != command.Task.InitiatorID || locked.ProjectID != command.Task.ProjectID ||
 			locked.Generation != command.Task.AgentGeneration || locked.SessionID != command.Task.AgentSessionID ||
-			locked.CheckpointThrough != command.CheckpointThroughSequence || !bytes.Equal(locked.CheckpointDigest, command.CheckpointDigest) {
+			locked.CheckpointThrough != intent.ResumeThroughSequence || !bytes.Equal(locked.CheckpointDigest, intent.ResumeDigest) {
 			return domain.NewError(domain.CodeConflict, "task checkpoint changed before recovery")
 		}
 		current, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: command.Task.ID, OwnerID: ownerID})
@@ -95,13 +96,35 @@ func (s *Store) ScheduleTaskModelRecovery(ctx context.Context, command app.TaskM
 			previous.Fence.EngineVersion != fence.EngineVersion || previous.Fence.ProfileVersion != fence.ProfileVersion {
 			return domain.NewError(domain.CodeConflict, "task Agent stop is unconfirmed")
 		}
-		if err := verifyTaskModelRecoveryCheckpoint(ctx, tx, command.Task, command.CheckpointThroughSequence, command.CheckpointDigest); err != nil {
+		if err := verifyTaskModelRecoveryCheckpoint(ctx, tx, command.Task, intent.ResumeThroughSequence, intent.ResumeDigest); err != nil {
 			return err
 		}
-		if existing, found, err := loadTaskModelRecoveryIntent(ctx, tx, command.Task.ID, ownerID, intent.TaskRevision, true); err != nil {
+		if intent.ResumeThroughSequence > intent.CheckpointThroughSequence {
+			if err := verifyTaskModelRecoveryCheckpointHistory(ctx, tx, command.Task, intent.CheckpointThroughSequence, intent.CheckpointDigest); err != nil {
+				return err
+			}
+		}
+		existing, found, err := loadTaskModelRecoveryIntent(ctx, tx, command.Task.ID, ownerID, intent.TaskRevision, true)
+		if err != nil {
 			return err
+		}
+		if intent.Attempt == 2 {
+			previous := command.Task.ModelRecovery
+			if !found || existing.State != task.ModelRecoveryAttempting || !existing.Automatic ||
+				!sameTaskModelRecoveryIntent(existing, *previous) || existing.RecoveryCallID != intent.FailedLedgerCallID {
+				return domain.NewError(domain.CodeConflict, "previous Task model recovery is not the active attempt")
+			}
+			result, err := tx.Exec(ctx, `UPDATE task_model_recovery_schedules SET state='spent',updated_at=clock_timestamp()
+WHERE task_id=$1 AND task_revision=$2 AND attempt=1 AND state='attempting' AND recovery_call_id=$3`,
+				intent.TaskID, intent.TaskRevision, existing.RecoveryCallID)
+			if err != nil {
+				return fmt.Errorf("finish rejected Task model recovery attempt: %w", err)
+			}
+			if result.RowsAffected() != 1 {
+				return domain.NewError(domain.CodeConflict, "previous Task model recovery changed")
+			}
 		} else if found {
-			if !matchesTaskModelRecoveryCommand(existing, command, intent.RecoveryCallID) {
+			if !sameTaskModelRecoveryIntent(existing, intent) || existing.Automatic != intent.Automatic {
 				return domain.NewError(domain.CodeConflict, "a different recovery is already recorded for this Task revision")
 			}
 			return domain.NewError(domain.CodeConflict, "Task recovery has already been scheduled")
@@ -118,19 +141,21 @@ func (s *Store) ScheduleTaskModelRecovery(ctx context.Context, command app.TaskM
 			return err
 		}
 		intent.EventSequence = sequence
-		if err := insertTaskModelRecoveryIntent(ctx, tx, intent); err != nil {
+		var delay time.Duration
+		if evidence.Kind == app.TaskModelRecoveryFailureProviderReject {
+			delay, _ = app.ModelRetryDelay(intent.Attempt, evidence.RetryAfter, app.ModelRetryDurableHorizon, rand.Float64)
+		}
+		if err := insertTaskModelRecoveryIntent(ctx, tx, &intent, delay); err != nil {
 			return err
 		}
 		payload, err := json.Marshal(map[string]any{"status": string(status), "reason": reason,
-			"revision": intent.TaskRevision, "recovery_state": string(intent.State)})
+			"revision": intent.TaskRevision, "recovery_state": string(intent.State), "recovery_attempt": intent.Attempt})
 		if err != nil {
 			return fmt.Errorf("encode task model recovery event: %w", err)
 		}
 		if err := insertTaskEvent(ctx, tx, task.Event{TaskID: command.Task.ID, Sequence: sequence, Type: eventType, Payload: payload}); err != nil {
 			return err
 		}
-		intent.CreatedAt = time.Now().UTC()
-		intent.UpdatedAt = intent.CreatedAt
 		result = intent
 		accepted = true
 		return nil
@@ -219,13 +244,13 @@ func (s *Store) RequestTaskModelRecoveryRetry(ctx context.Context, idempotency a
 			intent.AuthorizationVersion != command.AuthorizationVersion || intent.InitiatorID != command.InitiatorID ||
 			intent.TaskRevision != command.TaskRevision || current.AgentSessionID != intent.AgentSessionID ||
 			current.AgentInstanceID != intent.AgentInstanceID || current.AgentGeneration != intent.AgentGeneration ||
-			current.CheckpointThroughSeq != intent.CheckpointThroughSequence ||
-			!bytes.Equal(current.CheckpointDigest, intent.CheckpointDigest) {
+			current.CheckpointThroughSeq != intent.ResumeThroughSequence ||
+			!bytes.Equal(current.CheckpointDigest, intent.ResumeDigest) {
 			return domain.NewError(domain.CodeConflict, "Task recovery is no longer available")
 		}
 		checkpointTask := taskDomain(current)
 		checkpointTask.Lease.Version = intent.FailedLeaseVersion
-		if err := verifyTaskModelRecoveryCheckpoint(ctx, tx, checkpointTask, intent.CheckpointThroughSequence, intent.CheckpointDigest); err != nil {
+		if err := verifyTaskModelRecoveryCheckpoint(ctx, tx, checkpointTask, intent.ResumeThroughSequence, intent.ResumeDigest); err != nil {
 			return err
 		}
 		previous, err := lockAgentInstance(ctx, tx, command.TaskID, ownerID, intent.AgentGeneration)
@@ -313,8 +338,8 @@ func (s *Store) DeferAutomaticTaskModelRecovery(ctx context.Context, intent task
 		if current.InitiatorID != intent.InitiatorID || current.ProjectID != projectFence.projectID ||
 			current.InstanceID != fence.AgentInstanceID || current.Generation != fence.AgentGeneration || current.SessionID != intent.AgentSessionID ||
 			current.EngineVersion != intent.EngineVersion || current.ProfileVersion != intent.ProfileVersion ||
-			current.CheckpointThrough < intent.CheckpointThroughSequence ||
-			current.CheckpointThrough == intent.CheckpointThroughSequence && !bytes.Equal(current.CheckpointDigest, intent.CheckpointDigest) {
+			current.CheckpointThrough < intent.ResumeThroughSequence ||
+			current.CheckpointThrough == intent.ResumeThroughSequence && !bytes.Equal(current.CheckpointDigest, intent.ResumeDigest) {
 			return domain.NewError(domain.CodeConflict, "Task recovery checkpoint or authorization changed")
 		}
 		currentTask, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: intent.TaskID, OwnerID: ownerID})
@@ -405,8 +430,8 @@ func (s *Store) BeginTaskModelRecoveryAttempt(ctx context.Context, intent task.M
 		if current.InitiatorID != intent.InitiatorID || current.ProjectID != projectFence.projectID ||
 			current.InstanceID != fence.AgentInstanceID || current.Generation != fence.AgentGeneration || current.SessionID != intent.AgentSessionID ||
 			current.EngineVersion != intent.EngineVersion || current.ProfileVersion != intent.ProfileVersion ||
-			current.CheckpointThrough < intent.CheckpointThroughSequence ||
-			current.CheckpointThrough == intent.CheckpointThroughSequence && !bytes.Equal(current.CheckpointDigest, intent.CheckpointDigest) {
+			current.CheckpointThrough < intent.ResumeThroughSequence ||
+			current.CheckpointThrough == intent.ResumeThroughSequence && !bytes.Equal(current.CheckpointDigest, intent.ResumeDigest) {
 			return domain.NewError(domain.CodeConflict, "Task recovery checkpoint or authorization changed")
 		}
 		currentTask, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: intent.TaskID, OwnerID: ownerID})
@@ -437,21 +462,27 @@ func (s *Store) BeginTaskModelRecoveryAttempt(ctx context.Context, intent task.M
 		recoveryCheckpointTask := task.Task{ID: intent.TaskID, OwnerID: intent.OwnerID,
 			AgentInstanceID: intent.AgentInstanceID, AgentGeneration: intent.AgentGeneration, AgentSessionID: intent.AgentSessionID,
 			AgentEngineVersion: intent.EngineVersion, AgentProfileVersion: intent.ProfileVersion,
-			CheckpointThroughSequence: intent.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), intent.CheckpointDigest...),
+			CheckpointThroughSequence: intent.ResumeThroughSequence, CheckpointDigest: intent.ResumeDigest,
 			Lease:         task.Lease{Version: intent.FailedLeaseVersion},
 			Authorization: task.Authorization{Version: intent.AuthorizationVersion}}
-		if currentTask.CheckpointThroughSeq == intent.CheckpointThroughSequence {
+		if currentTask.CheckpointThroughSeq == intent.ResumeThroughSequence {
 			if err := verifyTaskModelRecoveryCheckpoint(ctx, tx, recoveryCheckpointTask,
-				intent.CheckpointThroughSequence, intent.CheckpointDigest); err != nil {
+				intent.ResumeThroughSequence, intent.ResumeDigest); err != nil {
 				return err
 			}
 		} else {
 			if err := verifyTaskModelRecoveryCheckpointHistory(ctx, tx, recoveryCheckpointTask,
-				intent.CheckpointThroughSequence, intent.CheckpointDigest); err != nil {
+				intent.ResumeThroughSequence, intent.ResumeDigest); err != nil {
 				return err
 			}
 			if err := verifyTaskModelRecoveryCurrentCheckpoint(ctx, tx, fence,
 				currentTask.CheckpointThroughSeq, currentTask.CheckpointDigest); err != nil {
+				return err
+			}
+		}
+		if intent.ResumeThroughSequence > intent.CheckpointThroughSequence {
+			if err := verifyTaskModelRecoveryCheckpointHistory(ctx, tx, recoveryCheckpointTask,
+				intent.CheckpointThroughSequence, intent.CheckpointDigest); err != nil {
 				return err
 			}
 		}
@@ -463,7 +494,8 @@ func (s *Store) BeginTaskModelRecoveryAttempt(ctx context.Context, intent task.M
 			return domain.NewError(domain.CodeConflict, "Task recovery attempt has already been consumed")
 		}
 		result, err := tx.Exec(ctx, `UPDATE task_model_recovery_schedules SET state='attempting',attempt_started_at=clock_timestamp(),updated_at=clock_timestamp()
-WHERE task_id=$1 AND task_revision=$2 AND state='scheduled' AND recovery_call_id=$3 AND checkpoint_digest=$4 AND toolset_digest=$5`,
+WHERE task_id=$1 AND task_revision=$2 AND state='scheduled' AND recovery_call_id=$3 AND checkpoint_digest=$4 AND toolset_digest=$5
+  AND (not_before IS NULL OR not_before <= clock_timestamp())`,
 			intent.TaskID, intent.TaskRevision, intent.RecoveryCallID, intent.CheckpointDigest, intent.ToolsetDigest)
 		if err != nil {
 			return fmt.Errorf("consume Task model recovery attempt: %w", err)
@@ -495,33 +527,27 @@ func (s *Store) GetTaskModelRecovery(ctx context.Context, taskID, actorID string
 func loadTaskModelRecoveryIntent(ctx context.Context, queryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, taskID, ownerID string, revision int64, lock bool) (task.ModelRecoveryIntent, bool, error) {
-	query := `SELECT task_id,owner_id,initiator_id,task_revision,authorization_version,agent_instance_id,agent_generation,
-agent_session_id,failed_lease_owner,failed_lease_version,engine_version,profile_version,failed_call_id,failed_model_id,failed_request_digest,failed_through_seq,checkpoint_through_seq,checkpoint_digest,
-toolset_digest,recovery_dsh_call_id,recovery_call_id,state,automatic,event_sequence,attempt_started_at,created_at,updated_at
-FROM task_model_recovery_schedules WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3`
+	return readTaskModelRecoveryIntent(ctx, queryer, taskID, ownerID, revision, 0, lock)
+}
+
+func readTaskModelRecoveryIntent(ctx context.Context, queryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, taskID, ownerID string, revision int64, attempt int, lock bool) (task.ModelRecoveryIntent, bool, error) {
+	query := `SELECT task_id,owner_id,initiator_id,task_revision,attempt,authorization_version,agent_instance_id,agent_generation,
+agent_session_id,failed_lease_owner,failed_lease_version,engine_version,profile_version,failed_call_id,failed_ledger_call_id,failed_model_id,failed_request_digest,failed_through_seq,checkpoint_through_seq,checkpoint_digest,
+resume_checkpoint_through_seq,resume_checkpoint_digest,toolset_digest,recovery_dsh_call_id,recovery_call_id,state,automatic,event_sequence,
+not_before,attempt_started_at,created_at,updated_at
+FROM task_model_recovery_schedules WHERE task_id=$1 AND owner_id=$2 AND task_revision=$3 AND ($4::integer=0 OR attempt=$4)
+ORDER BY attempt DESC LIMIT 1`
 	if lock {
 		query += ` FOR UPDATE`
 	}
-	var value task.ModelRecoveryIntent
-	var state string
-	var attemptStarted pgtype.Timestamptz
-	err := queryer.QueryRow(ctx, query, taskID, ownerID, revision).Scan(
-		&value.TaskID, &value.OwnerID, &value.InitiatorID, &value.TaskRevision, &value.AuthorizationVersion,
-		&value.AgentInstanceID, &value.AgentGeneration, &value.AgentSessionID, &value.FailedLeaseOwner, &value.FailedLeaseVersion,
-		&value.EngineVersion, &value.ProfileVersion,
-		&value.FailedCallID, &value.FailedModelID, &value.FailedRequestDigest,
-		&value.FailedThroughSequence, &value.CheckpointThroughSequence, &value.CheckpointDigest,
-		&value.ToolsetDigest, &value.RecoveryDSHCallID, &value.RecoveryCallID, &state, &value.Automatic, &value.EventSequence, &attemptStarted,
-		&value.CreatedAt, &value.UpdatedAt)
+	value, err := scanTaskModelRecoveryIntent(queryer.QueryRow(ctx, query, taskID, ownerID, revision, attempt))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return task.ModelRecoveryIntent{}, false, nil
 	}
 	if err != nil {
 		return task.ModelRecoveryIntent{}, false, fmt.Errorf("read Task model recovery schedule: %w", err)
-	}
-	value.State = task.ModelRecoveryState(state)
-	if attemptStarted.Valid {
-		value.AttemptStartedAt = &attemptStarted.Time
 	}
 	if !app.ValidTaskModelRecoveryIntent(value) {
 		return task.ModelRecoveryIntent{}, false, domain.NewError(domain.CodeInvalidState, "stored Task model recovery schedule is invalid")
@@ -529,16 +555,22 @@ FROM task_model_recovery_schedules WHERE task_id=$1 AND owner_id=$2 AND task_rev
 	return value, true, nil
 }
 
-func insertTaskModelRecoveryIntent(ctx context.Context, tx pgx.Tx, value task.ModelRecoveryIntent) error {
-	_, err := tx.Exec(ctx, `INSERT INTO task_model_recovery_schedules
+func insertTaskModelRecoveryIntent(ctx context.Context, tx pgx.Tx, value *task.ModelRecoveryIntent, delay time.Duration) error {
+	delayMilliseconds := (delay + time.Millisecond - 1).Milliseconds()
+	err := tx.QueryRow(ctx, `INSERT INTO task_model_recovery_schedules
 (task_id,owner_id,initiator_id,task_revision,authorization_version,agent_instance_id,agent_generation,agent_session_id,
 failed_lease_owner,failed_lease_version,engine_version,profile_version,failed_call_id,failed_model_id,failed_request_digest,failed_through_seq,checkpoint_through_seq,checkpoint_digest,toolset_digest,
-recovery_dsh_call_id,recovery_call_id,state,automatic,event_sequence)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+recovery_dsh_call_id,recovery_call_id,state,automatic,event_sequence,not_before,attempt,failed_ledger_call_id,
+resume_checkpoint_through_seq,resume_checkpoint_digest)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
+  CASE WHEN $25::bigint>0 THEN clock_timestamp()+$25::bigint*interval '1 millisecond' END,$26,$27,$28,$29)
+RETURNING not_before,created_at,updated_at`,
 		value.TaskID, value.OwnerID, value.InitiatorID, value.TaskRevision, value.AuthorizationVersion, value.AgentInstanceID,
 		value.AgentGeneration, value.AgentSessionID, value.FailedLeaseOwner, value.FailedLeaseVersion, value.EngineVersion, value.ProfileVersion, value.FailedCallID,
 		value.FailedModelID, value.FailedRequestDigest, value.FailedThroughSequence, value.CheckpointThroughSequence, value.CheckpointDigest, value.ToolsetDigest,
-		value.RecoveryDSHCallID, value.RecoveryCallID, string(value.State), value.Automatic, value.EventSequence)
+		value.RecoveryDSHCallID, value.RecoveryCallID, string(value.State), value.Automatic, value.EventSequence, delayMilliseconds,
+		value.Attempt, value.FailedLedgerCallID, value.ResumeThroughSequence, value.ResumeDigest).
+		Scan(&value.NotBefore, &value.CreatedAt, &value.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("persist Task model recovery schedule: %w", err)
 	}
@@ -549,11 +581,13 @@ func taskModelRecoveryIntentForCommand(command app.TaskModelRecoveryCommand) (ta
 	evidence := command.Failure.TaskModelRecoveryFailureEvidence()
 	fence := evidence.TaskFence
 	revision := *command.Task.CurrentRevision
-	recoveryCallID, err := app.TaskModelRecoveryCallID(command.Task.ID, revision, evidence.CallID, evidence.TaskFence.ThroughSequence)
-	if err != nil {
-		return task.ModelRecoveryIntent{}, err
+	failedCallID := evidence.CallID
+	attempt := 1
+	if fence.RecoveryCallID != "" {
+		attempt = 2
+		failedCallID = command.Task.ModelRecovery.FailedCallID
 	}
-	recoveryDSHCallID, err := app.TaskModelRecoveryDSHCallID(command.Task.ID, revision, evidence.CallID, evidence.TaskFence.ThroughSequence)
+	recoveryCallID, recoveryDSHCallID, err := app.TaskModelRecoveryAttemptIDs(command.Task.ID, revision, failedCallID, fence.ThroughSequence, attempt)
 	if err != nil {
 		return task.ModelRecoveryIntent{}, err
 	}
@@ -562,12 +596,14 @@ func taskModelRecoveryIntentForCommand(command app.TaskModelRecoveryCommand) (ta
 		state = task.ModelRecoveryScheduled
 	}
 	return task.ModelRecoveryIntent{TaskID: command.Task.ID, OwnerID: command.Task.OwnerID, InitiatorID: command.Task.InitiatorID,
-		TaskRevision: revision, AuthorizationVersion: fence.AuthorizationVersion, AgentInstanceID: fence.AgentInstanceID,
+		TaskRevision: revision, Attempt: attempt, AuthorizationVersion: fence.AuthorizationVersion, AgentInstanceID: fence.AgentInstanceID,
 		AgentGeneration: fence.AgentGeneration, AgentSessionID: fence.AgentSessionID, FailedLeaseOwner: fence.LeaseOwner,
 		FailedLeaseVersion: fence.LeaseVersion, EngineVersion: fence.EngineVersion,
-		ProfileVersion: fence.ProfileVersion, FailedCallID: evidence.CallID, FailedModelID: evidence.ModelID,
+		ProfileVersion: fence.ProfileVersion, FailedCallID: failedCallID, FailedLedgerCallID: failedTaskModelLedgerCallID(evidence),
+		FailedModelID:       evidence.ModelID,
 		FailedRequestDigest: append([]byte(nil), evidence.RequestDigest...), FailedThroughSequence: fence.ThroughSequence,
 		CheckpointThroughSequence: command.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), command.CheckpointDigest...),
+		ResumeThroughSequence: command.Task.CheckpointThroughSequence, ResumeDigest: append([]byte(nil), command.Task.CheckpointDigest...),
 		ToolsetDigest: append([]byte(nil), command.ToolsetDigest...), RecoveryDSHCallID: recoveryDSHCallID,
 		RecoveryCallID: recoveryCallID, State: state, Automatic: command.Auto}, nil
 }
@@ -587,7 +623,7 @@ func verifyTaskModelRecoveryCurrentTask(current sqlcgen.Task, command app.TaskMo
 		current.AgentGeneration != fence.AgentGeneration || current.AgentSessionID != fence.AgentSessionID ||
 		current.AgentEngineVersion != fence.EngineVersion || current.AgentProfileVersion != fence.ProfileVersion ||
 		current.LeaseOwner != fence.LeaseOwner || current.LeaseVersion != fence.LeaseVersion ||
-		current.CheckpointThroughSeq != command.CheckpointThroughSequence || !bytes.Equal(current.CheckpointDigest, command.CheckpointDigest) {
+		current.CheckpointThroughSeq != command.Task.CheckpointThroughSequence || !bytes.Equal(current.CheckpointDigest, command.Task.CheckpointDigest) {
 		return domain.NewError(domain.CodeConflict, "Task model recovery fence changed")
 	}
 	return nil
@@ -767,20 +803,6 @@ RETURNING event_seq`, current.ID, current.OwnerID, taskModelRecoveryUnresolvedRe
 	return nil
 }
 
-func matchesTaskModelRecoveryCommand(intent task.ModelRecoveryIntent, command app.TaskModelRecoveryCommand, recoveryCallID string) bool {
-	evidence := command.Failure.TaskModelRecoveryFailureEvidence()
-	return intent.TaskID == command.Task.ID && intent.OwnerID == command.Task.OwnerID && intent.InitiatorID == command.Task.InitiatorID &&
-		intent.TaskRevision == *command.Task.CurrentRevision && intent.AuthorizationVersion == evidence.TaskFence.AuthorizationVersion &&
-		intent.AgentInstanceID == evidence.TaskFence.AgentInstanceID && intent.AgentGeneration == evidence.TaskFence.AgentGeneration &&
-		intent.AgentSessionID == evidence.TaskFence.AgentSessionID && intent.FailedLeaseOwner == evidence.TaskFence.LeaseOwner &&
-		intent.FailedLeaseVersion == evidence.TaskFence.LeaseVersion && intent.EngineVersion == evidence.TaskFence.EngineVersion &&
-		intent.ProfileVersion == evidence.TaskFence.ProfileVersion && intent.FailedCallID == evidence.CallID &&
-		intent.FailedModelID == evidence.ModelID && bytes.Equal(intent.FailedRequestDigest, evidence.RequestDigest) &&
-		intent.FailedThroughSequence == evidence.TaskFence.ThroughSequence && intent.CheckpointThroughSequence == command.CheckpointThroughSequence &&
-		bytes.Equal(intent.CheckpointDigest, command.CheckpointDigest) && bytes.Equal(intent.ToolsetDigest, command.ToolsetDigest) &&
-		intent.RecoveryCallID == recoveryCallID && intent.Automatic == command.Auto
-}
-
 func validTaskModelRecoveryReplayState(ctx context.Context, tx pgx.Tx, intent task.ModelRecoveryIntent) bool {
 	var matches bool
 	reason := taskModelRecoveryScheduledReason
@@ -807,7 +829,7 @@ func validTaskModelRecoveryReplayState(ctx context.Context, tx pgx.Tx, intent ta
          OR (stopped.guardian_stop_attestation IS NOT NULL AND stopped.guardian_stop_attestation_digest=sha256(stopped.guardian_stop_attestation))))
 )`, intent.TaskID, intent.OwnerID, intent.InitiatorID, status, reason, intent.TaskRevision, intent.AuthorizationVersion,
 		intent.EventSequence, intent.AgentInstanceID, intent.AgentGeneration, intent.AgentSessionID, intent.EngineVersion,
-		intent.ProfileVersion, intent.CheckpointThroughSequence, intent.CheckpointDigest, intent.FailedLeaseVersion+1,
+		intent.ProfileVersion, intent.ResumeThroughSequence, intent.ResumeDigest, intent.FailedLeaseVersion+1,
 		intent.FailedLeaseOwner, intent.FailedLeaseVersion).Scan(&matches)
 	return err == nil && matches
 }
@@ -825,13 +847,14 @@ func verifyTaskModelRecoveryRetryTask(current sqlcgen.Task, command app.TaskMode
 
 func sameTaskModelRecoveryIntent(left, right task.ModelRecoveryIntent) bool {
 	return left.TaskID == right.TaskID && left.OwnerID == right.OwnerID && left.InitiatorID == right.InitiatorID &&
-		left.TaskRevision == right.TaskRevision && left.AuthorizationVersion == right.AuthorizationVersion &&
+		left.TaskRevision == right.TaskRevision && left.Attempt == right.Attempt && left.AuthorizationVersion == right.AuthorizationVersion &&
 		left.AgentInstanceID == right.AgentInstanceID && left.AgentGeneration == right.AgentGeneration &&
 		left.AgentSessionID == right.AgentSessionID && left.FailedLeaseOwner == right.FailedLeaseOwner &&
 		left.FailedLeaseVersion == right.FailedLeaseVersion && left.EngineVersion == right.EngineVersion && left.ProfileVersion == right.ProfileVersion &&
-		left.FailedCallID == right.FailedCallID && left.FailedModelID == right.FailedModelID &&
+		left.FailedCallID == right.FailedCallID && left.FailedLedgerCallID == right.FailedLedgerCallID && left.FailedModelID == right.FailedModelID &&
 		bytes.Equal(left.FailedRequestDigest, right.FailedRequestDigest) && left.FailedThroughSequence == right.FailedThroughSequence &&
 		left.CheckpointThroughSequence == right.CheckpointThroughSequence && bytes.Equal(left.CheckpointDigest, right.CheckpointDigest) &&
+		left.ResumeThroughSequence == right.ResumeThroughSequence && bytes.Equal(left.ResumeDigest, right.ResumeDigest) &&
 		bytes.Equal(left.ToolsetDigest, right.ToolsetDigest) && left.RecoveryDSHCallID == right.RecoveryDSHCallID &&
 		left.RecoveryCallID == right.RecoveryCallID
 }
@@ -845,8 +868,8 @@ func intentMatchesCurrentTaskForClaim(intent task.ModelRecoveryIntent, claimed t
 		claimed.Authorization.Version == intent.AuthorizationVersion && claimed.AgentSessionID == intent.AgentSessionID &&
 		(claimed.AgentGeneration > intent.AgentGeneration || claimed.AgentInstanceID == intent.AgentInstanceID) &&
 		claimed.AgentGeneration >= intent.AgentGeneration && claimed.AgentEngineVersion == intent.EngineVersion &&
-		claimed.AgentProfileVersion == intent.ProfileVersion && claimed.CheckpointThroughSequence == intent.CheckpointThroughSequence &&
-		bytes.Equal(claimed.CheckpointDigest, intent.CheckpointDigest)
+		claimed.AgentProfileVersion == intent.ProfileVersion && claimed.CheckpointThroughSequence == intent.ResumeThroughSequence &&
+		bytes.Equal(claimed.CheckpointDigest, intent.ResumeDigest)
 }
 
 func loadTaskModelRecoveryIntents(ctx context.Context, tx pgx.Tx, values []task.Task) error {
@@ -866,15 +889,18 @@ func loadTaskModelRecoveryIntents(ctx context.Context, tx pgx.Tx, values []task.
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT recovery.task_id,recovery.owner_id,recovery.initiator_id,recovery.task_revision,
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (recovery.task_id,recovery.task_revision)
+recovery.task_id,recovery.owner_id,recovery.initiator_id,recovery.task_revision,recovery.attempt,
 recovery.authorization_version,recovery.agent_instance_id,recovery.agent_generation,recovery.agent_session_id,
 recovery.failed_lease_owner,recovery.failed_lease_version,
-recovery.engine_version,recovery.profile_version,recovery.failed_call_id,recovery.failed_model_id,recovery.failed_request_digest,recovery.failed_through_seq,
-recovery.checkpoint_through_seq,recovery.checkpoint_digest,recovery.toolset_digest,recovery.recovery_dsh_call_id,recovery.recovery_call_id,
-recovery.state,recovery.automatic,recovery.event_sequence,recovery.attempt_started_at,recovery.created_at,recovery.updated_at
+recovery.engine_version,recovery.profile_version,recovery.failed_call_id,recovery.failed_ledger_call_id,recovery.failed_model_id,recovery.failed_request_digest,recovery.failed_through_seq,
+recovery.checkpoint_through_seq,recovery.checkpoint_digest,recovery.resume_checkpoint_through_seq,recovery.resume_checkpoint_digest,
+recovery.toolset_digest,recovery.recovery_dsh_call_id,recovery.recovery_call_id,
+recovery.state,recovery.automatic,recovery.event_sequence,recovery.not_before,recovery.attempt_started_at,recovery.created_at,recovery.updated_at
 FROM task_model_recovery_schedules recovery
 JOIN unnest($1::text[],$2::bigint[]) requested(task_id,task_revision)
-  ON requested.task_id=recovery.task_id AND requested.task_revision=recovery.task_revision`, ids, revisions)
+  ON requested.task_id=recovery.task_id AND requested.task_revision=recovery.task_revision
+ORDER BY recovery.task_id,recovery.task_revision,recovery.attempt DESC`, ids, revisions)
 	if err != nil {
 		return fmt.Errorf("list Task model recovery schedules: %w", err)
 	}
@@ -900,12 +926,13 @@ func scanTaskModelRecoveryIntent(scanner interface{ Scan(...any) error }) (task.
 	var value task.ModelRecoveryIntent
 	var state string
 	var attemptStarted pgtype.Timestamptz
-	if err := scanner.Scan(&value.TaskID, &value.OwnerID, &value.InitiatorID, &value.TaskRevision,
+	if err := scanner.Scan(&value.TaskID, &value.OwnerID, &value.InitiatorID, &value.TaskRevision, &value.Attempt,
 		&value.AuthorizationVersion, &value.AgentInstanceID, &value.AgentGeneration, &value.AgentSessionID,
 		&value.FailedLeaseOwner, &value.FailedLeaseVersion,
-		&value.EngineVersion, &value.ProfileVersion, &value.FailedCallID, &value.FailedModelID, &value.FailedRequestDigest, &value.FailedThroughSequence,
-		&value.CheckpointThroughSequence, &value.CheckpointDigest, &value.ToolsetDigest, &value.RecoveryDSHCallID, &value.RecoveryCallID,
-		&state, &value.Automatic, &value.EventSequence, &attemptStarted, &value.CreatedAt, &value.UpdatedAt); err != nil {
+		&value.EngineVersion, &value.ProfileVersion, &value.FailedCallID, &value.FailedLedgerCallID, &value.FailedModelID, &value.FailedRequestDigest, &value.FailedThroughSequence,
+		&value.CheckpointThroughSequence, &value.CheckpointDigest, &value.ResumeThroughSequence, &value.ResumeDigest,
+		&value.ToolsetDigest, &value.RecoveryDSHCallID, &value.RecoveryCallID,
+		&state, &value.Automatic, &value.EventSequence, &value.NotBefore, &attemptStarted, &value.CreatedAt, &value.UpdatedAt); err != nil {
 		return task.ModelRecoveryIntent{}, fmt.Errorf("scan Task model recovery schedule: %w", err)
 	}
 	value.State = task.ModelRecoveryState(state)
@@ -915,14 +942,22 @@ func scanTaskModelRecoveryIntent(scanner interface{ Scan(...any) error }) (task.
 	return value, nil
 }
 
+func failedTaskModelLedgerCallID(evidence app.TaskModelRecoveryFailureEvidence) string {
+	if evidence.LedgerCallID != "" {
+		return evidence.LedgerCallID
+	}
+	return evidence.CallID
+}
+
 func verifyTaskModelRecoveryFailureLedger(ctx context.Context, tx pgx.Tx, evidence app.TaskModelRecoveryFailureEvidence) error {
+	ledgerCallID := failedTaskModelLedgerCallID(evidence)
 	if evidence.Kind == app.TaskModelRecoveryFailureNoDispatch {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
   SELECT 1 FROM model_call_ledger WHERE owner_id=$1 AND source='task' AND call_id=$2
   UNION ALL
   SELECT 1 FROM task_model_call_responses WHERE owner_id=$1 AND source='task' AND call_id=$2
-)`, evidence.TaskFence.InitiatorID, evidence.CallID).Scan(&exists); err != nil {
+)`, evidence.TaskFence.InitiatorID, ledgerCallID).Scan(&exists); err != nil {
 			return fmt.Errorf("verify undispatched Task model ledger: %w", err)
 		}
 		if exists {
@@ -943,7 +978,7 @@ func verifyTaskModelRecoveryFailureLedger(ctx context.Context, tx pgx.Tx, eviden
 ledger.input_tokens,ledger.output_tokens,EXISTS(SELECT 1 FROM task_model_call_responses response
   WHERE response.owner_id=ledger.owner_id AND response.source=ledger.source AND response.call_id=ledger.call_id)
 FROM model_call_ledger ledger WHERE ledger.owner_id=$1 AND ledger.source='task' AND ledger.call_id=$2`,
-		evidence.TaskFence.InitiatorID, evidence.CallID).Scan(&state, &taskID, &modelID, &digest, &inputTokens, &outputTokens, &responseExists)
+		evidence.TaskFence.InitiatorID, ledgerCallID).Scan(&state, &taskID, &modelID, &digest, &inputTokens, &outputTokens, &responseExists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.NewError(domain.CodeConflict, "Task model rejection is not settled")
 	}
@@ -991,12 +1026,13 @@ func verifyTaskModelRecoveryReservation(ctx context.Context, tx pgx.Tx, request 
    AND recovery.failed_through_seq=$11 AND recovery.checkpoint_through_seq=$11
    AND recovery.engine_version=$12 AND recovery.profile_version=$13
    AND (recovery.state='attempting' OR ($17 AND recovery.state='scheduled'))
+   AND (recovery.not_before IS NULL OR recovery.not_before <= clock_timestamp())
    AND recovery.agent_generation < $14 AND recovery.agent_instance_id <> $15
    AND current.status='running' AND current.current_revision=$4 AND current.desired_revision=$4
    AND current.auth_version=$5 AND current.agent_instance_id=$15 AND current.agent_generation=$14
    AND current.agent_session_id=$6 AND current.agent_engine_version=$12 AND current.agent_profile_version=$13
-   AND current.checkpoint_through_seq >= $11
-   AND (current.checkpoint_through_seq > $11 OR current.checkpoint_digest=recovery.checkpoint_digest)
+   AND current.checkpoint_through_seq >= recovery.resume_checkpoint_through_seq
+   AND (current.checkpoint_through_seq > recovery.resume_checkpoint_through_seq OR current.checkpoint_digest=recovery.resume_checkpoint_digest)
    AND current.lease_owner=$16 AND current.lease_version=$18
    AND EXISTS (SELECT 1 FROM task_agent_checkpoints old_checkpoint
      JOIN task_agent_instances old_writer ON old_writer.task_id=old_checkpoint.task_id
@@ -1024,14 +1060,16 @@ func verifyTaskModelRecoveryReservation(ctx context.Context, tx pgx.Tx, request 
 	if !eligible {
 		return domain.NewError(domain.CodeConflict, "Task model recovery attempt is no longer current")
 	}
-	var currentThrough int64
+	var currentThrough, resumeThrough int64
 	var currentDigest []byte
-	if err := tx.QueryRow(ctx, `SELECT checkpoint_through_seq,checkpoint_digest FROM tasks
-WHERE id=$1 AND owner_id=$2 AND initiator_id=$3`, fence.TaskID, fence.OwnerID, fence.InitiatorID).
-		Scan(&currentThrough, &currentDigest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT current.checkpoint_through_seq,current.checkpoint_digest,recovery.resume_checkpoint_through_seq
+FROM tasks current JOIN task_model_recovery_schedules recovery
+  ON recovery.task_id=current.id AND recovery.owner_id=current.owner_id AND recovery.task_revision=current.current_revision
+WHERE current.id=$1 AND current.owner_id=$2 AND current.initiator_id=$3 AND recovery.recovery_call_id=$4`,
+		fence.TaskID, fence.OwnerID, fence.InitiatorID, fence.RecoveryCallID).Scan(&currentThrough, &currentDigest, &resumeThrough); err != nil {
 		return fmt.Errorf("read current Task model recovery checkpoint: %w", err)
 	}
-	if currentThrough > fence.ThroughSequence {
+	if currentThrough > resumeThrough {
 		if err := verifyTaskModelRecoveryCurrentCheckpoint(ctx, tx, app.AgentInstanceFence{
 			TaskID: fence.TaskID, OwnerID: fence.OwnerID, InitiatorID: fence.InitiatorID,
 			AgentInstanceID: fence.AgentInstanceID, AgentGeneration: fence.AgentGeneration, AgentSessionID: fence.AgentSessionID,
@@ -1044,18 +1082,28 @@ WHERE id=$1 AND owner_id=$2 AND initiator_id=$3`, fence.TaskID, fence.OwnerID, f
 	return nil
 }
 
+func finalizeTaskModelRecovery(ctx context.Context, tx pgx.Tx, current sqlcgen.Task, status task.Status, waitingReason string) error {
+	if status != task.StatusCompleted && (status != task.StatusWaitingUser || waitingReason != taskModelRecoveryUnresolvedReason) {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE task_model_recovery_schedules recovery
+SET state=CASE WHEN $6='completed' AND EXISTS (
+  SELECT 1 FROM task_model_call_responses response WHERE response.owner_id=recovery.initiator_id
+    AND response.source='task' AND response.call_id=recovery.recovery_call_id
+) THEN 'completed' ELSE 'spent' END,updated_at=clock_timestamp()
+WHERE recovery.task_id=$1 AND recovery.owner_id=$2 AND recovery.task_revision=$3 AND recovery.authorization_version=$4
+  AND recovery.agent_session_id=$5 AND recovery.state='attempting'`, current.ID, current.OwnerID,
+		current.CurrentRevision, current.AuthVersion, current.AgentSessionID, string(status)); err != nil {
+		return fmt.Errorf("finalize Task model recovery state: %w", err)
+	}
+	return nil
+}
+
 func intentMatchesCurrentTaskForProjection(intent task.ModelRecoveryIntent, current task.Task) bool {
 	return current.CurrentRevision != nil && *current.CurrentRevision == intent.TaskRevision &&
 		current.DesiredRevision != nil && *current.DesiredRevision == intent.TaskRevision &&
 		current.ID == intent.TaskID && current.OwnerID == intent.OwnerID && current.InitiatorID == intent.InitiatorID &&
 		current.Authorization.Version == intent.AuthorizationVersion
-}
-
-func taskModelRecoveryEventSequence(value task.Task) int64 {
-	if value.EventSequence == math.MaxInt64 {
-		return 0
-	}
-	return value.EventSequence + 1
 }
 
 var _ app.TaskModelRecoveryStore = (*Store)(nil)

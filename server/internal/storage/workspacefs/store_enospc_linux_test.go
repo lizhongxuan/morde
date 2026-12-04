@@ -1,11 +1,13 @@
 //go:build linux
 
-package workspacefs
+package workspacefs_test
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/workspace"
+	"morde/server/internal/storage/workspacefs"
 )
 
 const (
@@ -69,7 +72,8 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 			t.Errorf("remove ENOSPC test directory: %v", err)
 		}
 	})
-	store, err := Open(filepath.Join(scratch, "blocks"))
+	blockRoot := filepath.Join(scratch, "blocks")
+	store, err := workspacefs.Open(blockRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,24 +94,29 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	installationID, err := domain.NewClientInstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	sessionID, err := workspace.NewSyncSessionID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := bytes.Repeat([]byte{'x'}, int(MaxBlockBytes))
-	digest := digestOf(data)
+	data := bytes.Repeat([]byte{'x'}, int(workspacefs.MaxBlockBytes))
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	file := workspace.File{
-		Path: "payload.bin", SizeBytes: MaxBlockBytes, SHA256: digest, Mode: 0644,
-		Chunks: []workspace.Chunk{{SHA256: digest, SizeBytes: MaxBlockBytes}},
+		Path: "payload.bin", SizeBytes: workspacefs.MaxBlockBytes, SHA256: digest, Mode: 0644,
+		Chunks: []workspace.Chunk{{SHA256: digest, SizeBytes: workspacefs.MaxBlockBytes}},
 	}
 	transfer := workspace.TransferBlock{Chunk: file.Chunks[0], Role: workspace.BlockUpload}
 	value := workspace.Workspace{ID: workspaceID, OwnerID: ownerID, State: workspace.StateReady, QuotaBytes: 1 << 30}
 	principal := identity.Principal{
 		UserID: ownerID, Role: identity.RoleUser, Kind: identity.KindDevice, TokenID: tokenID,
-		WorkspaceIDs: []string{workspaceID}, Scopes: []identity.Scope{identity.ScopeWorkspaceSync},
+		ClientInstallationID: installationID, Scopes: []identity.Scope{identity.ScopeWorkspaceSync},
 	}
 	syncStore := &enospcSyncTestStore{
-		workspace: value,
+		workspace:      value,
+		installationID: installationID,
 		session: workspace.SyncSession{
 			ID: sessionID, WorkspaceID: workspaceID, OwnerID: ownerID, ReplicaID: "device:" + tokenID,
 			Direction: workspace.SyncUpload, Policy: workspace.SyncLive, State: workspace.SyncPlanned,
@@ -120,11 +129,8 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspaceRoot, err := store.openWorkspace(workspaceID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := workspaceRoot.Close(); err != nil {
+	workspaceDir := filepath.Join(blockRoot, workspaceID)
+	if err := os.Mkdir(workspaceDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -139,7 +145,7 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	freeBytes := int64(beforeFill.Bfree) * int64(beforeFill.Bsize)
-	if freeBytes <= enospcFreeSpaceBytes+MaxBlockBytes {
+	if freeBytes <= enospcFreeSpaceBytes+workspacefs.MaxBlockBytes {
 		_ = filler.Close()
 		t.Fatalf("ext4 test volume has only %d free bytes before fill", freeBytes)
 	}
@@ -176,8 +182,8 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 	if err := syscall.Statfs(volumeRoot, &full); err != nil {
 		t.Fatal(err)
 	}
-	if available := int64(full.Bfree) * int64(full.Bsize); available >= MaxBlockBytes {
-		t.Fatalf("ext4 test volume still has %d bytes; expected less than one %d-byte block", available, MaxBlockBytes)
+	if available := int64(full.Bfree) * int64(full.Bsize); available >= workspacefs.MaxBlockBytes {
+		t.Fatalf("ext4 test volume still has %d bytes; expected less than one %d-byte block", available, workspacefs.MaxBlockBytes)
 	}
 
 	if _, err := syncService.PutSyncBlock(context.Background(), principal, workspaceID, sessionID, digest, bytes.NewReader(data)); !errors.Is(err, syscall.ENOSPC) {
@@ -192,21 +198,25 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 	if syncStore.workspace.Revision != 0 {
 		t.Fatalf("failed upload advanced workspace revision to %d", syncStore.workspace.Revision)
 	}
-	entries, err := os.ReadDir(filepath.Join(scratch, "blocks", workspaceID))
+	entries, err := os.ReadDir(workspaceDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(entries) != 0 {
-		t.Fatalf("workspace block directory after failed write contains %v", entryNames(entries))
+		t.Fatalf("workspace block directory after failed write contains %v", entries)
 	}
 
 	if err := os.Remove(fillerPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncPathDir(scratch); err != nil {
+	dir, err := os.Open(scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
 		t.Fatalf("sync ext4 directory after freeing space: %v", err)
 	}
-	if written, err := syncService.PutSyncBlock(context.Background(), principal, workspaceID, sessionID, digest, bytes.NewReader(data)); err != nil || written != MaxBlockBytes {
+	if written, err := syncService.PutSyncBlock(context.Background(), principal, workspaceID, sessionID, digest, bytes.NewReader(data)); err != nil || written != workspacefs.MaxBlockBytes {
 		t.Fatalf("PutSyncBlock after ext4 space recovery = (%d, %v)", written, err)
 	}
 	if _, err := syncService.CommitSyncSession(context.Background(), principal, workspaceID, sessionID, "enospc-commit-after"); err != nil {
@@ -215,7 +225,7 @@ func TestPutBlockENOSPCRetryAfterSpaceRecovery(t *testing.T) {
 	if syncStore.workspace.Revision != 1 || syncStore.session.State != workspace.SyncCompleted || !syncStore.blocks[0].Received {
 		t.Fatalf("recovered session state = revision %d session=%q block_received=%t", syncStore.workspace.Revision, syncStore.session.State, syncStore.blocks[0].Received)
 	}
-	if err := store.VerifyBlock(workspaceID, digest, MaxBlockBytes); err != nil {
+	if err := store.VerifyBlock(workspaceID, digest, workspacefs.MaxBlockBytes); err != nil {
 		t.Fatalf("verify retried block: %v", err)
 	}
 }
@@ -243,9 +253,10 @@ func TestMountInfoDeviceMatchesExactEscapedMountPoint(t *testing.T) {
 
 type enospcSyncTestStore struct {
 	app.WorkspaceSyncStore
-	workspace workspace.Workspace
-	session   workspace.SyncSession
-	blocks    []workspace.TransferBlock
+	workspace      workspace.Workspace
+	installationID string
+	session        workspace.SyncSession
+	blocks         []workspace.TransferBlock
 }
 
 type enospcSyncTestLock struct{}
@@ -257,6 +268,14 @@ func (s *enospcSyncTestStore) GetWorkspace(_ context.Context, workspaceID string
 		return workspace.Workspace{}, domain.NewError(domain.CodeNotFound, "workspace not found")
 	}
 	return s.workspace, nil
+}
+
+func (s *enospcSyncTestStore) CheckWorkspaceSyncDeviceAccess(_ context.Context, principal identity.Principal, workspaceID string) error {
+	if workspaceID != s.workspace.ID || principal.UserID != s.workspace.OwnerID || principal.Kind != identity.KindDevice ||
+		principal.ClientInstallationID != s.installationID || s.session.ReplicaID != "device:"+principal.TokenID {
+		return domain.NewError(domain.CodeNotFound, "workspace not found")
+	}
+	return nil
 }
 
 func (s *enospcSyncTestStore) TryWorkspaceBlockStoreReadLock(context.Context, string) (app.LeaderLock, bool, error) {

@@ -444,6 +444,32 @@ final class MordeRegistrationUITests: XCTestCase {
         app.terminate()
     }
 
+    func testTaskRequirementRebaseRequiresPerItemConfirmation() throws {
+        let app = try launchTaskActionFixture(extraArguments: ["-morde.localTaskRequirementRebaseFixture"])
+        openTasksRootTab(app)
+        let taskRow = app.buttons["morde.tasks.row.q0000103"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 10))
+        taskRow.tap()
+
+        let review = app.descendants(matching: .any)
+            .matching(identifier: "morde.task.requirementRebaseReview").firstMatch
+        let priorRequirementID = "rq_" + String(repeating: "1", count: 64)
+        let confirm = app.buttons["morde.task.requirementRebase.confirm.\(priorRequirementID)"]
+        XCTAssertTrue(review.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["The previous flow accepts a card payment."].exists)
+        XCTAssertTrue(app.staticTexts["The revised flow accepts a card or wallet payment."].exists)
+        XCTAssertFalse(app.staticTexts["rq_" + String(repeating: "2", count: 64)].exists)
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertEqual(confirm.label, "按新要求执行")
+        confirm.tap()
+
+        let reviewDismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: review)
+        XCTAssertEqual(XCTWaiter.wait(for: [reviewDismissed], timeout: 15), .completed,
+                       "The task should no longer show any requirement decisions after confirmation.")
+        app.terminate()
+    }
+
     func testAnswersStructuredQuestionInOriginalPersonalChat() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-morde.server", "https://127.0.0.1:49713", "-morde.localRegistrationStub",

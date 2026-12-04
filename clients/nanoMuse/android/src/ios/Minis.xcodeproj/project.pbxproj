@@ -31,6 +31,7 @@
 		A31D0F040000000000000002 /* MordeWorkspaceTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F040000000000000001 /* MordeWorkspaceTransfer.swift */; };
 		A31D0F040000000000000004 /* MordePortalNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F040000000000000003 /* MordePortalNavigation.swift */; };
 		A31D0F050000000000000001 /* MordeHubRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F050000000000000002 /* MordeHubRelay.swift */; };
+		A31D0F080000000000000001 /* MordeTraceContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F080000000000000002 /* MordeTraceContext.swift */; };
 		A31D0F060000000000000001 /* MordeDesignNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F060000000000000002 /* MordeDesignNavigation.swift */; };
 		A31D0F070000000000000001 /* MordeHostStatusProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A31D0F070000000000000002 /* MordeHostStatusProjection.swift */; };
 		AA0838A02F3B941A00049557 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0838A12F3B941A00049557 /* AboutView.swift */; };
@@ -502,6 +503,7 @@
 		A31D0F040000000000000001 /* MordeWorkspaceTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordeWorkspaceTransfer.swift; sourceTree = "<group>"; };
 		A31D0F040000000000000003 /* MordePortalNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordePortalNavigation.swift; sourceTree = "<group>"; };
 		A31D0F050000000000000002 /* MordeHubRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordeHubRelay.swift; sourceTree = "<group>"; };
+		A31D0F080000000000000002 /* MordeTraceContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordeTraceContext.swift; sourceTree = "<group>"; };
 		A31D0F060000000000000002 /* MordeDesignNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordeDesignNavigation.swift; sourceTree = "<group>"; };
 		A31D0F070000000000000002 /* MordeHostStatusProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MordeHostStatusProjection.swift; sourceTree = "<group>"; };
 		AA0838A12F3B941A00049557 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
@@ -1187,6 +1189,7 @@
 			isa = PBXGroup;
 			children = (
 				A31D0F030000000000000002 /* MordeApp.swift */,
+				A31D0F080000000000000002 /* MordeTraceContext.swift */,
 				F3A000000000000000000003 /* MordeCodexSessionPolicy.swift */,
 				F3A000000000000000000004 /* MordeCodexSessionsView.swift */,
 				A31D0F060000000000000002 /* MordeDesignNavigation.swift */,
@@ -2560,6 +2563,7 @@
 				A31D0F040000000000000002 /* MordeWorkspaceTransfer.swift in Sources */,
 				A31D0F040000000000000004 /* MordePortalNavigation.swift in Sources */,
 				A31D0F050000000000000001 /* MordeHubRelay.swift in Sources */,
+				A31D0F080000000000000001 /* MordeTraceContext.swift in Sources */,
 				E5QA0001 /* QuickActionRouter.swift in Sources */,
 				E5QA0003 /* QuickActionWorkflow.swift in Sources */,
 				E5QA0002 /* AppDelegate.swift in Sources */,

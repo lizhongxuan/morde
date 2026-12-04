@@ -37,11 +37,15 @@ func TestCloudDSHMCPExternalCallWaitsForExactApproval(t *testing.T) {
 	_, store, client, broker, claimed, aliases := newCloudDSHMCPApprovalFixture(t)
 	arguments := `{"to":"demo@example.test","body":"synthetic approval test","api_token":"synthetic-test-token"}`
 	call := selectedMCPCallForTest(t, "mcp-approval-call-1", "k1234567", "send_email", arguments)
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	first, err := broker.Execute(context.Background(), claimed, call)
 	pending := store.details.PendingRequest
 	if err != nil || first.Status != AgentToolNeedsUser || pending == nil || pending.Status != task.PendingRequestPending ||
 		pending.TaskID != claimed.ID || pending.CallID != call.CallID || pending.ToolName != aliases["send_email"] || len(pending.RequestHash) != 32 ||
-		client.callCalls != 0 || len(store.operations) != 0 || store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusWaitingUser {
+		pending.WaitScope != task.WaitScopeStep || first.DeferredGate == nil || client.callCalls != 0 || len(store.operations) != 0 ||
+		store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusRunning ||
+		store.details.Task.Lease.Owner != claimed.Lease.Owner || len(store.events) == 0 || store.events[0].Type != "task.step_waiting_user" {
 		t.Fatalf("external call before approval = %#v err=%v pending=%#v calls=%d operations=%d task=%#v",
 			first, err, pending, client.callCalls, len(store.operations), store.details.Task)
 	}
@@ -55,6 +59,8 @@ func TestCloudDSHMCPExternalCallWaitsForExactApproval(t *testing.T) {
 	fingerprint := append([]byte(nil), pending.RequestHash...)
 	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
 	claimed = store.details.Task
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 
 	approved, err := broker.Execute(context.Background(), claimed, call)
 	if err != nil || approved.Status != AgentToolSucceeded || client.callCalls != 1 || client.lastTool != "send_email" ||

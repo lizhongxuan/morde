@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -144,9 +146,10 @@ func TestManualProjectUploadLocalEndToEnd(t *testing.T) {
 	writeWorkspaceSyncE2EFile(t, source, "nested/keep.txt", []byte("initial"))
 	writeWorkspaceSyncE2EFile(t, source, "old/deep/remove.txt", []byte("delete later"))
 	writeWorkspaceSyncE2EFile(t, source, "update.txt", []byte("before"))
+	sourceDevice, sourceInode := projectUploadSourceIdentity(t, source)
 	baseRevision := int64(0)
 	syncOptions := client.SyncOptions{WorkspaceID: value.ID, FolderID: folder.FolderID,
-		SourceBindingID: "12345678-1234-4234-8234-123456789abc", Directory: source,
+		SourceBindingID: "12345678-1234-4234-8234-123456789abc", SourceDevice: sourceDevice, SourceInode: sourceInode, Directory: source,
 		Direction: "upload", Policy: "compare_merge", BaseRevision: &baseRevision, Scope: []string{}}
 	syncNow := func() client.Result {
 		t.Helper()
@@ -246,8 +249,10 @@ func TestManualProjectUploadLocalEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	emptySource := t.TempDir()
+	emptyDevice, emptyInode := projectUploadSourceIdentity(t, emptySource)
 	emptyResult, err := syncClient.Sync(ctx, client.SyncOptions{WorkspaceID: value.ID, FolderID: emptyFolder.FolderID,
-		SourceBindingID: "12345678-1234-4234-8234-123456789abd", Directory: t.TempDir(),
+		SourceBindingID: "12345678-1234-4234-8234-123456789abd", SourceDevice: emptyDevice, SourceInode: emptyInode, Directory: emptySource,
 		Direction: "upload", Policy: "compare_merge", BaseRevision: &baseRevision, Scope: []string{}})
 	if err != nil || emptyResult.Session.State != "completed" {
 		t.Fatalf("empty project upload = %#v, err=%v", emptyResult, err)
@@ -326,4 +331,17 @@ func TestManualProjectUploadLocalEndToEnd(t *testing.T) {
 	}
 	assertFile(cloudProject, "nested/keep.txt", "independent cloud edit")
 	assertFile(cloudProject, "update.txt", "after")
+}
+
+func projectUploadSourceIdentity(t *testing.T, directory string) (string, string) {
+	t.Helper()
+	info, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("selected project source root has unsupported identity metadata %T", info.Sys())
+	}
+	return strconv.FormatUint(uint64(identity.Dev), 10), strconv.FormatUint(uint64(identity.Ino), 10)
 }

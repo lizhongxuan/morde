@@ -97,8 +97,14 @@ func (s *Store) DispatchTaskFileFetch(ctx context.Context, operation app.TaskHub
 	var inputPending bool
 	var supersedingMessages []app.AgentConversationMessage
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		if _, err := lockTaskHubOperationLease(ctx, tx, operation, leaseOwner); err != nil {
+		taskRow, err := lockTaskHubOperationLease(ctx, tx, operation, leaseOwner)
+		if err != nil {
 			return err
+		}
+		if !app.CloudDSHRequirementRebaseReadOnlyTool(operation.ToolName) {
+			if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, taskDomain(taskRow)); err != nil {
+				return err
+			}
 		}
 		if err := lockTaskHubTarget(ctx, tx, operation); err != nil {
 			return err

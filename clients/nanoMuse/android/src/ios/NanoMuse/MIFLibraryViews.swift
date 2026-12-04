@@ -1046,17 +1046,17 @@ struct MIFLibraryRoot: View {
             }
         }
 #if DEBUG
-        scheduleLocalAttachmentPreviewIsolationFixture(scopeKey: target.scopeKey, requestID: requestID)
+        scheduleLocalAttachmentPreviewIsolationFixture(requestID: requestID)
 #endif
         await personalAttachmentDownloadTask?.value
     }
 
 #if DEBUG
-    private func scheduleLocalAttachmentPreviewIsolationFixture(scopeKey: String, requestID: UUID) {
+    private func scheduleLocalAttachmentPreviewIsolationFixture(requestID: UUID) {
         let arguments = ProcessInfo.processInfo.arguments
         let changesAccount = arguments.contains("-morde.localAttachmentPreviewAccountChangeFixture")
-        let disablesSync = arguments.contains("-morde.localAttachmentPreviewSyncDisableFixture")
-        guard (changesAccount || disablesSync), !localAttachmentPreviewIsolationFixtureStarted else { return }
+        let revokesLibraryRead = arguments.contains("-morde.localAttachmentPreviewReadRevokedFixture")
+        guard (changesAccount || revokesLibraryRead), !localAttachmentPreviewIsolationFixtureStarted else { return }
         localAttachmentPreviewIsolationFixtureStarted = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1065,10 +1065,7 @@ struct MIFLibraryRoot: View {
                 NotificationCenter.default.post(
                     name: Notification.Name("morde.localAttachmentPreviewChangeAccount"), object: nil)
             } else {
-                NanoMuseMordeProfileSyncPreference.setEnabled(false, scopeKey: scopeKey)
                 await personal.refresh(root: personalDataRoot)
-                // Keep the test fixture from persisting a preference into later Simulator tests.
-                NanoMuseMordeProfileSyncPreference.setEnabled(true, scopeKey: scopeKey)
             }
         }
     }

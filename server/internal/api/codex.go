@@ -65,7 +65,7 @@ func registerCodexRoutes(group *gin.RouterGroup, service CodexService) {
 			unauthenticated(c)
 			return
 		}
-		profileKey, ok := safeID(c, "profile_key", codex.ValidProfileKey)
+		profileKey, ok := safeIDParam(c, "profile_key", "profile_key", codex.ValidProfileKey)
 		if !ok {
 			return
 		}
@@ -100,7 +100,7 @@ func registerCodexRoutes(group *gin.RouterGroup, service CodexService) {
 				unauthenticated(c)
 				return
 			}
-			profileKey, ok := safeID(c, "profile_key", codex.ValidProfileKey)
+			profileKey, ok := safeIDParam(c, "profile_key", "profile_key", codex.ValidProfileKey)
 			if !ok {
 				return
 			}

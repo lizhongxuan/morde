@@ -28,6 +28,7 @@ type BuiltinSearchClient struct {
 	scriptPath  string
 	searxngURL  string
 	concurrency chan struct{}
+	readerError error
 }
 
 func NewBuiltinSearchClient(nodePath, scriptPath, searxngURL string, maxConcurrent int) (*BuiltinSearchClient, error) {
@@ -60,13 +61,34 @@ func NewBuiltinSearchClient(nodePath, scriptPath, searxngURL string, maxConcurre
 		!strings.Contains(string(readerPatch), `next.protocol !== "https:"`) {
 		return nil, errors.New("built-in search requires the Morde page-date patch")
 	}
+	var readerError error
+	if !strings.Contains(string(readerPatch), "MORDE_ARTICLE_CONTENT_V1") ||
+		!strings.Contains(string(readerPatch), `import { extractArticleHTML } from "../../../patches/article-content.mjs";`) ||
+		!strings.Contains(string(readerPatch), "extractArticleHTML(read.text)") ||
+		!strings.Contains(string(readerPatch), "MORDE_PAGE_ENCODING_V1") ||
+		!strings.Contains(string(readerPatch), `import { decodePageText } from "../../../patches/page-encoding.mjs";`) ||
+		!strings.Contains(string(readerPatch), `decodePageText(result.bytes, response.headers.get("content-type"))`) {
+		readerError = errors.New("built-in search requires the Morde article and encoding patches")
+	}
 	helperPath := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(scriptPath)))), "patches", "page-date.mjs")
 	helper, err := os.ReadFile(helperPath)
 	if err != nil || len(helper) > 64<<10 || !strings.Contains(string(helper), "export function extractPageDateMetadata") {
 		return nil, errors.New("built-in search page-date helper is unavailable")
 	}
+	if readerError == nil {
+		article, err := os.ReadFile(filepath.Join(filepath.Dir(helperPath), "article-content.mjs"))
+		if err != nil || len(article) > 64<<10 || !strings.Contains(string(article), "export function extractArticleHTML") ||
+			!strings.Contains(string(article), "MORDE_DATED_NEWS_CONTENT_V1") {
+			readerError = errors.New("built-in search article helper is unavailable or outdated")
+		} else {
+			encoding, err := os.ReadFile(filepath.Join(filepath.Dir(helperPath), "page-encoding.mjs"))
+			if err != nil || len(encoding) > 64<<10 || !strings.Contains(string(encoding), "export function decodePageText") {
+				readerError = errors.New("built-in search encoding helper is unavailable")
+			}
+		}
+	}
 	return &BuiltinSearchClient{nodePath: nodePath, scriptPath: scriptPath, searxngURL: searxngURL,
-		concurrency: make(chan struct{}, maxConcurrent)}, nil
+		concurrency: make(chan struct{}, maxConcurrent), readerError: readerError}, nil
 }
 
 func validBuiltinSearxngURL(raw string) bool {
@@ -85,6 +107,9 @@ func (c *BuiltinSearchClient) CallTool(ctx context.Context, name string, argumen
 	}
 	if err := ctx.Err(); err != nil {
 		return ConnectorToolResult{}, err
+	}
+	if name == "web_url_read" && c.readerError != nil {
+		return ConnectorToolResult{}, c.readerError
 	}
 	callCtx, cancel := context.WithTimeout(ctx, builtinSearchTimeout)
 	defer cancel()
@@ -169,11 +194,17 @@ func validBuiltinSearchArguments(name string, arguments json.RawMessage) bool {
 			}
 		}
 	} else {
-		if len(input) < 1 || len(input) > 3 {
+		if len(input) < 1 || len(input) > 4 {
 			return false
 		}
 		for argument := range input {
-			if argument != "query" && argument != "time_range" && argument != "categories" {
+			if argument != "query" && argument != "time_range" && argument != "categories" && argument != "num_results" {
+				return false
+			}
+		}
+		if rawCount, ok := input["num_results"]; ok {
+			var count int
+			if json.Unmarshal(rawCount, &count) != nil || count < 1 || count > 10 {
 				return false
 			}
 		}

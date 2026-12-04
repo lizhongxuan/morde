@@ -29,6 +29,7 @@ func TestTaskToolRequiresPerCallApproval(t *testing.T) {
 		{name: "file write is task-scope only", toolName: runtimeToolFileWrite},
 		{name: "browser click is task-scope only", toolName: runtimeToolBrowserClick},
 		{name: "workspace read is read-only", toolName: cloudDSHWorkspaceReadToolName},
+		{name: "workspace range read is read-only", toolName: cloudDSHWorkspaceReadRangeToolName},
 		{name: "web search is read-only", toolName: cloudDSHWebSearchToolName},
 		{name: "skill read is read-only", toolName: cloudDSHSkillReadToolName},
 		{name: "history search is read-only", toolName: cloudDSHCurrentHistorySearchToolName},

@@ -2066,6 +2066,14 @@ struct MordeProjectConversationMessage: Decodable, Identifiable {
     }
 }
 
+struct MordeTaskOutcomeProjection: Decodable, Hashable {
+    let version: Int
+    let state: String
+    let task_revision: Int64
+    let kind: String
+    let message_id: String
+}
+
 struct MordeConversationFinalReceipt: Hashable {
     let conversationID: String
     let taskID: String
@@ -2079,7 +2087,8 @@ struct MordeConversationFinalReceipt: Hashable {
 
     static func candidate(message: MordeClientMessage, confirmed: MordeClientMessage?,
                           conversationID: String, taskID: String, currentRevision: Int64?,
-                          desiredRevision: Int64?, pending: Bool?, published: Bool?, terminal: Bool) -> Self? {
+                          desiredRevision: Int64?, pending: Bool?, published: Bool?, terminal: Bool,
+                          formalOutcome: MordeTaskOutcomeProjection? = nil) -> Self? {
         guard pending != true, let revision = currentRevision,
               revision >= 0, desiredRevision == nil || desiredRevision == revision,
               MordeProjectPolicy.hasValidConversationID(conversationID), MordeTaskResponsePolicy.hasValidTaskID(taskID),
@@ -2087,6 +2096,11 @@ struct MordeConversationFinalReceipt: Hashable {
               message.conversation_id == conversationID, message.role == "assistant", !message.isTaskStartPlan,
               message.delivery_status == "applied", message.status == nil, message.local_send_status == nil,
               message.output_status == nil || message.output_status == "completed" else { return nil }
+        if let formalOutcome {
+            guard formalOutcome.version == 1, formalOutcome.state == "published",
+                  formalOutcome.task_revision == revision, formalOutcome.message_id == message.id,
+                  formalOutcome.kind == "stage" || formalOutcome.kind == "final" else { return nil }
+        }
         if message.task_id == taskID, let directRevision = message.output_task_revision,
            directRevision != revision { return nil }
         let namedSources = message.sources?.filter { $0.task_id == taskID } ?? []
@@ -2772,6 +2786,8 @@ enum MordeTaskStatusPresentation {
         case "所需云端电脑暂不可用": return "Required cloud computer is unavailable"
         case "所需电脑文件暂不可用": return "Required workspace is unavailable"
         case "电脑操作结果待核对": return "Computer operation result needs review"
+        case "等待外部条件": return "Waiting for external conditions"
+        case "外部等待已超时": return "External wait expired"
         case "任务已绑定其他云端电脑，无法安全切换；请为新目标另发起任务。":
             return "Task is bound to another cloud computer; start a new task for the new target."
         case "任务所用电脑文件已变化，无法安全切换；请为新目标另发起任务。":
@@ -2804,7 +2820,7 @@ enum MordeTaskStatusPresentation {
 
     static func label(status: String, waitingReason: String? = nil, stopRequestStatus: String? = nil) -> String {
         switch status {
-        case "queued": return "排队中"
+        case "queued": return waitingReason == "external_conditions" ? "等待外部条件" : "排队中"
         case "running": return "运行中"
         case "waiting_user":
             if waitingReason == "approval_required" { return "等你审批" }
@@ -2814,6 +2830,7 @@ enum MordeTaskStatusPresentation {
             case "workspace_input_changed": return "电脑文件已变化，等待确认"
             case "desktop_focus_changed": return "电脑焦点已变化，等待确认"
             case "mcp_result_unknown", "dsh_recovery_unresolved": return "操作结果待核对"
+            case "legacy_requirements_unresolved": return "已暂停"
             case "mcp_result_unsupported": return "当前操作不受支持，等待处理"
             case "mcp_connector_revoked": return "连接器已撤销，等待处理"
             case "host_fence_changed": return "电脑状态已变化，等待处理"
@@ -2831,7 +2848,7 @@ enum MordeTaskStatusPresentation {
             if waitingReason?.localizedCaseInsensitiveContains("unknown") == true { return "操作结果待核对" }
             return "等待你处理"
         case "pausing": return "正在暂停"
-        case "paused": return "已暂停"
+        case "paused": return waitingReason == "external_conditions_expired" ? "外部等待已超时" : "已暂停"
         case "cancelling":
             if stopRequestStatus == "pending" { return "正在停止，等待服务端确认" }
             if stopRequestStatus == "completed" { return "停止请求已处理，等待任务状态更新" }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
@@ -179,6 +180,55 @@ func TestTaskPlanSubmissionResolvesUserSourceBeforeValidationAndPersistence(t *t
 			t.Fatal("canonical plan was not persisted")
 		})
 	}
+}
+
+func TestTaskPlanRequirementManifestBindsTaskAttachmentRead(t *testing.T) {
+	attachmentID := "pa_0123456789abcdef0123456789abcdef"
+	page := 3
+	digest := sha256.Sum256([]byte("validated design image bytes"))
+	canonical := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+		AttachmentID: attachmentID, AttachmentPage: &page, ParentAttachmentID: "pca_1123456789abcdef0123456789abcdef",
+		ReadCallID: "read-design-page-3", ContentSHA256: hex.EncodeToString(digest[:])}
+	store, broker, current := newTaskPlanSourceTestBroker(t, func(source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+		if source.Kind != task.PlanVerificationRequirementTaskAttachment ||
+			source.Locator != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator ||
+			source.AttachmentID != attachmentID || source.AttachmentPage == nil || *source.AttachmentPage != page ||
+			source.ContentSHA256 != "" || source.ReadCallID != "" || source.ParentAttachmentID != "" {
+			return task.PlanVerificationRequirementSource{}, domain.NewError(domain.CodeInvalidState, "attachment source input is not an unresolved current Task read")
+		}
+		return canonical, nil
+	})
+	obligation := taskPlanManifestSourceObligation(task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+		Locator: task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator, AttachmentID: attachmentID, AttachmentPage: &page},
+		task.PlanVerificationScopeTargeted, []string{"clients/design"}, []string{"TestDesign"})
+	arguments := taskPlanManifestArguments(obligation, task.PlanVerificationScopeTargeted, []string{"clients/design"},
+		[]string{"TestDesign"}, []task.PlanVerificationRequirementID{task.PlanVerificationRequirementID(obligation.Ref)})
+	result, err := broker.Execute(context.Background(), current, briefPlanCall(current, "plan-task-attachment-source", arguments))
+	if err != nil || result.Status != AgentToolSucceeded || len(store.inputs) != 1 {
+		t.Fatalf("attachment source plan = %#v, %v; resolver inputs=%+v", result, err, store.inputs)
+	}
+	var output task.Plan
+	if err := json.Unmarshal([]byte(result.Output), &output); err != nil || output.ValidateSubmission() != nil {
+		t.Fatalf("decode canonical attachment source plan: plan=%+v err=%v", output, err)
+	}
+	if len(output.RequirementManifest.Obligations) != 1 || !sameTaskPlanAttachmentSource(output.RequirementManifest.Obligations[0].Source, canonical) {
+		t.Fatalf("task attachment source was not canonicalized: %+v", output.RequirementManifest)
+	}
+	for _, progress := range store.committedTaskProgress {
+		if progress.CloudDSHTaskPlan != nil {
+			if !sameTaskPlanAttachmentSource(progress.CloudDSHTaskPlan.Plan.RequirementManifest.Obligations[0].Source, canonical) {
+				t.Fatalf("persisted attachment source differs from the canonical receipt: %+v", progress.CloudDSHTaskPlan.Plan.RequirementManifest)
+			}
+			return
+		}
+	}
+	t.Fatal("canonical attachment source plan was not persisted")
+}
+
+func sameTaskPlanAttachmentSource(left, right task.PlanVerificationRequirementSource) bool {
+	return left.Kind == right.Kind && left.AttachmentID == right.AttachmentID &&
+		(left.AttachmentPage == nil && right.AttachmentPage == nil || left.AttachmentPage != nil && right.AttachmentPage != nil && *left.AttachmentPage == *right.AttachmentPage) &&
+		left.ParentAttachmentID == right.ParentAttachmentID && left.ReadCallID == right.ReadCallID && left.ContentSHA256 == right.ContentSHA256
 }
 
 func TestTaskPlanRequirementManifestServerCanonicalizesModelClaims(t *testing.T) {
@@ -693,12 +743,15 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		!strings.Contains(definition.Description, "requirement_manifest") ||
 		!strings.Contains(definition.Description, "full_suite") || !strings.Contains(definition.Description, "targeted") ||
 		!strings.Contains(definition.Description, "fixed through_sequence") ||
-		!strings.Contains(definition.Description, "can omit messages accepted after Task start") ||
-		!strings.Contains(definition.Description, "Never infer or invent an ID") ||
-		!strings.Contains(definition.Description, "execute it before marking its step complete") ||
-		!strings.Contains(definition.Description, "If a required check fails or cannot run") ||
-		!strings.Contains(definition.Description, "do not require a full suite without an explicit request or risk reason") ||
-		!strings.Contains(definition.Description, "Never claim completeness or verification") {
+		!strings.Contains(definition.Description, "may omit later messages") ||
+		!strings.Contains(definition.Description, "requirement_rebase") ||
+		!strings.Contains(definition.Description, "Never infer or invent IDs or hashes") ||
+		!strings.Contains(definition.Description, "run required checks before completing their step") ||
+		!strings.Contains(definition.Description, "If a check fails or cannot run") ||
+		!strings.Contains(definition.Description, "use full_suite only when requested or justified by risk") ||
+		!strings.Contains(definition.Description, "do not claim completeness or verification") ||
+		!strings.Contains(definition.Description, "product_change") || !strings.Contains(definition.Description, "design_review_only is model-authored") ||
+		!strings.Contains(definition.Description, "not_checked") {
 		t.Fatalf("plan source instructions do not describe trusted source resolution: %s", definition.Description)
 	}
 	var schema map[string]any
@@ -706,12 +759,44 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		t.Fatal(err)
 	}
 	properties := schema["properties"].(map[string]any)
+	productChange := properties["product_change"].(map[string]any)
+	productProperties := productChange["properties"].(map[string]any)
+	if productProperties["entry_point"].(map[string]any)["maxLength"] != float64(task.MaxProductChangeEntryPointBytes) ||
+		productProperties["reversible_assumption"].(map[string]any)["maxLength"] != float64(task.MaxProductChangeTextBytes) ||
+		productProperties["design_review_only"].(map[string]any)["type"] != "boolean" {
+		t.Fatalf("product-change schema bounds/mode are invalid: %+v", productProperties)
+	}
+	stateObservations := productProperties["state_observations"].(map[string]any)
+	if stateObservations["minItems"] != float64(task.ProductChangeStateCount) ||
+		stateObservations["maxItems"] != float64(task.ProductChangeStateCount) {
+		t.Fatalf("product-change state observation count is not fixed: %+v", stateObservations)
+	}
+	stateItem := stateObservations["items"].(map[string]any)
+	stateProperties := stateItem["properties"].(map[string]any)
+	stateEnum := stateProperties["state"].(map[string]any)["enum"].([]any)
+	if len(stateEnum) != task.ProductChangeStateCount {
+		t.Fatalf("product-change state schema omits required states: %+v", stateEnum)
+	}
+	rebase := properties["requirement_rebase"].(map[string]any)
+	rebaseProperties := rebase["properties"].(map[string]any)
+	dispositions := rebaseProperties["dispositions"].(map[string]any)["items"].(map[string]any)
+	dispositionProperties := dispositions["properties"].(map[string]any)
+	if _, ok := dispositionProperties["current_requirement_refs"]; !ok {
+		t.Fatal("requirement rebase schema does not map current requirement refs")
+	}
+	if _, ok := dispositionProperties["current_requirement_ids"]; ok {
+		t.Fatal("tool schema exposes server-resolved canonical requirement IDs")
+	}
 	steps := properties["steps"].(map[string]any)
 	stepItem := steps["items"].(map[string]any)
 	check := stepItem["properties"].(map[string]any)["verification_check"].(map[string]any)
 	checkProperties := check["properties"].(map[string]any)
-	if _, ok := checkProperties["requirement_source"]; ok {
-		t.Fatal("check schema duplicates a source already stored in the requirement manifest")
+	workingDirectory, ok := checkProperties["working_directory"].(map[string]any)
+	if !ok || workingDirectory["type"] != "string" || workingDirectory["maxLength"] != float64(512) {
+		t.Fatalf("check schema does not expose a bounded working directory: %+v", checkProperties["working_directory"])
+	}
+	if _, ok := checkProperties["requirement_source"]; !ok {
+		t.Fatal("legacy typed check schema does not expose server-resolved requirement sources")
 	}
 	if _, ok := checkProperties["scope_mode"]; !ok {
 		t.Fatal("check schema does not expose typed coverage scope")
@@ -738,7 +823,7 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 	if historyToken["minLength"] != float64(1) || historyToken["maxLength"] != float64(task.PlanVerificationRequirementHistoryResultTokenMaxBytes) {
 		t.Fatalf("history result token bounds = %+v", historyToken)
 	}
-	for _, untrusted := range []string{"message_id", "content_sha256", "complete", "verified"} {
+	for _, untrusted := range []string{"message_id", "content_sha256", "parent_attachment_id", "read_call_id", "complete", "verified"} {
 		if _, ok := sourceProperties[untrusted]; ok {
 			t.Fatalf("plan tool exposes model-controlled canonical field %q", untrusted)
 		}
@@ -749,11 +834,190 @@ func TestTaskPlanRequirementSourceToolSchemaUsesServerResolvedDigest(t *testing.
 		}
 	}
 	locator := sourceProperties["locator"].(map[string]any)
-	if values := locator["enum"].([]any); len(values) != 3 ||
+	if values := locator["enum"].([]any); len(values) != 4 ||
 		values[0] != task.PlanVerificationRequirementCurrentTaskInputLocator ||
 		values[1] != task.PlanVerificationRequirementCurrentTaskTurnInputLocator ||
-		values[2] != task.PlanVerificationRequirementHistorySearchResultLocator {
+		values[2] != task.PlanVerificationRequirementHistorySearchResultLocator ||
+		values[3] != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator {
 		t.Fatalf("server-resolved task input locator schema = %+v", locator)
+	}
+	kinds := sourceProperties["kind"].(map[string]any)["enum"].([]any)
+	if len(kinds) != 3 || kinds[2] != string(task.PlanVerificationRequirementTaskAttachment) {
+		t.Fatalf("requirement source kinds = %+v", kinds)
+	}
+	attachmentID := sourceProperties["attachment_id"].(map[string]any)
+	if attachmentID["pattern"] != "^(pa_[a-f0-9]{32}|pca_[a-f0-9]{32})$" {
+		t.Fatalf("attachment source ID schema = %+v", attachmentID)
+	}
+}
+
+func TestTaskPlanRevisionRequiresAndPersistsRequirementRebase(t *testing.T) {
+	store, broker, current := newTaskPlanSourceTestBroker(t, resolvedUserTaskPlanSource)
+	currentRevision, desiredRevision := int64(1), int64(1)
+	current.CurrentRevision, current.DesiredRevision = &currentRevision, &desiredRevision
+	store.details.Task = current
+	prior := harnessBindingPlan(t)
+	store.details.PreviousRevisionPlan = &prior
+
+	priorObligation := prior.RequirementManifest.Obligations[0]
+	currentObligation := priorObligation
+	currentObligation.ID = ""
+	currentObligation.Ref = "req1"
+	currentObligation.Source = task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		Locator: task.PlanVerificationRequirementCurrentTaskInputLocator}
+	input := cloudDSHTaskPlanInput{Goal: "Fix the requested behavior", Scope: "server implementation",
+		VerificationMethod: "run the required test", FixPlan: &task.FixPlan{},
+		RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{currentObligation}},
+		RequirementRebase: &cloudDSHTaskPlanRequirementRebaseInput{Version: 1, PriorTaskRevision: prior.TaskRevision,
+			PriorPlanRevision: prior.Revision, PriorManifestSHA256: prior.RequirementManifest.Digest,
+			Dispositions: []cloudDSHTaskPlanRequirementRebaseDispositionInput{{PriorRequirementID: priorObligation.ID,
+				Action: string(task.PlanRequirementRebasePreserve), CurrentRequirementRefs: []string{"req1"}}}},
+		Steps: []task.PlanStep{{ID: "verify", Title: "Run required test", Status: task.PlanStepPending,
+			CompletionCriteria: []string{"required test passes"}, VerificationApplicability: task.PlanVerificationApplicabilityCheck,
+			VerificationCheck: &task.PlanVerificationCheck{Kind: currentObligation.Kind, Basis: task.PlanVerificationCheckRequired,
+				Command: "go test ./server", ScopeMode: currentObligation.ScopeMode, CoveragePaths: currentObligation.CoveragePaths,
+				Selectors: currentObligation.Selectors, RequirementIDs: []task.PlanVerificationRequirementID{"req1"}}}}}
+	arguments, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := broker.Execute(context.Background(), current, briefPlanCall(current, "plan-requirement-rebase", string(arguments)))
+	if err != nil || result.Status != AgentToolSucceeded {
+		t.Fatalf("revision plan with rebase = %#v, %v", result, err)
+	}
+	var persisted task.Plan
+	if err := json.Unmarshal([]byte(result.Output), &persisted); err != nil {
+		t.Fatalf("decode canonical plan: %v", err)
+	}
+	if persisted.RequirementRebase == nil || len(persisted.RequirementRebase.Dispositions) != 1 ||
+		persisted.RequirementRebase.PriorManifestSHA256 != prior.RequirementManifest.Digest ||
+		persisted.RequirementRebase.Dispositions[0].PriorRequirementID != priorObligation.ID ||
+		persisted.RequirementRebase.Dispositions[0].Action != task.PlanRequirementRebasePreserve ||
+		len(persisted.RequirementRebase.Dispositions[0].CurrentRequirementIDs) != 1 ||
+		persisted.RequirementRebase.Dispositions[0].CurrentRequirementIDs[0] != persisted.RequirementManifest.Obligations[0].ID ||
+		persisted.ValidateSubmission() != nil {
+		t.Fatalf("rebase was not canonicalized into the plan: %+v", persisted.RequirementRebase)
+	}
+	ready := store.details
+	ready.Plan = &persisted
+	if cloudDSHTaskPlanRequirementRebasePending(ready) {
+		t.Fatal("valid persisted rebase remained pending")
+	}
+	for _, progress := range store.committedTaskProgress {
+		if commit := progress.CloudDSHTaskPlan; commit != nil {
+			if commit.Plan.RequirementRebase == nil || commit.Plan.RequirementRebase.Dispositions[0].CurrentRequirementIDs[0] != persisted.RequirementManifest.Obligations[0].ID {
+				t.Fatalf("persisted receipt differs from canonical output: %+v", commit.Plan.RequirementRebase)
+			}
+			return
+		}
+	}
+	t.Fatal("canonical rebased plan was not persisted")
+}
+
+func TestTaskPlanRequirementRebaseRejectsOmittedAndFalsePreservedItems(t *testing.T) {
+	prior := harnessBindingPlan(t)
+	priorObligation := prior.RequirementManifest.Obligations[0]
+	currentObligation := priorObligation
+	currentObligation.ID, currentObligation.Ref = "", "req1"
+	currentObligation.Source = task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		Locator: task.PlanVerificationRequirementCurrentTaskInputLocator}
+	plan := &task.Plan{TaskRevision: 1, Revision: 1, Goal: "Fix the requested behavior", Scope: "server implementation",
+		VerificationMethod: "run the required test", CostEstimateState: "unknown", Steps: []task.PlanStep{{ID: "verify", Title: "Run required test",
+			Status: task.PlanStepPending, CompletionCriteria: []string{"required test passes"}}},
+		RequirementManifest: &task.PlanVerificationRequirementManifest{Version: 1, Obligations: []task.PlanVerificationObligation{currentObligation}}}
+	refs := map[string]task.PlanVerificationRequirementID{"req1": task.PlanVerificationRequirementID("rq_" + strings.Repeat("a", 64))}
+	missing := &cloudDSHTaskPlanRequirementRebaseInput{Version: 1, PriorTaskRevision: prior.TaskRevision,
+		PriorPlanRevision: prior.Revision, PriorManifestSHA256: prior.RequirementManifest.Digest}
+	if err := resolveCloudDSHTaskPlanRequirementRebase(plan, refs, missing, &prior); err == nil {
+		t.Fatal("omitted prior obligation was accepted")
+	}
+	changed := currentObligation
+	changed.Statement = "A different test must pass"
+	changed.Ref = ""
+	changedSource := task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementUserMessage,
+		MessageID: "m1234567", ContentSHA256: strings.Repeat("a", 64)}
+	changed.Source = changedSource
+	id, err := changed.CanonicalID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed.ID = task.PlanVerificationRequirementID(id)
+	plan.RequirementManifest.Obligations[0] = changed
+	plan.RequirementManifest.Digest, err = plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.RequirementRebase = nil
+	input := &cloudDSHTaskPlanRequirementRebaseInput{Version: 1, PriorTaskRevision: prior.TaskRevision,
+		PriorPlanRevision: prior.Revision, PriorManifestSHA256: prior.RequirementManifest.Digest,
+		Dispositions: []cloudDSHTaskPlanRequirementRebaseDispositionInput{{PriorRequirementID: priorObligation.ID,
+			Action: string(task.PlanRequirementRebasePreserve), CurrentRequirementRefs: []string{"req1"}}}}
+	refs = map[string]task.PlanVerificationRequirementID{"req1": changed.ID}
+	if err := resolveCloudDSHTaskPlanRequirementRebase(plan, refs, input, &prior); err == nil {
+		t.Fatal("changed obligation was accepted as preserved")
+	}
+}
+
+func TestPendingTaskPlanRequirementRebaseBlocksSideEffectsAndAllowsReads(t *testing.T) {
+	store, broker, current := newBriefPlanBroker(t)
+	currentRevision, desiredRevision := int64(1), int64(1)
+	current.CurrentRevision, current.DesiredRevision = &currentRevision, &desiredRevision
+	store.details.Task = current
+	store.details.PreviousRevisionPlan = func() *task.Plan {
+		prior := harnessBindingPlan(t)
+		return &prior
+	}()
+	if !cloudDSHTaskPlanRequirementRebasePending(store.details) {
+		t.Fatal("missing current revision rebase was not pending")
+	}
+	if !cloudDSHRequirementRebaseReadOnlyTool(runtimeToolFileRead) || cloudDSHRequirementRebaseReadOnlyTool(runtimeToolFileWrite) ||
+		cloudDSHRequirementRebaseReadOnlyTool(cloudDSHMCPCallToolName) {
+		t.Fatal("read-only tools and unknown side effects were classified incorrectly")
+	}
+	call := briefPlanCall(current, "blocked-before-rebase", `{"workspace_id":"w1234567","command":"touch should-not-run"}`)
+	call.Name = runtimeToolShellExec
+	result, err := broker.Execute(context.Background(), current, call)
+	if err != nil || result.Status != AgentToolFailed || !strings.Contains(result.Output, "requirement_rebase") ||
+		len(store.committedTaskProgress) != 0 {
+		t.Fatalf("side effect crossed the missing rebase gate: result=%#v err=%v progress=%d", result, err, len(store.committedTaskProgress))
+	}
+}
+
+func TestPendingTaskPlanRequirementRebaseRequiresAttestationForLegacyPlan(t *testing.T) {
+	_, _, current := newBriefPlanBroker(t)
+	revision := int64(1)
+	current.CurrentRevision, current.DesiredRevision = &revision, &revision
+	details := TaskDetails{Task: current}
+	previous := harnessBindingPlan(t)
+	previous.TaskRevision = 0
+	previous.RequirementManifest = nil
+	previous.RequirementRebase = nil
+	details.PreviousRevisionPlan = &previous
+	if !cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("legacy prior plan without a manifest must block writes until recovery is confirmed")
+	}
+
+	plan := harnessBindingPlan(t)
+	plan.TaskRevision = revision
+	digest, err := plan.RequirementManifestDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.RequirementManifest.Digest = digest
+	eventSequence := int64(42)
+	details.Plan, details.PlanEventSequence = &plan, &eventSequence
+	attestedAt := time.Now()
+	confirmation := &TaskRequirementManifestConfirmation{TaskID: current.ID, TaskRevision: revision,
+		PlanRevision: plan.Revision, PlanEventSequence: eventSequence, ManifestDigest: digest,
+		TaskAuthorizationVersion: current.Authorization.Version, RequirementsCompleteAttested: true, AttestedAt: &attestedAt}
+	details.RequirementManifestConfirmation = confirmation
+	confirmation.ManifestDigest = strings.Repeat("0", 64)
+	if !cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("attestation for a different manifest was accepted")
+	}
+	confirmation.ManifestDigest = digest
+	if cloudDSHTaskPlanRequirementRebasePending(details) {
+		t.Fatal("exact current plan attestation did not clear the legacy recovery gate")
 	}
 }
 

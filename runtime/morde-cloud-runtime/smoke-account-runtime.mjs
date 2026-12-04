@@ -3,6 +3,9 @@ import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
+// Keep in sync with cloudDSHAccountRuntimeProtocolVersion in the Go worker.
+const runtimeProtocolVersion = 3
+
 const identity = {
   version: 1,
   server_instance_id: 'server_smoke',
@@ -147,7 +150,10 @@ async function main() {
   try {
     await send({ type: 'runtime_start', ...identity })
     const ready = await waitFor(frame => frame.type === 'runtime_ready', 'runtime_ready')
-    if (ready.engine_version !== '0.2.0-rc.2' || ready.max_concurrent_tasks !== 2) {
+    const expectedKeys = [...Object.keys(identity), 'type', 'engine_version', 'runtime_protocol_version']
+    if (Object.keys(ready).length !== expectedKeys.length ||
+        !Object.entries(identity).every(([key, value]) => ready[key] === value) ||
+        ready.engine_version !== '0.2.0-rc.2' || ready.runtime_protocol_version !== runtimeProtocolVersion) {
       throw new Error(`account Runtime readiness identity is invalid: ${JSON.stringify(ready)}`)
     }
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"time"
 
 	"morde/server/internal/domain/task"
 )
@@ -69,7 +70,7 @@ func TaskToolRequiresPerCallApproval(toolName string) bool {
 		runtimeToolFileWrite, runtimeToolBrowserOpenTab,
 		runtimeToolBrowserNavigate, runtimeToolBrowserUserHandoff,
 		runtimeToolBrowserClick, runtimeToolWindowActivate,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName,
 		cloudDSHWorkspaceSearchToolName,
 		cloudDSHGoalListToolName, cloudDSHGoalCreateToolName,
 		cloudDSHGoalUpdateToolName, cloudDSHGoalDeleteToolName,
@@ -233,14 +234,43 @@ type TaskValidationReplayEvidence struct {
 	// serialized to the reviewer model; the Store must compare it with the
 	// current Task claim and the durable check-operation fences.
 	FinalWorkspaceSnapshotProof *TaskValidationFinalWorkspaceSnapshotProof `json:"-"`
-	PlanRevision                int64                                      `json:"plan_revision"`
-	Checks                      []TaskValidationReplayCheckEvidence        `json:"checks"`
-	PlanStepsWithoutChecks      []string                                   `json:"plan_steps_without_checks,omitempty"`
-	NewTestPassed               bool                                       `json:"-"`
-	FullSuitePassed             bool                                       `json:"-"`
-	NewTestFailedSequence       int64                                      `json:"-"`
-	NewTestPassedSequence       int64                                      `json:"-"`
-	FullSuitePassedSequence     int64                                      `json:"-"`
+	// IssueBaseline is the current Store revalidation of the immutable B01
+	// receipt. It is descriptive context and is intentionally excluded from
+	// EvaluateTaskValidationPlanReplay's H07 result.
+	IssueBaseline *TaskValidationIssueBaselineReplayEvidence `json:"issue_baseline,omitempty"`
+	PlanRevision  int64                                      `json:"plan_revision"`
+	Checks        []TaskValidationReplayCheckEvidence        `json:"checks"`
+	// ClientObservations are current-candidate assertions submitted by an
+	// installed user client. They are explicitly unverified and never satisfy
+	// a runner check or change the replay state.
+	ClientObservations           []TaskValidationClientObservationEvidence `json:"client_observations,omitempty"`
+	ClientObservationsIncomplete bool                                      `json:"client_observations_incomplete,omitempty"`
+	PlanStepsWithoutChecks       []string                                  `json:"plan_steps_without_checks,omitempty"`
+	NewTestPassed                bool                                      `json:"-"`
+	FullSuitePassed              bool                                      `json:"-"`
+	NewTestFailedSequence        int64                                     `json:"-"`
+	NewTestPassedSequence        int64                                     `json:"-"`
+	FullSuitePassedSequence      int64                                     `json:"-"`
+}
+
+// TaskValidationClientObservationEvidence is a bounded user/client account of
+// a surface interaction. Its provenance and unverified build status stay next
+// to the observation so the review model cannot mistake it for a runner fact.
+type TaskValidationClientObservationEvidence struct {
+	RequirementID             task.PlanVerificationRequirementID  `json:"requirement_id"`
+	Source                    string                              `json:"source"`
+	ClientPlatform            string                              `json:"client_platform"`
+	ClientBuildIdentity       string                              `json:"client_build_identity"`
+	ClientBuildIdentityStatus string                              `json:"client_build_identity_status"`
+	Surface                   string                              `json:"surface"`
+	InputAction               string                              `json:"input_action"`
+	ExpectedPostcondition     string                              `json:"expected_postcondition"`
+	ObservedResult            TaskCandidateObservationResult      `json:"observed_result"`
+	EvidenceRef               TaskCandidateObservationEvidenceRef `json:"evidence_ref"`
+	WorkspaceID               string                              `json:"workspace_id"`
+	WorkspaceRevision         int64                               `json:"workspace_revision"`
+	WorkspaceManifestSHA256   string                              `json:"workspace_manifest_sha256"`
+	ObservedAt                time.Time                           `json:"observed_at"`
 }
 
 type TaskValidationReplayState string
@@ -259,6 +289,7 @@ type TaskValidationReplayCheckEvidence struct {
 	TaskID                    string                                  `json:"task_id,omitempty"`
 	Kind                      task.PlanVerificationCheckKind          `json:"kind,omitempty"`
 	Basis                     task.PlanVerificationCheckBasis         `json:"basis,omitempty"`
+	WorkingDirectory          string                                  `json:"working_directory,omitempty"`
 	ScopeMode                 task.PlanVerificationScopeMode          `json:"scope_mode,omitempty"`
 	CoveragePaths             []string                                `json:"coverage_paths,omitempty"`
 	Selectors                 []string                                `json:"selectors,omitempty"`
@@ -270,27 +301,36 @@ type TaskValidationReplayCheckEvidence struct {
 	// discovered/executed inventories, operation fence and stable snapshot.
 	// Missing, unsupported or inconsistent receipts leave this false even when
 	// the shell command exits successfully.
-	ActualCoverageVerified        bool                      `json:"actual_coverage_verified"`
-	Status                        TaskValidationReplayState `json:"status"`
-	TaskRevision                  int64                     `json:"task_revision,omitempty"`
-	PlanRevision                  int64                     `json:"plan_revision,omitempty"`
-	OperationID                   string                    `json:"operation_id,omitempty"`
-	CallID                        string                    `json:"call_id,omitempty"`
-	RequestSHA256                 string                    `json:"request_sha256,omitempty"`
-	CommandSHA256                 string                    `json:"command_sha256,omitempty"`
-	CheckSHA256                   string                    `json:"check_sha256,omitempty"`
-	CoverageSHA256                string                    `json:"coverage_sha256,omitempty"`
-	RunSequence                   int64                     `json:"run_sequence,omitempty"`
-	ExitCode                      int                       `json:"exit_code,omitempty"`
-	TimedOut                      bool                      `json:"timed_out,omitempty"`
-	WorkspaceID                   string                    `json:"workspace_id,omitempty"`
-	WorkspaceBindingVersion       int64                     `json:"workspace_binding_version,omitempty"`
-	WorkspaceCheckpointRevision   int64                     `json:"workspace_checkpoint_revision,omitempty"`
-	WorkspaceViewID               string                    `json:"workspace_view_id,omitempty"`
-	WorkspaceManifestSHA256Before string                    `json:"workspace_manifest_sha256_before,omitempty"`
-	WorkspaceManifestSHA256After  string                    `json:"workspace_manifest_sha256_after,omitempty"`
-	WorkspaceSnapshotSHA256Before string                    `json:"-"`
-	WorkspaceSnapshotSHA256After  string                    `json:"-"`
+	ActualCoverageVerified bool `json:"actual_coverage_verified"`
+	// RegressionRunnerEvidence is constructed only by Store after it checks
+	// the Runtime result against the durable operation and plan binding. It is
+	// descriptive evidence for review; model-returned copies never affect H07.
+	RegressionRunnerEvidence         *TaskValidationRegressionRunnerEvidence `json:"regression_runner_evidence,omitempty"`
+	RegressionBaselineRunnerEvidence *TaskValidationRegressionRunnerEvidence `json:"regression_baseline_runner_evidence,omitempty"`
+	RegressionPairState              TaskValidationRedGreenPairState         `json:"regression_pair_state,omitempty"`
+	Status                           TaskValidationReplayState               `json:"status"`
+	TaskRevision                     int64                                   `json:"task_revision,omitempty"`
+	PlanRevision                     int64                                   `json:"plan_revision,omitempty"`
+	OperationID                      string                                  `json:"operation_id,omitempty"`
+	CallID                           string                                  `json:"call_id,omitempty"`
+	RequestSHA256                    string                                  `json:"request_sha256,omitempty"`
+	CommandSHA256                    string                                  `json:"command_sha256,omitempty"`
+	CheckSHA256                      string                                  `json:"check_sha256,omitempty"`
+	CoverageSHA256                   string                                  `json:"coverage_sha256,omitempty"`
+	RunSequence                      int64                                   `json:"run_sequence,omitempty"`
+	ExitCode                         int                                     `json:"exit_code,omitempty"`
+	TimedOut                         bool                                    `json:"timed_out,omitempty"`
+	WorkspaceID                      string                                  `json:"workspace_id,omitempty"`
+	WorkspaceBindingVersion          int64                                   `json:"workspace_binding_version,omitempty"`
+	WorkspaceCheckpointRevision      int64                                   `json:"workspace_checkpoint_revision,omitempty"`
+	WorkspaceViewID                  string                                  `json:"workspace_view_id,omitempty"`
+	WorkspaceManifestSHA256Before    string                                  `json:"workspace_manifest_sha256_before,omitempty"`
+	WorkspaceManifestSHA256After     string                                  `json:"workspace_manifest_sha256_after,omitempty"`
+	WorkspaceSnapshotSHA256Before    string                                  `json:"-"`
+	WorkspaceSnapshotSHA256After     string                                  `json:"-"`
+	// CandidatePublicationVerified is set only by Store after authenticating the
+	// current published candidate, its durable content and this exact run.
+	CandidatePublicationVerified bool `json:"-"`
 	// Runtime and input identity fields are server-only ledger baselines. The
 	// reviewer model does not need these values to assess the declared checks.
 	HostID                string `json:"-"`
@@ -299,6 +339,34 @@ type TaskValidationReplayCheckEvidence struct {
 	HostControlVersion    int64  `json:"-"`
 	InputRevision         int64  `json:"-"`
 	InputManifestSHA256   string `json:"-"`
+}
+
+// TaskValidationRegressionRunnerEvidence exposes the bounded facts from a
+// Store-verified trusted runner result. It deliberately carries no claim that
+// the source is an Issue baseline; that identity requires a separately
+// persisted and verified B01 receipt.
+type TaskValidationRegressionRunnerEvidence struct {
+	OperationID                    string `json:"operation_id"`
+	TestDefinitionSHA256           string `json:"test_definition_sha256"`
+	EnvironmentSHA256              string `json:"environment_sha256"`
+	ToolchainSHA256                string `json:"toolchain_sha256"`
+	WorkspaceID                    string `json:"workspace_id"`
+	WorkspaceBindingVersion        int64  `json:"workspace_binding_version"`
+	WorkspaceCheckpointRevision    int64  `json:"workspace_checkpoint_revision"`
+	WorkspaceViewID                string `json:"workspace_view_id"`
+	WorkspaceSnapshotSHA256        string `json:"workspace_snapshot_sha256"`
+	DiscoveredTestCount            int    `json:"discovered_test_count"`
+	ExecutedTestCount              int    `json:"executed_test_count"`
+	PassedTestEventCount           int    `json:"passed_test_event_count"`
+	FailedTestEventCount           int    `json:"failed_test_event_count"`
+	SkippedTestEventCount          int    `json:"skipped_test_event_count"`
+	PassedTestRootCount            int    `json:"passed_test_root_count"`
+	FailedTestRootCount            int    `json:"failed_test_root_count"`
+	SkippedTestRootCount           int    `json:"skipped_test_root_count"`
+	FailureSignatureSHA256         string `json:"failure_signature_sha256,omitempty"`
+	ExitCode                       int    `json:"exit_code"`
+	ParserComplete                 bool   `json:"parser_complete"`
+	FinalCandidateSnapshotVerified bool   `json:"final_candidate_snapshot_verified"`
 }
 
 // TaskValidationFinalWorkspaceSnapshotProof carries a review-time read of the

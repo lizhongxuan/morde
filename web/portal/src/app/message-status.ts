@@ -29,6 +29,7 @@ export function routingFailureText(reason: ConversationMessage['routing_failure_
   // This route category also covers provider errors and timeouts; it does not
   // establish that the model is unavailable or that the user is out of quota.
   if (reason === 'model_unavailable') return '暂时无法确定具体原因';
+  if (reason === 'runtime_unavailable') return '云端执行服务暂时不可用';
   if (reason === 'routing_context_unavailable') return '暂时无法获取完整的会话上下文';
   if (reason === 'message_too_long') return '消息及上下文超过当前模型输入上限，原文已保留；请缩短后重新发送。';
   return '暂时无法完成消息处理';

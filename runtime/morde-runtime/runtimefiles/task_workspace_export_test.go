@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -512,6 +513,97 @@ func TestTaskWorkspaceCheckpointAdvancePreservesPrivateFiles(t *testing.T) {
 	page, err := workspace.TaskWorkspaceManifestPage(context.Background(), taskID, viewID, "", "", 10)
 	if err != nil || page.WorkspaceCheckpointRevision != 10 || page.InputManifestSHA256 != inputDigest || len(page.Files) != 2 {
 		t.Fatalf("manifest after checkpoint advance = %#v, %v", page, err)
+	}
+}
+
+func TestPinTaskWorkspaceBaselineViewIsIsolatedReplayableAndRestored(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("baseline sealing requires the Runtime's root-owned filesystem")
+	}
+	workspace, taskID, sourceViewID, inputDigest, candidateContentPath := openTaskExportWorkspace(t, map[string]string{"seed.txt": "original"})
+	sourceViewPath := filepath.Dir(candidateContentPath)
+	if err := os.WriteFile(filepath.Join(candidateContentPath, "result.txt"), []byte("paired source"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	sourceRoot, err := os.OpenRoot(sourceViewPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sourceSnapshot, err := scanWorkspaceSnapshot(context.Background(), sourceRoot)
+	if err != nil {
+		_ = sourceRoot.Close()
+		t.Fatal(err)
+	}
+	_ = sourceRoot.Close()
+	request := contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion,
+		HostFence:       contract.HostFence{HostID: "habc1234", RuntimeGeneration: 1, RuntimeInstanceID: "runtime-test", ControlVersion: 0},
+		TaskID:          taskID, WorkspaceID: "wabc1234", BindingVersion: 3, InputRevision: 4,
+		WorkspaceCheckpointRevision: 9, InputManifestSHA256: inputDigest, SourceViewID: sourceViewID,
+		SourceSnapshotSHA256: sourceSnapshot, PairingReceiptSHA256: strings.Repeat("c", 64),
+	}
+	wrongSnapshot := request
+	wrongSnapshot.SourceSnapshotSHA256 = strings.Repeat("0", 64)
+	if _, err := workspace.PinTaskWorkspaceBaselineView(context.Background(), wrongSnapshot); err == nil {
+		t.Fatal("PinTaskWorkspaceBaselineView accepted a mismatched source snapshot")
+	}
+	pinned, err := workspace.PinTaskWorkspaceBaselineView(context.Background(), request)
+	if err != nil {
+		t.Fatalf("pin baseline view: %v", err)
+	}
+	if !contract.ValidPinTaskWorkspaceBaselineViewResponse(pinned, request) || !pinned.ReadOnly || pinned.Replayed ||
+		pinned.BaselineViewID == sourceViewID || pinned.BaselineSnapshotSHA256 == "" {
+		t.Fatalf("first pin response = %#v", pinned)
+	}
+	baselineContentPath := filepath.Join(workspace.taskRootPath, taskID, pinned.BaselineViewID, taskWorkspaceContentDirectory)
+	baselineFile := filepath.Join(baselineContentPath, "result.txt")
+	info, err := os.Stat(baselineFile)
+	if err != nil {
+		t.Fatalf("stat sealed baseline file: %v", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != 0 || info.Mode().Perm()&0o222 != 0 || info.Mode().Perm()&0o040 == 0 {
+		t.Fatalf("baseline file owner/mode = %#v, %v; want root-owned readable and not writable", info, err)
+	}
+	if err := os.WriteFile(filepath.Join(candidateContentPath, "result.txt"), []byte("candidate changed"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(baselineFile); err != nil || string(got) != "paired source" {
+		t.Fatalf("baseline changed with candidate: %q, %v", got, err)
+	}
+
+	replayed, err := workspace.PinTaskWorkspaceBaselineView(context.Background(), request)
+	if err != nil || !replayed.Replayed || replayed.BaselineViewID != pinned.BaselineViewID || replayed.BaselineSnapshotSHA256 != pinned.BaselineSnapshotSHA256 {
+		t.Fatalf("replay response = %#v, %v", replayed, err)
+	}
+	wrongPair := request
+	wrongPair.PairingReceiptSHA256 = strings.Repeat("d", 64)
+	if _, err := workspace.PinTaskWorkspaceBaselineView(context.Background(), wrongPair); err == nil {
+		t.Fatal("different pairing receipt created a second baseline for one Task")
+	}
+
+	rootPath, taskRootPath := workspace.rootPath, workspace.taskRootPath
+	if err := workspace.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenTaskWorkspace(rootPath, taskRootPath, uint32(os.Geteuid()), uint32(os.Getegid()))
+	if err != nil {
+		t.Fatalf("reopen Task Workspace: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	setRequest := contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: request.HostFence, TaskID: taskID,
+		WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+		WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, ManifestSHA256: request.InputManifestSHA256,
+	}
+	identity, found, err := reopened.RestoreTaskWorkspaceBaselineView(context.Background(), setRequest, sourceViewID)
+	if err != nil || !found || !identity.ReadOnly || identity.BaselineViewID != pinned.BaselineViewID ||
+		identity.SourceSnapshotSHA256 != sourceSnapshot || identity.PairingReceiptSHA256 != request.PairingReceiptSHA256 {
+		t.Fatalf("restored baseline identity = %#v, found=%v, err=%v", identity, found, err)
+	}
+	replayed, err = reopened.PinTaskWorkspaceBaselineView(context.Background(), request)
+	if err != nil || !replayed.Replayed || replayed.BaselineViewID != pinned.BaselineViewID {
+		t.Fatalf("replay after reopen = %#v, %v", replayed, err)
 	}
 }
 

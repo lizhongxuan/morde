@@ -4067,6 +4067,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/requirement-rebase/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm one exact redo or remove disposition
+         * @description Requires an authenticated Task reader and an Idempotency-Key. The action and target IDs are always derived from the current persisted plan; the client selects only one prior requirement ID. The server rechecks the current Task and plan revisions, plan event sequence, prior and current manifest digests, actor, authorization version, and disposition digest in the write transaction. Any Task revision, plan event, authorization, action, or target change invalidates the confirmation.
+         */
+        post: operations["confirmTaskRequirementRebaseDisposition"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/artifacts/{artifact_id}/content": {
         parameters: {
             query?: never;
@@ -4481,6 +4503,32 @@ export interface paths {
          * @description Accepts only the Task initiator's client web session bound to an active desktop installation, with current access to the conversation, and a completed assistant message bound to the exact persisted task.result event for this Task and revision. The server records its own observation time and installation identity; request bodies contain no message content.
          */
         post: operations["observeTaskReplyInPC"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{id}/candidate-observations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List observations for one exact current Task and plan revision
+         * @description Requires the authenticated user's active installed client session. Only observations whose Task revision, plan revision, requirement manifest and Workspace snapshot still match are returned; stale observations are omitted. The response contains at most the 100 newest observations and reports whether additional current-candidate observations were truncated. Results remain client assertions and do not prove a trusted runner or verified UI behavior.
+         */
+        get: operations["listCurrentTaskCandidateObservations"];
+        put?: never;
+        /**
+         * Record an authenticated client's observation of the current Task candidate
+         * @description Records a bounded user/client assertion, not a trusted runner result or server verification verdict. The request must use the authenticated user's active installed client session; the body Task ID must match the path. The server derives observer and installation identity, then transactionally binds evidence to the exact current Task/plan requirement and Workspace manifest. Client build identity remains client_reported_unverified. Replaying a client_event_id with identical content returns the original observation.
+         */
+        post: operations["recordTaskCandidateObservation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9704,7 +9752,7 @@ export interface components {
             /** @enum {string} */
             routing_status?: "pending" | "processing" | "cancel_requested" | "routed" | "waiting_user" | "waiting_adjustment" | "partial" | "cancelled" | "failed";
             /** @enum {string} */
-            routing_failure_reason?: "model_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
+            routing_failure_reason?: "model_unavailable" | "runtime_unavailable" | "routing_context_unavailable" | "routing_action_unavailable" | "message_too_long";
             /** @description True only after the Main Agent chose to acknowledge this message and its associated background Task actually started. Clients cannot set this field. */
             agent_acknowledged?: boolean;
             tool_activity?: components["schemas"]["ConversationToolActivity"];
@@ -9999,6 +10047,21 @@ export interface components {
             trigger_message_id?: components["schemas"]["MessageId"] | null;
             reply_message_id: components["schemas"]["MessageId"] | null;
         };
+        /** @description Versioned reference to the current revision's formally published assistant message. The body remains in the authorized original conversation. */
+        TaskOutcome: {
+            /** @constant */
+            version: 1;
+            /** @constant */
+            state: "published";
+            /** Format: int64 */
+            task_revision: number;
+            /**
+             * @description Stage is a terminal state reply; final is the reviewed conversation result.
+             * @enum {string}
+             */
+            kind: "stage" | "final";
+            message_id: components["schemas"]["MessageId"];
+        };
         /** @description Independent review state, orthogonal to Task.status. The server emits pending until a trusted, revision-bound validation record exists; ResultReview is not a validation verdict. */
         TaskValidationSummary: {
             /** @enum {string} */
@@ -10175,6 +10238,8 @@ export interface components {
                  */
                 basis: "required" | "risk_selected";
                 command: string;
+                /** @description Canonical Workspace-relative working directory; '.' is the root. Omission preserves the legacy root behavior. */
+                working_directory?: string;
                 /** @enum {string} */
                 scope_mode?: "full_suite" | "targeted";
                 coverage_paths: string[];
@@ -10182,18 +10247,22 @@ export interface components {
                 requirement_ids?: string[];
                 requirement_source?: {
                     /** @enum {string} */
-                    kind: "user_message" | "project_file";
+                    kind: "user_message" | "project_file" | "task_attachment";
                     message_id?: string;
                     workspace_path?: string;
                     /** Format: int64 */
                     workspace_revision?: number;
+                    attachment_id?: string;
+                    attachment_page?: number;
+                    parent_attachment_id?: string;
+                    read_call_id?: string;
                     /** @description Canonical digest stored in the plan; new plan-tool submissions have the server resolve the source and compute this value. */
                     content_sha256: string;
                 };
             };
         };
         /** @description Canonical persisted source identity. Submission-only locator/token fields are never stored in a Plan event. */
-        TaskPlanRequirementSource: components["schemas"]["TaskPlanUserMessageRequirementSource"] | components["schemas"]["TaskPlanProjectFileRequirementSource"];
+        TaskPlanRequirementSource: components["schemas"]["TaskPlanUserMessageRequirementSource"] | components["schemas"]["TaskPlanProjectFileRequirementSource"] | components["schemas"]["TaskPlanTaskAttachmentRequirementSource"];
         TaskPlanUserMessageRequirementSource: {
             /** @constant */
             kind: "user_message";
@@ -10206,6 +10275,15 @@ export interface components {
             workspace_path: string;
             /** Format: int64 */
             workspace_revision: number;
+            content_sha256: string;
+        };
+        TaskPlanTaskAttachmentRequirementSource: {
+            /** @constant */
+            kind: "task_attachment";
+            attachment_id: string;
+            attachment_page?: number;
+            parent_attachment_id?: string;
+            read_call_id: string;
             content_sha256: string;
         };
         TaskPlanRequirementObligation: {
@@ -10239,8 +10317,25 @@ export interface components {
             cost_estimate_state: "unknown";
             steps: components["schemas"]["TaskPlanStep"][];
             requirement_manifest?: components["schemas"]["TaskPlanRequirementManifest"];
+            requirement_rebase?: components["schemas"]["TaskPlanRequirementRebase"];
             /** Format: date-time */
             created_at?: string;
+        };
+        TaskPlanRequirementRebase: {
+            /** @constant */
+            version: 1;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_sha256: string;
+            dispositions: components["schemas"]["TaskPlanRequirementRebaseDisposition"][];
+        };
+        TaskPlanRequirementRebaseDisposition: {
+            prior_requirement_id: string;
+            /** @enum {string} */
+            action: "preserve" | "reverify" | "redo" | "remove";
+            current_requirement_ids: string[];
         };
         TaskRequirementManifestConfirmationRequest: {
             /** Format: int64 */
@@ -10270,6 +10365,73 @@ export interface components {
             attested_at: string;
             /** Format: date-time */
             confirmed_at: string;
+        };
+        TaskRequirementRebaseConfirmationRequest: {
+            /** Format: int64 */
+            expected_task_revision: number;
+            /** Format: int64 */
+            expected_plan_revision: number;
+            /** Format: int64 */
+            expected_plan_event_sequence: number;
+            /** @description Selects one prior item. Action and target IDs are reloaded from the current plan. */
+            prior_requirement_id: string;
+        };
+        TaskRequirementRebaseConfirmation: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            /** Format: int64 */
+            plan_event_sequence: number;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_digest: string;
+            current_manifest_digest: string;
+            prior_requirement_id: string;
+            /** @enum {string} */
+            action: "redo" | "remove";
+            current_requirement_ids: string[];
+            disposition_digest: string;
+            /** Format: date-time */
+            confirmed_at: string;
+        };
+        TaskRequirementRebaseTargetReview: {
+            id: string;
+            statement: string;
+        };
+        TaskRequirementRebaseDispositionReview: {
+            prior_requirement_id: string;
+            prior_statement: string;
+            /** @enum {string} */
+            action: "preserve" | "reverify" | "redo" | "remove";
+            current_requirements: components["schemas"]["TaskRequirementRebaseTargetReview"][];
+            /** @description True for a material change or withdrawal of an obligation. Running the exact same obligation again does not require confirmation. */
+            requires_confirmation: boolean;
+            /** @description True when an authenticated decision covers this obligation change in the current task and authorization revision. A plan-only update that preserves the decision can retain it. */
+            confirmed: boolean;
+            /** Format: date-time */
+            confirmed_at?: string;
+            disposition_digest?: string;
+        };
+        TaskRequirementRebaseReview: {
+            /** @constant */
+            version: 1;
+            /** Format: int64 */
+            current_task_revision: number;
+            /** Format: int64 */
+            current_plan_revision: number;
+            /** Format: int64 */
+            plan_event_sequence: number;
+            /** Format: int64 */
+            prior_task_revision: number;
+            /** Format: int64 */
+            prior_plan_revision: number;
+            prior_manifest_digest: string;
+            current_manifest_digest: string;
+            dispositions: components["schemas"]["TaskRequirementRebaseDispositionReview"][];
         };
         TaskStepRetryRequest: {
             /** Format: int64 */
@@ -10331,16 +10493,51 @@ export interface components {
             /** Format: int64 */
             event_sequence: number;
             tool_name: string;
-            /** @enum {string} */
+            /**
+             * @description When expired, the input and result bodies are unavailable; authorized readers may still receive the recorded duration and tool evidence. Restricted and not_recorded do not expose those fields.
+             * @enum {string}
+             */
             detail_state: "available" | "not_recorded" | "expired" | "restricted";
             object: string | null;
             input: string | null;
             result: string | null;
             truncated: boolean;
             execution?: components["schemas"]["TaskStepExecution"];
+            tool_evidence?: components["schemas"]["TaskStepToolEvidence"];
             content_evidence?: components["schemas"]["TaskStepContentEvidence"];
             /** @description Server-derived source locations from successful tool reads. Workspace paths are returned only to readers authorized for the Task Workspace. These locations are not yet a claim-to-source correctness verdict. */
             source_locations?: components["schemas"]["TaskStepSourceLocation"][];
+        };
+        /** @description A single request bound to the Task step and its recorded outcome. Operation evidence is omitted when absent or ambiguous. */
+        TaskStepToolEvidence: {
+            call_id: string;
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            attempt: number;
+            status: components["schemas"]["TaskStepStatus"];
+            /** @description Digest of the tool name and its canonical arguments. */
+            request_sha256: string;
+            /** @description Digest of the encrypted detail's original plaintext before its body expired. */
+            original_detail_sha256?: string;
+            receipt?: {
+                /** @enum {string} */
+                source: "host" | "mcp";
+                operation_id: string;
+                /** @description Digest of the settled result in the operation journal. Omitted for an unknown outcome. */
+                result_sha256?: string;
+            };
+            /** @description Null when exact attribution is unavailable or the reader is outside the ledger's scope. Tools issued by one model response share the same usage. */
+            model_usage: null | {
+                ledger_call_id: string;
+                response_sha256: string;
+                /** Format: int64 */
+                task_revision: number;
+                /** Format: int64 */
+                input_tokens: number;
+                /** Format: int64 */
+                output_tokens: number;
+            };
         };
         TaskActivityPage: {
             task_id: components["schemas"]["TaskId"];
@@ -10425,7 +10622,7 @@ export interface components {
             /** @description Stable server-derived identity bound to Task owner, Task, step, revision, tool call, and this source locator. */
             id: string;
             /** @enum {string} */
-            kind: "public_web_page" | "workspace_file" | "workspace_search_match";
+            kind: "public_web_page" | "workspace_file" | "workspace_file_range" | "workspace_search_match";
             /**
              * Format: uri
              * @description Canonical HTTPS request URI with query and fragment removed; present only for public_web_page.
@@ -10442,11 +10639,23 @@ export interface components {
             path?: string;
             /** @description One-based line number for a Workspace search match. */
             line?: number;
+            /**
+             * Format: int64
+             * @description Inclusive UTF-8-aligned byte offset for a bounded Workspace range read.
+             */
+            start_byte?: number;
+            /**
+             * Format: int64
+             * @description Exclusive UTF-8-aligned byte offset for a bounded Workspace range read.
+             */
+            end_byte_exclusive?: number;
             /** @description Immutable Workspace manifest digest; absent for live-directory reads. */
             manifest_sha256?: string;
+            /** @description Full file digest verified while reading a bounded range. */
+            file_sha256?: string;
             /** @enum {string} */
             state: "requested_uri_only" | "immutable_workspace_revision" | "live_workspace_directory";
-            /** @description Captured web output digest or verified Workspace file-content digest associated with this locator. */
+            /** @description Captured web output digest, full Workspace file digest, search-match file digest, or returned Workspace range digest associated with this locator. */
             content_sha256: string;
         };
         /** @description Bounded, persisted excerpt from a successful built-in web search/read result, returned only after Task access and evidence identity checks. Treat preview text as untrusted web content; it is not a structured citation list. SHA-256 covers the full captured text before preview truncation. */
@@ -10505,6 +10714,11 @@ export interface components {
         /** @description A saved Task output. Generated media becomes an artifact only after the Task owner confirms saving and the Workspace revision, relative path, size and digest are verified. */
         TaskArtifact: {
             id: components["schemas"]["ArtifactId"];
+            /**
+             * Format: int64
+             * @description Task revision that produced this artifact.
+             */
+            task_revision: number;
             step_id: components["schemas"]["StepId"];
             label: string;
             /** @description Workspace-relative path */
@@ -10536,6 +10750,18 @@ export interface components {
             version: number;
             /** @enum {string} */
             status: "pending" | "approved" | "rejected" | "cancelled" | "expired";
+            /**
+             * @description Step-scoped approvals are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests.
+             * @enum {string}
+             */
+            wait_scope?: "whole" | "step";
+            /** @description Exact Task step blocked on this approval. Present for step-scoped requests. */
+            blocked_step_id?: components["schemas"]["StepId"];
+            /**
+             * Format: int64
+             * @description Task revision this exact gate belongs to. Present for step-scoped requests.
+             */
+            task_revision?: number;
             /** @constant */
             kind: "approval";
             title: string;
@@ -10605,6 +10831,18 @@ export interface components {
             question: string;
             /** @description Opaque clarification identity used by clients to select any structured answer fields. Clients must not infer clarification type from question text. */
             call_id: string;
+            /**
+             * @description Step-scoped clarifications are actionable while independent Task steps continue running. Omitted for legacy whole-Task requests.
+             * @enum {string}
+             */
+            wait_scope?: "whole" | "step";
+            /** @description Exact Task step blocked on this clarification. Present for step-scoped requests. */
+            blocked_step_id?: components["schemas"]["StepId"];
+            /**
+             * Format: int64
+             * @description Task revision this exact gate belongs to. Present for step-scoped requests.
+             */
+            task_revision?: number;
             /** @description Present only for structured clarifications. Its id and version equal the enclosing clarification id and version. Clients must use the v2 response route for the whole group. */
             question_group?: components["schemas"]["TaskClarificationQuestionGroup"] | null;
         };
@@ -10769,6 +11007,77 @@ export interface components {
              */
             task_revision: number;
         };
+        TaskCandidateObservationEvidenceRef: {
+            /** @constant */
+            kind: "artifact";
+            id: components["schemas"]["ArtifactId"];
+        } | {
+            /** @constant */
+            kind: "step";
+            id: components["schemas"]["StepId"];
+        };
+        TaskCandidateObservationRequest: {
+            task_id: components["schemas"]["TaskId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            requirement_id: string;
+            client_event_id: string;
+            client_build_identity: string;
+            surface: string;
+            input_action: string;
+            expected_postcondition: string;
+            /** @enum {string} */
+            observed_result: "pass" | "fail" | "inconclusive";
+            evidence_ref: components["schemas"]["TaskCandidateObservationEvidenceRef"];
+        };
+        TaskCandidateObservation: {
+            /** Format: int64 */
+            id: number;
+            task_id: components["schemas"]["TaskId"];
+            owner_id: components["schemas"]["UserId"];
+            observer_id: components["schemas"]["UserId"];
+            client_installation_id: components["schemas"]["ClientInstallationId"];
+            /**
+             * @description Candidate UI observation is currently restricted to the Morde PC client.
+             * @constant
+             */
+            client_platform: "desktop";
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            plan_revision: number;
+            requirement_id: string;
+            requirement_manifest_sha256: string;
+            workspace_id: components["schemas"]["WorkspaceId"];
+            /** Format: int64 */
+            workspace_revision: number;
+            workspace_manifest_sha256: string;
+            client_event_id: string;
+            client_build_identity: string;
+            /** @constant */
+            client_build_identity_status: "client_reported_unverified";
+            surface: string;
+            input_action: string;
+            expected_postcondition: string;
+            /** @enum {string} */
+            observed_result: "pass" | "fail" | "inconclusive";
+            evidence_ref: components["schemas"]["TaskCandidateObservationEvidenceRef"];
+            /** @constant */
+            source: "user_client_observation";
+            /** Format: date-time */
+            observed_at: string;
+        };
+        TaskCandidateObservationPostResponse: {
+            item: components["schemas"]["TaskCandidateObservation"];
+            replayed: boolean;
+        };
+        TaskCandidateObservationListResponse: {
+            items: components["schemas"]["TaskCandidateObservation"][];
+            /** @description True when more current-candidate observations exist beyond the response limit. */
+            truncated: boolean;
+        };
         /** @description Read-only Task projection. It contains no objective, Task result, event payload, file path, mutation field, or Host control capability. */
         TaskWorkbenchObservationSnapshot: {
             task_id: components["schemas"]["TaskId"];
@@ -10823,8 +11132,12 @@ export interface components {
             result_message_pending?: boolean;
             /** @description The final result is published as a conversation message with sources; use that message rather than displaying a separate Task result. */
             result_message_published?: boolean;
+            /** @description Optional current-revision formal message reference. Open the referenced message only through the authorized original conversation API. */
+            outcome?: components["schemas"]["TaskOutcome"];
             /** @description Reason for waiting; model_context_limit means the full model request exceeded its input limit and the original message remains available. */
             waiting_reason: string | null;
+            /** @description Current durable external wait details for the authorized Task owner. Requirement text is resolved from the current plan; internal call */
+            external_wait?: components["schemas"]["TaskExternalWaitOutcome"];
             steps: components["schemas"]["TaskStep"][];
             /** @description Latest advisory plan for the current Task revision. It never grants authorization; prior revisions remain in the task event history. */
             plan?: components["schemas"]["TaskPlan"] | null;
@@ -10835,17 +11148,61 @@ export interface components {
             plan_event_sequence?: number;
             /** @description Present only for a current plan manifest with a matching authenticated user completeness attestation. */
             requirement_manifest_confirmation?: components["schemas"]["TaskRequirementManifestStatus"];
+            /** @description Present for an authorized current plan rebased from a prior manifest. redo/remove entries expose the exact prior-to-current mapping and per-item user confirmation status. */
+            requirement_rebase_review?: components["schemas"]["TaskRequirementRebaseReview"];
             /** @description Task-scoped model call totals from the authorized account/project usage ledger. Costs retain currency and rate snapshot versions; unknown */
             billing?: components["schemas"]["TaskBilling"];
             agents?: components["schemas"]["TaskAgentExecution"][];
             batch_items: components["schemas"]["TaskBatchItem"][];
             artifacts: components["schemas"]["TaskArtifact"][];
             pending_request: components["schemas"]["TaskPendingRequest"] | null;
+            /** @description Present only while the Task is queued under a persistent Harness wait. Names what is waited on and when it is next re-checked; clients must not infer a user action from it. */
+            harness_wait?: components["schemas"]["TaskHarnessWait"];
             clarification_request: components["schemas"]["TaskClarificationRequest"] | null;
             stop_request: components["schemas"]["TaskStopRequest"] | null;
             assistant_message: components["schemas"]["TaskAssistantMessage"] | null;
             /** Format: date-time */
             finished_at: string | null;
+        };
+        TaskHarnessWait: {
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_seq: number;
+            /** @description What the Task is waiting on */
+            reason: string;
+            /** @description External job or callback reference */
+            external_ref?: string;
+            /**
+             * Format: date-time
+             * @description When the server next re-checks the wait
+             */
+            next_check_at: string;
+            /**
+             * Format: date-time
+             * @description Deadline after which the pre-stored expiry policy applies on resume
+             */
+            deadline_at?: string;
+            /** @enum {string} */
+            on_expiry: "deliver_partial" | "keep_waiting" | "fail";
+            /** @constant */
+            state: "waiting";
+        };
+        TaskExternalWaitOutcome: {
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            wait_sequence: number;
+            /** @enum {string} */
+            state: "active" | "ready" | "expired";
+            requirements: string[];
+            wake_event_types: ("connector_state_changed" | "device_online" | "external_confirmation" | "resource_changed" | "workspace_changed")[];
+            /** Format: date-time */
+            recheck_at: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @enum {string} */
+            expiry_action: "resume" | "pause";
         };
         TaskAttention: {
             /** @enum {string} */
@@ -12607,7 +12964,9 @@ export interface operations {
                     stream_options?: {
                         include_usage?: boolean;
                     };
+                    /** @description Requested output ceiling. If omitted use the verified model capacity; provider and context limits still apply. */
                     max_tokens?: number;
+                    /** @description Alias of max_tokens; specify only one. */
                     max_completion_tokens?: number;
                     temperature?: number;
                 };
@@ -19062,6 +19421,43 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    confirmTaskRequirementRebaseDisposition: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Strong quoted lowercase SHA-256 ETag of this actor's exact current disposition, returned in Task.requirement_rebase_review.dispositions[].disposition_digest. */
+                "If-Match": string;
+            };
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskRequirementRebaseConfirmationRequest"];
+            };
+        };
+        responses: {
+            /** @description Persisted user confirmation for one exact redo/remove item. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskRequirementRebaseConfirmation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
     getTaskArtifactContent: {
         parameters: {
             query?: never;
@@ -19105,7 +19501,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Encrypted-at-rest, permission-checked activity projection; responses are never shared-cacheable. */
+            /** @description Encrypted-at-rest, permission-checked activity projection. Access to available detail is audited, and responses are never shared-cacheable. */
             200: {
                 headers: {
                     "Cache-Control"?: "no-store";
@@ -19637,6 +20033,77 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listCurrentTaskCandidateObservations: {
+        parameters: {
+            query: {
+                task_revision: number;
+                plan_revision: number;
+            };
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current observation assertions for the exact candidate fence. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    recordTaskCandidateObservation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCandidateObservationRequest"];
+            };
+        };
+        responses: {
+            /** @description An identical client_event_id replay returned the original observation. */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationPostResponse"];
+                };
+            };
+            /** @description A new client observation was persisted. */
+            201: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskCandidateObservationPostResponse"];
+                };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];

@@ -105,21 +105,21 @@ func (*socketTestService) Abort(_ context.Context, _ string, reservationID strin
 
 func TestListenRejectsUnsafeSocketParentAndSymlink(t *testing.T) {
 	group := os.Getegid()
-	unsafe := t.TempDir()
+	unsafe := newSocketTestDir(t, group)
 	if err := os.Chmod(unsafe, 0o770); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Listen(filepath.Join(unsafe, "quota.sock"), "u1234567", &fakeService{}, group); err == nil {
-		t.Fatal("group-writable socket parent was accepted")
+	if _, err := Listen(filepath.Join(unsafe, "quota.sock"), "u1234567", &fakeService{}, group); err == nil || !strings.Contains(err.Error(), "setgid 02710") {
+		t.Fatalf("group-writable socket parent was not rejected for its permissions: %v", err)
 	}
 
 	realDir := newSocketTestDir(t, group)
-	symlinkDir := filepath.Join(t.TempDir(), "alias")
+	symlinkDir := filepath.Join(newSocketTestDir(t, group), "alias")
 	if err := os.Symlink(realDir, symlinkDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Listen(filepath.Join(symlinkDir, "quota.sock"), "u1234567", &fakeService{}, group); err == nil {
-		t.Fatal("symlink socket parent was accepted")
+	if _, err := Listen(filepath.Join(symlinkDir, "quota.sock"), "u1234567", &fakeService{}, group); err == nil || !strings.Contains(err.Error(), "must not contain symlinks") {
+		t.Fatalf("symlink socket parent was not rejected as a symlink: %v", err)
 	}
 }
 
@@ -178,7 +178,25 @@ func TestListenRemovesOnlyStaleOwnerSocket(t *testing.T) {
 
 func newSocketTestDir(t *testing.T, gid int) string {
 	t.Helper()
-	dir := t.TempDir()
+	base, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filepath.Join(base, "mq-1234567890", "alias", "quota.sock")) > maxUnixSocketPath {
+		base, err = filepath.EvalSymlinks("/tmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.MkdirTemp(base, "mq-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove socket test directory: %v", err)
+		}
+	})
 	if err := os.Chown(dir, -1, gid); err != nil {
 		t.Fatal(err)
 	}

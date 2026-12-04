@@ -184,6 +184,51 @@ func TestCleanupExpiredTaskModelBudgetPreparationsHandlesUnavailableCleanerAndEr
 	}
 }
 
+type operationResultMaintenanceProbe struct {
+	host, mcp           int32
+	hostCalls, mcpCalls int
+	expiryCalls         int
+	hostErr             error
+}
+
+func (p *operationResultMaintenanceProbe) BackfillLegacyHostOperationResults(_ context.Context, limit int32) (int32, error) {
+	p.hostCalls++
+	if limit != 128 {
+		return 0, errors.New("unexpected Host backfill limit")
+	}
+	return p.host, p.hostErr
+}
+
+func (p *operationResultMaintenanceProbe) BackfillLegacyMCPOperationResults(_ context.Context, limit int32) (int32, error) {
+	p.mcpCalls++
+	if limit != 128 {
+		return 0, errors.New("unexpected MCP backfill limit")
+	}
+	return p.mcp, nil
+}
+
+func (p *operationResultMaintenanceProbe) ExpireOperationResults(_ context.Context, limit int32) (int32, error) {
+	p.expiryCalls++
+	if limit != 128 {
+		return 0, errors.New("unexpected expiry limit")
+	}
+	return 2, nil
+}
+
+func TestTaskOperationResultMaintenanceBoundsBackfillAndStopsOnError(t *testing.T) {
+	ctx := context.Background()
+	probe := &operationResultMaintenanceProbe{host: 128, mcp: 128}
+	converted, expired, err := maintainTaskOperationResults(ctx, probe)
+	if err != nil || converted != 2048 || expired != 2 || probe.hostCalls != 8 || probe.mcpCalls != 8 || probe.expiryCalls != 1 {
+		t.Fatalf("bounded operation result maintenance: converted=%d expired=%d probe=%+v err=%v", converted, expired, probe, err)
+	}
+	wantErr := errors.New("storage unavailable")
+	probe = &operationResultMaintenanceProbe{hostErr: wantErr}
+	if _, _, err := maintainTaskOperationResults(ctx, probe); !errors.Is(err, wantErr) || probe.mcpCalls != 0 || probe.expiryCalls != 0 {
+		t.Fatalf("maintenance did not stop after backfill error: probe=%+v err=%v", probe, err)
+	}
+}
+
 type cloudDSHTaskServiceProbe struct {
 	api.TaskService
 	submits, accepts, lists, conversationLists, retries, answers int
@@ -797,12 +842,12 @@ func TestParseLegacyPCPortalEnabled(t *testing.T) {
 	}
 }
 
-func TestParseTaskModelRecoveryAutoDefaultsOff(t *testing.T) {
-	if enabled, err := parseTaskModelRecoveryAuto("", false); err != nil || enabled {
-		t.Fatalf("unset task model recovery auto = (%t, %v), want false", enabled, err)
+func TestParseTaskModelRecoveryAutoDefaultsOnWithExplicitOptOut(t *testing.T) {
+	if enabled, err := parseTaskModelRecoveryAuto("", false); err != nil || !enabled {
+		t.Fatalf("unset task model recovery auto = (%t, %v), want true", enabled, err)
 	}
-	if enabled, err := parseTaskModelRecoveryAuto("true", true); err != nil || !enabled {
-		t.Fatalf("explicit task model recovery auto = (%t, %v), want true", enabled, err)
+	if enabled, err := parseTaskModelRecoveryAuto("false", true); err != nil || enabled {
+		t.Fatalf("explicit task model recovery auto = (%t, %v), want false", enabled, err)
 	}
 	if _, err := parseTaskModelRecoveryAuto("later", true); err == nil || !strings.Contains(err.Error(), taskModelRecoveryAutoEnv) {
 		t.Fatalf("invalid task model recovery auto value error = %v", err)

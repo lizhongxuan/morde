@@ -5,9 +5,10 @@ import "encoding/json"
 // EventKind is one of the nine semantic kinds a task event chain is
 // projected into (R04: created, split, dispatched, approval, execution,
 // verification, delivery, failure, recovery). Raw task_events keep their
-// eleven write-side types (task.status, task.step, task.operation,
-// task.message, task.batch_item, task.artifact, task.waiting_user,
-// task.response, task.result, task.plan, task.priority); kinds are a
+// thirteen write-side types (task.status, task.step, task.step_waiting_user,
+// task.operation, task.message, task.batch_item, task.artifact,
+// task.waiting_user, task.response, task.result, task.plan, task.priority,
+// task.workspace_checkpoint_refreshed); kinds are a
 // read-side projection over those facts, never a second write enum.
 type EventKind string
 
@@ -55,7 +56,7 @@ type eventStatusPayload struct {
 //   - task.step, task.operation, task.batch_item -> execution, or failure
 //     when the payload status is failed. An unknown or missing status
 //     maps to no kind.
-//   - task.waiting_user -> approval.
+//   - task.waiting_user and task.step_waiting_user -> approval.
 //   - task.result, task.message, task.response, task.artifact and
 //     task.priority carry no lifecycle kind here: verification and
 //     delivery come from validation and receipt facts at replay time.
@@ -123,7 +124,7 @@ func ProjectTaskEventKind(eventType string, payload []byte) (EventKind, bool) {
 		default:
 			return "", false
 		}
-	case "task.waiting_user":
+	case "task.waiting_user", "task.step_waiting_user":
 		return EventKindApproval, true
 	default:
 		return "", false

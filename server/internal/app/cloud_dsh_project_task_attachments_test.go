@@ -55,8 +55,9 @@ func (r *projectTaskAttachmentFixtureReader) Close() error {
 
 func TestCloudDSHProjectAttachmentReaderUsesOnlyAuthorizedTaskFiles(t *testing.T) {
 	expires := time.Now().Add(time.Hour).UTC()
+	revision := int64(0)
 	current := task.Task{ID: "q1234567", OwnerID: "u1234567", InitiatorID: "u7654321", ConversationID: "c1234567", ProjectID: "j1234567",
-		ExecutionLocation: "server", Status: task.StatusRunning, AgentSessionID: "session-1",
+		ExecutionLocation: "server", Status: task.StatusRunning, AgentSessionID: "session-1", CurrentRevision: &revision,
 		Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1, ExpiresAt: &expires},
 		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u7654321",
 			ConversationID: "c1234567", ProjectID: "j1234567", Scope: "project"},

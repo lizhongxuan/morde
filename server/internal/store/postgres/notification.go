@@ -34,7 +34,7 @@ CASE
       WHERE sr.task_id=e.task_id AND sr.observation_spec IS NOT NULL AND s.origin_conversation_id<>''
   ) THEN false
   WHEN NOT EXISTS (SELECT 1 FROM schedule_runs sr WHERE sr.task_id=e.task_id) THEN true
-  WHEN e.event_type='task.waiting_user' THEN EXISTS (
+  WHEN e.event_type IN ('task.waiting_user', 'task.step_waiting_user') THEN EXISTS (
     SELECT 1 FROM schedule_runs sr WHERE sr.task_id=e.task_id AND 'waiting_user'=ANY(sr.notification_events)
   )
   WHEN e.event_type='task.result' AND t.status='completed' THEN EXISTS (
@@ -48,7 +48,7 @@ CASE
 END AS notification_enabled, e.created_at
 FROM task_events e JOIN tasks t ON t.id=e.task_id
 WHERE (
-  e.event_type IN ('task.result', 'task.waiting_user', 'task.response') OR
+  e.event_type IN ('task.result', 'task.waiting_user', 'task.step_waiting_user', 'task.response') OR
   (e.event_type='task.status' AND e.payload->>'status' IN ('cancelled', 'completed', 'failed'))
 ) AND NOT EXISTS (
   SELECT 1 FROM notification_event_receipts r WHERE r.task_id=e.task_id AND r.event_sequence=e.sequence
@@ -115,7 +115,7 @@ func (s *Store) ConsumeTaskNotificationEvent(ctx context.Context, event notifica
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (
   SELECT 1 FROM task_events e
   WHERE e.task_id=$1 AND e.sequence<$2 AND (
-    e.event_type IN ('task.result', 'task.waiting_user', 'task.response') OR
+    e.event_type IN ('task.result', 'task.waiting_user', 'task.step_waiting_user', 'task.response') OR
     (e.event_type='task.status' AND e.payload->>'status' IN ('cancelled', 'completed', 'failed'))
   ) AND NOT EXISTS (
     SELECT 1 FROM notification_event_receipts r WHERE r.task_id=e.task_id AND r.event_sequence=e.sequence
@@ -196,7 +196,7 @@ func validNotificationSource(event notification.TaskEvent) bool {
 		return false
 	}
 	switch event.Type {
-	case "task.result", "task.waiting_user", "task.response", "task.status":
+	case "task.result", "task.waiting_user", "task.step_waiting_user", "task.response", "task.status":
 		return true
 	default:
 		return false
@@ -235,9 +235,11 @@ SELECT n.delivery_sequence,
        n.id, n.owner_id, COALESCE(n.task_id,''), COALESCE(n.event_sequence,0), COALESCE(n.source_event_id,0),
        COALESCE(n.source_kind,''), COALESCE(n.source_id,''), COALESCE(n.source_version,0), COALESCE(n.project_id,''),
        n.kind, n.summary, n.request_id, n.request_version,
-       COALESCE(n.actionable AND t.status='waiting_user' AND current_request.is_pending,false) AS actionable,
+       COALESCE(n.actionable AND current_request.is_pending AND
+         (t.status='waiting_user' OR (t.status='running' AND current_request.is_step_scoped)),false) AS actionable,
        n.read_at,
-       COALESCE(n.handled_at, CASE WHEN n.actionable AND NOT (t.status='waiting_user' AND current_request.is_pending) THEN t.updated_at END) AS handled_at,
+       COALESCE(n.handled_at, CASE WHEN n.actionable AND NOT (current_request.is_pending AND
+         (t.status='waiting_user' OR (t.status='running' AND current_request.is_step_scoped))) THEN t.updated_at END) AS handled_at,
        n.created_at
 FROM notifications n
 LEFT JOIN tasks t ON t.id=n.task_id AND t.owner_id=n.owner_id
@@ -249,7 +251,16 @@ CROSS JOIN LATERAL (SELECT CASE n.kind
     SELECT 1 FROM task_clarification_requests r WHERE r.id=n.request_id AND r.task_id=n.task_id AND r.version=n.request_version AND r.status='pending'
   )
   ELSE false
-END AS is_pending) current_request
+END AS is_pending,
+CASE n.kind
+  WHEN 'approval_required' THEN EXISTS (
+    SELECT 1 FROM task_pending_requests r WHERE r.id=n.request_id AND r.task_id=n.task_id AND r.version=n.request_version AND r.wait_scope='step'
+  )
+  WHEN 'clarification_required' THEN EXISTS (
+    SELECT 1 FROM task_clarification_requests r WHERE r.id=n.request_id AND r.task_id=n.task_id AND r.version=n.request_version AND r.wait_scope='step'
+  )
+  ELSE false
+END AS is_step_scoped) current_request
 WHERE n.owner_id=$1 AND n.delivery_sequence>$2
 ORDER BY n.delivery_sequence ASC
 LIMIT $3`, ownerID, after, page.Limit+1)

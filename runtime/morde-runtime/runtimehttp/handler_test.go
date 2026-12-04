@@ -279,10 +279,84 @@ func TestDeleteTaskWorkspaceViewRouteRequiresExactFenceAndRequestID(t *testing.T
 	assertError(t, response, http.StatusConflict, "fence_rejected")
 }
 
+func TestPinTaskWorkspaceBaselineViewRoute(t *testing.T) {
+	manager, err := runtimecore.Open(runtimecore.Options{
+		StoreDir: newRuntimeDir(t), ExpectedOwnerUID: uint32(os.Geteuid()), HostID: "h1234567", Generation: 1,
+		ProtocolVersion: contract.ProtocolVersion, TaskWorkspaceViews: testTaskWorkspaceViews{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	fence := currentFence(t, manager, 1)
+	if _, err := manager.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: fence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetWorkspaceBindings(context.Background(), contract.SetWorkspaceBindingsRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence,
+		Bindings: []contract.WorkspaceBinding{{WorkspaceID: "wabc1234", BindingVersion: 2, Directory: "wabc1234"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := manager.SetTaskWorkspaceView(context.Background(), "qabc1234", contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: "qabc1234", WorkspaceID: "wabc1234",
+		BindingVersion: 2, InputRevision: 3, WorkspaceCheckpointRevision: 4, ManifestSHA256: strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestBody := contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: "qabc1234", WorkspaceID: "wabc1234",
+		BindingVersion: 2, InputRevision: 3, WorkspaceCheckpointRevision: 4, InputManifestSHA256: strings.Repeat("a", 64),
+		SourceViewID: view.ViewID, SourceSnapshotSHA256: strings.Repeat("b", 64), PairingReceiptSHA256: strings.Repeat("c", 64),
+	}
+	encoded, err := json.Marshal(requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := testCredential()
+	handler, err := NewHandler(manager, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPut, "/runtime/v1/tasks/qabc1234/workspace-baseline-view", bytes.NewReader(encoded))
+	request.Header.Set("Authorization", "Bearer "+credential)
+	request.Header.Set(contract.ProtocolHeader, contract.ProtocolVersion)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("pin baseline route status=%d body=%s", response.Code, response.Body.String())
+	}
+	var got contract.PinTaskWorkspaceBaselineViewResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil || !contract.ValidPinTaskWorkspaceBaselineViewResponse(got, requestBody) || got.BaselineViewID == view.ViewID {
+		t.Fatalf("pin baseline route response=%#v err=%v", got, err)
+	}
+}
+
 type testTaskWorkspaceViews struct{}
 
 func (testTaskWorkspaceViews) PrepareTaskWorkspaceView(context.Context, string, string, string, string, int64, int64, int64, string) error {
 	return nil
+}
+
+func (testTaskWorkspaceViews) PinTaskWorkspaceBaselineView(_ context.Context, request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	baselineID := "v" + strings.Repeat("f", 64)
+	if baselineID == request.SourceViewID {
+		baselineID = "v" + strings.Repeat("e", 64)
+	}
+	return contract.PinTaskWorkspaceBaselineViewResponse{
+		ProtocolVersion: request.ProtocolVersion, HostFence: request.HostFence, TaskID: request.TaskID,
+		WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+		WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, InputManifestSHA256: request.InputManifestSHA256,
+		SourceViewID: request.SourceViewID, SourceSnapshotSHA256: request.SourceSnapshotSHA256,
+		PairingReceiptSHA256: request.PairingReceiptSHA256, BaselineViewID: baselineID,
+		BaselineSnapshotSHA256: request.SourceSnapshotSHA256, ReadOnly: true,
+	}, nil
+}
+
+func (testTaskWorkspaceViews) RestoreTaskWorkspaceBaselineView(context.Context, contract.SetTaskWorkspaceViewRequest, string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
 }
 
 func (testTaskWorkspaceViews) DeleteTaskWorkspaceView(context.Context, string, string, string) error {

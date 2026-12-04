@@ -3,8 +3,11 @@ package task
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"morde/server/internal/domain"
 )
@@ -24,6 +27,196 @@ const (
 )
 
 const WaitingReasonWorkspaceHostSync = "workspace_host_sync"
+const WaitingReasonExternalConditions = "external_conditions"
+const WaitingReasonExternalConditionsExpired = "external_conditions_expired"
+
+const (
+	WaitScopeWholeTask = "whole"
+	WaitScopeStep      = "step"
+)
+
+type WaitState string
+
+const (
+	WaitStatePrepared   WaitState = "prepared"
+	WaitStateActive     WaitState = "active"
+	WaitStateReady      WaitState = "ready"
+	WaitStateConsumed   WaitState = "consumed"
+	WaitStateExpired    WaitState = "expired"
+	WaitStateSuperseded WaitState = "superseded"
+)
+
+func (state WaitState) Valid() bool {
+	switch state {
+	case WaitStatePrepared, WaitStateActive, WaitStateReady, WaitStateConsumed, WaitStateExpired, WaitStateSuperseded:
+		return true
+	default:
+		return false
+	}
+}
+
+type WaitExpiryAction string
+
+const (
+	WaitExpiryResume WaitExpiryAction = "resume"
+	WaitExpiryPause  WaitExpiryAction = "pause"
+)
+
+var taskWaitIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
+var taskWaitRuntimeIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var taskWaitEventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+var taskWaitCallIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+
+func ValidTaskWaitCallID(callID string) bool { return taskWaitCallIDPattern.MatchString(callID) }
+
+// TaskWaitRegistration records a proposed suspension under the current worker
+// lease. CommitTaskProgress activates it in the same transaction that releases
+// the lease, so an uncommitted registration can never strand a queued Task.
+type TaskWaitRegistration struct {
+	TaskID                    string
+	OwnerID                   string
+	TaskRevision              int64
+	CallID                    string
+	OperationKey              string
+	LeaseOwner                string
+	LeaseVersion              int64
+	AuthorizationVersion      int64
+	AgentInstanceID           string
+	AgentGeneration           int64
+	AgentSessionID            string
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
+	BlockedRequirementIDs     []string
+	ResourceIDs               []string
+	WakeEventTypes            []string
+	RecheckAt                 *time.Time
+	ExpiresAt                 time.Time
+	ExpiryAction              WaitExpiryAction
+}
+
+// Normalize validates and canonicalizes fields used in an idempotency digest.
+func (registration TaskWaitRegistration) Normalize() (TaskWaitRegistration, error) {
+	if !domain.ValidTaskID(registration.TaskID) || !domain.ValidUserID(registration.OwnerID) || registration.TaskRevision < 0 ||
+		!ValidTaskWaitCallID(registration.CallID) || !domain.ValidOperationID(registration.OperationKey) || strings.TrimSpace(registration.LeaseOwner) == "" ||
+		registration.LeaseOwner != strings.TrimSpace(registration.LeaseOwner) || len(registration.LeaseOwner) > 255 ||
+		!utf8.ValidString(registration.LeaseOwner) || strings.ContainsRune(registration.LeaseOwner, '\x00') ||
+		registration.LeaseVersion < 1 || registration.AuthorizationVersion < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(registration.AgentInstanceID) || registration.AgentGeneration < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(registration.AgentSessionID) || registration.CheckpointThroughSequence < 0 ||
+		len(registration.CheckpointDigest) != 32 || registration.ExpiresAt.IsZero() ||
+		(registration.ExpiryAction != WaitExpiryResume && registration.ExpiryAction != WaitExpiryPause) {
+		return TaskWaitRegistration{}, errors.New("task wait registration is invalid")
+	}
+	var err error
+	if registration.BlockedRequirementIDs, err = normalizeTaskWaitIdentifiers(registration.BlockedRequirementIDs, 64, 128); err != nil {
+		return TaskWaitRegistration{}, errors.New("task wait requirements are invalid")
+	}
+	if registration.ResourceIDs, err = normalizeTaskWaitIdentifiers(registration.ResourceIDs, 64, 128); err != nil {
+		return TaskWaitRegistration{}, errors.New("task wait resources are invalid")
+	}
+	if len(registration.WakeEventTypes) < 1 || len(registration.WakeEventTypes) > 16 {
+		return TaskWaitRegistration{}, errors.New("task wait wake events are invalid")
+	}
+	registration.WakeEventTypes = append([]string(nil), registration.WakeEventTypes...)
+	for _, eventType := range registration.WakeEventTypes {
+		if !taskWaitEventTypePattern.MatchString(eventType) {
+			return TaskWaitRegistration{}, errors.New("task wait wake events are invalid")
+		}
+	}
+	sort.Strings(registration.WakeEventTypes)
+	for index := 1; index < len(registration.WakeEventTypes); index++ {
+		if registration.WakeEventTypes[index-1] == registration.WakeEventTypes[index] {
+			return TaskWaitRegistration{}, errors.New("task wait wake events are duplicated")
+		}
+	}
+	if registration.RecheckAt != nil {
+		value := registration.RecheckAt.UTC()
+		if value.After(registration.ExpiresAt) {
+			return TaskWaitRegistration{}, errors.New("task wait recheck exceeds its expiry")
+		}
+		registration.RecheckAt = &value
+	}
+	registration.ExpiresAt = registration.ExpiresAt.UTC()
+	registration.CheckpointDigest = append([]byte(nil), registration.CheckpointDigest...)
+	return registration, nil
+}
+
+func normalizeTaskWaitIdentifiers(values []string, maxCount, maxBytes int) ([]string, error) {
+	if len(values) > maxCount {
+		return nil, errors.New("too many task wait identifiers")
+	}
+	values = append([]string{}, values...)
+	for _, value := range values {
+		if value == "" || strings.TrimSpace(value) != value || len(value) > maxBytes || !taskWaitIdentifierPattern.MatchString(value) {
+			return nil, errors.New("invalid task wait identifier")
+		}
+	}
+	sort.Strings(values)
+	for index := 1; index < len(values); index++ {
+		if values[index-1] == values[index] {
+			return nil, errors.New("duplicate task wait identifier")
+		}
+	}
+	return values, nil
+}
+
+type TaskWait struct {
+	TaskWaitRegistration
+	WaitSequence int64
+	State        WaitState
+	ReadyAt      *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// TaskWaitConsumption binds a caller to the current Task lease and the root
+// checkpoint that was pinned when the wait was registered.
+type TaskWaitConsumption struct {
+	TaskID                    string
+	OwnerID                   string
+	TaskRevision              int64
+	CallID                    string
+	LeaseOwner                string
+	LeaseVersion              int64
+	AuthorizationVersion      int64
+	RootSessionID             string
+	CheckpointThroughSequence int64
+	CheckpointDigest          []byte
+}
+
+func (consumption TaskWaitConsumption) Validate() error {
+	if !domain.ValidTaskID(consumption.TaskID) || !domain.ValidUserID(consumption.OwnerID) || consumption.TaskRevision < 0 ||
+		!ValidTaskWaitCallID(consumption.CallID) || strings.TrimSpace(consumption.LeaseOwner) == "" ||
+		consumption.LeaseOwner != strings.TrimSpace(consumption.LeaseOwner) || len(consumption.LeaseOwner) > 255 ||
+		!utf8.ValidString(consumption.LeaseOwner) || strings.ContainsRune(consumption.LeaseOwner, '\x00') ||
+		consumption.LeaseVersion < 1 || consumption.AuthorizationVersion < 1 ||
+		!taskWaitRuntimeIdentityPattern.MatchString(consumption.RootSessionID) || consumption.CheckpointThroughSequence < 0 ||
+		len(consumption.CheckpointDigest) != 32 {
+		return errors.New("task wait consumption is invalid")
+	}
+	return nil
+}
+
+type TaskWaitEvent struct {
+	TaskID       string
+	TaskRevision int64
+	WaitSequence int64
+	EventID      string
+	EventType    string
+}
+
+func (event TaskWaitEvent) Validate() error {
+	if !domain.ValidTaskID(event.TaskID) || event.TaskRevision < 0 || event.WaitSequence < 1 ||
+		!domain.ValidOperationID(event.EventID) || !taskWaitEventTypePattern.MatchString(event.EventType) {
+		return errors.New("task wait event is invalid")
+	}
+	return nil
+}
+
+// WaitingReasonHarnessWait marks a Task queued under a persistent Harness
+// wait (design section 7.4): it is only claimable through ClaimDueWait,
+// which consumes exactly one wait generation.
+const WaitingReasonHarnessWait = "harness_wait"
 
 type FileDeliveryIntent string
 
@@ -187,14 +380,19 @@ type Task struct {
 	AgentProfileVersion         string
 	StepRetry                   *StepRetryIntent
 	ModelRecovery               *ModelRecoveryIntent `json:"-"`
-	CheckpointDigest            []byte
-	CheckpointThroughSequence   int64
-	EventSequence               int64
-	CurrentRevision             *int64
-	DesiredRevision             *int64
-	Objective                   string
-	DisplayTitle                string
-	QueuePriority               QueuePriority
+	// HarnessWaitResume is transient claim metadata: the persistent wait
+	// this claim resumed from. Set only by ClaimDueWait, so the worker
+	// resumes the checkpoint the wait was registered against and can
+	// apply the wait's pre-stored expiry policy when PastDeadline is set.
+	HarnessWaitResume         *HarnessWaitResume `json:"-"`
+	CheckpointDigest          []byte
+	CheckpointThroughSequence int64
+	EventSequence             int64
+	CurrentRevision           *int64
+	DesiredRevision           *int64
+	Objective                 string
+	DisplayTitle              string
+	QueuePriority             QueuePriority
 	// QueueEnteredAt is the task's durable updated_at captured immediately
 	// before a worker claim. It is internal queue-wait telemetry only.
 	QueueEnteredAt      time.Time `json:"-"`
@@ -230,17 +428,22 @@ type DependencyResult struct {
 // stored with the Task's initial event, while Messages are rebuilt and checked
 // by the Store on each claim. Resumed agent sessions use their own checkpoint.
 type ConversationContext struct {
-	OwnerID              string
-	ProjectID            string
-	InitiatorID          string
-	ConversationID       string
-	Scope                string
-	ThroughSequence      int64
-	Digest               []byte
-	AgentToolProfile     AgentToolProfile `json:"-"`
-	Summary              *ConversationContextSummary
-	CurrentMessageSource *ConversationMessageSource `json:"-"`
-	Messages             []ConversationContextMessage
+	OwnerID         string
+	ProjectID       string
+	InitiatorID     string
+	ConversationID  string
+	Scope           string
+	ThroughSequence int64
+	// OriginMessageID pins the initial routed request, not a later steer or revision.
+	OriginMessageID string `json:"-"`
+	// InitialAcceptanceProposal is an advisory route interpretation for revision zero.
+	// It must never be treated as user authorization or as a verification receipt.
+	InitialAcceptanceProposal string `json:"-"`
+	Digest                    []byte
+	AgentToolProfile          AgentToolProfile `json:"-"`
+	Summary                   *ConversationContextSummary
+	CurrentMessageSource      *ConversationMessageSource `json:"-"`
+	Messages                  []ConversationContextMessage
 }
 
 // AgentToolProfile is a server-validated, least-privilege hint for the first
@@ -442,6 +645,7 @@ type BatchItem struct {
 type Artifact struct {
 	ID           string
 	TaskID       string
+	TaskRevision int64
 	StepID       string
 	SourceCallID string `json:"-"`
 	BatchItemID  string
@@ -533,6 +737,8 @@ type ClarificationAnswer struct {
 	Skipped    bool     `json:"skipped"`
 }
 
+var clarificationItemIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
 // ValidateClarificationQuestions validates a bounded, stable question group.
 func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 	if len(questions) == 0 || len(questions) > 8 {
@@ -540,7 +746,7 @@ func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 	}
 	questionIDs := make(map[string]struct{}, len(questions))
 	for _, question := range questions {
-		if !validClarificationItemID(question.ID) || !validClarificationText(question.Prompt, 1024) {
+		if !clarificationItemIDPattern.MatchString(question.ID) || !validClarificationText(question.Prompt, 1024) {
 			return errors.New("clarification question identity or prompt is invalid")
 		}
 		if question.Required && question.AllowSkip {
@@ -557,7 +763,7 @@ func ValidateClarificationQuestions(questions []ClarificationQuestion) error {
 				return errors.New("clarification choice option count is out of range")
 			}
 			for _, option := range question.Options {
-				if !validClarificationItemID(option.ID) || !validClarificationText(option.Label, 256) {
+				if !clarificationItemIDPattern.MatchString(option.ID) || !validClarificationText(option.Label, 256) {
 					return errors.New("clarification choice option is invalid")
 				}
 				if _, exists := optionIDs[option.ID]; exists {
@@ -635,18 +841,6 @@ func ValidateClarificationAnswers(questions []ClarificationQuestion, answers []C
 	return nil
 }
 
-func validClarificationItemID(value string) bool {
-	if len(value) == 0 || len(value) > 64 || value[0] < 'a' || value[0] > 'z' {
-		return false
-	}
-	for _, character := range value[1:] {
-		if !((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '_' || character == '-') {
-			return false
-		}
-	}
-	return true
-}
-
 func validClarificationText(value string, maxRunes int) bool {
 	return strings.TrimSpace(value) != "" && !strings.ContainsRune(value, '\x00') && len([]rune(value)) <= maxRunes
 }
@@ -655,20 +849,30 @@ func validClarificationText(value string, maxRunes int) bool {
 // requests contain only Question; structured requests also contain Questions.
 // It is separate from PendingRequest, which represents an exact tool approval.
 type ClarificationRequest struct {
-	ID           string
-	TaskID       string
-	Version      int64
-	ModelStepID  string
-	CallID       string
-	Question     string
-	Questions    []ClarificationQuestion
-	AnswerFormat ClarificationAnswerFormat
-	BatchItemID  string
-	BatchAttempt int32
-	Status       ClarificationStatus
-	Answer       string
-	CreatedAt    time.Time
-	RespondedAt  *time.Time
+	ID          string
+	TaskID      string
+	Version     int64
+	ModelStepID string
+	// WaitScope defaults to whole-task for legacy requests. Step-scoped
+	// clarifications are durable gates for BlockedStepID within TaskRevision.
+	WaitScope       string
+	BlockedStepID   string
+	TaskRevision    *int64
+	CallID          string
+	ToolName        string
+	RequestHash     []byte
+	OperationKey    string
+	OperationID     string
+	Question        string
+	Questions       []ClarificationQuestion
+	AnswerFormat    ClarificationAnswerFormat
+	BatchItemID     string
+	BatchAttempt    int32
+	Status          ClarificationStatus
+	Answer          string
+	CreatedAt       time.Time
+	RespondedAt     *time.Time
+	ResolutionAckAt *time.Time
 }
 
 // PendingRequest is an immutable, versioned user approval bound to one exact
@@ -685,6 +889,13 @@ type PendingRequest struct {
 	ID      string
 	TaskID  string
 	Version int64
+	// WaitScope defaults to whole-task for legacy requests. A step-scoped
+	// approval is tied to BlockedStepID and the exact operation identity below;
+	// the operation may only execute after this approval is answered.
+	WaitScope     string
+	BlockedStepID string
+	OperationKey  string
+	OperationID   string
 	// TaskRevision is the Task revision whose exact tool call this approval
 	// covers. A nil value is retained only for legacy rows or non-bound paths.
 	TaskRevision            *int64
@@ -705,6 +916,7 @@ type PendingRequest struct {
 	CreatedAt               time.Time
 	ExpiresAt               *time.Time
 	RespondedAt             *time.Time
+	ResolutionAckAt         *time.Time
 	// EvidencePointer is "step:<step-id>" of the step whose evidence justifies
 	// the action, or "" when no step is attached (legacy rows).
 	EvidencePointer string
@@ -799,11 +1011,20 @@ func CanTransition(from, to Status) bool {
 }
 
 // CanTransitionWithReason permits workflow-specific transitions only when the
-// persisted reason names the workflow that owns the edge. Generic Task state
-// transitions remain conservative for all other waiting_user reasons.
+// persisted reason names the workflow that owns the edge. The external wait
+// edge also requires its durable lease/checkpoint fence in the Store.
 func CanTransitionWithReason(from, to Status, reason string) bool {
+	if from == StatusRunning && to == StatusQueued && reason == WaitingReasonExternalConditions {
+		return true
+	}
 	if from == StatusWaitingUser && reason == "model_budget_capacity" &&
 		(to == StatusQueued || to == StatusPaused) {
+		return true
+	}
+	// A running Task may only be released into the wait-constrained queue
+	// for the Harness wait workflow; the persistence predicate additionally
+	// requires a valid lease and this revision's written wait record.
+	if from == StatusRunning && to == StatusQueued && reason == WaitingReasonHarnessWait {
 		return true
 	}
 	return CanTransition(from, to)

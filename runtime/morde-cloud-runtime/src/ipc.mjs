@@ -4,6 +4,7 @@ import { LlmError, textOnlyImageText } from '@deepseek-ai/dsh-llm'
 import {
   coordinatorCompactionModelCallID, coordinatorModelCallID, modelCallID, MODEL_FAILURE_SUMMARIES, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS,
   MODEL_BUDGET_CONTEXT_PRESSURE_CODE, taskValidationReviewModelCallID, trimGoSpace, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery,
+  validDeferredToolResultFrame, validToolGateResolutionFrame,
 } from './engine.mjs'
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024
@@ -16,6 +17,7 @@ const MAX_TASK_ATTACHMENT_IMAGE_BYTES = 2 * 1024 * 1024
 const MAX_TOOL_IMAGE_CACHE_BYTES = 8 * 1024 * 1024
 // shortcut: keep a bounded window for late backend replies; expired tombstones fail closed when their reply arrives.
 const MAX_ABANDONED_RESPONSES = 4096
+const MAX_PENDING_TOOL_GATE_RESOLUTIONS = 128
 const MODEL_BUDGET_TIMEOUT_MS = 30_000
 const MODEL_BUDGET_CONTEXT_PRESSURE_REASON = 'context_window_below_stage_minimum'
 const MAX_DELEGATE_TITLE_BYTES = 256
@@ -325,6 +327,9 @@ export class WorkerIPC {
     this.pendingMessageDeliveries = []
     this.messageDeliveryHandler = undefined
     this.messageDeliveryClosed = false
+    this.toolGateResolutionHandler = undefined
+    this.pendingToolGateResolutions = []
+    this.toolGateResolutionClosed = false
     this.failed = false
     this.started = false
     this.cancelled = false
@@ -498,6 +503,22 @@ export class WorkerIPC {
       else this.pendingMessageDeliveries.push(delivery)
       return
     }
+    if (frame.type === 'tool_gate_resolution') {
+      const identity = Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
+        .map(key => [key, this.startFrame[key]]))
+      if (this.cancelled || this.startFrame.context_role ||
+          !validToolGateResolutionFrame(frame, identity, this.startFrame.task_revision)) {
+        throw new Error('invalid tool gate resolution')
+      }
+      if (this.toolGateResolutionClosed) return
+      if (!this.toolGateResolutionHandler) {
+        if (this.pendingToolGateResolutions.length >= MAX_PENDING_TOOL_GATE_RESOLUTIONS) throw new Error('too many pending tool gate resolutions')
+        this.pendingToolGateResolutions.push(frame)
+      } else {
+        this.deliverToolGateResolution(frame)
+      }
+      return
+    }
     if (frame.type === 'child_abort') {
       const keys = ['agent_id', 'authorization_version', 'call_id', 'generation', 'owner_id', 'reason', 'session_id', 'task_id', 'type']
       const rootFence = Object.fromEntries(['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
@@ -581,17 +602,19 @@ export class WorkerIPC {
       if (!pending || pending.kind !== 'tool_result') throw new Error('unknown tool response')
       this.pending.delete(frame.id)
       clearTimeout(pending.timer)
-      const expectedKeys = ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
-      const actualKeys = Object.keys(frame).sort()
       let images
       try { images = decodeToolImages(Object.hasOwn(frame, 'images') ? frame.images : [], pending.name) } catch {}
-      const actualKeyList = actualKeys.join(',')
-      const validKeys = actualKeyList === expectedKeys.join(',') || actualKeyList === [...expectedKeys, 'images'].sort().join(',')
       const addedBytes = images?.reduce((total, item) => total + (this.images.has(item.attachment.attachmentId) ? 0 : item.bytes.length), 0)
-      const valid = validKeys && images !== undefined && (pending.abandoned || addedBytes !== undefined && this.imageCacheBytes + addedBytes <= MAX_TOOL_IMAGE_CACHE_BYTES) &&
-        Object.entries(pending.identity).every(([key, value]) => frame[key] === value) &&
-        frame.call_id === pending.callID && ['succeeded', 'failed'].includes(frame.status) &&
-        typeof frame.output === 'string' && Buffer.byteLength(frame.output) <= MAX_TOOL_OUTPUT_BYTES
+      const standardKeys = ['agent_id', 'authorization_version', 'call_id', 'generation', 'id', 'output', 'owner_id', 'session_id', 'status', 'task_id', 'type']
+      const ordinaryKeys = exactKeys(frame, standardKeys) || exactKeys(frame, [...standardKeys, 'images'])
+      const deferred = frame.status === 'deferred'
+      const valid = images !== undefined && (pending.abandoned || addedBytes !== undefined && this.imageCacheBytes + addedBytes <= MAX_TOOL_IMAGE_CACHE_BYTES) &&
+        (deferred
+          ? validDeferredToolResultFrame(frame, pending.identity, this.startFrame.task_revision, pending.callID, pending.name)
+          : ordinaryKeys && Object.entries(pending.identity).every(([key, value]) => frame[key] === value) &&
+            frame.call_id === pending.callID && ['succeeded', 'failed'].includes(frame.status) &&
+            typeof frame.output === 'string' && frame.output.isWellFormed() && !frame.output.includes('\0') &&
+            Buffer.byteLength(frame.output) <= MAX_TOOL_OUTPUT_BYTES)
       if (!valid) {
         pending.reject?.(new Error('tool result not authorized'))
         throw new Error('invalid tool response')
@@ -604,7 +627,9 @@ export class WorkerIPC {
           this.imageCacheBytes += item.bytes.length
         }
       }
-      pending.resolve({ status: frame.status, output: frame.output, images: images.map(({ attachment }) => attachment) })
+      pending.resolve({ status: frame.status, output: frame.output, images: images.map(({ attachment }) => attachment),
+        ...(deferred ? Object.fromEntries(['request_id', 'request_version', 'request_kind', 'task_revision', 'step_id', 'call_id',
+          'tool_name', 'request_hash', 'operation_key', 'operation_id'].map(key => [key, frame[key]])) : {}) })
       return
     }
     if (frame.type === 'child_session') {
@@ -716,6 +741,40 @@ export class WorkerIPC {
     }
     this.messageDeliveryHandler = handler
     for (const delivery of this.pendingMessageDeliveries.splice(0)) handler(delivery)
+  }
+
+  deliverToolGateResolution(frame) {
+    const run = async () => {
+      if (typeof this.toolGateResolutionHandler !== 'function') return
+      const receipt = await this.toolGateResolutionHandler(frame)
+      if (receipt === undefined) return
+      if (!isObject(receipt) || !exactKeys(receipt, ['through_seq', 'checkpoint_digest']) ||
+          !Number.isSafeInteger(receipt.through_seq) || receipt.through_seq < 0 || !/^[a-f0-9]{64}$/.test(receipt.checkpoint_digest)) {
+        throw new Error('tool gate resolution checkpoint receipt is invalid')
+      }
+      await this.send({ type: 'tool_gate_resolution_ack', ...Object.fromEntries(
+        ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id']
+          .map(key => [key, frame[key]])), request_id: frame.request_id, state_version: frame.state_version,
+        through_seq: receipt.through_seq, checkpoint_digest: receipt.checkpoint_digest })
+    }
+    void run().catch(error => {
+      if (error?.code === 'GATE_RESOLUTION_RECOVERABLE') return
+      this.fail('tool gate resolution failed')
+    })
+  }
+
+  setToolGateResolutionHandler(handler) {
+    if (this.toolGateResolutionClosed || this.toolGateResolutionHandler || typeof handler !== 'function') {
+      throw new Error('tool gate resolution handler is unavailable')
+    }
+    this.toolGateResolutionHandler = handler
+    for (const frame of this.pendingToolGateResolutions.splice(0)) this.deliverToolGateResolution(frame)
+  }
+
+  closeToolGateResolutionHandler() {
+    this.toolGateResolutionClosed = true
+    this.toolGateResolutionHandler = undefined
+    this.pendingToolGateResolutions = []
   }
 
   closeMessageDelivery() {
@@ -961,7 +1020,8 @@ export class WorkerIPC {
       dshCallID = undefined
     }
     const recovery = this.startFrame?.model_recovery
-    const recoveryRequest = recovery && through === recovery.checkpoint_through_seq && payload?.config?.purpose !== 'compaction'
+    const recoveryRequest = recovery && !this.recoveryModelCallUsed && through >= this.startFrame.checkpoint_through_seq &&
+      payload?.config?.purpose !== 'compaction'
     const expectedDSHCallID = recoveryRequest ? recovery.recovery_dsh_call_id :
       typeof identity?.task_id === 'string' && typeof identity?.session_id === 'string' && Number.isSafeInteger(through)
         ? modelCallID(identity.task_id, identity.session_id, through) : ''
@@ -1138,15 +1198,16 @@ export class WorkerIPC {
       const recovery = this.startFrame?.model_recovery
       const taskContext = identity.context_role !== 'coordinator' && identity.context_role !== 'task_validation_review'
       if (taskContext) {
-        const recoveryFrame = recovery && id === recovery.recovery_dsh_call_id && this.startFrame?.resume === true &&
+        const recoveryFrame = recovery && !this.recoveryModelCallUsed && id === recovery.recovery_dsh_call_id &&
+          this.startFrame?.resume === true && through >= this.startFrame.checkpoint_through_seq &&
           (this.startFrame?.model_budget_admission === true
-            ? through === recovery.checkpoint_through_seq && budgetAdmission?.through_seq === recovery.checkpoint_through_seq &&
+            ? budgetAdmission?.through_seq >= this.startFrame.checkpoint_through_seq &&
               budgetAdmission?.dsh_call_id === recovery.recovery_dsh_call_id
-            : through >= recovery.checkpoint_through_seq && budgetAdmission === undefined && !this.recoveryModelCallUsed)
+            : budgetAdmission === undefined)
         const expectedID = recoveryFrame
           ? recovery.recovery_dsh_call_id : modelCallID(identity.task_id, identity.session_id, through)
         if (id !== expectedID) throw new Error('model call identity does not match the authorized Task frame')
-        if (recoveryFrame && this.startFrame?.model_budget_admission !== true) this.recoveryModelCallUsed = true
+        if (recoveryFrame) this.recoveryModelCallUsed = true
       }
       if (budgetAdmission !== undefined) {
         if (this.startFrame?.model_budget_admission !== true || !isObject(budgetAdmission) ||

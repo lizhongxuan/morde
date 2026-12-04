@@ -85,6 +85,7 @@ type ConversationSummaryDocument struct {
 	OperationID string
 	Text        string
 	Sources     []ConversationSummarySource
+	Predecessor *ConversationPredecessorSource `json:"predecessor,omitempty"`
 }
 
 type ConversationSummaryOperation struct {
@@ -153,6 +154,7 @@ type ConversationSummaryCommit struct {
 	LeaseVersion       int64
 	BaselineVersion    int64
 	PendingPredecessor bool
+	Predecessor        *ConversationPredecessorSource
 	SummarySHA256      []byte
 	SourcesSHA256      []byte
 	Ciphertext         []byte
@@ -430,9 +432,26 @@ func OpenConversationSummaryModelOutput(sealer *Sealer, ciphertext, digest []byt
 	return output, nil
 }
 
+// VerifyConversationSummaryModelOutputKey authenticates the stored model
+// output and settled usage without returning any decrypted summary text.
+func VerifyConversationSummaryModelOutputKey(sealer *Sealer, ciphertext, digest []byte,
+	identity ConversationSummaryIdentity, operationID, callID, modelID string, usage ModelUsage) error {
+	if !validConversationSummaryIdentity(identity) || !domain.ValidOperationID(operationID) ||
+		len(callID) < 8 || len(callID) > 128 || strings.TrimSpace(callID) != callID ||
+		!domain.ValidModelConnectionID(modelID) || !usage.Known || usage.InputTokens < 0 || usage.OutputTokens < 0 {
+		return domain.NewError(domain.CodeInvalidState, "historical conversation summary model result could not be verified")
+	}
+	output, err := OpenConversationSummaryModelOutput(sealer, ciphertext, digest, identity, operationID, callID, modelID)
+	if err != nil || output.Usage != usage {
+		return domain.NewError(domain.CodeInvalidState, "historical conversation summary model result could not be verified")
+	}
+	return nil
+}
+
 func SealConversationSummary(sealer *Sealer, document ConversationSummaryDocument) (StoredConversationSummary, error) {
 	if sealer == nil || !validConversationSummaryIdentity(document.Identity) || document.Version < 1 ||
-		!domain.ValidOperationID(document.OperationID) {
+		!domain.ValidOperationID(document.OperationID) || !validConversationPredecessorSource(document.Predecessor) ||
+		(document.Predecessor != nil && document.Predecessor.Quote == "") {
 		return StoredConversationSummary{}, domain.InvalidArgument("conversation_summary", "conversation summary is invalid")
 	}
 	if failure := validateConversationSummaryText(document.Text); failure != nil {
@@ -473,6 +492,7 @@ func OpenConversationSummary(sealer *Sealer, stored StoredConversationSummary) (
 	if decoder.Decode(&document) != nil || document.Identity != stored.Identity || document.Version != stored.Version ||
 		document.OperationID != stored.OperationID || strings.TrimSpace(document.Text) == "" || !utf8.ValidString(document.Text) ||
 		strings.ContainsRune(document.Text, '\x00') || len(document.Text) > MaxConversationSummaryBytes ||
+		!validConversationPredecessorSource(document.Predecessor) || (document.Predecessor != nil && document.Predecessor.Quote == "") ||
 		!bytes.Equal(digestBytes([]byte(document.Text)), stored.SummarySHA256) {
 		return ConversationSummaryDocument{}, domain.NewError(domain.CodeInvalidState, "stored conversation summary does not match its identity")
 	}
@@ -485,6 +505,12 @@ func OpenConversationSummary(sealer *Sealer, stored StoredConversationSummary) (
 		return ConversationSummaryDocument{}, domain.NewError(domain.CodeInvalidState, "stored conversation summary sources do not match their proof")
 	}
 	return document, nil
+}
+
+// VerifyConversationSummaryKey checks a historical summary without returning it.
+func VerifyConversationSummaryKey(sealer *Sealer, stored StoredConversationSummary) error {
+	_, err := OpenConversationSummary(sealer, stored)
+	return err
 }
 
 func validConversationSummaryIdentity(value ConversationSummaryIdentity) bool {

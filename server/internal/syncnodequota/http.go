@@ -292,8 +292,11 @@ func safeErrorMessage(code domain.ErrorCode) string {
 
 func writeError(w http.ResponseWriter, code domain.ErrorCode, message string) {
 	status := http.StatusBadRequest
-	if code == domain.CodeNotFound {
+	switch code {
+	case domain.CodeNotFound:
 		status = http.StatusNotFound
+	case domain.CodeInternal:
+		status = http.StatusInternalServerError
 	}
 	writeErrorStatus(w, status, code, message)
 }

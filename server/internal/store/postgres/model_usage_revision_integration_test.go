@@ -100,6 +100,9 @@ func revisionGatewayFixture(t *testing.T) (routeActionsTestFixture, *app.ModelGa
 	if _, err := f.store.pool.Exec(ctx, `UPDATE owner_execution_controls SET state='enabled' WHERE owner_id=$1`, f.ownerID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.pool.Exec(ctx, `UPDATE model_connections SET base_url='https://model.example/v1' WHERE id='p1234567'`); err != nil {
+		t.Fatal(err)
+	}
 	claimed, found, err := f.store.ClaimNextTask(ctx, "revision-model-worker", time.Minute)
 	if err != nil || !found || claimed.ID != taskID {
 		t.Fatalf("claim revision model task: found=%t err=%v", found, err)
@@ -279,6 +282,9 @@ func TestTaskModelRevisionAfterProviderDispatchFencesDelivery(t *testing.T) {
 func TestTaskModelRevisionRealDSHSettlesDispatchedUsage(t *testing.T) {
 	f := newRouteActionsTestFixture(t)
 	ctx := context.Background()
+	if _, err := f.store.pool.Exec(ctx, `UPDATE model_connections SET base_url='https://model.example/v1' WHERE id='p1234567'`); err != nil {
+		t.Fatal(err)
+	}
 	initial := f.receive(t, "revision-gateway-node-original", "Summarize the report", app.ConversationRoutingInput{})
 	snapshot, err := f.store.LoadConversationRouteSnapshot(ctx, initial)
 	if err != nil {

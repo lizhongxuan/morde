@@ -72,7 +72,7 @@ func (s *ModelGatewayService) GenerateConversationLongReply(ctx context.Context,
 		return ConversationRouteDecision{}, err
 	}
 	s.applyGPT6LunaReasoning(endpoint.Endpoint, &contextRequest, false)
-	contextInputUpperBoundTokens, contextSafetyMarginTokens := conversationLongReplyContextBudget(contextRequest, *endpoint.ContextWindowTokens)
+	contextInputUpperBoundTokens, contextSafetyMarginTokens := conversationRouteContextBudget(contextRequest, *endpoint.ContextWindowTokens)
 	contextCapacity := int64(*endpoint.ContextWindowTokens) - contextInputUpperBoundTokens - contextSafetyMarginTokens
 	contextSafeTokens := min(int64(*endpoint.MaxOutputTokens), max(int64(0), contextCapacity))
 	if contextSafeTokens < minimumTokens {

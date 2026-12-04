@@ -52,10 +52,21 @@ func ConversationRouteInputFitsContextWindow(request ModelRequest, contextWindow
 	if contextWindowTokens < 4096 || contextWindowTokens > MaxModelContextWindowTokens || request.MaxOutputTokens < 1 {
 		return false
 	}
+	inputTokens, safetyMargin := conversationRouteContextBudget(request, contextWindowTokens)
+	return inputTokens+int64(request.MaxOutputTokens)+safetyMargin <= int64(contextWindowTokens)
+}
+
+// conversationRouteContextBudget is shared by route admission and long-reply planning.
+func conversationRouteContextBudget(request ModelRequest, contextWindowTokens int) (int64, int64) {
 	instructions := strings.Replace(request.Instructions, strings.TrimSpace(mordeSoulFile), "", 1)
 	inputTokens := conversationRouteTextTokenEstimate(instructions) + 4
 	for _, input := range request.Input {
 		inputTokens += conversationRouteTextTokenEstimate(input.Text) + 8
+		if input.Text != "" {
+			// DSH wraps each text message in a content part and joins the
+			// system prompt with SOUL. Account for both costs before dispatch.
+			inputTokens += 5
+		}
 		inputTokens += conversationRouteTextTokenEstimate(input.Arguments) + conversationRouteTextTokenEstimate(input.Output)
 		for _, part := range input.Parts {
 			inputTokens += conversationRouteTextTokenEstimate(part.Text) + 4
@@ -69,7 +80,7 @@ func ConversationRouteInputFitsContextWindow(request ModelRequest, contextWindow
 		inputTokens += conversationRouteTextTokenEstimate(tool.Name+tool.Description+string(tool.Parameters)) + 8
 	}
 	headroom := min(4096, max(256, contextWindowTokens/8))
-	return inputTokens+int64(request.MaxOutputTokens+headroom+conversationRouteRuntimePromptReserveTokens) <= int64(contextWindowTokens)
+	return inputTokens, int64(headroom + conversationRouteRuntimePromptReserveTokens)
 }
 
 func conversationRouteTextTokenEstimate(value string) int64 {
@@ -424,6 +435,9 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 		PreviousMissing               bool                         `json:"previous_missing,omitempty"`
 		History                       []ConversationRouteHistory   `json:"history"`
 		Tasks                         []ConversationRouteCandidate `json:"active_tasks"`
+
+		PendingPredecessor            *ConversationPredecessorSource `json:"pending_predecessor,omitempty"`
+		PendingPredecessorUnavailable bool                           `json:"pending_predecessor_unavailable,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
 		return ModelRequest{}, domain.InvalidArgument("route_context", "legacy route request cannot be decoded")
@@ -441,9 +455,12 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 		request.Instructions += "\n\n" + conversationRouteAgentToolProfileInstructions
 		request.Instructions += "\n\n" + conversationRouteWebResearchJSONModeExample
 	}
-	request.Instructions += "\n\n" + conversationRouteJSONModeExample
+	request.Instructions += "\n\n" + conversationRouteJSONExamples(value)
 	if value.PreviousUnresolved {
 		request.Instructions += "\n\n" + conversationRouteUnresolvedReplyInstructions
+	}
+	if value.PendingPredecessor != nil || value.PendingPredecessorUnavailable {
+		request.Instructions += "\n\n" + conversationRoutePendingPredecessorInstructions
 	}
 	if value.CandidateSetIncomplete {
 		request.Instructions += "\n\n" + conversationRouteIncompleteCandidatesInstructions

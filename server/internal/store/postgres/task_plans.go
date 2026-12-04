@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/hub"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/store/postgres/sqlcgen"
 )
@@ -49,6 +51,9 @@ AND payload #>> '{detail,call_id}'=$2 ORDER BY sequence DESC LIMIT 1`, taskID, c
 // a model-supplied file digest is not accepted as a substitute.
 func (s *Store) ResolveCloudDSHTaskPlanRequirementSource(ctx context.Context, current task.Task,
 	source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+	if source.Kind == task.PlanVerificationRequirementTaskAttachment {
+		return s.resolveCloudDSHTaskPlanTaskAttachmentSource(ctx, current, source)
+	}
 	if source.Kind == task.PlanVerificationRequirementProjectFile {
 		return task.PlanVerificationRequirementSource{}, domain.NewError(domain.CodeUnsupported,
 			"project-file requirement source cannot be resolved from immutable Workspace bytes")
@@ -66,10 +71,10 @@ func (s *Store) ResolveCloudDSHTaskPlanRequirementSource(ctx context.Context, cu
 	}
 	var resolved task.PlanVerificationRequirementSource
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		var ownerID, conversationID, status, agentSessionID string
+		var ownerID, initiatorID, conversationID, status, agentSessionID string
 		var taskRevision int64
-		if err := tx.QueryRow(ctx, `SELECT owner_id,conversation_id,current_revision,status,agent_session_id
-FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT owner_id,initiator_id,conversation_id,current_revision,status,agent_session_id
+FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &initiatorID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeNotFound, "task plan requirement source Task not found")
 			}
@@ -81,14 +86,22 @@ FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &
 		}
 		var messageID, content string
 		if source.Locator == task.PlanVerificationRequirementCurrentTaskInputLocator {
-			err := tx.QueryRow(ctx, `SELECT id,content FROM conversation_messages
+			var sequence int64
+			err := tx.QueryRow(ctx, `SELECT id,content,sequence FROM conversation_messages
 WHERE task_id=$1 AND owner_id=$2 AND conversation_id=$3 AND role='user' AND source_kind IN ('task','conversation') AND delivery_status='applied'
-ORDER BY sequence ASC,id ASC LIMIT 1 FOR SHARE`, current.ID, current.OwnerID, current.ConversationID).Scan(&messageID, &content)
+ORDER BY sequence ASC,id ASC LIMIT 1 FOR SHARE`, current.ID, current.OwnerID, current.ConversationID).Scan(&messageID, &content, &sequence)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return domain.NewError(domain.CodeNotFound, "current Task input source is unavailable")
 			}
 			if err != nil {
 				return fmt.Errorf("resolve current Task input source: %w", err)
+			}
+			// Validate the original routed receipt within the same Task-locked
+			// transaction. Only older tasks or direct submissions may rely on
+			// message ordering alone.
+			current.InitiatorID = initiatorID
+			if err := verifyTaskPlanInitialReceipt(ctx, tx, current, messageID, sequence); err != nil {
+				return err
 			}
 		} else {
 			err := tx.QueryRow(ctx, `SELECT id,content FROM conversation_messages
@@ -112,6 +125,115 @@ FOR SHARE`, source.MessageID, current.ID, current.OwnerID, current.ConversationI
 	return resolved, nil
 }
 
+func (s *Store) resolveCloudDSHTaskPlanTaskAttachmentSource(ctx context.Context, current task.Task,
+	source task.PlanVerificationRequirementSource) (task.PlanVerificationRequirementSource, error) {
+	if ctx == nil || !domain.ValidTaskID(current.ID) || !domain.ValidUserID(current.OwnerID) ||
+		!domain.ValidConversationID(current.ConversationID) || current.CurrentRevision == nil || *current.CurrentRevision < 0 ||
+		current.AgentSessionID == "" || source.Locator != task.PlanVerificationRequirementCurrentTaskAttachmentReadLocator ||
+		source.HistoryResultToken != "" || source.MessageID != "" || source.WorkspacePath != "" || source.WorkspaceRevision != nil ||
+		source.ParentAttachmentID != "" || source.ReadCallID != "" || source.ContentSHA256 != "" ||
+		(source.AttachmentPage != nil && (*source.AttachmentPage < 1 || *source.AttachmentPage > task.MaxPlanVerificationAttachmentPage)) ||
+		(!personal.ValidPersonalAttachmentID(source.AttachmentID) && !app.ValidProjectConversationAttachmentID(source.AttachmentID)) {
+		return task.PlanVerificationRequirementSource{}, domain.InvalidArgument("task_plan.requirement_source", "Task attachment source locator is invalid")
+	}
+	var resolved task.PlanVerificationRequirementSource
+	err := s.WithTx(ctx, func(tx pgx.Tx) error {
+		var ownerID, conversationID, status, agentSessionID string
+		var taskRevision int64
+		if err := tx.QueryRow(ctx, `SELECT owner_id,conversation_id,current_revision,status,agent_session_id
+FROM tasks WHERE id=$1 FOR SHARE`, current.ID).Scan(&ownerID, &conversationID, &taskRevision, &status, &agentSessionID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.NewError(domain.CodeNotFound, "Task attachment source Task not found")
+			}
+			return fmt.Errorf("read Task attachment source Task: %w", err)
+		}
+		if ownerID != current.OwnerID || conversationID != current.ConversationID || taskRevision != *current.CurrentRevision ||
+			status != string(task.StatusRunning) || agentSessionID != current.AgentSessionID {
+			return domain.NewError(domain.CodeConflict, "Task attachment source Task changed")
+		}
+		page := ""
+		if source.AttachmentPage != nil {
+			page = fmt.Sprint(*source.AttachmentPage)
+		}
+		var payload []byte
+		err := tx.QueryRow(ctx, `SELECT e.payload
+FROM task_events e
+JOIN task_steps st ON st.task_id=e.task_id AND st.id=e.payload->>'step_id'
+WHERE e.task_id=$1 AND e.event_type='task.step' AND st.status='succeeded'
+ AND st.task_revision=$2 AND st.agent_session_id=$3 AND st.tool_name='morde_read_task_attachment'
+ AND e.payload->>'status'='succeeded' AND e.payload #>> '{detail,tool}'='morde_read_task_attachment'
+ AND e.payload #>> '{detail,task_revision}'=$2::text AND e.payload #>> '{detail,read_status}'='succeeded'
+ AND e.payload #>> '{detail,attachment_id}'=$4 AND COALESCE(e.payload #>> '{detail,pdf_page}','')=$5
+ AND e.payload #>> '{detail,call_id}'=st.tool_call_key AND st.tool_call_key<>''
+ AND COALESCE(e.payload #>> '{detail,attachment_sha256}','') ~ '^[a-f0-9]{64}$'
+ORDER BY e.sequence DESC LIMIT 1 FOR SHARE OF e,st`, current.ID, taskRevision, agentSessionID, source.AttachmentID, page).Scan(&payload)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.NewError(domain.CodeNotFound, "no successful current-revision read receipt exists for this Task attachment")
+		}
+		if err != nil {
+			return fmt.Errorf("resolve Task attachment read receipt: %w", err)
+		}
+		var receipt struct {
+			Status string `json:"status"`
+			Detail struct {
+				TaskRevision       int64  `json:"task_revision"`
+				AttachmentID       string `json:"attachment_id"`
+				AttachmentSHA256   string `json:"attachment_sha256"`
+				ParentAttachmentID string `json:"parent_attachment_id"`
+				CallID             string `json:"call_id"`
+				PDFPage            *int   `json:"pdf_page"`
+			} `json:"detail"`
+		}
+		if len(payload) == 0 || json.Unmarshal(payload, &receipt) != nil || receipt.Status != "succeeded" ||
+			receipt.Detail.TaskRevision != taskRevision || receipt.Detail.AttachmentID != source.AttachmentID ||
+			!validPlanDigest(receipt.Detail.AttachmentSHA256) || receipt.Detail.CallID == "" || len(receipt.Detail.CallID) > 256 ||
+			(source.AttachmentPage != nil && (receipt.Detail.PDFPage == nil || *receipt.Detail.PDFPage != *source.AttachmentPage)) ||
+			(receipt.Detail.ParentAttachmentID != "" && !app.ValidProjectConversationAttachmentID(receipt.Detail.ParentAttachmentID)) ||
+			(receipt.Detail.PDFPage != nil && (*receipt.Detail.PDFPage < 1 || *receipt.Detail.PDFPage > task.MaxPlanVerificationAttachmentPage)) {
+			return domain.NewError(domain.CodeInvalidState, "stored Task attachment read receipt is invalid")
+		}
+		resolved = task.PlanVerificationRequirementSource{Kind: task.PlanVerificationRequirementTaskAttachment,
+			AttachmentID: receipt.Detail.AttachmentID, AttachmentPage: receipt.Detail.PDFPage,
+			ParentAttachmentID: receipt.Detail.ParentAttachmentID, ReadCallID: receipt.Detail.CallID,
+			ContentSHA256: receipt.Detail.AttachmentSHA256}
+		return nil
+	})
+	if err != nil {
+		return task.PlanVerificationRequirementSource{}, err
+	}
+	return resolved, nil
+}
+
+func validPlanDigest(value string) bool {
+	if len(value) != sha256.Size*2 || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
+}
+
+func verifyTaskPlanInitialReceipt(ctx context.Context, tx pgx.Tx, current task.Task, messageID string, sequence int64) error {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT payload->'conversation_context'
+FROM task_events WHERE task_id=$1 AND sequence=1`, current.ID).Scan(&raw)
+	if err != nil {
+		return fmt.Errorf("read Task plan initial receipt: %w", err)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var manifest taskConversationContextManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return taskContextSnapshotError("Task plan initial receipt is invalid")
+	}
+	if manifest.OriginMessageID != "" && (manifest.OriginMessageID != messageID ||
+		manifest.OwnerID != current.OwnerID || manifest.InitiatorID != current.InitiatorID ||
+		manifest.ConversationID != current.ConversationID) {
+		return taskContextSnapshotError("Task plan source does not match its initial receipt")
+	}
+	return verifyTaskConversationOriginMessage(ctx, tx, current, manifest, sequence)
+}
+
 func latestTaskPlan(ctx context.Context, tx pgx.Tx, taskID string, taskRevision int64) (*task.Plan, error) {
 	plan, _, err := latestTaskPlanWithSequence(ctx, tx, taskID, taskRevision)
 	return plan, err
@@ -132,6 +254,33 @@ AND payload #>> '{plan,task_revision}'=$2 ORDER BY sequence DESC LIMIT 1`, taskI
 	if planEventSequence < 1 || len(payload) > 64<<10 || json.Unmarshal(payload, &event) != nil || event.Plan.Validate() != nil ||
 		event.Plan.TaskRevision != taskRevision || event.PlanRevision != event.Plan.Revision || event.TaskRevision != taskRevision {
 		return nil, 0, domain.NewError(domain.CodeInvalidState, "stored task plan is invalid")
+	}
+	return &event.Plan, planEventSequence, nil
+}
+
+// latestTaskPlanBeforeRevision loads the most recent persisted plan from an
+// earlier Task revision. It is descriptive rebase context only; callers must
+// not treat its evidence or confirmations as current.
+func latestTaskPlanBeforeRevision(ctx context.Context, tx pgx.Tx, taskID string, taskRevision int64) (*task.Plan, int64, error) {
+	if taskRevision < 1 {
+		return nil, 0, nil
+	}
+	var payload []byte
+	var planEventSequence int64
+	err := tx.QueryRow(ctx, `SELECT sequence,payload FROM task_events WHERE task_id=$1 AND event_type='task.plan'
+AND (payload #>> '{plan,task_revision}') ~ '^[0-9]+$'
+AND (payload #>> '{plan,task_revision}')::numeric < $2
+ORDER BY (payload #>> '{plan,task_revision}')::numeric DESC,sequence DESC LIMIT 1`, taskID, taskRevision).Scan(&planEventSequence, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read previous Task revision plan: %w", err)
+	}
+	var event appTaskPlanEvent
+	if planEventSequence < 1 || len(payload) > 64<<10 || json.Unmarshal(payload, &event) != nil || event.Plan.Validate() != nil ||
+		event.Plan.TaskRevision >= taskRevision || event.PlanRevision != event.Plan.Revision || event.TaskRevision != event.Plan.TaskRevision {
+		return nil, 0, domain.NewError(domain.CodeInvalidState, "stored previous Task revision plan is invalid")
 	}
 	return &event.Plan, planEventSequence, nil
 }
@@ -258,7 +407,190 @@ WHERE task_id=$1 AND event_type='task.plan' AND payload #>> '{plan,task_revision
 	if commit.Plan.Revision != previousRevision+1 {
 		return task.Event{}, false, domain.NewError(domain.CodeConflict, "task plan revision is stale")
 	}
+	previousPlan, _, err := latestTaskPlanBeforeRevision(ctx, tx, current.ID, commit.Plan.TaskRevision)
+	if err != nil {
+		return task.Event{}, false, err
+	}
+	if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(commit.Plan, previousPlan); err != nil {
+		return task.Event{}, false, domain.NewError(domain.CodeInvalidState, "task plan requirement rebase does not match the persisted prior revision")
+	}
 	return task.Event{}, false, nil
+}
+
+func validateCloudDSHTaskPlanRebaseAgainstPrevious(current task.Plan, previous *task.Plan) error {
+	if previous == nil || previous.RequirementManifest == nil {
+		if current.RequirementRebase != nil {
+			return errors.New("task plan has a rebase without a prior requirement manifest")
+		}
+		return nil
+	}
+	rebase := current.RequirementRebase
+	if rebase == nil || current.RequirementManifest == nil || previous.Validate() != nil || current.TaskRevision <= previous.TaskRevision {
+		return errors.New("task plan rebase is missing or invalid")
+	}
+	digest, err := previous.RequirementManifestDigest()
+	if err != nil || digest != previous.RequirementManifest.Digest || rebase.Version != 1 ||
+		rebase.PriorTaskRevision != previous.TaskRevision || rebase.PriorPlanRevision != previous.Revision ||
+		rebase.PriorManifestSHA256 != digest || len(rebase.Dispositions) != len(previous.RequirementManifest.Obligations) {
+		return errors.New("task plan rebase does not match the previous manifest")
+	}
+	prior := make(map[task.PlanVerificationRequirementID]task.PlanVerificationObligation, len(previous.RequirementManifest.Obligations))
+	currentRequirements := make(map[task.PlanVerificationRequirementID]task.PlanVerificationObligation, len(current.RequirementManifest.Obligations))
+	for _, obligation := range previous.RequirementManifest.Obligations {
+		prior[obligation.ID] = obligation
+	}
+	for _, obligation := range current.RequirementManifest.Obligations {
+		currentRequirements[obligation.ID] = obligation
+	}
+	seen := make(map[task.PlanVerificationRequirementID]struct{}, len(rebase.Dispositions))
+	for _, disposition := range rebase.Dispositions {
+		priorObligation, exists := prior[disposition.PriorRequirementID]
+		if !exists {
+			return errors.New("task plan rebase references an unknown prior requirement")
+		}
+		if _, exists := seen[disposition.PriorRequirementID]; exists {
+			return errors.New("task plan rebase duplicates a prior requirement")
+		}
+		seen[disposition.PriorRequirementID] = struct{}{}
+		if disposition.Action == task.PlanRequirementRebasePreserve || disposition.Action == task.PlanRequirementRebaseReverify {
+			for _, targetID := range disposition.CurrentRequirementIDs {
+				target, exists := currentRequirements[targetID]
+				if !exists || !sameCloudDSHTaskPlanRequirementDefinition(priorObligation, target) {
+					return errors.New("preserved task plan requirement changed")
+				}
+			}
+		}
+	}
+	if len(seen) != len(prior) {
+		return errors.New("task plan rebase omits a prior requirement")
+	}
+	return nil
+}
+
+// A pre-manifest plan can carry forward recorded checks with authenticated
+// sources. Unknown earlier requirements still cannot be treated as empty.
+func taskKeepsLegacyVerification(ctx context.Context, tx pgx.Tx, value task.Task, current, previous *task.Plan) (bool, error) {
+	if current == nil || previous == nil || value.CurrentRevision == nil || value.DesiredRevision == nil ||
+		*value.CurrentRevision != current.TaskRevision || *value.DesiredRevision != current.TaskRevision ||
+		!current.KeepsLegacyVerification(*previous) {
+		return false, nil
+	}
+	claim := app.TaskValidationReviewClaim{TaskID: value.ID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
+		ConversationID: value.ConversationID, TaskRevision: current.TaskRevision}
+	facts, err := readTaskValidationReplayTask(ctx, tx, claim)
+	if err != nil || facts.authVersion != value.Authorization.Version {
+		return false, err
+	}
+	for _, step := range previous.Steps {
+		check := step.VerificationCheck
+		if check == nil || check.Basis != task.PlanVerificationCheckRequired {
+			continue
+		}
+		source := *check.RequirementSource
+		verified, err := taskValidationRequirementSourceVerified(ctx, tx, claim, facts, source)
+		if err != nil || !verified {
+			return false, err
+		}
+		if source.Kind == task.PlanVerificationRequirementProjectFile {
+			// A changed project rule cannot be carried from an older snapshot.
+			if !facts.inputRevision.Valid {
+				return false, nil
+			}
+			source.WorkspaceRevision = &facts.inputRevision.Int64
+			verified, err = taskValidationRequirementSourceVerified(ctx, tx, claim, facts, source)
+			if err != nil || !verified {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+// Recheck prior requirements inside the same transaction that saves a result.
+func validateTaskRequirementRebaseForCompletion(ctx context.Context, tx pgx.Tx, taskID, ownerID string,
+	taskRevision, authorizationVersion int64) error {
+	previous, _, err := latestTaskPlanBeforeRevision(ctx, tx, taskID, taskRevision)
+	if err != nil {
+		return err
+	}
+	if previous == nil {
+		return nil
+	}
+	current, eventSequence, err := latestTaskPlanWithSequence(ctx, tx, taskID, taskRevision)
+	if err != nil {
+		return err
+	}
+	if current == nil || eventSequence < 1 || current.TaskRevision != taskRevision || current.Validate() != nil {
+		return domain.NewError(domain.CodeInvalidState, "current Task requirement plan is unavailable")
+	}
+	if previous.RequirementManifest != nil {
+		if err := validateCloudDSHTaskPlanRebaseAgainstPrevious(*current, previous); err != nil {
+			return domain.NewError(domain.CodeInvalidState, "Task requirements have not been rebased from the prior plan")
+		}
+		confirmed, err := readTaskRequirementRebaseConfirmationsForPlan(ctx, tx, ownerID, taskID,
+			authorizationVersion, current, previous, eventSequence)
+		if err != nil {
+			return err
+		}
+		review, err := app.BuildTaskRequirementRebaseReview(taskID, ownerID, authorizationVersion,
+			current, previous, eventSequence, confirmed)
+		if err != nil {
+			return err
+		}
+		for _, disposition := range review.Dispositions {
+			if disposition.RequiresConfirmation && !disposition.Confirmed {
+				return domain.NewError(domain.CodeInvalidState, "Task requirements need per-item user confirmation before completion")
+			}
+		}
+		return nil
+	}
+	row, err := sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+	if err != nil {
+		return fmt.Errorf("read current Task for legacy verification: %w", err)
+	}
+	if carries, err := taskKeepsLegacyVerification(ctx, tx, taskDomain(row), current, previous); err != nil || carries {
+		return err
+	}
+	if current.RequirementManifest == nil {
+		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements need a confirmed current manifest")
+	}
+	digest, err := current.RequirementManifestDigest()
+	if err != nil || digest != current.RequirementManifest.Digest {
+		return domain.NewError(domain.CodeInvalidState, "current Task requirement manifest is invalid")
+	}
+	confirmation, found, err := readTaskRequirementManifestConfirmationForPlan(ctx, tx, ownerID, taskID,
+		taskRevision, current.Revision, eventSequence, authorizationVersion, digest)
+	if err != nil {
+		return err
+	}
+	if !found || !confirmation.RequirementsCompleteAttested || confirmation.AttestedAt == nil {
+		return domain.NewError(domain.CodeInvalidState, "legacy Task requirements could not be recovered from known sources")
+	}
+	return nil
+}
+
+func sameCloudDSHTaskPlanRequirementDefinition(left, right task.PlanVerificationObligation) bool {
+	return left.Statement == right.Statement && left.Kind == right.Kind && left.ScopeMode == right.ScopeMode &&
+		sameCloudDSHTaskPlanStringSet(left.CoveragePaths, right.CoveragePaths) && sameCloudDSHTaskPlanStringSet(left.Selectors, right.Selectors)
+}
+
+func sameCloudDSHTaskPlanStringSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	values := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		if _, exists := values[value]; exists {
+			return false
+		}
+		values[value] = struct{}{}
+	}
+	for _, value := range right {
+		if _, exists := values[value]; !exists {
+			return false
+		}
+	}
+	return true
 }
 
 // BindCloudDSHTaskPlanStepOperation records an existing task_operations row
@@ -647,6 +979,11 @@ func admitCloudDSHTaskPlanStepOperationDispatchInTx(ctx context.Context, tx pgx.
 		*current.DesiredRevision != *current.CurrentRevision {
 		return taskPlanStepBindingConflict(planStepReadinessTaskRevisionStale)
 	}
+	if operation.Status == task.OperationPrepared && !app.CloudDSHRequirementRebaseReadOnlyTool(operation.ToolName) {
+		if err := requireTaskRequirementRebaseConfirmationsForDispatch(ctx, tx, current); err != nil {
+			return err
+		}
+	}
 	if (planRevision == 0) != (planStepID == "") {
 		return domain.InvalidArgument("task_plan_step", "task plan step metadata is incomplete")
 	}
@@ -781,7 +1118,7 @@ func admitCloudDSHTaskPlanStepHubOperationDispatchInTx(ctx context.Context, tx p
 // successful file_write sources. If a plan exists, every source must already
 // be bound and settled under the current plan revision. This operation itself
 // is not a model-selected plan step and receives no plan binding.
-func admitCloudDSHInternalFileEvidenceReadDispatchInTx(ctx context.Context, tx pgx.Tx, current task.Task,
+func admitCloudDSHInternalFileEvidenceReadDispatchInTx(s *Store, ctx context.Context, tx pgx.Tx, current task.Task,
 	operation task.Operation, sources []app.OperationEvidenceSource) error {
 	if current.CurrentRevision == nil || *current.CurrentRevision < 0 || current.DesiredRevision == nil ||
 		*current.DesiredRevision != *current.CurrentRevision {
@@ -815,7 +1152,7 @@ func admitCloudDSHInternalFileEvidenceReadDispatchInTx(ctx context.Context, tx p
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 		}
 		seenSourceKeys[source.OperationKey] = struct{}{}
-		sourceOperation, err := loadOperationByKey(ctx, tx, current.ID, source.OperationKey)
+		sourceOperation, err := s.loadOperationByKey(ctx, tx, current.ID, source.OperationKey)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return taskPlanStepBindingConflict(planStepReadinessEvidenceMissing)
 		}

@@ -238,12 +238,12 @@ WHERE g.connector_owner_id=$1 AND g.connector_id=$2 ORDER BY p.id FOR UPDATE OF 
 
 func fenceMCPConnectorOperations(ctx context.Context, tx pgx.Tx, ownerID, connectorID string) error {
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET status='cancelled', result='connector changed before dispatch', updated_at=clock_timestamp()
+SET status='cancelled', result='connector changed before dispatch', result_format='legacy', result_ciphertext=NULL, result_sha256=NULL, updated_at=clock_timestamp()
 WHERE owner_id=$1 AND connector_id=$2 AND status='prepared'`, ownerID, connectorID); err != nil {
 		return fmt.Errorf("cancel prepared MCP operations after connector change: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations
-SET cancel_requested=true, result='connector changed while call was in flight', updated_at=clock_timestamp()
+SET cancel_requested=true, result='connector changed while call was in flight', result_format='legacy', result_ciphertext=NULL, result_sha256=NULL, updated_at=clock_timestamp()
 WHERE owner_id=$1 AND connector_id=$2 AND status='dispatched'`, ownerID, connectorID); err != nil {
 		return fmt.Errorf("request cancellation of in-flight MCP operations after connector change: %w", err)
 	}

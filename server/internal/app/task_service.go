@@ -70,15 +70,15 @@ type BatchItemInput struct {
 }
 
 type TaskService struct {
-	store               TaskStore
-	authorizer          TaskAuthorizer
-	executionAuthorizer TaskExecutionAuthorizer
-	models              ConfiguredModelCatalog
-	artifactReader      TaskArtifactReader
-	actions             TaskActionRequester
-	viewDeletions       TaskWorkspaceViewDeletionStore
-	projectAccess       ProjectAccessChecker
-	stepDetailSealer    *Sealer
+	store                TaskServiceStore
+	authorizer           TaskAuthorizer
+	executionAuthorizer  TaskExecutionAuthorizer
+	models               ConfiguredModelCatalog
+	artifactReader       TaskArtifactReader
+	actions              TaskActionRequester
+	viewDeletions        TaskWorkspaceViewDeletionStore
+	projectAccess        ProjectAccessChecker
+	stepDetailSealer     *Sealer
 	agentActivityHistory *AgentCheckpointService
 }
 
@@ -112,7 +112,7 @@ func (s *TaskService) SetTaskAgentActivitySealer(sealer *Sealer) error {
 	return nil
 }
 
-func NewTaskService(store TaskStore, authorizer TaskAuthorizer, models ConfiguredModelCatalog, projectAccess ...ProjectAccessChecker) (*TaskService, error) {
+func NewTaskService(store TaskServiceStore, authorizer TaskAuthorizer, models ConfiguredModelCatalog, projectAccess ...ProjectAccessChecker) (*TaskService, error) {
 	executionAuthorizer, ok := authorizer.(TaskExecutionAuthorizer)
 	if store == nil || !ok || models == nil || len(projectAccess) > 1 || (len(projectAccess) == 1 && projectAccess[0] == nil) {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "task service dependencies are required")
@@ -128,6 +128,10 @@ func NewTaskService(store TaskStore, authorizer TaskAuthorizer, models Configure
 }
 
 func (s *TaskService) workspaceInputSnapshot(ctx context.Context, ownerID, hostID, workspaceID string, requestedRevision *int64) (*int64, []byte, error) {
+	return workspaceInputSnapshot(ctx, s.store, ownerID, hostID, workspaceID, requestedRevision)
+}
+
+func workspaceInputSnapshot(ctx context.Context, store any, ownerID, hostID, workspaceID string, requestedRevision *int64) (*int64, []byte, error) {
 	if workspaceID == "" {
 		if requestedRevision != nil {
 			return nil, nil, domain.InvalidArgument("input_revision", "input_revision requires workspace_id")
@@ -137,11 +141,11 @@ func (s *TaskService) workspaceInputSnapshot(ctx context.Context, ownerID, hostI
 	if !domain.ValidWorkspaceID(workspaceID) || (hostID != "" && !domain.ValidHostID(hostID)) || requestedRevision == nil || *requestedRevision < 0 {
 		return nil, nil, domain.InvalidArgument("workspace_id", "workspace and input revision are required together")
 	}
-	reader, ok := s.store.(taskWorkspaceSnapshotReader)
+	reader, ok := store.(taskWorkspaceSnapshotReader)
 	if !ok {
 		return nil, nil, domain.NewError(domain.CodeInternal, "workspace task storage is unavailable")
 	}
-	manifestReader, ok := s.store.(taskWorkspaceOwnerManifestReader)
+	manifestReader, ok := store.(taskWorkspaceOwnerManifestReader)
 	if !ok {
 		return nil, nil, domain.NewError(domain.CodeInternal, "owner-scoped workspace manifest storage is unavailable")
 	}
@@ -676,16 +680,7 @@ func (s *TaskService) Get(ctx context.Context, principal identity.Principal, id 
 	if err != nil {
 		return TaskDetails{}, err
 	}
-	if !workspaceVisible {
-		for index := range details.Steps {
-			if !strings.HasPrefix(details.Steps[index].ToolName, "morde_workspace_") {
-				continue
-			}
-			details.Steps[index].Title = "Workspace action"
-			details.Steps[index].Summary = "The Workspace resource is not available with the current permissions."
-			details.Steps[index].DetailState = "restricted"
-		}
-	}
+	restrictTaskWorkspaceSteps(&details, workspaceVisible)
 	validationEvidence, err := s.attachTaskValidationSourceLocations(ctx, principal, details, details.ValidationEvidence)
 	if err != nil {
 		return TaskDetails{}, err
@@ -845,15 +840,7 @@ func (s *TaskService) GetTaskValidationReviewSnapshot(ctx context.Context, claim
 	if err != nil {
 		return TaskDetails{}, err
 	}
-	if !workspaceVisible {
-		for index := range details.Steps {
-			if strings.HasPrefix(details.Steps[index].ToolName, "morde_workspace_") {
-				details.Steps[index].Title = "Workspace action"
-				details.Steps[index].Summary = "The Workspace resource is not available with the current permissions."
-				details.Steps[index].DetailState = "restricted"
-			}
-		}
-	}
+	restrictTaskWorkspaceSteps(&details, workspaceVisible)
 	details.ValidationEvidence = restrictTaskValidationEvidence(details.ValidationEvidence, details.Steps, !workspaceVisible, artifactsHidden)
 	if details.Plan != nil && details.Plan.FixPlan != nil && workspaceVisible {
 		if reader, ok := s.store.(TaskValidationReplayEvidenceReader); ok {
@@ -949,6 +936,31 @@ func restrictTaskValidationEvidence(value *TaskValidationEvidenceRecord, steps [
 	return &result
 }
 
+func taskScopeSummary(value task.Task, stepID, summary string) bool {
+	text := strings.TrimSpace(summary)
+	return strings.HasPrefix(text, "实际改动超出了计划范围，") ||
+		strings.HasPrefix(text, "The task changed files outside fix_plan.changed_files:") ||
+		(value.WaitingReason == "minimal_diff_violation" && stepID != "" && stepID == value.CurrentStep)
+}
+
+func restrictTaskWorkspaceSteps(details *TaskDetails, workspaceVisible bool) {
+	if workspaceVisible && details.Task.WorkspaceID != "" {
+		return
+	}
+	details.Steps = append([]task.Step(nil), details.Steps...)
+	for index := range details.Steps {
+		step := &details.Steps[index]
+		if !workspaceVisible && strings.HasPrefix(step.ToolName, "morde_workspace_") {
+			step.Title = "Workspace action"
+			step.Summary = "The Workspace resource is not available with the current permissions."
+			step.DetailState = "restricted"
+		} else if step.Summary != cloudDSHUnverifiedMinimalDiffSummary && taskScopeSummary(details.Task, step.ID, step.Summary) {
+			step.Summary = cloudDSHMinimalDiffBase
+			step.SummaryTruncated = false
+		}
+	}
+}
+
 func (s *TaskService) taskWorkspaceDetailVisible(ctx context.Context, principal identity.Principal, value task.Task) (bool, error) {
 	if value.WorkspaceID == "" {
 		return true, nil
@@ -990,11 +1002,35 @@ func (s *TaskService) GetStepDetail(ctx context.Context, principal identity.Prin
 	if !domain.ValidStepID(stepID) {
 		return TaskStepDetail{}, domain.NewError(domain.CodeNotFound, "task step not found")
 	}
-	details, err := s.Get(ctx, principal, taskID)
-	if err != nil {
-		return TaskStepDetail{}, err
+	for attempt := 0; attempt < 2; attempt++ {
+		details, err := s.Get(ctx, principal, taskID)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		result, err := s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		if result.DetailState == "available" {
+			if confirmer, ok := s.store.(taskStepDetailReadConfirmer); ok {
+				confirmed, confirmErr := confirmer.ConfirmTaskStepDetailRead(ctx, principal, taskID, stepID, result.readSHA256, result.readWorkspaceID)
+				if confirmErr != nil {
+					return TaskStepDetail{}, confirmErr
+				}
+				if !confirmed {
+					continue
+				}
+			} else if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
+				return TaskStepDetail{}, err
+			}
+		} else if result.DetailState == "expired" && (result.ToolEvidence != nil || result.Execution != nil) {
+			if err := s.auditTaskStepDetailRead(ctx, principal, taskID, stepID); err != nil {
+				return TaskStepDetail{}, err
+			}
+		}
+		return result, nil
 	}
-	return s.taskStepDetailFromDetails(ctx, principal, details, taskID, stepID)
+	return TaskStepDetail{}, domain.NewError(domain.CodeConflict, "task step detail changed during read")
 }
 
 func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal identity.Principal, details TaskDetails, taskID, stepID string) (TaskStepDetail, error) {
@@ -1013,7 +1049,7 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 	if result.DetailState == "" {
 		result.DetailState = "not_recorded"
 	}
-	if result.DetailState != "available" {
+	if result.DetailState != "available" && result.DetailState != "expired" {
 		return result, nil
 	}
 	reader, ok := s.store.(TaskStepDetailReader)
@@ -1029,22 +1065,15 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 		}
 		return TaskStepDetail{}, err
 	}
-	if record.TaskID != taskID || record.OwnerID != details.Task.OwnerID || record.StepID != stepID || record.TaskRevision != *step.TaskRevision ||
-		len(record.Ciphertext) < 29 || len(record.Ciphertext) > MaxTaskStepDetailCiphertextBytes ||
-		record.SizeBytes < 1 || record.SizeBytes > MaxTaskStepDetailPayloadBytes || len(record.SHA256) != 32 {
+	if !validTaskStepDetailRecord(record, details.Task.OwnerID, taskID, stepID, *step.TaskRevision) {
 		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail identity is invalid")
 	}
-	plain, err := s.stepDetailSealer.OpenWithAAD(record.Ciphertext, taskStepDetailAAD(record.OwnerID, taskID, stepID, record.TaskRevision))
-	if err != nil || len(plain) != int(record.SizeBytes) || !bytes.Equal(sha256Bytes(plain), record.SHA256) {
-		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail integrity check failed")
+	document, err := openTaskStepDetail(s.stepDetailSealer, record)
+	if err != nil {
+		return TaskStepDetail{}, err
 	}
-	var document TaskStepDetailDocument
-	decoder := json.NewDecoder(bytes.NewReader(plain))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&document) != nil || !validTaskStepDetailDocument(document) {
-		return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step detail document is invalid")
-	}
-	workspaceEvidence := taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution)
+	workspaceEvidence := taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) ||
+		(result.DetailState == "expired" && document.ExecutionWorkspaceID != "")
 	for index := range document.SourceLocations {
 		source := document.SourceLocations[index]
 		expectedSourceID := taskStepSourceLocationID(record.OwnerID, taskID, stepID, record.TaskRevision, step.ToolCallKey, source)
@@ -1060,8 +1089,10 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			if step.ToolName != cloudDSHWebReadToolName || step.Status != task.StepSucceeded {
 				return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 			}
-		case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceSearchMatch:
-			if (step.ToolName != cloudDSHWorkspaceReadToolName && step.ToolName != cloudDSHWorkspaceSearchToolName) ||
+		case taskStepSourceLocationKindWorkspaceFile, taskStepSourceLocationKindWorkspaceFileRange, taskStepSourceLocationKindWorkspaceSearchMatch:
+			if (source.Kind == taskStepSourceLocationKindWorkspaceFile && step.ToolName != cloudDSHWorkspaceReadToolName) ||
+				(source.Kind == taskStepSourceLocationKindWorkspaceFileRange && step.ToolName != cloudDSHWorkspaceReadRangeToolName) ||
+				(source.Kind == taskStepSourceLocationKindWorkspaceSearchMatch && step.ToolName != cloudDSHWorkspaceSearchToolName) ||
 				step.Status != task.StepSucceeded || source.WorkspaceID != details.Task.WorkspaceID {
 				return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 			}
@@ -1070,7 +1101,8 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			return TaskStepDetail{}, domain.NewError(domain.CodeInvalidState, "task step source location identity is invalid")
 		}
 	}
-	if taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) {
+	if taskStepExecutionRequiresWorkspace(step.ToolName, document.Execution) ||
+		(result.DetailState == "expired" && document.ExecutionWorkspaceID != "") {
 		if document.ExecutionWorkspaceID == "" || document.ExecutionWorkspaceID != details.Task.WorkspaceID {
 			result.DetailState = "restricted"
 			return result, nil
@@ -1085,6 +1117,23 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 			result.DetailState = "restricted"
 			return result, nil
 		}
+		result.readWorkspaceID = details.Task.WorkspaceID
+	}
+	result.readSHA256 = append([]byte(nil), record.SHA256...)
+	if result.DetailState == "expired" {
+		result.EventSequence = record.EventSequence
+		if document.Execution != nil && document.Execution.DurationMS != nil {
+			duration := *document.Execution.DurationMS
+			result.Execution = &TaskStepExecution{DurationMS: &duration}
+		}
+		result.ToolEvidence, err = s.projectStepToolEvidence(ctx, principal, details.Task, *step, record, document.ModelReference)
+		if err != nil {
+			return TaskStepDetail{}, err
+		}
+		if result.ToolEvidence != nil {
+			result.ToolEvidence.OriginalDetailSHA256 = document.OriginalDetailSHA256
+		}
+		return result, nil
 	}
 	if document.ContentEvidence == nil {
 		if len(record.ContentEvidenceSHA256) != 0 {
@@ -1103,6 +1152,10 @@ func (s *TaskService) taskStepDetailFromDetails(ctx context.Context, principal i
 	result.ShellExecution, result.ContentEvidence = document.ShellExecution, document.ContentEvidence
 	result.SourceLocations = append([]TaskStepSourceLocation(nil), document.SourceLocations...)
 	result.Execution = document.Execution
+	result.ToolEvidence, err = s.projectStepToolEvidence(ctx, principal, details.Task, *step, record, document.ModelReference)
+	if err != nil {
+		return TaskStepDetail{}, err
+	}
 	if step.Status == task.StepUnknown || step.Status == task.StepCancelled {
 		message := "The tool result could not be confirmed and needs reconciliation."
 		if step.Status == task.StepCancelled {
@@ -1420,10 +1473,11 @@ func (s *TaskService) AnswerStructuredClarificationRequest(ctx context.Context, 
 			break
 		}
 	}
+	taskWaitingForClarification := details.Task.Status == task.StatusWaitingUser && details.Task.WaitingReason == "clarification_required"
 	if active == nil || active.Version != version || active.Status != task.ClarificationPending ||
 		len(active.Questions) == 0 || active.CallID == FileDeliveryIntentClarificationCallID ||
 		active.CallID == RouteFileDeliveryIntentClarificationCallID || active.BatchItemID != "" || active.BatchAttempt != 0 ||
-		details.Task.Status != task.StatusWaitingUser || details.Task.WaitingReason != "clarification_required" {
+		(!taskWaitingForClarification && (active.WaitScope != task.WaitScopeStep || !currentStepClarification(details, *active))) {
 		return domain.NewError(domain.CodeConflict, "structured clarification is no longer active")
 	}
 	if err := task.ValidateClarificationAnswers(active.Questions, answers); err != nil {
@@ -1486,6 +1540,40 @@ func (s *TaskService) ListEvents(ctx context.Context, principal identity.Princip
 			return TaskEventPage{}, domain.NewError(domain.CodeInternal, "stored task events are invalid")
 		}
 		previous = event.Sequence
+	}
+	scopeEvents := make(map[int]map[string]json.RawMessage)
+	for index, event := range page.Items {
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			continue
+		}
+		var stepID, summary string
+		if json.Unmarshal(payload["summary"], &summary) != nil || summary == cloudDSHUnverifiedMinimalDiffSummary {
+			continue
+		}
+		_ = json.Unmarshal(payload["step_id"], &stepID)
+		if taskScopeSummary(details.Task, stepID, summary) {
+			scopeEvents[index] = payload
+		}
+	}
+	if len(scopeEvents) > 0 {
+		workspaceVisible, err := s.taskWorkspaceDetailVisible(ctx, principal, details.Task)
+		if err != nil {
+			return TaskEventPage{}, err
+		}
+		if !workspaceVisible || details.Task.WorkspaceID == "" {
+			page.Items = append([]task.Event(nil), page.Items...)
+			for index, payload := range scopeEvents {
+				payload["summary"], err = json.Marshal(cloudDSHMinimalDiffBase)
+				if err != nil {
+					return TaskEventPage{}, err
+				}
+				page.Items[index].Payload, err = json.Marshal(payload)
+				if err != nil {
+					return TaskEventPage{}, err
+				}
+			}
+		}
 	}
 	if hasArtifactEvent(page.Items) {
 		details, err := s.store.GetTask(ctx, id, principal.UserID)
@@ -1562,6 +1650,7 @@ func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
 	value.Dependencies = nil
 	value.ChildJobs = nil
 	value.ResultReview = nil
+	value.Outcome = nil
 	value.Validation = TaskValidationSummary{}
 	value.ValidationEvidence = nil
 	value.AssistantMessage = nil
@@ -1569,11 +1658,13 @@ func taskStatusOnlyDetails(value TaskDetails) TaskDetails {
 	value.ResultMessagePending = false
 	value.ResultMessagePublished = false
 	value.ScheduleObservation = nil
+	value.ExternalWait = nil
 	value.Steps = nil
 	value.Agents = nil
 	value.BatchItems = nil
 	value.Artifacts = nil
 	value.PendingRequest = nil
+	value.HarnessWait = nil
 	value.ClarificationRequests = nil
 	return value
 }

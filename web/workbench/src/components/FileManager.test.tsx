@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDirectory, deleteFile, listFiles, MAX_UPLOAD_BYTES, moveFile, readFile, uploadFile, writeFile } from "../app/fileApi";
+import { createDirectory, deleteFile, downloadFile, listFiles, MAX_UPLOAD_BYTES, moveFile, readFile, uploadFile, writeFile } from "../app/fileApi";
 import { WorkbenchNoticeProvider } from "../app/notice";
 import FileManager from "./FileManager";
 
@@ -530,5 +530,214 @@ describe("FileManager directory requests", () => {
     await act(async () => finishCreate());
     expect(await screen.findByText("目录已创建")).toBeInTheDocument();
     expect(listFiles).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("FileManager failure recovery", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(listFiles).mockResolvedValue([]);
+  });
+
+  it("keeps unsaved edits when a save result is unknown and does not retry automatically", async () => {
+    const file = { name: "notes.txt", path: "/home/gem/workspace/notes.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([file]);
+    vi.mocked(readFile).mockResolvedValue("saved version");
+    vi.mocked(writeFile).mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: file.name }));
+    const editor = await screen.findByLabelText("文件内容");
+    await waitFor(() => expect(editor).toBeEnabled());
+    fireEvent.change(editor, { target: { value: "unsaved edits" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("保存请求未确认");
+    expect(editor).toHaveValue("unsaved edits");
+    expect(writeFile).toHaveBeenCalledExactlyOnceWith(file.path, "unsaved edits");
+    expect(screen.queryByText("文件已保存")).not.toBeInTheDocument();
+  });
+
+  it("does not replace the newer selection when an earlier read finishes late", async () => {
+    let finishFirst!: (content: string) => void;
+    const first = { name: "first.txt", path: "/home/gem/workspace/first.txt", is_directory: false };
+    const second = { name: "second.txt", path: "/home/gem/workspace/second.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([first, second]);
+    vi.mocked(readFile).mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve; })).mockResolvedValueOnce("second contents");
+    render(<FileManager />);
+
+    fireEvent.click(await screen.findByRole("button", { name: first.name }));
+    fireEvent.click(screen.getByRole("button", { name: second.name }));
+    await waitFor(() => expect(screen.getByLabelText("文件内容")).toHaveValue("second contents"));
+    await act(async () => finishFirst("stale first contents"));
+
+    expect(screen.getByLabelText("编辑文件 second.txt")).toBeVisible();
+    expect(screen.getByLabelText("文件内容")).toHaveValue("second contents");
+  });
+
+  it("stops the upload queue when the first upload has an unknown network result", async () => {
+    vi.mocked(uploadFile).mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+    await waitFor(() => expect(listFiles).toHaveBeenCalledOnce());
+
+    fireEvent.change(screen.getByLabelText(/单文件最大 100 MB/), {
+      target: { files: [new File(["a"], "first.txt"), new File(["b"], "second.txt")] },
+    });
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("上传结果未确认，系统没有自动重试");
+    expect(uploadFile).toHaveBeenCalledOnce();
+    expect(uploadFile).toHaveBeenCalledWith(expect.objectContaining({ name: "first.txt" }), "/home/gem/workspace/first.txt", expect.any(Function));
+    expect(screen.queryByText(/上传完成/)).not.toBeInTheDocument();
+  });
+
+  it("continues the upload queue after a definite rejection and shows the failure", async () => {
+    vi.mocked(uploadFile).mockRejectedValueOnce(new Error("空间不足")).mockResolvedValueOnce(undefined);
+    render(<FileManager />);
+    await waitFor(() => expect(listFiles).toHaveBeenCalledOnce());
+
+    fireEvent.change(screen.getByLabelText(/单文件最大 100 MB/), {
+      target: { files: [new File(["a"], "first.txt"), new File(["b"], "second.txt")] },
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("空间不足");
+    expect(screen.getByText("second.txt 上传完成")).toBeInTheDocument();
+    expect(uploadFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not rename over an existing item or delete after confirmation is declined", async () => {
+    const first = { name: "first.txt", path: "/home/gem/workspace/first.txt", is_directory: false };
+    const second = { name: "second.txt", path: "/home/gem/workspace/second.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([first, second]);
+    vi.mocked(readFile).mockResolvedValue("keep these edits");
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<FileManager />);
+
+    fireEvent.click(await screen.findByRole("button", { name: first.name }));
+    await waitFor(() => expect(screen.getByLabelText("文件内容")).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("重命名所选项"), { target: { value: second.name } });
+    fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("目标名称已存在");
+    expect(moveFile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(deleteFile).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("文件内容")).toHaveValue("keep these edits");
+  });
+
+  it("allows a failed download to be retried without changing the selected file", async () => {
+    const file = { name: "notes.txt", path: "/home/gem/workspace/notes.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([file]);
+    vi.mocked(downloadFile).mockRejectedValueOnce(new TypeError("Failed to fetch")).mockResolvedValueOnce(undefined);
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+
+    await screen.findByRole("button", { name: file.name });
+    fireEvent.click(screen.getByRole("button", { name: "下载" }));
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("下载连接失败");
+    fireEvent.click(document.querySelector(".workbench-notice-region .button-small")!);
+    expect(await screen.findByText("notes.txt 下载已开始")).toBeInTheDocument();
+    expect(downloadFile).toHaveBeenCalledTimes(2);
+    expect(downloadFile).toHaveBeenLastCalledWith(file.path, file.name);
+  });
+
+  it("rejects an invalid directory name before sending a create request", async () => {
+    render(<FileManager />);
+    await waitFor(() => expect(listFiles).toHaveBeenCalledOnce());
+    fireEvent.change(screen.getByLabelText("新建目录"), { target: { value: "../outside" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请输入有效的目录名称");
+    expect(createDirectory).not.toHaveBeenCalled();
+  });
+
+  it("keeps the proposed directory name when a create request has an unknown result", async () => {
+    vi.mocked(createDirectory).mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+    await waitFor(() => expect(listFiles).toHaveBeenCalledOnce());
+    fireEvent.change(screen.getByLabelText("新建目录"), { target: { value: "drafts" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("新建目录请求结果未确认");
+    expect(screen.getByLabelText("新建目录")).toHaveValue("drafts");
+    expect(createDirectory).toHaveBeenCalledOnce();
+    expect(screen.queryByText("目录已创建")).not.toBeInTheDocument();
+  });
+
+  it("keeps the file open when a confirmed delete has an unknown result", async () => {
+    const file = { name: "notes.txt", path: "/home/gem/workspace/notes.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([file]);
+    vi.mocked(readFile).mockResolvedValue("keep these edits");
+    vi.mocked(deleteFile).mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: file.name }));
+    await waitFor(() => expect(screen.getByLabelText("文件内容")).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("删除请求结果未确认");
+    expect(screen.getByLabelText("文件内容")).toHaveValue("keep these edits");
+    expect(deleteFile).toHaveBeenCalledExactlyOnceWith(file.path);
+    expect(screen.queryByText("已删除")).not.toBeInTheDocument();
+  });
+
+  it("shows a definite save failure while retaining the editor contents", async () => {
+    const file = { name: "notes.txt", path: "/home/gem/workspace/notes.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([file]);
+    vi.mocked(readFile).mockResolvedValue("original");
+    vi.mocked(writeFile).mockRejectedValue(new Error("没有写入权限"));
+    render(<FileManager />);
+    fireEvent.click(await screen.findByRole("button", { name: file.name }));
+    const editor = await screen.findByLabelText("文件内容");
+    await waitFor(() => expect(editor).toBeEnabled());
+    fireEvent.change(editor, { target: { value: "local edits" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("没有写入权限");
+    expect(editor).toHaveValue("local edits");
+    expect(writeFile).toHaveBeenCalledOnce();
+  });
+
+  it("navigates to the parent and displays file sizes in the appropriate units", async () => {
+    vi.mocked(listFiles).mockResolvedValueOnce([
+      { name: "small.txt", path: "/home/gem/workspace/small.txt", is_directory: false, size: 7 },
+      { name: "large.bin", path: "/home/gem/workspace/large.bin", is_directory: false, size: 2 * 1024 * 1024 },
+    ]).mockResolvedValueOnce([]);
+    render(<FileManager />);
+    expect(await screen.findByRole("row", { name: /small.txt/ })).toHaveTextContent("7 B");
+    expect(screen.getByRole("row", { name: /large.bin/ })).toHaveTextContent("2.0 MB");
+    fireEvent.click(screen.getByRole("button", { name: "上级目录" }));
+    await waitFor(() => expect(listFiles).toHaveBeenLastCalledWith("/home/gem", false));
+    expect(screen.getByLabelText("当前路径")).toHaveValue("/home/gem");
+  });
+
+  it("does not begin an upload when the destination check loses its network connection", async () => {
+    vi.mocked(listFiles).mockResolvedValueOnce([]).mockRejectedValueOnce(new TypeError("Failed to fetch")).mockResolvedValueOnce([]);
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+    await waitFor(() => expect(listFiles).toHaveBeenCalledOnce());
+    fireEvent.change(screen.getByLabelText(/单文件最大 100 MB/), {
+      target: { files: [new File(["a"], "notes.txt")] },
+    });
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("无法确认上传目标状态，上传尚未开始");
+    expect(uploadFile).not.toHaveBeenCalled();
+  });
+
+  it("selects a directory for management without trying to read it as a file", async () => {
+    vi.mocked(listFiles).mockResolvedValue([{ name: "docs", path: "/home/gem/workspace/docs", is_directory: true }]);
+    render(<FileManager />);
+    fireEvent.click(await screen.findByRole("button", { name: "docs" }));
+    expect(screen.getByLabelText("重命名所选项")).toHaveValue("docs");
+    expect(screen.queryByLabelText("文件内容")).not.toBeInTheDocument();
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the selection and edits when a rename result is unknown", async () => {
+    const file = { name: "notes.txt", path: "/home/gem/workspace/notes.txt", is_directory: false };
+    vi.mocked(listFiles).mockResolvedValue([file]);
+    vi.mocked(readFile).mockResolvedValue("local edits");
+    vi.mocked(moveFile).mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<WorkbenchNoticeProvider><FileManager /></WorkbenchNoticeProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: file.name }));
+    await waitFor(() => expect(screen.getByLabelText("文件内容")).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("重命名所选项"), { target: { value: "new.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    expect(await screen.findByLabelText("网络错误提示")).toHaveTextContent("重命名请求结果未确认");
+    expect(screen.getByLabelText("文件内容")).toHaveValue("local edits");
+    expect(moveFile).toHaveBeenCalledExactlyOnceWith(file.path, "/home/gem/workspace/new.txt");
+    fireEvent.click(screen.getByRole("button", { name: "刷新目录" }));
+    await waitFor(() => expect(listFiles).toHaveBeenCalledTimes(2));
+    expect(moveFile).toHaveBeenCalledOnce();
   });
 });

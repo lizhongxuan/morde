@@ -16,6 +16,8 @@ import (
 // unresolved. Only the bounded category is ever returned to the model worker.
 func taskTerminalDeliveryPublicWaitingReason(reason string) (string, bool) {
 	switch reason {
+	case task.WaitingReasonLegacyRequirementsUnresolved:
+		return reason, true
 	case "mcp_result_unknown", "hub_action_unknown", "tool_result_unknown", "target_result_unknown", "dsh_recovery_unresolved":
 		if reason == "dsh_recovery_unresolved" {
 			return "reconciliation_required", true
@@ -128,13 +130,12 @@ SELECT task.id,task.owner_id,task.conversation_id,task.initiator_id,task.current
        'waiting_unknown',event.sequence,event.event_type,sha256(convert_to(event.payload::text,'UTF8'))
 FROM tasks task JOIN task_events event ON event.task_id=task.id AND event.sequence=$2 AND event.event_type=$3
 WHERE task.id=$1 AND task.execution_location='server' AND task.status='waiting_user'
-  AND task.waiting_reason IN ('mcp_result_unknown','hub_action_unknown','tool_result_unknown',
-    'target_result_unknown','dsh_recovery_unresolved')
+  AND task.waiting_reason=$4
   AND NOT EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls route WHERE route.task_id=task.id)
   AND NOT EXISTS (SELECT 1 FROM task_pending_requests pending WHERE pending.task_id=task.id AND pending.status='pending')
   AND NOT EXISTS (SELECT 1 FROM task_clarification_requests clarification WHERE clarification.task_id=task.id AND clarification.status='pending')
 ON CONFLICT DO NOTHING
-RETURNING id`, taskID, sequence, eventType).Scan(&deliveryID)
+RETURNING id`, taskID, sequence, eventType, waitingReason).Scan(&deliveryID)
 	if err == nil {
 		return nil
 	}

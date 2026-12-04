@@ -97,16 +97,25 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 			return nil
 		}
 		if len(pending) == 0 {
-			allowRecoveryRebind := false
+			allowRecoveryRebind, allowGateAdvance := false, false
 			if recovering {
 				_, dispatchedOrTerminal, err := agentToolCallDurableState(ctx, tx, value, rootSessionID, operationKey, call)
 				if err != nil {
 					return err
 				}
 				allowRecoveryRebind = dispatchedOrTerminal
+				if !allowRecoveryRebind && call.GateResolution != nil && value.AgentSessionID == rootSessionID {
+					allowGateAdvance, err = taskGateResolutionMatchesCall(ctx, tx, value, call, operationKey)
+					if err != nil {
+						return err
+					}
+					if !allowGateAdvance {
+						return domain.NewError(domain.CodeConflict, "parked tool-call decision is no longer active")
+					}
+				}
 			}
 			if err := persistTaskAgentToolCallAdmission(ctx, tx, value, operationKey, rootSessionID,
-				rootThroughSequence, allowRecoveryRebind); err != nil {
+				rootThroughSequence, allowRecoveryRebind, allowGateAdvance); err != nil {
 				return err
 			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
@@ -119,7 +128,7 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		}
 		if dispatchedOrTerminal {
 			if err := persistTaskAgentToolCallAdmission(ctx, tx, value, operationKey, rootSessionID,
-				rootThroughSequence, recovering); err != nil {
+				rootThroughSequence, recovering, false); err != nil {
 				return err
 			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
@@ -132,7 +141,7 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 			// steer, then stop this child once instead of repeatedly superseding
 			// fresh call IDs forever.
 			if err := persistTaskAgentToolCallAdmission(ctx, tx, value, operationKey, rootSessionID,
-				rootThroughSequence, false); err != nil {
+				rootThroughSequence, false, false); err != nil {
 				return err
 			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallBaselineUnverifiable,
@@ -151,6 +160,44 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		return nil
 	})
 	return admission, err
+}
+
+func taskGateResolutionMatchesCall(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence, call app.ModelToolCall, operationKey string) (bool, error) {
+	gate := call.GateResolution
+	digest, err := app.AgentToolCallRequestDigest(call)
+	if err != nil || !domain.ValidPendingRequestID(gate.RequestID) || gate.RequestVersion < 1 ||
+		!domain.ValidStepID(gate.StepID) || gate.TaskRevision < 0 || gate.TaskRevision != value.TaskRevision ||
+		gate.CallID != call.CallID || gate.ToolName != call.Name || !bytes.Equal(gate.RequestHash, digest[:]) ||
+		gate.OperationKey != operationKey {
+		return false, domain.InvalidArgument("tool_call_admission", "parked tool-call recovery binding is invalid")
+	}
+	var pinned bool
+	if err := tx.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM task_steps step JOIN tasks t ON t.id=step.task_id
+  WHERE step.task_id=$1 AND t.owner_id=$2 AND t.current_revision=$3 AND t.desired_revision=$3
+    AND step.id=$4 AND step.agent_session_id=$5 AND step.task_revision=$3 AND step.status='waiting_user'
+    AND step.tool_call_key=$6 AND step.tool_name=$7 AND step.request_digest=$8
+    AND (
+      ($13='approval' AND EXISTS (
+        SELECT 1 FROM task_pending_requests p
+        WHERE p.task_id=step.task_id AND p.blocked_step_id=step.id AND p.id=$9 AND p.version=$10
+          AND p.task_revision=$3 AND p.wait_scope='step' AND p.call_id=$6 AND p.blocked_step_tool_name=$7
+          AND p.blocked_step_request_digest=$8 AND p.operation_key=$11 AND p.operation_id=$12
+          AND p.status IN ('approved','rejected','expired') AND p.resolution_ack_at IS NULL
+      )) OR ($13='clarification' AND EXISTS (
+        SELECT 1 FROM task_clarification_requests c
+        WHERE c.task_id=step.task_id AND c.blocked_step_id=step.id AND c.id=$9 AND c.version=$10
+          AND c.task_revision=$3 AND c.wait_scope='step' AND c.call_id=$6 AND c.tool_name=$7
+          AND c.request_hash=$8 AND c.operation_key=$11 AND c.operation_id=$12
+          AND c.status='answered' AND c.resolution_ack_at IS NULL
+      ))
+    )
+)`, value.TaskID, value.OwnerID, gate.TaskRevision, gate.StepID, value.AgentSessionID, call.CallID,
+		call.Name, digest[:], gate.RequestID, gate.RequestVersion, operationKey, gate.OperationID, gate.RequestKind).Scan(&pinned); err != nil {
+		return false, fmt.Errorf("verify parked tool-call recovery binding: %w", err)
+	}
+	return pinned, nil
 }
 
 func agentSessionCancellationPending(ctx context.Context, tx pgx.Tx, taskID, ownerID, sessionID string) (bool, error) {
@@ -175,6 +222,14 @@ func agentToolCallDurableState(ctx context.Context, tx pgx.Tx, value app.ModelTa
 	prepared, durable, err := agentToolOperationLedgerState(ctx, tx, value.TaskID, value.OwnerID, operationKey)
 	if err != nil {
 		return false, false, err
+	}
+	if call.Name == "morde_workspace_read_range" && !durable {
+		// This bounded read and its no-dispatch denial settle as Task Steps.
+		// They have no external operation ledger to rebind on recovery.
+		durable, err = workspaceRangeReadWasSettled(ctx, tx, value, rootSessionID, call)
+		if err != nil {
+			return false, false, err
+		}
 	}
 	if call.Name == "dsh_delegate" {
 		rows, err := tx.Query(ctx, `SELECT spawn_key,request_hash FROM task_agent_sessions
@@ -425,7 +480,7 @@ WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 AND parent_session_id IS NOT 
 }
 
 func persistTaskAgentToolCallAdmission(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence,
-	operationKey, rootSessionID string, rootThroughSequence int64, allowRecoveryRebind bool) error {
+	operationKey, rootSessionID string, rootThroughSequence int64, allowRecoveryRebind, allowGateAdvance bool) error {
 	_, err := tx.Exec(ctx, `INSERT INTO task_agent_tool_call_admissions
 	(task_id,owner_id,operation_key,agent_instance_id,agent_generation,root_session_id,call_session_id,through_sequence,root_through_sequence)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (task_id,operation_key) DO NOTHING`,
@@ -444,12 +499,15 @@ FROM task_agent_tool_call_admissions WHERE task_id=$1 AND owner_id=$2 AND operat
 	}
 	checkpointChanged := storedThrough != value.ThroughSequence || storedRootThroughSequence != rootThroughSequence
 	recoveryRebind := allowRecoveryRebind && storedGeneration < value.AgentGeneration
+	if allowGateAdvance && value.ThroughSequence >= storedThrough && rootThroughSequence >= storedRootThroughSequence {
+		recoveryRebind = true
+	}
 	if storedRoot != rootSessionID || storedSession != value.AgentSessionID || checkpointChanged && !recoveryRebind ||
 		storedGeneration > value.AgentGeneration ||
 		storedGeneration == value.AgentGeneration && storedInstance != value.AgentInstanceID {
 		return domain.NewError(domain.CodeIdempotencyConflict, "tool-call admission key was reused with a different session fence")
 	}
-	if storedGeneration < value.AgentGeneration {
+	if storedGeneration < value.AgentGeneration || checkpointChanged && recoveryRebind {
 		query := `UPDATE task_agent_tool_call_admissions SET agent_instance_id=$4,agent_generation=$5,updated_at=clock_timestamp()
 WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND agent_generation<=$5`
 		arguments := []any{value.TaskID, value.OwnerID, operationKey, value.AgentInstanceID, value.AgentGeneration}
@@ -624,7 +682,7 @@ EXISTS(SELECT 1 FROM task_workspace_publish_receipts WHERE task_id=$1 AND owner_
 
 func failPreparedAgentToolOperations(ctx context.Context, tx pgx.Tx, taskID, ownerID, operationKey string) error {
 	var operationID string
-	updatedErr := tx.QueryRow(ctx, `UPDATE task_operations SET status='failed',external_id='',result=$3,updated_at=clock_timestamp()
+	updatedErr := tx.QueryRow(ctx, `UPDATE task_operations SET status='failed',external_id='',result=$3,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE task_id=$1 AND operation_key=$2 AND status='prepared' RETURNING id`, taskID, operationKey,
 		app.TaskAgentToolSupersededOperationResult).Scan(&operationID)
 	if updatedErr != nil && !errors.Is(updatedErr, pgx.ErrNoRows) {
@@ -644,7 +702,7 @@ WHERE task_id=$1 AND operation_key=$2 AND status='prepared' RETURNING id`, taskI
 			return err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='failed',result=$4,updated_at=clock_timestamp()
+	if _, err := tx.Exec(ctx, `UPDATE task_mcp_connector_operations SET status='failed',result=$4,result_format='legacy',result_ciphertext=NULL,result_sha256=NULL,updated_at=clock_timestamp()
 WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND status='prepared'`, taskID, ownerID, operationKey,
 		app.TaskAgentToolSupersededOperationResult); err != nil {
 		return fmt.Errorf("mark prepared MCP operation superseded: %w", err)

@@ -21,7 +21,8 @@ func TestValidXAuthorityAcceptsGemOwned0664FileAndRejectsUnsafePath(t *testing.T
 	if !validXAuthority(path, uid) {
 		t.Fatal("expected owner-readable 0664 Xauthority file to be accepted")
 	}
-	if validXAuthority(filepath.Join(root, "child", "..", "Xauthority"), uid) {
+	nonCanonicalPath := root + string(os.PathSeparator) + "child" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "Xauthority"
+	if validXAuthority(nonCanonicalPath, uid) {
 		t.Fatal("accepted a non-canonical Xauthority path")
 	}
 	if err := os.Chmod(path, 0o666); err != nil {

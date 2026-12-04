@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/project"
@@ -105,7 +107,7 @@ WHERE owner_id=$1 AND task_id=$2 AND budget_call_id=$3`, ownerB.ownerID, resumed
 		Scan(&deadlineStillActive); err != nil || !deadlineStillActive {
 		t.Fatalf("other owner's waiter deadline before prepare = %t err=%v", deadlineStillActive, err)
 	}
-	ownerBWaitPreparation, rate := projectBudgetPreparationForFence(t, ownerA.store, ownerB.ownerID, projectID,
+	ownerBWaitPreparation, _ := projectBudgetPreparationForFence(t, ownerA.store, ownerB.ownerID, projectID,
 		resumedFence, "fair-owner-b-wait-plan", ownerBWaitRequest.BudgetCallID, rate)
 	ownerBWaitPlan, err := ownerA.store.PrepareTaskModelBudget(ctx, ownerBWaitPreparation)
 	if err != nil || ownerBWaitPlan.MaxOutputTokens < ownerBWaitPreparation.MinimumTokens ||
@@ -264,7 +266,11 @@ func setCapacityFairnessAgentID(t *testing.T, f routeActionsTestFixture, fence a
 	if err != nil {
 		t.Fatalf("begin unique test Agent identity transaction: %v", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+			t.Errorf("roll back unique test Agent identity: %v", err)
+		}
+	}()
 	if _, err := tx.Exec(ctx, `UPDATE task_agent_instances SET agent_instance_id=$2 WHERE task_id=$1 AND agent_generation=$3`,
 		fence.TaskID, agentID, fence.AgentGeneration); err != nil {
 		t.Fatalf("set unique test Agent identity: %v", err)

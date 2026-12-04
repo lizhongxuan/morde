@@ -271,7 +271,7 @@ func TestCloudTaskSurvivesClientDisconnectAndPublishesItsPrivateWorkspaceView(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpointDiagnostics := &f01CheckpointDiagnostics{CloudDSHCheckpoints: checkpoints}
+	checkpointDiagnostics := &f01CheckpointDiagnostics{AgentCheckpointService: checkpoints}
 	childSessions, err := app.NewAgentChildSessionService(store)
 	if err != nil {
 		t.Fatal(err)
@@ -754,7 +754,7 @@ func TestCloudTaskSurvivesClientDisconnectAndPublishesItsPrivateWorkspaceView(t 
 	approvalOperation, approvalOperationErr := store.GetOperation(ctx, owner.ID, acceptedTaskID, f01OperationKey("f01-workspace-command-001"))
 	if details.PendingRequest == nil || details.PendingRequest.Status != task.PendingRequestApproved ||
 		details.PendingRequest.Decision != task.PendingDecisionApprove || approvalOperationErr != nil ||
-		approvalOperation.Status != task.OperationSucceeded || approvalCommand.calls.Load() != 1 || model.callCount() != 3 ||
+		approvalOperation.Status != task.OperationSucceeded || approvalCommand.calls.Load() != 1 || model.callCount() != 4 ||
 		details.Task.ID != approvalWaitTask.ID || details.Task.AgentSessionID != approvalWaitTask.AgentSessionID ||
 		details.Task.CheckpointThroughSequence <= approvalWaitTask.CheckpointThroughSequence ||
 		len(details.Task.CheckpointDigest) != sha256.Size || bytes.Equal(details.Task.CheckpointDigest, approvalWaitTask.CheckpointDigest) ||
@@ -1255,14 +1255,14 @@ func (e f01RecordingExecutor) ExecuteTask(ctx context.Context, value task.Task) 
 // The production executor deliberately hides checkpoint store details. This
 // test-only wrapper records bounded failure metadata for the synthetic task.
 type f01CheckpointDiagnostics struct {
-	CloudDSHCheckpoints
+	*app.AgentCheckpointService
 	mu       sync.Mutex
 	failures map[string]string
 }
 
 func (d *f01CheckpointDiagnostics) Save(ctx context.Context, command app.AgentCheckpointCommand) (bool, error) {
 	started := time.Now()
-	replayed, err := d.CloudDSHCheckpoints.Save(ctx, command)
+	replayed, err := d.AgentCheckpointService.Save(ctx, command)
 	if err == nil {
 		return replayed, nil
 	}
@@ -1631,6 +1631,22 @@ func (m *f01CloudTaskModel) Complete(ctx context.Context, call app.ModelCall) (a
 		}, nil
 	}
 	if m.approvalFirst && callNumber == 2 {
+		if !bytes.Contains(call.RawRequest, []byte("This exact operation is waiting for approval and has not been dispatched.")) {
+			return app.ModelResponse{}, errors.New("the original Host operation did not stay pending for approval")
+		}
+		return app.ModelResponse{Text: "Waiting for the Host action to be approved.", StopReason: "stop", Usage: usage}, nil
+	}
+	if m.approvalFirst && callNumber == 3 {
+		if m.workspaceID == "" {
+			if !bytes.Contains(call.RawRequest, []byte("原操作结果状态为成功")) &&
+				!bytes.Contains(call.RawRequest, []byte("原操作结果状态为失败")) {
+				return app.ModelResponse{}, errors.New("the Host approval decision has no operation result")
+			}
+			return app.ModelResponse{Text: "The Host approval decision was processed.", StopReason: "stop", Usage: usage}, nil
+		}
+		if !bytes.Contains(call.RawRequest, []byte("原操作结果状态为成功")) {
+			return app.ModelResponse{}, errors.New("the approved Host operation did not complete successfully")
+		}
 		return app.ModelResponse{
 			ToolCalls: []app.ModelToolCall{{
 				CallID: "f01-write-note-001", Name: "file_write",
@@ -1640,7 +1656,7 @@ func (m *f01CloudTaskModel) Complete(ctx context.Context, call app.ModelCall) (a
 	}
 	completionCall := 2
 	if m.approvalFirst {
-		completionCall = 3
+		completionCall = 4
 	}
 	if callNumber != completionCall {
 		return app.ModelResponse{}, fmt.Errorf("unexpected model call %d", callNumber)
@@ -1904,7 +1920,7 @@ func newF01TemporaryStore(t *testing.T) (*storepostgres.Store, *pgxpool.Pool) {
 		}
 		adminPool.Close()
 	})
-	return storepostgres.New(testPool), testPool
+	return newTestOperationResultStore(t, testPool), testPool
 }
 
 func createF01User(t *testing.T, ctx context.Context, store *storepostgres.Store) identity.User {

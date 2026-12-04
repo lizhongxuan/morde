@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -143,9 +145,10 @@ func TestCloudDSHAttachmentReaderScopesFilesToCurrentTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	expires := time.Now().Add(time.Hour).UTC()
+	revision := int64(0)
 	current := task.Task{
 		ID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", ConversationID: "c1234567",
-		ExecutionLocation: "server", Status: task.StatusRunning, AgentSessionID: "session-1",
+		ExecutionLocation: "server", Status: task.StatusRunning, AgentSessionID: "session-1", CurrentRevision: &revision,
 		Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,
 			ExpiresAt: &expires, Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}},
 		ConversationContext: &task.ConversationContext{OwnerID: "u1234567", InitiatorID: "u1234567",
@@ -173,6 +176,25 @@ func TestCloudDSHAttachmentReaderScopesFilesToCurrentTask(t *testing.T) {
 	}
 	if len(fileStore.opened) != 4 || fileStore.opened[3] != imageID {
 		t.Fatalf("opened attachments = %v; want metadata reads of only current Task files followed by the requested image", fileStore.opened)
+	}
+	imageDigest := sha256.Sum256(imageBytes)
+	var imageReadEvent struct {
+		Status string `json:"status"`
+		Detail struct {
+			Tool             string `json:"tool"`
+			CallID           string `json:"call_id"`
+			TaskRevision     int64  `json:"task_revision"`
+			AttachmentID     string `json:"attachment_id"`
+			AttachmentSHA256 string `json:"attachment_sha256"`
+			ReadStatus       string `json:"read_status"`
+		} `json:"detail"`
+	}
+	if len(store.progress) != 1 || json.Unmarshal(store.progress[0].Event.Payload, &imageReadEvent) != nil ||
+		imageReadEvent.Status != string(task.StepSucceeded) || imageReadEvent.Detail.Tool != cloudDSHTaskAttachmentReadToolName ||
+		imageReadEvent.Detail.CallID != "read-image" || imageReadEvent.Detail.TaskRevision != revision ||
+		imageReadEvent.Detail.AttachmentID != imageID || imageReadEvent.Detail.AttachmentSHA256 != hex.EncodeToString(imageDigest[:]) ||
+		imageReadEvent.Detail.ReadStatus != "succeeded" {
+		t.Fatalf("successful attachment read receipt = %+v progress=%+v", imageReadEvent, store.progress)
 	}
 	pngResult, err := broker.Execute(context.Background(), current, ModelToolCall{
 		CallID: "read-png", Name: cloudDSHTaskAttachmentReadToolName, Arguments: `{"attachment_id":"` + pngID + `"}`,

@@ -37,7 +37,7 @@ func cloudDSHTaskProfileToolDefinitions(value task.Task, definitions []app.Agent
 		return unchanged, true, nil
 	}
 	if !context.AgentToolProfile.Valid() {
-		return nil, false, errors.New("Task Agent tool profile is invalid")
+		return nil, false, errors.New("invalid Task Agent tool profile")
 	}
 	if !initialCloudDSHTaskRevision(value) || context.AgentToolProfile == "" {
 		return unchanged, true, nil
@@ -68,6 +68,25 @@ func cloudDSHTaskProfileToolDefinitions(value task.Task, definitions []app.Agent
 	return filtered, false, nil
 }
 
+// cloudDSHTaskProfileToolDefinitionsForBinding projects the definitions of
+// any revision down to the capabilities its Harness binding authorizes.
+// Unlike the initial web-research profile above, this applies at every
+// revision: a later revision that turned read-only must not keep showing
+// write tools. A pending or superseded binding is not settled yet, so the
+// definitions are left unchanged. The delegation policy is untouched.
+func cloudDSHTaskProfileToolDefinitionsForBinding(value task.Task, definitions []app.AgentToolDefinition, binding app.HarnessBindingResolution) ([]app.AgentToolDefinition, bool, error) {
+	if err := binding.Validate(); err != nil {
+		return nil, false, err
+	}
+	if binding.Binding.State != app.HarnessBindingStateBound && binding.Binding.State != app.HarnessBindingStateBlocked {
+		return append([]app.AgentToolDefinition(nil), definitions...), true, nil
+	}
+	catalog, err := app.BuildAuthorizedCatalog(definitions, binding)
+	if err != nil {
+		return nil, false, err
+	}
+	return catalog.Definitions, true, nil
+}
 func initialCloudDSHTaskRevision(value task.Task) bool {
 	return value.CurrentRevision == nil || *value.CurrentRevision == 0
 }

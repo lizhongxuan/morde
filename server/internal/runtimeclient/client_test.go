@@ -229,6 +229,65 @@ func TestTaskWorkspaceManifestResponseValidatesDirectoryOnlyPages(t *testing.T) 
 	}
 }
 
+func TestTaskWorkspaceManifestResponsePaginatesEntriesWithAncestorMetadata(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	viewID := "v" + strings.Repeat("a", 64)
+	modTime := int64(100)
+	request := TaskWorkspaceManifestRequest{HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1,
+		InputManifestSHA256: strings.Repeat("b", 64), ViewID: viewID, Limit: 1}
+	file := func(name string) contract.TaskWorkspaceManifestFile {
+		return contract.TaskWorkspaceManifestFile{Path: name, SizeBytes: 5,
+			SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", Mode: 0o600,
+			MetadataKnown: true, Chunks: []contract.TaskWorkspaceManifestChunk{{
+				SHA256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", SizeBytes: 5}}}
+	}
+	response := func(name, cursor string) TaskWorkspaceManifestResponse {
+		return TaskWorkspaceManifestResponse{ProtocolVersion: ProtocolVersion, HostFence: fence, TaskID: taskID,
+			WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputManifestSHA256: request.InputManifestSHA256,
+			ViewID: viewID, ManifestSHA256: strings.Repeat("c", 64), Files: []contract.TaskWorkspaceManifestFile{file(name)},
+			EmptyDirectories: []string{}, Directories: []contract.TaskWorkspaceManifestDirectory{
+				{Path: ".", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true}, {Path: "src", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true}}, NextCursor: cursor}
+	}
+	first := response("src/a.go", "src/a.go")
+	if !taskWorkspaceManifestResponseMatches(first, taskID, request) {
+		t.Fatal("first page rejected its root and ancestor metadata")
+	}
+	request.AfterPath = first.NextCursor
+	second := response("src/b.go", "src/b.go")
+	if !taskWorkspaceManifestResponseMatches(second, taskID, request) {
+		t.Fatal("second page rejected repeated ancestor metadata")
+	}
+	request.AfterPath = second.NextCursor
+	third := response("src/c.go", "")
+	if !taskWorkspaceManifestResponseMatches(third, taskID, request) {
+		t.Fatal("last page rejected a valid nested file")
+	}
+	for name, mutate := range map[string]func(*TaskWorkspaceManifestResponse){
+		"invented directory": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories = append(page.Directories, contract.TaskWorkspaceManifestDirectory{Path: "unrelated", Mode: 0o750, ModTimeNS: &modTime, MetadataKnown: true})
+		},
+		"missing ancestor": func(page *TaskWorkspaceManifestResponse) { page.Directories = page.Directories[:1] },
+		"duplicate directory": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories = append(page.Directories, page.Directories[1])
+		},
+		"unsorted directory metadata": func(page *TaskWorkspaceManifestResponse) {
+			page.Directories[0], page.Directories[1] = page.Directories[1], page.Directories[0]
+		},
+		"directory cursor":         func(page *TaskWorkspaceManifestResponse) { page.NextCursor = "src" },
+		"replayed entry":           func(page *TaskWorkspaceManifestResponse) { page.Files[0] = file("src/b.go") },
+		"too many entries":         func(page *TaskWorkspaceManifestResponse) { page.Files = append(page.Files, file("src/d.go")) },
+		"case-mismatched ancestor": func(page *TaskWorkspaceManifestResponse) { page.Directories[1].Path = "Src" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			page := response("src/c.go", "")
+			mutate(&page)
+			if taskWorkspaceManifestResponseMatches(page, taskID, request) {
+				t.Fatal("invalid page was accepted")
+			}
+		})
+	}
+}
+
 func TestTaskWorkspaceManifestResponseValidatesSymlinkMetadataWithoutBlocks(t *testing.T) {
 	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
 	viewID := "v" + strings.Repeat("a", 64)
@@ -442,6 +501,101 @@ func TestSetTaskWorkspaceViewEchoesTheExactTaskCheckpoint(t *testing.T) {
 	request.ManifestSHA256 = strings.ToUpper(request.ManifestSHA256)
 	if _, err := client.SetTaskWorkspaceView(context.Background(), taskID, request); err == nil {
 		t.Fatal("SetTaskWorkspaceView accepted a non-canonical digest")
+	}
+}
+
+func TestExecuteCarriesRegressionTestPairIdentity(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	pair := RegressionTestPairRequest{BaselineViewID: "v" + strings.Repeat("b", 64),
+		BaselineSnapshotSHA256: strings.Repeat("c", 64), PairingReceiptSHA256: strings.Repeat("d", 64),
+		CandidateViewID: "v" + strings.Repeat("a", 64), CandidateCheckpointRevision: 4,
+		CandidateSnapshotSHA256: strings.Repeat("e", 64)}
+	request := ExecuteRequest{HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1,
+		WorkspaceViewID: pair.CandidateViewID, WorkspaceCheckpointRevision: pair.CandidateCheckpointRevision,
+		OperationID: operationID, LeaseVersion: 3, Capability: "shell.exec", Action: "run",
+		Arguments: json.RawMessage(`{"command":"go test -run=^TestExample$ ./pkg"}`), RegressionTestPair: &pair}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/runtime/v1/operations" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var got ExecuteRequest
+		readJSON(t, r, &got)
+		if got.RegressionTestPair == nil || *got.RegressionTestPair != pair || got.WorkspaceViewID != pair.CandidateViewID {
+			t.Errorf("Execute pair = %#v view=%s", got.RegressionTestPair, got.WorkspaceViewID)
+		}
+		writeJSON(t, w, OperationResponse{ProtocolVersion: ProtocolVersion, RequestFence: fence, Operation: Operation{
+			HostID: hostID, RuntimeGeneration: fence.RuntimeGeneration, RuntimeInstanceID: fence.RuntimeInstanceID,
+			ControlVersion: fence.ControlVersion, TaskID: taskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, WorkspaceViewID: request.WorkspaceViewID,
+			WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, OperationID: operationID,
+			LeaseVersion: request.LeaseVersion, Capability: request.Capability, Action: request.Action,
+			Status: OperationSucceeded, Result: json.RawMessage(`{}`),
+		}})
+	}))
+	defer server.Close()
+	client, err := New(server.URL, runtimeCredential, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Execute(context.Background(), request); err != nil {
+		t.Fatalf("Execute() = %v", err)
+	}
+}
+
+func TestPinTaskWorkspaceBaselineViewRequiresExactReadOnlySourceIdentity(t *testing.T) {
+	fence := HostFence{HostID: hostID, RuntimeGeneration: 2, RuntimeInstanceID: "ri_current", ControlVersion: 9}
+	request := PinTaskWorkspaceBaselineViewRequest{
+		HostFence: fence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 4,
+		InputRevision: 3, WorkspaceCheckpointRevision: 3, InputManifestSHA256: strings.Repeat("b", 64),
+		SourceViewID: "v" + strings.Repeat("a", 64), SourceSnapshotSHA256: strings.Repeat("c", 64),
+		PairingReceiptSHA256: strings.Repeat("d", 64),
+	}
+	var mismatch atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/runtime/v1/tasks/"+taskID+"/workspace-baseline-view" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		var got PinTaskWorkspaceBaselineViewRequest
+		readJSON(t, r, &got)
+		if got.ProtocolVersion != ProtocolVersion || got.HostFence != fence || got.TaskID != taskID ||
+			got.WorkspaceID != request.WorkspaceID || got.BindingVersion != request.BindingVersion ||
+			got.InputRevision != request.InputRevision || got.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
+			got.InputManifestSHA256 != request.InputManifestSHA256 || got.SourceViewID != request.SourceViewID ||
+			got.SourceSnapshotSHA256 != request.SourceSnapshotSHA256 || got.PairingReceiptSHA256 != request.PairingReceiptSHA256 {
+			t.Errorf("baseline pin request = %#v", got)
+		}
+		response := PinTaskWorkspaceBaselineViewResponse{
+			ProtocolVersion: ProtocolVersion, HostFence: fence, TaskID: taskID, WorkspaceID: request.WorkspaceID,
+			BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+			WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, InputManifestSHA256: request.InputManifestSHA256,
+			SourceViewID: request.SourceViewID, SourceSnapshotSHA256: request.SourceSnapshotSHA256,
+			PairingReceiptSHA256: request.PairingReceiptSHA256, BaselineViewID: "v" + strings.Repeat("e", 64),
+			BaselineSnapshotSHA256: strings.Repeat("f", 64), ReadOnly: true,
+		}
+		if mismatch.Load() {
+			response.ReadOnly = false
+		}
+		writeJSON(t, w, response)
+	}))
+	defer server.Close()
+	client, err := New(server.URL, runtimeCredential, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request)
+	if err != nil || !response.ReadOnly || response.BaselineViewID == response.SourceViewID ||
+		response.BaselineSnapshotSHA256 == response.SourceSnapshotSHA256 {
+		t.Fatalf("PinTaskWorkspaceBaselineView() = %#v, %v", response, err)
+	}
+	mismatch.Store(true)
+	if _, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request); err == nil {
+		t.Fatal("PinTaskWorkspaceBaselineView accepted a writable baseline view")
+	}
+	request.WorkspaceCheckpointRevision++
+	if _, err := client.PinTaskWorkspaceBaselineView(context.Background(), taskID, request); err == nil {
+		t.Fatal("PinTaskWorkspaceBaselineView accepted a checkpoint beyond the Task input")
 	}
 }
 
@@ -784,6 +938,28 @@ func TestValidationHelpersCoverRuntimeFencesAndEnums(t *testing.T) {
 	validOperationRequest := ExecuteRequest{HostFence: validFence, TaskID: taskID, WorkspaceID: "w1234567", BindingVersion: 1, WorkspaceViewID: "v" + strings.Repeat("a", 64), WorkspaceCheckpointRevision: 0, OperationID: operationID, LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"workspace_id":"w1234567"}`)}
 	if err := validateExecute(validOperationRequest); err != nil {
 		t.Fatalf("valid execute request: %v", err)
+	}
+	pairViewID := "v" + strings.Repeat("b", 64)
+	validPair := RegressionTestPairRequest{BaselineViewID: pairViewID, BaselineSnapshotSHA256: strings.Repeat("c", 64),
+		PairingReceiptSHA256: strings.Repeat("d", 64), CandidateViewID: validOperationRequest.WorkspaceViewID,
+		CandidateCheckpointRevision: 2, CandidateSnapshotSHA256: strings.Repeat("e", 64)}
+	pairedRequest := validOperationRequest
+	pairedRequest.WorkspaceCheckpointRevision = validPair.CandidateCheckpointRevision
+	pairedRequest.RegressionTestPair = &validPair
+	if err := validateExecute(pairedRequest); err != nil {
+		t.Fatalf("valid regression pair execute request: %v", err)
+	}
+	badPair := validPair
+	badPair.CandidateCheckpointRevision++
+	pairedRequest.RegressionTestPair = &badPair
+	if err := validateExecute(pairedRequest); err == nil {
+		t.Fatal("execute request with candidate checkpoint mismatch was accepted")
+	}
+	badPair = validPair
+	badPair.BaselineViewID = badPair.CandidateViewID
+	pairedRequest.RegressionTestPair = &badPair
+	if err := validateExecute(pairedRequest); err == nil {
+		t.Fatal("execute request with identical baseline/candidate view was accepted")
 	}
 	for _, request := range []ExecuteRequest{
 		{HostFence: validFence, TaskID: taskID, OperationID: operationID, LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"workspace_id":"w1234567"}`)},

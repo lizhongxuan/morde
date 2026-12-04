@@ -8,6 +8,7 @@ import { useAuth } from '../app/auth';
 import { useToast } from '../app/toast';
 import { useNetworkReadNotice } from '../app/use-network-read-notice';
 import { ScreenPagination } from '../components/ScreenPagination';
+import { PersonalSkills, type PersonalSkillBody, type SkillFields } from './PersonalSkills';
 import './PersonalData.css';
 import { ideasFromFeedPreferences, personalIdeas } from '../data/ideas';
 import {
@@ -24,17 +25,13 @@ import {
 } from './personal-data-store';
 import { FloatingError, FloatingNotice } from '../components/FloatingError';
 
-type Section = 'profile' | 'soul' | 'memory' | 'feed' | 'ideas' | 'library' | 'preferences';
+type Section = 'profile' | 'soul' | 'memory' | 'skills' | 'feed' | 'ideas' | 'library' | 'preferences';
 type ProfileBody = { name: string; avatar: 'dragon' | 'emoji'; emoji?: string; color?: string; description?: string; style?: string };
 type SoulBody = { name: string; emoji?: string; style?: string; lang?: string; content: string };
 type MemoryBody = { content: string; category?: string };
 type RuleCandidateBody = {
   scope: 'personal'; status: 'candidate' | 'validated' | 'active';
   source_memory_id: string; source_memory_revision: number;
-};
-type SkillCandidateBody = {
-  scope: 'personal'; status: 'candidate' | 'validated' | 'active';
-  name: string; description: string; content: string;
 };
 type FeedPostBody = { title: string; type: string; emoji?: string; created_at?: string; liked?: boolean; body: string };
 type LibraryBody = { name: string; kind: 'artifact' | 'media'; mime?: string; size_bytes?: number; attachment_id?: string };
@@ -43,7 +40,7 @@ type GoalSuggestionBody = { title?: unknown; status?: unknown; steps?: unknown }
 type GoalSuggestion = { id: string; title: string; stepLabel: string; stepTitle: string; prompt: string };
 
 const sections: Array<{ id: Section; title: string }> = [
-  { id: 'profile', title: '个人资料' }, { id: 'soul', title: 'AI 个性' }, { id: 'memory', title: '记忆' }, { id: 'feed', title: '动态' },
+  { id: 'profile', title: '个人资料' }, { id: 'soul', title: 'AI 个性' }, { id: 'memory', title: '记忆' }, { id: 'skills', title: '技能' }, { id: 'feed', title: '动态' },
   { id: 'ideas', title: '灵感' }, { id: 'library', title: '资源库' }, { id: 'preferences', title: '偏好' },
 ];
 
@@ -218,9 +215,6 @@ export function PersonalData() {
   const ruleDraft = scopedRuleDraft?.scope === storeScope ? scopedRuleDraft : null;
   const ruleDraftSource = ruleDraft ? state?.objects[personalObjectKey('memory', ruleDraft.memoryID)] : undefined;
   const ruleDraftSourceCurrent = Boolean(ruleDraft && ruleDraftSource?.revision === ruleDraft.revision);
-  const [skillName, setSkillName] = useState('');
-  const [skillDescription, setSkillDescription] = useState('');
-  const [skillContent, setSkillContent] = useState('');
   const [feedTitle, setFeedTitle] = useState('');
   const [feedBody, setFeedBody] = useState('');
   const [libraryKind, setLibraryKind] = useState<'artifact' | 'media'>('artifact');
@@ -455,45 +449,52 @@ export function PersonalData() {
     }
   };
 
-  const addSkillCandidate = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const name = skillName.trim();
-    const description = skillDescription.trim();
-    const content = skillContent.trim();
-    if (!name || !description || !content) return;
-    const id = randomSkillCandidateID(new Set(skillCandidateObjects.map((item) => item.object_id)));
-    const saved = await saveObject('skill_candidate', id, {
-      scope: 'personal', status: 'candidate', name, description, content,
-    });
-    if (saved) {
-      setSkillName('');
-      setSkillDescription('');
-      setSkillContent('');
+  const saveSkillDraft = async (fields: SkillFields, existing?: PersonalObject) => {
+    if (!store || activeScopeRef.current !== store.scope) return false;
+    if (existing) {
+      try {
+        const current = (await store.read()).objects[personalObjectKey('skill_candidate', existing.object_id)];
+        if (current?.revision !== existing.revision || current?.body.status !== 'candidate') {
+          setActionError('这项技能已更新，请关闭编辑后重新打开草稿。');
+          return false;
+        }
+      } catch {
+        setActionError('暂时无法读取技能草稿，请稍后再试。');
+        return false;
+      }
     }
+    if (activeScopeRef.current !== store.scope) return false;
+    const id = existing?.object_id ?? randomSkillCandidateID(new Set(skillCandidateObjects.map((item) => item.object_id)));
+    return saveObject('skill_candidate', id, { ...fields, scope: 'personal', status: 'candidate' });
   };
 
-  const validateSkillCandidate = (item: PersonalObject) => {
-    const body = item.body as SkillCandidateBody;
-    if (window.confirm('服务端会检查候选字段、文本大小和格式。通过只表示结构有效，不代表工作流已经实测。继续校验吗？')) {
-      void saveObject('skill_candidate', item.object_id, { ...body, status: 'validated' });
+  const activateSkill = async (item: PersonalObject) => {
+    if (!store || activeScopeRef.current !== store.scope) return;
+    const body = item.body as PersonalSkillBody;
+    const key = personalObjectKey('skill_candidate', item.object_id);
+    setActionError(null);
+    try {
+      const current = (await store.read()).objects[key];
+      if (activeScopeRef.current !== store.scope) return;
+      if (current?.revision !== item.revision || current?.body.status !== body.status) {
+        setActionError('这项技能已更新，请查看当前版本后再启用。');
+        return;
+      }
+      if (body.status === 'candidate') {
+        await store.queueReplace('skill_candidate', item.object_id, { ...body, status: 'validated' });
+        await sync();
+        // Activation requires the server's validation of this exact draft.
+        const validated = (await store.read()).objects[key];
+        if (validated?.revision !== item.revision + 1 || validated?.body.status !== 'validated' ||
+          validated.body.name !== body.name || validated.body.description !== body.description || validated.body.content !== body.content) return;
+      }
+      if (activeScopeRef.current !== store.scope) return;
+      await store.queueReplace('skill_candidate', item.object_id, { ...body, status: 'active' });
+      await sync();
+    } catch {
+      if (activeScopeRef.current === store.scope) setActionError('暂时无法更新技能，请稍后重试。');
     }
   };
-
-  const activateSkillCandidate = (item: PersonalObject) => {
-    const body = item.body as SkillCandidateBody;
-    if (window.confirm('启用后，Morde 可在你的个人对话中按需读取此工作流。它只提供文字指引，不会授予工具权限、跳过审批或增加预算；你可以随时撤销。确认启用吗？')) {
-      void saveObject('skill_candidate', item.object_id, { ...body, status: 'active' });
-    }
-  };
-
-  const revokeSkillCandidate = (item: PersonalObject) => {
-    if (window.confirm('撤销后，新的 Skill 读取会立即被拒绝。已完成的读取保留其任务审计记录。确认撤销吗？')) {
-      void deleteObject('skill_candidate', item.object_id);
-    }
-  };
-
-  const skillCandidatePending = (id: string) => state?.outbox.some((item) =>
-    item.objectType === 'skill_candidate' && item.objectID === id && !item.resolutionQueued) ?? false;
 
   const addFeedPost = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -625,14 +626,14 @@ export function PersonalData() {
     <div className="design-panel-header">
       <div><h2>我的数据</h2><p>管理个人资料、AI 个性、记忆与受控工作流、动态、灵感和资源库。</p></div>
     </div>
-    <nav className="personal-data-tabs" aria-label="个人数据分类">
+    {activeSection !== 'skills' && <nav className="personal-data-tabs" aria-label="个人数据分类">
       {sections.filter(({ id }) => id === 'feed' || id === 'ideas' || id === 'preferences').map((section) => <Link
         key={section.id}
         className={`button ${activeSection === section.id ? 'button-primary' : 'button-secondary'}`}
         to={`/personal?section=${section.id}`}
         aria-current={activeSection === section.id ? 'page' : undefined}
       >{section.title}</Link>)}
-    </nav>
+    </nav>}
     <p className="sr-only" aria-live="polite">{syncing ? '正在更新云端数据…' : state?.syncError ? '云端更新待重试' : '保存后自动更新云端'} · {pendingCount} 项待提交 · {conflicts.length} 条冲突草稿</p>
 
     {!serviceInstanceID && <FloatingNotice className="notice-warning">正在确认服务实例；此期间新保存内容只会保存在本机，不会提交到未确认的服务。</FloatingNotice>}
@@ -762,34 +763,13 @@ export function PersonalData() {
           </article>;
         })}
       </section>
-      <section className="personal-data-setting" aria-labelledby="personal-skill-candidates-title">
-        <h3 id="personal-skill-candidates-title">受控工作流 Skill</h3>
-        <p className="muted">Skill 只保存你提供的文字流程。候选默认不可读取；服务端格式校验后还需你单独确认启用。工作流不会获得额外工具或操作权限，仍受当前 Task 授权、预算与审批限制。结构校验不等于实际效果评测。</p>
-        <form className="form-card form-stack" onSubmit={addSkillCandidate}>
-          <label>名称<input value={skillName} maxLength={80} required onChange={(event) => setSkillName(event.target.value)} /></label>
-          <label>用途说明<input value={skillDescription} maxLength={240} required onChange={(event) => setSkillDescription(event.target.value)} /></label>
-          <label>工作流内容<textarea value={skillContent} maxLength={8192} required onChange={(event) => setSkillContent(event.target.value)} /></label>
-          <button className="button button-primary" type="submit" disabled={!state?.snapshotComplete || syncing}>保存为未启用候选</button>
-        </form>
-        {skillCandidateObjects.length === 0 ? <p className="muted">暂无自定义 Skill 候选。</p> : skillCandidateObjects.map((item) => {
-          const body = item.body as SkillCandidateBody;
-          const pending = skillCandidatePending(item.object_id);
-          return <article className="model-connection-card" key={`${item.object_id}:${item.revision}`}>
-            <div className="model-connection-main"><h4>{body.name}</h4><p className="muted">{body.description}</p><pre>{body.content}</pre>
-              <small>仅个人对话 · 修订 {item.revision} · {body.status === 'candidate' ? '未启用候选' : body.status === 'validated' ? '格式校验通过，待你确认' : '已启用'}</small>
-            </div>
-            <div className="inline-actions">{body.status === 'candidate' && <button type="button" className="button button-secondary"
-              disabled={!state.snapshotComplete || syncing || pending} onClick={() => validateSkillCandidate(item)}>运行格式校验</button>}
-              {body.status === 'validated' && <button type="button" className="button button-primary"
-                disabled={!state.snapshotComplete || syncing || pending} onClick={() => activateSkillCandidate(item)}>确认并启用</button>}
-              <button type="button" className="button button-secondary" disabled={syncing || pending} onClick={() => revokeSkillCandidate(item)}>
-                {body.status === 'active' ? '撤销启用并删除' : '删除候选'}
-              </button>
-            </div>
-          </article>;
-        })}
-      </section>
     </section>}
+
+    {state && !remoteLoading && activeSection === 'skills' && <PersonalSkills key={storeScope}
+      items={skillCandidateObjects}
+      pendingIDs={new Set(state.outbox.filter((item) => item.objectType === 'skill_candidate' && !item.resolutionQueued).map((item) => item.objectID))}
+      canChange={state.snapshotComplete && !syncing} syncing={syncing}
+      onSave={saveSkillDraft} onEnable={activateSkill} onDelete={(id) => deleteObject('skill_candidate', id)} />}
 
     {state && !remoteLoading && activeSection === 'feed' && <section className="connection-section" aria-labelledby="personal-feed-title">
       <div className="connection-section-heading"><div><h2 id="personal-feed-title" className="sr-only">动态</h2><p className="muted">个人动态保存在 feed_post 对象中；偏好设置与动态分开保存。</p></div></div>

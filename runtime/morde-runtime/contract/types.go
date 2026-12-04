@@ -2,6 +2,7 @@
 package contract
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"time"
@@ -428,6 +429,7 @@ type SetTaskWorkspaceViewRequest struct {
 	InputRevision               int64  `json:"input_revision"`
 	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
 	ManifestSHA256              string `json:"manifest_sha256"`
+	PreservePublication         bool   `json:"preserve_publication,omitempty"`
 }
 
 type SetTaskWorkspaceViewResponse struct {
@@ -440,6 +442,99 @@ type SetTaskWorkspaceViewResponse struct {
 	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
 	ManifestSHA256              string `json:"manifest_sha256"`
 	ViewID                      string `json:"view_id"`
+}
+
+// PinTaskWorkspaceBaselineViewRequest asks Runtime to freeze the exact current
+// Task view as a separate baseline view. SourceSnapshotSHA256 identifies the
+// live candidate tree; PairingReceiptSHA256 makes a replay stable and binds
+// the baseline to the server's durable pairing receipt.
+type PinTaskWorkspaceBaselineViewRequest struct {
+	ProtocolVersion string `json:"protocol_version"`
+	HostFence
+	TaskID                      string `json:"task_id"`
+	WorkspaceID                 string `json:"workspace_id"`
+	BindingVersion              int64  `json:"binding_version"`
+	InputRevision               int64  `json:"input_revision"`
+	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
+	InputManifestSHA256         string `json:"input_manifest_sha256"`
+	SourceViewID                string `json:"source_view_id"`
+	SourceSnapshotSHA256        string `json:"source_snapshot_sha256"`
+	PairingReceiptSHA256        string `json:"pairing_receipt_sha256"`
+}
+
+// PinTaskWorkspaceBaselineViewResponse identifies the persistent, read-only
+// copy. BaselineSnapshotSHA256 includes its sealed permission modes and may
+// differ from SourceSnapshotSHA256; file content and tree identity are copied.
+type PinTaskWorkspaceBaselineViewResponse struct {
+	ProtocolVersion string `json:"protocol_version"`
+	HostFence
+	TaskID                      string `json:"task_id"`
+	WorkspaceID                 string `json:"workspace_id"`
+	BindingVersion              int64  `json:"binding_version"`
+	InputRevision               int64  `json:"input_revision"`
+	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision"`
+	InputManifestSHA256         string `json:"input_manifest_sha256"`
+	SourceViewID                string `json:"source_view_id"`
+	SourceSnapshotSHA256        string `json:"source_snapshot_sha256"`
+	PairingReceiptSHA256        string `json:"pairing_receipt_sha256"`
+	BaselineViewID              string `json:"baseline_view_id"`
+	BaselineSnapshotSHA256      string `json:"baseline_snapshot_sha256"`
+	ReadOnly                    bool   `json:"read_only"`
+	Replayed                    bool   `json:"replayed"`
+}
+
+// TaskWorkspaceBaselineViewIdentity is internal Runtime filesystem metadata
+// returned when a candidate Task view is re-registered after Runtime restart.
+type TaskWorkspaceBaselineViewIdentity struct {
+	TaskID                      string
+	WorkspaceID                 string
+	BindingVersion              int64
+	InputRevision               int64
+	WorkspaceCheckpointRevision int64
+	InputManifestSHA256         string
+	SourceViewID                string
+	SourceSnapshotSHA256        string
+	PairingReceiptSHA256        string
+	BaselineViewID              string
+	BaselineSnapshotSHA256      string
+	ReadOnly                    bool
+}
+
+func ValidPinTaskWorkspaceBaselineViewRequest(request PinTaskWorkspaceBaselineViewRequest, taskID string) bool {
+	return request.ProtocolVersion == ProtocolVersion && validHostFence(request.HostFence) &&
+		validTaskID(taskID) && request.TaskID == taskID && validShortID(request.WorkspaceID, 'w') &&
+		request.BindingVersion >= 1 && request.InputRevision >= 0 &&
+		request.WorkspaceCheckpointRevision >= request.InputRevision &&
+		validTaskWorkspaceViewID(request.SourceViewID) && isLowerSHA256(request.InputManifestSHA256) &&
+		isLowerSHA256(request.SourceSnapshotSHA256) && isLowerSHA256(request.PairingReceiptSHA256)
+}
+
+func ValidPinTaskWorkspaceBaselineViewResponse(response PinTaskWorkspaceBaselineViewResponse, request PinTaskWorkspaceBaselineViewRequest) bool {
+	return response.ProtocolVersion == ProtocolVersion && validHostFence(response.HostFence) &&
+		response.HostFence == request.HostFence && response.TaskID == request.TaskID &&
+		response.WorkspaceID == request.WorkspaceID && response.BindingVersion == request.BindingVersion &&
+		response.InputRevision == request.InputRevision &&
+		response.WorkspaceCheckpointRevision == request.WorkspaceCheckpointRevision &&
+		response.InputManifestSHA256 == request.InputManifestSHA256 && response.SourceViewID == request.SourceViewID &&
+		response.SourceSnapshotSHA256 == request.SourceSnapshotSHA256 &&
+		response.PairingReceiptSHA256 == request.PairingReceiptSHA256 &&
+		validTaskWorkspaceViewID(response.BaselineViewID) && response.BaselineViewID != response.SourceViewID &&
+		isLowerSHA256(response.BaselineSnapshotSHA256) && response.ReadOnly
+}
+
+func validTaskWorkspaceViewID(value string) bool {
+	if len(value) != 65 || value[0] != 'v' {
+		return false
+	}
+	return isLowerSHA256(value[1:])
+}
+
+func isLowerSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && hex.EncodeToString(decoded) == value
 }
 
 // DeleteTaskWorkspaceViewRequest deletes every private Workspace view for one
@@ -542,6 +637,7 @@ type TaskWorkspaceManifestRequest struct {
 	ManifestSHA256              string `json:"manifest_sha256,omitempty"`
 	AfterPath                   string `json:"after_path,omitempty"`
 	Limit                       int    `json:"limit"`
+	GateSnapshotOnly            bool   `json:"gate_snapshot_only,omitempty"`
 }
 
 type TaskWorkspaceBlockRequest struct {
@@ -659,6 +755,46 @@ type SetWorkspaceBindingsResponse struct {
 	Bindings []WorkspaceBinding `json:"bindings"`
 }
 
+type WorkspaceViewRole string
+
+const (
+	WorkspaceViewRoleCandidate WorkspaceViewRole = "candidate"
+	WorkspaceViewRoleBaseline  WorkspaceViewRole = "baseline"
+)
+
+// RegressionTestPairRequest asks Runtime to execute one typed Go regression
+// test against the current candidate and the current B01-pinned Git baseline,
+// using only the candidate's Go test sources as a read-only baseline overlay.
+// App constructs this request only after it has revalidated the Store-owned
+// Issue baseline receipt and current Task Workspace identity.
+type RegressionTestPairRequest struct {
+	BaselineViewID              string `json:"baseline_view_id"`
+	BaselineSnapshotSHA256      string `json:"baseline_snapshot_sha256"`
+	PairingReceiptSHA256        string `json:"pairing_receipt_sha256"`
+	CandidateViewID             string `json:"candidate_view_id"`
+	CandidateCheckpointRevision int64  `json:"candidate_checkpoint_revision"`
+	CandidateSnapshotSHA256     string `json:"candidate_snapshot_sha256"`
+}
+
+// RegressionTestPairIdentity is set only by runtimecore after checking the
+// wire request against the current candidate view and cached B01 pin.
+type RegressionTestPairIdentity struct {
+	BaselineViewID              string
+	BaselineSnapshotSHA256      string
+	PairingReceiptSHA256        string
+	BaselineCheckpointRevision  int64
+	CandidateViewID             string
+	CandidateCheckpointRevision int64
+	CandidateSnapshotSHA256     string
+}
+
+func ValidRegressionTestPairRequest(request RegressionTestPairRequest) bool {
+	return validTaskWorkspaceViewID(request.BaselineViewID) && validTaskWorkspaceViewID(request.CandidateViewID) &&
+		request.BaselineViewID != request.CandidateViewID && isLowerSHA256(request.BaselineSnapshotSHA256) &&
+		isLowerSHA256(request.PairingReceiptSHA256) && request.CandidateCheckpointRevision > 0 &&
+		isLowerSHA256(request.CandidateSnapshotSHA256)
+}
+
 type ExecuteRequest struct {
 	ProtocolVersion string `json:"protocol_version"`
 	HostFence
@@ -669,13 +805,18 @@ type ExecuteRequest struct {
 	WorkspaceCheckpointRevision int64  `json:"workspace_checkpoint_revision,omitempty"`
 	// WorkspaceDirectory is injected by runtimecore after validating the
 	// Task, Workspace, binding, view, and checkpoint. It is never accepted on wire.
-	WorkspaceDirectory string                             `json:"-"`
-	OperationID        string                             `json:"operation_id"`
-	LeaseVersion       int64                              `json:"lease_version"`
-	Capability         string                             `json:"capability"`
-	Action             string                             `json:"action"`
-	Arguments          json.RawMessage                    `json:"arguments"`
-	OutputCapture      *SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
+	WorkspaceDirectory          string                             `json:"-"`
+	WorkspaceViewRole           WorkspaceViewRole                  `json:"-"`
+	WorkspaceViewSnapshotSHA256 string                             `json:"-"`
+	OperationID                 string                             `json:"operation_id"`
+	LeaseVersion                int64                              `json:"lease_version"`
+	Capability                  string                             `json:"capability"`
+	Action                      string                             `json:"action"`
+	Arguments                   json.RawMessage                    `json:"arguments"`
+	OutputCapture               *SupplementalOutputCaptureIdentity `json:"output_capture,omitempty"`
+	RegressionTestPair          *RegressionTestPairRequest         `json:"regression_test_pair,omitempty"`
+	RegressionTestPairIdentity  *RegressionTestPairIdentity        `json:"-"`
+	ProjectGateCheck            *ProjectGateCheck                  `json:"project_gate_check,omitempty"`
 }
 
 type Operation struct {

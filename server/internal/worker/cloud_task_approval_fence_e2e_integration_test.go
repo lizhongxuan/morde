@@ -38,11 +38,19 @@ import (
 )
 
 func TestCloudTaskApprovalIsRevalidatedAfterHostControlFenceChanges(t *testing.T) {
-	testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t, false)
+	testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t, false, "")
 }
 
 func TestCloudTaskApprovalIsCancelledAfterHostMemberGrantRevocation(t *testing.T) {
-	testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t, true)
+	testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t, true, "")
+}
+
+func TestCloudTaskRenewedApprovalResumesAfterWorkerRestart(t *testing.T) {
+	for _, decision := range []task.PendingDecision{task.PendingDecisionApprove, task.PendingDecisionReject} {
+		t.Run(string(decision), func(t *testing.T) {
+			testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t, false, decision)
+		})
+	}
 }
 
 func submitF01SharedHostTask(t *testing.T, ctx context.Context, store *storepostgres.Store,
@@ -113,7 +121,7 @@ func createF01ProjectMember(t *testing.T, ctx context.Context, store *storepostg
 	return projectID
 }
 
-func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, revokeHostMember bool) {
+func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, revokeHostMember bool, renewedDecision task.PendingDecision) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	store, pool := newF01TemporaryStore(t)
@@ -399,6 +407,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 		originalApproval.ControlVersion != hostValue.ControlVersion || approvalDesktop.calls.Load() != 0 {
 		t.Fatalf("initial approval fence/status or Host side effect = %#v calls=%d", originalApproval, approvalDesktop.calls.Load())
 	}
+	modelCallsBeforeApproval := model.callCount()
 	if revokeHostMember {
 		stopF01Worker(t, firstCancel, firstDone, "initial TaskWorker")
 		firstStopped = true
@@ -423,7 +432,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 		}
 		stillFenced, err := store.GetTask(ctx, accepted.ID, taskOwnerID)
 		if err != nil || stillFenced.Task.Status != task.StatusCancelling || stillFenced.PendingRequest == nil ||
-			stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+			stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != modelCallsBeforeApproval || approvalDesktop.calls.Load() != 0 {
 			t.Fatalf("late approval changed Host-revoked Task: status=%q approval=%#v model_calls=%d Host_calls=%d err=%v",
 				stillFenced.Task.Status, stillFenced.PendingRequest, model.callCount(), approvalDesktop.calls.Load(), err)
 		}
@@ -449,7 +458,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 			final, readErr := store.GetTask(context.WithoutCancel(ctx), accepted.ID, taskOwnerID)
 			t.Fatalf("TaskStopWorker did not settle Host-revoked Task: status=%q err=%v read_err=%v", final.Task.Status, err, readErr)
 		}
-		if model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+		if model.callCount() != modelCallsBeforeApproval || approvalDesktop.calls.Load() != 0 {
 			t.Fatalf("Host grant revocation caused new work: model calls=%d Host calls=%d", model.callCount(), approvalDesktop.calls.Load())
 		}
 		return
@@ -507,7 +516,12 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 		t.Fatal(err)
 	}
 	resumeCancel, resumeDone := startWorker(resumedWorker)
-	defer stopF01Worker(t, resumeCancel, resumeDone, "resumed TaskWorker")
+	resumeStopped := false
+	defer func() {
+		if !resumeStopped {
+			stopF01Worker(t, resumeCancel, resumeDone, "resumed TaskWorker")
+		}
+	}()
 
 	var renewedApproval task.PendingRequest
 	if err := waitF01(t, ctx, func() (bool, error) {
@@ -540,8 +554,52 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 	if err != nil || updatedHost.ControlState != host.ControlAI || updatedHost.ControlVersion != currentControlVersion {
 		t.Fatalf("Host did not return to AI control at new fence: %#v err=%v", updatedHost, err)
 	}
-	if model.callCount() != 1 {
+	if model.callCount() != modelCallsBeforeApproval {
 		t.Fatalf("dsh advanced past the stale approval checkpoint: model calls=%d", model.callCount())
+	}
+
+	if renewedDecision != "" {
+		stopF01Worker(t, resumeCancel, resumeDone, "TaskWorker waiting for renewed approval")
+		resumeStopped = true
+		response = request(http.MethodPost, "/api/tasks/"+accepted.ID+"/approvals/"+renewedApproval.ID+"/responses",
+			map[string]any{"version": renewedApproval.Version, "decision": renewedDecision}, "f01-renewed-approval-response")
+		responseStatus := response.StatusCode
+		_ = response.Body.Close()
+		if responseStatus != http.StatusAccepted {
+			t.Fatalf("respond to renewed approval = %d, want accepted", responseStatus)
+		}
+		restartedWorker, err := NewTaskWorker(TaskWorkerOptions{
+			Store: store, Executor: f01RecordingExecutor{inner: executor, errors: executionErrors, supervisor: supervisor, tools: toolBroker},
+			WorkerID: "f01-renewed-approval-restart", LeaseDuration: 30 * time.Second, PollInterval: 5 * time.Millisecond, Logger: zap.NewNop(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		restartCancel, restartDone := startWorker(restartedWorker)
+		defer stopF01Worker(t, restartCancel, restartDone, "TaskWorker after renewed approval")
+		if err := waitF01(t, ctx, func() (bool, error) {
+			current, err := store.GetTask(ctx, accepted.ID, taskOwnerID)
+			if err != nil {
+				return false, err
+			}
+			return current.Task.Status == task.StatusCompleted, nil
+		}, executionErrors, nil); err != nil {
+			t.Fatalf("Task did not finish after renewed approval decision %s: %v", renewedDecision, err)
+		}
+		wantCalls := int32(0)
+		if renewedDecision == task.PendingDecisionApprove {
+			wantCalls = 1
+		}
+		if approvalDesktop.calls.Load() != wantCalls {
+			t.Fatalf("renewed approval %s caused %d Host calls, want %d", renewedDecision, approvalDesktop.calls.Load(), wantCalls)
+		}
+		var acknowledged int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM task_pending_requests
+WHERE task_id=$1 AND id IN ($2,$3) AND resolution_ack_at IS NOT NULL`,
+			accepted.ID, originalApproval.ID, renewedApproval.ID).Scan(&acknowledged); err != nil || acknowledged != 2 {
+			t.Fatalf("renewed approval checkpoint acknowledged %d decisions: %v", acknowledged, err)
+		}
+		return
 	}
 
 	// Revoke the authorization while DSH is waiting for the renewed approval.
@@ -598,7 +656,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 	}
 	stillFenced, err := store.GetTask(ctx, accepted.ID, taskOwnerID)
 	if err != nil || stillFenced.Task.Status != task.StatusCancelling || stillFenced.PendingRequest == nil ||
-		stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+		stillFenced.PendingRequest.Status != task.PendingRequestCancelled || model.callCount() != modelCallsBeforeApproval || approvalDesktop.calls.Load() != 0 {
 		t.Fatalf("late approval changed revoked Task execution: task=%q approval=%#v model_calls=%d Host_calls=%d err=%v",
 			stillFenced.Task.Status, stillFenced.PendingRequest, model.callCount(), approvalDesktop.calls.Load(), err)
 	}
@@ -638,7 +696,7 @@ func testCloudTaskApprovalIsRevalidatedAfterAuthorizationChange(t *testing.T, re
 	if finalResponse.StatusCode != http.StatusOK || finalSnapshot.ID != accepted.ID || finalSnapshot.Status != string(task.StatusCancelled) {
 		t.Fatalf("post-stop Task snapshot = status %d %#v, want cancelled same Task", finalResponse.StatusCode, finalSnapshot)
 	}
-	if model.callCount() != 1 || approvalDesktop.calls.Load() != 0 {
+	if model.callCount() != modelCallsBeforeApproval || approvalDesktop.calls.Load() != 0 {
 		t.Fatalf("revoked approval caused additional execution: model calls=%d Host calls=%d", model.callCount(), approvalDesktop.calls.Load())
 	}
 }

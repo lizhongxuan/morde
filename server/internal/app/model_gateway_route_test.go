@@ -664,3 +664,116 @@ func TestConversationRouteGatewayRejectsOversizeBeforeReservation(t *testing.T) 
 		t.Fatalf("oversize route was not rejected before reservation and dispatch: %v", err)
 	}
 }
+
+// firstConversationRouteBudgetRejection finds the first text size outside the
+// selected window using the actual DSH request shape.
+func firstConversationRouteBudgetRejection(t *testing.T, fits func(int) bool) int {
+	t.Helper()
+	const limit = 32768
+	if !fits(1) || fits(limit) {
+		t.Fatal("test request does not cross the context limit")
+	}
+	low, high := 1, limit
+	for low < high {
+		middle := low + (high-low)/2
+		if fits(middle) {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low
+}
+
+func TestConversationRouteBudgetPreflightCoversDSHFraming(t *testing.T) {
+	const window = 8192
+	for _, output := range []int{512, 1024, MaxConversationRouteModelOutputTokens} {
+		requests := func(size int) (ModelRequest, ModelRequest) {
+			text := strings.Repeat("x", size)
+			initial := ModelRequest{MaxOutputTokens: output, Input: []ModelInput{{Type: "message", Role: "user", Text: text}}}
+			framed := ModelRequest{Instructions: mordeSoulFile + "\n\n", MaxOutputTokens: output,
+				Input: []ModelInput{{Type: "message", Role: "user", Parts: []ModelContentPart{{Type: "text", Text: text}}}}}
+			return initial, framed
+		}
+		firstRejected := firstConversationRouteBudgetRejection(t, func(size int) bool {
+			_, framed := requests(size)
+			return ConversationRouteInputFitsContextWindow(framed, window)
+		})
+		for _, size := range []int{firstRejected - 1, firstRejected, firstRejected + 1} {
+			initial, framed := requests(size)
+			initialFits, framedFits := ConversationRouteInputFitsContextWindow(initial, window), ConversationRouteInputFitsContextWindow(framed, window)
+			if initialFits != framedFits {
+				t.Errorf("output=%d text-bytes=%d: preflight=%t DSH=%t", output, size, initialFits, framedFits)
+			}
+			if framedFits != (size < firstRejected) {
+				t.Fatalf("actual DSH budget boundary was not preserved: output=%d size=%d", output, size)
+			}
+		}
+	}
+}
+
+func TestConversationRouteBudgetConservativelyHandlesMixedMessages(t *testing.T) {
+	const window = 8192
+	prefixes := []string{"", "a", "ab", "abc", "abcd", "需求", "a需求"}
+	for _, output := range []int{512, 1024, MaxConversationRouteModelOutputTokens} {
+		for _, prefix := range prefixes {
+			requests := func(size int) (ModelRequest, ModelRequest) {
+				text := "研" + strings.Repeat("x", size)
+				initial := ModelRequest{Instructions: prefix, MaxOutputTokens: output, Input: []ModelInput{
+					{Type: "message", Role: "user", Text: text},
+					{Type: "message", Role: "assistant", Parts: []ModelContentPart{{Type: "text", Text: "已核实"}, {Type: "text", Text: "😀"}}},
+					{Type: "message", Role: "user", Text: "其他要求"},
+				}}
+				framed := ModelRequest{Instructions: mordeSoulFile + "\n\n" + prefix, MaxOutputTokens: output, Input: []ModelInput{
+					{Type: "message", Role: "user", Parts: []ModelContentPart{{Type: "text", Text: text}}},
+					{Type: "message", Role: "assistant", Parts: []ModelContentPart{{Type: "text", Text: "已核实"}, {Type: "text", Text: "😀"}}},
+					{Type: "message", Role: "user", Parts: []ModelContentPart{{Type: "text", Text: "其他要求"}}},
+				}}
+				return initial, framed
+			}
+			firstRejected := firstConversationRouteBudgetRejection(t, func(size int) bool {
+				_, framed := requests(size)
+				return ConversationRouteInputFitsContextWindow(framed, window)
+			})
+			for size := firstRejected - 3; size <= firstRejected+3; size++ {
+				initial, framed := requests(size)
+				initialFits, framedFits := ConversationRouteInputFitsContextWindow(initial, window), ConversationRouteInputFitsContextWindow(framed, window)
+				if initialFits && !framedFits {
+					t.Errorf("prefit accepts an over-budget DSH request: output=%d instructions=%q text-bytes=%d", output, prefix, size)
+				}
+				if framedFits != (size < firstRejected) {
+					t.Fatalf("actual DSH budget boundary was not preserved: output=%d size=%d", output, size)
+				}
+			}
+		}
+	}
+	ambiguous := []ModelInput{{Type: "message", Role: "user", Text: "a", Parts: []ModelContentPart{{Type: "text", Text: "b"}}}}
+	if validateGatewayModelInput(ambiguous, nil) == nil {
+		t.Fatal("one message combining Text and Parts must be rejected as ambiguous")
+	}
+}
+
+func TestGenerateConversationLongReplyShrinksToVerifiedContextWindow(t *testing.T) {
+	const window, modelOutputLimit, goal, minimum = 8192, 8192, 4096, 2048
+	claim, value := routeGatewayFixture()
+	claim.Input.ResponseMode = ConversationResponseLongForm
+	claim.Message.Content = strings.Repeat("x", 10000)
+	value.Content = claim.Message.Content
+	expected, err := ConversationLongReplyOutputTokens(value, claim.Message.Content, window, modelOutputLimit)
+	if err != nil || expected < minimum || expected >= goal {
+		t.Fatalf("invalid boundary fixture: output capacity=%d err=%v", expected, err)
+	}
+	store := &routeGatewayStoreTest{modelGatewayStoreTest: &modelGatewayStoreTest{}}
+	client := &modelGatewayClientTest{response: ModelResponse{Text: "A complete answer.", StopReason: "stop", Usage: ModelUsage{Known: true, InputTokens: 100, OutputTokens: 20}}}
+	service, _ := longReplyGatewayFixture(t, store, client, window, modelOutputLimit, goal, minimum, true)
+	decision, err := service.GenerateConversationLongReply(context.Background(), claim, value)
+	if err != nil || decision.Action != ConversationRouteReply || client.calls != 1 || store.begins != 1 {
+		t.Fatalf("a reply fitting the verified context was rejected: actual capacity=%d err=%v decision=%+v providerCalls=%d begins=%d", expected, err, decision, client.calls, store.begins)
+	}
+	plan := store.reservation.RouteOutputBudget
+	if client.request.MaxOutputTokens != expected || plan == nil || plan.ContextSafeTokens != int64(expected) || plan.SendTokens != int64(expected) ||
+		plan.ContextInputUpperBoundTokens+plan.ContextSafetyMarginTokens+plan.ContextSafeTokens != window ||
+		!ConversationRouteInputFitsContextWindow(client.request, window) {
+		t.Fatalf("the reply or its durable budget did not use the verified context limit: capacity=%d request=%d plan=%+v", expected, client.request.MaxOutputTokens, plan)
+	}
+}

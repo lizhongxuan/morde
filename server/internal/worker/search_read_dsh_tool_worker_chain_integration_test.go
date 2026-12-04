@@ -223,9 +223,11 @@ func TestDSHWebResearchDuplicateCallDenialReturnsToAgentWithoutSecondDispatch(t 
 	case <-completion.done:
 	case <-ctx.Done():
 		cancel()
+		var workerErr error
 		select {
-		case <-workerDone:
+		case workerErr = <-workerDone:
 		case <-time.After(5 * time.Second):
+			t.Fatalf("bounded web research worker did not stop after cancellation: %v", ctx.Err())
 		}
 		lastCheckpoint := "none"
 		if len(checkpoints.commands) > 0 {
@@ -238,8 +240,8 @@ func TestDSHWebResearchDuplicateCallDenialReturnsToAgentWithoutSecondDispatch(t 
 		for _, entry := range observedLogs.All() {
 			logSummaries = append(logSummaries, fmt.Sprintf("%s %#v", entry.Message, entry.Context))
 		}
-		t.Fatalf("bounded web research did not complete through DSH: %v; model rounds=%d broker calls=%d last_checkpoint_tail=%s logs=%s",
-			ctx.Err(), model.calls, len(broker.calls), lastCheckpoint, strings.Join(logSummaries, " | "))
+		t.Fatalf("bounded web research did not complete through DSH: %v; worker=%v model rounds=%d broker calls=%d last_checkpoint_tail=%s logs=%s",
+			ctx.Err(), workerErr, model.calls, len(broker.calls), lastCheckpoint, strings.Join(logSummaries, " | "))
 	}
 	cancel()
 	select {
@@ -250,11 +252,11 @@ func TestDSHWebResearchDuplicateCallDenialReturnsToAgentWithoutSecondDispatch(t 
 	case <-time.After(5 * time.Second):
 		t.Fatal("TaskWorker did not stop after the bounded Task completed")
 	}
-		if completion.completion.Result != searchReadFinalAnswer {
+	if completion.completion.Result != searchReadFinalAnswer {
 		t.Fatalf("bounded research completion = %q; want DSH to synthesize after the denial", completion.completion.Result)
 	}
-		if model.calls != 4 || !model.denialSeen {
-			t.Fatalf("model rounds=%d denial_seen=%t; want DSH to receive its persisted guard denial and answer in the next turn", model.calls, model.denialSeen)
+	if model.calls != 4 || !model.denialSeen {
+		t.Fatalf("model rounds=%d denial_seen=%t; want DSH to receive its persisted guard denial and answer in the next turn", model.calls, model.denialSeen)
 	}
 	if len(broker.calls) != 2 || broker.calls[0].Name != cloudDSHWebResearchSearchToolName ||
 		broker.calls[1].Name != cloudDSHWebResearchReadToolName {

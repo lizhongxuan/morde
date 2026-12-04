@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -132,6 +134,33 @@ func TestPostgresMCPBrokerReconcileUsesPersistentConnectorLedger(t *testing.T) {
 				t.Fatalf("read pending approval: request=%+v err=%v", details.PendingRequest, err)
 			}
 			pending := *details.PendingRequest
+			encoded, err := json.Marshal(struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}{Name: call.Name, Arguments: json.RawMessage(call.Arguments)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			callDigest := sha256.Sum256(encoded)
+			if approval.DeferredGate == nil || approval.DeferredGate.ToolName != call.Name ||
+				!bytes.Equal(approval.DeferredGate.RequestHash, callDigest[:]) ||
+				pending.ToolName == call.Name || bytes.Equal(pending.RequestHash, callDigest[:]) {
+				t.Fatalf("model-call identity and connector approval identity are not separately bound: gate=%+v pending=%+v", approval.DeferredGate, pending)
+			}
+			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_steps SET request_digest=$2 WHERE id=$1`, pending.BlockedStepID, bytes.Repeat([]byte{7}, sha256.Size)); err != nil {
+				t.Fatal(err)
+			}
+			tampered := testIdempotency(fixture.task.OwnerID, "task.pending.respond", "m09-reconcile-tampered-"+fixture.task.ID)
+			tampered.ResourceID, tampered.RelatedID = fixture.task.ID, pending.ID
+			if err := fixture.route.store.RespondToPendingRequest(ctx, tampered, fixture.task.ID, pending.ID, pending.Version, task.PendingDecisionApprove); err == nil {
+				t.Fatal("approval accepted a changed blocked model-call digest")
+			}
+			if _, err := fixture.route.store.pool.Exec(ctx, `UPDATE task_steps SET request_digest=$2 WHERE id=$1`, pending.BlockedStepID, callDigest[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.route.store.ParkTaskForPendingGate(ctx, details.Task, pending.ID, pending.Version); err != nil {
+				t.Fatalf("park Task waiting for MCP approval: %v", err)
+			}
 			if _, err := fixture.instances.ConfirmStopped(ctx,
 				signAgentLifecycleReceipt(t, fixture.key, fixture.fence, fixture.nonce)); err != nil {
 				t.Fatalf("confirm initial Agent stopped at approval wait: %v", err)
@@ -143,6 +172,17 @@ func TestPostgresMCPBrokerReconcileUsesPersistentConnectorLedger(t *testing.T) {
 				t.Fatalf("approve exact synthetic MCP call: %v", err)
 			}
 			startSelectedMCPAgent(t, &fixture, 1)
+			checkpointFence := app.AgentCheckpointFence{TaskID: fixture.fence.TaskID, OwnerID: fixture.fence.OwnerID,
+				InitiatorID: fixture.fence.InitiatorID, AgentInstanceID: fixture.fence.AgentInstanceID,
+				AgentGeneration: fixture.fence.AgentGeneration, AgentSessionID: fixture.fence.AgentSessionID,
+				AgentRootSessionID: fixture.fence.AgentSessionID, AuthorizationVersion: fixture.fence.AuthorizationVersion,
+				LeaseOwner: fixture.fence.LeaseOwner, LeaseVersion: fixture.fence.LeaseVersion,
+				EngineVersion: fixture.fence.EngineVersion, ProfileVersion: fixture.fence.ProfileVersion}
+			resolutions, err := fixture.route.store.PendingTaskGateResolutions(ctx, checkpointFence)
+			if err != nil || len(resolutions) != 1 || resolutions[0].RequestID != pending.ID || resolutions[0].StepID != pending.BlockedStepID ||
+				resolutions[0].ToolName != call.Name || !bytes.Equal(resolutions[0].RequestHash, callDigest[:]) {
+				t.Fatalf("approved MCP gate did not retain its original model-call identity: resolutions=%+v err=%v", resolutions, err)
+			}
 			call.TaskFence = m09TaskFence(fixture)
 
 			faultStore := &m09PostgresMCPFaultStore{Store: fixture.route.store, callID: callID}

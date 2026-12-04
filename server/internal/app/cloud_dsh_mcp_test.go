@@ -28,6 +28,7 @@ type cloudDSHMCPStoreStub struct {
 	projectAuthorizeCalls int
 	completeErr           error
 	markUnknownErr        error
+	lastBaseline          *TaskGitHubIssueBaselineEvidence
 }
 
 func TestIsMCPConnectorOperationToolName(t *testing.T) {
@@ -319,13 +320,18 @@ func TestCloudDSHMCPBrokerPinsGrantAndReplaysDurableResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	call.Arguments = string(callBytes)
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	approval, err := broker.Execute(context.Background(), claimed, call)
 	if err != nil || approval.Status != AgentToolNeedsUser || client.callCalls != 0 || len(store.operations) != 0 ||
-		store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusWaitingUser {
+		approval.DeferredGate == nil || store.details.Task.Usage.ToolCalls != 0 || store.details.Task.Status != task.StatusRunning ||
+		store.details.Task.Lease.Owner != claimed.Lease.Owner || len(store.events) == 0 || store.events[0].Type != "task.step_waiting_user" {
 		t.Fatalf("MCP call before approval = %#v err=%v calls=%d operations=%d task=%#v", approval, err, client.callCalls, len(store.operations), store.details.Task)
 	}
 	resumeCloudDSHMCPApproval(t, store, task.PendingDecisionApprove)
 	claimed = store.details.Task
+	bindCloudDSHStepGateTestCall(&claimed, &call)
+	store.details.Task = claimed
 	planRevision := int64(3)
 	for name, invalidCall := range map[string]ModelToolCall{
 		"missing metadata": setCloudDSHPlanStepMetadataForTest(t, call, "", nil),
@@ -382,7 +388,7 @@ func TestCloudDSHMCPBrokerPinsGrantAndReplaysDurableResult(t *testing.T) {
 	}
 }
 
-func TestCloudDSHMCPTerminalRateLimitFailsTaskAndReplaysLedgerResult(t *testing.T) {
+func TestCloudDSHMCPTerminalRateLimitKeepsTaskRunningAndReplaysLedgerResult(t *testing.T) {
 	fixture := newRuntimeToolExecutorFixture(t, nil)
 	fixture.store.details.Task.HostID = ""
 	fixture.store.details.Task.WorkspaceID = ""
@@ -453,25 +459,16 @@ func TestCloudDSHMCPTerminalRateLimitFailsTaskAndReplaysLedgerResult(t *testing.
 		store.details.Task.Status != task.StatusRunning || store.details.Task.WaitingReason != "" {
 		t.Fatalf("reconciled terminal result=%+v err=%v connector calls=%d task=%+v", result, err, client.callCalls, store.details.Task)
 	}
-	if err := broker.FailTerminalToolAttempt(context.Background(), claimed, call); err != nil {
-		t.Fatalf("persist terminal Task failure: %v", err)
-	}
-	if store.details.Task.Status != task.StatusFailed || store.details.Task.Result != "The selected connector rate limited this attempt." {
-		t.Fatalf("terminal Task state = %+v", store.details.Task)
+	if store.details.Task.Status != task.StatusRunning || len(store.events) == 0 || store.events[len(store.events)-1].Type != "task.step" {
+		t.Fatalf("terminal connector failure should remain a failed step in the running Task: task=%+v events=%+v",
+			store.details.Task, store.events)
 	}
 	if len(store.details.Steps) == 0 || store.details.Steps[len(store.details.Steps)-1].Status != task.StepFailed ||
 		store.details.Steps[len(store.details.Steps)-1].Summary != "The connector rate limited this attempt; it was not retried." {
 		t.Fatalf("terminal rate-limit step=%+v", store.details.Steps)
 	}
-	var event map[string]json.RawMessage
-	if err := json.Unmarshal(store.events[len(store.events)-1].Payload, &event); err != nil {
-		t.Fatal(err)
-	}
-	var status, reason string
-	if json.Unmarshal(event["status"], &status) != nil || json.Unmarshal(event["reason"], &reason) != nil ||
-		status != string(task.StatusFailed) || reason != "connector_rate_limited" ||
-		bytes.Contains(store.events[len(store.events)-1].Payload, []byte("synthetic provider detail")) {
-		t.Fatalf("terminal task result event=%s", store.events[len(store.events)-1].Payload)
+	if bytes.Contains(store.events[len(store.events)-1].Payload, []byte("synthetic provider detail")) {
+		t.Fatalf("terminal rate-limit event included provider detail: %s", store.events[len(store.events)-1].Payload)
 	}
 }
 

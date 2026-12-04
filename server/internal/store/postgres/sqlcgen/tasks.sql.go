@@ -180,6 +180,43 @@ func (q *Queries) GetTask(ctx context.Context, arg GetTaskParams) (Task, error) 
 	return i, err
 }
 
+const hasCurrentTaskUnfixedCandidate = `-- name: HasCurrentTaskUnfixedCandidate :one
+SELECT EXISTS (
+  SELECT 1
+  FROM (
+    SELECT payload, result_content_sha256
+    FROM task_events
+    WHERE task_id = $1
+      AND task_revision = $2::bigint
+      AND event_type = 'task.result'
+    ORDER BY sequence DESC
+    LIMIT 1
+  ) AS latest_result
+  WHERE latest_result.payload->>'step_id' = $3::text
+    AND latest_result.payload->'detail'->>'workspace_candidate_state' = 'unfixed'
+    AND latest_result.result_content_sha256 = sha256(convert_to($4::text, 'UTF8'))
+)
+`
+
+type HasCurrentTaskUnfixedCandidateParams struct {
+	TaskID       string `json:"task_id"`
+	TaskRevision int64  `json:"task_revision"`
+	StepID       string `json:"step_id"`
+	Result       string `json:"result"`
+}
+
+func (q *Queries) HasCurrentTaskUnfixedCandidate(ctx context.Context, arg HasCurrentTaskUnfixedCandidateParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasCurrentTaskUnfixedCandidate,
+		arg.TaskID,
+		arg.TaskRevision,
+		arg.StepID,
+		arg.Result,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listConversationActiveTasks = `-- name: ListConversationActiveTasks :many
 SELECT tasks.id, tasks.owner_id, tasks.conversation_id, tasks.host_id, tasks.model_id, tasks.objective, tasks.status, tasks.auth_kind, tasks.auth_token_id, tasks.auth_scopes, tasks.budget_active_seconds, tasks.budget_tool_calls, tasks.budget_model_tokens, tasks.usage_active_seconds, tasks.usage_tool_calls, tasks.usage_model_tokens, tasks.lease_owner, tasks.lease_version, tasks.lease_expires_at, tasks.event_seq, tasks.current_step, tasks.result, tasks.waiting_reason, tasks.created_at, tasks.updated_at, tasks.finished_at, tasks.runtime_lease_safe_after, tasks.execution_epoch, tasks.application_id, tasks.auth_client_installation_id, tasks.execution_location, tasks.workspace_id, tasks.input_revision, tasks.context_digest, tasks.auth_version, tasks.auth_expires_at, tasks.agent_instance_id, tasks.agent_generation, tasks.agent_session_id, tasks.agent_engine_version, tasks.agent_profile_version, tasks.checkpoint_digest, tasks.checkpoint_through_seq, tasks.file_delivery_intent, tasks.workspace_checkpoint_revision, tasks.project_id, tasks.initiator_id, tasks.current_revision, tasks.desired_revision, tasks.workspace_owner_id, tasks.workspace_project_resource_version, tasks.queue_priority, tasks.display_title FROM tasks
 WHERE tasks.conversation_id = $1
@@ -534,7 +571,7 @@ func (q *Queries) ListTaskApprovals(ctx context.Context, arg ListTaskApprovalsPa
 
 const listTaskArtifacts = `-- name: ListTaskArtifacts :many
 SELECT id, task_id, step_id, label, path, media_type, created_at, batch_item_id, batch_attempt,
-       workspace_id, workspace_revision, size_bytes, sha256
+       workspace_id, workspace_revision, size_bytes, sha256, task_revision
 FROM task_artifacts WHERE task_id = $1 ORDER BY created_at, id
 `
 
@@ -561,6 +598,7 @@ func (q *Queries) ListTaskArtifacts(ctx context.Context, taskID string) ([]TaskA
 			&i.WorkspaceRevision,
 			&i.SizeBytes,
 			&i.Sha256,
+			&i.TaskRevision,
 		); err != nil {
 			return nil, err
 		}
@@ -651,7 +689,7 @@ func (q *Queries) ListTaskEvents(ctx context.Context, arg ListTaskEventsParams) 
 }
 
 const listTaskSteps = `-- name: ListTaskSteps :many
-SELECT id, task_id, sequence, kind, status, title, summary, created_at, agent_session_id, task_revision, tool_call_key, tool_name, request_digest, phase, detail_state, attempt_no, retry_of_step_id, failure_reason, retryable FROM task_steps WHERE task_id = $1 ORDER BY sequence
+SELECT id, task_id, sequence, kind, status, title, summary, created_at, agent_session_id, task_revision, tool_call_key, tool_name, request_digest, phase, detail_state, attempt_no, retry_of_step_id, failure_reason, retryable, summary_truncated FROM task_steps WHERE task_id = $1 ORDER BY sequence
 `
 
 func (q *Queries) ListTaskSteps(ctx context.Context, taskID string) ([]TaskStep, error) {
@@ -683,6 +721,7 @@ func (q *Queries) ListTaskSteps(ctx context.Context, taskID string) ([]TaskStep,
 			&i.RetryOfStepID,
 			&i.FailureReason,
 			&i.Retryable,
+			&i.SummaryTruncated,
 		); err != nil {
 			return nil, err
 		}

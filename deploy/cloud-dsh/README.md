@@ -19,6 +19,8 @@
 
 构建输出中的 BuildKit manifest digest 同时会在当前 Docker Engine 上登记为本地 RepoDigest，Portal supervisor 可用 `morde-cloud-runtime@sha256:…` 形式按摘要校验镜像。这个 RepoDigest 只证明当前 Docker Engine 中的镜像内容；本地构建默认使用当前 Docker context。若 Portal 指向另一台或另一个专用 Docker Engine，必须在该 Engine 上构建镜像，或通过获准的本地交付流程导入后确认 `docker image inspect` 返回的 RepoDigest 与配置值完全相同。此目录不 push 镜像，也不假设导入会保留 RepoDigest。
 
+`deploy/single/update.sh` 在候选源码获取后、判定已更新或执行迁移和替换二进制前，检查 Portal 服务实际使用的配置文件与环境文件，并在配置指定的专用 Docker Engine 上读取固定摘要镜像。检查会建立不启动、无网络、只读的临时容器，比较镜像里的全部 Runtime `src` 文件、两个入口和 package 清单及锁文件与候选源码；完成后删除临时容器，不执行镜像程序或拉取镜像。进程被强制终止或 Docker 创建容器后失联时，可能残留带 `morde.deploy.image-check=true` 标签的未启动检查容器，由管理员核对后清理。镜像缺失、Engine 不可用、服务配置不匹配或文件有差异时停止更新，当前发布不变。部署期间应保持 systemd 单元、Portal 配置与环境文件不变；配置应使用简单的本地 Unix socket、固定 RepoDigest 和标准 Runtime 入口，无法安全识别的配置会停止更新。此检查防止 Runtime 应用协议代码与候选源码错配，不验证 Node 二进制或 `node_modules` 的完整性，也不能替代实际启动、工具调用及任务完成验证。若镜像不匹配，应由管理员先在专用 Engine 上构建并核对与候选源码对应的固定摘要，再更新配置并重新部署。
+
 ## Linux 部署前置条件
 
 以下 systemd 文件为 `.service.in` 模板，含 `@PORTAL_GROUP@` 占位符，**不可直接安装或启用**。先在目标 Linux 创建专用 Portal 用户和只包含该用户的专用组；不要把用户添加到系统通用 `docker` 组。可在本地已存在的输出目录运行 `deploy/cloud-dsh/render-units.sh "$PORTAL_USER" "$PORTAL_GROUP" /path/to/existing-output-directory`，一次渲染所有 `.service.in` 和 `.json.in` 文件。渲染前，脚本通过 `getent -s files` 只读检查本地用户和组数据库，并用 `id -u` 确认用户 UID 非 root；要求用户属于该组、组成员列表没有其他用户、没有其他本地用户使用该组作为主 GID，也没有其他本地组复用其 GID。它校验组名格式、拒绝 `root`/`docker` 和未替换占位符，拒绝覆盖目标文件；不创建用户或组、不安装或启用服务。可用 `python3 deploy/cloud-dsh/render-units_test.py` 在临时目录做本地检查，测试用临时 PATH 中的 `getent`/`id` 替身，不读取或修改系统账号。Guardian 以 root 身份运行但使用该专用组创建 0660 Unix socket；签名私钥和租约状态始终由 root 独占读取。Guardian 与 Portal 不共享签名私钥。

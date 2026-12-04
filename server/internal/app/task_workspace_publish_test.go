@@ -109,6 +109,91 @@ func TestTaskWorkspacePublishPersistsOutputAndReplaysReceipt(t *testing.T) {
 	}
 }
 
+// taskWorkspacePublishRaceStore models a competing worker settling the
+// operation between the application's initial receipt lookup and commit.
+type taskWorkspacePublishRaceStore struct {
+	*syncServiceStore
+	race       bool
+	commitSeen bool
+}
+
+func (s *taskWorkspacePublishRaceStore) GetTaskWorkspacePublishReceipt(ctx context.Context, command TaskWorkspacePublishCommand) (TaskWorkspacePublishReceipt, error) {
+	receipt, err := s.syncServiceStore.GetTaskWorkspacePublishReceipt(ctx, command)
+	if err == nil && s.race {
+		receipt.State = TaskWorkspacePublishPending
+	}
+	return receipt, err
+}
+
+func (s *taskWorkspacePublishRaceStore) CommitTaskWorkspacePublish(ctx context.Context, command TaskWorkspacePublishCommand, files []workspace.File,
+	emptyDirs []string, dirs []workspace.Directory, manifest string) (TaskWorkspacePublishReceipt, error) {
+	if s.race {
+		s.commitSeen = true
+		return s.syncServiceStore.GetTaskWorkspacePublishReceipt(ctx, command)
+	}
+	return s.syncServiceStore.CommitTaskWorkspacePublish(ctx, command, files, emptyDirs, dirs, manifest)
+}
+
+func TestTaskWorkspacePublishReplayCannotSubstituteAnotherOutputManifest(t *testing.T) {
+	ctx := context.Background()
+	store := &taskWorkspacePublishRaceStore{syncServiceStore: newSyncServiceStore()}
+	service, command, file, data := taskWorkspacePublishFixture(t, store, newSyncBlockMemory())
+	manifestFor := func(file workspace.File) string {
+		t.Helper()
+		digest, err := workspace.ManifestSHA256([]workspace.File{file})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+	if _, err := service.ReserveTaskWorkspacePublish(ctx, command); err != nil {
+		t.Fatal(err)
+	}
+	originalManifest := manifestFor(file)
+	committed, err := service.CommitTaskWorkspacePublish(ctx, command, []workspace.File{file}, nil, nil, originalManifest,
+		func(context.Context, string) ([]byte, error) { return data, nil })
+	if err != nil || committed.ManifestSHA256 != originalManifest || committed.PublishedRevision != 1 {
+		t.Fatalf("commit intended candidate: receipt=%+v err=%v", committed, err)
+	}
+
+	otherFile := file
+	otherFile.Path = "reports/replacement.txt"
+	otherManifest := manifestFor(otherFile)
+	if otherManifest == originalManifest {
+		t.Fatal("test setup: same manifest despite changed path")
+	}
+	read := func(context.Context, string) ([]byte, error) {
+		t.Fatal("terminal receipt replay must not fetch candidate blocks")
+		return nil, nil
+	}
+	for _, tc := range []struct {
+		name            string
+		competingCommit bool
+	}{{"terminal replay", false}, {"settled during commit", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store.race = tc.competingCommit
+			store.commitSeen = false
+			got, err := service.CommitTaskWorkspacePublish(ctx, command, []workspace.File{otherFile}, nil, nil, otherManifest,
+				func(context.Context, string) ([]byte, error) {
+					t.Fatal("candidate reused an existing block and must not fetch it")
+					return nil, nil
+				})
+			if domain.CodeOf(err) != domain.CodeIdempotencyConflict || got.State == TaskWorkspacePublishSucceeded ||
+				store.commitSeen != tc.competingCommit {
+				t.Fatalf("operation key authenticated a different candidate: receipt=%+v err=%v commit=%t", got, err, store.commitSeen)
+			}
+		})
+	}
+	store.race = false
+	replayed, err := service.CommitTaskWorkspacePublish(ctx, command, []workspace.File{file}, nil, nil, originalManifest, read)
+	if err != nil || !reflect.DeepEqual(replayed, committed) {
+		t.Fatalf("exact retry did not recover original candidate: receipt=%+v err=%v", replayed, err)
+	}
+	if store.workspace.Revision != 1 || len(store.snapshots[1]) != 1 || store.snapshots[1][0].Path != file.Path {
+		t.Fatalf("replay changed the persisted candidate: revision=%d files=%+v", store.workspace.Revision, store.snapshots[1])
+	}
+}
+
 func TestRevisionTaskWorkspacePublishIsRejectedWhenLiveDirectoryIsAuthoritative(t *testing.T) {
 	store := newSyncServiceStore()
 	blocks := newSyncBlockMemory()

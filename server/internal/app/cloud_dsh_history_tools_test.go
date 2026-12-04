@@ -41,7 +41,7 @@ type cloudDSHHistoryTaskStore struct {
 }
 
 type cloudDSHCurrentMessageChunkTestStore struct {
-	TaskStore
+	CloudDSHToolBrokerStore
 	messageID     string
 	taskID        string
 	content       string
@@ -660,7 +660,7 @@ func TestCloudDSHMessageSourceToolDefinitionsRequireConfiguredSource(t *testing.
 		containsAgentTool(definitions, cloudDSHCurrentMessageSearchToolName) {
 		t.Fatalf("long-message tools were exposed without an available source: definitions=%+v err=%v", definitions, err)
 	}
-	broker.store = &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store}
+	broker.store = &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store}
 	definitions, err = broker.Definitions(context.Background(), claimed)
 	if err != nil || containsAgentTool(definitions, cloudDSHCurrentMessageReadToolName) ||
 		containsAgentTool(definitions, cloudDSHCurrentMessageSearchToolName) {
@@ -677,7 +677,7 @@ func TestCloudDSHMessageSourceToolDefinitionsRequireConfiguredSource(t *testing.
 	}
 	claimed.ConversationContext.CurrentMessageSource = source
 	baseStore.details.Task.ConversationContext = claimed.ConversationContext
-	broker.store = &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID, taskID: claimed.ID,
+	broker.store = &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID, taskID: claimed.ID,
 		content: "existing inline source", runes: []rune("existing inline source")}
 	definitions, err = broker.Definitions(context.Background(), claimed)
 	if err != nil || !containsAgentTool(definitions, cloudDSHCurrentMessageReadToolName) ||
@@ -774,7 +774,7 @@ func TestCloudDSHCurrentMessageSourceKeepsInlineReaderSelection(t *testing.T) {
 	if err := broker.SetAgentMessageSourceReader(reader); err != nil {
 		t.Fatal(err)
 	}
-	chunkStore := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID,
+	chunkStore := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID,
 		taskID: claimed.ID, content: content, runes: []rune(content)}
 	broker.store = chunkStore
 	result, err := broker.execute(context.Background(), claimed, ModelToolCall{CallID: "read_inline_source",
@@ -870,7 +870,7 @@ func TestCloudDSHCurrentMessageReaderReconstructsOneMiBWithCanonicalPages(t *tes
 		t.Fatalf("1 MiB source manifest = pages:%d err:%v", len(source.Pages), err)
 	}
 	claimed.ConversationContext.CurrentMessageSource = source
-	store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID, taskID: claimed.ID,
+	store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID, taskID: claimed.ID,
 		content: content, runes: []rune(content)}
 	broker.store = store
 	var rebuilt strings.Builder
@@ -1000,7 +1000,7 @@ func TestCloudDSHCurrentMessageReaderBoundsEscapedPageOutput(t *testing.T) {
 			}
 			claimed.ConversationContext.CurrentMessageSource = source
 			baseStore.details.Task = claimed
-			store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID,
+			store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID,
 				taskID: claimed.ID, content: content, runes: []rune(content)}
 			broker.store = store
 			var offset int64
@@ -1116,7 +1116,7 @@ func TestCloudDSHCurrentMessageSearchFindsOneMiBAnchorsWithinBoundedOutput(t *te
 	claimed.ConversationContext.CurrentMessageSource = source
 	claimed.Budget.ModelTokens = 10_000
 	baseStore.details.Task = claimed
-	store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID, taskID: claimed.ID,
+	store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID, taskID: claimed.ID,
 		content: content, runes: []rune(content)}
 	broker.store = store
 	definitions, err := broker.Definitions(context.Background(), claimed)
@@ -1211,7 +1211,7 @@ func TestCloudDSHCurrentMessageSearchReportsMatchesOmittedWithinOnePage(t *testi
 			}
 			claimed.ConversationContext.CurrentMessageSource = source
 			baseStore.details.Task = claimed
-			broker.store = &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID,
+			broker.store = &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID,
 				taskID: claimed.ID, content: tc.content, runes: []rune(tc.content)}
 			arguments, err := json.Marshal(cloudDSHCurrentMessageSearchArguments{MessageID: messageID,
 				SHA256: hex.EncodeToString(source.SHA256), Query: tc.query})
@@ -1265,7 +1265,7 @@ func TestCloudDSHCurrentMessageSearchCitesCrossPageExcerptAndReplaysCheckpoint(t
 	}
 	claimed.ConversationContext.CurrentMessageSource = source
 	baseStore.details.Task = claimed
-	store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID, taskID: claimed.ID,
+	store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID, taskID: claimed.ID,
 		content: content, runes: []rune(content)}
 	broker.store = store
 	arguments, err := json.Marshal(cloudDSHCurrentMessageSearchArguments{MessageID: messageID,
@@ -1359,7 +1359,7 @@ func TestCloudDSHCurrentMessageReaderRejectsCorruptPageBeforeReturningIt(t *test
 		t.Fatal(err)
 	}
 	claimed.ConversationContext.CurrentMessageSource = source
-	store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: baseStore, messageID: messageID, taskID: claimed.ID,
+	store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: baseStore, messageID: messageID, taskID: claimed.ID,
 		content: content, runes: []rune(content), corrupt: true}
 	broker.store = store
 	arguments, err := json.Marshal(map[string]any{"message_id": messageID, "sha256": hex.EncodeToString(source.SHA256), "rune_offset": int64(0)})
@@ -1396,7 +1396,7 @@ func TestCloudDSHCurrentMessageReaderKeepsOnlyVerifiedPagesAfterTimeout(t *testi
 		t.Fatalf("multi-page source manifest = %+v err=%v", source, err)
 	}
 	claimed.ConversationContext.CurrentMessageSource = source
-	store := &cloudDSHCurrentMessageChunkTestStore{TaskStore: broker.store, messageID: messageID, taskID: claimed.ID,
+	store := &cloudDSHCurrentMessageChunkTestStore{CloudDSHToolBrokerStore: broker.store, messageID: messageID, taskID: claimed.ID,
 		content: content, runes: []rune(content)}
 	broker.store = store
 	arguments, err := json.Marshal(map[string]any{"message_id": messageID, "sha256": hex.EncodeToString(source.SHA256),

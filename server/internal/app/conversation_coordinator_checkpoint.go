@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"unicode/utf8"
 
@@ -241,4 +242,86 @@ func (s *ConversationCoordinatorCheckpointService) ReadPage(ctx context.Context,
 	}
 	return ConversationCoordinatorCheckpointPage{From: stored.From, Through: stored.Through,
 		Digest: append([]byte(nil), stored.Digest...), Payload: append([]byte(nil), envelope.Payload...)}, nil
+}
+
+// VerifyHistoricalConversationCoordinatorCheckpointKey authenticates a stored
+// page against independently persisted identity and digests without returning
+// its decrypted contents or claiming that the checkpoint is recoverable.
+func VerifyHistoricalConversationCoordinatorCheckpointKey(sealer *Sealer, stored StoredConversationCoordinatorCheckpoint) error {
+	invalid := func() error {
+		return domain.NewError(domain.CodeInvalidState, "historical coordinator checkpoint could not be verified")
+	}
+	i := stored.Identity
+	if sealer == nil || !domain.ValidServiceInstanceID(i.ServiceInstanceID) || !domain.ValidUserID(i.OwnerID) ||
+		!domain.ValidUserID(i.ActorID) || !domain.ValidConversationID(i.ConversationID) || !domain.ValidMessageID(i.MessageID) ||
+		!conversationCoordinatorIDPattern.MatchString(i.AgentID) || !conversationCoordinatorIDPattern.MatchString(i.SessionID) ||
+		i.Generation < 1 || i.AuthorizationVersion < 1 ||
+		(i.Purpose != "conversation" && i.Purpose != "compaction") ||
+		(i.Purpose == "conversation" && i.OperationID != "") ||
+		(i.Purpose == "compaction" && !domain.ValidOperationID(i.OperationID)) ||
+		len(stored.ContextDigest) != sha256.Size || stored.From < 0 || stored.Through < stored.From ||
+		stored.Through > 1<<53-1 || len(stored.Digest) != sha256.Size || len(stored.Ciphertext) == 0 ||
+		len(stored.Ciphertext) > 1500000 {
+		return invalid()
+	}
+	plain, err := sealer.Open(stored.Ciphertext)
+	if err != nil {
+		return invalid()
+	}
+	var envelope struct {
+		Identity      ConversationCoordinatorIdentity `json:"identity"`
+		ContextDigest []byte                          `json:"context_digest"`
+		From          int64                           `json:"from"`
+		Through       int64                           `json:"through"`
+		Digest        []byte                          `json:"digest"`
+		Payload       []byte                          `json:"payload"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(plain))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&envelope) != nil {
+		return invalid()
+	}
+	var trailing any
+	if decoder.Decode(&trailing) != io.EOF {
+		return invalid()
+	}
+	// Before compaction was introduced the same writer omitted both fields.
+	// Accept that exact historical shape only for a proven conversation session.
+	var raw struct {
+		Identity map[string]json.RawMessage `json:"identity"`
+	}
+	if json.Unmarshal(plain, &raw) != nil {
+		return invalid()
+	}
+	legacyFields := map[string]bool{"ServiceInstanceID": true, "OwnerID": true, "ActorID": true,
+		"ConversationID": true, "MessageID": true, "AgentID": true, "Generation": true,
+		"AuthorizationVersion": true, "SessionID": true}
+	for name := range legacyFields {
+		if _, ok := raw.Identity[name]; !ok {
+			return invalid()
+		}
+	}
+	for name := range raw.Identity {
+		if !legacyFields[name] && name != "Purpose" && name != "OperationID" {
+			return invalid()
+		}
+	}
+	_, hasPurpose := raw.Identity["Purpose"]
+	_, hasOperation := raw.Identity["OperationID"]
+	if !hasPurpose && !hasOperation && i.Purpose == "conversation" {
+		envelope.Identity.Purpose = "conversation"
+	} else if !hasPurpose || !hasOperation {
+		return invalid()
+	}
+	if envelope.Identity != i || !bytes.Equal(envelope.ContextDigest, stored.ContextDigest) ||
+		envelope.From != stored.From || envelope.Through != stored.Through || !bytes.Equal(envelope.Digest, stored.Digest) ||
+		len(envelope.Payload) == 0 || len(envelope.Payload) > maxConversationCoordinatorCheckpointBytes ||
+		!utf8.Valid(envelope.Payload) || !json.Valid(envelope.Payload) {
+		return invalid()
+	}
+	digest := sha256.Sum256(envelope.Payload)
+	if !bytes.Equal(digest[:], stored.Digest) {
+		return invalid()
+	}
+	return nil
 }

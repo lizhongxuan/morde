@@ -253,6 +253,357 @@ func TestTaskWorkspaceCheckpointAdvancesOnTheSamePrivateView(t *testing.T) {
 	closeManager(t, manager)
 }
 
+func TestBaselineViewPairingAndExecutionRoleGate(t *testing.T) {
+	baselineHandler := &baselineRoleCaptureHandler{requests: make(chan contract.ExecuteRequest, 1)}
+	manager, fence := openManager(t, 1, baselineHandler, capabilityHandler{capability: "file.read", action: "read"})
+	defer closeManager(t, manager)
+	if _, err := manager.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: fence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetWorkspaceBindings(context.Background(), bindingSnapshot(fence, contract.WorkspaceBinding{
+		WorkspaceID: "w1234567", BindingVersion: 1, Directory: "w1234567",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	view, err := manager.SetTaskWorkspaceView(context.Background(), testTaskID, contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, ManifestSHA256: strings.Repeat("0", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0,
+		InputManifestSHA256: strings.Repeat("0", 64), SourceViewID: view.ViewID,
+		SourceSnapshotSHA256: strings.Repeat("b", 64), PairingReceiptSHA256: strings.Repeat("c", 64),
+	}
+	crossFence := request
+	crossFence.RuntimeGeneration++
+	if _, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, crossFence); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("cross-fence baseline pin error = %v; want fence rejection", err)
+	}
+	wrongInput := request
+	wrongInput.InputManifestSHA256 = strings.Repeat("d", 64)
+	if _, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, wrongInput); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("input manifest mismatch error = %v; want fence rejection", err)
+	}
+	wrongView := request
+	wrongView.SourceViewID = "v" + strings.Repeat("e", 64)
+	if _, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, wrongView); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("source view mismatch error = %v; want fence rejection", err)
+	}
+	pinned, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, request)
+	if err != nil || !contract.ValidPinTaskWorkspaceBaselineViewResponse(pinned, request) {
+		t.Fatalf("pin response = %#v, %v", pinned, err)
+	}
+	otherPair := request
+	otherPair.PairingReceiptSHA256 = strings.Repeat("f", 64)
+	if _, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, otherPair); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("second baseline pairing error = %v; want fence rejection", err)
+	}
+	if _, err := manager.SetTaskLease(testTaskID, testLease(fence, 1, time.Now().UTC().Add(20*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	workspaceOperation := func(operationID, capability, action, viewID string) contract.ExecuteRequest {
+		return contract.ExecuteRequest{
+			ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, OperationID: operationID,
+			LeaseVersion: 1, Capability: capability, Action: action, Arguments: json.RawMessage(`{}`),
+			WorkspaceID: "w1234567", BindingVersion: 1, WorkspaceViewID: viewID, WorkspaceCheckpointRevision: 0,
+		}
+	}
+	if _, err := manager.Submit(context.Background(), workspaceOperation("oread101", "file.read", "read", pinned.BaselineViewID)); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("baseline file read error = %v; want fence rejection", err)
+	}
+	if _, err := manager.Submit(context.Background(), workspaceOperation("oshell01", "shell.exec", "run", pinned.BaselineViewID)); err != nil {
+		t.Fatalf("trusted shell baseline operation was rejected: %v", err)
+	}
+	select {
+	case executed := <-baselineHandler.requests:
+		if executed.WorkspaceViewRole != contract.WorkspaceViewRoleBaseline || executed.WorkspaceViewSnapshotSHA256 != request.SourceSnapshotSHA256 {
+			t.Fatalf("baseline Runtime role/snapshot = %q/%q", executed.WorkspaceViewRole, executed.WorkspaceViewSnapshotSHA256)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("baseline shell handler did not receive the authorized request")
+	}
+	if _, err := manager.Submit(context.Background(), workspaceOperation("ocand001", "file.read", "read", view.ViewID)); err != nil {
+		t.Fatalf("candidate view was not kept usable: %v", err)
+	}
+}
+
+func TestRegressionTestPairRequiresTheCurrentCandidateAndExactPinnedBaseline(t *testing.T) {
+	baselineHandler := &baselineRoleCaptureHandler{requests: make(chan contract.ExecuteRequest, 1)}
+	workspaceViews := &regressionPairTaskWorkspaceViewStore{}
+	manager, err := Open(Options{
+		StoreDir: newStoreDir(t), ExpectedOwnerUID: uint32(os.Geteuid()), HostID: testHostID,
+		Generation: 1, ProtocolVersion: contract.ProtocolVersion, Handlers: []ActionHandler{baselineHandler},
+		TaskWorkspaceViews: workspaceViews,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil && !errors.Is(err, ErrOperationsPending) {
+			t.Errorf("close runtime manager: %v", err)
+		}
+	})
+	fence := currentFence(t, manager)
+	if _, err := manager.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: fence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetWorkspaceBindings(context.Background(), bindingSnapshot(fence, contract.WorkspaceBinding{
+		WorkspaceID: "w1234567", BindingVersion: 1, Directory: "w1234567",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	viewRequest := contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, ManifestSHA256: strings.Repeat("0", 64),
+	}
+	view, err := manager.SetTaskWorkspaceView(context.Background(), testTaskID, viewRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinRequest := contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0,
+		InputManifestSHA256: viewRequest.ManifestSHA256, SourceViewID: view.ViewID,
+		SourceSnapshotSHA256: strings.Repeat("b", 64), PairingReceiptSHA256: strings.Repeat("c", 64),
+	}
+	pinned, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, pinRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetTaskLease(testTaskID, testLease(fence, 1, time.Now().UTC().Add(20*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	viewRequest.WorkspaceCheckpointRevision = 1
+	advanced, err := manager.SetTaskWorkspaceView(context.Background(), testTaskID, viewRequest)
+	if err != nil || advanced.ViewID != view.ViewID {
+		t.Fatalf("advance candidate view = %#v err=%v", advanced, err)
+	}
+	pair := contract.RegressionTestPairRequest{
+		BaselineViewID: pinned.BaselineViewID, BaselineSnapshotSHA256: pinned.BaselineSnapshotSHA256,
+		PairingReceiptSHA256: pinned.PairingReceiptSHA256, CandidateViewID: advanced.ViewID,
+		CandidateCheckpointRevision: viewRequest.WorkspaceCheckpointRevision, CandidateSnapshotSHA256: strings.Repeat("d", 64),
+	}
+	request := contract.ExecuteRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, OperationID: "opair001",
+		LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"command":"go test -run=^TestExample$ ./pkg"}`),
+		WorkspaceID: "w1234567", BindingVersion: 1, WorkspaceViewID: advanced.ViewID,
+		WorkspaceCheckpointRevision: viewRequest.WorkspaceCheckpointRevision, RegressionTestPair: &pair,
+	}
+	if _, err := manager.Submit(context.Background(), request); err != nil {
+		t.Fatalf("current candidate/baseline pair rejected: %v", err)
+	}
+	select {
+	case executed := <-baselineHandler.requests:
+		identity := executed.RegressionTestPairIdentity
+		if identity == nil || identity.BaselineViewID != pinned.BaselineViewID ||
+			identity.BaselineSnapshotSHA256 != pinned.BaselineSnapshotSHA256 ||
+			identity.PairingReceiptSHA256 != pinned.PairingReceiptSHA256 ||
+			identity.CandidateViewID != advanced.ViewID || identity.CandidateCheckpointRevision != 1 ||
+			identity.CandidateSnapshotSHA256 != pair.CandidateSnapshotSHA256 {
+			t.Fatalf("runtime did not inject the exact pair identity: %#v", identity)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RegressionTestPair request did not reach the trusted Runtime handler")
+	}
+
+	stale := pair
+	stale.BaselineSnapshotSHA256 = strings.Repeat("e", 64)
+	request.OperationID = "opair002"
+	request.RegressionTestPair = &stale
+	if _, err := manager.Submit(context.Background(), request); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("mismatched B01 baseline snapshot error = %v; want fence rejection", err)
+	}
+}
+
+func TestBaselineViewRejectsUntrustedShellHandler(t *testing.T) {
+	manager, fence := openManager(t, 1, capabilityHandler{capability: "shell.exec", action: "run"})
+	defer closeManager(t, manager)
+	if _, err := manager.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: fence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetWorkspaceBindings(context.Background(), bindingSnapshot(fence, contract.WorkspaceBinding{
+		WorkspaceID: "w1234567", BindingVersion: 1, Directory: "w1234567",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	view, err := manager.SetTaskWorkspaceView(context.Background(), testTaskID, contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, ManifestSHA256: strings.Repeat("0", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := manager.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: fence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, InputManifestSHA256: strings.Repeat("0", 64),
+		SourceViewID: view.ViewID, SourceSnapshotSHA256: strings.Repeat("b", 64), PairingReceiptSHA256: strings.Repeat("c", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.SetTaskLease(testTaskID, testLease(fence, 1, time.Now().UTC().Add(20*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	request := testExecute(fence, `{"command":"go test ./..."}`)
+	request.OperationID = "obase001"
+	request.LeaseVersion = 1
+	request.Capability = "shell.exec"
+	request.Action = "run"
+	request.WorkspaceID = "w1234567"
+	request.BindingVersion = 1
+	request.WorkspaceViewID = pinned.BaselineViewID
+	request.WorkspaceCheckpointRevision = 0
+	if _, err := manager.Submit(context.Background(), request); !errors.Is(err, ErrFenceRejected) {
+		t.Fatalf("baseline on untrusted shell handler error = %v; want fence rejection", err)
+	}
+}
+
+func TestBaselineAuthorizationRestoresFromVerifiedStoreAfterRuntimeRestart(t *testing.T) {
+	store := &restoringTaskWorkspaceViewStore{}
+	firstHandler := &baselineRoleCaptureHandler{requests: make(chan contract.ExecuteRequest, 1)}
+	storeDir := newStoreDir(t)
+	first, err := Open(Options{
+		StoreDir: storeDir, ExpectedOwnerUID: uint32(os.Geteuid()), HostID: testHostID, Generation: 1,
+		ProtocolVersion: contract.ProtocolVersion, TaskWorkspaceViews: store,
+		Handlers: []ActionHandler{firstHandler, capabilityHandler{capability: "file.read", action: "read"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstFence := currentFence(t, first)
+	if _, err := first.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: firstFence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.SetWorkspaceBindings(context.Background(), bindingSnapshot(firstFence, contract.WorkspaceBinding{
+		WorkspaceID: "w1234567", BindingVersion: 1, Directory: "w1234567",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	viewRequest := contract.SetTaskWorkspaceViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: firstFence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, ManifestSHA256: strings.Repeat("0", 64),
+	}
+	view, err := first.SetTaskWorkspaceView(context.Background(), testTaskID, viewRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinRequest := contract.PinTaskWorkspaceBaselineViewRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: firstFence, TaskID: testTaskID, WorkspaceID: "w1234567",
+		BindingVersion: 1, InputRevision: 0, WorkspaceCheckpointRevision: 0, InputManifestSHA256: viewRequest.ManifestSHA256,
+		SourceViewID: view.ViewID, SourceSnapshotSHA256: strings.Repeat("b", 64), PairingReceiptSHA256: strings.Repeat("c", 64),
+	}
+	pinned, err := first.PinTaskWorkspaceBaselineView(context.Background(), testTaskID, pinRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	secondHandler := &baselineRoleCaptureHandler{requests: make(chan contract.ExecuteRequest, 1)}
+	second, err := Open(Options{
+		StoreDir: storeDir, ExpectedOwnerUID: uint32(os.Geteuid()), HostID: testHostID, Generation: 2,
+		ProtocolVersion: contract.ProtocolVersion, TaskWorkspaceViews: store,
+		Handlers: []ActionHandler{secondHandler, capabilityHandler{capability: "file.read", action: "read"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeManager(t, second)
+	secondFence := currentFence(t, second)
+	if _, err := second.SetControl(contract.SetControlRequest{ProtocolVersion: contract.ProtocolVersion, HostFence: secondFence, Mode: contract.ModeAI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.SetWorkspaceBindings(context.Background(), bindingSnapshot(secondFence, contract.WorkspaceBinding{
+		WorkspaceID: "w1234567", BindingVersion: 1, Directory: "w1234567",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	viewRequest.HostFence = secondFence
+	if restored, err := second.SetTaskWorkspaceView(context.Background(), testTaskID, viewRequest); err != nil || restored.ViewID != view.ViewID {
+		t.Fatalf("restore candidate view = %#v, %v", restored, err)
+	}
+	if _, err := second.SetTaskLease(testTaskID, testLease(secondFence, 1, time.Now().UTC().Add(20*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	baselineOperation := contract.ExecuteRequest{
+		ProtocolVersion: contract.ProtocolVersion, HostFence: secondFence, TaskID: testTaskID, OperationID: "oshell01",
+		LeaseVersion: 1, Capability: "shell.exec", Action: "run", Arguments: json.RawMessage(`{"command":"go test ./..."}`),
+		WorkspaceID: "w1234567", BindingVersion: 1, WorkspaceViewID: pinned.BaselineViewID, WorkspaceCheckpointRevision: 0,
+	}
+	if _, err := second.Submit(context.Background(), baselineOperation); err != nil {
+		t.Fatalf("restored baseline operation: %v", err)
+	}
+	select {
+	case request := <-secondHandler.requests:
+		if request.WorkspaceViewRole != contract.WorkspaceViewRoleBaseline || request.WorkspaceViewSnapshotSHA256 != pinned.BaselineSnapshotSHA256 {
+			t.Fatalf("restored baseline role/snapshot = %q/%q", request.WorkspaceViewRole, request.WorkspaceViewSnapshotSHA256)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("baseline role was not reloaded after Runtime restart")
+	}
+	candidateOperation := baselineOperation
+	candidateOperation.OperationID = "ocand001"
+	candidateOperation.WorkspaceViewID = view.ViewID
+	candidateOperation.Capability = "file.read"
+	candidateOperation.Action = "read"
+	candidateOperation.Arguments = json.RawMessage(`{}`)
+	if _, err := second.Submit(context.Background(), candidateOperation); err != nil {
+		t.Fatalf("candidate view after baseline restore: %v", err)
+	}
+}
+
+type baselineRoleCaptureHandler struct {
+	requests chan contract.ExecuteRequest
+}
+
+type restoringTaskWorkspaceViewStore struct {
+	testTaskWorkspaceViewStore
+	mu       sync.Mutex
+	baseline *contract.TaskWorkspaceBaselineViewIdentity
+}
+
+func (s *restoringTaskWorkspaceViewStore) PinTaskWorkspaceBaselineView(ctx context.Context, request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	response, err := s.testTaskWorkspaceViewStore.PinTaskWorkspaceBaselineView(ctx, request)
+	if err != nil {
+		return response, err
+	}
+	s.mu.Lock()
+	s.baseline = &contract.TaskWorkspaceBaselineViewIdentity{
+		TaskID: response.TaskID, WorkspaceID: response.WorkspaceID, BindingVersion: response.BindingVersion,
+		InputRevision: response.InputRevision, WorkspaceCheckpointRevision: response.WorkspaceCheckpointRevision,
+		InputManifestSHA256: response.InputManifestSHA256, SourceViewID: response.SourceViewID,
+		SourceSnapshotSHA256: response.SourceSnapshotSHA256, PairingReceiptSHA256: response.PairingReceiptSHA256,
+		BaselineViewID: response.BaselineViewID, BaselineSnapshotSHA256: response.BaselineSnapshotSHA256, ReadOnly: true,
+	}
+	s.mu.Unlock()
+	return response, nil
+}
+
+func (s *restoringTaskWorkspaceViewStore) RestoreTaskWorkspaceBaselineView(_ context.Context, _ contract.SetTaskWorkspaceViewRequest, _ string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.baseline == nil {
+		return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
+	}
+	return *s.baseline, true, nil
+}
+
+func (*baselineRoleCaptureHandler) Capability() string                          { return "shell.exec" }
+func (*baselineRoleCaptureHandler) Action() string                              { return "run" }
+func (*baselineRoleCaptureHandler) SupportsReadOnlyTaskWorkspaceBaseline() bool { return true }
+func (h *baselineRoleCaptureHandler) Execute(_ context.Context, request contract.ExecuteRequest) (json.RawMessage, error) {
+	h.requests <- request
+	return json.RawMessage(`{"ok":true}`), nil
+}
+func (*baselineRoleCaptureHandler) Stop(context.Context, contract.Operation) (StopResult, error) {
+	return StopResult{VerifiedStopped: true}, nil
+}
+
 func TestWorkspaceTaskLeaseRejectsDesktopInputWithoutWorkspaceRequestFields(t *testing.T) {
 	manager, fence := openManager(t, 1, capabilityHandler{capability: "desktop.input", action: "click"})
 	defer closeManager(t, manager)
@@ -421,8 +772,55 @@ func workspaceReadRequest(fence contract.HostFence, operationID string) contract
 
 type testTaskWorkspaceViewStore struct{}
 
+type regressionPairTaskWorkspaceViewStore struct {
+	testTaskWorkspaceViewStore
+	baseline contract.TaskWorkspaceBaselineViewIdentity
+}
+
+func (s *regressionPairTaskWorkspaceViewStore) PinTaskWorkspaceBaselineView(ctx context.Context,
+	request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	response, err := s.testTaskWorkspaceViewStore.PinTaskWorkspaceBaselineView(ctx, request)
+	if err == nil {
+		s.baseline = contract.TaskWorkspaceBaselineViewIdentity{
+			TaskID: response.TaskID, WorkspaceID: response.WorkspaceID, BindingVersion: response.BindingVersion,
+			InputRevision: response.InputRevision, WorkspaceCheckpointRevision: response.WorkspaceCheckpointRevision,
+			InputManifestSHA256: response.InputManifestSHA256, SourceViewID: response.SourceViewID,
+			SourceSnapshotSHA256: response.SourceSnapshotSHA256, PairingReceiptSHA256: response.PairingReceiptSHA256,
+			BaselineViewID: response.BaselineViewID, BaselineSnapshotSHA256: response.BaselineSnapshotSHA256, ReadOnly: response.ReadOnly,
+		}
+	}
+	return response, err
+}
+
+func (s *regressionPairTaskWorkspaceViewStore) RestoreTaskWorkspaceBaselineView(_ context.Context,
+	request contract.SetTaskWorkspaceViewRequest, sourceViewID string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	if s.baseline.TaskID == request.TaskID && s.baseline.SourceViewID == sourceViewID {
+		return s.baseline, true, nil
+	}
+	return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
+}
+
 func (testTaskWorkspaceViewStore) PrepareTaskWorkspaceView(context.Context, string, string, string, string, int64, int64, int64, string) error {
 	return nil
+}
+
+func (testTaskWorkspaceViewStore) PinTaskWorkspaceBaselineView(_ context.Context, request contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	baselineID := "v" + strings.Repeat("f", 64)
+	if baselineID == request.SourceViewID {
+		baselineID = "v" + strings.Repeat("e", 64)
+	}
+	return contract.PinTaskWorkspaceBaselineViewResponse{
+		ProtocolVersion: request.ProtocolVersion, HostFence: request.HostFence, TaskID: request.TaskID,
+		WorkspaceID: request.WorkspaceID, BindingVersion: request.BindingVersion, InputRevision: request.InputRevision,
+		WorkspaceCheckpointRevision: request.WorkspaceCheckpointRevision, InputManifestSHA256: request.InputManifestSHA256,
+		SourceViewID: request.SourceViewID, SourceSnapshotSHA256: request.SourceSnapshotSHA256,
+		PairingReceiptSHA256: request.PairingReceiptSHA256, BaselineViewID: baselineID,
+		BaselineSnapshotSHA256: request.SourceSnapshotSHA256, ReadOnly: true,
+	}, nil
+}
+
+func (testTaskWorkspaceViewStore) RestoreTaskWorkspaceBaselineView(context.Context, contract.SetTaskWorkspaceViewRequest, string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
 }
 
 func (testTaskWorkspaceViewStore) DeleteTaskWorkspaceView(context.Context, string, string, string) error {

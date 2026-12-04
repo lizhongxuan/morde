@@ -63,6 +63,8 @@ func (s *Store) CheckRevisionSettlement(ctx context.Context, fence app.ModelTask
 		err := tx.QueryRow(ctx, `SELECT t.conversation_id,COALESCE(t.project_id,''),r.service_instance_id::text
 FROM tasks t JOIN task_revision_intents i ON i.task_id=t.id AND i.expected_revision=t.current_revision AND i.state='stopping'
 JOIN conversation_message_routes r ON r.message_id=i.message_id
+JOIN conversation_messages m ON m.id=i.message_id AND m.owner_id=i.owner_id AND m.actor_id=i.initiator_id
+ AND m.conversation_id=i.conversation_id AND m.sequence=i.message_sequence AND m.role='user'
 WHERE t.id=$1 AND t.owner_id=$2 AND t.initiator_id=$3 LIMIT 1`, fence.TaskID, fence.OwnerID, fence.InitiatorID).
 			Scan(&conversationID, &projectID, &instanceID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -105,6 +107,8 @@ FROM tasks t JOIN task_revision_intents i ON i.task_id=t.id AND i.owner_id=t.own
  AND i.conversation_id=t.conversation_id AND i.expected_revision=t.current_revision AND i.state='stopping'
 JOIN conversation_message_routes r ON r.message_id=i.message_id AND r.owner_id=i.owner_id AND r.actor_id=i.initiator_id
  AND r.conversation_id=i.conversation_id AND r.service_instance_id=$4::uuid AND r.state='waiting_adjustment'
+JOIN conversation_messages m ON m.id=i.message_id AND m.owner_id=i.owner_id AND m.actor_id=i.initiator_id
+ AND m.conversation_id=i.conversation_id AND m.sequence=i.message_sequence AND m.role='user'
 JOIN task_stop_requests stop ON stop.id=i.stop_request_id AND stop.task_id=t.id AND stop.action='pause' AND stop.status IN ('pending','completed')
 JOIN task_agent_instances agent ON agent.task_id=t.id AND agent.owner_id=t.owner_id AND agent.agent_instance_id=i.interrupted_agent_instance_id
  AND agent.agent_generation=i.interrupted_agent_generation AND agent.lease_owner=i.interrupted_lease_owner AND agent.lease_version=i.interrupted_lease_version
@@ -113,12 +117,13 @@ WHERE t.id=$1 AND t.owner_id=$2 AND t.initiator_id=$3 AND t.conversation_id=$5 A
  AND i.interrupted_lease_owner=$7 AND i.interrupted_lease_version=$8 AND i.interrupted_agent_instance_id=$9 AND i.interrupted_agent_generation=$10
  AND t.agent_instance_id=$9 AND t.agent_generation=$10 AND t.agent_session_id=$11 AND t.auth_version=$12
  AND agent.agent_session_id=$11 AND agent.auth_version=$12 AND agent.engine_version=$13 AND agent.profile_version=$14
+ AND i.source_content_sha256=sha256(convert_to(m.content,'UTF8'))
  AND t.auth_kind IN ('session','client') AND EXISTS(SELECT 1 FROM tokens original
    WHERE original.id=t.auth_token_id AND original.owner_id=t.initiator_id AND original.kind=t.auth_kind
      AND original.revoked_at IS NULL AND original.expires_at>clock_timestamp())
  AND EXISTS(SELECT 1 FROM owner_execution_controls gate WHERE gate.owner_id=t.initiator_id AND gate.state='enabled' AND gate.epoch=t.execution_epoch)
  AND EXISTS(SELECT 1 FROM task_agent_sessions session WHERE session.task_id=t.id AND session.owner_id=t.owner_id AND session.session_id=$15)
-FOR SHARE OF t,i,r,stop,agent`, fence.TaskID, fence.OwnerID, fence.InitiatorID, instanceID, conversationID, projectID,
+FOR SHARE OF t,i,r,m,stop,agent`, fence.TaskID, fence.OwnerID, fence.InitiatorID, instanceID, conversationID, projectID,
 			fence.LeaseOwner, fence.LeaseVersion, fence.AgentInstanceID, fence.AgentGeneration, rootSessionID, fence.AuthorizationVersion,
 			fence.EngineVersion, fence.ProfileVersion, fence.AgentSessionID).Scan(&messageID, &metadata, &authorization, &hostID)
 		if errors.Is(err, pgx.ErrNoRows) {

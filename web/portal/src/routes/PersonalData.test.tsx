@@ -513,16 +513,27 @@ describe('PersonalData', () => {
     }
   });
 
-  it('requires server validation and explicit approval before a personal Skill can be read', async () => {
+  it('shows the skill list and enables a draft only after the server confirms validation', async () => {
     const user = userEvent.setup();
+    let confirmDraft!: (receipt: { result_revision: number; account_change_sequence: number }) => void;
+    let confirmValidation!: (receipt: { result_revision: number; account_change_sequence: number }) => void;
     apiMocks.snapshot.mockResolvedValue({ watermark: 1, items: [], next_cursor: null });
+    apiMocks.replace.mockImplementationOnce(() => new Promise((resolve) => { confirmDraft = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { confirmValidation = resolve; }))
+      .mockResolvedValueOnce({ result_revision: 3, account_change_sequence: 4 });
     renderPage();
     await screen.findByText(/保存后自动更新云端/);
-    await user.click(screen.getByRole('link', { name: '记忆' }));
+    await user.click(screen.getByRole('link', { name: '技能' }));
+    expect(screen.getByRole('heading', { name: '内置技能示例' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '我的技能' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('怎么做')).not.toBeInTheDocument();
+    expect(screen.queryByRole('navigation', { name: '个人数据分类' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '新建技能' }));
+    expect(screen.getByRole('dialog', { name: '新建技能' })).toBeInTheDocument();
     await user.type(screen.getByLabelText('名称'), '周报整理');
-    await user.type(screen.getByLabelText('用途说明'), '按固定顺序整理本周进展');
-    await user.type(screen.getByLabelText('工作流内容'), '先列出完成项，再列风险和下周计划。');
-    await user.click(screen.getByRole('button', { name: '保存为未启用候选' }));
+    await user.type(screen.getByLabelText('什么时候使用'), '按固定顺序整理本周进展');
+    await user.type(screen.getByLabelText('怎么做'), '先列出完成项，再列风险和下周计划。');
+    await user.click(screen.getByRole('button', { name: '保存草稿' }));
 
     await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledTimes(1));
     const [type, id, revision, candidate] = apiMocks.replace.mock.calls[0] as [string, string, number, {
@@ -534,20 +545,59 @@ describe('PersonalData', () => {
     expect(candidate).toEqual({ scope: 'personal', status: 'candidate', name: '周报整理',
       description: '按固定顺序整理本周进展', content: '先列出完成项，再列风险和下周计划。' });
 
-    await user.click(await screen.findByRole('button', { name: '运行格式校验' }));
+    await user.click(await screen.findByRole('button', { name: '查看 周报整理' }));
+    expect(screen.getByRole('button', { name: '编辑草稿' })).toBeDisabled();
+    confirmDraft({ result_revision: 1, account_change_sequence: 2 });
+    await waitFor(() => expect(screen.getByRole('button', { name: '编辑草稿' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    const enable = await screen.findByRole('button', { name: '启用 周报整理' });
+    await waitFor(() => expect(enable).toBeEnabled());
+    await user.click(enable);
     await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledTimes(2));
     expect((apiMocks.replace.mock.calls[1]?.[3] as { status: string } | undefined)?.status).toBe('validated');
-    expect(await screen.findByRole('button', { name: '确认并启用' })).toBeInTheDocument();
+    expect(screen.getByText('正在启用')).toBeInTheDocument();
+    expect(screen.queryByText('已启用')).not.toBeInTheDocument();
+    expect(window.confirm).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: '确认并启用' }));
+    confirmValidation({ result_revision: 2, account_change_sequence: 3 });
     await waitFor(() => expect(apiMocks.replace).toHaveBeenCalledTimes(3));
     expect((apiMocks.replace.mock.calls[2]?.[3] as { status: string } | undefined)?.status).toBe('active');
+    expect(apiMocks.replace.mock.calls[2]?.[2]).toBe(2);
+    expect(await screen.findByText('已启用')).toBeInTheDocument();
+    expect(window.confirm).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: '撤销启用并删除' }));
+    expect(screen.queryByText(candidate.content)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '查看 周报整理' }));
+    expect(screen.getByRole('dialog', { name: '周报整理' })).toHaveTextContent(candidate.content);
+    await waitFor(() => expect(screen.getByRole('button', { name: '停用并删除' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '停用并删除' }));
+    expect(screen.getByRole('dialog', { name: '删除「周报整理」' })).toBeInTheDocument();
+    expect(apiMocks.delete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '删除' }));
     await waitFor(() => expect(apiMocks.delete).toHaveBeenCalledWith(
       'skill_candidate', id, expect.any(Number), expect.any(String), 'service-personal-test', currentUser.id,
     ));
     expect(apiMocks.submitTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps a skill inactive when the server rejects validation', async () => {
+    const user = userEvent.setup();
+    apiMocks.snapshot.mockResolvedValue({
+      watermark: 1,
+      items: [{ object_type: 'skill_candidate', object_id: 'sk_00000001', revision: 3,
+        body: { scope: 'personal', status: 'candidate', name: '周报草稿', description: '整理周报', content: '先核对完成的工作。' } }],
+      next_cursor: null,
+    });
+    apiMocks.replace.mockRejectedValueOnce(new Error('技能检查未通过'));
+    renderPage();
+    await user.click(await screen.findByRole('link', { name: '技能' }));
+    await user.click(await screen.findByRole('button', { name: '启用 周报草稿' }));
+    expect(await screen.findByText(/技能检查未通过/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('正在启用')).not.toBeInTheDocument());
+    expect(apiMocks.replace).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('已启用')).not.toBeInTheDocument();
+    expect(window.confirm).not.toHaveBeenCalled();
   });
 
   it('edits an existing memory with its current revision', async () => {

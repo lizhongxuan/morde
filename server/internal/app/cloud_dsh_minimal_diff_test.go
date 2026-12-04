@@ -287,7 +287,7 @@ func minimalDiffHostlessWriteInputs(t *testing.T, workspaceStore *cloudDSHT08Wor
 	workspaceStore.snapshots[1] = []workspace.File{file}
 	fixture.workspaceBlocks = &proofBlocks{syncBlockMemory: newSyncBlockMemory()}
 	fixture.workspaceBlocks.data[file.SHA256] = content
-	fixture.executor.workspaces.blocks = fixture.workspaceBlocks
+	fixture.executor.workspaces.(*WorkspaceSyncService).blocks = fixture.workspaceBlocks
 	manifestSHA, err := workspace.ManifestTreeWithMetadataSHA256([]workspace.File{file}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -333,6 +333,9 @@ func TestMinimalDiffHostlessCompleteRecheck(t *testing.T) {
 			store.details.Task = current
 			store.details.Plan = test.plan
 			inputs := minimalDiffHostlessWriteInputs(t, workspaceStore, fixture, current, test.path)
+			checkpoint := int64(1)
+			current.WorkspaceCheckpointRevision = &checkpoint
+			store.details.Task = current
 			if err := broker.Complete(context.Background(), current,
 				cloudDSHCompletionFor(current, "Fixed the login crash.", inputs)); err != nil {
 				t.Fatalf("Complete() error = %v", err)

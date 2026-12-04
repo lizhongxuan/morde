@@ -234,7 +234,7 @@ func TestApprovedTaskMediaWritesLiveWorkspaceAndReplaysAfterCommitInterruption(t
 		InputTokens: int64Pointer(1), OutputTokens: int64Pointer(0), MediaType: "image/png", SizeBytes: int64(len(media)),
 		SHA256: mediaDigest[:], State: TaskMediaPreviewSaving, CleanupState: TaskMediaCleanupPending}
 	stagedStore := &taskMediaPublishStagedStoreStub{object: staged}
-	service := fixture.executor.workspaces
+	service := fixture.executor.workspaces.(*WorkspaceSyncService)
 	baseStore, ok := service.store.(*syncServiceStore)
 	if !ok {
 		t.Fatalf("Workspace sync test store has type %T", service.store)

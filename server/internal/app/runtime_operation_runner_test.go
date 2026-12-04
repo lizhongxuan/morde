@@ -279,6 +279,12 @@ type runnerTaskWorkspaceViewStore struct{}
 func (runnerTaskWorkspaceViewStore) PrepareTaskWorkspaceView(context.Context, string, string, string, string, int64, int64, int64, string) error {
 	return nil
 }
+func (runnerTaskWorkspaceViewStore) PinTaskWorkspaceBaselineView(context.Context, contract.PinTaskWorkspaceBaselineViewRequest) (contract.PinTaskWorkspaceBaselineViewResponse, error) {
+	return contract.PinTaskWorkspaceBaselineViewResponse{}, errors.New("unused")
+}
+func (runnerTaskWorkspaceViewStore) RestoreTaskWorkspaceBaselineView(context.Context, contract.SetTaskWorkspaceViewRequest, string) (contract.TaskWorkspaceBaselineViewIdentity, bool, error) {
+	return contract.TaskWorkspaceBaselineViewIdentity{}, false, nil
+}
 func (runnerTaskWorkspaceViewStore) DeleteTaskWorkspaceView(context.Context, string, string, string) error {
 	return nil
 }

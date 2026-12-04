@@ -8,6 +8,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY bin.mjs ./bin.mjs
 COPY bin-account.mjs ./bin-account.mjs
+COPY smoke-account-runtime.mjs ./smoke-account-runtime.mjs
 COPY src ./src
 COPY scripts ./scripts
 COPY vendor ./vendor

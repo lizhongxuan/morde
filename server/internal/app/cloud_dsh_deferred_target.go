@@ -143,7 +143,7 @@ func (b *CloudDSHToolBroker) prepareDeferredWorkspaceCall(ctx context.Context, c
 			if err != nil || value.OwnerID != ownerID {
 				return domain.NewError(domain.CodeForbidden, "Workspace selection is unavailable")
 			}
-			revision, digest, err := (&TaskService{store: b.store}).workspaceInputSnapshot(bindingCtx, ownerID,
+			revision, digest, err := workspaceInputSnapshot(bindingCtx, b.store, ownerID,
 				"", target.WorkspaceID, &value.Revision)
 			if err != nil {
 				return err
@@ -429,7 +429,7 @@ func (b *CloudDSHToolBroker) bindDeferredRuntimeTarget(ctx context.Context, clai
 			if err != nil || value.OwnerID != ownerID {
 				return domain.NewError(domain.CodeForbidden, "Workspace selection is unavailable")
 			}
-			revision, digest, err = (&TaskService{store: b.store}).workspaceInputSnapshot(bindingCtx, ownerID,
+			revision, digest, err = workspaceInputSnapshot(bindingCtx, b.store, ownerID,
 				target.HostID, target.WorkspaceID, &value.Revision)
 			if err != nil {
 				return err

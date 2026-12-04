@@ -209,6 +209,10 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 			bytes.Equal(snapshot.Summary.SourcesSHA256, classifyContext.SummarySourcesSHA256) {
 			classifyContext.SummaryText = document.Text
 			classifyContext.History = app.ConversationRouteHistoryWithoutSummarySources(snapshot.Context.History, snapshot.Summary.Sources)
+			// A sealed quote can be reused only while its original and revision are still authorized.
+			if document.Predecessor != nil && classifyContext.PendingPredecessor != nil && *document.Predecessor == *classifyContext.PendingPredecessor {
+				classifyContext.PendingPredecessor = document.Predecessor
+			}
 		} else {
 			classifyContext.SummaryVersion = 0
 			classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
@@ -604,6 +608,12 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 		if trimConversationRouteHistoryReferences(value) {
 			continue
 		}
+		if value.PendingPredecessor != nil && value.PendingPredecessor.Quote != "" {
+			metadata := value.PendingPredecessor.WithoutQuote()
+			value.PendingPredecessor = &metadata
+			value.HistoryIncomplete = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -838,10 +848,17 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	stage := cloudDSHSafeRuntimeStartupStage(cause)
+	if reason == "model_unavailable" && stage != "" {
+		reason = "runtime_unavailable"
+	}
 	fields := []zap.Field{
 		zap.String("job", "conversation_route"), zap.String("message_id", claim.Message.ID),
 		zap.String("failure_reason", reason), zap.String("failure_code", string(domain.CodeOf(cause))),
 		zap.String("failure_category", cloudDSHModelErrorCategory(cause)),
+	}
+	if stage != "" {
+		fields = append(fields, zap.String("runtime_startup_stage", stage))
 	}
 	var routeErr *domain.Error
 	if errors.As(cause, &routeErr) {

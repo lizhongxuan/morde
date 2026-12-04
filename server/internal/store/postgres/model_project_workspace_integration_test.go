@@ -55,7 +55,7 @@ func newProjectWorkspaceModelFixture(t *testing.T, bound bool) projectWorkspaceM
 	}
 	if _, err := f.store.pool.Exec(ctx, `INSERT INTO model_connections
 (id,owner_id,name,base_url,model_name,api_key_cipher,capability_text,checked_at)
-VALUES ('p1234567',$1,'synthetic','http://127.0.0.1','test',decode(repeat('01',29),'hex'),true,clock_timestamp())`, f.member.UserID); err != nil {
+VALUES ('p1234567',$1,'synthetic','https://model.example/v1','test',decode(repeat('01',29),'hex'),true,clock_timestamp())`, f.member.UserID); err != nil {
 		t.Fatal(err)
 	}
 	claim := projectHistoryClaim(t, f, "project-model-workspace-001")

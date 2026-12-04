@@ -64,7 +64,7 @@ type conversationResultOperationFact struct {
 // ledgers while the caller's result-publish transaction is still open. Approval
 // state and side-effect state remain separate facts; only a unique, exact binding
 // can support a successful operation receipt.
-func conversationResultDeliveryFactsInTx(ctx context.Context, tx pgx.Tx, ownerID string,
+func (s *Store) conversationResultDeliveryFactsInTx(ctx context.Context, tx pgx.Tx, ownerID string,
 	source app.ConversationTaskResultSource) (conversationResultDeliveryFacts, error) {
 	facts := conversationResultDeliveryFacts{approvals: make([]conversationResultApprovalFact, 0)}
 	var currentRevision, desiredRevision int64
@@ -76,7 +76,7 @@ WHERE id=$1 AND owner_id=$2 FOR SHARE`, source.TaskID, ownerID).Scan(&currentRev
 	if currentRevision != source.TaskRevision || desiredRevision != source.TaskRevision {
 		return facts, fmt.Errorf("task revision changed while loading result delivery facts")
 	}
-	if err := loadConversationResultPlanValidationFactsInTx(ctx, tx, ownerID, initiatorID, conversationID, source, &facts); err != nil {
+	if err := s.loadConversationResultPlanValidationFactsInTx(ctx, tx, ownerID, initiatorID, conversationID, source, &facts); err != nil {
 		return facts, err
 	}
 
@@ -245,13 +245,25 @@ WHERE artifact.task_id=$1 FOR SHARE OF artifact,step)`, source.TaskID).Scan(&fac
 	return facts, nil
 }
 
-func loadConversationResultPlanValidationFactsInTx(ctx context.Context, tx pgx.Tx, ownerID, initiatorID, conversationID string,
+func (s *Store) loadConversationResultPlanValidationFactsInTx(ctx context.Context, tx pgx.Tx, ownerID, initiatorID, conversationID string,
 	source app.ConversationTaskResultSource, facts *conversationResultDeliveryFacts) error {
 	plan, err := latestTaskPlan(ctx, tx, source.TaskID, source.TaskRevision)
 	if err != nil {
 		return fmt.Errorf("read current fix plan for result receipt: %w", err)
 	}
-	if plan == nil || plan.FixPlan == nil {
+	if plan == nil {
+		return nil
+	}
+	if plan.FixPlan == nil {
+		// Product/design changes can declare checks without a bug-fix brief.
+		// They do not yet have typed replay for final acceptance. Preserve
+		// the declaration as pending instead of silently omitting it.
+		for _, step := range plan.Steps {
+			if step.VerificationCheck != nil {
+				facts.validationPlan = plan
+				break
+			}
+		}
 		return nil
 	}
 	resultDigest := sha256.Sum256([]byte(source.Content))
@@ -267,7 +279,7 @@ func loadConversationResultPlanValidationFactsInTx(ctx context.Context, tx pgx.T
 	if err != nil {
 		return fmt.Errorf("read current Task identity for validation receipt: %w", err)
 	}
-	replay, err := loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current)
+	replay, err := s.loadTaskValidationPlanCheckReplay(ctx, tx, claim, *plan, current)
 	if err != nil {
 		return fmt.Errorf("read current typed check facts for result receipt: %w", err)
 	}

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
@@ -22,7 +25,8 @@ import (
 
 // CloudDSHToolBroker routes dsh calls through Morde's durable task gates. It does not run a model loop.
 type CloudDSHToolBroker struct {
-	store                    TaskStore
+	store                    CloudDSHToolBrokerStore
+	admissionStore           AgentToolCallAdmissionStore
 	runtime                  *RuntimeToolExecutor
 	messageSourceReader      AgentMessageSourceReader
 	historyCursorKey         []byte
@@ -165,6 +169,10 @@ type AgentToolCallAdmissionStore interface {
 // terminal zero-dispatch marker because a steer was accepted first.
 var ErrTaskInputPending = errors.New("task input superseded the tool call")
 
+// ErrTaskCompletionPending keeps a completed DSH session resumable when a
+// required revision manifest rebase or user attestation is still missing.
+var ErrTaskCompletionPending = errors.New("task completion is waiting for requirement review")
+
 type TaskInputPendingError struct {
 	PendingMessages []AgentConversationMessage
 }
@@ -181,6 +189,8 @@ func NewTaskInputPendingError(messages []AgentConversationMessage) error {
 
 const TaskAgentToolSupersededOperationResult = `{"morde_dispatch":"superseded","version":1}`
 
+var ErrTaskUserGateParked = errors.New("task was parked for an unresolved user gate")
+
 const AgentToolSuperseded AgentToolResultStatus = "superseded"
 
 func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Task, call ModelToolCall,
@@ -190,11 +200,10 @@ func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Tas
 		call.TaskFence.InitiatorID != claimed.InitiatorID {
 		return AgentToolCallAdmission{}, domain.InvalidArgument("tool_call", "dsh tool call admission identity is invalid")
 	}
-	store, ok := b.store.(AgentToolCallAdmissionStore)
-	if !ok {
+	if b == nil || b.admissionStore == nil {
 		return AgentToolCallAdmission{}, domain.NewError(domain.CodeInvalidState, "task tool-call admission storage is unavailable")
 	}
-	return store.AdmitAgentToolCall(ctx, call, recovering)
+	return b.admissionStore.AdmitAgentToolCall(ctx, call, recovering)
 }
 
 func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
@@ -264,12 +273,12 @@ type CloudDSHTaskCompletion struct {
 	StreamTurnID              string
 }
 
-func NewCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
+func NewCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	return newCloudDSHToolBroker(store, runtime, nil, mcpCredentials, mcpClient, hubs...)
 }
 
 // NewCloudDSHToolBrokerWithRecordCapture enables best-effort full-record capture after successful task completion.
-func NewCloudDSHToolBrokerWithRecordCapture(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithRecordCapture(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	if recordCapture == nil {
 		return nil, errors.New("record capture dependency is required")
@@ -279,7 +288,7 @@ func NewCloudDSHToolBrokerWithRecordCapture(store TaskStore, runtime *RuntimeToo
 
 // NewCloudDSHToolBrokerWithPersonalData connects personal context to the same
 // account-scoped business services used by the Portal APIs.
-func NewCloudDSHToolBrokerWithPersonalData(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithPersonalData(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, personalData *PersonalMutationService,
 	personalSync cloudDSHPersonalSnapshotReader, goals *GoalService, personalFiles *PersonalAttachmentService,
 	projectContext *ProjectService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -289,7 +298,7 @@ func NewCloudDSHToolBrokerWithPersonalData(store TaskStore, runtime *RuntimeTool
 
 // NewCloudDSHToolBrokerWithPersonalDataAndSchedules adds the existing account-scoped
 // ScheduleService to the broker. Passing no ScheduleService keeps schedule tools unavailable.
-func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store TaskStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
+func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, mcpCredentials MCPConnectorCredentialProvider,
 	mcpClient MCPConnectorToolClient, recordCapture *RecordCaptureService, personalData *PersonalMutationService,
 	personalSync cloudDSHPersonalSnapshotReader, goals *GoalService, personalFiles *PersonalAttachmentService,
 	projectContext *ProjectService, schedules *ScheduleService, hubs ...*HubService) (*CloudDSHToolBroker, error) {
@@ -306,10 +315,14 @@ func NewCloudDSHToolBrokerWithPersonalDataAndSchedules(store TaskStore, runtime 
 	return broker, nil
 }
 
-func newCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, recordCapture *RecordCaptureService,
+func newCloudDSHToolBroker(store CloudDSHToolBrokerStore, runtime *RuntimeToolExecutor, recordCapture *RecordCaptureService,
 	mcpCredentials MCPConnectorCredentialProvider, mcpClient MCPConnectorToolClient, hubs ...*HubService) (*CloudDSHToolBroker, error) {
 	if store == nil || runtime == nil {
 		return nil, errors.New("dsh tool broker dependencies are required")
+	}
+	admissionStore, ok := store.(AgentToolCallAdmissionStore)
+	if !ok || admissionStore == nil || (reflect.ValueOf(admissionStore).Kind() == reflect.Pointer && reflect.ValueOf(admissionStore).IsNil()) {
+		return nil, errors.New("task tool-call admission storage is required")
 	}
 	if (mcpCredentials == nil) != (mcpClient == nil) {
 		return nil, errors.New("MCP connector execution dependencies must be configured together")
@@ -317,10 +330,13 @@ func newCloudDSHToolBroker(store TaskStore, runtime *RuntimeToolExecutor, record
 	if len(hubs) > 1 {
 		return nil, errors.New("at most one Hub service may be configured")
 	}
+	// The workspace file tools have their own service dependency; a custom
+	// executor workspace port does not imply those additional capabilities.
+	workspaceService, _ := runtime.workspaces.(*WorkspaceSyncService)
 	broker := &CloudDSHToolBroker{
-		store: store, runtime: runtime, recordCapture: recordCapture,
+		store: store, admissionStore: admissionStore, runtime: runtime, recordCapture: recordCapture,
 		mcpCredentials: mcpCredentials, mcpClient: mcpClient,
-		workspaceTools: newCloudDSHWorkspaceTools(runtime.workspaces),
+		workspaceTools: newCloudDSHWorkspaceTools(workspaceService),
 	}
 	if reader, ok := store.(cloudDSHScheduledPersonalContextReader); ok {
 		broker.scheduledPersonalContext = reader
@@ -407,6 +423,8 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		definitions = append(definitions, hostDefinitions...)
 	}
 	var selectedMCP []AgentToolDefinition
+	var optionalRange *AgentToolDefinition
+	var addWaitWhenAvailable bool
 	if !goalFollowupReadOnly {
 		selectedMCP = b.selectedMCPDefinitions(claimed)
 	}
@@ -425,6 +443,15 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		}
 		if !goalFollowupReadOnly {
 			definitions = append(definitions, cloudDSHTaskPlanDefinition())
+			if _, ok := b.store.(CloudDSHTaskWaitStore); ok {
+				// Preserve the old catalog layout when wait was already present in a pinned session.
+				if details.RequirementManifestConfirmation != nil && details.Plan != nil &&
+					details.Plan.RequirementManifest != nil && len(details.Plan.RequirementManifest.Obligations) > 0 {
+					definitions = append(definitions, CloudDSHTaskWaitDefinition())
+				} else {
+					addWaitWhenAvailable = true
+				}
+			}
 		}
 		if details.Plan != nil {
 			definitions, err = addPlanStepArgumentToHostTools(definitions, details.Plan.Revision)
@@ -501,6 +528,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 			definitions = append(definitions, cloudDSHTaskAttachmentReadDefinition(attachments))
 		}
 		if !goalFollowupReadOnly {
+			definitions, optionalRange = takeCloudDSHOptionalWorkspaceRange(definitions)
 			hubDefinitions, err := b.hubTaskDefinitions(ctx, details.Task)
 			if err != nil {
 				return nil, err
@@ -529,7 +557,22 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	if goalFollowupReadOnly {
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
 	}
-	definitions = appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP)
+	definitions, err = b.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
+	if err != nil {
+		return nil, err
+	}
+	if projected, ok := b.harnessAuthorizedDefinitions(ctx, claimed, definitions); ok {
+		definitions = projected
+	}
+	definitions = appendCloudDSHOptionalWorkspaceRange(definitions, optionalRange)
+	if _, ok := b.store.(CloudDSHPlanVerificationReader); ok && !goalFollowupReadOnly &&
+		claimed.ExecutionLocation == "server" && (claimed.HostID != "" || target.HostID != "") &&
+		len(definitions)+2 < maxCloudDSHToolDefinitions && b.authorizeSkillTask(ctx, claimed) == nil {
+		definitions = append(definitions, cloudDSHPlanVerificationToolDefinition())
+	}
+	if addWaitWhenAvailable && len(definitions)+2 < maxCloudDSHToolDefinitions {
+		definitions = append(definitions, CloudDSHTaskWaitDefinition())
+	}
 	if !goalFollowupReadOnly && len(definitions)+1 > maxCloudDSHToolDefinitions {
 		return nil, domain.NewError(domain.CodeResultTooLarge, "the task has more tools than the model can accept")
 	}
@@ -547,6 +590,75 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		return definitions, nil
 	}
 	return append(definitions, CloudDSHAskUserToolDefinition()), nil
+}
+
+// harnessBindingResolver is the optional store capability S01 added: the
+// per-revision binding. The broker only projects capabilities when the
+// store actually resolves a binding; a store without it keeps the
+// previous Definitions behaviour.
+type harnessBindingResolver interface {
+	ResolveHarnessBinding(context.Context, string, int64) (HarnessBindingResolution, error)
+}
+
+func (b *CloudDSHToolBroker) harnessBindingResolution(ctx context.Context, claimed task.Task) (HarnessBindingResolution, bool) {
+	if b == nil || b.store == nil {
+		return HarnessBindingResolution{}, false
+	}
+	resolver, ok := b.store.(harnessBindingResolver)
+	if !ok {
+		return HarnessBindingResolution{}, false
+	}
+	revision := int64(0)
+	if claimed.CurrentRevision != nil {
+		revision = *claimed.CurrentRevision
+	}
+	resolution, err := resolver.ResolveHarnessBinding(ctx, claimed.ID, revision)
+	if err != nil || resolution.Validate() != nil {
+		return HarnessBindingResolution{}, false
+	}
+	return resolution, true
+}
+
+// harnessAuthorizedDefinitions projects definitions down to the
+// capabilities the current revision's binding authorizes. It is best
+// effort: a missing or unsettled binding leaves the definitions
+// unchanged, and admission at dispatch time remains authoritative.
+func (b *CloudDSHToolBroker) harnessAuthorizedDefinitions(ctx context.Context, claimed task.Task, definitions []AgentToolDefinition) ([]AgentToolDefinition, bool) {
+	resolution, ok := b.harnessBindingResolution(ctx, claimed)
+	if !ok {
+		return nil, false
+	}
+	if resolution.Binding.State != HarnessBindingStateBound && resolution.Binding.State != HarnessBindingStateBlocked {
+		return nil, false
+	}
+	catalog, err := BuildAuthorizedCatalog(definitions, resolution)
+	if err != nil {
+		return nil, false
+	}
+	return catalog.Definitions, true
+}
+
+// HarnessBindingResolution exposes the S01 per-revision binding to the
+// Worker so the DSH start/resume frame can carry the binding digest,
+// capability version and pending verification items. The second result is
+// false when the store has no binding resolver; an error means the
+// resolution itself failed and the caller must not project from it.
+func (b *CloudDSHToolBroker) HarnessBindingResolution(ctx context.Context, taskID string, taskRevision int64) (HarnessBindingResolution, bool, error) {
+	if b == nil || b.store == nil {
+		return HarnessBindingResolution{}, false, nil
+	}
+	resolver, ok := b.store.(harnessBindingResolver)
+	if !ok {
+		return HarnessBindingResolution{}, false, nil
+	}
+	resolution, err := resolver.ResolveHarnessBinding(ctx, taskID, taskRevision)
+	if err != nil {
+		return HarnessBindingResolution{}, false, err
+	}
+	if err := resolution.Validate(); err != nil {
+		return HarnessBindingResolution{}, false, err
+	}
+	return resolution, true, nil
 }
 
 func cloudDSHGoalFollowupReadOnlyTask(value task.Task) bool {
@@ -575,11 +687,42 @@ func filterGoalFollowupReadOnlyTools(definitions []AgentToolDefinition) []AgentT
 	return filtered
 }
 
-func appendSelectedMCPDefinitionsWithinLimit(definitions, selectedMCP []AgentToolDefinition) []AgentToolDefinition {
-	if len(definitions)+len(selectedMCP)+1 > maxCloudDSHToolDefinitions {
-		return definitions
+// Range reading is an additive convenience. Keep existing Broker and Hub
+// tools in their original order and admit the range helper only after them.
+func takeCloudDSHOptionalWorkspaceRange(definitions []AgentToolDefinition) ([]AgentToolDefinition, *AgentToolDefinition) {
+	for i, definition := range definitions {
+		if definition.Name == cloudDSHWorkspaceRangeToolName {
+			return append(definitions[:i], definitions[i+1:]...), &definition
+		}
 	}
-	return append(definitions, selectedMCP...)
+	return definitions, nil
+}
+
+func appendCloudDSHOptionalWorkspaceRange(definitions []AgentToolDefinition, optional *AgentToolDefinition) []AgentToolDefinition {
+	// One slot is still needed for clarification and one for Worker evidence.
+	if optional != nil && len(definitions)+2 < maxCloudDSHToolDefinitions {
+		return append(definitions, *optional)
+	}
+	return definitions
+}
+
+func (b *CloudDSHToolBroker) appendSelectedMCPDefinitionsWithinLimit(ctx context.Context, claimed task.Task, definitions, selectedMCP []AgentToolDefinition) ([]AgentToolDefinition, error) {
+	if len(definitions)+len(selectedMCP)+1 <= maxCloudDSHToolDefinitions {
+		return append(definitions, selectedMCP...), nil
+	}
+	if len(selectedMCP) == 0 || claimed.CheckpointThroughSequence >= 0 && len(claimed.CheckpointDigest) == sha256.Size {
+		// A checkpoint keeps the same bounded catalog it could have saved.
+		return definitions, nil
+	}
+	selections := b.store.(TaskMCPSelectionStore) // selectedMCPDefinitions checked the dependency.
+	ids, err := selections.ListSelectedTaskMCPConnectors(ctx, claimed)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		return nil, ErrCloudDSHSelectedMCPToolCapacity
+	}
+	return definitions, nil
 }
 
 func addPlanStepArgumentToHostTools(definitions []AgentToolDefinition, planRevision int64) ([]AgentToolDefinition, error) {
@@ -763,7 +906,7 @@ func cloudDSHPlanStepReadTool(name string) bool {
 	case cloudDSHSkillReadToolName, cloudDSHTaskAttachmentReadToolName,
 		cloudDSHConversationHistorySearchToolName, cloudDSHRecentHistorySummaryToolName,
 		cloudDSHCurrentHistorySearchToolName, cloudDSHCurrentMessageReadToolName, cloudDSHCurrentMessageSearchToolName,
-		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceSearchToolName,
+		cloudDSHWorkspaceListToolName, cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName, cloudDSHWorkspaceSearchToolName,
 		cloudDSHImpactMapToolName, cloudDSHGoalListToolName, cloudDSHScheduleListToolName, cloudDSHScheduleRunsToolName:
 		return true
 	}
@@ -925,6 +1068,7 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 	}
 	check := selected.VerificationCheck
 	if call.Name != runtimeToolShellExec || !validTaskPlanVerificationCommand(*check) ||
+		!task.ValidPlanVerificationWorkingDirectory(check.WorkingDirectory) ||
 		!domain.ValidWorkspaceID(details.Task.WorkspaceID) || details.Task.WorkspaceCheckpointRevision == nil {
 		return nil, domain.NewError(domain.CodeConflict, "verification check selection is incomplete")
 	}
@@ -932,16 +1076,38 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 	if decodeStrictRuntimeResult([]byte(call.Arguments), &arguments) != nil {
 		return nil, domain.InvalidArgument("tool_call.arguments", "verification check arguments are invalid")
 	}
-	if _, hasCWD := arguments["cwd"]; hasCWD {
-		return nil, domain.NewError(domain.CodeConflict, "verification check must use the Task Workspace root")
+	_, _, projectGate := projectGatePlanScope(check)
+	for name := range arguments {
+		if name != "workspace_id" && name != "command" && name != "cwd" && (name != "timeout" || !projectGate) {
+			return nil, domain.InvalidArgument("tool_call.arguments", "verification check arguments are invalid")
+		}
 	}
 	var shellArguments struct {
 		WorkspaceID string `json:"workspace_id"`
 		Command     string `json:"command"`
+		CWD         string `json:"cwd"`
+		Timeout     *int64 `json:"timeout,omitempty"`
 	}
 	if decodeStrictRuntimeResult([]byte(call.Arguments), &shellArguments) != nil ||
-		shellArguments.WorkspaceID != details.Task.WorkspaceID || shellArguments.Command != check.Command {
+		shellArguments.WorkspaceID != details.Task.WorkspaceID || shellArguments.Command != check.Command ||
+		(shellArguments.Timeout != nil && (*shellArguments.Timeout < 1 || *shellArguments.Timeout > 300)) {
 		return nil, domain.NewError(domain.CodeConflict, "verification check command does not match the current plan")
+	}
+	_, hasCWD := arguments["cwd"]
+	if check.WorkingDirectory == "" || check.WorkingDirectory == "." {
+		if hasCWD {
+			return nil, domain.NewError(domain.CodeConflict, "verification check must use the Task Workspace root")
+		}
+	} else {
+		// Existing trusted Go test and baseline-pair runners are rooted at the
+		// Workspace root. A subdirectory must not silently reuse those receipts.
+		fields := strings.Fields(check.Command)
+		if len(fields) >= 2 && fields[0] == "go" && fields[1] == "test" {
+			return nil, domain.NewError(domain.CodeConflict, "Go test verification must use the Task Workspace root")
+		}
+		if !hasCWD || !validCloudDSHVerificationCWD(shellArguments.CWD, details.Task.WorkspaceID, check.WorkingDirectory) {
+			return nil, domain.NewError(domain.CodeConflict, "verification check working directory does not match the current plan")
+		}
 	}
 	copy := *check
 	copy.CoveragePaths = append([]string(nil), check.CoveragePaths...)
@@ -956,9 +1122,48 @@ func cloudDSHVerificationCheckForCall(details TaskDetails, metadata cloudDSHPlan
 	return &copy, nil
 }
 
+// The Runtime must also verify the prefix against its configured Workspace
+// root; the broker can only check the canonical Workspace ID and plan suffix.
+func validCloudDSHVerificationCWD(cwd, workspaceID, directory string) bool {
+	if !path.IsAbs(cwd) || path.Clean(cwd) != cwd || strings.ContainsRune(cwd, '\\') ||
+		!strings.HasSuffix(cwd, "/"+workspaceID+"/"+directory) {
+		return false
+	}
+	for _, r := range cwd {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // Complete only commits a dsh result after the worker has confirmed its
 // process tree stopped. Host tasks must also prove file writes through the
 // operation ledger, Host runtime, and committed Morde Workspace.
+type taskUserGateState struct {
+	RequestID              string
+	RequestVersion         int64
+	WaitScope              string
+	Status                 string
+	Pending                bool
+	ResolutionAcknowledged bool
+}
+
+func taskUserGateStates(details TaskDetails) []taskUserGateState {
+	var gates []taskUserGateState
+	if pending := details.PendingRequest; pending != nil {
+		gates = append(gates, taskUserGateState{RequestID: pending.ID, RequestVersion: pending.Version,
+			WaitScope: pending.WaitScope, Status: string(pending.Status), Pending: pending.Status == task.PendingRequestPending,
+			ResolutionAcknowledged: pending.ResolutionAckAt != nil})
+	}
+	for _, clarification := range details.ClarificationRequests {
+		gates = append(gates, taskUserGateState{RequestID: clarification.ID, RequestVersion: clarification.Version,
+			WaitScope: clarification.WaitScope, Status: string(clarification.Status), Pending: clarification.Status == task.ClarificationPending,
+			ResolutionAcknowledged: clarification.ResolutionAckAt != nil})
+	}
+	return gates
+}
+
 func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, completion CloudDSHTaskCompletion) error {
 	if ctx == nil || len(completion.CheckpointDigest) != 32 || completion.CheckpointThroughSequence < 0 ||
 		len(completion.Inputs) > int(task.MaxToolCalls)*2 || len(completion.Result) > agentUserVisibleResultBytes ||
@@ -997,6 +1202,42 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		current.AgentSessionID == "" {
 		return domain.NewError(domain.CodeInvalidState, "cloud dsh completion checkpoint changed")
 	}
+	for _, gate := range taskUserGateStates(details) {
+		if gate.WaitScope != "step" || gate.Status == "cancelled" {
+			continue
+		}
+		if gate.Pending {
+			parker, ok := b.store.(interface {
+				ParkTaskForPendingGate(context.Context, task.Task, string, int64) error
+			})
+			if !ok {
+				return ErrTaskCompletionPending
+			}
+			if err := parker.ParkTaskForPendingGate(ctx, current, gate.RequestID, gate.RequestVersion); err != nil {
+				return err
+			}
+			return ErrTaskUserGateParked
+		}
+		if !gate.ResolutionAcknowledged {
+			// The decision is durable but its same-session followup is not yet
+			// checkpointed. Let lease recovery deliver it before finalization.
+			return ErrTaskCompletionPending
+		}
+	}
+	if cloudDSHTaskPlanRequirementRebasePending(details) {
+		if previous := details.PreviousRevisionPlan; previous != nil && previous.RequirementManifest == nil &&
+			current.CheckpointThroughSequence == completion.CheckpointThroughSequence && bytes.Equal(current.CheckpointDigest, completion.CheckpointDigest) {
+			reason := task.WaitingReasonLegacyRequirementsUnresolved
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+				"核对原有要求", TaskTerminalDeliveryWaitingExplanation(reason))
+			if err != nil {
+				return err
+			}
+			return b.pauseCompletion(ctx, current, step, reason, step.Summary)
+		}
+		// A current requirement change can still have a real user decision pending.
+		return ErrTaskCompletionPending
+	}
 	// The persisted intent comes from the task's routing or submission
 	// contract. A missing or invalid value cannot be reconstructed safely
 	// from the user's prose at completion time.
@@ -1004,19 +1245,24 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		return domain.NewError(domain.CodeInvalidState, "task file delivery intent is unavailable")
 	}
 	if current.CheckpointThroughSequence != completion.CheckpointThroughSequence || !bytes.Equal(current.CheckpointDigest, completion.CheckpointDigest) {
+		// Minimal-diff recheck (E06): a stale completion still may not
+		// deliver files changed outside the fix plan allow set.
+		if evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs); evidenceErr == nil {
+			if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
+				step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+					"核对改动范围", "")
+				if err != nil {
+					return err
+				}
+				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHUnverifiedMinimalDiffSummary)
+			}
+		}
 		step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
 			"Complete cloud task", "The cloud dsh completion checkpoint changed before result commit.")
 		if err != nil {
 			return err
 		}
 		useCloudDSHStreamResultStep(&step, details, completion)
-		// Minimal-diff recheck (E06): a stale completion still may not
-		// deliver files changed outside the fix plan allow set.
-		if evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs); evidenceErr == nil {
-			if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-				return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
-			}
-		}
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			"The completion belongs to an older DSH checkpoint. Resume from the current checkpoint before delivering a result.")
 	}
@@ -1025,22 +1271,19 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		if cloudDSHHasHostToolHistory(completion.Inputs) {
 			return domain.NewError(domain.CodeInvalidState, "hostless dsh task contains computer tool history")
 		}
-		verifiedArtifacts, err := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
+		verifiedArtifacts, candidateReceipt, changedPaths, err := b.verifyHostlessWorkspaceToolHistory(ctx, current, completion.Inputs)
 		if err != nil {
 			return err
 		}
-		workspaceWrite := len(verifiedArtifacts) > 0
-		// Minimal-diff recheck (E06): hostless writes are summarized by the
-		// verified artifacts, not by agentFileWriteEvidence, which only
-		// covers host file_write calls. Any verified file outside the fix
-		// plan allow set pauses completion instead of delivering.
-		if violations := minimalDiffOutOfScopeFiles(details.Plan, verifiedArtifactPaths(verifiedArtifacts)); len(violations) > 0 {
-			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "result", task.StepSucceeded,
-				"Complete cloud task", "The cloud dsh session completed and its process tree stopped.")
+		workspaceWrite := candidateReceipt != nil || len(verifiedArtifacts) > 0
+		// The successful Workspace history includes deletions, which have no artifact.
+		if violations := minimalDiffOutOfScopeFiles(details.Plan, changedPaths); len(violations) > 0 {
+			step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+				"核对改动范围", "")
 			if err != nil {
 				return err
 			}
-			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
+			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHMinimalDiffSummary(violations))
 		}
 		if fileIntent != task.FileDeliveryNone && !workspaceWrite {
 			return b.pauseForFileDelivery(ctx, current, details, fileIntent, current.WorkspaceID != "")
@@ -1059,7 +1302,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 			return err
 		}
 		return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-			map[string]any{"source": "cloud_dsh"}, "", "", artifacts, completionFence)
+			cloudDSHWorkspaceCompletionDetail(current, candidateReceipt, workspaceWrite, ""), "", "", artifacts, completionFence)
 	}
 
 	evidence, evidenceErr := agentFileWriteEvidence(completion.Inputs)
@@ -1105,7 +1348,7 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	// so a plan that does not list them cannot smuggle them into delivery.
 	if evidenceErr == nil {
 		if violations := minimalDiffOutOfScopeFiles(details.Plan, agentFileEvidencePaths(evidence)); len(violations) > 0 {
-			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", "The task changed files outside fix_plan.changed_files: "+strings.Join(violations, ", "))
+			return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", cloudDSHUnverifiedMinimalDiffSummary)
 		}
 	}
 	// Keep the compatibility hook here, but do not block result delivery on
@@ -1145,11 +1388,15 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 		_, err := b.pauseForWorkspaceInputChange(ctx, current, step, current.Usage, "file.verify")
 		return err
 	}
+	if verifyErr == nil && verification.Status == AgentVerifyUnknown && verification.WaitingReason == "minimal_diff_violation" {
+		return b.pauseCompletion(ctx, current, step, "minimal_diff_violation", safeStepSummary(verification.Summary, "实际改动超出了计划范围，已暂停交付。"))
+	}
 	if verifyErr == nil && len(evidence) == 0 && verification.Status == AgentNotVerified {
 		return b.pauseCompletion(ctx, current, step, "file_delivery_required",
 			safeStepSummary(verification.Summary, "No new or modified Host Workspace file was produced for delivery."))
 	}
-	if verifyErr != nil || verification.Status != AgentVerified || validateAgentVerificationArtifacts(verification) != nil || len(verification.Artifacts) == 0 {
+	if verifyErr != nil || verification.Status != AgentVerified || validateAgentVerificationArtifacts(verification) != nil ||
+		(len(verification.Artifacts) == 0 && verification.WorkspaceReceipt == nil) {
 		return b.pauseCompletion(ctx, current, step, "output_verification_pending",
 			safeStepSummary(verification.Summary, "Host or committed Workspace could not verify the task output."))
 	}
@@ -1160,7 +1407,59 @@ func (b *CloudDSHToolBroker) Complete(ctx context.Context, claimed task.Task, co
 	step.Status = task.StepSucceeded
 	step.Summary = safeStepSummary(verification.Summary, "Host and committed Workspace verified the task output.")
 	return b.completeWithRecordCapture(ctx, current, step, current.Usage, completion.Result, completion.ValidationClaims,
-		map[string]any{"source": "cloud_dsh", "verification": verification.Summary}, "", "", artifacts, completionFence)
+		cloudDSHWorkspaceCompletionDetail(current, verification.WorkspaceReceipt, true, verification.Summary), "", "", artifacts, completionFence)
+}
+
+// TaskUnfixedWorkspaceCandidateSummary is the safe notice for an unproven final candidate.
+const TaskUnfixedWorkspaceCandidateSummary = "文件已保存，但尚不能确认它们属于本次任务的最终交付版本。"
+
+const (
+	cloudDSHMinimalDiffBase              = "实际改动超出了计划范围，已暂停交付。"
+	cloudDSHMinimalDiffPathsPrefix       = cloudDSHMinimalDiffBase + "涉及文件："
+	cloudDSHUnverifiedMinimalDiffSummary = "文件操作记录超出了计划范围，已暂停交付。"
+	cloudDSHMinimalDiffMaxRunes          = 120
+)
+
+func cloudDSHMinimalDiffSummary(paths []string) string {
+	if len(paths) == 0 {
+		return cloudDSHMinimalDiffBase
+	}
+	for _, path := range paths {
+		if workspace.ValidateRelativePath(path) != nil || strings.TrimSpace(path) != path || strings.ContainsRune(path, '、') ||
+			strings.ContainsFunc(path, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+			return cloudDSHMinimalDiffBase
+		}
+	}
+	summary := cloudDSHMinimalDiffPathsPrefix + strings.Join(paths, "、")
+	if utf8.RuneCountInString(summary) > cloudDSHMinimalDiffMaxRunes {
+		return cloudDSHMinimalDiffBase
+	}
+	return summary
+}
+
+func cloudDSHWorkspaceCompletionDetail(current task.Task, receipt *TaskWorkspacePublishReceipt, hasWorkspaceOutput bool, summary string) map[string]any {
+	detail := map[string]any{"source": "cloud_dsh"}
+	if summary != "" {
+		detail["verification"] = summary
+	}
+	if !hasWorkspaceOutput {
+		return detail
+	}
+	detail["workspace_candidate_state"] = "unfixed"
+	if receipt == nil || receipt.State != TaskWorkspacePublishSucceeded || receipt.WorkspaceID != current.WorkspaceID ||
+		current.CurrentRevision == nil || current.InputRevision == nil || len(current.ContextDigest) != sha256.Size ||
+		receipt.BaseRevision < *current.InputRevision ||
+		receipt.PublishedRevision <= receipt.BaseRevision || !validSyncDigest(receipt.ManifestSHA256) {
+		return detail
+	}
+	detail["workspace_candidate_state"] = "fixed"
+	detail["workspace_candidate"] = map[string]any{
+		"task_revision": *current.CurrentRevision, "agent_generation": current.AgentGeneration,
+		"workspace_id": receipt.WorkspaceID, "input_revision": *current.InputRevision,
+		"input_manifest_sha256": hex.EncodeToString(current.ContextDigest), "base_revision": receipt.BaseRevision,
+		"workspace_revision": receipt.PublishedRevision, "manifest_sha256": receipt.ManifestSHA256,
+	}
+	return detail
 }
 
 // Reuse the verifier's operation journal on retry. The observation is bound to
@@ -1259,7 +1558,8 @@ func prepareCloudDSHVerifiedArtifacts(details TaskDetails, step task.Step, verif
 		var existing *task.Artifact
 		for index := range details.Artifacts {
 			candidate := &details.Artifacts[index]
-			if candidate.TaskID == current.ID && candidate.BatchItemID == "" && candidate.BatchAttempt == 0 && candidate.Path == verified.Path {
+			if candidate.TaskID == current.ID && (current.CurrentRevision == nil || candidate.TaskRevision == *current.CurrentRevision) &&
+				candidate.BatchItemID == "" && candidate.BatchAttempt == 0 && candidate.Path == verified.Path {
 				existing = candidate
 				break
 			}
@@ -1303,6 +1603,11 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 			Event: task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
 		})
 		return err
+	}
+	if fields, ok := detail.(map[string]any); ok {
+		if state, _ := fields["workspace_candidate_state"].(string); state == "unfixed" {
+			step.Summary = TaskUnfixedWorkspaceCandidateSummary
+		}
 	}
 	usage = boundedTaskUsage(current, usage)
 	payload, err := agentStepEvent(step, usage, detail)
@@ -1364,15 +1669,29 @@ func cloudDSHCompletionVerificationStep(current task.Task, steps []task.Step) (t
 	var resumed task.Step
 	for _, step := range steps {
 		if step.Kind == "verification" && step.Status == task.StepRunning && step.Title == "Verify cloud task output" &&
+			current.CurrentRevision != nil &&
+			(step.TaskRevision != nil && *step.TaskRevision == *current.CurrentRevision ||
+				step.TaskRevision == nil && *current.CurrentRevision == 0) &&
 			step.Sequence > resumed.Sequence {
 			resumed = step
 		}
 	}
 	if resumed.ID != "" {
+		if resumed.TaskRevision == nil {
+			// An unbound legacy step can be attributed to the initial Task
+			// revision only; later revisions cannot prove that attribution.
+			revision := *current.CurrentRevision
+			resumed.TaskRevision = &revision
+		}
 		return resumed, nil
 	}
-	return newAgentStep(current.ID, maxStepSequence(steps)+1, "verification", task.StepRunning,
+	step, err := newAgentStep(current.ID, maxStepSequence(steps)+1, "verification", task.StepRunning,
 		"Verify cloud task output", "Checking successful file writes against the Host and committed Workspace.")
+	if err == nil && current.CurrentRevision != nil {
+		revision := *current.CurrentRevision
+		step.TaskRevision = &revision
+	}
+	return step, err
 }
 
 func (b *CloudDSHToolBroker) pauseForFileDelivery(ctx context.Context, current task.Task, details TaskDetails, intent task.FileDeliveryIntent, hasWorkspace bool) error {
@@ -1481,6 +1800,14 @@ func cloudDSHToolStepForCall(steps []task.Step, current task.Task, call ModelToo
 }
 
 func (b *CloudDSHToolBroker) pauseCompletion(ctx context.Context, current task.Task, step task.Step, reason, summary string) error {
+	if reason == "minimal_diff_violation" {
+		if current.CurrentRevision == nil || *current.CurrentRevision < 0 ||
+			step.TaskRevision != nil && *step.TaskRevision != *current.CurrentRevision {
+			return domain.NewError(domain.CodeInvalidState, "scope wait has no matching task revision")
+		}
+		revision := *current.CurrentRevision
+		step.TaskRevision = &revision
+	}
 	step.Status, step.Summary = task.StepUnknown, summary
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentPersistenceTimeout)
 	defer cancel()
@@ -1508,6 +1835,9 @@ func (b *CloudDSHToolBroker) Execute(ctx context.Context, claimed task.Task, cal
 // another tool-call budget unit. A missing result may be run only when no
 // operation exists; a checkpointed result must match a terminal ledger result.
 func (b *CloudDSHToolBroker) Reconcile(ctx context.Context, claimed task.Task, call ModelToolCall, checkpointOutput *string) (AgentToolResult, error) {
+	if result, handled, err := b.reconcileWorkspaceRangeFromPriorRevision(ctx, claimed, call, checkpointOutput); handled {
+		return mapTaskInputPendingResult(result, err)
+	}
 	ctx = b.toolActivityContext(ctx, claimed, call)
 	result, err := b.execute(ctx, claimed, call, true, checkpointOutput)
 	return mapTaskInputPendingResult(result, err)
@@ -1520,6 +1850,99 @@ func mapTaskInputPendingResult(result AgentToolResult, err error) (AgentToolResu
 	}
 	return AgentToolResult{Status: AgentToolSuperseded,
 		SupersedingMessages: append([]AgentConversationMessage(nil), pending.PendingMessages...)}, nil
+}
+
+// designReviewOnlyToolAllowed is a fail-closed allowlist for the persisted
+// design-review-only plan mode. Unknown and potentially mutating tools are
+// refused; a shell call is allowed only when it exactly matches a current,
+// typed test check in the plan.
+func (b *CloudDSHToolBroker) designReviewOnlyToolAllowed(ctx context.Context, details TaskDetails, call ModelToolCall,
+	metadata cloudDSHPlanStepArguments) bool {
+	switch call.Name {
+	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName:
+		return true
+	case cloudDSHMCPCallToolName:
+		return b.designReviewOnlyMCPCallAllowed(ctx, details.Task, call.Arguments)
+	case runtimeToolShellExec:
+		check, err := cloudDSHVerificationCheckForCall(details, metadata, call)
+		return err == nil && check != nil && check.Kind == task.PlanVerificationCheckTest && validTaskPlanVerificationCommand(*check)
+	}
+	if cloudDSHPlanStepReadTool(call.Name) {
+		return true
+	}
+	if tool, _, _, ok := parseHubTaskToolName(call.Name); ok {
+		switch tool.action {
+		case hub.ActionScreenshot, hub.ActionFiles, hub.ActionFileGet, hub.ActionFileFetch:
+			return true
+		default:
+			return false
+		}
+	}
+	if mapping, ok := runtimeToolMappingByName(call.Name); ok {
+		return runtimeToolRisk(mapping.name, json.RawMessage(call.Arguments)) == runtimeToolRiskSafe
+	}
+	return false
+}
+
+// designReviewOnlyMCPCallAllowed permits only known GitHub read tools and the
+// server's read-only Issue-baseline resolver. Arbitrary connector tools have
+// no server-authored read/write classification, so they fail closed.
+func (b *CloudDSHToolBroker) designReviewOnlyMCPCallAllowed(ctx context.Context, current task.Task, raw string) bool {
+	if len(raw) == 0 || len(raw) > maxAgentToolArgsBytes || !validAgentJSONObject([]byte(raw), maxAgentToolArgsBytes) {
+		return false
+	}
+	var request selectedMCPRequest
+	if decodeStrictRuntimeResult([]byte(raw), &request) != nil || !domain.ValidMCPConnectorID(request.ConnectorID) ||
+		request.ToolName == "" || len(request.ToolName) > 128 {
+		return false
+	}
+	selections, selectionsOK := b.store.(TaskMCPSelectionStore)
+	connectors, connectorsOK := b.store.(MCPConnectorStore)
+	if !selectionsOK || !connectorsOK {
+		return false
+	}
+	grant, err := selections.GrantSelectedTaskMCPConnector(ctx, current, request.ConnectorID)
+	if err != nil || grant.TaskID != current.ID || grant.OwnerID != current.OwnerID || grant.ConnectorID != request.ConnectorID ||
+		grant.RevokedAt != nil || grant.GrantVersion < 1 {
+		return false
+	}
+	connector, err := connectors.GetMCPConnector(ctx, grant.ConnectorOwnerID, grant.ConnectorID)
+	if err != nil || connector.ID != grant.ConnectorID || connector.OwnerID != grant.ConnectorOwnerID || !connector.Enabled ||
+		connector.Revision != grant.ConnectorRevision || connector.CredentialVersion != grant.CredentialVersion {
+		return false
+	}
+	if request.ToolName == cloudDSHMCPResolveIssueBaselineToolName {
+		return connector.EndpointURL == githubMCPScopedEndpoint && connector.GitHubRepository != ""
+	}
+	if !isGitHubMCPRemoteEndpoint(connector.EndpointURL) || !isGitHubMCPReadOnlyTool(request.ToolName) ||
+		validateTaskMCPConnectorToolSchema(grant.ToolSchema, grant.ToolSchemaSHA256) != nil {
+		return false
+	}
+	_, err = definitionForPinnedMCPTool(grant.ToolSchema, grant.ConnectorID,
+		cloudDSHMCPToolName(grant.ConnectorID, request.ToolName), request.ToolName)
+	return err == nil
+}
+
+func (b *CloudDSHToolBroker) enforceDesignReviewOnlyPlan(ctx context.Context, claimed task.Task, call ModelToolCall,
+	metadata cloudDSHPlanStepArguments) error {
+	details, err := b.currentTaskDetails(ctx, claimed)
+	if err != nil {
+		return err
+	}
+	if details.Plan == nil || details.Plan.ProductChange == nil {
+		return nil
+	}
+	productChange := details.Plan.ProductChange
+	if err := productChange.Validate(); err != nil {
+		return domain.NewError(domain.CodeInvalidState, "current product-change plan is invalid")
+	}
+	if productChange.DesignReviewOnly == nil || !*productChange.DesignReviewOnly {
+		return nil
+	}
+	if !b.designReviewOnlyToolAllowed(ctx, details, call, metadata) {
+		return domain.NewError(domain.CodeForbidden, "the current design-review-only plan permits reads, design analysis, and typed test checks only")
+	}
+	return nil
 }
 
 func (b *CloudDSHToolBroker) toolActivityContext(ctx context.Context, claimed task.Task, call ModelToolCall) context.Context {
@@ -1564,6 +1987,12 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == agentAskUserQuestionToolName {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "upstream clarification tools are not available through Morde tasks")
+	}
+	if call.Name == CloudDSHTaskWaitToolName {
+		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
+			return AgentToolResult{}, err
+		}
+		return b.executeTaskWait(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	originalCall := call
 	var planStepMetadata cloudDSHPlanStepArguments
@@ -1612,6 +2041,25 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == cloudDSHTaskPlanToolName {
 		return b.executeTaskPlan(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if call.Name == CloudDSHPlanVerificationToolName {
+		return b.executePlanVerificationRead(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, planStepMetadata); err != nil {
+		return AgentToolResult{}, err
+	}
+	if call.Name != agentAskUserToolName && !cloudDSHRequirementRebaseReadOnlyTool(call.Name) {
+		details, err := b.currentTaskDetails(ctx, claimed)
+		if err != nil {
+			return AgentToolResult{}, err
+		}
+		if cloudDSHTaskPlanRequirementRebasePending(details) {
+			if previous := details.PreviousRevisionPlan; previous != nil && previous.RequirementManifest == nil {
+				return AgentToolResult{Status: AgentToolFailed, Output: legacyVerificationRecoveryInstructions(previous)}, nil
+			}
+			return AgentToolResult{Status: AgentToolFailed,
+				Output: "Reconcile every prior verification requirement in requirement_rebase before executing this operation."}, nil
+		}
 	}
 	claimed, target, routed, err := b.refreshDeferredTask(ctx, claimed)
 	if err != nil {
@@ -1922,6 +2370,13 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if approvalCall && pendingApproval.Status == task.PendingRequestPending {
 		step.Status, step.Title, step.Summary = task.StepWaitingUser, "Approval required: "+call.Name, pendingApproval.Content
+		if pendingApproval.WaitScope == "step" {
+			return AgentToolResult{Status: AgentToolNeedsUser, Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+				DeferredGate: &AgentToolDeferredGate{RequestID: pendingApproval.ID, RequestVersion: pendingApproval.Version,
+					RequestKind: "approval", TaskRevision: *pendingApproval.TaskRevision, StepID: request.StepID,
+					CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), pendingApproval.RequestHash...),
+					OperationKey: pendingApproval.OperationKey, OperationID: pendingApproval.OperationID}}, nil
+		}
 		if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "approval_required", "task.waiting_user", AgentApprovalRequest{
 			Object: pendingApproval.Object, Content: pendingApproval.Content, Impact: pendingApproval.Impact,
 			RejectionConsequence: pendingApproval.RejectionConsequence,
@@ -2504,6 +2959,10 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	if err != nil || !utf8.ValidString(call.CallID) {
 		return AgentToolResult{}, domain.InvalidArgument("clarification_request", "dsh clarification call is invalid")
 	}
+	requestHash, err := agentOperationHash(call.Name, json.RawMessage(call.Arguments))
+	if err != nil {
+		return AgentToolResult{}, domain.InvalidArgument("clarification_request", "dsh clarification call is invalid")
+	}
 	details, err := b.store.GetTask(ctx, claimed.ID, claimed.OwnerID)
 	if err != nil {
 		return AgentToolResult{}, err
@@ -2530,10 +2989,28 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		matched = request
 	}
 	if matched != nil {
+		if matched.WaitScope == task.WaitScopeStep {
+			if matched.TaskRevision == nil || current.CurrentRevision == nil || *matched.TaskRevision != *current.CurrentRevision ||
+				call.TaskFence == nil || call.TaskFence.TaskRevision != *current.CurrentRevision ||
+				matched.BlockedStepID == "" || matched.ToolName != call.Name || !bytes.Equal(matched.RequestHash, requestHash[:]) {
+				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+			if _, err := cloudDSHToolCallProgress(ctx, current, call); err != nil {
+				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+		}
 		switch matched.Status {
 		case task.ClarificationPending:
 			if matched.Answer != "" || matched.RespondedAt != nil {
 				return AgentToolResult{Status: AgentToolUnknown}, nil
+			}
+			if matched.WaitScope == "step" {
+				return AgentToolResult{Status: AgentToolNeedsUser,
+					Output: "This clarification is waiting for your response. Continue only with independent authorized work.",
+					DeferredGate: &AgentToolDeferredGate{RequestID: matched.ID, RequestVersion: matched.Version,
+						RequestKind: "clarification", TaskRevision: *matched.TaskRevision, StepID: matched.BlockedStepID,
+						CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), matched.RequestHash...),
+						OperationKey: matched.OperationKey, OperationID: matched.OperationID}}, nil
 			}
 			return AgentToolResult{Status: AgentToolNeedsUser}, nil
 		case task.ClarificationAnswered:
@@ -2597,12 +3074,30 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 		ID: id, TaskID: current.ID, Version: version, ModelStepID: modelStep.ID,
 		CallID: call.CallID, Question: input.Question, Questions: input.Questions,
 		AnswerFormat: task.ClarificationAnswerStructured, Status: task.ClarificationPending,
+		RequestHash: append([]byte(nil), requestHash[:]...), OperationKey: agentOperationKey(call.CallID),
 	}
 	if len(input.Questions) == 0 {
 		request.AnswerFormat = task.ClarificationAnswerFreeText
 	}
+	if current.CurrentRevision != nil {
+		revision := *current.CurrentRevision
+		if call.TaskFence == nil || call.TaskFence.TaskRevision != revision {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "DSH clarification revision fence changed")
+		}
+		request.WaitScope, request.BlockedStepID, request.TaskRevision = "step", step.ID, &revision
+		request.ToolName = call.Name
+	}
 	usage := cloneTaskUsage(current.Usage)
 	usage.ToolCalls++
+	var toolCallProgress *TaskToolCallProgress
+	if request.WaitScope == task.WaitScopeStep {
+		progress, progressErr := cloudDSHToolCallProgress(ctx, current, call)
+		if progressErr != nil {
+			return AgentToolResult{}, progressErr
+		}
+		progress.Phase, progress.DetailState = string(step.Status), "not_recorded"
+		toolCallProgress = &progress
+	}
 	payload, err := agentStepEvent(step, usage, map[string]any{
 		"clarification_id": request.ID, "clarification_version": request.Version,
 		"call_id": call.CallID, "source": "cloud_dsh",
@@ -2610,17 +3105,29 @@ func (b *CloudDSHToolBroker) clarify(ctx context.Context, claimed task.Task, cal
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	status, waitingReason, eventType := task.StatusWaitingUser, "clarification_required", "task.waiting_user"
+	if request.WaitScope == "step" {
+		status, waitingReason, eventType = task.StatusRunning, "", "task.step_waiting_user"
+	}
 	_, err = b.store.CommitTaskProgress(ctx, TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
-		Status: task.StatusWaitingUser, CurrentStep: step.ID, Result: current.Result,
-		WaitingReason: "clarification_required", Usage: usage,
-		Steps: []task.Step{modelStep, step}, Event: task.Event{TaskID: current.ID, Type: "task.waiting_user", Payload: payload},
+		Status: status, CurrentStep: step.ID, Result: current.Result,
+		WaitingReason: waitingReason, Usage: usage, ToolCall: toolCallProgress,
+		Steps: []task.Step{modelStep, step}, Event: task.Event{TaskID: current.ID, Type: eventType, Payload: payload},
 		ClarificationRequest: request,
 	})
 	if err != nil {
 		return AgentToolResult{}, err
 	}
-	return AgentToolResult{Status: AgentToolNeedsUser}, nil
+	result := AgentToolResult{Status: AgentToolNeedsUser}
+	if request.WaitScope == "step" && request.TaskRevision != nil {
+		result.Output = "This clarification is waiting for your response. Continue only with independent authorized work."
+		result.DeferredGate = &AgentToolDeferredGate{RequestID: request.ID, RequestVersion: request.Version,
+			RequestKind: "clarification", TaskRevision: *request.TaskRevision, StepID: request.BlockedStepID,
+			CallID: call.CallID, ToolName: call.Name, RequestHash: append([]byte(nil), request.RequestHash...),
+			OperationKey: request.OperationKey, OperationID: request.OperationID}
+	}
+	return result, nil
 }
 
 // reconcileCheckpointedCall resolves an operation already present in the
@@ -2792,7 +3299,67 @@ func (b *CloudDSHToolBroker) PauseRecovery(ctx context.Context, claimed task.Tas
 // recovery stage. The worker must not pass the underlying runtime error.
 func (b *CloudDSHToolBroker) PauseRecoveryDiagnostic(ctx context.Context, claimed task.Task, diagnostic AgentRecoveryDiagnostic) error {
 	diagnostic = safeAgentRecoveryDiagnostic(diagnostic)
+	if diagnostic.ReasonCode == AgentRecoveryReasonRuntimeProtocolMismatch {
+		// This diagnosis needs the stopped-Agent Store fence below.
+		diagnostic.ReasonCode = AgentRecoveryReasonUnclassifiedRuntime
+	}
 	return b.pauseRecovery(ctx, claimed, AgentModelFailureDiagnostic{}, diagnostic)
+}
+
+// PauseStoppedRecoveryDiagnostic only reports a proven protocol mismatch for
+// an earlier Agent. The Store checks the exact stopped Agent and its receipt
+// while holding the Task lease; no claim is made about earlier side effects.
+func (b *CloudDSHToolBroker) PauseStoppedRecoveryDiagnostic(ctx context.Context, claimed task.Task, diagnostic AgentRecoveryDiagnostic) error {
+	if ctx == nil || diagnostic.Stage != AgentRecoveryStageCloudDSHRun || diagnostic.ReasonCode != AgentRecoveryReasonRuntimeProtocolMismatch ||
+		claimed.AgentGeneration < 1 || claimed.AgentInstanceID == "" || claimed.AgentSessionID == "" || claimed.Authorization.Version < 1 ||
+		claimed.CurrentRevision == nil || claimed.DesiredRevision == nil || *claimed.CurrentRevision != *claimed.DesiredRevision {
+		return domain.InvalidArgument("recovery", "stopped recovery diagnostic is invalid")
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentPersistenceTimeout)
+	defer cancel()
+	details, err := b.store.GetTask(persistCtx, claimed.ID, claimed.OwnerID)
+	if err != nil {
+		return err
+	}
+	current := details.Task
+	if current.Status != task.StatusRunning || current.Lease.Owner != claimed.Lease.Owner || current.Lease.Version != claimed.Lease.Version ||
+		current.Lease.ExpiresAt == nil || !current.Lease.ExpiresAt.After(time.Now()) ||
+		current.AgentGeneration != claimed.AgentGeneration || current.AgentInstanceID != claimed.AgentInstanceID ||
+		current.AgentSessionID != claimed.AgentSessionID || current.Authorization.Version != claimed.Authorization.Version ||
+		current.CurrentRevision == nil || current.DesiredRevision == nil || *current.CurrentRevision != *claimed.CurrentRevision ||
+		*current.DesiredRevision != *current.CurrentRevision || current.CheckpointThroughSequence != claimed.CheckpointThroughSequence ||
+		!bytes.Equal(current.CheckpointDigest, claimed.CheckpointDigest) {
+		return domain.NewError(domain.CodeConflict, "stopped Task recovery fence changed")
+	}
+	step, err := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepUnknown,
+		"任务恢复失败", terminalDeliveryRuntimeProtocolMismatchDiagnosis)
+	if err != nil {
+		return err
+	}
+	payload, err := agentStepEvent(step, current.Usage, map[string]any{"phase": "recovery", "source": "cloud_dsh",
+		"recovery_stage": AgentRecoveryStageCloudDSHRun, "recovery_reason": AgentRecoveryReasonRuntimeProtocolMismatch})
+	if err != nil {
+		return err
+	}
+	var event map[string]any
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return err
+	}
+	event["reason"] = "dsh_recovery_unresolved"
+	payload, err = json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	_, err = b.store.CommitTaskProgress(persistCtx, TaskProgress{
+		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+		Status: task.StatusWaitingUser, CurrentStep: step.ID, Result: current.Result, WaitingReason: "dsh_recovery_unresolved",
+		Usage: current.Usage, Steps: []task.Step{step}, Event: task.Event{TaskID: current.ID, Type: "task.waiting_user", Payload: payload},
+		StoppedRecoveryFence: &TaskStoppedRecoveryFence{AgentInstanceID: current.AgentInstanceID,
+			AgentGeneration: current.AgentGeneration, AgentSessionID: current.AgentSessionID,
+			AuthorizationVersion: current.Authorization.Version, TaskRevision: *current.CurrentRevision,
+			CheckpointThroughSequence: current.CheckpointThroughSequence, CheckpointDigest: append([]byte(nil), current.CheckpointDigest...)},
+	})
+	return err
 }
 
 // PauseModelRecovery records an allowlisted model failure category without
@@ -2823,17 +3390,73 @@ func (b *CloudDSHToolBroker) PauseModelRecoveryAfterLadderExhaustion(ctx context
 }
 
 func safeAgentRecoveryDiagnostic(value AgentRecoveryDiagnostic) AgentRecoveryDiagnostic {
-	if value.Stage != AgentRecoveryStageCloudDSHRun {
-		value.Stage = ""
-	}
-	if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime && value.ReasonCode != AgentRecoveryReasonRuntimeStartFailedBeforeDispatch {
-		value.ReasonCode = ""
+	switch value.Stage {
+	case AgentRecoveryStageCloudDSHRun:
+		if value.ReasonCode != AgentRecoveryReasonUnclassifiedRuntime && value.ReasonCode != AgentRecoveryReasonRuntimeStartFailedBeforeDispatch &&
+			value.ReasonCode != AgentRecoveryReasonRuntimeStartInvalid && value.ReasonCode != AgentRecoveryReasonRuntimeProtocolMismatch {
+			value.ReasonCode = ""
+		}
+		value.FailureStage = ""
+	case AgentRecoveryStageCloudDSHStartup:
+		if !IsCloudDSHFreshStartupFailure(value.ReasonCode) {
+			return AgentRecoveryDiagnostic{}
+		}
+		switch value.FailureStage {
+		case "pre_model_tool_setup", "pre_model_session_setup", "pre_model_runtime_transport", "pre_model_runtime_frame",
+			"pre_model_handshake", "pre_model_pending_messages", "pre_model_initial_input", "pre_model_start_frame",
+			"pre_model_runtime_reported_failure", "pre_model_checkpoint_read", "pre_model_checkpoint_write",
+			"pre_model_checkpoint_persist", "pre_model_model_admission", "task_protocol_start_invalid",
+			"task_child_start_failed", "task_guardian_arm", "task_guardian_started", "task_process_admission_rejected",
+			"task_process_admission_send", "task_protocol_admission_rejected", "task_start_frame_invalid", "task_start_frame_send",
+			"runtime_control_read", "runtime_control_ready", "runtime_control_start", "runtime_control_start_validation",
+			"runtime_handshake_response", "runtime_handshake_timeout", "runtime_handshake_write", "runtime_process_pipes",
+			"runtime_supervisor_start", "runtime_protocol_mismatch", "stale_runtime_recovery", "container_attach", "container_create",
+			"container_preflight", "container_preflight_cleanup", "container_start", "container_started_inspect",
+			"guardian_arm", "guardian_arm_cleanup", "guardian_started", "image_validation", "launch_identity",
+			"script_path", "startup_expired", "workspace_mount":
+		default:
+			value.FailureStage = ""
+		}
+	default:
+		return AgentRecoveryDiagnostic{}
 	}
 	return value
 }
 
+// IsCloudDSHFreshStartupFailure is the closed set of failures that the Worker
+// may report only after proving that the fresh Task did not dispatch work.
+func IsCloudDSHFreshStartupFailure(reason string) bool {
+	switch reason {
+	case AgentRecoveryReasonFreshWebModelToolsUnsupported, AgentRecoveryReasonFreshWebToolsDisabled,
+		AgentRecoveryReasonFreshWebToolsUnavailable, AgentRecoveryReasonFreshWebCapabilityUnavailable, AgentRecoveryReasonFreshSelectedMCPToolCapacity,
+		AgentRecoveryReasonFreshRuntimeStartFailed, AgentRecoveryReasonFreshRuntimeStartInvalid, AgentRecoveryReasonFreshRuntimeProtocolMismatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func freshCloudDSHStartupFenceMatches(claimed, current task.Task) bool {
+	if current.CheckpointThroughSequence != -1 || len(current.CheckpointDigest) != 0 ||
+		claimed.AgentGeneration < 0 || claimed.AgentGeneration > 1 || current.AgentGeneration != claimed.AgentGeneration ||
+		current.AgentInstanceID != claimed.AgentInstanceID || current.AgentSessionID != claimed.AgentSessionID ||
+		current.Authorization.Version < 1 || current.Authorization.Version != claimed.Authorization.Version ||
+		current.CurrentRevision == nil || claimed.CurrentRevision == nil || current.DesiredRevision == nil ||
+		*current.CurrentRevision != *claimed.CurrentRevision || *current.DesiredRevision != *current.CurrentRevision {
+		return false
+	}
+	return current.AgentGeneration == 0 && current.AgentInstanceID == "" && current.AgentSessionID == "" ||
+		current.AgentGeneration == 1 && current.AgentInstanceID != "" && current.AgentSessionID != ""
+}
+
 func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentModelFailureDiagnostic {
-	if value.Stage != "model_response_validation" && value.Stage != "model_call_reservation" {
+	switch value.Stage {
+	case "model_response_validation", "model_call_reservation":
+	case "model_gateway":
+		if value.ReasonCode != TaskModelRetryAfterHorizonReason && value.ReasonCode != TaskModelRecoveryAttemptsExhaustedReason {
+			value.Stage = ""
+		}
+	default:
 		value.Stage = ""
 	}
 	switch value.Category {
@@ -2857,6 +3480,14 @@ func safeAgentModelFailureDiagnostic(value AgentModelFailureDiagnostic) AgentMod
 		"task_budget_reservation_exceeded", TaskModelToolBatchTruncatedReason, TaskModelOutputLimitNoVisibleResultReason:
 	case TaskModelBudgetStageMinimumReason:
 		if value.Stage != "model_call_reservation" || value.Category != "quota_exhausted" {
+			value.ReasonCode = ""
+		}
+	case TaskModelRetryAfterHorizonReason:
+		if value.Stage != "model_gateway" || value.Category != "rate_limited" {
+			value.ReasonCode = ""
+		}
+	case TaskModelRecoveryAttemptsExhaustedReason:
+		if value.Stage != "model_gateway" || (value.Category != "rate_limited" && value.Category != "unavailable") {
 			value.ReasonCode = ""
 		}
 	default:
@@ -2887,9 +3518,44 @@ func (b *CloudDSHToolBroker) pauseRecovery(ctx context.Context, claimed task.Tas
 		current.Lease.ExpiresAt == nil || !current.Lease.ExpiresAt.After(time.Now()) {
 		return nil
 	}
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHStartup &&
+		freshCloudDSHStartupFenceMatches(claimed, current) {
+		summary := TaskTerminalDeliveryFailureExplanation(recoveryDiagnostic.ReasonCode)
+		step, stepErr := newAgentStep(current.ID, maxStepSequence(details.Steps)+1, "verification", task.StepFailed,
+			"任务启动失败", summary)
+		if stepErr != nil {
+			return stepErr
+		}
+		metadata := map[string]any{"phase": "startup", "source": "cloud_dsh", "recovery_stage": recoveryDiagnostic.Stage,
+			"recovery_reason": recoveryDiagnostic.ReasonCode}
+		if recoveryDiagnostic.FailureStage != "" {
+			metadata["startup_stage"] = recoveryDiagnostic.FailureStage
+		}
+		payload, payloadErr := agentStepEvent(step, current.Usage, metadata)
+		if payloadErr != nil {
+			return payloadErr
+		}
+		_, commitErr := b.store.CommitTaskProgress(persistCtx, TaskProgress{
+			TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
+			Status: task.StatusFailed, CurrentStep: step.ID, Result: current.Result, Usage: current.Usage,
+			Steps: []task.Step{step}, Event: task.Event{TaskID: current.ID, Type: "task.result", Payload: payload},
+			FreshStartupFence: &TaskFreshStartupFence{AgentInstanceID: current.AgentInstanceID,
+				AgentGeneration: current.AgentGeneration, AgentSessionID: current.AgentSessionID,
+				AuthorizationVersion: current.Authorization.Version},
+		})
+		return commitErr
+	}
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHStartup {
+		// A stale or restored Task cannot inherit the fresh attempt's no-dispatch proof.
+		recoveryDiagnostic = AgentRecoveryDiagnostic{Stage: AgentRecoveryStageCloudDSHRun, ReasonCode: AgentRecoveryReasonUnclassifiedRuntime}
+	}
 	title := "Review cloud task recovery"
 	summary := "The recovered cloud task could not be safely resumed; it has been paused for review."
 	waitingReason := "dsh_recovery_unresolved"
+	if recoveryDiagnostic.Stage == AgentRecoveryStageCloudDSHRun && recoveryDiagnostic.ReasonCode == AgentRecoveryReasonRuntimeStartInvalid {
+		title = "任务恢复失败"
+		summary = "任务恢复时，执行环境未接受启动信息；先前操作是否完成仍需核对。请联系管理员检查服务和执行环境版本。"
+	}
 	if diagnostic.Category != "" {
 		summary = "The model request could not be verified (category: " + diagnostic.Category + "); retry after checking the model connection."
 		if diagnostic.Stage != "" {
@@ -2925,6 +3591,13 @@ func (b *CloudDSHToolBroker) pauseRecovery(ctx context.Context, claimed task.Tas
 	if diagnostic.Category == "rate_limited" || diagnostic.Category == "provider_rate_limited" {
 		title = "模型服务暂时限流"
 		summary = "模型服务暂时限流，任务已暂停；本次调用结果和用量如尚未确认，需先核对后再恢复。"
+		if diagnostic.ReasonCode == TaskModelRetryAfterHorizonReason {
+			summary = "模型服务要求等待超过 24 小时，任务已暂停。已完成的操作和结果仍保留在当前任务中。"
+		}
+	}
+	if diagnostic.ReasonCode == TaskModelRecoveryAttemptsExhaustedReason {
+		title = "模型重试已耗尽"
+		summary = "两次重试均被模型服务拒绝，任务已暂停。已完成的操作和结果仍保留在当前任务中。"
 	}
 	if diagnostic.Category == "attachment_reader_unavailable" {
 		title = "当前模型无法读取附件"
@@ -3003,6 +3676,7 @@ func modelFailureToolNotDispatched(diagnostic AgentModelFailureDiagnostic) bool 
 }
 
 func (b *CloudDSHToolBroker) commitResult(ctx context.Context, current task.Task, step task.Step, usage task.Usage, name string, result AgentToolResult) (AgentToolResult, error) {
+	ctx = withReconciledTaskToolActivity(ctx)
 	capture := taskStepOutputCaptureExecutionFromContext(ctx)
 	ctx = withTaskToolShellExecutionEvidence(ctx, name, result)
 	if result.Status == AgentToolFailed {
@@ -3038,6 +3712,7 @@ var safeRuntimeToolFailureCodes = map[string]struct{}{
 	"invalid_runtime_result":      {},
 	"invalid_shell_result":        {},
 	"invalid_window_list":         {},
+	"project_gate_unavailable":    {},
 	"runtime_operation_failed":    {},
 }
 
@@ -3048,6 +3723,10 @@ func safeCloudDSHToolFailureResult(name string, result AgentToolResult) AgentToo
 	if name == runtimeToolShellExec {
 		var shell taskStepShellOutput
 		if decodeStrictRuntimeResult([]byte(result.Output), &shell) == nil && shell.ExitCode >= 0 && shell.ExitCode <= 255 {
+			var snapshotBefore, snapshotAfter string
+			if validSyncDigest(shell.WorkspaceSnapshotSHA256Before) && validSyncDigest(shell.WorkspaceSnapshotSHA256After) {
+				snapshotBefore, snapshotAfter = shell.WorkspaceSnapshotSHA256Before, shell.WorkspaceSnapshotSHA256After
+			}
 			canonical, err := json.Marshal(taskStepShellOutput{
 				ExitCode: shell.ExitCode, TimedOut: shell.TimedOut,
 				StdoutTruncated: shell.StdoutTruncated || shell.Stdout != "",
@@ -3056,6 +3735,7 @@ func safeCloudDSHToolFailureResult(name string, result AgentToolResult) AgentToo
 				WorkspaceViewID: shell.WorkspaceViewID, WorkspaceCheckpointRevision: shell.WorkspaceCheckpointRevision,
 				WorkspaceManifestSHA256Before: shell.WorkspaceManifestSHA256Before,
 				WorkspaceManifestSHA256After:  shell.WorkspaceManifestSHA256After, VerificationCheck: shell.VerificationCheck,
+				WorkspaceSnapshotSHA256Before: snapshotBefore, WorkspaceSnapshotSHA256After: snapshotAfter,
 			})
 			if err == nil {
 				result.Output = string(canonical)
@@ -3356,6 +4036,12 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	if err != nil {
 		return AgentToolResult{}, err
 	}
+	// A retry may already own a durable step. Resolve that identity before the
+	// approval card records which step it blocks.
+	step, _, err = b.prepareTaskToolStep(ctx, current, step)
+	if err != nil {
+		return AgentToolResult{}, err
+	}
 	// EvidencePointer anchors the card to the step whose command and output
 	// justify the action; TotalCostMicros is the billing snapshot at card
 	// creation. Both are set here because only this pause owns the step and
@@ -3368,14 +4054,36 @@ func (b *CloudDSHToolBroker) pauseForApproval(ctx context.Context, current task.
 	pending.TotalCostMicros = totalCostMicros
 	revision := *current.CurrentRevision
 	pending.TaskRevision = &revision
+	pending.WaitScope = "step"
+	pending.BlockedStepID = step.ID
+	pending.OperationKey = request.OperationKey
+	pending.OperationID = request.OperationID
+	deferredToolName, deferredHash := request.Call.Name, hash
+	if preparation.TriggerRule == task.ApprovalTriggerExternalMCPTool {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if ok && (activity.call.CallID != request.Call.CallID || len(activity.digest) != sha256.Size) {
+			return AgentToolResult{}, domain.NewError(domain.CodeInvalidState, "external MCP approval has no exact model call")
+		}
+		if ok {
+			deferredToolName, deferredHash = activity.call.Name, activity.digest
+		}
+	}
 	step.Status, step.Summary = task.StepWaitingUser, preparation.Approval.Content
 	if !strings.HasPrefix(step.Title, "Run cloud dsh MCP tool: ") {
 		step.Title = "Approval required: " + request.Call.Name
 	}
-	if err := b.commitProgress(ctx, current, step, usage, task.StatusWaitingUser, "approval_required", "task.waiting_user", preparation.Approval, pending); err != nil {
+	approvalDetail := map[string]any{
+		"pending_request_id": pending.ID, "pending_request_version": pending.Version,
+		"pending_request_kind": "approval", "approval": preparation.Approval,
+	}
+	if err := b.commitProgress(ctx, current, step, usage, task.StatusRunning, "", "task.step_waiting_user", approvalDetail, pending); err != nil {
 		return AgentToolResult{}, err
 	}
-	return AgentToolResult{Status: AgentToolNeedsUser}, nil
+	return AgentToolResult{Status: AgentToolNeedsUser,
+		Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+		DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
+			TaskRevision: revision, StepID: step.ID, CallID: request.Call.CallID, ToolName: deferredToolName,
+			RequestHash: append([]byte(nil), deferredHash...), OperationKey: request.OperationKey, OperationID: request.OperationID}}, nil
 }
 
 func (b *CloudDSHToolBroker) commitApprovalMismatch(ctx context.Context, current task.Task, name string, steps []task.Step) (AgentToolResult, error) {
@@ -3461,6 +4169,9 @@ func (b *CloudDSHToolBroker) prepareTaskToolStep(ctx context.Context, current ta
 			return task.Step{}, nil, domain.NewError(domain.CodeIdempotencyConflict, "tool call identity was reused with different inputs")
 		}
 		step.ID, step.Sequence = existing.ID, existing.Sequence
+		if activity.call.TaskModelEvidence == nil && (existing.DetailState == "available" || existing.DetailState == "expired") {
+			activity.call.TaskModelEvidence = b.priorTaskStepModelReference(ctx, current, existing)
+		}
 		break
 	}
 	call, err := taskToolCallProgress(activity, step)
@@ -3500,6 +4211,17 @@ func (b *CloudDSHToolBroker) commitProgressWithPersonalHistoryReadFence(ctx cont
 	payload, err := agentStepEvent(step, usage, detail)
 	if err != nil {
 		return err
+	}
+	if eventType == "task.waiting_user" && (waitingReason == "dsh_recovery_unresolved" || waitingReason == task.WaitingReasonLegacyRequirementsUnresolved) {
+		var event map[string]any
+		if err := json.Unmarshal(payload, &event); err != nil {
+			return err
+		}
+		event["reason"] = waitingReason
+		payload, err = json.Marshal(event)
+		if err != nil {
+			return err
+		}
 	}
 	progress := TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,

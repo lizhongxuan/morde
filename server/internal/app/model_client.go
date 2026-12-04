@@ -80,6 +80,10 @@ type ModelToolCall struct {
 	CurrentTaskTurnMessageID string `json:"-"`
 	// TaskFence is attached at broker dispatch; its checkpoint head may advance past the model request.
 	TaskFence *ModelTaskFence `json:"-"`
+	// GateResolution binds recovery to a decision for this exact parked call.
+	GateResolution *AgentToolDeferredGate `json:"-"`
+	// TaskModelEvidence links a Worker-verified tool request to the settled model response that issued it.
+	TaskModelEvidence *TaskToolModelReference `json:"-"`
 }
 
 type ModelUsage struct {
@@ -120,6 +124,7 @@ type ModelResponse struct {
 	KnownTextTruncation   bool                       `json:"-"`
 	ProviderReportedModel string                     `json:"-"`
 	TaskValidationReview  *TaskValidationReviewModel `json:"-"`
+	TaskModelEvidence     *TaskToolModelReference    `json:"-"`
 }
 
 type ModelCapabilities struct {

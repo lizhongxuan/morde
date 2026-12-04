@@ -305,6 +305,149 @@ func TestConnectorClientRejectsInvalidOrAmbiguousMCPImages(t *testing.T) {
 	}
 }
 
+func TestConnectorClientReturnsBoundedEmbeddedMCPResources(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource *sdk.ResourceContents
+		wantText string
+		wantBlob []byte
+		isBlob   bool
+	}{
+		{
+			name:     "empty text resource",
+			resource: &sdk.ResourceContents{URI: "github://repo/empty.txt", MIMEType: "text/plain"},
+		},
+		{
+			name:     "utf8 text resource",
+			resource: &sdk.ResourceContents{URI: "github://repo/readme.md", MIMEType: "text/markdown", Text: "hello 世界"},
+			wantText: "hello 世界",
+		},
+		{
+			name:     "binary blob resource",
+			resource: &sdk.ResourceContents{URI: "github://repo/image.bin", MIMEType: "application/octet-stream", Blob: []byte{0xff, 0x00, 0x01}},
+			wantBlob: []byte{0xff, 0x00, 0x01},
+			isBlob:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := decodeConnectorToolResult(&sdk.CallToolResult{Content: []sdk.Content{
+				&sdk.TextContent{Text: "file read"}, &sdk.EmbeddedResource{Resource: tc.resource},
+			}})
+			if result.UnsupportedContent || result.IsError || len(result.Text) != 1 || result.Text[0] != "file read" || len(result.Resources) != 1 {
+				t.Fatalf("decoded resource result = %#v; want one supported embedded resource", result)
+			}
+			resource := result.Resources[0]
+			if resource.URI != tc.resource.URI || resource.MediaType != tc.resource.MIMEType || resource.Text != tc.wantText ||
+				resource.IsBlob != tc.isBlob || !bytes.Equal(resource.Blob, tc.wantBlob) {
+				t.Fatalf("decoded resource = %#v; want URI/media/content preserved", resource)
+			}
+		})
+	}
+}
+
+func TestConnectorClientRejectsUnsupportedEmbeddedMCPResources(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content []sdk.Content
+		isError bool
+	}{
+		{
+			name: "empty URI",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				Text: "file",
+			}}},
+		},
+		{
+			name: "non UTF-8 text",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Text: string([]byte{0xff}),
+			}}},
+		},
+		{
+			name: "URI over durable limit",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/" + strings.Repeat("x", 2048), Text: "file",
+			}}},
+		},
+		{
+			name: "URI control character",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/\nfile", Text: "file",
+			}}},
+		},
+		{
+			name: "MIME type over durable limit",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", MIMEType: strings.Repeat("x", 257), Text: "file",
+			}}},
+		},
+		{
+			name: "MIME type control character",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", MIMEType: "text/plain\r", Text: "file",
+			}}},
+		},
+		{
+			name: "oversized text",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Text: strings.Repeat("x", (64<<10)+1),
+			}}},
+		},
+		{
+			name: "encoded blob over durable limit",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Blob: bytes.Repeat([]byte{0xff}, (64<<10)/4*3+1),
+			}}},
+		},
+		{
+			name: "oversized blob",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Blob: bytes.Repeat([]byte{0xff}, (64<<10)+1),
+			}}},
+		},
+		{
+			name: "combined content exceeds limit",
+			content: []sdk.Content{
+				&sdk.TextContent{Text: strings.Repeat("x", 25<<10)},
+				&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+					URI: "github://repo/file", Text: strings.Repeat("y", 40<<10),
+				}},
+			},
+		},
+		{
+			name: "both text and blob",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Text: "file", Blob: []byte("file"),
+			}}},
+		},
+		{
+			name: "multiple resources",
+			content: []sdk.Content{
+				&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{URI: "github://repo/one", Text: "one"}},
+				&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{URI: "github://repo/two", Text: "two"}},
+			},
+		},
+		{
+			name:    "resource link",
+			content: []sdk.Content{&sdk.ResourceLink{URI: "https://example.test/file", Name: "file"}},
+		},
+		{
+			name: "error result with resource",
+			content: []sdk.Content{&sdk.EmbeddedResource{Resource: &sdk.ResourceContents{
+				URI: "github://repo/file", Text: "file",
+			}}},
+			isError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := decodeConnectorToolResult(&sdk.CallToolResult{Content: tc.content, IsError: tc.isError})
+			if !result.UnsupportedContent || len(result.Resources) != 0 {
+				t.Fatalf("decoded resource result = %#v; want fail-closed unsupported result", result)
+			}
+		})
+	}
+}
+
 func connectorTestPNG(t *testing.T, width, height int) []byte {
 	t.Helper()
 	var encoded bytes.Buffer

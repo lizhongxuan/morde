@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -220,10 +221,27 @@ func TestCloudDSHCoordinatorFallsBackWhenAccountRuntimeStartupFails(t *testing.T
 	}
 	models.directDecision = app.ConversationRouteDecision{Action: app.ConversationRouteNew, ModelOutput: `{"action":"new"}`}
 	decision, err = coordinator.ClassifyConversationRoute(context.Background(), claim, value)
-	if err != nil || decision.Action != app.ConversationRouteClarify || !strings.Contains(decision.Question, "执行服务暂时不可用") ||
+	if !errors.Is(err, startupErr) || decision.Action != "" ||
 		models.directCalls != 2 || manager.acquireCalls != 2 || models.completeCalls != 0 {
 		t.Fatalf("runtime startup task guard = %+v, err=%v; direct calls=%d runtime calls=%d DSH model calls=%d",
 			decision, err, models.directCalls, manager.acquireCalls, models.completeCalls)
+	}
+}
+
+func TestCloudDSHCoordinatorPreservesStartupStageWhenFallbackFails(t *testing.T) {
+	claim, value := coordinatorTestClaimAndContext()
+	startupErr := cloudDSHStartupFailure("runtime_protocol_mismatch", "runtime handshake failed", nil)
+	fallbackErr := domain.NewError(domain.CodeUpstreamError, "model gateway unavailable")
+	models := &coordinatorTestModels{directErr: fallbackErr}
+	coordinator := &CloudDSHConversationCoordinator{options: CloudDSHConversationCoordinatorOptions{
+		Models: models, Checkpoints: &coordinatorTestCheckpoints{head: app.ConversationCoordinatorCheckpointHead{Through: -1}},
+	}, runtimes: &coordinatorTestRuntimeManager{acquireErr: startupErr}}
+
+	_, err := coordinator.ClassifyConversationRoute(context.Background(), claim, value)
+	if !errors.Is(err, fallbackErr) || domain.CodeOf(err) != domain.CodeUpstreamError ||
+		cloudDSHSafeRuntimeStartupStage(err) != "runtime_protocol_mismatch" || models.directCalls != 1 {
+		t.Fatalf("fallback failure lost its cause or startup stage: err=%v stage=%q calls=%d",
+			err, cloudDSHSafeRuntimeStartupStage(err), models.directCalls)
 	}
 }
 
@@ -569,7 +587,7 @@ func TestCloudDSHCoordinatorRunsBoundedSummarySessionThroughDSH(t *testing.T) {
 	}
 	previousSummary := "The user prefers concise Chinese responses."
 	previousDigest := sha256.Sum256([]byte(previousSummary))
-	inputDigest, err := conversationSummaryOperationInputDigest(scope, 1, 1, previousDigest[:], "p1234567", 32_768, false, sources)
+	inputDigest, err := conversationSummaryOperationInputDigest(scope, 1, 1, previousDigest[:], "p1234567", 32_768, false, nil, sources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -815,5 +833,42 @@ func TestCloudDSHCoordinatorRejectsPreviewForAnotherMessage(t *testing.T) {
 	}
 	if manager.acquireCalls != 0 {
 		t.Fatalf("mismatched preview crossed the runtime boundary: acquire=%d", manager.acquireCalls)
+	}
+}
+
+func TestCloudDSHCoordinatorOutputBudgetAccountsForDSHFraming(t *testing.T) {
+	const window = 8192
+	soul, err := os.ReadFile("../app/SOUL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := &coordinatorTestModels{routeWindow: window, routeWindowKnown: true}
+	coordinator := &CloudDSHConversationCoordinator{options: CloudDSHConversationCoordinatorOptions{Models: models}}
+	fitsActual := func(size int) bool {
+		text := strings.Repeat("x", size)
+		request := app.ModelRequest{Instructions: string(soul) + "\n\n", MaxOutputTokens: app.MaxConversationRouteModelOutputTokens,
+			Input: []app.ModelInput{{Type: "message", Role: "user", Parts: []app.ModelContentPart{{Type: "text", Text: text}}}}}
+		return app.ConversationRouteInputFitsContextWindow(request, window)
+	}
+	const limit = 32768
+	if !fitsActual(1) || fitsActual(limit) {
+		t.Fatal("test request does not cross the context limit")
+	}
+	low, high := 1, limit
+	for low < high {
+		middle := low + (high-low)/2
+		if fitsActual(middle) {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	firstRejected := low
+	for _, tc := range []struct{ size, want int }{{firstRejected, 1024}, {firstRejected - 1, app.MaxConversationRouteModelOutputTokens}} {
+		request := app.ModelRequest{MaxOutputTokens: 512, Input: []app.ModelInput{{Type: "message", Role: "user", Text: strings.Repeat("x", tc.size)}}}
+		got := coordinatorRouteOutputTokens(context.Background(), coordinator, app.ConversationRouteClaim{}, "p1234567", request)
+		if got != tc.want {
+			t.Errorf("text-bytes=%d: selected output=%d want=%d", tc.size, got, tc.want)
+		}
 	}
 }

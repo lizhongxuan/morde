@@ -639,6 +639,151 @@ JOIN conversation_message_routes route ON route.message_id=batch.trigger_message
 	}
 }
 
+func TestConversationResultReviewUpgradesEarlierTaskOutcomeStage(t *testing.T) {
+	f := newResultAggregationFixture(t)
+	ctx := context.Background()
+	value := f.createTask(t, f.ownerID, "fix the issue")
+	f.createTask(t, f.ownerID, "keep result review pending")
+	if !f.complete(t, &value, "fixed") {
+		t.Fatal("completed result was not queued")
+	}
+	var batchID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT message_id FROM conversation_result_batches WHERE state='pending'`).Scan(&batchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		queued, err := enqueueConversationResultReviewInTx(ctx, tx, batchID)
+		if err != nil {
+			return err
+		}
+		if !queued {
+			return fmt.Errorf("pending task result review was not queued")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stageID := mustID(t, domain.NewMessageID)
+	stageContent := "任务执行阶段结果仍在核验中。"
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, f.ownerID, value.ID, value.TaskRevision,
+			taskOutcomePublicationStage, "waiting_unknown", "terminal-delivery-fixture", stageID, stageContent)
+		if err != nil {
+			return fmt.Errorf("claim earlier Task stage outcome: %w", err)
+		}
+		if publication.Disposition != taskOutcomePublicationClaimed {
+			return fmt.Errorf("earlier Task stage outcome was not claimed: %+v", publication)
+		}
+		return insertMessage(ctx, tx, conversation.Message{ID: stageID, OwnerID: f.ownerID, ActorID: f.ownerID,
+			ConversationID: f.conversation.ID, Role: conversation.RoleAssistant, TaskID: value.ID, Content: stageContent,
+			SourceKind: "task", DeliveryStatus: conversation.DeliveryApplied})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	model := f.runNextReview(t)
+	if len(model.sources) != 1 || model.sources[0].TaskID != value.ID {
+		t.Fatalf("review model did not receive the current Task result: %+v", model.sources)
+	}
+	var publicationKind, sourceType, sourceKey, finalMessageID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT publication_kind,source_type,source_key,message_id
+FROM task_outcome_publication_slots WHERE task_id=$1 AND task_revision=$2`, value.ID, value.TaskRevision).
+		Scan(&publicationKind, &sourceType, &sourceKey, &finalMessageID); err != nil {
+		t.Fatal(err)
+	}
+	if publicationKind != string(taskOutcomePublicationFinal) || sourceType != "conversation_result_review" ||
+		sourceKey != batchID || finalMessageID != batchID {
+		t.Fatalf("current outcome slot = %q/%q/%q/%q; want final review at %q", publicationKind, sourceType, sourceKey, finalMessageID, batchID)
+	}
+	var stageStillVisible bool
+	if err := f.store.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_messages WHERE id=$1 AND content=$2)`,
+		stageID, stageContent).Scan(&stageStillVisible); err != nil || !stageStillVisible {
+		t.Fatalf("earlier stage message was not preserved: visible=%t err=%v", stageStillVisible, err)
+	}
+	var assistantMessageCount int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant'`,
+		f.conversation.ID).Scan(&assistantMessageCount); err != nil || assistantMessageCount != 2 {
+		t.Fatalf("stage and final assistant history count=%d err=%v; want two history messages", assistantMessageCount, err)
+	}
+	details, err := f.store.GetTask(ctx, value.ID, f.ownerID)
+	if err != nil || details.Outcome == nil || details.Outcome.TaskRevision != value.TaskRevision ||
+		details.Outcome.Kind != app.TaskOutcomeKindFinal || details.Outcome.MessageID != finalMessageID {
+		t.Fatalf("Task detail formal outcome = %#v err=%v", details.Outcome, err)
+	}
+}
+
+func TestConversationResultReviewSupersedesAlreadyPublishedFinalSource(t *testing.T) {
+	f := newResultAggregationFixture(t)
+	ctx := context.Background()
+	value := f.createTask(t, f.ownerID, "fix the issue")
+	f.createTask(t, f.ownerID, "keep result review pending")
+	if !f.complete(t, &value, "fixed") {
+		t.Fatal("completed result was not queued")
+	}
+	var batchID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT message_id FROM conversation_result_batches WHERE state='pending'`).Scan(&batchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		queued, err := enqueueConversationResultReviewInTx(ctx, tx, batchID)
+		if err != nil {
+			return err
+		}
+		if !queued {
+			return fmt.Errorf("pending task result review was not queued")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	existingID := mustID(t, domain.NewMessageID)
+	existingContent := "已有的正式结果。"
+	if err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
+		publication, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, f.ownerID, value.ID, value.TaskRevision,
+			taskOutcomePublicationFinal, "conversation_result_review", "prior-final-source", existingID, existingContent)
+		if err != nil {
+			return fmt.Errorf("claim existing final Task outcome: %w", err)
+		}
+		if publication.Disposition != taskOutcomePublicationClaimed {
+			return fmt.Errorf("existing final Task outcome was not claimed: %+v", publication)
+		}
+		return insertMessage(ctx, tx, conversation.Message{ID: existingID, OwnerID: f.ownerID, ActorID: f.ownerID,
+			ConversationID: f.conversation.ID, Role: conversation.RoleAssistant, Content: existingContent,
+			SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	model := &resultReviewRouteModel{}
+	routeWorker, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
+		Queue: f.store, Actions: f.store, Models: model, WorkerID: "superseded-result-review-worker",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := routeWorker.RunOnce(ctx)
+	if err != nil || !found || model.calls != 0 {
+		t.Fatalf("superseded result review route = found:%t model_calls:%d err:%v; want finish without model call", found, model.calls, err)
+	}
+	var batchState, sourceState, slotMessageID string
+	if err := f.store.pool.QueryRow(ctx, `SELECT batch.state,source.state,slot.message_id
+FROM conversation_result_batches batch JOIN conversation_result_sources source ON source.batch_message_id=batch.message_id
+JOIN task_outcome_publication_slots slot ON slot.task_id=source.task_id AND slot.task_revision=source.task_revision
+WHERE batch.message_id=$1`, batchID).Scan(&batchState, &sourceState, &slotMessageID); err != nil {
+		t.Fatal(err)
+	}
+	if batchState != "superseded" || sourceState != "superseded" || slotMessageID != existingID {
+		t.Fatalf("superseded review state = batch:%q source:%q outcome:%q; want superseded/superseded/%q",
+			batchState, sourceState, slotMessageID, existingID)
+	}
+	var assistantMessageCount int
+	if err := f.store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages WHERE conversation_id=$1 AND role='assistant'`,
+		f.conversation.ID).Scan(&assistantMessageCount); err != nil || assistantMessageCount != 1 {
+		t.Fatalf("superseded result review published duplicate message count=%d err=%v", assistantMessageCount, err)
+	}
+}
+
 func TestConversationRouteKeepsRecentPublishedTaskResultPastHistoryWindow(t *testing.T) {
 	f := newResultAggregationFixture(t)
 	ctx := context.Background()

@@ -3,9 +3,12 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -16,6 +19,7 @@ import (
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/schedule"
+	"morde/server/internal/domain/task"
 )
 
 func (s *Store) SaveAgentCheckpoint(ctx context.Context, value app.StoredAgentCheckpoint) (bool, error) {
@@ -635,6 +639,345 @@ ORDER BY link.message_id,link.attachment_id`, serviceInstanceID, fence.OwnerID, 
 	return messages, err
 }
 
+// PendingTaskGateResolutions returns decisions for the current root Agent
+// session. These rows remain available until the runtime persists a checkpoint
+// containing its followup and acknowledges that exact checkpoint.
+func (s *Store) PendingTaskGateResolutions(ctx context.Context, fence app.AgentCheckpointFence) ([]app.AgentTaskGateResolution, error) {
+	instanceFence, err := validateAgentTaskGateFence(fence)
+	if err != nil {
+		return nil, err
+	}
+	resolutions := make([]app.AgentTaskGateResolution, 0, 4)
+	err = s.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := lockAuthorizedAgentTask(ctx, tx, instanceFence)
+		if err != nil {
+			return err
+		}
+		if current.InstanceID != fence.AgentInstanceID || current.Generation != fence.AgentGeneration || current.SessionID != fence.AgentSessionID ||
+			current.EngineVersion != fence.EngineVersion || current.ProfileVersion != fence.ProfileVersion {
+			return domain.NewError(domain.CodeUnauthenticated, "task gate authorization is unavailable")
+		}
+		if err := lockActiveAgentLease(ctx, tx, instanceFence); err != nil {
+			return err
+		}
+		if err := verifyRootAgentGateCheckpointHead(ctx, tx, fence, current.CheckpointThrough, current.CheckpointDigest); err != nil {
+			return err
+		}
+		var taskRevision int64
+		var revisionReady bool
+		if err := tx.QueryRow(ctx, `SELECT current_revision, current_revision=desired_revision FROM tasks WHERE id=$1 AND owner_id=$2`,
+			fence.TaskID, fence.OwnerID).Scan(&taskRevision, &revisionReady); err != nil {
+			return fmt.Errorf("read task gate revision: %w", err)
+		}
+		if !revisionReady {
+			return domain.NewError(domain.CodeConflict, "task revision changed while reading gate resolutions")
+		}
+		rows, err := tx.Query(ctx, `
+SELECT p.task_id,t.owner_id,p.task_revision,t.auth_version,p.id,p.version,
+       'approval'::text,latest.decision,p.blocked_step_id,p.call_id,p.blocked_step_tool_name,p.blocked_step_request_digest,p.operation_key,p.operation_id,
+       ''::text,''::text,latest.responded_at
+FROM task_pending_requests p JOIN tasks t ON t.id=p.task_id
+JOIN LATERAL (
+  SELECT next.status,next.decision,next.responded_at,next.resolution_ack_at
+  FROM task_pending_requests next
+  WHERE next.task_id=p.task_id AND next.task_revision=p.task_revision AND next.wait_scope='step'
+    AND next.blocked_step_id=p.blocked_step_id AND next.call_id=p.call_id
+    AND next.blocked_step_tool_name=p.blocked_step_tool_name AND next.blocked_step_request_digest=p.blocked_step_request_digest
+    AND next.operation_key=p.operation_key AND next.operation_id=p.operation_id
+  ORDER BY next.version DESC LIMIT 1
+) latest ON true
+WHERE p.task_id=$1 AND t.owner_id=$2 AND p.task_revision=$3 AND p.wait_scope='step'
+  AND p.resolution_ack_at IS NULL AND latest.resolution_ack_at IS NULL
+  AND latest.status IN ('approved','rejected','expired')
+  AND NOT EXISTS (
+    SELECT 1 FROM task_pending_requests prior
+    WHERE prior.task_id=p.task_id AND prior.task_revision=p.task_revision AND prior.wait_scope='step'
+      AND prior.blocked_step_id=p.blocked_step_id AND prior.call_id=p.call_id
+      AND prior.blocked_step_tool_name=p.blocked_step_tool_name AND prior.blocked_step_request_digest=p.blocked_step_request_digest
+      AND prior.operation_key=p.operation_key AND prior.operation_id=p.operation_id AND prior.version<p.version
+  )
+UNION ALL
+SELECT c.task_id,t.owner_id,c.task_revision,t.auth_version,c.id,c.version,
+       'clarification'::text,'answered'::text,c.blocked_step_id,c.call_id,c.tool_name,c.request_hash,c.operation_key,c.operation_id,
+       c.answer,c.answer_format,c.responded_at
+FROM task_clarification_requests c JOIN tasks t ON t.id=c.task_id
+WHERE c.task_id=$1 AND t.owner_id=$2 AND c.task_revision=$3 AND c.wait_scope='step'
+  AND c.status='answered' AND c.resolution_ack_at IS NULL
+ORDER BY 3,7,8`, fence.TaskID, fence.OwnerID, taskRevision)
+		if err != nil {
+			return fmt.Errorf("list task gate resolution outbox: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var value app.AgentTaskGateResolution
+			var requestHash []byte
+			var answerFormat string
+			var resolvedAt pgtype.Timestamptz
+			if err := rows.Scan(&value.TaskID, &value.OwnerID, &value.TaskRevision, &value.AuthorizationVersion,
+				&value.RequestID, &value.RequestVersion, &value.Kind, &value.Decision, &value.StepID,
+				&value.CallID, &value.ToolName, &requestHash, &value.OperationKey, &value.OperationID, &value.Answer,
+				&answerFormat, &resolvedAt); err != nil {
+				return fmt.Errorf("scan task gate resolution: %w", err)
+			}
+			if value.TaskID != fence.TaskID || value.OwnerID != fence.OwnerID || value.TaskRevision != taskRevision ||
+				value.Kind == "approval" && value.OperationID != "" && !domain.ValidOperationID(value.OperationID) ||
+				len(requestHash) != sha256.Size || value.StepID == "" || value.CallID == "" || value.ToolName == "" ||
+				value.OperationKey != app.AgentOperationKey(value.CallID) || !resolvedAt.Valid {
+				return domain.NewError(domain.CodeInvalidState, "stored task gate resolution binding is invalid")
+			}
+			value.RequestHash = append([]byte(nil), requestHash...)
+			if value.Kind == "clarification" && answerFormat == string(task.ClarificationAnswerStructured) {
+				if !json.Valid([]byte(value.Answer)) {
+					return domain.NewError(domain.CodeInvalidState, "stored structured task clarification answer is invalid")
+				}
+				value.StructuredAnswer = append(json.RawMessage(nil), []byte(value.Answer)...)
+			}
+			resolutions = append(resolutions, value)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate task gate resolution outbox: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resolutions, nil
+}
+
+// AcknowledgeTaskGateResolution removes a resolved step gate from the
+// outbox only after the exact checkpoint receipt is already durable.
+func (s *Store) AcknowledgeTaskGateResolution(ctx context.Context, fence app.AgentCheckpointFence,
+	ack app.AgentTaskGateResolutionAck) error {
+	instanceFence, err := validateAgentTaskGateFence(fence)
+	if err != nil {
+		return err
+	}
+	if ack.TaskID != fence.TaskID || !domain.ValidPendingRequestID(ack.RequestID) || ack.RequestVersion < 1 ||
+		ack.TaskRevision < 0 || ack.CheckpointThrough < 0 || len(ack.CheckpointDigest) != sha256.Size {
+		return domain.InvalidArgument("task_gate_ack", "task gate acknowledgement fields are invalid")
+	}
+	return s.WithTx(ctx, func(tx pgx.Tx) error {
+		current, err := lockAuthorizedAgentTask(ctx, tx, instanceFence)
+		if err != nil {
+			return err
+		}
+		if current.InstanceID != fence.AgentInstanceID || current.Generation != fence.AgentGeneration || current.SessionID != fence.AgentSessionID ||
+			current.EngineVersion != fence.EngineVersion || current.ProfileVersion != fence.ProfileVersion {
+			return domain.NewError(domain.CodeUnauthenticated, "task gate authorization is unavailable")
+		}
+		if err := lockActiveAgentLease(ctx, tx, instanceFence); err != nil {
+			return err
+		}
+		if err := verifyRootAgentGateCheckpointHead(ctx, tx, fence, current.CheckpointThrough, current.CheckpointDigest); err != nil {
+			return err
+		}
+		var currentRevision int64
+		var revisionReady bool
+		if err := tx.QueryRow(ctx, `SELECT current_revision,current_revision=desired_revision FROM tasks WHERE id=$1 AND owner_id=$2`,
+			fence.TaskID, fence.OwnerID).Scan(&currentRevision, &revisionReady); err != nil {
+			return fmt.Errorf("read task revision for gate acknowledgement: %w", err)
+		}
+		if !revisionReady || currentRevision != ack.TaskRevision {
+			return domain.NewError(domain.CodeConflict, "task gate acknowledgement revision is stale")
+		}
+
+		var approvalExists, clarificationExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3),
+EXISTS(SELECT 1 FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3)`,
+			ack.TaskID, ack.RequestID, ack.RequestVersion).Scan(&approvalExists, &clarificationExists); err != nil {
+			return fmt.Errorf("find task gate acknowledgement target: %w", err)
+		}
+		if approvalExists == clarificationExists {
+			return domain.NewError(domain.CodeConflict, "task gate acknowledgement target is missing or ambiguous")
+		}
+		if approvalExists {
+			return acknowledgePendingTaskGateTx(ctx, tx, fence, ack)
+		}
+		return acknowledgeClarificationTaskGateTx(ctx, tx, fence, ack)
+	})
+}
+
+func validateAgentTaskGateFence(fence app.AgentCheckpointFence) (app.AgentInstanceFence, error) {
+	rootSessionID := fence.AgentRootSessionID
+	if rootSessionID == "" {
+		rootSessionID = fence.AgentSessionID
+		fence.AgentRootSessionID = rootSessionID
+	}
+	if !validStoreAgentTaskGateFence(fence) || rootSessionID != fence.AgentSessionID {
+		return app.AgentInstanceFence{}, domain.InvalidArgument("checkpoint", "task gate Agent fence is invalid")
+	}
+	return agentCheckpointInstanceFence(fence, rootSessionID), nil
+}
+
+func validStoreAgentTaskGateFence(fence app.AgentCheckpointFence) bool {
+	validLabel := func(value string, max int) bool {
+		if value == "" || len(value) > max {
+			return false
+		}
+		for _, char := range value {
+			if char < 0x20 || char == 0x7f {
+				return false
+			}
+		}
+		return true
+	}
+	return domain.ValidTaskID(fence.TaskID) && domain.ValidUserID(fence.OwnerID) && domain.ValidUserID(fence.InitiatorID) &&
+		agentToolAdmissionIdentifier(fence.AgentInstanceID) && agentToolAdmissionIdentifier(fence.AgentSessionID) &&
+		(fence.AgentRootSessionID == "" || agentToolAdmissionIdentifier(fence.AgentRootSessionID)) &&
+		fence.AgentGeneration >= 1 && fence.AuthorizationVersion >= 1 && fence.LeaseVersion >= 1 &&
+		validLabel(fence.LeaseOwner, 255) && validLabel(fence.EngineVersion, 128) && validLabel(fence.ProfileVersion, 128)
+}
+
+func verifyRootAgentGateCheckpointHead(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
+	through int64, digest []byte) error {
+	var parentSessionID string
+	var sessionThrough int64
+	var sessionDigest []byte
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(parent_session_id,''),checkpoint_through_seq,checkpoint_digest
+FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND session_id=$3 FOR UPDATE`,
+		fence.TaskID, fence.OwnerID, fence.AgentSessionID).Scan(&parentSessionID, &sessionThrough, &sessionDigest); errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeUnauthenticated, "task gate checkpoint session is unavailable")
+	} else if err != nil {
+		return fmt.Errorf("lock task gate checkpoint session: %w", err)
+	}
+	if parentSessionID != "" || sessionThrough != through || !bytes.Equal(sessionDigest, digest) {
+		return domain.NewError(domain.CodeInvalidState, "task gate checkpoint head changed")
+	}
+	return nil
+}
+
+func acknowledgePendingTaskGateTx(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
+	ack app.AgentTaskGateResolutionAck) error {
+	var revision int64
+	var blockedStepID, callID, toolName, stepToolName, operationKey, operationID, status string
+	var requestHash, stepDigest, ackDigest []byte
+	var ackAt pgtype.Timestamptz
+	var ackThrough pgtype.Int8
+	var respondedAt pgtype.Timestamptz
+	err := tx.QueryRow(ctx, `SELECT task_revision,blocked_step_id,call_id,tool_name,operation_key,operation_id,request_hash,status,
+resolution_ack_at,resolution_checkpoint_through,resolution_checkpoint_digest,responded_at,blocked_step_tool_name,blocked_step_request_digest
+FROM task_pending_requests WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_scope='step' FOR UPDATE`,
+		ack.TaskID, ack.RequestID, ack.RequestVersion).Scan(&revision, &blockedStepID, &callID, &toolName, &operationKey,
+		&operationID, &requestHash, &status, &ackAt, &ackThrough, &ackDigest, &respondedAt, &stepToolName, &stepDigest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "task approval gate is no longer available")
+	}
+	if err != nil {
+		return fmt.Errorf("lock task approval gate for acknowledgement: %w", err)
+	}
+	if revision != ack.TaskRevision || blockedStepID == "" || callID == "" || toolName == "" || stepToolName == "" ||
+		operationKey != app.AgentOperationKey(callID) || len(requestHash) != sha256.Size || len(stepDigest) != sha256.Size ||
+		(status != string(task.PendingRequestApproved) && status != string(task.PendingRequestRejected) && status != string(task.PendingRequestExpired)) ||
+		!respondedAt.Valid {
+		return domain.NewError(domain.CodeConflict, "task approval gate changed before acknowledgement")
+	}
+	if ackAt.Valid {
+		if ackThrough.Valid && ackThrough.Int64 == ack.CheckpointThrough && bytes.Equal(ackDigest, ack.CheckpointDigest) {
+			return nil
+		}
+		return domain.NewError(domain.CodeConflict, "task approval gate was acknowledged by a different checkpoint")
+	}
+	var latestVersion int64
+	var latestStatus string
+	var latestRespondedAt pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT version,status,responded_at FROM task_pending_requests
+WHERE task_id=$1 AND task_revision=$2 AND wait_scope='step' AND blocked_step_id=$3 AND call_id=$4
+  AND blocked_step_tool_name=$5 AND blocked_step_request_digest=$6 AND operation_key=$7 AND operation_id=$8
+ORDER BY version DESC LIMIT 1 FOR UPDATE`, ack.TaskID, revision, blockedStepID, callID, stepToolName, stepDigest,
+		operationKey, operationID).Scan(&latestVersion, &latestStatus, &latestRespondedAt); err != nil {
+		return fmt.Errorf("lock current Task approval before acknowledgement: %w", err)
+	}
+	if (latestStatus != string(task.PendingRequestApproved) && latestStatus != string(task.PendingRequestRejected) &&
+		latestStatus != string(task.PendingRequestExpired)) || !latestRespondedAt.Valid {
+		return domain.NewError(domain.CodeConflict, "renewed task approval is not resolved")
+	}
+	if err := verifyTaskGateResolutionCheckpoint(ctx, tx, fence, ack, latestRespondedAt.Time); err != nil {
+		return err
+	}
+	updated, err := tx.Exec(ctx, `UPDATE task_pending_requests SET resolution_ack_at=clock_timestamp(),
+resolution_checkpoint_through=$4,resolution_checkpoint_digest=$5
+WHERE task_id=$1 AND task_revision=$2 AND version<=$3 AND wait_scope='step' AND resolution_ack_at IS NULL
+  AND status IN ('approved','rejected','expired') AND blocked_step_id=$6 AND call_id=$7
+  AND blocked_step_tool_name=$8 AND blocked_step_request_digest=$9 AND operation_key=$10 AND operation_id=$11`,
+		ack.TaskID, ack.TaskRevision, latestVersion, ack.CheckpointThrough, ack.CheckpointDigest, blockedStepID, callID,
+		stepToolName, stepDigest, operationKey, operationID)
+	if err != nil {
+		return fmt.Errorf("acknowledge task approval gate: %w", err)
+	}
+	if updated.RowsAffected() < 1 {
+		return domain.NewError(domain.CodeConflict, "task approval gate changed before acknowledgement")
+	}
+	return nil
+}
+
+func acknowledgeClarificationTaskGateTx(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
+	ack app.AgentTaskGateResolutionAck) error {
+	var revision int64
+	var blockedStepID, callID, toolName, operationKey, operationID, status string
+	var requestHash, ackDigest []byte
+	var ackAt pgtype.Timestamptz
+	var ackThrough pgtype.Int8
+	var respondedAt pgtype.Timestamptz
+	err := tx.QueryRow(ctx, `SELECT task_revision,blocked_step_id,call_id,tool_name,operation_key,operation_id,request_hash,status,
+resolution_ack_at,resolution_checkpoint_through,resolution_checkpoint_digest,responded_at
+FROM task_clarification_requests WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_scope='step' FOR UPDATE`,
+		ack.TaskID, ack.RequestID, ack.RequestVersion).Scan(&revision, &blockedStepID, &callID, &toolName, &operationKey,
+		&operationID, &requestHash, &status, &ackAt, &ackThrough, &ackDigest, &respondedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "task clarification gate is no longer available")
+	}
+	if err != nil {
+		return fmt.Errorf("lock task clarification gate for acknowledgement: %w", err)
+	}
+	if revision != ack.TaskRevision || blockedStepID == "" || callID == "" || toolName == "" ||
+		operationKey != app.AgentOperationKey(callID) || len(requestHash) != sha256.Size || status != string(task.ClarificationAnswered) ||
+		!respondedAt.Valid {
+		return domain.NewError(domain.CodeConflict, "task clarification gate changed before acknowledgement")
+	}
+	if ackAt.Valid {
+		if ackThrough.Valid && ackThrough.Int64 == ack.CheckpointThrough && bytes.Equal(ackDigest, ack.CheckpointDigest) {
+			return nil
+		}
+		return domain.NewError(domain.CodeConflict, "task clarification gate was acknowledged by a different checkpoint")
+	}
+	if err := verifyTaskGateResolutionCheckpoint(ctx, tx, fence, ack, respondedAt.Time); err != nil {
+		return err
+	}
+	updated, err := tx.Exec(ctx, `UPDATE task_clarification_requests SET resolution_ack_at=clock_timestamp(),
+resolution_checkpoint_through=$4,resolution_checkpoint_digest=$5
+WHERE task_id=$1 AND id=$2 AND version=$3 AND wait_scope='step' AND resolution_ack_at IS NULL
+  AND status='answered' AND task_revision=$6 AND blocked_step_id=$7 AND request_hash=$8`,
+		ack.TaskID, ack.RequestID, ack.RequestVersion, ack.CheckpointThrough, ack.CheckpointDigest, ack.TaskRevision,
+		blockedStepID, requestHash)
+	if err != nil {
+		return fmt.Errorf("acknowledge task clarification gate: %w", err)
+	}
+	if updated.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "task clarification gate changed before acknowledgement")
+	}
+	_ = operationID
+	return nil
+}
+
+func verifyTaskGateResolutionCheckpoint(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
+	ack app.AgentTaskGateResolutionAck, resolvedAt time.Time) error {
+	var checkpointMatches bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+SELECT 1 FROM task_agent_checkpoints c
+WHERE c.task_id=$1 AND c.owner_id=$2 AND c.agent_instance_id=$3 AND c.agent_generation=$4
+  AND c.agent_session_id=$5 AND c.agent_root_session_id=$5 AND c.auth_version=$6 AND c.lease_version=$7
+  AND c.through_seq=$8 AND c.digest=$9 AND c.created_at >= $10
+)`, ack.TaskID, fence.OwnerID, fence.AgentInstanceID, fence.AgentGeneration, fence.AgentSessionID,
+		fence.AuthorizationVersion, fence.LeaseVersion, ack.CheckpointThrough, ack.CheckpointDigest, resolvedAt).Scan(&checkpointMatches); err != nil {
+		return fmt.Errorf("verify persisted task gate resolution checkpoint: %w", err)
+	}
+	if !checkpointMatches {
+		return domain.NewError(domain.CodeConflict, "task gate acknowledgement checkpoint is not persisted after its resolution")
+	}
+	return nil
+}
+
 func bindTaskAgentMessageDelivery(ctx context.Context, tx pgx.Tx, fence app.AgentCheckpointFence,
 	message app.AgentConversationMessage) (enqueued, mismatched bool, err error) {
 	if message.Mode != app.AgentMessageDeliverySteer && message.Mode != app.AgentMessageDeliveryFollowup {
@@ -826,6 +1169,8 @@ func agentCheckpointInstanceFence(fence app.AgentCheckpointFence, rootSessionID 
 func markPendingConversationMessagesUnknown(ctx context.Context, tx pgx.Tx, taskID, ownerID string) error {
 	return markPendingTaskConversationMessagesUnknown(ctx, tx, taskID, ownerID, "")
 }
+
+var _ app.AgentTaskGateResolutionStore = (*Store)(nil)
 
 func (s *Store) ReadAgentCheckpointPage(ctx context.Context, request app.AgentCheckpointPageRequest) (app.StoredAgentCheckpoint, error) {
 	fence := request.Fence

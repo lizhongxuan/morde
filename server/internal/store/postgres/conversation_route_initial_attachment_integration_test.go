@@ -87,7 +87,11 @@ func (*initialAttachmentModel) TaskToolCapability(context.Context, task.Task) (b
 	return true, nil
 }
 
-type initialAttachmentReader struct{}
+type initialAttachmentReader struct{ store *Store }
+
+// Exercise lease-based retry when the optional recovery reporter is absent,
+// while still using the real broker for attachment reads.
+type initialAttachmentRetryTools struct{ worker.CloudDSHTools }
 
 func (initialAttachmentReader) Definitions(context.Context, task.Task) ([]app.AgentToolDefinition, error) {
 	return []app.AgentToolDefinition{{ModelTool: app.ModelTool{
@@ -100,14 +104,23 @@ func (initialAttachmentReader) Execute(context.Context, task.Task, app.ModelTool
 	return app.AgentToolResult{}, errors.New("synthetic reader is not called by this test")
 }
 
+func (r initialAttachmentReader) AdmitToolCall(ctx context.Context, _ task.Task, call app.ModelToolCall, recovering bool) (app.AgentToolCallAdmission, error) {
+	return r.store.AdmitAgentToolCall(ctx, call, recovering)
+}
+
+func (initialAttachmentReader) Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error) {
+	return app.AgentToolResult{}, errors.New("synthetic reader has no recovery receipt")
+}
+
 func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *testing.T) {
 	for _, test := range []struct {
 		name, content string
-		pdf           bool
+		pdf, terminal bool
 	}{
-		{"long text and attachment", "Please inspect: " + strings.Repeat("a", 40<<10), false},
-		{"attachment only", "", false},
-		{"two PDF attachments with explicit pages", "Compare both attached Aurora reports. Cite A page 2 and B page 4. No web.", true},
+		{"long text and attachment", "Please inspect: " + strings.Repeat("a", 40<<10), false, false},
+		{"attachment only", "", false, false},
+		{"two PDF attachments with explicit pages", "Compare both attached Aurora reports. Cite A page 2 and B page 4. No web.", true, false},
+		{"PDF attachments with terminal startup diagnosis", "Compare both attached Aurora reports. Cite A page 2 and B page 4. No web.", true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newRouteActionsTestFixture(t)
@@ -299,10 +312,13 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 				t.Fatal(err)
 			}
 			model := &initialAttachmentModel{}
-			var tools worker.CloudDSHTools = initialAttachmentReader{}
+			var tools worker.CloudDSHTools = initialAttachmentReader{store: f.store}
 			if test.pdf {
 				model.pdfIDs = ids
 				tools = revisionPersonalBroker(t, f.store)
+				if !test.terminal {
+					tools = initialAttachmentRetryTools{CloudDSHTools: tools}
+				}
 			}
 			executor, err := worker.NewCloudDSHExecutor(worker.CloudDSHExecutorOptions{SupervisorID: "initial-test-supervisor",
 				AccountRuntimes: manager, Instances: instances, Checkpoints: checkpoints, Models: model, Tools: tools})
@@ -313,11 +329,29 @@ func TestConversationRouteInitialAttachmentIsDeliveredOnceAfterStartupRetry(t *t
 			if err != nil || !found || first.ID != taskID {
 				t.Fatalf("first task claim: found=%t err=%v", found, err)
 			}
-			if err := executor.ExecuteTask(ctx, first); err == nil {
+			startupErr := executor.ExecuteTask(ctx, first)
+			if startupErr == nil {
 				t.Fatal("checkpoint failure should prevent model dispatch")
 			}
+			if test.terminal {
+				details, err := f.store.GetTask(ctx, taskID, f.ownerID)
+				model.mu.Lock()
+				modelCalls := len(model.calls)
+				model.mu.Unlock()
+				if err != nil || details.Task.Status != task.StatusFailed || modelCalls != 0 {
+					t.Fatalf("full broker did not record a pre-dispatch startup failure: task=%+v model_calls=%d err=%v", details.Task, modelCalls, err)
+				}
+				return
+			}
 			if err := f.store.pool.QueryRow(ctx, `SELECT delivery_status FROM conversation_messages WHERE id=$1`, message.ID).Scan(&delivery); err != nil || delivery != "pending" {
-				t.Fatalf("failed startup changed delivery=%q err=%v", delivery, err)
+				checkpoints.mu.Lock()
+				checkpointFailed := checkpoints.failed
+				checkpoints.mu.Unlock()
+				model.mu.Lock()
+				modelCalls := len(model.calls)
+				model.mu.Unlock()
+				t.Fatalf("failed startup changed delivery=%q err=%v startup=%v checkpoint_failed=%t model_calls=%d",
+					delivery, err, startupErr, checkpointFailed, modelCalls)
 			}
 			if len(model.calls) != 0 {
 				t.Fatalf("failed startup made %d model calls", len(model.calls))

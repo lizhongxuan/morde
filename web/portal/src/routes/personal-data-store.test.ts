@@ -390,4 +390,183 @@ describe('PersonalDataStore', () => {
       status: 'pending', uploadID: 'pu_old-scope-upload',
     });
   });
+
+  it('preserves pending drafts while offline or before the service identity is confirmed', async () => {
+    const offlineStore = makeStore('u_offline');
+    const draft = await offlineStore.queueReplace('profile', 'default', { name: 'Offline draft' });
+    const activeAPI = api();
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    try {
+      await synchronizePersonalData(offlineStore, activeAPI);
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, 'onLine', descriptor);
+      else Reflect.deleteProperty(navigator, 'onLine');
+    }
+    expect(await offlineStore.read()).toMatchObject({ outbox: [{ id: draft.id, key: draft.key, status: 'pending' }] });
+    expect((await offlineStore.read()).syncError).toContain('当前离线');
+    expect(activeAPI.personalDataSnapshot).not.toHaveBeenCalled();
+    expect(activeAPI.replacePersonalObject).not.toHaveBeenCalled();
+
+    const unconfirmed = new PersonalDataStore('u_unconfirmed', 'https://portal.example.test', createMemoryPersonalDataStorage());
+    const unconfirmedDraft = await unconfirmed.queueReplace('profile', 'default', { name: 'Unconfirmed draft' });
+    await synchronizePersonalData(unconfirmed, activeAPI);
+    expect(await unconfirmed.read()).toMatchObject({ outbox: [{ id: unconfirmedDraft.id, status: 'pending' }] });
+    expect((await unconfirmed.read()).syncError).toContain('服务实例尚未确认');
+    expect(activeAPI.personalDataSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('loads every snapshot page before publishing the confirmed cursor', async () => {
+    const store = makeStore('u_snapshot_pages');
+    const memory: PersonalObject = { object_type: 'memory', object_id: 'global', revision: 2, body: { content: 'remembered' } };
+    const snapshot = vi.fn()
+      .mockResolvedValueOnce({ watermark: 8, items: [profile(3, 'Profile')], next_cursor: 'next' })
+      .mockResolvedValueOnce({ watermark: 8, items: [memory], next_cursor: null });
+    await synchronizePersonalData(store, api({ personalDataSnapshot: snapshot }));
+    expect(snapshot).toHaveBeenNthCalledWith(1, undefined, 100);
+    expect(snapshot).toHaveBeenNthCalledWith(2, 'next', 100);
+    expect(await store.read()).toMatchObject({ snapshotComplete: true, cursor: { initialized: true, afterSequence: 8 } });
+    expect(await store.visibleObjects()).toEqual(expect.arrayContaining([profile(3, 'Profile'), memory]));
+  });
+
+  it('acknowledges a remotely committed draft without sending it a second time', async () => {
+    const store = makeStore('u_replayed_receipt');
+    await store.applySnapshot([profile(3, 'Before')], 7);
+    const pending = await store.queueReplace('profile', 'default', { name: 'Confirmed remotely' });
+    const activeAPI = api({
+      personalDataChanges: vi.fn().mockResolvedValue({
+        items: [{ change_sequence: 8, object_type: 'profile', object_id: 'default', revision: 4, operation: 'upsert', mutation_id: pending.key }],
+        through_sequence: 8, next_after_sequence: 8, has_more: false,
+      }),
+      getPersonalObject: vi.fn().mockResolvedValue(profile(4, 'Confirmed remotely')),
+    });
+
+    await synchronizePersonalData(store, activeAPI);
+    const state = await store.read();
+    expect(state.outbox).toHaveLength(0);
+    expect(state.cursor.afterSequence).toBe(8);
+    expect(state.objects['["profile","default"]']).toEqual(profile(4, 'Confirmed remotely'));
+    expect(activeAPI.replacePersonalObject).not.toHaveBeenCalled();
+  });
+
+  it('keeps a local draft as a conflict when the remote object was deleted', async () => {
+    const store = makeStore('u_remote_delete');
+    await store.applySnapshot([profile(3, 'Remote')], 7);
+    const draft = await store.queueReplace('profile', 'default', { name: 'Keep my draft' });
+    const activeAPI = api({
+      personalDataChanges: vi.fn().mockResolvedValue({
+        items: [{ change_sequence: 8, object_type: 'profile', object_id: 'default', revision: 4, operation: 'delete' }],
+        through_sequence: 8, next_after_sequence: 8, has_more: false,
+      }),
+    });
+
+    await synchronizePersonalData(store, activeAPI);
+    const state = await store.read();
+    expect(state.objects['["profile","default"]']).toBeUndefined();
+    expect(state.outbox).toEqual([expect.objectContaining({ id: draft.id, key: draft.key, status: 'conflict', body: { name: 'Keep my draft' } })]);
+    expect((await store.visibleObjects())[0]?.body.name).toBe('Keep my draft');
+    expect(activeAPI.replacePersonalObject).not.toHaveBeenCalled();
+  });
+
+  it('submits a queued deletion with its original revision and idempotency key', async () => {
+    const store = makeStore('u_delete');
+    await store.applySnapshot([profile(3, 'Before deletion')], 7);
+    const pending = await store.queueDelete('profile', 'default');
+    const remove = vi.fn().mockResolvedValue({ result_revision: 4, account_change_sequence: 8 });
+    await synchronizePersonalData(store, api({ deletePersonalObject: remove }));
+    expect(remove).toHaveBeenCalledExactlyOnceWith('profile', 'default', 3, pending.key);
+    expect((await store.read()).outbox).toHaveLength(0);
+    expect((await store.visibleObjects()).some((item) => item.object_type === 'profile')).toBe(false);
+  });
+
+  it('keeps attachment conflicts until the old upload has been cancelled', async () => {
+    const store = makeStore('u_attachment_conflict');
+    await store.applySnapshot([], 1);
+    const blob = new Blob(['local'], { type: 'text/plain' });
+    const attachment = await store.queueAttachment({
+      objectID: 'entry', name: 'draft.txt', kind: 'artifact', mediaType: blob.type,
+      sizeBytes: blob.size, sha256: 'a'.repeat(64), blob, baseRevision: 1,
+    });
+    await store.saveUploadID(attachment.id, 'upload-old');
+    await store.markAttachmentConflict(attachment.id, 'revision conflict', true);
+    await expect(store.rebaseAttachment(attachment.id, 2)).rejects.toThrow('旧上传仍待服务端取消');
+    const cancel = vi.fn().mockRejectedValue(Object.assign(new Error('already gone'), { status: 404 }));
+    const activeAPI = api({ cancelPersonalAttachmentUpload: cancel });
+
+    await synchronizePersonalData(store, activeAPI);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith('upload-old');
+    expect(await store.pendingAttachment(attachment.id)).toMatchObject({ status: 'conflict', cancelUploadPending: false });
+    const retried = await store.rebaseAttachment(attachment.id, 2);
+    expect(retried).toMatchObject({ status: 'pending', baseRevision: 2, uploadID: undefined, blob });
+    expect(retried.createKey).not.toBe(attachment.createKey);
+    expect(activeAPI.createPersonalAttachmentUpload).not.toHaveBeenCalled();
+  });
+
+  it('does not delete a library item while its attachment remains pending', async () => {
+    const store = makeStore('u_pending_attachment_delete');
+    const blob = new Blob(['local draft'], { type: 'text/plain' });
+    await store.queueLibraryAttachment({
+      objectID: 'entry', name: 'draft.txt', kind: 'artifact', mediaType: blob.type,
+      sizeBytes: blob.size, sha256: 'a'.repeat(64), blob,
+    }, { name: 'draft.txt', kind: 'artifact' });
+    const before = await store.read();
+
+    await expect(store.queueDelete('library_item', 'entry')).rejects.toThrow('待上传的附件');
+    const after = await store.read();
+    expect(after.outbox).toEqual(before.outbox);
+    expect(after.attachments).toEqual(before.attachments);
+    expect(after.attachments[0]?.blob).toBe(blob);
+  });
+
+  it('applies remote upserts and advances the cursor without submitting a local mutation', async () => {
+    const store = makeStore('u_remote_upsert');
+    await store.applySnapshot([], 3);
+    const remote: PersonalObject = { object_type: 'memory', object_id: 'global', revision: 2, body: { content: 'Remote note' } };
+    const activeAPI = api({
+      personalDataChanges: vi.fn().mockResolvedValue({
+        items: [{ change_sequence: 4, object_type: 'memory', object_id: 'global', revision: 2, operation: 'upsert' }],
+        through_sequence: 4, next_after_sequence: 4, has_more: false,
+      }),
+      getPersonalObject: vi.fn().mockResolvedValue(remote),
+    });
+
+    await synchronizePersonalData(store, activeAPI);
+    expect((await store.read()).cursor.afterSequence).toBe(4);
+    expect(await store.visibleObjects()).toEqual([remote]);
+    expect(activeAPI.replacePersonalObject).not.toHaveBeenCalled();
+    expect(activeAPI.deletePersonalObject).not.toHaveBeenCalled();
+  });
+
+  it('keeps a conflicted attachment blocked if cancellation of the old upload fails', async () => {
+    const store = makeStore('u_cancel_failure');
+    await store.applySnapshot([], 1);
+    const blob = new Blob(['local'], { type: 'text/plain' });
+    const attachment = await store.queueAttachment({
+      objectID: 'entry', name: 'draft.txt', kind: 'artifact', mediaType: blob.type,
+      sizeBytes: blob.size, sha256: 'a'.repeat(64), blob, baseRevision: 1,
+    });
+    await store.saveUploadID(attachment.id, 'upload-old');
+    await store.markAttachmentConflict(attachment.id, 'revision conflict', true);
+    const activeAPI = api({ cancelPersonalAttachmentUpload: vi.fn().mockRejectedValue(new Error('connection lost')) });
+
+    await synchronizePersonalData(store, activeAPI);
+    expect((await store.read()).syncError).toBe('connection lost');
+    expect(await store.pendingAttachment(attachment.id)).toMatchObject({ status: 'conflict', cancelUploadPending: true, blob });
+    await expect(store.rebaseAttachment(attachment.id, 2)).rejects.toThrow('旧上传仍待服务端取消');
+    expect(activeAPI.createPersonalAttachmentUpload).not.toHaveBeenCalled();
+  });
+
+  it('replaces cached attachment content within one account without exposing it to another', async () => {
+    const storage = createMemoryPersonalDataStorage();
+    const alice = makeStore('u_cache_alice', 'https://portal.example.test', storage);
+    const bob = makeStore('u_cache_bob', 'https://portal.example.test', storage);
+    const oldBlob = new Blob(['old'], { type: 'text/plain' });
+    const newBlob = new Blob(['new version'], { type: 'text/plain' });
+    await alice.cacheAttachment({ attachmentID: 'attachment-1', name: 'old.txt', mediaType: 'text/plain', blob: oldBlob });
+    await alice.cacheAttachment({ attachmentID: 'attachment-1', name: 'new.txt', mediaType: 'text/plain', blob: newBlob });
+
+    expect(await alice.cachedAttachment('attachment-1')).toMatchObject({ name: 'new.txt', blob: newBlob });
+    expect((await alice.read()).cachedAttachments).toHaveLength(1);
+    expect(await bob.cachedAttachment('attachment-1')).toBeUndefined();
+  });
 });

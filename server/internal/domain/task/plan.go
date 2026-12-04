@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+
+	mordesync "morde-sync"
 )
 
 const (
@@ -20,7 +24,10 @@ const (
 	MaxPlanRequirementRefBytes       = 40
 	MaxPlanRequirementStatementBytes = 512
 	MaxPlanRequirementIDsPerCheck    = 32
+	MaxPlanRequirementRebaseItems    = 32
 )
+
+const WaitingReasonLegacyRequirementsUnresolved = "legacy_requirements_unresolved"
 
 type PlanStepStatus string
 
@@ -43,9 +50,104 @@ type Plan struct {
 	// RequirementManifest is the candidate set of explicit verification
 	// obligations. Its digest is server-computed; it does not assert completeness.
 	RequirementManifest *PlanVerificationRequirementManifest `json:"requirement_manifest,omitempty"`
+	// RequirementRebase records how each explicit obligation in the latest
+	// earlier revision was carried into this revision. The App checks coverage
+	// against the server-loaded prior manifest before persisting the plan.
+	RequirementRebase *PlanRequirementRebase `json:"requirement_rebase,omitempty"`
 	// FixPlan is optional: when present it marks the task as a bug fix and
 	// carries the structured fix proposal. Plans stored before E03 omit it.
 	FixPlan *FixPlan `json:"fix_plan,omitempty"`
+	// ProductChange is an optional, bounded design summary for product-facing
+	// changes. DesignReviewOnly is model-authored plan mode; it does not claim
+	// that the user used those exact words.
+	ProductChange *ProductChangePlan `json:"product_change,omitempty"`
+}
+
+type ProductChangeEvidence string
+
+const (
+	ProductChangeEvidenceObserved   ProductChangeEvidence = "observed"
+	ProductChangeEvidenceInferred   ProductChangeEvidence = "inferred"
+	ProductChangeEvidenceNotChecked ProductChangeEvidence = "not_checked"
+)
+
+type ProductChangeState string
+
+const (
+	ProductChangeStateLoading         ProductChangeState = "loading"
+	ProductChangeStateError           ProductChangeState = "error"
+	ProductChangeStateOriginalEmpty   ProductChangeState = "original_empty"
+	ProductChangeStateFilteredNoMatch ProductChangeState = "filtered_no_match"
+)
+
+// ProductChangeStateObservation describes one required UI state and labels
+// whether the behavior was directly observed, inferred, or not checked.
+type ProductChangeStateObservation struct {
+	State    ProductChangeState    `json:"state"`
+	Summary  string                `json:"summary"`
+	Evidence ProductChangeEvidence `json:"evidence"`
+}
+
+// ProductChangePlan keeps the user-facing change surface, assumptions and
+// delivery-changing choice reviewable without claiming that model-authored
+// content came verbatim from the user's request.
+type ProductChangePlan struct {
+	EntryPoint           string                          `json:"entry_point"`
+	EntryPointEvidence   ProductChangeEvidence           `json:"entry_point_evidence"`
+	StateObservations    []ProductChangeStateObservation `json:"state_observations"`
+	ReversibleAssumption string                          `json:"reversible_assumption"`
+	ReversalPlan         string                          `json:"reversal_plan"`
+	MaterialDecision     string                          `json:"material_decision"`
+	DeliveryImpact       string                          `json:"delivery_impact"`
+	DesignReviewOnly     *bool                           `json:"design_review_only"`
+}
+
+const (
+	MaxProductChangeEntryPointBytes = 256
+	MaxProductChangeTextBytes       = 512
+	ProductChangeStateCount         = 4
+)
+
+func (p ProductChangePlan) Validate() error {
+	if !planText(p.EntryPoint, 1, MaxProductChangeEntryPointBytes) || !validProductChangeEvidence(p.EntryPointEvidence) ||
+		len(p.StateObservations) != ProductChangeStateCount || !planText(p.ReversibleAssumption, 1, MaxProductChangeTextBytes) ||
+		!planText(p.ReversalPlan, 1, MaxProductChangeTextBytes) || !planText(p.MaterialDecision, 1, MaxProductChangeTextBytes) ||
+		!planText(p.DeliveryImpact, 1, MaxProductChangeTextBytes) || p.DesignReviewOnly == nil {
+		return errors.New("product change plan fields are invalid")
+	}
+	seen := make(map[ProductChangeState]struct{}, ProductChangeStateCount)
+	for _, observation := range p.StateObservations {
+		if !validProductChangeState(observation.State) || !planText(observation.Summary, 1, MaxProductChangeTextBytes) ||
+			!validProductChangeEvidence(observation.Evidence) {
+			return errors.New("product change state observation is invalid")
+		}
+		if _, exists := seen[observation.State]; exists {
+			return errors.New("product change state observation is duplicated")
+		}
+		seen[observation.State] = struct{}{}
+	}
+	if len(seen) != ProductChangeStateCount {
+		return errors.New("product change state observations are incomplete")
+	}
+	return nil
+}
+
+func validProductChangeEvidence(value ProductChangeEvidence) bool {
+	switch value {
+	case ProductChangeEvidenceObserved, ProductChangeEvidenceInferred, ProductChangeEvidenceNotChecked:
+		return true
+	default:
+		return false
+	}
+}
+
+func validProductChangeState(value ProductChangeState) bool {
+	switch value {
+	case ProductChangeStateLoading, ProductChangeStateError, ProductChangeStateOriginalEmpty, ProductChangeStateFilteredNoMatch:
+		return true
+	default:
+		return false
+	}
 }
 
 type PlanStep struct {
@@ -98,6 +200,160 @@ type PlanVerificationRequirementManifest struct {
 	Obligations []PlanVerificationObligation `json:"obligations"`
 }
 
+// PlanRequirementRebase describes a candidate disposition for each explicit
+// obligation in one earlier revision. It records no evidence and grants no
+// authority; the App verifies it against the persisted prior manifest.
+type PlanRequirementRebase struct {
+	Version             int                                `json:"version"`
+	PriorTaskRevision   int64                              `json:"prior_task_revision"`
+	PriorPlanRevision   int64                              `json:"prior_plan_revision"`
+	PriorManifestSHA256 string                             `json:"prior_manifest_sha256"`
+	Dispositions        []PlanRequirementRebaseDisposition `json:"dispositions"`
+}
+
+type PlanRequirementRebaseAction string
+
+const (
+	PlanRequirementRebasePreserve PlanRequirementRebaseAction = "preserve"
+	PlanRequirementRebaseReverify PlanRequirementRebaseAction = "reverify"
+	PlanRequirementRebaseRedo     PlanRequirementRebaseAction = "redo"
+	PlanRequirementRebaseRemove   PlanRequirementRebaseAction = "remove"
+)
+
+type PlanRequirementRebaseDisposition struct {
+	PriorRequirementID    PlanVerificationRequirementID   `json:"prior_requirement_id"`
+	Action                PlanRequirementRebaseAction     `json:"action"`
+	CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
+}
+
+// KeepsLegacyVerification compares recorded constraints. Callers must still
+// verify the old sources and current authorization; it proves no test result.
+func (p Plan) KeepsLegacyVerification(previous Plan) bool {
+	if previous.RequirementManifest != nil || p.RequirementManifest == nil || p.RequirementRebase != nil ||
+		previous.TaskRevision >= p.TaskRevision || previous.Validate() != nil || p.Validate() != nil ||
+		previous.Scope == "" || p.Goal != previous.Goal || p.Scope != previous.Scope ||
+		p.VerificationMethod != previous.VerificationMethod {
+		return false
+	}
+	if previous.FixPlan != nil && (p.FixPlan == nil || !samePlanStringSet(previous.FixPlan.ChangedFiles, p.FixPlan.ChangedFiles)) {
+		return false
+	}
+	if previous.ProductChange != nil && *previous.ProductChange.DesignReviewOnly &&
+		(p.ProductChange == nil || !*p.ProductChange.DesignReviewOnly) {
+		return false
+	}
+	steps := make(map[string]PlanStep, len(p.Steps))
+	for _, step := range p.Steps {
+		steps[step.ID] = step
+	}
+	sources := make(map[PlanVerificationRequirementID]PlanVerificationRequirementSource, len(p.RequirementManifest.Obligations))
+	for _, obligation := range p.RequirementManifest.Obligations {
+		sources[obligation.ID] = obligation.Source
+	}
+	hasKnownRequirement := false
+	for _, old := range previous.Steps {
+		step, ok := steps[old.ID]
+		if !ok || old.Title != step.Title || old.Description != step.Description ||
+			!samePlanStringSet(old.DependsOn, step.DependsOn) || !samePlanStringSet(old.Outputs, step.Outputs) ||
+			!samePlanStringSet(old.CompletionCriteria, step.CompletionCriteria) {
+			return false
+		}
+		check := old.VerificationCheck
+		if check == nil || check.Basis != PlanVerificationCheckRequired {
+			continue
+		}
+		current := step.VerificationCheck
+		if current == nil || current.Basis != PlanVerificationCheckRequired || current.Kind != check.Kind ||
+			current.Command != check.Command || current.WorkingDirectory != check.WorkingDirectory || len(current.Selectors) != 0 ||
+			!samePlanStringSet(current.CoveragePaths, check.CoveragePaths) {
+			return false
+		}
+		found := false
+		for _, id := range current.RequirementIDs {
+			if reflect.DeepEqual(sources[id], *check.RequirementSource) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+		hasKnownRequirement = true
+	}
+	return hasKnownRequirement
+}
+
+// NeedsConfirmation covers a change of obligation, not a new run of the exact
+// same obligation. Canonical requirement IDs include both scope and source.
+func (d PlanRequirementRebaseDisposition) NeedsConfirmation() bool {
+	return d.Action == PlanRequirementRebaseRemove || d.Action == PlanRequirementRebaseRedo &&
+		(len(d.CurrentRequirementIDs) != 1 || d.CurrentRequirementIDs[0] != d.PriorRequirementID)
+}
+
+// PlanRequirementRebaseConfirmationFence binds a user's per-item approval to
+// the exact current plan event and both requirement manifests.
+type PlanRequirementRebaseConfirmationFence struct {
+	TaskID                string
+	TaskRevision          int64
+	PlanRevision          int64
+	PlanEventSequence     int64
+	PriorTaskRevision     int64
+	PriorPlanRevision     int64
+	PriorManifestSHA256   string
+	CurrentManifestSHA256 string
+	PriorRequirementID    PlanVerificationRequirementID
+	Action                PlanRequirementRebaseAction
+	CurrentRequirementIDs []PlanVerificationRequirementID
+	AuthorizationVersion  int64
+	ActorUserID           string
+}
+
+// RequirementRebaseDispositionDigest returns the canonical SHA-256 digest
+// used as the strong If-Match fence for one redo/remove confirmation.
+func RequirementRebaseDispositionDigest(fence PlanRequirementRebaseConfirmationFence) (string, error) {
+	if !domain.ValidTaskID(fence.TaskID) || fence.TaskRevision < 0 || fence.PlanRevision < 1 || fence.PlanEventSequence < 1 ||
+		fence.PriorTaskRevision < 0 || fence.PriorTaskRevision >= fence.TaskRevision || fence.PriorPlanRevision < 1 ||
+		!validPlanSHA256(fence.PriorManifestSHA256) || !validPlanSHA256(fence.CurrentManifestSHA256) ||
+		!validPlanRequirementID(fence.PriorRequirementID) || !domain.ValidUserID(fence.ActorUserID) || fence.AuthorizationVersion < 1 ||
+		(fence.Action != PlanRequirementRebaseRedo && fence.Action != PlanRequirementRebaseRemove) ||
+		len(fence.CurrentRequirementIDs) > MaxPlanRequirementRebaseItems ||
+		(fence.Action == PlanRequirementRebaseRemove && len(fence.CurrentRequirementIDs) != 0) ||
+		(fence.Action == PlanRequirementRebaseRedo && len(fence.CurrentRequirementIDs) == 0) {
+		return "", errors.New("task requirement rebase confirmation fence is invalid")
+	}
+	targets := append([]PlanVerificationRequirementID(nil), fence.CurrentRequirementIDs...)
+	sort.Slice(targets, func(i, j int) bool { return targets[i] < targets[j] })
+	for i, id := range targets {
+		if !validPlanRequirementID(id) || i > 0 && targets[i-1] == id {
+			return "", errors.New("task requirement rebase confirmation targets are invalid")
+		}
+	}
+	payload := struct {
+		Version               int                             `json:"version"`
+		TaskID                string                          `json:"task_id"`
+		TaskRevision          int64                           `json:"task_revision"`
+		PlanRevision          int64                           `json:"plan_revision"`
+		PlanEventSequence     int64                           `json:"plan_event_sequence"`
+		PriorTaskRevision     int64                           `json:"prior_task_revision"`
+		PriorPlanRevision     int64                           `json:"prior_plan_revision"`
+		PriorManifestSHA256   string                          `json:"prior_manifest_sha256"`
+		CurrentManifestSHA256 string                          `json:"current_manifest_sha256"`
+		PriorRequirementID    PlanVerificationRequirementID   `json:"prior_requirement_id"`
+		Action                PlanRequirementRebaseAction     `json:"action"`
+		CurrentRequirementIDs []PlanVerificationRequirementID `json:"current_requirement_ids"`
+		AuthorizationVersion  int64                           `json:"authorization_version"`
+		ActorUserID           string                          `json:"actor_user_id"`
+	}{1, fence.TaskID, fence.TaskRevision, fence.PlanRevision, fence.PlanEventSequence,
+		fence.PriorTaskRevision, fence.PriorPlanRevision, fence.PriorManifestSHA256, fence.CurrentManifestSHA256,
+		fence.PriorRequirementID, fence.Action, targets, fence.AuthorizationVersion, fence.ActorUserID}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
+}
+
 // PlanVerificationObligation is one candidate explicit verification request.
 // Ref only links items within a tool call; the App replaces it with a
 // deterministic ID after resolving Source. Neither Ref nor ID proves that the
@@ -127,15 +383,18 @@ const (
 type PlanVerificationRequirementSourceKind string
 
 const (
-	PlanVerificationRequirementUserMessage PlanVerificationRequirementSourceKind = "user_message"
-	PlanVerificationRequirementProjectFile PlanVerificationRequirementSourceKind = "project_file"
+	PlanVerificationRequirementUserMessage    PlanVerificationRequirementSourceKind = "user_message"
+	PlanVerificationRequirementProjectFile    PlanVerificationRequirementSourceKind = "project_file"
+	PlanVerificationRequirementTaskAttachment PlanVerificationRequirementSourceKind = "task_attachment"
 )
 
 const (
-	PlanVerificationRequirementCurrentTaskInputLocator     = "current_task_input"
-	PlanVerificationRequirementCurrentTaskTurnInputLocator = "current_task_turn_input"
-	PlanVerificationRequirementHistorySearchResultLocator  = "history_search_result"
-	PlanVerificationRequirementHistoryResultTokenMaxBytes  = 2048
+	PlanVerificationRequirementCurrentTaskInputLocator          = "current_task_input"
+	PlanVerificationRequirementCurrentTaskTurnInputLocator      = "current_task_turn_input"
+	PlanVerificationRequirementHistorySearchResultLocator       = "history_search_result"
+	PlanVerificationRequirementCurrentTaskAttachmentReadLocator = "current_task_attachment_read"
+	PlanVerificationRequirementHistoryResultTokenMaxBytes       = 2048
+	MaxPlanVerificationAttachmentPage                           = 100
 )
 
 // PlanVerificationRequirementSource identifies the source that makes a
@@ -155,6 +414,10 @@ type PlanVerificationRequirementSource struct {
 	MessageID          string `json:"message_id,omitempty"`
 	WorkspacePath      string `json:"workspace_path,omitempty"`
 	WorkspaceRevision  *int64 `json:"workspace_revision,omitempty"`
+	AttachmentID       string `json:"attachment_id,omitempty"`
+	AttachmentPage     *int   `json:"attachment_page,omitempty"`
+	ParentAttachmentID string `json:"parent_attachment_id,omitempty"`
+	ReadCallID         string `json:"read_call_id,omitempty"`
 	ContentSHA256      string `json:"content_sha256,omitempty"`
 }
 
@@ -162,13 +425,15 @@ type PlanVerificationRequirementSource struct {
 // evidence to H07. Its identity is the containing PlanStep.ID, which is
 // already carried through the durable plan-step execution binding.
 type PlanVerificationCheck struct {
-	Kind           PlanVerificationCheckKind       `json:"kind"`
-	Basis          PlanVerificationCheckBasis      `json:"basis"`
-	Command        string                          `json:"command"`
-	ScopeMode      PlanVerificationScopeMode       `json:"scope_mode,omitempty"`
-	CoveragePaths  []string                        `json:"coverage_paths"`
-	Selectors      []string                        `json:"selectors,omitempty"`
-	RequirementIDs []PlanVerificationRequirementID `json:"requirement_ids,omitempty"`
+	Kind    PlanVerificationCheckKind  `json:"kind"`
+	Basis   PlanVerificationCheckBasis `json:"basis"`
+	Command string                     `json:"command"`
+	// WorkingDirectory is Workspace-relative; empty is the legacy root form.
+	WorkingDirectory string                          `json:"working_directory,omitempty"`
+	ScopeMode        PlanVerificationScopeMode       `json:"scope_mode,omitempty"`
+	CoveragePaths    []string                        `json:"coverage_paths"`
+	Selectors        []string                        `json:"selectors,omitempty"`
+	RequirementIDs   []PlanVerificationRequirementID `json:"requirement_ids,omitempty"`
 	// RequirementSource is retained for old persisted plans. New candidate
 	// manifests keep source refs on obligations and map checks by RequirementIDs.
 	RequirementSource *PlanVerificationRequirementSource `json:"requirement_source,omitempty"`
@@ -187,6 +452,11 @@ func (p Plan) Validate() error {
 	// present it must satisfy its own boundaries.
 	if p.FixPlan != nil {
 		if err := p.FixPlan.Validate(); err != nil {
+			return err
+		}
+	}
+	if p.ProductChange != nil {
+		if err := p.ProductChange.Validate(); err != nil {
 			return err
 		}
 	}
@@ -266,6 +536,63 @@ func (p Plan) Validate() error {
 			return err
 		}
 	}
+	if p.RequirementRebase != nil {
+		if err := p.validateRequirementRebase(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p Plan) validateRequirementRebase() error {
+	rebase := p.RequirementRebase
+	if rebase == nil || rebase.Version != 1 || rebase.PriorTaskRevision < 0 || rebase.PriorTaskRevision >= p.TaskRevision ||
+		rebase.PriorPlanRevision < 1 || !validPlanSHA256(rebase.PriorManifestSHA256) ||
+		len(rebase.Dispositions) > MaxPlanRequirementRebaseItems || p.RequirementManifest == nil {
+		return errors.New("task plan requirement rebase is invalid")
+	}
+	currentRequirements := make(map[PlanVerificationRequirementID]struct{}, len(p.RequirementManifest.Obligations))
+	for _, obligation := range p.RequirementManifest.Obligations {
+		currentRequirements[obligation.ID] = struct{}{}
+	}
+	seenPrior := make(map[PlanVerificationRequirementID]struct{}, len(rebase.Dispositions))
+	for _, disposition := range rebase.Dispositions {
+		if !validPlanRequirementID(disposition.PriorRequirementID) {
+			return errors.New("task plan requirement rebase prior ID is invalid")
+		}
+		if _, exists := seenPrior[disposition.PriorRequirementID]; exists {
+			return errors.New("task plan requirement rebase prior ID is duplicated")
+		}
+		seenPrior[disposition.PriorRequirementID] = struct{}{}
+		if len(disposition.CurrentRequirementIDs) > MaxPlanRequirementRebaseItems {
+			return errors.New("task plan requirement rebase target list is invalid")
+		}
+		seenCurrent := make(map[PlanVerificationRequirementID]struct{}, len(disposition.CurrentRequirementIDs))
+		for _, id := range disposition.CurrentRequirementIDs {
+			if !validPlanRequirementID(id) {
+				return errors.New("task plan requirement rebase target ID is invalid")
+			}
+			if _, exists := seenCurrent[id]; exists {
+				return errors.New("task plan requirement rebase target ID is duplicated")
+			}
+			if _, exists := currentRequirements[id]; !exists {
+				return errors.New("task plan requirement rebase target is not in the current manifest")
+			}
+			seenCurrent[id] = struct{}{}
+		}
+		switch disposition.Action {
+		case PlanRequirementRebaseRemove:
+			if len(disposition.CurrentRequirementIDs) != 0 {
+				return errors.New("removed task plan requirement cannot have current targets")
+			}
+		case PlanRequirementRebasePreserve, PlanRequirementRebaseReverify, PlanRequirementRebaseRedo:
+			if len(disposition.CurrentRequirementIDs) == 0 {
+				return errors.New("active task plan requirement disposition needs a current target")
+			}
+		default:
+			return errors.New("task plan requirement rebase action is invalid")
+		}
+	}
 	return nil
 }
 
@@ -318,6 +645,9 @@ func (p Plan) ValidateSubmissionInput() error {
 		if source.ContentSHA256 == "" {
 			source.ContentSHA256 = strings.Repeat("0", 64)
 		}
+		if source.Kind == PlanVerificationRequirementTaskAttachment {
+			source.ReadCallID = "read-input-placeholder"
+		}
 		checkCopy := *check
 		checkCopy.RequirementSource = &source
 		input.Steps[index].VerificationCheck = &checkCopy
@@ -328,7 +658,8 @@ func (p Plan) ValidateSubmissionInput() error {
 func (check PlanVerificationCheck) valid(withManifest bool) bool {
 	if !validPlanVerificationCheckKind(check.Kind) ||
 		(check.Basis != PlanVerificationCheckRequired && check.Basis != PlanVerificationCheckRiskSelected) ||
-		!planText(check.Command, 1, 1024) || len(check.CoveragePaths) == 0 || len(check.CoveragePaths) > MaxPlanListItems ||
+		!planText(check.Command, 1, 1024) || !ValidPlanVerificationWorkingDirectory(check.WorkingDirectory) ||
+		len(check.CoveragePaths) == 0 || len(check.CoveragePaths) > MaxPlanListItems ||
 		!validPlanCoveragePaths(check.CoveragePaths) {
 		return false
 	}
@@ -351,6 +682,23 @@ func (check PlanVerificationCheck) valid(withManifest bool) bool {
 	return check.RequirementSource == nil
 }
 
+// ValidPlanVerificationWorkingDirectory accepts only canonical directories in
+// a Task Workspace. Empty preserves the original implicit-root plan format.
+func ValidPlanVerificationWorkingDirectory(value string) bool {
+	if value == "" || value == "." {
+		return true
+	}
+	if !validPlanRelativePath(value, false) || mordesync.ValidateRelativePath(value) != nil {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func validPlanVerificationCheckKind(value PlanVerificationCheckKind) bool {
 	switch value {
 	case PlanVerificationCheckTest, PlanVerificationCheckBuild, PlanVerificationCheckLint,
@@ -367,10 +715,17 @@ func (source PlanVerificationRequirementSource) valid() bool {
 	}
 	switch source.Kind {
 	case PlanVerificationRequirementUserMessage:
-		return domain.ValidMessageID(source.MessageID) && source.WorkspacePath == "" && source.WorkspaceRevision == nil
+		return domain.ValidMessageID(source.MessageID) && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			source.AttachmentID == "" && source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
 	case PlanVerificationRequirementProjectFile:
 		return source.MessageID == "" && validPlanRelativePath(source.WorkspacePath, false) &&
-			source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0
+			source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0 && source.AttachmentID == "" &&
+			source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
+	case PlanVerificationRequirementTaskAttachment:
+		return source.MessageID == "" && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			validPlanTaskAttachmentID(source.AttachmentID) && validPlanAttachmentPage(source.AttachmentPage) &&
+			(source.ParentAttachmentID == "" || validPlanProjectAttachmentID(source.ParentAttachmentID)) &&
+			planText(source.ReadCallID, 1, 256)
 	default:
 		return false
 	}
@@ -400,10 +755,40 @@ func (source PlanVerificationRequirementSource) validSubmissionInput() bool {
 		return false
 	case PlanVerificationRequirementProjectFile:
 		return source.Locator == "" && source.HistoryResultToken == "" && source.MessageID == "" &&
-			validPlanRelativePath(source.WorkspacePath, false) && source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0
+			validPlanRelativePath(source.WorkspacePath, false) && source.WorkspaceRevision != nil && *source.WorkspaceRevision >= 0 &&
+			source.AttachmentID == "" && source.AttachmentPage == nil && source.ParentAttachmentID == "" && source.ReadCallID == ""
+	case PlanVerificationRequirementTaskAttachment:
+		return source.Locator == PlanVerificationRequirementCurrentTaskAttachmentReadLocator && source.HistoryResultToken == "" &&
+			source.MessageID == "" && source.WorkspacePath == "" && source.WorkspaceRevision == nil &&
+			validPlanTaskAttachmentID(source.AttachmentID) && validPlanAttachmentPage(source.AttachmentPage) &&
+			source.ParentAttachmentID == "" && source.ReadCallID == "" && source.ContentSHA256 == ""
 	default:
 		return false
 	}
+}
+
+func validPlanAttachmentPage(value *int) bool {
+	return value == nil || (*value >= 1 && *value <= MaxPlanVerificationAttachmentPage)
+}
+
+func validPlanTaskAttachmentID(value string) bool {
+	return validPlanPersonalAttachmentID(value) || validPlanProjectAttachmentID(value)
+}
+
+func validPlanPersonalAttachmentID(value string) bool {
+	return validPlanAttachmentIDWithPrefix(value, "pa_")
+}
+
+func validPlanProjectAttachmentID(value string) bool {
+	return validPlanAttachmentIDWithPrefix(value, "pca_")
+}
+
+func validPlanAttachmentIDWithPrefix(value, prefix string) bool {
+	if len(value) != len(prefix)+32 || !strings.HasPrefix(value, prefix) || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value[len(prefix):])
+	return err == nil && len(decoded) == 16
 }
 
 func (p Plan) validateRequirementManifestInput(input Plan) error {
@@ -425,6 +810,9 @@ func (p Plan) validateRequirementManifestInput(input Plan) error {
 		canonical.Source.Locator = ""
 		canonical.Source.HistoryResultToken = ""
 		canonical.Source.ContentSHA256 = strings.Repeat("0", 64)
+		if canonical.Source.Kind == PlanVerificationRequirementTaskAttachment {
+			canonical.Source.ReadCallID = "read-input-placeholder"
+		}
 		if canonical.Source.Kind == PlanVerificationRequirementUserMessage && canonical.Source.MessageID == "" {
 			canonical.Source.MessageID = "m0000000"
 		}
@@ -645,6 +1033,11 @@ func validPlanRequirementRef(value string) bool {
 		}
 	}
 	return true
+}
+
+func validPlanRequirementID(value PlanVerificationRequirementID) bool {
+	raw := string(value)
+	return len(raw) == len("rq_")+hex.EncodedLen(32) && strings.HasPrefix(raw, "rq_") && validPlanSHA256(strings.TrimPrefix(raw, "rq_"))
 }
 
 func canonicalPlanStrings(values []string) []string {

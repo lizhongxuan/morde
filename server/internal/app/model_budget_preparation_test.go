@@ -333,8 +333,9 @@ func TestWaitForTaskModelBudgetCapacityOnlyQueuesTransientConcurrencyLimit(t *te
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			before := store.calls
-			if got := service.waitForTaskModelBudgetCapacity(context.Background(), test.err, fence, "p1234567", "dsh-call", "ledger-call",
-				"budget-call", strings.Repeat("a", 64), 130, 500, "j1234567", rate); got != test.err {
+			got := service.waitForTaskModelBudgetCapacity(context.Background(), test.err, fence, "p1234567", "dsh-call", "ledger-call",
+				"budget-call", strings.Repeat("a", 64), 130, 500, "j1234567", rate)
+			if !errors.Is(got, test.err) || domain.CodeOf(got) != domain.CodeOf(test.err) {
 				t.Fatalf("non-capacity error = %v, want original error %v", got, test.err)
 			}
 			if store.calls != before {

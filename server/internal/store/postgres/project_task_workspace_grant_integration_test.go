@@ -39,6 +39,11 @@ func TestProjectTaskWorkspaceGrantIsPinnedAtRealBinding(t *testing.T) {
 VALUES ('p1234567',NULL,'synthetic','http://127.0.0.1','test',decode(repeat('01',29),'hex'),true,clock_timestamp())`); err != nil {
 		t.Fatal(err)
 	}
+	memberGrant := host.Member{HostID: computer.ID, OwnerID: f.owner.UserID, UserID: f.member.UserID,
+		Permissions: []host.Permission{host.PermissionWorkspaceFileRead}}
+	if _, err := f.store.UpsertHostMember(ctx, memberGrant); err != nil {
+		t.Fatal(err)
+	}
 	token, err := f.store.GetTokenByID(ctx, f.member.TokenID)
 	if err != nil {
 		t.Fatal(err)
@@ -101,14 +106,15 @@ VALUES ('p1234567',NULL,'synthetic','http://127.0.0.1','test',decode(repeat('01'
 	}
 	claimed = details.Task
 	selected := app.DeferredTaskTarget{WorkspaceID: value.ID}
+	if err := f.store.RevokeHostMember(ctx, computer.ID, f.owner.UserID, f.member.UserID); err != nil {
+		t.Fatalf("revoke the independent Workspace grant before the access check: %v", err)
+	}
 	if err := f.store.WithProjectTaskWorkspaceSelection(ctx, claimed, selected, false, func(context.Context, string) error {
 		t.Fatal("private Workspace manifest was read without an independent grant")
 		return nil
 	}); domain.CodeOf(err) != domain.CodeForbidden {
 		t.Fatalf("project membership alone admitted a private Workspace: %v", err)
 	}
-	memberGrant := host.Member{HostID: computer.ID, OwnerID: f.owner.UserID, UserID: f.member.UserID,
-		Permissions: []host.Permission{host.PermissionWorkspaceFileRead}}
 	if _, err := f.store.UpsertHostMember(ctx, memberGrant); err != nil {
 		t.Fatal(err)
 	}

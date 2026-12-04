@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,8 @@ type TaskValidationReviewWorkerOptions struct {
 type TaskValidationReviewWorker struct {
 	options TaskValidationReviewWorkerOptions
 }
+
+var errTaskValidationReviewGateWaiting = app.ErrTaskValidationGatePending
 
 func NewTaskValidationReviewWorker(options TaskValidationReviewWorkerOptions) (*TaskValidationReviewWorker, error) {
 	if options.Queue == nil || options.Snapshots == nil || options.AccountRuntime == nil || options.Models == nil ||
@@ -106,6 +109,21 @@ func (w *TaskValidationReviewWorker) RunOnce(ctx context.Context) (bool, error) 
 	if err := w.review(workCtx, claim); err != nil {
 		retryCtx, retryCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer retryCancel()
+		if errors.Is(err, errTaskValidationReviewGateWaiting) {
+			deferred, deferErr := w.options.Queue.DeferTaskValidationReviewForGate(retryCtx, claim, 30*time.Second)
+			if deferErr != nil {
+				return true, errors.Join(err, fmt.Errorf("defer Task validation review for gate: %w", deferErr))
+			}
+			if !deferred {
+				return true, errors.New("task validation review gate deferral was not applied")
+			}
+			// An exact wait is routine; a wrapped wait carries diagnostic errors.
+			//nolint:errorlint // Matching wrapped errors here would hide their causes.
+			if err == errTaskValidationReviewGateWaiting {
+				return true, nil
+			}
+			return true, err
+		}
 		if _, retryErr := w.options.Queue.RetryTaskValidationReview(retryCtx, claim, 30*time.Second); retryErr != nil {
 			return true, errors.Join(err, fmt.Errorf("retry Task validation review: %w", retryErr))
 		}
@@ -118,6 +136,13 @@ func (w *TaskValidationReviewWorker) review(ctx context.Context, claim app.TaskV
 	input, err := w.reviewInput(ctx, claim)
 	if err != nil {
 		return err
+	}
+	if input.Replay != nil {
+		replay, err := w.currentCandidateGate(ctx, claim)
+		if err != nil {
+			return err
+		}
+		input.Replay = replay
 	}
 	prompt, err := taskValidationReviewPrompt(input)
 	if err != nil {
@@ -216,24 +241,21 @@ func (w *TaskValidationReviewWorker) review(ctx context.Context, claim app.TaskV
 			completion := app.TaskValidationReviewCompletion{Claim: claim, SessionID: sessionID,
 				ResponseText: frame.Result, ExecutionModel: executionModel, ReviewerModel: *lastModel, Report: report,
 				ArtifactContentProofs: input.ArtifactContentProofs}
+			if input.Replay != nil {
+				planRevision := input.Replay.PlanRevision
+				completion.GatePlanRevision = &planRevision
+			}
 			if err := app.ValidateTaskValidationReviewCompletion(completion, input.Evidence); err != nil {
 				return err
 			}
 			var releaseSnapshot func(context.Context) error
-			if input.Replay != nil && w.options.FinalWorkspaceSnapshots != nil {
-				latest, snapshotErr := w.options.Snapshots.GetTaskValidationReviewSnapshot(ctx, claim)
-				if snapshotErr == nil && taskValidationReviewTaskMatchesClaim(latest.Task, claim) && latest.ValidationReplayEvidence != nil {
-					proof, release, proofErr := w.options.FinalWorkspaceSnapshots.ReadTaskValidationFinalWorkspaceSnapshot(ctx,
-						claim, latest.Task, latest.ValidationReplayEvidence)
-					if proofErr == nil {
-						completion.FinalWorkspaceSnapshotProof = proof
-						releaseSnapshot = release
-					} else if release != nil {
-						// Readers should not transfer a fence lease on failure, but
-						// release it defensively if an implementation does.
-						releaseSnapshot = release
-					}
+			if input.Replay != nil {
+				proof, release, snapshotErr := w.finalCandidateGateSnapshot(ctx, claim, input.Replay)
+				if snapshotErr != nil {
+					return snapshotErr
 				}
+				completion.FinalWorkspaceSnapshotProof = proof
+				releaseSnapshot = release
 			}
 			completed, completeErr := w.options.Queue.CompleteTaskValidationReview(ctx, completion)
 			var cleanupErr error
@@ -259,6 +281,84 @@ func (w *TaskValidationReviewWorker) review(ctx context.Context, claim app.TaskV
 			return fmt.Errorf("unsupported DSH Task validation review frame %q", frame.Type)
 		}
 	}
+}
+
+// finalCandidateGateSnapshot acquires a new fence for the reviewed candidate.
+// A missing or changed snapshot must be deferred; it cannot finalize a review
+// using the earlier admission proof. Store independently recomputes H07 while
+// this fence is held.
+func (w *TaskValidationReviewWorker) finalCandidateGateSnapshot(ctx context.Context, claim app.TaskValidationReviewClaim,
+	replay *app.TaskValidationReplayEvidence) (*app.TaskValidationFinalWorkspaceSnapshotProof, func(context.Context) error, error) {
+	if w.options.FinalWorkspaceSnapshots == nil || replay == nil {
+		return nil, nil, errTaskValidationReviewGateWaiting
+	}
+	latest, err := w.options.Snapshots.GetTaskValidationReviewSnapshot(ctx, claim)
+	if err != nil {
+		return nil, nil, errors.Join(errTaskValidationReviewGateWaiting, err)
+	}
+	if !taskValidationReviewTaskMatchesClaim(latest.Task, claim) || latest.ValidationReplayEvidence == nil ||
+		latest.ValidationReplayEvidence.PlanRevision != replay.PlanRevision {
+		return nil, nil, errTaskValidationReviewGateWaiting
+	}
+	proof, release, readErr := w.options.FinalWorkspaceSnapshots.ReadTaskValidationFinalWorkspaceSnapshot(ctx,
+		claim, latest.Task, latest.ValidationReplayEvidence)
+	if readErr == nil && release != nil && app.ValidTaskValidationFinalWorkspaceSnapshotProof(claim, proof) &&
+		app.TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(proof, replay.Checks) {
+		return proof, release, nil
+	}
+	var cleanupErr error
+	if release != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		cleanupErr = release(cleanupCtx)
+		cancel()
+	}
+	return nil, nil, errors.Join(errTaskValidationReviewGateWaiting, readErr, cleanupErr)
+}
+
+// currentCandidateGate holds the Runtime snapshot fence while Store
+// independently verifies the current candidate and all required checks.
+func (w *TaskValidationReviewWorker) currentCandidateGate(ctx context.Context,
+	claim app.TaskValidationReviewClaim) (replay *app.TaskValidationReplayEvidence, resultErr error) {
+	if w.options.FinalWorkspaceSnapshots == nil {
+		return nil, errTaskValidationReviewGateWaiting
+	}
+	latest, err := w.options.Snapshots.GetTaskValidationReviewSnapshot(ctx, claim)
+	if err != nil {
+		return nil, errors.Join(errTaskValidationReviewGateWaiting, err)
+	}
+	if !taskValidationReviewTaskMatchesClaim(latest.Task, claim) || latest.ValidationReplayEvidence == nil {
+		return nil, errTaskValidationReviewGateWaiting
+	}
+	proof, release, readErr := w.options.FinalWorkspaceSnapshots.ReadTaskValidationFinalWorkspaceSnapshot(ctx,
+		claim, latest.Task, latest.ValidationReplayEvidence)
+	if release != nil {
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			if err := release(cleanupCtx); err != nil {
+				replay = nil
+				resultErr = errors.Join(errTaskValidationReviewGateWaiting, resultErr,
+					fmt.Errorf("release Task Workspace gate snapshot fence: %w", err))
+			}
+		}()
+	}
+	if readErr != nil {
+		return nil, errors.Join(errTaskValidationReviewGateWaiting, readErr)
+	}
+	if proof == nil || release == nil || !app.ValidTaskValidationFinalWorkspaceSnapshotProof(claim, proof) {
+		return nil, errTaskValidationReviewGateWaiting
+	}
+	checked, err := w.options.Queue.EvaluateTaskValidationReviewGate(ctx, claim, proof)
+	if err != nil {
+		return nil, err
+	}
+	if checked == nil || checked.PlanRevision != latest.ValidationReplayEvidence.PlanRevision ||
+		checked.State != app.TaskValidationReplayPass || !checked.RequirementSetVerified ||
+		!checked.FinalWorkspaceSnapshotVerified || !reflect.DeepEqual(checked.FinalWorkspaceSnapshotProof, proof) ||
+		!app.TaskValidationFinalWorkspaceSnapshotProofMatchesChecks(proof, checked.Checks) {
+		return nil, errTaskValidationReviewGateWaiting
+	}
+	return checked, nil
 }
 
 func (w *TaskValidationReviewWorker) reviewInput(ctx context.Context, claim app.TaskValidationReviewClaim) (app.TaskValidationReviewInput, error) {

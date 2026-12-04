@@ -259,6 +259,9 @@ func t55AuthorizedTask(initial task.Task) task.Task {
 	if initial.CurrentRevision == nil {
 		initial.CurrentRevision = &revision
 	}
+	if initial.DesiredRevision == nil {
+		initial.DesiredRevision = cloneT55Int64(initial.CurrentRevision)
+	}
 	expires := time.Now().Add(10 * time.Minute)
 	initial.ExecutionLocation = "server"
 	initial.Authorization = task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,

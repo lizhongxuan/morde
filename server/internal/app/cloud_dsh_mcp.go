@@ -47,16 +47,25 @@ func cloudDSHMCPPlanStepMetadataFromContext(ctx context.Context) (cloudDSHPlanSt
 }
 
 type cloudDSHMCPOutput struct {
-	IsError            bool                     `json:"is_error"`
-	UnsupportedContent bool                     `json:"unsupported_content,omitempty"`
-	StructuredContent  json.RawMessage          `json:"structured_content,omitempty"`
-	Text               []string                 `json:"text"`
-	Images             []cloudDSHMCPStoredImage `json:"images,omitempty"`
+	IsError            bool                        `json:"is_error"`
+	UnsupportedContent bool                        `json:"unsupported_content,omitempty"`
+	StructuredContent  json.RawMessage             `json:"structured_content,omitempty"`
+	Text               []string                    `json:"text"`
+	Images             []cloudDSHMCPStoredImage    `json:"images,omitempty"`
+	Resources          []cloudDSHMCPStoredResource `json:"resources,omitempty"`
 }
 
 type cloudDSHMCPStoredImage struct {
 	MediaType  string `json:"media_type"`
 	DataBase64 string `json:"data_base64"`
+}
+
+type cloudDSHMCPStoredResource struct {
+	URI        string `json:"uri"`
+	MediaType  string `json:"media_type,omitempty"`
+	Text       string `json:"text,omitempty"`
+	BlobBase64 string `json:"blob_base64,omitempty"`
+	IsBlob     bool   `json:"is_blob,omitempty"`
 }
 
 type cloudDSHMCPExecutionSource struct {
@@ -269,6 +278,9 @@ func (b *CloudDSHToolBroker) authorizeMCPCall(ctx context.Context, details TaskD
 	pending := details.PendingRequest
 	sameApproval := sameMCPConnectorApproval(pending, current, call, hash, fence)
 	if pending != nil && pending.Status == task.PendingRequestPending {
+		if pending.WaitScope == task.WaitScopeStep && !sameApproval {
+			return nil, AgentToolResult{}, true, domain.NewError(domain.CodeConflict, "pending MCP approval does not match this call")
+		}
 		result, err := b.pauseForExistingMCPApproval(ctx, details, call, pending, source.remoteTool)
 		return nil, result, true, err
 	}
@@ -342,6 +354,30 @@ func (b *CloudDSHToolBroker) authorizeMCPCall(ctx context.Context, details TaskD
 func (b *CloudDSHToolBroker) pauseForExistingMCPApproval(ctx context.Context, details TaskDetails, call ModelToolCall, pending *task.PendingRequest,
 	remoteTool string) (AgentToolResult, error) {
 	current := details.Task
+	if pending.WaitScope == task.WaitScopeStep {
+		activity, ok := cloudDSHToolActivityFromContext(ctx)
+		if !ok || pending.TaskRevision == nil || current.CurrentRevision == nil || *pending.TaskRevision != *current.CurrentRevision ||
+			activity.call.CallID != call.CallID || len(activity.digest) != sha256.Size {
+			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending MCP approval has no matching model call")
+		}
+		matched := false
+		for _, step := range details.Steps {
+			if step.ID == pending.BlockedStepID && step.ToolCallKey == activity.call.CallID && step.ToolName == activity.call.Name &&
+				step.TaskRevision != nil && *step.TaskRevision == *pending.TaskRevision && bytes.Equal(step.RequestDigest, activity.digest) &&
+				step.Status == task.StepWaitingUser {
+				matched = true
+			}
+		}
+		if !matched {
+			return AgentToolResult{}, domain.NewError(domain.CodeConflict, "pending MCP approval has no matching blocked step")
+		}
+		return AgentToolResult{Status: AgentToolNeedsUser,
+			Output: "This exact operation is waiting for approval and has not been dispatched. Continue only with independent authorized work.",
+			DeferredGate: &AgentToolDeferredGate{RequestID: pending.ID, RequestVersion: pending.Version, RequestKind: "approval",
+				TaskRevision: *pending.TaskRevision, StepID: pending.BlockedStepID, CallID: activity.call.CallID,
+				ToolName: activity.call.Name, RequestHash: append([]byte(nil), activity.digest...),
+				OperationKey: pending.OperationKey, OperationID: pending.OperationID}}, nil
+	}
 	step, err := newMCPToolTaskStep(details, call, task.StepWaitingUser,
 		"Run cloud dsh MCP tool: "+remoteTool, pending.Content)
 	if err != nil {
@@ -641,7 +677,6 @@ func (b *CloudDSHToolBroker) executeMCPSource(ctx context.Context, details TaskD
 func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, details TaskDetails, call ModelToolCall, arguments json.RawMessage,
 	source cloudDSHMCPExecutionSource, approval *task.PendingRequest, recovering bool, checkpointOutput *string) (AgentToolResult, error) {
 	current := details.Task
-	actorID := taskActorID(current)
 	operationStore, ok := b.store.(MCPConnectorOperationStore)
 	if !ok || source.client == nil || source.headers == nil {
 		return AgentToolResult{}, domain.NewError(domain.CodeUnsupported, "MCP connector execution storage is unavailable")
@@ -759,7 +794,7 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 		if err != nil {
 			return AgentToolResult{}, err
 		}
-		if binding.OwnerID != actorID || binding.HostID != current.HostID || binding.Workspace.ID != current.WorkspaceID || binding.BindingVersion <= 0 {
+		if binding.OwnerID != taskWorkspaceOwner(current) || binding.HostID != current.HostID || binding.Workspace.ID != current.WorkspaceID || binding.BindingVersion <= 0 {
 			return AgentToolResult{}, domain.NewError(domain.CodeWorkspaceConflict, "Host Workspace binding changed before MCP operation preparation")
 		}
 		preparedFence.BindingVersion = binding.BindingVersion
@@ -792,7 +827,7 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 			if result.Status == AgentToolNeedsUser {
 				return b.pauseMCPUnsupportedResult(ctx, current, step, usage, key, operation.Status)
 			}
-			return b.commitMCPResult(ctx, current, step, usage, call.Name, result)
+			return b.commitMCPResult(withReconciledTaskToolActivity(ctx), current, step, usage, call.Name, result)
 		case task.OperationUnknown, task.OperationCancelled:
 			return b.pauseMCPUnknown(ctx, current, step, usage, key, "The MCP connector operation cannot be replayed safely.")
 		case task.OperationDispatched:
@@ -828,7 +863,9 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 		}
 		return AgentToolResult{}, err
 	}
+	ctx = withTaskToolExecutionStart(ctx)
 	remoteResult, callErr := source.client.CallTool(ctx, source.endpoint, headers, source.remoteTool, arguments)
+	ctx = withTaskToolExecutionEnd(ctx)
 	if callErr != nil {
 		if latest, getErr := operationStore.GetMCPConnectorOperation(context.WithoutCancel(ctx), current.OwnerID, current.ID, source.connectorID, key); getErr == nil &&
 			latest.CancelRequested {
@@ -951,6 +988,22 @@ func boundCloudDSHMCPContextOutput(output string, limit int) (string, error) {
 		}
 		content.Write(value.StructuredContent)
 	}
+	for _, resource := range value.Resources {
+		if !validCloudDSHMCPStoredResource(resource) {
+			return "", errors.New("MCP task context resource is invalid")
+		}
+		if content.Len() > 0 {
+			content.WriteByte('\n')
+		}
+		content.WriteString("[embedded resource: ")
+		content.WriteString(resource.URI)
+		content.WriteString("]\n")
+		if resource.IsBlob {
+			content.WriteString("[binary content omitted from shortened task context]")
+		} else {
+			content.WriteString(resource.Text)
+		}
+	}
 	body := content.String()
 	runes := []rune(body)
 	const marker = "\n[page content truncated for task context]"
@@ -1034,14 +1087,15 @@ func sha256Bytes(value []byte) []byte {
 
 func encodeCloudDSHMCPOutput(result MCPConnectorToolResult) (string, error) {
 	if result.IsError {
-		if len(result.Images) != 0 {
+		if len(result.Images) != 0 || len(result.Resources) != 0 {
 			return "", errors.New("MCP tool output is invalid")
 		}
 		allowTerminal := len(result.StructuredContent) <= 64<<10
 		result = safeCloudDSHMCPToolFailure(result, allowTerminal)
 	}
 	if len(result.StructuredContent) > 64<<10 || len(result.StructuredContent) != 0 && !validCloudDSHMCPJSON(result.StructuredContent) ||
-		len(result.Text) > 256 || len(result.Images) > 1 || result.UnsupportedContent && len(result.Images) != 0 ||
+		len(result.Text) > 256 || len(result.Images) > 1 || len(result.Resources) > 1 ||
+		result.UnsupportedContent && (len(result.Images) != 0 || len(result.Resources) != 0) ||
 		result.IsError && len(result.Images) != 0 {
 		return "", errors.New("MCP tool output is invalid")
 	}
@@ -1062,17 +1116,49 @@ func encodeCloudDSHMCPOutput(result MCPConnectorToolResult) (string, error) {
 		total += len(encoded)
 		images = append(images, cloudDSHMCPStoredImage{MediaType: image.MediaType, DataBase64: encoded})
 	}
+	resources := make([]cloudDSHMCPStoredResource, 0, len(result.Resources))
+	for _, resource := range result.Resources {
+		if resource.IsBlob && resource.Text != "" || !resource.IsBlob && len(resource.Blob) != 0 {
+			return "", errors.New("MCP embedded resource has ambiguous content")
+		}
+		stored := cloudDSHMCPStoredResource{URI: resource.URI, MediaType: resource.MediaType, Text: resource.Text, IsBlob: resource.IsBlob}
+		if resource.IsBlob {
+			stored.BlobBase64 = base64.StdEncoding.EncodeToString(resource.Blob)
+		}
+		if !validCloudDSHMCPStoredResource(stored) {
+			return "", errors.New("MCP embedded resource is invalid")
+		}
+		total += len(stored.URI) + len(stored.MediaType) + len(stored.Text) + len(stored.BlobBase64)
+		resources = append(resources, stored)
+	}
 	if total > maxAgentToolOutputBytes-1024 {
 		return "", errors.New("MCP tool output exceeds its durable limit")
 	}
 	encoded, err := json.Marshal(cloudDSHMCPOutput{
 		IsError: result.IsError, UnsupportedContent: result.UnsupportedContent,
 		StructuredContent: append(json.RawMessage(nil), result.StructuredContent...), Text: append([]string(nil), result.Text...), Images: images,
+		Resources: resources,
 	})
 	if err != nil || len(encoded) > maxAgentToolOutputBytes {
 		return "", errors.New("MCP tool output exceeds its durable limit")
 	}
 	return string(encoded), nil
+}
+
+func validCloudDSHMCPStoredResource(resource cloudDSHMCPStoredResource) bool {
+	if resource.URI == "" || len(resource.URI) > 2048 || !validUTF8(resource.URI) || strings.ContainsAny(resource.URI, "\x00\r\n") ||
+		len(resource.MediaType) > 256 || !validUTF8(resource.MediaType) || strings.ContainsAny(resource.MediaType, "\x00\r\n") ||
+		len(resource.Text) > 64<<10 || !validUTF8(resource.Text) || len(resource.BlobBase64) > 64<<10 {
+		return false
+	}
+	if !resource.IsBlob {
+		return resource.BlobBase64 == ""
+	}
+	if resource.Text != "" {
+		return false
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(resource.BlobBase64)
+	return err == nil && base64.StdEncoding.EncodeToString(data) == resource.BlobBase64
 }
 
 func cloudDSHMCPResult(status task.OperationStatus, output string) (AgentToolResult, error) {
@@ -1082,12 +1168,19 @@ func cloudDSHMCPResult(status task.OperationStatus, output string) (AgentToolRes
 	var value cloudDSHMCPOutput
 	if err := json.Unmarshal([]byte(output), &value); err != nil || len(value.Text) > 256 ||
 		len(value.StructuredContent) > 64<<10 || len(value.StructuredContent) != 0 && !validCloudDSHMCPJSON(value.StructuredContent) ||
-		len(value.Images) > 1 || value.UnsupportedContent && len(value.Images) != 0 || value.IsError && len(value.Images) != 0 {
+		len(value.Images) > 1 || len(value.Resources) > 1 ||
+		value.UnsupportedContent && (len(value.Images) != 0 || len(value.Resources) != 0) ||
+		value.IsError && (len(value.Images) != 0 || len(value.Resources) != 0) {
 		return AgentToolResult{}, errors.New("MCP operation result is invalid")
 	}
 	for _, text := range value.Text {
 		if len(text) > 64<<10 || !validUTF8(text) {
 			return AgentToolResult{}, errors.New("MCP operation result is invalid")
+		}
+	}
+	for _, resource := range value.Resources {
+		if !validCloudDSHMCPStoredResource(resource) {
+			return AgentToolResult{}, errors.New("MCP operation embedded resource is invalid")
 		}
 	}
 	if (status == task.OperationFailed) != value.IsError {
@@ -1322,6 +1415,11 @@ func (b *CloudDSHToolBroker) commitMCPResult(ctx context.Context, current task.T
 	return result, nil
 }
 
+// FailTerminalToolAttempt records a Task-level failure when the durable DSH
+// attempt cannot continue after a connector rate limit. The normal worker
+// path now returns the safe failure to the same DSH session so it can choose
+// authorized alternatives first; this remains available for an explicitly
+// finalized attempt and its user-initiated retry path.
 func (b *CloudDSHToolBroker) FailTerminalToolAttempt(ctx context.Context, claimed task.Task, call ModelToolCall) error {
 	if call.Name != cloudDSHMCPCallToolName || call.TaskFence == nil {
 		return domain.InvalidArgument("terminal_tool_attempt", "terminal MCP result is not bound to a DSH tool call")
@@ -1355,9 +1453,6 @@ func (b *CloudDSHToolBroker) FailTerminalToolAttempt(ctx context.Context, claime
 	if failedStep == nil {
 		return domain.NewError(domain.CodeInvalidState, "terminal MCP result has no matching failed Task step")
 	}
-	// Task step reads suppress Retryable until the Agent stop receipt is
-	// confirmed. This terminal Task transition commits the already-verified
-	// failure evidence, then the stop receipt can make retry available.
 	failedStep.Retryable = true
 	payload, err := json.Marshal(map[string]any{"status": task.StatusFailed, "reason": "connector_rate_limited"})
 	if err != nil {

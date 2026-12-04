@@ -3,7 +3,10 @@ import { ApiError } from './client';
 import { gatewayApi } from './gateway';
 
 describe('Gateway API client', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it('uses typed Gateway paths with request IDs and Cookie credentials', async () => {
     const requests: Request[] = [];
@@ -39,6 +42,48 @@ describe('Gateway API client', () => {
     expect(new URL(request!.url).searchParams.toString()).toBe('from_revision=3&to_revision=4');
     expect(request!.credentials).toBe('include');
     expect(request!.headers.get('Authorization')).toBeNull();
+  });
+
+  it('requests the selected Workspace manifest at the pinned revision and cursor', async () => {
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      return new URL(request.url).pathname.endsWith('/manifest')
+        ? Response.json({ workspace_id: 'w1234567', revision: 4, files: [], empty_directories: [], directories: [], next_cursor: null })
+        : Response.json({ items: [] });
+    }));
+
+    await expect(gatewayApi.workspaces()).resolves.toEqual({ items: [] });
+    await gatewayApi.workspaceManifest('w1234567', 4, 'docs', 'cursor-1', 50);
+    const manifestURL = new URL(requests[1]!.url);
+    expect(manifestURL.pathname).toBe('/__ch/api/workspaces/w1234567/manifest');
+    expect(Object.fromEntries(manifestURL.searchParams)).toEqual({ revision: '4', prefix: 'docs', cursor: 'cursor-1', limit: '50' });
+    expect(requests.every((request) => request.credentials === 'include' && !request.headers.has('Authorization'))).toBe(true);
+  });
+
+  it('does not start a Workspace file download when access is rejected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      error: { code: 'forbidden', message: '没有读取权限', details: { reason: 'revoked' } },
+    }, { status: 403, headers: { 'Retry-After': '5' } })));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await expect(gatewayApi.downloadWorkspaceFile('w1234567', 4, 'private.txt')).rejects.toMatchObject({
+      code: 'forbidden', status: 403, message: '没有读取权限', retryAfter: 5, details: { reason: 'revoked' },
+    });
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it('reports the HTTP status when a failed file download has an invalid error body', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('invalid JSON', { status: 502 })));
+    await expect(gatewayApi.downloadWorkspaceFile('w1234567', 4, 'report.txt')).rejects.toMatchObject({
+      code: 'internal', status: 502, message: '请求失败（HTTP 502）', details: {},
+    });
+  });
+
+  it('rejects a successful response that contains no Gateway data', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    await expect(gatewayApi.host()).rejects.toMatchObject({ status: 204, message: '服务器返回了空响应' });
   });
 
   it('reads the Task snapshot through the separate read-only Gateway session and builds a cursor URL', async () => {

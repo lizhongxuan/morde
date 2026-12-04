@@ -1282,8 +1282,9 @@ func TestTaskServicePreservesInitiatorTaskReadAfterHostAccessLoss(t *testing.T) 
 			ExecutionLocation: "server", ModelID: "model-a",
 			Budget: task.Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: 50000},
 			Status: task.StatusWaitingUser, Result: "private task output",
-		}, PendingRequest: &task.PendingRequest{ID: "r1234567", Title: "private approval"},
-			Steps: []task.Step{{ID: "s1234567", Title: "private step"}}, Artifacts: []task.Artifact{{}}},
+		}, Outcome: &TaskOutcome{TaskRevision: 0, Kind: TaskOutcomeKindFinal, MessageID: "m1234567"},
+			PendingRequest: &task.PendingRequest{ID: "r1234567", Title: "private approval"},
+			Steps:          []task.Step{{ID: "s1234567", Title: "private step"}}, Artifacts: []task.Artifact{{}}},
 		events: []task.Event{{TaskID: "q1234567", Sequence: 1, Type: "task.status", Payload: []byte(`{}`), CreatedAt: time.Now()}},
 	}
 	authorizer := &taskAuthorizerStub{hostErrors: map[string]error{
@@ -1299,7 +1300,7 @@ func TestTaskServicePreservesInitiatorTaskReadAfterHostAccessLoss(t *testing.T) 
 	}
 	store.details.Task.Status = task.StatusCancelling
 	if details, err := service.Get(context.Background(), taskTestPrincipal(), "q1234567"); err != nil ||
-		!details.ReadRestricted || details.Task.Status != task.StatusCancelling || details.Task.Result != "" || details.PendingRequest != nil ||
+		!details.ReadRestricted || details.Task.Status != task.StatusCancelling || details.Task.Result != "" || details.Outcome != nil || details.PendingRequest != nil ||
 		len(details.Steps) != 0 || len(details.Artifacts) != 0 || details.Task.ExecutionLocation != "server" ||
 		details.Task.ModelID != "model-a" || details.Task.Budget != (task.Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: 50000}) {
 		t.Fatalf("initiator did not receive a status-only view after Host grant revocation: details=%#v err=%v", details, err)

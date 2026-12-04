@@ -11,6 +11,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/host"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/project"
 )
 
@@ -258,18 +259,24 @@ func TestProjectStoreResourceACLAndContentRevisions(t *testing.T) {
 		t.Fatalf("Workspace-only permission added Host resource = %v, want not found", err)
 	}
 
-	ownerResources, err := store.ListProjectResources(ctx, owner.ID, value.ID, app.PageRequest{Limit: 20})
+	service, err := app.NewProjectService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerSession := identity.Principal{Kind: identity.KindSession, UserID: owner.ID, Role: identity.RoleUser, TokenID: testSessionTokenID(owner.ID)}
+	readerSession := identity.Principal{Kind: identity.KindSession, UserID: reader.ID, Role: identity.RoleUser, TokenID: testSessionTokenID(reader.ID)}
+	ownerResources, err := service.ListResources(ctx, ownerSession, value.ID, app.PageRequest{Limit: 20})
 	if err != nil || len(ownerResources.Items) != 2 {
 		t.Fatalf("owner project resources = %#v, err=%v", ownerResources, err)
 	}
-	readerResources, err := store.ListProjectResources(ctx, reader.ID, value.ID, app.PageRequest{Limit: 20})
+	readerResources, err := service.ListResources(ctx, readerSession, value.ID, app.PageRequest{Limit: 20})
 	if err != nil || len(readerResources.Items) != 0 {
 		t.Fatalf("reader project resources without independent ACL = %#v, err=%v", readerResources, err)
 	}
 	if err := store.RevokeHostMember(ctx, sharedHost.ID, hostOwner.ID, owner.ID); err != nil {
 		t.Fatalf("revoke independent resource ACL: %v", err)
 	}
-	ownerResources, err = store.ListProjectResources(ctx, owner.ID, value.ID, app.PageRequest{Limit: 20})
+	ownerResources, err = service.ListResources(ctx, ownerSession, value.ID, app.PageRequest{Limit: 20})
 	if err != nil || len(ownerResources.Items) != 0 {
 		t.Fatalf("resources after ACL revoke = %#v, err=%v", ownerResources, err)
 	}

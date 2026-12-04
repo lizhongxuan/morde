@@ -531,6 +531,9 @@ func TestTestGateHostlessCompleteExempt(t *testing.T) {
 	// No test records at all: a hostless task has no shell tool, so no test
 	// run could ever be recorded and the gate must not block it.
 	inputs := minimalDiffHostlessWriteInputs(t, workspaceStore, fixture, current, "auth/session.go")
+	checkpoint := int64(1)
+	current.WorkspaceCheckpointRevision = &checkpoint
+	store.details.Task = current
 	if err := broker.Complete(context.Background(), current,
 		cloudDSHCompletionFor(current, "Fixed the login crash.", inputs)); err != nil {
 		t.Fatalf("Complete() error = %v", err)

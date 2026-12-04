@@ -63,6 +63,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskActivityRestrictedContentFixtureLaunchArgument = "-morde.localTaskActivityRestrictedContentFixture"
     static let taskActivityAccountFixtureLaunchArgument = "-morde.localTaskActivityAccountIsolationFixture"
     static let taskK2FixtureLaunchArgument = "-morde.localTaskK2Fixture"
+    static let taskExternalWaitFixtureLaunchArgument = "-morde.localTaskExternalWaitFixture"
     static let approvalPollingFixtureLaunchArgument = "-morde.localApprovalPollingFixture"
     static let taskPagesStepCountsFixtureLaunchArgument = "-morde.localTaskPagesStepCountsFixture"
     static let taskPagesDesignRowsFixtureLaunchArgument = "-morde.localTaskPagesDesignRowsFixture"
@@ -83,6 +84,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskPagesApprovalLoadFailureFixtureLaunchArgument = "-morde.localTaskPagesApprovalLoadFailureFixture"
     static let taskPagesTaskDetailRequestsFixtureLaunchArgument = "-morde.localTaskPagesTaskDetailRequestsFixture"
     static let taskPagesRouteClarificationFixtureLaunchArgument = "-morde.localTaskPagesRouteClarificationFixture"
+    static let taskPagesRequirementRebaseFixtureLaunchArgument = "-morde.localTaskRequirementRebaseFixture"
     static let personalChatStructuredClarificationFixtureArgument = "-morde.localChatStructuredClarificationFixture"
     static let taskPagesPermissionRecoveryFixtureLaunchArgument = "-morde.localTaskPagesPermissionRecoveryFixture"
     static let conversationFailureFixtureLaunchArgument = "-morde.localConversationFailureFixture"
@@ -183,6 +185,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static let workItemFixtureInitializationLock = NSLock()
     private static let executionFixtureLock = NSLock()
     private static let chatAttachmentFixtureLock = NSLock()
+    private static var chatAttachmentFixtureLibraryReadRevoked = false
     private static let resourceFixtureLock = NSLock()
     private static let personalMemoryFixtureLock = NSLock()
     private static var personalMemoryFixtureExists = true
@@ -196,10 +199,16 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private let delayedResponseLock = NSLock()
     private var delayedResponseWorkItem: DispatchWorkItem?
     private static var taskFixtureEventCount = 0
+    private static let terminalResultFixtureIDs = ["q0000005", "q0000006", "q0000007"]
+    private static let terminalResultTransitionArgument = "-morde.localTaskTerminalResultTransitionFixture"
+    private static var finishedTerminalResultIDs = Set<String>()
+    private static let statusOnlyRevocationArgument = "-morde.localStatusOnlyRevocationFixture"
+    private static var statusOnlyContentDenied = false
     private static var taskActivityReconnectStage = 0
     private static var lateTaskActivityAccountAWorkItem: DispatchWorkItem?
     private static var taskNoContentRecoveryDelivered = false
     private static var taskApprovalConflictActionCount = 0
+    private static var taskQueuedFixtureMessages: [[String: Any]] = []
     private static var taskSequentialSendContents: [String] = []
     private static var taskSequentialSendKeys: [String] = []
     private static var taskSequentialRetried = false
@@ -218,6 +227,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static var taskPagesTimelineUnconfirmedDetailRequestCount = 0
     private static var taskPagesPermissionRecoveryFailed = false
     private static var taskPagesClarificationAnswered = false
+    private static var taskPagesRequirementRebaseConfirmed = false
     private static var taskPagesRouteClarificationIntents: [String: String] = [:]
     private static var taskPagesApprovalRetryIdempotencyKey: String?
     private static var taskPagesTaskActionStatus = "running"
@@ -271,6 +281,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         let changeSequence: Int64
         let objectID: String
         let revision: Int64
+        var operation = "upsert"
     }
     private struct ChatAttachmentFixturePersistentState: Codable {
         let sequence: Int64
@@ -342,6 +353,16 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static func setTaskPagesApprovalDecision(_ decision: String?) {
         taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
         taskPagesApprovalDecision = decision
+    }
+
+    private static var taskPagesRequirementRebaseConfirmedSnapshot: Bool {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        return taskPagesRequirementRebaseConfirmed
+    }
+
+    private static func setTaskPagesRequirementRebaseConfirmed(_ confirmed: Bool) {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        taskPagesRequirementRebaseConfirmed = confirmed
     }
 
     private static func resetTaskFileFetchFixture() {
@@ -749,8 +770,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
             taskPagesTaskActionIdempotencyKey = key
             return (202, success, true, false)
         }
-        taskPagesTaskActionStatus = "paused"
         return (202, success, false, true)
+    }
+
+    private static func finishDelayedTaskPagesPause() {
+        taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
+        taskPagesTaskActionStatus = "paused"
     }
 
     private static var taskPagesTaskActionSnapshot: (status: String, requestCount: Int) {
@@ -918,8 +943,11 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static func resetTaskFixture() {
         taskFixtureLock.lock(); defer { taskFixtureLock.unlock() }
         taskFixtureEventCount = 0
+        finishedTerminalResultIDs.removeAll()
+        statusOnlyContentDenied = false
         taskNoContentRecoveryDelivered = false
         taskApprovalConflictActionCount = 0
+        taskQueuedFixtureMessages = []
         taskSequentialSendContents = []
         taskSequentialSendKeys = []
         taskSequentialRetried = false
@@ -931,6 +959,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         taskPagesTimelineUnconfirmedDetailRequestCount = 0
         taskPagesPermissionRecoveryFailed = false
         taskPagesClarificationAnswered = false
+        taskPagesRequirementRebaseConfirmed = false
         taskPagesRouteClarificationIntents = [:]
         taskPagesApprovalRetryIdempotencyKey = nil
         taskPagesTaskActionStatus = "running"
@@ -951,6 +980,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     private static func resetChatAttachmentFixture() {
         chatAttachmentFixtureLock.lock(); defer { chatAttachmentFixtureLock.unlock() }
         chatAttachmentFixtureSequence = 0
+        chatAttachmentFixtureLibraryReadRevoked = false
         chatAttachmentFixtureLibraryItems = [:]
         chatAttachmentFixtureChanges = []
         chatAttachmentFixtureUploads = [:]
@@ -1035,8 +1065,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         }
         return (try? JSONSerialization.data(withJSONObject: [
             "watermark": chatAttachmentFixtureSequence,
-            "items": ProcessInfo.processInfo.arguments.contains(chatAttachmentMissingProofFixtureLaunchArgument)
-                ? [] : items,
+            "items": items,
             "next_cursor": NSNull(),
         ])) ?? Data()
     }
@@ -1247,6 +1276,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
             return (404, Data(#"{"error":{"code":"not_found","message":"Synthetic attachment not found"}}"#.utf8),
                     ["Content-Type": "application/json"])
         }
+        if ProcessInfo.processInfo.arguments.contains("-morde.localAttachmentPreviewReadRevokedFixture") {
+            chatAttachmentFixtureLibraryReadRevoked = true
+        }
         if ProcessInfo.processInfo.arguments.contains(chatAttachmentDownloadForbiddenFixtureLaunchArgument) {
             return (403, Data(#"{"error":{"code":"permission_denied","message":"Synthetic attachment access denied"}}"#.utf8),
                     ["Content-Type": "application/json"])
@@ -1293,6 +1325,10 @@ private final class MordeAuthURLProtocol: URLProtocol {
             // returning the attachment fixture's empty Account A transcript.
             return nil
         }
+        if ["/api/sync/snapshot", "/api/sync/changes"].contains(path), request.httpMethod == "GET",
+           chatAttachmentFixtureLock.withLock({ chatAttachmentFixtureLibraryReadRevoked }) {
+            return response(403, ["error": ["code": "permission_denied", "message": "Synthetic library read permission revoked"]])
+        }
         if path == "/api/sync/snapshot", request.httpMethod == "GET" {
             return (200, chatAttachmentFixtureSnapshot())
         }
@@ -1317,7 +1353,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
             return response(200, [
                 "items": page.map { [
                     "change_sequence": $0.changeSequence, "object_type": "library_item",
-                    "object_id": $0.objectID, "revision": $0.revision, "operation": "upsert",
+                    "object_id": $0.objectID, "revision": $0.revision, "operation": $0.operation,
                     "mutation_id": NSNull(),
                 ] },
                 "through_sequence": throughSequence, "next_after_sequence": nextSequence, "has_more": hasMore,
@@ -1545,6 +1581,16 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 return response(409, ["error": ["code": "conflict", "message": "Invalid synthetic attachment link"]])
             }
             chatAttachmentFixtureLinkedIDs[clientID] = attachmentID
+            if ProcessInfo.processInfo.arguments.contains(chatAttachmentMissingProofFixtureLaunchArgument),
+               chatAttachmentFixtureLinkedIDs.count == chatAttachmentFixturePendingIDs.count {
+                for (id, item) in chatAttachmentFixtureLibraryItems.sorted(by: { $0.key < $1.key }) {
+                    chatAttachmentFixtureSequence += 1
+                    chatAttachmentFixtureChanges.append(ChatAttachmentFixtureChange(
+                        changeSequence: chatAttachmentFixtureSequence, objectID: id, revision: item.revision + 1,
+                        operation: "delete"))
+                }
+                chatAttachmentFixtureLibraryItems.removeAll()
+            }
             persistChatAttachmentFixtureStateLocked()
             if ProcessInfo.processInfo.arguments.contains(chatAttachmentFixtureCleanupLaunchArgument),
                chatAttachmentFixtureLinkedIDs.count == chatAttachmentFixturePendingIDs.count {
@@ -1695,6 +1741,22 @@ private final class MordeAuthURLProtocol: URLProtocol {
                                   "reply_message_id": NSNull()]
         first["result_message_pending"] = true
         first["result_message_published"] = false
+        if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
+            first["status"] = "queued"
+            first["current_step"] = "Waiting for the connector and workspace conditions"
+            first["waiting_reason"] = "external_conditions"
+            first["external_wait"] = [
+                "task_revision": 2,
+                "wait_sequence": 17,
+                "state": "active",
+                "requirements": ["Connector authorization is restored", "The demo workspace is available"],
+                "wake_event_types": ["connector_state_changed", "device_online", "external_confirmation",
+                                     "resource_changed", "workspace_changed"],
+                "recheck_at": "2030-04-05T06:07:08Z",
+                "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "pause",
+            ]
+        }
         first["steps"] = [[
             "id": "s0000201", "sequence": 1, "kind": "agent", "status": "running",
             "title": "Synthetic hidden task step", "summary": "Visible only in task details.",
@@ -1716,6 +1778,20 @@ private final class MordeAuthURLProtocol: URLProtocol {
         second["validation"] = ["state": "PASS"]
         second["steps"] = []
         second["artifacts"] = []
+        if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
+            second["status"] = "queued"
+            second["waiting_reason"] = "external_conditions"
+            second["external_wait"] = [
+                "task_revision": 0,
+                "wait_sequence": 99,
+                "state": "active",
+                "requirements": ["MISMATCHED REVISION MUST STAY HIDDEN"],
+                "wake_event_types": ["external_confirmation"],
+                "recheck_at": NSNull(),
+                "expires_at": "2030-04-06T06:07:08Z",
+                "expiry_action": "resume",
+            ]
+        }
         return [first, second]
     }
 
@@ -1755,6 +1831,55 @@ private final class MordeAuthURLProtocol: URLProtocol {
     }
 
     private static func taskPagesDetail(id: String) -> [String: Any]? {
+        if id == "q0000103",
+           ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let confirmed = taskPagesRequirementRebaseConfirmedSnapshot
+            let digest = String(repeating: "a", count: 64)
+            let priorRequirementID = "rq_" + String(repeating: "1", count: 64)
+            var task = taskPagesSummary(id: id, status: "running", objective: "Requirement rebase review fixture")
+            task["event_sequence"] = 18
+            task["plan_event_sequence"] = 18
+            task["current_revision"] = 4
+            task["desired_revision"] = 4
+            task["current_revision_started"] = true
+            task["result"] = NSNull()
+            task["current_step"] = "Review requirement mapping"
+            task["waiting_reason"] = NSNull()
+            task["stop_request"] = NSNull()
+            task["pending_request"] = NSNull()
+            task["clarification_request"] = NSNull()
+            task["batch_items"] = []
+            task["plan"] = [
+                "task_revision": 4, "revision": 6, "goal": "Rebase the current requirements",
+                "cost_estimate_state": "unknown", "steps": [[String: Any]](),
+            ]
+            task["requirement_rebase_review"] = [
+                "version": 1,
+                "current_task_revision": 4,
+                "current_plan_revision": 6,
+                "plan_event_sequence": 18,
+                "prior_task_revision": 3,
+                "prior_plan_revision": 5,
+                "prior_manifest_digest": digest,
+                "current_manifest_digest": digest,
+                "dispositions": [[
+                    "prior_requirement_id": priorRequirementID,
+                    "prior_statement": "The previous flow accepts a card payment.",
+                    "action": "redo",
+                    "current_requirements": [[
+                        "id": "rq_" + String(repeating: "2", count: 64),
+                        "statement": "The revised flow accepts a card or wallet payment.",
+                    ]],
+                    "requires_confirmation": true,
+                    "confirmed": confirmed,
+                    "confirmed_at": confirmed ? "2026-12-01T00:00:00Z" : NSNull(),
+                    "disposition_digest": digest,
+                ]],
+            ]
+            task["steps"] = []
+            task["artifacts"] = []
+            return task
+        }
         if id == "q7654321",
            ProcessInfo.processInfo.arguments.contains(Self.taskAgentActivityFixtureLaunchArgument) {
             var task = taskPagesSummary(id: id, status: "running", objective: "Local agent activity fixture")
@@ -1792,7 +1917,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
            let task = taskPagesK2Tasks().first(where: { $0["id"] as? String == id }) {
             return task
         }
-        if ["q0000005", "q0000006", "q0000007"].contains(id) {
+        if terminalResultFixtureIDs.contains(id) {
             let isCompleted = id == "q0000005"
             let isFailed = id == "q0000006"
             let isConnectorRateLimitRetryFixture = ProcessInfo.processInfo.arguments.contains(
@@ -1806,11 +1931,14 @@ private final class MordeAuthURLProtocol: URLProtocol {
             let status = isCompleted ? "completed" : (isFailed ? "failed" : "cancelled")
             let objective = isCompleted ? "Completed task fixture" :
                 (isFailed ? "Failed task fixture" : "Cancelled task fixture")
-            var task = taskPagesSummary(
-                id: id,
-                status: status,
-                objective: objective)
-            task["event_sequence"] = stepRetryAccepted ? 1 : 0
+            let transitions = ProcessInfo.processInfo.arguments.contains(terminalResultTransitionArgument)
+            if transitions, !taskFixtureLock.withLock({ finishedTerminalResultIDs.contains(id) }) {
+                var active = taskPagesSummary(id: id, status: "running", objective: objective)
+                active["event_sequence"] = 0
+                return active
+            }
+            var task = taskPagesSummary(id: id, status: status, objective: objective)
+            task["event_sequence"] = transitions || stepRetryAccepted ? 1 : 0
             if isStepRetryFixture {
                 task["current_revision"] = 1
                 task["desired_revision"] = 1
@@ -1974,6 +2102,16 @@ private final class MordeAuthURLProtocol: URLProtocol {
             return task
         }
         if id == "q0000101" {
+            if ProcessInfo.processInfo.arguments.contains(Self.statusOnlyRevocationArgument),
+               taskFixtureLock.withLock({ statusOnlyContentDenied }) {
+                var task = taskPagesSummary(id: id, status: "cancelling", objective: "Local approval fixture")
+                task["event_sequence"] = 2
+                task["stop_request"] = ["status": "pending", "unsettled_operation_ids": []]
+                task["steps"] = []
+                task["agents"] = []
+                task["artifacts"] = []
+                return task
+            }
             if ProcessInfo.processInfo.arguments.contains(Self.taskPagesUnresolvedRecoveryFixtureLaunchArgument) {
                 var task = taskPagesSummary(id: id, status: "waiting_user",
                                             objective: "Local unresolved recovery fixture")
@@ -2009,22 +2147,24 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 ProcessInfo.processInfo.arguments.contains(Self.taskPagesEventChainEmptyTimelineFixtureLaunchArgument)
             let isEventChainVisualFixture = ProcessInfo.processInfo.arguments.contains(Self.eventChainVisualFixtureLaunchArgument) ||
                 ProcessInfo.processInfo.arguments.contains(Self.eventChainFailureFixtureLaunchArgument)
-            let isEventChainWaitingFixture = isEventChainTimelineFixture || isEventChainVisualFixture ||
-                ProcessInfo.processInfo.arguments.contains(Self.eventChainNetworkFailureFixtureLaunchArgument)
+            let emptyTimelineIsTerminal = ProcessInfo.processInfo.arguments.contains(Self.taskPagesEventChainEmptyTimelineFixtureLaunchArgument) &&
+                Self.taskFixtureEventCountSnapshot > 0
+            let isEventChainWaitingFixture = !emptyTimelineIsTerminal && (isEventChainTimelineFixture || isEventChainVisualFixture ||
+                ProcessInfo.processInfo.arguments.contains(Self.eventChainNetworkFailureFixtureLaunchArgument))
             let isTimelineFixture = ProcessInfo.processInfo.arguments.contains(Self.taskPagesTimelineRecoveryFixtureLaunchArgument) ||
                 ProcessInfo.processInfo.arguments.contains(Self.taskPagesTimelinePermissionFixtureLaunchArgument) ||
                 isNoContentRecoveryFixture ||
                 ProcessInfo.processInfo.arguments.contains(Self.eventChainNetworkFailureFixtureLaunchArgument)
             if isTimelineFixture || isEventChainTimelineFixture || isEventChainVisualFixture {
                 var task = taskPagesSummary(id: id, status: isEventChainWaitingFixture ? "waiting_user"
-                    : (hasRecoveredAfterNoContent ? "completed" : "running"),
+                    : (hasRecoveredAfterNoContent || emptyTimelineIsTerminal ? "completed" : "running"),
                                             objective: ProcessInfo.processInfo.arguments.contains(
                                                 Self.taskPagesEventChainEmptyTimelineFixtureLaunchArgument)
                                                 ? "本地事件链验收" : "Local task timeline fixture")
                 task["conversation_id"] = "c7654321"
                 task["event_sequence"] = isNoContentRecoveryFixture ? (hasRecoveredAfterNoContent ? 9 : 8)
                     : (ProcessInfo.processInfo.arguments.contains(Self.taskPagesTimelineRecoveryFixtureLaunchArgument) ||
-                       isEventChainTimelineFixture ? 8 : 1)
+                       isEventChainTimelineFixture || isEventChainVisualFixture ? 8 : 1)
                 task["result"] = NSNull()
                 task["current_step"] = "Waiting for local task events"
                 task["waiting_reason"] = isEventChainWaitingFixture ? "approval_required" : NSNull()
@@ -2508,6 +2648,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
             return (409, Data(#"{"error":{"code":"conflict","message":"Shared Hosts require an observation ticket"}}"#.utf8))
         }
         if path == "/api/shared-hosts", method == "GET" {
+            if usesRefreshRecoveryFixture && Self.shouldFailResourceRefreshListRequest() {
+                return (503, Data(#"{"error":{"code":"unavailable","message":"Synthetic shared host list unavailable"}}"#.utf8))
+            }
             if usesResourceDesignVisualFixture { return (200, json(page([]))) }
             var sharedHosts: [[String: Any]] = [[
                 "id": "h0000008", "name": "Shared read-only host", "state": "running",
@@ -2555,9 +2698,6 @@ private final class MordeAuthURLProtocol: URLProtocol {
             return (204, Data())
         }
         if path == "/api/workspaces", method == "GET" {
-            if usesRefreshRecoveryFixture && Self.shouldFailResourceRefreshListRequest() {
-                return (503, Data(#"{"error":{"code":"unavailable","message":"Synthetic resource list failure"}}"#.utf8))
-            }
             var workspaces: [[String: Any]] = [
                 ["id": "w0000001", "name": readyWorkspaceName, "revision": 7, "state": "ready",
                  "used_bytes": 63_221_918_597, "quota_bytes": 137_438_953_472,
@@ -2996,7 +3136,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         var statusCode = 200
         var shouldLoseTaskPagesApprovalResponse = false
         var shouldLoseTaskPagesActionResponse = false
-        var shouldDelayTaskPagesApprovalResponse = false
+        var delayedApprovalDecision: String?
         var shouldDelayTaskPagesClarificationResponse = false
         var shouldDelayTaskDetailResponse = false
         var shouldDelayTaskPagesActionResponse = false
@@ -3341,6 +3481,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
             statusCode = (ProcessInfo.processInfo.arguments.contains(Self.taskPagesUnresolvedRecoveryFixtureLaunchArgument) ||
                 Self.taskPagesTimelineUnconfirmedDetailRequests() > 1) ? 204 : 200
             body = Data()
+        } else if isFixtureOrigin, request.httpMethod == "GET",
+                  ["/api/tasks/q0000101/events", "/api/tasks/q0000101/activity"].contains(request.url?.path ?? ""),
+                  ProcessInfo.processInfo.arguments.contains(Self.statusOnlyRevocationArgument) {
+            Self.taskFixtureLock.withLock { Self.statusOnlyContentDenied = true }
+            statusCode = 403
+            body = Self.fixtureJSON(["error": ["code": "forbidden", "message": "Task content is restricted"]])
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000202/actions",
                   request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskK2FixtureLaunchArgument) {
@@ -3434,6 +3580,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000101/events", request.httpMethod == "GET",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument),
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesEventChainEmptyTimelineFixtureLaunchArgument) {
+            _ = Self.markTaskFixtureEvent()
             statusCode = 204
             body = Data()
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000101/events", request.httpMethod == "GET",
@@ -3473,8 +3620,10 @@ private final class MordeAuthURLProtocol: URLProtocol {
         } else if isFixtureOrigin, request.url?.path.hasPrefix("/api/tasks/") == true,
                   request.url?.path.hasSuffix("/events") == true, request.httpMethod == "GET",
                   ProcessInfo.processInfo.arguments.contains(Self.taskK2FixtureLaunchArgument) {
-            statusCode = 204
-            body = Data()
+            let taskID = request.url?.path.split(separator: "/").dropLast().last.map(String.init)
+            let stopped = taskID != nil && taskID == Self.taskK2StoppedTaskIDSnapshot
+            statusCode = stopped ? 204 : 200
+            body = stopped ? Data() : Data(": keep-alive\n\n".utf8)
         } else if isFixtureOrigin, request.url?.path.hasPrefix("/api/tasks/") == true,
                   request.url?.path.hasSuffix("/events") == true, request.httpMethod == "GET",
                   (ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) ||
@@ -3482,7 +3631,13 @@ private final class MordeAuthURLProtocol: URLProtocol {
             let path = request.url?.path ?? ""
             let after = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?
                 .first(where: { $0.name == "after" })?.value.flatMap(Int64.init) ?? 0
-            if path == "/api/tasks/q0000001/events", after < 2 {
+            let taskID = String(path.split(separator: "/").dropLast().last ?? "")
+            if ProcessInfo.processInfo.arguments.contains(Self.terminalResultTransitionArgument),
+               Self.terminalResultFixtureIDs.contains(taskID),
+               !Self.taskFixtureLock.withLock({ Self.finishedTerminalResultIDs.contains(taskID) }) {
+                statusCode = 200
+                body = Data(": still running\n\n".utf8)
+            } else if path == "/api/tasks/q0000001/events", after < 2 {
                 statusCode = 200
                 let step = #"{"task_id":"q0000001","sequence":1,"type":"task.step","created_at":"2026-11-04T00:00:01Z","payload":{"kind":"agent","status":"succeeded","title":"Local event fixture","summary":"A safe event from the synthetic stream."}}"#
                 let budget = #"{"task_id":"q0000001","sequence":2,"type":"task.step","created_at":"2026-11-04T00:00:02Z","payload":{"kind":"budget","status":"succeeded","title":"Private budget field","summary":"This must never be shown."}}"#
@@ -3499,8 +3654,8 @@ private final class MordeAuthURLProtocol: URLProtocol {
                    ProcessInfo.processInfo.arguments.contains(Self.taskMediaFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskTabLifecycleFixtureLaunchArgument)) {
             if ProcessInfo.processInfo.arguments.contains(Self.taskQueueFixtureLaunchArgument) {
-                statusCode = 204
-                body = Data()
+                statusCode = 200
+                body = Data(": keep-alive\n\n".utf8)
             } else if ProcessInfo.processInfo.arguments.contains(Self.taskTabLifecycleFixtureLaunchArgument) {
                 if Self.beginTaskTabLifecycleEvent() {
                     statusCode = 200
@@ -3601,10 +3756,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
                payload?["version"] as? Int == 1,
                let decision = payload?["decision"] as? String,
                ["approve", "reject"].contains(decision) {
-                Self.setTaskPagesApprovalDecision(decision)
+                delayedApprovalDecision = decision
                 statusCode = 202
                 body = Data(#"{"task_id":"q0000101","action":"approval_response","status":"completed","unsettled_operation_ids":[]}"#.utf8)
-                shouldDelayTaskPagesApprovalResponse = true
             } else {
                 statusCode = 409
                 body = Data(#"{"error":{"code":"conflict","message":"Invalid local approval request"}}"#.utf8)
@@ -3684,7 +3838,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
             } else {
                 Self.setTaskPagesRouteClarificationIntent(expectedIntent, taskID: taskID)
                 statusCode = 202
-                body = Self.fixtureJSON(["task_id": taskID, "action": "answer_input", "status": "completed",
+                body = Self.fixtureJSON(["task_id": taskID, "action": "answer_clarification", "status": "queued",
                                          "unsettled_operation_ids": []])
             }
         } else if isFixtureOrigin, request.url?.path == "/api/v2/tasks/q0000102/clarifications/r0000002/responses",
@@ -3896,6 +4050,11 @@ private final class MordeAuthURLProtocol: URLProtocol {
             let agentID = query.first(where: { $0.name == "agent_id" })?.value
             let unassigned = query.first(where: { $0.name == "scope" })?.value == "unassigned"
             let taskID = String(path.split(separator: "/")[2])
+            if ProcessInfo.processInfo.arguments.contains(Self.terminalResultTransitionArgument),
+               Self.terminalResultFixtureIDs.contains(taskID) {
+                // The task finishes while its original conversation's detail page is open.
+                _ = Self.taskFixtureLock.withLock { Self.finishedTerminalResultIDs.insert(taskID) }
+            }
             let pageAgentID: Any = unassigned ? NSNull() : (agentID.map { $0 as Any } ?? NSNull())
             let response: [String: Any] = [
                 "task_id": taskID, "agent_id": pageAgentID,
@@ -3905,6 +4064,34 @@ private final class MordeAuthURLProtocol: URLProtocol {
             ]
             statusCode = 200
             body = (try? JSONSerialization.data(withJSONObject: response)) ?? Data()
+        } else if isFixtureOrigin,
+                  request.url?.path == "/api/tasks/q0000103/requirement-rebase/confirm",
+                  request.httpMethod == "POST",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let payload = Self.jsonPayload(request)
+            let expectedBody: [String: Any] = [
+                "expected_task_revision": 4,
+                "expected_plan_revision": 6,
+                "expected_plan_event_sequence": 18,
+                "prior_requirement_id": "rq_" + String(repeating: "1", count: 64),
+            ]
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ifMatch = request.value(forHTTPHeaderField: "If-Match")
+            let bodyMatches = payload.map { payload in
+                Set(payload.keys) == Set(expectedBody.keys) &&
+                    payload["expected_task_revision"] as? Int == 4 &&
+                    payload["expected_plan_revision"] as? Int == 6 &&
+                    payload["expected_plan_event_sequence"] as? Int == 18 &&
+                    payload["prior_requirement_id"] as? String == expectedBody["prior_requirement_id"] as? String
+            } ?? false
+            if key?.isEmpty != false || ifMatch != "\"\(String(repeating: "a", count: 64))\"" || !bodyMatches {
+                statusCode = 409
+                body = Data(#"{"error":{"code":"conflict","message":"Invalid local requirement confirmation fence"}}"#.utf8)
+            } else {
+                Self.setTaskPagesRequirementRebaseConfirmed(true)
+                statusCode = 200
+                body = Self.fixtureJSON(["task_id": "q0000103"])
+            }
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000102/inputs", request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) {
             // nanoMuse: Validate the local clarification fixture exactly like the task input contract.
@@ -3917,11 +4104,11 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 statusCode = 409
                 body = Data(#"{"error":{"code":"conflict","message":"Invalid local clarification response"}}"#.utf8)
             } else {
-                Self.setTaskPagesClarificationAnswered()
-                statusCode = 202
-                body = Data(#"{"task_id":"q0000102","action":"clarification_response","status":"completed","unsettled_operation_ids":[]}"#.utf8)
                 shouldDelayTaskPagesClarificationResponse = ProcessInfo.processInfo.arguments.contains(
                     Self.taskPagesClarificationDelayFixtureLaunchArgument)
+                if !shouldDelayTaskPagesClarificationResponse { Self.setTaskPagesClarificationAnswered() }
+                statusCode = 202
+                body = Data(#"{"task_id":"q0000102","action":"answer_clarification","status":"queued","unsettled_operation_ids":[]}"#.utf8)
             }
         } else if isFixtureOrigin, request.url?.path == "/api/tasks/q0000102", request.httpMethod == "GET",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesTaskDetailReentryFixtureLaunchArgument) {
@@ -3961,6 +4148,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
                   request.url?.path == "/api/tasks/\(taskID)", request.httpMethod == "GET",
                   (ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskPagesTaskDetailRequestsFixtureLaunchArgument) ||
+                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskPagesStatusFixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.taskK2FixtureLaunchArgument) ||
                    ProcessInfo.processInfo.arguments.contains(Self.approvalPollingFixtureLaunchArgument)) {
@@ -4055,8 +4243,19 @@ private final class MordeAuthURLProtocol: URLProtocol {
                   request.url?.path.hasSuffix("/tasks") == true {
             var items: [[String: Any]] = []
             if request.url?.path == "/api/conversations/c1234567/tasks",
+               ProcessInfo.processInfo.arguments.contains(Self.terminalResultTransitionArgument) {
+                items = Self.terminalResultFixtureIDs.compactMap { Self.taskPagesDetail(id: $0) }
+                    .filter { $0["status"] as? String == "running" }
+            } else if request.url?.path == "/api/conversations/c1234567/tasks",
                ProcessInfo.processInfo.arguments.contains(Self.personalChatStructuredClarificationFixtureArgument),
                let task = Self.taskPagesDetail(id: "q0000102") {
+                items = [task]
+            } else if request.url?.path == "/api/conversations/c1234567/tasks",
+                      ProcessInfo.processInfo.arguments.contains(Self.taskPagesFixtureLaunchArgument),
+                      let id = ProcessInfo.processInfo.environment["MORDE_LOCAL_CONVERSATION_TASK_ID"],
+                      let task = Self.taskPagesDetail(id: id), task["conversation_id"] as? String == "c1234567",
+                      let status = task["status"] as? String,
+                      ["queued", "running", "waiting_user", "pausing", "paused", "cancelling"].contains(status) {
                 items = [task]
             } else if request.url?.path == "/api/conversations/c1234567/tasks",
                (ProcessInfo.processInfo.arguments.contains(Self.taskSSEFixtureLaunchArgument) ||
@@ -4152,6 +4351,15 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 statusCode = 400
                 body = Data(#"{"error":{"code":"bad_request","message":"Legacy routing fixture requires a message and verified request identity"}}"#.utf8)
             }
+        } else if isFixtureOrigin, request.url?.path == "/api/conversations/c1234567/messages", request.httpMethod == "GET",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskQueueFixtureLaunchArgument) {
+            let clientID = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                .queryItems?.first { $0.name == "client_message_id" }?.value
+            let messages = Self.taskFixtureLock.withLock {
+                Self.taskQueuedFixtureMessages.filter { clientID == nil || $0["client_message_id"] as? String == clientID }
+            }
+            statusCode = 200
+            body = Self.fixtureJSON(["items": messages, "next_cursor": NSNull()])
         } else if isFixtureOrigin, request.url?.path == "/api/conversations/c1234567/messages", request.httpMethod == "POST",
                   ProcessInfo.processInfo.arguments.contains(Self.taskQueueFixtureLaunchArgument) {
             let payload = Self.jsonPayload(request)
@@ -4162,16 +4370,22 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 payload?["mode"] == nil && payload?["expected_task_id"] == nil &&
                 !clientID.isEmpty && request.value(forHTTPHeaderField: "Idempotency-Key") == clientID
             if valid {
-                let message: [String: Any] = [
-                    "id": "m7654321", "conversation_id": "c1234567",
-                    "role": "user", "content": content, "status": NSNull(),
-                    "delivery_status": "pending", "client_message_id": clientID, "routing_status": "pending",
-                    "created_at": "2026-11-06T00:00:00Z",
-                ]
+                let receipt: [String: Any] = Self.taskFixtureLock.withLock {
+                    if let previous = Self.taskQueuedFixtureMessages.first(where: { $0["client_message_id"] as? String == clientID }) {
+                        return ["message": previous, "replayed": true]
+                    }
+                    let message: [String: Any] = [
+                        "id": String(format: "m%07d", 7_654_321 + Self.taskQueuedFixtureMessages.count),
+                        "conversation_id": "c1234567", "sequence": Self.taskQueuedFixtureMessages.count + 1,
+                        "role": "user", "content": content, "status": NSNull(),
+                        "delivery_status": "pending", "client_message_id": clientID, "routing_status": "pending",
+                        "created_at": "2026-11-06T00:00:00Z",
+                    ]
+                    Self.taskQueuedFixtureMessages.append(message)
+                    return ["message": message, "replayed": false]
+                }
                 statusCode = 202
-                body = (try? JSONSerialization.data(withJSONObject: [
-                    "message": message, "replayed": false,
-                ])) ?? Data()
+                body = Self.fixtureJSON(receipt)
             } else {
                 statusCode = 400
                 body = Data(#"{"error":{"code":"bad_request","message":"Queue fixture requires a task reference and a client message ID"}}"#.utf8)
@@ -4668,6 +4882,12 @@ private final class MordeAuthURLProtocol: URLProtocol {
             statusCode = 200
             body = Data(#"{"items":[],"next_cursor":null}"#.utf8)
         } else if isFixtureOrigin, request.url?.path == "/api/tasks", request.httpMethod == "GET",
+                  ProcessInfo.processInfo.arguments.contains(Self.taskPagesRequirementRebaseFixtureLaunchArgument) {
+            let item = Self.taskPagesSummary(id: "q0000103", status: "running",
+                                             objective: "Requirement rebase review fixture")
+            statusCode = 200
+            body = (try? JSONSerialization.data(withJSONObject: ["items": [item], "next_cursor": NSNull()])) ?? Data()
+        } else if isFixtureOrigin, request.url?.path == "/api/tasks", request.httpMethod == "GET",
                   ProcessInfo.processInfo.arguments.contains(Self.taskPagesTaskDetailRequestsFixtureLaunchArgument) {
             let items = [
                 Self.taskPagesSummary(id: "q0000101", status: "waiting_user", objective: "Local approval fixture"),
@@ -4848,7 +5068,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
             ProcessInfo.processInfo.arguments.contains(Self.resourceHostTicketDelayFixtureLaunchArgument)
         if shouldDelayTaskActivityAccountAResponse || shouldDelayHostEntryTicketResponse || shouldDelayAttachmentDownloadResponse || shouldDelayResponse || shouldDelayChatResponse ||
             shouldDelayEventChainAccountAResponse || shouldDelayExecutionStopResponse ||
-            shouldDelayTaskPagesApprovalResponse || shouldDelayTaskPagesActionResponse || shouldDelayTaskTabLifecycleEvent ||
+            delayedApprovalDecision != nil || shouldDelayTaskPagesActionResponse || shouldDelayTaskTabLifecycleEvent ||
             shouldDelayTaskPagesClarificationResponse ||
             shouldDelayTaskDetailResponse ||
             shouldDelayWorkspaceManifestResponse ||
@@ -4864,8 +5084,8 @@ private final class MordeAuthURLProtocol: URLProtocol {
             else if shouldDelayConversationHistoryResponse || shouldDelayFirstMessageResponse { delay = 5 }
             else if shouldDelayAttachmentDownloadResponse { delay = 3 }
             else if shouldDelayTaskTabLifecycleEvent { delay = 4 }
-            else if shouldDelayTaskPagesActionResponse || shouldDelayTaskPagesApprovalResponse ||
-                        shouldDelayTaskPagesClarificationResponse { delay = 3 }
+            else if shouldDelayTaskPagesActionResponse || delayedApprovalDecision != nil ||
+                        shouldDelayTaskPagesClarificationResponse { delay = 7 }
             else if shouldDelayExecutionStopResponse { delay = 4 }
             else if shouldDelayChatResponse { delay = 25 }
             else { delay = 12 }
@@ -4877,6 +5097,11 @@ private final class MordeAuthURLProtocol: URLProtocol {
                 }
             } else {
                 workItem = DispatchWorkItem { [weak self] in
+                    if let decision = delayedApprovalDecision { Self.setTaskPagesApprovalDecision(decision) }
+                    if shouldDelayTaskPagesClarificationResponse { Self.setTaskPagesClarificationAnswered() }
+                    if shouldDelayTaskPagesActionResponse, self?.request.url?.path == "/api/tasks/q0000001/actions" {
+                        Self.finishDelayedTaskPagesPause()
+                    }
                     if shouldDelayExecutionStopResponse { Self.finishExecutionFixtureStopResponse() }
                     if shouldDelayTaskTabLifecycleEvent { Self.finishTaskTabLifecycleEvent() }
                     self?.deliver(statusCode: statusCode, body: body, headers: responseHeaders)
@@ -5522,11 +5747,34 @@ enum MordeTaskApprovalDisclosurePresentation {
 }
 
 struct MordeTask: Decodable, Identifiable {
+    struct Attention: Decodable {
+        let kind: String
+        let reason: String
+        let action: String?
+        let event_sequence: Int64
+
+        func authorizes(_ action: String, for task: MordeTask) -> Bool {
+            let expectedReason = action == "approve" ? "approval_required" : action == "clarify" ? "clarification_required" : ""
+            return !expectedReason.isEmpty && kind == "needs_user_action" && reason == expectedReason && self.action == action &&
+                task.event_sequence == event_sequence
+        }
+    }
+    struct ExternalWait: Decodable {
+        let task_revision: Int64?
+        let wait_sequence: Int64?
+        let state: String?
+        let requirements: [String]?
+        let wake_event_types: [String]?
+        let recheck_at: String?
+        let expires_at: String?
+        let expiry_action: String?
+    }
     struct Pending: Decodable {
         let id: String; let version: Int; let title: String; let content: String; let impact: String
         let kind: String?; let object: String?; let media_preview_operation_id: String?
         let status: String?; let expires_at: String?
         let disclosures: MordeTaskApprovalDisclosures?
+        let wait_scope: String?; let blocked_step_id: String?; let task_revision: Int64?
 
         var isExpired: Bool { status == "expired" }
         var isPendingStatus: Bool { status == nil || status == "pending" }
@@ -5543,9 +5791,18 @@ struct MordeTask: Decodable, Identifiable {
             guard let expirationDate else { return false }
             return expirationDate > now
         }
-        func canRespond(taskStatus: String, at now: Date = Date()) -> Bool {
-            taskStatus == "waiting_user" && (kind == nil || kind == "approval") && version > 0 &&
-                MordeTaskResponsePolicy.hasValidRequestID(id) && isPending(at: now)
+        func canRespond(task: MordeTask, at now: Date = Date()) -> Bool {
+            guard (kind == nil || kind == "approval") && version > 0 &&
+                    MordeTaskResponsePolicy.hasValidRequestID(id) && isPending(at: now) else { return false }
+            if wait_scope != "step" { return task.status == "waiting_user" }
+            guard let blocked_step_id,
+                  let revision = task_revision, task.current_revision == revision, task.desired_revision == revision,
+                  (task.status == "running" || task.status == "waiting_user" &&
+                    task.waiting_reason == "approval_required" && task.current_step == blocked_step_id),
+                  task.attention?.authorizes("approve", for: task) == true else { return false }
+            return task.steps?.contains(where: { step in
+                step.id == blocked_step_id && step.kind == "tool" && step.status == "waiting_user" && step.task_revision == revision
+            }) == true
         }
         func deadlineHasPassed(at now: Date = Date()) -> Bool {
             guard let expirationDate else { return false }
@@ -5595,6 +5852,7 @@ struct MordeTask: Decodable, Identifiable {
         }
 
         let id: String; let version: Int; let question: String; let call_id: String?
+        let wait_scope: String?; let blocked_step_id: String?; let task_revision: Int64?
         let question_group: QuestionGroup?
 
         var validQuestionGroup: QuestionGroup? {
@@ -5692,6 +5950,33 @@ struct MordeTask: Decodable, Identifiable {
         let task_revision: Int64; let revision: Int64; let goal: String
         let cost_estimate_state: String; let steps: [Step]
     }
+    struct RequirementRebaseTarget: Decodable, Equatable, Identifiable {
+        let id: String
+        let statement: String
+    }
+    struct RequirementRebaseDisposition: Decodable, Equatable, Identifiable {
+        let prior_requirement_id: String
+        let prior_statement: String
+        let action: String
+        let current_requirements: [RequirementRebaseTarget]
+        let requires_confirmation: Bool
+        let confirmed: Bool
+        let confirmed_at: String?
+        let disposition_digest: String?
+
+        var id: String { prior_requirement_id }
+    }
+    struct RequirementRebaseReview: Decodable, Equatable {
+        let version: Int
+        let current_task_revision: Int64
+        let current_plan_revision: Int64
+        let plan_event_sequence: Int64
+        let prior_task_revision: Int64
+        let prior_plan_revision: Int64
+        let prior_manifest_digest: String
+        let current_manifest_digest: String
+        let dispositions: [RequirementRebaseDisposition]
+    }
     struct Budget: Decodable { let active_seconds: Int64; let tool_calls: Int64; let model_tokens: Int64 }
     struct Usage: Decodable { let active_seconds: Int64; let tool_calls: Int64; let model_tokens: Int64? }
     struct Billing: Decodable {
@@ -5705,13 +5990,17 @@ struct MordeTask: Decodable, Identifiable {
     let owner_id: String?; let initiator_id: String?
     let id: String; let conversation_id: String; let host_id: String?; let execution_location: String?
     let model_id: String?; let queue_priority: String?
+    let attention: Attention?
     let workspace_id: String?; let input_revision: Int64?
     let objective: String; let display_title: String?; let status: String
     let conversation_target: MordeTaskConversationTarget?
     let event_sequence: Int64?
+    let plan_event_sequence: Int64?
     let current_revision: Int64?; let desired_revision: Int64?; let current_revision_started: Bool?
     let result: String?; let result_message_pending: Bool?; let result_message_published: Bool?
+    let outcome: MordeTaskOutcomeProjection?
     let current_step: String?; let waiting_reason: String?; let stop_request: StopRequest?
+    let external_wait: ExternalWait?
     let step_count: Int64; let completed_step_count: Int64
     let budget: Budget?; let usage: Usage?; let billing: Billing?
     let pending_request: Pending?
@@ -5719,6 +6008,7 @@ struct MordeTask: Decodable, Identifiable {
     let dependencies: [Dependency]?; let child_jobs: [ChildJob]?; let result_review: ResultReview?
     let validation: Validation?
     let plan: Plan?
+    let requirement_rebase_review: RequirementRebaseReview?
     let steps: [Step]?; let agents: [MordeTaskAgentExecution]?; let artifacts: [Artifact]?; let updated_at: String
     let assistant_message: MordeClientMessage?
 
@@ -5726,7 +6016,15 @@ struct MordeTask: Decodable, Identifiable {
         guard let actorID, let conversationID, initiator_id == actorID, conversation_id == conversationID,
               let request = clarification_request, request.version > 0,
               MordeTaskResponsePolicy.hasValidRequestID(request.id) else { return nil }
-        if status == "waiting_user", waiting_reason == "clarification_required" { return request }
+        if request.wait_scope != "step", status == "waiting_user", waiting_reason == "clarification_required" { return request }
+        if request.wait_scope == "step", let blockedStepID = request.blocked_step_id,
+           let revision = request.task_revision, current_revision == revision, desired_revision == revision,
+           (status == "running" || status == "waiting_user" &&
+             waiting_reason == "clarification_required" && current_step == blockedStepID),
+           attention?.authorizes("clarify", for: self) == true,
+           steps?.contains(where: { step in
+               step.id == blockedStepID && step.kind == "clarification" && step.status == "waiting_user" && step.task_revision == revision
+           }) == true { return request }
         if request.isRouteFileDeliveryIntent, ["running", "pausing", "paused"].contains(status) { return request }
         return nil
     }
@@ -5749,11 +6047,184 @@ struct MordeTask: Decodable, Identifiable {
         isWaitingForRevisionStart ? AppLocalized("Waiting to start") : current_step.map(MordeTaskStepPresentation.title)
     }
 
+    var currentExternalWait: MordeTaskExternalWaitPresentation.Display? {
+        MordeTaskExternalWaitPresentation.display(for: self)
+    }
+
     var statusLabel: String {
+        if let currentExternalWait {
+            return MordeTaskExternalWaitPresentation.statusLabel(for: currentExternalWait)
+        }
         if isWaitingForRevisionStart { return AppLocalized("Waiting to start") }
         let key = MordeTaskStatusPresentation.localizationKey(
             status: status, waitingReason: waiting_reason, stopRequestStatus: stop_request?.status)
         return NSLocalizedString(key, comment: "Task status shown in the conversation")
+    }
+}
+
+enum MordeTaskExternalWaitPresentation {
+    enum State: String, Equatable {
+        case active, ready, expired
+    }
+
+    enum ExpiryAction: String, Equatable {
+        case resume, pause
+    }
+
+    enum WakeEvent: String, CaseIterable, Equatable {
+        case connector_state_changed
+        case device_online
+        case external_confirmation
+        case resource_changed
+        case workspace_changed
+    }
+
+    struct Display: Equatable {
+        let state: State
+        let requirements: [String]
+        let wakeEvents: [WakeEvent]
+        let recheckAt: Date?
+        let expiresAt: Date
+        let expiryAction: ExpiryAction
+    }
+
+    static func display(for task: MordeTask) -> Display? {
+        guard let wait = task.external_wait,
+              let currentRevision = task.current_revision,
+              let taskRevision = wait.task_revision,
+              taskRevision == currentRevision,
+              let desiredRevision = task.desired_revision,
+              desiredRevision == taskRevision,
+              let sequence = wait.wait_sequence, sequence > 0,
+              let state = wait.state.flatMap(State.init(rawValue:)),
+              let requirements = wait.requirements,
+              (1...64).contains(requirements.count),
+              requirements.allSatisfy(validRequirement),
+              let rawEvents = wait.wake_event_types,
+              !rawEvents.isEmpty,
+              rawEvents.count <= WakeEvent.allCases.count,
+              Set(rawEvents).count == rawEvents.count,
+              let wakeEvents = Optional(rawEvents.compactMap(WakeEvent.init(rawValue:))),
+              wakeEvents.count == rawEvents.count,
+              let expiryAction = wait.expiry_action.flatMap(ExpiryAction.init(rawValue:)),
+              let rawExpiry = wait.expires_at,
+              let expiresAt = date(from: rawExpiry) else { return nil }
+
+        switch state {
+        case .active, .ready:
+            guard task.status == "queued", task.waiting_reason == "external_conditions" else { return nil }
+        case .expired:
+            guard task.status == "paused", task.waiting_reason == "external_conditions_expired",
+                  expiryAction == .pause else { return nil }
+        }
+
+        let recheckAt: Date?
+        if let rawRecheck = wait.recheck_at {
+            guard let parsed = date(from: rawRecheck), parsed <= expiresAt else { return nil }
+            recheckAt = parsed
+        } else {
+            recheckAt = nil
+        }
+        return Display(state: state, requirements: requirements, wakeEvents: wakeEvents,
+                       recheckAt: recheckAt, expiresAt: expiresAt, expiryAction: expiryAction)
+    }
+
+    static func localized(_ english: String, _ chinese: String) -> String {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true ? chinese : english
+    }
+
+    static func statusLabel(for display: Display) -> String {
+        switch display.state {
+        case .active: localized("Waiting for external conditions", "等待外部条件")
+        case .ready: localized("Waiting for the server to recheck", "等待服务端复查")
+        case .expired: localized("External wait expired", "外部等待已超时")
+        }
+    }
+
+    static func wakeEventLabel(_ event: WakeEvent) -> String {
+        switch event {
+        case .connector_state_changed: localized("Connector status changed", "连接器状态变化")
+        case .device_online: localized("Computer back online", "电脑重新上线")
+        case .external_confirmation: localized("External confirmation received", "收到外部确认")
+        case .resource_changed: localized("Related resource changed", "关联资源变化")
+        case .workspace_changed: localized("Workspace changed", "工作区变化")
+        }
+    }
+
+    static func title(for display: Display) -> String {
+        switch display.state {
+        case .active: localized("Waiting for an external condition", "等待外部条件")
+        case .ready: localized("Recheck scheduled; the conditions are not yet verified", "服务端已安排复查，条件是否满足仍待核实")
+        case .expired:
+            display.expiryAction == .resume
+                ? localized("The wait expired; the task will resume", "等待期限已到，任务将继续")
+                : localized("The wait expired; the task is paused", "等待期限已到，任务已暂停")
+        }
+    }
+
+    static func nextCheckLabel(for display: Display) -> String {
+        if let recheckAt = display.recheckAt {
+            return localized("Next recheck: %@", "下次检查：%@")
+                .replacingOccurrences(of: "%@", with: formatted(recheckAt))
+        }
+        return localized("Rechecks after one of these events:", "收到以下事件后重新检查：")
+    }
+
+    static func expiryLabel(for display: Display) -> String {
+        let date = formatted(display.expiresAt)
+        let deadline = localized("Wait expires: %@", "等待期限：%@")
+            .replacingOccurrences(of: "%@", with: date)
+        let action = display.expiryAction == .resume
+            ? localized("The task resumes automatically when the wait expires.", "等待期限届满后，任务会自动继续。")
+            : localized("The task pauses when the wait expires; you decide whether it continues.", "等待期限届满后，任务会暂停，由你决定是否继续。")
+        return "\(deadline) · \(action)"
+    }
+
+    private static func validRequirement(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !trimmed.contains("\0") && trimmed.unicodeScalars.count <= 2_048
+    }
+
+    private static func date(from value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private static func formatted(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+private struct MordeTaskExternalWaitCard: View {
+    let display: MordeTaskExternalWaitPresentation.Display
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(MordeTaskExternalWaitPresentation.title(for: display))
+                .font(.footnote.weight(.semibold))
+            Text(MordeTaskExternalWaitPresentation.localized("Blocked requirements:", "待满足条件："))
+                .font(.caption.weight(.semibold))
+            ForEach(Array(display.requirements.enumerated()), id: \.offset) { _, requirement in
+                Text("• \(requirement)")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(MordeTaskExternalWaitPresentation.nextCheckLabel(for: display))
+                .font(.caption.weight(.semibold))
+                .padding(.top, 2)
+            ForEach(Array(display.wakeEvents.enumerated()), id: \.offset) { _, event in
+                Text("• \(MordeTaskExternalWaitPresentation.wakeEventLabel(event))")
+                    .font(.caption)
+            }
+            Text(MordeTaskExternalWaitPresentation.expiryLabel(for: display))
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+        }
+        .foregroundStyle(NanoMuseTones.secondaryText)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.chat.task.externalWait")
     }
 }
 
@@ -6029,7 +6500,7 @@ private struct MordeTaskMediaPreviewControls: View {
     }
 
     private func loadPreview() async {
-        guard canRespond, pending.canRespond(taskStatus: task.status), isPendingCurrent(), !busy, !loadingPreview, !responding,
+        guard canRespond, pending.canRespond(task: task), isPendingCurrent(), !busy, !loadingPreview, !responding,
               let operationID = pending.media_preview_operation_id,
               MordeTaskResponsePolicy.mediaPreviewPath(taskID: task.id, operationID: operationID) != nil else { return }
         loadingPreview = true
@@ -6037,7 +6508,7 @@ private struct MordeTaskMediaPreviewControls: View {
         defer { loadingPreview = false }
         do {
             let file = try await client.downloadTaskMediaPreview(taskID: task.id, operationID: operationID)
-            guard client.signedIn, pending.canRespond(taskStatus: task.status), isPendingCurrent() else {
+            guard client.signedIn, pending.canRespond(task: task), isPendingCurrent() else {
                 try? FileManager.default.removeItem(at: file.fileURL)
                 return
             }
@@ -6049,7 +6520,7 @@ private struct MordeTaskMediaPreviewControls: View {
     }
 
     private func decide(_ decision: String) async {
-        guard canRespond, pending.canRespond(taskStatus: task.status), isPendingCurrent(), !busy, !responding,
+        guard canRespond, pending.canRespond(task: task), isPendingCurrent(), !busy, !responding,
               decision == "reject" || client.taskMediaGenerationAvailable == true else { return }
         responding = true
         defer { responding = false }
@@ -7292,6 +7763,12 @@ private struct MordeIndependentSendTarget {
     @Published var messageHistoryError: String?
     @Published var tasks: [MordeTask] = []
     @Published private(set) var taskAccessFence = MordeTaskAccessFence()
+    @Published private(set) var taskContentInvalidations: [String: UUID] = [:]
+    private enum TaskContentAccessCheck {
+        case checking(UUID)
+        case restricted
+    }
+    private var taskContentAccessChecks: [String: TaskContentAccessCheck] = [:]
     @Published private(set) var taskPageDetails: [String: MordeTask] = [:]
     @Published private(set) var taskFileFetches: [String: [MordeTaskFileFetch]] = [:]
     @Published private(set) var taskTimelineEvents: [String: [MordeTaskTimelineEvent]] = [:]
@@ -7751,13 +8228,24 @@ private struct MordeIndependentSendTarget {
                 taskStepDetailLoadGenerations.removeValue(forKey: requestKey)
             }
         }
-        let value: MordeTaskStepDetail = try await call(path)
+        let value: MordeTaskStepDetail
+        do {
+            value = try await call(path)
+        } catch {
+            let failure = error as NSError
+            if scope == currentDataScope, taskStepDetailLoadGenerations[requestKey] == generation,
+               failure.domain == "Morde", [403, 404].contains(failure.code) {
+                await recheckTaskAfterContentDenial(taskID: taskID, scope: scope)
+            }
+            throw error
+        }
         let latestSequence = max(minimumEventSequence, taskPageDetails[taskID]?.event_sequence ?? 0)
         guard currentDataScope == scope, taskStepDetailLoadGenerations[requestKey] == generation,
               taskPageDetails[taskID]?.id == taskID,
               value.isValid(taskID: taskID, stepID: stepID, atLeast: latestSequence) else {
             throw CancellationError()
         }
+        confirmTaskContentAccess(taskID: taskID)
         return value
     }
 
@@ -7786,8 +8274,7 @@ private struct MordeIndependentSendTarget {
             let failure = error as NSError
             if scope == currentDataScope, taskActivityLoadGenerations[requestKey] == generation,
                failure.domain == "Morde", [403, 404].contains(failure.code) {
-                discardTaskProjection(taskID: taskID)
-                taskTimelineErrors[taskID] = AppLocalized("Current account can no longer read this task")
+                await recheckTaskAfterContentDenial(taskID: taskID, scope: scope)
             }
             throw error
         }
@@ -7797,6 +8284,7 @@ private struct MordeIndependentSendTarget {
                            requestCursor: cursor, requestAfterCursor: afterCursor) else {
             throw CancellationError()
         }
+        if !page.items.isEmpty { confirmTaskContentAccess(taskID: taskID) }
         return page
     }
 
@@ -7824,8 +8312,7 @@ private struct MordeIndependentSendTarget {
             let failure = error as NSError
             if scope == currentDataScope, taskActivityContentLoadGenerations[requestKey] == generation,
                failure.domain == "Morde", [403, 404].contains(failure.code) {
-                discardTaskProjection(taskID: taskID)
-                taskTimelineErrors[taskID] = AppLocalized("Current account can no longer read this task")
+                await recheckTaskAfterContentDenial(taskID: taskID, scope: scope)
             }
             throw error
         }
@@ -7834,6 +8321,7 @@ private struct MordeIndependentSendTarget {
               page.isValid(recordID: recordID, requestCursor: cursor) else {
             throw CancellationError()
         }
+        confirmTaskContentAccess(taskID: taskID)
         return page
     }
 
@@ -7991,7 +8479,7 @@ private struct MordeIndependentSendTarget {
                                    decision: String) async -> Bool {
         guard let task = taskPageDetails[taskID],
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID),
               ["approve", "reject"].contains(decision) else {
             taskPageActionErrors[taskID] = "审批请求已失效，请刷新 Task 后重试。"
@@ -8000,6 +8488,26 @@ private struct MordeIndependentSendTarget {
         return await submitTaskAction(taskID: taskID, path: path,
                                       body: ["version": version, "decision": decision],
                                       updateCurrentTask: currentTask?.id == taskID)
+    }
+
+    @discardableResult
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String,
+                                             expectedIfMatch: String) async -> Bool {
+        guard let task = taskPageDetails[taskID], task.id == taskID,
+              let request = MIFTaskRequirementRebasePresentation.confirmationRequest(
+                task: task, priorRequirementID: priorRequirementID, expectedIfMatch: expectedIfMatch) else {
+            taskPageActionErrors[taskID] = AppLocalized("The proposal has changed. Review it again.")
+            return false
+        }
+        return await submitTaskAction(
+            taskID: taskID,
+            path: request.path,
+            body: request.body,
+            updateCurrentTask: currentTask?.id == taskID,
+            headers: request.headers,
+            retryFingerprintBody: request.retryFingerprintBody,
+            storeActionErrorOnTaskPage: true,
+            conflictMessage: AppLocalized("The proposal has changed. Review it again."))
     }
 
     // nanoMuse: Task pages can answer requests even when the task is not selected in chat.
@@ -8421,7 +8929,7 @@ private struct MordeIndependentSendTarget {
                 message: message, confirmed: task.assistant_message, conversationID: conversationID, taskID: task.id,
                 currentRevision: task.current_revision, desiredRevision: task.desired_revision,
                 pending: task.result_message_pending, published: task.result_message_published,
-                terminal: ["completed", "failed", "cancelled"].contains(task.status))
+                terminal: ["completed", "failed", "cancelled"].contains(task.status), formalOutcome: task.outcome)
         }
         let reconnect = MordeConversationFinalReceipt.reconnectCandidates(
             message: message, conversationID: conversationID, actorID: actorID,
@@ -9977,6 +10485,8 @@ private struct MordeIndependentSendTarget {
         messages = []; messageNextCursor = nil; loadingEarlierMessages = false; messageHistoryError = nil
         tasks = []; notifications = []; notificationNextCursor = nil
         taskAccessFence = MordeTaskAccessFence()
+        taskContentInvalidations.removeAll()
+        taskContentAccessChecks.removeAll()
         taskPageDetails = [:]; taskFileFetches = [:]; taskTimelineEvents = [:]; taskTimelineErrors = [:]
         taskFileFetchErrors = [:]
         taskTimelineHistoryExpired = []; taskTimelineLoading = []; taskTimelineNoHistory = []
@@ -11874,7 +12384,7 @@ private struct MordeIndependentSendTarget {
                                               version: Int, decision: String) async -> Bool {
         guard let task = projectConversationTask, task.id == taskID,
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               ["approve", "reject"].contains(decision),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID) else {
             projectConversationError = "审批请求已变化，请刷新 Task 后重试。"
@@ -14409,7 +14919,7 @@ private struct MordeIndependentSendTarget {
                                               decision: String) async -> Bool {
         guard let task = currentTask, taskID == task.id,
               let pending = task.pending_request, pending.id == approvalID, pending.version == version,
-              pending.canRespond(taskStatus: task.status),
+              pending.canRespond(task: task),
               let path = MordeTaskResponsePolicy.approvalPath(taskID: taskID, approvalID: approvalID), version > 0,
               ["approve", "reject"].contains(decision) else {
             error = "审批请求已失效，请刷新 Task 后重试。"
@@ -14487,7 +14997,11 @@ private struct MordeIndependentSendTarget {
                                                       body: [String: Any],
                                                       updateCurrentTask: Bool = true,
                                                       expectedStepRetry: (sourceStepID: String, sourceAttempt: Int)? = nil,
-                                                      personalClarification: (conversationID: String, id: String)? = nil) async -> Bool {
+                                                      personalClarification: (conversationID: String, id: String)? = nil,
+                                                      headers: [String: String] = [:],
+                                                      retryFingerprintBody: [String: Any]? = nil,
+                                                      storeActionErrorOnTaskPage: Bool = false,
+                                                      conflictMessage: String = "任务状态已变化，已刷新最新状态。请核对后再操作。") async -> Bool {
         let selectedConversationID = updateCurrentTask ? currentConversation : nil
         func selectedTaskIsCurrent() -> Bool {
             guard updateCurrentTask, let selectedConversationID else { return false }
@@ -14500,6 +15014,8 @@ private struct MordeIndependentSendTarget {
                 }
             } else if let expectedStepRetry {
                 reportTaskStepRetryError(message, taskID: taskID, stepID: expectedStepRetry.sourceStepID)
+            } else if storeActionErrorOnTaskPage {
+                taskPageActionErrors[taskID] = message
             } else {
                 reportTaskPageActionError(message, taskID: taskID,
                                           updateCurrentTask: selectedTaskIsCurrent())
@@ -14522,7 +15038,8 @@ private struct MordeIndependentSendTarget {
             retryAction = nil
             retryActionScopeKey = nil
         }
-        guard let fingerprint = MordeActionRetryAttempt.fingerprint(taskID: taskID, endpoint: path, body: body) else {
+        guard let fingerprint = MordeActionRetryAttempt.fingerprint(
+            taskID: taskID, endpoint: path, body: retryFingerprintBody ?? body) else {
             report("操作请求无法编码，请检查内容后重试。")
             return false
         }
@@ -14537,6 +15054,7 @@ private struct MordeIndependentSendTarget {
         do {
             struct Response: Decodable {
                 let task_id: String
+                let action: String?
                 let source_step_id: String?
                 let attempt_step_id: String?
                 let attempt: Int?
@@ -14544,7 +15062,7 @@ private struct MordeIndependentSendTarget {
                 let replayed: Bool?
             }
             let response: Response = try await call(path, method: "POST", body: body,
-                                                    key: retryAction?.idempotencyKey)
+                                                    key: retryAction?.idempotencyKey, headers: headers)
             guard actionScope == currentDataScope else { return false }
             guard response.task_id == taskID else { throw URLError(.cannotParseResponse) }
             if let expectedStepRetry,
@@ -14556,8 +15074,10 @@ private struct MordeIndependentSendTarget {
                     attempt: response.attempt, status: response.status, replayed: response.replayed) {
                 throw URLError(.cannotParseResponse)
             }
-            if personalClarification != nil {
-                // The versioned answer receipt is conclusive even when its fresh snapshot is delayed.
+            let acceptedTaskInput = path == MordeTaskResponsePolicy.inputPath(taskID: taskID) &&
+                response.action == "answer_clarification" && response.status == "queued"
+            if personalClarification != nil || acceptedTaskInput {
+                // A confirmed answer may be followed immediately by a newer snapshot from the task event stream.
                 retryAction = nil
                 retryActionScopeKey = nil
                 taskPageActionErrors.removeValue(forKey: taskID)
@@ -14579,6 +15099,8 @@ private struct MordeIndependentSendTarget {
                 retryActionScopeKey = nil
                 if let expectedStepRetry {
                     taskStepRetryErrors.remove(taskID: taskID, stepID: expectedStepRetry.sourceStepID)
+                } else if storeActionErrorOnTaskPage {
+                    taskPageActionErrors.removeValue(forKey: taskID)
                 } else if selectedTaskIsCurrent() {
                     error = nil
                 } else {
@@ -14607,7 +15129,7 @@ private struct MordeIndependentSendTarget {
                         setResourceState(.loaded, for: .taskDetail)
                         applyCurrentTaskAssistantSnapshot(refreshed)
                     }
-                    report("任务状态已变化，已刷新最新状态。请核对后再操作。")
+                    report(conflictMessage)
                 } catch {
                     guard actionScope == currentDataScope else { return false }
                     if selectedTaskIsCurrent() { setResourceState(.failed(error.localizedDescription), for: .taskDetail) }
@@ -14813,6 +15335,7 @@ private struct MordeIndependentSendTarget {
 
     private func appendTaskTimelineEvent(_ event: MordeTaskTimelineEvent) {
         guard event.display != nil else { return }
+        confirmTaskContentAccess(taskID: event.task_id)
         var events = taskTimelineEvents[event.task_id] ?? []
         guard !events.contains(where: { $0.sequence == event.sequence }) else { return }
         events.append(event)
@@ -14822,7 +15345,60 @@ private struct MordeIndependentSendTarget {
         taskTimelineErrors.removeValue(forKey: event.task_id)
     }
 
+    private func confirmTaskContentAccess(taskID: String) {
+        if case .restricted = taskContentAccessChecks[taskID] {
+            taskContentAccessChecks.removeValue(forKey: taskID)
+        }
+    }
+
+    func taskContentIsRestricted(_ taskID: String) -> Bool {
+        taskContentAccessChecks[taskID] != nil
+    }
+
+    // Losing access to events or activity can leave the initiator authorized to read a status-only task.
+    private func recheckTaskAfterContentDenial(taskID: String, scope: MordeClientDataScope) async {
+        guard scope == currentDataScope else { return }
+        if case .checking = taskContentAccessChecks[taskID] { return }
+        let inConversation = conversationTasks.contains { $0.id == taskID }
+        let inProject = projectConversationTasks.contains { $0.id == taskID }
+        let wasCurrent = currentTask?.id == taskID
+        let wasCurrentProjectTask = projectConversationTask?.id == taskID
+        if taskContentAccessChecks[taskID] == nil {
+            discardTaskProjection(taskID: taskID)
+        }
+        let check = UUID()
+        taskContentAccessChecks[taskID] = .checking(check)
+        defer {
+            if scope == currentDataScope, case .checking(check) = taskContentAccessChecks[taskID] {
+                taskContentAccessChecks[taskID] = .restricted
+            }
+        }
+        // Clearing an unauthorized snapshot cancels the view's activity poll. Its replacement
+        // request belongs to the account and task, independently of that view task's lifetime.
+        let authorizedRead = Task { try await task(id: taskID) }
+        do {
+            let snapshot = try await authorizedRead.value
+            guard scope == currentDataScope, case .checking(check) = taskContentAccessChecks[taskID] else { return }
+            if inConversation, currentConversation == snapshot.conversation_id {
+                _ = upsertConversationTask(snapshot)
+                if wasCurrent { currentTask = snapshot }
+            }
+            if inProject, selectedProjectConversationID == snapshot.conversation_id {
+                projectConversationTasks.removeAll { $0.id == taskID }
+                projectConversationTasks.append(snapshot)
+                if wasCurrentProjectTask { projectConversationTask = snapshot }
+            }
+            taskTimelineErrors[taskID] = AppLocalized("Task details are unavailable")
+        } catch is CancellationError {
+            // A newer scoped snapshot owns the result.
+        } catch {
+            guard scope == currentDataScope, taskTimelineErrors[taskID] == nil else { return }
+            taskTimelineErrors[taskID] = AppLocalized("Task details are unavailable")
+        }
+    }
+
     private func discardTaskProjection(taskID: String) {
+        taskContentInvalidations[taskID] = UUID()
         taskAccessFence.deny(taskID)
         taskDetailLoadGenerations.removeValue(forKey: taskID)
         taskStepDetailLoadGenerations = taskStepDetailLoadGenerations.filter { !$0.key.hasPrefix("\(taskID):") }
@@ -14840,6 +15416,8 @@ private struct MordeIndependentSendTarget {
         if currentTask?.id == taskID { currentTask = nil }
         if projectConversationTask?.id == taskID { projectConversationTask = nil }
         taskTimelineEvents.removeValue(forKey: taskID)
+        taskTimelineLoading.remove(taskID)
+        taskTimelineErrors.removeValue(forKey: taskID)
         taskTimelineHistoryExpired.remove(taskID)
         taskTimelineNoHistory.remove(taskID)
     }
@@ -14849,7 +15427,9 @@ private struct MordeIndependentSendTarget {
         let selectedConversationID = updatesCurrentConversation ? currentConversation : nil
         let initialSequence = updatesCurrentConversation
             ? conversationTasks.first(where: { $0.id == taskID })?.event_sequence ?? 0 : 0
+        let contentGeneration = taskContentInvalidations[taskID]
         func selectedTaskIsCurrent() -> Bool {
+            guard contentGeneration == taskContentInvalidations[taskID] else { return false }
             guard updatesCurrentConversation, let selectedConversationID else { return !updatesCurrentConversation }
             return currentConversation == selectedConversationID && conversationTasks.contains { $0.id == taskID }
         }
@@ -14857,7 +15437,7 @@ private struct MordeIndependentSendTarget {
         taskTimelineLoading.insert(taskID)
         taskTimelineErrors.removeValue(forKey: taskID)
         while !Task.isCancelled && taskScope == currentDataScope &&
-                selectedTaskIsCurrent() {
+                contentGeneration == taskContentInvalidations[taskID] && selectedTaskIsCurrent() {
             guard let credential = token, let requestInstallation = installation,
                   let requestScope = authorizationScope(for: requestInstallation) else {
                 taskTimelineLoading.remove(taskID)
@@ -14888,16 +15468,10 @@ private struct MordeIndependentSendTarget {
                     taskTimelineLoading.remove(taskID)
                     return
                 }
+                guard contentGeneration == taskContentInvalidations[taskID] else { return }
                 if http.statusCode == 403 || http.statusCode == 404 {
-                    let message = AppLocalized("Current account can no longer read this task")
-                    let wasCurrent = updatesCurrentConversation && selectedTaskIsCurrent()
-                    discardTaskProjection(taskID: taskID)
-                    taskTimelineErrors[taskID] = message
                     taskTimelineLoading.remove(taskID)
-                    if wasCurrent {
-                        setResourceState(.failed(message), for: .taskDetail)
-                        self.error = message
-                    }
+                    await recheckTaskAfterContentDenial(taskID: taskID, scope: taskScope)
                     return
                 }
                 if http.statusCode == 204 {
@@ -14935,6 +15509,7 @@ private struct MordeIndependentSendTarget {
                 // AsyncBytes.lines omits empty lines, so parse raw bytes to keep SSE frame boundaries.
                 for try await byte in bytes {
                     if Task.isCancelled || taskScope != currentDataScope { return }
+                    if byte == 0x0A && contentGeneration != taskContentInvalidations[taskID] { return }
                     guard line.count < 65_536 || byte == 0x0A else { throw URLError(.dataLengthExceedsMaximum) }
                     if byte != 0x0A {
                         line.append(byte)
@@ -15019,16 +15594,11 @@ private struct MordeIndependentSendTarget {
                 }
             } catch {
                 if !Task.isCancelled && taskScope == currentDataScope {
+                    guard contentGeneration == taskContentInvalidations[taskID] else { return }
                     let failure = error as NSError
                     if failure.domain == "Morde", [403, 404].contains(failure.code) {
-                        let wasCurrent = updatesCurrentConversation && selectedTaskIsCurrent()
-                        let message = AppLocalized("Current account can no longer read this task")
-                        discardTaskProjection(taskID: taskID)
-                        taskTimelineErrors[taskID] = message
-                        if wasCurrent {
-                            setResourceState(.failed(message), for: .taskDetail)
-                            self.error = message
-                        }
+                        // This catch also handles the conversation refresh triggered by a stream event.
+                        await recheckTaskAfterContentDenial(taskID: taskID, scope: taskScope)
                         taskTimelineLoading.remove(taskID)
                         return
                     }
@@ -15446,6 +16016,8 @@ private struct MordeIndependentSendTarget {
     var taskMediaGenerationAvailable: Bool? { client.taskMediaGenerationAvailable }
     var tasks: [MordeTask] { client.tasks }
     var inaccessibleTaskIDs: Set<String> { client.taskAccessFence.deniedTaskIDs }
+    func contentInvalidation(for taskID: String) -> UUID? { client.taskContentInvalidations[taskID] }
+    func contentIsRestricted(for taskID: String) -> Bool { client.taskContentIsRestricted(taskID) }
     var details: [String: MordeTask] { client.taskPageDetails }
     var fileFetches: [String: [MordeTaskFileFetch]] { client.taskFileFetches }
     var timelineEvents: [String: [MordeTaskTimelineEvent]] { client.taskTimelineEvents }
@@ -15504,6 +16076,11 @@ private struct MordeIndependentSendTarget {
         await client.respondToTaskPageApproval(taskID: taskID, approvalID: approvalID,
                                                version: version, decision: decision)
     }
+    func confirmRequirementRebaseDisposition(taskID: String, priorRequirementID: String,
+                                             expectedIfMatch: String) async -> Bool {
+        await client.confirmRequirementRebaseDisposition(taskID: taskID,
+            priorRequirementID: priorRequirementID, expectedIfMatch: expectedIfMatch)
+    }
     func answerClarification(taskID: String, clarificationID: String, version: Int,
                              answer: String, fileDeliveryIntent: String? = nil) async -> Bool {
         await client.answerTaskPageClarification(taskID: taskID, clarificationID: clarificationID,
@@ -15518,7 +16095,7 @@ private struct MordeIndependentSendTarget {
             isPendingCurrent: {
                 guard let currentTask = self.client.taskPageDetails[task.id], currentTask.id == task.id,
                       let current = currentTask.pending_request else { return false }
-                return current.canRespond(taskStatus: currentTask.status) && current.id == pending.id && current.version == pending.version &&
+                return current.canRespond(task: currentTask) && current.id == pending.id && current.version == pending.version &&
                     current.media_preview_operation_id == pending.media_preview_operation_id
             },
             onDecision: { decision in
@@ -20139,9 +20716,10 @@ private struct MordeRoot: View {
                  (conversationResultAlreadyDisplayed(task) ? nil : task.result) ?? task.displayTitle)
                 .font(.subheadline)
                 .fixedSize(horizontal: false, vertical: true)
-            NavigationLink {
-                MIFTaskDetailView(taskID: task.id)
-            } label: {
+            if let externalWait = task.currentExternalWait {
+                MordeTaskExternalWaitCard(display: externalWait)
+            }
+            NavigationLink(value: MordeDesignRoute.task(task.id)) {
                 Label(AppLocalized("Open task details and activity"),
                       systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.subheadline.weight(.medium))
@@ -20161,7 +20739,7 @@ private struct MordeRoot: View {
     private func conversationTaskRelations(_ task: MordeTask) -> some View {
         let dependencies = task.dependencies ?? []
         let childJobs = task.child_jobs ?? []
-        if !dependencies.isEmpty || !childJobs.isEmpty || task.result_review != nil {
+        if !dependencies.isEmpty || !childJobs.isEmpty || task.result_review != nil || task.outcome != nil {
             VStack(alignment: .leading, spacing: 6) {
                 if !dependencies.isEmpty {
                     Text(AppLocalized("Dependencies"))
@@ -20194,6 +20772,11 @@ private struct MordeRoot: View {
                     Text(String(format: AppLocalized("Source %@ · revision %lld · event %lld"),
                                 review.source_task_id, review.source_task_revision, review.source_event_sequence))
                         .font(.caption)
+                }
+                if let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                   outcome.task_revision == task.current_revision, ["stage", "final"].contains(outcome.kind) {
+                    Text(AppLocalized("Result published"))
+                        .font(.caption.weight(.semibold))
                 }
             }
             .foregroundStyle(NanoMuseTones.secondaryText)
@@ -20245,6 +20828,7 @@ private struct MordeRoot: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel(Text("选择关联任务"))
+                .accessibilityValue(Text(chatTaskTargetLabel))
                 .accessibilityIdentifier("morde.chat.taskTarget")
                 Text(chatAppendTaskID == nil
                      ? "助手会判断消息与活动任务的关系。"
@@ -23604,6 +24188,9 @@ private struct MordeProjectsRoom: View {
             if let step = task.displayedCurrentStep, !step.isEmpty, step != task.statusLabel {
                 Text(step).font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
             }
+            if let externalWait = task.currentExternalWait {
+                MordeTaskExternalWaitCard(display: externalWait)
+            }
             if let result = task.result, !result.isEmpty, !projectResultAlreadyDisplayed(task) {
                 Text(result).font(.footnote)
             }
@@ -23671,7 +24258,7 @@ private struct MordeProjectsRoom: View {
                     Text(AppLocalized("Approval deadline passed; refresh to confirm its status."))
                         .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
                         .accessibilityIdentifier("morde.projectConversation.approval.deadline.\(pending.id)")
-                } else if !pending.canRespond(taskStatus: task.status, at: timeline.date) {
+                } else if !pending.canRespond(task: task, at: timeline.date) {
                     Text(AppLocalized("Approval status is unknown; refresh task details before acting."))
                         .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
                         .accessibilityIdentifier("morde.projectConversation.approval.unknown.\(pending.id)")
@@ -23682,7 +24269,7 @@ private struct MordeProjectsRoom: View {
                         isPendingCurrent: {
                             guard let currentTask = client.projectConversationTasks.first(where: { $0.id == task.id }),
                                   let current = currentTask.pending_request else { return false }
-                            return current.canRespond(taskStatus: currentTask.status) && current.id == pending.id &&
+                            return current.canRespond(task: currentTask) && current.id == pending.id &&
                                 current.version == pending.version &&
                                 current.media_preview_operation_id == pending.media_preview_operation_id
                         },
@@ -23730,7 +24317,7 @@ private struct MordeProjectsRoom: View {
                         }
                         .accessibilityIdentifier("morde.projectConversation.approval.reject.\(pending.id)")
                     }
-                    .disabled(client.projectActionInFlight || !pending.canRespond(taskStatus: task.status, at: timeline.date))
+                    .disabled(client.projectActionInFlight || !pending.canRespond(task: task, at: timeline.date))
                 }
             }
         }
@@ -23939,8 +24526,11 @@ private struct MordeComputerDesignRoom: View {
     @State private var pageLoadState: MordeHostPageLoadState = .loading
     @State private var desktopConnectionStatus: MIFDesktopConnectionStatus = .unknown
     @State private var hostWebView: WKWebView?
-    @State private var screenshotPreview: UIImage?
-    @State private var showsScreenshotPreview = false
+    private struct ScreenshotPreview: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+    @State private var screenshotPreview: ScreenshotPreview?
 
     private var hostName: String {
         let name = shared
@@ -24059,8 +24649,7 @@ private struct MordeComputerDesignRoom: View {
         let image = renderer.image { _ in
             hostWebView.drawHierarchy(in: bounds, afterScreenUpdates: true)
         }
-        screenshotPreview = image
-        showsScreenshotPreview = true
+        screenshotPreview = ScreenshotPreview(image: image)
     }
 
     @ViewBuilder
@@ -24318,18 +24907,16 @@ private struct MordeComputerDesignRoom: View {
             hostWebView = nil
             screenshotPreview = nil
         }
-        .sheet(isPresented: $showsScreenshotPreview) {
+        .sheet(item: $screenshotPreview) { preview in
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let screenshotPreview {
-                    Image(uiImage: screenshotPreview)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(12)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("云电脑截图预览")
-                        .accessibilityIdentifier("morde.computer.screenshot.preview.image")
-                }
+                Image(uiImage: preview.image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(12)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("云电脑截图预览")
+                    .accessibilityIdentifier("morde.computer.screenshot.preview.image")
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("morde.computer.screenshot.preview.sheet")

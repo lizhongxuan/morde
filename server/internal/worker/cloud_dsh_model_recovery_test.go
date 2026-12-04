@@ -23,23 +23,28 @@ func TestCloudDSHReadOnlyRecoveryRequiresExactRootCheckpointAndToolset(t *testin
 		ProfileVersion: value.AgentProfileVersion}
 	call := app.ModelCall{Source: app.ModelCallTask, Task: fence}
 	definitions := []app.AgentToolDefinition{recoveryTestTool("morde_web_search")}
-	state := &cloudDSHSessionState{identity: cloudDSHIdentity{TaskID: value.ID, OwnerID: value.OwnerID, AgentID: value.AgentInstanceID,
-		Generation: value.AgentGeneration, SessionID: value.AgentSessionID, AuthorizationVersion: value.Authorization.Version},
-		definitions: definitions, through: 5, checkpointDigest: make([]byte, 32), restoreDigest: make([]byte, 32),
-		restoreThrough: 5, readThrough: 5, resume: true, history: newCloudDSHCheckpointHistory(value.AgentSessionID),
-		toolSelectionVerified: true, recoveryInputDelivered: &atomic.Bool{}, recoverySteerDelivered: &atomic.Bool{}}
-	state.history.nextSeq = 6
+	newState := func() *cloudDSHSessionState {
+		state := &cloudDSHSessionState{identity: cloudDSHIdentity{TaskID: value.ID, OwnerID: value.OwnerID, AgentID: value.AgentInstanceID,
+			Generation: value.AgentGeneration, SessionID: value.AgentSessionID, AuthorizationVersion: value.Authorization.Version},
+			definitions: append([]app.AgentToolDefinition(nil), definitions...), through: 5,
+			checkpointDigest: make([]byte, 32), restoreDigest: make([]byte, 32),
+			restoreThrough: 5, readThrough: 5, resume: true, history: newCloudDSHCheckpointHistory(value.AgentSessionID),
+			toolSelectionVerified: true, recoveryInputDelivered: &atomic.Bool{}, recoverySteerDelivered: &atomic.Bool{}}
+		state.history.nextSeq = 6
+		return state
+	}
+	state := newState()
 
 	candidate, ok := cloudDSHReadOnlyRecoveryCheckpointFor(value, state, call, false)
 	if !ok || candidate.ThroughSequence != 5 || len(candidate.Digest) != 32 || len(candidate.ToolsetDigest) != 32 {
 		t.Fatalf("valid read-only checkpoint = %+v, %t", candidate, ok)
 	}
-	freshState := *state
+	freshState := newState()
 	freshState.resume = false
 	freshState.restoreThrough = -1
 	freshState.restoreDigest = nil
 	freshState.readThrough = -1
-	candidate, ok = cloudDSHReadOnlyRecoveryCheckpointFor(value, &freshState, call, false)
+	candidate, ok = cloudDSHReadOnlyRecoveryCheckpointFor(value, freshState, call, false)
 	if !ok || candidate.ThroughSequence != 5 || len(candidate.Digest) != 32 || len(candidate.ToolsetDigest) != 32 {
 		t.Fatalf("valid fresh-session recovery checkpoint = %+v, %t", candidate, ok)
 	}
@@ -74,18 +79,14 @@ func TestCloudDSHReadOnlyRecoveryRequiresExactRootCheckpointAndToolset(t *testin
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			candidateState := *state
-			candidateState.definitions = append([]app.AgentToolDefinition(nil), state.definitions...)
-			candidateState.history = state.history.clone()
-			candidateState.recoveryInputDelivered = &atomic.Bool{}
-			candidateState.recoverySteerDelivered = &atomic.Bool{}
+			candidateState := newState()
 			candidateCall := call
 			if call.Task != nil {
 				fenceCopy := *call.Task
 				candidateCall.Task = &fenceCopy
 			}
-			test.change(&candidateState, &candidateCall)
-			_, accepted := cloudDSHReadOnlyRecoveryCheckpointFor(value, &candidateState, candidateCall, test.name == "child session")
+			test.change(candidateState, &candidateCall)
+			_, accepted := cloudDSHReadOnlyRecoveryCheckpointFor(value, candidateState, candidateCall, test.name == "child session")
 			if accepted {
 				t.Fatal("unsafe or stale recovery candidate was accepted")
 			}

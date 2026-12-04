@@ -174,7 +174,7 @@ FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`, request.TaskID, request.
 			return domain.NewError(domain.CodeQuotaExceeded, "task tool call budget is exhausted")
 		}
 		if connectorRateLimitRetry {
-			retryAt, err := verifiedMCPConnectorRateLimitRetryAt(ctx, tx, current.OwnerID, current.ID, source)
+			retryAt, err := s.verifiedMCPConnectorRateLimitRetryAt(ctx, tx, current.OwnerID, current.ID, source)
 			if err != nil {
 				return err
 			}
@@ -448,7 +448,7 @@ FROM task_steps WHERE task_id=$1 AND id=$2 FOR UPDATE`, intent.TaskID, intent.So
 			source := task.Step{Status: task.StepFailed, FailureReason: sourceFailureReason, Retryable: sourceRetryable,
 				Phase: sourcePhase, ToolName: sourceToolName, ToolCallKey: sourceCallID, RequestDigest: sourceDigest,
 				TaskRevision: &sourceRevisionValue}
-			retryAt, err := verifiedMCPConnectorRateLimitRetryAt(ctx, tx, row.OwnerID, row.ID, source)
+			retryAt, err := s.verifiedMCPConnectorRateLimitRetryAt(ctx, tx, row.OwnerID, row.ID, source)
 			if err != nil {
 				return err
 			}
@@ -686,25 +686,27 @@ OR prerequisite.result=''))`, taskID, ownerID, initiatorID, projectID).Scan(&blo
 	return nil
 }
 
-func verifiedMCPConnectorRateLimitRetryAt(ctx context.Context, tx pgx.Tx, ownerID, taskID string, source task.Step) (time.Time, error) {
+func (s *Store) verifiedMCPConnectorRateLimitRetryAt(ctx context.Context, tx pgx.Tx, ownerID, taskID string, source task.Step) (time.Time, error) {
 	if !app.IsMCPConnectorStepRetryTool(source.ToolName) || source.ToolCallKey == "" || source.TaskRevision == nil ||
 		len(source.RequestDigest) != 32 {
 		return time.Time{}, domain.NewError(domain.CodeConflict, "connector retry evidence is invalid")
 	}
-	rows, err := tx.Query(ctx, `SELECT status,call_id,operation_key,connector_id,tool_name,request_hash,task_revision,result,updated_at
+	rows, err := tx.Query(ctx, `SELECT id,status,call_id,operation_key,connector_id,tool_name,request_hash,task_revision,result,result_format,result_ciphertext,result_sha256,updated_at
 FROM task_mcp_connector_operations WHERE task_id=$1 AND owner_id=$2 AND call_id=$3 FOR SHARE`, taskID, ownerID, source.ToolCallKey)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("read connector retry evidence: %w", err)
 	}
 	defer rows.Close()
 	var count int
-	var status, callID, operationKey, connectorID, toolName, result string
+	var operationID, status, callID, operationKey, connectorID, toolName, result string
+	var envelope operationResultEnvelope
 	var requestHash []byte
 	var taskRevision pgtype.Int8
 	var updatedAt time.Time
 	for rows.Next() {
 		count++
-		if err := rows.Scan(&status, &callID, &operationKey, &connectorID, &toolName, &requestHash, &taskRevision, &result, &updatedAt); err != nil {
+		if err := rows.Scan(&operationID, &status, &callID, &operationKey, &connectorID, &toolName, &requestHash, &taskRevision,
+			&result, &envelope.Format, &envelope.Ciphertext, &envelope.SHA256, &updatedAt); err != nil {
 			return time.Time{}, fmt.Errorf("read connector retry evidence row: %w", err)
 		}
 	}
@@ -716,6 +718,12 @@ FROM task_mcp_connector_operations WHERE task_id=$1 AND owner_id=$2 AND call_id=
 		!app.IsMCPConnectorOperationToolName(toolName, connectorID) || len(requestHash) != 32 ||
 		!taskRevision.Valid || taskRevision.Int64 != *source.TaskRevision {
 		return time.Time{}, domain.NewError(domain.CodeConflict, "connector retry is not backed by one exact failed operation")
+	}
+	envelope.Legacy = result
+	result, err = s.decodeOperationResult(operationResultIdentity{Kind: operationResultKindMCP, OwnerID: ownerID,
+		TaskID: taskID, OperationID: operationID, OperationKey: operationKey, RequestHash: requestHash}, envelope)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("authenticate connector retry evidence: %w", err)
 	}
 	seconds, ok := app.MCPConnectorTerminalRetryAfterSeconds(result)
 	if !ok {

@@ -2,11 +2,14 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
-  ENGINE_VERSION, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validChildSummary, validDelegateSelection, validLateChildTools, validMessageDelivery, validStart,
+  ENGINE_VERSION, TASK_VALIDATION_REVIEW_IDENTITY_FIELDS, validChildSummary, validDelegateSelection, validDeferredToolResultFrame,
+  validLateChildTools, validMessageDelivery, validStart, validToolGateResolutionFrame,
 } from './engine.mjs'
 import { decodeToolImages, MAX_FRAME_BYTES } from './ipc.mjs'
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/
+// Independent of ENGINE_VERSION, which identifies checkpoint compatibility.
+const ACCOUNT_RUNTIME_PROTOCOL_VERSION = 3
 const MAX_CONCURRENT_TASKS = 16
 const MAX_CONCURRENT_COORDINATORS = 16
 const MAX_CONCURRENT_TASK_VALIDATION_REVIEWS = 16
@@ -21,6 +24,12 @@ const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
 const MAX_TOOL_OUTPUT_BYTES = 1024 * 1024
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/
 const TASK_TURN_MESSAGE_ID = /^m[a-z0-9]{7}$/
+const GATE_METADATA_FIELDS = ['request_id', 'request_version', 'request_kind', 'task_revision', 'step_id', 'call_id', 'tool_name',
+  'request_hash', 'operation_key', 'operation_id']
+const GATE_RESOLUTION_FIELDS = ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id',
+  ...GATE_METADATA_FIELDS, 'decision', 'result_status', 'output', 'state_version']
+const GATE_ACK_FIELDS = ['type', 'task_id', 'owner_id', 'agent_id', 'session_id', 'generation', 'authorization_version',
+  'request_id', 'state_version', 'through_seq', 'checkpoint_digest']
 const SHUTDOWN_TIMEOUT_MS = 5_000
 const RUNTIME_CWD = fileURLToPath(new URL('..', import.meta.url))
 const MORDE_WORKSPACE_DIR = '/workspace'
@@ -41,7 +50,7 @@ const TASK_PROCESS_ADMIT_KEYS = ['type', 'server_instance_id', 'runtime_id', 'ru
 const ACCOUNT_START_KEYS = [
   'type', 'version', 'traceparent', ...TASK_FENCE_FIELDS, 'server_instance_id', 'runtime_id', 'runtime_generation',
   'runtime_sequence', 'task_revision', 'conversation_id', 'model', 'tools', 'prompt', 'initial_message', 'initial_context', 'revision_messages', 'resume', 'checkpoint_through_seq', 'checkpoint_sha256', 'max_tokens', 'context_window_tokens', 'background_jobs', 'step_retry', 'model_budget_admission',
-  'model_recovery', 'agent_tool_profile',
+  'model_recovery', 'agent_tool_profile', 'harness_binding',
 ]
 const COORDINATOR_START_KEYS = [
   'type', 'version', ...COORDINATOR_FENCE_FIELDS, 'server_instance_id', 'runtime_id', 'runtime_generation',
@@ -134,6 +143,38 @@ function validTaskFence(fence) {
 
 function taskKey(fence) {
   return JSON.stringify(TASK_FENCE_FIELDS.map(key => fence[key]))
+}
+
+function gateMetadataSignature(frame) {
+  return JSON.stringify(GATE_METADATA_FIELDS.map(key => frame[key]))
+}
+
+function gateResolutionSignature(frame) {
+  return JSON.stringify(['type', ...GATE_RESOLUTION_FIELDS].map(key => frame[key]))
+}
+
+function taskIdentityWithoutSession(fence) {
+  return Object.fromEntries(TASK_FENCE_FIELDS.filter(key => key !== 'session_id').map(key => [key, fence[key]]))
+}
+
+function validToolGateResolutionAck(frame, task, pending) {
+  const identity = pending?.identity
+  const receiptDigest = task.checkpointReceipts?.get(identity?.session_id)?.get(frame.through_seq)
+  return exactKeys(frame, GATE_ACK_FIELDS) && frame.type === 'tool_gate_resolution_ack' && identity &&
+    TASK_FENCE_FIELDS.every(key => frame[key] === identity[key]) &&
+    frame.request_id === pending.requestID && frame.state_version === pending.stateVersion &&
+    Number.isSafeInteger(frame.through_seq) && frame.through_seq >= 0 &&
+    typeof frame.checkpoint_digest === 'string' && /^[a-f0-9]{64}$/.test(frame.checkpoint_digest) &&
+    receiptDigest === frame.checkpoint_digest && task.runtimeSequence > 0
+}
+
+function rememberCheckpointReceipt(task, sessionID, through, digest) {
+  task.checkpointReceipts ??= new Map()
+  const receipts = task.checkpointReceipts.get(sessionID) ?? new Map()
+  const previous = receipts.get(through)
+  if (previous !== undefined && previous !== digest) throw new Error('checkpoint receipt changed')
+  receipts.set(through, digest)
+  task.checkpointReceipts.set(sessionID, receipts)
 }
 
 function matchesLateToolResult(frame, late) {
@@ -331,7 +372,8 @@ function coordinatorStartContentDigest(frame) {
 function validAccountStart(frame, runtime) {
   const start = { ...frame, type: 'start' }
   const validAgentToolProfile = !Object.hasOwn(frame, 'agent_tool_profile') || frame.agent_tool_profile === 'web_research'
-  return frame.type === 'task_start' && Object.keys(frame).every(key => ACCOUNT_START_KEYS.includes(key)) && validAgentToolProfile && validStart(start) &&
+  const validFrame = validStart(start)
+  return frame.type === 'task_start' && Object.keys(frame).every(key => ACCOUNT_START_KEYS.includes(key)) && validAgentToolProfile && validFrame &&
     Number.isSafeInteger(frame.runtime_sequence) && frame.runtime_sequence > 0 &&
     frame.owner_id === runtime.owner_id && frame.server_instance_id === runtime.server_instance_id &&
     frame.runtime_id === runtime.runtime_id && frame.runtime_generation === runtime.runtime_generation
@@ -608,7 +650,8 @@ export class AccountRuntime {
     if (!this.runtime) {
       if (!validRuntimeStart(frame)) return this.failStartup()
       this.runtime = frame
-      await this.send({ ...frame, type: 'runtime_ready', engine_version: ENGINE_VERSION })
+      await this.send({ ...frame, type: 'runtime_ready', engine_version: ENGINE_VERSION,
+        runtime_protocol_version: ACCOUNT_RUNTIME_PROTOCOL_VERSION })
       return
     }
     if (frame.type === 'runtime_start') {
@@ -710,6 +753,8 @@ export class AccountRuntime {
       outputFrames: Promise.resolve(), ready: deferred(), started: deferred(), spawned: deferred(),
       closed: deferred(), finished: deferred(), accepted: false, terminal: false, terminating: false,
       terminated: false, startFrame: frame, admitted: false, observationSequences: new Map(), pendingToolCalls: new Map(), pendingResponses: new Map(),
+      pendingGateRequests: new Map(), pendingGateResolutions: new Map(),
+      acknowledgedGateResolutions: new Map(), checkpointReceipts: new Map(),
     }
     this.tasks.set(key, task)
     this.activeTaskIDs.add(fence.task_id)
@@ -1149,6 +1194,31 @@ export class AccountRuntime {
       await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'late_tool_result_mismatch' })
       return
     }
+    if (frame.type === 'tool_gate_resolution') {
+      const forwarded = { ...frame }
+      for (const key of [...accountScope, 'runtime_sequence']) delete forwarded[key]
+      const pendingGate = task.pendingGateRequests?.get(frame.request_id)
+      const pendingResolution = task.pendingGateResolutions?.get(frame.request_id)
+      const acknowledged = task.acknowledgedGateResolutions?.get(frame.request_id)
+      const signature = gateResolutionSignature(forwarded)
+      if (task.terminal || task.exit || !Number.isSafeInteger(task.startFrame?.task_revision) ||
+          !['server_instance_id', 'runtime_id', 'runtime_generation', 'runtime_sequence'].every(key => Object.hasOwn(frame, key)) ||
+          !validToolGateResolutionFrame(forwarded, taskIdentityWithoutSession(task.fence), task.startFrame.task_revision) ||
+          pendingGate && (pendingGate.sessionID !== frame.session_id ||
+            pendingGate.metadataSignature !== gateMetadataSignature(frame)) ||
+          pendingResolution && (pendingResolution.signature !== signature || pendingResolution.stateVersion !== frame.state_version) ||
+          acknowledged && (acknowledged.signature !== signature || acknowledged.stateVersion !== frame.state_version)) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'invalid_tool_gate_resolution' })
+        return
+      }
+      task.pendingGateResolutions ??= new Map()
+      task.pendingGateResolutions.set(frame.request_id, {
+        requestID: frame.request_id, stateVersion: frame.state_version, signature,
+        identity: { ...task.fence, session_id: frame.session_id },
+      })
+      await this.writeTaskInput(task, forwarded)
+      return
+    }
     if (task.exit && responseKey) {
       const pending = task.pendingResponses?.get(responseKey)
       if (pending && matchesLateTaskResponse(frame, pending, this.runtime)) {
@@ -1164,6 +1234,26 @@ export class AccountRuntime {
     }
     const pendingResponse = responseKey ? task.pendingResponses?.get(responseKey) : undefined
     const matchesPendingResponse = pendingResponse && matchesLateTaskResponse(frame, pendingResponse, this.runtime)
+    let deferredGate
+    if (frame.type === 'tool_result' && frame.status === 'deferred') {
+      const pending = task.pendingToolCalls?.get(frame.id)
+      const forwarded = { ...frame }
+      for (const key of [...accountScope, 'runtime_sequence']) delete forwarded[key]
+      if (!pending || pending.callID !== frame.call_id || pending.sessionID !== frame.session_id ||
+          !Number.isSafeInteger(task.startFrame?.task_revision) ||
+          !validDeferredToolResultFrame(forwarded, { ...task.fence, session_id: pending.sessionID },
+            task.startFrame.task_revision, pending.callID, pending.name)) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'invalid_deferred_tool_result' })
+        return
+      }
+      const metadataSignature = gateMetadataSignature(frame)
+      const previous = task.pendingGateRequests?.get(frame.request_id)
+      if (previous && (previous.sessionID !== frame.session_id || previous.metadataSignature !== metadataSignature)) {
+        await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'deferred_gate_identity_conflict' })
+        return
+      }
+      deferredGate = { metadataSignature, sessionID: frame.session_id }
+    }
     for (const key of [...accountScope, 'runtime_sequence']) delete frame[key]
     if (frame.type === 'message_delivery' && !validMessageDelivery(frame, fence)) {
       await this.send({ type: 'protocol_error', ...runtimeFields(this.runtime), ...fence, code: 'invalid_message_delivery' })
@@ -1179,9 +1269,19 @@ export class AccountRuntime {
     }
     await this.writeTaskInput(task, frame)
     if (matchesPendingResponse && task.pendingResponses?.get(responseKey) === pendingResponse) task.pendingResponses.delete(responseKey)
+    if (matchesPendingResponse && frame.type === 'checkpoint_ack') {
+      rememberCheckpointReceipt(task, frame.session_id, pendingResponse.through, pendingResponse.digest)
+    }
+    if (matchesPendingResponse && frame.type === 'checkpoint_page') {
+      rememberCheckpointReceipt(task, frame.session_id, frame.through_seq, frame.sha256)
+    }
     if (frame.type === 'tool_result') {
       const pending = task.pendingToolCalls?.get(frame.id)
       if (pending && pending.callID === frame.call_id && pending.sessionID === frame.session_id) task.pendingToolCalls.delete(frame.id)
+      if (deferredGate) {
+        task.pendingGateRequests ??= new Map()
+        task.pendingGateRequests.set(frame.request_id, deferredGate)
+      }
     }
   }
 
@@ -1673,6 +1773,23 @@ export class AccountRuntime {
         }
         if (['agent_status', 'agent_activity', 'agent_heartbeat'].includes(frame.type) &&
             !validTaskAgentObservation(frame, task)) throw new Error('invalid task agent activity observation')
+        if (frame.type === 'tool_gate_resolution_ack') {
+          const pending = task.pendingGateResolutions?.get(frame.request_id)
+          const previous = task.acknowledgedGateResolutions?.get(frame.request_id)
+          const candidate = pending ?? previous
+          if (!candidate || !validToolGateResolutionAck(frame, task, candidate) ||
+              previous && (previous.through_seq !== frame.through_seq || previous.checkpoint_digest !== frame.checkpoint_digest)) {
+            throw new Error('invalid task gate resolution acknowledgment')
+          }
+          await this.send({ ...frame, ...runtimeFields(this.runtime), runtime_sequence: task.runtimeSequence,
+            ...task.fence, session_id: frame.session_id })
+          task.pendingGateResolutions?.delete(frame.request_id)
+          task.acknowledgedGateResolutions ??= new Map()
+          task.acknowledgedGateResolutions.set(frame.request_id, {
+            ...candidate, through_seq: frame.through_seq, checkpoint_digest: frame.checkpoint_digest,
+          })
+          return
+        }
         if (frame.type === 'tool_call') {
           if (!ID.test(frame.id) || !ID.test(frame.call_id) || typeof frame.name !== 'string' ||
               !TOOL_NAME.test(frame.name) ||

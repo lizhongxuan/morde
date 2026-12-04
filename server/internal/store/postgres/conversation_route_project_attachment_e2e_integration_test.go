@@ -82,7 +82,7 @@ VALUES ('p1234567',NULL,'project attachment model','http://127.0.0.1','test',dec
 	executor := revisionTestExecutorWithCheckpoints(t, f.store, model, func(checkpoints worker.CloudDSHCheckpoints) worker.CloudDSHCheckpoints {
 		failedCheckpoint = &failFirstInitialCheckpoint{CloudDSHCheckpoints: checkpoints}
 		return failedCheckpoint
-	}, initialAttachmentReader{})
+	}, initialAttachmentReader{store: f.store})
 	first, found, err := f.store.ClaimNextTask(ctx, "project-first-worker-1", time.Minute)
 	if err != nil || !found || first.ID != taskID || first.InitiatorID != f.member.UserID {
 		t.Fatalf("first project task claim: found=%t err=%v", found, err)

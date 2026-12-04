@@ -206,7 +206,7 @@ func (s *ModelGatewayService) SupportsTaskModelBudgetAdmission(ctx context.Conte
 func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input TaskModelBudgetPrepareRequest) (TaskModelBudgetPlan, error) {
 	if ctx == nil || input.ThroughSequence < 0 || input.Turn < 0 || input.Step < 0 ||
 		(input.Purpose != "" && input.Purpose != TaskModelBudgetPurposeCompaction) ||
-		!domain.ValidModelConnectionID(input.ModelID) || !validModelBudgetProtocolID(input.BudgetCallID) ||
+		!domain.ValidModelConnectionID(input.ModelID) || !ValidModelBudgetProtocolID(input.BudgetCallID) ||
 		!modelBudgetDigestPattern.MatchString(input.RequestDigest) || len(input.ProviderRequest) == 0 ||
 		input.Fence.ThroughSequence != input.ThroughSequence || !modelBudgetRequestMatchesProviderProjection(input.ProviderRequest, input.RequestDigest) {
 		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "model budget prepare request is invalid")
@@ -287,13 +287,10 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	}
 	dshCallID, ledgerCallID := failedCallID, failedCallID
 	if fence.RecoveryCallID != "" || fence.RecoveryDSHCallID != "" {
-		expectedDSHCallID, dshErr := TaskModelRecoveryDSHCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-		expectedLedgerCallID, ledgerErr := TaskModelRecoveryCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-		if dshErr != nil || ledgerErr != nil || fence.RecoveryDSHCallID != expectedDSHCallID ||
-			fence.RecoveryCallID != expectedLedgerCallID || input.DSHCallID != expectedDSHCallID {
+		if TaskModelRecoveryAttemptForFence(*fence) == 0 || input.DSHCallID != fence.RecoveryDSHCallID {
 			return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "adaptive recovery identity is invalid")
 		}
-		dshCallID, ledgerCallID = expectedDSHCallID, expectedLedgerCallID
+		dshCallID, ledgerCallID = fence.RecoveryDSHCallID, fence.RecoveryCallID
 	} else if input.DSHCallID != failedCallID {
 		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "DSH model call identity is invalid")
 	}
@@ -346,7 +343,7 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 		return TaskModelBudgetPlan{}, s.waitForTaskModelBudgetCapacity(ctx, err, *fence, input.ModelID,
 			dshCallID, ledgerCallID, input.BudgetCallID, input.RequestDigest, inputTokens, minimum, projectID, rate)
 	}
-	if !validModelBudgetProtocolID(result.PlanID) || result.MaxOutputTokens < minimum || result.MaxOutputTokens > shadowPlan.SafeTokens || result.MaxOutputTokens > MaxModelOutputTokens {
+	if !ValidModelBudgetProtocolID(result.PlanID) || result.MaxOutputTokens < minimum || result.MaxOutputTokens > shadowPlan.SafeTokens || result.MaxOutputTokens > MaxModelOutputTokens {
 		return TaskModelBudgetPlan{}, domain.NewError(domain.CodeInternal, "adaptive model budget store returned an invalid plan")
 	}
 	return TaskModelBudgetPlan{PlanID: result.PlanID, MaxTokens: int(result.MaxOutputTokens)}, nil
@@ -409,16 +406,9 @@ func isTaskModelBudgetConcurrencyLimit(err error) bool {
 		modelErr.Details["reason"] == "model_concurrency_limit" && modelErr.Details["stage"] == "reservation"
 }
 
-func validModelBudgetProtocolID(value string) bool {
-	if len(value) < 1 || len(value) > 128 {
-		return false
-	}
-	for _, char := range value {
-		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '_' || char == '-') {
-			return false
-		}
-	}
-	return true
+// ValidModelBudgetProtocolID checks the alphabet and length of a budget call or plan ID.
+func ValidModelBudgetProtocolID(value string) bool {
+	return dshModelIdentityPattern.MatchString(value)
 }
 
 func validModelBudgetTaskFence(fence ModelTaskFence) bool {
@@ -434,16 +424,7 @@ func validModelBudgetTaskFence(fence ModelTaskFence) bool {
 	if fence.RecoveryCallID == "" && fence.RecoveryDSHCallID == "" {
 		return true
 	}
-	if fence.RecoveryCallID == "" || fence.RecoveryDSHCallID == "" {
-		return false
-	}
-	failedCallID, err := DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
-	if err != nil {
-		return false
-	}
-	ledgerCallID, ledgerErr := TaskModelRecoveryCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	dshCallID, dshErr := TaskModelRecoveryDSHCallID(fence.TaskID, fence.TaskRevision, failedCallID, fence.ThroughSequence)
-	return ledgerErr == nil && dshErr == nil && fence.RecoveryCallID == ledgerCallID && fence.RecoveryDSHCallID == dshCallID
+	return TaskModelRecoveryAttemptForFence(fence) != 0
 }
 
 func supportedAdaptiveContextWindowSource(source ModelContextWindowSource) bool {

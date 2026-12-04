@@ -75,6 +75,42 @@ func TestFitConversationRouteContextDropsHistoryTextButKeepsReferences(t *testin
 	}
 }
 
+func TestFitConversationRouteContextKeepsPredecessorProofUnderBudgetPressure(t *testing.T) {
+	const window = 4096
+	quoted := strings.Repeat("\"", app.MaxConversationPredecessorQuoteBytes)
+	original := "前" + quoted + "后"
+	digest := sha256.Sum256([]byte(original))
+	predecessor := app.ConversationPredecessorSource{MessageID: "m1234567", Sequence: 1,
+		SHA256: hex.EncodeToString(digest[:]), ContentBytes: int64(len(original)), StartByte: 3, EndByte: 3 + int64(len(quoted)),
+		Quote: quoted, Truncated: true}
+	value := app.ConversationRouteContext{ActorID: "u1234567", ModelID: "p1234567", CurrentMessageID: "m2345678",
+		PreviousMessageID: predecessor.MessageID, PreviousUnresolved: true, PendingPredecessor: &predecessor}
+	// Fill the remaining budget with an accepted short current message so that
+	// only a metadata-only predecessor fits, without projecting the new input.
+	metadata := predecessor.WithoutQuote()
+	for length := 128; length <= app.ConversationRouteCurrentMessagePreviewBytes; length += 128 {
+		value.Content = strings.Repeat("字", length/4)
+		full, err := app.ConversationRouteModelRequest(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withoutQuote := value
+		withoutQuote.PendingPredecessor, withoutQuote.HistoryIncomplete = &metadata, true
+		bounded, err := app.ConversationRouteModelRequest(withoutQuote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !app.ConversationRouteInputFitsContextWindow(full, window) && app.ConversationRouteInputFitsContextWindow(bounded, window) {
+			if err := fitConversationRouteContext(&value, window); err != nil || value.PendingPredecessor == nil ||
+				*value.PendingPredecessor != metadata || !value.HistoryIncomplete || predecessor.Quote != quoted {
+				t.Fatalf("route budget lost predecessor identity, coverage or the original quote: err=%v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("could not construct a route where only the predecessor proof fits")
+}
+
 func TestConversationRouteActiveTaskControlEvidenceFitsMinimumWindow(t *testing.T) {
 	controlScope := sha256.Sum256([]byte("control-scope"))
 	executionScope := sha256.Sum256([]byte("execution-scope"))

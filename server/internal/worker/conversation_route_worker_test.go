@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,6 +199,39 @@ func TestConversationRouteFailureLogIncludesSafeErrorCode(t *testing.T) {
 	}
 	if _, ok := entries[0].ContextMap()["error"]; ok {
 		t.Fatalf("failure log exposed raw error: %+v", entries[0].ContextMap())
+	}
+}
+
+func TestConversationRouteFailureLogsOnlyTrustedRuntimeStartupStage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cause     error
+		wantStage string
+	}{
+		{"protocol mismatch", cloudDSHStartupFailure("runtime_protocol_mismatch", "sensitive detail", nil), "runtime_protocol_mismatch"},
+		{"untrusted error", untrustedStartupStageError{}, ""},
+		{"unknown stage", cloudDSHStartupFailure("credential=do-not-log", "sensitive detail", nil), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &routeWorkerStub{}
+			core, logs := observer.New(zap.WarnLevel)
+			worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{Queue: stub, Actions: stub, Models: stub,
+				WorkerID: "route-startup-log-test", LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.New(core)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.failRoute(context.Background(), app.ConversationRouteClaim{}, "model_unavailable", tc.cause); err != nil {
+				t.Fatal(err)
+			}
+			fields := logs.All()[0].ContextMap()
+			stage, exists := fields["runtime_startup_stage"]
+			if (tc.wantStage != "" && stage != tc.wantStage) || (tc.wantStage == "" && exists) {
+				t.Fatalf("runtime startup diagnostics = %+v", fields)
+			}
+			if strings.Contains(fmt.Sprint(fields), "credential=do-not-log") || strings.Contains(fmt.Sprint(fields), "sensitive detail") {
+				t.Fatalf("failure log exposed raw error: %+v", fields)
+			}
+		})
 	}
 }
 
@@ -1277,6 +1311,7 @@ func TestConversationRouteWorkerFailsWithoutClarifyingWhenModelClassificationFai
 		wantFailure string
 	}{
 		{name: "provider unavailable", err: errors.New("provider unavailable"), wantFailure: "model_unavailable"},
+		{name: "account runtime recovering", err: cloudDSHStartupFailure("stale_runtime_recovery", "previous startup failed", nil), wantFailure: "runtime_unavailable"},
 		{name: "model budget exceeded", err: domain.NewError(domain.CodeQuotaExceeded, "model token budget exceeded"), wantFailure: "model_unavailable"},
 		{name: "provider context limit", err: domain.NewError(domain.CodeResultTooLarge, "provider context window exceeded"), wantFailure: "message_too_long"},
 	} {
@@ -1827,23 +1862,40 @@ func TestConversationRouteWorkerCommitsBoundedDSHSummaryBeforeRouting(t *testing
 }
 
 func TestConversationRouteWorkerMarksPendingPredecessorSummaryIncomplete(t *testing.T) {
-	worker, route, models, store, sealer, identity, _ := newSummaryRouteWorkerHarness(t,
-		strings.Repeat("事实", 13_000), 100_000,
-		CloudDSHConversationSummaryResult{Text: "Keep the preceding request unresolved.", ModelID: "p1234567", SessionID: "summary-session", Through: 12})
+	const requirement = "报告提交前必须经蓝组复核。"
+	const modelSummary = "Keep the preceding request unresolved."
+	prefix := strings.Repeat("事实", 6500)
+	original := prefix + requirement + prefix
+	worker, route, models, store, sealer, identity, digest := newSummaryRouteWorkerHarness(t, original, 100_000,
+		CloudDSHConversationSummaryResult{Text: modelSummary, ModelID: "p1234567", SessionID: "summary-session", Through: 12})
 	route.claim.Input.PreviousClientMessageID = "previous-client-message"
+	route.contextWindow = 32_768
+	originalQuote := app.ConversationPredecessorSource{MessageID: "m1234567", Sequence: 1, SHA256: hex.EncodeToString(digest),
+		ContentBytes: int64(len(original)), StartByte: int64(len(prefix)), EndByte: int64(len(prefix) + len(requirement)),
+		Quote: requirement, Truncated: true}
+	route.snapshot.Context.PreviousMessageID = originalQuote.MessageID
+	route.snapshot.Context.PreviousUnresolved = true
+	route.snapshot.Context.PendingPredecessor = &originalQuote
 	page := worker.options.SummaryInputs.(summaryInputPageStub).page
 	page.PendingPredecessor = true
+	page.Predecessor = &originalQuote
 	worker.options.SummaryInputs = summaryInputPageStub{page: page}
-	committed, err := worker.compactConversationSummary(context.Background(), route.claim, "p1234567")
-	if err != nil || !committed || !models.request.PendingPredecessor || !store.commit.PendingPredecessor {
-		t.Fatalf("pending predecessor state was not carried through compaction: committed=%t request=%+v commit=%+v err=%v",
-			committed, models.request, store.commit, err)
+	found, err := worker.RunOnce(context.Background())
+	if err != nil || !found || !models.request.PendingPredecessor || !store.commit.PendingPredecessor ||
+		store.commit.Predecessor == nil || *store.commit.Predecessor != originalQuote || models.classifies != 1 {
+		t.Fatalf("pending original did not reach compaction and classification: found=%t committed=%t classified=%d err=%v",
+			found, store.commit.Predecessor != nil, models.classifies, err)
 	}
 	opened, err := app.OpenConversationSummary(sealer, app.StoredConversationSummary{Identity: identity, Version: 1,
 		OperationID: "o1234567", SummarySHA256: store.commit.SummarySHA256, SourcesSHA256: store.commit.SourcesSHA256,
 		Ciphertext: store.commit.Ciphertext, Sources: store.commit.Sources})
-	if err != nil || !strings.HasPrefix(opened.Text, conversationSummaryIncompleteNotice+"\n\n") {
-		t.Fatalf("pending predecessor summary was not marked incomplete: text=%q err=%v", opened.Text, err)
+	if err != nil || opened.Text != conversationSummaryIncompleteNotice+"\n\n"+modelSummary ||
+		opened.Predecessor == nil || *opened.Predecessor != originalQuote {
+		t.Fatalf("sealed summary lost its incomplete state or original quote: text=%q err=%v", opened.Text, err)
+	}
+	request, err := app.ConversationRouteModelRequest(route.classified)
+	if err != nil || !strings.Contains(request.Input[0].Text, requirement) {
+		t.Fatalf("model omission also removed the requirement from the routing judgment: err=%v", err)
 	}
 }
 

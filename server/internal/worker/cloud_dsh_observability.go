@@ -250,16 +250,20 @@ const (
 	cloudDSHPreModelModelAdmission         cloudDSHPreModelFailureStage = "pre_model_model_admission"
 )
 
-func cloudDSHAnnotatePreModelFailure(span trace.Span, stage cloudDSHPreModelFailureStage) {
-	if span == nil {
-		return
-	}
+func cloudDSHValidPreModelFailureStage(stage cloudDSHPreModelFailureStage) bool {
 	switch stage {
 	case cloudDSHPreModelToolSetup, cloudDSHPreModelSessionSetup, cloudDSHPreModelRuntimeTransport,
 		cloudDSHPreModelRuntimeFrame, cloudDSHPreModelHandshake, cloudDSHPreModelPendingMessages,
 		cloudDSHPreModelInitialInput, cloudDSHPreModelStartFrame, cloudDSHPreModelRuntimeReportedFailure,
 		cloudDSHPreModelCheckpointRead, cloudDSHPreModelCheckpointWrite, cloudDSHPreModelCheckpointPersist,
 		cloudDSHPreModelModelAdmission:
+		return true
+	}
+	return false
+}
+
+func cloudDSHAnnotatePreModelFailure(span trace.Span, stage cloudDSHPreModelFailureStage) {
+	if span != nil && cloudDSHValidPreModelFailureStage(stage) {
 		span.SetAttributes(attribute.String("morde.failure_code", string(stage)))
 	}
 }

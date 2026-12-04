@@ -37,6 +37,12 @@ func failingTestFailureReason(activity cloudDSHToolActivity) string {
 // branches actually ran, and an environment override can change test
 // selection. More complicated invocations remain ordinary tool activity.
 func isDirectTestCommand(command string) bool {
+	if _, _, ok := ParseTaskValidationRegressionGoTestCommand(command); ok {
+		return true
+	}
+	if _, _, ok := taskValidationTargetedGoTestCommandIdentity(command); ok {
+		return true
+	}
 	if strings.ContainsAny(command, "&|;\n\r<>$`\\\"'()#!") {
 		return false
 	}

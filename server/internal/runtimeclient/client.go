@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -386,6 +387,40 @@ func (c *Client) SetTaskWorkspaceView(ctx context.Context, taskID string, reques
 	return response, nil
 }
 
+// PinTaskWorkspaceBaselineView asks the Runtime to create a separate
+// read-only view of the exact current Task source snapshot. The B01 receipt
+// digest is part of the idempotency identity; Runtime chooses the baseline
+// path and rechecks the live source view before pinning it.
+func (c *Client) PinTaskWorkspaceBaselineView(ctx context.Context, taskID string,
+	request PinTaskWorkspaceBaselineViewRequest) (PinTaskWorkspaceBaselineViewResponse, error) {
+	if !validTaskID(taskID) || validateHostFence(request.HostFence) != nil || request.TaskID != taskID ||
+		!validWorkspaceID(request.WorkspaceID) || request.BindingVersion < 1 || request.InputRevision < 0 ||
+		request.WorkspaceCheckpointRevision != request.InputRevision || !validSHA256(request.InputManifestSHA256) ||
+		!validTaskWorkspaceViewID(request.SourceViewID) || !validSHA256(request.SourceSnapshotSHA256) ||
+		!validSHA256(request.PairingReceiptSHA256) {
+		return PinTaskWorkspaceBaselineViewResponse{}, invalidRequest()
+	}
+	if request.ProtocolVersion != "" && request.ProtocolVersion != ProtocolVersion {
+		return PinTaskWorkspaceBaselineViewResponse{}, incompatibleProtocol()
+	}
+	request.ProtocolVersion = ProtocolVersion
+	var response PinTaskWorkspaceBaselineViewResponse
+	path := "/runtime/v1/tasks/" + url.PathEscape(taskID) + "/workspace-baseline-view"
+	if err := c.doJSON(ctx, http.MethodPut, path, nil, request, &response); err != nil {
+		return PinTaskWorkspaceBaselineViewResponse{}, err
+	}
+	if response.ProtocolVersion != ProtocolVersion || response.HostFence != request.HostFence || response.TaskID != taskID ||
+		response.WorkspaceID != request.WorkspaceID || response.BindingVersion != request.BindingVersion ||
+		response.InputRevision != request.InputRevision || response.WorkspaceCheckpointRevision != request.WorkspaceCheckpointRevision ||
+		response.InputManifestSHA256 != request.InputManifestSHA256 || response.SourceViewID != request.SourceViewID ||
+		response.SourceSnapshotSHA256 != request.SourceSnapshotSHA256 || response.PairingReceiptSHA256 != request.PairingReceiptSHA256 ||
+		!validTaskWorkspaceViewID(response.BaselineViewID) || response.BaselineViewID == response.SourceViewID ||
+		!validSHA256(response.BaselineSnapshotSHA256) || !response.ReadOnly {
+		return PinTaskWorkspaceBaselineViewResponse{}, invalidResponse()
+	}
+	return response, nil
+}
+
 func (c *Client) TaskWorkspaceManifestPage(ctx context.Context, taskID string, request TaskWorkspaceManifestRequest) (TaskWorkspaceManifestResponse, error) {
 	if !validTaskID(taskID) || validateTaskWorkspaceManifestRequest(taskID, request) != nil {
 		return TaskWorkspaceManifestResponse{}, invalidRequest()
@@ -459,8 +494,10 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 	}
 	pathsByFolded := make(map[string]string, len(response.Files)+len(response.EmptyDirectories)+len(response.Directories))
 	filePaths := make(map[string]struct{}, len(response.Files))
+	entryPaths := make([]string, 0, len(response.Files)+len(response.EmptyDirectories))
 	files := make([]workspace.File, 0, len(response.Files))
 	hasHardlinks := false
+	previousFile := ""
 	for _, file := range response.Files {
 		chunks := make([]workspace.Chunk, len(file.Chunks))
 		for index, chunk := range file.Chunks {
@@ -472,9 +509,10 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 			SizeBytes: file.SizeBytes, SHA256: file.SHA256, Mode: file.Mode, ModTimeNS: file.ModTimeNS,
 			MetadataKnown: file.MetadataKnown, Xattrs: xattrs, ACL: acl, Chunks: chunks,
 		}
-		if workspace.ValidateFile(converted) != nil {
+		if workspace.ValidateFile(converted) != nil || file.Path <= previousFile {
 			return false
 		}
+		previousFile = file.Path
 		hasHardlinks = hasHardlinks || converted.HardlinkTo != ""
 		key := strings.ToLower(file.Path)
 		if _, exists := pathsByFolded[key]; exists {
@@ -482,22 +520,63 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 		}
 		pathsByFolded[key] = file.Path
 		filePaths[key] = struct{}{}
+		entryPaths = append(entryPaths, file.Path)
 		files = append(files, converted)
 	}
+	previousEmptyDirectory := ""
 	for _, directory := range response.EmptyDirectories {
-		if workspace.ValidateRelativePath(directory) != nil {
+		if workspace.ValidateRelativePath(directory) != nil || directory <= previousEmptyDirectory {
 			return false
 		}
+		previousEmptyDirectory = directory
 		key := strings.ToLower(directory)
-		if _, exists := filePaths[key]; exists {
-			return false
-		}
-		if previous, exists := pathsByFolded[key]; exists && previous != directory {
+		if _, exists := pathsByFolded[key]; exists {
 			return false
 		}
 		pathsByFolded[key] = directory
+		entryPaths = append(entryPaths, directory)
+	}
+	if len(entryPaths) > request.Limit || response.NextCursor != "" && len(entryPaths) == 0 {
+		return false
+	}
+	sort.Strings(entryPaths)
+	previous := request.AfterPath
+	for _, entry := range entryPaths {
+		if entry <= previous {
+			return false
+		}
+		previous = entry
+	}
+	if response.NextCursor != "" && response.NextCursor != entryPaths[len(entryPaths)-1] {
+		return false
+	}
+
+	// Runtime returns metadata for the root and the ancestors of the page's
+	// entries. Those directories are not cursor entries and may also appear on
+	// later pages. Legacy peers can omit directory metadata entirely.
+	wantedDirectories := make(map[string]struct{})
+	addParents := func(value string) {
+		for {
+			value = path.Dir(value)
+			wantedDirectories[value] = struct{}{}
+			if value == "." {
+				break
+			}
+		}
+	}
+	if request.AfterPath == "" {
+		wantedDirectories["."] = struct{}{}
+	}
+	for _, file := range response.Files {
+		addParents(file.Path)
+	}
+	for _, directory := range response.EmptyDirectories {
+		wantedDirectories[directory] = struct{}{}
+		addParents(directory)
 	}
 	directories := make([]workspace.Directory, 0, len(response.Directories))
+	seenDirectories := make(map[string]struct{}, len(response.Directories))
+	previousDirectory := ""
 	for _, directory := range response.Directories {
 		mode := directory.Mode
 		xattrs, acl := workspaceNativeMetadataFromContract(directory.Xattrs, directory.ACL)
@@ -505,10 +584,18 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 			Path: directory.Path, Mode: &mode, ModTimeNS: directory.ModTimeNS,
 			MetadataKnown: directory.MetadataKnown, Xattrs: xattrs, ACL: acl,
 		}
-		if workspace.ValidateDirectory(converted, true) != nil {
+		if workspace.ValidateDirectory(converted, true) != nil || directory.Path <= previousDirectory {
+			return false
+		}
+		previousDirectory = directory.Path
+		if _, expected := wantedDirectories[directory.Path]; !expected {
 			return false
 		}
 		key := strings.ToLower(directory.Path)
+		if _, duplicate := seenDirectories[key]; duplicate {
+			return false
+		}
+		seenDirectories[key] = struct{}{}
 		if _, exists := filePaths[key]; exists {
 			return false
 		}
@@ -518,20 +605,8 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 		pathsByFolded[key] = directory.Path
 		directories = append(directories, converted)
 	}
-	if len(pathsByFolded) > request.Limit || response.NextCursor != "" && len(pathsByFolded) == 0 {
+	if len(response.Directories) > 0 && len(response.Directories) != len(wantedDirectories) {
 		return false
-	}
-	paths := make([]string, 0, len(pathsByFolded))
-	for _, path := range pathsByFolded {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	previous := request.AfterPath
-	for _, path := range paths {
-		if path <= previous {
-			return false
-		}
-		previous = path
 	}
 	if !hasHardlinks {
 		if _, err := workspace.ManifestTreeSHA256(files, response.EmptyDirectories); err != nil {
@@ -542,10 +617,7 @@ func taskWorkspaceManifestResponseMatches(response TaskWorkspaceManifestResponse
 	for _, directory := range directories {
 		manifestDirectories = append(manifestDirectories, directory.Path)
 	}
-	if workspace.ValidateNoSymlinkDescendants(files, manifestDirectories) != nil {
-		return false
-	}
-	return response.NextCursor == "" || len(paths) > 0 && response.NextCursor == paths[len(paths)-1]
+	return workspace.ValidateNoSymlinkDescendants(files, manifestDirectories) == nil
 }
 
 func workspaceNativeMetadataFromContract(xattrs []contract.WorkspaceExtendedAttribute, acl *contract.WorkspaceNativeACL) ([]workspace.ExtendedAttribute, *workspace.NativeACL) {
@@ -894,6 +966,18 @@ func validateHostFence(fence HostFence) error {
 
 func validateExecute(request ExecuteRequest) error {
 	if validateHostFence(request.HostFence) != nil || !validTaskID(request.TaskID) || !validOperationID(request.OperationID) || request.LeaseVersion < 1 || request.Capability == "" || request.Action == "" || len(request.Arguments) == 0 || !json.Valid(request.Arguments) || !isJSONObject(request.Arguments) {
+		return invalidRequest()
+	}
+	if request.RegressionTestPair != nil && (!contract.ValidRegressionTestPairRequest(*request.RegressionTestPair) ||
+		request.Capability != "shell.exec" || request.Action != "run" || request.RegressionTestPair.CandidateViewID != request.WorkspaceViewID ||
+		request.RegressionTestPair.CandidateCheckpointRevision != request.WorkspaceCheckpointRevision) {
+		return invalidRequest()
+	}
+	if request.ProjectGateCheck != nil && (!contract.ValidProjectGateCheck(*request.ProjectGateCheck) ||
+		request.Capability != "shell.exec" || request.Action != "run" || request.WorkspaceViewID == "" ||
+		!contract.ProjectGateCheckMatchesOperation(*request.ProjectGateCheck, request.TaskID, request.OperationID,
+			request.WorkspaceID, request.BindingVersion, request.WorkspaceViewID, request.WorkspaceCheckpointRevision) ||
+		request.RegressionTestPair != nil || request.OutputCapture != nil) {
 		return invalidRequest()
 	}
 	if request.OutputCapture != nil && (!contract.ValidSupplementalOutputCaptureIdentity(*request.OutputCapture) ||

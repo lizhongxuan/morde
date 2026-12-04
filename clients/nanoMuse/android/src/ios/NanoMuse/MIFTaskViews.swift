@@ -112,7 +112,8 @@ enum MIFTaskDynamicsPresentation {
             title.range(of: #"^(the model request|the cloud dsh session|review cloud task recovery)"#,
                         options: [.regularExpression, .caseInsensitive]) == nil ? title : nil
         }
-        let value = readableSummary ?? readableTitle ?? readableCurrentStepTitle
+        let listedStepCount = task.steps == nil ? MIFTaskPresentation.stepCountSummary(task) : nil
+        let value = readableSummary ?? readableTitle ?? readableCurrentStepTitle ?? listedStepCount
             ?? (task.status == "running" ? AppLocalized("Processing your request.") : AppLocalized("No recorded steps"))
         return MIFTaskDynamicsSafeText.make(value, maximumCharacters: 56).value
     }
@@ -475,10 +476,14 @@ enum MIFTaskPresentation {
         }
     }
 
-    static func taskListDetail(_ task: MordeTask) -> String? {
-        let stepSummary = task.step_count == 0 ? nil :
+    static func stepCountSummary(_ task: MordeTask) -> String? {
+        task.step_count == 0 ? nil :
             String(format: AppLocalized("%1$d steps · %2$d done"),
                    task.step_count, task.completed_step_count)
+    }
+
+    static func taskListDetail(_ task: MordeTask) -> String? {
+        let stepSummary = stepCountSummary(task)
         let currentStep = task.displayedCurrentStep
         let candidates = task.status == "completed"
             ? [task.result, currentStep]
@@ -1775,6 +1780,7 @@ private struct MIFTaskDynamicsStepDetailView: View {
         }
         .background(NanoMuseTones.canvas.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in dismiss() }
         .task(id: detailRequestKey) {
             guard canLoadToolDetail,
                   !["not_recorded", "expired", "restricted"].contains(step.detail_state ?? "") else { return }
@@ -2103,9 +2109,7 @@ private struct MIFTaskActivityDetailView: View {
             accessRevoked = nextScope != scopeKey || store.inaccessibleTaskIDs.contains(taskID)
             if !accessRevoked { Task { await loadContent(cursor: nil, reset: true, scopeKey: scopeKey) } }
         }
-        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
-            if inaccessible.contains(taskID) { revokeAccess() }
-        }
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in revokeAccess() }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)-\(item.id)-\(minimumEventSequence)") {
             guard store.scopeKey == scopeKey else { return }
             await loadContent(cursor: nil, reset: true)
@@ -2318,18 +2322,8 @@ struct MIFTaskDetailView: View {
                 .accessibilityIdentifier("morde.task.fileFetch.preview")
                 .onDisappear { removeFileFetchPreview(preview) }
         }
-        .onChange(of: store.scopeKey) { _ in
-            closeFileFetchPreview()
-            fileFetchToCancel = nil
-            fileFetchToDelete = nil
-            fileFetchActionError = nil
-            approvalActionID = nil
-            approvalActionMessage = nil
-            activityFeeds = [:]
-        }
-        .onChange(of: store.inaccessibleTaskIDs) { inaccessible in
-            if inaccessible.contains(taskID) { activityFeeds = [:] }
-        }
+        .onChange(of: store.scopeKey) { _ in clearProtectedContent() }
+        .onChange(of: store.contentInvalidation(for: taskID)) { _ in clearProtectedContent() }
         .task(id: "\(store.scopeKey ?? "")-\(taskID)") {
             await loadDetail(scope: store.scopeKey, taskID: taskID)
         }
@@ -2405,6 +2399,8 @@ struct MIFTaskDetailView: View {
                 }
                 MIFTaskBillingSection(task: task)
                 MIFTaskPlanSection(task: task)
+                MIFTaskRequirementRebaseReviewSection(task: task,
+                    busy: isLoadingDetail || detailError != nil)
                 taskSteps(task)
                 taskRelationships(task)
                 taskPendingRequest(task)
@@ -2499,6 +2495,8 @@ struct MIFTaskDetailView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("morde.taskDynamics.process")
 
+        MIFTaskRequirementRebaseReviewSection(task: task,
+            busy: isLoadingDetail || detailError != nil)
         taskPendingRequest(task)
         taskClarification(task)
     }
@@ -2705,7 +2703,7 @@ struct MIFTaskDetailView: View {
                                 .font(.footnote)
                                 .foregroundStyle(NanoMuseTones.secondaryText)
                                 .accessibilityIdentifier("morde.task.approval.deadline.\(pending.id)")
-                        } else if !pending.canRespond(taskStatus: task.status, at: timeline.date) {
+                        } else if !pending.canRespond(task: task, at: timeline.date) {
                             Text(AppLocalized("Approval status is unknown; refresh task details before acting."))
                                 .font(.footnote)
                                 .foregroundStyle(NanoMuseTones.secondaryText)
@@ -2729,7 +2727,7 @@ struct MIFTaskDetailView: View {
                                     .accessibilityIdentifier("morde.task.approval.approve.\(pending.id)")
                                 }
                                 .disabled(store.actionInFlight || isLoadingDetail || detailError != nil ||
-                                          !MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: task.status, at: timeline.date))
+                                          !MIFApprovalInboxPolicy.canRespond(pending: pending, task: task, at: timeline.date))
                             }
                         }
                     }
@@ -2836,7 +2834,7 @@ struct MIFTaskDetailView: View {
         guard let scope = loadedScopeKey, scope == store.scopeKey, taskID == self.taskID,
               !store.actionInFlight, !isLoadingDetail, detailError == nil,
               let task = store.details[taskID],
-              MIFApprovalInboxPolicy.canRespond(pending: pending, taskStatus: task.status),
+              MIFApprovalInboxPolicy.canRespond(pending: pending, task: task),
               let decisionValue = MIFApprovalDecision(rawValue: decision) else { return }
         approvalActionID = pending.id
         approvalActionMessage = nil
@@ -3132,7 +3130,14 @@ struct MIFTaskDetailView: View {
     @ViewBuilder
     private func taskActivityEmptyState(task: MordeTask, fallback: String) -> some View {
         let feed = activityFeeds[MIFTaskActivityScope.unassigned.id]
-        if feed?.isLoading == true && feed?.didLoad == false {
+        if store.contentIsRestricted(for: task.id) {
+            Text(AppLocalized("Task details are unavailable"))
+                .font(.footnote)
+                .foregroundStyle(NanoMuseTones.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("morde.task.activity.restricted")
+        } else if feed?.isLoading == true && feed?.didLoad == false {
             ProgressView(AppLocalized("Loading details…"))
                 .font(.footnote)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -3504,8 +3509,23 @@ struct MIFTaskDetailView: View {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    private func clearProtectedContent() {
+        closeFileFetchPreview()
+        fileFetchToCancel = nil
+        fileFetchToDelete = nil
+        fileFetchActionError = nil
+        approvalActionID = nil
+        approvalActionMessage = nil
+        clarificationAnswer = ""
+        clarificationFileDeliveryIntents = [:]
+        confirmsCancel = false
+        isClarificationFocused = false
+        activityFeeds = [:]
+    }
+
     private func previewFileFetch(_ fetch: MordeTaskFileFetch, taskID: String) async {
         let requestedScope = store.scopeKey
+        let accessGeneration = store.contentInvalidation(for: taskID)
         guard fetch.canOpen, let fileExtension = fetch.previewExtension,
               fetch.isValid(for: taskID), let requestedScope,
               requestedScope == loadedScopeKey, !isPerformingFileFetchAction, !store.actionInFlight else { return }
@@ -3514,17 +3534,19 @@ struct MIFTaskDetailView: View {
         fileFetchActionError = nil
         do {
             let data = try await store.fileFetchContent(taskID: taskID, fetchID: fetch.fetch_id)
-            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey else { return }
+            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey,
+                  accessGeneration == store.contentInvalidation(for: taskID) else { return }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(
                 "morde-task-fetch-\(fetch.fetch_id)-\(UUID().uuidString).\(fileExtension)")
             try data.write(to: url, options: .atomic)
-            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey else {
+            guard requestedScope == store.scopeKey, requestedScope == loadedScopeKey,
+                  accessGeneration == store.contentInvalidation(for: taskID) else {
                 try? FileManager.default.removeItem(at: url)
                 return
             }
             fileFetchPreview = MIFTaskFileFetchPreview(url: url)
         } catch {
-            guard requestedScope == store.scopeKey else { return }
+            guard requestedScope == store.scopeKey, accessGeneration == store.contentInvalidation(for: taskID) else { return }
             let failure = error as NSError
             fileFetchActionError = failure.domain == "MordeTaskFileFetchIntegrity"
                 ? AppLocalized("The downloaded file failed integrity verification.")
@@ -3607,7 +3629,12 @@ struct MIFTaskDetailView: View {
         } catch {
             guard !Task.isCancelled, generation == detailGeneration,
                   scope == store.scopeKey, requestedTaskID == self.taskID else { return }
-            detailError = error.localizedDescription
+            if error is CancellationError, store.contentIsRestricted(for: requestedTaskID) {
+                // The denial handler replaced this read with an account-scoped canonical request.
+                loadedScopeKey = scope
+            } else {
+                detailError = error.localizedDescription
+            }
         }
     }
 
@@ -3890,6 +3917,156 @@ struct MIFTaskQueuePrioritySection: View {
         case "background": AppLocalized("Background")
         default: AppLocalized("Unknown")
         }
+    }
+}
+
+struct MIFTaskRequirementRebaseConfirmationRequest {
+    let path: String
+    let body: [String: Any]
+    let headers: [String: String]
+    let retryFingerprintBody: [String: Any]
+}
+
+enum MIFTaskRequirementRebasePresentation {
+    static func pendingDispositions(for task: MordeTask) -> [MordeTask.RequirementRebaseDisposition] {
+        guard let review = task.requirement_rebase_review, isCurrent(review, for: task) else { return [] }
+        return review.dispositions.filter { disposition in
+            confirmationRequest(task: task, priorRequirementID: disposition.prior_requirement_id) != nil
+        }
+    }
+
+    static func isCurrent(_ review: MordeTask.RequirementRebaseReview, for task: MordeTask) -> Bool {
+        guard !["completed", "failed", "cancelled", "cancelling"].contains(task.status),
+              review.version == 1,
+              let taskRevision = task.current_revision,
+              review.current_task_revision == taskRevision,
+              let desiredRevision = task.desired_revision,
+              desiredRevision == taskRevision,
+              let planEventSequence = task.plan_event_sequence,
+              review.plan_event_sequence == planEventSequence,
+              let plan = MIFTaskPresentation.currentPlan(task),
+              plan.task_revision == taskRevision,
+              plan.revision == review.current_plan_revision else { return false }
+        return true
+    }
+
+    static func confirmationRequest(task: MordeTask, priorRequirementID: String,
+                                    expectedIfMatch: String? = nil) -> MIFTaskRequirementRebaseConfirmationRequest? {
+        guard MordeTaskResponsePolicy.hasValidTaskID(task.id),
+              let review = task.requirement_rebase_review,
+              isCurrent(review, for: task),
+              let disposition = review.dispositions.first(where: { $0.prior_requirement_id == priorRequirementID }),
+              disposition.requires_confirmation, !disposition.confirmed,
+              (disposition.action == "redo" && !disposition.current_requirements.isEmpty) ||
+                  (disposition.action == "remove" && disposition.current_requirements.isEmpty),
+              validRequirementID(disposition.prior_requirement_id),
+              let digest = disposition.disposition_digest,
+              let ifMatch = strongIfMatchETag(digest),
+              expectedIfMatch == nil || expectedIfMatch == ifMatch,
+              let path = requirementRebaseConfirmationPath(taskID: task.id) else { return nil }
+
+        let body: [String: Any] = [
+            "expected_task_revision": review.current_task_revision,
+            "expected_plan_revision": review.current_plan_revision,
+            "expected_plan_event_sequence": review.plan_event_sequence,
+            "prior_requirement_id": disposition.prior_requirement_id,
+        ]
+        var retryFingerprintBody = body
+        // The request header participates in exact retry identity, but is not part of the API JSON body.
+        retryFingerprintBody["_if_match_fence"] = ifMatch
+        return MIFTaskRequirementRebaseConfirmationRequest(
+            path: path,
+            body: body,
+            headers: ["If-Match": ifMatch],
+            retryFingerprintBody: retryFingerprintBody)
+    }
+
+    private static func requirementRebaseConfirmationPath(taskID: String) -> String? {
+        guard MordeTaskResponsePolicy.hasValidTaskID(taskID) else { return nil }
+        return "/api/tasks/\(taskID)/requirement-rebase/confirm"
+    }
+
+    private static func validRequirementID(_ value: String) -> Bool {
+        value.range(of: #"^rq_[0-9a-f]{64}$"#, options: .regularExpression) != nil
+    }
+
+    private static func strongIfMatchETag(_ value: String) -> String? {
+        let digest: String
+        if value.hasPrefix("\""), value.hasSuffix("\""), value.count == 66 {
+            digest = String(value.dropFirst().dropLast())
+        } else {
+            digest = value
+        }
+        guard digest.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else { return nil }
+        return "\"\(digest)\""
+    }
+}
+
+struct MIFTaskRequirementRebaseReviewSection: View {
+    let task: MordeTask
+    let busy: Bool
+    @ObservedObject private var store = MIFTaskPageStore.shared
+
+    var body: some View {
+        let pending = MIFTaskRequirementRebasePresentation.pendingDispositions(for: task)
+        if !pending.isEmpty {
+            MIFTaskSection(title: AppLocalized("Confirm change")) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(pending) { disposition in
+                        dispositionView(disposition)
+                    }
+                    if let error = store.actionErrors[task.id] {
+                        MIFTaskInlineError(message: error)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NanoMuseTones.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("morde.task.requirementRebaseReview")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dispositionView(_ disposition: MordeTask.RequirementRebaseDisposition) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(AppLocalized("Original requirement"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NanoMuseTones.secondaryText)
+            Text(MIFTaskDynamicsSafeText.make(disposition.prior_statement).value)
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+            if !disposition.current_requirements.isEmpty {
+                Text(AppLocalized("Proposed requirements"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NanoMuseTones.secondaryText)
+                ForEach(disposition.current_requirements) { requirement in
+                    Text(MIFTaskDynamicsSafeText.make(requirement.statement).value)
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let ifMatch = MIFTaskRequirementRebasePresentation.confirmationRequest(
+                task: task, priorRequirementID: disposition.prior_requirement_id)?.headers["If-Match"] {
+                Button {
+                    Task {
+                        await store.confirmRequirementRebaseDisposition(taskID: task.id,
+                            priorRequirementID: disposition.prior_requirement_id, expectedIfMatch: ifMatch)
+                    }
+                } label: {
+                    Label(disposition.action == "remove" ? AppLocalized("Drop this requirement")
+                          : AppLocalized("Use the new requirements"), systemImage: "checkmark.circle")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(NanoMuseTones.action)
+                .disabled(busy || store.actionInFlight)
+                .accessibilityIdentifier("morde.task.requirementRebase.confirm.\(disposition.prior_requirement_id)")
+            }
+        }
+        .padding(.top, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("morde.task.requirementRebase.disposition.\(disposition.prior_requirement_id)")
     }
 }
 

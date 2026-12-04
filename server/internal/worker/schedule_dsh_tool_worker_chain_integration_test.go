@@ -274,8 +274,11 @@ func TestDSHScheduleToolCreatesDurableWorkAfterTheInitiatingRequestEnds(t *testi
 		t.Fatalf("schedules created through DSH tool = %#v err=%v; want one durable schedule", schedulePage.Items, err)
 	}
 	scheduled := schedulePage.Items[0]
+	pending := scheduled.Status == schedule.StatusEnabled && scheduled.NextRunAt != nil
+	consumed := scheduled.Status == schedule.StatusCompleted && scheduled.NextRunAt == nil
 	if scheduled.Title != "Local schedule chain" || scheduled.Objective != "Complete the scheduled synthetic task." ||
-		scheduled.ModelID != submission.Task.ModelID || scheduled.HostID != "" || scheduled.NextRunAt == nil {
+		scheduled.ModelID != submission.Task.ModelID || scheduled.HostID != "" ||
+		scheduled.Timing.Kind != schedule.TimingOnce || scheduled.Timing.RunAt == "" || (!pending && !consumed) {
 		t.Fatalf("persisted schedule = %#v; want owner/model-bound hostless schedule", scheduled)
 	}
 
