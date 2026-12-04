@@ -68,27 +68,23 @@ func cloudDSHModelBudgetPlanDenialError(planErr, denialWriteErr error) error {
 	if denialWriteErr != nil {
 		return denialWriteErr
 	}
-	if cloudDSHModelBudgetPlanDenialReason(planErr) == "context_window_below_stage_minimum" {
+	if reason := cloudDSHModelBudgetPlanDenialReason(planErr); reason == "context_window_below_stage_minimum" ||
+		reason == app.TaskModelBudgetStageMinimumReason {
 		// The runtime can reduce its DSH context and prepare a fresh request. Keep
-		// the session loop alive so it can consume the typed denial frame.
+		// the session loop alive so it can consume the typed denial frame. This
+		// covers both provider context pressure and task-token reservation pressure.
 		return nil
-	}
-	var budgetErr *domain.Error
-	if errors.As(planErr, &budgetErr) && budgetErr != nil && budgetErr.Code == domain.CodeQuotaExceeded &&
-		budgetErr.Details["reason"] == app.TaskModelBudgetStageMinimumReason {
-		// This is a local reservation decision, not a provider error, retry or
-		// capacity wait. Preserve only the typed fact through confirmed stop.
-		return cloudDSHModelResultError{stage: "model_call_reservation", category: "quota_exhausted",
-			reasonCode: app.TaskModelBudgetStageMinimumReason}
 	}
 	return errors.New("dsh model budget plan was denied")
 }
 
 func cloudDSHModelBudgetPlanDenialReason(planErr error) string {
 	var modelErr *domain.Error
-	if errors.As(planErr, &modelErr) && modelErr != nil &&
-		modelErr.Details["reason"] == "context_window_below_stage_minimum" {
-		return "context_window_below_stage_minimum"
+	if errors.As(planErr, &modelErr) && modelErr != nil && modelErr.Code == domain.CodeQuotaExceeded {
+		if reason, ok := modelErr.Details["reason"].(string); ok &&
+			(reason == "context_window_below_stage_minimum" || reason == app.TaskModelBudgetStageMinimumReason) {
+			return reason
+		}
 	}
 	return ""
 }

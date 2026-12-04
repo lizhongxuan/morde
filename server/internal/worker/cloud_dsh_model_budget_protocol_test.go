@@ -383,14 +383,15 @@ func TestCloudDSHModelBudgetPlanExpiresAndStoreIsBounded(t *testing.T) {
 	}
 }
 
-func TestCloudDSHStageMinimumDenialRequiresTypedLocalQuota(t *testing.T) {
+func TestCloudDSHModelBudgetPressureDenialRequiresTypedLocalQuota(t *testing.T) {
 	for _, sample := range []struct {
-		name       string
-		code       domain.ErrorCode
-		reason     any
-		classified bool
+		name     string
+		code     domain.ErrorCode
+		reason   any
+		pressure bool
 	}{
-		{"known local refusal", domain.CodeQuotaExceeded, app.TaskModelBudgetStageMinimumReason, true},
+		{"task token pressure", domain.CodeQuotaExceeded, app.TaskModelBudgetStageMinimumReason, true},
+		{"provider context pressure", domain.CodeQuotaExceeded, "context_window_below_stage_minimum", true},
 		{"same wording with wrong kind", domain.CodeUpstreamError, app.TaskModelBudgetStageMinimumReason, false},
 		{"unrelated quota", domain.CodeQuotaExceeded, "private detail", false},
 		{"non-string structured detail", domain.CodeQuotaExceeded, []string{app.TaskModelBudgetStageMinimumReason}, false},
@@ -399,12 +400,18 @@ func TestCloudDSHStageMinimumDenialRequiresTypedLocalQuota(t *testing.T) {
 			failure := domain.NewError(sample.code, "private upstream text")
 			failure.Details["reason"] = sample.reason
 			err := cloudDSHModelBudgetPlanDenialError(failure, nil)
-			if err == nil || errors.Is(err, errCloudDSHModelResultUnavailable) != sample.classified ||
+			if sample.pressure {
+				if err != nil {
+					t.Fatalf("typed pressure denial should return to DSH for compaction: %v", err)
+				}
+				return
+			}
+			if err == nil || errors.Is(err, errCloudDSHModelResultUnavailable) ||
 				strings.Contains(err.Error(), "private") {
 				t.Fatalf("unexpected classification: %v", err)
 			}
 			var source cloudDSHModelFailureDiagnosticSource
-			if errors.As(err, &source) != sample.classified {
+			if errors.As(err, &source) {
 				t.Fatalf("unexpected trusted diagnostic: %v", err)
 			}
 		})

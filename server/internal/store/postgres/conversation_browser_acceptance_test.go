@@ -1546,7 +1546,7 @@ func (e browserAcceptanceExecutor) ExecuteTask(ctx context.Context, current task
 		if err != nil {
 			return fmt.Errorf("begin acknowledgement fixture revision: %w", err)
 		}
-		if err := recordTaskRevisionStartedInTx(ctx, tx, current.ID); err != nil {
+		if err := e.store.recordTaskRevisionStartedInTx(ctx, tx, current.ID); err != nil {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("record acknowledgement fixture revision: %w", err)
 		}

@@ -400,7 +400,7 @@ WHERE message_id=$1 AND owner_id=$2 AND state='waiting_adjustment' AND EXISTS (
 				}
 			}
 			if value.RootTurnStarted {
-				if err := recordTaskRevisionStartedInTx(ctx, tx, fence.TaskID); err != nil {
+				if err := s.recordTaskRevisionStartedInTx(ctx, tx, fence.TaskID); err != nil {
 					return err
 				}
 			}

@@ -234,7 +234,7 @@ func startTaskRevisionForApprovalBinding(t *testing.T, store *Store, ownerID, ta
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+	if err := store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 		t.Fatalf("record started Task revision: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

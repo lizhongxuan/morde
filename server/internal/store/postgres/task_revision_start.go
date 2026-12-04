@@ -17,7 +17,7 @@ import (
 
 // The caller has already locked and authorized the current Task and Agent,
 // and commits the root checkpoint in the same transaction as this event.
-func recordTaskRevisionStartedInTx(ctx context.Context, tx pgx.Tx, taskID string) error {
+func (s *Store) recordTaskRevisionStartedInTx(ctx context.Context, tx pgx.Tx, taskID string) error {
 	var current, desired int64
 	if err := tx.QueryRow(ctx, `SELECT current_revision,desired_revision FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&current, &desired); err != nil {
 		return fmt.Errorf("read task revision before start: %w", err)
@@ -69,14 +69,14 @@ VALUES ($1,$2,$3,'progress','succeeded',$4,$5)`, stepID, taskID, previous+1, tit
 		return fmt.Errorf("record task revision start: %w", err)
 	}
 	if current == 0 {
-		if err := insertTaskStartPlanMessageInTx(ctx, tx, taskID, acknowledgementMessageID); err != nil {
+		if err := s.insertTaskStartPlanMessageInTx(ctx, tx, taskID, acknowledgementMessageID); err != nil {
 			return err
 		}
 	}
 	return acknowledgeStartedTaskMessagesInTx(ctx, tx, taskID, current)
 }
 
-func insertTaskStartPlanMessageInTx(ctx context.Context, tx pgx.Tx, taskID, sourceMessageID string) error {
+func (s *Store) insertTaskStartPlanMessageInTx(ctx context.Context, tx pgx.Tx, taskID, sourceMessageID string) error {
 	if !domain.ValidTaskID(taskID) || !domain.ValidMessageID(sourceMessageID) {
 		return nil
 	}
@@ -106,9 +106,17 @@ WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='norma
 	if err != nil {
 		return fmt.Errorf("create Task start plan message identity: %w", err)
 	}
+	identity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, ownerID, taskID, conversationID, messageID, "", 0)
+	protectedPlan, err := s.sealTaskAssistantOutput(identity, plan)
+	if err != nil {
+		return fmt.Errorf("protect Task start plan message: %w", err)
+	}
+	if err := s.saveTaskAssistantOutput(ctx, tx, identity, protectedPlan); err != nil {
+		return fmt.Errorf("save protected Task start plan message: %w", err)
+	}
 	if err := insertMessage(ctx, tx, conversation.Message{ID: messageID, ConversationID: conversationID,
 		OwnerID: ownerID, ActorID: actorID, Role: conversation.RoleAssistant,
-		MessageKind: conversation.MessageKindTaskStartPlan, Content: plan, TaskID: taskID,
+		MessageKind: conversation.MessageKindTaskStartPlan, Content: protectedPlan.Projection, TaskID: taskID,
 		SourceKind: "conversation", DeliveryStatus: conversation.DeliveryApplied}); err != nil {
 		return fmt.Errorf("insert Task start plan message: %w", err)
 	}

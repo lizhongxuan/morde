@@ -560,7 +560,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+	if err := f.store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -606,7 +606,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+		if err := f.store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {

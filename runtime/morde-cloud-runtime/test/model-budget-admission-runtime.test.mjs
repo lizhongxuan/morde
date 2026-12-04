@@ -333,8 +333,11 @@ test('an explicit denial fails closed without turning it into a valid plan', asy
   output.destroy()
 })
 
-test('only the typed context-window denial can request one compaction retry', async t => {
-  await t.test('preserves the safe context-pressure signal', async () => {
+test('typed context and task-budget pressure denials can request one compaction retry', async t => {
+  for (const [name, denialReason] of [
+    ['context window', 'context_window_below_stage_minimum'],
+    ['task token budget', 'model_budget_below_stage_minimum'],
+  ]) await t.test(`preserves the safe ${name} pressure signal`, async () => {
     const { ipc, input, output } = await createIPC()
     const framePromise = nextOutputFrame(output)
     const promise = ipc.prepareModelBudget(taskIdentity(), 8, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -343,7 +346,7 @@ test('only the typed context-window denial can request one compaction retry', as
     const denial = {
       type: 'model_budget_plan', id: request.id, ...taskIdentity(), through_seq: request.through_seq,
       call_id: request.call_id, dsh_call_id: request.dsh_call_id, request_digest: request.request_digest,
-      ok: false, denial_reason: 'context_window_below_stage_minimum',
+      ok: false, denial_reason: denialReason,
     }
     const rejected = assert.rejects(promise, error => error.code === 'MODEL_BUDGET_CONTEXT_PRESSURE')
     writeFrame(input, denial)

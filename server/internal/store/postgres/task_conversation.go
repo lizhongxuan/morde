@@ -929,7 +929,11 @@ func (s *Store) openTaskAssistantMessage(ctx context.Context, queryer taskAssist
 		return fmt.Errorf("open protected assistant conversation message: %w", err)
 	}
 	if !found {
-		return domain.NewError(domain.CodeInvalidState, "protected assistant conversation message is unavailable")
+		// Older rows may contain plaintext until startup backfill protects them.
+		// Never expose that value when its protected record is missing, but keep
+		// the rest of the conversation feed readable.
+		message.Content = "回复内容暂不可用，请稍后重试。"
+		return nil
 	}
 	message.Content = content
 	return nil

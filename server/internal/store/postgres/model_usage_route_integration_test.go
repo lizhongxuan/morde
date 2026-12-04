@@ -676,7 +676,7 @@ lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1`, taskID); er
 			t.Fatal(err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		if err := recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
+		if err := store.recordTaskRevisionStartedInTx(ctx, tx, taskID); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -701,6 +701,13 @@ WHERE task_id=$1 AND message_kind='task_start_plan' AND content=$2`, taskID, pla
 	}
 	if planMessage.ID == "" || planMessage.Role != conversation.RoleAssistant || planMessage.TaskID != taskID || planMessage.Content != plan {
 		t.Fatalf("durable Task start plan projection = %+v", planMessage)
+	}
+	var protectedPlanCount int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM task_assistant_output_records
+WHERE task_id=$1 AND owner_id=$2 AND conversation_id=$3 AND output_kind='assistant_message'
+ AND object_id=$4 AND task_revision=0 AND state='sealed_v2'`, taskID, claim.Message.OwnerID,
+		claim.Message.ConversationID, planMessage.ID).Scan(&protectedPlanCount); err != nil || protectedPlanCount != 1 {
+		t.Fatalf("protected Task start plan count=%d err=%v", protectedPlanCount, err)
 	}
 	start()
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM conversation_messages

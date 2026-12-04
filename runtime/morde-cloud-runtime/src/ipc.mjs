@@ -19,7 +19,10 @@ const MAX_TOOL_IMAGE_CACHE_BYTES = 8 * 1024 * 1024
 const MAX_ABANDONED_RESPONSES = 4096
 const MAX_PENDING_TOOL_GATE_RESOLUTIONS = 128
 const MODEL_BUDGET_TIMEOUT_MS = 30_000
-const MODEL_BUDGET_CONTEXT_PRESSURE_REASON = 'context_window_below_stage_minimum'
+const MODEL_BUDGET_PRESSURE_REASONS = new Set([
+  'context_window_below_stage_minimum',
+  'model_budget_below_stage_minimum',
+])
 const MAX_DELEGATE_TITLE_BYTES = 256
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/
@@ -102,7 +105,7 @@ function validModelBudgetPlanFrame(frame, pending) {
       frame.request_digest !== pending.requestDigest ||
       !MODEL_BUDGET_IDENTITY_FIELDS.every(key => frame[key] === pending.identity[key])) return false
   if (!frame.ok) return exactKeys(frame, baseKeys) ||
-    exactKeys(frame, [...baseKeys, 'denial_reason']) && frame.denial_reason === MODEL_BUDGET_CONTEXT_PRESSURE_REASON
+    exactKeys(frame, [...baseKeys, 'denial_reason']) && MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)
   if (!exactKeys(frame, successKeys)) return false
   return typeof frame.budget_plan_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(frame.budget_plan_id) &&
     Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0
@@ -435,7 +438,7 @@ export class WorkerIPC {
       if (pending.abandoned) return
       if (!frame.ok) {
         const error = new Error('model budget admission was denied')
-        if (frame.denial_reason === MODEL_BUDGET_CONTEXT_PRESSURE_REASON) error.code = MODEL_BUDGET_CONTEXT_PRESSURE_CODE
+        if (MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)) error.code = MODEL_BUDGET_CONTEXT_PRESSURE_CODE
         pending.reject(error)
         return
       }
