@@ -104,7 +104,7 @@ Host 入口会在 Morde Runtime 进程意外退出后采用 1–30 秒有界退�
 
 ## 单机 release 发布工具
 
-仓库根目录的 `deploy/single/remote-release.sh` 在开发机上通过 SSH 操作单机部署。默认连接 `root@120.25.178.93`，从 GitHub 的 `release` 更新服务器 `/opt/morde-src`；可通过参数或环境变量覆盖目标。SSH 使用本机密钥或 ssh-agent，不在脚本中保存密码、令牌或 API Key。
+仓库根目录的 `deploy/single/remote-release.sh` 在开发机上通过 SSH 操作单机部署。默认连接 `root@120.25.178.93`，从 GitHub 的 `release` 更新服务器 `/opt/morde-src`；可通过参数或环境变量覆盖目标。SSH 可使用本机密钥、ssh-agent 或终端交互式密码提示；脚本不保存密码、令牌或 API Key。
 
 ```sh
 deploy/single/remote-release.sh status
@@ -132,7 +132,7 @@ MORDE_SSH_KEY=~/.ssh/morde deploy/single/remote-release.sh status
 deploy/single/remote-release.sh status --host root@example.com --branch release
 ```
 
-首次配置应把本机公钥安装到目标主机并验证 `connect`；不要把密码写入 shell 历史、脚本或仓库。
+首次使用可验证 `connect`，按终端提示输入密码，或配置本机公钥；不要把密码写入 shell 历史、脚本或仓库。
 
 ## Harness 可观测系统发布
 

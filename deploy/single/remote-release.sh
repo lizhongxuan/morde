@@ -28,7 +28,8 @@ Options:
   --backup PATH          Verified offline backup bundle required by deploy
   --lines NUMBER         Lines for logs (default: 100)
 
-SSH uses keys or an ssh-agent; passwords and API keys are never stored here.
+SSH uses a key, ssh-agent, or an interactive terminal password prompt.
+Passwords and API keys are never stored here.
 USAGE
 }
 
@@ -82,7 +83,7 @@ if [[ "$ACTION" == "deploy" && -z "$BACKUP" ]]; then
 fi
 
 command -v ssh >/dev/null 2>&1 || die "ssh is not installed"
-SSH_OPTS=(-p "$SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 \
+SSH_OPTS=(-p "$SSH_PORT" -o ConnectTimeout=10 \
   -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 if [[ -n "$SSH_KEY" ]]; then
   [[ -r "$SSH_KEY" ]] || die "SSH identity is not readable: $SSH_KEY"
