@@ -134,9 +134,21 @@ assert_clean_source() {
 
 sync_source() {
   assert_clean_source
-  printf 'Fetching origin/%s (timeout 180s)...\n' "$branch"
-  GIT_TERMINAL_PROMPT=0 timeout 180s git -c http.version=HTTP/1.1 \
-    -c http.connectTimeout=15 -C "$src_dir" fetch --prune origin "$branch"
+  local attempt=1 fetched=0
+  while ((attempt <= 2)); do
+    printf 'Fetching origin/%s (attempt %s/2, up to 85s)...\n' "$branch" "$attempt"
+    if GIT_TERMINAL_PROMPT=0 timeout 85s git -c http.version=HTTP/1.1 \
+      -c http.connectTimeout=15 -C "$src_dir" fetch --no-tags --prune origin "$branch"; then
+      fetched=1
+      break
+    fi
+    if ((attempt < 2)); then
+      echo "GitHub fetch failed; retrying once in 3 seconds..." >&2
+      sleep 3
+    fi
+    ((attempt += 1))
+  done
+  [[ "$fetched" == "1" ]] || { echo "Unable to fetch origin/$branch after 2 attempts" >&2; exit 5; }
   cd "$src_dir"
   git checkout -B "$branch" "origin/$branch"
   printf 'Source now at %s (%s)\n' "$branch" "$(git rev-parse --short HEAD)"

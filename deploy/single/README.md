@@ -114,7 +114,7 @@ deploy/single/remote-release.sh build
 deploy/single/remote-release.sh logs --lines 200
 ```
 
-`pull` 会先检查服务器工作区没有已跟踪文件改动，再切换到指定分支的远端版本；不会清理未跟踪文件。若有已跟踪改动，命令会停止并保留现场。GitHub 拉取使用 HTTP/1.1、15 秒连接超时和 180 秒总超时。`build` 默认只拉取一次，再调用 `update.sh --no-fetch --dry-run`；更新脚本确认工作区无已跟踪改动、当前分支正确且 HEAD 与 `origin/<branch>` 完全相同后，才运行 P0、构建、二进制校验和迁移状态检查，不执行迁移、不替换二进制、不重启服务。若 GitHub 暂时不可达，可在先前成功拉取后显式使用 `build --no-fetch`，只构建已核验的当前提交。`--no-fetch` 只跳过 Git 拉取，构建所需的 Go 模块仍可能通过配置的代理下载。默认将 Go 并行任务限制为 2，适配 4 核测试机；可用 `--jobs` 调整。
+`pull` 会先检查服务器工作区没有已跟踪文件改动，再切换到指定分支的远端版本；不会清理未跟踪文件。若有已跟踪改动，命令会停止并保留现场。GitHub 拉取使用 HTTP/1.1、15 秒连接超时，并在失败后重试一次；每次最多 85 秒。`build` 默认只拉取一次，再调用 `update.sh --no-fetch --dry-run`；更新脚本确认工作区无已跟踪改动、当前分支正确且 HEAD 与 `origin/<branch>` 完全相同后，才运行 P0、构建、二进制校验和迁移状态检查，不执行迁移、不替换二进制、不重启服务。若 GitHub 暂时不可达，可在先前成功拉取后显式使用 `build --no-fetch`，只构建已核验的当前提交。`--no-fetch` 只跳过 Git 拉取，构建所需的 Go 模块仍可能通过配置的代理下载。默认将 Go 并行任务限制为 2，适配 4 核测试机；可用 `--jobs` 调整。
 
 如果候选改动了 `runtime/morde-cloud-runtime`，构建前还要在专用 DSH Docker Engine 准备与候选源码完全匹配的固定摘要镜像，并让部署环境文件中的 `CH_CLOUD_DSH_IMAGE` 指向它。现有更新脚本会逐文件核对镜像源码；不匹配时在 P0 smoke 和 Portal 构建前停止。该工具不会暗中改写 DSH 配置。完整部署同样要求持久配置已指向匹配镜像。
 
