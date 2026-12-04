@@ -6220,7 +6220,7 @@ export function Assistant() {
               <div className="assistant-selectors">
                 <label className="assistant-selector assistant-model-selector"><span className="sr-only">AI 模型</span><select aria-label="选择 AI 模型"
                   value={composerDraftReady ? effectiveModelID : ''} onChange={(event) => { composerEditRevision.current += 1; updateComposerDraftSnapshot({ modelID: event.target.value }); setModelID(event.target.value); }} disabled={!composerDraftReady || models.isPending}>
-                  <option value="">自动选择模型</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
+                  <option value="">{readyModels.length > 1 && !chosenModelID ? '请选择模型' : '自动选择模型'}</option>{effectiveModelID && !models.data?.items.some((item) => item.id === effectiveModelID) && <option value={effectiveModelID} disabled>已选择模型，状态待核对</option>}{readyModels.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model_name}</option>)}
                   {unavailableModels.map((item) => <option key={item.id} value={item.id} disabled>{item.name} · {item.checked_at ? '文字能力未验证或不可用' : '请先检查连接'}</option>)}
                 </select></label>
                 {unavailableModels.length > 0 && <Link to="/connections">查看模型连接</Link>}

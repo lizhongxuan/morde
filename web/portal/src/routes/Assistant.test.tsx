@@ -3328,6 +3328,7 @@ describe('Assistant durable tasks', () => {
     const selector = await screen.findByRole('combobox', { name: '选择 AI 模型' });
     await within(selector).findByRole('option', { name: /备用模型/ });
     await waitFor(() => expect(selector).toHaveValue(''));
+    expect(within(selector).getByRole('option', { name: '请选择模型' })).toBeInTheDocument();
     if (stale) await act(async () => { await view.client.invalidateQueries({ queryKey: ['model-connections'], refetchType: 'none' }); });
     const composer = await findReadyComposer();
     await user.type(composer, '查询最近的新闻');
