@@ -67,4 +67,5 @@
   - 测试服务器：Runtime 候选镜像在专用 DSH Engine 通过源码一致性核验；缓存预热后的 P0 smoke 为 5 通过、0 失败、5 环境例外；Linux Portal 候选构建、二进制校验及只读迁移检查通过（迁移 `313/313`）。
   - 再次复现：`make pc` 构建通过；实际 PC 右侧任务栏显示 DeepSeek Harness 查询“未能确认结果”，工作项“任务恢复”显示“模型服务未返回可确认的结果”，并持续显示“连接中断，正在重连…”。截图中的请求在服务端日志对应 `GET /api/conversations/:id/messages`、HTTP 409。服务端源码虽在 `57a8acdb`，运行中的 Portal 尚未包含该修复，因此用户当前会话仍会失败。
   - 部署前置核查：Portal 当前为 `active/ready=200`，但 `/etc/cloudhost/cloudhost.env` 缺少部署 Compose 与 v4 备份流程要求的 `CH_POSTGRES_WAL_ARCHIVE_DIR`、`CH_WORKSPACE_SYNC_CURRENT_FILES_DIR`。`/var/backups/morde` 与系统目录都在 `/dev/vda3`；`/srv/morde-acceptance` 是由同一根盘文件支撑的 loop 设备，不是独立备份介质。虽然根盘尚有约 20 GiB 空间，仍不能依照仓库的受支持步骤生成并验证部署备份。
+  - 最新发布预检：已将 `release@7d2d6443` 拉到测试机；`remote-release.sh build` 在 smoke/build 前因现有 Cloud DSH 镜像源码与候选 Runtime 不匹配而 fail-closed（`Runtime image src does not match candidate source`）。目前运行二进制的迁移状态仍为 `313/313`，未更换服务。
   - 未部署：未替换二进制、未执行迁移或重启，也未绕过备份门禁；T06 的真实 PC 复验仍待补齐备份归档配置及独立备份介质、完成部署后再做。服务器缺少的环境键和磁盘现状已确认，不能把“release 已有修复”表述为“用户端已修复”。
