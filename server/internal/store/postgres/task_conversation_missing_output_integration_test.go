@@ -89,8 +89,8 @@ JOIN conversation_messages message ON message.task_id=task.id WHERE message.id=$
 	messageID := mustID(t, domain.NewMessageID)
 	const unavailableNotice = "回复内容暂不可用，请稍后重试。"
 	if _, err := f.store.pool.Exec(ctx, `INSERT INTO conversation_messages
-(id,conversation_id,owner_id,role,content,task_id,model_id,source_kind,sequence,output_task_revision)
-VALUES ($1,$2,$3,'assistant',$4,$5,$6,'task',$7,$8)`, messageID, claim.Message.ConversationID, f.ownerID,
+(id,conversation_id,owner_id,role,content,task_id,model_id,source_kind,sequence,output_status,output_task_revision)
+VALUES ($1,$2,$3,'assistant',$4,$5,$6,'task',$7,'interrupted',$8)`, messageID, claim.Message.ConversationID, f.ownerID,
 		"旧版未受保护的原文", taskID, claim.Input.ModelID, sequence, revision); err != nil {
 		t.Fatal(err)
 	}
