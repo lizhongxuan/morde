@@ -448,7 +448,8 @@ func legacyConversationRouteModelRequest(value ConversationRouteContext, request
 	if err != nil {
 		return ModelRequest{}, domain.InvalidArgument("route_context", "legacy route request cannot be encoded")
 	}
-	request.Instructions = legacyConversationRouteInstructions + "\n\n" + conversationRouteAcknowledgementInstructions
+	request.Instructions = legacyConversationRouteInstructions + "\n\n" + conversationRouteAcknowledgementInstructions +
+		"\n\n" + conversationRouteReplyInstructions
 	directToolContextEligible := ConversationRouteDirectToolContextEligible(value)
 	if directToolContextEligible {
 		request.Instructions += "\n\n" + conversationRouteDirectToolInstructions

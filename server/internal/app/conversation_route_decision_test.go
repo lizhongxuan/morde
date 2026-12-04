@@ -27,9 +27,11 @@ func TestConversationRouteModelRequestCarriesStableLocalizedTime(t *testing.T) {
 	if input["reference_time"] != "2026-11-12T11:04:05+08:00" || input["time_zone"] != "Asia/Shanghai" || input["time_zone_provided"] != true {
 		t.Fatalf("localized server receipt time missing: %+v", input)
 	}
-	if !strings.Contains(request.Instructions, "jokes") || !strings.Contains(request.Instructions, "reference_time/time_zone") ||
+	if !strings.Contains(request.Instructions, conversationRouteReplyInstructions) ||
+		!strings.Contains(request.Instructions, "jokes") || !strings.Contains(request.Instructions, "reference_time/time_zone") ||
 		!strings.Contains(request.Instructions, "absent time means unavailable") ||
 		!strings.Contains(request.Instructions, "file_delivery_intent") ||
+		!strings.Contains(request.Instructions, "is a natural first step only") ||
 		!strings.Contains(request.Instructions, "acknowledgements") ||
 		!strings.Contains(request.Instructions, "only on expected duration, never on the topic") ||
 		!strings.Contains(request.Instructions, "small code") ||
@@ -45,6 +47,10 @@ func TestConversationRouteModelRequestCarriesStableLocalizedTime(t *testing.T) {
 		strings.Contains(request.Instructions, `choose action "new" so the DSH Task Agent`) ||
 		!strings.Contains(request.Instructions, "Include only fields relevant to the selected action") {
 		t.Fatalf("JSON examples do not match the action-scoped tool schema: %s", request.Instructions)
+	}
+	legacy, err := legacyConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", Content: "你好"}, request)
+	if err != nil || !strings.Contains(legacy.Instructions, conversationRouteReplyInstructions) {
+		t.Fatalf("legacy route adapter omitted direct reply style guidance: request=%+v err=%v", legacy, err)
 	}
 }
 
@@ -255,7 +261,7 @@ func TestConversationRouteModelRequestKeepsMinimumWindowOutputBudget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if review.MaxOutputTokens != 512 {
+	if review.MaxOutputTokens != 512 || !strings.Contains(review.Instructions, conversationRouteReplyInstructions) {
 		t.Fatalf("result review route output budget differs from the minimum-window default: MaxOutputTokens=%d", review.MaxOutputTokens)
 	}
 	for _, required := range []string{

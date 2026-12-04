@@ -188,18 +188,32 @@ func EvaluateNextAction(input HarnessNextActionInput) (HarnessNextActionDecision
 			return decision, nil
 		}
 	}
-	blockedOnly := len(input.Requirements) > 0
+	blockedOnly := true
+	hasOpenRequirement := false
 	for _, requirement := range input.Requirements {
+		if requirement.Status == HarnessRequirementMet {
+			continue
+		}
+		hasOpenRequirement = true
 		if requirement.Status != HarnessRequirementBlockedExternal {
 			blockedOnly = false
 			break
 		}
 	}
-	if blockedOnly {
+	if hasOpenRequirement && blockedOnly {
 		decision.Kind = HarnessNextActionWaitExternal
-		decision.RequirementID = input.Requirements[0].RequirementID
+		for _, requirement := range input.Requirements {
+			if requirement.Status != HarnessRequirementBlockedExternal {
+				continue
+			}
+			decision.RequirementID = requirement.RequirementID
+			decision.ExpectedObservation = firstNonEmpty(requirement.SuccessObservation, requirement.RemainingGap)
+			break
+		}
 		decision.Reason = "every open requirement waits on an external condition"
-		decision.ExpectedObservation = "the external condition becomes ready or its deadline passes"
+		if decision.ExpectedObservation == "" {
+			decision.ExpectedObservation = "the external condition becomes ready or its deadline passes"
+		}
 		return decision, nil
 	}
 	if open := firstHarnessActionableUnmet(input.Requirements, input.ReadOnly); open != nil {

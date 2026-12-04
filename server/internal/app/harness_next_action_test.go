@@ -40,6 +40,21 @@ func TestEvaluateNextActionContinuesWithSpecificGapWhenModelProposesEnd(t *testi
 	}
 }
 
+func TestEvaluateNextActionDeliversVerifiedWorkWhenBudgetIsUnavailable(t *testing.T) {
+	input := harnessNextActionTestInput()
+	input.BudgetReserveAvailable = false
+	decision, err := EvaluateNextAction(input)
+	if err != nil {
+		t.Fatalf("EvaluateNextAction: %v", err)
+	}
+	if decision.Kind != HarnessNextActionDeliver || decision.RequirementID != "req-evidence" {
+		t.Fatalf("decision = %+v, want deliver the verified work with the unresolved requirement identified", decision)
+	}
+	if !strings.Contains(decision.Reason, "verified") || !strings.Contains(decision.ExpectedObservation, "regression") {
+		t.Fatalf("decision does not preserve the known result and remaining gap: %+v", decision)
+	}
+}
+
 func TestEvaluateNextActionReusesOriginalDecisionForRepeatedInput(t *testing.T) {
 	input := harnessNextActionTestInput()
 	first, err := EvaluateNextAction(input)
@@ -124,6 +139,34 @@ func TestEvaluateNextActionDeliversWhenAllRequirementsMet(t *testing.T) {
 	}
 	if decision.Kind != HarnessNextActionDeliver {
 		t.Fatalf("kind = %q, want deliver", decision.Kind)
+	}
+}
+
+func TestEvaluateNextActionConsidersOnlyOpenRequirementsForExternalWait(t *testing.T) {
+	input := harnessNextActionTestInput()
+	input.Requirements = []HarnessNextActionRequirement{
+		{RequirementID: "req-done", Status: HarnessRequirementMet, SuccessObservation: "done", EvidenceRefs: []string{"step-1"}},
+		{RequirementID: "req-external", Status: HarnessRequirementBlockedExternal, SuccessObservation: "the external service is ready", RemainingGap: "wait for the external service"},
+	}
+
+	decision, err := EvaluateNextAction(input)
+	if err != nil {
+		t.Fatalf("EvaluateNextAction: %v", err)
+	}
+	if decision.Kind != HarnessNextActionWaitExternal || decision.RequirementID != "req-external" {
+		t.Fatalf("decision = %+v, want wait on the only open external requirement", decision)
+	}
+
+	input.Requirements = append(input.Requirements, HarnessNextActionRequirement{
+		RequirementID: "req-independent", Status: HarnessRequirementUnmet, SuccessObservation: "draft the independent summary",
+		RemainingGap: "draft the independent summary", Independent: true,
+	})
+	decision, err = EvaluateNextAction(input)
+	if err != nil {
+		t.Fatalf("EvaluateNextAction with independent item: %v", err)
+	}
+	if decision.Kind != HarnessNextActionContinue || decision.RequirementID != "req-independent" {
+		t.Fatalf("decision = %+v, want continue the independent open requirement", decision)
 	}
 }
 

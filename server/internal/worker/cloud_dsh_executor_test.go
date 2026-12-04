@@ -5203,6 +5203,71 @@ func TestCloudDSHExecutorRestoresPinnedToolSetWhenCurrentDefinitionsAreAdditive(
 	}
 }
 
+func TestCloudDSHExecutorAddsCurrentAuthorizedToolsOnLaterTaskRevision(t *testing.T) {
+	executor, supervisor, _, checkpoints, models, value := cloudDSHFixture(t)
+	searchTool := app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHWebResearchSearchToolName, Description: "Search public sources.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)}}
+	readTool := app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHWebResearchReadToolName, Description: "Read a public source.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}`)}}
+	workspaceTool := app.AgentToolDefinition{ModelTool: app.ModelTool{Name: "file_search", Description: "Search authorized workspace files.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)}}
+	tools := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{searchTool, readTool}}
+	executor.options.Tools = tools
+	value.ConversationContext = &task.ConversationContext{OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
+		ConversationID: value.ConversationID, Scope: "personal", ThroughSequence: 0, Digest: bytes.Repeat([]byte{3}, 32),
+		AgentToolProfile: task.AgentToolProfileWebResearch}
+
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
+		t.Fatalf("initial web-research run = %v", err)
+	}
+	initialExpected, _, err := cloudDSHRootToolDefinitions([]app.AgentToolDefinition{searchTool, readTool}, false, true)
+	if err != nil {
+		t.Fatalf("build initial restricted tool set: %v", err)
+	}
+	if len(models.calls) != 1 || !validCloudDSHModelRequest(models.calls[0].RawRequest, value.ModelID, initialExpected) ||
+		bytes.Contains(models.calls[0].RawRequest, []byte(workspaceTool.Name)) {
+		t.Fatal("initial web-research request must not expose the workspace tool")
+	}
+
+	previous := supervisor.launch.Fence
+	tail := checkpoints.commands[len(checkpoints.commands)-1]
+	value.AgentInstanceID = previous.AgentInstanceID
+	value.AgentGeneration = previous.AgentGeneration
+	value.AgentSessionID = previous.AgentSessionID
+	value.AgentEngineVersion = previous.EngineVersion
+	value.AgentProfileVersion = previous.ProfileVersion
+	value.CheckpointThroughSequence = tail.Through
+	value.CheckpointDigest = append([]byte(nil), tail.Digest...)
+	value.Lease.Version++
+	expires := time.Now().Add(time.Minute)
+	value.Lease.ExpiresAt = &expires
+	revision := int64(1)
+	value.CurrentRevision = &revision
+	tools.definitions = []app.AgentToolDefinition{searchTool, readTool, workspaceTool}
+	checkpoints.pending = []app.AgentConversationMessage{{ID: "m2345678", Content: "Also search the authorized project workspace for the implementation notes."}}
+	currentExpected, _, err := cloudDSHRootToolDefinitions([]app.AgentToolDefinition{searchTool, readTool, workspaceTool}, false, true)
+	if err != nil {
+		t.Fatalf("build revised authorized tool set: %v", err)
+	}
+	if _, found, err := executor.cloudDSHRestorePinnedToolSelection(context.Background(), previous, value.AgentSessionID,
+		value.CheckpointThroughSequence, value.CheckpointDigest, currentExpected, false, true); err != nil || !found {
+		t.Fatalf("validate prior checkpoint against revised authorized tools: found=%t err=%v", found, err)
+	}
+
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
+		t.Fatalf("later mixed-task revision = %v", err)
+	}
+	if len(models.calls) != 2 || !validCloudDSHModelRequest(models.calls[1].RawRequest, value.ModelID, currentExpected) ||
+		!bytes.Contains(models.calls[1].RawRequest, []byte(workspaceTool.Name)) || len(tools.calls) != 0 {
+		t.Fatalf("later revision did not receive the current authorized tool set: calls=%d valid=%t workspace visible=%t tool dispatches=%d",
+			len(models.calls), len(models.calls) > 1 && validCloudDSHModelRequest(models.calls[1].RawRequest, value.ModelID, currentExpected),
+			len(models.calls) > 1 && bytes.Contains(models.calls[1].RawRequest, []byte(workspaceTool.Name)), len(tools.calls))
+	}
+	if _, _, err := cloudDSHCheckpointToolSelection(checkpoints.commands[len(checkpoints.commands)-1].Payload, currentExpected); err != nil {
+		t.Fatalf("revised checkpoint did not persist the expanded schema: %v", err)
+	}
+}
+
 func TestCloudDSHExecutorRecoversCompletedCheckpointWithPendingMessage(t *testing.T) {
 	executor, supervisor, _, checkpoints, models, value := cloudDSHFixture(t)
 	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
@@ -5636,8 +5701,8 @@ func TestCloudDSHCheckpointToolSelectionMatchesPersistedDefinitions(t *testing.T
 	missing := cloudDSHCheckpointPayload("session_1", 0,
 		cloudDSHCheckpointEvent{Sequence: 0, Type: "request/header", Data: map[string]any{"header": map[string]any{}}},
 	)
-	if _, _, err := cloudDSHCheckpointToolSelection(missing, definitions); err == nil {
-		t.Fatal("checkpoint request header without tool definitions was accepted")
+	if headerFound, _, err := cloudDSHCheckpointToolSelection(missing, definitions); err != nil || !headerFound {
+		t.Fatalf("legacy request header without a tools field should represent an empty tool set: header=%v err=%v", headerFound, err)
 	}
 }
 

@@ -496,29 +496,6 @@ func cloudDSHToolDefinitionsSummary(definitions []app.AgentToolDefinition) ([32]
 	return cloudDSHToolPayloadSummary(encoded)
 }
 
-// DSH omits the internal wait capability from the model-visible request header.
-// Keep the full definition digest for recovery fences and accept the projected
-// model header only when all visible tool fields still match exactly.
-func cloudDSHCheckpointMatchesToolDefinitions(actual [32]byte, definitions []app.AgentToolDefinition) bool {
-	full, valid := cloudDSHToolDefinitionsSummary(definitions)
-	if !valid {
-		return false
-	}
-	if bytes.Equal(actual[:], full[:]) {
-		return true
-	}
-	tools := cloudDSHToolPayload(definitions)
-	for _, tool := range tools {
-		delete(tool, "wait_capable")
-	}
-	encoded, err := json.Marshal(tools)
-	if err != nil {
-		return false
-	}
-	modelVisible, valid := cloudDSHToolPayloadSummary(encoded)
-	return valid && bytes.Equal(actual[:], modelVisible[:])
-}
-
 func cloudDSHCheckpointMatchesToolDefinition(raw json.RawMessage, definition app.AgentToolDefinition) (bool, error) {
 	tool := cloudDSHToolPayload([]app.AgentToolDefinition{definition})[0]
 	actual, valid := canonicalCloudDSHJSON(raw)
@@ -597,7 +574,6 @@ func cloudDSHCheckpointToolPayloads(payload []byte) ([]json.RawMessage, bool, bo
 	}
 	headerSeen, assistantMessageSeen := false, false
 	var selected []json.RawMessage
-	var selectedSummary [32]byte
 	for _, event := range checkpoint.Events {
 		if event.Type == "assistant/message" {
 			assistantMessageSeen = true
@@ -621,20 +597,17 @@ func cloudDSHCheckpointToolPayloads(payload []byte) ([]json.RawMessage, bool, bo
 		} else if len(tools) == 0 || string(tools) == "null" {
 			return nil, false, assistantMessageSeen, errors.New("dsh checkpoint tool selection header is invalid")
 		}
-		actual, valid := cloudDSHToolPayloadSummary(tools)
-		if !valid {
+		if _, valid := cloudDSHToolPayloadSummary(tools); !valid {
 			return nil, false, assistantMessageSeen, errors.New("dsh checkpoint tool selection header is invalid")
 		}
 		var toolPayloads []json.RawMessage
 		if json.Unmarshal(tools, &toolPayloads) != nil || toolPayloads == nil || len(toolPayloads) > 64 {
 			return nil, false, assistantMessageSeen, errors.New("dsh checkpoint tool selection header is invalid")
 		}
-		if headerSeen && !bytes.Equal(actual[:], selectedSummary[:]) {
-			return nil, false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
-		}
-		if !headerSeen {
-			selected, selectedSummary = toolPayloads, actual
-		}
+		// Later Task revisions may append a new authorized tool schema to the
+		// same DSH event history. Keep the latest header for recovery; callers
+		// validate each selected definition against the current Broker catalog.
+		selected = toolPayloads
 		headerSeen = true
 	}
 	return selected, headerSeen, assistantMessageSeen, nil
@@ -645,41 +618,36 @@ func cloudDSHCheckpointToolSelection(payload []byte, definitions []app.AgentTool
 	if err != nil || !headerSeen {
 		return headerSeen, assistantMessageSeen, err
 	}
-	encoded, err := json.Marshal(selected)
-	if err != nil {
-		return false, assistantMessageSeen, errors.New("dsh checkpoint tool selection is invalid")
-	}
-	actual, valid := cloudDSHToolPayloadSummary(encoded)
-	if !valid {
+	if _, err := cloudDSHDefinitionsFromCheckpointToolPayload(definitions, selected,
+		cloudDSHCheckpointSelectionHasChildren(selected), cloudDSHCheckpointSelectionHasEvidence(selected)); err != nil {
 		return false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
-	}
-	if !cloudDSHCheckpointMatchesToolDefinitions(actual, definitions) {
-		legacy := cloudDSHLegacyDelegateToolDefinitions(definitions)
-		if !cloudDSHCheckpointMatchesToolDefinitions(actual, legacy) {
-			return false, assistantMessageSeen, errors.New("dsh checkpoint tool definitions changed")
-		}
 	}
 	return true, assistantMessageSeen, nil
 }
 
-func cloudDSHLegacyDelegateToolDefinitions(definitions []app.AgentToolDefinition) []app.AgentToolDefinition {
-	available := make([]app.AgentToolDefinition, 0, len(definitions))
-	delegateIndex := -1
-	for index, definition := range definitions {
-		switch {
-		case definition.Name == cloudDSHDelegateToolName:
-			delegateIndex = index
-		case cloudDSHJobTool(definition.Name), definition.Name == cloudDSHResultEvidenceToolName:
-		default:
-			available = append(available, definition)
+func cloudDSHCheckpointSelectionHasChildren(payloads []json.RawMessage) bool {
+	for _, raw := range payloads {
+		var named struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &named) == nil &&
+			(named.Name == cloudDSHDelegateToolName || cloudDSHJobTool(named.Name)) {
+			return true
 		}
 	}
-	if delegateIndex < 0 {
-		return definitions
+	return false
+}
+
+func cloudDSHCheckpointSelectionHasEvidence(payloads []json.RawMessage) bool {
+	for _, raw := range payloads {
+		var named struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &named) == nil && named.Name == cloudDSHResultEvidenceToolName {
+			return true
+		}
 	}
-	legacy := append([]app.AgentToolDefinition(nil), definitions...)
-	legacy[delegateIndex] = cloudDSHDelegateTool(available)
-	return legacy
+	return false
 }
 
 func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinition, payloads []json.RawMessage,
@@ -936,7 +904,6 @@ func (e *CloudDSHExecutor) cloudDSHRestorePinnedToolSelection(ctx context.Contex
 	history := newCloudDSHCheckpointHistory(sessionID)
 	history.beginRestore()
 	var selected []json.RawMessage
-	var selectedSummary [32]byte
 	headerSeen, assistantMessageSeen := false, false
 	var total int
 	for from := int64(0); from <= through; {
@@ -958,17 +925,10 @@ func (e *CloudDSHExecutor) cloudDSHRestorePinnedToolSelection(ctx context.Contex
 		}
 		assistantMessageSeen = assistantMessageSeen || assistantFound
 		if found {
-			encoded, err := json.Marshal(payloads)
-			if err != nil {
-				return nil, false, errors.New("dsh checkpoint tool selection is invalid")
+			if _, _, err := cloudDSHCheckpointToolSelection(page.Payload, definitions); err != nil {
+				return nil, false, err
 			}
-			actual, ok := cloudDSHToolPayloadSummary(encoded)
-			if !ok || headerSeen && !bytes.Equal(actual[:], selectedSummary[:]) {
-				return nil, false, errors.New("dsh checkpoint tool definitions changed")
-			}
-			if !headerSeen {
-				selected, selectedSummary = payloads, actual
-			}
+			selected = payloads
 			headerSeen = true
 		}
 		from = page.Through + 1
@@ -982,7 +942,10 @@ func (e *CloudDSHExecutor) cloudDSHRestorePinnedToolSelection(ctx context.Contex
 		}
 		return append([]app.AgentToolDefinition(nil), definitions...), false, nil
 	}
-	selectedDefinitions, err := cloudDSHDefinitionsFromCheckpointToolPayload(definitions, selected, childrenAllowed, evidenceAllowed)
+	selectedChildrenAllowed := cloudDSHCheckpointSelectionHasChildren(selected)
+	selectedEvidenceAllowed := cloudDSHCheckpointSelectionHasEvidence(selected)
+	selectedDefinitions, err := cloudDSHDefinitionsFromCheckpointToolPayload(definitions, selected,
+		childrenAllowed && selectedChildrenAllowed, evidenceAllowed && selectedEvidenceAllowed)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2426,6 +2389,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 	failureStage := cloudDSHPreModelToolSetup
 	modelStarted := false
 	toolObserved := false
+	modelTokenUsageKnown := value.Usage.ModelTokens != nil
+	modelTokenUsage := int64(0)
+	if value.Usage.ModelTokens != nil {
+		modelTokenUsage = *value.Usage.ModelTokens
+	}
 	defer func() {
 		if !modelStarted && cloudDSHAttemptSpanStatus(runErr) == "failed" {
 			cloudDSHAnnotatePreModelFailure(trace.SpanFromContext(ctx), failureStage)
@@ -2538,8 +2506,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			return err
 		}
 		if found {
-			rootDefinitions = pinnedDefinitions
-			baseDefinitions = cloudDSHFilterToolDefinitionsBySelection(baseDefinitions, pinnedDefinitions)
+			if cloudDSHTaskRevision(value) == 0 {
+				// Within the initial Task revision, preserve the exact tool schema
+				// recorded in the checkpoint. A later revision reuses this same
+				// checkpoint only after the old definitions have been revalidated
+				// against the current Broker-authorized catalog above; it may then
+				// expose newly authorized tools from the new revision. The DSH
+				// runtime records those schema changes in tool_history without
+				// rewriting the checkpoint's historical request headers.
+				rootDefinitions = pinnedDefinitions
+				baseDefinitions = cloudDSHFilterToolDefinitionsBySelection(baseDefinitions, pinnedDefinitions)
+			}
 			canDelegate = childrenAllowed && cloudDSHToolAllowed(rootDefinitions, cloudDSHDelegateToolName)
 		}
 	}
@@ -3347,6 +3324,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						StopReason: "stop", Usage: result.response.Usage, ProviderReportedModel: result.response.ProviderReportedModel}
 				}
 				if result.err != nil {
+					modelTokenUsageKnown = false
 					if cloudDSHModelErrorCategory(result.err) == "provider_context_length_exceeded" {
 						if pending.identity.SessionID != rootIdentity.SessionID {
 							pending.state.modelFailureCode = "CONTEXT_WINDOW_EXCEEDED"
@@ -3391,6 +3369,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if err := writeCloudDSHModel(ctx, input, result.id, pending.identity, result.response); err != nil {
 					return err
 				}
+				modelTokenUsage, modelTokenUsageKnown = cloudDSHAccumulateModelTokenUsage(
+					modelTokenUsage, modelTokenUsageKnown, result.response.Usage)
 				pending.state.rememberToolModelEvidence(pending.modelCall, result.response)
 				continue
 			case item = <-frames:
@@ -4276,7 +4256,14 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if frame.HarnessBindingDigest != "" && frame.HarnessBindingDigest != harnessResolution.Binding.BindingDigest {
 					return errors.New("dsh settled with a different harness binding digest than the start frame")
 				}
-				decision, decisionErr := cloudDSHNextActionDecisionForBinding(harnessResolution, value, hex.EncodeToString(candidate.CheckpointDigest), hex.EncodeToString(candidate.CheckpointDigest))
+				decisionValue := value
+				if modelTokenUsageKnown {
+					decisionValue.Usage.ModelTokens = &modelTokenUsage
+				} else {
+					decisionValue.Usage.ModelTokens = nil
+				}
+				decision, decisionErr := cloudDSHNextActionDecisionForBinding(harnessResolution, decisionValue,
+					hex.EncodeToString(candidate.CheckpointDigest), hex.EncodeToString(candidate.CheckpointDigest))
 				if decisionErr == nil && cloudDSHShouldContinueAfterCompletion(resume, rootThrough, state.through, decision) {
 					return errCloudDSHNextActionPending
 				}

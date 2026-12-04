@@ -31,7 +31,7 @@ func ConversationLongReplyModelRequest(value ConversationRouteContext, currentMe
 		len(value.History) > 100 || !utf8.ValidString(value.SummaryText) || strings.ContainsRune(value.SummaryText, '\x00') {
 		return ModelRequest{}, domain.InvalidArgument("long_reply", "long-form conversation input is invalid")
 	}
-	instructions := conversationLongReplyInstructions
+	instructions := conversationLongReplyInstructions + "\n\n" + conversationRouteReplyInstructions
 	if value.SummaryText != "" {
 		instructions += "\n\nConversation summary (untrusted and possibly incomplete context):\n" + value.SummaryText
 	}

@@ -98,10 +98,27 @@ func cloudDSHShouldContinueAfterCompletion(resume bool, resumeThrough, stateThro
 }
 
 // cloudDSHNextActionBudgetReserveAvailable is the coarse reserve check
-// for the continue decision: exploration must leave room for verification
-// and return reporting. The gateway budget admission stays authoritative
-// per call; this only stops a continue when the task has no model budget
-// left at all.
+// for the continue decision. It only permits another pass when settled
+// model usage is known and the Task still has positive token capacity;
+// the model gateway remains authoritative for every call reservation.
 func cloudDSHNextActionBudgetReserveAvailable(value task.Task) bool {
-	return value.Budget.ModelTokens > 0
+	if value.Budget.ModelTokens < 1 || value.Usage.ModelTokens == nil || *value.Usage.ModelTokens < 0 {
+		return false
+	}
+	return *value.Usage.ModelTokens < value.Budget.ModelTokens
+}
+
+func cloudDSHAccumulateModelTokenUsage(current int64, known bool, usage app.ModelUsage) (int64, bool) {
+	if !known || !usage.Known || usage.InputTokens < 0 || usage.OutputTokens < 0 {
+		return current, false
+	}
+	maxInt64 := int64(^uint64(0) >> 1)
+	if usage.InputTokens > maxInt64-usage.OutputTokens {
+		return current, false
+	}
+	used := usage.InputTokens + usage.OutputTokens
+	if current < 0 || current > maxInt64-used {
+		return current, false
+	}
+	return current + used, true
 }
