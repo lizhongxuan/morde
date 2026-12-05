@@ -168,7 +168,12 @@ func lockConversationReceiptScopeInTx(ctx context.Context, tx pgx.Tx, receipt ap
 		return err
 	}
 	if receipt.Input.ProjectID != "" {
-		if _, _, err := lockProjectForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, project.RoleMember, true); err != nil {
+		// Receipt acceptance only reads project membership. Shared row locks keep
+		// the authorization decision stable against revocation while allowing
+		// different members and conversations in the same project to submit in
+		// parallel. The conversation row below remains the per-conversation
+		// serialization point for message ordering.
+		if _, _, err := lockProjectForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, project.RoleMember, false); err != nil {
 			return err
 		}
 		value, err := loadProjectConversationForActorInTx(ctx, tx, message.ActorID, receipt.Input.ProjectID, message.ConversationID, true)
