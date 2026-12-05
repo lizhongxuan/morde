@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain"
 )
 
 func TestExpireTaskAssistantOutputAfterQuietPeriodAndReferenceRelease(t *testing.T) {
@@ -37,6 +38,49 @@ JOIN conversation_messages message ON message.task_id=task.id WHERE message.id=$
 		t.Fatal(err)
 	}
 	if err := f.store.saveTaskAssistantOutput(ctx, tx, identity, sealed); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	var messageSequence int64
+	if err := tx.QueryRow(ctx, `UPDATE conversations SET message_seq=message_seq+1 WHERE id=$1 RETURNING message_seq`,
+		claim.Message.ConversationID).Scan(&messageSequence); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	messageID := mustID(t, domain.NewMessageID)
+	turnID := mustID(t, domain.NewStepID)
+	messageIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, f.ownerID, taskID,
+		claim.Message.ConversationID, messageID, "", revision)
+	messageOutput, err := app.SealTaskAssistantOutput(f.store.operationResultSealer.Load(), messageIdentity, secret)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := f.store.saveTaskAssistantOutput(ctx, tx, messageIdentity, messageOutput); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	snapshotIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindSnapshot, f.ownerID, taskID,
+		claim.Message.ConversationID, messageID, turnID, revision)
+	snapshotOutput, err := app.SealTaskAssistantOutput(f.store.operationResultSealer.Load(), snapshotIdentity, secret)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := f.store.saveTaskAssistantOutput(ctx, tx, snapshotIdentity, snapshotOutput); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO conversation_messages
+(id,conversation_id,owner_id,role,content,task_id,model_id,source_kind,sequence)
+VALUES ($1,$2,$3,'assistant',$4,$5,$6,'task',$7)`, messageID, claim.Message.ConversationID, f.ownerID,
+		messageOutput.Projection, taskID, claim.Input.ModelID, messageSequence); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO task_assistant_message_snapshots
+(task_id,message_id,turn_id,content,status,message_sequence,task_revision)
+VALUES ($1,$2,$3,$4,'completed',$5,$6)`, taskID, messageID, turnID, snapshotOutput.Projection, messageSequence, revision); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatal(err)
 	}
@@ -87,8 +131,8 @@ VALUES ($1,$2,'retained-agent',1,'retained-session','retained-session',0,0,$3,de
 	if _, err := f.store.pool.Exec(ctx, `DELETE FROM task_agent_checkpoints WHERE task_id=$1`, taskID); err != nil {
 		t.Fatal(err)
 	}
-	if expired, err := f.store.ExpireTaskAssistantOutputs(ctx, 10); err != nil || expired != 1 {
-		t.Fatalf("released output cleanup = %d, %v; want 1, nil", expired, err)
+	if expired, err := f.store.ExpireTaskAssistantOutputs(ctx, 10); err != nil || expired != 3 {
+		t.Fatalf("released output cleanup = %d, %v; want result, message, and snapshot (3), nil", expired, err)
 	}
 	var state string
 	var ciphertext, digest, projectionDigest []byte
@@ -107,6 +151,26 @@ WHERE task_id=$1 AND output_kind='task_result' AND object_id='' AND task_revisio
 	}
 	if displayed, found, err := f.store.readTaskAssistantOutputProjection(ctx, f.store.pool, identity, projection); err != nil || !found || displayed != projection {
 		t.Fatalf("expired output projection = %q found=%t err=%v; want retained projection", displayed, found, err)
+	}
+	details, err := f.store.GetTask(ctx, taskID, f.ownerID)
+	if err != nil || details.Task.Result != projection || details.AssistantMessage == nil || details.AssistantMessage.Message.Content != projection {
+		t.Fatalf("expired Task history read lost projection: result=%q snapshot=%+v err=%v", details.Task.Result, details.AssistantMessage, err)
+	}
+	page, err := f.store.ListMessages(ctx, f.ownerID, claim.Message.ConversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundMessage bool
+	for _, item := range page.Items {
+		if item.ID == messageID {
+			foundMessage = true
+			if item.Content != projection {
+				t.Fatalf("expired conversation message = %q; want redacted projection", item.Content)
+			}
+		}
+	}
+	if !foundMessage {
+		t.Fatal("expired assistant message was lost from conversation history")
 	}
 	if expired, err := f.store.ExpireTaskAssistantOutputs(ctx, 10); err != nil || expired != 0 {
 		t.Fatalf("repeat expired output cleanup = %d, %v; want 0, nil", expired, err)

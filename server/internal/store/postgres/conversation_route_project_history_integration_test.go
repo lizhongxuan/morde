@@ -115,6 +115,23 @@ VALUES ($1,1,'task.result','{}'::jsonb,0,sha256(convert_to('shared streamed answ
 	}); err != nil {
 		t.Fatal(err)
 	}
+	streamIdentity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, f.owner.UserID, stream.ID,
+		f.conversationID, streamID, "", 0)
+	streamOutput, err := app.SealTaskAssistantOutput(f.store.operationResultSealer.Load(), streamIdentity, "shared streamed answer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamOutputTx, err := f.store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.saveTaskAssistantOutput(ctx, streamOutputTx, streamIdentity, streamOutput); err != nil {
+		_ = streamOutputTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := streamOutputTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	pending := aggregation.createTask(t, f.owner.UserID, "other member pending task")
 	unverified := aggregation.createTask(t, f.owner.UserID, "completed without result proof")
 	if _, err := f.store.pool.Exec(ctx, `UPDATE tasks SET status='completed',result='unverified' WHERE id=$1`, unverified.ID); err != nil {
