@@ -158,6 +158,13 @@ type NativeWorkbenchBridge = {
   closeHostWorkbenchEmbed?: (nonce: string) => Promise<unknown>;
   onHostWorkbenchMessage?: (listener: (value: unknown) => void) => () => void;
 };
+type DesktopSessionBridge = {
+  portalSessionState?: () => Promise<unknown>;
+  onPortalSessionState?: (listener: (value: unknown) => void) => () => void;
+};
+function desktopSessionBridge(): DesktopSessionBridge | undefined {
+  return (window as Window & { morde?: DesktopSessionBridge }).morde;
+}
 type ComputerLockAck = { nonce: string; seq: number; locked: boolean; resolve: (acknowledged: boolean) => void; promise: Promise<boolean>; timer: number };
 function nativeWorkbenchBridge(): NativeWorkbenchBridge | undefined {
   return (window as Window & { morde?: NativeWorkbenchBridge }).morde;
@@ -2978,6 +2985,8 @@ export function Assistant() {
   const [networkAvailability, setNetworkAvailability] = useState<NetworkAvailability>(() =>
     typeof navigator !== 'undefined' && navigator.onLine ? 'checking' : 'offline');
   const networkAvailabilityRef = useRef(networkAvailability);
+  const [desktopSessionConnected, setDesktopSessionConnected] = useState(() => !desktopSessionBridge()?.portalSessionState);
+  const desktopSessionConnectedRef = useRef(desktopSessionConnected);
   const updateNetworkAvailability = useCallback((next: NetworkAvailability) => {
     const current = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : next;
     networkAvailabilityRef.current = current;
@@ -2999,8 +3008,32 @@ export function Assistant() {
       window.removeEventListener('morde:api-network-recovered', onNetworkRecovered);
     };
   }, [updateNetworkAvailability]);
-  const canSendConversationMessage = networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine;
-  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline'
+  useEffect(() => {
+    const bridge = desktopSessionBridge();
+    if (!bridge?.portalSessionState) return undefined;
+    let active = true;
+    let updates = 0;
+    let sawOffline = false;
+    const apply = (value: unknown) => {
+      if (!active || !value || typeof value !== 'object' || !('connected' in value) || typeof value.connected !== 'boolean') return;
+      desktopSessionConnectedRef.current = value.connected;
+      setDesktopSessionConnected(value.connected);
+      if (!value.connected) {
+        sawOffline = true;
+        updateNetworkAvailability('offline');
+      } else if (sawOffline) {
+        sawOffline = false;
+        updateNetworkAvailability('checking');
+        void client.refetchQueries({ type: 'active' });
+      }
+    };
+    const unsubscribe = bridge.onPortalSessionState?.((value) => { updates++; apply(value); });
+    void bridge.portalSessionState().then((value) => { if (updates === 0) apply(value); })
+      .catch(() => { if (updates === 0) apply({ connected: false }); });
+    return () => { active = false; unsubscribe?.(); };
+  }, [client, updateNetworkAvailability]);
+  const canSendConversationMessage = desktopSessionConnected && networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine;
+  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline' || !desktopSessionConnected
     ? '网络已断开，恢复连接后才能发送消息。'
     : '正在确认服务连接，确认后即可发送消息。';
   const capabilities = useQuery({ queryKey: ['service-capabilities'], queryFn: portalApi.capabilities });
@@ -4356,7 +4389,7 @@ export function Assistant() {
   };
 
   const sendMessage = async (entry: MessageOutboxEntry, reconcile: boolean) => {
-    if (networkAvailabilityRef.current !== 'online' || !navigator.onLine) {
+    if (!desktopSessionConnectedRef.current || networkAvailabilityRef.current !== 'online' || !navigator.onLine) {
       await outbox.change(entry.scope, entry.message.request.client_message_id, (current) => ({
         ...current, status: current.status === 'accepted' ? 'accepted' : 'pending',
         error: '网络已断开，消息保留在本机；恢复连接后再发送。',
@@ -4369,7 +4402,7 @@ export function Assistant() {
     sendingMessageIDs.current.add(id);
     let accepted = message.status === 'accepted' && Boolean(message.messageID);
     const checkScope = () => {
-      if (networkAvailabilityRef.current !== 'online' || !navigator.onLine) throw new OfflineMessageError();
+      if (!desktopSessionConnectedRef.current || networkAvailabilityRef.current !== 'online' || !navigator.onLine) throw new OfflineMessageError();
       if (!activeOutboxScope.current || scope !== activeOutboxScope.current || scope === outbox.unknownScope || !message.actorID
         || message.actorID !== user?.id || !message.serviceInstanceID || message.serviceInstanceID !== capabilities.data?.service_instance_id) {
         throw new Error('账号或服务尚未确认，消息保留在本机。');

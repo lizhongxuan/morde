@@ -8062,6 +8062,25 @@ describe('Assistant durable tasks', () => {
     expect(messageFetches).toBe(3);
   });
 
+  it('blocks sending while the desktop session is offline even if other requests report recovery', async () => {
+    mockCommon({ conversations: [conversation], messages: [message] });
+    let listener: ((value: unknown) => void) | undefined;
+    Object.defineProperty(window, 'morde', { configurable: true, value: {
+      portalSessionState: vi.fn().mockResolvedValue({ connected: false }),
+      onPortalSessionState: (callback: (value: unknown) => void) => { listener = callback; return () => { listener = undefined; }; },
+    } });
+    const user = userEvent.setup();
+    renderPage();
+    const composer = await findReadyComposer();
+    await user.type(composer, '连接恢复后发送');
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('网络已断开，恢复连接后才能发送消息。')).toBeInTheDocument();
+    act(() => listener?.({ connected: true }));
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+  });
+
   it('reads a terminal reply saved while offline on reconnect without resending the original request', async () => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
     const plan = { ...reply, id: 'm7654341', sequence: 2, content: '先核对来源。', task_id: task.id,

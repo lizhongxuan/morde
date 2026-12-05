@@ -71,6 +71,8 @@ if (mode === "codex") {
     readAssistantQueryCache: () => call("morde:portal-assistant-cache-read"),
     writeAssistantQueryCache: (value: string) => call("morde:portal-assistant-cache-write", value),
     clearAssistantQueryCache: () => call("morde:portal-assistant-cache-clear"),
+    portalSessionState: () => call("morde:portal-session-state"),
+    onPortalSessionState: (listener: (value: unknown) => void) => listen("morde:portal-session-state", listener),
     onState: (listener: (value: unknown) => void) => listen("morde:portal-state", listener),
     onSync: (listener: (value: unknown) => void) => listen("morde:portal-sync-state", listener),
     onCodexState: (listener: (value: unknown) => void) => listen("morde:codex-state", listener),

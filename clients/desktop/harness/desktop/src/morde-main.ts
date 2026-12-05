@@ -292,7 +292,7 @@ let webOpenTask: { window: BrowserWindow; promise: Promise<void> } | null = null
 let view: "connecting" | "web" | "offline" = "connecting";
 type PortalOfflineReason = "session" | "proxy" | "assistant" | "unavailable";
 class PortalConnectionFailure extends Error {
-  constructor(readonly offlineReason: PortalOfflineReason) {
+  constructor(readonly offlineReason: PortalOfflineReason, readonly allowCachedView = false) {
     super("Morde connection step failed");
     this.name = "PortalConnectionFailure";
   }
@@ -301,6 +301,7 @@ function portalOfflineReason(error: unknown): PortalOfflineReason {
   return error instanceof PortalConnectionFailure ? error.offlineReason : "unavailable";
 }
 let offlineReason: PortalOfflineReason | null = null;
+let portalSessionConnected = false;
 let webRefreshTimer: NodeJS.Timeout | null = null;
 let credentialExpiryTimer: NodeJS.Timeout | null = null;
 let authorizationCheckTimer: NodeJS.Timeout | null = null;
@@ -805,6 +806,7 @@ function removeSyncCheckpointFile(): void {
 
 function settingsPath(name: string): string { return join(app.getPath("userData"), name); }
 function accountProfileID(origin: string, accountName: string): string { return createHash("sha256").update(`${origin}\0${accountName}`).digest("hex"); }
+// shortcut: local data follows the installation; use a verified account ID to migrate it across a new installation.
 function profileID(auth: Credentials): string {
   return createHash("sha256").update(`${auth.origin}\0${auth.serviceInstanceID}\0${auth.accountName}\0${auth.installationId}`).digest("hex");
 }
@@ -844,6 +846,20 @@ function clearAssistantQueryCache(): { cleared: boolean } {
   try { rmSync(settingsPath(profileFile("assistant-cache")), { force: true }); }
   catch { throw new Error("无法清理本机对话缓存"); }
   return { cleared: true };
+}
+
+function hasOfflineAssistantCache(): boolean {
+  try {
+    const raw = readAssistantQueryCache();
+    if (!raw) return false;
+    const cache = JSON.parse(raw) as { version?: unknown; savedAt?: unknown; state?: { queries?: unknown } };
+    if (cache.version !== 1 || typeof cache.savedAt !== "number" || !Number.isFinite(cache.savedAt) ||
+      cache.savedAt > Date.now() + 60_000 || Date.now() - cache.savedAt > 180 * 24 * 60 * 60 * 1000 ||
+      !Array.isArray(cache.state?.queries)) return false;
+    return cache.state.queries.some((query: { queryKey?: unknown; state?: { data?: { id?: unknown } } }) =>
+      Array.isArray(query.queryKey) && query.queryKey[0] === "auth" && query.queryKey[1] === "me" &&
+      typeof query.state?.data?.id === "string" && query.state.data.id.length > 0);
+  } catch { return false; }
 }
 
 function validHandoffRecord(value: unknown): value is HandoffRecord {
@@ -2480,6 +2496,7 @@ function clearAuthorization(stopRuntime = true): void {
     }
   }
   credentials = null;
+  setPortalSessionConnected(false);
   liveSyncCapability = "unknown";
   detachWeb();
   void stopLocalPortalServer();
@@ -2624,10 +2641,22 @@ function trustedAssistantVoiceEvent(event: { sender: WebContents; senderFrame: {
     event.senderFrame === event.sender.mainFrame && isTrustedAssistantPage(event.sender.getURL(), portalOriginFor(auth)));
 }
 
+const localCachePages = new Set([
+  "/assistant", "/personal", "/projects", "/goals", "/reviews", "/hosts", "/hosts/sync", "/hosts/new",
+  "/local-projects", "/workspaces", "/connections", "/clients", "/settings", "/settings/sync", "/notifications", "/codex",
+]);
+
+function trustedLocalCacheEvent(event: { sender: WebContents; senderFrame: { url: string } | null }, auth: Credentials): boolean {
+  const contents = webView?.webContents;
+  const url = contents && !contents.isDestroyed() ? sameOriginURL(contents.getURL(), portalOriginFor(auth)) : null;
+  return Boolean(contents && credentials === auth && event.sender === contents &&
+    event.senderFrame === contents.mainFrame && url && localCachePages.has(url.pathname));
+}
+
 function assistantPageBridgeHandler(channel: string, fn: (...args: unknown[]) => Promise<unknown> | unknown): void {
   ipcMain.handle(channel, async (event, ...args: unknown[]) => {
     const auth = credentials;
-    if (!auth || !trustedAssistantVoiceEvent(event, auth)) throw new Error("Invalid Morde Assistant page");
+    if (!auth || !trustedLocalCacheEvent(event, auth)) throw new Error("Invalid Morde user page");
     if (logoutInProgress) throw new Error("Sign-out is in progress");
     if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
     try { return await fn(...args); } catch (error) { return sendError(error); }
@@ -3142,11 +3171,29 @@ function showOffline(reason: PortalOfflineReason = "unavailable"): void {
   });
 }
 
+function setPortalSessionConnected(connected: boolean): void {
+  if (portalSessionConnected === connected) return;
+  portalSessionConnected = connected;
+  if (webView && !webView.webContents.isDestroyed()) webView.webContents.send("morde:portal-session-state", { connected });
+}
+
+function isTransientSessionFailure(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  if (!(error instanceof Error)) return false;
+  return ["AbortError", "TimeoutError"].includes(error.name) ||
+    /^(?:net::ERR_|Operation timed out|Morde returned HTTP 5\d\d\b)/i.test(error.message);
+}
+
+function handlePortalConnectionFailure(error: unknown): void {
+  if (error instanceof PortalConnectionFailure && error.allowCachedView && view === "web" && webAttached) return;
+  showOffline(portalOfflineReason(error));
+}
+
 function scheduleWebSessionRetry(auth: Credentials): void {
   webRefreshTimer = clearTimer(webRefreshTimer);
   webRefreshTimer = setTimeout(() => {
     void refreshWebSession(auth).catch((error: unknown) => {
-      if (credentials === auth) showOffline(portalOfflineReason(error));
+      if (credentials === auth) handlePortalConnectionFailure(error);
     });
   }, 30_000);
   webRefreshTimer.unref();
@@ -3160,8 +3207,9 @@ async function refreshWebSession(auth: Credentials, initial?: WebSession): Promi
   } catch (error) {
     if (credentials !== auth) return;
     if (String(error).includes("Authorization expired or revoked")) { clearAuthorization(); return; }
+    setPortalSessionConnected(false);
     scheduleWebSessionRetry(auth);
-    throw new PortalConnectionFailure("session");
+    throw new PortalConnectionFailure("session", isTransientSessionFailure(error));
   }
   try {
     if (credentials !== auth || !webPartition) return;
@@ -3170,13 +3218,16 @@ async function refreshWebSession(auth: Credentials, initial?: WebSession): Promi
     await webPartition.cookies.set({ url: localPortal.origin, name: "ch_portal", value: next.credential, path: "/", httpOnly: true, secure: false, sameSite: "strict", expirationDate: Date.parse(next.expiresAt) / 1000 });
   } catch {
     if (credentials !== auth) return;
+    setPortalSessionConnected(false);
     scheduleWebSessionRetry(auth);
     throw new PortalConnectionFailure("proxy");
   }
+  if (credentials !== auth || !webPartition) return;
+  setPortalSessionConnected(true);
   webRefreshTimer = clearTimer(webRefreshTimer);
   webRefreshTimer = setTimeout(() => {
     void refreshWebSession(auth).catch((error: unknown) => {
-      if (credentials === auth) showOffline(portalOfflineReason(error));
+      if (credentials === auth) handlePortalConnectionFailure(error);
     });
   }, Math.max(1000, Math.min(Date.parse(next.expiresAt) - Date.now() - 60_000, 2_147_483_647)));
   webRefreshTimer.unref();
@@ -3191,7 +3242,11 @@ async function openWeb(initial: WebSession | undefined, owner: BrowserWindow): P
   }
   const partition = webPartition;
   if (!partition) return;
-  await refreshWebSession(auth, initial);
+  try { await refreshWebSession(auth, initial); }
+  catch (error) {
+    if (credentials !== auth || !(error instanceof PortalConnectionFailure && error.allowCachedView) || !hasOfflineAssistantCache()) throw error;
+    await ensureLocalPortalServer(auth.origin);
+  }
   if (credentials !== auth || mainWindow !== owner || owner.isDestroyed() || webPartition !== partition) return;
   const appOrigin = portalOriginFor(auth);
   if (!appOrigin) throw new PortalConnectionFailure("proxy");
@@ -3225,7 +3280,7 @@ async function openWeb(initial: WebSession | undefined, owner: BrowserWindow): P
         if (refreshedOrigin && credentials === auth && mainWindow === owner && webPartition === partition && !content.webContents.isDestroyed()) {
           return loadAssistantPage(content.webContents, `${refreshedOrigin}${route}`);
         }
-      }).catch((error: unknown) => { if (credentials === auth && mainWindow === owner) showOffline(portalOfflineReason(error)); });
+      }).catch((error: unknown) => { if (credentials === auth && mainWindow === owner) handlePortalConnectionFailure(error); });
     };
     content.webContents.setWindowOpenHandler((details) => {
       const entry = hostEntryURL(details.url, appOrigin);
@@ -3623,7 +3678,7 @@ function register(): void {
   handler("morde:state", () => publicState());
   handler("morde:open-assistant", async () => {
     try { await openAssistant(); return { opened: true }; }
-    catch (error) { showOffline(portalOfflineReason(error)); return { opened: false }; }
+    catch (error) { handlePortalConnectionFailure(error); return { opened: false }; }
   });
   codexBridgeHandler("morde:codex-state", () => ({ authenticated: Boolean(credentials), codex: credentials ? codex.publicState() : null }));
   codexBridgeHandler("morde:codex-add-profile", async () => {
@@ -3738,6 +3793,7 @@ function register(): void {
   assistantPageBridgeHandler("morde:portal-assistant-cache-read", readAssistantQueryCache);
   assistantPageBridgeHandler("morde:portal-assistant-cache-write", (value) => writeAssistantQueryCache(value));
   assistantPageBridgeHandler("morde:portal-assistant-cache-clear", clearAssistantQueryCache);
+  assistantPageBridgeHandler("morde:portal-session-state", () => ({ connected: portalSessionConnected }));
   accountSettingsBridgeHandler("morde:desktop-notification-settings", desktopNotificationSettings);
   accountSettingsBridgeHandler("morde:desktop-notification-toggle", setDesktopNotificationsEnabled);
   portalBridgeHandler("morde:portal-project-upload-targets", listProjectUploadTargets, true);

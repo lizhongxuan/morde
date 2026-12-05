@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation } from 'react-router';
 import { newIdempotencyKey, portalApi } from '../app/api';
 import { isTransientNetworkError } from '../api/errors';
+import { ApiError } from '../api/client';
 import { useAuth } from '../app/auth';
 import { useToast } from '../app/toast';
 import { useNetworkReadNotice } from '../app/use-network-read-notice';
@@ -930,6 +931,7 @@ function MemoryRow({ item, scopeKey, api, canRestore, canProposeRule, onSave, on
   onProposeRule: () => void;
   onDelete: () => void;
 }) {
+  const queryClient = useQueryClient();
   const itemBodySignature = JSON.stringify(item.body);
   const draftSignature = JSON.stringify([item.object_id, item.revision, itemBodySignature]);
   const [draft, setDraft] = useState(() => ({
@@ -968,7 +970,11 @@ function MemoryRow({ item, scopeKey, api, canRestore, canProposeRule, onSave, on
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: historyOpen,
   });
-  const history = historyQuery.data?.pages.flatMap((page) => page.items) ?? null;
+  useEffect(() => {
+    void queryClient.invalidateQueries({ queryKey: ['personal-memory-history', scopeKey, item.object_id], exact: true });
+  }, [item.object_id, item.revision, queryClient, scopeKey]);
+  const historyAccessDenied = historyQuery.error instanceof ApiError && [401, 403, 404].includes(historyQuery.error.status);
+  const history = historyAccessDenied ? null : historyQuery.data?.pages.flatMap((page) => page.items) ?? null;
   const historyLoading = historyQuery.isFetching;
   const historyError = historyQuery.isError
     ? isTransientNetworkError(historyQuery.error) ? '网络异常，记忆历史暂时无法读取。'

@@ -43,10 +43,9 @@ import { AdminSettings } from './routes/admin/AdminSettings';
 import { AdminEvaluationBatches } from './routes/admin/AdminEvaluationBatches';
 import { RecoverablePageBoundary } from './app/PageErrorBoundary';
 import { RecoverableError } from './components/RecoverableError';
-import { DesktopAssistantCacheBootstrap } from './app/desktop-assistant-cache';
+import { DesktopAssistantCacheBootstrap, pruneDeletedMemoryHistory } from './app/desktop-assistant-cache';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true } } });
-const localQueryRetentionMs = 180 * 24 * 60 * 60_000;
 const assistantCacheGroups: Array<[readonly unknown[], number]> = [
   [['auth', 'me'], 30_000], [['assistant-main-conversation-cache'], 30_000], [['assistant-recent-conversation'], 30_000],
   [['conversations'], 30_000], [['conversation'], 30_000], [['conversation-preview'], 30_000],
@@ -58,12 +57,13 @@ const assistantCacheGroups: Array<[readonly unknown[], number]> = [
   [['project-work-items'], 30_000], [['project-workspace-files'], 30_000], [['project-task-candidates'], 30_000],
   [['project-task-hosts'], 30_000], [['project-task-workspaces'], 30_000], [['project-resources'], 60_000],
   [['project-members'], 60_000], [['project-budget'], 60_000], [['project-budget-ledger'], 60_000],
-  [['goals'], 60_000], [['schedules'], 60_000], [['schedule-personal-data'], 60_000],
+  [['goals'], 60_000], [['schedules'], 60_000], [['schedule-personal-data'], 60_000], [['service-capabilities'], 5 * 60_000],
   [['assistant-composer-drafts'], 60_000], [['my-agent-workspace'], 60_000], [['agent-workspace-entries'], 60_000],
   [['user-preferences'], 5 * 60_000],
 ];
 for (const [queryKey, staleTime] of assistantCacheGroups) {
-  queryClient.setQueryDefaults(queryKey, { staleTime, gcTime: localQueryRetentionMs });
+  // Persistent queries remain available for this process; native timers cannot represent 180 days.
+  queryClient.setQueryDefaults(queryKey, { staleTime, gcTime: Infinity });
 }
 
 function NotFound() {
@@ -116,25 +116,32 @@ function StandaloneToastPage({ children }: { children: ReactNode }) {
 
 function PersonalDataPersistenceBootstrap() {
   const { user } = useAuth();
+  const userID = user?.id;
   const capabilities = useQuery({
     queryKey: ['service-capabilities'], queryFn: portalApi.capabilities,
     enabled: Boolean(user), staleTime: 5 * 60_000, retry: false,
   });
   const serviceInstanceID = capabilities.data?.service_instance_id;
-  const store = useMemo(() => user ? new PersonalDataStore(user.id, window.location.origin, undefined, serviceInstanceID) : null,
-    [user?.id, serviceInstanceID]);
-  const api = useMemo(() => personalAPIFor(serviceInstanceID, user?.id), [serviceInstanceID, user?.id]);
+  const store = useMemo(() => userID ? new PersonalDataStore(userID, window.location.origin, undefined, serviceInstanceID) : null,
+    [userID, serviceInstanceID]);
+  const api = useMemo(() => personalAPIFor(serviceInstanceID, userID), [serviceInstanceID, userID]);
   useEffect(() => {
-    if (!store || !serviceInstanceID || !user?.id) return undefined;
+    if (!store || !serviceInstanceID || !userID) return undefined;
     let active = true;
+    const pruneHistory = (state: Awaited<ReturnType<PersonalDataStore['read']>>) => {
+      if (active) pruneDeletedMemoryHistory(queryClient, store.scope, state);
+    };
+    const unsubscribe = store.subscribe(pruneHistory);
+    void store.read().then(pruneHistory).catch(() => undefined);
     const synchronize = () => { void synchronizePersonalData(store, api, () => active); };
     synchronize();
     window.addEventListener('online', synchronize);
     return () => {
       active = false;
+      unsubscribe();
       window.removeEventListener('online', synchronize);
     };
-  }, [api, serviceInstanceID, store, user?.id]);
+  }, [api, serviceInstanceID, store, userID]);
   return null;
 }
 
