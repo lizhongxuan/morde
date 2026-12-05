@@ -955,8 +955,8 @@ function isAppliedTaskReplyMessage(
 type ConversationFileItem =
   | { kind: 'attachment'; key: string; attachmentID: string; messageID: string; index: number; createdAt: string }
   | { kind: 'artifact'; key: string; taskID: string; taskTitle: string; revisionLabel: string; artifact: TaskArtifact };
-// shortcut: stream four tasks per tab; the rest use 1.5s snapshot polling until task events are multiplexed.
-const maxTaskEventStreams = 4;
+// Keep the live feed bounded while multiplexing active Task cursors onto one SSE connection.
+const maxTaskEventStreams = 8;
 function resolveTaskSnapshotStatus(task: Task | undefined, status: AssistantDisplayMessage['snapshotStatus']): AssistantDisplayMessage['snapshotStatus'] {
   if (status === 'streaming' && task && terminalTaskStatuses.has(task.status)) {
     return task.status === 'completed' ? 'completed' : 'interrupted';
@@ -1277,7 +1277,7 @@ type TaskAgentActivityItem = { kind: 'step'; step: TaskStep }
 
 const taskActivityHistoryPageLimit = 32;
 const taskActivityAfterPageLimit = 16;
-const taskActivityPollIntervalMs = 2_500;
+const taskActivityPollIntervalMs = 10_000;
 
 function activityPageWatermarkDoesNotRegress(previous: TaskActivityPage, next: TaskActivityPage): boolean {
   const previousWatermarks = new Map(previous.watermarks.map((item) => [item.source, item.sequence]));
@@ -1436,6 +1436,7 @@ type TaskActivityContext = {
   actorID: string;
   serviceInstanceID: string;
   conversationID: string;
+  eventConnected: boolean;
 };
 type TaskActivityGroupProps = TaskActivityContext & {
   group: TaskAgentActivityGroup;
@@ -1443,7 +1444,7 @@ type TaskActivityGroupProps = TaskActivityContext & {
   renderStep: (step: TaskStep) => ReactNode;
 };
 
-function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationID }: TaskActivityContext, agentID: string | null) {
+function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationID, eventConnected }: TaskActivityContext, agentID: string | null) {
   const queryClient = useQueryClient();
   const canQuery = Boolean(actorID && serviceInstanceID && conversationID);
   const queryScope: TaskActivityScope = agentID ? { agentID } : { scope: 'unassigned' };
@@ -1507,8 +1508,8 @@ function useTaskActivitySource({ task, actorID, serviceInstanceID, conversationI
     staleTime: 0,
     gcTime: 5 * 60_000,
     retry: false,
-    refetchOnWindowFocus: true,
-    refetchInterval: taskActivityIsExecuting(task.status) ? taskActivityPollIntervalMs : false,
+    refetchOnWindowFocus: !eventConnected,
+    refetchInterval: !eventConnected && taskActivityIsExecuting(task.status) ? taskActivityPollIntervalMs : false,
     refetchIntervalInBackground: false,
     structuralSharing: (previous: unknown, incoming: unknown) => {
       const previousData = previous as TaskActivityIncrement | undefined;
@@ -1737,8 +1738,8 @@ function TaskToolField({ label, value }: { label: string; value: string }) {
   </div>;
 }
 
-function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceID }: {
-  task: Task; step: TaskStep; conversationID: string; actorID: string; serviceInstanceID: string;
+function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceID, eventConnected }: {
+  task: Task; step: TaskStep; conversationID: string; actorID: string; serviceInstanceID: string; eventConnected: boolean;
 }) {
   const client = useQueryClient();
   const { notify, dismiss } = useToast();
@@ -1771,6 +1772,7 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
     },
     enabled: Boolean(actorID && serviceInstanceID && conversationID) && !accessRevoked,
     retry: false,
+    refetchOnWindowFocus: !eventConnected,
     gcTime: 0,
     structuralSharing: (previous: unknown, next: unknown) => {
       const oldDetail = previous as TaskStepDetailWithExecution | undefined;
@@ -1779,8 +1781,8 @@ function TaskStepDetails({ task, step, conversationID, actorID, serviceInstanceI
       return oldDetail && oldDetail.task_id === newDetail.task_id && oldDetail.step_id === newDetail.step_id &&
         oldDetail.event_sequence > newDetail.event_sequence ? oldDetail : newDetail;
     },
-    refetchInterval: (query) => !terminalTaskStatuses.has(task.status) ||
-      (query.state.data && query.state.data.event_sequence < task.event_sequence) ? 1500 : false,
+    refetchInterval: (query) => !eventConnected && (!terminalTaskStatuses.has(task.status) ||
+      (query.state.data && query.state.data.event_sequence < task.event_sequence)) ? 5_000 : false,
   });
   useEffect(() => () => {
     void client.cancelQueries({ queryKey, exact: true });
@@ -2544,94 +2546,137 @@ function taskAgentActivityItems(steps: TaskStep[], records: TaskActivityRecord[]
 }
 
 type TaskFeedState = 'connected' | 'disconnected' | 'resyncing';
+type NetworkAvailability = 'checking' | 'online' | 'offline';
+class OfflineMessageError extends Error {
+  constructor() { super('网络已断开，消息保留在本机；恢复连接后再发送。'); this.name = 'OfflineMessageError'; }
+}
 
-function TaskStream({ task, conversationID, onState }: {
-  task: Task; conversationID: string; onState: (id: string, state: TaskFeedState) => void;
+function TaskEventStream({ tasks, onState }: {
+  tasks: Task[]; onState: (id: string, state: TaskFeedState | null) => void;
 }) {
   const client = useQueryClient();
-  const cursor = useRef(task.event_sequence);
+  const cursors = useRef(new Map<string, number>());
   const [generation, setGeneration] = useState(0);
-  const terminal = terminalTaskStatuses.has(task.status);
-  useEffect(() => { cursor.current = Math.max(cursor.current, task.event_sequence); }, [task.event_sequence]);
+  const watchedTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status)).slice(0, maxTaskEventStreams);
+  const taskIDs = watchedTasks.map((task) => task.id);
+  const taskSignature = taskIDs.join(',');
+  const tasksByID = new Map(watchedTasks.map((task) => [task.id, task]));
+  const tasksByIDRef = useRef(tasksByID);
+  tasksByIDRef.current = tasksByID;
   useEffect(() => {
-    if (terminal) return;
+    const ids = taskSignature ? taskSignature.split(',') : [];
+    if (!ids.length) return;
+    for (const id of ids) {
+      const task = tasksByIDRef.current.get(id);
+      if (task) cursors.current.set(id, Math.max(cursors.current.get(id) ?? 0, task.event_sequence));
+    }
     const controller = new AbortController();
     let disposed = false;
     let resyncing = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let snapshotRefresh: ReturnType<typeof setTimeout> | undefined;
-    const resync = (reconnectDelay = 0) => {
+    const snapshotRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const workDetailRefreshes = new Set<string>();
+    const messageRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const queueConversationMessageRefresh = (conversationID: string) => {
+      if (messageRefreshes.has(conversationID)) return;
+      messageRefreshes.set(conversationID, setTimeout(() => {
+        messageRefreshes.delete(conversationID);
+        if (!disposed) void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
+      }, 750));
+    };
+    const resync = (snapshotIDs = ids, reconnectDelay = 0) => {
       if (disposed || resyncing) return;
       resyncing = true;
-      if (snapshotRefresh !== undefined) { clearTimeout(snapshotRefresh); snapshotRefresh = undefined; }
+      for (const timer of snapshotRefreshes.values()) clearTimeout(timer);
+      snapshotRefreshes.clear();
+      workDetailRefreshes.clear();
       controller.abort();
-      onState(task.id, 'resyncing');
-      void client.fetchQuery({ queryKey: ['task', task.id], queryFn: () => portalApi.task(task.id), staleTime: 0,
-        structuralSharing: latestTaskSnapshot }).then((snapshot) => {
+      for (const id of ids) onState(id, 'resyncing');
+      void Promise.all(snapshotIDs.map(async (id) => ({ id,
+        snapshot: await client.fetchQuery({ queryKey: ['task', id], queryFn: () => portalApi.task(id), staleTime: 0,
+          structuralSharing: latestTaskSnapshot }),
+      }))).then((snapshots) => {
         if (!disposed) {
-          if (snapshot.event_sequence < cursor.current) {
-            retry = setTimeout(() => { resyncing = false; resync(); }, 1000);
-            return;
+          for (const { id, snapshot } of snapshots) {
+            const previous = cursors.current.get(id) ?? 0;
+            if (snapshot.event_sequence < previous) {
+              retry = setTimeout(() => { resyncing = false; resync(snapshotIDs, 1000); }, 1000);
+              return;
+            }
+            cursors.current.set(id, snapshot.event_sequence);
+            const conversation = tasksByIDRef.current.get(id)?.conversation_id;
+            if (conversation) void client.invalidateQueries({ queryKey: ['conversation-messages', conversation] });
+            void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === id });
+            void client.invalidateQueries({ queryKey: ['task-activity-after'], predicate: (query) => query.queryKey[4] === id });
           }
-          cursor.current = snapshot.event_sequence;
-          void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
-          void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === task.id });
           const reconnect = () => setGeneration((value) => value + 1);
           if (reconnectDelay) retry = setTimeout(reconnect, reconnectDelay);
           else reconnect();
         }
       }).catch((error: unknown) => {
         if (!disposed) {
-          onState(task.id, 'disconnected');
+          for (const id of ids) onState(id, 'disconnected');
           if (!isResourceNoLongerAccessible(error)) retry = setTimeout(() => setGeneration((value) => value + 1), 3000);
         }
       });
     };
-    const queueSnapshotRefresh = () => {
-      if (snapshotRefresh !== undefined) return;
-      snapshotRefresh = setTimeout(() => {
-        snapshotRefresh = undefined;
+    const queueSnapshotRefresh = (id: string, refreshWorkDetails = true) => {
+      if (refreshWorkDetails) workDetailRefreshes.add(id);
+      if (snapshotRefreshes.has(id)) return;
+      snapshotRefreshes.set(id, setTimeout(() => {
+        snapshotRefreshes.delete(id);
         if (disposed || resyncing) return;
-        const queryKey = ['task', task.id];
+        const refreshDetails = workDetailRefreshes.delete(id);
+        const queryKey = ['task', id];
         const alreadyFetching = client.getQueryState(queryKey)?.fetchStatus === 'fetching';
         void client.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false }).then(() => {
+          if (refreshDetails) {
+            void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === id });
+            void client.invalidateQueries({ queryKey: ['task-activity-after'], predicate: (query) => query.queryKey[4] === id });
+          }
           if (!disposed && !resyncing && alreadyFetching &&
-              (client.getQueryData<Task>(queryKey)?.event_sequence ?? -1) < cursor.current) queueSnapshotRefresh();
+              (client.getQueryData<Task>(queryKey)?.event_sequence ?? -1) < (cursors.current.get(id) ?? -1)) queueSnapshotRefresh(id);
         });
-      }, 180);
+      }, 500));
     };
     const consumeEvent = (type: string, eventData: string) => {
         if (disposed || resyncing) return;
         let value: unknown;
         try { value = JSON.parse(eventData); } catch { return; }
         if (type === 'task.snapshot_required') {
-          resync();
+          if (value && typeof value === 'object' && 'task_id' in value && typeof value.task_id === 'string' && taskIDs.includes(value.task_id)) {
+            resync([value.task_id]);
+          } else resync();
           return;
         }
         if (!value || typeof value !== 'object' || !('task_id' in value) || !('sequence' in value) ||
-          value.task_id !== task.id || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence) || value.sequence <= cursor.current) return;
-        if (value.sequence > cursor.current + 1) {
-          resync();
+          typeof value.task_id !== 'string' || !taskIDs.includes(value.task_id) || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence)) return;
+        const id = value.task_id;
+        const previous = cursors.current.get(id) ?? 0;
+        if (value.sequence <= previous) return;
+        if (value.sequence > previous + 1) {
+          resync([id]);
           return;
         }
-        cursor.current = value.sequence;
-        onState(task.id, 'connected');
+        cursors.current.set(id, value.sequence);
+        onState(id, 'connected');
         // Coalesce consecutive task events; don't cancel a snapshot already in flight.
-        queueSnapshotRefresh();
-        void client.invalidateQueries({ queryKey: ['task-step-detail'], predicate: (query) => query.queryKey[4] === task.id });
+        queueSnapshotRefresh(id, type !== 'task.message');
+        const conversationID = tasksByIDRef.current.get(id)?.conversation_id;
         if (type === 'task.status' || type === 'task.waiting_user') {
           void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
-          void client.invalidateQueries({ queryKey: ['conversation-tasks', conversationID] });
+          if (conversationID) void client.invalidateQueries({ queryKey: ['conversation-tasks', conversationID] });
         }
         const revisionStarted = type === 'task.step' && 'payload' in value && value.payload !== null &&
           typeof value.payload === 'object' && 'phase' in value.payload && value.payload.phase === 'started';
         if (revisionStarted || type === 'task.message' || type === 'task.result' || type === 'task.response') {
-          void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
+          if (conversationID) queueConversationMessageRefresh(conversationID);
         }
     };
     const connect = async () => {
       try {
-        const response = await requestFetch(`/api/tasks/${encodeURIComponent(task.id)}/events?after=${cursor.current}`, {
+        const params = new URLSearchParams({ ids: ids.join(','), after: JSON.stringify(Object.fromEntries(ids.map((id) => [id, cursors.current.get(id) ?? 0]))) });
+        const response = await requestFetch(`/api/tasks/events/stream?${params.toString()}`, {
           headers: { accept: 'text/event-stream' }, signal: controller.signal,
         });
         if (!response.ok) {
@@ -2642,23 +2687,26 @@ function TaskStream({ task, conversationID, onState }: {
             details: { request_id: response.headers.get('x-request-id'), trace_id: traceID } });
         }
         if (!response.body) throw new ApiError({ message: 'Task event stream response has no body', code: 'unavailable', status: response.status });
-        if (!disposed && !resyncing) onState(task.id, 'connected');
+        if (!disposed && !resyncing) for (const id of ids) onState(id, 'connected');
         await consumeServerSentEvents(response, (event) => {
           if (taskEventTypes.includes(event.event as (typeof taskEventTypes)[number])) consumeEvent(event.event, event.data);
         }, controller.signal);
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) resync(ids, 1500);
       } catch {
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) resync(ids, 1500);
       }
     };
     void connect();
     return () => {
       disposed = true;
       if (retry !== undefined) clearTimeout(retry);
-      if (snapshotRefresh !== undefined) clearTimeout(snapshotRefresh);
+      for (const timer of snapshotRefreshes.values()) clearTimeout(timer);
+      for (const timer of messageRefreshes.values()) clearTimeout(timer);
+      workDetailRefreshes.clear();
       controller.abort();
+      for (const id of ids) onState(id, null);
     };
-  }, [client, conversationID, generation, onState, task.id, terminal]);
+  }, [client, generation, onState, taskSignature]);
   return null;
 }
 
@@ -2783,9 +2831,18 @@ export function Assistant() {
   const [clarificationInteractions, setClarificationInteractions] = useState<Record<string, ClarificationInteraction>>({});
   const clarificationSubmissionsInFlight = useRef(new Set<string>());
   const [taskEventFeeds, setTaskEventFeeds] = useState<Record<string, TaskFeedState>>({});
-  const setTaskEventFeed = useCallback((id: string, state: TaskFeedState) => {
-    setTaskEventFeeds((current) => current[id] === state ? current : { ...current, [id]: state });
+  const setTaskEventFeed = useCallback((id: string, state: TaskFeedState | null) => {
+    setTaskEventFeeds((current) => {
+      if (state === null) {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      }
+      return current[id] === state ? current : { ...current, [id]: state };
+    });
   }, []);
+  const taskEventsConnected = Object.values(taskEventFeeds).some((state) => state === 'connected');
   const handledNavigationTaskID = useRef<string | null>(null);
   const [enableExecutionConfirmationOpen, setEnableExecutionConfirmationOpen] = useState(false);
   const enableExecutionAttempt = useRef<{ userID: string; epoch: number; key: string } | null>(null);
@@ -2918,6 +2975,34 @@ export function Assistant() {
     pdfPreparationControllers.current.clear();
   }, []);
   const [visibleSideConversationCount, setVisibleSideConversationCount] = useState(5);
+  const [networkAvailability, setNetworkAvailability] = useState<NetworkAvailability>(() =>
+    typeof navigator !== 'undefined' && navigator.onLine ? 'checking' : 'offline');
+  const networkAvailabilityRef = useRef(networkAvailability);
+  const updateNetworkAvailability = useCallback((next: NetworkAvailability) => {
+    const current = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : next;
+    networkAvailabilityRef.current = current;
+    setNetworkAvailability((previous) => previous === current ? previous : current);
+  }, []);
+  useEffect(() => {
+    const onOffline = () => updateNetworkAvailability('offline');
+    const onOnline = () => updateNetworkAvailability('checking');
+    const onNetworkError = () => updateNetworkAvailability('offline');
+    const onNetworkRecovered = () => updateNetworkAvailability('online');
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('morde:api-network-error', onNetworkError);
+    window.addEventListener('morde:api-network-recovered', onNetworkRecovered);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('morde:api-network-error', onNetworkError);
+      window.removeEventListener('morde:api-network-recovered', onNetworkRecovered);
+    };
+  }, [updateNetworkAvailability]);
+  const canSendConversationMessage = networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine;
+  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline'
+    ? '网络已断开，恢复连接后才能发送消息。'
+    : '正在确认服务连接，确认后即可发送消息。';
   const capabilities = useQuery({ queryKey: ['service-capabilities'], queryFn: portalApi.capabilities });
   const taskActivityIdentity = useRef<{ actorID: string; serviceInstanceID: string } | null>(null);
   useEffect(() => {
@@ -3345,9 +3430,18 @@ export function Assistant() {
     queryFn: ({ pageParam }) => portalApi.conversationMessages(conversationID!, pageParam),
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     enabled: Boolean(conversationID),
-    refetchInterval: (query) => !isResourceNoLongerAccessible(query.state.error) && query.state.data?.pages.some((page) => page.items.some((item) =>
-      item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
-      ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? ''))) ? 2000 : false,
+    refetchInterval: (query) => {
+      if (isResourceNoLongerAccessible(query.state.error)) return false;
+      const activeMessages = query.state.data?.pages.flatMap((page) => page.items).filter((item) =>
+        item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
+        ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? '')) ?? [];
+      if (!activeMessages.length) return false;
+      const needsPolling = activeMessages.some((item) => {
+        const taskID = item.task_id ?? item.related_task_id;
+        return !taskID || taskEventFeeds[taskID] !== 'connected';
+      });
+      return needsPolling || !taskEventsConnected ? 15_000 : false;
+    },
   });
   const conversationContentAccessRevoked = isResourceNoLongerAccessible(messages.error);
   const conversationMessageItems = conversationContentAccessRevoked ? [] : flattenConversationPages(messages.data);
@@ -3370,7 +3464,7 @@ export function Assistant() {
       retry: false,
       refetchOnWindowFocus: false,
       refetchInterval: (query: { state: { data: Awaited<ReturnType<typeof portalApi.conversationMessageRetryEligibility>> | undefined } }) =>
-        retryEligibilityNeedsRefresh(query.state.data) ? 2000 : false,
+        retryEligibilityNeedsRefresh(query.state.data) ? 10_000 : false,
       refetchIntervalInBackground: true,
     };
   }) });
@@ -3379,7 +3473,7 @@ export function Assistant() {
     if (!conversationID || !retrySnapshotNeedsRefresh) return;
     const refreshMessages = () => void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
     refreshMessages();
-    const timer = window.setInterval(refreshMessages, 2000);
+    const timer = window.setInterval(refreshMessages, 10_000);
     return () => window.clearInterval(timer);
   }, [client, conversationID, retrySnapshotNeedsRefresh]);
   const routingRetryEligibilityByMessageID = new Map(routingRetryCandidateMessages.map((item, index) =>
@@ -3498,13 +3592,13 @@ export function Assistant() {
   const waitingAccountTasks = useQuery({
     queryKey: ['assistant-account-tasks', 'waiting_user'],
     queryFn: () => portalApi.tasks({ status: 'waiting_user' }),
-    enabled: Boolean(user?.id), refetchInterval: (query) => query.state.data?.items.length ? 5000 : 30000,
+    enabled: Boolean(user?.id), refetchInterval: (query) => query.state.data?.items.length ? 30_000 : 60_000,
   });
   const recentConversationTasks = useQuery({
     queryKey: ['conversation-tasks', conversationID, 'recent'],
     queryFn: () => portalApi.conversationTasks(conversationID!, { view: 'recent' }),
     enabled: Boolean(conversationID) && taskPanelOpen,
-    refetchInterval: 30000,
+    refetchInterval: 60_000,
   });
   const conversationTaskItems = conversationContentAccessRevoked ? [] : conversationTasks.data?.items ?? [];
   const recentConversationTaskItems = conversationContentAccessRevoked ? [] : recentConversationTasks.data?.items ?? [];
@@ -4262,12 +4356,20 @@ export function Assistant() {
   };
 
   const sendMessage = async (entry: MessageOutboxEntry, reconcile: boolean) => {
+    if (networkAvailabilityRef.current !== 'online' || !navigator.onLine) {
+      await outbox.change(entry.scope, entry.message.request.client_message_id, (current) => ({
+        ...current, status: current.status === 'accepted' ? 'accepted' : 'pending',
+        error: '网络已断开，消息保留在本机；恢复连接后再发送。',
+      })).catch(() => undefined);
+      return;
+    }
     let { scope, message } = entry;
     const id = message.request.client_message_id;
     if (sendingMessageIDs.current.has(id)) return;
     sendingMessageIDs.current.add(id);
     let accepted = message.status === 'accepted' && Boolean(message.messageID);
     const checkScope = () => {
+      if (networkAvailabilityRef.current !== 'online' || !navigator.onLine) throw new OfflineMessageError();
       if (!activeOutboxScope.current || scope !== activeOutboxScope.current || scope === outbox.unknownScope || !message.actorID
         || message.actorID !== user?.id || !message.serviceInstanceID || message.serviceInstanceID !== capabilities.data?.service_instance_id) {
         throw new Error('账号或服务尚未确认，消息保留在本机。');
@@ -4399,10 +4501,12 @@ export function Assistant() {
       void client.invalidateQueries({ queryKey: ['conversation-tasks', targetID] });
     } catch (error) {
       const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
+      const offline = error instanceof OfflineMessageError;
       const details = error instanceof ApiError && error.status === 409
-        ? '账号、服务或消息状态已变化，消息保留在本机，请核对后重试。' : errorDetails(error).message;
+        ? '账号、服务或消息状态已变化，消息保留在本机，请核对后重试。'
+        : offline ? error.message : errorDetails(error).message;
       await outbox.change(scope, id, (current) => ({ ...current,
-        status: accepted ? 'accepted' : uncertain ? 'unknown' : 'failed', error: details }))
+        status: accepted ? 'accepted' : offline ? 'pending' : uncertain ? 'unknown' : 'failed', error: details }))
         .catch(() => notify('无法更新本地消息状态，消息将保留等待核对。', 'error'));
     } finally {
       sendingMessageIDs.current.delete(id);
@@ -4791,6 +4895,7 @@ export function Assistant() {
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canSendConversationMessage) return;
     if (savingMessageRef.current || preparingAttachmentCountRef.current > 0 || composerAttachments.some((item) => item.needsPreparation)) return;
     const text = content;
     if (!text.trim() && !composerAttachments.length) return;
@@ -5525,7 +5630,7 @@ export function Assistant() {
           ? <TaskStepDetails key={JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', task.conversation_id,
             task.id, step.id, task.current_revision ?? null, step.task_revision ?? null])}
             task={task} step={step} conversationID={task.conversation_id} actorID={user?.id ?? ''}
-            serviceInstanceID={capabilities.data?.service_instance_id ?? ''} />
+            serviceInstanceID={capabilities.data?.service_instance_id ?? ''} eventConnected={taskEventFeeds[task.id] === 'connected'} />
           : <div className="task-step-detail" aria-label="步骤结果"><p>{safeTaskActivityText(scopeStep ? scopeAttention.detail :
             candidateStep ? candidateAttention.detail : unboundCandidateSummary ? '该记录与当前交付版本的对应关系尚未确认。' : taskActivityStepSummary(step)).value}</p></div>}
       </div>;
@@ -5582,6 +5687,7 @@ export function Assistant() {
           return <Group key={JSON.stringify([task.id, group.agentID, user?.id, capabilities.data?.service_instance_id])}
             task={task} group={group} actorID={user?.id ?? ''}
             serviceInstanceID={capabilities.data?.service_instance_id ?? ''} conversationID={task.conversation_id}
+            eventConnected={taskEventFeeds[task.id] === 'connected'}
             onOpenRecord={openActivityRecord} renderStep={renderActivityStep} />;
         })}
         <p className="muted task-work-empty" role="status">{task.status === 'queued' ? '任务已收到，等待开始处理。'
@@ -5882,7 +5988,7 @@ export function Assistant() {
           <h2>{conversationID && conversationID === mainConversationID ? '主会话' : selectedConversationTitle}</h2>
           <p>{conversationID && conversationID === mainConversationID ? '与 Morde 对话' : selectedLocalDraftKey || conversationID ? '旁聊' : '与 Morde 对话'}</p>
         </header>
-        {streamedTasks.map((task) => <TaskStream key={task.id} task={task} conversationID={task.conversation_id} onState={setTaskEventFeed} />)}
+        <TaskEventStream tasks={streamedTasks} onState={setTaskEventFeed} />
         <div className={`conversation-view${!conversationID || showConversationWelcome ? ' conversation-view-welcome' : ''}`} aria-live="polite" ref={conversationView} onScroll={(event) => {
           const view = event.currentTarget;
           const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
@@ -6253,14 +6359,16 @@ export function Assistant() {
                   setContent(value);
                 }} />
                 {preparingAttachmentCount > 0 && <button type="button" className="button button-secondary" onClick={cancelComposerAttachmentPreparation}>取消读取</button>}
-                <button className="button button-primary assistant-send" type="submit" disabled={!composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length)}>
+                <button className="button button-primary assistant-send" type="submit" disabled={!canSendConversationMessage || !composerDraftReady || savingMessage || preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) || (!content.trim() && !composerAttachments.length)}>
                   {preparingAttachmentCount > 0 || composerAttachments.some((item) => item.needsPreparation) ? '读取附件…' : savingMessage ? '保存中…' : '发送'}
                   <svg className="assistant-send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-5 5 5-5 5 5" /></svg>
                 </button>
               </div>
             </div>
           </form>
-          <p className="assistant-composer-hint">Enter 发送 · Shift + Enter 换行</p>
+          <p className="assistant-composer-hint" role={!canSendConversationMessage ? 'status' : undefined}>
+            {canSendConversationMessage ? 'Enter 发送 · Shift + Enter 换行' : sendBlockMessage}
+          </p>
         </section>
       </div>
       {taskPanelOpen && <aside id="assistant-task-panel" className="assistant-task-panel" aria-label="用户任务与文件侧边栏">

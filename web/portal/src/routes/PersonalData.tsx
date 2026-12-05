@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link, useLocation } from 'react-router';
 import { newIdempotencyKey, portalApi } from '../app/api';
 import { isTransientNetworkError } from '../api/errors';
@@ -44,7 +44,7 @@ const sections: Array<{ id: Section; title: string }> = [
   { id: 'ideas', title: '灵感' }, { id: 'library', title: '资源库' }, { id: 'preferences', title: '偏好' },
 ];
 
-function personalAPIFor(serviceInstanceID: string | undefined, actorID: string | undefined): PersonalDataAPI {
+export function personalAPIFor(serviceInstanceID: string | undefined, actorID: string | undefined): PersonalDataAPI {
   const base = portalApi as unknown as PersonalDataAPI;
   if (!serviceInstanceID || !actorID) return base;
   return {
@@ -728,7 +728,7 @@ export function PersonalData() {
       {memoryObjects.length === 0 ? <p className="muted">暂无记忆。</p> : <ScreenPagination
         items={memoryObjects} getKey={(item) => item.object_id} estimatedItemHeight={156} height={300}
         ariaLabel="已保存记忆" className="personal-data-pager"
-        renderItem={(item) => <MemoryRow key={`${storeScope}:${item.object_id}`} item={item}
+        renderItem={(item) => <MemoryRow key={`${storeScope}:${item.object_id}`} item={item} scopeKey={storeScope ?? ''}
           api={personalAPI} canRestore={Boolean(state.snapshotComplete && !syncing && serviceInstanceID)}
           canProposeRule={Boolean(state.objects[personalObjectKey('memory', item.object_id)]?.revision === item.revision)}
           onSave={(body) => void saveObject('memory', item.object_id, body)}
@@ -919,8 +919,9 @@ function SoulEditor({ value, hasConflict, onSave, onDelete, onInvalid }: {
   </>;
 }
 
-function MemoryRow({ item, api, canRestore, canProposeRule, onSave, onRestore, onProposeRule, onDelete }: {
+function MemoryRow({ item, scopeKey, api, canRestore, canProposeRule, onSave, onRestore, onProposeRule, onDelete }: {
   item: PersonalObject;
+  scopeKey: string;
   api: PersonalDataAPI;
   canRestore: boolean;
   canProposeRule: boolean;
@@ -929,7 +930,6 @@ function MemoryRow({ item, api, canRestore, canProposeRule, onSave, onRestore, o
   onProposeRule: () => void;
   onDelete: () => void;
 }) {
-  const { notify } = useToast();
   const itemBodySignature = JSON.stringify(item.body);
   const draftSignature = JSON.stringify([item.object_id, item.revision, itemBodySignature]);
   const [draft, setDraft] = useState(() => ({
@@ -953,53 +953,36 @@ function MemoryRow({ item, api, canRestore, canProposeRule, onSave, onRestore, o
     });
   };
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [history, setHistory] = useState<PersonalMemoryRevision[] | null>(null);
-  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState<string | null>(null);
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
-  const requestVersion = useRef(0);
   const historySectionRef = useRef<HTMLElement | null>(null);
-  useEffect(() => () => { requestVersion.current++; }, [api, item.object_id]);
+  const historyQuery = useInfiniteQuery({
+    queryKey: ['personal-memory-history', scopeKey, item.object_id],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam }) => {
+      const page = await api.personalMemoryHistory(item.object_id, pageParam ?? undefined, 25);
+      if (!page || !Array.isArray(page.items) || !(page.next_cursor === null || typeof page.next_cursor === 'string')) {
+        throw new Error('记忆历史响应格式无效。');
+      }
+      return page;
+    },
+    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    enabled: historyOpen,
+  });
+  const history = historyQuery.data?.pages.flatMap((page) => page.items) ?? null;
+  const historyLoading = historyQuery.isFetching;
+  const historyError = historyQuery.isError
+    ? isTransientNetworkError(historyQuery.error) ? '网络异常，记忆历史暂时无法读取。'
+      : historyQuery.error instanceof Error ? historyQuery.error.message : '无法读取记忆历史。'
+    : null;
   useEffect(() => {
     if (!historyOpen) return;
     const target = historySectionRef.current?.querySelector<HTMLElement>('.memory-history-revision')
       ?? historySectionRef.current;
     target?.scrollIntoView?.({ block: 'nearest' });
   }, [historyOpen, history?.length]);
-  const loadHistory = async (cursor?: string) => {
-    const request = ++requestVersion.current;
-    setHistoryLoading(true);
-    setHistoryError(null);
-    try {
-      const page = await api.personalMemoryHistory(item.object_id, cursor, 25);
-      if (requestVersion.current !== request) {
-        setHistoryError('记忆范围已变化，历史结果未采用。请重试。');
-        setHistoryLoading(false);
-        return;
-      }
-      if (!page || !Array.isArray(page.items) ||
-          !(page.next_cursor === null || typeof page.next_cursor === 'string')) {
-        throw new Error('记忆历史响应格式无效。');
-      }
-      setHistory((current) => cursor && current ? [...current, ...page.items] : page.items);
-      setHistoryCursor(page.next_cursor);
-    } catch (error) {
-      if (requestVersion.current === request) {
-        const message = isTransientNetworkError(error)
-          ? '网络异常，记忆历史暂时无法读取。'
-          : error instanceof Error ? error.message : '无法读取记忆历史。';
-        setHistoryError(message);
-        if (isTransientNetworkError(error)) notify(message, 'error');
-      }
-    } finally {
-      if (requestVersion.current === request) setHistoryLoading(false);
-    }
-  };
   const toggleHistory = () => {
     const open = !historyOpen;
     setHistoryOpen(open);
-    if (open && history === null) void loadHistory();
   };
   const restore = async (revision: PersonalMemoryRevision) => {
     if (!revision.restorable || !revision.body || revision.revision === item.revision || !canRestore) return;
@@ -1019,7 +1002,7 @@ function MemoryRow({ item, api, canRestore, canProposeRule, onSave, onRestore, o
     {restoreNotice && <p className="muted" role="status">{restoreNotice}</p>}
     {historyOpen && <section ref={historySectionRef} className="memory-history" aria-label="记忆历史版本">
       {historyLoading && <p className="muted" role="status">正在读取记忆历史…</p>}
-      {historyError && <p className="error-inline" role="alert">历史读取失败：{historyError} <button type="button" className="button button-small button-secondary" disabled={historyLoading} onClick={() => void loadHistory()}>重试</button></p>}
+      {historyError && <p className="error-inline" role="alert">历史读取失败：{historyError} <button type="button" className="button button-small button-secondary" disabled={historyLoading} onClick={() => void historyQuery.refetch()}>重试</button></p>}
       {history?.map((revision) => <article className="memory-history-revision" key={revision.revision}>
         <div><strong>第 {revision.revision} 版</strong><small>{Number.isFinite(Date.parse(revision.changed_at)) ? new Date(revision.changed_at).toLocaleString() : '时间未知'}</small></div>
         {revision.revision === item.revision ? <small>当前版本</small>
@@ -1033,8 +1016,8 @@ function MemoryRow({ item, api, canRestore, canProposeRule, onSave, onRestore, o
           disabled={!canRestore} onClick={() => void restore(revision)}>恢复此版本</button>}
       </article>)}
       {history !== null && history.length === 0 && <p className="muted">暂无历史版本。</p>}
-      {historyCursor && <button type="button" className="button button-small button-secondary" disabled={historyLoading}
-        onClick={() => void loadHistory(historyCursor)}>{historyLoading ? '正在读取…' : '加载更多历史'}</button>}
+      {historyQuery.hasNextPage && <button type="button" className="button button-small button-secondary" disabled={historyLoading}
+        onClick={() => void historyQuery.fetchNextPage()}>{historyLoading ? '正在读取…' : '加载更多历史'}</button>}
     </section>}
   </article>;
 }

@@ -881,6 +881,7 @@ func (h *api) registerTasks(group *gin.RouterGroup, service TaskService) {
 	}
 	group.POST("/tasks/:id/approvals/:approval_id/responses", h.respondToTaskApproval(service))
 	group.GET("/tasks/:id/events", h.streamTaskEvents(service))
+	group.GET("/tasks/events/stream", h.streamTaskEventsMultiplex(service))
 }
 
 type taskModelRecoveryRetryRequest struct {

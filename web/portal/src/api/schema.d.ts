@@ -4684,6 +4684,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/events/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream events for the current PC conversation tasks
+         * @description Streams durable events for up to four authorized Tasks over one connection. The after query is a JSON object mapping Task IDs to their individual event sequences. Disconnecting the stream does not cancel any Task; expired cursors emit task.snapshot_required for the affected Task.
+         */
+        get: operations["streamTaskEventsMultiplex"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/clients": {
         parameters: {
             query?: never;
@@ -20362,6 +20382,41 @@ export interface operations {
                 };
             };
             /** @description No newer events for an already terminal task */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamTaskEventsMultiplex: {
+        parameters: {
+            query: {
+                /** @description Comma-separated, unique Task IDs (maximum four). */
+                ids: string;
+                /** @description JSON object mapping each Task ID to its nonnegative event sequence. */
+                after?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-sent Task events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description All listed Tasks are terminal and their event cursors are current */
             204: {
                 headers: {
                     [name: string]: unknown;

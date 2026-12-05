@@ -1,7 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router';
-import type { ReactNode } from 'react';
-import { AuthProvider } from './app/auth';
+import { useEffect, useMemo, type ReactNode } from 'react';
+import { AuthProvider, useAuth } from './app/auth';
+import { portalApi } from './app/api';
 import { AdminGuard, RouteGuard } from './app/RouteGuard';
 import { ToastNoticeCenter, ToastProvider } from './app/toast';
 import { PortalLayout, PortalNavigationHistoryProvider } from './components/PortalLayout';
@@ -19,7 +20,8 @@ import { Register } from './routes/Register';
 import { ChangePassword } from './routes/ChangePassword';
 import { NewHost } from './routes/NewHost';
 import { Notifications } from './routes/Notifications';
-import { PersonalData } from './routes/PersonalData';
+import { PersonalData, personalAPIFor } from './routes/PersonalData';
+import { PersonalDataStore, synchronizePersonalData } from './routes/personal-data-store';
 import { Projects } from './routes/Projects';
 import { Codex } from './routes/Codex';
 import { Reviews } from './routes/Reviews';
@@ -41,8 +43,28 @@ import { AdminSettings } from './routes/admin/AdminSettings';
 import { AdminEvaluationBatches } from './routes/admin/AdminEvaluationBatches';
 import { RecoverablePageBoundary } from './app/PageErrorBoundary';
 import { RecoverableError } from './components/RecoverableError';
+import { DesktopAssistantCacheBootstrap } from './app/desktop-assistant-cache';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true } } });
+const localQueryRetentionMs = 180 * 24 * 60 * 60_000;
+const assistantCacheGroups: Array<[readonly unknown[], number]> = [
+  [['auth', 'me'], 30_000], [['assistant-main-conversation-cache'], 30_000], [['assistant-recent-conversation'], 30_000],
+  [['conversations'], 30_000], [['conversation'], 30_000], [['conversation-preview'], 30_000],
+  [['conversation-messages'], 60_000], [['conversation-tasks'], 15_000], [['assistant-account-tasks'], 15_000],
+  [['task'], 24 * 60 * 60_000], [['task-step-detail'], 5 * 60_000], [['task-activity'], 15_000],
+  [['task-activity-after'], 15_000], [['task-activity-content'], 5 * 60_000], [['task-candidate-workspace-diff'], 30_000],
+  [['personal-memory-history'], 5 * 60_000], [['projects'], 60_000], [['project'], 60_000],
+  [['project-conversations'], 30_000], [['project-conversation-messages'], 60_000], [['project-conversation-task'], 60_000],
+  [['project-work-items'], 30_000], [['project-workspace-files'], 30_000], [['project-task-candidates'], 30_000],
+  [['project-task-hosts'], 30_000], [['project-task-workspaces'], 30_000], [['project-resources'], 60_000],
+  [['project-members'], 60_000], [['project-budget'], 60_000], [['project-budget-ledger'], 60_000],
+  [['goals'], 60_000], [['schedules'], 60_000], [['schedule-personal-data'], 60_000],
+  [['assistant-composer-drafts'], 60_000], [['my-agent-workspace'], 60_000], [['agent-workspace-entries'], 60_000],
+  [['user-preferences'], 5 * 60_000],
+];
+for (const [queryKey, staleTime] of assistantCacheGroups) {
+  queryClient.setQueryDefaults(queryKey, { staleTime, gcTime: localQueryRetentionMs });
+}
 
 function NotFound() {
   return <RecoverableError title="找不到这个页面" message="地址可能已经失效，或页面暂时无法访问。" />;
@@ -92,8 +114,32 @@ function StandaloneToastPage({ children }: { children: ReactNode }) {
   return <><ToastNoticeCenter autoOpenErrors overlay />{children}</>;
 }
 
+function PersonalDataPersistenceBootstrap() {
+  const { user } = useAuth();
+  const capabilities = useQuery({
+    queryKey: ['service-capabilities'], queryFn: portalApi.capabilities,
+    enabled: Boolean(user), staleTime: 5 * 60_000, retry: false,
+  });
+  const serviceInstanceID = capabilities.data?.service_instance_id;
+  const store = useMemo(() => user ? new PersonalDataStore(user.id, window.location.origin, undefined, serviceInstanceID) : null,
+    [user?.id, serviceInstanceID]);
+  const api = useMemo(() => personalAPIFor(serviceInstanceID, user?.id), [serviceInstanceID, user?.id]);
+  useEffect(() => {
+    if (!store || !serviceInstanceID || !user?.id) return undefined;
+    let active = true;
+    const synchronize = () => { void synchronizePersonalData(store, api, () => active); };
+    synchronize();
+    window.addEventListener('online', synchronize);
+    return () => {
+      active = false;
+      window.removeEventListener('online', synchronize);
+    };
+  }, [api, serviceInstanceID, store, user?.id]);
+  return null;
+}
+
 function UserRoutes() {
-  return <Routes>
+  return <><PersonalDataPersistenceBootstrap /><Routes>
     <Route path="/login" element={<StandaloneToastPage><Login /></StandaloneToastPage>} />
     <Route path="/register" element={<StandaloneToastPage><Register /></StandaloneToastPage>} />
     <Route path="/download" element={<StandaloneToastPage><Downloads /></StandaloneToastPage>} />
@@ -124,7 +170,7 @@ function UserRoutes() {
       </Route>
     </Route>
     <Route path="*" element={<NotFound />} />
-  </Routes>;
+  </Routes></>;
 }
 
 function AdminRoutes() {
@@ -158,9 +204,11 @@ function AdminRoutes() {
 
 export default function App() {
   return <QueryClientProvider client={queryClient}>
-    <ToastProvider>
-      <BrowserRouter><PortalNavigationHistoryProvider><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><AuthProvider><UserRoutes /></AuthProvider></RecoverablePageBoundary></PortalNavigationHistoryProvider></BrowserRouter>
-    </ToastProvider>
+    <DesktopAssistantCacheBootstrap queryClient={queryClient}>
+      <ToastProvider>
+        <BrowserRouter><PortalNavigationHistoryProvider><RecoverablePageBoundary homePath="/assistant" homeLabel="返回助手"><AuthProvider><UserRoutes /></AuthProvider></RecoverablePageBoundary></PortalNavigationHistoryProvider></BrowserRouter>
+      </ToastProvider>
+    </DesktopAssistantCacheBootstrap>
   </QueryClientProvider>;
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
@@ -144,6 +145,230 @@ func (h *api) streamTaskEvents(service TaskService) gin.HandlerFunc {
 			}
 		}
 	}
+}
+
+const maxMultiplexedTaskEventStreams = 8
+const multiplexedTaskEventPollInterval = 3 * time.Second
+
+// streamTaskEventsMultiplex keeps the PC's active Task feeds on one SSE
+// connection. Cursors remain per Task because Task event sequences are local
+// to each Task. The bounded batch also bounds authorization and storage work.
+func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		principal, ok := principalFrom(c)
+		if !ok {
+			unauthenticated(c)
+			return
+		}
+		idsValue, ok := singleQuery(c, "ids")
+		if !ok {
+			return
+		}
+		ids := strings.Split(idsValue, ",")
+		if len(ids) == 0 || len(ids) > maxMultiplexedTaskEventStreams {
+			writeError(c, domain.InvalidArgument("ids", "task event stream is out of range"))
+			return
+		}
+		seen := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			if !domain.ValidTaskID(id) {
+				writeError(c, domain.InvalidArgument("ids", "task event stream is invalid"))
+				return
+			}
+			if _, exists := seen[id]; exists {
+				writeError(c, domain.InvalidArgument("ids", "task event stream contains duplicates"))
+				return
+			}
+			seen[id] = struct{}{}
+		}
+		afterValue, ok := singleQuery(c, "after")
+		if !ok {
+			return
+		}
+		if len(afterValue) > 2048 {
+			writeError(c, domain.InvalidArgument("after", "task event cursor is out of range"))
+			return
+		}
+		cursors := make(map[string]int64, len(ids))
+		if afterValue != "" {
+			var decoded map[string]int64
+			if err := json.Unmarshal([]byte(afterValue), &decoded); err != nil || len(decoded) > len(ids) {
+				writeError(c, domain.InvalidArgument("after", "task event cursor is invalid"))
+				return
+			}
+			for id, cursor := range decoded {
+				if _, exists := seen[id]; !exists || cursor < 0 {
+					writeError(c, domain.InvalidArgument("after", "task event cursor is invalid"))
+					return
+				}
+				cursors[id] = cursor
+			}
+		}
+		for _, id := range ids {
+			if _, exists := cursors[id]; !exists {
+				cursors[id] = 0
+			}
+		}
+
+		pages := make(map[string]app.TaskEventPage, len(ids))
+		for _, id := range ids {
+			page, err := service.ListEvents(c.Request.Context(), principal, id, cursors[id], 100)
+			if domain.CodeOf(err) == domain.CodeEventCursorExpired {
+				page.Items = nil
+			}
+			pages[id] = page
+			if err != nil && domain.CodeOf(err) != domain.CodeEventCursorExpired {
+				writeError(c, err)
+				return
+			}
+		}
+		if multiplexedEventsNeedSnapshot(pages, cursors) {
+			flusher, err := beginTaskEventStream(c)
+			if err != nil {
+				writeError(c, domain.NewError(domain.CodeInternal, "internal error"))
+				return
+			}
+			if err := writeMultiplexedTaskSnapshots(c.Writer, pages, cursors); err != nil {
+				return
+			}
+			flusher.Flush()
+			return
+		}
+		if err := validateMultiplexedTaskEvents(pages, cursors); err != nil {
+			writeError(c, domain.NewError(domain.CodeInternal, "internal error"))
+			return
+		}
+		if multiplexedTasksAreTerminal(pages, cursors) {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		flusher, err := beginTaskEventStream(c)
+		if err != nil {
+			writeError(c, domain.NewError(domain.CodeInternal, "internal error"))
+			return
+		}
+		if err := writeMultiplexedTaskEvents(c.Writer, pages, cursors); err != nil {
+			return
+		}
+		advanceMultiplexedTaskCursors(pages, cursors)
+		flusher.Flush()
+
+		poll := time.NewTicker(multiplexedTaskEventPollInterval)
+		keepalive := time.NewTicker(15 * time.Second)
+		defer poll.Stop()
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-c.Request.Context().Done():
+				return
+			case <-keepalive.C:
+				if _, err := fmt.Fprint(c.Writer, ": keep-alive\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			case <-poll.C:
+				pages = make(map[string]app.TaskEventPage, len(ids))
+				for _, id := range ids {
+					page, err := service.ListEvents(c.Request.Context(), principal, id, cursors[id], 100)
+					if domain.CodeOf(err) == domain.CodeEventCursorExpired {
+						page.Items = nil
+					}
+					pages[id] = page
+					if err != nil && domain.CodeOf(err) != domain.CodeEventCursorExpired {
+						return
+					}
+				}
+				if multiplexedEventsNeedSnapshot(pages, cursors) {
+					if err := writeMultiplexedTaskSnapshots(c.Writer, pages, cursors); err == nil {
+						flusher.Flush()
+					}
+					return
+				}
+				if err := validateMultiplexedTaskEvents(pages, cursors); err != nil {
+					return
+				}
+				if err := writeMultiplexedTaskEvents(c.Writer, pages, cursors); err != nil {
+					return
+				}
+				advanceMultiplexedTaskCursors(pages, cursors)
+				flusher.Flush()
+				if multiplexedTasksAreTerminal(pages, cursors) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func multiplexedEventsNeedSnapshot(pages map[string]app.TaskEventPage, cursors map[string]int64) bool {
+	for id, page := range pages {
+		if page.CurrentSequence > cursors[id] && len(page.Items) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMultiplexedTaskEvents(pages map[string]app.TaskEventPage, cursors map[string]int64) error {
+	for id, page := range pages {
+		if err := validateTaskEvents(page.Items, cursors[id]); err != nil {
+			return err
+		}
+		for _, event := range page.Items {
+			if event.TaskID != id || event.Sequence > page.CurrentSequence {
+				return errors.New("multiplexed task event identity is invalid")
+			}
+		}
+	}
+	return nil
+}
+
+func writeMultiplexedTaskEvents(writer gin.ResponseWriter, pages map[string]app.TaskEventPage, cursors map[string]int64) error {
+	for id, page := range pages {
+		if err := writeTaskEvents(writer, page.Items); err != nil {
+			return err
+		}
+		if len(page.Items) > 0 {
+			cursors[id] = page.Items[len(page.Items)-1].Sequence
+		}
+	}
+	return nil
+}
+
+func writeMultiplexedTaskSnapshots(writer gin.ResponseWriter, pages map[string]app.TaskEventPage, cursors map[string]int64) error {
+	for id, page := range pages {
+		if page.CurrentSequence <= cursors[id] || len(page.Items) > 0 {
+			continue
+		}
+		data, err := json.Marshal(struct {
+			TaskID   string `json:"task_id"`
+			Sequence int64  `json:"sequence"`
+		}{TaskID: id, Sequence: page.CurrentSequence})
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(writer, "event: task.snapshot_required\ndata: %s\n\n", data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func advanceMultiplexedTaskCursors(pages map[string]app.TaskEventPage, cursors map[string]int64) {
+	for id, page := range pages {
+		if len(page.Items) > 0 {
+			cursors[id] = page.Items[len(page.Items)-1].Sequence
+		}
+	}
+}
+
+func multiplexedTasksAreTerminal(pages map[string]app.TaskEventPage, cursors map[string]int64) bool {
+	for id, page := range pages {
+		if !isTerminalTaskStatus(page.Status) || cursors[id] < page.CurrentSequence {
+			return false
+		}
+	}
+	return true
 }
 
 func beginTaskEventStream(c *gin.Context) (http.Flusher, error) {

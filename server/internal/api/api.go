@@ -657,7 +657,7 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments/:client_attachment_id/content",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments-by-id/:attachment_id",
 			"/api/projects/:id/conversations/:conversation_id/messages/:message_id/attachments-by-id/:attachment_id/content",
-			"/api/tasks", "/api/tasks/:id", "/api/tasks/:id/steps/:step_id", "/api/tasks/:id/events",
+			"/api/tasks", "/api/tasks/:id", "/api/tasks/:id/steps/:step_id", "/api/tasks/:id/events", "/api/tasks/events/stream",
 			"/api/tasks/:id/activity", "/api/tasks/:id/activity/:record_id",
 			"/api/tasks/:id/workspace-view-deletions", "/api/hub", "/api/personal-data/:type/:id", "/api/personal-data/:type/:id/history", "/api/personal-data/quota",
 			"/api/personal-data/attachments/:attachment_id",

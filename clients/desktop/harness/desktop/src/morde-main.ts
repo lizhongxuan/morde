@@ -808,9 +808,9 @@ function accountProfileID(origin: string, accountName: string): string { return 
 function profileID(auth: Credentials): string {
   return createHash("sha256").update(`${auth.origin}\0${auth.serviceInstanceID}\0${auth.accountName}\0${auth.installationId}`).digest("hex");
 }
-function profileFile(name: "mappings" | "project-mappings" | "sync-checkpoint" | "workspace-sync" | "handoff" | "live-sync" | "codex"): string {
+function profileFile(name: "mappings" | "project-mappings" | "sync-checkpoint" | "workspace-sync" | "handoff" | "live-sync" | "codex" | "assistant-cache"): string {
   if (!activeProfile) throw new Error("Log in before changing local Workspace state");
-  return `${name}-${activeProfile}.${name === "workspace-sync" || name === "live-sync" || name === "codex" ? "bin" : "json"}`;
+  return `${name}-${activeProfile}.${name === "workspace-sync" || name === "live-sync" || name === "codex" || name === "assistant-cache" ? "bin" : "json"}`;
 }
 function savePrivate(name: string, value: string | Buffer): void {
   const target = settingsPath(name);
@@ -818,6 +818,32 @@ function savePrivate(name: string, value: string | Buffer): void {
   const pending = `${target}.${randomUUID()}.tmp`;
   writeFileSync(pending, value, { mode: 0o600 });
   renameSync(pending, target);
+}
+
+const assistantQueryCacheMaxBytes = 64 * 1024 * 1024;
+function readAssistantQueryCache(): string | null {
+  if (!credentials || !activeProfile || !safeStorageReady()) return null;
+  try {
+    const encrypted = readFileSync(settingsPath(profileFile("assistant-cache")));
+    if (encrypted.byteLength > assistantQueryCacheMaxBytes + 64 * 1024) return null;
+    const serialized = safeStorage.decryptString(encrypted);
+    return Buffer.byteLength(serialized, "utf8") <= assistantQueryCacheMaxBytes ? serialized : null;
+  } catch { return null; }
+}
+
+function writeAssistantQueryCache(value: unknown): { saved: boolean } {
+  if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > assistantQueryCacheMaxBytes || !safeStorageReady()) {
+    throw new Error("本机对话缓存超出安全存储范围");
+  }
+  savePrivate(profileFile("assistant-cache"), safeStorage.encryptString(value));
+  return { saved: true };
+}
+
+function clearAssistantQueryCache(): { cleared: boolean } {
+  if (!activeProfile) return { cleared: true };
+  try { rmSync(settingsPath(profileFile("assistant-cache")), { force: true }); }
+  catch { throw new Error("无法清理本机对话缓存"); }
+  return { cleared: true };
 }
 
 function validHandoffRecord(value: unknown): value is HandoffRecord {
@@ -2598,6 +2624,16 @@ function trustedAssistantVoiceEvent(event: { sender: WebContents; senderFrame: {
     event.senderFrame === event.sender.mainFrame && isTrustedAssistantPage(event.sender.getURL(), portalOriginFor(auth)));
 }
 
+function assistantPageBridgeHandler(channel: string, fn: (...args: unknown[]) => Promise<unknown> | unknown): void {
+  ipcMain.handle(channel, async (event, ...args: unknown[]) => {
+    const auth = credentials;
+    if (!auth || !trustedAssistantVoiceEvent(event, auth)) throw new Error("Invalid Morde Assistant page");
+    if (logoutInProgress) throw new Error("Sign-out is in progress");
+    if (credentialExpired(auth.clientExpiresAt)) { clearAuthorization(); throw new Error("Authorization expired or revoked"); }
+    try { return await fn(...args); } catch (error) { return sendError(error); }
+  });
+}
+
 function voiceRecordingPermissionAllowed(
   contents: WebContents | null,
   requestingUrl: string | undefined,
@@ -3699,6 +3735,9 @@ function register(): void {
   handler("morde:project-upload", uploadProject);
   handler("morde:project-local-status", projectLocalStatus);
   portalBridgeHandler("morde:portal-state", () => publicPortalProjectState(), true);
+  assistantPageBridgeHandler("morde:portal-assistant-cache-read", readAssistantQueryCache);
+  assistantPageBridgeHandler("morde:portal-assistant-cache-write", (value) => writeAssistantQueryCache(value));
+  assistantPageBridgeHandler("morde:portal-assistant-cache-clear", clearAssistantQueryCache);
   accountSettingsBridgeHandler("morde:desktop-notification-settings", desktopNotificationSettings);
   accountSettingsBridgeHandler("morde:desktop-notification-toggle", setDesktopNotificationsEnabled);
   portalBridgeHandler("morde:portal-project-upload-targets", listProjectUploadTargets, true);

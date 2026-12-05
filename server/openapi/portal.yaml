@@ -6723,6 +6723,33 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         default: { $ref: '#/components/responses/Error' }
+  /api/tasks/events/stream:
+    get:
+      tags: [Tasks]
+      operationId: streamTaskEventsMultiplex
+      summary: Stream events for the current PC conversation tasks
+      description: Streams durable events for up to eight authorized Tasks over one connection. The after query is a JSON object mapping Task IDs to their individual event sequences. Disconnecting the stream does not cancel any Task; expired cursors emit task.snapshot_required for the affected Task.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - name: ids
+          in: query
+          required: true
+          description: Comma-separated, unique Task IDs (maximum eight).
+          schema: { type: string, minLength: 8, maxLength: 36 }
+        - name: after
+          in: query
+          description: JSON object mapping each Task ID to its nonnegative event sequence.
+          schema: { type: string, maxLength: 2048 }
+      responses:
+        '200':
+          description: Server-sent Task events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '204': { description: All listed Tasks are terminal and their event cursors are current }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
   /api/clients:
     get:
       tags: [Clients]

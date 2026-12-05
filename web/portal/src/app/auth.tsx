@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError } from '../api/client';
 import { portalApi } from './api';
+import { flushDesktopAssistantQueryCache } from './desktop-assistant-cache';
 import type { PortalUser } from './types';
 
 interface AuthContextValue {
@@ -33,7 +34,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     },
     retry: false,
-    staleTime: Infinity,
+    staleTime: 30_000,
   });
   const user = data ?? null;
   const loading = isPending;
@@ -44,12 +45,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => { await refetch(); }, [refetch]);
 
   const signIn = useCallback(async (name: string, password: string) => {
+    await clearUserQueries(queryClient);
+    queryClient.setQueryData(['auth', 'me'], null);
     const result = await portalApi.login(name, password);
     await clearUserQueries(queryClient);
     queryClient.setQueryData(['auth', 'me'], result.user);
   }, [queryClient]);
 
   const signOut = useCallback(async () => {
+    await flushDesktopAssistantQueryCache(queryClient).catch(() => undefined);
     await portalApi.logout();
     await clearUserQueries(queryClient);
     queryClient.setQueryData(['auth', 'me'], null);
