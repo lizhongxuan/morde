@@ -37,7 +37,7 @@
   - 修改：`server/internal/app/cloud_dsh_skills.go`、`server/internal/worker/cloud_dsh_jobs.go`、DSH 子任务与结果回收。对照 Hermes 的按需加载和委派行为，复用现有 Skill 和 `dsh_delegate` / `dsh_job_*`。
   - 验收：主 Agent 并行协调两个互不冲突的子任务，读取并汇总实际结果；失败、截断和未知结果不冒充成功。子任务权限与预算不超出父任务，停止一个不误停其他任务；Skill 不扩大权限。
 
-- [ ] **T06（本地 PC/iOS 回归已完成；当前 PC 消息读取 409 的修复已进入 release、尚未部署；测试机备份配置不完整；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
+- [ ] **T06（本地 PC/iOS 回归已完成；消息读取修复已进入 release；测试机发布预检因 SSH/TLS 无响应中断，尚未部署；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
   - 修改：本地隔离测试材料和本清单的验证记录。用 `make pc` 启动实际 `morde-pc`，连接回环服务和本机真实模型，验证普通对话、追问/纠正、工具失败、本地需求改动、缺陷修复和两个子 Agent 协作；另验证同账号 iOS 接续。
   - 验收：核心场景在同一候选上各运行三次，逐次记录自然度盲评、非必要追问、要求覆盖、真实完成情况、耗时和成本；核对产物及独立验证。C07/G13 本地素材可用时可作为样例；不能执行的项目如实记待验，整体验收保持待验，已完成的独立项照实记录。
   - 回归：运行 Runtime `npm test`；服务端运行 `make lint`、`make test race cover`、`make generate`，涉及 PostgreSQL 的改动另跑隔离数据库 `make it`；PC 和 iOS 分别运行对应测试。组件测试不替代真实客户端验收。
@@ -71,3 +71,6 @@
   - 后续只读核验：在专用 DSH Engine 中逐文件比对所有缓存镜像的 Runtime `src`、入口、package 清单及锁文件；发现 `sha256:af8d346c9d59ba91fe448d3efa45de53f87c391528bcc5afc4301d49f9ca3d9f` 与 release Runtime 源码匹配，当前环境仍指向不匹配的 `sha256:0333402b7c10d2468baa189b218fa4d9d719da7c26cba237ab1b6651bcc00046`。测试机环境文件还缺少 10 个 `CH_WORKSPACE_SYNC_*` / `CH_POSTGRES_WAL_ARCHIVE_DIR` 必需参数；现有挂载和目录只证明存储路径存在，不能替代 Relay 镜像、token、地址及状态目录配置。没有改环境文件或重启服务。
   - 当前请求复核：用户截图的 request/trace 对应 Portal 日志仍是 `GET /api/conversations/:id/messages` HTTP 409。只读 `systemctl` 显示 Portal 进程自 2026-12-04 19:57 CST 起未重启；源码工作区已在 `release@ecc6c983`（包含 `57a8acdb` 修复），但运行进程仍是旧二进制，因此用户端实际 bug 尚未修好。
   - 未部署：未替换二进制、未执行迁移或重启，也未绕过备份门禁；T06 的真实 PC 复验仍待补齐受支持的 Portal/Workspace sync 环境配置、让 DSH 镜像与候选 Runtime 源码一致、创建并验证本地离线备份包，再完成部署后复验。不能把“release 已有修复”表述为“用户端已修复”。
+  - 2026-12-05 最新截图复核：request ID `2b515666-3735-4205-b015-27cf8a4de20e` / trace ID `f00981e26ab18e2d2bef709d5da30154` 对应的仍是消息列表 `GET /api/conversations/:id/messages` HTTP 409；没有重放用户的 GitHub 周报任务。
+  - 2026-12-05 发布预检：测试机 `/opt/morde-src` 已是 `release@38196a84`。把 `/etc/cloudhost/cloudhost.env` 中的 `CH_CLOUD_DSH_IMAGE` 调整为与候选 Runtime 源码一致的镜像摘要，兼容性检查通过；旧环境文件保存在服务器 root-only 备份目录。只读候选预检读到迁移 `313/313` 并进入 P0 smoke，但随后服务器 SSH banner 和 Portal TLS 握手均超时，远程命令以连接超时结束。`build --dry-run` 不含服务重启步骤；连接中断后无法确认远端 smoke 是否自行结束或当前服务状态，故未运行部署命令，也未宣称已修复。
+  - 备份前置复核：活动配置明确 `workspace_sync_node.enabled=false`，保留关闭状态，不配置中继。PostgreSQL 当前 `archive_mode=off` 且 WAL 归档目录缺失；已有文件是逻辑 dump 和旧部署归档，没有可验证的离线备份清单。Docker v4 备份还检测到两个 Caddy 命名卷仍挂在运行中的 Caddy 容器上；当前没有停止服务、删除容器或创建备份包。线上端点 TCP 可连接但 SSH 无 banner、HTTPS TLS 握手超时，待服务器恢复响应后再继续安全备份与部署。
