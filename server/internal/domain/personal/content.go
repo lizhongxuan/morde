@@ -2,6 +2,7 @@ package personal
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"strings"
@@ -163,11 +164,12 @@ func ValidateObjectBody(objectType, objectID string, body []byte) error {
 		}
 	case ObjectTypeSkillCandidate:
 		var value SkillCandidateBody
-		if !decodePersonalObject(body, &value, "scope", "status", "name", "description", "content") || value.Scope != "personal" ||
+		if !decodePersonalObject(body, &value, "scope", "status", "name", "description", "content", "source") || value.Scope != "personal" ||
 			(value.Status != SkillCandidatePending && value.Status != SkillCandidateValidated && value.Status != SkillCandidateActive) ||
 			!validText(value.Name, 1, 80) || strings.TrimSpace(value.Name) != value.Name ||
 			!validText(value.Description, 1, 240) || strings.TrimSpace(value.Description) != value.Description ||
-			!validText(value.Content, 1, MaxSkillCandidateContentRunes) || strings.TrimSpace(value.Content) == "" {
+			!validText(value.Content, 1, MaxSkillCandidateContentRunes) || strings.TrimSpace(value.Content) == "" ||
+			(value.Source != nil && !ValidSkillCandidateSource(*value.Source)) {
 			return invalidPersonalBody()
 		}
 	case ObjectTypeSoul:
@@ -336,11 +338,49 @@ type RuleCandidateBody struct {
 // SkillCandidateBody stores a user-authored workflow. It remains inert until a
 // server-validated revision is explicitly activated by the account owner.
 type SkillCandidateBody struct {
-	Scope       string `json:"scope"`
-	Status      string `json:"status"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Content     string `json:"content"`
+	Scope       string                `json:"scope"`
+	Status      string                `json:"status"`
+	Name        string                `json:"name"`
+	Description string                `json:"description"`
+	Content     string                `json:"content"`
+	Source      *SkillCandidateSource `json:"source,omitempty"`
+}
+
+// SkillCandidateSource is a server-bound reference to one published, validated
+// Task result. It carries identity only; it never duplicates Task or chat text.
+// The PersonalData API treats the field as immutable and the server rechecks
+// the referenced TaskExperienceShadow row before activation and every read.
+type SkillCandidateSource struct {
+	Kind           string `json:"kind"`
+	TaskID         string `json:"task_id"`
+	ConversationID string `json:"conversation_id"`
+	TaskRevision   int64  `json:"task_revision"`
+	ResultSequence int64  `json:"result_sequence"`
+	ResultSHA256   string `json:"result_sha256"`
+	MessageID      string `json:"message_id"`
+	ClaimID        string `json:"claim_id"`
+	ShadowVersion  int64  `json:"shadow_version"`
+}
+
+const SkillCandidateSourceTaskValidationResult = "task_validation_result"
+
+func ValidSkillCandidateSource(value SkillCandidateSource) bool {
+	if value.Kind != SkillCandidateSourceTaskValidationResult || !domain.ValidTaskID(value.TaskID) || !domain.ValidConversationID(value.ConversationID) ||
+		value.TaskRevision < 0 || value.ResultSequence < 1 || !domain.ValidMessageID(value.MessageID) ||
+		value.ShadowVersion != 1 || len(value.ClaimID) == 0 || len(value.ClaimID) > 120 ||
+		strings.TrimSpace(value.ClaimID) != value.ClaimID || !utf8.ValidString(value.ClaimID) {
+		return false
+	}
+	for _, char := range value.ClaimID {
+		if unicode.IsControl(char) {
+			return false
+		}
+	}
+	if len(value.ResultSHA256) != 64 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value.ResultSHA256)
+	return err == nil && len(decoded) == 32 && hex.EncodeToString(decoded) == value.ResultSHA256
 }
 
 func isRuleCandidateID(value string) bool {

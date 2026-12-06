@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -190,6 +191,16 @@ func terminalDeliveryFactsForModelTest(modelID string, claim TaskTerminalDeliver
 func TestPostgresTerminalDeliveryModelProjectSettlementAndReplyRecovery(t *testing.T) {
 	f := newTerminalDeliveryModelIntegrationFixture(t)
 	ctx := context.Background()
+	for index := 0; index < 3; index++ {
+		callID := fmt.Sprintf("terminal-reserve-background-%03d", index+1)
+		digest := sha256.Sum256([]byte(callID))
+		background := app.ModelCallReservation{Source: app.ModelCallClient, Principal: f.principal, OwnerID: f.fence.InitiatorID,
+			ModelID: f.modelID, ProviderModel: "test-model", ConnectionVersion: f.modelVersion,
+			CallID: callID, RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+		if err := f.store.ReserveModelCall(ctx, background); err != nil {
+			t.Fatalf("reserve background call %d of 3 before terminal delivery: %v", index+1, err)
+		}
+	}
 	client := &terminalDeliveryModelClientIntegration{response: app.ModelResponse{Text: "The provider request failed before returning a usable response.",
 		StopReason: "stop", ProviderReportedModel: "test-model", Usage: app.ModelUsage{Known: true, InputTokens: 24, OutputTokens: 12}}}
 	gateway, err := app.NewModelGatewayService(f.store, terminalDeliveryModelResolverIntegration{version: f.modelVersion}, client,

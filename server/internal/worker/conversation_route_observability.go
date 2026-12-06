@@ -76,8 +76,25 @@ func (w *ConversationRouteWorker) applyObservedConversationRoute(ctx context.Con
 	snapshot app.ConversationRouteSnapshot, decision app.ConversationRouteDecision) error {
 	err := w.options.Actions.ApplyConversationRoute(ctx, claim, snapshot, decision)
 	if err != nil {
+		if w.metrics != nil && decision.Action == app.ConversationRouteReply {
+			w.metrics.replyOutcomes.WithLabelValues("failed").Inc()
+		}
 		w.conversationRouteTraceEvent(ctx, "route_apply_failed", "not_applied", string(domain.CodeOf(err)))
 		return err
+	}
+	if w.metrics != nil {
+		if decision.Action == app.ConversationRouteReply {
+			w.metrics.replyOutcomes.WithLabelValues("applied").Inc()
+			if !claim.Message.CreatedAt.IsZero() {
+				repliedAt := time.Now().UTC()
+				if claim.Message.CreatedAt.Before(repliedAt) {
+					w.metrics.acceptedToReply.Observe(repliedAt.Sub(claim.Message.CreatedAt).Seconds())
+				}
+			}
+		}
+		if decision.Acknowledge {
+			w.metrics.taskAcknowledgements.WithLabelValues("request_persisted").Inc()
+		}
 	}
 	w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
 	// Only log decisions coming from the bounded contract, never reply text.

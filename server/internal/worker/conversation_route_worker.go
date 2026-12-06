@@ -20,6 +20,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
@@ -108,12 +109,20 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if err != nil || !found {
 		return found, err
 	}
+	routeStartedAt := time.Now().UTC()
 	ctx, endTrace := w.startConversationRouteTrace(ctx, claim)
 	defer func() { endTrace(runErr) }()
-	if w.metrics != nil && !claim.Message.CreatedAt.IsZero() {
-		claimedAt := time.Now().UTC()
-		if claim.Message.CreatedAt.Before(claimedAt) {
-			w.metrics.receiptAgeAtClaim.Observe(claimedAt.Sub(claim.Message.CreatedAt).Seconds())
+	if w.metrics != nil {
+		w.metrics.routeEvents.WithLabelValues("route_start").Inc()
+		if claim.RouteAttempt == 1 {
+			w.metrics.routeEvents.WithLabelValues("first_route_start").Inc()
+		}
+		if !claim.Message.CreatedAt.IsZero() && claim.Message.CreatedAt.Before(routeStartedAt) {
+			receiptAge := routeStartedAt.Sub(claim.Message.CreatedAt).Seconds()
+			w.metrics.receiptAgeAtClaim.Observe(receiptAge)
+			if claim.RouteAttempt == 1 {
+				w.metrics.acceptedToRouteStart.Observe(receiptAge)
+			}
 		}
 	}
 	routeCtx, cancel := context.WithDeadline(ctx, claim.LeaseExpiresAt.Add(-time.Second))
@@ -184,6 +193,9 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if snapshot.Context.ResultReview == nil && claim.Input.ResponseMode != app.ConversationResponseLongForm {
 		compacted, err := w.compactConversationSummary(routeCtx, claim, modelID)
 		if err != nil {
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			if routeCtx.Err() != nil {
 				if ctx.Err() != nil {
 					return true, ctx.Err()
@@ -203,12 +215,41 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if !classifyContext.ContentTruncated && classifyContext.Content == claim.Message.Content {
 		classifyContext.CurrentMessageID = claim.Message.ID
 	}
+	if claim.Input.ProjectID == "" {
+		hasPersonalReadScope := false
+		for _, scope := range claim.Authorization.Scopes {
+			if scope == string(identity.ScopeTaskRead) {
+				hasPersonalReadScope = true
+				break
+			}
+		}
+		if personalReader, ok := w.options.Actions.(app.ConversationRoutePersonalDataReader); ok && hasPersonalReadScope {
+			personalSnapshot, personalErr := app.LoadConversationRoutePersonalPreferences(routeCtx, claim, personalReader)
+			if personalErr != nil {
+				return true, w.failRoute(ctx, claim, "routing_context_unavailable", personalErr)
+			}
+			classifyContext.ConversationID = claim.Message.ConversationID
+			classifyContext.PersonalPreferences = &personalSnapshot
+			snapshot.Context.ConversationID = claim.Message.ConversationID
+			snapshot.Context.PersonalPreferences = &personalSnapshot
+		}
+	}
 	if snapshot.Summary != nil {
 		document, openErr := app.OpenConversationSummary(w.options.SummarySealer, *snapshot.Summary)
+		var sourceReferences []app.ConversationSummarySource
+		var sourceReferenceCount int
+		var sourceReferencesIncomplete bool
+		if openErr == nil {
+			sourceReferences, sourceReferenceCount, sourceReferencesIncomplete, openErr =
+				app.ProjectConversationRouteSummarySourceReferences(document.Sources, snapshot.Summary.SourcesSHA256)
+		}
 		if openErr == nil && document.Identity == snapshot.Summary.Identity && document.Version == classifyContext.SummaryVersion &&
 			bytes.Equal(snapshot.Summary.SummarySHA256, classifyContext.SummarySHA256) &&
 			bytes.Equal(snapshot.Summary.SourcesSHA256, classifyContext.SummarySourcesSHA256) {
 			classifyContext.SummaryText = document.Text
+			classifyContext.SummarySourceRefs = sourceReferences
+			classifyContext.SummarySourceRefsCount = sourceReferenceCount
+			classifyContext.SummarySourceRefsIncomplete = sourceReferencesIncomplete
 			classifyContext.History = app.ConversationRouteHistoryWithoutSummarySources(snapshot.Context.History, snapshot.Summary.Sources)
 			// A sealed quote can be reused only while its original and revision are still authorized.
 			if document.Predecessor != nil && classifyContext.PendingPredecessor != nil && *document.Predecessor == *classifyContext.PendingPredecessor {
@@ -217,11 +258,15 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		} else {
 			classifyContext.SummaryVersion = 0
 			classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
+			classifyContext.SummaryText, classifyContext.SummarySourceRefs = "", nil
+			classifyContext.SummarySourceRefsCount, classifyContext.SummarySourceRefsIncomplete = 0, false
 			w.options.Logger.Warn("conversation route summary could not be opened", zap.String("job", "conversation_route"))
 		}
 	} else {
 		classifyContext.SummaryVersion = 0
 		classifyContext.SummarySHA256, classifyContext.SummarySourcesSHA256 = nil, nil
+		classifyContext.SummaryText, classifyContext.SummarySourceRefs = "", nil
+		classifyContext.SummarySourceRefsCount, classifyContext.SummarySourceRefsIncomplete = 0, false
 	}
 	// The snapshot carries at most eight recent history rows.
 	if classifyContext.SummaryVersion == 0 && classifyContext.ResultReview == nil && claim.Message.Sequence > 9 {
@@ -250,7 +295,13 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 		decision, err := w.generateLongConversationReply(routeCtx, claim, classifyContext, generator)
 		if err != nil {
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			return true, w.failRoute(ctx, claim, "model_unavailable", err)
+		}
+		if err := revalidateConversationRoutePersonalPreferences(routeCtx, claim, w.options.Actions, classifyContext); err != nil {
+			return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
 		}
 		return true, w.applyObservedConversationRoute(routeCtx, claim, snapshot, decision)
 	}
@@ -263,6 +314,9 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 			w.metrics.classificationTime.Observe(time.Since(classificationStarted).Seconds())
 		}
 		if err != nil {
+			if handled, deferErr := w.deferConversationRouteForModelCapacity(ctx, claim, err); handled {
+				return true, deferErr
+			}
 			if snapshot.Context.ResultReview != nil && routeCtx.Err() != nil && ctx.Err() == nil {
 				return true, w.options.Actions.DeferConversationRoute(ctx, claim, 5*time.Second)
 			}
@@ -323,6 +377,9 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 				zap.String("failure_code", string(domain.CodeOf(err))))
 			return true, w.failRoute(ctx, claim, "model_unavailable", err)
 		}
+	}
+	if err := revalidateConversationRoutePersonalPreferences(routeCtx, claim, w.options.Actions, classifyContext); err != nil {
+		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
 	}
 	if decision.InvalidOutput {
 		if claim.Input.ResultReviewID != "" &&
@@ -438,6 +495,18 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	return true, nil
 }
 
+func revalidateConversationRoutePersonalPreferences(ctx context.Context, claim app.ConversationRouteClaim,
+	actions app.ConversationRouteActions, value app.ConversationRouteContext) error {
+	if value.PersonalPreferences == nil {
+		return nil
+	}
+	reader, ok := actions.(app.ConversationRoutePersonalDataReader)
+	if !ok {
+		return errors.New("conversation personal preference revalidation is unavailable")
+	}
+	return app.RevalidateConversationRoutePersonalPreferences(ctx, claim, reader, *value.PersonalPreferences)
+}
+
 func (w *ConversationRouteWorker) generateLongConversationReply(ctx context.Context, claim app.ConversationRouteClaim,
 	value app.ConversationRouteContext, generator app.ConversationRouteLongReplyGenerator) (app.ConversationRouteDecision, error) {
 	checker, ok := w.options.Actions.(app.ConversationRouteCancellationChecker)
@@ -516,6 +585,32 @@ func (w *ConversationRouteWorker) generateLongConversationReply(ctx context.Cont
 // so it is honoured up to 24h and only ends the attempt beyond that.
 const conversationRouteRetryAfterHorizon = 24 * time.Hour
 
+const conversationRouteModelCapacityWait = 2 * time.Second
+
+func conversationRouteModelCapacityWaitError(err error) bool {
+	var routeErr *domain.Error
+	return errors.As(err, &routeErr) && routeErr.Code == domain.CodeRateLimited &&
+		routeErr.Details["reason"] == "model_concurrency_limit" && routeErr.Details["stage"] == "reservation"
+}
+
+func (w *ConversationRouteWorker) deferConversationRouteForModelCapacity(ctx context.Context,
+	claim app.ConversationRouteClaim, cause error) (bool, error) {
+	if !conversationRouteModelCapacityWaitError(cause) {
+		return false, nil
+	}
+	deferCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		deferCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	if err := w.options.Actions.DeferConversationRoute(deferCtx, claim, conversationRouteModelCapacityWait); err != nil {
+		return true, err
+	}
+	w.conversationRouteTraceEvent(ctx, "route_model_capacity_wait", "queued", "model_concurrency_limit")
+	return true, nil
+}
+
 // conversationRouteRateLimitDelay decides whether a confirmed provider 429
 // requeues the route and for how long. The delay is the E12 ladder: a
 // provider Retry-After wins (honoured up to the durable 24h horizon, never
@@ -585,6 +680,12 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 		if err != nil && domain.CodeOf(err) != domain.CodeResultTooLarge {
 			return err
 		}
+		if value.PersonalPreferences != nil && value.PersonalPreferences.MemoryEnabled && len(value.PersonalPreferences.Items) != 0 {
+			// Current request and routing evidence take priority over saved
+			// preferences when the selected model window is small.
+			value.PersonalPreferences = nil
+			continue
+		}
 		if trimConversationRouteCandidates(value) {
 			continue
 		}
@@ -600,6 +701,8 @@ func fitConversationRouteContext(value *app.ConversationRouteContext, contextWin
 		if value.SummaryVersion > 0 {
 			value.SummaryVersion = 0
 			value.SummarySHA256, value.SummarySourcesSHA256, value.SummaryText = nil, nil, ""
+			value.SummarySourceRefs = nil
+			value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete = 0, false
 			value.HistoryIncomplete = true
 			continue
 		}

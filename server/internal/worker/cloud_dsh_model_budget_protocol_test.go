@@ -453,7 +453,8 @@ func TestCloudDSHAdaptiveStageMinimumDenialKeepsEarlierReceipt(t *testing.T) {
 	}}
 	err := executor.ExecuteTask(context.Background(), value)
 	if !errors.Is(err, errCloudDSHModelResultUnavailable) {
-		t.Fatalf("budget rejection should enter the diagnosed safe pause; got %v", err)
+		t.Fatalf("budget rejection should enter the diagnosed safe pause; got %v (prepare=%d model=%d tool=%d pause=%d completion=%d)",
+			err, planner.calls, len(models.calls), len(tools.calls), tools.pauseCalls, completion.calls)
 	}
 	if planner.calls != 2 || len(models.calls) != 1 || len(tools.calls) != 1 || completion.calls != 0 || tools.pauseCalls != 1 {
 		t.Fatalf("prepare=%d model=%d tool=%d completion=%d diagnostic pauses=%d; want 2/1/1/0/1",

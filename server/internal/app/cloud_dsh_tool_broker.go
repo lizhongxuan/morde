@@ -48,6 +48,7 @@ type CloudDSHToolBroker struct {
 	stepDetailSealer         *Sealer
 	stepOutputCaptureEnabled bool
 	taskModelRecoveryAuto    bool
+	taskActivityReader       CloudDSHTaskActivityReader
 }
 
 const agentAskUserQuestionToolName = "ask_user_question"
@@ -130,6 +131,19 @@ func (b *CloudDSHToolBroker) SetAgentMessageSourceReader(reader AgentMessageSour
 		return domain.NewError(domain.CodeInvalidState, "agent message source reader cannot be replaced")
 	}
 	b.messageSourceReader = reader
+	return nil
+}
+
+// SetTaskActivityReader configures the authorized Task activity projection used
+// by the on-demand, read-only DSH tool.
+func (b *CloudDSHToolBroker) SetTaskActivityReader(reader CloudDSHTaskActivityReader) error {
+	if b == nil || reader == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "task activity reader is required")
+	}
+	if b.taskActivityReader != nil {
+		return domain.NewError(domain.CodeInvalidState, "task activity reader cannot be replaced")
+	}
+	b.taskActivityReader = reader
 	return nil
 }
 
@@ -556,6 +570,11 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	}
 	if goalFollowupReadOnly {
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
+	}
+	if claimed.ExecutionLocation == "server" && len(definitions)+len(selectedMCP)+2 <= maxCloudDSHToolDefinitions {
+		if definition, ok := b.taskActivityToolDefinition(ctx, claimed); ok {
+			definitions = append(definitions, definition)
+		}
 	}
 	definitions, err = b.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
 	if err != nil {
@@ -1859,7 +1878,8 @@ func mapTaskInputPendingResult(result AgentToolResult, err error) (AgentToolResu
 func (b *CloudDSHToolBroker) designReviewOnlyToolAllowed(ctx context.Context, details TaskDetails, call ModelToolCall,
 	metadata cloudDSHPlanStepArguments) bool {
 	switch call.Name {
-	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName:
+	case agentAskUserToolName, cloudDSHMCPDiscoverToolName, cloudDSHWebSearchToolName, cloudDSHWebReadToolName,
+		cloudDSHTaskActivityToolName:
 		return true
 	case cloudDSHMCPCallToolName:
 		return b.designReviewOnlyMCPCallAllowed(ctx, details.Task, call.Arguments)
@@ -1993,6 +2013,12 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 			return AgentToolResult{}, err
 		}
 		return b.executeTaskWait(ctx, claimed, call, recovering, checkpointOutput)
+	}
+	if call.Name == cloudDSHTaskActivityToolName {
+		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {
+			return AgentToolResult{}, err
+		}
+		return b.executeTaskActivityTool(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	originalCall := call
 	var planStepMetadata cloudDSHPlanStepArguments

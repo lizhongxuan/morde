@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"sync"
 	"testing"
 
@@ -21,9 +23,57 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 	}
 	ownerID, taskID := f.request.Fence.OwnerID, f.request.Fence.TaskID
 
-	insertOutcomeMessage := func(tx pgx.Tx, messageID, content string) error {
+	assertPublishedMessage := func(taskRevision int64, wantKind taskOutcomePublicationKind, wantMessageID, wantContent string) {
+		t.Helper()
+		var kind, messageID, storedTaskID, storedOwnerID, storedConversationID, storedActorID string
+		var role, sourceKind, deliveryStatus, messageContent, outputKind, outputObjectID, outputState string
+		var storedRevision, outputRevision int64
+		var slotDigest, outputDigest, projectionDigest []byte
+		err := f.store.pool.QueryRow(ctx, `SELECT slot.publication_kind,slot.message_id,slot.task_revision,
+	message.task_id,message.owner_id,message.conversation_id,message.actor_id,message.role,message.source_kind,message.delivery_status,message.content,
+	output.task_revision,output.output_kind,output.object_id,output.state,
+	slot.content_sha256,output.output_sha256,output.projection_sha256
+FROM task_outcome_publication_slots slot
+JOIN conversation_messages message ON message.id=slot.message_id AND message.task_id=slot.task_id
+ AND message.owner_id=slot.owner_id AND message.conversation_id=slot.conversation_id
+ AND message.actor_id=slot.initiator_id AND message.role='assistant' AND message.source_kind='task'
+ AND message.delivery_status='applied'
+JOIN task_assistant_output_records output ON output.task_id=slot.task_id AND output.owner_id=slot.owner_id
+ AND output.conversation_id=slot.conversation_id AND output.output_kind='assistant_message'
+ AND output.object_id=slot.message_id AND output.task_revision=slot.task_revision AND output.state='sealed_v2'
+WHERE slot.task_id=$1 AND slot.owner_id=$2 AND slot.task_revision=$3`, taskID, ownerID, taskRevision).
+			Scan(&kind, &messageID, &storedRevision, &storedTaskID, &storedOwnerID, &storedConversationID, &storedActorID,
+				&role, &sourceKind, &deliveryStatus, &messageContent, &outputRevision, &outputKind, &outputObjectID, &outputState,
+				&slotDigest, &outputDigest, &projectionDigest)
+		if err != nil {
+			t.Fatalf("resolve Task outcome slot to its applied protected message at revision %d: %v", taskRevision, err)
+		}
+		if kind != string(wantKind) || messageID != wantMessageID || storedRevision != taskRevision ||
+			storedTaskID != taskID || storedOwnerID != ownerID || storedConversationID != conversationID || storedActorID != initiatorID ||
+			role != string(conversation.RoleAssistant) || sourceKind != "task" || deliveryStatus != string(conversation.DeliveryApplied) ||
+			outputRevision != taskRevision || outputKind != taskAssistantOutputKindMessage || outputObjectID != messageID || outputState != taskAssistantOutputStateSealed {
+			t.Fatalf("published outcome identity mismatch: kind=%q message=%q revision=%d task=%q owner=%q conversation=%q actor=%q message=%s/%s/%s output=%d/%s/%s/%s",
+				kind, messageID, storedRevision, storedTaskID, storedOwnerID, storedConversationID, storedActorID,
+				role, sourceKind, deliveryStatus, outputRevision, outputKind, outputObjectID, outputState)
+		}
+		wantDigest := sha256.Sum256([]byte(wantContent))
+		projectedDigest := sha256.Sum256([]byte(messageContent))
+		if !bytes.Equal(slotDigest, wantDigest[:]) || !bytes.Equal(outputDigest, wantDigest[:]) || !bytes.Equal(projectionDigest, projectedDigest[:]) {
+			t.Fatalf("published outcome digest mismatch at revision %d: slot=%x output=%x projection=%x",
+				taskRevision, slotDigest, outputDigest, projectionDigest)
+		}
+	}
+	insertOutcomeMessage := func(tx pgx.Tx, taskRevision int64, messageID, content string) error {
+		identity := taskAssistantOutputIdentity(taskAssistantOutputKindMessage, ownerID, taskID, conversationID, messageID, "", taskRevision)
+		record, err := f.store.sealTaskAssistantOutput(identity, content)
+		if err != nil {
+			return err
+		}
+		if err := f.store.saveTaskAssistantOutput(ctx, tx, identity, record); err != nil {
+			return err
+		}
 		return insertMessage(ctx, tx, conversation.Message{ID: messageID, OwnerID: ownerID, ActorID: initiatorID,
-			ConversationID: conversationID, Role: conversation.RoleAssistant, Content: content, TaskID: taskID,
+			ConversationID: conversationID, Role: conversation.RoleAssistant, Content: record.Projection, TaskID: taskID,
 			SourceKind: "task", DeliveryStatus: conversation.DeliveryApplied})
 	}
 	commit := func(taskRevision int64, kind taskOutcomePublicationKind, sourceType, sourceKey, messageID, content string) (taskOutcomePublicationResult, error) {
@@ -35,7 +85,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 			if err != nil || publication.Disposition != taskOutcomePublicationClaimed {
 				return err
 			}
-			return insertOutcomeMessage(tx, messageID, content)
+			return insertOutcomeMessage(tx, taskRevision, messageID, content)
 		})
 		return publication, err
 	}
@@ -47,6 +97,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 		if err != nil || result.Disposition != taskOutcomePublicationClaimed || result.MessageID != messageID {
 			t.Fatalf("claim stage outcome: result=%+v err=%v", result, err)
 		}
+		assertPublishedMessage(0, taskOutcomePublicationStage, messageID, content)
 		var replay taskOutcomePublicationResult
 		err = f.store.WithTx(ctx, func(tx pgx.Tx) error {
 			var err error
@@ -83,6 +134,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 			result.Disposition != taskOutcomePublicationClaimed {
 			t.Fatalf("claim initial stage: result=%+v err=%v", result, err)
 		}
+		assertPublishedMessage(1, taskOutcomePublicationStage, messageID, content)
 		finalID := mustID(t, domain.NewMessageID)
 		finalContent := "Reviewed final result."
 		result, err := commit(1, taskOutcomePublicationFinal, "conversation_result_review", "batch-2", finalID, finalContent)
@@ -99,6 +151,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 			sourceKey != "batch-2" || storedMessageID != finalID {
 			t.Fatalf("slot after final upgrade = kind:%s source:%s/%s message:%s", kind, sourceType, sourceKey, storedMessageID)
 		}
+		assertPublishedMessage(1, taskOutcomePublicationFinal, finalID, finalContent)
 	})
 
 	t.Run("stage suppressed by final", func(t *testing.T) {
@@ -108,6 +161,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 			result.Disposition != taskOutcomePublicationClaimed {
 			t.Fatalf("claim final: result=%+v err=%v", result, err)
 		}
+		assertPublishedMessage(2, taskOutcomePublicationFinal, messageID, content)
 		stageID := mustID(t, domain.NewMessageID)
 		var result taskOutcomePublicationResult
 		err := f.store.WithTx(ctx, func(tx pgx.Tx) error {
@@ -171,7 +225,7 @@ func TestPostgresTaskOutcomePublicationSlot(t *testing.T) {
 					if err != nil || publication.Disposition != taskOutcomePublicationClaimed {
 						return err
 					}
-					return insertOutcomeMessage(tx, value.messageID, value.content)
+					return insertOutcomeMessage(tx, 4, value.messageID, value.content)
 				})
 				outcomes <- outcome{attempt: value, publication: publication, err: err}
 			}(value)
@@ -207,6 +261,7 @@ FROM task_outcome_publication_slots WHERE task_id=$1 AND task_revision=4`, taskI
 		if kind != string(taskOutcomePublicationFinal) || sourceKey != final.key || storedMessageID != final.messageID {
 			t.Fatalf("concurrent outcome slot = %s/%s/%s; want final %s/%s", kind, sourceKey, storedMessageID, final.key, final.messageID)
 		}
+		assertPublishedMessage(4, taskOutcomePublicationFinal, final.messageID, final.content)
 		var stageMessageVisible bool
 		if err := f.store.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversation_messages WHERE id=$1)`, stage.messageID).
 			Scan(&stageMessageVisible); err != nil {

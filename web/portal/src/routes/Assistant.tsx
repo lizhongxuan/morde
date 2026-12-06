@@ -2048,6 +2048,60 @@ function TaskResultSources({ task }: { task: Task }) {
   </section>;
 }
 
+function TaskExperienceCandidateActions({ task, actorID }: { task: Task; actorID: string }) {
+  const [savingClaimID, setSavingClaimID] = useState<string | null>(null);
+  const [createdCandidateID, setCreatedCandidateID] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const evidence = task.validation_detail;
+  const eligible = Boolean(actorID && task.owner_id === actorID && task.initiator_id === actorID && task.conversation_target?.kind === 'personal' &&
+    task.status === 'completed' && task.validation?.state === 'PASS' && task.result_message_published && task.result &&
+    Number.isSafeInteger(task.current_revision) && task.current_revision === task.desired_revision &&
+    evidence && evidence.task_revision === task.current_revision && Number.isSafeInteger(evidence.event_sequence) &&
+    evidence.event_sequence > 0 && task.outcome?.state === 'published' && task.outcome.version === 1 &&
+    task.outcome.task_revision === task.current_revision);
+  if (!eligible || !evidence?.claims.length || !task.result) return null;
+  const claims = evidence.claims.map((claim) => ({ claim, text: taskValidationClaimText(task.result, claim) }))
+    .filter((value): value is { claim: TaskValidationClaim; text: string } => Boolean(value.text?.trim()) &&
+      value.claim.source_location_state === 'mapped' && (value.claim.source_location_ids?.length ?? 0) > 0 &&
+      value.claim.evidence_refs.length > 0);
+  if (!claims.length) return null;
+
+  const create = async (claimID: string) => {
+    if (savingClaimID) return;
+    setSavingClaimID(claimID);
+    setError(null);
+    setCreatedCandidateID(null);
+    try {
+      const result = await portalApi.createTaskExperienceSkillCandidate(task.id, claimID, newIdempotencyKey());
+      const body = result.object.body as components['schemas']['PersonalSkillCandidate'];
+      if (result.object.object_type !== 'skill_candidate' || body.status !== 'candidate' || !body.source) {
+        throw new Error('服务端返回的候选状态无效。');
+      }
+      setCreatedCandidateID(result.object.object_id);
+    } catch {
+      setError('暂时无法生成候选。任务来源已变化或当前结果不可用时，请先查看最新任务结果。');
+    } finally {
+      setSavingClaimID(null);
+    }
+  };
+
+  return <section className="task-activity-k2 task-experience-candidate" aria-label="保存可复用方法">
+    <h3>保存可复用方法</h3>
+    <p>选择一条已核验结论，生成个人技能草稿。草稿需要你审阅后才会启用。</p>
+    <ul>{claims.map(({ claim, text }) => <li key={claim.claim_id}>
+      <p>{safeTaskActivityText(text, 1_000).value}</p>
+      {createdCandidateID && savingClaimID === null
+        ? <Link className="button button-small button-secondary" to="/personal?section=skills">去审阅候选</Link>
+        : <button type="button" className="button button-small button-secondary" disabled={savingClaimID !== null}
+          onClick={() => void create(claim.claim_id)}>
+          {savingClaimID === claim.claim_id ? '正在生成…' : '生成技能候选'}
+        </button>}
+    </li>)}</ul>
+    {error && <p role="alert">{error}</p>}
+    {createdCandidateID && <p role="status">候选已保存，尚未启用。</p>}
+  </section>;
+}
+
 function TaskReplySources({ task, message, afterSequence }: {
   task: Task;
   message: AssistantDisplayMessage;
@@ -2068,6 +2122,13 @@ function TaskReplySources({ task, message, afterSequence }: {
     <summary>查看来源</summary>
     <TaskResultSources task={task} />
   </details>;
+}
+
+function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage, afterSequence: number): boolean {
+  return task.conversation_id === message.conversation_id && task.current_revision === task.desired_revision &&
+    task.outcome?.version === 1 && task.outcome.state === 'published' &&
+    task.outcome.task_revision === task.current_revision && task.outcome.message_id === message.id &&
+    isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, task.outcome);
 }
 
 function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
@@ -5781,6 +5842,7 @@ export function Assistant() {
         {headingStatus !== '已回复' && <span className="task-activity-status">{headingStatus}</span>}
         <time dateTime={task.updated_at}>{formatDate(task.updated_at)}</time>
       </TaskItemHeading>
+      <TaskExperienceCandidateActions task={task} actorID={user?.id ?? ''} />
       {(scopeAttention || candidateAttention) && <p className="task-step-detail-message" role="status">{(scopeAttention || candidateAttention)!.detail}</p>}
       {['disconnected', 'resyncing'].includes(taskEventFeeds[task.id] ?? '') && !showConsolidatedNetworkError &&
         <p role="status">连接中断，正在重连…</p>}
@@ -6138,6 +6200,9 @@ export function Assistant() {
                   const messageTask = tasksByID.get(messageTaskID);
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
                   const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
+                  const canOpenMessageTaskActivity = Boolean(message.role === 'assistant' && message.task_id &&
+                    messageTask && message.task_id === messageTask.id &&
+                    taskReplyHasCurrentOutcome(messageTask, message, messageTaskSourceSequence));
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
                     Boolean(user?.id) && messageActorID === user?.id &&
@@ -6206,6 +6271,15 @@ export function Assistant() {
                     </article>
                     {message.role === 'assistant' && messageTask && <TaskReplySources task={messageTask} message={message}
                       afterSequence={messageTaskSourceSequence} />}
+                    {canOpenMessageTaskActivity && messageTask && <button type="button"
+                      className="button button-small button-secondary task-reply-activity-link"
+                      aria-label="查看任务动态" onClick={() => {
+                        setTaskDetailActivityRecord(null);
+                        setTaskDetailStepID(null);
+                        setTaskPanelTab('tasks');
+                        setTaskPanelOpen(true);
+                        setTaskDetailTaskID(messageTask.id);
+                      }}>查看任务动态</button>}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'

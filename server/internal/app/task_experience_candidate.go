@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +13,7 @@ import (
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
 	"morde/server/internal/domain/task"
 )
@@ -18,10 +21,101 @@ import (
 const taskExperienceMaxAge = 30 * 24 * time.Hour
 const taskExperienceMaxMethodBytes = 1200
 
-// This is a shadow-stage candidate, not a preference or a chat memory.
-// The existing Task and its checked result remain the source of truth. Store
-// only the reference: neither the method nor the result is duplicated here.
-// No runtime tool, prompt injection, or automatic capture is enabled.
+type TaskExperienceSkillCandidateService struct {
+	tasks    taskExperienceCandidateTaskReader
+	shadow   taskExperienceCandidateShadow
+	personal *PersonalMutationService
+}
+
+type taskExperienceCandidateTaskReader interface {
+	Get(context.Context, identity.Principal, string) (TaskDetails, error)
+}
+
+type taskExperienceCandidateShadow interface {
+	CaptureVerified(context.Context, identity.Principal, TaskExperienceScope, string, string) (TaskExperienceRecord, string, bool, error)
+}
+
+func NewTaskExperienceSkillCandidateService(tasks taskExperienceCandidateTaskReader, shadow taskExperienceCandidateShadow,
+	personalData *PersonalMutationService) (*TaskExperienceSkillCandidateService, error) {
+	if tasks == nil || shadow == nil || personalData == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "task experience candidate dependencies are required")
+	}
+	return &TaskExperienceSkillCandidateService{tasks: tasks, shadow: shadow, personal: personalData}, nil
+}
+
+// CreateCandidate is called only by the user's explicit action on a completed
+// Task. The client selects a verified claim; all identity and text are derived
+// again from the authorized, currently published Task result.
+func (s *TaskExperienceSkillCandidateService) CreateCandidate(ctx context.Context, principal identity.Principal,
+	taskID, claimID, mutationID string) (personal.Object, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !domain.ValidTaskID(taskID) {
+		return personal.Object{}, domain.NewError(domain.CodeNotFound, "task not found")
+	}
+	details, err := s.tasks.Get(ctx, principal, taskID)
+	if err != nil {
+		return personal.Object{}, err
+	}
+	value := details.Task
+	if details.ReadRestricted || value.InternalTool || value.ProjectID != "" || value.OwnerID != principal.UserID ||
+		value.InitiatorID != principal.UserID || !domain.ValidConversationID(value.ConversationID) {
+		return personal.Object{}, domain.NewError(domain.CodeForbidden, "only a personal Task result can create a Skill candidate")
+	}
+	scope := TaskExperienceScope{AccountID: principal.UserID, ConversationID: value.ConversationID}
+	entry, method, ok, err := s.shadow.CaptureVerified(ctx, principal, scope, taskID, claimID)
+	if err != nil {
+		return personal.Object{}, err
+	}
+	if !ok {
+		return personal.Object{}, domain.NewError(domain.CodeConflict, "Task result is not a current published validation source")
+	}
+	source := personal.SkillCandidateSource{
+		Kind: personal.SkillCandidateSourceTaskValidationResult, TaskID: entry.Evidence.TaskID,
+		ConversationID: entry.Scope.ConversationID, TaskRevision: entry.Evidence.TaskRevision,
+		ResultSequence: entry.Evidence.ResultSequence, ResultSHA256: entry.Evidence.ResultSHA256,
+		MessageID: entry.Evidence.MessageID, ClaimID: entry.Evidence.ClaimID, ShadowVersion: entry.Version,
+	}
+	if !personal.ValidSkillCandidateSource(source) {
+		return personal.Object{}, domain.NewError(domain.CodeInternal, "verified Task source identity is invalid")
+	}
+	objectID := taskExperienceSkillCandidateID(principal.UserID, source)
+	body := personal.SkillCandidateBody{
+		Scope: "personal", Status: personal.SkillCandidatePending,
+		Name: "已验证任务方法", Description: "来自已完成且通过核验的任务结果；审阅后才会启用。",
+		Content: method, Source: &source,
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return personal.Object{}, fmt.Errorf("encode task experience candidate: %w", err)
+	}
+	if existing, readErr := s.personal.GetPersonalObject(ctx, principal, personal.ObjectTypeSkillCandidate, objectID); readErr == nil {
+		var previous personal.SkillCandidateBody
+		if existing.ObjectType != personal.ObjectTypeSkillCandidate || existing.ObjectID != objectID ||
+			personal.ValidateObjectBody(existing.ObjectType, existing.ObjectID, existing.Body) != nil || json.Unmarshal(existing.Body, &previous) != nil ||
+			previous.Source == nil || *previous.Source != source {
+			return personal.Object{}, domain.NewError(domain.CodeConflict, "Task source already has a different Skill candidate")
+		}
+		return existing, nil
+	} else if domain.CodeOf(readErr) != domain.CodeNotFound {
+		return personal.Object{}, readErr
+	}
+	return s.personal.createTaskExperienceSkillCandidate(ctx, principal, PersonalMutationCommand{
+		MutationID: mutationID, ObjectType: personal.ObjectTypeSkillCandidate, ObjectID: objectID,
+		BaseRevision: 0, Body: encoded,
+	})
+}
+
+func taskExperienceSkillCandidateID(ownerID string, source personal.SkillCandidateSource) string {
+	identity := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s", ownerID, source.TaskID, source.TaskRevision,
+		source.ResultSequence, source.ClaimID)
+	digest := sha256.Sum256([]byte(identity))
+	return "sk_" + hex.EncodeToString(digest[:4])
+}
+
+// This row stores only the source reference, not method or result content.
+// It does not auto-recall or inject Task process into DSH. The separate
+// PersonalData Skill candidate is created only by explicit user action; only
+// an explicitly activated Skill is served by the existing Skill read tool,
+// which revalidates this reference before returning the method.
 type taskExperienceCandidate struct {
 	Scope      taskExperienceScope
 	Evidence   taskExperienceEvidence

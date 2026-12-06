@@ -603,7 +603,7 @@ func (s *ModelGatewayService) ClassifyConversationRoute(ctx context.Context, cla
 	call := ModelCallReservation{Source: ModelCallRoute, Route: &ConversationRouteModelFence{Claim: claim, Context: value},
 		ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 		ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
-		CallID: callID, RequestDigest: digest, ReservedTokens: reserve}
+		CallID: callID, RequestDigest: digest, ReservedTokens: reserve, InteractiveModelCallReserve: s.interactiveModelCallReserve}
 	if request.MaxOutputTokens != legacyRequest.MaxOutputTokens || request.DisableThinking != legacyRequest.DisableThinking || request.JSONMode != legacyRequest.JSONMode {
 		// Reuse a previously settled review across the budget migration. Never
 		// redispatch an old call with unresolved usage or use its old reserve.
@@ -769,7 +769,8 @@ func (s *ModelGatewayService) CompleteConversationCoordinatorModel(ctx context.C
 	call := ModelCallReservation{Source: ModelCallRoute, Route: &ConversationRouteModelFence{Claim: claim, Context: value},
 		ProjectID: claim.Input.ProjectID, PersonalModel: endpoint.Personal, OwnerID: value.ActorID,
 		ModelID: value.ModelID, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
-		CallID: callID, RequestDigest: digest, LegacyCallID: legacyCallID, LegacyDigest: legacyDigest, ReservedTokens: reserve}
+		CallID: callID, RequestDigest: digest, LegacyCallID: legacyCallID, LegacyDigest: legacyDigest, ReservedTokens: reserve,
+		InteractiveModelCallReserve: s.interactiveModelCallReserve}
 	prior, err := store.PrepareConversationRouteModelCall(ctx, call, nil)
 	if errors.Is(err, ErrRouteProjectReservationRequired) {
 		projectReservation, rateErr := s.routeProjectReservation(ctx, call, request)

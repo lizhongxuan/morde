@@ -63,6 +63,7 @@ private final class MordeAuthURLProtocol: URLProtocol {
     static let taskActivityRestrictedContentFixtureLaunchArgument = "-morde.localTaskActivityRestrictedContentFixture"
     static let taskActivityAccountFixtureLaunchArgument = "-morde.localTaskActivityAccountIsolationFixture"
     static let taskK2FixtureLaunchArgument = "-morde.localTaskK2Fixture"
+    static let taskPublishedResultLinkFixtureLaunchArgument = "-morde.localTaskPublishedResultLinkFixture"
     static let taskExternalWaitFixtureLaunchArgument = "-morde.localTaskExternalWaitFixture"
     static let approvalPollingFixtureLaunchArgument = "-morde.localApprovalPollingFixture"
     static let taskPagesStepCountsFixtureLaunchArgument = "-morde.localTaskPagesStepCountsFixture"
@@ -1778,6 +1779,14 @@ private final class MordeAuthURLProtocol: URLProtocol {
         second["validation"] = ["state": "PASS"]
         second["steps"] = []
         second["artifacts"] = []
+        if ProcessInfo.processInfo.arguments.contains(Self.taskPublishedResultLinkFixtureLaunchArgument) {
+            second["status"] = "completed"
+            second["result"] = "The published result for Task B."
+            second["result_message_pending"] = false
+            second["result_message_published"] = true
+            second["outcome"] = ["version": 1, "state": "published", "task_revision": 1,
+                                 "kind": "final", "message_id": "m0000202"]
+        }
         if ProcessInfo.processInfo.arguments.contains(Self.taskExternalWaitFixtureLaunchArgument) {
             second["status"] = "queued"
             second["waiting_reason"] = "external_conditions"
@@ -1796,15 +1805,24 @@ private final class MordeAuthURLProtocol: URLProtocol {
     }
 
     private static func taskPagesK2Messages() -> [[String: Any]] {
-        [
-            ["id": "m0000201", "conversation_id": "c1234567", "task_id": NSNull(),
-             "role": "user", "content": "Research the two local sources.", "status": "completed",
-             "created_at": "2026-11-04T00:00:00Z"],
+        var reply: [String: Any] =
             ["id": "m0000202", "conversation_id": "c1234567", "task_id": "q0000201",
              "role": "assistant", "content": "Coordinator reply using the research result.", "status": "completed",
              "sources": [["user_message_id": "m0000201", "task_id": "q0000202", "task_revision": 1,
                           "event_sequence": 7, "content": "Raw child task result from local research." ]],
-             "created_at": "2026-11-04T00:00:02Z"],
+             "created_at": "2026-11-04T00:00:02Z"]
+        if ProcessInfo.processInfo.arguments.contains(Self.taskPublishedResultLinkFixtureLaunchArgument) {
+            reply["task_id"] = "q0000202"
+            reply["status"] = NSNull()
+            reply["delivery_status"] = "applied"
+            reply["output_status"] = "completed"
+            reply["output_task_revision"] = 1
+        }
+        return [
+            ["id": "m0000201", "conversation_id": "c1234567", "task_id": NSNull(),
+             "role": "user", "content": "Research the two local sources.", "status": "completed",
+             "created_at": "2026-11-04T00:00:00Z"],
+            reply,
         ]
     }
 
@@ -8921,7 +8939,8 @@ private struct MordeIndependentSendTarget {
             conversationID = currentConversation
             tasks = conversationTasks
         }
-        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
+        let linkedTaskIDs = message.task_id.map { [$0] } ?? (message.sources?.map(\.task_id) ?? [])
+        let taskIDs = Set(linkedTaskIDs)
         let confirmed: [MordeConversationFinalReceipt] = tasks.compactMap { task in
             guard taskIDs.contains(task.id), task.conversation_id == conversationID, task.initiator_id == actorID,
                   projectID != nil || task.owner_id == actorID else { return nil }
@@ -8935,6 +8954,40 @@ private struct MordeIndependentSendTarget {
             message: message, conversationID: conversationID, actorID: actorID,
             knownTaskIDs: Set(tasks.map(\.id)))
         return (confirmed + reconnect).sorted { $0.taskID < $1.taskID }
+    }
+
+    func publishedOutcomeTask(for message: MordeClientMessage, projectID: String? = nil) -> MordeTask? {
+        guard message.role == "assistant", let messageConversationID = message.conversation_id else { return nil }
+        let conversationID: String
+        let candidateTasks: [MordeTask]
+        if let projectID {
+            guard projectID == selectedProjectID, let selectedProjectConversationID,
+                  projectConversationMessagesState.isLoaded else { return nil }
+            conversationID = selectedProjectConversationID
+            candidateTasks = projectConversationTasks
+        } else {
+            guard let currentConversation, resourceState(.messages).isLoaded else { return nil }
+            conversationID = currentConversation
+            candidateTasks = conversationTasks
+        }
+        guard messageConversationID == conversationID else { return nil }
+        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
+        let matches = candidateTasks.filter { task in
+            guard taskIDs.contains(task.id), task.conversation_id == conversationID,
+                  !taskAccessFence.deniedTaskIDs.contains(task.id), taskTimelineErrors[task.id] == nil,
+                  let revision = task.current_revision, task.desired_revision == revision,
+                  task.result_message_pending != true, task.result_message_published == true,
+                  let outcome = task.outcome, outcome.version == 1, outcome.state == "published",
+                  outcome.task_revision == revision, outcome.message_id == message.id,
+                  ["stage", "final"].contains(outcome.kind) else { return false }
+            return MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: task.assistant_message, conversationID: conversationID,
+                taskID: task.id, currentRevision: revision, desiredRevision: task.desired_revision,
+                pending: task.result_message_pending, published: task.result_message_published,
+                terminal: ["completed", "failed", "cancelled"].contains(task.status),
+                formalOutcome: outcome) != nil
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     func recordDisplayedFinalReceipt(_ receipt: MordeConversationFinalReceipt, projectID: String?,
@@ -20391,6 +20444,7 @@ private struct MordeRoot: View {
                             MIFMordeMessageBubble(message: message,
                                 sourceMessages: client.displayedConversationMessages.filter { $0.role == "user" },
                                 recoveryTask: recoveryTask,
+                                publishedResultTask: client.publishedOutcomeTask(for: message),
                                 pending: pending,
                                 waitingForEarlier: pending.flatMap {
                                     MordeOutboxScheduling.waitingForEarlierMessage($0, in: client.pendingMessages)
@@ -22542,6 +22596,7 @@ private struct MIFMordeMessageBubble: View {
     let message: MordeClientMessage
     let sourceMessages: [MordeClientMessage]
     let recoveryTask: MordeTask?
+    let publishedResultTask: MordeTask?
     let pending: MordeOutboxMessage?
     let waitingForEarlier: String?
     let serviceNeedsUpdate: Bool
@@ -22722,6 +22777,16 @@ private struct MIFMordeMessageBubble: View {
                         .padding(.top, 4)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("morde.chat.message.taskRecovery.\(task.id)")
+                    }
+                    if let task = publishedResultTask {
+                        NavigationLink {
+                            MIFTaskDetailView(taskID: task.id)
+                        } label: {
+                            Label(AppLocalized("Open task details and activity"),
+                                  systemImage: "point.3.connected.trianglepath.dotted")
+                                .font(.caption.weight(.medium))
+                        }
+                        .accessibilityIdentifier("morde.chat.message.taskResult.open.\(task.id)")
                     }
                     if message.displayStatus == "streaming" {
                         Text("正在生成…")
@@ -24004,6 +24069,9 @@ private struct MordeProjectsRoom: View {
         let sourceLines = MordeConversationMessageSourcePresentation.lines(message.sources, userMessages: sourceMessages)
         let sourceContentMatchesMessage = !sourceLines.isEmpty &&
             sourceLines.map(\.source.content).joined(separator: "\n\n") == message.content
+        let publishedResultTask = client.selectedProjectID.flatMap {
+            client.publishedOutcomeTask(for: message.clientMessage, projectID: $0)
+        }
         let canRetryProcessing = isUser && message.actor_id == client.user?.id &&
             MordeRoutingPresentation.canRetryProcessing(taskID: message.task_id,
                 relatedTaskID: message.related_task_id,
@@ -24053,6 +24121,16 @@ private struct MordeProjectsRoom: View {
                 Text("正在生成…").font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
             } else if message.role == "assistant", message.output_status == "interrupted" {
                 Text("回复已中断").font(.footnote).foregroundStyle(NanoMuseTones.warning)
+            }
+            if let task = publishedResultTask {
+                NavigationLink {
+                    MIFTaskDetailView(taskID: task.id)
+                } label: {
+                    Label(AppLocalized("Open task details and activity"),
+                          systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.caption.weight(.medium))
+                }
+                .accessibilityIdentifier("morde.projectConversation.message.taskResult.open.\(task.id)")
             }
             if isUser, message.task_id == nil, message.related_task_id == nil,
                message.duplicate_of_message_id == nil, message.routing_status == "failed" {

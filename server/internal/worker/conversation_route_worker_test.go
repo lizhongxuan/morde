@@ -22,6 +22,8 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
+	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/task"
 )
 
@@ -39,6 +41,7 @@ type routeWorkerStub struct {
 	applied              []app.ConversationRouteDecision
 	failures             []string
 	deferred             int
+	deferRetryDelay      time.Duration
 	resolves             int
 	classifies           int
 	requeued             bool
@@ -108,8 +111,9 @@ func (s *routeWorkerStub) FailConversationRoute(_ context.Context, _ app.Convers
 	s.failures = append(s.failures, reason)
 	return nil
 }
-func (s *routeWorkerStub) DeferConversationRoute(context.Context, app.ConversationRouteClaim, time.Duration) error {
+func (s *routeWorkerStub) DeferConversationRoute(_ context.Context, _ app.ConversationRouteClaim, delay time.Duration) error {
 	s.deferred++
+	s.deferRetryDelay = delay
 	return nil
 }
 func (*routeWorkerStub) ApplyNextConversationTaskRevision(context.Context) (bool, error) {
@@ -168,6 +172,35 @@ func (s *routeWorkerStub) ClassifyConversationRoute(_ context.Context, _ app.Con
 	return s.decision, s.classifyErr
 }
 
+type routeWorkerPersonalDataStub struct {
+	*routeWorkerStub
+	objects map[string]personal.Object
+	items   []personal.Object
+}
+
+func (s *routeWorkerPersonalDataStub) GetPersonalObject(_ context.Context, principal identity.Principal,
+	objectType, objectID string) (personal.Object, error) {
+	if principal.UserID != s.claim.Message.OwnerID || principal.TokenID != s.claim.Authorization.TokenID {
+		return personal.Object{}, domain.NewError(domain.CodeForbidden, "personal read is not bound to the route owner")
+	}
+	if value, ok := s.objects[objectType+"/"+objectID]; ok {
+		return value, nil
+	}
+	return personal.Object{}, domain.NewError(domain.CodeNotFound, "personal object not found")
+}
+
+func (s *routeWorkerPersonalDataStub) GetPersonalSnapshotBatch(_ context.Context, principal identity.Principal,
+	_ *personal.SnapshotCursor, limit int32) (personal.SnapshotBatch, error) {
+	if principal.UserID != s.claim.Message.OwnerID || principal.TokenID != s.claim.Authorization.TokenID {
+		return personal.SnapshotBatch{}, domain.NewError(domain.CodeForbidden, "personal snapshot is not bound to the route owner")
+	}
+	items := append([]personal.Object(nil), s.items...)
+	if len(items) > int(limit) {
+		items = items[:limit]
+	}
+	return personal.SnapshotBatch{ServiceInstanceID: "si123456", Watermark: 6, Items: items}, nil
+}
+
 func newRouteWorkerTest(t *testing.T) (*ConversationRouteWorker, *routeWorkerStub) {
 	t.Helper()
 	stub := &routeWorkerStub{claim: app.ConversationRouteClaim{Message: conversation.Message{ID: "m1234567", CreatedAt: time.Now()},
@@ -179,6 +212,72 @@ func newRouteWorkerTest(t *testing.T) (*ConversationRouteWorker, *routeWorkerStu
 		t.Fatal(err)
 	}
 	return worker, stub
+}
+
+func TestConversationRouteWorkerLoadsAndRevalidatesPersonalPreferences(t *testing.T) {
+	expiresAt := time.Now().Add(time.Hour)
+	claim := app.ConversationRouteClaim{
+		Message: conversation.Message{ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+			Role: conversation.RoleUser, Content: "这次请详细回答。", Sequence: 1},
+		Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,
+			ExpiresAt: &expiresAt, Scopes: []string{string(identity.ScopeTaskRead), string(identity.ScopeTaskSubmit)}},
+		LeaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	base := &routeWorkerStub{claim: claim, contextWindow: 32_768, capacityKnown: true,
+		snapshot: app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: claim.Message.ActorID, Content: claim.Message.Content}},
+		decision: app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "好的，我会详细回答。"}}
+	preference := personal.Object{ObjectType: personal.ObjectTypeMemory, ObjectID: "global", Revision: 3,
+		Body: json.RawMessage(`{"content":"默认先给结论。","category":"preference"}`)}
+	setting := personal.Object{ObjectType: personal.ObjectTypeSkillSetting, ObjectID: "builtin_memory", Revision: 2,
+		Body: json.RawMessage(`{"enabled":true}`)}
+	actions := &routeWorkerPersonalDataStub{routeWorkerStub: base,
+		objects: map[string]personal.Object{"memory/global": preference, "skill_setting/builtin_memory": setting},
+		items:   []personal.Object{preference}}
+	worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{Queue: base, Actions: actions, Models: base,
+		WorkerID: "route-personal-test", LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := base.classified.PersonalPreferences
+	if got == nil || !got.MemoryEnabled || got.SettingsRevision != 2 || got.DataWatermark != 6 || len(got.Items) != 1 ||
+		got.Items[0].Content != "默认先给结论。" || len(base.applied) != 1 {
+		t.Fatalf("ordinary route did not use the authorized current preference snapshot: snapshot=%+v applied=%+v", got, base.applied)
+	}
+}
+
+func TestConversationRouteWorkerSkipsPersonalPreferencesWithoutTaskReadScope(t *testing.T) {
+	expiresAt := time.Now().Add(time.Hour)
+	claim := app.ConversationRouteClaim{
+		Message: conversation.Message{ID: "m1234567", ConversationID: "c1234567", OwnerID: "u1234567", ActorID: "u1234567",
+			Role: conversation.RoleUser, Content: "请帮我处理这个问题。", Sequence: 1},
+		Authorization: task.Authorization{Kind: string(identity.KindSession), TokenID: "t1234567", Version: 1,
+			ExpiresAt: &expiresAt, Scopes: []string{string(identity.ScopeTaskSubmit)}},
+		LeaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	base := &routeWorkerStub{claim: claim, contextWindow: 32_768, capacityKnown: true,
+		snapshot: app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: claim.Message.ActorID, Content: claim.Message.Content}},
+		decision: app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "我来处理。"}}
+	preference := personal.Object{ObjectType: personal.ObjectTypeMemory, ObjectID: "global", Revision: 3,
+		Body: json.RawMessage(`{"content":"默认先给结论。","category":"preference"}`)}
+	setting := personal.Object{ObjectType: personal.ObjectTypeSkillSetting, ObjectID: "builtin_memory", Revision: 2,
+		Body: json.RawMessage(`{"enabled":true}`)}
+	actions := &routeWorkerPersonalDataStub{routeWorkerStub: base,
+		objects: map[string]personal.Object{"memory/global": preference, "skill_setting/builtin_memory": setting},
+		items:   []personal.Object{preference}}
+	worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{Queue: base, Actions: actions, Models: base,
+		WorkerID: "route-personal-scope-test", LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if base.classified.PersonalPreferences != nil || len(base.applied) != 1 || base.applied[0].Action != app.ConversationRouteReply {
+		t.Fatalf("route without task:read did not proceed without personal data: context=%+v applied=%+v", base.classified, base.applied)
+	}
 }
 
 func TestConversationRouteNotifiesAfterDirectClarification(t *testing.T) {
@@ -530,6 +629,193 @@ func TestConversationRouteMetricsRecordAggregationWaitAndCorrection(t *testing.T
 	if !foundWait || !foundReceiptAge || !foundClassification || !foundFailureExplanation {
 		t.Fatalf("route latency histograms missing or invalid: aggregation=%t receipt_age=%t classification=%t failure_explanation=%t",
 			foundWait, foundReceiptAge, foundClassification, foundFailureExplanation)
+	}
+}
+
+type syntheticRouteBatch struct {
+	mu      sync.Mutex
+	claims  []app.ConversationRouteClaim
+	next    int
+	applied int
+	done    chan struct{}
+}
+
+func (b *syntheticRouteBatch) ClaimConversationRoute(context.Context, string, time.Duration) (app.ConversationRouteClaim, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.next >= len(b.claims) {
+		return app.ConversationRouteClaim{}, false, nil
+	}
+	claim := b.claims[b.next]
+	b.next++
+	return claim, true, nil
+}
+
+func (*syntheticRouteBatch) ReleaseConversationRoute(context.Context, app.ConversationRouteClaim) error {
+	return nil
+}
+
+func (b *syntheticRouteBatch) LoadConversationRouteSnapshot(_ context.Context,
+	claim app.ConversationRouteClaim) (app.ConversationRouteSnapshot, error) {
+	return app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: claim.Message.ActorID,
+		Content: claim.Message.Content}}, nil
+}
+
+func (b *syntheticRouteBatch) ApplyConversationRoute(_ context.Context, _ app.ConversationRouteClaim, _ app.ConversationRouteSnapshot,
+	decision app.ConversationRouteDecision) error {
+	if decision.Action != app.ConversationRouteReply {
+		return fmt.Errorf("synthetic direct-reply batch received action %q", decision.Action)
+	}
+	b.mu.Lock()
+	b.applied++
+	b.mu.Unlock()
+	b.done <- struct{}{}
+	return nil
+}
+
+func (*syntheticRouteBatch) FailConversationRoute(context.Context, app.ConversationRouteClaim, string) error {
+	return errors.New("synthetic route unexpectedly failed")
+}
+
+func (*syntheticRouteBatch) DeferConversationRoute(context.Context, app.ConversationRouteClaim, time.Duration) error {
+	return errors.New("synthetic route unexpectedly deferred")
+}
+
+func (*syntheticRouteBatch) ApplyNextConversationTaskRevision(context.Context) (bool, error) {
+	return false, nil
+}
+
+type syntheticDirectReplyClassifier struct{}
+
+func (syntheticDirectReplyClassifier) ResolveConversationRouteModel(context.Context, app.ConversationRouteClaim) (string, error) {
+	return "p1234567", nil
+}
+
+func (syntheticDirectReplyClassifier) ResolveConversationRouteContextWindow(context.Context, app.ConversationRouteClaim,
+	string) (int, bool, error) {
+	return 32_768, true, nil
+}
+
+func (syntheticDirectReplyClassifier) ClassifyConversationRoute(context.Context, app.ConversationRouteClaim,
+	app.ConversationRouteContext) (app.ConversationRouteDecision, error) {
+	return app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "收到。"}, nil
+}
+
+func TestConversationRouteMetricsSyntheticSixteenDirectRepliesWithFourWorkers(t *testing.T) {
+	const messageCount, workerSlots = 16, 4
+	registry := prometheus.NewRegistry()
+	batch := &syntheticRouteBatch{done: make(chan struct{}, messageCount)}
+	conversationID, err := domain.NewConversationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptedAt := time.Now().UTC()
+	for index := 0; index < messageCount; index++ {
+		messageID, err := domain.NewMessageID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch.claims = append(batch.claims, app.ConversationRouteClaim{
+			Message: conversation.Message{ID: messageID, OwnerID: "u1234567", ActorID: "u1234567",
+				ConversationID: conversationID, Role: conversation.RoleUser, Sequence: int64(index + 1),
+				Content: fmt.Sprintf("synthetic direct reply %02d", index+1), CreatedAt: acceptedAt.Add(-time.Duration(index+1) * 750 * time.Millisecond)},
+			RouteAttempt: 1, LeaseOwner: "synthetic-route-worker", LeaseVersion: 1, LeaseExpiresAt: time.Now().Add(time.Minute),
+		})
+	}
+	worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{
+		Queue: batch, Actions: batch, Models: syntheticDirectReplyClassifier{}, WorkerID: "synthetic-route-metrics",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: workerSlots, Logger: zap.NewNop(),
+		Metrics: registry, Changes: app.NewConversationChanges(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- worker.Run(runCtx) }()
+	for index := 0; index < messageCount; index++ {
+		select {
+		case <-batch.done:
+		case <-time.After(10 * time.Second):
+			cancel()
+			if err := <-runDone; !errors.Is(err, context.Canceled) {
+				t.Errorf("route worker shutdown error = %v, want context cancellation", err)
+			}
+			t.Fatalf("four route workers completed %d of %d synthetic replies", index, messageCount)
+		}
+	}
+	cancel()
+	if err := <-runDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("route worker shutdown error = %v, want context cancellation", err)
+	}
+	batch.mu.Lock()
+	applied := batch.applied
+	batch.mu.Unlock()
+	if applied != messageCount || gatheredWorkerCounter(t, worker.metrics.routeEvents.WithLabelValues("route_start")) != messageCount ||
+		gatheredWorkerCounter(t, worker.metrics.routeEvents.WithLabelValues("first_route_start")) != messageCount ||
+		gatheredWorkerCounter(t, worker.metrics.replyOutcomes.WithLabelValues("applied")) != messageCount ||
+		gatheredWorkerCounter(t, worker.metrics.replyOutcomes.WithLabelValues("failed")) != 0 {
+		t.Fatalf("synthetic route counters mismatch: applied=%d events=%g/%g replies=%g failed=%g", applied,
+			gatheredWorkerCounter(t, worker.metrics.routeEvents.WithLabelValues("route_start")),
+			gatheredWorkerCounter(t, worker.metrics.routeEvents.WithLabelValues("first_route_start")),
+			gatheredWorkerCounter(t, worker.metrics.replyOutcomes.WithLabelValues("applied")),
+			gatheredWorkerCounter(t, worker.metrics.replyOutcomes.WithLabelValues("failed")))
+	}
+	var queueSamples, replySamples uint64
+	var queueSum, replySum float64
+	for _, family := range mustGatherWorkerMetrics(t, registry) {
+		if len(family.GetMetric()) == 0 || family.GetMetric()[0].GetHistogram() == nil {
+			continue
+		}
+		histogram := family.GetMetric()[0].GetHistogram()
+		switch family.GetName() {
+		case "cloudhost_conversation_route_queue_wait_seconds":
+			queueSamples, queueSum = histogram.GetSampleCount(), histogram.GetSampleSum()
+		case "cloudhost_conversation_route_accepted_to_reply_seconds":
+			replySamples, replySum = histogram.GetSampleCount(), histogram.GetSampleSum()
+		}
+	}
+	if queueSamples != messageCount || replySamples != messageCount || queueSum < 102 || queueSum > 108 || replySum < 102 || replySum > 112 {
+		t.Fatalf("synthetic 16-message route histograms: queue=%d/%.3fs reply=%d/%.3fs", queueSamples, queueSum, replySamples, replySum)
+	}
+	t.Logf("local synthetic route sample: messages=%d workers=%d queue_count=%d queue_sum=%.3fs queue_mean=%.3fs reply_count=%d reply_sum=%.3fs reply_mean=%.3fs; nearest-rank receipt-delay p50=6.000s p95=12.000s",
+		messageCount, workerSlots, queueSamples, queueSum, queueSum/float64(queueSamples), replySamples, replySum,
+		replySum/float64(replySamples))
+}
+
+func TestConversationRouteMetricsSeparateDirectReplyAndTaskAcknowledgement(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	message := appRouteMessageForMetrics()
+	message.OwnerID, message.ActorID, message.ConversationID = "u1234567", "u1234567", "c1234567"
+	message.CreatedAt = time.Now().UTC().Add(-3 * time.Second)
+	stub := &routeWorkerStub{claim: app.ConversationRouteClaim{Message: message, RouteAttempt: 1,
+		LeaseExpiresAt: time.Now().Add(time.Minute)}, contextWindow: 32_768, capacityKnown: true,
+		snapshot: app.ConversationRouteSnapshot{Context: app.ConversationRouteContext{ActorID: message.ActorID, Content: "hello"}}}
+	worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{
+		Queue: stub, Actions: stub, Models: stub, WorkerID: "route-reply-ack-metrics", LeaseDuration: time.Minute,
+		PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(), Metrics: registry,
+		Changes: app.NewConversationChanges(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub.decision = app.ConversationRouteDecision{Action: app.ConversationRouteReply, Reply: "你好。"}
+	if found, err := worker.RunOnce(context.Background()); err != nil || !found {
+		t.Fatalf("persist direct reply: found=%t err=%v", found, err)
+	}
+	stub.claim.RouteAttempt = 2
+	stub.decision = app.ConversationRouteDecision{Action: app.ConversationRouteNew, Acknowledge: true}
+	if found, err := worker.RunOnce(context.Background()); err != nil || !found {
+		t.Fatalf("persist Task acknowledgement request: found=%t err=%v", found, err)
+	}
+	if got := gatheredWorkerCounter(t, worker.metrics.replyOutcomes.WithLabelValues("applied")); got != 1 {
+		t.Fatalf("direct reply outcome = %v, want 1", got)
+	}
+	if got := gatheredWorkerCounter(t, worker.metrics.taskAcknowledgements.WithLabelValues("request_persisted")); got != 1 {
+		t.Fatalf("Task acknowledgement request outcome = %v, want 1", got)
+	}
+	if got := gatheredWorkerCounter(t, worker.metrics.routeEvents.WithLabelValues("first_route_start")); got != 1 {
+		t.Fatalf("first route start events = %v, want 1 despite one retry", got)
 	}
 }
 
@@ -1358,6 +1644,22 @@ func TestConversationRouteWorkerFailsWithoutClarifyingWhenModelClassificationFai
 	}
 }
 
+func TestConversationRouteWorkerDefersModelConcurrencyReservationWait(t *testing.T) {
+	worker, stub := newRouteWorkerTest(t)
+	capacityWait := domain.NewError(domain.CodeRateLimited, "model concurrency limit")
+	capacityWait.Details["reason"] = "model_concurrency_limit"
+	capacityWait.Details["stage"] = "reservation"
+	stub.classifyErr = capacityWait
+
+	found, err := worker.RunOnce(context.Background())
+	if err != nil || !found || stub.deferred != 1 || stub.deferRetryDelay != 2*time.Second ||
+		stub.classifies != 1 || len(stub.failures) != 0 || len(stub.applied) != 0 ||
+		stub.rateLimitHandleCalls != 0 {
+		t.Fatalf("model capacity wait did not persist a single bounded requeue: found=%t deferred=%d delay=%s classifications=%d rate_limit_calls=%d failures=%v applied=%v err=%v",
+			found, stub.deferred, stub.deferRetryDelay, stub.classifies, stub.rateLimitHandleCalls, stub.failures, stub.applied, err)
+	}
+}
+
 func TestConversationRouteWorkerHandlesOnlyConfirmedBoundedRateLimits(t *testing.T) {
 	providerRateLimit := func(delay time.Duration) *domain.Error {
 		err := domain.NewError(domain.CodeRateLimited, "provider rate limited")
@@ -1851,7 +2153,7 @@ func newSummaryRouteWorkerHarness(t *testing.T, fullText string, contextWindow i
 		offset = end
 	}
 	store := &summaryStoreStub{identity: identity}
-	route := &routeWorkerStub{claim: claim,
+	route := &routeWorkerStub{claim: claim, contextWindow: 32_768, capacityKnown: true,
 		snapshot: app.ConversationRouteSnapshot{Context: routeContext}, decision: app.ConversationRouteDecision{Action: app.ConversationRouteNew}}
 	models := &summaryRouteModelsStub{routeWorkerStub: route, result: result, window: contextWindow}
 	sealer, err := app.NewSealer(make([]byte, 32))
@@ -2110,7 +2412,8 @@ func TestConversationRouteWorkerUsesOnlyOpenedSummaryAndUncoveredHistory(t *test
 			}
 			routeContext.SummaryVersion, routeContext.SummarySHA256 = stored.Version, append([]byte(nil), stored.SummarySHA256...)
 			routeContext.SummarySourcesSHA256 = append([]byte(nil), stored.SourcesSHA256...)
-			route := &routeWorkerStub{claim: claim, snapshot: app.ConversationRouteSnapshot{Context: routeContext, Summary: &stored},
+			route := &routeWorkerStub{claim: claim, contextWindow: 32_768, capacityKnown: true,
+				snapshot: app.ConversationRouteSnapshot{Context: routeContext, Summary: &stored},
 				decision: app.ConversationRouteDecision{Action: app.ConversationRouteNew}}
 			worker, err := NewConversationRouteWorker(ConversationRouteWorkerOptions{Queue: route, Actions: route, Models: route,
 				SummarySealer: sealer, WorkerID: "route-summary-context-test", LeaseDuration: time.Minute,
@@ -2123,10 +2426,15 @@ func TestConversationRouteWorkerUsesOnlyOpenedSummaryAndUncoveredHistory(t *test
 				t.Fatalf("route was not classified and applied: found=%t classified=%d applied=%d err=%v", found, route.classifies, len(route.applied), err)
 			}
 			if corrupt {
-				if route.classified.SummaryVersion != 0 || route.classified.SummaryText != "" || len(route.classified.History) != 2 {
+				if route.classified.SummaryVersion != 0 || route.classified.SummaryText != "" ||
+					len(route.classified.SummarySourceRefs) != 0 || route.classified.SummarySourceRefsCount != 0 ||
+					route.classified.SummarySourceRefsIncomplete || len(route.classified.History) != 2 {
 					t.Fatalf("unopenable summary was used or its raw history was dropped: %+v", route.classified)
 				}
 			} else if route.classified.SummaryVersion != 1 || route.classified.SummaryText != "已核实摘要" || len(route.classified.History) != 0 ||
+				len(route.classified.SummarySourceRefs) != len(sources) ||
+				route.classified.SummarySourceRefsCount != len(sources) || route.classified.SummarySourceRefsIncomplete ||
+				route.classified.SummarySourceRefs[0].ID != sources[0].ID ||
 				len(route.snapshot.Context.History) != 2 {
 				t.Fatalf("summary routing context or immutable snapshot is wrong: classified=%+v snapshot=%+v", route.classified, route.snapshot)
 			}

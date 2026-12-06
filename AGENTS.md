@@ -32,7 +32,7 @@ Morde 是能把复杂产研工作做完并交付的 AI 同事。评审功能与 
 ## Agent Runtime 与 DSH 插件
 
 - 服务端 Portal 可使用 OpenTelemetry Go Trace SDK。按 [`server/AGENTS.md`](server/AGENTS.md) 固定依赖版本、注入 `TracerProvider`、传播 W3C Trace Context，并遵守字段白名单、队列/载荷上限和本地存储保留期；禁止依赖全局 Provider、自动注入或网络遥测出口。
-- Morde Harness 的端到端总流程及各步骤说明统一维护在[《Morde 复刻 Muse 最终流程与开发设计》](<docs/Morde 复刻 Muse 最终流程与开发设计.md>)，首批两条交付流程的任务拆解在[实施任务 TODO](docs/design/Morde-Harness-首批两条交付流程实施TODO.md)。开始修改 Harness 会话、路由、Task、工具执行、验证或交付流程前先阅读这些文档；后续持续优化时同步更新总流程图、实施任务 TODO 及相关验证记录，保持步骤语义和实际状态一致。总流程图描述目标，不代表对应能力已实现或验收通过。
+- Morde Harness 的总体架构与开工边界维护在[Harness 设计与开工评审](docs/design/Morde-Harness-能力设计与开工评审.md)。消息处理与长任务专项以[最终设计方案](docs/design/Morde-Hermes消息处理与长任务能力优化最终设计方案.md)及其[实施任务 TODO](docs/design/Morde-Hermes对话与复杂任务优化实施任务todo清单文档.md)为当前依据。修改会话、路由、Task、工具执行、验证或交付流程前先阅读相关设计和 TODO；持续优化时同步更新对应设计、TODO 和验证记录，保持步骤语义与实际状态一致。流程图描述目标，不代表对应能力已实现或验收通过。此前引用的《Morde 复刻 Muse 最终流程与开发设计》和首批两条交付流程 TODO 已从仓库删除，历史版本仅供追溯。
 - Morde 云端 AI Agent 统一使用 DSH（DeepSeek Harness）作为唯一的 Agent Runtime。对话、并发任务和子 Agent 可以分别拥有执行上下文，但不另外实现 Agent 循环或并行引入第二套 Agent Runtime。GPT、DeepSeek 等模型继续通过 Morde 模型网关接入。
 - 开发或调整 Agent 能力前，先查看当前项目已接入的 DSH 组件和 [DSH 上游插件](https://github.com/deepseek-ai/deepseek-harness)，包括工具、MCP、技能、子 Agent、会话和沙箱等；有符合需求的插件时优先直接复用，通过插件和 provider 机制做必要适配，避免重复开发。没有合适插件、版本不兼容或无法满足现有约束时，说明原因并选择最小可行方案。
 - 以 `runtime/morde-cloud-runtime/package.json` 和锁文件为当前版本依据。新增或升级插件时检查版本兼容及许可证，按项目依赖管理规则固定版本，并验证现有会话、检查点、任务取消与恢复。

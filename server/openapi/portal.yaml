@@ -5843,6 +5843,36 @@ paths:
               schema: { $ref: '#/components/schemas/Task' }
         '404': { $ref: '#/components/responses/NotFound' }
         default: { $ref: '#/components/responses/Error' }
+  /api/tasks/{id}/skill-candidates:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/TaskId' }
+    post:
+      tags: [Tasks]
+      operationId: createTaskExperienceSkillCandidate
+      summary: Create an inactive personal Skill candidate from one verified Task claim
+      description: Requires an authenticated Task reader and an Idempotency-Key. The request may select only a claim_id; Task, published result, source identity, and candidate content are re-read and constructed by the server. Only current completed personal Tasks with a PASS validation and mapped evidence can produce candidates. The result remains a candidate until the account owner reviews and explicitly enables it.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TaskExperienceSkillCandidateRequest' }
+      responses:
+        '200':
+          description: The owner-scoped, inactive personal Skill candidate.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskExperienceSkillCandidateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
   /api/tasks/{id}/requirement-manifest/confirm:
     parameters:
       - name: id
@@ -5996,7 +6026,7 @@ paths:
       tags: [Tasks]
       operationId: getTaskActivityPage
       summary: Read an authorized, paginated Task activity projection
-      description: Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Activity is read-only and never executes tools. Responses are never shared-cacheable.
+      description: Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Tool activity uses allowlisted action labels and committed step status; raw tool arguments, outputs, and private reasoning are not included. Evidence and supplemental output capture states distinguish available, missing, expired, truncated, unknown, and failed records. Activity is read-only and never executes tools. Responses are never shared-cacheable.
       security: [{ portalSession: [] }, { clientCredential: [] }]
       responses:
         '200':
@@ -6030,7 +6060,7 @@ paths:
       tags: [Tasks]
       operationId: getTaskActivityContentPage
       summary: Read one page of a saved Task activity record
-      description: Each page rechecks Task read permissions. Record identifiers and cursors cannot be used to read another Task. Content pages are limited to 32 KiB and are never shared-cacheable.
+      description: Each page rechecks Task read permissions. Step details are reread through the existing Task step authorization and revocation checks, and the saved step is matched to the referenced task event, Agent, revision, work item, and call. Record identifiers and cursors cannot be used to read another Task. Missing, expired, unknown, restricted, or truncated evidence is reported explicitly. Supplemental Shell output is not returned through this activity content endpoint; its separate authorized endpoint reports not_recorded when capture was not enabled or retained. Content pages are limited to 32 KiB and are never shared-cacheable.
       security: [{ portalSession: [] }, { clientCredential: [] }]
       responses:
         '200':
@@ -12259,6 +12289,45 @@ components:
       required: [state]
       properties:
         state: { type: string, enum: [saved, dismissed] }
+    PersonalSkillCandidateSource:
+      type: object
+      additionalProperties: false
+      required: [kind, task_id, conversation_id, task_revision, result_sequence, result_sha256, message_id, claim_id, shadow_version]
+      properties:
+        kind: { type: string, const: task_validation_result }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        result_sequence: { type: integer, format: int64, minimum: 1 }
+        result_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        message_id: { $ref: '#/components/schemas/MessageId' }
+        claim_id: { type: string, minLength: 1, maxLength: 120 }
+        shadow_version: { type: integer, const: 1 }
+    PersonalSkillCandidate:
+      type: object
+      additionalProperties: false
+      required: [scope, status, name, description, content]
+      properties:
+        scope: { type: string, const: personal }
+        status: { type: string, enum: [candidate, validated, active] }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        description: { type: string, minLength: 1, maxLength: 240 }
+        content: { type: string, minLength: 1, maxLength: 8192 }
+        source:
+          $ref: '#/components/schemas/PersonalSkillCandidateSource'
+          description: Optional server-bound immutable Task identity. PersonalData writes cannot add, change, or remove it.
+    TaskExperienceSkillCandidateRequest:
+      type: object
+      additionalProperties: false
+      required: [claim_id]
+      properties:
+        claim_id: { type: string, minLength: 1, maxLength: 120 }
+    TaskExperienceSkillCandidateResponse:
+      type: object
+      additionalProperties: false
+      required: [object]
+      properties:
+        object: { $ref: '#/components/schemas/PersonalObject' }
     PersonalLibraryItem:
       type: object
       additionalProperties: false
@@ -12298,6 +12367,7 @@ components:
             - { $ref: '#/components/schemas/PersonalFeedPost' }
             - { $ref: '#/components/schemas/PersonalFeedPreferences' }
             - { $ref: '#/components/schemas/PersonalIdeaMark' }
+            - { $ref: '#/components/schemas/PersonalSkillCandidate' }
             - { $ref: '#/components/schemas/PersonalLibraryItem' }
             - { $ref: '#/components/schemas/PersonalSkillSetting' }
             - { $ref: '#/components/schemas/PersonalConnectorSetting' }
@@ -12326,6 +12396,7 @@ components:
             - { $ref: '#/components/schemas/PersonalFeedPost' }
             - { $ref: '#/components/schemas/PersonalFeedPreferences' }
             - { $ref: '#/components/schemas/PersonalIdeaMark' }
+            - { $ref: '#/components/schemas/PersonalSkillCandidate' }
             - { $ref: '#/components/schemas/PersonalLibraryItem' }
             - { $ref: '#/components/schemas/PersonalSkillSetting' }
             - { $ref: '#/components/schemas/PersonalConnectorSetting' }
@@ -13969,6 +14040,8 @@ components:
         preview: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
         status: { type: string, minLength: 1, maxLength: 80 }
         content_state: { type: string, minLength: 1, maxLength: 80 }
+        evidence_state: { type: string, enum: [available, not_recorded, expired, unavailable, unknown] }
+        output_capture_state: { type: string, enum: [complete, source_truncated, capacity_truncated, not_recorded, expired, failed, unknown], description: For Shell operations only; not_recorded means no retained capture is available because it was disabled, missing, or already cleaned up. }
         created_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         step_id: { type: string, maxLength: 128 }
         call_id: { type: string, maxLength: 256 }
@@ -13988,7 +14061,7 @@ components:
       properties:
         id: { type: string, minLength: 1, maxLength: 2048 }
         source: { type: string, minLength: 1, maxLength: 80 }
-        completeness: { type: string, minLength: 1, maxLength: 80 }
+        completeness: { type: string, enum: [complete, partial, truncated, unavailable, not_recorded, expired, unknown] }
         content: { oneOf: [{ type: string, maxLength: 32768 }, { type: 'null' }] }
         next_cursor: { oneOf: [{ type: string, maxLength: 8192 }, { type: 'null' }] }
     TaskStepOutputCaptureResponse:

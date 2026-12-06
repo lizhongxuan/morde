@@ -226,7 +226,7 @@ func TestA30TaskFileFetchRunsFromChatThroughPostgresHubAndPCBridge(t *testing.T)
 		t.Fatal(err)
 	}
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
-		SupervisorID: "a30-file-fetch-supervisor", AccountRuntimes: accountRuntimes, Instances: instances,
+		SupervisorID: "a30-file-fetch-supervisor", SummarySealer: sealer, AccountRuntimes: accountRuntimes, Instances: instances,
 		Checkpoints: checkpoints, Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
 		Tools: observedTools, Children: children, Completion: toolBroker,
 	})

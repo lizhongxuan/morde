@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -27,6 +30,13 @@ const (
 )
 
 var ErrCloudDSHSelectedMCPToolCapacity = errors.New("selected MCP tools do not fit the Task tool catalog")
+
+const (
+	cloudDSHMCPDiscoveryDefaultLimit = 16
+	cloudDSHMCPDiscoveryMaxLimit     = 32
+	cloudDSHMCPDiscoveryMaxOffset    = 256
+	cloudDSHMCPDiscoveryMaxQuery     = 256
+)
 
 // TaskMCPSelectionStore resolves user selections only under the current Task
 // and Agent lease. A grant or schema must never outlive its source revision.
@@ -48,10 +58,7 @@ func (b *CloudDSHToolBroker) selectedMCPDefinitions(claimed task.Task) []AgentTo
 		return nil
 	}
 	return []AgentToolDefinition{
-		{ModelTool: ModelTool{Name: cloudDSHMCPDiscoverToolName,
-			Description: "List the user's selected MCP connectors, or discover the tools on one selected connector when needed.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"}},"additionalProperties":false}`)},
-			RequiredScope: identity.ScopeMCPControl},
+		CloudDSHMCPDiscoverToolDefinition(),
 		{ModelTool: ModelTool{Name: cloudDSHMCPCallToolName,
 			Description: "Call a previously discovered tool on a selected MCP connector using its published input schema. For repository-scoped GitHub, resolve_issue_baseline may bind prior approved Issue, exact commit/tree, and source-file reads to this Task's unchanged Workspace snapshot.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"},"tool_name":{"type":"string"},"arguments":{"type":"object"}},"required":["connector_id","tool_name","arguments"],"additionalProperties":false}`)},
@@ -59,10 +66,40 @@ func (b *CloudDSHToolBroker) selectedMCPDefinitions(claimed task.Task) []AgentTo
 	}
 }
 
+// CloudDSHMCPDiscoverToolDefinition is the current bounded discovery schema.
+// Omitting query retains the full-catalog behavior for checkpointed legacy calls.
+func CloudDSHMCPDiscoverToolDefinition() AgentToolDefinition {
+	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHMCPDiscoverToolName,
+		Description: "Always include query. Without connector_id, use an empty query to list the user's selected connectors. With connector_id, use an empty query to list the first page or a search phrase to find tools by published name or description; follow next_offset with the exact catalog_sha256 for each next page. Omitting query uses the legacy full-catalog response only for an existing checkpoint.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"},"query":{"type":"string","maxLength":256},"offset":{"type":"integer","minimum":0,"maximum":256},"limit":{"type":"integer","minimum":1,"maximum":32},"catalog_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["query"],"additionalProperties":false}`)},
+		RequiredScope: identity.ScopeMCPControl}
+}
+
+// CloudDSHLegacySelectedMCPDiscoverToolDefinition reproduces the schema pinned
+// by checkpoints created before bounded MCP discovery was added.
+func CloudDSHLegacySelectedMCPDiscoverToolDefinition() AgentToolDefinition {
+	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHMCPDiscoverToolName,
+		Description: "List the user's selected MCP connectors, or discover the tools on one selected connector when needed.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"connector_id":{"type":"string"}},"additionalProperties":false}`)},
+		RequiredScope: identity.ScopeMCPControl}
+}
+
 type selectedMCPRequest struct {
-	ConnectorID string          `json:"connector_id"`
-	ToolName    string          `json:"tool_name"`
-	Arguments   json.RawMessage `json:"arguments"`
+	ConnectorID   string          `json:"connector_id"`
+	ToolName      string          `json:"tool_name"`
+	Arguments     json.RawMessage `json:"arguments"`
+	Query         *string         `json:"query"`
+	Offset        *int            `json:"offset"`
+	Limit         *int            `json:"limit"`
+	CatalogSHA256 *string         `json:"catalog_sha256"`
+}
+
+type selectedMCPDiscoveryOptions struct {
+	query         string
+	offset        int
+	limit         int
+	legacyFull    bool
+	catalogSHA256 string
 }
 
 func selectedMCPFailure(ctx context.Context, err error) (AgentToolResult, error) {
@@ -95,7 +132,18 @@ func (b *CloudDSHToolBroker) executeSelectedMCP(ctx context.Context, claimed tas
 	if decoder.Decode(&request) != nil {
 		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具参数无效。"}, nil
 	}
-	if call.Name == cloudDSHMCPDiscoverToolName && request.ConnectorID == "" && request.ToolName == "" && len(request.Arguments) == 0 {
+	isDiscover := call.Name == cloudDSHMCPDiscoverToolName
+	isCall := call.Name == cloudDSHMCPCallToolName
+	if !isDiscover && !isCall ||
+		isDiscover && (request.ToolName != "" || len(request.Arguments) != 0) ||
+		isCall && (request.Query != nil || request.Offset != nil || request.Limit != nil || request.CatalogSHA256 != nil) {
+		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具参数无效。"}, nil
+	}
+	if isDiscover && request.ConnectorID == "" {
+		if request.Query != nil && strings.TrimSpace(*request.Query) != "" ||
+			request.Offset != nil || request.Limit != nil || request.CatalogSHA256 != nil {
+			return AgentToolResult{Status: AgentToolFailed, Output: "列出已选连接器时不能附带工具目录查询参数。"}, nil
+		}
 		ids, err := selections.ListSelectedTaskMCPConnectors(ctx, details.Task)
 		if err != nil {
 			return selectedMCPFailure(ctx, err)
@@ -111,11 +159,17 @@ func (b *CloudDSHToolBroker) executeSelectedMCP(ctx context.Context, claimed tas
 	if !domain.ValidMCPConnectorID(request.ConnectorID) {
 		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 连接器标识无效。"}, nil
 	}
-	if call.Name == cloudDSHMCPDiscoverToolName && (request.ToolName != "" || len(request.Arguments) != 0) ||
-		call.Name == cloudDSHMCPCallToolName && (request.ToolName == "" || len(request.ToolName) > 128 ||
-			!validUTF8(request.ToolName) || len(request.Arguments) == 0) ||
-		call.Name != cloudDSHMCPDiscoverToolName && call.Name != cloudDSHMCPCallToolName {
+	if isCall && (request.ToolName == "" || len(request.ToolName) > 128 ||
+		!validUTF8(request.ToolName) || len(request.Arguments) == 0) {
 		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具参数无效。"}, nil
+	}
+	var discovery selectedMCPDiscoveryOptions
+	if isDiscover {
+		var valid bool
+		discovery, valid = selectedMCPDiscoveryOptionsForRequest(request)
+		if !valid {
+			return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具目录查询参数无效。"}, nil
+		}
 	}
 	grant, err := selections.GrantSelectedTaskMCPConnector(ctx, details.Task, request.ConnectorID)
 	if err != nil {
@@ -124,8 +178,8 @@ func (b *CloudDSHToolBroker) executeSelectedMCP(ctx context.Context, claimed tas
 	if call.Name == cloudDSHMCPCallToolName && request.ToolName == cloudDSHMCPResolveIssueBaselineToolName {
 		return b.executeSelectedGitHubIssueBaseline(ctx, details, call, grant, request.Arguments, recovering, checkpointOutput)
 	}
-	if call.Name == cloudDSHMCPDiscoverToolName {
-		return b.discoverSelectedMCP(ctx, details.Task, selections, grant)
+	if isDiscover {
+		return b.discoverSelectedMCP(ctx, details.Task, selections, grant, discovery)
 	}
 	arguments, err := validateAgentToolArguments(string(request.Arguments))
 	if err != nil || validateTaskMCPConnectorToolSchema(grant.ToolSchema, grant.ToolSchemaSHA256) != nil {
@@ -201,8 +255,68 @@ func (b *CloudDSHToolBroker) executeSelectedGitHubIssueBaseline(ctx context.Cont
 	return b.commitMCPResult(ctx, current, step, usage, cloudDSHMCPResolveIssueBaselineToolName, result)
 }
 
+func selectedMCPDiscoveryOptionsForRequest(request selectedMCPRequest) (selectedMCPDiscoveryOptions, bool) {
+	if request.Query == nil {
+		if request.Offset != nil || request.Limit != nil || request.CatalogSHA256 != nil {
+			return selectedMCPDiscoveryOptions{}, false
+		}
+		return selectedMCPDiscoveryOptions{legacyFull: true}, true
+	}
+	query := strings.TrimSpace(*request.Query)
+	if len(query) > cloudDSHMCPDiscoveryMaxQuery*utf8.UTFMax || !validUTF8(query) ||
+		utf8.RuneCountInString(query) > cloudDSHMCPDiscoveryMaxQuery || strings.IndexFunc(query, unicode.IsControl) >= 0 {
+		return selectedMCPDiscoveryOptions{}, false
+	}
+	offset := 0
+	if request.Offset != nil {
+		offset = *request.Offset
+	}
+	if offset < 0 || offset > cloudDSHMCPDiscoveryMaxOffset {
+		return selectedMCPDiscoveryOptions{}, false
+	}
+	limit := cloudDSHMCPDiscoveryDefaultLimit
+	if request.Limit != nil {
+		limit = *request.Limit
+	}
+	if limit < 1 || limit > cloudDSHMCPDiscoveryMaxLimit {
+		return selectedMCPDiscoveryOptions{}, false
+	}
+	catalogSHA256 := ""
+	if request.CatalogSHA256 != nil {
+		catalogSHA256 = *request.CatalogSHA256
+		if len(catalogSHA256) != 64 {
+			return selectedMCPDiscoveryOptions{}, false
+		}
+		if _, err := hex.DecodeString(catalogSHA256); err != nil || catalogSHA256 != strings.ToLower(catalogSHA256) {
+			return selectedMCPDiscoveryOptions{}, false
+		}
+	}
+	if offset > 0 && catalogSHA256 == "" {
+		return selectedMCPDiscoveryOptions{}, false
+	}
+	return selectedMCPDiscoveryOptions{query: query, offset: offset, limit: limit, catalogSHA256: catalogSHA256}, true
+}
+
+func selectedMCPToolMatchesQuery(tool MCPConnectorToolDefinition, query string) bool {
+	if query == "" {
+		return true
+	}
+	needle := strings.ToLower(query)
+	return strings.Contains(strings.ToLower(tool.Name), needle) || strings.Contains(strings.ToLower(tool.Description), needle)
+}
+
+func selectedMCPFilterTools(tools []MCPConnectorToolDefinition, query string) []MCPConnectorToolDefinition {
+	filtered := make([]MCPConnectorToolDefinition, 0, len(tools))
+	for _, tool := range tools {
+		if selectedMCPToolMatchesQuery(tool, query) {
+			filtered = append(filtered, tool)
+		}
+	}
+	return filtered
+}
+
 func (b *CloudDSHToolBroker) discoverSelectedMCP(ctx context.Context, value task.Task, selections TaskMCPSelectionStore,
-	grant TaskMCPConnectorGrant) (AgentToolResult, error) {
+	grant TaskMCPConnectorGrant, options selectedMCPDiscoveryOptions) (AgentToolResult, error) {
 	connectors, ok := b.store.(MCPConnectorStore)
 	if !ok {
 		return AgentToolResult{Status: AgentToolFailed, Output: "MCP 连接器服务暂不可用。"}, nil
@@ -242,8 +356,60 @@ func (b *CloudDSHToolBroker) discoverSelectedMCP(ctx context.Context, value task
 			return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具目录包含不受支持的输入要求。"}, nil
 		}
 	}
+	if options.catalogSHA256 != "" && options.catalogSHA256 != hex.EncodeToString(digest) {
+		output, marshalErr := json.Marshal(struct {
+			Status        string `json:"status"`
+			Message       string `json:"message"`
+			CatalogSHA256 string `json:"catalog_sha256"`
+			RestartOffset int    `json:"restart_offset"`
+		}{Status: "catalog_changed", Message: "工具目录已变化，请使用新摘要从第一页重新查询。",
+			CatalogSHA256: hex.EncodeToString(digest), RestartOffset: 0})
+		if marshalErr != nil {
+			return AgentToolResult{}, marshalErr
+		}
+		return AgentToolResult{Status: AgentToolFailed, Output: string(output)}, nil
+	}
 	if _, err := selections.PinSelectedTaskMCPSchema(ctx, value, grant.ConnectorID, grant.GrantVersion, encoded, digest); err != nil {
 		return selectedMCPFailure(ctx, err)
+	}
+	if !options.legacyFull {
+		matched := selectedMCPFilterTools(canonicalTools, options.query)
+		localTools := selectedMCPFilterTools(githubIssueBaselineLocalTools(connector, canonicalTools), options.query)
+		start := min(options.offset, len(matched))
+		end := min(start+options.limit, len(matched))
+		page := append([]MCPConnectorToolDefinition(nil), matched[start:end]...)
+		for {
+			hasMore := start+len(page) < len(matched)
+			var nextOffset *int
+			if hasMore {
+				next := start + len(page)
+				nextOffset = &next
+			}
+			output, marshalErr := json.Marshal(struct {
+				ConnectorID   string                       `json:"connector_id"`
+				CatalogSHA256 string                       `json:"catalog_sha256"`
+				Total         int                          `json:"total"`
+				Offset        int                          `json:"offset"`
+				Limit         int                          `json:"limit"`
+				Returned      int                          `json:"returned"`
+				HasMore       bool                         `json:"has_more"`
+				NextOffset    *int                         `json:"next_offset,omitempty"`
+				Tools         []MCPConnectorToolDefinition `json:"tools"`
+				LocalTools    []MCPConnectorToolDefinition `json:"local_tools,omitempty"`
+			}{ConnectorID: grant.ConnectorID, CatalogSHA256: hex.EncodeToString(digest), Total: len(matched),
+				Offset: options.offset, Limit: options.limit, Returned: len(page), HasMore: hasMore,
+				NextOffset: nextOffset, Tools: page, LocalTools: localTools})
+			if marshalErr != nil {
+				return AgentToolResult{}, marshalErr
+			}
+			if len(output) <= maxAgentToolOutputBytes {
+				return AgentToolResult{Status: AgentToolSucceeded, Output: string(output)}, nil
+			}
+			if len(page) == 0 {
+				return AgentToolResult{Status: AgentToolFailed, Output: "MCP 工具目录条目超过单次响应限制。"}, nil
+			}
+			page = page[:len(page)-1]
+		}
 	}
 	output, err := json.Marshal(struct {
 		ConnectorID string                       `json:"connector_id"`

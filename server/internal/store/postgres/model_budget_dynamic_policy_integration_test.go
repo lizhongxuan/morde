@@ -165,7 +165,7 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2`, fixture.ownerID, active.Res
 	if released, err := store.CleanupExpiredTaskModelBudgetPreparations(ctx, 10); err != nil || released != 1 {
 		t.Fatalf("release active unsent preparation: released=%d err=%v; want one", released, err)
 	}
-	woken, err := store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10)
+	woken, err := store.ReconcileTaskModelBudgetCapacityWaits(ctx, 10, 1)
 	if err != nil || woken.Requeued != 1 || woken.Paused != 0 {
 		t.Fatalf("requeue waiter after releasing provider capacity: %+v err=%v", woken, err)
 	}

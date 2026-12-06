@@ -47,6 +47,7 @@ const cloudDSHJobListToolName = "dsh_job_list"
 const cloudDSHJobGetToolName = "dsh_job_get"
 const cloudDSHJobOutputToolName = "dsh_job_output"
 const cloudDSHJobCancelToolName = "dsh_job_cancel"
+const cloudDSHJobMessageToolName = "dsh_job_message"
 const cloudDSHResultEvidenceToolName = "morde_task_result_evidence"
 
 // ErrCloudDSHCompletionPending means dsh finished, but output and Task completion
@@ -133,16 +134,16 @@ func cloudDSHSafeRuntimeStartupStage(cause error) string {
 	return ""
 }
 
-// errCloudDSHBackgroundOutputPending asks the task worker to reclaim the Task
+// errCloudDSHBackgroundResultPending asks the task worker to reclaim the Task
 // after its lease expires so a completed parent checkpoint can resume with a
-// server-authored prompt to read durable background-job output.
+// server-authored prompt to read a bounded durable background-job result.
 // errCloudDSHNextActionPending asks the task worker to reclaim the Task
 // after its lease expires so the same DSH session can resume with the
 // specific gap that is still unverified, instead of delivering a candidate
 // that leaves a requirement without evidence.
 var errCloudDSHNextActionPending = errors.New("dsh proposed completion with unmet harness requirements")
 
-var errCloudDSHBackgroundOutputPending = errors.New("dsh background job output has not been consumed")
+var errCloudDSHBackgroundResultPending = errors.New("dsh background job result has not been consumed")
 
 type cloudDSHModelFailureCategory interface {
 	ModelFailureCategory() string
@@ -486,6 +487,7 @@ func cloudDSHModelFailureSummary(code string) string {
 }
 
 var cloudDSHID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var cloudDSHOperationKey = regexp.MustCompile(`^agent:[a-f0-9]{64}$`)
 
 type CloudDSHInstances interface {
 	Start(context.Context, app.AgentInstanceStart) (app.AgentInstanceLease, bool, error)
@@ -647,6 +649,14 @@ type CloudDSHChildSessions interface {
 	Settle(context.Context, app.AgentChildSessionSettleCommand) (app.AgentChildSession, bool, error)
 }
 
+type CloudDSHChildMessages interface {
+	SetMessageSealer(*app.Sealer) error
+	CreateMessage(context.Context, app.AgentChildSessionMessageCommand) (app.AgentChildSessionMessage, bool, error)
+	ListMessages(context.Context, app.AgentInstanceFence, string) ([]app.AgentChildSessionMessage, error)
+	ClaimMessage(context.Context, app.AgentInstanceFence, string, string, string) (app.AgentChildSessionMessage, bool, error)
+	SettleMessage(context.Context, app.AgentChildSessionMessageSettlement) (app.AgentChildSessionMessage, bool, error)
+}
+
 type CloudDSHRecoveryTools interface {
 	Reconcile(context.Context, task.Task, app.ModelToolCall, *string) (app.AgentToolResult, error)
 	PauseRecovery(context.Context, task.Task) error
@@ -793,6 +803,14 @@ func NewCloudDSHExecutor(options CloudDSHExecutorOptions) (*CloudDSHExecutor, er
 	if options.Tools != nil && reflect.ValueOf(options.Tools).Kind() == reflect.Pointer && reflect.ValueOf(options.Tools).IsNil() {
 		return nil, errors.New("configured dsh tool broker is nil")
 	}
+	if messages, ok := options.Children.(CloudDSHChildMessages); ok {
+		if options.SummarySealer == nil {
+			return nil, errors.New("dsh child message sealing is unavailable")
+		}
+		if err := messages.SetMessageSealer(options.SummarySealer); err != nil {
+			return nil, errors.New("dsh child message sealing could not be configured")
+		}
+	}
 	if options.ToolCapabilities == nil {
 		options.ToolCapabilities, _ = options.Models.(CloudDSHModelToolCapability)
 	}
@@ -886,12 +904,17 @@ func cloudDSHJobTools() []app.AgentToolDefinition {
 	job, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
 		"job_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
 	}, "required": []string{"job_id"}, "additionalProperties": false})
+	message, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
+		"job_id":  map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+		"message": map[string]any{"type": "string", "minLength": 1, "maxLength": app.AgentChildSessionMessageMaxBytes},
+	}, "required": []string{"job_id", "message"}, "additionalProperties": false})
 	cancel := job
 	return []app.AgentToolDefinition{
 		{ModelTool: app.ModelTool{Name: cloudDSHJobListToolName, Description: "List this task's delegated background jobs and their status.", Parameters: list}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get the status of one delegated background job.", Parameters: job}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "Read committed delegated Agent output after after_seq and optional after_offset. This works for foreground and background children; when a result is truncated, continue until next_cursor reaches the checkpoint and next_offset is zero.", Parameters: output}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get one delegated job's status and bounded, structured final result. An unavailable result includes explicit gaps and is not a conclusion.", Parameters: job}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "On demand, inspect committed delegated Agent process output after after_seq and optional after_offset. This paged output is for investigating a specific detail; it is not the default final result.", Parameters: output}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobCancelToolName, Description: "Cancel one delegated background job and wait for safe stop confirmation.", Parameters: cancel}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobMessageToolName, Description: "Send a focused correction to one named running background child. Delivery is reported applied only after the exact child checkpoint stores it; an unknown result is not retried automatically.", Parameters: message}},
 	}
 }
 
@@ -948,7 +971,8 @@ func cloudDSHResultEvidenceTool() app.AgentToolDefinition {
 }
 
 func cloudDSHJobTool(name string) bool {
-	return name == cloudDSHJobListToolName || name == cloudDSHJobGetToolName || name == cloudDSHJobOutputToolName || name == cloudDSHJobCancelToolName
+	return name == cloudDSHJobListToolName || name == cloudDSHJobGetToolName || name == cloudDSHJobOutputToolName ||
+		name == cloudDSHJobCancelToolName || name == cloudDSHJobMessageToolName
 }
 
 type cloudDSHDelegateArguments struct {
@@ -1289,7 +1313,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 		return nil
 	}
 	// A disconnected child is reclaimed from its durable checkpoint; the operation ledger decides whether a tool can be replayed.
-	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundOutputPending) &&
+	if err != nil && !errors.Is(err, errCloudDSHConnectionInterrupted) && !errors.Is(err, errCloudDSHBackgroundResultPending) &&
 		!errors.Is(err, errCloudDSHNextActionPending) &&
 		!errors.Is(err, ErrCloudDSHCompletionPending) && !errors.Is(err, ErrCloudDSHWaitingForUser) &&
 		!errors.Is(err, errCloudDSHModelResultUnavailable) &&
@@ -1440,6 +1464,12 @@ type cloudDSHFrame struct {
 	RequestHash              string          `json:"request_hash,omitempty"`
 	OperationKey             string          `json:"operation_key,omitempty"`
 	OperationID              string          `json:"operation_id,omitempty"`
+	ParentSessionID          string          `json:"parent_session_id,omitempty"`
+	ChildSessionID           string          `json:"child_session_id,omitempty"`
+	MessageID                string          `json:"message_id,omitempty"`
+	ContentSHA256            string          `json:"content_sha256,omitempty"`
+	MessageSequence          *int64          `json:"message_seq,omitempty"`
+	Content                  string          `json:"content,omitempty"`
 	StepID                   string          `json:"step_id,omitempty"`
 	ToolName                 string          `json:"tool_name,omitempty"`
 	Decision                 string          `json:"decision,omitempty"`
@@ -1546,6 +1576,7 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		"tool_call":                {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
 		"child_create":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
 		"child_settle":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},
+		"child_message_ack":        {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "parent_session_id", "task_revision", "call_id", "message_id", "operation_key", "content_sha256", "message_seq", "from_seq", "through_seq", "checkpoint_digest"},
 		"job_cancel_result":        {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "job_id", "status"},
 		"model_cancel":             {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id"},
 		"settled":                  {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "state", "through_seq"},
@@ -1604,6 +1635,23 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		}
 		if _, err := hex.DecodeString(frame.CheckpointDigest); err != nil {
 			return cloudDSHFrame{}, errors.New("invalid dsh gate resolution checkpoint digest")
+		}
+	}
+	if frame.Type == "child_message_ack" {
+		if !cloudDSHID.MatchString(frame.ID) || !cloudDSHID.MatchString(frame.ParentSessionID) ||
+			!cloudDSHID.MatchString(frame.CallID) || frame.ParentSessionID == frame.SessionID || frame.TaskRevision == nil || *frame.TaskRevision < 0 ||
+			!domain.ValidMessageID(frame.MessageID) || !cloudDSHOperationKey.MatchString(frame.OperationKey) ||
+			len(frame.ContentSHA256) != sha256.Size*2 || frame.ContentSHA256 != strings.ToLower(frame.ContentSHA256) ||
+			frame.MessageSequence == nil || *frame.MessageSequence < 0 || frame.From == nil || *frame.From < 0 ||
+			frame.Through == nil || *frame.Through < *frame.From || *frame.MessageSequence < *frame.From || *frame.MessageSequence > *frame.Through ||
+			len(frame.CheckpointDigest) != sha256.Size*2 || frame.CheckpointDigest != strings.ToLower(frame.CheckpointDigest) {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message acknowledgment")
+		}
+		if _, err := hex.DecodeString(frame.ContentSHA256); err != nil {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message content digest")
+		}
+		if _, err := hex.DecodeString(frame.CheckpointDigest); err != nil {
+			return cloudDSHFrame{}, errors.New("invalid dsh child message checkpoint digest")
 		}
 	}
 	if frame.Type == "model" {

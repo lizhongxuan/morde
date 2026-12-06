@@ -30,6 +30,9 @@ const jobTools = [
       after_offset: { type: 'integer', minimum: 0 } }, required: ['job_id', 'after_seq'], additionalProperties: false } },
   { name: 'dsh_job_cancel', description: 'Cancel one delegated job.',
     parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
+  { name: 'dsh_job_message', description: 'Send a focused correction to one delegated job.',
+    parameters: { type: 'object', properties: { job_id: { type: 'string' }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 } },
+      required: ['job_id', 'message'], additionalProperties: false } },
 ]
 const gate = {
   request_id: 'request_gate_1', request_version: 1, request_kind: 'approval', task_revision: 7,

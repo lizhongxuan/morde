@@ -4045,6 +4045,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tasks/{id}/skill-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create an inactive personal Skill candidate from one verified Task claim
+         * @description Requires an authenticated Task reader and an Idempotency-Key. The request may select only a claim_id; Task, published result, source identity, and candidate content are re-read and constructed by the server. Only current completed personal Tasks with a PASS validation and mapped evidence can produce candidates. The result remains a candidate until the account owner reviews and explicitly enables it.
+         */
+        post: operations["createTaskExperienceSkillCandidate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tasks/{id}/requirement-manifest/confirm": {
         parameters: {
             query?: never;
@@ -4152,7 +4174,7 @@ export interface paths {
         };
         /**
          * Read an authorized, paginated Task activity projection
-         * @description Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Activity is read-only and never executes tools. Responses are never shared-cacheable.
+         * @description Each page rechecks Task read permissions. Cursors are bound to the caller, Task, and selected scope. Tool activity uses allowlisted action labels and committed step status; raw tool arguments, outputs, and private reasoning are not included. Evidence and supplemental output capture states distinguish available, missing, expired, truncated, unknown, and failed records. Activity is read-only and never executes tools. Responses are never shared-cacheable.
          */
         get: operations["getTaskActivityPage"];
         put?: never;
@@ -4178,7 +4200,7 @@ export interface paths {
         };
         /**
          * Read one page of a saved Task activity record
-         * @description Each page rechecks Task read permissions. Record identifiers and cursors cannot be used to read another Task. Content pages are limited to 32 KiB and are never shared-cacheable.
+         * @description Each page rechecks Task read permissions. Step details are reread through the existing Task step authorization and revocation checks, and the saved step is matched to the referenced task event, Agent, revision, work item, and call. Record identifiers and cursors cannot be used to read another Task. Missing, expired, unknown, restricted, or truncated evidence is reported explicitly. Supplemental Shell output is not returned through this activity content endpoint; its separate authorized endpoint reports not_recorded when capture was not enabled or retained. Content pages are limited to 32 KiB and are never shared-cacheable.
          */
         get: operations["getTaskActivityContentPage"];
         put?: never;
@@ -8960,6 +8982,38 @@ export interface components {
             /** @enum {string} */
             state: "saved" | "dismissed";
         };
+        PersonalSkillCandidateSource: {
+            /** @constant */
+            kind: "task_validation_result";
+            task_id: components["schemas"]["TaskId"];
+            conversation_id: components["schemas"]["ConversationId"];
+            /** Format: int64 */
+            task_revision: number;
+            /** Format: int64 */
+            result_sequence: number;
+            result_sha256: string;
+            message_id: components["schemas"]["MessageId"];
+            claim_id: string;
+            /** @constant */
+            shadow_version: 1;
+        };
+        PersonalSkillCandidate: {
+            /** @constant */
+            scope: "personal";
+            /** @enum {string} */
+            status: "candidate" | "validated" | "active";
+            name: string;
+            description: string;
+            content: string;
+            /** @description Optional server-bound immutable Task identity. PersonalData writes cannot add, change, or remove it. */
+            source?: components["schemas"]["PersonalSkillCandidateSource"];
+        };
+        TaskExperienceSkillCandidateRequest: {
+            claim_id: string;
+        };
+        TaskExperienceSkillCandidateResponse: {
+            object: components["schemas"]["PersonalObject"];
+        };
         PersonalLibraryItem: {
             name: string;
             /** @enum {string} */
@@ -8980,7 +9034,7 @@ export interface components {
         PersonalObjectPutRequest: {
             /** Format: int64 */
             base_revision: number;
-            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
+            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalSkillCandidate"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
         };
         PersonalObjectDeleteRequest: {
             /** Format: int64 */
@@ -8991,7 +9045,7 @@ export interface components {
             object_id: components["schemas"]["PersonalObjectId"];
             /** Format: int64 */
             revision: number;
-            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["ScheduleSyncDefinition"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
+            body: components["schemas"]["PersonalProfile"] | components["schemas"]["PersonalMemory"] | components["schemas"]["PersonalSoul"] | components["schemas"]["PersonalDiary"] | components["schemas"]["GoalBody"] | components["schemas"]["ScheduleSyncDefinition"] | components["schemas"]["PersonalFeedPost"] | components["schemas"]["PersonalFeedPreferences"] | components["schemas"]["PersonalIdeaMark"] | components["schemas"]["PersonalSkillCandidate"] | components["schemas"]["PersonalLibraryItem"] | components["schemas"]["PersonalSkillSetting"] | components["schemas"]["PersonalConnectorSetting"];
         };
         PersonalMemoryHistorySource: {
             /** @enum {string} */
@@ -10581,6 +10635,13 @@ export interface components {
             preview: string | null;
             status: string;
             content_state: string;
+            /** @enum {string} */
+            evidence_state?: "available" | "not_recorded" | "expired" | "unavailable" | "unknown";
+            /**
+             * @description For Shell operations only; not_recorded means no retained capture is available because it was disabled
+             * @enum {string}
+             */
+            output_capture_state?: "complete" | "source_truncated" | "capacity_truncated" | "not_recorded" | "expired" | "failed" | "unknown";
             created_at: string | null;
             step_id?: string;
             call_id?: string;
@@ -10599,7 +10660,8 @@ export interface components {
         TaskActivityContentPage: {
             id: string;
             source: string;
-            completeness: string;
+            /** @enum {string} */
+            completeness: "complete" | "partial" | "truncated" | "unavailable" | "not_recorded" | "expired" | "unknown";
             content: string | null;
             next_cursor: string | null;
         };
@@ -19401,6 +19463,40 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createTaskExperienceSkillCandidate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: components["schemas"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskExperienceSkillCandidateRequest"];
+            };
+        };
+        responses: {
+            /** @description The owner-scoped, inactive personal Skill candidate. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskExperienceSkillCandidateResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };

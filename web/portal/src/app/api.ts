@@ -482,6 +482,10 @@ export const portalApi = {
     throw new Error('任务页数超过读取上限');
   },
   task: async (id: string) => unwrapApiResponse(await api.GET('/api/tasks/{id}', { params: { path: { id } } })),
+  createTaskExperienceSkillCandidate: async (id: string, claimID: string, idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/tasks/{id}/skill-candidates', {
+      params: { path: { id }, header: { 'Idempotency-Key': idempotencyKey } }, body: { claim_id: claimID },
+    })),
   taskCandidateObservations: async (id: string, taskRevision: number, planRevision: number): Promise<TaskCandidateObservationList> => {
     const query = new URLSearchParams({ task_revision: String(taskRevision), plan_revision: String(planRevision) });
     const response = await requestFetch(`/api/tasks/${encodeURIComponent(id)}/candidate-observations?${query}`, {

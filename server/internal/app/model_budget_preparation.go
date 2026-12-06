@@ -306,7 +306,7 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 		ProjectID: projectID, PersonalModel: endpoint.Personal, ModelID: input.ModelID,
 		ProviderEndpoint: endpoint.Endpoint.BaseURL, ProviderModel: endpoint.Endpoint.ModelID, ConnectionVersion: endpoint.Version,
 		NeedsTools: needsTools, NeedsVision: needsVision, CallID: ledgerCallID, DSHCallID: dshCallID, BudgetCallID: input.BudgetCallID,
-		BudgetRequestDigest: input.RequestDigest}
+		BudgetRequestDigest: input.RequestDigest, InteractiveModelCallReserve: s.interactiveModelCallReserve}
 	capabilityVersion := modelBudgetCapabilityVersion(endpoint)
 	if capabilityVersion == "" {
 		return TaskModelBudgetPlan{}, domain.NewError(domain.CodeUnsupported, "model capacity snapshot is unavailable")

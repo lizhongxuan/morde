@@ -89,33 +89,66 @@ type ModelCall struct {
 }
 
 type ModelCallReservation struct {
-	Source                  ModelCallSource
-	Principal               identity.Principal
-	Task                    *ModelTaskFence
-	Review                  *TaskValidationReviewModelFence
-	TerminalDelivery        *TaskTerminalDeliveryModelFence
-	Summary                 *ConversationSummaryModelFence
-	Route                   *ConversationRouteModelFence
-	ProjectID               string
-	PersonalModel           bool
-	OwnerID                 string
-	ModelID                 string
-	ProviderEndpoint        string
-	ProviderModel           string
-	ConnectionVersion       time.Time
-	NeedsTools              bool
-	NeedsVision             bool
-	CallID                  string
-	BudgetPlanID            string
-	BudgetCallID            string
-	BudgetRequestDigest     string
-	BudgetCapabilityVersion string
-	DSHCallID               string
-	RequestDigest           []byte
-	LegacyCallID            string
-	LegacyDigest            []byte
-	ReservedTokens          int64
-	RouteOutputBudget       *ConversationRouteOutputBudgetPlan
+	Source                      ModelCallSource
+	Principal                   identity.Principal
+	Task                        *ModelTaskFence
+	Review                      *TaskValidationReviewModelFence
+	TerminalDelivery            *TaskTerminalDeliveryModelFence
+	Summary                     *ConversationSummaryModelFence
+	Route                       *ConversationRouteModelFence
+	ProjectID                   string
+	PersonalModel               bool
+	OwnerID                     string
+	ModelID                     string
+	ProviderEndpoint            string
+	ProviderModel               string
+	ConnectionVersion           time.Time
+	NeedsTools                  bool
+	NeedsVision                 bool
+	CallID                      string
+	BudgetPlanID                string
+	BudgetCallID                string
+	BudgetRequestDigest         string
+	BudgetCapabilityVersion     string
+	DSHCallID                   string
+	RequestDigest               []byte
+	LegacyCallID                string
+	LegacyDigest                []byte
+	ReservedTokens              int64
+	InteractiveModelCallReserve int32
+	RouteOutputBudget           *ConversationRouteOutputBudgetPlan
+}
+
+const MaxInteractiveModelCallReserve int32 = 99
+
+// EffectiveModelCallConcurrencyLimit leaves the configured reserve available
+// to route, compaction, and terminal-delivery calls. These sources share the
+// same account-wide slots; no additional capacity pool is created.
+func EffectiveModelCallConcurrencyLimit(source ModelCallSource, maxConcurrent, configuredReserve int32) int32 {
+	if maxConcurrent <= 0 {
+		return 0
+	}
+	if !ModelCallSourceIsReserveLimited(source) {
+		return maxConcurrent
+	}
+	if configuredReserve < 0 {
+		configuredReserve = 0
+	}
+	if configuredReserve > maxConcurrent-1 {
+		configuredReserve = maxConcurrent - 1
+	}
+	return maxConcurrent - configuredReserve
+}
+
+// ModelCallSourceIsReserveLimited reports whether the call must leave a slot
+// available for route, context-compaction, or terminal-delivery work.
+func ModelCallSourceIsReserveLimited(source ModelCallSource) bool {
+	switch source {
+	case ModelCallRoute, ModelCallCompaction, ModelCallTerminalDelivery:
+		return false
+	default:
+		return true
+	}
 }
 
 // ConversationRouteOutputBudgetPlan binds a long-form conversation route
@@ -296,8 +329,19 @@ func confirmedTaskModelProviderRejection(err error, usage ModelUsage) *ModelClie
 	return providerErr
 }
 
+type ModelUsageAgentRole string
+
+const (
+	ModelUsageAgentRoleNotApplicable ModelUsageAgentRole = "not_applicable"
+	ModelUsageAgentRoleMain          ModelUsageAgentRole = "main"
+	ModelUsageAgentRoleSubagent      ModelUsageAgentRole = "subagent"
+	ModelUsageAgentRoleUnknown       ModelUsageAgentRole = "unknown"
+)
+
 type ModelUsageObservation struct {
 	Source                    ModelCallSource
+	AgentRole                 ModelUsageAgentRole
+	Duration                  time.Duration
 	Known                     bool
 	InputTokens, OutputTokens int64
 }
@@ -322,19 +366,20 @@ type ModelGatewayResolver interface {
 }
 
 type ModelGatewayService struct {
-	store                     ModelCallStore
-	models                    ModelGatewayResolver
-	client                    ModelClient
-	projectBudget             *ProjectBudgetService
-	responseSealer            *Sealer
-	gpt6LunaMaxReasoning      bool
-	usageObserverMu           sync.RWMutex
-	usageObserver             func(ModelUsageObservation)
-	modelBudgetStrategyMu     sync.RWMutex
-	modelBudgetStrategy       *modelOutputBudgetStrategySnapshot
-	modelBudgetShadowMu       sync.RWMutex
-	modelBudgetShadow         *modelOutputBudgetShadowSnapshot
-	modelBudgetShadowObserver func(ModelOutputBudgetShadowObservation)
+	store                       ModelCallStore
+	models                      ModelGatewayResolver
+	client                      ModelClient
+	projectBudget               *ProjectBudgetService
+	responseSealer              *Sealer
+	gpt6LunaMaxReasoning        bool
+	interactiveModelCallReserve int32
+	usageObserverMu             sync.RWMutex
+	usageObserver               func(ModelUsageObservation)
+	modelBudgetStrategyMu       sync.RWMutex
+	modelBudgetStrategy         *modelOutputBudgetStrategySnapshot
+	modelBudgetShadowMu         sync.RWMutex
+	modelBudgetShadow           *modelOutputBudgetShadowSnapshot
+	modelBudgetShadowObserver   func(ModelOutputBudgetShadowObservation)
 }
 
 func (s *ModelGatewayService) SetModelUsageObserver(observer func(ModelUsageObservation)) {
@@ -346,14 +391,15 @@ func (s *ModelGatewayService) SetModelUsageObserver(observer func(ModelUsageObse
 	s.usageObserverMu.Unlock()
 }
 
-func (s *ModelGatewayService) observeModelUsage(settlement ModelCallSettlement) {
+func (s *ModelGatewayService) observeModelUsage(settlement ModelCallSettlement, reservation ModelCallReservation, duration time.Duration) {
 	s.usageObserverMu.RLock()
 	observer := s.usageObserver
 	s.usageObserverMu.RUnlock()
 	if observer == nil {
 		return
 	}
-	value := ModelUsageObservation{Source: settlement.Source, Known: !settlement.Unknown && settlement.Usage.Known}
+	value := ModelUsageObservation{Source: settlement.Source, AgentRole: modelUsageAgentRole(settlement.Source, reservation),
+		Duration: duration, Known: !settlement.Unknown && settlement.Usage.Known}
 	if value.Known {
 		value.InputTokens, value.OutputTokens = settlement.Usage.InputTokens, settlement.Usage.OutputTokens
 	}
@@ -363,6 +409,19 @@ func (s *ModelGatewayService) observeModelUsage(settlement ModelCallSettlement) 
 		defer func() { _ = recover() }()
 		observer(value)
 	}()
+}
+
+func modelUsageAgentRole(source ModelCallSource, reservation ModelCallReservation) ModelUsageAgentRole {
+	if source != ModelCallTask {
+		return ModelUsageAgentRoleNotApplicable
+	}
+	if reservation.Task == nil || reservation.Task.AgentSessionID == "" || reservation.Task.AgentRootSessionID == "" {
+		return ModelUsageAgentRoleUnknown
+	}
+	if reservation.Task.AgentSessionID == reservation.Task.AgentRootSessionID {
+		return ModelUsageAgentRoleMain
+	}
+	return ModelUsageAgentRoleSubagent
 }
 
 const modelRequestItemTokenReserve int64 = 32
@@ -415,7 +474,8 @@ func NewModelGatewayService(store ModelCallStore, models ModelGatewayResolver, c
 	if store == nil || models == nil || client == nil || len(projectBudgets) > 1 || len(projectBudgets) == 1 && projectBudgets[0] == nil {
 		return nil, errors.New("model gateway dependencies are required")
 	}
-	service := &ModelGatewayService{store: store, models: models, client: client}
+	service := &ModelGatewayService{store: store, models: models, client: client,
+		interactiveModelCallReserve: 1}
 	if len(projectBudgets) == 1 {
 		service.projectBudget = projectBudgets[0]
 	}
@@ -432,6 +492,14 @@ func (s *ModelGatewayService) SetModelResponseSealer(sealer *Sealer) error {
 
 func (s *ModelGatewayService) SetGPT6LunaMaxReasoning(enabled bool) {
 	s.gpt6LunaMaxReasoning = enabled
+}
+
+func (s *ModelGatewayService) SetInteractiveModelCallReserve(slots int32) error {
+	if s == nil || slots < 0 || slots > MaxInteractiveModelCallReserve {
+		return domain.InvalidArgument("model_concurrency_reserve", "interactive model call reserve is invalid")
+	}
+	s.interactiveModelCallReserve = slots
+	return nil
 }
 
 func modelConcurrencyReservationLimited(err error) bool {
@@ -762,7 +830,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 		BudgetCapabilityVersion: modelBudgetCapabilityVersion(endpoint),
 		NeedsTools:              needsTools, NeedsVision: needsVision, CallID: ledgerCallID, DSHCallID: call.CallID,
 		BudgetPlanID: call.BudgetPlanID, BudgetCallID: call.BudgetCallID, BudgetRequestDigest: call.BudgetRequestDigest,
-		RequestDigest: digest[:], ReservedTokens: reserve,
+		RequestDigest: digest[:], ReservedTokens: reserve, InteractiveModelCallReserve: s.interactiveModelCallReserve,
 	}
 	if call.BudgetPlanID != "" {
 		preparations, ok := s.store.(ModelBudgetPreparationValidator)
@@ -977,7 +1045,9 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 		}
 		return ModelResponse{}, err
 	}
+	providerStartedAt := time.Now()
 	response, callErr := s.client.Complete(providerCtx, request)
+	providerDuration := time.Since(providerStartedAt)
 	finishProvider()
 	response.KnownTextTruncation = false
 	response.ContinueTaskOutputLimit = false
@@ -1035,7 +1105,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				}
 				return ModelResponse{}, errors.Join(overageErr, fmt.Errorf("persist adaptive model overage: %w", recordErr), freezeErr)
 			}
-			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Usage: response.Usage})
+			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Usage: response.Usage}, reservation, providerDuration)
 			return ModelResponse{}, overageErr
 		}
 	}
@@ -1178,7 +1248,7 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				return ModelResponse{}, errors.Join(fmt.Errorf("settle project review model call: %w", settleErr),
 					fmt.Errorf("preserve unknown project review model usage: %w", unknownErr))
 			}
-			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Unknown: true})
+			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Unknown: true}, reservation, providerDuration)
 			return ModelResponse{}, fmt.Errorf("settle project review model call: %w", settleErr)
 		}
 		if (call.Source == ModelCallTask && !settlement.Unknown ||
@@ -1192,11 +1262,11 @@ func (s *ModelGatewayService) Complete(ctx context.Context, call ModelCall) (Mod
 				return ModelResponse{}, errors.Join(fmt.Errorf("settle model call: %w", settleErr),
 					fmt.Errorf("preserve unknown model usage: %w", unknownErr))
 			}
-			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Unknown: true})
+			s.observeModelUsage(ModelCallSettlement{Source: call.Source, Unknown: true}, reservation, providerDuration)
 		}
 		return ModelResponse{}, fmt.Errorf("settle model call: %w", settleErr)
 	}
-	s.observeModelUsage(settlement)
+	s.observeModelUsage(settlement, reservation, providerDuration)
 	if err := ctx.Err(); err != nil {
 		return ModelResponse{}, err
 	}

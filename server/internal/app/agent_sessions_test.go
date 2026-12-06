@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"testing"
 
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
 
@@ -28,6 +30,169 @@ type agentChildSessionStoreStub struct {
 	settleCalls        int
 }
 
+type agentChildSessionMessageStoreStub struct {
+	AgentChildSessionStore
+	value         StoredAgentChildSessionMessage
+	created       int
+	listed        int
+	claimed       int
+	settled       int
+	settleStatus  AgentChildSessionMessageStatus
+	checkpointSeq int64
+	checkpointEnd int64
+	checkpointSum []byte
+}
+
+func copyStoredAgentChildSessionMessage(value StoredAgentChildSessionMessage) StoredAgentChildSessionMessage {
+	value.Ciphertext = append([]byte(nil), value.Ciphertext...)
+	value.ContentSHA256 = append([]byte(nil), value.ContentSHA256...)
+	value.CheckpointDigest = append([]byte(nil), value.CheckpointDigest...)
+	return value
+}
+
+func (s *agentChildSessionMessageStoreStub) CreateAgentChildSessionMessage(_ context.Context, _ AgentInstanceFence,
+	value StoredAgentChildSessionMessage) (StoredAgentChildSessionMessage, bool, error) {
+	if s.value.MessageID != "" {
+		if s.value.OperationKey != value.OperationKey || s.value.ChildSessionID != value.ChildSessionID ||
+			!bytes.Equal(s.value.ContentSHA256, value.ContentSHA256) {
+			return StoredAgentChildSessionMessage{}, false, domain.NewError(domain.CodeIdempotencyConflict, "message changed")
+		}
+		return copyStoredAgentChildSessionMessage(s.value), true, nil
+	}
+	s.created++
+	s.value = copyStoredAgentChildSessionMessage(value)
+	return copyStoredAgentChildSessionMessage(s.value), false, nil
+}
+
+func (s *agentChildSessionMessageStoreStub) ListAgentChildSessionMessages(context.Context, AgentInstanceFence,
+	string) ([]StoredAgentChildSessionMessage, error) {
+	s.listed++
+	if s.value.Status != AgentChildSessionMessagePending && s.value.Status != AgentChildSessionMessageDelivering {
+		return nil, nil
+	}
+	return []StoredAgentChildSessionMessage{copyStoredAgentChildSessionMessage(s.value)}, nil
+}
+
+func (s *agentChildSessionMessageStoreStub) ClaimAgentChildSessionMessage(_ context.Context, _ AgentInstanceFence,
+	_, _, _ string) (StoredAgentChildSessionMessage, bool, error) {
+	s.claimed++
+	if s.value.Status == AgentChildSessionMessagePending {
+		s.value.Status = AgentChildSessionMessageDelivering
+		s.value.ClaimAgentGeneration = 2
+		s.value.ClaimLeaseVersion = 9
+		return copyStoredAgentChildSessionMessage(s.value), false, nil
+	}
+	return copyStoredAgentChildSessionMessage(s.value), true, nil
+}
+
+func (s *agentChildSessionMessageStoreStub) SettleAgentChildSessionMessage(_ context.Context, _ AgentInstanceFence,
+	_, _, _, _ string, contentDigest []byte, status AgentChildSessionMessageStatus,
+	checkpointSequence, checkpointThrough int64, checkpointDigest []byte) (StoredAgentChildSessionMessage, bool, error) {
+	s.settled++
+	if !bytes.Equal(s.value.ContentSHA256, contentDigest) {
+		return StoredAgentChildSessionMessage{}, false, errors.New("digest changed")
+	}
+	s.settleStatus, s.checkpointSeq, s.checkpointEnd = status, checkpointSequence, checkpointThrough
+	s.checkpointSum = append([]byte(nil), checkpointDigest...)
+	s.value.Status = status
+	s.value.CheckpointSequence, s.value.CheckpointThrough = checkpointSequence, checkpointThrough
+	s.value.CheckpointDigest = append([]byte(nil), checkpointDigest...)
+	return copyStoredAgentChildSessionMessage(s.value), false, nil
+}
+
+func TestAgentChildSessionMessageSealsIdentityAndDeduplicatesOperation(t *testing.T) {
+	store := &agentChildSessionMessageStoreStub{}
+	service, err := NewAgentChildSessionService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealer, err := NewSealer(bytes.Repeat([]byte{0x4a}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SetMessageSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
+	fence := AgentInstanceFence{TaskID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", AgentInstanceID: "agent_1",
+		AgentGeneration: 2, AgentSessionID: "session_root", SupervisorID: "supervisor_1", LeaseOwner: "worker_1", LeaseVersion: 9,
+		AuthorizationVersion: 3, EngineVersion: "engine", ProfileVersion: "profile"}
+	command := AgentChildSessionMessageCommand{Fence: fence, TaskRevision: 12, ConversationID: "c1234567",
+		ParentSessionID: fence.AgentSessionID, ChildSessionID: "child_123", CallID: "call_correct_1", Content: "Use the revised source list."}
+	first, replayed, err := service.CreateMessage(context.Background(), command)
+	if err != nil || replayed || first.Status != AgentChildSessionMessagePending || first.Content != command.Content ||
+		first.TaskRevision != command.TaskRevision || first.ParentSessionID != fence.AgentSessionID || first.ChildSessionID != command.ChildSessionID ||
+		len(first.ContentSHA256) != sha256.Size || store.created != 1 {
+		t.Fatalf("create child message: message=%+v replayed=%t creates=%d err=%v", first, replayed, store.created, err)
+	}
+	if bytes.Contains(store.value.Ciphertext, []byte(command.Content)) {
+		t.Fatal("stored child message exposed plaintext")
+	}
+	decrypted, err := sealer.openWithAAD(store.value.Ciphertext, agentChildSessionMessageAAD(store.value))
+	if err != nil || string(decrypted) != command.Content {
+		t.Fatalf("sealed message did not bind/read correctly: content=%q err=%v", decrypted, err)
+	}
+	wrongScope := copyStoredAgentChildSessionMessage(store.value)
+	wrongScope.ChildSessionID = "child_234"
+	if _, err := service.openChildMessage(wrongScope); err == nil {
+		t.Fatal("ciphertext copied to a sibling child session was accepted")
+	}
+	second, replayed, err := service.CreateMessage(context.Background(), command)
+	if err != nil || !replayed || second.MessageID != first.MessageID || second.Content != first.Content || store.created != 1 {
+		t.Fatalf("same child message call did not deduplicate: first=%+v second=%+v replayed=%t err=%v", first, second, replayed, err)
+	}
+	changed := command
+	changed.Content = "Write to another target."
+	if _, _, err := service.CreateMessage(context.Background(), changed); err == nil {
+		t.Fatal("reusing a call identity with different content was accepted")
+	}
+	if _, _, err := service.CreateMessage(context.Background(), AgentChildSessionMessageCommand{Fence: fence, TaskRevision: 12,
+		ConversationID: "c1234567", ParentSessionID: fence.AgentSessionID, ChildSessionID: "child_123",
+		CallID: "call_blank_1", Content: " \n "}); err == nil {
+		t.Fatal("blank child message was accepted")
+	}
+}
+
+func TestAgentChildSessionMessageClaimAndReceiptRequireCheckpointIdentity(t *testing.T) {
+	store := &agentChildSessionMessageStoreStub{}
+	service, _ := NewAgentChildSessionService(store)
+	sealer, _ := NewSealer(bytes.Repeat([]byte{0x5b}, 32))
+	if err := service.SetMessageSealer(sealer); err != nil {
+		t.Fatal(err)
+	}
+	fence := AgentInstanceFence{TaskID: "q1234567", OwnerID: "u1234567", InitiatorID: "u1234567", AgentInstanceID: "agent_1",
+		AgentGeneration: 2, AgentSessionID: "session_root", SupervisorID: "supervisor_1", LeaseOwner: "worker_1", LeaseVersion: 9,
+		AuthorizationVersion: 3, EngineVersion: "engine", ProfileVersion: "profile"}
+	message, _, err := service.CreateMessage(context.Background(), AgentChildSessionMessageCommand{Fence: fence, TaskRevision: 12,
+		ConversationID: "c1234567", ParentSessionID: fence.AgentSessionID, ChildSessionID: "child_123",
+		CallID: "call_correct_2", Content: "Check the target child."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, replayed, err := service.ClaimMessage(context.Background(), fence, fence.AgentSessionID, message.ChildSessionID, message.OperationKey)
+	if err != nil || replayed || claimed.Status != AgentChildSessionMessageDelivering || claimed.ClaimAgentGeneration != fence.AgentGeneration {
+		t.Fatalf("claim child message: claimed=%+v replayed=%t err=%v", claimed, replayed, err)
+	}
+	listed, err := service.ListMessages(context.Background(), fence, fence.AgentSessionID)
+	if err != nil || len(listed) != 1 || listed[0].MessageID != message.MessageID {
+		t.Fatalf("list durable delivery: messages=%+v err=%v", listed, err)
+	}
+	if _, _, err := service.SettleMessage(context.Background(), AgentChildSessionMessageSettlement{Fence: fence,
+		ParentSessionID: fence.AgentSessionID, ChildSessionID: message.ChildSessionID, OperationKey: message.OperationKey,
+		MessageID: message.MessageID, ContentSHA256: message.ContentSHA256, Status: AgentChildSessionMessageApplied,
+		CheckpointSequence: 4, CheckpointThrough: 8, CheckpointDigest: []byte("short")}); err == nil {
+		t.Fatal("invalid checkpoint digest reached the Store")
+	}
+	digest := sha256.Sum256([]byte("child-checkpoint"))
+	applied, replayed, err := service.SettleMessage(context.Background(), AgentChildSessionMessageSettlement{Fence: fence,
+		ParentSessionID: fence.AgentSessionID, ChildSessionID: message.ChildSessionID, OperationKey: message.OperationKey,
+		MessageID: message.MessageID, ContentSHA256: message.ContentSHA256, Status: AgentChildSessionMessageApplied,
+		CheckpointSequence: 4, CheckpointThrough: 8, CheckpointDigest: digest[:]})
+	if err != nil || replayed || applied.Status != AgentChildSessionMessageApplied || applied.CheckpointSequence != 4 ||
+		applied.CheckpointThrough != 8 || store.settleStatus != AgentChildSessionMessageApplied || !bytes.Equal(store.checkpointSum, digest[:]) {
+		t.Fatalf("settle applied child message: result=%+v replayed=%t stored=%+v err=%v", applied, replayed, store.value, err)
+	}
+}
+
 func (s *agentChildSessionStoreStub) CreateAgentChildSession(_ context.Context, request AgentChildSessionCreate) (AgentChildSession, bool, error) {
 	s.request = request
 	s.calls++
@@ -39,7 +204,7 @@ func (s *agentChildSessionStoreStub) CreateAgentChildSession(_ context.Context, 
 
 func (s *agentChildSessionStoreStub) GetAgentChildSession(_ context.Context, fence AgentInstanceFence, actorSessionID, sessionID string) (AgentChildSession, error) {
 	s.getCalls++
-	return AgentChildSession{TaskID: fence.TaskID, SessionID: sessionID, ParentSessionID: actorSessionID, SpawnKey: "call_1"}, nil
+	return AgentChildSession{TaskID: fence.TaskID, TaskRevision: 7, SessionID: sessionID, ParentSessionID: actorSessionID, SpawnKey: "call_1"}, nil
 }
 
 func (s *agentChildSessionStoreStub) ListAgentChildSessions(_ context.Context, fence AgentInstanceFence, actorSessionID string) ([]AgentChildSession, error) {
@@ -94,7 +259,7 @@ func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T
 		t.Fatalf("stored child request = %#v", store.request)
 	}
 	child, err := service.Get(context.Background(), command.Fence, command.Fence.AgentSessionID, "child_1")
-	if err != nil || store.getCalls != 1 || child.ParentSessionID != command.Fence.AgentSessionID {
+	if err != nil || store.getCalls != 1 || child.ParentSessionID != command.Fence.AgentSessionID || child.TaskRevision != 7 {
 		t.Fatalf("get child session = %#v calls=%d err=%v", child, store.getCalls, err)
 	}
 	digest = sha256.Sum256([]byte("checkpoint"))

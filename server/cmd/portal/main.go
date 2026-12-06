@@ -426,6 +426,9 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize model gateway: %w", err)
 	}
+	if err := modelGateway.SetInteractiveModelCallReserve(int32(cfg.Models.InteractiveModelCallReserve)); err != nil {
+		return fmt.Errorf("configure interactive model call reserve: %w", err)
+	}
 	modelUsageMetrics, err := newModelUsageMetrics(registry)
 	if err != nil {
 		return err
@@ -787,6 +790,14 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
+	taskExperienceShadow := app.NewTaskExperienceShadow(tasks, store, true)
+	if err := personalDataService.SetTaskExperienceSkillSourceVerifier(taskExperienceShadow); err != nil {
+		return err
+	}
+	taskExperienceCandidates, err := app.NewTaskExperienceSkillCandidateService(tasks, taskExperienceShadow, personalDataService)
+	if err != nil {
+		return err
+	}
 	goalService, err := app.NewGoalService(personalDataService, store)
 	if err != nil {
 		return fmt.Errorf("initialize goal service: %w", err)
@@ -867,7 +878,7 @@ func serve(ctx context.Context, configPath string) error {
 		if err != nil {
 			return err
 		}
-		cloudDSHWorkers, workerErr := newCloudDSHTaskWorker(cfg.CloudDSH, store, credentials, runtimeControl, workspaceSync, resolveAgentWorkspacePath,
+		cloudDSHWorkers, workerErr := newCloudDSHTaskWorker(cfg.CloudDSH, store, tasks, credentials, runtimeControl, workspaceSync, resolveAgentWorkspacePath,
 			modelGateway, sealer, mcpConnectors, recordCapture, personalDataService, personalSyncService,
 			personalAttachmentService, goalService, schedules, projects,
 			hubService, workerSuffix, serviceInstanceID, dataKey, tracerProvider, taskModelRecoveryAutoEnabled,
@@ -914,7 +925,7 @@ func serve(ctx context.Context, configPath string) error {
 		taskTerminalDeliveryWorker, err = worker.NewTaskTerminalDeliveryWorker(worker.TaskTerminalDeliveryWorkerOptions{
 			Store: store, ObservabilityContext: store, TracerProvider: tracerProvider,
 			Models: modelGateway, ReplySealer: sealer, WorkerID: workerSuffix + "-terminal-delivery",
-			LeaseDuration: 30 * time.Second, PollInterval: 500 * time.Millisecond, Logger: logger,
+			LeaseDuration: 30 * time.Second, PollInterval: 500 * time.Millisecond, Logger: logger, Metrics: registry,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize Task terminal delivery worker: %w", err)
@@ -979,11 +990,16 @@ func serve(ctx context.Context, configPath string) error {
 		RuntimeOperationLedger: store,
 		Projects:               projects, ProjectContent: projects,
 		ModelConnections: modelConnections, MCPConnectors: mcpConnectors, ModelGateway: modelGateway, ModelUsageAdmin: modelUsageAdmin,
-		BlindEvaluations: blindEvaluations,
-		WorkflowTraces:   store,
-		Hub:              hubService, Devices: deviceService, PersonalData: personalDataService, PersonalSync: personalSyncService,
-		Goals: goalService, Schedules: executionAdapters.schedules,
-		PersonalDataQuota: personalDataQuotaService, PersonalDataQuotaUser: personalDataQuotaUserService,
+		BlindEvaluations:         blindEvaluations,
+		WorkflowTraces:           store,
+		Hub:                      hubService,
+		Devices:                  deviceService,
+		PersonalData:             personalDataService,
+		PersonalSync:             personalSyncService,
+		TaskExperienceCandidates: taskExperienceCandidates,
+		Goals:                    goalService,
+		Schedules:                executionAdapters.schedules,
+		PersonalDataQuota:        personalDataQuotaService, PersonalDataQuotaUser: personalDataQuotaUserService,
 		PersonalAttachments: personalAttachmentService, PersonalHistoryImport: personalHistoryImportService,
 		Onboarding: onboardingService, Admin: admin, AdminConsole: adminConsole, AdminQualityActivity: adminQualityActivity, AdminControls: adminControls,
 		AdminOperations:              adminOperations,
@@ -1021,7 +1037,8 @@ func serve(ctx context.Context, configPath string) error {
 	background, err := worker.New(worker.Options{
 		Application: workerApplicationAdapter{WorkerApp: workerApp, workspaceBlockGC: workspaceBlockGC,
 			workspaceSyncNodeProvisioner: workspaceSyncNodeProvisioner, modelBudgetCapacityWaits: store,
-			hostUsage: hostUsageService, logger: logger}, CreateQueue: queue, Interval: cfg.Reconciler.Interval,
+			interactiveModelCallReserve: int32(cfg.Models.InteractiveModelCallReserve),
+			hostUsage:                   hostUsageService, logger: logger}, CreateQueue: queue, Interval: cfg.Reconciler.Interval,
 		ActivityFlushInterval: cfg.Reconciler.ActivityFlushInterval, HostUsageInterval: worker.HostUsageSampleInterval,
 		Logger: logger, Registerer: registry,
 	})
@@ -1308,7 +1325,7 @@ type cloudDSHTaskWorkerBundle struct {
 	checkpoints     *app.AgentCheckpointService
 }
 
-func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorizer app.TaskAuthorizer,
+func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *app.TaskService, authorizer app.TaskAuthorizer,
 	runtimeControl *app.RuntimeControl, workspaceSync *app.WorkspaceSyncService,
 	workspacePath func(context.Context, string) (string, error), models *app.ModelGatewayService,
 	sealer *app.Sealer, mcpConnectors *app.MCPConnectorService, recordCapture *app.RecordCaptureService,
@@ -1370,6 +1387,9 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, authorize
 		return nil, err
 	}
 	if err := tools.SetTaskStepDetailSealer(sealer); err != nil {
+		return nil, err
+	}
+	if err := tools.SetTaskActivityReader(tasks); err != nil {
 		return nil, err
 	}
 	if cfg.OutputCaptureEnabled {
@@ -1908,20 +1928,26 @@ func registerCounter(reg prometheus.Registerer, opts prometheus.CounterOpts) (pr
 }
 
 type modelUsageMetrics struct {
-	calls  *prometheus.CounterVec
-	tokens *prometheus.CounterVec
+	calls    *prometheus.CounterVec
+	tokens   *prometheus.CounterVec
+	duration *prometheus.HistogramVec
 }
 
 func newModelUsageMetrics(registerer prometheus.Registerer) (*modelUsageMetrics, error) {
 	result := &modelUsageMetrics{
 		calls: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "cloudhost_model_usage_calls_total", Help: "Successfully settled model calls by source and usage certainty.",
-		}, []string{"source", "usage_state"}),
+			Name: "cloudhost_model_usage_calls_total", Help: "Settled model calls by source, agent role and usage certainty.",
+		}, []string{"source", "agent_role", "usage_state"}),
 		tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "cloudhost_model_usage_tokens_total", Help: "Known settled model tokens by source and direction.",
-		}, []string{"source", "direction"}),
+			Name: "cloudhost_model_usage_tokens_total", Help: "Known settled model tokens by source, agent role and direction.",
+		}, []string{"source", "agent_role", "direction"}),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "cloudhost_model_usage_call_duration_seconds",
+			Help:    "Provider request duration after model admission and dispatch, by source, agent role and usage certainty.",
+			Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600},
+		}, []string{"source", "agent_role", "usage_state"}),
 	}
-	for _, collector := range []prometheus.Collector{result.calls, result.tokens} {
+	for _, collector := range []prometheus.Collector{result.calls, result.tokens, result.duration} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register model usage metric: %w", err)
 		}
@@ -2049,20 +2075,40 @@ func (m *modelUsageMetrics) observe(value app.ModelUsageObservation) {
 		source = "route"
 	case app.ModelCallCompaction:
 		source = "compaction"
+	case app.ModelCallReview:
+		source = "review"
+	case app.ModelCallTerminalDelivery:
+		source = "terminal_delivery"
 	default:
 		return
+	}
+	var role string
+	switch value.AgentRole {
+	case app.ModelUsageAgentRoleMain:
+		role = "main"
+	case app.ModelUsageAgentRoleSubagent:
+		role = "subagent"
+	case app.ModelUsageAgentRoleUnknown:
+		role = "unknown"
+	case app.ModelUsageAgentRoleNotApplicable, "":
+		role = "not_applicable"
+	default:
+		role = "unknown"
 	}
 	state := "unknown"
 	if value.Known {
 		state = "known"
 		if value.InputTokens > 0 {
-			m.tokens.WithLabelValues(source, "input").Add(float64(value.InputTokens))
+			m.tokens.WithLabelValues(source, role, "input").Add(float64(value.InputTokens))
 		}
 		if value.OutputTokens > 0 {
-			m.tokens.WithLabelValues(source, "output").Add(float64(value.OutputTokens))
+			m.tokens.WithLabelValues(source, role, "output").Add(float64(value.OutputTokens))
 		}
 	}
-	m.calls.WithLabelValues(source, state).Inc()
+	m.calls.WithLabelValues(source, role, state).Inc()
+	if value.Duration >= 0 {
+		m.duration.WithLabelValues(source, role, state).Observe(value.Duration.Seconds())
+	}
 }
 
 func registerHistogram(reg prometheus.Registerer, opts prometheus.HistogramOpts, labels ...string) (*prometheus.HistogramVec, error) {

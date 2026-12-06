@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/personal"
 	"morde/server/internal/domain/project"
@@ -27,10 +29,14 @@ const (
 	cloudDSHPersonalContextItems   = 32
 	cloudDSHPersonalContextPages   = 10
 	cloudDSHProjectContextBytes    = 24 << 10
-	// The setting is an existing, account-scoped personal object. Absence is
-	// deliberately different from an implicit grant of access to memory.
-	cloudDSHMemorySettingID   = "builtin_memory"
-	CloudDSHMemoryProofPrefix = "MORDE_MEMORY_STATE_V1:"
+	// The setting is an existing, account-scoped personal object. The existing
+	// Task policy enables memory when it is absent; an explicit false opts out.
+	cloudDSHMemorySettingID                             = "builtin_memory"
+	CloudDSHMemoryProofPrefix                           = "MORDE_MEMORY_STATE_V1:"
+	conversationRoutePersonalPreferenceLimit            = 8
+	conversationRoutePersonalPreferenceBytes            = 512
+	conversationRoutePersonalPreferenceTotalBytes       = 4 << 10
+	conversationRoutePersonalSnapshotPageSize     int32 = 100
 )
 
 type CloudDSHMemoryVersion struct {
@@ -51,6 +57,260 @@ type cloudDSHMemoryProof struct {
 
 type cloudDSHPersonalSnapshotReader interface {
 	GetSnapshot(context.Context, identity.Principal, string, int32) (PersonalSnapshotPage, error)
+}
+
+// ConversationRoutePersonalDataReader reuses the account-scoped personal
+// store reads used by personal sync and DSH Tasks. Implementations must
+// recheck the current owner, credential, installation and revocation state.
+type ConversationRoutePersonalDataReader interface {
+	GetPersonalSnapshotBatch(context.Context, identity.Principal, *personal.SnapshotCursor, int32) (personal.SnapshotBatch, error)
+	GetPersonalObject(context.Context, identity.Principal, string, string) (personal.Object, error)
+}
+
+// ConversationRoutePersonalPreferenceSnapshot is an ephemeral, bounded view
+// of explicitly categorized preferences. Identity and revision fields are
+// local validation/fencing data and are never serialized directly.
+type ConversationRoutePersonalPreferenceSnapshot struct {
+	OwnerID              string                                `json:"-"`
+	ConversationID       string                                `json:"-"`
+	CredentialKind       identity.Kind                         `json:"-"`
+	TokenID              string                                `json:"-"`
+	AuthorizationVersion int64                                 `json:"-"`
+	MemoryEnabled        bool                                  `json:"-"`
+	SettingsRevision     int64                                 `json:"-"`
+	DataWatermark        int64                                 `json:"-"`
+	Incomplete           bool                                  `json:"-"`
+	Items                []ConversationRoutePersonalPreference `json:"-"`
+}
+
+type ConversationRoutePersonalPreference struct {
+	ObjectID string `json:"-"`
+	Revision int64  `json:"-"`
+	Content  string `json:"-"`
+}
+
+// LoadConversationRoutePersonalPreferences reads only explicitly categorized
+// personal preferences for an ordinary, owner-authenticated conversation.
+// Project conversations, non-user messages, cross-account claims and missing
+// or stale authorization fail closed without returning personal content.
+func LoadConversationRoutePersonalPreferences(ctx context.Context, claim ConversationRouteClaim,
+	reader ConversationRoutePersonalDataReader) (ConversationRoutePersonalPreferenceSnapshot, error) {
+	if claim.Input.ProjectID != "" {
+		return ConversationRoutePersonalPreferenceSnapshot{}, nil
+	}
+	principal, ok := conversationRoutePersonalPrincipal(claim)
+	if !ok || reader == nil {
+		return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeForbidden, "conversation personal preferences are not authorized")
+	}
+	enabled, settingRevision, err := conversationRoutePersonalMemorySetting(ctx, reader, principal)
+	if err != nil {
+		return ConversationRoutePersonalPreferenceSnapshot{}, err
+	}
+	snapshot := ConversationRoutePersonalPreferenceSnapshot{
+		OwnerID: claim.Message.OwnerID, ConversationID: claim.Message.ConversationID,
+		CredentialKind: principal.Kind, TokenID: principal.TokenID, AuthorizationVersion: claim.Authorization.Version,
+		MemoryEnabled: enabled, SettingsRevision: settingRevision, Items: make([]ConversationRoutePersonalPreference, 0),
+	}
+	if !enabled {
+		return snapshot, nil
+	}
+
+	var cursor *personal.SnapshotCursor
+	var serviceInstanceID string
+	totalBytes := 0
+	stop := false
+	for pageNumber := 0; pageNumber < cloudDSHPersonalContextPages; pageNumber++ {
+		batch, err := reader.GetPersonalSnapshotBatch(ctx, principal, cursor, conversationRoutePersonalSnapshotPageSize)
+		if err != nil {
+			return ConversationRoutePersonalPreferenceSnapshot{}, err
+		}
+		if batch.Watermark < 0 || batch.ServiceInstanceID == "" || len(batch.Items) > int(conversationRoutePersonalSnapshotPageSize) ||
+			(cursor != nil && (batch.Watermark != cursor.Watermark || batch.ServiceInstanceID != cursor.ServiceInstanceID)) {
+			return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeInternal, "conversation personal snapshot is invalid")
+		}
+		if serviceInstanceID == "" {
+			serviceInstanceID = batch.ServiceInstanceID
+			snapshot.DataWatermark = batch.Watermark
+		} else if batch.ServiceInstanceID != serviceInstanceID || batch.Watermark != snapshot.DataWatermark {
+			return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeInvalidState, "conversation personal snapshot changed while reading")
+		}
+		for _, object := range batch.Items {
+			if !personal.IsPersonalSyncObjectType(object.ObjectType) || personal.ValidateObjectIdentifier(object.ObjectType, object.ObjectID) != nil ||
+				object.Revision < 1 || len(object.Body) == 0 || !json.Valid(object.Body) ||
+				personal.ValidateObjectBody(object.ObjectType, object.ObjectID, object.Body) != nil {
+				return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeInternal, "conversation personal snapshot object is invalid")
+			}
+			if object.ObjectType != personal.ObjectTypeMemory {
+				continue
+			}
+			content, isPreference := conversationRoutePersonalPreferenceContent(object)
+			if !isPreference {
+				continue
+			}
+			if len(snapshot.Items) >= conversationRoutePersonalPreferenceLimit {
+				snapshot.Incomplete = true
+				stop = true
+				break
+			}
+			current, readErr := reader.GetPersonalObject(ctx, principal, personal.ObjectTypeMemory, object.ObjectID)
+			if domain.CodeOf(readErr) == domain.CodeNotFound {
+				snapshot.Incomplete = true
+				continue
+			}
+			if readErr != nil {
+				return ConversationRoutePersonalPreferenceSnapshot{}, readErr
+			}
+			currentContent, currentIsPreference := conversationRoutePersonalPreferenceContent(current)
+			if current.ObjectType != object.ObjectType || current.ObjectID != object.ObjectID || current.Revision != object.Revision ||
+				!currentIsPreference || currentContent != content || !bytes.Equal(current.Body, object.Body) {
+				snapshot.Incomplete = true
+				continue
+			}
+			preview, truncated := ConversationRouteTextPreview(content, conversationRoutePersonalPreferenceBytes)
+			if totalBytes+len(preview) > conversationRoutePersonalPreferenceTotalBytes {
+				snapshot.Incomplete = true
+				stop = true
+				break
+			}
+			snapshot.Items = append(snapshot.Items, ConversationRoutePersonalPreference{ObjectID: object.ObjectID,
+				Revision: object.Revision, Content: preview})
+			totalBytes += len(preview)
+			snapshot.Incomplete = snapshot.Incomplete || truncated
+		}
+		if stop {
+			break
+		}
+		if !batch.HasMore {
+			break
+		}
+		if len(batch.Items) == 0 || batch.AfterObjectType != batch.Items[len(batch.Items)-1].ObjectType ||
+			batch.AfterObjectID != batch.Items[len(batch.Items)-1].ObjectID {
+			return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeInternal, "conversation personal snapshot cursor is invalid")
+		}
+		cursor = &personal.SnapshotCursor{
+			Version: personal.SnapshotCursorVersion, OwnerID: principal.UserID, ServiceInstanceID: batch.ServiceInstanceID,
+			ObjectType: personal.SnapshotScopeObjectType, ObjectID: personal.SnapshotScopeObjectID,
+			Watermark: batch.Watermark, AfterObjectType: batch.AfterObjectType, AfterObjectID: batch.AfterObjectID,
+		}
+		if pageNumber == cloudDSHPersonalContextPages-1 {
+			snapshot.Incomplete = true
+		}
+	}
+
+	currentEnabled, currentSettingRevision, err := conversationRoutePersonalMemorySetting(ctx, reader, principal)
+	if err != nil {
+		return ConversationRoutePersonalPreferenceSnapshot{}, err
+	}
+	if currentEnabled != snapshot.MemoryEnabled || currentSettingRevision != snapshot.SettingsRevision {
+		// A concurrent opt-out or setting update invalidates the just-read
+		// snapshot. The current route receives no personal text.
+		snapshot.Items = make([]ConversationRoutePersonalPreference, 0)
+		snapshot.MemoryEnabled = currentEnabled
+		snapshot.SettingsRevision = currentSettingRevision
+		snapshot.Incomplete = true
+	}
+	if !validConversationRoutePersonalPreferenceSnapshot(snapshot) {
+		return ConversationRoutePersonalPreferenceSnapshot{}, domain.NewError(domain.CodeInternal, "conversation personal preference snapshot is invalid")
+	}
+	return snapshot, nil
+}
+
+// RevalidateConversationRoutePersonalPreferences prevents a result based on a
+// preference from being delivered after that preference or its memory setting
+// changed during the model call.
+func RevalidateConversationRoutePersonalPreferences(ctx context.Context, claim ConversationRouteClaim,
+	reader ConversationRoutePersonalDataReader, snapshot ConversationRoutePersonalPreferenceSnapshot) error {
+	principal, ok := conversationRoutePersonalPrincipal(claim)
+	if !ok || reader == nil || !validConversationRoutePersonalPreferenceSnapshot(snapshot) ||
+		snapshot.OwnerID != claim.Message.OwnerID || snapshot.ConversationID != claim.Message.ConversationID ||
+		snapshot.CredentialKind != principal.Kind || snapshot.TokenID != principal.TokenID ||
+		snapshot.AuthorizationVersion != claim.Authorization.Version {
+		return domain.NewError(domain.CodeForbidden, "conversation personal preference authorization changed")
+	}
+	enabled, revision, err := conversationRoutePersonalMemorySetting(ctx, reader, principal)
+	if err != nil {
+		return err
+	}
+	if enabled != snapshot.MemoryEnabled || revision != snapshot.SettingsRevision {
+		return domain.NewError(domain.CodeConflict, "conversation personal memory setting changed")
+	}
+	for _, item := range snapshot.Items {
+		current, err := reader.GetPersonalObject(ctx, principal, personal.ObjectTypeMemory, item.ObjectID)
+		if err != nil {
+			return err
+		}
+		content, isPreference := conversationRoutePersonalPreferenceContent(current)
+		preview, _ := ConversationRouteTextPreview(content, conversationRoutePersonalPreferenceBytes)
+		if current.ObjectID != item.ObjectID || current.Revision != item.Revision || !isPreference || preview != item.Content {
+			return domain.NewError(domain.CodeConflict, "conversation personal preference changed")
+		}
+	}
+	return nil
+}
+
+func conversationRoutePersonalPrincipal(claim ConversationRouteClaim) (identity.Principal, bool) {
+	message := claim.Message
+	if message.Role != conversation.RoleUser || !domain.ValidUserID(message.OwnerID) || message.ActorID != message.OwnerID ||
+		!domain.ValidConversationID(message.ConversationID) || !domain.ValidMessageID(message.ID) ||
+		message.ConversationID == "" || claim.Input.ProjectID != "" {
+		return identity.Principal{}, false
+	}
+	value := task.Task{OwnerID: message.OwnerID, InitiatorID: message.ActorID, ConversationID: message.ConversationID,
+		Authorization: claim.Authorization, ConversationContext: &task.ConversationContext{OwnerID: message.OwnerID,
+			InitiatorID: message.ActorID, ConversationID: message.ConversationID, Scope: "personal"}}
+	if !cloudDSHPersonalContextEligible(value) {
+		return identity.Principal{}, false
+	}
+	return cloudDSHPersonalPrincipal(value)
+}
+
+func conversationRoutePersonalMemorySetting(ctx context.Context, reader ConversationRoutePersonalDataReader,
+	principal identity.Principal) (bool, int64, error) {
+	setting, err := reader.GetPersonalObject(ctx, principal, personal.ObjectTypeSkillSetting, cloudDSHMemorySettingID)
+	if domain.CodeOf(err) == domain.CodeNotFound {
+		return true, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if setting.ObjectType != personal.ObjectTypeSkillSetting || setting.ObjectID != cloudDSHMemorySettingID ||
+		setting.Revision < 1 || personal.ValidateObjectBody(setting.ObjectType, setting.ObjectID, setting.Body) != nil {
+		return false, 0, domain.NewError(domain.CodeInvalidState, "conversation personal memory setting is invalid")
+	}
+	return cloudDSHReadMemorySetting(setting)
+}
+
+func conversationRoutePersonalPreferenceContent(object personal.Object) (string, bool) {
+	if object.ObjectType != personal.ObjectTypeMemory || personal.ValidateObjectBody(object.ObjectType, object.ObjectID, object.Body) != nil {
+		return "", false
+	}
+	var body struct {
+		Content  string  `json:"content"`
+		Category *string `json:"category"`
+	}
+	if json.Unmarshal(object.Body, &body) != nil || body.Category == nil || *body.Category != "preference" {
+		return "", false
+	}
+	return body.Content, true
+}
+
+func validConversationRoutePersonalPreferenceSnapshot(value ConversationRoutePersonalPreferenceSnapshot) bool {
+	if !domain.ValidUserID(value.OwnerID) || !domain.ValidConversationID(value.ConversationID) ||
+		(value.CredentialKind != identity.KindSession && value.CredentialKind != identity.KindClient) ||
+		!domain.ValidTokenID(value.TokenID) || value.AuthorizationVersion < 1 || value.SettingsRevision < 0 || value.DataWatermark < 0 ||
+		(!value.MemoryEnabled && len(value.Items) != 0) || len(value.Items) > conversationRoutePersonalPreferenceLimit {
+		return false
+	}
+	total := 0
+	for _, item := range value.Items {
+		if personal.ValidateObjectIdentifier(personal.ObjectTypeMemory, item.ObjectID) != nil || item.Revision < 1 ||
+			item.Content == "" || !utf8.ValidString(item.Content) || strings.ContainsRune(item.Content, '\x00') ||
+			len(item.Content) > conversationRoutePersonalPreferenceBytes {
+			return false
+		}
+		total += len(item.Content)
+	}
+	return total <= conversationRoutePersonalPreferenceTotalBytes
 }
 
 // Scheduled Tasks cannot use the normal user API principal. This narrow reader

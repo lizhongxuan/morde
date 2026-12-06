@@ -917,14 +917,14 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, submitted.Task.ID, ow
 	}
 }
 
-// TestCloudDSHBackgroundOutputContinuationAfterLeaseReclaim uses a real
+// TestCloudDSHBackgroundResultContinuationAfterLeaseReclaim uses a real
 // PostgreSQL checkpoint/child store and the real local DSH subprocess. Its
 // synthetic model has no external provider and its only application tool is
 // deliberately never invoked. The first runtime is interrupted while a
 // background child is running; a later lease owner resumes and settles it,
-// then a further reclaim reads the durable child output from the parent's
-// persisted cursor before completing.
-func TestCloudDSHBackgroundOutputContinuationAfterLeaseReclaim(t *testing.T) {
+// then a further reclaim reads the bounded structured result from the parent's
+// persisted checkpoint before completing.
+func TestCloudDSHBackgroundResultContinuationAfterLeaseReclaim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	store, pool := newF01TemporaryStore(t)
@@ -1016,7 +1016,7 @@ func TestCloudDSHBackgroundOutputContinuationAfterLeaseReclaim(t *testing.T) {
 	}
 	node, dshScript := f01NodeRuntimePaths(t)
 	accountScript := filepath.Join(filepath.Dir(dshScript), "bin-account.mjs")
-	model := newF07BackgroundOutputModel()
+	model := newF07BackgroundResultModel()
 	tools := &f07SyntheticTool{}
 	guardian := &f01SignedNodeTaskGuardian{key: privateKey}
 	accountControl, err := app.NewAccountAgentRuntimeService(store)
@@ -1135,7 +1135,7 @@ func TestCloudDSHBackgroundOutputContinuationAfterLeaseReclaim(t *testing.T) {
 	model.interrupt()
 	select {
 	case runErr := <-firstDone:
-		if runErr == nil || errors.Is(runErr, ErrCloudDSHCompletionPending) || errors.Is(runErr, errCloudDSHBackgroundOutputPending) {
+		if runErr == nil || errors.Is(runErr, ErrCloudDSHCompletionPending) || errors.Is(runErr, errCloudDSHBackgroundResultPending) {
 			t.Fatalf("interrupted first Agent result = %v, want a recoverable Runtime interruption", runErr)
 		}
 	case <-ctx.Done():
@@ -1194,7 +1194,7 @@ WHERE id=$1 AND lease_owner=$2 AND lease_version=$3`, taskID, claimed.Lease.Owne
 		}
 	}()
 	secondExecutor := makeExecutor(secondManager)
-	if err := secondExecutor.ExecuteTask(ctx, recovered); !errors.Is(err, errCloudDSHBackgroundOutputPending) {
+	if err := secondExecutor.ExecuteTask(ctx, recovered); !errors.Is(err, errCloudDSHBackgroundResultPending) {
 		failedDetails, detailsErr := store.GetTask(ctx, taskID, owner.ID)
 		var generation, through int64
 		var digest []byte
@@ -1214,7 +1214,7 @@ WHERE id=$1 AND lease_owner=$2 AND lease_version=$3`, taskID, claimed.Lease.Owne
 	}
 	settledChildren, err := f07ReadPersistedChildren(ctx, pool, taskID, owner.ID, rootSessionID)
 	if err != nil || len(settledChildren) != 1 || settledChildren[0].Step.Status != task.StepSucceeded ||
-		settledChildren[0].Step.Summary != f07BackgroundOutputSummary || settledChildren[0].CheckpointThrough < 0 ||
+		!cloudDSHChildSummaryMatchesResult(f07BackgroundStructuredResult, settledChildren[0].Step.Summary, settledChildren[0].Step.SummaryTruncated) || settledChildren[0].CheckpointThrough < 0 ||
 		len(settledChildren[0].CheckpointDigest) != 32 || settledChildren[0].CancelRequested ||
 		settledChildren[0].RootCheckpointThroughSequence != childBeforeRestart[0].RootCheckpointThroughSequence {
 		t.Fatalf("background result was not durably settled after restart: children=%#v err=%v", settledChildren, err)
@@ -1224,63 +1224,60 @@ WHERE id=$1 AND lease_owner=$2 AND lease_version=$3`, taskID, claimed.Lease.Owne
 		t.Fatalf("parent recovery did not durably continue its open turn before output consumption: before=%d/%x after=%d/%x",
 			rootThroughBeforeRestart, rootDigestBeforeRestart, settledDetails.Task.CheckpointThroughSequence, settledDetails.Task.CheckpointDigest)
 	}
-	model.setJob(settledChildren[0].SessionID, settledChildren[0].CheckpointThrough)
+	model.setJob(settledChildren[0].SessionID)
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET lease_expires_at=clock_timestamp()-interval '1 second'
 WHERE id=$1 AND lease_owner=$2 AND lease_version=$3`, settledDetails.Task.ID,
 		settledDetails.Task.Lease.Owner, settledDetails.Task.Lease.Version); err != nil {
-		t.Fatalf("expire pending-output Task lease: %v", err)
+		t.Fatalf("expire pending-result Task lease: %v", err)
 	}
 	reclaimed, found, err := store.ClaimNextTask(ctx, "f07-background-output-worker-three", 5*time.Minute)
 	if err != nil || !found || reclaimed.ID != taskID || reclaimed.AgentSessionID != rootSessionID ||
 		reclaimed.CheckpointThroughSequence != settledDetails.Task.CheckpointThroughSequence || !bytes.Equal(reclaimed.CheckpointDigest, settledDetails.Task.CheckpointDigest) {
-		t.Fatalf("claim parent for durable output continuation: task=%#v found=%t err=%v", reclaimed, found, err)
+		t.Fatalf("claim parent for durable result continuation: task=%#v found=%t err=%v", reclaimed, found, err)
 	}
 	if err := secondExecutor.ExecuteTask(ctx, reclaimed); err != nil {
-		t.Fatalf("consume settled background output and complete parent: %v", err)
+		t.Fatalf("consume settled background result and complete parent: %v", err)
 	}
 	completed, err := store.GetTask(ctx, taskID, owner.ID)
 	if err != nil || completed.Task.Status != task.StatusCompleted || completed.Task.Result != f07BackgroundParentSummary {
-		t.Fatalf("parent result after background output continuation = status %s result=%q err=%v",
+		t.Fatalf("parent result after background result continuation = status %s result=%q err=%v",
 			completed.Task.Status, completed.Task.Result, err)
 	}
 	completedChildren, err := f07ReadPersistedChildren(ctx, pool, taskID, owner.ID, rootSessionID)
 	if err != nil || len(completedChildren) != 1 || completedChildren[0].Step.Status != task.StepSucceeded ||
-		completedChildren[0].Step.Summary != f07BackgroundOutputSummary || completedChildren[0].CheckpointThrough != settledChildren[0].CheckpointThrough ||
+		!cloudDSHChildSummaryMatchesResult(f07BackgroundStructuredResult, completedChildren[0].Step.Summary, completedChildren[0].Step.SummaryTruncated) || completedChildren[0].CheckpointThrough != settledChildren[0].CheckpointThrough ||
 		!bytes.Equal(completedChildren[0].CheckpointDigest, settledChildren[0].CheckpointDigest) {
-		t.Fatalf("child settlement changed while the parent consumed output: children=%#v err=%v", completedChildren, err)
+		t.Fatalf("child settlement changed while the parent consumed result: children=%#v err=%v", completedChildren, err)
 	}
 	rootHistory, err := checkpointCapture.rootHistory(rootSessionID, completed.Task.CheckpointThroughSequence)
 	if err != nil {
 		t.Fatalf("read completed parent output checkpoint: %v", err)
 	}
-	outputCall := rootHistory.calls[f07BackgroundOutputCallID]
-	var outputResult struct {
-		JobID      string `json:"job_id"`
-		Status     string `json:"status"`
-		NextCursor int64  `json:"next_cursor"`
-		Output     string `json:"output"`
-	}
-	if outputCall == nil || outputCall.name != cloudDSHJobOutputToolName || !outputCall.callSeen || !outputCall.resultSeen ||
-		json.Unmarshal([]byte(outputCall.resultText), &outputResult) != nil || outputResult.JobID != completedChildren[0].SessionID ||
-		outputResult.Status != "succeeded" || outputResult.NextCursor != completedChildren[0].CheckpointThrough ||
-		outputResult.Output != f07BackgroundOutputSummary || !model.outputConsumed.Load() || tools.calls.Load() != 0 {
-		t.Fatalf("durable background output/cursor was not consumed exactly once: call=%#v result=%#v consumed=%t tool_calls=%d",
-			outputCall, outputResult, model.outputConsumed.Load(), tools.calls.Load())
+	getCall := rootHistory.calls[f07BackgroundGetCallID]
+	var getResult cloudDSHJobResultEnvelope
+	if getCall == nil || getCall.name != cloudDSHJobGetToolName || !getCall.callSeen || !getCall.resultSeen ||
+		json.Unmarshal([]byte(getCall.resultText), &getResult) != nil || getResult.JobID != completedChildren[0].SessionID ||
+		getResult.Status != "succeeded" || !getResult.ResultAvailable || !getResult.ResultSchemaValid || getResult.Result == nil ||
+		getResult.Result.Conclusion != f07BackgroundConclusion || getResult.CheckpointThrough != completedChildren[0].CheckpointThrough ||
+		!model.resultConsumed.Load() || tools.calls.Load() != 0 {
+		t.Fatalf("bounded background result was not consumed exactly once: call=%#v result=%#v consumed=%t tool_calls=%d",
+			getCall, getResult, model.resultConsumed.Load(), tools.calls.Load())
 	}
 	rootDefinitions := []app.AgentToolDefinition{tools.definition()}
 	rootDefinitions = append(rootDefinitions, cloudDSHJobTools()...)
 	rootDefinitions = append(rootDefinitions, cloudDSHDelegateTool([]app.AgentToolDefinition{tools.definition()}))
-	continuations, waiting, err := cloudDSHBackgroundOutputContinuations(rootHistory, completedChildren,
-		completed.Task.ID, rootSessionID, rootDefinitions)
+	continuations, waiting, err := cloudDSHBackgroundResultContinuations(rootHistory, completedChildren,
+		completed.Task.ID, rootSessionID, completed.Task.CurrentRevision, rootDefinitions)
 	if err != nil || waiting || len(continuations) != 0 {
-		t.Fatalf("fully consumed child output was not idempotently recognized: continuations=%#v waiting=%t err=%v", continuations, waiting, err)
+		t.Fatalf("consumed child result was not idempotently recognized: continuations=%#v waiting=%t err=%v", continuations, waiting, err)
 	}
 }
 
 const (
-	f07BackgroundOutputCallID  = "f07_read_background_output"
-	f07BackgroundOutputSummary = "The child completed from its durable checkpoint."
-	f07BackgroundParentSummary = "I reviewed the durable background result."
+	f07BackgroundGetCallID        = "f07_get_background_result"
+	f07BackgroundConclusion       = "The child completed from its durable checkpoint."
+	f07BackgroundStructuredResult = `{"version":1,"outcome":"complete","conclusion":"The child completed from its durable checkpoint.","artifacts":[],"verification_evidence":[],"gaps":[],"truncated":false,"sources_complete":true}`
+	f07BackgroundParentSummary    = "I reviewed the durable background result."
 )
 
 type f07SyntheticTool struct{ calls atomic.Int32 }
@@ -1380,7 +1377,7 @@ func (*f07SyntheticTool) InitialContext(context.Context, task.Task) (string, err
 	return "Synthetic context for this integration test.", nil
 }
 
-type f07BackgroundOutputModel struct {
+type f07BackgroundResultModel struct {
 	mu             sync.Mutex
 	rootCalls      map[int64]int
 	childCalls     map[int64]int
@@ -1390,16 +1387,15 @@ type f07BackgroundOutputModel struct {
 	childOnce      sync.Once
 	interruptOnce  sync.Once
 	jobID          string
-	cursor         int64
-	outputConsumed atomic.Bool
+	resultConsumed atomic.Bool
 }
 
-func newF07BackgroundOutputModel() *f07BackgroundOutputModel {
-	return &f07BackgroundOutputModel{rootCalls: make(map[int64]int), childCalls: make(map[int64]int),
-		childStarted: make(chan struct{}), interrupted: make(chan struct{}), cursor: -1}
+func newF07BackgroundResultModel() *f07BackgroundResultModel {
+	return &f07BackgroundResultModel{rootCalls: make(map[int64]int), childCalls: make(map[int64]int),
+		childStarted: make(chan struct{}), interrupted: make(chan struct{})}
 }
 
-func (model *f07BackgroundOutputModel) Complete(ctx context.Context, call app.ModelCall) (app.ModelResponse, error) {
+func (model *f07BackgroundResultModel) Complete(ctx context.Context, call app.ModelCall) (app.ModelResponse, error) {
 	if call.Task == nil {
 		return app.ModelResponse{}, errors.New("synthetic model call is missing its Task fence")
 	}
@@ -1423,7 +1419,7 @@ func (model *f07BackgroundOutputModel) Complete(ctx context.Context, call app.Mo
 			}
 		}
 		if generation == 2 {
-			return app.ModelResponse{Text: f07BackgroundOutputSummary, StopReason: "stop", Usage: usage}, nil
+			return app.ModelResponse{Text: f07BackgroundStructuredResult, StopReason: "stop", Usage: usage}, nil
 		}
 		return app.ModelResponse{}, fmt.Errorf("unexpected child model generation %d", generation)
 	}
@@ -1453,7 +1449,7 @@ func (model *f07BackgroundOutputModel) Complete(ctx context.Context, call app.Mo
 	case 3:
 		if callNumber == 1 {
 			if !strings.Contains(string(call.RawRequest), "Internal continuation:") {
-				return app.ModelResponse{}, errors.New("parent recovery omitted its trusted output continuation")
+				return app.ModelResponse{}, errors.New("parent recovery omitted its trusted result continuation")
 			}
 			model.mu.Lock()
 			jobID := model.jobID
@@ -1461,45 +1457,40 @@ func (model *f07BackgroundOutputModel) Complete(ctx context.Context, call app.Mo
 			if jobID == "" {
 				return app.ModelResponse{}, errors.New("settled child identity is unavailable")
 			}
-			return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: f07BackgroundOutputCallID, Name: cloudDSHJobOutputToolName,
-				Arguments: fmt.Sprintf(`{"job_id":%q,"after_seq":-1}`, jobID)}},
+			return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: f07BackgroundGetCallID, Name: cloudDSHJobGetToolName,
+				Arguments: fmt.Sprintf(`{"job_id":%q}`, jobID)}},
 				StopReason: "tool_calls", Usage: usage}, nil
 		}
 		if callNumber == 2 {
-			outputText, ok := f01ToolResult(call.RawRequest, f07BackgroundOutputCallID)
-			var result struct {
-				JobID      string `json:"job_id"`
-				Status     string `json:"status"`
-				NextCursor int64  `json:"next_cursor"`
-				Output     string `json:"output"`
-			}
+			resultText, ok := f01ToolResult(call.RawRequest, f07BackgroundGetCallID)
+			var result cloudDSHJobResultEnvelope
 			model.mu.Lock()
-			jobID, cursor := model.jobID, model.cursor
+			jobID := model.jobID
 			model.mu.Unlock()
-			if !ok || json.Unmarshal([]byte(outputText), &result) != nil || result.JobID != jobID || result.Status != "succeeded" ||
-				result.NextCursor != cursor || result.Output != f07BackgroundOutputSummary {
-				return app.ModelResponse{}, errors.New("parent did not receive the complete durable child output")
+			if !ok || json.Unmarshal([]byte(resultText), &result) != nil || result.JobID != jobID || result.Status != "succeeded" ||
+				!result.ResultAvailable || !result.ResultSchemaValid || result.Result == nil || result.Result.Conclusion != f07BackgroundConclusion {
+				return app.ModelResponse{}, errors.New("parent did not receive the bounded structured child result")
 			}
-			model.outputConsumed.Store(true)
+			model.resultConsumed.Store(true)
 			return app.ModelResponse{Text: f07BackgroundParentSummary, StopReason: "stop", Usage: usage}, nil
 		}
 	}
 	return app.ModelResponse{}, fmt.Errorf("unexpected parent model generation/call %d/%d", call.Task.AgentGeneration, callNumber)
 }
 
-func (model *f07BackgroundOutputModel) setJob(jobID string, cursor int64) {
+func (model *f07BackgroundResultModel) setJob(jobID string) {
 	model.mu.Lock()
 	defer model.mu.Unlock()
-	model.jobID, model.cursor = jobID, cursor
+	model.jobID = jobID
 }
 
-func (model *f07BackgroundOutputModel) callSnapshot() []string {
+func (model *f07BackgroundResultModel) callSnapshot() []string {
 	model.mu.Lock()
 	defer model.mu.Unlock()
 	return append([]string(nil), model.callLog...)
 }
 
-func (model *f07BackgroundOutputModel) interrupt() {
+func (model *f07BackgroundResultModel) interrupt() {
 	model.interruptOnce.Do(func() { close(model.interrupted) })
 }
 

@@ -2642,6 +2642,29 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "C20 task detail with K2 relationships")
     }
 
+    func testPublishedAssistantResultOpensItsTaskActivity() {
+        let app = XCUIApplication(bundleIdentifier: "io.morde.app")
+        launchLocalChat(app, additionalArguments: [
+            "-morde.localTaskK2Fixture", "-morde.localTaskPublishedResultLinkFixture",
+            "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+        ], resetExistingAccount: true)
+
+        let result = app.staticTexts["Coordinator reply using the research result."]
+        XCTAssertTrue(result.waitForExistence(timeout: 15), "The published assistant reply should appear in its conversation.")
+        let openTask = app.buttons["morde.chat.message.taskResult.open.q0000202"]
+        XCTAssertTrue(openTask.waitForExistence(timeout: 15),
+                      "Only the Task whose current published outcome names this message should expose the direct link.")
+        XCTAssertFalse(app.buttons["morde.chat.message.taskResult.open.q0000201"].exists,
+                       "A different Task in the same conversation must not claim this reply.")
+
+        openTask.tap()
+        let objective = app.staticTexts["morde.task.objective"]
+        XCTAssertTrue(objective.waitForExistence(timeout: 15), "The reply link should open the Task detail screen.")
+        XCTAssertEqual(objective.label, "Task B research")
+        XCTAssertTrue(app.staticTexts["morde.task.status"].waitForExistence(timeout: 15),
+                      "The same authorized Task's live dynamics should load after navigation.")
+    }
+
     func testMordeChatShowsExternalWaitOutcomeInChinese() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [

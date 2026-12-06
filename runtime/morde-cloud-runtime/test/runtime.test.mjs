@@ -41,6 +41,92 @@ test('child summaries follow OpenClaw persisted summary character limits', () =>
   assert.equal(validChildSummary('a'.repeat(MAX_CHILD_SUMMARY_UTF16_UNITS + 1)), false)
 })
 
+test('directed child messages are checkpointed only by their exact background session', async () => {
+  const content = 'Keep the existing API and adjust only the selected child task.'
+  const contentSHA256 = createHash('sha256').update(content, 'utf8').digest('hex')
+  const frame = {
+    type: 'child_message_delivery', id: 'delivery_1', task_id: 'task_123', owner_id: 'user_123', agent_id: 'agent_123',
+    generation: 1, authorization_version: 1, session_id: 'session_parent', task_revision: 7,
+    child_session_id: 'session_child_a', call_id: 'call_1', operation_key: `agent:${'ab'.repeat(32)}`,
+    message_id: 'm1234567', content_sha256: contentSHA256, content,
+  }
+  const createChild = sessionID => {
+    const identity = { task_id: frame.task_id, owner_id: frame.owner_id, agent_id: frame.agent_id,
+      generation: frame.generation, authorization_version: frame.authorization_version, session_id: sessionID }
+    const child = new DurableSession({}, identity, { ...identity, type: 'start', task_revision: frame.task_revision })
+    child.parentSessionID = frame.session_id
+    child.background = true
+    child.acceptingChildMessages = true
+    const events = []
+    child.agent = {
+      session: { id: sessionID, snapshotEvents: () => events },
+      inbox: { nextTurn: [], nextStep: [] },
+      followup(message) { events.push({ type: 'user/message', seq: events.length, data: message }) },
+    }
+    const sessions = { async flush(session) {
+      const snapshot = session.snapshotEvents()
+      const digest = createHash('sha256').update(JSON.stringify(snapshot), 'utf8').digest('hex')
+      child.rememberCheckpointPage(0, snapshot.length - 1, digest)
+      return true
+    } }
+    return { child, events, sessions }
+  }
+  const first = createChild('session_child_a')
+  const sibling = createChild('session_child_b')
+  await assert.rejects(sibling.child.applyDirectedChildMessage(frame, sibling.sessions), /active child session/)
+  assert.equal(sibling.events.length, 0)
+  const receipt = await first.child.applyDirectedChildMessage(frame, first.sessions)
+  assert.deepEqual(receipt, {
+    message_sequence: 0, from_seq: 0, through_seq: 0,
+    checkpoint_digest: createHash('sha256').update(JSON.stringify(first.events), 'utf8').digest('hex'),
+  })
+  assert.equal(first.events.length, 1)
+  assert.deepEqual(await first.child.applyDirectedChildMessage(frame, first.sessions), receipt)
+  assert.equal(first.events.length, 1)
+})
+
+test('WorkerIPC acknowledges a directed child message without echoing its body', async t => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  t.after(() => { input.destroy(); output.destroy() })
+  const ipc = new WorkerIPC(input, output)
+  input.write(`${JSON.stringify(start)}\n`)
+  await ipc.start.promise
+  const content = 'Correct the calculation using the new constraint.'
+  const contentSHA256 = createHash('sha256').update(content, 'utf8').digest('hex')
+  const frame = {
+    type: 'child_message_delivery', id: 'delivery_2', task_id: start.task_id, owner_id: start.owner_id,
+    agent_id: start.agent_id, generation: start.generation, authorization_version: start.authorization_version,
+    session_id: 'session_parent', task_revision: start.task_revision, child_session_id: 'session_child', call_id: 'call_2',
+    operation_key: `agent:${'cd'.repeat(32)}`, message_id: 'm7654321', content_sha256: contentSHA256, content,
+  }
+  let handlerCalls = 0
+  ipc.setChildMessageDeliveryHandler(async delivery => {
+    handlerCalls++
+    assert.equal(delivery.content, content)
+    return { message_sequence: 3, from_seq: 2, through_seq: 4, checkpoint_digest: 'ef'.repeat(32) }
+  })
+  const readFrame = async () => {
+    const [chunk] = await once(output, 'data')
+    return JSON.parse(chunk.toString('utf8').trim())
+  }
+  const firstAck = readFrame()
+  input.write(`${JSON.stringify(frame)}\n`)
+  const ack = await firstAck
+  assert.deepEqual(ack, {
+    type: 'child_message_ack', id: frame.id, task_id: frame.task_id, owner_id: frame.owner_id, agent_id: frame.agent_id,
+    generation: frame.generation, authorization_version: frame.authorization_version, session_id: frame.child_session_id,
+    parent_session_id: frame.session_id, task_revision: frame.task_revision, call_id: frame.call_id,
+    operation_key: frame.operation_key, message_id: frame.message_id, content_sha256: frame.content_sha256,
+    message_seq: 3, from_seq: 2, through_seq: 4, checkpoint_digest: 'ef'.repeat(32),
+  })
+  assert.equal(JSON.stringify(ack).includes(content), false)
+  const replayAck = readFrame()
+  input.write(`${JSON.stringify(frame)}\n`)
+  assert.deepEqual(await replayAck, ack)
+  assert.equal(handlerCalls, 1)
+})
+
 function pendingRequestKey(request) {
   if (request.type === 'child_create') return JSON.stringify(['child_session', request.session_id, request.call_id])
   if (request.type === 'child_settle') return JSON.stringify(['child_settle_ack', request.session_id, request.call_id])
@@ -601,7 +687,12 @@ const jobCancelTool = {
   name: 'dsh_job_cancel', description: 'Cancel one delegated background job.',
   parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false },
 }
-const jobTools = [jobListTool, jobGetTool, jobOutputTool, jobCancelTool]
+const jobMessageTool = {
+  name: 'dsh_job_message', description: 'Send a focused correction to one delegated background job.',
+  parameters: { type: 'object', properties: { job_id: { type: 'string' }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 } },
+    required: ['job_id', 'message'], additionalProperties: false },
+}
+const jobTools = [jobListTool, jobGetTool, jobOutputTool, jobCancelTool, jobMessageTool]
 
 test('model ID has a stable cross-language test vector', () => {
   assert.equal(modelCallID('task_123', 'session_456', 7), 'mdl_2aef0005101ead56ee43e897a0c630a0c67e253476dbfb3fe3c0ae571c147b83')
@@ -9074,6 +9165,11 @@ test('account runtime accepts an empty background-job restore without delegation
       required: ['job_id', 'after_seq'], additionalProperties: false,
     } },
     { name: 'dsh_job_cancel', description: 'Cancel a delegated job.', parameters: jobIDParameters },
+    { name: 'dsh_job_message', description: 'Send a focused correction.', parameters: {
+      type: 'object', properties: { job_id: jobIDParameters.properties.job_id,
+        message: { type: 'string', minLength: 1, maxLength: 32 * 1024 } },
+      required: ['job_id', 'message'], additionalProperties: false,
+    } },
   ]
   assert.equal(validStart({ ...start, tools: jobTools, background_jobs: [] }), true)
   assert.equal(validStart({ ...start, tools: jobTools.slice(0, 1), background_jobs: [] }), false)

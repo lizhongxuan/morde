@@ -18,6 +18,8 @@ const MAX_TOOL_IMAGE_CACHE_BYTES = 8 * 1024 * 1024
 // shortcut: keep a bounded window for late backend replies; expired tombstones fail closed when their reply arrives.
 const MAX_ABANDONED_RESPONSES = 4096
 const MAX_PENDING_TOOL_GATE_RESOLUTIONS = 128
+const MAX_PENDING_CHILD_MESSAGE_DELIVERIES = 128
+const MAX_CHILD_MESSAGE_DELIVERIES = 4096
 const MODEL_BUDGET_TIMEOUT_MS = 30_000
 const MODEL_BUDGET_PRESSURE_REASONS = new Set([
   'context_window_below_stage_minimum',
@@ -63,6 +65,31 @@ function notifyIPCTimeout(onTimeout, requestKind, requestDigest) {
 
 function sha256(value) {
   return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function validChildMessageDelivery(frame, identity) {
+  const keys = ['type', 'id', 'task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version', 'session_id',
+    'task_revision', 'child_session_id', 'call_id', 'operation_key', 'message_id', 'content_sha256', 'content']
+  return isObject(frame) && exactKeys(frame, keys) && frame.type === 'child_message_delivery' &&
+    Object.getPrototypeOf(frame) === Object.prototype &&
+    ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version'].every(key => frame[key] === identity[key]) &&
+    Number.isSafeInteger(frame.task_revision) && frame.task_revision >= 0 && frame.task_revision === identity.task_revision &&
+    [frame.id, frame.session_id, frame.child_session_id, frame.call_id].every(value =>
+      typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)) &&
+    frame.session_id !== frame.child_session_id && /^agent:[a-f0-9]{64}$/.test(frame.operation_key ?? '') &&
+    /^m[a-z0-9]{7}$/.test(frame.message_id ?? '') && /^[a-f0-9]{64}$/.test(frame.content_sha256 ?? '') &&
+    typeof frame.content === 'string' && frame.content.isWellFormed() && frame.content.trim() !== '' &&
+    !frame.content.includes('\0') && Buffer.byteLength(frame.content, 'utf8') <= 32 * 1024 &&
+    sha256(frame.content) === frame.content_sha256
+}
+
+function validChildMessageReceipt(receipt) {
+  return isObject(receipt) && exactKeys(receipt, ['message_sequence', 'from_seq', 'through_seq', 'checkpoint_digest']) &&
+    Number.isSafeInteger(receipt.message_sequence) && receipt.message_sequence >= 0 &&
+    Number.isSafeInteger(receipt.from_seq) && receipt.from_seq >= 0 &&
+    Number.isSafeInteger(receipt.through_seq) && receipt.through_seq >= receipt.from_seq &&
+    receipt.message_sequence >= receipt.from_seq && receipt.message_sequence <= receipt.through_seq &&
+    /^[a-f0-9]{64}$/.test(receipt.checkpoint_digest ?? '')
 }
 
 function canonicalModelBudgetJSON(value) {
@@ -330,6 +357,10 @@ export class WorkerIPC {
     this.pendingMessageDeliveries = []
     this.messageDeliveryHandler = undefined
     this.messageDeliveryClosed = false
+    this.childMessageDeliveries = new Map()
+    this.pendingChildMessageDeliveries = []
+    this.childMessageDeliveryHandler = undefined
+    this.childMessageDeliveryClosed = false
     this.toolGateResolutionHandler = undefined
     this.pendingToolGateResolutions = []
     this.toolGateResolutionClosed = false
@@ -504,6 +535,34 @@ export class WorkerIPC {
           supersede_call_id: frame.supersede_call_id, supersede_root: true } : {}) }
       if (this.messageDeliveryHandler) this.messageDeliveryHandler(delivery)
       else this.pendingMessageDeliveries.push(delivery)
+      return
+    }
+    if (frame.type === 'child_message_delivery') {
+      if (this.cancelled || this.childMessageDeliveryClosed || this.startFrame.context_role ||
+          !validChildMessageDelivery(frame, this.startFrame)) {
+        throw new Error('invalid child message delivery')
+      }
+      const key = JSON.stringify([frame.child_session_id, frame.message_id])
+      const signature = JSON.stringify(['child_message_delivery', frame.id, frame.task_id, frame.owner_id, frame.agent_id,
+        frame.generation, frame.authorization_version, frame.session_id, frame.task_revision, frame.child_session_id,
+        frame.call_id, frame.operation_key, frame.message_id, frame.content_sha256])
+      const previous = this.childMessageDeliveries.get(key)
+      if (previous) {
+        if (previous.signature !== signature) throw new Error('child message identity conflicts with prior delivery')
+        if (previous.receipt) void this.sendChildMessageAck(previous).catch(() => this.fail('child message acknowledgment failed'))
+        return
+      }
+      if (this.childMessageDeliveries.size >= MAX_CHILD_MESSAGE_DELIVERIES) throw new Error('too many child message deliveries')
+      const { content, ...ackFrame } = frame
+      const delivery = { signature, frame, ackFrame, receipt: undefined, running: false }
+      this.childMessageDeliveries.set(key, delivery)
+      if (this.childMessageDeliveryHandler) this.deliverChildMessage(delivery)
+      else {
+        if (this.pendingChildMessageDeliveries.length >= MAX_PENDING_CHILD_MESSAGE_DELIVERIES) {
+          throw new Error('too many pending child message deliveries')
+        }
+        this.pendingChildMessageDeliveries.push(delivery)
+      }
       return
     }
     if (frame.type === 'tool_gate_resolution') {
@@ -744,6 +803,45 @@ export class WorkerIPC {
     }
     this.messageDeliveryHandler = handler
     for (const delivery of this.pendingMessageDeliveries.splice(0)) handler(delivery)
+  }
+
+  deliverChildMessage(delivery) {
+    if (delivery.running || delivery.receipt || typeof this.childMessageDeliveryHandler !== 'function') return
+    delivery.running = true
+    const run = async () => {
+      const receipt = await this.childMessageDeliveryHandler(delivery.frame)
+      if (!validChildMessageReceipt(receipt)) throw new Error('child message checkpoint receipt is invalid')
+      delivery.frame = undefined
+      delivery.receipt = receipt
+      await this.sendChildMessageAck(delivery)
+    }
+    void run().catch(() => this.fail('child message delivery failed'))
+  }
+
+  sendChildMessageAck(delivery) {
+    const frame = delivery.ackFrame
+    return this.send({ type: 'child_message_ack', id: frame.id, task_id: frame.task_id, owner_id: frame.owner_id,
+      agent_id: frame.agent_id, generation: frame.generation, authorization_version: frame.authorization_version,
+      session_id: frame.child_session_id, parent_session_id: frame.session_id, task_revision: frame.task_revision,
+      call_id: frame.call_id, operation_key: frame.operation_key, message_id: frame.message_id,
+      content_sha256: frame.content_sha256, message_seq: delivery.receipt.message_sequence,
+      from_seq: delivery.receipt.from_seq, through_seq: delivery.receipt.through_seq,
+      checkpoint_digest: delivery.receipt.checkpoint_digest })
+  }
+
+  setChildMessageDeliveryHandler(handler) {
+    if (this.childMessageDeliveryClosed || this.childMessageDeliveryHandler || typeof handler !== 'function') {
+      throw new Error('child message delivery handler is unavailable')
+    }
+    this.childMessageDeliveryHandler = handler
+    for (const delivery of this.pendingChildMessageDeliveries.splice(0)) this.deliverChildMessage(delivery)
+  }
+
+  closeChildMessageDelivery() {
+    this.childMessageDeliveryClosed = true
+    this.childMessageDeliveryHandler = undefined
+    this.pendingChildMessageDeliveries = []
+    for (const delivery of this.childMessageDeliveries.values()) delivery.frame = undefined
   }
 
   deliverToolGateResolution(frame) {
@@ -1260,6 +1358,7 @@ export class WorkerIPC {
     if (this.failed) return
     this.failed = true
     this.closeMessageDelivery()
+    this.closeChildMessageDelivery()
     this.start.reject(new Error(reason))
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)

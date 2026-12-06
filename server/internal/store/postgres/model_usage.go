@@ -72,6 +72,9 @@ func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.M
 	if initialState != "prepared" && initialState != "dispatched" {
 		return domain.NewError(domain.CodeInvalidState, "model call reservation state is invalid")
 	}
+	if request.InteractiveModelCallReserve < 0 || request.InteractiveModelCallReserve > app.MaxInteractiveModelCallReserve {
+		return domain.InvalidArgument("model_concurrency_reserve", "interactive model call reserve is invalid")
+	}
 	if err := lockModelLedgerOwner(ctx, tx, request.OwnerID); err != nil {
 		return err
 	}
@@ -201,15 +204,19 @@ WHERE project_id=$1 AND source='terminal_delivery' AND call_id=$2 FOR UPDATE`,
 		if unknown {
 			return domain.NewError(domain.CodeInvalidState, "model usage is unknown and requires reconciliation")
 		}
-		claimTaskID := ""
-		if request.Task != nil {
-			claimTaskID = request.Task.TaskID
+		var claims int64
+		if app.ModelCallSourceIsReserveLimited(request.Source) {
+			claimTaskID := ""
+			if request.Task != nil {
+				claimTaskID = request.Task.TaskID
+			}
+			claims, err = modelBudgetCapacitySlotClaimsInTx(ctx, tx, request.OwnerID, claimTaskID, request.BudgetCallID)
+			if err != nil {
+				return err
+			}
 		}
-		claims, err := modelBudgetCapacitySlotClaimsInTx(ctx, tx, request.OwnerID, claimTaskID, request.BudgetCallID)
-		if err != nil {
-			return err
-		}
-		if int64(running)+claims >= int64(maxConcurrent) {
+		concurrencyLimit := app.EffectiveModelCallConcurrencyLimit(request.Source, maxConcurrent, request.InteractiveModelCallReserve)
+		if int64(running)+claims >= int64(concurrencyLimit) {
 			limited := domain.NewError(domain.CodeRateLimited, "model concurrency limit reached")
 			limited.Details["reason"] = "model_concurrency_limit"
 			limited.Details["stage"] = "reservation"

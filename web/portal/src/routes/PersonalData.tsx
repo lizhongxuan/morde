@@ -459,14 +459,38 @@ export function PersonalData() {
           setActionError('这项技能已更新，请关闭编辑后重新打开草稿。');
           return false;
         }
+        const source = (current.body as PersonalSkillBody).source;
+        return saveObject('skill_candidate', existing.object_id, {
+          ...fields, scope: 'personal', status: 'candidate', ...(source ? { source } : {}),
+        });
       } catch {
         setActionError('暂时无法读取技能草稿，请稍后再试。');
         return false;
       }
     }
     if (activeScopeRef.current !== store.scope) return false;
-    const id = existing?.object_id ?? randomSkillCandidateID(new Set(skillCandidateObjects.map((item) => item.object_id)));
+    const id = randomSkillCandidateID(new Set(skillCandidateObjects.map((item) => item.object_id)));
     return saveObject('skill_candidate', id, { ...fields, scope: 'personal', status: 'candidate' });
+  };
+
+  const deactivateSkill = async (item: PersonalObject) => {
+    if (!store || activeScopeRef.current !== store.scope) return;
+    const body = item.body as PersonalSkillBody;
+    const key = personalObjectKey('skill_candidate', item.object_id);
+    setActionError(null);
+    try {
+      const current = (await store.read()).objects[key];
+      if (activeScopeRef.current !== store.scope) return;
+      if (current?.revision !== item.revision || current?.body.status !== 'active' || !body.source ||
+        JSON.stringify((current.body as PersonalSkillBody).source) !== JSON.stringify(body.source)) {
+        setActionError('这项技能或来源已更新，请刷新后再操作。');
+        return;
+      }
+      await store.queueReplace('skill_candidate', item.object_id, { ...body, status: 'candidate' });
+      await sync();
+    } catch {
+      if (activeScopeRef.current === store.scope) setActionError('暂时无法停用技能，请稍后重试。');
+    }
   };
 
   const activateSkill = async (item: PersonalObject) => {
@@ -770,7 +794,8 @@ export function PersonalData() {
       items={skillCandidateObjects}
       pendingIDs={new Set(state.outbox.filter((item) => item.objectType === 'skill_candidate' && !item.resolutionQueued).map((item) => item.objectID))}
       canChange={state.snapshotComplete && !syncing} syncing={syncing}
-      onSave={saveSkillDraft} onEnable={activateSkill} onDelete={(id) => deleteObject('skill_candidate', id)} />}
+      onSave={saveSkillDraft} onEnable={activateSkill} onDisable={deactivateSkill}
+      onDelete={(id) => deleteObject('skill_candidate', id)} />}
 
     {state && !remoteLoading && activeSection === 'feed' && <section className="connection-section" aria-labelledby="personal-feed-title">
       <div className="connection-section-heading"><div><h2 id="personal-feed-title" className="sr-only">动态</h2><p className="muted">个人动态保存在 feed_post 对象中；偏好设置与动态分开保存。</p></div></div>

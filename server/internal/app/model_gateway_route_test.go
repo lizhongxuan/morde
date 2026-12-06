@@ -108,11 +108,14 @@ func TestGenerateConversationLongReplyUsesVersionedStageGoalAndSettlesOneTextOnl
 		Usage: ModelUsage{Known: true, InputTokens: 100, OutputTokens: 800}}}
 	window, outputLimit := 32_768, 8192
 	service, resolver := longReplyGatewayFixture(t, store, client, window, outputLimit, 4096, 2048, true)
+	if err := service.SetInteractiveModelCallReserve(3); err != nil {
+		t.Fatal(err)
+	}
 	decision, err := service.GenerateConversationLongReply(context.Background(), claim, value)
 	if err != nil || decision.Action != ConversationRouteReply || !decision.LongReply || !decision.Partial || decision.Reply != partial ||
 		client.calls != 1 || store.begins != 1 || store.unknown || store.decision == nil || !store.decision.Partial ||
 		client.request.MaxOutputTokens != 4096 || len(client.request.Tools) != 0 || client.request.JSONMode ||
-		resolver.tools || resolver.image || store.reservation.RouteOutputBudget == nil {
+		resolver.tools || resolver.image || store.reservation.RouteOutputBudget == nil || store.reservation.InteractiveModelCallReserve != 3 {
 		t.Fatalf("long-form call missed its verified text-only contract: decision=%+v stored=%+v reserved=%d request=%+v calls=%d begins=%d err=%v",
 			decision, store.decision, store.reservation.ReservedTokens, client.request, client.calls, store.begins, err)
 	}
@@ -433,10 +436,14 @@ func TestConversationRouteGatewayAccountsForTextOnlyDecisionAndRecoversIt(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := service.SetInteractiveModelCallReserve(3); err != nil {
+		t.Fatal(err)
+	}
 	decision, err := service.ClassifyConversationRoute(context.Background(), claim, value)
 	if err != nil || decision.Action != ConversationRouteNew || client.calls != 1 || store.begins != 1 || store.unknown ||
 		store.reservation.Source != ModelCallRoute || store.reservation.Task != nil || store.reservation.Route == nil ||
-		store.reservation.OwnerID != claim.Message.ActorID || len(client.request.Tools) != 0 || !store.usage.Known {
+		store.reservation.OwnerID != claim.Message.ActorID || store.reservation.InteractiveModelCallReserve != 3 ||
+		len(client.request.Tools) != 0 || !store.usage.Known {
 		t.Fatalf("route call or settlement failed: decision=%+v err=%v", decision, err)
 	}
 	callID := store.reservation.CallID

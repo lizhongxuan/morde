@@ -39,7 +39,10 @@ func TestConversationSummarySystemPromptPreservesPendingWork(t *testing.T) {
 	ordinary := conversationSummarySystemPrompt(false)
 	pending := conversationSummarySystemPrompt(true)
 	if strings.Contains(ordinary, "前序用户请求") || !strings.Contains(pending, "前序用户请求") ||
-		!strings.Contains(pending, "不得推断已执行或已解决") {
+		!strings.Contains(pending, "不得推断已执行或已解决") ||
+		!strings.Contains(ordinary, "用户原话") || !strings.Contains(ordinary, "模型推断") ||
+		!strings.Contains(ordinary, "kind、id、version、sequence") ||
+		!strings.Contains(ordinary, "已被覆盖") || !strings.Contains(ordinary, "来源缺失或不完整") {
 		t.Fatalf("pending predecessor safeguard is missing or applied to the wrong prompt: ordinary=%q pending=%q", ordinary, pending)
 	}
 }

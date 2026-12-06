@@ -2,119 +2,139 @@
 
 依据：[Morde-Hermes 消息处理与长任务能力优化最终设计方案](Morde-Hermes消息处理与长任务能力优化最终设计方案.md)。本清单按该方案拆解实施；T00–T06 是此前[精简方案](Morde-Hermes对话与复杂任务能力优化方案-精简版.md)的历史任务，保留原编号、状态和验证记录，不能因历史项完成就把 T07 起的新能力或真实客户端验收标为完成。
 
-本次只修改本地文件，不上传、发送项目文件或材料；模型验证只能使用不包含这些内容的合成输入。历史验证记录中的提交、部署和环境操作只描述过去，不构成本次授权。各项的 `[x]` 仅在实现与该项验收均完成后勾选；未开始、进行中、待验证、完成、阻塞分别反映实际状态。
+本轮按用户要求直接在 `release` 分支实施；用户已授权将完成的代码推送至 Morde GitHub 仓库的 `release` 分支，并在需要时连接指定测试机排障或验证。不得把 API key 或其他凭据写入文档、源码、测试输出或提交；若运行真实模型测试，通过安全环境注入凭据，并使用不含项目文件和真实用户材料的测试输入。保留本轮开始时的未跟踪 `plugin/` 目录。历史验证记录只描述过去，不替代本轮候选的复验。各项的 `[x]` 仅在实现与该项验收均完成后勾选；未开始、进行中、待验证、完成、阻塞分别反映实际状态。
 
 ## 边界与接口
 
 - 保留 DSH 作为唯一 Agent Runtime，沿用模型网关、工具代理、Task、会话、权限与审批。按需参考 Hermes 源码；适合服务端的逻辑可翻译为 Go。
-- 开发和验证使用本地源码及隔离材料；不上传或发送文件、附件、代码、凭据或真实测试材料。优先使用本机模型；如使用已接入的模型服务，仅使用不包含上述内容的合成文本。缺少符合这些边界的真实模型或必要环境时记录待验，不以模拟结果代替真实验收。
+- 开发和常规验证使用本地源码及隔离材料；经本轮用户授权，可将代码推送到指定 `release` 分支并访问指定测试机。模型验证优先使用本地模型，或按需使用本轮已授权的 DeepSeek API；仅使用合成测试输入。缺少必要真实环境时记录待验，不以模拟结果代替真实验收。
 - 保留现有会话路由的结构化动作、消息、短计划和 Task 修订接口；用户看到的是自然语言。上下文、工具和交付优先通过现有接口适配，不预设新增公共 HTTP 接口。
 - 网页研究的受限工具目录目前只作用于首轮修订；检查点会固定已使用的工具定义。需要增加能力时先重验用户目标和已有授权，优先复用现有修订与恢复机制；不得直接改写旧检查点或重复执行操作。
 
 ## 接口变化与落点
 
-以下是实施目标，标为“拟新增”的接口尚不存在；本轮先写任务，不改代码。涉及 HTTP、数据库、状态机或跨层合同的变更，在同一实施变更中同步 `server/openapi/portal.yaml`、项目指定公共约定、实现和测试。原契约与当前代码冲突时，先按 `server/AGENTS.md` 在所属实施文档的问题记录中登记归属，再统一修正。
+本表描述目标合同及其当前边界；“拟新增”表示尚未落地，已实现状态以各任务状态和验证记录为准。涉及 HTTP、数据库、状态机或跨层合同的变更，在同一实施变更中同步 `server/openapi/portal.yaml`、相关设计/TODO、实现和测试。原契约与当前代码冲突时，先按 `server/AGENTS.md` 在所属实施文档的问题记录中登记归属，再统一修正。
 
 | 接口或数据 | 现有行为 → 要求 | 实现及调用方 |
 | --- | --- | --- |
 | `ConversationRouteContext` 和路由提交 | 已有消息、摘要版本、历史和候选 Task；补充本轮相关的要求、纠正、任务结果及来源覆盖标记。提交回复或动作时重验会话、目标修订和授权；快照过期则重读重判 | `server/internal/app/conversation_route_decision.go`、`server/internal/worker/conversation_route_worker.go`、现有路由 Store；调用方是路由和原会话交付，见 T08–T10 |
-| `dsh_job_get(job_id)`、子会话结算和父会话继续执行 | 当前返回状态、摘要和检查点游标，后台父会话需用 `dsh_job_output` 读完输出；将已提交的结构化结果、证据及其完整性投影到有界返回，默认不加载过程。`dsh_job_output` 仍用于受权按需回读 | `server/internal/app/agent_sessions.go`、`server/internal/store/postgres/agent_sessions.go`、`server/internal/worker/cloud_dsh_jobs.go` 与 `cloud_dsh_session_tree.go`；调用方是同一 DSH 父会话，见 T13–T14 |
+| `dsh_job_get(job_id)`、子会话结算和父会话继续执行 | 已提交 child checkpoint 的结构化结果现可在当前 Task 修订下验证并投影到有界返回；来源引用尚未解析，主 Agent 仍需核实业务结论。父 checkpoint 的消费去重和恢复接续由 T14 补齐；`dsh_job_output` 保留给受权按需回读 | `server/internal/app/agent_sessions.go`、`server/internal/store/postgres/agent_sessions.go`、`server/internal/worker/cloud_dsh_jobs.go` 与 `cloud_dsh_session_tree.go`；调用方是同一 DSH 父会话，见 T13–T14 |
 | `GET /api/tasks/{id}/activity` 与 `/api/tasks/{id}/activity/{record_id}` | 已有按 Agent 或未归属范围分页、游标和逐页授权；复用现有记录及来源水位，补齐必要的结果、工作项与证据定位。仅在现有字段无法定位时最小扩展返回结构并同步 OpenAPI、PC 和 iOS | `server/internal/app/task_activity_records.go`、`server/internal/api/task_activity_records.go`、`web/portal/src/app/api.ts`、`clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift`；见 T11–T12、T17–T18 |
-| Task `outcome` 与原会话正式消息 | 已按 `message_id`、`task_revision` 和阶段/终稿绑定，复用该关系关联结果与受权工作项；只有现有 Task/活动字段不足以稳定定位时才扩展可选引用，旧结果无记录时显示不可用 | `server/internal/worker/task_terminal_delivery_worker.go`、`server/internal/store/postgres/task_outcome_publication.go` 和 Task 详情调用方；见 T16–T18 |
+| Task `outcome` 与原会话正式消息 | 现有 `outcome` 已按 `message_id`、`task_revision` 和 `stage/final` 绑定；当前尚未提供正式回复到具体工作项/活动记录的精确引用。T16 先复用已有身份关联并验证可用证据，确实缺字段时再扩展可选引用；旧结果无精确记录时显示任务级入口或不可用 | `server/internal/worker/task_terminal_delivery_worker.go`、`server/internal/store/postgres/task_outcome_publication.go` 和 Task 详情调用方；见 T16–T18 |
 | `morde_task_activity_read`（拟新增的 DSH 只读工具，名称实施时按现有命名约定确定） | 输入：同一会话内已授权的目标 Task、可选修订、Agent、工作项或查询范围及游标；返回：有界活动事实、来源引用、完整性及下一页。目标、版本不匹配、撤权或内容不可用须明确返回，不执行工作 | `server/internal/app/cloud_dsh_tool_broker.go` 与同目录拟新增工具实现；调用方是主 Agent 或被授权调查子 Agent。已结束 Task 的追问也须走会话归属校验，见 T15 |
 | 定向子 Agent 消息（拟新增） | 向同一任务树内指定子会话投递持久补充，返回已受理、已应用、拒绝或未知；重试幂等，不能替代 Task 修订及审批 | 先评估 DSH 上游 `sendMessage`，再由现有子会话、Broker 和 Worker 适配；调用方是任务主 Agent，见 T22 |
 | 跨阶段预算（拟新增内部合同） | 阶段引用同一交办、当前修订和统一额度；在途预留、结算、释放、截止及停止均有持久事实，重复创建或恢复不增加额度 | 现有 Task、预算 Store 和 Worker；需在总账可核对后才启用跨阶段，见 T23 |
 
-现有工作区已有未提交和新增改动，涉及会话路由、API、OpenAPI 和 PC 界面等本清单可能修改的范围。实施前逐项核对其归属并保留；不能覆盖，也不能把这些改动视为本清单的新任务已完成。
+本轮开工候选为 `release@0e23274b91d9`。开工时仅根 `AGENTS.md`、`server/AGENTS.md` 和本 TODO 含 T07 对齐改动，另有未跟踪 `plugin/`；T11 后续改动由本轮专项任务产生。其他分支或历史记录不作为本轮代码完成证据；始终保留 `plugin/`。
 
 ## 最终设计新增任务
 
-**执行顺序。** T07 是修改 Harness 路由、Task、工具、验证或交付代码的前置条件。T07–T19 对应首个闭环：先做 T08–T10 的对话和并发基础，同时可在不与其写入同一文件的边界下准备 T11；再完成 T11–T16 的结果、动态和正式回告链路，接入 T17–T18，最后完成 T19。T20–T24 为后续增强，T25 是测量后决定是否实施的工具检索，T26 为同条件对照。共享文件不得由多个实现任务同时写：尤其 T08/T09 共用路由文件，T11/T12 共用活动投影，T13/T14 共用子会话文件，T12/T15 共用 Broker，涉及 OpenAPI 或结果发布的任务需统一集成；PC 与 iOS 在服务端合同固定后可分开实施。
+**执行顺序。** T07 是修改 Harness 路由、Task、工具、验证或交付代码的前置条件。T07–T19 对应首个闭环：先做 T08–T10 的对话和并发基础，同时可在不与其写入同一文件的边界下准备 T11；再完成 T11–T16 的结果、动态和正式回告链路，接入 T17–T18，最后完成 T19。T20–T24 为后续增强；T25 先测量再决定是否实施，当前测量已确认目录分页有上下文收益，故进入实施；T26 为同条件对照。共享文件不得由多个实现任务同时写：尤其 T08/T09 共用路由文件，T11/T12 共用活动投影，T13/T14 共用子会话文件，T12/T15 共用 Broker，涉及 OpenAPI 或结果发布的任务需统一集成；PC 与 iOS 在服务端合同固定后可分开实施。
 
-- [ ] **T07（阻塞）确认权威流程、接口约定和当前基线**
+- [x] **T07（完成）对齐现存流程、接口约定和当前基线**
   - 修改：本清单的问题记录；开工前确定项目约定要求的 `docs/Morde 复刻 Muse 最终流程与开发设计.md`、`docs/design/Morde-Harness-首批两条交付流程实施TODO.md` 及服务端引用的 `docs/实施/00-总览与公共约定.md` 的现行位置与维护方式，读取并与本方案对齐。当前工作区均未找到；前两份可在 `ef9c6ad3c` 删除前的 Git 历史中查阅，历史版本不能自动视为现行文件，也不擅自恢复。记录实施候选、已有未提交改动、现有会话/子 Agent/活动测试及符合上述边界的可用模型。
   - 验收：确认现行权威流程和公共约定，明确需要同步的流程、TODO、OpenAPI 与验证记录；能复跑既有定向基线。未确认前，相关 Harness 代码修改保持阻塞；与之无关的本地文档整理和只读分析不受影响。
 
-- [ ] **T08（未开始，依赖 T07）让主 Agent 按相关对话理解当前请求**
-  - 修改：`server/internal/app/conversation_route_decision.go`、`conversation_long_reply.go`、`cloud_dsh_history_tools.go`、`server/internal/worker/conversation_route_worker.go` 及相关测试。复用现有消息、摘要和历史搜索，组装当前消息、直接相关对话、用户纠正、未决决定和相关任务结果；区分用户原话、推断、旧要求及摘要覆盖范围。当前消息和必要上下文不得静默截断，过长时分段回读或如实反馈；子 Agent 过程不进入默认对话上下文。对话主动承接可做事项，只为缺少必要决定或授权而询问，保留既有审批边界。
+- [x] **T08（完成，依赖 T07）让主 Agent 按相关对话理解当前请求**
+  - 修改：`server/internal/app/conversation_route_decision.go`、`server/internal/worker/conversation_route_worker.go`、摘要提示与相关测试。复用现有消息、摘要和历史搜索，组装当前消息、直接相关对话、用户纠正、未决决定和相关任务结果；把摘要来源校验与有界来源引用及不完整标记交给路由，提示词区分用户明确要求、可核实事实、推断、已被新要求覆盖的旧要求。当前消息和必要上下文不得静默截断，过长时分段回读或如实反馈；子 Agent 过程不进入默认对话上下文。对话主动承接可做事项，只为缺少必要决定或授权而询问，保留既有审批边界。
   - 验收：固定本地会话样例覆盖指代、改口、两个任务、旧摘要与新要求冲突及非必要追问；按需搜索历史且能定位来源。上下文超过模型窗口、来源缺页或撤权时不编造；自包含问答无需电脑或无关 Task。运行相关 app/worker 定向测试并记录结果。
+  - 验证：`cd server && go test ./internal/app -run '^(TestConversationRoute|TestConversationResultReview|TestConversationSummary)' -count=1`、`go test ./internal/worker -run '^(TestConversationRoute|TestConversationSummarySystemPrompt)' -count=1` 通过。摘要来源投影只带有界引用及不完整标记；解封或来源核验失败时退回已授权历史，不把缺失来源说成完整。真实模型自然度和超窗口跨轮效果留待 T19/T26 同条件验收。
 
-- [ ] **T09（未开始，依赖 T08）按依赖处理并发消息和任务修订**
+- [x] **T09（完成，依赖 T08）按依赖处理并发消息和任务修订**
   - 修改：`server/internal/app/conversation_message_routing.go`、`conversation_route_decision.go`、`server/internal/worker/conversation_route_worker.go` 与 `server/internal/store/postgres/` 中现有会话路由、消息队列、修订和结果发布实现。收件继续幂等持久化；独立消息允许并行，相关前序、同一 Task 的修改/停止按依赖顺序提交。回复、修改、最终回告提交前重新核验会话快照、任务修订及授权，冲突时重读重判。
   - 验收：在隔离 PostgreSQL 中竞争执行重复消息、关联追问、独立提问、同任务补充/停止及子结果；每条只受理一次，目标及回复不串线，旧快照不能覆盖新修订，未知操作不重复派发。自然语言“引用停止/否定停止”不得误取消；含糊目标需澄清。
+  - 验证：隔离 PostgreSQL 定向运行 `TestPostgresConversationConcurrentTasksAndRevisionReceipts`、`TestPostgresTaskServiceReplaysTerminalConversationMessage`、`TestPostgresConcurrentNewConversationMessageReplay`、`TestConcurrentConversationRouteJoinsReclassifyAndPreserveBothRevisions`、`TestConversationRouteConcurrentNewDecisionReclassifiesAgainstCreatedTask`、`TestConversationRouteConcurrentIdenticalNewDecisionsCreateSingleTask`、`TestConversationRouteNeverAppliesRevisionsOutOfMessageOrder`、`TestConversationRouteStaleDecisionReclassifiesWithoutStoppingTask`、`TestConversationRouteStopIsAuthorizedAndLeavesSiblingAlone`、`TestConversationRouteBindsInitialRequestAndReplayToOneTask` 通过。覆盖重复受理、乱序修订、停止授权和任务隔离；真实客户端并发链路留待 T19。
 
-- [ ] **T10（未开始，依赖 T09）为对话和控制保留可用容量**
-  - 修改：`server/internal/config/config.go`、`server/internal/worker/conversation_route_worker.go`、`task_worker.go`、现有模型网关和准入/额度模块。对消息路由、Task、子 Agent 和模型调用设置有界容量；在原有账号、项目和 Provider 限额内为交互及已确认控制预留可配置份额。不能靠抢占已派发请求假定其未执行，排队和不可用状态需真实。
-  - 验收：固定模型容量和 16 条并发消息，长任务运行时独立问答和指定停止能得到处理；超过容量有界排队，单账号不能独占预留额度。记录每条消息受理、排队、开始、回复及主/子 Agent 模型调用、token 和 p50/p95；不以配置默认值冒充实测容量。
+- [ ] **T10（进行中，依赖 T09）为对话和控制保留可用容量**
+  - 修改：`server/internal/config/config.go`、`server/internal/worker/conversation_route_worker.go`、现有模型网关、account capacity reservation/FIFO waiter 和额度模块。对话、Task、子 Agent 和模型调用保持有界；在共享平台模型 account 的并发硬上限内为路由、上下文压缩和终态回告共用一组可配置份额，Task/Review/Client/Chat/Probe 及 Task FIFO waiter 使用扣除该份额后的有效上限。容量为 1 时份额自动归零；路由只在明确的本地 account reservation concurrency-limit 错误时持久短延迟重排，不重试 provider 429，不抢占已派发请求，也不绕过账号、项目或 token 限额。个人模型目前没有权威 provider 并发上限字段，因此本预留不为其虚构容量上限；Worker 配置槽仍只是本地调度界限。
+  - 验收：固定 account 模型并发容量为 4，长任务和子 Agent 运行时并发发送 16 条消息，路由能够使用预留槽，指定停止保持独立可处理；超出可用路由槽的消息持久排队并在额度释放后恢复，不重复模型调用。另验证容量为 1 时任务仍可运行，路由如实等待，不声称预留成功。记录受理、排队、路由开始、回复及主/子 Agent 模型调用、token 和 p50/p95；不以配置默认值冒充实测容量。
+  - 验证：app/config/Portal 定向测试、Route/Compaction/TerminalDelivery/Task FIFO/容量为 1/Probe reserve 的隔离 PostgreSQL 回归均通过。Route PG 测试以 account capacity=4、reserve=1 验证后台并发受限、路由可使用保留槽及额外路由受硬上限拒绝；capacity=4/reserve=0 的 app 与 PG waiter 重排回归也通过；Task stop 控制 Worker 定向测试通过。只读集成审查未发现容量或计费逻辑缺陷。16 条消息/4 个 route worker 的确定性样本采集 queue histogram count=16、sum=102.014s、mean=6.376s，accepted-to-reply histogram count=16、sum=102.018s、mean=6.376s；按人为构造的 0.75–12s receipt 时间序列得 nearest-rank p50=6s、p95=12s。16 个模型 usage observation 得 input=13,600、output=6,800、provider duration p50=800ms、p95=1.6s。以上是指标采集样例，不是真实队列/模型延迟，不是 16 条消息与长任务、两个真实子 Agent 同时执行的端到端实测，也不代表服务端容量；消息受理数可从持久 receipt 计数，路由开始/直接回复/Task ack/终态回告分开采集。个人模型无权威 provider 并发上限，因此不纳入平台 reserve 结论。
 
-- [ ] **T11（未开始，依赖 T07）限制任务动态中的私有信息**
+- [x] **T11（完成，依赖 T07）限制任务动态中的私有信息**
   - 修改：`server/internal/app/task_activity_records.go` 及其测试、`server/internal/api/task_activity_records.go`；PC/iOS 仅按服务端允许的记录展示。未标记的 `reasoning` 当前仍可形成内容记录，服务端默认不将它投影为可见内容；仅允许有明确公开标记的摘要和其他经授权可展示的工作事实、证据，不开放凭据或未经授权的工具原始输出。旧记录读取同样执行过滤。
   - 验收：活动列表、预览、内容分页和 Agent 后续读取均不暴露私有推理和无权数据；公开摘要、实际工作记录仍可读。测试跨用户/任务、记录 ID 篡改、撤权及分页重放；不能以客户端隐藏代替服务端过滤。
 
-- [ ] **T12（未开始，依赖 T11）补齐任务动态的可追溯工作事实**
-  - 修改：`server/internal/app/cloud_dsh_tool_broker.go`、现有任务步骤/输出记录、`server/internal/store/postgres/task_agent_activity.go`、`server/internal/app/task_activity_records.go` 与相应 OpenAPI/测试。复用现有操作身份、任务事件、步骤、Agent 和授权存储，为需解释的工作记录动作、对象、实际状态/失败、产物与可授权依据，绑定 Task、修订、Agent、工作项及来源；不另建平行过程状态。
+- [x] **T12（完成，依赖 T11）补齐任务动态的可追溯工作事实**
+  - 修改：现有任务步骤/输出事实、`server/internal/store/postgres/task_agent_activity.go`、`server/internal/app/task_activity_records.go` 与相应 API/OpenAPI/测试。复用现有操作身份、任务事件、步骤、Agent 和授权存储，为需解释的工作记录动作、对象、实际状态/失败、产物与可授权依据，绑定 Task、修订、Agent、工作项及来源；不另建平行过程状态。Agent 按需读取动态的工具接入留给 T15。
   - 验收：一次真实工具操作在任务动态可定位到相应工作项和结果；工具未执行、失败、未知、输出过期或现有受限采集未开启时，如实显示状态或不可用，不凭模型推测补全。多来源序号分别排序、去重和分页，不伪造跨来源因果；重连、撤权、旧修订和内容截断均不串线。
+  - 验证：`go test ./internal/app -run '^TestTaskActivity' -count=1`、`go test ./internal/api -run '^TestTaskActivity' -count=1` 通过；隔离 PostgreSQL 验证加密步骤详情读取、输出分页及授权重验、Agent 活动顺序/修订栅栏、保留期替换正文。活动只包含静态动作名、真实 Step 状态和授权的结果定位；原始参数、私有推理和未采集输出不会从活动接口补造。PC/iOS 的真实用户链路在 T17/T18 验收。
 
-- [ ] **T13（未开始，依赖 T07；与 T12 共享 Broker 时串行）保存子 Agent 的有界处理结果**
+- [x] **T13（完成，依赖 T07）保存子 Agent 的有界处理结果**
   - 修改：`server/internal/app/agent_sessions.go`、`server/internal/store/postgres/agent_sessions.go`、必要的 `server/migrations/`、`server/internal/worker/cloud_dsh_jobs.go`、子 Agent 委派上下文及合同测试。向子 Agent 明确结果格式，定义并校验结论与状态、产物引用、必要验证及证据、缺口、Task/修订/Agent 和来源完整性；状态沿用现有 Task/Step 事实，不能把当前可能截断的 `Step.Summary` 当作已验证的完整结果。扩展已存在的 `dsh_job_get` 返回已提交的有界结果，长正文或依据通过受权来源引用。
   - 验收：成功、部分完成、失败、等待、取消、未知、截断和超限样例均保留真实状态及缺口；结果与已提交子检查点、身份、当前修订及来源不匹配时不能当成功。服务端验证来源身份，业务结论仍须依据必要证据判断。
+  - 验证：`go test ./internal/app -run '^TestAgentChildSession' -count=1`、`go test ./internal/worker -run '^TestCloudDSHJob' -count=1` 及隔离 PostgreSQL `TestStep5IndependentAgentChildSpawnsPersistDistinctSessionsStepsAndEvents` 通过。结果身份来自授权 Child Store、当前 Task 修订与已提交 checkpoint；校验 through、摘要、结果字节/哈希和严格 JSON。`result_available`/`result_schema_valid` 仅表示有界结果结构及其来源身份检查通过；引用尚未解析，子 Agent 的来源完整性是自报，业务结论仍需主 Agent 核验。没有新增 migration。
 
-- [ ] **T14（未开始，依赖 T13）让主 Agent 默认只接收结果，并安全恢复**
-  - 修改：`server/internal/worker/cloud_dsh_session_tree.go`、`cloud_dsh_jobs.go`、`cloud_dsh_executor.go`、子会话 Store 与 DSH 运行适配。先持久提交子检查点，再核验来源；以 `(Task、修订、父子会话、检查点范围与摘要)` 唯一关联结果投影和待通知状态，优先在同一数据库事务提交。父会话确认结果已进入自身已提交检查点后再记录消费回执；崩溃重放按同一来源身份去重，不能仅因通知已发就认定已消费。父会话只接收 T13 的有界结果及必要依据；心跳和普通过程不逐条唤醒，有实质结果、阻塞或用户决定才通知。需要核查时仍可按授权读原过程。
+- [ ] **T14（待验证：实现与故障恢复测试通过，父上下文 token 对照待验；依赖 T13）让主 Agent 默认只接收结果，并安全恢复**
+  - 修改：`server/internal/worker/cloud_dsh_session_tree.go`、`cloud_dsh_jobs.go`、`cloud_dsh_executor.go` 及相应恢复测试。先持久提交子检查点，再核验来源；以 `(Task、修订、父子会话、检查点范围与摘要)` 绑定结果。优先评估父会话的已提交 checkpoint 能否作为唯一消费回执：只有其中包含并验证了对应 `dsh_job_get` 的有界结果，才认定已消费；通知发送或工具调用开始不能代替已提交回执。崩溃重放按同一来源身份去重；如果已有 checkpoint 不足以安全确认消费，再提出最小持久状态，不维护长期双实现。父会话默认只接收 T13 的有界结果；心跳和普通过程不逐条唤醒，有实质结果、阻塞或用户决定才通知。需要核查时仍可按授权读原过程。
   - 验收：分别在检查点提交后、结果保存后、通知前后和父会话恢复时注入中断/重放；不漏结果、不重复结案或动作，旧修订迟到结果不覆盖当前结果。已有检查点在统一回收边界经过校验后接续；若无法安全转换，先按 `server/AGENTS.md` 登记兼容冲突，再确定有限期处理方式，不静默改写检查点或长期维护两套状态。比较默认注入父上下文的过程 token 与实施前基线。
+  - 验证：父会话已提交 checkpoint 作为唯一消费回执；回执逐项绑定 Task、修订、父子会话、checkpoint through/digest 和已验证的 `dsh_job_get` 结果。无效或不可用结果只记录状态/gap，不算结果已消费，也不会自动分页读取过程。Worker 定向结果、重复回收、修订不匹配及 Runtime 重启恢复测试通过；隔离 PostgreSQL `TestCloudDSHBackgroundResultContinuationAfterLeaseReclaim` 通过；`gofmt -d`、`git diff --check` 通过。未增加表或 migration。真实任务注入的父上下文 token 对照留待 T19/T26。
 
-- [ ] **T15（未开始，依赖 T08、T12、T14）按需读取相关任务动态**
-  - 修改：`server/internal/app/cloud_dsh_tool_broker.go`、现有工具定义和拟新增任务动态读取工具，以及路由/DSH 工具目录与测试。仅在用户追问过程、关键证据不足、冲突或副作用对账时调用；输入绑定当前会话内的目标 Task、修订、Agent/工作项或查询范围及游标；在现有活动投影上按工作项或关键词做有界筛选，逐页核验身份、当前授权、来源水位和大小上限；搜索范围受限、来源缺失或尚未遍历完时返回不完整及续页，不声称已查完。已结束的 Task 可在同一受权会话中追问；普通直接回复路径若无工具能力，沿现有可调用工具的 DSH 任务路径承接并绑定原消息，不另造第二套 Runtime。
+- [ ] **T15（待验证，依赖 T08、T12、T14）按需读取相关任务动态**
+  - 修改：在 `server/internal/app/cloud_dsh_tool_broker.go` 注册 `morde_task_activity`，并复用任务活动服务的授权投影，不新增 HTTP API 或平行过程存储。工具支持同一受权会话内的候选 Task 消歧、精确 Task/修订/Agent/未归属范围的活动分页，以及单条记录内容分页；逐页重验调用者、目标身份、授权与修订，游标加密绑定查询条件。搜索范围受限、来源缺失或尚未遍历完时返回缺口和续页，不声称已查全。已结束 Task 可在同一受权会话追问；若普通直接回复没有工具能力，沿现有可调用工具的 DSH Task 路径承接原消息，不另造 Runtime。
   - 验收：先正常交付结果，再问“具体核对了哪些数据”，主 Agent 只查相关工作项并依据记录回答；只问结论时不自动查完整过程。错误 Task、其他用户、旧/非法游标、撤权、内容过期及截断均被拒绝或明确标记；用户无法确认指代时先澄清。
+  - 验证：`go test ./internal/app -run 'TestCloudDSHTaskActivity|^TestTaskActivityProjectsBoundedToolStepAndRechecksSavedDetail$' -count=1`、`go test ./internal/worker -run '^$' -count=1` 和 `go test ./cmd/portal -run '^$' -count=1` 通过；覆盖候选消歧、Task/修订/会话绑定、非法游标、授权重验、截断续页及安全的 `tool_operation` 详情投影。实际主 Agent 先交付再按追问调用该工具的模型链路尚未验证，T15 暂不勾选。
 
-- [ ] **T16（未开始，依赖 T12–T14）绑定正式结果和任务动态定位**
+- [ ] **T16（待验证：服务端关联和入口实现完成，等待 T17/T18 联合验收；依赖 T12–T14）绑定正式结果和任务动态定位**
   - 修改：`server/internal/app/task_terminal_delivery.go`、`server/internal/worker/task_terminal_delivery_worker.go`、`server/internal/store/postgres/task_outcome_publication.go` 及 Task 详情、证据投影和对应 OpenAPI/测试。复用已有 `Task.outcome` 的 `message_id`、`task_revision` 和 `stage/final` 关联；为已验证的结果、产物和工作项提供当前任务/修订下可定位的引用，现有字段足够时不扩展 HTTP 合同。缺少对应工作项时只提供有权访问的任务级入口或明确不可用，不猜测记录 ID；发布仍经现有结果槽仲裁与授权。
   - 验收：两个并发 Task 和多个修订的正式消息各自关联正确任务、结果和活动；重放发布、阶段结果与终稿竞争、旧修订迟到、授权撤回和记录过期时不产生重复回复、不指向错误工作项。服务端回归覆盖结果槽及任务动态引用；与 T17、T18 的客户端验收联合确认。
+  - 验证：现有 `Task.outcome` 的 `message_id`/revision/kind 足以把正式回复绑定到唯一 Task；数据库回归验证结果槽对应的 applied conversation message 与 sealed assistant output 具有相同的 Task、owner、conversation、initiator、message 和 revision，覆盖 stage/final、迟到 stage 与并发发布。当前数据合同没有 outcome→单条 activity/work item 的精确引用，因此 PC/iOS 只提供精确 Task 级入口，不猜记录 ID、不扩展 OpenAPI。隔离 PostgreSQL `TestPostgresTaskOutcomePublicationSlot` 通过；客户端入口由 T17/T18 的实现与验证继续核验。
 
-- [ ] **T17（未开始，依赖 T12–T16）接入实际 PC 会话和任务动态**
+- [ ] **T17（待验证，依赖 T12–T16）接入实际 PC 会话和任务动态**
   - 修改：`web/portal/src/routes/Assistant.tsx`、`web/portal/src/app/api.ts` 及其测试；若客户端容器需要配合，仅改 `clients/desktop/harness/desktop` 对应入口。原会话结果提供关联任务动态和具体工作项的入口，展示进行中、等待、失败、已完成、历史修订和不可用状态；不展示内部身份或未授权内容，不复制整份过程到对话。
   - 验收：使用 `make pc` 启动并操作实际 `morde-pc`，从原会话进入正确 Task、Agent、工作项和证据，再返回对话；覆盖独立任务、旧修订、分页、断线重连与撤权。组件测试不能代替实际 PC 验收，不使用独立普通用户 Web 验收。
+  - 验证：已新增按当前 `Task.outcome` 精确绑定 assistant message、conversation、Task 和 revision 才显示 Task 级入口；目标组件回归 1/1 通过，非法正式结果绑定回归 2/2 通过，Portal TypeScript 类型检查通过。实际 `make pc` 使用隔离用户配置成功启动并登录测试服务；只操作新建旁聊。实际只读任务因测试服务器模型预算准入失败，最终返回失败状态，未完成子 Agent 工作；服务端日志显示 `quota_exhausted/model_budget_below_stage_minimum`（可用输出 0，最低需要 2,048 tokens）。当前测试服务器运行版本早于本地候选，因此不能据此验收本次回复入口；客户端曾从 Task 卡片打开动态详情，但未走已发布回复的新增入口。Assistant 全文件回归 514 项通过、17 项失败，失败输出包含未匹配的 Task event/workspace 请求及 event snapshot 断言；新增结果入口的定向用例通过。当前候选的实际 PC 链路仍待验，不重试此已明确失败的任务。
 
-- [ ] **T18（未开始，依赖 T12–T16）接入 iOS 同一任务结果和动态**
+- [ ] **T18（待验证，依赖 T12–T16）接入 iOS 同一任务结果和动态**
   - 修改：`clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift`、`MordeApp.swift` 与实际任务详情视图及测试；用户可见文字同步现有 `Localizable.xcstrings`。复用服务端同一结果与活动接口，按本端原生交互打开任务和工作项。
   - 验收：同一账号在 iOS 接续 PC 的会话，查看相同 Task、正确修订、结果和可访问工作项；验证重连、分页、不同账号及撤权。实际原生客户端验收与组件测试分开记录。
+  - 验证：个人及项目会话中的入口只在正式结果消息与当前发布 outcome 的 message ID、Task、conversation 和 revision 唯一匹配时显示，并沿用原任务详情授权读取；对应原生模拟器 UI 回归 `testPublishedAssistantResultOpensItsTaskActivity` 通过（1/1），验证同会话其他 Task 不会获得入口。中文本地化已存在。真实账号跨 PC/iOS 接续、重连、撤权及分页仍未完成，故本项保持待验。
 
-- [ ] **T19（未开始，依赖 T08–T18）完成长任务与双端闭环验收**
+- [ ] **T19（进行中，依赖 T08–T18）完成长任务与双端闭环验收**
   - 修改：本地隔离测试材料与项目指定验证记录；固定候选代码、模型、权限、预算与样例，运行普通对话、超窗口追问、两子 Agent 并行、结果交付、过程追问、指定修改/停止、客户端关闭重连、Worker 重启和未知操作对账。检查两条真实交付：含糊需求到可评审成果、缺陷先复现再修复及回归。
-  - 验收：`make pc` 的实际客户端和 iOS 原生客户端分别完成各自流程；同一会话可查看成果、依据及缺口。所有副作用只在本地隔离夹具内发生；受限条件或缺少符合上述边界的真实模型时标待验。服务端按 `server/AGENTS.md` 运行 `make lint`、`make test race cover`、`make generate`，涉及数据库/迁移使用隔离 PostgreSQL 执行 `make it`；Runtime、PC 和 iOS 运行相应测试并记录实际结果。
+  - 验收：`make pc` 的实际客户端和 iOS 原生客户端分别完成各自流程；同一会话可查看成果、依据及缺口。测试副作用只发生在本机隔离夹具或用户指定测试机上的隔离测试账号/数据；不操作生产数据。服务端按 `server/AGENTS.md` 运行 `make lint`、`make test race cover`、`make generate`，涉及数据库/迁移使用隔离 PostgreSQL 执行 `make it`；Runtime、PC 和 iOS 运行相应测试并记录实际结果。
+  - 验证：本轮仅完成普通回复与单个只读 Task 的实际 PC 探索，以及独立子系统的合成回归；真实双子 Agent 并行、跨端接续、长会话召回、关闭客户端/Worker 重启与两条真实交付尚未完成。远端 Task 的模型调用因现有测试服务器预算不足而失败，未重试；不以本地 fixture 或定向测试替代整体验收。
 
-- [ ] **T20（未开始，依赖 T08）让普通对话使用受权个人偏好**
+- [x] **T20（完成，依赖 T08）让普通对话使用受权个人偏好**
   - 修改：`server/internal/app/cloud_dsh_personal_data.go`、路由上下文及其授权校验；从现有个人数据来源提供绑定账号、版本、开关和授权的有界快照，不新建独立个人资料副本。只将用户明确要求记住的内容写入个人记忆。
   - 验收：普通回复和任务在相同授权下使用相同偏好；更新、关闭、删除或撤权后旧快照不可继续使用，项目会话及不同账号不泄露；当前明确要求优先于旧偏好。
+  - 验证：`go test ./internal/app ./internal/worker -run '^TestConversationRoute' -count=1` 通过；仅使用本机隔离 PostgreSQL 的 `TestPostgresConversationRoutePersonalPreferencesUseCurrentAuthorizedVersions`、`TestPostgresConversationRouteApplyRejectsChangedPersonalPreference`、`TestPostgresConversationRouteApplyRejectsMemorySettingOffOn` 均通过，覆盖缺省策略、偏好更新、显式关闭、删除、token 撤权，以及模型请求后、回复事务前的并发偏好更新和设置关闭后重新开启。路由事务共享锁定个人账户版本行并比较设置与记忆版本：并发修改先提交则拒绝旧回复，路由先提交则修改等待；未改变个人记忆的既有默认开启策略。偏好为不可信输入，只影响表达，不覆盖当前要求或授权。
 
-- [ ] **T21（未开始，依赖 T08）测量并校准长会话压缩**
-  - 修改：`runtime/morde-cloud-runtime/src/hermes-compaction-window.mjs` 及现有压缩/恢复测试，相关会话摘要仅在测量证明必要时调整。固定中文、英文及超窗口样例，记录首、中、尾要求召回、改口、压缩次数、延迟和 token；保留工具调用配对和原文回读。
+- [x] **T21（完成；运行中批量消息注入另记待审，依赖 T08）测量并校准长会话压缩**
+  - 修改：`runtime/morde-cloud-runtime/src/hermes-compaction-window.mjs` 和中英压缩/恢复测试。固定四种超窗口规模，记录首、中、尾要求、改口、更正、压缩次数、模型请求、延迟及 token；保留工具调用配对和授权来源回读。
   - 验收：定向运行现有 `hermes-compaction-window`、`hermes-compaction-runtime` 和 `compaction-recovery` 测试；压缩阈值调整前后同条件对照并验证缺失/过期来源不编造。若未证明调整有收益，记录测量结果，不为任务完成而改阈值。
+  - 验证：将小窗口阈值上限从输入容量 85% 调为 75%，同条件四种规模均未超过输入+输出预留预算；8K 的压缩事件从 3 降至 2，其余样例不增加压缩次数。4K/8K/100K/200K 的最大输入+输出分别从 4,052/7,996/57,301/102,625 降至 3,548/7,085/52,265/102,625，窗口分别为 4,096/8,192/65,536/131,072。首中尾要求与中途更正均保留。`MORDE_COMPACTION_MEASURE=1 node --test --test-concurrency=1 test/hermes-compaction-window.test.mjs test/compaction-recovery.test.mjs test/hermes-compaction-runtime.test.mjs` 通过 23/23；本地模拟运行约 0.24–0.40 秒，不代表 provider 延迟。
 
-- [ ] **T22（未开始，依赖 T14）支持定向纠偏子 Agent**
+- [x] **T22（完成，依赖 T14）支持定向纠偏子 Agent**
   - 修改：先核对 `runtime/morde-cloud-runtime/package.json`、锁文件与 DSH 上游 `@deepseek-ai/dsh-subagent` 的 `sendMessage`、版本和许可证；可复用时通过现有子会话、Broker、Worker 适配持久投递和回执，不能复用时记录原因并采用最小实现。消息绑定父任务、当前修订、目标子会话、授权和幂等身份。
   - 验收：两个子 Agent 并行时仅指定目标收到并应用补充；重复投递不重复应用。目标结束、修订变化、撤权、恢复或送达未知时不虚报生效；影响资源、交付对象或审批的变化先走现有 Task 修订。
+  - 验证：沿用锁定的 DSH `0.2.2-rc.1` Runtime 和现有子会话，不增加依赖或第二套 Agent Runtime。上游 `sendMessage` 不提供本任务所需的持久收件与应用回执，故以 PostgreSQL 保存密封消息、目标/修订/授权栅栏和幂等状态，由 Worker 定向投递；Runtime 仅在指定 background child 的消息进入 checkpoint 后 ACK，正文不随 ACK 回传。结果未知时不自动重投。定向验证通过：app 消息服务测试；隔离 PostgreSQL `TestPostgresDirectedChildMessagesPersistAndFenceTargets`（包括服务重建后的 delivering 对账、兄弟 child 隔离和 revision fence）；Worker ACK/checkpoint 证明及相关 job/executor 测试；Runtime 目标隔离与 ACK 测试 3/3、恢复工具目录测试、JS 语法检查；Go app/store/worker 编译检查和 `git diff --check`。未覆盖完整 Go/npm 套件及真实 Worker 进程强杀端到端恢复；数据库重建服务测试验证持久状态与保守对账。
 
-- [ ] **T23（未开始，依赖 T09、T14）为超单 Task 工作建立跨阶段总预算**
-  - 修改：现有 Task/预算合同、`server/internal/app/task_service.go`、PostgreSQL Store、必要迁移与 Worker。单阶段仍遵守现有活动时间、工具与模型限制；同一交办下阶段共用持久总账、原会话回告锚点、在途预留和截止时间。阶段创建、额度预留/结算、修订和停止使用可恢复的幂等边界。
-  - 验收：并发阶段不会超额；预留后崩溃、完成后重放、撤权、停止、到期与迟到旧结果都可对账，不重复加额或发布。总账、恢复和停止未全部通过前保持跨阶段功能关闭；外部等待与活动消耗分别计算。
+- [ ] **T23（未开始；先落稳定链路身份与额度策略，依赖 T09、T14）为超单 Task 工作建立跨阶段总预算**
+  - 修改：先增加独立且有限的长任务总预算策略与服务端硬上限；未配置时跨阶段功能关闭。初始 Task 创建事务持久化不可变 `work_chain_id`，后续阶段只能由带该身份的受信任阶段转换显式继承；不得用 conversation、owner 或时间邻近推断链路，因为同一会话可有多个独立 Task。链路归属同时绑定 owner、conversation、initiator 和适用的 Task 修订。每个阶段沿用现有单 Task 额度上限，阶段共用链路级活动秒数、工具调用数、模型 token 总账及在途预留。用户批准的额度增加只能在服务端硬上限内生成带审计的新预算修订，不能由子 Agent 或重试自动扩额。再修改现有 Task/预算合同、`server/internal/app/task_service.go`、PostgreSQL Store、必要迁移与 Worker。外部等待与活动消耗分开计时；额度预留、结算、释放、截止、修订和停止必须幂等且可恢复。
+  - 验收：证明独立 Task 不共享额度，明确关联的阶段确实共享额度；并发阶段不会超额。覆盖预留后崩溃、完成后重放、用户批准增额、撤权、停止、到期、旧修订迟到结果和链路身份不匹配，均能对账且不重复结算或发布。缺少稳定 `work_chain_id` 时不得仅为 T23 推断既有 Task 关联；总账、恢复和停止未全部通过前保持跨阶段功能关闭。
 
-- [ ] **T24（未开始，依赖 T08、T11）按用户授权复用经验与 Skill**
+- [ ] **T24（待验证：授权与 UI 实现及定向测试通过，真实候选生命周期待验；依赖 T08、T11）按用户授权复用经验与 Skill**
   - 修改：`server/internal/app/task_experience_shadow.go`、`cloud_dsh_skills.go` 和实际的生产授权、候选存取及客户端入口；先核对现有 DSH Skill provider、版本和许可证。仅从可访问且有结果依据的工作生成可查看、修改、启停和撤回的候选，不保存凭据或一次性例外，方法不授予工具权限。
   - 验收：授权用户可审查并启用候选；停用、来源删除或撤权后不召回；跨用户/项目隔离。固定同类任务对照是否真正读取、使用及改善结果；shadow 存在不等于生产接通。
+  - 验证：服务端仅允许从当前已发布、验证通过的个人 Task 结果显式生成 `candidate`，来源绑定 Task、会话、修订、结果序号/摘要、消息、结论及 shadow 版本；PersonalData 普通写入不能伪造、剥离或更换来源，启用和每次 `nanomuse_skill_read` 使用都会重验；没有新增 DSH 插件或 migration。定向 Go/domain/API 测试通过；隔离 PostgreSQL `TestPostgresTaskExperienceShadowScopeAndRetirement` 通过；Portal typecheck、API 生成及 3 项候选入口/来源保留/停用 UI 用例通过。`make pc` 成功构建并启动实际客户端，可进入“设置 > 技能”查看技能页；未向 admin 账号写数据。PC 服务当前没有可用的已核验 Task，且尚未部署新 API，所以真实候选生成、启用、撤回及被 DSH 实际读取的端到端链路和同类任务效果对照待验。Assistant 全文件回归有 17 项既有 Task event stream/MSW 未匹配失败；新增定向用例通过。`gofmt -d`、`git diff --check` 通过。
 
-- [ ] **T25（未开始，依赖 T07；按测量结果决定是否实现）评估工具检索**
-  - 修改：先用现有 `mcp_discover` / `mcp_call` 测量已授权工具的误选、漏选和上下文成本；只有证明目录规模造成问题，才调整 `server/internal/app/cloud_dsh_mcp_selected.go` 及 Broker，在同一受权目录中支持中文名称/别名检索和按需展开。
-  - 验收：记录测量场景、结果和是否需要实施；若无需实现，以测量结果结束该项。若实现，验证无匹配、目录不完整、撤权和工具版本变化均如实反馈，不能扩大连接器和动作权限。
+- [x] **T25（完成；合成目录实现和定向验收通过，真实连接器目录分布及 tokenizer 对照待验）为所选 MCP 工具目录增加检索和分页**
+  - 修改：保持仅列出当前 Task 已选择且当前仍授权的连接器；`mcp_discover` 新 schema 要求 `query`，无 `connector_id` 时用空查询列出已选连接器，有 `connector_id` 时按工具名和上游公开描述搜索并读取有界页。默认 16 项、单次最多 32 项、偏移最多 256；后续页须带前页的完整目录 SHA-256。中文查询只在上游公开名称/描述含有相应词语时命中；没有标准别名字段时不自行编造别名。旧 checkpoint 恢复旧 `mcp_discover` 定义，缺少 `query` 时按旧行为返回完整目录。每次发现仍验证连接器/凭据修订、先固定完整规范化目录及摘要，再从该固定版本筛选分页；`mcp_call` 仍只可调用固定目录内的精确工具名，审批、撤权、Task 修订和工具参数 schema 校验不变。不要新增连接器授权、动作权限或为此建立第二套目录存储。
+  - 验收：合成 65/256 工具目录覆盖名称/中文描述检索、无匹配、第一页/后续页、越界 offset、非法 limit、超大页裁剪到 64 KiB 响应上限、完整目录摘要、旧 checkpoint 定义恢复、目录变化和撤权；获检索工具仍经原有参数校验及审批后才调用。独立比较完整目录与默认页的 DSH 工具结果字节数；token 仅按 4 bytes/token 粗估，不是目标模型 tokenizer 计量。真实连接器目录分布尚无样本，模型 tokenizer 对照待 T26。
+  - 验证：`server/internal/app` 的 `TestSelectedMCPDiscoveryPagesSearchAndRejectsChangedCatalog`、`TestSelectedMCPDiscoveryReducesLargeDirectoryToolResultBytes`、`TestSelectedMCPDiscoveryShrinksOversizedPageToOutputLimit`、`TestSelectedMCPDiscoveryQueryLengthUsesUnicodeCharacters`、`TestSelectedMCPDiscoveryIsLazyAndChecksToolSchema` 通过，覆盖合成 65/256 项、完整目录固定、摘要续页/变化检测、中文描述、空查询、无匹配、越界/非法分页、64 KiB 页面裁剪、Unicode 查询长度及审批。`server/internal/worker/TestCloudDSHMCPDiscoverRestoresLegacyFullCatalogSchema` 通过；撤权与 connector/credential revision 变化定向测试通过。256 项完整响应 47,553 bytes；默认 16 项页在回归中至少缩小 4 倍。token 仅粗按 4 bytes/token 估算。没有接入真实连接器，也没有模型 tokenizer 实测。最新候选的 `cd server && make lint`、`make test race cover`（总 statement coverage 45.4%）及 `make generate` 均通过。
 
 - [ ] **T26（未开始，依赖 T19；T20–T25 有已实施项时一并对照）进行 Hermes 同条件对照**
-  - 修改：仅本地隔离样例与项目指定验证记录；固定候选、模型、材料、预算和权限，分别运行 Morde 与 Hermes，每个核心样例至少三次，记录完成率、上下文召回、错误理解/停止、等待和完成耗时、调用数、token 与结果依据。分别记录主 Agent 默认装入的过程量和按需查询次数。
-  - 验收：普通对话、长上下文、任务执行中追问和并行子任务均有逐次结果；自然度由不了解来源的评审者盲评。条件无法对齐，或没有符合上述边界的模型及可运行的本地 Hermes 参考版本时标待验，不合并排名、不输出虚假比较结果；不上传文件或测试材料。
+  - 修改：使用本地隔离样例与指定测试环境的合成输入，固定候选、模型、材料、预算和权限，分别运行 Morde 与 Hermes，每个核心样例至少三次，记录完成率、上下文召回、错误理解/停止、等待和完成耗时、调用数、token 与结果依据。分别记录主 Agent 默认装入的过程量和按需查询次数。
+  - 验收：普通对话、长上下文、任务执行中追问和并行子任务均有逐次结果；自然度由不了解来源的评审者盲评。条件无法对齐，或没有符合授权边界的模型及可运行的 Hermes 参考版本时标待验，不合并排名、不输出虚假比较结果；不把项目文件或真实用户材料用于对照。
 
 ## 问题记录
 
-- 当前工作区未发现 T07 列出的三份现行文档；前两份在 Git 提交 `ef9c6ad3c` 中被删除，服务端公共约定在 `936389c24` 中被删除。删除前内容仅供定位和历史参考，现行归属及如何维护尚未确认；涉及 Harness 相关代码的实施暂受此前置条件限制。
+- T07 对齐结果：`AGENTS.md` 已将本专项设计/TODO 指为当前消息处理和长任务依据，总体架构继续由现存的 Harness 设计与开工评审维护；删除的总流程和首批 TODO 仅作历史参考，不恢复。`server/AGENTS.md` 已改用当前 OpenAPI、迁移、`go.mod` 和 Go 类型作为接口/数据/依赖事实来源，移除对已删除 `docs/实施/00-总览与公共约定.md` 的强制引用。当前代码基线为 `release@0e23274b9`；以下四项定向基线通过。
+- T09 只读审查确认收件幂等、同会话消息序号、并行独立路由、提交前快照/授权重验、Task 修订栅栏和结果重放保护已有代码与定向测试；尚待本轮隔离 PostgreSQL 复跑，重点确认同一 Task 的修改与停止并发竞争。T10 的模型 account 并发槽目前由路由与 Task 共用；Task 满载时路由会失败，缺少交互预留和可靠等待，本轮正补 account 硬限内的预留与持久排队，不抢占已发调用，也不增加绕过 project/token 限额的通道。
 - 子 Agent 结果和恢复需要同时满足最终方案的旧检查点处理要求及 `server/AGENTS.md` 的单一来源约束。T14 统一回收边界；如无法在不保留长期双实现的情况下安全接续旧数据，实施前在所属权威文档登记并解决，不自行选择方便的解释。
+- T21 顺序会话校准通过；另一次运行中批量注入 40 条消息的临时实验出现 `52,952/4,096` token 的出站估算且只触发一次压缩。该实验未成为正式用例，当前不能确认是输入队列、注入时机还是压缩调度问题。T10/T19 后续并发验收须观测每次出站模型请求的输入估算与输出预留；只有复现后再改运行时调度，不把阈值校准当作此边界的修复。
+- T23 尚无可复用的跨 Task 阶段链路身份；现有对话允许多个独立 Task，不能以 `conversation_id` 合并预算。实现时先新增显式、持久且不可变的 `work_chain_id` 和额度修订/审计规则，再接入共享总账；迁移前后不自动把既有 Task 归并。
+- T25 测量：合成的 65 个工具目录序列化约 12,062 bytes，256 个约 47,553 bytes（粗按 4 bytes/token 分别约 3,016/11,889 tokens；不是目标模型 tokenizer 实测）。当前端到端测试证明第 65 个工具可以发现并调用，故模型定义数限制不是漏选原因；但把整份 256 工具目录放进一次 `mcp_discover` 输出会消耗 8K 上下文约 12K token 的量级，并占 64 KiB 工具响应上限约 73%，按需检索和分页有可量化价值，进入实施。测量不证明真实连接器的实际目录分布，候选实现仍须以合成大目录和授权边界测试验收。
 
 ## 历史任务 T00–T06
 
@@ -144,14 +164,18 @@
   - 修改：`server/internal/app/cloud_dsh_skills.go`、`server/internal/worker/cloud_dsh_jobs.go`、DSH 子任务与结果回收。对照 Hermes 的按需加载和委派行为，复用现有 Skill 和 `dsh_delegate` / `dsh_job_*`。
   - 验收：主 Agent 并行协调两个互不冲突的子任务，读取并汇总实际结果；失败、截断和未知结果不冒充成功。子任务权限与预算不超出父任务，停止一个不误停其他任务；Skill 不扩大权限。
 
-- [ ] **T06（本地 PC/iOS 回归已完成；消息读取修复已进入 release；测试机发布预检因 SSH/TLS 无响应中断，尚未部署；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
-  - 修改：本地隔离测试材料和本清单的验证记录。用 `make pc` 启动实际 `morde-pc`，连接回环服务和本机真实模型，验证普通对话、追问/纠正、工具失败、本地需求改动、缺陷修复和两个子 Agent 协作；另验证同账号 iOS 接续。
+- [ ] **T06（本地 PC/iOS 组件及登录页回归已完成；消息读取修复已进入 release；测试机发布预检因 SSH/TLS 无响应中断，尚未部署；iOS 跨端与 Hermes 对照待验，依赖 T01–T05）实际客户端与对照验收**
+  - 修改：隔离测试材料和本清单的验证记录。用 `make pc` 启动实际 `morde-pc`，连接回环服务或用户指定测试服务，并使用本机真实模型或本轮已授权的 DeepSeek 模型，验证普通对话、追问/纠正、工具失败、本地需求改动、缺陷修复和两个子 Agent 协作；另验证同账号 iOS 接续。
   - 验收：核心场景在同一候选上各运行三次，逐次记录自然度盲评、非必要追问、要求覆盖、真实完成情况、耗时和成本；核对产物及独立验证。C07/G13 本地素材可用时可作为样例；不能执行的项目如实记待验，整体验收保持待验，已完成的独立项照实记录。
   - 回归：运行 Runtime `npm test`；服务端运行 `make lint`、`make test race cover`、`make generate`，涉及 PostgreSQL 的改动另跑隔离数据库 `make it`；PC 和 iOS 分别运行对应测试。组件测试不替代真实客户端验收。
 
 ## 验证记录
 
 实施时在这里登记候选版本、实际操作、结果和未覆盖项；未执行不标为通过。
+
+- 2026-12-06 T07：在 `release@0e23274b9` 对齐现行流程及接口权威后，`cd server && GOPROXY=off GOSUMDB=off go test ./internal/app -run '^TestConversationRoute' -count=1`、`go test ./internal/worker -run '^TestConversationRoute' -count=1`、`go test ./internal/app -run '^TestTaskActivity' -count=1`、`go test ./internal/api -run '^TestTaskActivity' -count=1` 均通过。链接/契约改动仅限根 `AGENTS.md`、`server/AGENTS.md` 与本 TODO；不恢复已删除文档。链接路径和其余基线继续随功能任务核验。
+
+- 2026-12-06 T11：服务端活动投影现丢弃没有明确 Morde 摘要标记的 DSH `reasoning` block；显式摘要仍以 `reasoning_summary` 提供。旧式私有 `reasoning` 记录 ID 在详情读取时重新投影后返回 `unavailable`。`TestTaskActivityProjectsOnlyCommittedAssistantContent` 覆盖列表/JSON 不含私有内容、摘要可读和旧 ID 不可读；`TestTaskActivityRejectsReadRestrictedTasks` 覆盖授权失效及续页在读存储前拒绝。服务端 app、API 的 `TestTaskActivity` 定向测试均通过，gofmt 无差异；API 层复用服务端过滤，无需改 HTTP 合同。
 
 - 现状复核：T02–T05 的主要执行机制已存在于当前代码中，不重复实现第二套。路由快照与 DSH 会话已处理授权历史、摘要和历史检索；DSH 任务按权限加载个人上下文并校验记忆版本。网页研究首轮工具限制与 Harness 逐修订能力投影已存在。任务续跑、验证缺口决策、持久化子 Agent 作业、分页回收结果也已有实现及服务端测试。下一步应补 T06 本地候选端到端验收；新增个人偏好进入路由提示前，需先有绑定撤权/版本校验的安全快照接口。
 
@@ -187,3 +211,8 @@
 - 2026-12-06 对话延迟专项（本地完成，未部署）：澄清动作忽略格式合法但无实际作用的消息引用，避免重复模型调用；在现有任务长连接复用无正文的会话变更提示，补齐读取进行中收到通知时的追赶刷新。保留活动消息的定期读取作为断线与跨进程兜底。
   - 验证：本地 PostgreSQL 与模拟模型链路、实际 morde-pc 连续对话和断线禁发通过；延迟 2 秒的模拟回复在客户端可见，每条消息的数据库记录均只有一次模型调用。路由、通知隔离和竞态定向测试及 Go race 通过，PC 类型检查和构建通过。
   - 限制：未用真实模型或线上服务器复验；通知为进程内提示，多进程场景依赖现有兜底读取。全量前端用例及服务端 Worker 存在可在原始 HEAD 复现的失败，T06 不因此标为完成。
+
+- 2026-12-06 T14/T16：T14 用父 DSH checkpoint 作为唯一结果消费回执，T16 用已有 `Task.outcome` 精确绑定正式回复与 Task/revision；数据库没有 outcome→具体活动记录的可靠外键，客户端因此提供任务级入口。Worker 结构化结果、身份/修订栅栏、崩溃恢复与隔离 PG 的 lease reclaim 回归通过；`TestPostgresTaskOutcomePublicationSlot` 覆盖 applied message 与 sealed output 的发布身份，均通过。未新增 migration。
+- 2026-12-06 T17/T18/T19：PC 组件定向回归 3/3、Portal TypeScript 类型检查、iOS 新增原生 UI 回归 1/1 通过。PC `make pc` 的隔离 profile 构建和登录成功，但测试服务只读 Task 在模型预算前置检查失败，未运行所需子 Agent；线上旧候选不能验收当前回复入口。Portal Assistant 全文件回归 514 通过、17 失败，失败涉及未匹配的 Task event/workspace 网络请求及现有 event snapshot 测试；定向结果入口测试通过。iOS 真实账号/跨端续接与 T19 长任务场景仍待验。
+- 2026-12-06 T21：同一顺序中英会话在 4K/8K/100K/200K 窗口下比较 85% 与 75% 小窗口阈值；候选最大输入+输出均在窗口内，8K 少一次压缩，其余不增压缩，首中尾和更正召回保持。23 项压缩、恢复定向回归通过。另有一次模型调用期间批量注入 40 条消息的临时实验触发一次压缩并测得 52,952/4,096 token；它不是顺序对话校准样例，尚未定位调度原因，不能由本次阈值校准覆盖，后续并发/运行中消息测试须核对每次出站请求预算。
+- 2026-12-06 T20：普通会话只加载账户本人明确标为 `preference` 的有界个人记忆，模型提示把它作为不可信的表达偏好；上下文紧张时先舍弃偏好。PostgreSQL 当前版本/设置/撤权测试和 route apply 原子版本栅栏测试通过；`ConversationRoute` app/worker 定向测试通过。结果应用事务与个人数据更新共享账户版本行锁，旧结果不能在更新/删除/关闭已提交后交付。

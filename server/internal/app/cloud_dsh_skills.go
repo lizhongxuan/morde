@@ -302,6 +302,11 @@ func (b *CloudDSHToolBroker) activePersonalSkill(ctx context.Context, current ta
 	if candidate.Scope != "personal" || candidate.Status != personal.SkillCandidateActive {
 		return personal.SkillCandidateBody{}, 0, domain.NewError(domain.CodeForbidden, "personal skill is not active")
 	}
+	if candidate.Source != nil {
+		if err := b.personalData.VerifyTaskExperienceSkillSource(ctx, principal, *candidate.Source); err != nil {
+			return personal.SkillCandidateBody{}, 0, domain.NewError(domain.CodeForbidden, "personal skill source is no longer available")
+		}
+	}
 	return candidate, object.Revision, nil
 }
 

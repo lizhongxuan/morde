@@ -73,7 +73,8 @@ const JOB_LIST_TOOL = 'dsh_job_list'
 const JOB_GET_TOOL = 'dsh_job_get'
 const JOB_OUTPUT_TOOL = 'dsh_job_output'
 const JOB_CANCEL_TOOL = 'dsh_job_cancel'
-const JOB_TOOLS = new Set([JOB_LIST_TOOL, JOB_GET_TOOL, JOB_OUTPUT_TOOL, JOB_CANCEL_TOOL])
+const JOB_MESSAGE_TOOL = 'dsh_job_message'
+const JOB_TOOLS = new Set([JOB_LIST_TOOL, JOB_GET_TOOL, JOB_OUTPUT_TOOL, JOB_CANCEL_TOOL, JOB_MESSAGE_TOOL])
 const JOB_STATUSES = new Set(['queued', 'running', 'cancelling', 'waiting_user', 'succeeded', 'cancelled', 'failed', 'unknown'])
 
 function isClarificationToolName(name) {
@@ -1106,6 +1107,9 @@ function validJobTool(tool) {
   if (tool.name === JOB_LIST_TOOL) return keys === '' && required === ''
   if (tool.name === JOB_GET_TOOL) return keys === 'job_id' && required === 'job_id' && properties.job_id.type === 'string'
   if (tool.name === JOB_CANCEL_TOOL) return keys === 'job_id' && required === 'job_id' && properties.job_id.type === 'string'
+  if (tool.name === JOB_MESSAGE_TOOL) return keys === 'job_id,message' && required === 'job_id,message' &&
+    properties.job_id.type === 'string' && properties.message.type === 'string' && properties.message.minLength === 1 &&
+    properties.message.maxLength === 32 * 1024
   return keys === 'after_offset,after_seq,job_id' && required === 'after_seq,job_id' &&
     properties.job_id.type === 'string' && properties.after_seq.type === 'integer' && properties.after_seq.minimum === -1 &&
     properties.after_offset.type === 'integer' && properties.after_offset.minimum === 0
@@ -1828,6 +1832,11 @@ export class DurableSession {
     this.identity = identity
     this.start = start
     this.depth = 0
+    this.parentSessionID = undefined
+    this.background = false
+    this.acceptingChildMessages = false
+    this.directedChildMessageQueue = Promise.resolve()
+    this.directedChildMessageVersion = 0
     this.pendingBackgroundJobs = []
     this.pendingGates = new Map()
     this.resolvedGates = new Map()
@@ -1881,6 +1890,68 @@ export class DurableSession {
 
   checkpointPageForSequence(sequence) {
     return this.checkpointPages.find(page => page.from <= sequence && sequence <= page.through)
+  }
+
+  applyDirectedChildMessage(frame, sessions) {
+    const apply = this.directedChildMessageQueue.then(() => this.applyDirectedChildMessageSerial(frame, sessions))
+    this.directedChildMessageQueue = apply.catch(() => {})
+    return apply
+  }
+
+  async applyDirectedChildMessageSerial(frame, sessions) {
+    const identityFields = ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
+    const contentDigest = typeof frame?.content === 'string'
+      ? createHash('sha256').update(frame.content, 'utf8').digest('hex') : ''
+    if (frame?.type !== 'child_message_delivery' || frame.child_session_id !== this.identity.session_id ||
+        frame.session_id !== this.parentSessionID || !this.background || !this.acceptingChildMessages || !this.agent ||
+        !sessions || typeof sessions.flush !== 'function' ||
+        !identityFields.every(key => frame[key] === this.identity[key]) ||
+        !Number.isSafeInteger(frame.task_revision) || frame.task_revision !== this.taskRevision ||
+        typeof frame.call_id !== 'string' || !ID.test(frame.call_id) || typeof frame.id !== 'string' || !ID.test(frame.id) ||
+        typeof frame.operation_key !== 'string' || !/^agent:[a-f0-9]{64}$/.test(frame.operation_key) ||
+        typeof frame.message_id !== 'string' || !/^m[a-z0-9]{7}$/.test(frame.message_id) ||
+        typeof frame.content !== 'string' || !frame.content.isWellFormed() || frame.content.trim() === '' ||
+        frame.content.includes('\0') || Buffer.byteLength(frame.content, 'utf8') > 32 * 1024 ||
+        frame.content_sha256 !== contentDigest) {
+      throw new Error('directed child message does not match an active child session')
+    }
+    const source = { kind: 'plugin', plugin: 'morde-child-message', operation_key: frame.operation_key,
+      content_sha256: frame.content_sha256, task_revision: frame.task_revision }
+    const matches = message => message?.id === frame.message_id && message.role === 'user' &&
+      Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === 'text' &&
+      message.content[0].text === frame.content && exactKeys(message.source ?? {}, Object.keys(source)) &&
+      Object.entries(source).every(([key, value]) => message.source[key] === value)
+    const assertSame = message => {
+      if (message?.id === frame.message_id && !matches(message)) {
+        throw new Error('directed child message identity was reused with different content')
+      }
+    }
+    const events = this.agent.session.snapshotEvents()
+    for (const event of events) {
+      if (event.type === 'user/message') assertSame(event.data)
+      else if (event.type === 'agent/inbox/spliced') {
+        for (const message of event.data?.inserted ?? []) assertSame(message)
+      }
+    }
+    for (const message of [...(this.agent.inbox?.nextTurn ?? []), ...(this.agent.inbox?.nextStep ?? [])]) assertSame(message)
+    const existing = checkpointedMessageReference(events, frame.message_id)
+    const inboxHasMessage = [...(this.agent.inbox?.nextTurn ?? []), ...(this.agent.inbox?.nextStep ?? [])]
+      .some(message => message?.id === frame.message_id)
+    if (!existing && !inboxHasMessage) {
+      this.agent.followup(freezeMessage({ id: MessageId(frame.message_id), role: 'user',
+        content: [{ type: 'text', text: frame.content }], source }))
+    }
+    if (!await sessions.flush(this.agent.session)) throw new Error('directed child message checkpoint was not confirmed')
+    const references = checkpointedMessageReferences(this.agent.session.snapshotEvents())
+      .filter(reference => reference.message?.id === frame.message_id)
+    if (references.length !== 1 || !matches(references[0].message)) {
+      throw new Error('directed child message was not uniquely recorded in its checkpoint')
+    }
+    const page = this.checkpointPageForSequence(references[0].seq)
+    if (!page) throw new Error('directed child message checkpoint receipt is unavailable')
+    this.directedChildMessageVersion++
+    return { message_sequence: references[0].seq, from_seq: page.from, through_seq: page.through,
+      checkpoint_digest: page.digest }
   }
 
   registerDeferredGate(value) {
@@ -2510,6 +2581,18 @@ export async function runAgent(ipc, frame) {
       pendingGateFrames.set(gateFrame.session_id, pending)
       pendingGateFrameCount++
     })
+  }
+  const dispatchChildMessageDelivery = messageFrame => {
+    const parent = durables.get(messageFrame.session_id)
+    const child = durables.get(messageFrame.child_session_id)
+    const identityFields = ['task_id', 'owner_id', 'agent_id', 'generation', 'authorization_version']
+    if (!parent || !child || parent.taskRevision !== messageFrame.task_revision ||
+        !identityFields.every(key => parent.identity[key] === messageFrame[key]) ||
+        !identityFields.every(key => child.identity[key] === messageFrame[key]) ||
+        child.parentSessionID !== parent.identity.session_id) {
+      throw new Error('directed child message target is unavailable')
+    }
+    return child.applyDirectedChildMessage(messageFrame, ctx.sessions)
   }
   const activateToolGateSession = sessionDurable => {
     const pending = pendingGateFrames.get(sessionDurable.identity.session_id)
@@ -3187,6 +3270,8 @@ export async function runAgent(ipc, frame) {
     const durableChild = new DurableSession(ipc, child.identity, childStart)
     durableChild.parentCallID = callID
     durableChild.depth = child.depth
+    durableChild.parentSessionID = child.parentSessionID
+    durableChild.background = Boolean(job)
     durableChild.executeDelegate = (parentDurable, delegatedCallID, args, nestedSignal, recordedOutput, recovering = false, onWaiting, onTimeout) =>
       runDelegation(parentDurable, parentDurable.agent, delegatedCallID, args, nestedSignal, recordedOutput, recovering, onWaiting, onTimeout)
     durables.set(child.identity.session_id, durableChild)
@@ -3231,6 +3316,7 @@ export async function runAgent(ipc, frame) {
         const recovery = durableChild.recoveryHistory
         if (!recovery || (!recovery.completed && recovery.openTurn === null)) throw new Error('child session checkpoint is not safely resumable')
         await durableChild.waitForCheckpoint()
+        durableChild.acceptingChildMessages = Boolean(job)
         job?.started.resolve()
         await agent.whenIdle()
         if (!await ctx.sessions.flush(agent.session)) throw new Error('child checkpoint listener unavailable')
@@ -3256,6 +3342,7 @@ export async function runAgent(ipc, frame) {
           source: { kind: 'user' },
         }))
         await durableChild.waitForCheckpoint()
+        durableChild.acceptingChildMessages = Boolean(job)
         job?.started.resolve()
         await agent.whenIdle()
         if (!await ctx.sessions.flush(agent.session)) throw new Error('child checkpoint listener unavailable')
@@ -3264,6 +3351,20 @@ export async function runAgent(ipc, frame) {
       }
       if (!job?.cancelRequested && !durableChild.terminalFailureReason && !durableChild.superseded) {
         await reviewBackgroundChildren(durableChild, agent, state, signal, job)
+      }
+      if (job) {
+        const acceptedMessages = durableChild.directedChildMessageVersion
+        durableChild.acceptingChildMessages = false
+        await durableChild.directedChildMessageQueue
+        if (acceptedMessages > 0) {
+          await agent.whenIdle()
+          if (!await ctx.sessions.flush(agent.session)) throw new Error('child correction checkpoint listener unavailable')
+          if (!job.cancelRequested && !durableChild.terminalFailureReason && !durableChild.superseded) {
+            await reviewBackgroundChildren(durableChild, agent, state, signal, job)
+            await agent.whenIdle()
+            if (!await ctx.sessions.flush(agent.session)) throw new Error('child correction result checkpoint listener unavailable')
+          }
+        }
       }
       const end = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
       if (ipc.cancelled || signal?.aborted) throw new Error('child agent was cancelled')
@@ -3283,6 +3384,7 @@ export async function runAgent(ipc, frame) {
       if (job) job.summary = childSummary.summary
       return { status, output: output ?? childSummary.summary, images: [] }
     } finally {
+      durableChild.acceptingChildMessages = false
       if (abortChild) signal.removeEventListener('abort', abortChild)
       if (handle) {
         liveHandles.delete(handle)
@@ -3604,6 +3706,9 @@ export async function runAgent(ipc, frame) {
     handle = await createSessionHandle(durable)
     if (typeof ipc.setToolGateResolutionHandler === 'function' && !coordinator && !taskValidationReview) {
       ipc.setToolGateResolutionHandler(dispatchToolGateResolution)
+    }
+    if (typeof ipc.setChildMessageDeliveryHandler === 'function' && !coordinator && !taskValidationReview) {
+      ipc.setChildMessageDeliveryHandler(dispatchChildMessageDelivery)
     }
     activateToolGateSession(durable)
     const agent = handle.agent
@@ -3958,6 +4063,7 @@ export async function runAgent(ipc, frame) {
   } finally {
     durable.modelBudgetPlans.clearSession(durable.identity.session_id)
     ipc.closeMessageDelivery()
+    ipc.closeChildMessageDelivery?.()
     rejectPendingGateFrames()
     ipc.closeToolGateResolutionHandler?.()
     ipc.onCancel = undefined

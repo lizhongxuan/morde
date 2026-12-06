@@ -182,6 +182,10 @@ const budgetJobTools = [
     required: ['job_id', 'after_seq'], additionalProperties: false,
   } },
   { name: 'dsh_job_cancel', description: 'Cancel a background job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
+  { name: 'dsh_job_message', description: 'Send a focused correction to one background job.', parameters: {
+    type: 'object', properties: { job_id: { type: 'string' }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 } },
+    required: ['job_id', 'message'], additionalProperties: false,
+  } },
 ]
 
 async function createIPC(start = startFrame('budget_session_123')) {

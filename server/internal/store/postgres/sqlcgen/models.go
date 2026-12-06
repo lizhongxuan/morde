@@ -2027,6 +2027,30 @@ type TaskAgentChildCancelOperation struct {
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 }
 
+type TaskAgentChildMessage struct {
+	TaskID               string             `json:"task_id"`
+	OwnerID              string             `json:"owner_id"`
+	TaskRevision         int64              `json:"task_revision"`
+	ConversationID       string             `json:"conversation_id"`
+	AgentInstanceID      string             `json:"agent_instance_id"`
+	AgentGeneration      int64              `json:"agent_generation"`
+	AuthorizationVersion int64              `json:"authorization_version"`
+	ParentSessionID      string             `json:"parent_session_id"`
+	ChildSessionID       string             `json:"child_session_id"`
+	OperationKey         string             `json:"operation_key"`
+	MessageID            string             `json:"message_id"`
+	Ciphertext           []byte             `json:"ciphertext"`
+	ContentSha256        []byte             `json:"content_sha256"`
+	State                string             `json:"state"`
+	ClaimAgentGeneration pgtype.Int8        `json:"claim_agent_generation"`
+	ClaimLeaseVersion    pgtype.Int8        `json:"claim_lease_version"`
+	CheckpointSequence   int64              `json:"checkpoint_sequence"`
+	CheckpointThroughSeq int64              `json:"checkpoint_through_seq"`
+	CheckpointDigest     []byte             `json:"checkpoint_digest"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
 type TaskAgentInstance struct {
 	TaskID                        string             `json:"task_id"`
 	OwnerID                       string             `json:"owner_id"`

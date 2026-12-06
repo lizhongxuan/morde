@@ -95,7 +95,7 @@ func TestCloudDSHNestedDelegateRejectsSiblingToolsAndThirdLevel(t *testing.T) {
 func TestCloudDSHChildDelegationToolsDoNotExpandStoredSelection(t *testing.T) {
 	ordinary := []app.AgentToolDefinition{cloudDSHReadTool()}
 	definitions, err := cloudDSHChildDelegationTools(ordinary, true)
-	if err != nil || len(definitions) != 6 || !cloudDSHToolAllowed(definitions, cloudDSHDelegateToolName) {
+	if err != nil || len(definitions) != 7 || !cloudDSHToolAllowed(definitions, cloudDSHDelegateToolName) {
 		t.Fatalf("coordinator tools = %v, err %v", definitions, err)
 	}
 	for _, name := range []string{cloudDSHDelegateToolName, cloudDSHJobListToolName, cloudDSHResultEvidenceToolName} {

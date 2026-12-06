@@ -65,6 +65,7 @@ type Deps struct {
 	Control                      ControlService
 	ExecutionControl             ExecutionControlService
 	Tasks                        TaskService
+	TaskExperienceCandidates     TaskExperienceSkillCandidateService
 	TaskPCDeliveryObservations   TaskPCDeliveryObservationService
 	TaskCandidateObservations    TaskCandidateObservationService
 	Codex                        CodexService
@@ -230,6 +231,7 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterProjectBudgetRoutes(group, deps.ProjectBudget)
 	RegisterProjectMCPConnectorRoutes(group, deps.ProjectMCPConnectors)
 	h.registerTasks(group, deps.Tasks)
+	registerTaskExperienceSkillCandidateRoute(group, deps.TaskExperienceCandidates)
 	h.registerTaskActivityRecords(group, deps.Tasks)
 	h.registerTaskArtifactContent(group, deps.TaskArtifactContent)
 	if deps.TaskFileFetch != nil {
@@ -673,7 +675,7 @@ func clientCredentialRoute(method, path string) bool {
 		case "/api/auth/client-web-session", "/api/auth/client-logout", "/api/auth/client-schedule-grant":
 			return true
 		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions",
-			"/api/tasks/:id/steps/:step_id/retries",
+			"/api/tasks/:id/skill-candidates", "/api/tasks/:id/steps/:step_id/retries",
 			"/api/conversations/:id/message-uploads/:client_message_id/commit",
 			"/api/conversations/:id/messages/:message_id/retry-processing", "/api/conversations/:id/messages/:message_id/variants",
 			"/api/projects/:id/conversations", "/api/projects/:id/conversations/:conversation_id/messages",

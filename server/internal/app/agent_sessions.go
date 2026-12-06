@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -34,6 +36,7 @@ func ValidAgentChildSummary(summary string) bool {
 
 type AgentChildSession struct {
 	TaskID                        string
+	TaskRevision                  int64
 	SessionID                     string
 	ParentSessionID               string
 	SpawnKey                      string
@@ -73,6 +76,96 @@ type AgentChildSessionStore interface {
 	SettleAgentChildSession(context.Context, AgentInstanceFence, string, string, task.StepStatus, int64, []byte, string, bool, int64, []byte) (AgentChildSession, bool, error)
 }
 
+type AgentChildSessionMessageStatus string
+
+const (
+	AgentChildSessionMessagePending    AgentChildSessionMessageStatus = "pending"
+	AgentChildSessionMessageDelivering AgentChildSessionMessageStatus = "delivering"
+	AgentChildSessionMessageApplied    AgentChildSessionMessageStatus = "applied"
+	AgentChildSessionMessageUnknown    AgentChildSessionMessageStatus = "unknown"
+)
+
+const AgentChildSessionMessageMaxBytes = 32 << 10
+
+// AgentChildSessionMessage is a durable, explicitly addressed supplement for
+// one child session. Content is decrypted only after the Store returns a row
+// whose task revision and authorization still match the active Task.
+type AgentChildSessionMessage struct {
+	TaskID               string
+	TaskRevision         int64
+	OwnerID              string
+	ConversationID       string
+	AgentInstanceID      string
+	AgentGeneration      int64
+	AuthorizationVersion int64
+	ParentSessionID      string
+	ChildSessionID       string
+	OperationKey         string
+	MessageID            string
+	Content              string
+	ContentSHA256        []byte
+	Status               AgentChildSessionMessageStatus
+	ClaimAgentGeneration int64
+	ClaimLeaseVersion    int64
+	CheckpointSequence   int64
+	CheckpointThrough    int64
+	CheckpointDigest     []byte
+}
+
+// StoredAgentChildSessionMessage keeps message text encrypted at rest.
+type StoredAgentChildSessionMessage struct {
+	TaskID               string
+	TaskRevision         int64
+	OwnerID              string
+	ConversationID       string
+	AgentInstanceID      string
+	AgentGeneration      int64
+	AuthorizationVersion int64
+	ParentSessionID      string
+	ChildSessionID       string
+	OperationKey         string
+	MessageID            string
+	Ciphertext           []byte
+	ContentSHA256        []byte
+	Status               AgentChildSessionMessageStatus
+	ClaimAgentGeneration int64
+	ClaimLeaseVersion    int64
+	CheckpointSequence   int64
+	CheckpointThrough    int64
+	CheckpointDigest     []byte
+}
+
+type AgentChildSessionMessageStore interface {
+	CreateAgentChildSessionMessage(context.Context, AgentInstanceFence, StoredAgentChildSessionMessage) (StoredAgentChildSessionMessage, bool, error)
+	ListAgentChildSessionMessages(context.Context, AgentInstanceFence, string) ([]StoredAgentChildSessionMessage, error)
+	ClaimAgentChildSessionMessage(context.Context, AgentInstanceFence, string, string, string) (StoredAgentChildSessionMessage, bool, error)
+	SettleAgentChildSessionMessage(context.Context, AgentInstanceFence, string, string, string, string, []byte,
+		AgentChildSessionMessageStatus, int64, int64, []byte) (StoredAgentChildSessionMessage, bool, error)
+}
+
+type AgentChildSessionMessageCommand struct {
+	Fence           AgentInstanceFence
+	TaskRevision    int64
+	ConversationID  string
+	ParentSessionID string
+	ChildSessionID  string
+	CallID          string
+	Content         string
+}
+
+type AgentChildSessionMessageSettlement struct {
+	Fence              AgentInstanceFence
+	ParentSessionID    string
+	ChildSessionID     string
+	OperationKey       string
+	MessageID          string
+	ContentSHA256      []byte
+	Status             AgentChildSessionMessageStatus
+	CheckpointSequence int64
+	CheckpointThrough  int64
+	CheckpointDigest   []byte
+}
+
 type AgentChildSessionCommand struct {
 	Fence                         AgentInstanceFence
 	ParentSessionID               string
@@ -108,7 +201,9 @@ type AgentChildSessionSettleCommand struct {
 }
 
 type AgentChildSessionService struct {
-	store AgentChildSessionStore
+	store       AgentChildSessionStore
+	messageMu   sync.RWMutex
+	messageSeal *Sealer
 }
 
 func NewAgentChildSessionService(store AgentChildSessionStore) (*AgentChildSessionService, error) {
@@ -116,6 +211,183 @@ func NewAgentChildSessionService(store AgentChildSessionStore) (*AgentChildSessi
 		return nil, domain.InvalidArgument("dependencies", "child session store is required")
 	}
 	return &AgentChildSessionService{store: store}, nil
+}
+
+// SetMessageSealer installs the existing application data sealer used for
+// durable child message contents. It may be set once during Worker assembly.
+func (s *AgentChildSessionService) SetMessageSealer(sealer *Sealer) error {
+	if s == nil || sealer == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "child message sealer is required")
+	}
+	s.messageMu.Lock()
+	defer s.messageMu.Unlock()
+	if s.messageSeal != nil && s.messageSeal != sealer {
+		return domain.NewError(domain.CodeInvalidState, "child message sealer is already configured")
+	}
+	s.messageSeal = sealer
+	return nil
+}
+
+func (s *AgentChildSessionService) childMessageSealer() (*Sealer, error) {
+	s.messageMu.RLock()
+	defer s.messageMu.RUnlock()
+	if s.messageSeal == nil {
+		return nil, domain.NewError(domain.CodeInvalidState, "child message sealer is unavailable")
+	}
+	return s.messageSeal, nil
+}
+
+func validAgentChildSessionMessageIdentity(fence AgentInstanceFence, actorSessionID, childSessionID string) bool {
+	return fence.Validate() == nil && agentCheckpointIDPattern.MatchString(actorSessionID) &&
+		agentCheckpointIDPattern.MatchString(childSessionID) && actorSessionID != childSessionID
+}
+
+func agentChildSessionMessageAAD(value StoredAgentChildSessionMessage) []byte {
+	return []byte(fmt.Sprintf("morde-agent-child-message-v1\n%s\n%d\n%s\n%s\n%s\n%d\n%d\n%s\n%s\n%s\n%s\n%x",
+		value.TaskID, value.TaskRevision, value.OwnerID, value.ConversationID, value.AgentInstanceID,
+		value.AgentGeneration, value.AuthorizationVersion, value.ParentSessionID, value.ChildSessionID,
+		value.OperationKey, value.MessageID, value.ContentSHA256))
+}
+
+func (s *AgentChildSessionService) openChildMessage(value StoredAgentChildSessionMessage) (AgentChildSessionMessage, error) {
+	sealer, err := s.childMessageSealer()
+	if err != nil {
+		return AgentChildSessionMessage{}, err
+	}
+	plain, err := sealer.openWithAAD(value.Ciphertext, agentChildSessionMessageAAD(value))
+	if err != nil {
+		return AgentChildSessionMessage{}, domain.NewError(domain.CodeInvalidState, "child message ciphertext is unavailable")
+	}
+	digest := sha256.Sum256(plain)
+	if !bytes.Equal(digest[:], value.ContentSHA256) || !utf8.Valid(plain) || strings.ContainsRune(string(plain), '\x00') {
+		return AgentChildSessionMessage{}, domain.NewError(domain.CodeInvalidState, "child message ciphertext does not match its receipt")
+	}
+	return AgentChildSessionMessage{TaskID: value.TaskID, TaskRevision: value.TaskRevision, OwnerID: value.OwnerID,
+		ConversationID: value.ConversationID, AgentInstanceID: value.AgentInstanceID, AgentGeneration: value.AgentGeneration,
+		AuthorizationVersion: value.AuthorizationVersion, ParentSessionID: value.ParentSessionID,
+		ChildSessionID: value.ChildSessionID, OperationKey: value.OperationKey, MessageID: value.MessageID,
+		Content: string(plain), ContentSHA256: append([]byte(nil), value.ContentSHA256...), Status: value.Status,
+		ClaimAgentGeneration: value.ClaimAgentGeneration, ClaimLeaseVersion: value.ClaimLeaseVersion,
+		CheckpointSequence: value.CheckpointSequence, CheckpointThrough: value.CheckpointThrough,
+		CheckpointDigest: append([]byte(nil), value.CheckpointDigest...)}, nil
+}
+
+func (s *AgentChildSessionService) CreateMessage(ctx context.Context, command AgentChildSessionMessageCommand) (AgentChildSessionMessage, bool, error) {
+	if command.Fence.Validate() != nil || command.TaskRevision < 0 || !domain.ValidConversationID(command.ConversationID) ||
+		!validAgentChildSessionMessageIdentity(command.Fence, command.ParentSessionID, command.ChildSessionID) ||
+		!agentCheckpointIDPattern.MatchString(command.CallID) || !utf8.ValidString(command.Content) ||
+		strings.TrimSpace(command.Content) == "" || strings.ContainsRune(command.Content, '\x00') ||
+		len(command.Content) > AgentChildSessionMessageMaxBytes {
+		return AgentChildSessionMessage{}, false, domain.InvalidArgument("child_message", "child message fields are invalid")
+	}
+	store, ok := s.store.(AgentChildSessionMessageStore)
+	if !ok {
+		return AgentChildSessionMessage{}, false, domain.NewError(domain.CodeInvalidState, "child message storage is unavailable")
+	}
+	sealer, err := s.childMessageSealer()
+	if err != nil {
+		return AgentChildSessionMessage{}, false, err
+	}
+	messageID, err := domain.NewMessageID()
+	if err != nil {
+		return AgentChildSessionMessage{}, false, fmt.Errorf("generate child message id: %w", err)
+	}
+	content := []byte(command.Content)
+	digest := sha256.Sum256(content)
+	value := StoredAgentChildSessionMessage{TaskID: command.Fence.TaskID, TaskRevision: command.TaskRevision,
+		OwnerID: command.Fence.OwnerID, ConversationID: command.ConversationID, AgentInstanceID: command.Fence.AgentInstanceID,
+		AgentGeneration: command.Fence.AgentGeneration, AuthorizationVersion: command.Fence.AuthorizationVersion,
+		ParentSessionID: command.ParentSessionID, ChildSessionID: command.ChildSessionID,
+		OperationKey: AgentOperationKey(AgentSessionToolCallID(command.Fence.TaskID, command.ParentSessionID, command.CallID)),
+		MessageID:    messageID, ContentSHA256: digest[:], Status: AgentChildSessionMessagePending,
+		CheckpointSequence: -1, CheckpointThrough: -1}
+	ciphertext, err := sealer.sealWithAAD(content, agentChildSessionMessageAAD(value))
+	if err != nil {
+		return AgentChildSessionMessage{}, false, fmt.Errorf("seal child message: %w", err)
+	}
+	value.Ciphertext = ciphertext
+	stored, replayed, err := store.CreateAgentChildSessionMessage(ctx, command.Fence, value)
+	if err != nil {
+		return AgentChildSessionMessage{}, false, err
+	}
+	result, err := s.openChildMessage(stored)
+	if err != nil {
+		return AgentChildSessionMessage{}, false, err
+	}
+	if result.TaskID != command.Fence.TaskID || result.OwnerID != command.Fence.OwnerID ||
+		result.ConversationID != command.ConversationID || result.TaskRevision != command.TaskRevision ||
+		result.AgentInstanceID != command.Fence.AgentInstanceID || result.AuthorizationVersion != command.Fence.AuthorizationVersion ||
+		result.ParentSessionID != command.ParentSessionID || result.ChildSessionID != command.ChildSessionID ||
+		result.Content != command.Content || !bytes.Equal(result.ContentSHA256, digest[:]) {
+		return AgentChildSessionMessage{}, false, domain.NewError(domain.CodeIdempotencyConflict, "child message identity was reused with different content")
+	}
+	return result, replayed, nil
+}
+
+func (s *AgentChildSessionService) ListMessages(ctx context.Context, fence AgentInstanceFence, actorSessionID string) ([]AgentChildSessionMessage, error) {
+	if fence.Validate() != nil || !agentCheckpointIDPattern.MatchString(actorSessionID) {
+		return nil, domain.InvalidArgument("child_message", "child message list identity is invalid")
+	}
+	store, ok := s.store.(AgentChildSessionMessageStore)
+	if !ok {
+		return nil, domain.NewError(domain.CodeInvalidState, "child message storage is unavailable")
+	}
+	stored, err := store.ListAgentChildSessionMessages(ctx, fence, actorSessionID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]AgentChildSessionMessage, 0, len(stored))
+	for _, value := range stored {
+		if value.Status != AgentChildSessionMessagePending && value.Status != AgentChildSessionMessageDelivering {
+			continue
+		}
+		message, err := s.openChildMessage(value)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, message)
+	}
+	return result, nil
+}
+
+func (s *AgentChildSessionService) ClaimMessage(ctx context.Context, fence AgentInstanceFence, actorSessionID, childSessionID, operationKey string) (AgentChildSessionMessage, bool, error) {
+	if !validAgentChildSessionMessageIdentity(fence, actorSessionID, childSessionID) || len(operationKey) < 1 || len(operationKey) > 512 {
+		return AgentChildSessionMessage{}, false, domain.InvalidArgument("child_message", "child message claim identity is invalid")
+	}
+	store, ok := s.store.(AgentChildSessionMessageStore)
+	if !ok {
+		return AgentChildSessionMessage{}, false, domain.NewError(domain.CodeInvalidState, "child message storage is unavailable")
+	}
+	stored, replayed, err := store.ClaimAgentChildSessionMessage(ctx, fence, actorSessionID, childSessionID, operationKey)
+	if err != nil {
+		return AgentChildSessionMessage{}, false, err
+	}
+	result, err := s.openChildMessage(stored)
+	return result, replayed, err
+}
+
+func (s *AgentChildSessionService) SettleMessage(ctx context.Context, command AgentChildSessionMessageSettlement) (AgentChildSessionMessage, bool, error) {
+	if !validAgentChildSessionMessageIdentity(command.Fence, command.ParentSessionID, command.ChildSessionID) ||
+		len(command.OperationKey) < 1 || len(command.OperationKey) > 512 || !domain.ValidMessageID(command.MessageID) ||
+		len(command.ContentSHA256) != sha256.Size ||
+		(command.Status != AgentChildSessionMessageApplied && command.Status != AgentChildSessionMessageUnknown) ||
+		(command.Status == AgentChildSessionMessageApplied && (command.CheckpointSequence < 0 || command.CheckpointThrough < command.CheckpointSequence ||
+			len(command.CheckpointDigest) != sha256.Size)) ||
+		(command.Status == AgentChildSessionMessageUnknown && (command.CheckpointSequence != -1 || command.CheckpointThrough != -1 || len(command.CheckpointDigest) != 0)) {
+		return AgentChildSessionMessage{}, false, domain.InvalidArgument("child_message", "child message settlement is invalid")
+	}
+	store, ok := s.store.(AgentChildSessionMessageStore)
+	if !ok {
+		return AgentChildSessionMessage{}, false, domain.NewError(domain.CodeInvalidState, "child message storage is unavailable")
+	}
+	stored, replayed, err := store.SettleAgentChildSessionMessage(ctx, command.Fence, command.ParentSessionID, command.ChildSessionID,
+		command.OperationKey, command.MessageID, command.ContentSHA256, command.Status, command.CheckpointSequence,
+		command.CheckpointThrough, command.CheckpointDigest)
+	if err != nil {
+		return AgentChildSessionMessage{}, false, err
+	}
+	result, err := s.openChildMessage(stored)
+	return result, replayed, err
 }
 
 func (s *AgentChildSessionService) Create(ctx context.Context, command AgentChildSessionCommand) (AgentChildSession, bool, error) {

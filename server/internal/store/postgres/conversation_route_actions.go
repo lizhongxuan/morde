@@ -920,6 +920,9 @@ func (s *Store) ApplyConversationRoute(ctx context.Context, claim app.Conversati
 		if err := lockConversationRouteClaim(ctx, tx, claim); err != nil {
 			return err
 		}
+		if err := lockConversationRoutePersonalPreferences(ctx, tx, claim, snapshot); err != nil {
+			return err
+		}
 		var cancelRequested bool
 		if err := tx.QueryRow(ctx, `SELECT cancel_requested_at IS NOT NULL FROM conversation_message_routes
 WHERE service_instance_id=$1::uuid AND message_id=$2 AND owner_id=$3 AND actor_id=$4 AND conversation_id=$5 FOR UPDATE`,

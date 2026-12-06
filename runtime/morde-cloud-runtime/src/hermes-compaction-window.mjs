@@ -32,7 +32,8 @@ export function hermesCompactionBudget(contextWindow, outputTokens = 0) {
   const ratio = contextWindow < 512_000 ? 0.75 : 0.5
   const percent = Math.floor(inputWindow * ratio)
   let thresholdTokens = Math.max(percent, 64_000)
-  const cap = Math.floor(inputWindow * 0.85)
+  // Keep the 64K minimum from pushing smaller windows past 75% of input capacity.
+  const cap = Math.floor(inputWindow * 0.75)
   if (thresholdTokens > percent && thresholdTokens > cap) thresholdTokens = Math.max(percent, cap)
   if (thresholdTokens >= inputWindow) thresholdTokens = Math.max(1, Math.min(cap, inputWindow - 1))
 

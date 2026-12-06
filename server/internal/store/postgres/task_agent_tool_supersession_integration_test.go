@@ -289,7 +289,7 @@ FROM task_agent_message_deliveries WHERE message_id=$1`, message.ID).Scan(&claim
 }
 
 func TestChildToolAdmissionUsesRootCheckpointBaseline(t *testing.T) {
-	newChild := func(t *testing.T, fixture s03AgentTaskFixture, spawnKey string, rootThrough int64) (app.AgentChildSessionService, app.AgentChildSession, app.AgentChildSessionCommand) {
+	newChild := func(t *testing.T, fixture s03AgentTaskFixture, spawnKey string, rootThrough int64) (*app.AgentChildSessionService, app.AgentChildSession, app.AgentChildSessionCommand) {
 		t.Helper()
 		service, err := app.NewAgentChildSessionService(fixture.route.store)
 		if err != nil {
@@ -303,7 +303,7 @@ func TestChildToolAdmissionUsesRootCheckpointBaseline(t *testing.T) {
 		if err != nil || replayed || child.RootCheckpointThroughSequence != rootThrough {
 			t.Fatalf("create child root baseline=%d child=%+v replayed=%t err=%v", rootThrough, child, replayed, err)
 		}
-		return *service, child, command
+		return service, child, command
 	}
 
 	t.Run("old child local sequence is fenced by root baseline two", func(t *testing.T) {

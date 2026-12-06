@@ -7144,6 +7144,55 @@ describe('Assistant durable tasks', () => {
     expect(evidence).toHaveTextContent('结论 通');
   });
 
+  it('offers an explicit candidate action only for a published, validated personal Task result', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
+    const finished: Task = { ...task, conversation_target: { kind: 'personal', conversation_id: conversation.id },
+      status: 'completed', current_revision: 0, desired_revision: 0, event_sequence: 9,
+      result: terminalReply.content, validation: { state: 'PASS' }, result_message_published: true,
+      validation_detail: { task_revision: 0, event_sequence: 9, result_sha256: 'a'.repeat(64),
+        claims: [{ claim_id: 'claim-final', start_byte: 0, end_byte: 15,
+          evidence_refs: [{ kind: 'result', id: task.id, task_revision: 0, sequence: 9 }],
+          source_location_state: 'mapped', source_location_ids: ['source-final'] }],
+        source_locations: [{ id: 'source-final', kind: 'workspace_file', workspace_id: 'w1234567', path: 'docs/checks.md',
+          revision: 1, state: 'immutable_workspace_revision', content_sha256: 'b'.repeat(64) }] },
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(finished);
+    const createCandidate = vi.spyOn(portalApi, 'createTaskExperienceSkillCandidate').mockResolvedValue({ object: {
+      object_type: 'skill_candidate', object_id: 'sk_candidate1', revision: 1,
+      body: { scope: 'personal', status: 'candidate', name: '已验证任务方法', description: '来自任务', content: '先检查回归。',
+        source: { kind: 'task_validation_result', task_id: task.id, conversation_id: conversation.id, task_revision: 0,
+          result_sequence: 9, result_sha256: 'a'.repeat(64), message_id: terminalReply.id, claim_id: 'claim-final', shadow_version: 1 } },
+    } });
+    const user = userEvent.setup();
+    renderPage();
+    await openTaskDynamics();
+    const detail = await findTaskActivity(task.id);
+    const candidate = within(detail).getByRole('region', { name: '保存可复用方法' });
+    expect(candidate).toHaveTextContent('选择一条已核验结论');
+    await user.click(within(candidate).getByRole('button', { name: '生成技能候选' }));
+    await waitFor(() => expect(createCandidate).toHaveBeenCalledWith(task.id, 'claim-final', expect.any(String)));
+    expect(await within(candidate).findByRole('link', { name: '去审阅候选' })).toHaveAttribute('href', '/personal?section=skills');
+    expect(within(candidate).getByRole('status')).toHaveTextContent('候选已保存，尚未启用。');
+  });
+
+  it('opens the exact Task activity from its current formal reply', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
+    const activity = await screen.findByRole('region', { name: '任务工作项' });
+    expect(activity.closest('#assistant-task-panel .task-panel-detail')).not.toBeNull();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
   it('shows pending validation without converting a client observation into a pass', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '我记录了你的界面观察。' };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
@@ -7174,6 +7223,7 @@ describe('Assistant durable tasks', () => {
 
     await screen.findByText(reply.content);
     expect(screen.queryByText('查看来源', { selector: 'summary' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
   });
 
   it.each(['wrong revision', 'future event', 'different reply'] as const)(

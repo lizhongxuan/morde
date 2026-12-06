@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
@@ -34,10 +35,12 @@ type TaskTerminalDeliveryWorkerOptions struct {
 	LeaseDuration        time.Duration
 	PollInterval         time.Duration
 	Logger               *zap.Logger
+	Metrics              prometheus.Registerer
 }
 
 type TaskTerminalDeliveryWorker struct {
 	options TaskTerminalDeliveryWorkerOptions
+	metrics *taskTerminalDeliveryMetrics
 }
 
 func NewTaskTerminalDeliveryWorker(options TaskTerminalDeliveryWorkerOptions) (*TaskTerminalDeliveryWorker, error) {
@@ -47,7 +50,11 @@ func NewTaskTerminalDeliveryWorker(options TaskTerminalDeliveryWorkerOptions) (*
 		options.PollInterval <= 0 || options.Logger == nil {
 		return nil, errors.New("task terminal delivery worker dependencies and bounds are required")
 	}
-	return &TaskTerminalDeliveryWorker{options: options}, nil
+	metrics, err := newTaskTerminalDeliveryMetrics(options.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	return &TaskTerminalDeliveryWorker{options: options, metrics: metrics}, nil
 }
 
 func (w *TaskTerminalDeliveryWorker) Run(ctx context.Context) error {
@@ -360,17 +367,29 @@ func (w *TaskTerminalDeliveryWorker) publishReadyWithLogger(ctx context.Context,
 	}
 	stage = "publish_assistant_response"
 	published, messageID, err := w.options.Store.PublishTaskTerminalDeliveryReply(ctx, claim, content)
+	if err != nil {
+		if w.metrics != nil {
+			w.metrics.outcomes.WithLabelValues("publish_failed").Inc()
+		}
+		return err
+	}
+	outcome := "already_published"
 	if err == nil {
 		status := "already_published"
 		if published {
 			status = "published"
+			outcome = "published"
 		} else if messageID == "" {
 			status = "not_published"
+			outcome = "not_published"
 		}
 		logger.Info("task terminal assistant response publication completed", zap.String("stage", stage),
 			zap.String("status", status), zap.String("message_id", messageID))
 	}
-	return err
+	if w.metrics != nil {
+		w.metrics.outcomes.WithLabelValues(outcome).Inc()
+	}
+	return nil
 }
 
 func (w *TaskTerminalDeliveryWorker) persistAndPublishSystemState(ctx context.Context,

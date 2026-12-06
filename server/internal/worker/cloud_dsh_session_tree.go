@@ -53,6 +53,7 @@ type cloudDSHSessionState struct {
 	lastStream              *cloudDSHTextStream
 	stepRetryResult         *app.AgentToolResult
 	modelFailureCode        string
+	modelBudgetPressure     string
 	lastObservationSequence int64
 	activeActivities        map[string]string
 	activeActivityOrder     []string
@@ -683,6 +684,8 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 		switch named.Name {
 		case "ask_user":
 			candidates = append(candidates, app.CloudDSHLegacyAskUserToolDefinition())
+		case "mcp_discover":
+			candidates = append(candidates, app.CloudDSHLegacySelectedMCPDiscoverToolDefinition())
 		case app.CloudDSHTaskWaitToolName:
 			candidates = append(candidates, app.CloudDSHLegacyTaskWaitToolDefinition())
 		}
@@ -723,7 +726,7 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 			}
 		}
 		if hasDelegableTools {
-			delegateCandidates = []app.AgentToolDefinition{cloudDSHDelegateTool(base), cloudDSHDelegateToolWithPlanSelectors(base)}
+			delegateCandidates = cloudDSHCheckpointDelegateToolCandidates(base, current)
 			expected[cloudDSHDelegateToolName] = delegateCandidates[1]
 		}
 	}
@@ -778,6 +781,17 @@ func cloudDSHDefinitionsFromCheckpointToolPayload(current []app.AgentToolDefinit
 
 func cloudDSHDelegateToolWithPlanSelectors(available []app.AgentToolDefinition) app.AgentToolDefinition {
 	return cloudDSHDelegateDefinitionWithPlanSelectors(cloudDSHDelegateTool(available))
+}
+
+func cloudDSHCheckpointDelegateToolCandidates(available, current []app.AgentToolDefinition) []app.AgentToolDefinition {
+	definition := cloudDSHDelegateTool(available)
+	for _, candidate := range current {
+		if candidate.Name == cloudDSHDelegateToolName && strings.Contains(candidate.Description, cloudDSHChildResultContract) {
+			definition.Description += " " + cloudDSHChildResultContract
+			break
+		}
+	}
+	return []app.AgentToolDefinition{definition, cloudDSHDelegateDefinitionWithPlanSelectors(definition)}
 }
 
 func cloudDSHDelegateDefinitionWithPlanSelectors(definition app.AgentToolDefinition) app.AgentToolDefinition {
@@ -1424,13 +1438,19 @@ func validCloudDSHBackgroundHandle(output, sessionID string) bool {
 	return validCloudDSHJobStatus(handle.Status)
 }
 
-type cloudDSHBackgroundOutputContinuation struct {
-	JobID       string `json:"job_id"`
-	Status      string `json:"status"`
-	AfterSeq    int64  `json:"after_seq"`
-	AfterOffset int64  `json:"after_offset"`
-	ThroughSeq  int64  `json:"checkpoint_through_seq"`
+type cloudDSHBackgroundResultContinuation struct {
+	JobID      string `json:"job_id"`
+	Status     string `json:"status"`
+	ThroughSeq int64  `json:"checkpoint_through_seq"`
 }
+
+type cloudDSHBackgroundResultReceiptState string
+
+const (
+	cloudDSHBackgroundResultReceiptMissing    cloudDSHBackgroundResultReceiptState = "missing"
+	cloudDSHBackgroundResultReceiptConsumed   cloudDSHBackgroundResultReceiptState = "result_consumed"
+	cloudDSHBackgroundResultReceiptStatusRead cloudDSHBackgroundResultReceiptState = "unavailable_status_read"
+)
 
 func validCloudDSHJobStatus(status string) bool {
 	switch status {
@@ -1445,24 +1465,134 @@ func cloudDSHTerminalChildStatus(status task.StepStatus) bool {
 	return status == task.StepSucceeded || status == task.StepFailed || status == task.StepUnknown
 }
 
-// cloudDSHBackgroundOutputContinuations verifies durable child identity and
-// finds the contiguous output cursor recorded in the parent's checkpoint. A
-// terminal status is consumed only after matching dsh_job_output results cover
-// the child's pinned checkpoint from the beginning.
-func cloudDSHBackgroundOutputContinuations(history *cloudDSHCheckpointHistory, children []app.AgentChildSession,
-	taskID, parentSessionID string, parentDefinitions []app.AgentToolDefinition) ([]cloudDSHBackgroundOutputContinuation, bool, error) {
+// cloudDSHBackgroundResultReceipt verifies that a dsh_job_get result in the
+// parent's committed checkpoint belongs to the current child checkpoint. An
+// unavailable envelope records only that the status and gap were read; it is
+// never treated as a verified child result.
+func cloudDSHBackgroundResultReceipt(history *cloudDSHCheckpointHistory, child app.AgentChildSession,
+	taskID, parentSessionID string, currentRevision *int64) cloudDSHBackgroundResultReceiptState {
+	if history == nil || currentRevision == nil || *currentRevision < 0 {
+		return cloudDSHBackgroundResultReceiptMissing
+	}
+	state := cloudDSHBackgroundResultReceiptMissing
+	for _, call := range history.calls {
+		if call.name != cloudDSHJobGetToolName || !call.callSeen || !call.resultSeen || call.status == app.AgentToolFailed ||
+			call.resultUnknown || call.resultGuardDenied {
+			continue
+		}
+		var request struct {
+			JobID string `json:"job_id"`
+		}
+		requestDecoder := json.NewDecoder(bytes.NewReader(call.arguments))
+		requestDecoder.DisallowUnknownFields()
+		if !uniqueCloudDSHJSON(call.arguments) || requestDecoder.Decode(&request) != nil ||
+			requestDecoder.Decode(new(any)) != io.EOF || !cloudDSHID.MatchString(request.JobID) || request.JobID != child.SessionID {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if len(call.resultText) == 0 || len(call.resultText) > cloudDSHMaxText ||
+			!uniqueCloudDSHJSON([]byte(call.resultText)) || json.Unmarshal([]byte(call.resultText), &fields) != nil || fields == nil {
+			continue
+		}
+		var view cloudDSHJobResultEnvelope
+		decoder := json.NewDecoder(strings.NewReader(call.resultText))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&view) != nil || decoder.Decode(new(any)) != io.EOF ||
+			!cloudDSHBackgroundResultEnvelopeMatches(view, fields, child, taskID, parentSessionID, *currentRevision) {
+			continue
+		}
+		if view.ResultAvailable {
+			return cloudDSHBackgroundResultReceiptConsumed
+		}
+		state = cloudDSHBackgroundResultReceiptStatusRead
+	}
+	return state
+}
+
+func cloudDSHBackgroundResultEnvelopeMatches(view cloudDSHJobResultEnvelope, fields map[string]json.RawMessage,
+	child app.AgentChildSession, taskID, parentSessionID string, currentRevision int64) bool {
+	required := []string{"job_id", "status", "task_id", "task_revision", "parent_session_id", "session_id", "step_id",
+		"checkpoint_through", "checkpoint_sha256", "task_revision_current", "result_bytes", "result_sha256",
+		"result_available", "result_schema_valid", "business_claims_verified", "source_identity_bound",
+		"child_reported_sources_complete", "source_references_resolved", "needs_parent_verification", "truncated", "gaps"}
+	for _, key := range required {
+		if key == "checkpoint_sha256" && child.CheckpointThrough < 0 || key == "result_sha256" && child.ResultBytes == 0 {
+			continue
+		}
+		if raw, ok := fields[key]; !ok || len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return false
+		}
+	}
+	if view.ResultAvailable {
+		if raw, ok := fields["result"]; !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return false
+		}
+		var resultFields map[string]json.RawMessage
+		if json.Unmarshal(fields["result"], &resultFields) != nil || resultFields == nil {
+			return false
+		}
+		for _, key := range []string{"outcome", "conclusion", "artifacts", "verification_evidence", "gaps", "child_reported_sources_complete"} {
+			if raw, ok := resultFields[key]; !ok || len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return false
+			}
+		}
+	} else if _, exists := fields["result"]; exists {
+		return false
+	}
+	if child.CheckpointThrough < -1 || (child.CheckpointThrough == -1 && len(child.CheckpointDigest) != 0) ||
+		(child.CheckpointThrough >= 0 && len(child.CheckpointDigest) != sha256.Size) || child.ResultBytes < 0 ||
+		(child.ResultBytes == 0) != (len(child.ResultSHA256) == 0) || (child.ResultBytes > 0 && len(child.ResultSHA256) != sha256.Size) ||
+		view.JobID != child.SessionID || view.Status != cloudDSHJobStatus(child) || view.TaskID != taskID || child.TaskID != taskID ||
+		view.TaskRevision != child.TaskRevision || child.TaskRevision < 0 || view.ParentSessionID != parentSessionID ||
+		child.ParentSessionID != parentSessionID || view.SessionID != child.SessionID || view.StepID != child.Step.ID ||
+		view.CheckpointThrough != child.CheckpointThrough || view.CheckpointSHA256 != hex.EncodeToString(child.CheckpointDigest) ||
+		view.ResultBytes != child.ResultBytes || view.ResultSHA256 != hex.EncodeToString(child.ResultSHA256) ||
+		view.TaskRevisionCurrent == nil || *view.TaskRevisionCurrent != (child.TaskRevision == currentRevision) ||
+		view.BusinessClaimsVerified || view.SourceReferencesResolved || view.NeedsParentVerification != (child.TaskRevision == currentRevision) ||
+		len(view.Gaps) > 32 {
+		return false
+	}
+	for _, gap := range view.Gaps {
+		if !utf8.ValidString(gap) || strings.TrimSpace(gap) == "" || len(gap) > 512 {
+			return false
+		}
+	}
+	if view.ResultAvailable {
+		if child.TaskRevision != currentRevision || !view.ResultSchemaValid || !view.SourceIdentityBound || view.Truncated ||
+			view.Result == nil || view.Result.ChildReportedSourcesComplete != view.ChildReportedSourcesComplete ||
+			len(view.Gaps) != len(view.Result.Gaps) {
+			return false
+		}
+		for index := range view.Gaps {
+			if view.Gaps[index] != view.Result.Gaps[index] {
+				return false
+			}
+		}
+		document := cloudDSHChildResultDocument{Version: 1, Outcome: view.Result.Outcome, Conclusion: view.Result.Conclusion,
+			Artifacts: view.Result.Artifacts, VerificationEvidence: view.Result.VerificationEvidence,
+			Gaps: view.Result.Gaps, SourcesComplete: view.Result.ChildReportedSourcesComplete}
+		return validateCloudDSHChildResult(document, child) == nil
+	}
+	return !view.ResultSchemaValid && view.Result == nil && !view.ChildReportedSourcesComplete && len(view.Gaps) > 0
+}
+
+// cloudDSHBackgroundResultContinuations validates child identity and asks the
+// parent to read only a bounded dsh_job_get result when no matching result or
+// explicit unavailable-status receipt exists in its checkpoint.
+func cloudDSHBackgroundResultContinuations(history *cloudDSHCheckpointHistory, children []app.AgentChildSession,
+	taskID, parentSessionID string, currentRevision *int64, parentDefinitions []app.AgentToolDefinition) ([]cloudDSHBackgroundResultContinuation, bool, error) {
 	if len(children) > 16 {
 		return nil, false, errors.New("background child-session set exceeds its limit")
 	}
 	seen := make(map[string]struct{}, len(children))
 	bySpawnKey := make(map[string]app.AgentChildSession, len(children))
-	continuations := make([]cloudDSHBackgroundOutputContinuation, 0, len(children))
+	continuations := make([]cloudDSHBackgroundResultContinuation, 0, len(children))
 	waiting := false
 	for _, child := range children {
 		if !child.Background {
 			continue
 		}
-		if child.TaskID != taskID || child.Step.TaskID != taskID || child.ParentSessionID != parentSessionID ||
+		if child.TaskID != taskID || child.TaskRevision < 0 || child.Step.TaskID != taskID || child.ParentSessionID != parentSessionID ||
 			!cloudDSHID.MatchString(child.SessionID) || child.SessionID == parentSessionID || !cloudDSHID.MatchString(child.SpawnKey) ||
 			!cloudDSHID.MatchString(child.Step.ID) || child.Step.Sequence < 1 || child.Step.Kind != "subagent" ||
 			!validCloudDSHStoredToolNames(child.AllowedTools) || child.CheckpointThrough < -1 || child.CheckpointThrough > 1<<53-1 ||
@@ -1513,82 +1643,9 @@ func cloudDSHBackgroundOutputContinuations(history *cloudDSHCheckpointHistory, c
 			return nil, false, errors.New("background child authorization or handle changed")
 		}
 
-		type outputPage struct {
-			after, afterOffset int64
-			next, nextOffset   int64
-			status             string
-			output             string
-		}
-		pages := make([]outputPage, 0)
-		for _, call := range history.calls {
-			if call.name != cloudDSHJobOutputToolName || !call.callSeen || !call.resultSeen {
-				continue
-			}
-			var request struct {
-				JobID       string `json:"job_id"`
-				AfterSeq    int64  `json:"after_seq"`
-				AfterOffset int64  `json:"after_offset,omitempty"`
-			}
-			decoder := json.NewDecoder(bytes.NewReader(call.arguments))
-			decoder.DisallowUnknownFields()
-			if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || !cloudDSHID.MatchString(request.JobID) ||
-				request.AfterSeq < -1 || request.AfterOffset < 0 || request.AfterOffset > cloudDSHJobOutputMaxBytes {
-				return nil, false, errors.New("background output call in the parent checkpoint is invalid")
-			}
-			if request.JobID != child.SessionID {
-				continue
-			}
-			var result struct {
-				JobID      string `json:"job_id"`
-				Status     string `json:"status"`
-				NextCursor int64  `json:"next_cursor"`
-				NextOffset int64  `json:"next_offset,omitempty"`
-				Output     string `json:"output"`
-			}
-			decoder = json.NewDecoder(bytes.NewReader([]byte(call.resultText)))
-			decoder.DisallowUnknownFields()
-			if !uniqueCloudDSHJSON([]byte(call.resultText)) || decoder.Decode(&result) != nil || decoder.Decode(new(any)) != io.EOF ||
-				result.JobID != child.SessionID || !validCloudDSHJobStatus(result.Status) || !utf8.ValidString(result.Output) ||
-				len(result.Output) > cloudDSHJobOutputMaxBytes || result.NextOffset < 0 || result.NextOffset > cloudDSHJobOutputMaxBytes ||
-				result.NextCursor < request.AfterSeq || result.NextCursor > child.CheckpointThrough ||
-				(result.NextCursor == request.AfterSeq && result.NextOffset <= request.AfterOffset) {
-				return nil, false, errors.New("background output result in the parent checkpoint is invalid")
-			}
-			pages = append(pages, outputPage{after: request.AfterSeq, afterOffset: request.AfterOffset,
-				next: result.NextCursor, nextOffset: result.NextOffset, status: result.Status, output: result.Output})
-		}
-		sort.Slice(pages, func(i, j int) bool {
-			if pages[i].after != pages[j].after {
-				return pages[i].after < pages[j].after
-			}
-			return pages[i].afterOffset < pages[j].afterOffset
-		})
-		cursor := int64(-1)
-		byteOffset := int64(0)
-		var consumedOutput strings.Builder
-		consumed := false
-		for _, page := range pages {
-			if page.after > cursor || page.after == cursor && page.afterOffset > byteOffset {
-				break
-			}
-			if page.after != cursor || page.afterOffset != byteOffset {
-				continue
-			}
-			consumedOutput.WriteString(page.output)
-			cursor, byteOffset = page.next, page.nextOffset
-			if page.status == status && cursor == child.CheckpointThrough && byteOffset == 0 {
-				output := consumedOutput.String()
-				outputDigest := sha256.Sum256([]byte(output))
-				if int64(len(output)) != child.ResultBytes || (child.ResultBytes == 0 && output != "") ||
-					(child.ResultBytes > 0 && !bytes.Equal(outputDigest[:], child.ResultSHA256)) {
-					return nil, false, errors.New("background output does not match the committed child result")
-				}
-				consumed = true
-			}
-		}
-		if !consumed {
-			continuations = append(continuations, cloudDSHBackgroundOutputContinuation{JobID: child.SessionID,
-				Status: status, AfterSeq: cursor, AfterOffset: byteOffset, ThroughSeq: child.CheckpointThrough})
+		if cloudDSHBackgroundResultReceipt(history, child, taskID, parentSessionID, currentRevision) == cloudDSHBackgroundResultReceiptMissing {
+			continuations = append(continuations, cloudDSHBackgroundResultContinuation{JobID: child.SessionID,
+				Status: status, ThroughSeq: child.CheckpointThrough})
 		}
 	}
 	if history != nil {
@@ -1627,15 +1684,15 @@ func cloudDSHBackgroundOutputContinuations(history *cloudDSHCheckpointHistory, c
 	return continuations, waiting, nil
 }
 
-func cloudDSHBackgroundOutputContinuationPrompt(continuations []cloudDSHBackgroundOutputContinuation) (string, error) {
+func cloudDSHBackgroundResultContinuationPrompt(continuations []cloudDSHBackgroundResultContinuation) (string, error) {
 	if len(continuations) == 0 {
 		return "", nil
 	}
 	encoded, err := json.Marshal(continuations)
 	if err != nil || len(encoded) > 16<<10 {
-		return "", errors.New("background output continuation request exceeds its limit")
+		return "", errors.New("background result continuation request exceeds its limit")
 	}
-	return "Internal continuation: the following durable background jobs have settled, but this parent Task has not consumed their complete output. For each job, call dsh_job_output using its job_id, after_seq, and after_offset, continue until next_cursor reaches checkpoint_through_seq with next_offset zero, and review the returned status and output before reporting. Treat failed, cancelled, and unknown outcomes accurately; do not claim success without evidence. Do not repeat other completed actions. Jobs: " + string(encoded), nil
+	return "Internal continuation: the following durable background jobs have settled, but this parent checkpoint has no matching dsh_job_get result or unavailable-status receipt. For each job, call dsh_job_get with its job_id and use the bounded structured result or its explicit status/gaps. Treat unavailable results and stale revisions as gaps, never as conclusions. Do not call dsh_job_output unless a specific detail is needed for verification or the user asks to inspect process output. Treat failed, cancelled, and unknown outcomes accurately; do not claim success without evidence. Do not repeat other completed actions. Jobs: " + string(encoded), nil
 }
 
 func (e *CloudDSHExecutor) cloudDSHRecoverSettledPersonalChildren(ctx context.Context, claimed task.Task, fence app.AgentInstanceFence,
@@ -2120,7 +2177,7 @@ func cloudDSHEnableTaskAttachmentQueue(value task.Task, definitions []app.AgentT
 	}
 	limit := 64
 	if hasChildren {
-		limit -= 5
+		limit -= 6
 	}
 	if len(definitions) >= limit {
 		return definitions, nil
@@ -2400,7 +2457,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		if freshAgent && !modelStarted && !toolObserved && cloudDSHAttemptSpanStatus(runErr) == "failed" &&
 			!errors.Is(runErr, errCloudDSHModelResultUnavailable) && !errors.Is(runErr, errCloudDSHPersonalMemoryChanged) &&
-			!errors.Is(runErr, errCloudDSHBackgroundOutputPending) && !errors.Is(runErr, ErrCloudDSHCompletionPending) &&
+			!errors.Is(runErr, errCloudDSHBackgroundResultPending) && !errors.Is(runErr, ErrCloudDSHCompletionPending) &&
 			!errors.Is(runErr, errCloudDSHModelBudgetCapacityWaiting) && !errors.Is(runErr, errCloudDSHGateRecoveryPending) {
 			reason := app.AgentRecoveryReasonFreshRuntimeStartFailed
 			stage := string(failureStage)
@@ -2653,7 +2710,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				"checkpoint_through_seq": child.CheckpointThrough, "checkpoint_sha256": hex.EncodeToString(child.CheckpointDigest)})
 		}
 	}
-	var outputContinuationPrompt string
+	var resultContinuationPrompt string
 	var nextActionContinuationPrompt string
 	if resume {
 		hasTerminalBackgroundJob := false
@@ -2665,47 +2722,19 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 		if hasTerminalBackgroundJob {
 			if !toolsAllowed {
-				return errors.New("dsh background output cannot be resumed without model tool capability")
+				return errors.New("dsh background result cannot be resumed without model tool capability")
 			}
 			_, rootHistory, historyErr := e.cloudDSHReadPinnedCheckpointHistory(ctx, fence, rootIdentity.SessionID, rootThrough, rootDigest, false)
 			if historyErr != nil {
-				return errors.New("dsh parent checkpoint for background output is unavailable")
+				return errors.New("dsh parent checkpoint for background result is unavailable")
 			}
-			continuations, _, continuationErr := cloudDSHBackgroundOutputContinuations(rootHistory, childSessions,
-				value.ID, rootIdentity.SessionID, rootDefinitions)
+			continuations, _, continuationErr := cloudDSHBackgroundResultContinuations(rootHistory, childSessions,
+				value.ID, rootIdentity.SessionID, value.CurrentRevision, rootDefinitions)
 			if continuationErr != nil {
 				return continuationErr
 			}
-			childrenByID := make(map[string]app.AgentChildSession, len(childSessions))
-			for _, child := range childSessions {
-				if child.Background {
-					childrenByID[child.SessionID] = child
-				}
-			}
-			for _, continuation := range continuations {
-				if continuation.ThroughSeq < 0 {
-					continue
-				}
-				child, exists := childrenByID[continuation.JobID]
-				if !exists {
-					return errors.New("background output continuation child is unavailable")
-				}
-				_, childHistory, readErr := e.cloudDSHReadPinnedCheckpointHistory(ctx, fence, child.SessionID,
-					child.CheckpointThrough, child.CheckpointDigest, false)
-				if readErr != nil || childHistory.nextSeq != child.CheckpointThrough+1 {
-					return errors.New("background output continuation checkpoint is unavailable")
-				}
-				childHistory.finishRestore()
-				childIdentity := rootIdentity
-				childIdentity.SessionID = child.SessionID
-				outputState := newCloudDSHSessionState(fence, childIdentity, child.ParentSessionID, child.SpawnKey,
-					nil, false, false, child.CheckpointThrough, child.CheckpointDigest)
-				outputState.history = childHistory
-				outputState.settled = true
-				states[child.SessionID] = outputState
-			}
 			if rootHistory.hasCompletedResult() {
-				outputContinuationPrompt, historyErr = cloudDSHBackgroundOutputContinuationPrompt(continuations)
+				resultContinuationPrompt, historyErr = cloudDSHBackgroundResultContinuationPrompt(continuations)
 				if historyErr != nil {
 					return historyErr
 				}
@@ -2865,6 +2894,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 		}
 	}()
 	pendingCancels := make(map[string]cloudDSHJobCancelPending)
+	pendingChildMessages := make(map[string]cloudDSHChildMessagePending)
 	defer func() {
 		recovered := recover()
 		cause := runErr
@@ -2878,6 +2908,13 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				cloudDSHEndSpan(pending.traceSpan, status, cause)
 				pending.traceSpan = nil
 				pendingCancels[id] = pending
+			}
+		}
+		for id, pending := range pendingChildMessages {
+			if pending.traceSpan != nil {
+				cloudDSHEndSpan(pending.traceSpan, status, cause)
+				pending.traceSpan = nil
+				pendingChildMessages[id] = pending
 			}
 		}
 		if recovered != nil {
@@ -3583,8 +3620,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if value.StepRetry != nil {
 					start["step_retry"] = cloudDSHStepRetryStartPayload(*value.StepRetry)
 				}
-				if outputContinuationPrompt != "" {
-					start["prompt"] = outputContinuationPrompt
+				if resultContinuationPrompt != "" {
+					start["prompt"] = resultContinuationPrompt
 				} else if nextActionContinuationPrompt != "" {
 					start["prompt"] = nextActionContinuationPrompt
 				}
@@ -4014,6 +4051,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				return writeCloudDSHFrame(ctx, input, response)
 			}
 			if planErr != nil || !cloudDSHID.MatchString(result.PlanID) || result.MaxTokens <= 0 || result.MaxTokens > cloudDSHModelBudgetProtocolMaxTokens {
+				state.modelBudgetPressure = cloudDSHModelBudgetPlanDenialReason(planErr)
 				denialErr := cloudDSHModelBudgetPlanDenialError(planErr, writeBudgetResponse(false))
 				if denialErr != nil {
 					return denialErr
@@ -4034,6 +4072,7 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				delete(modelBudgetPlans, result.PlanID)
 				return err
 			}
+			state.modelBudgetPressure = ""
 		case "model":
 			failureStage = cloudDSHPreModelModelAdmission
 			if state.resume && state.readThrough != state.restoreThrough {
@@ -4213,6 +4252,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				(value.StepRetry != nil && state.stepRetryResult == nil) ||
 				(state.resume && (state.readThrough != state.restoreThrough || state.lastModel < 0 && !state.history.hasCompletedResult())) ||
 				(!state.resume && state.lastModel < 0) {
+				if state.identity.SessionID == rootIdentity.SessionID && state.modelBudgetPressure == app.TaskModelBudgetStageMinimumReason {
+					return cloudDSHModelResultError{stage: "model_call_reservation", category: "quota_exhausted",
+						reasonCode: app.TaskModelBudgetStageMinimumReason,
+						cause:      errors.New("task model budget is below the stage minimum")}
+				}
 				return errors.New("dsh did not produce a completed candidate")
 			}
 			if childrenAllowed {
@@ -4220,13 +4264,13 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if err != nil {
 					return errors.New("dsh background job settlement is unavailable")
 				}
-				continuations, waiting, err := cloudDSHBackgroundOutputContinuations(state.history, children,
-					value.ID, rootIdentity.SessionID, rootDefinitions)
+				continuations, waiting, err := cloudDSHBackgroundResultContinuations(state.history, children,
+					value.ID, rootIdentity.SessionID, value.CurrentRevision, rootDefinitions)
 				if err != nil {
 					return err
 				}
 				if waiting || len(continuations) != 0 {
-					return errCloudDSHBackgroundOutputPending
+					return errCloudDSHBackgroundResultPending
 				}
 			}
 			candidate, err := state.history.completion(fence, state.through, state.checkpointDigest)
@@ -4270,6 +4314,82 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			*completion = candidate
 			return ErrCloudDSHCompletionPending
+		case "child_message_ack":
+			pending, exists := pendingChildMessages[frame.ID]
+			if !exists || frame.cloudDSHIdentity != pending.identity || frame.ParentSessionID != pending.session.identity.SessionID ||
+				frame.TaskRevision == nil || *frame.TaskRevision != cloudDSHTaskRevision(value) || frame.CallID != pending.frame.CallID ||
+				frame.MessageID != pending.messageID || frame.OperationKey != pending.operationKey ||
+				frame.ContentSHA256 != hex.EncodeToString(pending.contentSHA256) {
+				return errors.New("dsh child message acknowledgment does not match its durable claim")
+			}
+			messages, ok := e.options.Children.(CloudDSHChildMessages)
+			if !ok {
+				return errors.New("dsh child message storage is unavailable")
+			}
+			expected := app.AgentChildSessionMessage{TaskID: value.ID, TaskRevision: cloudDSHTaskRevision(value),
+				OwnerID: value.OwnerID, ConversationID: value.ConversationID, AgentInstanceID: fence.AgentInstanceID,
+				AgentGeneration: fence.AgentGeneration, AuthorizationVersion: fence.AuthorizationVersion,
+				ParentSessionID: pending.session.identity.SessionID, ChildSessionID: pending.identity.SessionID,
+				OperationKey: pending.operationKey, MessageID: pending.messageID, ContentSHA256: append([]byte(nil), pending.contentSHA256...)}
+			settlement := app.AgentChildSessionMessageSettlement{Fence: fence, ParentSessionID: expected.ParentSessionID,
+				ChildSessionID: expected.ChildSessionID, OperationKey: expected.OperationKey, MessageID: expected.MessageID,
+				ContentSHA256: expected.ContentSHA256}
+			if frame.MessageSequence != nil && frame.From != nil && frame.Through != nil &&
+				*frame.MessageSequence >= *frame.From && *frame.MessageSequence <= *frame.Through {
+				settlement.Status = app.AgentChildSessionMessageApplied
+				settlement.CheckpointSequence, settlement.CheckpointThrough = *frame.MessageSequence, *frame.Through
+				settlement.CheckpointDigest, _ = hex.DecodeString(frame.CheckpointDigest)
+			} else {
+				settlement.Status = app.AgentChildSessionMessageUnknown
+				settlement.CheckpointSequence, settlement.CheckpointThrough = -1, -1
+			}
+			settled, _, settleErr := messages.SettleMessage(ctx, settlement)
+			if settleErr != nil || settled.Status != app.AgentChildSessionMessageApplied && settled.Status != app.AgentChildSessionMessageUnknown {
+				unknown := app.AgentChildSessionMessageSettlement{Fence: fence, ParentSessionID: expected.ParentSessionID,
+					ChildSessionID: expected.ChildSessionID, OperationKey: expected.OperationKey, MessageID: expected.MessageID,
+					ContentSHA256: expected.ContentSHA256, Status: app.AgentChildSessionMessageUnknown,
+					CheckpointSequence: -1, CheckpointThrough: -1}
+				settled, _, settleErr = messages.SettleMessage(ctx, unknown)
+				if settleErr != nil {
+					return errors.New("dsh child message receipt could not be durably reconciled")
+				}
+			}
+			result := cloudDSHChildMessageUnknownResult()
+			if settled.Status == app.AgentChildSessionMessageApplied {
+				result = cloudDSHChildMessageAppliedResult()
+			}
+			admission, err := e.admitToolCall(ctx, value, pending.call, true)
+			if err != nil {
+				return errors.New("dsh child message result admission could not be confirmed")
+			}
+			if admission.Status == app.AgentToolCallSuperseded {
+				if err := supersedeToolCall(ctx, admission.PendingMessages, pending.session.identity.SessionID, pending.frame.CallID); err != nil {
+					return err
+				}
+				delete(pendingChildMessages, frame.ID)
+				cloudDSHEndSpan(pending.traceSpan, "superseded", nil)
+				continue
+			}
+			if admission.Status != app.AgentToolCallAdmitted {
+				return errors.New("dsh child message result admission returned an unsupported result")
+			}
+			arguments := []byte(pending.call.Arguments)
+			if err := pending.session.history.noteToolResult(pending.frame.CallID, pending.frame.Name, arguments,
+				result.Status, result.Output, nil); err != nil {
+				return err
+			}
+			if err := e.resolveCloudDSHAgentRequest(ctx, value, pending.fence, pending.session, pending.request); err != nil {
+				return errors.New("dsh child message request reconciliation could not be confirmed")
+			}
+			if err := writeCloudDSHToolResult(ctx, input, map[string]any{"type": "tool_result", "id": pending.frame.ID,
+				"task_id": pending.identity.TaskID, "owner_id": pending.identity.OwnerID, "agent_id": pending.identity.AgentID,
+				"generation": pending.identity.Generation, "authorization_version": pending.identity.AuthorizationVersion,
+				"session_id": pending.identity.SessionID, "call_id": pending.frame.CallID, "status": result.Status,
+				"output": result.Output, "images": []any{}}); err != nil {
+				return err
+			}
+			delete(pendingChildMessages, frame.ID)
+			cloudDSHEndSpan(pending.traceSpan, string(result.Status), nil)
 		case "job_cancel_result":
 			pending, exists := pendingCancels[frame.ID]
 			if !exists || frame.cloudDSHIdentity != pending.identity || frame.JobID != pending.jobID ||
@@ -4336,13 +4456,13 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if err != nil {
 					return errors.New("dsh nested child settlement is unavailable")
 				}
-				continuations, waiting, err := cloudDSHBackgroundOutputContinuations(state.history, children,
-					value.ID, state.identity.SessionID, state.definitions)
+				continuations, waiting, err := cloudDSHBackgroundResultContinuations(state.history, children,
+					value.ID, state.identity.SessionID, value.CurrentRevision, state.definitions)
 				if err != nil {
 					return err
 				}
 				if waiting || len(continuations) != 0 {
-					return errCloudDSHBackgroundOutputPending
+					return errCloudDSHBackgroundResultPending
 				}
 			}
 			if frame.Through == nil || *frame.Through != state.through {
@@ -4581,7 +4701,25 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						}
 					}
 					if result.Status == "" {
-						if frame.Name == cloudDSHJobCancelToolName {
+						if frame.Name == cloudDSHJobMessageToolName {
+							toolCtx, toolSpan := e.startToolCallTrace(ctx, value, state, frame.Name, frame.CallID, state.through)
+							var immediate app.AgentToolResult
+							var waiting bool
+							func() {
+								defer cloudDSHEndSpanOnPanic(toolSpan)
+								immediate, waiting, err = e.deliverCloudDSHJobMessage(toolCtx, value, fence, frame, state, call, request,
+									states, input, pendingChildMessages, toolSpan)
+							}()
+							if err != nil {
+								cloudDSHEndSpan(toolSpan, "failed", err)
+								return errors.New("dsh child message delivery could not be authorized")
+							}
+							if waiting {
+								continue
+							}
+							result = immediate
+							cloudDSHEndSpan(toolSpan, string(immediate.Status), nil)
+						} else if frame.Name == cloudDSHJobCancelToolName {
 							toolCtx, toolSpan := e.startToolCallTrace(ctx, value, state, frame.Name, frame.CallID, state.through)
 							var immediate app.AgentToolResult
 							var pending bool

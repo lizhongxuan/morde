@@ -461,9 +461,12 @@ func mustDecodeModelBudgetDigest(value string) []byte {
 	return decoded
 }
 
-func (s *Store) ReconcileTaskModelBudgetCapacityWaits(ctx context.Context, limit int32) (app.TaskModelBudgetCapacityReconcileResult, error) {
+func (s *Store) ReconcileTaskModelBudgetCapacityWaits(ctx context.Context, limit, interactiveModelCallReserve int32) (app.TaskModelBudgetCapacityReconcileResult, error) {
 	if ctx == nil || limit < 1 || limit > app.TaskModelBudgetCapacityReconcileBatchSize {
 		return app.TaskModelBudgetCapacityReconcileResult{}, domain.InvalidArgument("model_budget_capacity_wait", "reconcile batch size is invalid")
+	}
+	if interactiveModelCallReserve < 0 || interactiveModelCallReserve > app.MaxInteractiveModelCallReserve {
+		return app.TaskModelBudgetCapacityReconcileResult{}, domain.InvalidArgument("model_concurrency_reserve", "interactive model call reserve is invalid")
 	}
 	var result app.TaskModelBudgetCapacityReconcileResult
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
@@ -587,7 +590,7 @@ WHERE owner_id=$1 AND task_id=$2`, wait.OwnerID, wait.TaskID).Scan(&expired); er
 				result.Deferred++
 				continue
 			}
-			availability, err := modelBudgetCapacityAvailable(ctx, tx, wait, accountLimit, maxConcurrent, projectLocked)
+			availability, err := modelBudgetCapacityAvailable(ctx, tx, wait, accountLimit, maxConcurrent, interactiveModelCallReserve, projectLocked)
 			if err != nil {
 				return err
 			}
@@ -966,7 +969,7 @@ const (
 )
 
 func modelBudgetCapacityAvailable(ctx context.Context, tx pgx.Tx, wait modelBudgetCapacityWaitRow,
-	accountLimit int64, maxConcurrent int32, projectLocked bool) (modelBudgetCapacityAvailability, error) {
+	accountLimit int64, maxConcurrent, interactiveModelCallReserve int32, projectLocked bool) (modelBudgetCapacityAvailability, error) {
 	minimumTokens := wait.InputTokenReservation + wait.MinimumOutputTokens
 	var accountSpent, accountReserved int64
 	var active int32
@@ -991,7 +994,8 @@ FROM model_call_ledger WHERE owner_id=$1 AND NOT personal_model`, wait.OwnerID).
 		return modelBudgetCapacityDeferred, err
 	}
 	accountRemaining := accountLimit - accountSpent
-	if int64(active)+claims >= int64(maxConcurrent) || accountReserved >= accountRemaining ||
+	backgroundLimit := app.EffectiveModelCallConcurrencyLimit(app.ModelCallTask, maxConcurrent, interactiveModelCallReserve)
+	if int64(active)+claims >= int64(backgroundLimit) || accountReserved >= accountRemaining ||
 		accountReserved > 0 && accountRemaining-accountReserved < minimumTokens {
 		return modelBudgetCapacityDeferred, nil
 	}

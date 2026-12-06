@@ -31,12 +31,23 @@ JOIN conversation_messages m ON m.id=$5 AND m.task_id=t.id AND m.owner_id=t.owne
 JOIN task_assistant_message_snapshots snap ON snap.task_id=t.id AND snap.message_id=m.id
   AND snap.status='completed' AND snap.task_revision=$7 AND snap.result_event_sequence=$8
 JOIN task_events e ON e.task_id=t.id AND e.sequence=$8 AND e.task_revision=$7 AND e.event_type='task.result'
+JOIN task_validation_reviews review ON review.task_id=t.id AND review.owner_id=t.owner_id
+  AND review.task_revision=$7 AND review.result_event_sequence=$8 AND review.result_sha256=decode($9,'hex')
+  AND review.state='reviewed' AND review.validation_state='PASS'
 WHERE t.id=$4 AND t.owner_id=$1 AND t.initiator_id=$1 AND t.conversation_id=$3
   AND COALESCE(t.project_id,'')=$2
   AND (t.project_id IS NULL OR EXISTS (SELECT 1 FROM project_members p WHERE p.project_id=t.project_id AND p.user_id=$1))
   AND t.status='completed' AND t.current_revision=$7 AND t.desired_revision=$7
   AND e.result_content_sha256=sha256(convert_to(m.content,'UTF8'))
   AND encode(e.result_content_sha256,'hex')=$9
+  AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(CASE
+      WHEN jsonb_typeof(e.payload->'validation_evidence'->'claims')='array'
+        THEN e.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
+    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
+  )
   AND $10::timestamptz > clock_timestamp() AND $10::timestamptz <= t.finished_at + interval '720 hours'
 ON CONFLICT (task_id,task_revision,result_sequence,claim_id) DO NOTHING`
 	command, err := s.pool.Exec(ctx, stmt, scope.AccountID, scope.ProjectID, scope.ConversationID,
@@ -56,9 +67,22 @@ FROM task_experience_shadow s
 JOIN tasks t ON t.id=s.task_id
 JOIN conversations c ON c.id=t.conversation_id AND c.owner_id=t.owner_id
   AND c.project_id IS NOT DISTINCT FROM t.project_id AND c.archived_at IS NULL
+JOIN task_validation_reviews review ON review.task_id=t.id AND review.owner_id=t.owner_id
+  AND review.task_revision=$7 AND review.result_event_sequence=$8 AND review.result_sha256=decode($9,'hex')
+  AND review.state='reviewed' AND review.validation_state='PASS'
+JOIN task_events e ON e.task_id=t.id AND e.sequence=$8 AND e.task_revision=$7 AND e.event_type='task.result'
+  AND e.result_content_sha256=review.result_sha256
 WHERE t.owner_id=$1 AND t.initiator_id=$1 AND t.conversation_id=$3 AND COALESCE(t.project_id,'')=$2
   AND (t.project_id IS NULL OR EXISTS (SELECT 1 FROM project_members p WHERE p.project_id=t.project_id AND p.user_id=$1))
   AND t.status='completed' AND t.current_revision=$7 AND t.desired_revision=$7
+  AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(CASE
+      WHEN jsonb_typeof(e.payload->'validation_evidence'->'claims')='array'
+        THEN e.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
+    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
+  )
   AND s.task_id=$4 AND s.message_id=$5 AND s.claim_id=$6 AND s.task_revision=$7 AND s.result_sequence=$8
   AND s.result_sha256=$9 AND s.state='active' AND s.expires_at>clock_timestamp()`
 	entry := app.TaskExperienceRecord{Scope: scope, Evidence: evidence}

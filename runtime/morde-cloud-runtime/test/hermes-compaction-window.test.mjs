@@ -10,7 +10,9 @@ import { validStart } from '../src/engine.mjs'
 import { hermesCompactionBudget, hermesCompactionMadeProgress, originalToolResultsForRange, planHermesCompaction, selectHermesCompactionRange, taskBudgetHermesCompactionBudget } from '../src/hermes-compaction-window.mjs'
 
 test('Hermes trigger and lean-tail budgets use output-reserved capacity at both context scales', () => {
-  assert.deepEqual(hermesCompactionBudget(64_000, 8_000), { thresholdTokens: 47_600, tailTokens: 10_000 })
+  assert.deepEqual(hermesCompactionBudget(4_096, 512), { thresholdTokens: 2_688, tailTokens: 1_344 })
+  assert.deepEqual(hermesCompactionBudget(8_192, 512), { thresholdTokens: 5_760, tailTokens: 2_880 })
+  assert.deepEqual(hermesCompactionBudget(64_000, 8_000), { thresholdTokens: 42_000, tailTokens: 10_000 })
   assert.deepEqual(hermesCompactionBudget(1_000_000, 100_000), { thresholdTokens: 450_000, tailTokens: 25_000 })
   assert.throws(() => hermesCompactionBudget(4096, 4096), /output reservation/)
 })

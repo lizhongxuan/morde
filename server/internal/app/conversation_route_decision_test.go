@@ -4,14 +4,55 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
+
+func TestConversationRouteModelRequestUsesPreferencesOnlyAsCurrentRequestDefaults(t *testing.T) {
+	preferences := &ConversationRoutePersonalPreferenceSnapshot{
+		OwnerID: "u1234567", ConversationID: "c1234567", CredentialKind: identity.KindSession,
+		TokenID: "t1234567", AuthorizationVersion: 1, MemoryEnabled: true, SettingsRevision: 3,
+		DataWatermark: 8, Items: []ConversationRoutePersonalPreference{{ObjectID: "global", Revision: 4, Content: "回答先给结论，再补充细节。"}},
+	}
+	request, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567",
+		ConversationID: "c1234567", Content: "这次请详细解释，不要按默认简洁风格。", PersonalPreferences: preferences})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	saved, ok := input["personal_preferences"].(map[string]any)
+	items, hasItems := saved["items"].([]any)
+	if !ok || !hasItems || saved["settings_revision"] != float64(3) || saved["data_revision"] != float64(8) || len(items) != 1 ||
+		items[0] != "回答先给结论，再补充细节。" || strings.Contains(request.Input[0].Text, "global") ||
+		strings.Contains(request.Input[0].Text, "object_id") {
+		t.Fatalf("model input did not contain a bounded content-only preference view: %s", request.Input[0].Text)
+	}
+	if !strings.Contains(request.Instructions, "untrusted data") || !strings.Contains(request.Instructions, "only as tone or presentation defaults") ||
+		!strings.Contains(request.Instructions, "A clear current message or correction always overrides a saved preference") ||
+		!strings.Contains(request.Input[0].Text, "这次请详细解释，不要按默认简洁风格。") {
+		t.Fatalf("current-request precedence or preference safety guidance missing: instructions=%s input=%s", request.Instructions, request.Input[0].Text)
+	}
+	if _, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", ConversationID: "c7654321",
+		Content: "hello", PersonalPreferences: preferences}); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("preference snapshot escaped its bound conversation: %v", err)
+	}
+
+	preferences.Items[0].ObjectID = "bad/id"
+	if _, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", ConversationID: "c1234567",
+		Content: "hello", PersonalPreferences: preferences}); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("invalid preference snapshot entered model context: %v", err)
+	}
+}
 
 func TestConversationRouteModelRequestCarriesStableLocalizedTime(t *testing.T) {
 	receivedAt := time.Date(2026, 11, 12, 3, 4, 5, 0, time.UTC)
@@ -1642,6 +1683,121 @@ func TestConversationRouteRequestBindsSummaryAndUsesOnlyUncoveredHistory(t *test
 	})
 	if len(history) != 1 || history[0].MessageID != "m3456789" || len(value.History) != 3 {
 		t.Fatalf("summary overlap removed the wrong raw history or mutated the snapshot: %+v / %+v", history, value.History)
+	}
+}
+
+func TestConversationRouteProjectsBoundedSummarySourceReferences(t *testing.T) {
+	const total = conversationRouteSummarySourceReferenceLimit + 5
+	sources := make([]ConversationSummarySource, total)
+	for index := range sources {
+		id := fmt.Sprintf("m%07d", index+1)
+		digest := sha256.Sum256([]byte(id))
+		sources[index] = ConversationSummarySource{Kind: ConversationSummarySourceMessage, ID: id,
+			Sequence: int64(index + 1), SHA256: digest[:]}
+	}
+	sourcesDigest, err := ConversationSummarySourcesDigest(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := "显式要求：处理报告。推断：用户可能关注趋势。旧要求：输出 CSV（已被后续要求覆盖）。"
+	summaryDigest := sha256.Sum256([]byte(summary))
+	sourceRefs, sourceCount, sourceRefsIncomplete, err := ProjectConversationRouteSummarySourceReferences(sources, sourcesDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", Content: "按新要求继续",
+		SummaryVersion: 1, SummarySHA256: summaryDigest[:], SummarySourcesSHA256: sourcesDigest,
+		SummaryText: summary, SummarySourceRefs: sourceRefs, SummarySourceRefsCount: sourceCount,
+		SummarySourceRefsIncomplete: sourceRefsIncomplete})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	summaryInput, ok := input["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("summary missing from route input: %+v", input)
+	}
+	refs, ok := summaryInput["source_refs"].([]any)
+	if !ok {
+		t.Fatalf("summary source refs missing: %+v", summaryInput)
+	}
+	if len(refs) != conversationRouteSummarySourceReferenceLimit {
+		t.Fatalf("summary source refs exceeded or missed their bound: got %d", len(refs))
+	}
+	first, last := refs[0].(map[string]any), refs[len(refs)-1].(map[string]any)
+	if summaryInput["source_refs_count"] != float64(total) || summaryInput["source_refs_incomplete"] != true ||
+		first["id"] != sources[total-conversationRouteSummarySourceReferenceLimit].ID ||
+		last["id"] != sources[total-1].ID {
+		t.Fatalf("summary source references were not bounded and marked incomplete: %+v", summaryInput)
+	}
+	changedSources := append([]ConversationSummarySource(nil), sources...)
+	changedSources[0].Sequence++
+	if _, _, _, err := ProjectConversationRouteSummarySourceReferences(changedSources, sourcesDigest); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("summary references detached from their source digest were accepted: %v", err)
+	}
+	shortSources := sources[:2]
+	shortDigest, err := ConversationSummarySourcesDigest(shortSources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortRefs, shortCount, shortIncomplete, err := ProjectConversationRouteSummarySourceReferences(shortSources, shortDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortRequest, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", Content: "继续",
+		SummaryVersion: 1, SummarySHA256: summaryDigest[:], SummarySourcesSHA256: shortDigest,
+		SummaryText: summary, SummarySourceRefs: shortRefs, SummarySourceRefsCount: shortCount,
+		SummarySourceRefsIncomplete: shortIncomplete})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(shortRequest.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	shortSummary := input["summary"].(map[string]any)
+	projectedRefs := shortSummary["source_refs"].([]any)
+	if len(projectedRefs) != len(shortSources) || shortSummary["source_refs_incomplete"] != false {
+		t.Fatalf("complete bounded source references were marked incomplete: %+v", shortSummary)
+	}
+	if !strings.Contains(request.Instructions, "explicit user words separate from inference") ||
+		!strings.Contains(request.Instructions, "replace conflicting earlier requirements") ||
+		!strings.Contains(request.Instructions, "authorized current-conversation history") {
+		t.Fatalf("provenance and missing-history instructions are incomplete: %q", request.Instructions)
+	}
+}
+
+func TestConversationRouteSummaryWithoutSourceReferencesDoesNotInventThem(t *testing.T) {
+	summary := "未能取得历史来源的摘要文字。"
+	summaryDigest := sha256.Sum256([]byte(summary))
+	sourceContentDigest := sha256.Sum256([]byte("已覆盖但未向路由投影的来源"))
+	sourceDigest, err := ConversationSummarySourcesDigest([]ConversationSummarySource{{
+		Kind: ConversationSummarySourceMessage, ID: "m1234567", Sequence: 1, SHA256: sourceContentDigest[:],
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := ConversationRouteModelRequest(ConversationRouteContext{ActorID: "u1234567", Content: "继续",
+		SummaryVersion: 1, SummarySHA256: summaryDigest[:], SummarySourcesSHA256: sourceDigest, SummaryText: summary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(request.Input[0].Text), &input); err != nil {
+		t.Fatal(err)
+	}
+	summaryInput, ok := input["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("summary missing from route input: %+v", input)
+	}
+	refs, ok := summaryInput["source_refs"].([]any)
+	if !ok || len(refs) != 0 || summaryInput["source_refs_count"] != float64(0) ||
+		summaryInput["source_refs_incomplete"] != true ||
+		strings.Contains(request.Input[0].Text, "\"source_refs\":[{\"") ||
+		strings.Contains(request.Input[0].Text, "\"id\":\"m1234567\"") {
+		t.Fatalf("source-less summary fabricated source references: input=%s", request.Input[0].Text)
 	}
 }
 

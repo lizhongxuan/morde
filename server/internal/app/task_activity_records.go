@@ -49,20 +49,22 @@ type TaskActivityWatermark struct {
 }
 
 type TaskActivityRecord struct {
-	ID            string     `json:"id"`
-	AgentID       *string    `json:"agent_id"`
-	DisplayName   *string    `json:"display_name"`
-	TaskVersion   *int64     `json:"task_version"`
-	Type          string     `json:"type"`
-	Title         string     `json:"title"`
-	Preview       *string    `json:"preview"`
-	Status        string     `json:"status"`
-	ContentState  string     `json:"content_state"`
-	CreatedAt     *time.Time `json:"created_at"`
-	StepID        *string    `json:"step_id"`
-	CallID        *string    `json:"call_id"`
-	EventSequence *int64     `json:"event_sequence"`
-	EventIndex    *int       `json:"event_index"`
+	ID                 string     `json:"id"`
+	AgentID            *string    `json:"agent_id"`
+	DisplayName        *string    `json:"display_name"`
+	TaskVersion        *int64     `json:"task_version"`
+	Type               string     `json:"type"`
+	Title              string     `json:"title"`
+	Preview            *string    `json:"preview"`
+	Status             string     `json:"status"`
+	ContentState       string     `json:"content_state"`
+	EvidenceState      string     `json:"evidence_state,omitempty"`
+	OutputCaptureState string     `json:"output_capture_state,omitempty"`
+	CreatedAt          *time.Time `json:"created_at"`
+	StepID             *string    `json:"step_id"`
+	CallID             *string    `json:"call_id"`
+	EventSequence      *int64     `json:"event_sequence"`
+	EventIndex         *int       `json:"event_index"`
 }
 
 type TaskActivityPage struct {
@@ -119,6 +121,9 @@ type taskActivityRecordIdentity struct {
 	Sequence       int64  `json:"sequence"`
 	Index          int    `json:"index"`
 	Type           string `json:"type"`
+	StepID         string `json:"step_id,omitempty"`
+	CallID         string `json:"call_id,omitempty"`
+	TaskRevision   *int64 `json:"task_revision,omitempty"`
 }
 
 type taskActivityProjection struct {
@@ -173,6 +178,17 @@ type taskActivityPlanEventIdentity struct {
 	Detail       struct {
 		CallID         string `json:"call_id"`
 		AgentSessionID string `json:"agent_session_id"`
+	} `json:"detail"`
+}
+
+type taskActivityStepEventIdentity struct {
+	StepID   string          `json:"step_id"`
+	Sequence int64           `json:"sequence"`
+	Kind     string          `json:"kind"`
+	Status   task.StepStatus `json:"status"`
+	Detail   struct {
+		Tool   string `json:"tool"`
+		CallID string `json:"call_id"`
 	} `json:"detail"`
 }
 
@@ -698,6 +714,12 @@ func (s *TaskService) readTaskPlanActivity(ctx context.Context, principal identi
 				return plans, lastScanned, false, nil
 			}
 			lastScanned = event.Sequence
+			if isTaskActivityStepEvent(event.Type) {
+				if record, include := s.taskStepActivityProjection(ctx, principal, details, event, selectedAgentID); include {
+					plans = append(plans, record)
+				}
+				continue
+			}
 			if event.Type != "task.plan" {
 				continue
 			}
@@ -802,6 +824,12 @@ func (s *TaskService) readTaskPlanActivityHistory(ctx context.Context, principal
 					"Task plan history unavailable", "task-plan-gap"))
 				return taskActivityHistoryTail(plans, event.Sequence, true, false)
 			}
+			if isTaskActivityStepEvent(event.Type) {
+				if record, include := s.taskStepActivityProjection(ctx, principal, details, event, selectedAgentID); include {
+					plans = append(plans, record)
+				}
+				continue
+			}
 			if event.Type != "task.plan" {
 				continue
 			}
@@ -888,6 +916,200 @@ func taskPlanActivityProjection(details TaskDetails, event task.Event) (taskActi
 		CallID: &callID}
 	return taskActivityProjection{Record: record, Source: "task_events", Content: content, Completeness: "complete",
 		Sequence: event.Sequence, Identity: identityValue}, agentID, true
+}
+
+func (s *TaskService) taskStepActivityProjection(ctx context.Context, principal identity.Principal, details TaskDetails, event task.Event,
+	selectedAgentID string) (taskActivityProjection, bool) {
+	var eventIdentity taskActivityStepEventIdentity
+	if json.Unmarshal(event.Payload, &eventIdentity) != nil || !domain.ValidStepID(eventIdentity.StepID) {
+		return taskActivityProjection{}, false
+	}
+	var step *task.Step
+	for index := range details.Steps {
+		if details.Steps[index].ID == eventIdentity.StepID {
+			if step != nil {
+				return taskActivityProjection{}, false
+			}
+			step = &details.Steps[index]
+		}
+	}
+	if step != nil && step.Kind != "tool" {
+		return taskActivityProjection{}, false
+	}
+	if step == nil && eventIdentity.Kind != "tool" {
+		return taskActivityProjection{}, false
+	}
+	var agent *TaskAgentExecution
+	if step != nil {
+		for index := range details.Agents {
+			if details.Agents[index].ID == step.AgentSessionID {
+				agent = &details.Agents[index]
+				break
+			}
+		}
+	}
+	if selectedAgentID != "" {
+		if agent == nil || agent.ID != selectedAgentID {
+			return taskActivityProjection{}, false
+		}
+	} else if agent != nil {
+		// Unassigned scope must not duplicate work already attributable to an Agent.
+		return taskActivityProjection{}, false
+	}
+	if step == nil || agent == nil {
+		return makeUnavailableTaskActivityRecord(details.Task.ID, nil, "", event.Sequence, 0,
+			"Tool activity unavailable", "task_events"), true
+	}
+	if event.TaskID != details.Task.ID || eventIdentity.Kind != "tool" || eventIdentity.Sequence != step.Sequence ||
+		!validTaskActivityStepStatus(eventIdentity.Status) || step.TaskID != details.Task.ID ||
+		step.TaskRevision == nil || *step.TaskRevision < 0 || step.ToolName == "" ||
+		len(step.ToolCallKey) > 256 || !ValidDSHModelToolCallID(step.ToolCallKey) ||
+		cloudDSHHistoryCredentialPattern.MatchString(step.ToolCallKey) ||
+		(eventIdentity.Detail.Tool != "" && eventIdentity.Detail.Tool != step.ToolName) ||
+		(eventIdentity.Detail.CallID != "" && eventIdentity.Detail.CallID != step.ToolCallKey) {
+		return makeUnavailableTaskActivityRecord(details.Task.ID, taskActivityStringPointer(agent.ID), agent.DisplayName,
+			event.Sequence, 0, "Tool activity unavailable", "task_events"), true
+	}
+	identityValue := taskActivityRecordIdentity{Version: 1, TaskID: details.Task.ID, Source: "task-step", AgentID: agent.ID,
+		Sequence: event.Sequence, Type: "tool_operation", StepID: step.ID, CallID: step.ToolCallKey,
+		TaskRevision: taskActivityInt64Pointer(*step.TaskRevision)}
+	id, ok := encodeTaskActivityRecordID(identityValue)
+	if !ok {
+		return makeUnavailableTaskActivityRecord(details.Task.ID, taskActivityStringPointer(agent.ID), agent.DisplayName,
+			event.Sequence, 0, "Tool activity unavailable", "task_events"), true
+	}
+	evidenceState := taskActivityStepEvidenceState(*step, eventIdentity.Status)
+	if step.ToolName == runtimeToolShellExec && details.Task.WorkspaceID != "" {
+		visible, err := s.taskWorkspaceDetailVisible(ctx, principal, details.Task)
+		if err != nil || !visible {
+			evidenceState = "unavailable"
+		}
+	}
+	outputCaptureState := s.taskActivityStepOutputCaptureState(ctx, principal, details, *step, eventIdentity.Status)
+	createdAt := event.CreatedAt.UTC()
+	eventSequence, eventIndex := event.Sequence, 0
+	action := taskActivityToolAction(step.ToolName)
+	preview := taskActivityStepPreview(action, eventIdentity.Status)
+	record := TaskActivityRecord{ID: id, AgentID: taskActivityStringPointer(agent.ID), DisplayName: optionalText(agent.DisplayName),
+		TaskVersion: taskActivityInt64Pointer(*step.TaskRevision), Type: "tool_operation", Title: action, Preview: &preview,
+		Status: string(eventIdentity.Status), ContentState: evidenceState, EvidenceState: evidenceState,
+		CreatedAt: &createdAt, StepID: taskActivityStringPointer(step.ID), CallID: taskActivityStringPointer(step.ToolCallKey),
+		EventSequence: &eventSequence, EventIndex: &eventIndex}
+	if step.ToolName == runtimeToolShellExec && step.Phase == "execute" {
+		record.OutputCaptureState = outputCaptureState
+	}
+	return taskActivityProjection{Record: record, Source: "task_events", Completeness: evidenceState, Sequence: event.Sequence,
+		Identity: identityValue}, true
+}
+
+func validTaskActivityStepStatus(status task.StepStatus) bool {
+	switch status {
+	case task.StepQueued, task.StepRunning, task.StepWaitingUser, task.StepSucceeded, task.StepFailed, task.StepCancelled, task.StepUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTaskActivityStepEvent(eventType string) bool {
+	switch eventType {
+	case "task.step", "task.step_waiting_user", "task.waiting_user":
+		return true
+	default:
+		return false
+	}
+}
+
+func taskActivityStepEvidenceState(step task.Step, eventStatus task.StepStatus) string {
+	if eventStatus == task.StepUnknown || eventStatus == task.StepCancelled || step.Status != eventStatus {
+		return "unknown"
+	}
+	switch step.DetailState {
+	case "available":
+		return "available"
+	case "expired":
+		return "expired"
+	case "not_recorded":
+		return "not_recorded"
+	case "restricted":
+		return "unavailable"
+	default:
+		return "unknown"
+	}
+}
+
+func (s *TaskService) taskActivityStepOutputCaptureState(ctx context.Context, principal identity.Principal, details TaskDetails,
+	step task.Step, eventStatus task.StepStatus) string {
+	if step.ToolName != runtimeToolShellExec || step.Phase != "execute" || step.TaskRevision == nil ||
+		details.Task.CurrentRevision == nil || *step.TaskRevision != *details.Task.CurrentRevision ||
+		(eventStatus != task.StepSucceeded && eventStatus != task.StepFailed) {
+		return string(TaskStepOutputCaptureStateNotRecorded)
+	}
+	reader, ok := s.store.(TaskStepOutputCaptureStatusReader)
+	if !ok {
+		return string(TaskStepOutputCaptureStateNotRecorded)
+	}
+	status, err := reader.GetTaskStepOutputCaptureStatus(ctx, principal.UserID, details.Task.ID, step.ID)
+	if err != nil {
+		return "unknown"
+	}
+	if status.State == TaskStepOutputCaptureStateNotRecorded {
+		return string(status.State)
+	}
+	if !taskStepOutputCaptureIdentityValid(status.Identity) ||
+		status.Identity.OwnerID != details.Task.OwnerID || status.Identity.TaskID != details.Task.ID ||
+		status.Identity.AuthorizationVersion != details.Task.Authorization.Version ||
+		status.Identity.TaskRevision != *step.TaskRevision || status.Identity.WorkspaceID != details.Task.WorkspaceID ||
+		status.Identity.StepID != step.ID || status.Identity.CallID != step.ToolCallKey {
+		return "unknown"
+	}
+	if !status.ExpiresAt.After(time.Now().UTC()) {
+		return "expired"
+	}
+	if status.State == TaskStepOutputCaptureStateComplete || validTaskStepOutputCaptureStatusRecord(status) {
+		return string(status.State)
+	}
+	return "unknown"
+}
+
+func taskActivityToolAction(toolName string) string {
+	switch toolName {
+	case cloudDSHWebSearchToolName:
+		return "Search public sources"
+	case cloudDSHWebReadToolName:
+		return "Read a public source"
+	case cloudDSHWorkspaceListToolName:
+		return "List Workspace files"
+	case cloudDSHWorkspaceReadToolName, cloudDSHWorkspaceReadRangeToolName:
+		return "Read Workspace files"
+	case cloudDSHWorkspaceSearchToolName:
+		return "Search Workspace files"
+	case cloudDSHWorkspaceWriteToolName:
+		return "Update Workspace files"
+	case runtimeToolShellExec:
+		return "Run a Workspace command"
+	default:
+		return "Use an Agent tool"
+	}
+}
+
+func taskActivityStepPreview(action string, status task.StepStatus) string {
+	switch status {
+	case task.StepQueued:
+		return action + " is queued."
+	case task.StepRunning:
+		return action + " is in progress."
+	case task.StepWaitingUser:
+		return action + " is waiting for user input."
+	case task.StepSucceeded:
+		return action + " completed."
+	case task.StepFailed:
+		return action + " failed."
+	case task.StepCancelled:
+		return action + " was cancelled."
+	default:
+		return action + " status is unknown."
+	}
 }
 
 func formatTaskPlanActivity(plan task.Plan) string {
@@ -1151,11 +1373,13 @@ func projectTaskActivityCheckpointEvents(taskID string, agent TaskAgentExecution
 			case "text":
 				kind = "assistant_message"
 			case "reasoning":
-				kind = "reasoning"
-				if strings.HasPrefix(content, TaskAgentActivityReasoningSummaryMarker) {
-					kind = "reasoning_summary"
-					content = strings.TrimPrefix(content, TaskAgentActivityReasoningSummaryMarker)
+				if !strings.HasPrefix(content, TaskAgentActivityReasoningSummaryMarker) {
+					// Provider reasoning is private unless Morde explicitly marks a
+					// separate, user-facing summary for activity projection.
+					continue
 				}
+				kind = "reasoning_summary"
+				content = strings.TrimPrefix(content, TaskAgentActivityReasoningSummaryMarker)
 			default:
 				// Tool-call blocks, tool results and all unknown DSH content stay private.
 				continue
@@ -1266,8 +1490,74 @@ func (s *TaskService) readTaskActivityContent(ctx context.Context, principal ide
 	}
 	var source string
 	var content string
+	completeState := "complete"
 	var watermark int64
 	switch identityValue.Source {
+	case "task-step":
+		source = "task_events"
+		if identityValue.Sequence < 1 || identityValue.AgentID == "" || agent == nil || agent.ID != identityValue.AgentID ||
+			!domain.ValidStepID(identityValue.StepID) || !ValidDSHModelToolCallID(identityValue.CallID) ||
+			identityValue.TaskRevision == nil || *identityValue.TaskRevision < 0 {
+			return unavailableTaskActivityContent(encodeTaskActivityRecordIDMust(identityValue), source), nil
+		}
+		page, err := s.ListEvents(ctx, principal, details.Task.ID, identityValue.Sequence-1, 1)
+		if err != nil || len(page.Items) != 1 || page.Items[0].Sequence != identityValue.Sequence ||
+			!isTaskActivityStepEvent(page.Items[0].Type) {
+			return unavailableTaskActivityContent(encodeTaskActivityRecordIDMust(identityValue), source), nil
+		}
+		projected, include := s.taskStepActivityProjection(ctx, principal, details, page.Items[0], identityValue.AgentID)
+		if !include || projected.Identity.Source != "task-step" || projected.Identity.StepID != identityValue.StepID ||
+			projected.Identity.CallID != identityValue.CallID || projected.Identity.TaskRevision == nil ||
+			*projected.Identity.TaskRevision != *identityValue.TaskRevision || projected.Identity.Type != identityValue.Type {
+			return unavailableTaskActivityContent(encodeTaskActivityRecordIDMust(identityValue), source), nil
+		}
+		switch projected.Record.EvidenceState {
+		case "expired":
+			return taskActivityContentUnavailableState(identityValue, source, "expired"), nil
+		case "not_recorded":
+			return taskActivityContentUnavailableState(identityValue, source, "not_recorded"), nil
+		case "unavailable", "unknown":
+			return unavailableTaskActivityContent(encodeTaskActivityRecordIDMust(identityValue), source), nil
+		}
+		detail, detailErr := s.GetStepDetail(ctx, principal, details.Task.ID, identityValue.StepID)
+		if detailErr != nil {
+			if domain.CodeOf(detailErr) == domain.CodeForbidden || domain.CodeOf(detailErr) == domain.CodeNotFound {
+				return unavailableTaskActivityContent(encodeTaskActivityRecordIDMust(identityValue), source), nil
+			}
+			return TaskActivityContentPage{}, detailErr
+		}
+		if detail.DetailState == "expired" {
+			return taskActivityContentUnavailableState(identityValue, source, "expired"), nil
+		}
+		if detail.DetailState != "available" || detail.EventSequence != identityValue.Sequence || detail.ToolName == "" {
+			state := detail.DetailState
+			if state != "not_recorded" && state != "restricted" {
+				state = "unavailable"
+			}
+			return taskActivityContentUnavailableState(identityValue, source, state), nil
+		}
+		encoded, err := json.Marshal(struct {
+			TaskID             string         `json:"task_id"`
+			TaskRevision       int64          `json:"task_revision"`
+			AgentID            string         `json:"agent_id"`
+			StepID             string         `json:"step_id"`
+			CallID             string         `json:"call_id"`
+			Status             string         `json:"status"`
+			EvidenceState      string         `json:"evidence_state"`
+			OutputCaptureState string         `json:"output_capture_state,omitempty"`
+			Detail             TaskStepDetail `json:"detail"`
+		}{TaskID: details.Task.ID, TaskRevision: *identityValue.TaskRevision, AgentID: identityValue.AgentID,
+			StepID: identityValue.StepID, CallID: identityValue.CallID, Status: projected.Record.Status,
+			EvidenceState: projected.Record.EvidenceState, OutputCaptureState: projected.Record.OutputCaptureState,
+			Detail: detail})
+		if err != nil {
+			return TaskActivityContentPage{}, domain.NewError(domain.CodeInternal, "could not encode task step activity detail")
+		}
+		content = string(encoded)
+		if detail.Truncated {
+			completeState = "truncated"
+		}
+		watermark = page.CurrentSequence
 	case "task-plan":
 		source = "task_events"
 		if identityValue.Sequence < 1 || identityValue.AgentID == "" || agent == nil {
@@ -1341,7 +1631,7 @@ func (s *TaskService) readTaskActivityContent(ctx context.Context, principal ide
 			}
 			next = &token
 		}
-		completeness := "complete"
+		completeness := completeState
 		if next != nil {
 			completeness = "partial"
 		}
@@ -1368,11 +1658,18 @@ func unavailableTaskActivityContent(recordID, source string) TaskActivityContent
 	return TaskActivityContentPage{ID: recordID, Source: source, Completeness: "unavailable"}
 }
 
+func taskActivityContentUnavailableState(identityValue taskActivityRecordIdentity, source, state string) TaskActivityContentPage {
+	if state == "" || state == "restricted" {
+		state = "unavailable"
+	}
+	return TaskActivityContentPage{ID: encodeTaskActivityRecordIDMust(identityValue), Source: source, Completeness: state}
+}
+
 func activityDetailSource(identitySource string) string {
 	switch identitySource {
 	case "checkpoint", "agent_checkpoint":
 		return "agent_checkpoint"
-	case "task-plan", "task-plan-gap", "task_events":
+	case "task-plan", "task-plan-gap", "task-step", "task_events":
 		return "task_events"
 	case "delegation":
 		return "agent_session"
@@ -1449,7 +1746,11 @@ func decodeTaskActivityRecordID(id string) (taskActivityRecordIdentity, bool) {
 		return taskActivityRecordIdentity{}, false
 	}
 	switch value.Source {
-	case "checkpoint", "task-plan", "task-plan-gap", "delegation", "unavailable", "agent_checkpoint", "task_events":
+	case "checkpoint", "task-plan", "task-plan-gap", "task-step", "delegation", "unavailable", "agent_checkpoint", "task_events":
+		if value.Source == "task-step" && (value.Sequence < 1 || value.Index != 0 || value.Type != "tool_operation" || !domain.ValidStepID(value.StepID) ||
+			!ValidDSHModelToolCallID(value.CallID) || value.TaskRevision == nil || *value.TaskRevision < 0) {
+			return taskActivityRecordIdentity{}, false
+		}
 		return value, true
 	default:
 		return taskActivityRecordIdentity{}, false
@@ -1460,14 +1761,14 @@ func taskActivityTitle(kind string) string {
 	switch kind {
 	case "assistant_message":
 		return "Assistant message"
-	case "reasoning":
-		return "Reasoning"
 	case "reasoning_summary":
 		return "Reasoning summary"
 	case "return":
 		return "Returned result"
 	case "plan":
 		return "Task plan"
+	case "tool_operation":
+		return "Agent tool operation"
 	case "delegation":
 		return "Delegated task"
 	default:

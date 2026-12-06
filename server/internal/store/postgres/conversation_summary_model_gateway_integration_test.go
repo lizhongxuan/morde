@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -115,6 +116,36 @@ WHERE project_id=$1 AND source='compaction' AND call_id=$2`, claim.Input.Project
 				t.Fatalf("changed request replay error=%v calls=%d", err, client.calls.Load())
 			}
 		})
+	}
+}
+
+func TestPostgresConversationCompactionCanUseSharedReserveAtCapacityFour(t *testing.T) {
+	client := &routeModelClientTest{reply: "The user prefers morning meetings."}
+	store, gateway, principal, claim, routeContext := routeModelFixture(t, false, client)
+	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `UPDATE model_account_budgets SET max_concurrent=4 WHERE owner_id=$1`, principal.UserID); err != nil {
+		t.Fatal(err)
+	}
+	var connectionVersion time.Time
+	if err := store.pool.QueryRow(ctx, `SELECT updated_at FROM model_connections WHERE id=$1`, routeContext.ModelID).Scan(&connectionVersion); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 3; index++ {
+		callID := fmt.Sprintf("compaction-reserve-background-%03d", index+1)
+		digest := sha256.Sum256([]byte(callID))
+		background := app.ModelCallReservation{Source: app.ModelCallClient, Principal: principal, OwnerID: principal.UserID,
+			ModelID: routeContext.ModelID, ProviderModel: "test-model", ConnectionVersion: connectionVersion,
+			CallID: callID, RequestDigest: digest[:], ReservedTokens: 10, InteractiveModelCallReserve: 1}
+		if err := store.ReserveModelCall(ctx, background); err != nil {
+			t.Fatalf("reserve background call %d of 3 before compaction: %v", index+1, err)
+		}
+	}
+	fence, _ := prepareConversationSummaryModelFence(t, store, claim)
+	gateway = summaryModelGateway(t, gateway)
+	response, err := gateway.CompleteConversationSummaryModel(ctx, fence, routeContext.ModelID, summaryModelRequest())
+	if err != nil || response.Text != client.reply || client.calls.Load() != 1 {
+		t.Fatalf("compaction could not use the fourth account slot: response=%+v provider_calls=%d err=%v",
+			response, client.calls.Load(), err)
 	}
 }
 

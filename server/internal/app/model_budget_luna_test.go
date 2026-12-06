@@ -33,11 +33,14 @@ func (s *modelBudgetLunaPreparationStore) ValidateTaskModelBudgetPreparation(ctx
 
 func TestGPT6LunaAdaptiveBudgetSignsAndDispatchesReasoningMinimum(t *testing.T) {
 	store, service, fence, callID, budgetRequest := modelBudgetLunaFixture(t, 40_000, 128_000, 32_000)
+	if err := service.SetInteractiveModelCallReserve(4); err != nil {
+		t.Fatal(err)
+	}
 	plan, err := service.PrepareTaskModelBudget(context.Background(), budgetRequest)
 	if err != nil {
 		t.Fatalf("prepare GPT-6 Luna adaptive budget: %v", err)
 	}
-	if store.prepareCalls != 1 || store.preparation.MinimumTokens != maxGPT6LunaReasoningTokens ||
+	if store.prepareCalls != 1 || store.preparation.Reservation.InteractiveModelCallReserve != 4 || store.preparation.MinimumTokens != maxGPT6LunaReasoningTokens ||
 		store.preparation.GoalTokens != 32_000 || store.preparation.StaticSafeTokens < maxGPT6LunaReasoningTokens ||
 		int64(plan.MaxTokens) < maxGPT6LunaReasoningTokens {
 		t.Fatalf("adaptive Luna plan did not sign the reasoning minimum: plan=%+v preparation=%+v calls=%d",

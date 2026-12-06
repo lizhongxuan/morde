@@ -284,7 +284,7 @@ func (s *modelBudgetCapacityWaitStoreTest) WaitForTaskModelBudgetCapacity(_ cont
 	return s.err
 }
 
-func (*modelBudgetCapacityWaitStoreTest) ReconcileTaskModelBudgetCapacityWaits(context.Context, int32) (TaskModelBudgetCapacityReconcileResult, error) {
+func (*modelBudgetCapacityWaitStoreTest) ReconcileTaskModelBudgetCapacityWaits(context.Context, int32, int32) (TaskModelBudgetCapacityReconcileResult, error) {
 	return TaskModelBudgetCapacityReconcileResult{}, nil
 }
 

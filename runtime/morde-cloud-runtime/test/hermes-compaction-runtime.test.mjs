@@ -31,12 +31,18 @@ function buildEstimatedCorpus(targetTokens, scaleLabel) {
   const corpus = Array.from({ length: count }, (_, index) => {
     const sourceID = `source-${String(index + 1).padStart(3, '0')}`
     const anchorKind = anchorIndexes.get(index)
-    const anchor = anchorKind ? `anchor-${scaleLabel}-${anchorKind}` : undefined
+    const correction = anchorKind === 'middle'
+      ? ' correction-anchor 中文更正：pending（待核验）已被本要求覆盖，当前状态为 verified（已核验）。'
+      : ''
+    const anchor = anchorKind ? `anchor-${scaleLabel}-${anchorKind}${correction}` : undefined
     const prefix = `${sourceID}${anchor ? ` ${anchor}` : ''} `
     const messageTokens = quotient + (index < remainder ? 1 : 0)
     const targetTextCharacters = (messageTokens - 8) * 4
     assert.ok(targetTextCharacters > prefix.length, `corpus chunk ${index} is too small`)
-    const content = `${prefix}${'x'.repeat(targetTextCharacters - prefix.length)}`
+    const fillerLength = targetTextCharacters - prefix.length
+    const bilingualFiller = '历史记录 history detail；检查结论 evidence；'
+    const filler = bilingualFiller.repeat(Math.ceil(fillerLength / bilingualFiller.length)).slice(0, fillerLength)
+    const content = `${prefix}${filler}`
     const message = { role: 'user', content: [{ type: 'text', text: content }] }
     assert.equal(estimateMessage(message), messageTokens,
       `DSH TokenMeter estimate for ${sourceID} did not match its allocated share`)
@@ -302,6 +308,7 @@ for (const { targetTokens, contextWindow, scaleLabel } of [
 ]) {
   test(`keeps a ${scaleLabel} DSH TokenMeter-estimated corpus within model and restore budgets`,
     { timeout: 90_000 }, async t => {
+      const startedAt = performance.now()
       const corpus = buildEstimatedCorpus(targetTokens, scaleLabel)
       const anchors = corpus.filter(source => source.anchor)
       const authorizedSourceIDs = anchors.map(source => source.sourceID)
@@ -439,6 +446,14 @@ for (const { targetTokens, contextWindow, scaleLabel } of [
         assert.ok(finalRequestText.includes(source.sourceID) && finalRequestText.includes(source.anchor),
           `the final model request could not recover ${source.sourceID} / ${source.anchor}: ${finalRequestText.slice(-2_000)}`)
       }
+      const middleCorrection = anchors.find(source => source.anchor?.includes('correction-anchor'))
+      assert.ok(middleCorrection, 'the synthetic corpus is missing its middle correction')
+      assert.ok(finalRequestText.includes('pending（待核验）已被本要求覆盖，当前状态为 verified（已核验）'),
+        'the final context did not retain the corrected status')
+      const correctionSummaryRequests = modelRequests.filter(({ request }) => request.tools.length === 0 &&
+        JSON.stringify(request.messages).includes('correction-anchor')).length
+      assert.ok(correctionSummaryRequests > 0,
+        `the middle correction did not reach any compaction request at ${scaleLabel}`)
       const toolCallEvents = events.filter(event => event.type === 'tool/call' && event.data.callId === `call_source_${scaleLabel}`)
       const toolResultEvents = events.filter(event => event.type === 'tool/result' &&
         event.data.message?.toolCallId === `call_source_${scaleLabel}`)
@@ -447,6 +462,21 @@ for (const { targetTokens, contextWindow, scaleLabel } of [
       assert.ok(anchors.every(source => JSON.stringify(toolResultEvents[0]).includes(source.sourceID) &&
         JSON.stringify(toolResultEvents[0]).includes(source.anchor)),
       'the checkpointed authorized retrieval result must retain every first/middle/last anchor and source ID')
+
+      const metrics = {
+        scale: scaleLabel,
+        contextWindowTokens: contextWindow,
+        sourceTokenEstimate: measuredInputTotals,
+        compactionCount: summaries.length,
+        correctionSummaryRequests,
+        modelRequestCount: modelRequests.length,
+        maxInputTokenEstimate: Math.max(...modelRequests.map(item => item.estimatedInputTokens)),
+        maxInputPlusOutputTokens: Math.max(...modelRequests.map(item => item.estimatedInputTokens + item.reservation)),
+        localRuntimeLatencyMs: Number((performance.now() - startedAt).toFixed(1)),
+      }
+      if (process.env.MORDE_COMPACTION_MEASURE === '1') {
+        console.log(`T21 calibrated compaction: ${JSON.stringify(metrics)}`)
+      }
 
       const tail = pages.at(-1)
       const { initial_message: _initialMessage, ...resumeBase } = start

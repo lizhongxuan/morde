@@ -134,7 +134,7 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND object_type=$3 AND object
 			return personal.MutationReceipt{}, err
 		}
 	}
-	if mutation.ObjectType == personal.ObjectTypeSkillCandidate && !mutation.Delete {
+	if mutation.ObjectType == personal.ObjectTypeSkillCandidate {
 		if err := validatePersonalSkillCandidateMutationInTx(ctx, tx, instanceID, mutation, objectExists, previousBody); err != nil {
 			return personal.MutationReceipt{}, err
 		}
@@ -352,10 +352,46 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND object_type=$3 AND object
 
 func validatePersonalSkillCandidateMutationInTx(ctx context.Context, tx pgx.Tx, instanceID string,
 	mutation personal.Mutation, objectExists bool, previousBody []byte) error {
+	var previous *personal.SkillCandidateBody
+	if objectExists {
+		var value personal.SkillCandidateBody
+		if err := json.Unmarshal(previousBody, &value); err != nil ||
+			personal.ValidateObjectBody(personal.ObjectTypeSkillCandidate, mutation.ObjectID, previousBody) != nil {
+			return domain.NewError(domain.CodeInternal, "stored personal skill candidate is invalid")
+		}
+		previous = &value
+	}
+	if mutation.Delete {
+		if previous == nil {
+			return domain.NewError(domain.CodeInternal, "deleted personal skill candidate is unavailable")
+		}
+		if previous.Source != nil {
+			if !personal.ValidSkillCandidateSource(*previous.Source) {
+				return domain.NewError(domain.CodeInternal, "stored task experience source is invalid")
+			}
+			source := previous.Source
+			if _, err := tx.Exec(ctx, `UPDATE task_experience_shadow s SET state='revoked',version=s.version+1
+FROM tasks t
+WHERE t.id=s.task_id AND t.owner_id=$1 AND t.initiator_id=$1 AND t.conversation_id=$2 AND t.project_id IS NULL
+  AND s.task_id=$3 AND s.message_id=$4 AND s.claim_id=$5 AND s.task_revision=$6 AND s.result_sequence=$7
+  AND s.result_sha256=$8 AND s.version=$9 AND s.state='active'`,
+				mutation.OwnerID, source.ConversationID, source.TaskID, source.MessageID, source.ClaimID,
+				source.TaskRevision, source.ResultSequence, source.ResultSHA256, source.ShadowVersion); err != nil {
+				return fmt.Errorf("revoke task experience source with skill candidate: %w", err)
+			}
+		}
+		return nil
+	}
 	var next personal.SkillCandidateBody
 	if err := json.Unmarshal(mutation.Body, &next); err != nil ||
 		personal.ValidateObjectBody(personal.ObjectTypeSkillCandidate, mutation.ObjectID, mutation.Body) != nil {
 		return domain.NewError(domain.CodeInvalidArgument, "personal skill candidate is invalid")
+	}
+	if (next.Source == nil) != !mutation.TaskExperienceSourceVerified {
+		return domain.NewError(domain.CodeForbidden, "task experience source identity is not authorized")
+	}
+	if next.Source != nil && !personal.ValidSkillCandidateSource(*next.Source) {
+		return domain.NewError(domain.CodeInvalidArgument, "task experience source identity is invalid")
 	}
 	if !objectExists {
 		if next.Status != personal.SkillCandidatePending {
@@ -370,19 +406,27 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND object_type=$3 AND NOT is
 		if count >= personal.MaxSkillCandidateCount {
 			return domain.NewError(domain.CodeQuotaExceeded, "personal skill candidate limit is reached")
 		}
-		return nil
+		return validatePersonalSkillCandidateSourceInTx(ctx, tx, mutation, nil, &next)
 	}
-
-	var previous personal.SkillCandidateBody
-	if err := json.Unmarshal(previousBody, &previous); err != nil ||
-		personal.ValidateObjectBody(personal.ObjectTypeSkillCandidate, mutation.ObjectID, previousBody) != nil {
-		return domain.NewError(domain.CodeInternal, "stored personal skill candidate is invalid")
+	if previous == nil {
+		return domain.NewError(domain.CodeInternal, "stored personal skill candidate is unavailable")
 	}
-	if previous.Status == personal.SkillCandidateActive {
-		return domain.NewError(domain.CodeConflict, "an active skill must be revoked and proposed again before it can change")
+	if previous.Source != nil && (next.Source == nil || *next.Source != *previous.Source) {
+		return domain.NewError(domain.CodeForbidden, "Task source identity cannot be changed or removed")
+	}
+	if previous.Source == nil && next.Source != nil {
+		return domain.NewError(domain.CodeForbidden, "Task source identity can only be set by the task candidate action")
 	}
 	contentChanged := next.Scope != previous.Scope || next.Name != previous.Name ||
 		next.Description != previous.Description || next.Content != previous.Content
+	disabling := previous.Status == personal.SkillCandidateActive && next.Status == personal.SkillCandidatePending &&
+		previous.Source != nil && !contentChanged && next.Source != nil && *next.Source == *previous.Source
+	if previous.Status == personal.SkillCandidateActive && !disabling {
+		return domain.NewError(domain.CodeConflict, "an active skill can only be disabled without changing its content")
+	}
+	if disabling {
+		return validatePersonalSkillCandidateSourceInTx(ctx, tx, mutation, previous, &next)
+	}
 	switch previous.Status {
 	case personal.SkillCandidatePending:
 		if contentChanged && next.Status != personal.SkillCandidatePending {
@@ -400,6 +444,56 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND object_type=$3 AND NOT is
 		}
 	default:
 		return domain.NewError(domain.CodeConflict, "personal skill candidate state is invalid")
+	}
+	return validatePersonalSkillCandidateSourceInTx(ctx, tx, mutation, previous, &next)
+}
+
+func validatePersonalSkillCandidateSourceInTx(ctx context.Context, tx pgx.Tx, mutation personal.Mutation,
+	previous, next *personal.SkillCandidateBody) error {
+	if next == nil || next.Source == nil {
+		return nil
+	}
+	if !mutation.TaskExperienceSourceVerified {
+		return domain.NewError(domain.CodeForbidden, "task experience source identity is not authorized")
+	}
+	disabling := previous != nil && previous.Status == personal.SkillCandidateActive &&
+		next.Status == personal.SkillCandidatePending && previous.Source != nil && *previous.Source == *next.Source &&
+		previous.Scope == next.Scope && previous.Name == next.Name && previous.Description == next.Description && previous.Content == next.Content
+	if disabling {
+		return nil
+	}
+	source := next.Source
+	var taskID string
+	err := tx.QueryRow(ctx, `SELECT s.task_id
+FROM task_experience_shadow s
+JOIN tasks t ON t.id=s.task_id
+JOIN conversations c ON c.id=t.conversation_id AND c.owner_id=t.owner_id AND c.archived_at IS NULL
+JOIN task_validation_reviews review ON review.task_id=t.id AND review.owner_id=t.owner_id
+  AND review.task_revision=$4 AND review.result_event_sequence=$7 AND review.result_sha256=decode($8,'hex')
+  AND review.state='reviewed' AND review.validation_state='PASS'
+JOIN task_events result_event ON result_event.task_id=t.id AND result_event.sequence=$7
+  AND result_event.task_revision=$4 AND result_event.event_type='task.result' AND result_event.result_content_sha256=review.result_sha256
+WHERE t.id=$1 AND t.owner_id=$2 AND t.initiator_id=$2 AND t.conversation_id=$3 AND t.project_id IS NULL
+  AND t.status='completed' AND t.current_revision=$4 AND t.desired_revision=$4
+  AND sha256(convert_to(t.result,'UTF8'))=review.result_sha256
+  AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(CASE
+      WHEN jsonb_typeof(result_event.payload->'validation_evidence'->'claims')='array'
+        THEN result_event.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
+    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
+  )
+  AND s.task_id=$1 AND s.message_id=$5 AND s.claim_id=$6 AND s.task_revision=$4
+  AND s.result_sequence=$7 AND s.result_sha256=$8
+  AND s.version=$9 AND s.state='active' AND s.expires_at>clock_timestamp()
+FOR SHARE OF s`, source.TaskID, mutation.OwnerID, source.ConversationID, source.TaskRevision,
+		source.MessageID, source.ClaimID, source.ResultSequence, source.ResultSHA256, source.ShadowVersion).Scan(&taskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.NewError(domain.CodeConflict, "task experience source is no longer current")
+	}
+	if err != nil {
+		return fmt.Errorf("verify task experience source in personal mutation: %w", err)
 	}
 	return nil
 }

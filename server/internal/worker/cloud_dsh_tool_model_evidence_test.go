@@ -99,12 +99,15 @@ func TestCloudDSHToolModelEvidenceSeparatesParentAndChildAndSharesOneResponse(t 
 
 func TestCloudDSHToolModelEvidenceSurvivesAsyncJobCancellation(t *testing.T) {
 	executor, _, _, _, models, value := cloudDSHFixture(t)
+	revision := int64(0)
+	value.CurrentRevision = &revision
 	broker := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{cloudDSHReadTool()}}
 	children := &cloudDSHTestChildSessions{}
 	executor.options.Tools, executor.options.Children = broker, children
 	actions := []app.ModelToolCall{
 		{CallID: "start_job", Name: cloudDSHDelegateToolName, Arguments: `{"title":"Inspect","objective":"Read files.","tool_names":["file_read"],"run_in_background":true}`},
 		{CallID: "stop_job", Name: cloudDSHJobCancelToolName, Arguments: `{"job_id":"child_test"}`},
+		{CallID: "get_job", Name: cloudDSHJobGetToolName, Arguments: `{"job_id":"child_test"}`},
 		{CallID: "read_job", Name: cloudDSHJobOutputToolName, Arguments: `{"job_id":"child_test","after_seq":-1}`},
 	}
 	var cancelRef app.TaskToolModelReference
@@ -128,8 +131,15 @@ func TestCloudDSHToolModelEvidenceSurvivesAsyncJobCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := executor.ExecuteTask(ctx, value); !errors.Is(err, ErrCloudDSHCompletionPending) {
-		t.Fatalf("cancelled background run = %v", err)
+	err := executor.ExecuteTask(ctx, value)
+	if !errors.Is(err, ErrCloudDSHCompletionPending) {
+		var failure cloudDSHToolExecutionFailure
+		diagnostic := cloudDSHToolExecutionDiagnostic{}
+		if errors.As(err, &failure) {
+			diagnostic = failure.diagnostic
+		}
+		t.Fatalf("cancelled background run = %v (models=%d created=%d cancelled=%t settled=%d admissions=%d tools=%d diagnostic=%+v cause=%v)",
+			err, len(models.calls), children.creates, children.child.CancelRequested, children.settles, len(broker.admissionCalls), len(broker.calls), diagnostic, failure.cause)
 	}
 	var cancelAdmissions int
 	for _, call := range broker.admissionCalls {

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/identity"
@@ -56,14 +58,31 @@ func (s *cloudDSHMCPStoreStub) PinSelectedTaskMCPSchema(ctx context.Context, cla
 
 func discoverSelectedMCPForTest(t *testing.T, broker *CloudDSHToolBroker, claimed task.Task, connectorID string) {
 	t.Helper()
-	raw, err := json.Marshal(map[string]string{"connector_id": connectorID})
+	result := discoverSelectedMCPResultForTest(t, broker, claimed, connectorID, map[string]any{"query": ""})
+	if result.Status != AgentToolSucceeded {
+		t.Fatalf("discover selected MCP connector: result=%+v", result)
+	}
+}
+
+func discoverSelectedMCPResultForTest(t *testing.T, broker *CloudDSHToolBroker, claimed task.Task,
+	connectorID string, options map[string]any) AgentToolResult {
+	t.Helper()
+	arguments := map[string]any{}
+	if connectorID != "" {
+		arguments["connector_id"] = connectorID
+	}
+	for key, value := range options {
+		arguments[key] = value
+	}
+	raw, err := json.Marshal(arguments)
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "test-selected-discover", Name: cloudDSHMCPDiscoverToolName, Arguments: string(raw)})
-	if err != nil || result.Status != AgentToolSucceeded {
+	if err != nil {
 		t.Fatalf("discover selected MCP connector: result=%+v err=%v", result, err)
 	}
+	return result
 }
 
 func selectedMCPCallForTest(t *testing.T, callID, connectorID, toolName, arguments string) ModelToolCall {
@@ -156,15 +175,15 @@ func TestSelectedMCPDiscoveryIsLazyAndChecksToolSchema(t *testing.T) {
 	if _, err := validateAgentTools(definitions); err != nil {
 		t.Fatalf("fixed MCP tools are invalid: %v", err)
 	}
-	list, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-list-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{}`})
+	list, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-list-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{"query":""}`})
 	if err != nil || list.Status != AgentToolSucceeded || client.listCalls != 0 {
 		t.Fatalf("listing selected connectors contacted MCP: result=%+v calls=%d err=%v", list, client.listCalls, err)
 	}
-	foreign, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-foreign-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{"connector_id":"k7654321"}`})
+	foreign, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-foreign-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{"connector_id":"k7654321","query":""}`})
 	if err != nil || foreign.Status != AgentToolFailed || client.listCalls != 0 {
 		t.Fatalf("unselected connector reached MCP: result=%+v calls=%d err=%v", foreign, client.listCalls, err)
 	}
-	discovery, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-discover-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{"connector_id":"k1234567"}`})
+	discovery, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-discover-1", Name: cloudDSHMCPDiscoverToolName, Arguments: `{"connector_id":"k1234567","query":""}`})
 	if err != nil || discovery.Status != AgentToolSucceeded || client.listCalls != 1 || len(store.grants[0].ToolSchema) == 0 {
 		t.Fatalf("selected discovery = %+v calls=%d err=%v", discovery, client.listCalls, err)
 	}
@@ -189,6 +208,165 @@ func TestSelectedMCPDiscoveryIsLazyAndChecksToolSchema(t *testing.T) {
 	result, err := broker.Execute(context.Background(), claimed, call)
 	if err != nil || result.Status != AgentToolSucceeded || client.callCalls != 1 || client.lastTool != "lookup" {
 		t.Fatalf("approved selected call = %+v calls=%d err=%v", result, client.callCalls, err)
+	}
+}
+
+func TestSelectedMCPDiscoveryPagesSearchAndRejectsChangedCatalog(t *testing.T) {
+	tools := make([]MCPConnectorToolDefinition, 65)
+	for index := range tools {
+		description := "Find a synthetic record"
+		if index == 64 {
+			description = "查找发票记录"
+		}
+		tools[index] = MCPConnectorToolDefinition{Name: fmt.Sprintf("lookup_%02d", index), Description: description,
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)}
+	}
+	client := &cloudDSHMCPClientStub{tools: tools}
+	broker, store, claimed := selectedMCPTestFixture(t, client)
+	type discoveryPage struct {
+		CatalogSHA256 string                       `json:"catalog_sha256"`
+		Total         int                          `json:"total"`
+		Offset        int                          `json:"offset"`
+		Limit         int                          `json:"limit"`
+		Returned      int                          `json:"returned"`
+		HasMore       bool                         `json:"has_more"`
+		NextOffset    *int                         `json:"next_offset"`
+		Tools         []MCPConnectorToolDefinition `json:"tools"`
+	}
+	pageCall := func(callID, query string, offset, limit int, digest string) AgentToolResult {
+		argumentsValue := map[string]any{"connector_id": "k1234567", "query": query, "offset": offset, "limit": limit}
+		if digest != "" {
+			argumentsValue["catalog_sha256"] = digest
+		}
+		arguments, err := json.Marshal(argumentsValue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := broker.Execute(context.Background(), claimed,
+			ModelToolCall{CallID: callID, Name: cloudDSHMCPDiscoverToolName, Arguments: string(arguments)})
+		if err != nil {
+			t.Fatalf("discover tool page %s: %v", callID, err)
+		}
+		return result
+	}
+	first := pageCall("mcp-page-001", "", 0, 16, "")
+	var firstPage discoveryPage
+	if first.Status != AgentToolSucceeded || json.Unmarshal([]byte(first.Output), &firstPage) != nil || firstPage.Total != 65 ||
+		firstPage.Offset != 0 || firstPage.Limit != 16 || firstPage.Returned != 16 || len(firstPage.Tools) != 16 ||
+		!firstPage.HasMore || firstPage.NextOffset == nil || *firstPage.NextOffset != 16 || len(firstPage.CatalogSHA256) != 64 {
+		t.Fatalf("first bounded page = %+v status=%s output_bytes=%d", firstPage, first.Status, len(first.Output))
+	}
+	second := pageCall("mcp-page-002", "", 16, 16, firstPage.CatalogSHA256)
+	var secondPage discoveryPage
+	if second.Status != AgentToolSucceeded || json.Unmarshal([]byte(second.Output), &secondPage) != nil || secondPage.Total != 65 ||
+		secondPage.Offset != 16 || secondPage.Returned != 16 || len(secondPage.Tools) != 16 || !secondPage.HasMore {
+		t.Fatalf("second bounded page = %+v status=%s output_bytes=%d", secondPage, second.Status, len(second.Output))
+	}
+	if firstPage.Tools[15].Name == secondPage.Tools[0].Name {
+		t.Fatalf("adjacent pages overlap at %q", firstPage.Tools[15].Name)
+	}
+
+	chinese := pageCall("mcp-page-zh", "发票", 0, 16, "")
+	var chinesePage discoveryPage
+	if chinese.Status != AgentToolSucceeded || json.Unmarshal([]byte(chinese.Output), &chinesePage) != nil ||
+		chinesePage.Total != 1 || chinesePage.Returned != 1 || chinesePage.Tools[0].Name != "lookup_64" {
+		t.Fatalf("Chinese public-description search = %+v status=%s", chinesePage, chinese.Status)
+	}
+	missing := pageCall("mcp-page-empty", "no matching tool", 0, 16, "")
+	var missingPage discoveryPage
+	if missing.Status != AgentToolSucceeded || json.Unmarshal([]byte(missing.Output), &missingPage) != nil ||
+		missingPage.Total != 0 || missingPage.Returned != 0 || missingPage.HasMore || len(missingPage.Tools) != 0 {
+		t.Fatalf("empty MCP search = %+v status=%s", missingPage, missing.Status)
+	}
+	outOfRange := pageCall("mcp-page-range", "", 256, 16, firstPage.CatalogSHA256)
+	var outOfRangePage discoveryPage
+	if outOfRange.Status != AgentToolSucceeded || json.Unmarshal([]byte(outOfRange.Output), &outOfRangePage) != nil ||
+		outOfRangePage.Total != 65 || outOfRangePage.Offset != 256 || outOfRangePage.Returned != 0 || outOfRangePage.HasMore {
+		t.Fatalf("out-of-range MCP page = %+v status=%s", outOfRangePage, outOfRange.Status)
+	}
+	invalid := pageCall("mcp-page-invalid-limit", "", 0, 33, "")
+	if invalid.Status != AgentToolFailed {
+		t.Fatalf("oversized MCP page limit was accepted: %+v", invalid)
+	}
+
+	client.tools[0].Description = "Changed after the first discovery"
+	changed := pageCall("mcp-page-stale", "", 16, 16, firstPage.CatalogSHA256)
+	var changedPage struct {
+		Status        string `json:"status"`
+		CatalogSHA256 string `json:"catalog_sha256"`
+		RestartOffset int    `json:"restart_offset"`
+	}
+	if changed.Status != AgentToolFailed || json.Unmarshal([]byte(changed.Output), &changedPage) != nil ||
+		changedPage.Status != "catalog_changed" || len(changedPage.CatalogSHA256) != 64 || changedPage.RestartOffset != 0 {
+		t.Fatalf("changed MCP catalog did not request a fresh first page: %+v status=%s", changedPage, changed.Status)
+	}
+	if len(store.grants[0].ToolSchema) == 0 {
+		t.Fatal("paged MCP discovery did not pin the complete validated catalog")
+	}
+}
+
+func TestSelectedMCPDiscoveryQueryLengthUsesUnicodeCharacters(t *testing.T) {
+	definition := CloudDSHMCPDiscoverToolDefinition()
+	if err := validateSelectedMCPArguments(definition.Parameters, []byte(`{"connector_id":"k1234567"}`)); err == nil {
+		t.Fatal("current discovery schema accepted a request without query")
+	}
+	if err := validateSelectedMCPArguments(definition.Parameters, []byte(`{"connector_id":"k1234567","query":""}`)); err != nil {
+		t.Fatalf("current discovery schema rejected an empty query: %v", err)
+	}
+	query := strings.Repeat("😀", cloudDSHMCPDiscoveryMaxQuery)
+	options, ok := selectedMCPDiscoveryOptionsForRequest(selectedMCPRequest{Query: &query})
+	if !ok || options.query != query {
+		t.Fatalf("256 Unicode characters were rejected: ok=%t chars=%d bytes=%d", ok, utf8.RuneCountInString(query), len(query))
+	}
+	query += "😀"
+	if _, ok := selectedMCPDiscoveryOptionsForRequest(selectedMCPRequest{Query: &query}); ok {
+		t.Fatalf("257 Unicode characters were accepted: chars=%d bytes=%d", utf8.RuneCountInString(query), len(query))
+	}
+}
+
+func TestSelectedMCPDiscoveryShrinksOversizedPageToOutputLimit(t *testing.T) {
+	tools := make([]MCPConnectorToolDefinition, 20)
+	for index := range tools {
+		tools[index] = MCPConnectorToolDefinition{Name: fmt.Sprintf("lookup_%02d", index), Description: strings.Repeat("x", 4096),
+			InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+	}
+	client := &cloudDSHMCPClientStub{tools: tools}
+	broker, _, claimed := selectedMCPTestFixture(t, client)
+	result := discoverSelectedMCPResultForTest(t, broker, claimed, "k1234567", map[string]any{"query": "", "limit": 16})
+	var page struct {
+		Limit      int                          `json:"limit"`
+		Returned   int                          `json:"returned"`
+		HasMore    bool                         `json:"has_more"`
+		NextOffset *int                         `json:"next_offset"`
+		Tools      []MCPConnectorToolDefinition `json:"tools"`
+	}
+	if result.Status != AgentToolSucceeded || json.Unmarshal([]byte(result.Output), &page) != nil ||
+		len(result.Output) > maxAgentToolOutputBytes || page.Limit != 16 || page.Returned != len(page.Tools) ||
+		page.Returned >= page.Limit || !page.HasMore || page.NextOffset == nil || *page.NextOffset != page.Returned {
+		t.Fatalf("oversized MCP page was not safely reduced: status=%s bytes=%d page=%+v", result.Status, len(result.Output), page)
+	}
+}
+
+func TestSelectedMCPDiscoveryReducesLargeDirectoryToolResultBytes(t *testing.T) {
+	tools := make([]MCPConnectorToolDefinition, 256)
+	for index := range tools {
+		tools[index] = MCPConnectorToolDefinition{Name: fmt.Sprintf("lookup_%03d", index), Description: "Find a synthetic record",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)}
+	}
+	client := &cloudDSHMCPClientStub{tools: tools}
+	broker, _, claimed := selectedMCPTestFixture(t, client)
+	legacy := discoverSelectedMCPResultForTest(t, broker, claimed, "k1234567", nil)
+	paged := discoverSelectedMCPResultForTest(t, broker, claimed, "k1234567", map[string]any{"query": "", "limit": 16})
+	var page struct {
+		Total    int                          `json:"total"`
+		Returned int                          `json:"returned"`
+		Tools    []MCPConnectorToolDefinition `json:"tools"`
+	}
+	if legacy.Status != AgentToolSucceeded || paged.Status != AgentToolSucceeded ||
+		json.Unmarshal([]byte(paged.Output), &page) != nil || page.Total != 256 || page.Returned != 16 || len(page.Tools) != 16 ||
+		len(legacy.Output) <= len(paged.Output)*4 || len(paged.Output) >= maxAgentToolOutputBytes {
+		t.Fatalf("paged result did not reduce large catalog bytes: legacy=%d page=%d contents=%d total=%d",
+			len(legacy.Output), len(paged.Output), page.Returned, page.Total)
 	}
 }
 
@@ -377,7 +555,7 @@ func TestSelectedMCPDiscoveryFailureDoesNotBlockTask(t *testing.T) {
 	client := &failingMCPDiscoveryClient{}
 	broker, store, claimed := selectedMCPTestFixture(t, client)
 	result, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-offline-1", Name: cloudDSHMCPDiscoverToolName,
-		Arguments: `{"connector_id":"k1234567"}`})
+		Arguments: `{"connector_id":"k1234567","query":""}`})
 	if err != nil || result.Status != AgentToolFailed || client.calls != 1 || store.details.Task.Status != task.StatusRunning {
 		t.Fatalf("offline MCP blocked the task: result=%+v task=%s calls=%d err=%v", result, store.details.Task.Status, client.calls, err)
 	}
@@ -394,7 +572,7 @@ func TestSelectedMCPRevocationDuringDiscoveryDoesNotExposeCatalog(t *testing.T) 
 		store.grants[0].RevokedAt = &revoked
 	}
 	result, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "selected-revoke-1", Name: cloudDSHMCPDiscoverToolName,
-		Arguments: `{"connector_id":"k1234567"}`})
+		Arguments: `{"connector_id":"k1234567","query":""}`})
 	if err != nil || result.Status != AgentToolFailed || len(store.grants[0].ToolSchema) != 0 || client.callCalls != 0 {
 		t.Fatalf("revoked discovery exposed a catalog: result=%+v calls=%d err=%v", result, client.callCalls, err)
 	}
@@ -467,7 +645,7 @@ func TestGitHubMCPReadOnlyProfileRestrictsCatalogAndExecution(t *testing.T) {
 	store.values["k1234567"] = connector
 
 	discovery, err := broker.Execute(context.Background(), claimed, ModelToolCall{CallID: "github-discover", Name: cloudDSHMCPDiscoverToolName,
-		Arguments: `{"connector_id":"k1234567"}`})
+		Arguments: `{"connector_id":"k1234567","query":""}`})
 	if err != nil || discovery.Status != AgentToolSucceeded || client.listCalls != 1 {
 		t.Fatalf("GitHub read-only discovery = %+v err=%v calls=%d", discovery, err, client.listCalls)
 	}

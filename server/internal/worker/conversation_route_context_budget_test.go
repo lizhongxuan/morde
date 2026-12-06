@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"morde/server/internal/app"
+	"morde/server/internal/domain"
 	"morde/server/internal/domain/conversation"
 	"morde/server/internal/domain/task"
 )
@@ -84,31 +85,25 @@ func TestFitConversationRouteContextKeepsPredecessorProofUnderBudgetPressure(t *
 		SHA256: hex.EncodeToString(digest[:]), ContentBytes: int64(len(original)), StartByte: 3, EndByte: 3 + int64(len(quoted)),
 		Quote: quoted, Truncated: true}
 	value := app.ConversationRouteContext{ActorID: "u1234567", ModelID: "p1234567", CurrentMessageID: "m2345678",
-		PreviousMessageID: predecessor.MessageID, PreviousUnresolved: true, PendingPredecessor: &predecessor}
-	// Fill the remaining budget with an accepted short current message so that
-	// only a metadata-only predecessor fits, without projecting the new input.
+		PreviousMessageID: predecessor.MessageID, PreviousUnresolved: true, PendingPredecessor: &predecessor,
+		Content: strings.Repeat("字", app.ConversationRouteCurrentMessagePreviewBytes/3)}
+	// A minimum-window route can require shortening the current message and
+	// removing the large quote. Preserve the predecessor's identity and digest
+	// so later handling can still distinguish missing context from a new request.
 	metadata := predecessor.WithoutQuote()
-	for length := 128; length <= app.ConversationRouteCurrentMessagePreviewBytes; length += 128 {
-		value.Content = strings.Repeat("字", length/4)
-		full, err := app.ConversationRouteModelRequest(value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		withoutQuote := value
-		withoutQuote.PendingPredecessor, withoutQuote.HistoryIncomplete = &metadata, true
-		bounded, err := app.ConversationRouteModelRequest(withoutQuote)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !app.ConversationRouteInputFitsContextWindow(full, window) && app.ConversationRouteInputFitsContextWindow(bounded, window) {
-			if err := fitConversationRouteContext(&value, window); err != nil || value.PendingPredecessor == nil ||
-				*value.PendingPredecessor != metadata || !value.HistoryIncomplete || predecessor.Quote != quoted {
-				t.Fatalf("route budget lost predecessor identity, coverage or the original quote: err=%v", err)
-			}
-			return
+	err := fitConversationRouteContext(&value, window)
+	if err != nil && domain.CodeOf(err) != domain.CodeResultTooLarge {
+		t.Fatalf("minimum-window route failed for an unexpected reason: %v", err)
+	}
+	if value.PendingPredecessor == nil || *value.PendingPredecessor != metadata || !value.HistoryIncomplete || predecessor.Quote != quoted {
+		t.Fatalf("route budget lost predecessor identity, coverage or the original quote: err=%v", err)
+	}
+	if err == nil {
+		request, requestErr := app.ConversationRouteModelRequest(value)
+		if requestErr != nil || !app.ConversationRouteInputFitsContextWindow(request, window) {
+			t.Fatalf("fitted route still exceeds its window: request_err=%v", requestErr)
 		}
 	}
-	t.Fatal("could not construct a route where only the predecessor proof fits")
 }
 
 func TestConversationRouteActiveTaskControlEvidenceFitsMinimumWindow(t *testing.T) {
