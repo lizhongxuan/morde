@@ -728,11 +728,14 @@ func toScopedMessageResponse(value conversation.Message, projectScope bool) (mes
 	if deliveryStatus == "" {
 		deliveryStatus = conversation.DeliveryApplied
 	}
+	formalOutcomeAssociation := value.DuplicateOfMessageID == "" && value.Role == conversation.RoleAssistant &&
+		value.TaskID == "" && deliveryStatus == conversation.DeliveryApplied
 	if !domain.ValidMessageID(value.ID) || !domain.ValidConversationID(value.ConversationID) ||
 		(value.TaskID != "" && !domain.ValidTaskID(value.TaskID)) ||
 		(value.DuplicateOfMessageID != "" && (!domain.ValidMessageID(value.DuplicateOfMessageID) || value.DuplicateOfMessageID == value.ID ||
 			value.Role != conversation.RoleUser || value.TaskID != "")) ||
-		(value.RelatedTaskID != "" && (value.DuplicateOfMessageID == "" || !domain.ValidTaskID(value.RelatedTaskID))) ||
+		(value.RelatedTaskID != "" && (!domain.ValidTaskID(value.RelatedTaskID) ||
+			(value.DuplicateOfMessageID == "" && !formalOutcomeAssociation))) ||
 		(value.Role != conversation.RoleUser && value.Role != conversation.RoleAssistant) ||
 		(value.MessageKind != "" && (value.MessageKind != conversation.MessageKindTaskStartPlan || value.Role != conversation.RoleAssistant || value.TaskID == "")) ||
 		value.Sequence < 1 || value.CreatedAt.IsZero() ||

@@ -150,8 +150,8 @@ Hermes 主要由 `AIAgent` 执行消息、模型和工具循环；其持续目�
 | 能力 | 已核实现状与差距 | 本方案的决定 | 优先级 |
 | --- | --- | --- | --- |
 | 对话理解和上下文连续性 | Morde 已有路由动作、会话摘要、历史检索和 DSH 压缩；长上下文下的纠正、指代和真实模型效果尚无充分对照。Hermes 组装历史、记忆和项目规则，并可在中途接收新输入 | 借鉴按需组装和检索；以主 Agent 的连续对话为核心，保护最新要求和关键上下文，缺失时回查原文 | P0 |
-| 子 Agent 结果回收 | T13 的 `dsh_job_get` 返回绑定当前 Task 修订、父子会话和已提交 checkpoint 的有界结构化结果；T14 已用父 checkpoint 作唯一消费回执，并通过重启/lease-reclaim 回归。真实 DeepSeek DSH 父请求未成功（`invalid_request_error`，无 usage），实施前候选的同 Task token 对照仍未完成 | 默认只返回结果和必要缺口；只有用户追问或核验证据不足时读取对应过程；不把子 Agent 的完整性声明当作业务证明 | P0 |
-| 任务动态 | T11 已在服务端过滤未标记的私有推理，T12 已补充可追溯工作事实；T15 已通过正式结果发布→真实消息路由→TaskWorker/本地 DSH/Broker→指定活动读取的隔离 PostgreSQL 回归。T17 的单任务合成场景已用实际 `make pc` 验证正式回复入口和 Task 动态点击；活动事实和答复仍为合成数据。真实搜索/provider 质量、PC 全量场景与 iOS 同账号接续仍待验收 | 复用现有任务活动事实；没有稳定的 outcome→activity 外键时仅提供 Task 级入口，不猜具体工作项；按需工具读取仍逐页重验授权 | P0 |
+| 子 Agent 结果回收 | T13 的 `dsh_job_get` 返回绑定当前 Task 修订、父子会话和已提交 checkpoint 的有界结构化结果；T14 已用父 checkpoint 作唯一消费回执，并通过重启/lease-reclaim 回归。真实 DeepSeek Task 请求已使用 provider 生成的 call ID 完成委派、结果读取和父会话续接；同 Task 实施前后 token 对照仍待验 | 默认只返回结果和必要缺口；只有用户追问或核验证据不足时读取对应过程；不把子 Agent 的完整性声明当作业务证明 | P0 |
+| 任务动态 | T11 已在服务端过滤未标记的私有推理，T12 已补充可追溯工作事实；T15 已通过正式结果发布→真实消息路由→TaskWorker/本地 DSH/Broker→指定活动读取的隔离 PostgreSQL 回归。T17 的单任务合成场景已用实际 `make pc` 验证正式回复入口、任务动态点击和关闭/重开恢复；服务端 outcome→`related_task_id` HTTP 投影已修复，消息分页及旧修订隔离有 PostgreSQL 回归。iOS 原生模拟器的合成 outcome 动态入口也通过；真实账号跨端接续、PC 断网重连/撤权、真实搜索/provider 质量仍待验收 | 复用现有任务活动事实；没有稳定的 outcome→activity 外键时仅提供 Task 级入口，不猜具体工作项；按需工具读取仍逐页重验授权 | P0 |
 | 会话并发 | 已有消息队列、路由 Worker、Task Worker 和并发配置；多消息同会话的上下文一致性与延迟仍需实测 | 并发受理和执行，按语义依赖提交；为对话和控制预留容量，保持一个逻辑主 Agent 与正确上下文 | P0 |
 | 持续工作 | Morde 已有检查点、等待和依据缺口继续执行；Hermes 可在显式目标及预算内跨轮继续 | 借鉴持续目标，沿现有 Task、检查点、预算和授权推进；长时间等待不占用活动 Worker | P0 基础、P1 跨阶段 |
 | 中途纠偏 | T22 已通过现有子会话和 Worker 持久化目标子 Agent 消息，并以 checkpoint ACK 确认已应用；未做真实 Worker 进程强杀的完整端到端恢复 | 沿用定向收件、Task 修订、授权和幂等栅栏；未知送达不自动重投 | P1 |
@@ -360,6 +360,6 @@ PC 功能验收使用 `make pc` 启动实际 `morde-pc` 并操作受影响入口
 
 - 在此前基线 `d383a9e68` 上，本次对照运行的 Morde 上下文压缩与恢复定向测试 23 项通过；历史检索、路由上下文、任务纠偏和子任务结果读取的本地定向 Go 测试通过。这些是本地测试数据，不证明长任务或双端体验整体验收通过。[Runtime 测试](../../runtime/morde-cloud-runtime/test/hermes-compaction-runtime.test.mjs) · [历史检索测试](../../server/internal/app/cloud_dsh_history_tools_test.go) · [路由测试](../../server/internal/worker/conversation_route_worker_test.go)
 - 仓库记录过真实 DeepSeek 模型网关的普通对话、多轮追问和约 18.5k 输入 token 历史测试；不能据此证明超过完整上下文窗口后的记忆、与 Hermes 的自然度对照或复杂任务交付。[既有记录](Morde-Hermes对话与复杂任务优化实施任务todo清单文档.md)
-- 2026-12-07 T17 PC 本地合成验收：使用隔离 PostgreSQL、仅 loopback 的本地 Portal 和 `MORDE_TEST_USER_DATA` 下实际 `make pc`。助手正式消息没有 `task_id`/`related_task_id`，客户端仍显示合成搜索回复和“查看任务动态”；点击后打开同一目标的 Task 动态，读取已完成 Task 与活动分页接口；`TestConversationBrowserAcceptance` 通过。该场景验证 UI/API 关联，不验证真实模型、外部搜索、Hermes 对照，也未覆盖分页续页、断线重连、撤权及完整双端接续。
+- 2026-12-07 T17 PC 本地合成复验：服务端消息读模型新增 outcome→`related_task_id` 后，首次实际 PC 复验发现消息列表 API 返回 500；根因是响应校验错误地要求所有 `related_task_id` 都必须带重复消息字段。校验现允许已应用、无自身 Task ID 的助手正式结果携带唯一发布 outcome 的 Task 关联，并保留重复消息校验。随后在隔离 PostgreSQL、仅 loopback Portal 和 `MORDE_TEST_USER_DATA` 下用 `make pc` 重新操作：正式回复与“查看任务动态”入口出现，点击后 Task 状态为 completed，Task 详情和活动接口返回 200；关闭并重启 PC 后同一会话仍显示回复和入口，再次打开同一 Task 动态。`TestConversationBrowserAcceptance` 通过（359.833s）。全流程使用合成搜索结果与脚本模型，不验证真实 provider、外部搜索或 Hermes 对照；也未覆盖分页续页、撤权及 iOS 接续。
 - 当前基线在上述测试后增加的提交为备份符号链接修复；本次文档调整未重新运行上述测试。Hermes 同条件对照、真实 PC 长任务、跨端接续、隔夜恢复和两个子 Agent 的真实并行交付仍需按第 8 节验证。
 - 当前工作区未找到项目约定引用的 `docs/Morde 复刻 Muse 最终流程与开发设计.md` 和 `docs/design/Morde-Harness-首批两条交付流程实施TODO.md`。开始修改 Harness 会话、路由、Task、工具、验证或交付流程前，应确认这两份权威文档的位置与维护方式，并按项目约定同步流程和验证记录；本文不声称替代它们。

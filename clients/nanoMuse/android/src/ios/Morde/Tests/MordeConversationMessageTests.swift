@@ -35,6 +35,9 @@ final class MordeConversationMessageTests: XCTestCase {
             content: "Reviewed reply", delivery_status: "applied", output_status: "completed", output_task_revision: 2)
         let outcome = MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
             kind: "final", message_id: messageID)
+        let related = MordeClientMessage(id: messageID, conversation_id: conversation, role: "assistant",
+            content: "Reviewed reply", delivery_status: "applied", related_task_id: task,
+            output_status: "completed", output_task_revision: 2)
         func receipt(_ candidate: MordeClientMessage, _ formalOutcome: MordeTaskOutcomeProjection?) -> MordeConversationFinalReceipt? {
             MordeConversationFinalReceipt.candidate(message: candidate, confirmed: nil, conversationID: conversation,
                 taskID: task, currentRevision: 2, desiredRevision: 2, pending: false, published: true,
@@ -42,6 +45,13 @@ final class MordeConversationMessageTests: XCTestCase {
         }
 
         XCTAssertEqual(receipt(message, outcome)?.messageID, messageID)
+        XCTAssertEqual(receipt(related, outcome)?.messageID, messageID,
+                       "A server-published related Task may identify a formal assistant outcome without its own task_id or sources.")
+        XCTAssertNil(receipt(related, nil), "A related Task alone cannot create a final display receipt.")
+        let ambiguousRelated = MordeClientMessage(id: messageID, conversation_id: conversation, role: "assistant",
+            content: "Reviewed reply", delivery_status: "applied", related_task_id: "q7654321",
+            output_status: "completed", output_task_revision: 2)
+        XCTAssertNil(receipt(ambiguousRelated, outcome), "A related Task must match the current published outcome.")
         XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 2,
             kind: "final", message_id: "m7654321")))
         XCTAssertNil(receipt(message, MordeTaskOutcomeProjection(version: 1, state: "published", task_revision: 1,
@@ -322,6 +332,17 @@ final class MordeConversationMessageTests: XCTestCase {
         XCTAssertEqual(MordeRoutingPresentation.duplicateMessageLocalizationKey(
             originalMessageID: message.duplicate_of_message_id!, taskID: message.related_task_id),
             "Repeated request · related task q1234567")
+    }
+
+    func testClientMessageDecodesPublishedAssistantOutcomeAssociationWithoutOwnTask() throws {
+        let data = Data(#"{"id":"m1234567","conversation_id":"c1234567","sequence":4,"role":"assistant","content":"结果已发布","delivery_status":"applied","created_at":"2026-11-13T12:00:01Z","related_task_id":"q1234567"}"#.utf8)
+
+        let message = try JSONDecoder().decode(MordeClientMessage.self, from: data)
+
+        XCTAssertEqual(message.role, "assistant")
+        XCTAssertNil(message.task_id)
+        XCTAssertEqual(message.related_task_id, "q1234567")
+        XCTAssertEqual(message.delivery_status, "applied")
     }
 
     func testRoutineRoutingStatusesStayHiddenButAdjustmentRemainsVisible() {

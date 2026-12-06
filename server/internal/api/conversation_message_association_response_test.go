@@ -64,6 +64,23 @@ func TestConversationMessageAssociationResponseFieldsAreOptionalAndScoped(t *tes
 	if _, err := toMessageResponse(message); domain.CodeOf(err) != domain.CodeInternal {
 		t.Fatalf("unassociated message with a related Task was accepted: %v", err)
 	}
+	message.Role = conversation.RoleAssistant
+	message.DeliveryStatus = conversation.DeliveryApplied
+	view, err = toMessageResponse(message)
+	if err != nil || view.RelatedTaskID != message.RelatedTaskID {
+		t.Fatalf("published assistant outcome association was rejected: %+v err=%v", view, err)
+	}
+	message.DeliveryStatus = conversation.DeliveryPending
+	if _, err := toMessageResponse(message); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("unapplied assistant outcome association was accepted: %v", err)
+	}
+	message.DeliveryStatus = conversation.DeliveryApplied
+	message.TaskID = "q7654321"
+	if _, err := toMessageResponse(message); domain.CodeOf(err) != domain.CodeInternal {
+		t.Fatalf("assistant message with its own Task and a related Task was accepted: %v", err)
+	}
+	message.TaskID = ""
+	message.Role = conversation.RoleUser
 	message.RelatedTaskID = "bad"
 	if _, err := toMessageResponse(message); domain.CodeOf(err) != domain.CodeInternal {
 		t.Fatalf("invalid related task id was accepted: %v", err)

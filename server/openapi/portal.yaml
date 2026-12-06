@@ -13285,7 +13285,7 @@ components:
         content: { type: string }
         task_id: { $ref: '#/components/schemas/TaskId' }
         duplicate_of_message_id: { $ref: '#/components/schemas/MessageId', description: Authorized original user message for a repeated request; the current message remains a separate timeline entry. }
-        related_task_id: { $ref: '#/components/schemas/TaskId', description: Task associated through the original request, when one exists and is visible to the caller. }
+        related_task_id: { $ref: '#/components/schemas/TaskId', description: Task associated with a repeated user request or a uniquely published assistant outcome, when visible to the caller. }
         client_message_id: { type: string, pattern: '^[A-Za-z0-9._~-]{8,128}$' }
         response_mode: { type: string, enum: [short, long_form], description: Requested direct-reply mode for this user message; legacy messages may omit it. }
         routing_status: { type: string, enum: [pending, processing, cancel_requested, routed, waiting_user, waiting_adjustment, partial, cancelled, failed] }

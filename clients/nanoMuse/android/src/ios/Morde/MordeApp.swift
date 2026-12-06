@@ -1812,7 +1812,9 @@ private final class MordeAuthURLProtocol: URLProtocol {
                           "event_sequence": 7, "content": "Raw child task result from local research." ]],
              "created_at": "2026-11-04T00:00:02Z"]
         if ProcessInfo.processInfo.arguments.contains(Self.taskPublishedResultLinkFixtureLaunchArgument) {
-            reply["task_id"] = "q0000202"
+            reply["task_id"] = NSNull()
+            reply["related_task_id"] = "q0000202"
+            reply["sources"] = NSNull()
             reply["status"] = NSNull()
             reply["delivery_status"] = "applied"
             reply["output_status"] = "completed"
@@ -8971,7 +8973,8 @@ private struct MordeIndependentSendTarget {
             candidateTasks = conversationTasks
         }
         guard messageConversationID == conversationID else { return nil }
-        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) + [message.task_id].compactMap { $0 })
+        let taskIDs = Set((message.sources?.map(\.task_id) ?? []) +
+            [message.task_id, message.related_task_id].compactMap { $0 })
         let matches = candidateTasks.filter { task in
             guard taskIDs.contains(task.id), task.conversation_id == conversationID,
                   !taskAccessFence.deniedTaskIDs.contains(task.id), taskTimelineErrors[task.id] == nil,

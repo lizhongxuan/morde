@@ -445,6 +445,60 @@ desired_revision=desired_revision+1 WHERE id=$1 OR id=$2`, identity.taskID, seco
 	assertOutcomeRelatedTask(t, page.Items, messageID, "", "")
 }
 
+func TestPostgresTaskOutcomeRelatedTaskAppearsOnlyOnItsMessagePage(t *testing.T) {
+	fixture := newAgentLifecycleFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	identity := crossTaskOutcomeIdentity(t, ctx, fixture.store, fixture.request.Fence.TaskID)
+	messageID, _ := publishOutcomeForRelatedTaskProjection(t, fixture)
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE conversation_messages SET task_id=NULL WHERE id=$1`, messageID); err != nil {
+		t.Fatalf("remove direct Task ID from synthetic formal outcome message: %v", err)
+	}
+
+	followUpID := mustID(t, domain.NewMessageID)
+	tx, err := fixture.store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin later conversation message transaction: %v", err)
+	}
+	if err := insertMessage(ctx, tx, conversation.Message{ID: followUpID, OwnerID: identity.ownerID,
+		ActorID: identity.initiatorID, ConversationID: identity.conversationID, Role: conversation.RoleUser,
+		Content: "Synthetic follow-up after the published Task result.", SourceKind: "conversation"}); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("insert later conversation message: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit later conversation message: %v", err)
+	}
+
+	firstPage, err := fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID, app.PageRequest{Limit: 1})
+	if err != nil || len(firstPage.Items) != 1 || firstPage.Items[0].ID != followUpID || firstPage.NextCursor == "" {
+		t.Fatalf("first page should contain only the later follow-up: page=%+v err=%v", firstPage, err)
+	}
+	for _, message := range firstPage.Items {
+		if message.ID == messageID || message.RelatedTaskID != "" {
+			t.Fatalf("first message page leaked a Task outcome association: %+v", message)
+		}
+	}
+
+	secondPage, err := fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID,
+		app.PageRequest{Limit: 1, Cursor: firstPage.NextCursor})
+	if err != nil || len(secondPage.Items) != 1 || secondPage.NextCursor == "" {
+		t.Fatalf("second page should contain the outcome and retain the older message cursor: page=%+v err=%v", secondPage, err)
+	}
+	assertOutcomeRelatedTask(t, secondPage.Items, messageID, "", identity.taskID)
+
+	thirdPage, err := fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID,
+		app.PageRequest{Limit: 1, Cursor: secondPage.NextCursor})
+	if err != nil || len(thirdPage.Items) != 1 {
+		t.Fatalf("third page should contain the original Task request: page=%+v err=%v", thirdPage, err)
+	}
+	for _, message := range thirdPage.Items {
+		if message.RelatedTaskID != "" {
+			t.Fatalf("unrelated older message page acquired the Task outcome association: %+v", message)
+		}
+	}
+}
+
 func TestPostgresProjectTaskOutcomeMessageProjectsRelatedTask(t *testing.T) {
 	fixture := newProjectAttachmentFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

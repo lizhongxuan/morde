@@ -2111,12 +2111,14 @@ struct MordeConversationFinalReceipt: Hashable {
         let fromSnapshot = confirmed?.id == message.id && confirmed?.conversation_id == conversationID &&
             confirmed?.displayStatus == "completed" && confirmed?.displayTaskRevision == revision &&
             confirmed?.displayResultEventSequence != nil
+        let fromRelatedOutcome = message.related_task_id == taskID && message.task_id == nil &&
+            message.duplicate_of_message_id == nil && formalOutcome != nil
         // Older terminal-outbox replies have no row-level revision. The
         // server matches exact published evidence before accepting them.
         let terminalCandidate = terminal && message.task_id == taskID &&
             (message.output_task_revision == nil || message.output_task_revision == revision) &&
             (confirmed?.displayTaskRevision != revision || confirmed?.displayStatus != "completed" || confirmed?.id == message.id)
-        guard fromBatch || fromSnapshot || terminalCandidate else { return nil }
+        guard fromBatch || fromSnapshot || terminalCandidate || fromRelatedOutcome else { return nil }
         return Self(conversationID: conversationID, taskID: taskID, revision: revision, messageID: message.id)
     }
 

@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -25,10 +26,10 @@ const (
 	t14LiveOutputCap     = 4096
 )
 
-// TestCloudDSHDeepSeekParentReadsBoundedChildResultAfterCheckpoint records a
-// real provider request made by a local DSH parent after its child result has
-// been persisted and read through dsh_job_get. Child startup and result
-// retrieval are scripted to keep the tested parent continuation deterministic.
+// TestCloudDSHDeepSeekParentReadsBoundedChildResultAfterCheckpoint records
+// real provider requests from a local DSH parent before and after a persisted
+// child result is read through dsh_job_get. Child completion remains scripted
+// so the parent continuation can be measured with a bounded result.
 // This is a single-side measurement; it is not an implementation-before/after
 // comparison because the pre-optimization process-injection candidate is not
 // present in the current test harness.
@@ -135,8 +136,8 @@ capability_tools=true,capability_vision=false WHERE id=$1`, connection.ID); err 
 	}
 	submission, err := tasks.Submit(ctx, principal, app.SubmitTaskCommand{
 		ModelID: connection.ID,
-		Objective: "请启动一个后台子任务。子任务完成后，只用 dsh_job_get 读取已持久化的有界结果并简短回答；" +
-			"不要使用 dsh_job_output，也不要读取子任务过程。",
+		Objective: "必须先用 dsh_delegate 启动一个后台子任务，明确设置 run_in_background=true；" +
+			"等子任务完成后，只用 dsh_job_get 读取已持久化的有界结果并简短回答；不要使用 dsh_job_output，也不要读取子任务过程。",
 		Budget:         task.Budget{ActiveSeconds: 150, ToolCalls: 12, ModelTokens: 30000},
 		IdempotencyKey: "t14-live-parent-context-measurement-0001",
 	})
@@ -162,35 +163,81 @@ capability_tools=true,capability_vision=false WHERE id=$1`, connection.ID); err 
 	}()
 	executor := runtimeFixture.newExecutor(t, manager, parentModels, tools, gateway,
 		&parentSiblingCancelCompletion{store: store})
-	if err := executor.ExecuteTask(ctx, claimed); !errors.Is(err, ErrCloudDSHCompletionPending) {
-		t.Fatalf("live DSH parent did not checkpoint a completed response (category=%s provider_calls=%+v)",
-			cloudDSHModelErrorCategory(err), provider.snapshot())
+	executionErr := executor.ExecuteTask(ctx, claimed)
+	if executionErr != nil && !errors.Is(executionErr, ErrCloudDSHCompletionPending) {
+		diagnostic := f07SafeModelFailureDiagnostic(executionErr)
+		t.Fatalf("live DSH parent did not checkpoint a completed response (dsh_failure_stage=%s dsh_failure_category=%s dsh_failure_reason=%s dsh_failure_tool=%s)",
+			diagnostic.Stage, diagnostic.Category, diagnostic.ReasonCode, diagnostic.ToolName)
+	}
+	completed, err := store.GetTask(ctx, claimed.ID, owner.ID)
+	if err != nil || completed.Task.Status != task.StatusCompleted || strings.TrimSpace(completed.Task.Result) == "" {
+		resultBytes := 0
+		if err == nil {
+			resultBytes = len(completed.Task.Result)
+		}
+		status := task.Status("")
+		if err == nil {
+			status = completed.Task.Status
+		}
+		t.Fatalf("live DSH parent did not persist a completed Task result: status=%s result_bytes=%d err=%v", status, resultBytes, err)
+	}
+	if completed.Task.CurrentRevision == nil {
+		t.Fatal("fresh live DSH Task has no persisted current_revision")
+	}
+	expectedTaskRevision := *completed.Task.CurrentRevision
+	if expectedTaskRevision != 0 {
+		t.Fatalf("fresh live DSH Task current_revision = %d, want initial revision 0", expectedTaskRevision)
 	}
 
 	parentCalls := parentModels.snapshot()
 	providerCalls := provider.snapshot()
-	if len(parentCalls) == 0 || len(providerCalls) == 0 || len(parentCalls) != len(providerCalls) {
+	if len(parentCalls) < 3 || len(providerCalls) < 3 || len(parentCalls) != len(providerCalls) {
 		t.Fatalf("no real parent Gateway/provider call was recorded: parent_calls=%d provider_calls=%d", len(parentCalls), len(providerCalls))
 	}
+	boundedParentCalls := 0
 	for index, call := range parentCalls {
 		if call.TaskID != claimed.ID || call.OwnerID != owner.ID || call.ModelID != connection.ID ||
-			call.TaskRevision <= 0 || call.AgentSessionID == "" || call.AgentSessionID != call.AgentRootSessionID ||
-			!call.ChildResultPersisted || !call.HasBoundedResult {
+			call.TaskRevision != expectedTaskRevision || call.AgentSessionID == "" || call.AgentSessionID != call.AgentRootSessionID ||
+			(call.HasBoundedResult && !call.ChildResultPersisted) {
 			t.Fatalf("parent Gateway call %d lost Task/result identity or preceded durable result: %+v", index, call)
 		}
+		if call.HasBoundedResult {
+			boundedParentCalls++
+		}
+	}
+	if boundedParentCalls == 0 || parentCalls[0].ChildResultPersisted || parentCalls[0].HasBoundedResult ||
+		!parentCalls[1].ChildResultPersisted || parentCalls[1].HasBoundedResult || !parentCalls[2].HasBoundedResult {
+		t.Fatalf("parent Gateway calls did not span delegation, persisted child, and bounded-result continuation: %+v", parentCalls)
 	}
 	var providerInputTokens, providerOutputTokens int64
 	var providerInputBytes, boundedResultBytes int
+	boundedResultCalls := 0
 	for index, call := range providerCalls {
-		if call.ProviderModel != t14LiveDeepSeekModel || !call.UsageKnown || call.InputTokens < 1 || !call.HasBoundedResult {
-			t.Fatalf("provider call %d did not measure the real bounded-result parent context: %+v", index, call)
+		if call.ProviderModel != t14LiveDeepSeekModel || !call.UsageKnown || call.InputTokens < 1 {
+			t.Fatalf("provider call %d did not provide settled Task usage: %+v", index, call)
+		}
+		if index > 0 && (!call.ProviderCallHistoryMatched || call.ProviderCallHistoryPairs < index) {
+			t.Fatalf("provider call %d did not receive matched history generated by earlier provider calls: %+v", index, call)
+		}
+		expectedTool := ""
+		switch index {
+		case 0:
+			expectedTool = cloudDSHDelegateToolName
+		case 1:
+			expectedTool = cloudDSHJobGetToolName
+		}
+		if expectedTool != "" && (len(call.ToolCalls) != 1 || call.ToolCalls[0] != expectedTool) {
+			t.Fatalf("provider calls before the bounded-result continuation did not each return one tool call: %+v", call)
 		}
 		providerInputTokens += call.InputTokens
 		providerOutputTokens += call.OutputTokens
 		providerInputBytes += call.InputBytes
-		boundedResultBytes += call.BoundedResultBytes
+		if call.HasBoundedResult {
+			boundedResultCalls++
+			boundedResultBytes += call.BoundedResultBytes
+		}
 	}
-	if providerInputTokens < 1 || boundedResultBytes < len(f07BackgroundStructuredResult) {
+	if providerInputTokens < 1 || boundedResultCalls == 0 || boundedResultBytes < len(f07BackgroundStructuredResult) {
 		t.Fatalf("provider input did not contain the persisted bounded result: input_tokens=%d result_bytes=%d",
 			providerInputTokens, boundedResultBytes)
 	}
@@ -231,8 +278,13 @@ FROM model_call_ledger WHERE owner_id=$1 AND task_id=$2 AND source='task' AND st
 	if err != nil || details.Task.AgentSessionID == "" {
 		t.Fatal("read persisted parent DSH session")
 	}
-	childRows, err := runtimeFixture.children.List(ctx, f07AgentFence(details.Task, supervisorID), details.Task.AgentSessionID)
-	if err != nil || len(childRows) != 1 || childRows[0].Step.Status != task.StepSucceeded || childRows[0].ResultBytes < 1 {
+	// Completion releases the Task lease. Verify the settled child through a
+	// read-only query scoped by Task, owner, and parent session; its fenced
+	// result was already read during execution by dsh_job_get above.
+	childRows, err := f07ReadPersistedChildren(ctx, pool, claimed.ID, owner.ID, details.Task.AgentSessionID)
+	wantChildResultHash := sha256.Sum256([]byte(f07BackgroundStructuredResult))
+	if err != nil || len(childRows) != 1 || childRows[0].Step.Status != task.StepSucceeded ||
+		childRows[0].ResultBytes != int64(len(f07BackgroundStructuredResult)) || !bytes.Equal(childRows[0].ResultSHA256, wantChildResultHash[:]) {
 		t.Fatalf("child result was not persisted before parent continuation: count=%d err=%v", len(childRows), err)
 	}
 	var childCheckpointBytes int
@@ -250,36 +302,76 @@ FROM model_call_ledger WHERE owner_id=$1 AND task_id=$2 AND source='task' AND st
 }
 
 type f07ProviderCallSummary struct {
-	ProviderModel      string
-	MaxOutputTokens    int
-	InputKinds         []string
-	ToolNames          []string
-	FailureKind        string
-	FailureStage       string
-	ProviderCode       string
-	ProviderParameter  string
-	UsageKnown         bool
-	InputTokens        int64
-	OutputTokens       int64
-	InputBytes         int
-	BoundedResultBytes int
-	HasBoundedResult   bool
-	TextBytes          int
-	ToolCalls          []string
+	ProviderModel              string
+	MaxOutputTokens            int
+	InputKinds                 []string
+	ToolNames                  []string
+	FailureKind                string
+	FailureStage               string
+	ProviderCode               string
+	ProviderParameter          string
+	UsageKnown                 bool
+	InputTokens                int64
+	OutputTokens               int64
+	InputBytes                 int
+	BoundedResultBytes         int
+	HasBoundedResult           bool
+	ProviderCallHistoryMatched bool
+	ProviderCallHistoryPairs   int
+	TextBytes                  int
+	ToolCalls                  []string
+}
+
+func f07SafeModelFailureDiagnostic(err error) app.AgentModelFailureDiagnostic {
+	var diagnosticSource interface {
+		ModelFailureDiagnostic() app.AgentModelFailureDiagnostic
+	}
+	if !errors.As(err, &diagnosticSource) {
+		return app.AgentModelFailureDiagnostic{}
+	}
+	diagnostic := diagnosticSource.ModelFailureDiagnostic()
+	switch diagnostic.Stage {
+	case "model_response_validation", "model_call_reservation":
+	default:
+		diagnostic.Stage = ""
+	}
+	switch diagnostic.Category {
+	case "invalid_response", "unauthorized_tool", "truncated_response", "quota_exhausted":
+	default:
+		diagnostic.Category = ""
+	}
+	switch diagnostic.ReasonCode {
+	case "response_shape_invalid", "tool_call_metadata_invalid", "task_has_no_authorized_tools",
+		"tool_not_in_task_allowlist", "tool_arguments_not_object", "task_model_tool_batch_truncated",
+		"task_model_output_limit_no_visible_result":
+	default:
+		diagnostic.ReasonCode = ""
+	}
+	switch diagnostic.ToolName {
+	case cloudDSHDelegateToolName, cloudDSHJobListToolName, cloudDSHJobGetToolName, cloudDSHJobOutputToolName,
+		cloudDSHJobCancelToolName, cloudDSHJobMessageToolName, cloudDSHResultEvidenceToolName:
+	default:
+		diagnostic.ToolName = ""
+	}
+	diagnostic.ToolCallID = ""
+	return diagnostic
 }
 
 type f07DeepSeekUsageCapture struct {
 	app.ModelClient
-	mu    sync.Mutex
-	calls []f07ProviderCallSummary
+	mu              sync.Mutex
+	calls           []f07ProviderCallSummary
+	providerCallIDs map[string]struct{}
 }
 
 func (client *f07DeepSeekUsageCapture) Complete(ctx context.Context, request app.ModelRequest) (app.ModelResponse, error) {
+	historyPairs, historyMatched := client.matchProviderCallHistory(request.Input)
 	response, err := client.ModelClient.Complete(ctx, request)
 	inputJSON, _ := json.Marshal(request.Input)
 	summary := f07ProviderCallSummary{ProviderModel: response.ProviderReportedModel, UsageKnown: response.Usage.Known,
 		MaxOutputTokens: request.MaxOutputTokens, InputTokens: response.Usage.InputTokens, OutputTokens: response.Usage.OutputTokens,
-		InputBytes: len(inputJSON), TextBytes: len(response.Text)}
+		InputBytes: len(inputJSON), TextBytes: len(response.Text), ProviderCallHistoryMatched: historyMatched,
+		ProviderCallHistoryPairs: historyPairs}
 	for _, input := range request.Input {
 		summary.InputKinds = append(summary.InputKinds, input.Type)
 		if strings.Contains(input.Output, f07BackgroundConclusion) {
@@ -305,9 +397,57 @@ func (client *f07DeepSeekUsageCapture) Complete(ctx context.Context, request app
 		summary.ToolCalls = append(summary.ToolCalls, call.Name)
 	}
 	client.mu.Lock()
+	if client.providerCallIDs == nil {
+		client.providerCallIDs = make(map[string]struct{})
+	}
+	for _, call := range response.ToolCalls {
+		if call.CallID != "" {
+			client.providerCallIDs[call.CallID] = struct{}{}
+		}
+	}
 	client.calls = append(client.calls, summary)
 	client.mu.Unlock()
 	return response, nil
+}
+
+func (client *f07DeepSeekUsageCapture) matchProviderCallHistory(input []app.ModelInput) (int, bool) {
+	callIDs := make(map[string]int)
+	outputIDs := make(map[string]int)
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	matched := true
+	for _, item := range input {
+		switch item.Type {
+		case "function_call":
+			callIDs[item.CallID]++
+			if item.CallID == "" {
+				matched = false
+			} else if _, found := client.providerCallIDs[item.CallID]; !found {
+				matched = false
+			}
+		case "function_call_output":
+			outputIDs[item.CallID]++
+			if item.CallID == "" {
+				matched = false
+			} else if _, found := client.providerCallIDs[item.CallID]; !found {
+				matched = false
+			}
+		}
+	}
+	if len(callIDs) != len(outputIDs) {
+		matched = false
+	}
+	for id, count := range callIDs {
+		if count != 1 || outputIDs[id] != 1 {
+			matched = false
+		}
+	}
+	for id, count := range outputIDs {
+		if count != 1 || callIDs[id] != 1 {
+			matched = false
+		}
+	}
+	return len(callIDs), matched
 }
 
 func (client *f07DeepSeekUsageCapture) snapshot() []f07ProviderCallSummary {
@@ -367,11 +507,22 @@ func (models *f07LiveParentContinuationModels) Complete(ctx context.Context, cal
 	models.mu.Unlock()
 	switch callNumber {
 	case 1:
-		callID := "t14_live_delegate"
-		models.recordToolCall(callID, cloudDSHDelegateToolName)
-		return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: callID, Name: cloudDSHDelegateToolName,
-			Arguments: `{"title":"T14 persisted result","objective":"Return the bounded result required by the parent.","tool_names":[],"run_in_background":true}`}},
-			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 2}}, nil
+		response, err := models.gateway.Complete(ctx, call)
+		models.recordParentCall(call, false, false)
+		if err != nil {
+			return response, err
+		}
+		models.recordToolCalls(response.ToolCalls)
+		if len(response.ToolCalls) != 1 || response.ToolCalls[0].Name != cloudDSHDelegateToolName {
+			return app.ModelResponse{}, errors.New("live DeepSeek parent did not make the required single background delegation")
+		}
+		var delegateArguments struct {
+			RunInBackground bool `json:"run_in_background"`
+		}
+		if json.Unmarshal([]byte(response.ToolCalls[0].Arguments), &delegateArguments) != nil || !delegateArguments.RunInBackground {
+			return app.ModelResponse{}, errors.New("live DeepSeek parent did not request background delegation")
+		}
+		return response, nil
 	case 2:
 		child, err := models.waitForPersistedChild(ctx, *call.Task)
 		if err != nil {
@@ -381,13 +532,22 @@ func (models *f07LiveParentContinuationModels) Complete(ctx context.Context, cal
 		models.jobID = child.SessionID
 		models.childResultBefore = true
 		models.mu.Unlock()
-		callID := f07BackgroundGetCallID
-		models.recordToolCall(callID, cloudDSHJobGetToolName)
-		arguments, _ := json.Marshal(struct {
+		response, err := models.gateway.Complete(ctx, call)
+		models.recordParentCall(call, true, false)
+		if err != nil {
+			return response, err
+		}
+		models.recordToolCalls(response.ToolCalls)
+		if len(response.ToolCalls) != 1 || response.ToolCalls[0].Name != cloudDSHJobGetToolName {
+			return app.ModelResponse{}, errors.New("live DeepSeek parent did not make the required single bounded-result read")
+		}
+		var getArguments struct {
 			JobID string `json:"job_id"`
-		}{JobID: child.SessionID})
-		return app.ModelResponse{ToolCalls: []app.ModelToolCall{{CallID: callID, Name: cloudDSHJobGetToolName, Arguments: string(arguments)}},
-			StopReason: "tool_calls", Usage: app.ModelUsage{Known: true, InputTokens: 8, OutputTokens: 2}}, nil
+		}
+		if json.Unmarshal([]byte(response.ToolCalls[0].Arguments), &getArguments) != nil || getArguments.JobID != child.SessionID {
+			return app.ModelResponse{}, errors.New("live DeepSeek parent requested a different child result")
+		}
+		return response, nil
 	default:
 		outputs := f07ParseParentToolOutputs(call.RawRequest)
 		models.mu.Lock()
@@ -410,10 +570,10 @@ func (models *f07LiveParentContinuationModels) Complete(ctx context.Context, cal
 		if !hasResult {
 			return app.ModelResponse{}, errors.New("real DSH parent continuation omitted the persisted dsh_job_get result")
 		}
-		models.recordParentCall(call, resultPersisted, hasResult)
 		response, err := models.gateway.Complete(ctx, call)
-		for _, toolCall := range response.ToolCalls {
-			models.recordToolCall(toolCall.CallID, toolCall.Name)
+		models.recordParentCall(call, resultPersisted, hasResult)
+		if err == nil {
+			models.recordToolCalls(response.ToolCalls)
 		}
 		return response, err
 	}
@@ -459,6 +619,12 @@ func (models *f07LiveParentContinuationModels) recordToolCall(callID, name strin
 	}
 	models.toolNames[callID] = name
 	models.mu.Unlock()
+}
+
+func (models *f07LiveParentContinuationModels) recordToolCalls(toolCalls []app.ModelToolCall) {
+	for _, toolCall := range toolCalls {
+		models.recordToolCall(toolCall.CallID, toolCall.Name)
+	}
 }
 
 func (models *f07LiveParentContinuationModels) recordParentCall(call app.ModelCall, resultPersisted, hasResult bool) {
