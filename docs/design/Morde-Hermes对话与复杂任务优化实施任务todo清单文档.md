@@ -2,7 +2,7 @@
 
 依据：[Morde-Hermes 消息处理与长任务能力优化最终设计方案](Morde-Hermes消息处理与长任务能力优化最终设计方案.md)。本清单按该方案拆解实施；T00–T06 是此前[精简方案](Morde-Hermes对话与复杂任务能力优化方案-精简版.md)的历史任务，保留原编号、状态和验证记录，不能因历史项完成就把 T07 起的新能力或真实客户端验收标为完成。
 
-本轮续做基线：2026-12-07，`release@600233534`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
+本轮续做基线：2026-12-07，`release@db89e2d37`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
 
 ## 边界与接口
 
@@ -117,11 +117,12 @@
   - 边界与未覆盖：本项完整验收基于隔离账号、loopback Portal 和合成任务，不代表生产账号或线上服务状态；未重跑 Portal 全文件套件（此前 514 项通过、17 项失败，涉及 Task event/workspace 请求和既有 event snapshot 断言）。本轮目标用例和 TypeScript 检查通过。
   - 质量检查：`npx eslint src/routes/Assistant.tsx src/routes/Assistant.test.tsx` 无错误，`Assistant.tsx:3907` 有既有 `react-hooks/exhaustive-deps` 警告；Portal 全量 `npm run lint` 未通过，因未修改的 `src/routes/AccountSettings.tsx:38` 触发 `react-hooks/set-state-in-effect` 错误，且全量规则将上述既有警告视作失败。本次不把全量 lint 记为通过。
 
-- [ ] **T18（进行中：iOS 原生模拟器合成 outcome 入口及同一合成账号跨端 Task 活动重连已通过；真实账号接续、分页和撤权待验；依赖 T12–T16）接入 iOS 同一任务结果和动态**
+- [ ] **T18（进行中：iOS 原生模拟器合成 outcome 入口、同账号本地跨端重连、本地分页恢复/撤权/受限内容/账号切换隔离已通过；真实账号接续仍待验；依赖 T12–T16）接入 iOS 同一任务结果和动态**
   - 修改：`clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift`、`MordeApp.swift` 与实际任务详情视图及测试；用户可见文字同步现有 `Localizable.xcstrings`。复用服务端同一结果与活动接口，按本端原生交互打开任务和工作项。
   - 验收：同一账号在 iOS 接续 PC 的会话，查看相同 Task、正确修订、结果和可访问工作项；验证重连、分页、不同账号及撤权。实际原生客户端验收与组件测试分开记录。
   - 验证：个人及项目会话中的入口只在正式结果消息与当前发布 outcome 的 message ID、Task、conversation 和 revision 唯一匹配时显示，并沿用原任务详情授权读取；原生消息测试 36 项通过，iPhone 模拟器 UI 回归 `testPublishedAssistantResultOpensItsTaskActivity` 通过（1/1），验证仅携带 `related_task_id` 的助手结果能进入正确 Task 动态且同会话其他 Task 不会获得入口。中文本地化已存在。真实账号跨 PC/iOS 接续、重连、撤权及分页仍未完成，故本项保持待验。
-  - 同账号本地重连补验（2026-12-07）：PC 与 iPhone 模拟器使用同一隔离账号查看正在运行的同一 Task；原生 UI 用例在断线前读到已持久化步骤，在进度事件到达后更新工作项，断线后恢复活动历史且事件游标不倒退。该验证复用 T17 双端 fixture 和 1/1 原生 UI 结果，不代表真实线上账号；T18 的真实账号续接、分页、不同账号隔离和撤权仍未验。
+  - 同账号本地重连补验（2026-12-07）：PC 与 iPhone 模拟器使用同一隔离账号查看正在运行的同一 Task；原生 UI 用例在断线前读到已持久化步骤，在进度事件到达后更新工作项，断线后恢复活动历史且事件游标不倒退。该验证复用 T17 双端 fixture 和 1/1 原生 UI 结果，不代表真实线上账号；真实账号下的续接、分页、不同账号隔离和撤权仍未验。
+  - 本地活动边界补验（2026-12-07）：iPhone 17/iOS 27.2 原生模拟器定向运行 `testTaskActivityResumesInterruptedIncrementalPageWithoutLosingHistory`、`testTaskActivityRevocationRemovesPreviouslyVisibleContentAndMetadata`、`testTaskActivityRestrictedContentRemovesPreviouslyVisibleContentAndMetadata`、`testTaskActivityDoesNotSurviveAccountSwitchForSameTaskAndRecordIDs`，`xcodebuild test` 结果 4/4 通过（xcresult：`/tmp/morde-t18-ios-activity-20261207.xcresult`）。覆盖中断页按原 cursor 恢复且不重复记录、撤权/受限后清除正文与元数据、账号切换后同 ID 不串读；均为本地 app fixture，不能替代真实非生产账号从 PC 到 iOS 的服务端授权验收，T18 保持进行中。
 
 - [ ] **T19（进行中，依赖 T08–T18）完成长任务与双端闭环验收**
   - 修改：本地隔离测试材料与项目指定验证记录；固定候选代码、模型、权限、预算与样例，运行普通对话、超窗口追问、两子 Agent 并行、结果交付、过程追问、指定修改/停止、客户端关闭重连、Worker 重启和未知操作对账。检查两条真实交付：含糊需求到可评审成果、缺陷先复现再修复及回归。
