@@ -64,12 +64,15 @@ func TestConversationRouteObservabilityCorrelatesRetryAndAppliedDirectReply(t *t
 	for i, event := range []string{"route_model_retry", "route_applied"} {
 		span := spans[i]
 		if span.Name != "morde.conversation.route" || span.SpanContext.TraceID().String() != traceID ||
-			span.Parent.SpanID().String() != spanID || len(span.Events) != 1 || span.Events[0].Name != event {
+			span.Parent.SpanID().String() != spanID || len(span.Events) != 3 ||
+			span.Events[0].Name != "route_snapshot_loaded" || span.Events[1].Name != "route_context_ready" || span.Events[2].Name != event {
 			t.Fatalf("attempt %d not correctly correlated: %+v", i, span)
 		}
-		for _, field := range span.Events[0].Attributes {
-			if strings.Contains(field.Value.String(), "PRIVATE_") {
-				t.Fatal("trace contains conversation data")
+		for _, traceEvent := range span.Events {
+			for _, field := range traceEvent.Attributes {
+				if strings.Contains(field.Value.String(), "PRIVATE_") {
+					t.Fatal("trace contains conversation data")
+				}
 			}
 		}
 	}

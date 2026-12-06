@@ -131,6 +131,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if err != nil {
 		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
 	}
+	conversationRouteStage(routeCtx, "route_snapshot_loaded")
 	if snapshot.ResultReviewSuperseded {
 		return true, nil
 	}
@@ -288,6 +289,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		return true, w.failRoute(ctx, claim, "message_too_long",
 			conversationRouteBudgetDiagnostic(err, "worker_context_fit", contextWindow, capacityKnown, classifyContext))
 	}
+	conversationRouteStage(routeCtx, "route_context_ready")
 	if claim.Input.ResponseMode == app.ConversationResponseLongForm {
 		generator, ok := w.options.Models.(app.ConversationRouteLongReplyGenerator)
 		if !ok {

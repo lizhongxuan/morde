@@ -21,6 +21,13 @@ import (
 const taskExperienceMaxAge = 30 * 24 * time.Hour
 const taskExperienceMaxMethodBytes = 1200
 
+var taskExperienceOneTimeExceptionPhrases = []string{
+	"仅此一次", "只此一次", "只允许这一次", "只允许本次", "仅适用于本次任务", "仅适用于当前任务",
+	"仅限本次使用", "本次例外", "这次例外", "这次破例", "此次破例", "临时例外", "一次性例外", "本次特殊处理",
+	"only this time", "just this once", "one-time exception", "one time exception", "one-off exception",
+	"temporary exception", "exception for this task", "for this task only", "for this run only", "not a general rule",
+}
+
 type TaskExperienceSkillCandidateService struct {
 	tasks    taskExperienceCandidateTaskReader
 	shadow   taskExperienceCandidateShadow
@@ -277,7 +284,8 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 			}
 		}
 		method = strings.TrimSpace(value.Result[claim.StartByte:claim.EndByte])
-		if method == "" || !utf8.ValidString(method) || cloudDSHHistoryCredentialPattern.MatchString(method) {
+		if method == "" || !utf8.ValidString(method) || cloudDSHHistoryCredentialPattern.MatchString(method) ||
+			taskExperienceContainsOneTimeException(method) {
 			return taskExperienceEvidence{}, "", false
 		}
 	}
@@ -288,6 +296,16 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 		TaskID: value.ID, TaskRevision: evidence.TaskRevision, ResultSequence: evidence.EventSequence,
 		ResultSHA256: evidence.ResultSHA256, MessageID: msg.ID, ClaimID: claimID,
 	}, method, true
+}
+
+func taskExperienceContainsOneTimeException(method string) bool {
+	normalized := strings.ToLower(method)
+	for _, phrase := range taskExperienceOneTimeExceptionPhrases {
+		if strings.Contains(normalized, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // Older non-streaming final rows have no output fields. Only an exact

@@ -173,6 +173,19 @@ func TestTaskExperienceCandidateLifecyclePostgresIntegration(t *testing.T) {
 	if err != nil || stored.Revision != 7 || decodeT24SkillCandidate(t, stored).Status != personal.SkillCandidatePending {
 		t.Fatalf("final candidate state=%+v err=%v; want user-withdrawn revision 7", stored, err)
 	}
+	if _, err := personalData.ApplyPersonalMutation(ctx, ownerPrincipal, app.PersonalMutationCommand{
+		MutationID: "t24-candidate-delete-withdrawal-1", ObjectType: personal.ObjectTypeSkillCandidate,
+		ObjectID: candidate.ObjectID, BaseRevision: 7, Delete: true,
+	}); err != nil {
+		t.Fatalf("permanently withdraw candidate: %v", err)
+	}
+	readT24Skill(t, ctx, broker, ownerClaim, candidate.ObjectID, "call_t24_deleted_skill", false)
+	var shadowState string
+	var shadowVersion int64
+	if err := pool.QueryRow(ctx, `SELECT state,version FROM task_experience_shadow WHERE task_id=$1 AND claim_id='c1'`,
+		sourceTask.Task.ID).Scan(&shadowState, &shadowVersion); err != nil || shadowState != "revoked" || shadowVersion != 2 {
+		t.Fatalf("deleted candidate shadow state=%q version=%d err=%v; want permanent revocation", shadowState, shadowVersion, err)
+	}
 }
 
 func newT24IsolatedStore(t *testing.T) (*postgres.Store, *pgxpool.Pool) {

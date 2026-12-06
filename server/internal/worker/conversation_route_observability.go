@@ -17,6 +17,14 @@ const conversationRouteTraceLookupTimeout = 100 * time.Millisecond
 
 type conversationRouteDiagnosticKey struct{}
 
+// Stage names are fixed constants at the call sites. Never attach message,
+// prompt, model output, or other user content to these timing events.
+func conversationRouteStage(ctx context.Context, stage string) {
+	if _, ok := ctx.Value(conversationRouteDiagnosticKey{}).(*zap.Logger); ok {
+		trace.SpanFromContext(ctx).AddEvent(stage)
+	}
+}
+
 func (w *ConversationRouteWorker) startConversationRouteTrace(ctx context.Context, claim app.ConversationRouteClaim) (context.Context, func(error)) {
 	if w.options.TracerProvider == nil || w.options.ObservabilityContext == nil {
 		return ctx, func(error) {}

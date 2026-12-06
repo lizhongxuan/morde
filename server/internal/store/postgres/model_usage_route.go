@@ -322,6 +322,9 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND a
 	expected.Candidates = value.Candidates
 	expected.RequestCandidates = value.RequestCandidates
 	expected.AggregationCandidates = value.AggregationCandidates
+	// This only selects the bounded model-input projection. Candidate identity,
+	// authorization and contents above are still revalidated from the snapshot.
+	expected.CompactPriorRequestPreviews = value.CompactPriorRequestPreviews
 	expected.CandidateSetIncomplete = value.CandidateSetIncomplete
 	expected.TaskCandidateSetIncomplete = value.TaskCandidateSetIncomplete
 	expected.RequestCandidateSetIncomplete = value.RequestCandidateSetIncomplete

@@ -41,6 +41,7 @@ const MaxConversationResultReviewReplyRunes = 16_384
 const MaxConversationRouteDependencies = 4
 const MaxConversationRouteAggregateMessages = 8
 const conversationRoutePreviewBytes = 4096
+const conversationRouteInactiveRequestPreviewBytes = 1024
 const ConversationRouteCurrentMessagePreviewBytes = 2048
 const ConversationRouteHistoryPreviewBytes = 2048
 const ConversationRouteTaskMessageInlineBytes = 4096
@@ -244,6 +245,9 @@ type ConversationRouteContext struct {
 	AggregationCandidates         []ConversationRouteAggregationCandidate
 	ResultReview                  *ConversationTaskResultReview
 	FailureDiagnosis              *ConversationRouteFailureDiagnosis `json:"-"`
+	// Set only for a new coordinator checkpoint, or when recovering one that
+	// already used this projection. Older checkpoints keep their original input.
+	CompactPriorRequestPreviews bool `json:"-"`
 }
 
 // ConversationRouteFailureDiagnosis contains only verified, allowlisted facts
@@ -467,6 +471,23 @@ type conversationRoutePersonalPreferenceModelInput struct {
 
 func conversationRouteTextPreview(value string) (string, bool) {
 	return ConversationRouteTextPreview(value, conversationRoutePreviewBytes)
+}
+
+func conversationRouteShouldCompactPriorRequest(value ConversationRouteContext, candidate ConversationRouteRequestCandidate) bool {
+	return !candidate.SameAuthorization && candidate.MessageID != value.PreviousMessageID &&
+		(candidate.TaskID == "" || candidate.TaskID != value.ReferenceTaskID) &&
+		len(candidate.Content) > 2*conversationRouteInactiveRequestPreviewBytes
+}
+
+// ConversationRouteHasCompactablePriorRequests avoids a second serialization
+// when the route input would be identical under either checkpoint projection.
+func ConversationRouteHasCompactablePriorRequests(value ConversationRouteContext) bool {
+	for _, candidate := range value.RequestCandidates {
+		if conversationRouteShouldCompactPriorRequest(value, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func conversationRoutePersonalPreferencesModelInput(snapshot *ConversationRoutePersonalPreferenceSnapshot) *conversationRoutePersonalPreferenceModelInput {
@@ -869,6 +890,13 @@ func ConversationRouteModelRequest(value ConversationRouteContext) (ModelRequest
 	priorRequests := make([]conversationRouteModelRequestCandidate, len(value.RequestCandidates))
 	for index, candidate := range value.RequestCandidates {
 		content, contentTruncated := conversationRouteTextPreview(candidate.Content)
+		if value.CompactPriorRequestPreviews && conversationRouteShouldCompactPriorRequest(value, candidate) {
+			content, _ = ConversationRouteTextPreview(content, conversationRouteInactiveRequestPreviewBytes)
+			contentTruncated = true
+			// A preview cannot prove that omitted historical details were absent.
+			input.HistoryIncomplete = true
+			historyIncompleteForSearch = true
+		}
 		contentTruncated = contentTruncated || candidate.ContentTruncated
 		truncated = truncated || contentTruncated
 		priorRequests[index] = conversationRouteModelRequestCandidate{MessageID: candidate.MessageID, Sequence: candidate.Sequence,

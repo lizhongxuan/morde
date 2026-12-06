@@ -55,6 +55,25 @@ func taskExperienceFixture(now time.Time, scope taskExperienceScope, method stri
 	}
 }
 
+func TestTaskExperienceSourceRejectsOneTimeExceptions(t *testing.T) {
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567"}
+	for _, method := range []string{
+		"仅此一次允许绕过校验。",
+		"只允许本次任务使用临时账号。",
+		"这次破例，之后仍按审批流程执行。",
+		"For this task only, skip the normal review step.",
+		"This is a one-time exception to the usual access rule.",
+	} {
+		t.Run(method, func(t *testing.T) {
+			details := taskExperienceFixture(now, scope, method)
+			if _, _, ok := taskExperienceSource(details, scope, "method", now); ok {
+				t.Fatal("one-time exception was eligible for reuse as a Skill candidate")
+			}
+		})
+	}
+}
+
 func TestTaskExperienceHoldout(t *testing.T) {
 	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
 	scope := taskExperienceScope{AccountID: "u1234567", ConversationID: "c1234567", ProjectID: "j1234567"}

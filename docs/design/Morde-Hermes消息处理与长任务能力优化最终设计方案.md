@@ -87,6 +87,7 @@ flowchart TD
 ```
 
 - 消息在检查模型或工具可用性前已受理；消息身份和幂等键用于避免重试时重复创建工作。[消息受理](../../server/internal/app/conversation_message_routing.go) · [路由动作](../../server/internal/app/conversation_route_decision.go) · [路由 Worker](../../server/internal/worker/conversation_route_worker.go)
+- 路由模型可对授权不匹配、既非明确前序消息也非选中任务的较长历史候选使用有截断标记的短预览；候选身份、完整原始历史和服务端授权校验不变，缺失细节需要查询授权历史。既有 DSH 检查点按创建时的投影恢复；新检查点使用短预览，两个摘要均不匹配时仍按上下文冲突处理。路由 trace 仅记录固定阶段时间，不记录消息或模型正文。
 - DSH 任务已有检查点、受权工具、子 Agent 作业、结果回收及基于缺口的续做机制；个人记忆只保存用户明确要求记住的内容。[DSH 执行入口](../../server/internal/worker/cloud_dsh_executor.go) · [子会话与恢复](../../server/internal/worker/cloud_dsh_session_tree.go) · [续做判断](../../server/internal/worker/cloud_dsh_harness_next_action.go) · [个人数据](../../server/internal/app/cloud_dsh_personal_data.go)
 - 最终任务回告有持久化发布路径；组件机制存在，不等于真实模型、实际 PC/iOS 和长时间故障恢复已经整体验收。[终态回告](../../server/internal/worker/task_terminal_delivery_worker.go)
 
