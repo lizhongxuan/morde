@@ -2563,16 +2563,18 @@ function TaskEventStream({ tasks, onState }: {
 }) {
   const client = useQueryClient();
   const cursors = useRef(new Map<string, number>());
+  const reconnectAttempts = useRef({ signature: '', count: 0 });
   const [generation, setGeneration] = useState(0);
   const watchedTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status)).slice(0, maxTaskEventStreams);
   const taskIDs = watchedTasks.map((task) => task.id);
   const taskSignature = taskIDs.join(',');
   const tasksByID = new Map(watchedTasks.map((task) => [task.id, task]));
   const tasksByIDRef = useRef(tasksByID);
-  tasksByIDRef.current = tasksByID;
+  useLayoutEffect(() => { tasksByIDRef.current = tasksByID; });
   useEffect(() => {
     const ids = taskSignature ? taskSignature.split(',') : [];
     if (!ids.length) return;
+    if (reconnectAttempts.current.signature !== taskSignature) reconnectAttempts.current = { signature: taskSignature, count: 0 };
     for (const id of ids) {
       const task = tasksByIDRef.current.get(id);
       if (task) cursors.current.set(id, Math.max(cursors.current.get(id) ?? 0, task.event_sequence));
@@ -2584,6 +2586,11 @@ function TaskEventStream({ tasks, onState }: {
     const snapshotRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
     const workDetailRefreshes = new Set<string>();
     const messageRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const nextReconnectDelay = () => {
+      const delays = [3_000, 5_000, 10_000, 30_000, 60_000];
+      const attempt = reconnectAttempts.current.count++;
+      return delays[Math.min(attempt, delays.length - 1)];
+    };
     const queueConversationMessageRefresh = (conversationID: string) => {
       if (messageRefreshes.has(conversationID)) return;
       messageRefreshes.set(conversationID, setTimeout(() => {
@@ -2648,6 +2655,7 @@ function TaskEventStream({ tasks, onState }: {
     };
     const consumeEvent = (type: string, eventData: string) => {
         if (disposed || resyncing) return;
+        reconnectAttempts.current.count = 0;
         let value: unknown;
         try { value = JSON.parse(eventData); } catch { return; }
         if (type === 'task.snapshot_required') {
@@ -2681,12 +2689,19 @@ function TaskEventStream({ tasks, onState }: {
         }
     };
     const connect = async () => {
+      let connectedAt = 0;
       try {
         const params = new URLSearchParams({ ids: ids.join(','), after: JSON.stringify(Object.fromEntries(ids.map((id) => [id, cursors.current.get(id) ?? 0]))) });
         const response = await requestFetch(`/api/tasks/events/stream?${params.toString()}`, {
           headers: { accept: 'text/event-stream' }, signal: controller.signal,
         });
         if (!response.ok) {
+          if (response.status === 410) { resync(ids, nextReconnectDelay()); return; }
+          if ([401, 403, 404, 405, 501].includes(response.status)) {
+            if (!disposed) for (const id of ids) onState(id, 'disconnected');
+            if ([404, 405, 501].includes(response.status)) retry = setTimeout(() => setGeneration((value) => value + 1), 5 * 60_000);
+            return;
+          }
           const traceID = response.headers.get('x-trace-id');
           const reference = traceID && /^[0-9a-f]{32}$/.test(traceID) ? `; trace ID ${traceID}` : '';
           throw new ApiError({ message: `Task event stream failed (HTTP ${response.status})${reference}`,
@@ -2694,13 +2709,21 @@ function TaskEventStream({ tasks, onState }: {
             details: { request_id: response.headers.get('x-request-id'), trace_id: traceID } });
         }
         if (!response.body) throw new ApiError({ message: 'Task event stream response has no body', code: 'unavailable', status: response.status });
+        connectedAt = Date.now();
         if (!disposed && !resyncing) for (const id of ids) onState(id, 'connected');
         await consumeServerSentEvents(response, (event) => {
           if (taskEventTypes.includes(event.event as (typeof taskEventTypes)[number])) consumeEvent(event.event, event.data);
         }, controller.signal);
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(ids, 1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) {
+          if (Date.now() - connectedAt >= 10_000) reconnectAttempts.current.count = 0;
+          resync(ids, nextReconnectDelay());
+        }
       } catch {
-        if (!disposed && !resyncing && !controller.signal.aborted) resync(ids, 1500);
+        if (!disposed && !resyncing && !controller.signal.aborted) {
+          for (const id of ids) onState(id, 'disconnected');
+          if (connectedAt) resync(ids, nextReconnectDelay());
+          else retry = setTimeout(() => setGeneration((value) => value + 1), nextReconnectDelay());
+        }
       }
     };
     void connect();
@@ -3465,6 +3488,7 @@ export function Assistant() {
     enabled: Boolean(conversationID),
     refetchInterval: (query) => {
       if (isResourceNoLongerAccessible(query.state.error)) return false;
+      if (query.state.error) return isTransientNetworkError(query.state.error) ? 30_000 : false;
       const activeMessages = query.state.data?.pages.flatMap((page) => page.items).filter((item) =>
         item.routing_status === 'pending' || item.routing_status === 'processing' || item.routing_status === 'cancel_requested' || item.routing_status === 'waiting_adjustment' ||
         ['queued', 'running', 'waiting_user'].includes(conversationToolActivity(item)?.status ?? '')) ?? [];
@@ -3476,7 +3500,26 @@ export function Assistant() {
       return needsPolling || !taskEventsConnected ? 15_000 : false;
     },
   });
-  const conversationContentAccessRevoked = isResourceNoLongerAccessible(messages.error);
+  const messageReadScope = JSON.stringify([user?.id ?? '', capabilities.data?.service_instance_id ?? '', conversationID ?? '']);
+  const [lastMessageReadFailure, setLastMessageReadFailure] = useState<{ scope: string; error: unknown } | null>(null);
+  useEffect(() => {
+    if (!conversationID) return undefined;
+    let active = true;
+    const key = ['conversation-messages', conversationID] as const;
+    const unsubscribe = client.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.query.queryKey[0] !== key[0] || event.query.queryKey[1] !== key[1]) return;
+      if (event.action.type === 'error') setLastMessageReadFailure({ scope: messageReadScope, error: event.query.state.error });
+      else if (event.action.type === 'success' && !event.action.manual) setLastMessageReadFailure((previous) => previous?.scope === messageReadScope ? null : previous);
+    });
+    queueMicrotask(() => {
+      const state = active ? client.getQueryState(key) : undefined;
+      if (state?.status === 'error') setLastMessageReadFailure({ scope: messageReadScope, error: state.error });
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [client, conversationID, messageReadScope]);
+  const messageReadError = messages.isError ? messages.error : lastMessageReadFailure?.scope === messageReadScope
+    ? lastMessageReadFailure.error : null;
+  const conversationContentAccessRevoked = isResourceNoLongerAccessible(messageReadError);
   const conversationMessageItems = conversationContentAccessRevoked ? [] : flattenConversationPages(messages.data);
   const routingRetryCapabilityConfirmed = capabilities.isSuccess && !capabilities.isError && !capabilities.isFetching
     && Boolean(capabilities.data?.service_instance_id)
@@ -3503,12 +3546,12 @@ export function Assistant() {
   }) });
   const retrySnapshotNeedsRefresh = routingRetryEligibilityQueries.some((query) => retryEligibilityNeedsRefresh(query.data));
   useEffect(() => {
-    if (!conversationID || !retrySnapshotNeedsRefresh) return;
+    if (!conversationID || !retrySnapshotNeedsRefresh || messageReadError) return;
     const refreshMessages = () => void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
     refreshMessages();
     const timer = window.setInterval(refreshMessages, 10_000);
     return () => window.clearInterval(timer);
-  }, [client, conversationID, retrySnapshotNeedsRefresh]);
+  }, [client, conversationID, messageReadError, retrySnapshotNeedsRefresh]);
   const routingRetryEligibilityByMessageID = new Map(routingRetryCandidateMessages.map((item, index) =>
     [item.id, routingRetryEligibilityQueries[index]] as const));
   const [unknownRetryConfirmation, setUnknownRetryConfirmation] = useState<{ messageID: string; warning: string } | null>(null);
@@ -3802,6 +3845,7 @@ export function Assistant() {
       conversationReplyRefreshAttempts.current = null;
       return;
     }
+    if (messageReadError) return;
     if (conversationReplyRefreshAttempts.current?.key !== conversationReplyRefreshKey) {
       conversationReplyRefreshAttempts.current = { key: conversationReplyRefreshKey, count: 0 };
     }
@@ -3828,7 +3872,7 @@ export function Assistant() {
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [client, conversationID, conversationReplyRefreshKey]);
+  }, [client, conversationID, conversationReplyRefreshKey, messageReadError]);
   const tasksByID = new Map(tasks.map((task) => [task.id, task]));
   const activePanelTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status));
   const selectedActiveTask = activePanelTasks.find((task) => task.id === taskDetailTaskID);
@@ -3848,7 +3892,6 @@ export function Assistant() {
     { failed: execution.isError, error: execution.error },
     { failed: Boolean(conversationID) && conversationDetail.isError, error: conversationDetail.error },
     { failed: Boolean(mainConversationID) && mainConversationDetail.isError, error: mainConversationDetail.error },
-    { failed: Boolean(conversationID) && messages.isError, error: messages.error },
     { failed: Boolean(conversationID) && conversationTasks.isError, error: conversationTasks.error },
     { failed: taskPanelOpen && taskPanelTab === 'tasks' && accountTasks.isError, error: accountTasks.error },
     { failed: Boolean(user?.id) && waitingAccountTasks.isError, error: waitingAccountTasks.error },
@@ -5800,6 +5843,17 @@ export function Assistant() {
       ?? (conversationID ? '对话' : selectedLocalDraftKey ? '新旁聊' : mainConversationNeedsSelection ? '选择主会话'
         : mainConversation.isError && !isTransientNetworkError(mainConversation.error) ? '主会话暂不可用' : '主会话');
   const showConversationWelcome = Boolean(conversationID && messages.isSuccess && displayMessages.length === 0 && pendingMessages.length === 0);
+  const messageReadOffline = messages.fetchStatus === 'paused' || networkAvailability === 'offline' || !desktopSessionConnected;
+  const showMessageReadProblem = !conversationContentAccessRevoked &&
+    (Boolean(messageReadError) && !messages.isFetchNextPageError || messages.isPending && messageReadOffline);
+  const messageReadNotice = <div className="error-card" role="alert" aria-label="消息读取失败">
+    <div><strong>暂时无法读取消息</strong>
+      <p>{messageReadOffline || isTransientNetworkError(messageReadError)
+        ? '请检查网络连接，恢复后可以重试。' : '服务暂时无法读取这段对话，请稍后重试。'}</p>
+      {messages.data && <p>当前显示最近一次读取的消息。</p>}</div>
+    <button type="button" className="button button-secondary" disabled={messages.isFetching}
+      onClick={() => void messages.refetch()}>{messages.isFetching ? '正在重试…' : '重试读取消息'}</button>
+  </div>;
   const conversationWelcome = <div className="assistant-welcome"><span className="assistant-mark assistant-logo" aria-hidden="true" />
     {mainConversationNeedsSelection ? <><h2>选择一条旧对话</h2><p>检测到多条旧个人对话。请从左侧旁聊中选择一条设为主会话；其他记录不会被合并或删除。</p></>
       : selectedLocalDraftKey || mainConversation.data?.status === 'ready' ? <><h2>今天想聊些什么？</h2><p>告诉我你想完成的事情。</p></>
@@ -6034,12 +6088,11 @@ export function Assistant() {
           {conversationContentAccessRevoked ? <div className="empty-card" role="alert">
             <strong>当前对话内容暂不可访问。</strong><p className="muted">可以重试，或从左侧切换其他会话。</p>
             <button type="button" className="button button-secondary" onClick={() => void messages.refetch()}>重试读取对话</button>
-          </div> : messages.isPending && displayMessages.length === 0 ? <div className="loading-card" role="status">正在加载消息…</div>
-            : messages.isError && displayMessages.length === 0 ? isTransientNetworkError(messages.error) ? <div className="loading-card" role="status">正在加载消息…</div>
-              : <FloatingError className="error-card" role="alert">{errorDetails(messages.error).message}<button type="button" className="button button-secondary" onClick={() => void messages.refetch()}>重试</button></FloatingError>
+          </div> : showMessageReadProblem && displayMessages.length === 0 ? messageReadNotice
+            : messages.isPending && displayMessages.length === 0 ? <div className="loading-card" role="status">正在加载消息…</div>
               : <div className="message-list">
                 {showConversationWelcome && conversationWelcome}
-                {messages.isError && !isTransientNetworkError(messages.error) && <FloatingError className="error-inline" role="alert">{errorDetails(messages.error).message}<button type="button" className="button button-small button-secondary" onClick={() => void messages.refetch()}>重试</button></FloatingError>}
+                {showMessageReadProblem && messageReadNotice}
                 {messages.hasNextPage && <div className="conversation-history-load">
                   {messages.isFetchNextPageError && !isTransientNetworkError(messages.error) && <FloatingError className="error-inline" role="alert">更早的消息暂不可用：{errorDetails(messages.error).message}</FloatingError>}
                   <button type="button" className="button button-small button-secondary" disabled={messages.isFetchingNextPage}

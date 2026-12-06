@@ -5248,8 +5248,9 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
     expect(await screen.findByText('受限任务成果')).toBeInTheDocument();
 
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
     readMessages.mockRejectedValueOnce(new ApiError({ message: 'Conversation access was revoked', code: 'not_found', status: 404 }))
-      .mockResolvedValueOnce({ items: [privateMessage], next_cursor: null });
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
     await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
     await waitFor(() => expect(client.getQueryState(['conversation-messages', conversation.id])?.status).toBe('error'));
     expect(within(document.querySelector('.conversation-view')!).getByRole('alert')).toHaveTextContent('当前对话内容暂不可访问。');
@@ -5259,6 +5260,9 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText('private/report.md')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '重试读取对话' }));
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    expect(screen.queryByText('受限会话消息正文')).not.toBeInTheDocument();
+    await act(async () => { finishRetry!({ items: [privateMessage], next_cursor: null }); });
     expect(await screen.findByText('受限会话消息正文')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '文件' }));
     expect(await screen.findByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
@@ -5284,6 +5288,125 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
     expect(screen.queryByText('当前对话内容暂不可访问。')).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['service error', new ApiError({ message: 'internal detail', code: 'invalid_state', status: 409 })],
+    ['network failure', new TypeError('Failed to fetch')],
+  ])('keeps the message error visible while retrying a %s', async (_label, failure) => {
+    mockCommon({ conversations: [conversation] });
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(failure)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const failureCard = await screen.findByRole('alert', { name: '消息读取失败' });
+    expect(failureCard).toHaveTextContent('暂时无法读取消息');
+    expect(failureCard).not.toHaveTextContent('internal detail');
+    await user.click(within(failureCard).getByRole('button', { name: '重试读取消息' }));
+    expect(screen.getByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    expect(screen.queryByText('正在加载消息…')).not.toBeInTheDocument();
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    await act(async () => { finishRetry!({ items: [{ ...message, task_id: undefined, content: '消息已恢复' }], next_cursor: null }); });
+    expect(await screen.findByText('消息已恢复')).toBeInTheDocument();
+    expect(screen.queryByRole('alert', { name: '消息读取失败' })).not.toBeInTheDocument();
+  });
+
+  it('keeps cached messages visible with a stable error during a failed refresh', async () => {
+    const cached = { ...message, content: '先前已读取的消息' };
+    mockCommon({ conversations: [conversation], messages: [cached] });
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const { client } = renderPage();
+    expect(await screen.findByText(cached.content)).toBeInTheDocument();
+    readMessages.mockRejectedValueOnce(new ApiError({ message: 'internal detail', code: 'invalid_state', status: 409 }));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
+    expect(screen.getByText(cached.content)).toBeInTheDocument();
+    expect(await screen.findByRole('alert', { name: '消息读取失败' })).toHaveTextContent('当前显示最近一次读取的消息。');
+    expect(screen.queryByText('当前状态不允许此操作')).not.toBeInTheDocument();
+  });
+
+  it('does not treat a local message update as a successful server read', async () => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }));
+    const { client } = renderPage();
+    expect(await screen.findByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    act(() => client.setQueryData(['conversation-messages', conversation.id], {
+      pages: [{ items: [{ ...message, task_id: undefined, content: '本机待确认的消息' }], next_cursor: null }], pageParams: [undefined],
+    }));
+    expect(await screen.findByText('本机待确认的消息')).toBeInTheDocument();
+    expect(screen.getByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+  });
+
+  it('stops reconnecting when the server does not support the task event stream', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(1));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 3_500)); });
+    expect(streamRequests).toBe(1);
+  }, 8_000);
+
+  it('reconnects after a temporary event stream failure and refreshes the conversation on a new event', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        if (streamRequests === 1) return Promise.resolve(new Response(null, { status: 503 }));
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(2), { timeout: 6_000 });
+    const previousReads = readMessages.mock.calls.length;
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode(`event: task.message\ndata: ${JSON.stringify({ task_id: running.id, sequence: 4 })}\n\n`));
+    });
+    await waitFor(() => expect(readMessages.mock.calls.length).toBeGreaterThan(previousReads), { timeout: 3_000 });
+  }, 10_000);
+
+  it('refreshes the task snapshot when the event cursor has expired', async () => {
+    const running = { ...task, status: 'running' as const, result: null, finished_at: null, event_sequence: 3 };
+    mockCommon({ conversations: [conversation], messages: [message] });
+    vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: [running], next_cursor: null, pending_count: 0 });
+    const readTask = vi.spyOn(portalApi, 'task').mockResolvedValue(running);
+    const fallbackFetch = globalThis.fetch;
+    let streamRequests = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamRequests++;
+        if (streamRequests === 1) return Promise.resolve(new Response(null, { status: 410 }));
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start() {} }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(streamRequests).toBe(2), { timeout: 6_000 });
+    expect(readTask.mock.calls.length).toBeGreaterThanOrEqual(2);
+  }, 10_000);
 
   it('accepts a message even when the runtime is stopping', async () => {
     mockCommon({ conversations: [conversation] });
