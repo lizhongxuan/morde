@@ -212,7 +212,7 @@ func TestCloudDSHPersonalChildRecoveryAfterNodeRestart(t *testing.T) {
 	executorOptions := func(manager *CloudDSHAccountRuntimeManager) CloudDSHExecutorOptions {
 		return CloudDSHExecutorOptions{
 			ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: supervisorID,
-			AccountRuntimes: manager, Instances: instances, Checkpoints: checkpoints, Children: children,
+			AccountRuntimes: manager, Instances: instances, Checkpoints: checkpoints, Children: children, SummarySealer: sealer,
 			Models: model, Tools: broker, Completion: broker,
 		}
 	}

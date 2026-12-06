@@ -26,6 +26,8 @@ const (
 	nestedBetaCall        = "nested-beta"
 	nestedAlphaOutput     = "nested-alpha-output"
 	nestedBetaOutput      = "nested-beta-output"
+	nestedAlphaGet        = "nested-alpha-get"
+	nestedBetaGet         = "nested-beta-get"
 	nestedAllowedTool     = "nested_allowed_read"
 	nestedForbiddenTool   = "nested_not_delegated"
 	nestedRootResult      = "Root verified nested-alpha-result and nested-beta-result."
@@ -94,7 +96,7 @@ func TestCloudDSHNestedCoordinatorRunsIndependentWorkersConcurrently(t *testing.
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: supervisorID, AccountRuntimes: runtimes, Instances: instances, Checkpoints: checkpoints,
 		Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: tools, Children: children, Completion: &parentSiblingCancelCompletion{store: store},
+		Tools: tools, Children: children, SummarySealer: sealer, Completion: &parentSiblingCancelCompletion{store: store},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +238,8 @@ func (model *nestedE2EModel) releaseWorkers() { model.releaseOnce.Do(func() { cl
 func (model *nestedE2EModel) snapshot() []string {
 	model.mu.Lock()
 	defer model.mu.Unlock()
-	return append([]string(nil), model.calls...)
+	start := max(0, len(model.calls)-5)
+	return append([]string(nil), model.calls[start:]...)
 }
 
 func (model *nestedE2EModel) Complete(ctx context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -284,7 +287,8 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 		return app.ModelResponse{}, fmt.Errorf("unexpected root turn %d", turn)
 	}
 	if parentID == call.Task.AgentRootSessionID {
-		if !tools[cloudDSHDelegateToolName] || !tools[cloudDSHJobOutputToolName] || !tools[nestedAllowedTool] || tools[nestedForbiddenTool] {
+		if !tools[cloudDSHDelegateToolName] || !tools[cloudDSHJobOutputToolName] || !tools[cloudDSHJobGetToolName] ||
+			!tools[nestedAllowedTool] || tools[nestedForbiddenTool] {
 			return app.ModelResponse{}, fmt.Errorf("coordinator tools violated parent subset: %v", tools)
 		}
 		switch turn {
@@ -317,18 +321,81 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 			if !okAlpha || !okBeta || !strings.Contains(alpha, "nested-alpha-result") || !strings.Contains(beta, "nested-beta-result") {
 				return app.ModelResponse{}, fmt.Errorf("coordinator did not receive both worker outputs: %q %q", alpha, beta)
 			}
-			return app.ModelResponse{Text: "Coordinator verified nested-alpha-result and nested-beta-result.", StopReason: "stop", Usage: usage}, nil
+			alphaJob, err := nestedBackgroundHandle(call.RawRequest, nestedAlphaCall)
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			betaJob, err := nestedBackgroundHandle(call.RawRequest, nestedBetaCall)
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			return response(
+				app.ModelToolCall{CallID: nestedAlphaGet, Name: cloudDSHJobGetToolName, Arguments: fmt.Sprintf(`{"job_id":%q}`, alphaJob)},
+				app.ModelToolCall{CallID: nestedBetaGet, Name: cloudDSHJobGetToolName, Arguments: fmt.Sprintf(`{"job_id":%q}`, betaJob)},
+			), nil
 		case 4:
+			alpha, okAlpha := f01ToolResult(call.RawRequest, nestedAlphaGet)
+			beta, okBeta := f01ToolResult(call.RawRequest, nestedBetaGet)
+			handoff, _ := nestedModelHandoff(call.RawRequest)
+			model.mu.Lock()
+			model.calls = append(model.calls, fmt.Sprintf("coordinator turn 4 job_get alpha_found=%t beta_found=%t handoff_present=%t",
+				okAlpha && alpha != "", okBeta && beta != "", handoff != ""))
+			model.mu.Unlock()
+			if okAlpha && okBeta {
+				var alphaResult, betaResult struct {
+					Status          string `json:"status"`
+					ResultAvailable bool   `json:"result_available"`
+					Result          struct {
+						Outcome    string `json:"outcome"`
+						Conclusion string `json:"conclusion"`
+					} `json:"result"`
+				}
+				if json.Unmarshal([]byte(alpha), &alphaResult) != nil || json.Unmarshal([]byte(beta), &betaResult) != nil ||
+					alphaResult.Status != "succeeded" || betaResult.Status != "succeeded" ||
+					!alphaResult.ResultAvailable || !betaResult.ResultAvailable ||
+					alphaResult.Result.Outcome != "complete" || betaResult.Result.Outcome != "complete" ||
+					alphaResult.Result.Conclusion != "nested-alpha-result" || betaResult.Result.Conclusion != "nested-beta-result" {
+					return app.ModelResponse{}, fmt.Errorf("coordinator received invalid structured child results: %q %q", alpha, beta)
+				}
+				return app.ModelResponse{Text: "Coordinator verified nested-alpha-result and nested-beta-result.", StopReason: "stop", Usage: usage}, nil
+			}
+			return app.ModelResponse{}, fmt.Errorf("coordinator request omitted structured job_get results: alpha_found=%t beta_found=%t handoff_present=%t",
+				okAlpha, okBeta, handoff != "")
+		case 5:
+			if err := nestedE2EVerifyJobGetResults(call.RawRequest); err != nil {
+				return app.ModelResponse{}, err
+			}
 			handoff, err := nestedModelHandoff(call.RawRequest)
 			if err != nil {
 				return app.ModelResponse{}, fmt.Errorf("read coordinator review handoff: %w", err)
 			}
-			if !strings.Contains(handoff, "nested-alpha-result") || !strings.Contains(handoff, "nested-beta-result") || strings.Count(handoff, `"status":"succeeded"`) != 2 {
-				return app.ModelResponse{}, fmt.Errorf("coordinator review did not include both actual successes: %q", handoff)
+			_, body, found := strings.Cut(handoff, "\n")
+			var jobs []struct {
+				Status string `json:"status"`
+				Output string `json:"output"`
+			}
+			if !found || json.Unmarshal([]byte(body), &jobs) != nil || len(jobs) != 2 {
+				return app.ModelResponse{}, fmt.Errorf("coordinator review handoff is invalid: %q", handoff)
+			}
+			seenAlpha, seenBeta := false, false
+			for _, job := range jobs {
+				seenAlpha = seenAlpha || job.Status == "succeeded" && strings.Contains(job.Output, "nested-alpha-result")
+				seenBeta = seenBeta || job.Status == "succeeded" && strings.Contains(job.Output, "nested-beta-result")
+			}
+			if !seenAlpha || !seenBeta {
+				return app.ModelResponse{}, fmt.Errorf("coordinator review omitted actual worker results: %q", handoff)
 			}
 			return app.ModelResponse{Text: "Coordinator verified nested-alpha-result and nested-beta-result.", StopReason: "stop", Usage: usage}, nil
 		}
-		return app.ModelResponse{}, fmt.Errorf("unexpected coordinator turn %d", turn)
+		alpha, okAlpha := f01ToolResult(call.RawRequest, nestedAlphaGet)
+		beta, okBeta := f01ToolResult(call.RawRequest, nestedBetaGet)
+		handoff, _ := nestedModelHandoff(call.RawRequest)
+		unexpected := fmt.Sprintf("unexpected coordinator turn %d get_results=%t/%t handoff_present=%t",
+			turn, okAlpha && alpha != "", okBeta && beta != "", handoff != "")
+		model.mu.Lock()
+		model.calls = append(model.calls, "model error: "+unexpected)
+		model.mu.Unlock()
+		return app.ModelResponse{}, errors.New(unexpected)
 	}
 	if turn != 1 || (title != nestedAlphaCall && title != nestedBetaCall) || !tools[nestedAllowedTool] ||
 		tools[nestedForbiddenTool] || tools[cloudDSHDelegateToolName] || tools[cloudDSHJobOutputToolName] {
@@ -341,10 +408,38 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.session_id=$3`, call.Task.TaskID, cal
 	}
 	select {
 	case <-model.release:
-		return app.ModelResponse{Text: title + "-result", StopReason: "stop", Usage: usage}, nil
+		return app.ModelResponse{Text: nestedE2EStructuredResult(title + "-result"), StopReason: "stop", Usage: usage}, nil
 	case <-ctx.Done():
 		return app.ModelResponse{}, ctx.Err()
 	}
+}
+
+func nestedE2EStructuredResult(conclusion string) string {
+	result, _ := json.Marshal(cloudDSHChildResultDocument{Version: 1, Outcome: "complete", Conclusion: conclusion,
+		Artifacts: []cloudDSHChildResultReference{}, VerificationEvidence: []cloudDSHChildResultReference{},
+		Gaps: []string{}, SourcesComplete: true})
+	return string(result)
+}
+
+func nestedE2EVerifyJobGetResults(raw json.RawMessage) error {
+	for _, expected := range []struct{ callID, conclusion string }{
+		{nestedAlphaGet, "nested-alpha-result"}, {nestedBetaGet, "nested-beta-result"},
+	} {
+		output, found := f01ToolResult(raw, expected.callID)
+		var result struct {
+			Status          string `json:"status"`
+			ResultAvailable bool   `json:"result_available"`
+			Result          struct {
+				Outcome    string `json:"outcome"`
+				Conclusion string `json:"conclusion"`
+			} `json:"result"`
+		}
+		if !found || json.Unmarshal([]byte(output), &result) != nil || result.Status != "succeeded" ||
+			!result.ResultAvailable || result.Result.Outcome != "complete" || result.Result.Conclusion != expected.conclusion {
+			return fmt.Errorf("coordinator received invalid structured result for %s: %q", expected.callID, output)
+		}
+	}
+	return nil
 }
 
 func nestedModelToolNames(raw json.RawMessage) (map[string]bool, error) {

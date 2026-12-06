@@ -911,7 +911,7 @@ func cloudDSHJobTools() []app.AgentToolDefinition {
 	cancel := job
 	return []app.AgentToolDefinition{
 		{ModelTool: app.ModelTool{Name: cloudDSHJobListToolName, Description: "List this task's delegated background jobs and their status.", Parameters: list}},
-		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get one delegated job's status and bounded, structured final result. An unavailable result includes explicit gaps and is not a conclusion.", Parameters: job}},
+		{ModelTool: app.ModelTool{Name: cloudDSHJobGetToolName, Description: "Get one delegated job's status and bounded, structured final result. A known failure may include a bounded failure_summary as the worker's reported reason; it is not a verified result. An unavailable result includes explicit gaps and is not a conclusion.", Parameters: job}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobOutputToolName, Description: "On demand, inspect committed delegated Agent process output after after_seq and optional after_offset. This paged output is for investigating a specific detail; it is not the default final result.", Parameters: output}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobCancelToolName, Description: "Cancel one delegated background job and wait for safe stop confirmation.", Parameters: cancel}},
 		{ModelTool: app.ModelTool{Name: cloudDSHJobMessageToolName, Description: "Send a focused correction to one named running background child. Delivery is reported applied only after the exact child checkpoint stores it; an unknown result is not retried automatically.", Parameters: message}},

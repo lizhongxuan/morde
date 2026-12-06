@@ -868,14 +868,70 @@ func TestConversationSummaryDSHMainAndSideChatsContinueAfterLongHistoryRestart(t
 		if err != nil || replayed {
 			t.Fatalf("accept conversation message %q: replayed=%t err=%v", clientID, replayed, err)
 		}
-		found, err := routeWorker.RunOnce(ctx)
-		if err != nil || !found {
-			t.Fatalf("route conversation message %q: found=%t err=%v", clientID, found, err)
-		}
-		var state, failureReason string
-		if err := pool.QueryRow(ctx, `SELECT state,failure_reason FROM conversation_message_routes WHERE message_id=$1`, message.ID).
-			Scan(&state, &failureReason); err != nil || state != "routed" {
-			t.Fatalf("message %q route state=%q failure_reason=%q err=%v", clientID, state, failureReason, err)
+		routeDeadline := time.Now().Add(30 * time.Second)
+		for {
+			var state, failureReason, aggregationState, leaseOwner string
+			var routeAttempt int64
+			var availableAfter, aggregationDeadline time.Time
+			if err := pool.QueryRow(ctx, `SELECT state,failure_reason,aggregation_state,route_attempt,available_after,aggregation_deadline,lease_owner
+FROM conversation_message_routes WHERE message_id=$1`, message.ID).
+				Scan(&state, &failureReason, &aggregationState, &routeAttempt, &availableAfter, &aggregationDeadline, &leaseOwner); err != nil {
+				t.Fatalf("read route state for message %q: %v", clientID, err)
+			}
+			if state == "routed" {
+				break
+			}
+			if state == "failed" {
+				t.Fatalf("message %q route failed: reason=%q aggregation=%q attempt=%d", clientID, failureReason, aggregationState, routeAttempt)
+			}
+			if time.Now().After(routeDeadline) {
+				modelCalls := make([]string, 0)
+				rows, queryErr := pool.Query(ctx, `SELECT source,state,personal_model,count(*) FROM model_call_ledger WHERE owner_id=$1
+GROUP BY source,state,personal_model ORDER BY source,state,personal_model`, owner.ID)
+				if queryErr == nil {
+					for rows.Next() {
+						var source, callState string
+						var personal bool
+						var count int
+						if rows.Scan(&source, &callState, &personal, &count) == nil {
+							modelCalls = append(modelCalls, fmt.Sprintf("%s/%s/personal=%t=%d", source, callState, personal, count))
+						}
+					}
+					rows.Close()
+				}
+				var tokenLimit int64
+				var maxConcurrent int32
+				budgetErr := pool.QueryRow(ctx, `SELECT token_limit,max_concurrent FROM model_account_budgets WHERE owner_id=$1`, owner.ID).
+					Scan(&tokenLimit, &maxConcurrent)
+				var routeCallStates []string
+				callRows, callQueryErr := pool.Query(ctx, `SELECT state,phase,attempt FROM conversation_route_model_calls WHERE message_id=$1 ORDER BY attempt`, message.ID)
+				if callQueryErr == nil {
+					for callRows.Next() {
+						var callState, phase string
+						var attempt int64
+						if callRows.Scan(&callState, &phase, &attempt) == nil {
+							routeCallStates = append(routeCallStates, fmt.Sprintf("%s/%s/%d", callState, phase, attempt))
+						}
+					}
+					callRows.Close()
+				}
+				modelClient.mu.Lock()
+				routeCalls, summaryCalls := modelClient.routeCalls, modelClient.summaryCalls
+				modelClient.mu.Unlock()
+				modelDiagnostics := routeModels.diagnostics(message.ID)
+				t.Fatalf("message %q route did not settle: state=%q failure_reason=%q aggregation=%q attempt=%d available_after=%s aggregation_deadline=%s lease_owner=%q model_calls=%v ledger_error=%v route_calls=%v route_query_error=%v account_budget=%d/%d budget_error=%v fake_calls=%d/%d model_diagnostics=%v",
+					clientID, state, failureReason, aggregationState, routeAttempt, availableAfter.Format(time.RFC3339Nano),
+					aggregationDeadline.Format(time.RFC3339Nano), leaseOwner, modelCalls, queryErr, routeCallStates, callQueryErr,
+					tokenLimit, maxConcurrent, budgetErr, routeCalls, summaryCalls, modelDiagnostics)
+			}
+			if _, err := routeWorker.RunOnce(ctx); err != nil {
+				t.Fatalf("route conversation message %q: %v", clientID, err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("route conversation message %q: %v", clientID, ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 		lastClientMessageIDs[conversationID] = clientID
 		return message.ID
@@ -1483,8 +1539,28 @@ func (*conversationContextE2EModelClient) Check(context.Context, app.ModelEndpoi
 }
 
 type conversationContextE2ERouteModels struct {
-	gateway      *app.ModelGatewayService
-	coordinators map[string]*CloudDSHConversationCoordinator
+	gateway              *app.ModelGatewayService
+	coordinators         map[string]*CloudDSHConversationCoordinator
+	mu                   sync.Mutex
+	diagnosticsByMessage map[string][]string
+}
+
+func (m *conversationContextE2ERouteModels) recordDiagnostic(messageID, stage string, err error) {
+	if err == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.diagnosticsByMessage == nil {
+		m.diagnosticsByMessage = make(map[string][]string)
+	}
+	m.diagnosticsByMessage[messageID] = append(m.diagnosticsByMessage[messageID], stage+":"+err.Error())
+	m.mu.Unlock()
+}
+
+func (m *conversationContextE2ERouteModels) diagnostics(messageID string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.diagnosticsByMessage[messageID]...)
 }
 
 type conversationContextE2ETaskStore struct{ *storepostgres.Store }
@@ -1520,17 +1596,23 @@ func (conversationContextE2ETaskStore) LoadDeferredTaskTarget(context.Context, t
 }
 
 func (m *conversationContextE2ERouteModels) ResolveConversationRouteModel(ctx context.Context, claim app.ConversationRouteClaim) (string, error) {
-	return m.coordinators[claim.Message.ConversationID].ResolveConversationRouteModel(ctx, claim)
+	modelID, err := m.coordinators[claim.Message.ConversationID].ResolveConversationRouteModel(ctx, claim)
+	m.recordDiagnostic(claim.Message.ID, "resolve_model", err)
+	return modelID, err
 }
 
 func (m *conversationContextE2ERouteModels) ResolveConversationRouteContextWindow(ctx context.Context,
 	claim app.ConversationRouteClaim, modelID string) (int, bool, error) {
-	return m.gateway.ResolveConversationRouteContextWindow(ctx, claim, modelID)
+	window, known, err := m.gateway.ResolveConversationRouteContextWindow(ctx, claim, modelID)
+	m.recordDiagnostic(claim.Message.ID, "resolve_context_window", err)
+	return window, known, err
 }
 
 func (m *conversationContextE2ERouteModels) ClassifyConversationRoute(ctx context.Context, claim app.ConversationRouteClaim,
 	value app.ConversationRouteContext) (app.ConversationRouteDecision, error) {
-	return m.coordinators[claim.Message.ConversationID].ClassifyConversationRoute(ctx, claim, value)
+	decision, err := m.coordinators[claim.Message.ConversationID].ClassifyConversationRoute(ctx, claim, value)
+	m.recordDiagnostic(claim.Message.ID, "classify", err)
+	return decision, err
 }
 
 func (m *conversationContextE2ERouteModels) ResolveConversationSummaryModel(ctx context.Context,

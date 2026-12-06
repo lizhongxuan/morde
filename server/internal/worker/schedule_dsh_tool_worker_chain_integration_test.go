@@ -188,7 +188,7 @@ func TestDSHScheduleToolCreatesDurableWorkAfterTheInitiatingRequestEnds(t *testi
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: "f01-schedule-tool-e2e", AccountRuntimes: accountRuntimes, Instances: instances,
 		Checkpoints: checkpoints, Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: tools, Children: children, Completion: toolBroker,
+		Tools: tools, Children: children, SummarySealer: sealer, Completion: toolBroker,
 	})
 	if err != nil {
 		cancelRequest()
@@ -514,7 +514,7 @@ func TestGoalBlockedOptInRunsOneShotScheduleThroughDSHOnce(t *testing.T) {
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		SupervisorID: "f01-goal-followup-e2e", AccountRuntimes: accountRuntimes, Instances: instances,
 		Checkpoints: checkpoints, Models: model, ToolCapabilities: cloudDSHTestToolCapability{allowed: true},
-		Tools: toolBroker, Children: children, Completion: toolBroker,
+		Tools: toolBroker, Children: children, SummarySealer: sealer, Completion: toolBroker,
 	})
 	if err != nil {
 		t.Fatalf("create Cloud DSH executor: %v", err)

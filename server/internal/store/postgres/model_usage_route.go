@@ -241,7 +241,16 @@ WHERE message_id=$1 AND actor_id=$2 AND state='settled' AND phase='normal' AND a
 			!bytes.Equal(snapshot.Summary.SourcesSHA256, value.SummarySourcesSHA256) {
 			return domain.NewError(domain.CodeConflict, "authorized route summary changed")
 		}
+		sourceReferences, sourceReferenceCount, sourceReferencesIncomplete, err :=
+			app.ProjectConversationRouteSummarySourceReferences(snapshot.Summary.Sources, snapshot.Summary.SourcesSHA256)
+		if err != nil || !reflect.DeepEqual(sourceReferences, value.SummarySourceRefs) ||
+			sourceReferenceCount != value.SummarySourceRefsCount || sourceReferencesIncomplete != value.SummarySourceRefsIncomplete {
+			return domain.NewError(domain.CodeConflict, "authorized route summary source references changed")
+		}
 		expected.SummaryText = value.SummaryText
+		expected.SummarySourceRefs = sourceReferences
+		expected.SummarySourceRefsCount = sourceReferenceCount
+		expected.SummarySourceRefsIncomplete = sourceReferencesIncomplete
 		expected.History = app.ConversationRouteHistoryWithoutSummarySources(expected.History, snapshot.Summary.Sources)
 	} else {
 		expected.SummaryVersion, expected.SummarySHA256, expected.SummarySourcesSHA256, expected.SummaryText = 0, nil, nil, ""

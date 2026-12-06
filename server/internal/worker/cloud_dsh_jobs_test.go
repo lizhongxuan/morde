@@ -99,6 +99,43 @@ func TestCloudDSHJobGetAcceptsInitialTaskRevisionZero(t *testing.T) {
 	}
 }
 
+func TestCloudDSHJobGetIncludesOnlyBoundedReportedFailureReason(t *testing.T) {
+	child, output := cloudDSHJobStructuredResultFixture(t)
+	child.Step.Status = task.StepFailed
+	child.Step.Summary = "MODEL_PROVIDER_ERROR\nprovider response included private request details"
+	child.ResultBytes, child.ResultSHA256 = 0, nil
+	encoded := cloudDSHJobResultWithOutput(child, output, nil, true)
+	var view cloudDSHJobResultEnvelope
+	if err := json.Unmarshal([]byte(encoded), &view); err != nil {
+		t.Fatal(err)
+	}
+	want := cloudDSHModelFailureSummary("MODEL_PROVIDER_ERROR")
+	if view.Status != "failed" || view.FailureSummary != want || view.ResultAvailable || view.ResultSchemaValid ||
+		view.BusinessClaimsVerified || !view.NeedsParentVerification || len(view.Gaps) == 0 ||
+		strings.Contains(encoded, "private request details") {
+		t.Fatalf("failed child projection = %+v, encoded=%s", view, encoded)
+	}
+
+	child.Step.Summary = "A worker reported a different, unclassified failure."
+	if view := cloudDSHJobResultWithOutputView(t, child, output); view.FailureSummary != "" {
+		t.Fatalf("unclassified child failure was promoted as a status reason: %+v", view)
+	}
+	child.CancelRequested = true
+	child.Step.Summary = "MODEL_PROVIDER_ERROR"
+	if view := cloudDSHJobResultWithOutputView(t, child, output); view.FailureSummary != "" || view.Status != "cancelled" {
+		t.Fatalf("cancelled child was assigned a provider failure reason: %+v", view)
+	}
+}
+
+func cloudDSHJobResultWithOutputView(t *testing.T, child app.AgentChildSession, output string) cloudDSHJobResultEnvelope {
+	t.Helper()
+	var view cloudDSHJobResultEnvelope
+	if err := json.Unmarshal([]byte(cloudDSHJobResultWithOutput(child, output, nil, true)), &view); err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
 func TestCloudDSHJobGetPreservesPartialFailedWaitingCancelledAndUnknownStatuses(t *testing.T) {
 	tests := []struct {
 		name          string

@@ -281,7 +281,7 @@ func TestCloudTaskSurvivesClientDisconnectAndPublishesItsPrivateWorkspaceView(t 
 	observedTools := &f01ObservedCloudDSHTools{CloudDSHToolBroker: toolBroker, store: store}
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-e2e-supervisor", AccountRuntimes: conversationRuntimeManager,
-		Instances: instances, Checkpoints: checkpointDiagnostics, Children: childSessions, Models: model, Tools: observedTools, Completion: toolBroker,
+		Instances: instances, Checkpoints: checkpointDiagnostics, Children: childSessions, SummarySealer: sealer, Models: model, Tools: observedTools, Completion: toolBroker,
 	})
 	if err != nil {
 		t.Fatal(err)

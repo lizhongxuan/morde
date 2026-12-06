@@ -219,6 +219,7 @@ type cloudDSHChildResultProjection struct {
 type cloudDSHJobResultEnvelope struct {
 	JobID                        string                         `json:"job_id"`
 	Status                       string                         `json:"status"`
+	FailureSummary               string                         `json:"failure_summary,omitempty"`
 	TaskID                       string                         `json:"task_id"`
 	TaskRevision                 int64                          `json:"task_revision"`
 	ParentSessionID              string                         `json:"parent_session_id"`
@@ -263,6 +264,7 @@ func cloudDSHJobResultWithOutput(child app.AgentChildSession, completeOutput str
 		view.Gaps = []string{"child_identity_or_checkpoint_unavailable"}
 		return marshalCloudDSHJobResult(view)
 	}
+	view.FailureSummary = cloudDSHJobFailureSummary(child)
 	if child.ResultBytes < 1 || child.ResultBytes > 1<<20 || len(child.ResultSHA256) != sha256.Size {
 		view.Gaps = []string{"committed_result_reference_unavailable"}
 		return marshalCloudDSHJobResult(view)
@@ -310,6 +312,27 @@ func cloudDSHJobResultWithOutput(child app.AgentChildSession, completeOutput str
 		ChildReportedSourcesComplete: document.SourcesComplete}
 	view.Gaps = append([]string{}, document.Gaps...)
 	return marshalCloudDSHJobResult(view)
+}
+
+// cloudDSHJobFailureSummary exposes only a bounded, server-approved failure
+// category. The child may have failed before it could commit a structured
+// result, so this lets its parent report the failure without treating it as a
+// verified result or reading the child's process transcript.
+func cloudDSHJobFailureSummary(child app.AgentChildSession) string {
+	if child.Step.Status != task.StepFailed || child.CancelRequested || child.Step.SummaryTruncated ||
+		!app.ValidAgentChildSummary(child.Step.Summary) {
+		return ""
+	}
+	for _, code := range []string{"CONTEXT_WINDOW_EXCEEDED", "MODEL_PROVIDER_RATE_LIMITED", "MODEL_PROVIDER_QUOTA_EXHAUSTED",
+		"MODEL_BUDGET_EXHAUSTED", "MODEL_TASK_BUDGET_EXHAUSTED", "MODEL_PROVIDER_REJECTED", "MODEL_UNAVAILABLE",
+		"MODEL_AUTHORIZATION_FAILED", "MODEL_PROVIDER_UNAVAILABLE", "MODEL_REQUEST_TIMEOUT", "MODEL_TRANSPORT_FAILURE",
+		"MODEL_INVALID_RESPONSE", "MODEL_USAGE_UNKNOWN", "MODEL_PROVIDER_ERROR", "MODEL_REQUEST_FAILED"} {
+		summary := cloudDSHModelFailureSummary(code)
+		if strings.Contains(child.Step.Summary, code) || strings.Contains(child.Step.Summary, summary) {
+			return summary
+		}
+	}
+	return ""
 }
 
 func marshalCloudDSHJobResult(view cloudDSHJobResultEnvelope) string {

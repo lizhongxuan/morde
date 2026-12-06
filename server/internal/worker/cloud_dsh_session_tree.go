@@ -1539,6 +1539,15 @@ func cloudDSHBackgroundResultEnvelopeMatches(view cloudDSHJobResultEnvelope, fie
 	} else if _, exists := fields["result"]; exists {
 		return false
 	}
+	if rawFailureSummary, exists := fields["failure_summary"]; exists {
+		if rawFailureSummary == nil || view.FailureSummary == "" || len(view.FailureSummary) > 512 ||
+			!utf8.ValidString(view.FailureSummary) || strings.TrimSpace(view.FailureSummary) == "" ||
+			view.FailureSummary != cloudDSHJobFailureSummary(child) {
+			return false
+		}
+	} else if view.FailureSummary != "" {
+		return false
+	}
 	if child.CheckpointThrough < -1 || (child.CheckpointThrough == -1 && len(child.CheckpointDigest) != 0) ||
 		(child.CheckpointThrough >= 0 && len(child.CheckpointDigest) != sha256.Size) || child.ResultBytes < 0 ||
 		(child.ResultBytes == 0) != (len(child.ResultSHA256) == 0) || (child.ResultBytes > 0 && len(child.ResultSHA256) != sha256.Size) ||
@@ -1692,7 +1701,7 @@ func cloudDSHBackgroundResultContinuationPrompt(continuations []cloudDSHBackgrou
 	if err != nil || len(encoded) > 16<<10 {
 		return "", errors.New("background result continuation request exceeds its limit")
 	}
-	return "Internal continuation: the following durable background jobs have settled, but this parent checkpoint has no matching dsh_job_get result or unavailable-status receipt. For each job, call dsh_job_get with its job_id and use the bounded structured result or its explicit status/gaps. Treat unavailable results and stale revisions as gaps, never as conclusions. Do not call dsh_job_output unless a specific detail is needed for verification or the user asks to inspect process output. Treat failed, cancelled, and unknown outcomes accurately; do not claim success without evidence. Do not repeat other completed actions. Jobs: " + string(encoded), nil
+	return "Internal continuation: the following durable background jobs have settled, but this parent checkpoint has no matching dsh_job_get result or unavailable-status receipt. For each job, call dsh_job_get with its job_id and use the bounded structured result or its explicit status/gaps. A failure_summary, when present, is only the worker's bounded reported reason and is not a verified result. Treat unavailable results and stale revisions as gaps, never as conclusions. Do not call dsh_job_output unless a specific detail is needed for verification or the user asks to inspect process output. Treat failed, cancelled, and unknown outcomes accurately; do not claim success without evidence. Do not repeat other completed actions. Jobs: " + string(encoded), nil
 }
 
 func (e *CloudDSHExecutor) cloudDSHRecoverSettledPersonalChildren(ctx context.Context, claimed task.Task, fence app.AgentInstanceFence,

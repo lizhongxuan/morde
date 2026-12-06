@@ -145,7 +145,7 @@ func TestCloudDSHCancellingParentChildLeavesSiblingTaskRunning(t *testing.T) {
 	executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-parent-sibling-supervisor",
 		AccountRuntimes: runtimeManager,
-		Instances:       instances, Checkpoints: checkpointObserver, Children: childObserver, Models: model, Tools: tools,
+		Instances:       instances, Checkpoints: checkpointObserver, Children: childObserver, SummarySealer: sealer, Models: model, Tools: tools,
 		Completion: &parentSiblingCancelCompletion{store: store, errors: completionErrors},
 	})
 	if err != nil {
@@ -716,7 +716,7 @@ func TestCloudTaskWithCancelledPersonalChildFailsClosedAfterNodeRestart(t *testi
 		}
 	}()
 	firstExecutor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
-		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-child-cancel-supervisor", AccountRuntimes: firstRuntimeManager, Instances: instances, Checkpoints: checkpoints, Children: children, Models: model, Tools: tools,
+		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-child-cancel-supervisor", AccountRuntimes: firstRuntimeManager, Instances: instances, Checkpoints: checkpoints, Children: children, SummarySealer: sealer, Models: model, Tools: tools,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -879,7 +879,7 @@ WHERE service_instance_id=$1::uuid AND owner_id=$2 AND runtime_id=$3 AND runtime
 		}
 	}()
 	secondExecutor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
-		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-child-cancel-supervisor", AccountRuntimes: secondRuntimeManager, Instances: instances, Checkpoints: checkpoints, Children: children, Models: model, Tools: tools,
+		ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: "f01-child-cancel-supervisor", AccountRuntimes: secondRuntimeManager, Instances: instances, Checkpoints: checkpoints, Children: children, SummarySealer: sealer, Models: model, Tools: tools,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1046,7 +1046,7 @@ func TestCloudDSHBackgroundResultContinuationAfterLeaseReclaim(t *testing.T) {
 		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
 			ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: supervisorID,
 			AccountRuntimes: manager, Instances: instances, Checkpoints: checkpointCapture,
-			Models: model, Tools: tools, Children: children,
+			Models: model, Tools: tools, Children: children, SummarySealer: sealer,
 			Completion: &parentSiblingCancelCompletion{store: store},
 		})
 		if err != nil {
