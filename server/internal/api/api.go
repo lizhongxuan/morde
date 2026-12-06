@@ -73,6 +73,7 @@ type Deps struct {
 	TaskFileFetch                TaskFileFetchEndpointService
 	TaskObservationTickets       TaskWorkbenchObservationTicketService
 	Conversations                ConversationService
+	ConversationChanges          *app.ConversationChanges
 	ProjectConversations         projectConversationRoutesService
 	ProjectWorkItems             projectWorkItemRoutesService
 	ProjectBudget                projectBudgetRoutesService

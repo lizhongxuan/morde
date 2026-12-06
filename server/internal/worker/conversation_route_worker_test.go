@@ -181,6 +181,34 @@ func newRouteWorkerTest(t *testing.T) (*ConversationRouteWorker, *routeWorkerStu
 	return worker, stub
 }
 
+func TestConversationRouteNotifiesAfterDirectClarification(t *testing.T) {
+	worker, stub := newRouteWorkerTest(t)
+	stub.claim.Message.OwnerID = "u1234567"
+	stub.claim.Message.ConversationID = "c1234567"
+	changes := app.NewConversationChanges()
+	worker.options.Changes = changes
+	updates, unsubscribe, err := changes.Subscribe("u1234567", "c1234567")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	stub.decision = app.ParseConversationRouteDecisionForContext(
+		`{"action":"clarify","target_message_id":"m1234567","question":"你希望我做什么？"}`,
+		app.ConversationRouteContext{ActorID: "u1234567", Content: "123123"})
+
+	worked, err := worker.RunOnce(context.Background())
+	if err != nil || !worked || stub.classifies != 1 || stub.repairRequeues != 0 || len(stub.applied) != 1 ||
+		stub.applied[0].Action != app.ConversationRouteClarify || stub.applied[0].TargetMessageID != "" {
+		t.Fatalf("clarification did not finish in one call: worked=%t err=%v calls=%d retries=%d applied=%+v",
+			worked, err, stub.classifies, stub.repairRequeues, stub.applied)
+	}
+	select {
+	case <-updates:
+	default:
+		t.Fatal("committed clarification did not notify its conversation")
+	}
+}
+
 func TestConversationRouteFailureLogIncludesSafeErrorCode(t *testing.T) {
 	stub := &routeWorkerStub{}
 	core, logs := observer.New(zap.WarnLevel)

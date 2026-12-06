@@ -54,6 +54,27 @@ func TestConversationRouteModelRequestCarriesStableLocalizedTime(t *testing.T) {
 	}
 }
 
+func TestConversationRouteClarificationIgnoresTargetMessage(t *testing.T) {
+	context := ConversationRouteContext{ActorID: "u1234567", Content: "123123"}
+	decision := ParseConversationRouteDecisionForContext(
+		`{"action":"clarify","target_message_id":"m1234567","question":"你希望我做什么？"}`, context)
+	if decision.InvalidOutput || decision.Action != ConversationRouteClarify ||
+		decision.Question != "你希望我做什么？" || decision.TargetMessageID != "" {
+		t.Fatalf("clarification should discard the unused message target: %+v", decision)
+	}
+	malformed := ParseConversationRouteDecisionForContext(
+		`{"action":"clarify","target_message_id":"not-a-message","question":"你希望我做什么？"}`, context)
+	if !malformed.InvalidOutput {
+		t.Fatalf("a malformed message target must remain rejected: %+v", malformed)
+	}
+
+	unsafe := ParseConversationRouteDecisionForContext(
+		`{"action":"new","target_message_id":"m1234567","acknowledge":true}`, context)
+	if !unsafe.InvalidOutput || unsafe.Action == ConversationRouteNew {
+		t.Fatalf("a task action with an unexpected target must remain rejected: %+v", unsafe)
+	}
+}
+
 func TestConversationRouteSearchIntentUsesDSHTaskAgent(t *testing.T) {
 	value := ConversationRouteContext{ActorID: "u1234567", Content: "搜索 DeepSeek 官方网站并核实链接。"}
 	output := `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"DeepSeek 官方网站"}}`

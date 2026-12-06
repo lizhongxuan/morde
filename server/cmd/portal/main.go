@@ -854,6 +854,7 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize conversation result worker: %w", err)
 	}
+	conversationChanges := app.NewConversationChanges()
 	var executionControlService api.ExecutionControlService
 	var taskWorker *worker.TaskWorker
 	var routeWorker *worker.ConversationRouteWorker
@@ -892,7 +893,7 @@ func serve(ctx context.Context, configPath string) error {
 			SummaryStore: store, SummaryInputs: store, SummarySealer: sealer,
 			LeaseDuration: 2 * time.Minute, PollInterval: 500 * time.Millisecond,
 			MaxConcurrent: cfg.CloudDSH.MaxConcurrentRoutes, Logger: logger, Metrics: registry,
-			ObservabilityContext: store, TracerProvider: tracerProvider,
+			ObservabilityContext: store, TracerProvider: tracerProvider, Changes: conversationChanges,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize conversation routing worker: %w", err)
@@ -966,7 +967,7 @@ func serve(ctx context.Context, configPath string) error {
 		IOSPush:       iosPushDependency(iosPushService),
 		Control:       controlService, ExecutionControl: executionControlService, Tasks: executionAdapters.tasks, TaskArtifactContent: tasks, TaskFileFetch: tasks,
 		TaskObservationTickets: tasks, TaskPCDeliveryObservations: tasks, TaskCandidateObservations: taskCandidateObservations,
-		Conversations: conversations, Codex: codexService,
+		Conversations: conversations, ConversationChanges: conversationChanges, Codex: codexService,
 		ProjectConversations:           projectConversations,
 		ProjectConversationAttachments: projectConversationAttachments,
 		ProjectWorkItems:               projectWorkItems,

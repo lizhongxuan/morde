@@ -2558,8 +2558,9 @@ class OfflineMessageError extends Error {
   constructor() { super('网络已断开，消息保留在本机；恢复连接后再发送。'); this.name = 'OfflineMessageError'; }
 }
 
-function TaskEventStream({ tasks, onState }: {
+function TaskEventStream({ tasks, onState, conversationID, conversationChangesEnabled }: {
   tasks: Task[]; onState: (id: string, state: TaskFeedState | null) => void;
+  conversationID: string | null; conversationChangesEnabled: boolean;
 }) {
   const client = useQueryClient();
   const cursors = useRef(new Map<string, number>());
@@ -2568,13 +2569,15 @@ function TaskEventStream({ tasks, onState }: {
   const watchedTasks = tasks.filter((task) => !terminalTaskStatuses.has(task.status)).slice(0, maxTaskEventStreams);
   const taskIDs = watchedTasks.map((task) => task.id);
   const taskSignature = taskIDs.join(',');
+  const watchedConversationID = conversationChangesEnabled ? conversationID : null;
   const tasksByID = new Map(watchedTasks.map((task) => [task.id, task]));
   const tasksByIDRef = useRef(tasksByID);
   useLayoutEffect(() => { tasksByIDRef.current = tasksByID; });
   useEffect(() => {
     const ids = taskSignature ? taskSignature.split(',') : [];
-    if (!ids.length) return;
-    if (reconnectAttempts.current.signature !== taskSignature) reconnectAttempts.current = { signature: taskSignature, count: 0 };
+    if (!ids.length && !watchedConversationID) return;
+    const signature = `${taskSignature}:${watchedConversationID ?? ''}`;
+    if (reconnectAttempts.current.signature !== signature) reconnectAttempts.current = { signature, count: 0 };
     for (const id of ids) {
       const task = tasksByIDRef.current.get(id);
       if (task) cursors.current.set(id, Math.max(cursors.current.get(id) ?? 0, task.event_sequence));
@@ -2586,17 +2589,28 @@ function TaskEventStream({ tasks, onState }: {
     const snapshotRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
     const workDetailRefreshes = new Set<string>();
     const messageRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
+    const messageCatchUpRefreshes = new Set<string>();
     const nextReconnectDelay = () => {
       const delays = [3_000, 5_000, 10_000, 30_000, 60_000];
       const attempt = reconnectAttempts.current.count++;
       return delays[Math.min(attempt, delays.length - 1)];
     };
-    const queueConversationMessageRefresh = (conversationID: string) => {
-      if (messageRefreshes.has(conversationID)) return;
-      messageRefreshes.set(conversationID, setTimeout(() => {
-        messageRefreshes.delete(conversationID);
-        if (!disposed) void client.invalidateQueries({ queryKey: ['conversation-messages', conversationID] });
-      }, 750));
+    const queueConversationMessageRefresh = (id: string, delay = 750, catchUpAfterInFlight = false) => {
+      if (catchUpAfterInFlight) messageCatchUpRefreshes.add(id);
+      if (messageRefreshes.has(id)) return;
+      messageRefreshes.set(id, setTimeout(() => {
+        messageRefreshes.delete(id);
+        const needsCatchUp = messageCatchUpRefreshes.delete(id);
+        if (disposed) return;
+        const queryKey = ['conversation-messages', id];
+        const alreadyFetching = client.getQueryState(queryKey)?.fetchStatus === 'fetching';
+        if (needsCatchUp && alreadyFetching) {
+          // The in-flight response may have been captured before the change.
+          void client.invalidateQueries({ queryKey }, { cancelRefetch: false }).then(() => {
+            if (!disposed) void client.invalidateQueries({ queryKey });
+          });
+        } else void client.invalidateQueries({ queryKey });
+      }, delay));
     };
     const resync = (snapshotIDs = ids, reconnectDelay = 0) => {
       if (disposed || resyncing) return;
@@ -2659,13 +2673,13 @@ function TaskEventStream({ tasks, onState }: {
         let value: unknown;
         try { value = JSON.parse(eventData); } catch { return; }
         if (type === 'task.snapshot_required') {
-          if (value && typeof value === 'object' && 'task_id' in value && typeof value.task_id === 'string' && taskIDs.includes(value.task_id)) {
+          if (value && typeof value === 'object' && 'task_id' in value && typeof value.task_id === 'string' && ids.includes(value.task_id)) {
             resync([value.task_id]);
           } else resync();
           return;
         }
         if (!value || typeof value !== 'object' || !('task_id' in value) || !('sequence' in value) ||
-          typeof value.task_id !== 'string' || !taskIDs.includes(value.task_id) || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence)) return;
+          typeof value.task_id !== 'string' || !ids.includes(value.task_id) || typeof value.sequence !== 'number' || !Number.isSafeInteger(value.sequence)) return;
         const id = value.task_id;
         const previous = cursors.current.get(id) ?? 0;
         if (value.sequence <= previous) return;
@@ -2692,6 +2706,7 @@ function TaskEventStream({ tasks, onState }: {
       let connectedAt = 0;
       try {
         const params = new URLSearchParams({ ids: ids.join(','), after: JSON.stringify(Object.fromEntries(ids.map((id) => [id, cursors.current.get(id) ?? 0]))) });
+        if (watchedConversationID) params.set('conversation_id', watchedConversationID);
         const response = await requestFetch(`/api/tasks/events/stream?${params.toString()}`, {
           headers: { accept: 'text/event-stream' }, signal: controller.signal,
         });
@@ -2712,6 +2727,10 @@ function TaskEventStream({ tasks, onState }: {
         connectedAt = Date.now();
         if (!disposed && !resyncing) for (const id of ids) onState(id, 'connected');
         await consumeServerSentEvents(response, (event) => {
+          if (event.event === 'conversation.changed' && watchedConversationID) {
+            queueConversationMessageRefresh(watchedConversationID, 150, true);
+            return;
+          }
           if (taskEventTypes.includes(event.event as (typeof taskEventTypes)[number])) consumeEvent(event.event, event.data);
         }, controller.signal);
         if (!disposed && !resyncing && !controller.signal.aborted) {
@@ -2732,11 +2751,12 @@ function TaskEventStream({ tasks, onState }: {
       if (retry !== undefined) clearTimeout(retry);
       for (const timer of snapshotRefreshes.values()) clearTimeout(timer);
       for (const timer of messageRefreshes.values()) clearTimeout(timer);
+      messageCatchUpRefreshes.clear();
       workDetailRefreshes.clear();
       controller.abort();
       for (const id of ids) onState(id, null);
     };
-  }, [client, generation, onState, taskSignature]);
+  }, [client, generation, onState, taskSignature, watchedConversationID]);
   return null;
 }
 
@@ -6081,7 +6101,8 @@ export function Assistant() {
           <h2>{conversationID && conversationID === mainConversationID ? '主会话' : selectedConversationTitle}</h2>
           <p>{conversationID && conversationID === mainConversationID ? '与 Morde 对话' : selectedLocalDraftKey || conversationID ? '旁聊' : '与 Morde 对话'}</p>
         </header>
-        <TaskEventStream tasks={streamedTasks} onState={setTaskEventFeed} />
+        <TaskEventStream tasks={streamedTasks} onState={setTaskEventFeed} conversationID={conversationID}
+          conversationChangesEnabled={capabilities.data?.supported_features.includes('conversation_change_stream_v1') === true} />
         <div className={`conversation-view${!conversationID || showConversationWelcome ? ' conversation-view-welcome' : ''}`} aria-live="polite" ref={conversationView} onScroll={(event) => {
           const view = event.currentTarget;
           const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;

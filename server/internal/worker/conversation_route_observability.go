@@ -79,6 +79,7 @@ func (w *ConversationRouteWorker) applyObservedConversationRoute(ctx context.Con
 		w.conversationRouteTraceEvent(ctx, "route_apply_failed", "not_applied", string(domain.CodeOf(err)))
 		return err
 	}
+	w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
 	// Only log decisions coming from the bounded contract, never reply text.
 	w.conversationRouteTraceEvent(ctx, "route_applied", conversationRouteActionLabel(decision), "")
 	return nil

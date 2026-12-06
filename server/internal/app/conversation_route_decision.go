@@ -1396,7 +1396,8 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 			}
 		}
 	case ConversationRouteClarify:
-		if !answer.Acknowledge && answer.TaskID == "" && answer.TargetMessageID == "" && !answer.ExplicitNew && answer.Reply == "" &&
+		// A clarification does not act on an extra message reference.
+		if !answer.Acknowledge && answer.TaskID == "" && (answer.TargetMessageID == "" || domain.ValidMessageID(answer.TargetMessageID)) && !answer.ExplicitNew && answer.Reply == "" &&
 			len(answer.DependencyTaskIDs) == 0 && len(answer.AggregateMessageIDs) == 0 && strings.TrimSpace(answer.Question) != "" && utf8.ValidString(answer.Question) &&
 			!strings.ContainsRune(answer.Question, '\x00') && utf8.RuneCountInString(answer.Question) <= 200 {
 			return ConversationRouteDecision{Action: ConversationRouteClarify, Question: strings.TrimSpace(answer.Question), ModelOutput: text}

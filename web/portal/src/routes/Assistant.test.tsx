@@ -5438,6 +5438,76 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
   });
 
+  it('refreshes a direct reply from the shared event stream without waiting for polling', async () => {
+    const pending = { ...message, task_id: undefined, content: '123123', routing_status: 'processing' } as ConversationMessage;
+    const directReply = { ...reply, task_id: undefined, content: '请说明你希望我做什么。' } as ConversationMessage;
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [pending], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    let ready = false;
+    const readMessages = vi.mocked(portalApi.conversationMessages).mockImplementation(async () => ({
+      items: ready ? [{ ...pending, routing_status: 'routed' }, directReply] : [pending], next_cursor: null,
+    }));
+    const fallbackFetch = globalThis.fetch;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let streamURL: URL | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        streamURL = url;
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await screen.findByText('123123');
+    await waitFor(() => expect(stream).toBeDefined());
+    expect(streamURL?.searchParams.get('conversation_id')).toBe(conversation.id);
+    expect(streamURL?.searchParams.get('ids')).toBe('');
+    const previousReads = readMessages.mock.calls.length;
+    ready = true;
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode('event: conversation.changed\ndata: {}\n\n'));
+    });
+    expect(await screen.findByText(directReply.content, {}, { timeout: 3_000 })).toBeInTheDocument();
+    expect(readMessages.mock.calls.length).toBeGreaterThan(previousReads);
+  });
+
+  it('refreshes again when a conversation change arrives during its initial read', async () => {
+    const pending = { ...message, task_id: undefined, content: '123123', routing_status: 'processing' } as ConversationMessage;
+    const directReply = { ...reply, task_id: undefined, content: '读取期间完成的回复' } as ConversationMessage;
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [pending], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    let finishInitialRead: ((value: { items: ConversationMessage[]; next_cursor: null }) => void) | undefined;
+    const readMessages = vi.mocked(portalApi.conversationMessages)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishInitialRead = resolve; }))
+      .mockResolvedValue({ items: [{ ...pending, routing_status: 'routed' }, directReply], next_cursor: null });
+    const fallbackFetch = globalThis.fetch;
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+      if (url.pathname === '/api/tasks/events/stream') {
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      return fallbackFetch(input, init);
+    });
+    renderPage();
+    await waitFor(() => expect(stream).toBeDefined());
+    await waitFor(() => expect(finishInitialRead).toBeDefined());
+    await act(async () => {
+      stream?.enqueue(new TextEncoder().encode('event: conversation.changed\ndata: {}\n\n'));
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      finishInitialRead?.({ items: [pending], next_cursor: null });
+    });
+    expect(await screen.findByText(directReply.content, {}, { timeout: 3_000 })).toBeInTheDocument();
+    expect(readMessages.mock.calls.length).toBeGreaterThan(1);
+  });
+
   it('stops reconnecting when the server does not support the task event stream', async () => {
     const running = { ...task, status: 'running' as const, result: null, finished_at: null };
     mockCommon({ conversations: [conversation], messages: [message] });

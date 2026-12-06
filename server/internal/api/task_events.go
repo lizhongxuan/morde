@@ -164,8 +164,38 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		ids := strings.Split(idsValue, ",")
-		if len(ids) == 0 || len(ids) > maxMultiplexedTaskEventStreams {
+		conversationID, ok := singleQuery(c, "conversation_id")
+		if !ok {
+			return
+		}
+		var updates <-chan struct{}
+		if conversationID != "" {
+			if !domain.ValidConversationID(conversationID) {
+				writeError(c, domain.InvalidArgument("conversation_id", "conversation identity is invalid"))
+				return
+			}
+			if h.deps.ConversationChanges == nil || h.deps.Conversations == nil {
+				serviceUnavailable(c)
+				return
+			}
+			if _, err := h.deps.Conversations.Get(c.Request.Context(), principal, conversationID); err != nil {
+				writeError(c, err)
+				return
+			}
+			var unsubscribe func()
+			var err error
+			updates, unsubscribe, err = h.deps.ConversationChanges.Subscribe(principal.UserID, conversationID)
+			if err != nil {
+				writeError(c, err)
+				return
+			}
+			defer unsubscribe()
+		}
+		var ids []string
+		if idsValue != "" {
+			ids = strings.Split(idsValue, ",")
+		}
+		if len(ids) == 0 && updates == nil || len(ids) > maxMultiplexedTaskEventStreams {
 			writeError(c, domain.InvalidArgument("ids", "task event stream is out of range"))
 			return
 		}
@@ -238,7 +268,7 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 			writeError(c, domain.NewError(domain.CodeInternal, "internal error"))
 			return
 		}
-		if multiplexedTasksAreTerminal(pages, cursors) {
+		if updates == nil && multiplexedTasksAreTerminal(pages, cursors) {
 			c.Status(http.StatusNoContent)
 			return
 		}
@@ -250,6 +280,11 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 		if err := writeMultiplexedTaskEvents(c.Writer, pages, cursors); err != nil {
 			return
 		}
+		if updates != nil {
+			if _, err := fmt.Fprint(c.Writer, "event: conversation.changed\ndata: {}\n\n"); err != nil {
+				return
+			}
+		}
 		advanceMultiplexedTaskCursors(pages, cursors)
 		flusher.Flush()
 
@@ -257,16 +292,28 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 		keepalive := time.NewTicker(15 * time.Second)
 		defer poll.Stop()
 		defer keepalive.Stop()
+		var pollEvents <-chan time.Time
+		if len(ids) > 0 && !multiplexedTasksAreTerminal(pages, cursors) {
+			pollEvents = poll.C
+		}
 		for {
 			select {
 			case <-c.Request.Context().Done():
 				return
+			case <-updates:
+				if _, err := h.deps.Conversations.Get(c.Request.Context(), principal, conversationID); err != nil {
+					return
+				}
+				if _, err := fmt.Fprint(c.Writer, "event: conversation.changed\ndata: {}\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
 			case <-keepalive.C:
 				if _, err := fmt.Fprint(c.Writer, ": keep-alive\n\n"); err != nil {
 					return
 				}
 				flusher.Flush()
-			case <-poll.C:
+			case <-pollEvents:
 				pages = make(map[string]app.TaskEventPage, len(ids))
 				for _, id := range ids {
 					page, err := service.ListEvents(c.Request.Context(), principal, id, cursors[id], 100)
@@ -293,7 +340,11 @@ func (h *api) streamTaskEventsMultiplex(service TaskService) gin.HandlerFunc {
 				advanceMultiplexedTaskCursors(pages, cursors)
 				flusher.Flush()
 				if multiplexedTasksAreTerminal(pages, cursors) {
-					return
+					if updates == nil {
+						return
+					}
+					poll.Stop()
+					pollEvents = nil
 				}
 			}
 		}

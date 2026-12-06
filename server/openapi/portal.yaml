@@ -83,7 +83,7 @@ paths:
                   minimum_client_version: { type: [string, 'null'] }
                   supported_features:
                     type: array
-                    description: An absent feature is unavailable or not yet declared. workspace_sync_checkpoint_recovery means POST /api/workspaces/{id}/sync-sessions/recover is assembled; clients must require this feature before treating its 404 as a recovery miss instead of an older server's route-not-found response. On an authorized owner/workspace request, a missing idempotency record is tombstoned before the recovery miss is returned, preventing a delayed create from creating a session later. conversation_auto_routing_v1 means personal and project conversation messages can be durably accepted before asynchronous relationship classification and task execution; task_api means conversation and Task endpoints are assembled and may accept durable queued work; cloud_tasks means those client endpoints and cloud execution control are assembled; task_media_generation means server-managed image, video and speech generation plus token reservation/settlement, durable idempotent provider-operation recovery, owner-authorized preview, explicit save confirmation and verified Workspace artifact publication are assembled; project_budget_execution means project conversation, cloud Task, configured project model rates, platform-model project/account budget reservation and settlement, and work-item delivery evidence validation are assembled; hub means the installation-bound realtime endpoint is assembled; personal_sync means the snapshot and change-feed services for supported personal objects and schedules are assembled. Native login clients must require ordered_client_login before sending account credentials; the older client_login feature is no longer advertised.
+                    description: An absent feature is unavailable or not yet declared. workspace_sync_checkpoint_recovery means POST /api/workspaces/{id}/sync-sessions/recover is assembled; clients must require this feature before treating its 404 as a recovery miss instead of an older server's route-not-found response. On an authorized owner/workspace request, a missing idempotency record is tombstoned before the recovery miss is returned, preventing a delayed create from creating a session later. conversation_auto_routing_v1 means personal and project conversation messages can be durably accepted before asynchronous relationship classification and task execution; conversation_change_stream_v1 adds content-free personal conversation hints to the multiplexed Task event stream, with reconnect and periodic reads required for recovery; task_api means conversation and Task endpoints are assembled and may accept durable queued work; cloud_tasks means those client endpoints and cloud execution control are assembled; task_media_generation means server-managed image, video and speech generation plus token reservation/settlement, durable idempotent provider-operation recovery, owner-authorized preview, explicit save confirmation and verified Workspace artifact publication are assembled; project_budget_execution means project conversation, cloud Task, configured project model rates, platform-model project/account budget reservation and settlement, and work-item delivery evidence validation are assembled; hub means the installation-bound realtime endpoint is assembled; personal_sync means the snapshot and change-feed services for supported personal objects and schedules are assembled. Native login clients must require ordered_client_login before sending account credentials; the older client_login feature is no longer advertised.
                     items: { type: string }
                   default_max_request_bytes: { type: integer, format: int64, minimum: 1 }
         '503': { $ref: '#/components/responses/Error' }
@@ -6728,21 +6728,24 @@ paths:
       tags: [Tasks]
       operationId: streamTaskEventsMultiplex
       summary: Stream events for the current PC conversation tasks
-      description: Streams durable events for up to eight authorized Tasks over one connection. The after query is a JSON object mapping Task IDs to their individual event sequences. Disconnecting the stream does not cancel any Task; expired cursors emit task.snapshot_required for the affected Task.
+      description: Streams durable events for up to eight authorized Tasks and, when requested, change hints for one authorized personal conversation over one connection. The after query is a JSON object mapping Task IDs to their individual event sequences. A conversation.changed event contains no message data and requires an authorized message read; one is also sent on connection so clients recover missed hints. Hints are process-local and clients must retain a periodic fallback read. Disconnecting the stream does not cancel any Task; expired cursors emit task.snapshot_required for the affected Task. At least one Task ID or conversation_id is required.
       security: [{ portalSession: [] }, { clientCredential: [] }]
       parameters:
         - name: ids
           in: query
-          required: true
-          description: Comma-separated, unique Task IDs (maximum eight).
-          schema: { type: string, minLength: 8, maxLength: 36 }
+          description: Comma-separated, unique Task IDs (maximum eight); may be empty when conversation_id is supplied.
+          schema: { type: string, maxLength: 71 }
         - name: after
           in: query
           description: JSON object mapping each Task ID to its nonnegative event sequence.
           schema: { type: string, maxLength: 2048 }
+        - name: conversation_id
+          in: query
+          description: An authorized personal conversation whose changes should trigger a content-free hint.
+          schema: { $ref: '#/components/schemas/ConversationId' }
       responses:
         '200':
-          description: Server-sent Task events
+          description: Server-sent Task events and optional conversation change hints
           content:
             text/event-stream:
               schema: { type: string }

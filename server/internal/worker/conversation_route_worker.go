@@ -38,6 +38,7 @@ type ConversationRouteWorkerOptions struct {
 	Metrics              prometheus.Registerer
 	ObservabilityContext app.ConversationRouteObservabilityContextReader
 	TracerProvider       trace.TracerProvider
+	Changes              *app.ConversationChanges
 }
 
 type ConversationRouteWorker struct {
@@ -891,6 +892,7 @@ func (w *ConversationRouteWorker) failRoute(ctx context.Context, claim app.Conve
 	if err := w.options.Actions.FailConversationRoute(ctx, claim, reason); err != nil {
 		return errors.Join(cause, err)
 	}
+	w.options.Changes.Notify(claim.Message.OwnerID, claim.Message.ConversationID)
 	return nil
 }
 

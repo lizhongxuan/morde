@@ -121,9 +121,15 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checked, err := models.Create(ctx, principal, app.ModelConnectionCommand{
+	modelCommand := app.ModelConnectionCommand{
 		Name: "本地验收模型", BaseURL: "https://example.invalid/v1", ModelName: "morde-browser-fixture", APIKey: "synthetic-test-key",
-	})
+	}
+	if os.Getenv("MORDE_BROWSER_CONVERSATION_CHANGES") == "1" {
+		window := 32_768
+		modelCommand.ContextWindowOverrideTokens = &window
+		modelCommand.ContextWindowOverridePresent = true
+	}
+	checked, err := models.Create(ctx, principal, modelCommand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,9 +311,13 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 	if crossClientAcceptance {
 		maxConcurrentRoutes = 4
 	}
+	var conversationChanges *app.ConversationChanges
+	if os.Getenv("MORDE_BROWSER_CONVERSATION_CHANGES") == "1" {
+		conversationChanges = app.NewConversationChanges()
+	}
 	routerWorker, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
 		Queue: store, Actions: store, Models: gateway, WorkerID: "browser-acceptance-route",
-		LeaseDuration: time.Minute, PollInterval: 100 * time.Millisecond, MaxConcurrent: maxConcurrentRoutes, Logger: zap.NewNop(),
+		LeaseDuration: time.Minute, PollInterval: 100 * time.Millisecond, MaxConcurrent: maxConcurrentRoutes, Logger: zap.NewNop(), Changes: conversationChanges,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -387,6 +397,7 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 	}
 	apiDeps := api.Deps{Hosts: hostService, TLSAuthorizer: nativeAcceptanceTLS{}, Verifier: credentials,
 		Auth: nativeAcceptanceAuth{credentials: credentials, users: users}, ClientLogin: clients, Tasks: tasks, Conversations: conversations,
+		ConversationChanges:        conversationChanges,
 		TaskPCDeliveryObservations: tasks,
 		WorkspaceOps:               workspaceOps, Onboarding: onboarding,
 		PersonalData: personalData, PersonalSync: personalSync, PersonalDataQuotaUser: personalQuotaUser,
@@ -599,6 +610,9 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 		}
 		features, _ := value["supported_features"].([]any)
 		value["supported_features"] = append(features, "conversation_auto_routing_v1")
+		if conversationChanges != nil {
+			value["supported_features"] = append(value["supported_features"].([]any), "conversation_change_stream_v1")
+		}
 		if projectAttachmentResume != nil {
 			value["supported_features"] = append(value["supported_features"].([]any), "project_budget_execution")
 		}
@@ -773,6 +787,7 @@ const browserAcceptanceDuplicateContent = "Morde browser acceptance: analyze pro
 const browserAcceptanceStatusContent = "本机浏览器验收：进度如何"
 const browserAcceptanceIndependentContent = "本机浏览器验收：独立总结当前会话"
 const browserAcceptanceQuickReplyContent = "Morde browser acceptance: quick reply"
+const browserAcceptanceClarifyContent = "本地验收：请澄清这条消息"
 const browserAcceptanceAcknowledgedContent = "Morde browser acceptance: long background task"
 const browserAcceptanceStopAllContent = "本地验收：结束我的全部活动工作"
 const browserAcceptanceLongHistorySentinel = "ORCHID-PC-HISTORY-SENTINEL-8472"
@@ -1483,6 +1498,17 @@ func (model browserAcceptanceModel) Complete(ctx context.Context, request app.Mo
 				}
 				if input.Message == browserAcceptanceQuickReplyContent {
 					return app.ModelResponse{Text: `{"action":"reply","task_id":"","target_message_id":"","aggregate_message_ids":[],"explicit_new":false,"question":"","reply":"本地验收：快速请求直接回复。","dependency_task_ids":[],"acknowledge":false}`, StopReason: "stop",
+						Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 8}}, nil
+				}
+				if input.Message == browserAcceptanceClarifyContent {
+					timer := time.NewTimer(2 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return app.ModelResponse{}, ctx.Err()
+					case <-timer.C:
+					}
+					return app.ModelResponse{Text: `{"action":"clarify","target_message_id":"m1234567","question":"请说明你希望完成什么。"}`, StopReason: "stop",
 						Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 8}}, nil
 				}
 				if input.Message == browserAcceptanceAcknowledgedContent {
