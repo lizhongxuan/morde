@@ -3239,6 +3239,20 @@ export function Assistant() {
   });
   const execution = useQuery({ queryKey: ['execution-control'], queryFn: portalApi.execution, refetchInterval: 15000,
     enabled: capabilities.data?.supported_features.includes('cloud_tasks') === true });
+  const lastExecutionControlFence = useRef<string | null>(null);
+  const executionOwnerID = execution.data?.owner_id;
+  const executionEpoch = execution.data?.epoch;
+  const executionState = execution.data?.state;
+  useEffect(() => {
+    if (!executionOwnerID || executionEpoch === undefined || !executionState) return;
+    const fence = `${executionOwnerID}:${executionEpoch}:${executionState}`;
+    const previousFence = lastExecutionControlFence.current;
+    lastExecutionControlFence.current = fence;
+    if (previousFence === fence || (previousFence === null && executionState === 'enabled')) return;
+    void client.invalidateQueries({ queryKey: ['task'] });
+    void client.invalidateQueries({ queryKey: ['conversation-tasks'] });
+    void client.invalidateQueries({ queryKey: ['assistant-account-tasks'] });
+  }, [client, executionEpoch, executionOwnerID, executionState]);
   const enableExecution = useMutation({
     mutationFn: async ({ ownerID, epoch, key }: { ownerID: string; epoch: number; key: string }) => {
       const state = await portalApi.enableExecution(epoch, key);
@@ -5886,6 +5900,7 @@ export function Assistant() {
         type="button" className="task-activity-card-button"
         aria-label={`查看任务：${title}，${statusText}`}
         onClick={() => {
+          void client.invalidateQueries({ queryKey: ['task', summary.id], exact: true });
           setTaskDetailStepID(null);
           setTaskDetailActivityRecord(null);
           setTaskDetailTaskID(summary.id);
@@ -6290,6 +6305,7 @@ export function Assistant() {
                     {canOpenMessageTaskActivity && messageTask && <button type="button"
                       className="button button-small button-secondary task-reply-activity-link"
                       aria-label="查看任务动态" onClick={() => {
+                        void client.invalidateQueries({ queryKey: ['task', messageTask.id], exact: true });
                         setTaskDetailActivityRecord(null);
                         setTaskDetailStepID(null);
                         setTaskPanelTab('tasks');
@@ -6329,6 +6345,7 @@ export function Assistant() {
                         <button type="button" className="button button-small button-secondary" aria-label="查看任务工作项"
                           onClick={() => {
                             if (!messageTaskAttentionSource) return;
+                            void client.invalidateQueries({ queryKey: ['task', messageTaskAttentionSource.id], exact: true });
                             setTaskDetailActivityRecord(null);
                             setTaskDetailStepID(null);
                             setTaskPanelTab('tasks');

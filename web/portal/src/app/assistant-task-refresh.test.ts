@@ -7,6 +7,7 @@ describe('PC task refresh policy', () => {
   it('uses a low-frequency fallback and relies on the event stream while connected', () => {
     expect(assistantTaskDetailInterval(task('running'), false, false, 'this-chat', false)).toBe(5000);
     expect(assistantTaskDetailInterval(task('running'), false, true, 'this-chat', false)).toBe(false);
+    expect(assistantTaskDetailInterval(task('running'), false, true, 'this-chat', true)).toBe(5000);
     expect(assistantTaskDetailInterval(task('running'), false, false, 'other-chat', false)).toBe(15000);
   });
 

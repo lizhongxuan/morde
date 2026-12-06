@@ -1463,6 +1463,24 @@ func (model browserAcceptanceModel) Complete(ctx context.Context, request app.Mo
 							Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
 					}
 				}
+				if input.Message == "停止项目总结 B" {
+					var targets []string
+					for _, candidate := range input.Tasks {
+						if candidate.Objective == browserActivityObjectives["target-control-b"] && candidate.Status == task.StatusRunning {
+							targets = append(targets, candidate.TaskID)
+						}
+					}
+					if len(targets) == 1 {
+						body, err := json.Marshal(map[string]string{"action": "stop", "task_id": targets[0]})
+						if err != nil {
+							return app.ModelResponse{}, err
+						}
+						return app.ModelResponse{Text: string(body), StopReason: "stop",
+							Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
+					}
+					return app.ModelResponse{Text: `{"action":"clarify","question":"无法唯一确认要停止的项目总结任务。"}`, StopReason: "stop",
+						Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 8}}, nil
+				}
 				if input.Message == browserActivityCompletionRaceSteer {
 					for _, candidate := range input.Tasks {
 						if candidate.Objective != browserActivityObjectives["completion-race"] || candidate.Status != task.StatusRunning {
