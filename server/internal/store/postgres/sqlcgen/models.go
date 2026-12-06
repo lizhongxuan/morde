@@ -1999,6 +1999,8 @@ type Task struct {
 	WorkspaceProjectResourceVersion pgtype.Int8        `json:"workspace_project_resource_version"`
 	QueuePriority                   string             `json:"queue_priority"`
 	DisplayTitle                    string             `json:"display_title"`
+	ActiveTimeAccountedUntil        pgtype.Timestamptz `json:"active_time_accounted_until"`
+	ActiveTimeAttemptStartedAt      pgtype.Timestamptz `json:"active_time_attempt_started_at"`
 }
 
 type TaskAgentCheckpoint struct {

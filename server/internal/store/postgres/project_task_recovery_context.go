@@ -203,7 +203,7 @@ FOR UPDATE`, value.ID, value.OwnerID, value.InitiatorID, value.ProjectID, value.
 		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',waiting_reason='project_recovery_unavailable',
-lease_version=lease_version+1,lease_owner='',lease_expires_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
+`+taskSettleActiveTimeAndClearAssignment+`,lease_version=lease_version+1,lease_owner='',lease_expires_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4 RETURNING event_seq`,
 			value.ID, value.OwnerID, value.Lease.Owner, value.Lease.Version).Scan(&sequence)
 		if err != nil {

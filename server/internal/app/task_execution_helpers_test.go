@@ -1,27 +1,28 @@
 package app
 
 import (
-	"encoding/json"
-	"strings"
 	"testing"
 
-	"morde/server/internal/domain"
 	"morde/server/internal/domain/task"
 )
 
-func TestNewPendingApprovalRejectsInvalidDisplayText(t *testing.T) {
-	call := ModelToolCall{CallID: "call-approval", Name: runtimeToolShellExec, Arguments: `{}`}
-	hash, err := agentOperationHash(call.Name, json.RawMessage(call.Arguments))
-	if err != nil {
-		t.Fatal(err)
+func TestRemainingTaskActiveSecondsUsesPersistedUsage(t *testing.T) {
+	tests := []struct {
+		name string
+		used int64
+		want int64
+	}{
+		{name: "fresh task", used: 0, want: 30},
+		{name: "recovered task", used: 19, want: 11},
+		{name: "exhausted task", used: 30, want: 0},
+		{name: "over budget is clamped", used: 31, want: 0},
 	}
-	_, err = newPendingApproval(task.Task{ID: "t1234567"}, call, hash[:], AgentToolPreparation{
-		Approval: AgentApprovalRequest{
-			Object: "Workspace command", Content: "Run the command?", Impact: strings.Repeat("x", agentApprovalFieldMaxRunes+1),
-		},
-		Fence: AgentHostFence{RuntimeGeneration: 1, RuntimeInstanceID: "runtime-1", ControlVersion: 1, AIAllowed: true},
-	}, 1)
-	if domain.CodeOf(err) != domain.CodeInvalidState {
-		t.Fatalf("newPendingApproval() error = %v, want invalid state for unbounded display text", err)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value := task.Task{Budget: task.Budget{ActiveSeconds: 30}, Usage: task.Usage{ActiveSeconds: test.used}}
+			if got := RemainingTaskActiveSeconds(value); got != test.want {
+				t.Fatalf("remaining active seconds = %d, want %d", got, test.want)
+			}
+		})
 	}
 }

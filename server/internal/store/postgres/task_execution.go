@@ -275,6 +275,20 @@ const taskQueueClaimOrder = `ORDER BY
        ELSE 3 END,
   t.created_at, t.id`
 
+// taskSettleActiveTimeAndClearAssignment is embedded into state transitions
+// that revoke a Task lease outside CommitTaskProgress. It charges only the
+// current reserved lease interval and clears the marker before user or system
+// waiting time begins.
+const taskSettleActiveTimeAndClearAssignment = `
+usage_active_seconds=LEAST(budget_active_seconds, usage_active_seconds + CASE
+  WHEN active_time_accounted_until IS NULL THEN 0
+  ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
+    LEAST(clock_timestamp(), COALESCE(lease_expires_at, clock_timestamp())) - active_time_accounted_until
+  )))::bigint)
+END),
+active_time_accounted_until=NULL,
+active_time_attempt_started_at=NULL`
+
 // shortcut: the age band is calculated at claim time; profile the eligible-task scan before adding a persisted fairness bucket.
 
 func (s *Store) withTaskSnapshot(ctx context.Context, fn func(pgx.Tx) error) error {
@@ -2081,6 +2095,24 @@ AND (lease_expires_at > clock_timestamp() OR EXISTS (
 		if err != nil {
 			return fmt.Errorf("read task authorization before claim: %w", err)
 		}
+		now, err := taskDatabaseClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		activeUsage := taskRow.UsageActiveSeconds
+		if taskRow.Status == string(task.StatusRunning) && taskRow.LeaseExpiresAt.Valid && taskRow.ActiveTimeAccountedUntil.Valid &&
+			taskRow.ActiveTimeAttemptStartedAt.Valid {
+			activeUsage = settleTaskActiveSeconds(activeUsage, int64(taskRow.BudgetActiveSeconds),
+				taskRow.ActiveTimeAccountedUntil.Time, taskRow.LeaseExpiresAt.Time, true)
+		}
+		if activeUsage >= int64(taskRow.BudgetActiveSeconds) {
+			if taskRow.Status == string(task.StatusRunning) || taskRow.Status == string(task.StatusQueued) {
+				if err := parkTaskForActiveTimeBudget(ctx, tx, taskRow, activeUsage); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		var recoveryIntent task.ModelRecoveryIntent
 		var hasRecoveryIntent bool
 		if taskRow.CurrentRevision >= 0 {
@@ -2250,13 +2282,19 @@ WHERE task_id=$1 AND state IN ('prepared','active','ready') AND (task_revision<>
 			return fmt.Errorf("read recovered operations: %w", err)
 		}
 		rows.Close()
+		remainingSeconds := int64(taskRow.BudgetActiveSeconds) - activeUsage
+		claimLeaseMillis := leaseMillis
+		if remainingMillis := remainingSeconds * 1000; remainingMillis < claimLeaseMillis {
+			claimLeaseMillis = remainingMillis
+		}
 		var eventSequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='running', waiting_reason='', lease_owner=$2, lease_version=$3,
-lease_expires_at=clock_timestamp()+($4::bigint * interval '1 millisecond'),
-runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), clock_timestamp()+($4::bigint * interval '1 millisecond')),
-updated_at=clock_timestamp(),
+usage_active_seconds=$5, active_time_accounted_until=$6, active_time_attempt_started_at=NULL,
+lease_expires_at=$6::timestamptz+($4::bigint * interval '1 millisecond'),
+runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), $6::timestamptz+($4::bigint * interval '1 millisecond')),
+updated_at=$6,
 event_seq=event_seq+1
-WHERE id=$1 AND current_revision=desired_revision RETURNING event_seq`, id, worker, newVersion, leaseMillis).Scan(&eventSequence)
+WHERE id=$1 AND current_revision=desired_revision RETURNING event_seq`, id, worker, newVersion, claimLeaseMillis, activeUsage, now).Scan(&eventSequence)
 		if err != nil {
 			return fmt.Errorf("set task lease: %w", err)
 		}
@@ -2316,6 +2354,146 @@ WHERE task_id=$1 AND action='regenerate_text' AND state IN ('accepted','running'
 	return claimed, found, err
 }
 
+func taskDatabaseClock(ctx context.Context, tx pgx.Tx) (time.Time, error) {
+	var now time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("read Task active-time clock: %w", err)
+	}
+	return now.UTC(), nil
+}
+
+func (s *Store) MarkTaskActiveAttemptStarted(ctx context.Context, value task.Task) error {
+	if ctx == nil || value.ID == "" || value.OwnerID == "" || value.Lease.Owner == "" || value.Lease.Version < 1 {
+		return domain.InvalidArgument("task", "task lease identity is required to start active-time accounting")
+	}
+	var taskID string
+	err := s.pool.QueryRow(ctx, `WITH attempt_clock AS MATERIALIZED (SELECT clock_timestamp() AS started_at)
+UPDATE tasks SET active_time_attempt_started_at=COALESCE(active_time_attempt_started_at,attempt_clock.started_at),
+active_time_accounted_until=CASE WHEN active_time_attempt_started_at IS NULL THEN attempt_clock.started_at ELSE active_time_accounted_until END
+FROM attempt_clock
+WHERE id=$1 AND owner_id=$2 AND status='running' AND lease_owner=$3 AND lease_version=$4
+  AND lease_expires_at>clock_timestamp() AND active_time_accounted_until IS NOT NULL
+  AND current_revision=desired_revision RETURNING id`,
+		value.ID, value.OwnerID, value.Lease.Owner, value.Lease.Version).Scan(&taskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return taskLeaseConflict()
+	}
+	if err != nil {
+		return fmt.Errorf("mark Task active attempt started: %w", err)
+	}
+	return nil
+}
+
+func taskEventPayloadWithActiveSeconds(payload []byte, activeSeconds int64) ([]byte, error) {
+	fields := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
+		return payload, nil
+	}
+	if _, exists := fields["usage_active_seconds"]; !exists {
+		return payload, nil
+	}
+	encoded, err := json.Marshal(activeSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("encode Task active-time usage: %w", err)
+	}
+	fields["usage_active_seconds"] = encoded
+	updated, err := json.Marshal(fields)
+	if err != nil {
+		return nil, fmt.Errorf("encode Task active-time event: %w", err)
+	}
+	return updated, nil
+}
+
+func settleTaskActiveSeconds(usage, budget int64, accountedUntil, settleUntil time.Time, roundUp bool) int64 {
+	if budget < 0 {
+		budget = 0
+	}
+	if usage < 0 {
+		usage = 0
+	}
+	if usage >= budget || !settleUntil.After(accountedUntil) {
+		if usage > budget {
+			return budget
+		}
+		return usage
+	}
+	elapsed := settleUntil.Sub(accountedUntil)
+	seconds := int64(elapsed / time.Second)
+	if roundUp && elapsed%time.Second != 0 {
+		seconds++
+	}
+	if seconds > budget-usage {
+		return budget
+	}
+	return usage + seconds
+}
+
+func parkTaskForActiveTimeBudget(ctx context.Context, tx pgx.Tx, current sqlcgen.Task, activeUsage int64) error {
+	if activeUsage > int64(current.BudgetActiveSeconds) {
+		activeUsage = int64(current.BudgetActiveSeconds)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason='active_time_budget',
+usage_active_seconds=$4,active_time_accounted_until=NULL,active_time_attempt_started_at=NULL,lease_owner='',lease_expires_at=NULL,
+finished_at=NULL,updated_at=clock_timestamp()
+WHERE id=$1 AND owner_id=$2 AND status=$6 AND lease_owner=$3 AND lease_version=$5`,
+		current.ID, current.OwnerID, current.LeaseOwner, activeUsage, current.LeaseVersion, current.Status); err != nil {
+		return fmt.Errorf("park Task after active-time budget exhaustion: %w", err)
+	}
+	if current.Status == string(task.StatusRunning) && current.CurrentStep != "" {
+		var sequence int64
+		var kind, title string
+		err := tx.QueryRow(ctx, `UPDATE task_steps SET status='unknown',summary='任务达到本次运行时限，尚未完成的部分已暂停。'
+WHERE task_id=$1 AND id=$2 AND status='running' RETURNING sequence,kind,title`, current.ID, current.CurrentStep).
+			Scan(&sequence, &kind, &title)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("mark Task step interrupted by active-time budget: %w", err)
+		}
+		if err == nil {
+			eventSequence, eventErr := incrementTaskEventSequence(ctx, tx, current.ID)
+			if eventErr != nil {
+				return eventErr
+			}
+			payload, marshalErr := json.Marshal(map[string]any{
+				"step_id": current.CurrentStep, "sequence": sequence, "kind": kind, "status": "unknown", "title": title,
+				"summary": "任务达到本次运行时限，尚未完成的部分已暂停。", "usage_model_tokens_known": current.UsageModelTokens.Valid,
+				"usage_active_seconds": activeUsage, "usage_tool_calls": current.UsageToolCalls,
+			})
+			if marshalErr != nil {
+				return fmt.Errorf("encode Task active-time budget step event: %w", marshalErr)
+			}
+			if current.UsageModelTokens.Valid {
+				payload, marshalErr = json.Marshal(map[string]any{
+					"step_id": current.CurrentStep, "sequence": sequence, "kind": kind, "status": "unknown", "title": title,
+					"summary": "任务达到本次运行时限，尚未完成的部分已暂停。", "usage_model_tokens_known": true,
+					"usage_model_tokens": current.UsageModelTokens.Int64, "usage_active_seconds": activeUsage,
+					"usage_tool_calls": current.UsageToolCalls,
+				})
+				if marshalErr != nil {
+					return fmt.Errorf("encode Task active-time budget model usage: %w", marshalErr)
+				}
+			}
+			if err := insertTaskEvent(ctx, tx, task.Event{TaskID: current.ID, Sequence: eventSequence, Type: "task.step", Payload: payload}); err != nil {
+				return err
+			}
+		}
+	}
+	sequence, err := incrementTaskEventSequence(ctx, tx, current.ID)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]any{"status": string(task.StatusWaitingUser), "reason": "active_time_budget"})
+	if err != nil {
+		return fmt.Errorf("encode Task active-time budget wait event: %w", err)
+	}
+	if err := insertTaskEvent(ctx, tx, task.Event{TaskID: current.ID, Sequence: sequence, Type: "task.waiting_user", Payload: payload}); err != nil {
+		return err
+	}
+	if err := enqueueTaskWaitingUnknownDeliveryInTx(ctx, tx, current.ID, sequence, "task.waiting_user"); err != nil {
+		return err
+	}
+	return interruptAssistantMessageSnapshot(ctx, tx, current.ID, "", true)
+}
+
 func (s *Store) RenewTaskLease(ctx context.Context, taskID, worker string, version int64, leaseDuration time.Duration) (task.Task, error) {
 	if taskID == "" || worker == "" || version < 1 || leaseDuration <= 0 {
 		return task.Task{}, domain.InvalidArgument("lease", "task, worker, version and positive lease duration are required")
@@ -2324,6 +2502,7 @@ func (s *Store) RenewTaskLease(ctx context.Context, taskID, worker string, versi
 	if leaseMillis < 1 {
 		leaseMillis = 1
 	}
+	leaseWindow := time.Duration(leaseMillis) * time.Millisecond
 	var row sqlcgen.Task
 	var authorizationDenied bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
@@ -2361,13 +2540,64 @@ func (s *Store) RenewTaskLease(ctx context.Context, taskID, worker string, versi
 			authorizationDenied = true
 			return nil
 		}
+		var lockedID string
+		if err := tx.QueryRow(ctx, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&lockedID); errors.Is(err, pgx.ErrNoRows) {
+			return missingTaskError()
+		} else if err != nil {
+			return fmt.Errorf("lock Task before active-time settlement: %w", err)
+		}
+		taskRow, err = sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+		if err != nil {
+			return fmt.Errorf("reload Task before active-time settlement: %w", err)
+		}
+		if taskRow.Status != string(task.StatusRunning) || taskRow.LeaseOwner != worker || taskRow.LeaseVersion != version ||
+			!taskRow.LeaseExpiresAt.Valid {
+			return taskLeaseConflict()
+		}
+		now, err := taskDatabaseClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		activeUsage := taskRow.UsageActiveSeconds
+		accountedUntil := now
+		if taskRow.ActiveTimeAccountedUntil.Valid {
+			accountedUntil = taskRow.ActiveTimeAccountedUntil.Time
+			activeUsage = settleTaskActiveSeconds(activeUsage, int64(taskRow.BudgetActiveSeconds), accountedUntil, now, false)
+			accountedUntil = accountedUntil.Add(time.Duration(activeUsage-taskRow.UsageActiveSeconds) * time.Second)
+		}
+		if activeUsage >= int64(taskRow.BudgetActiveSeconds) {
+			if err := parkTaskForActiveTimeBudget(ctx, tx, taskRow, activeUsage); err != nil {
+				return err
+			}
+			row, err = sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+			if err != nil {
+				return fmt.Errorf("read Task parked at active-time budget: %w", err)
+			}
+			return nil
+		}
+		remainingSeconds := int64(taskRow.BudgetActiveSeconds) - activeUsage
+		newLeaseExpiresAt := now.Add(leaseWindow)
+		budgetExpiresAt := accountedUntil.Add(time.Duration(remainingSeconds) * time.Second)
+		if budgetExpiresAt.Before(newLeaseExpiresAt) {
+			newLeaseExpiresAt = budgetExpiresAt
+		}
+		if !newLeaseExpiresAt.After(now) {
+			if err := parkTaskForActiveTimeBudget(ctx, tx, taskRow, int64(taskRow.BudgetActiveSeconds)); err != nil {
+				return err
+			}
+			row, err = sqlcgen.New(tx).GetTask(ctx, sqlcgen.GetTaskParams{ID: taskID, OwnerID: ownerID})
+			if err != nil {
+				return fmt.Errorf("read Task parked at active-time deadline: %w", err)
+			}
+			return nil
+		}
 		var id string
 		err = tx.QueryRow(ctx, `UPDATE tasks SET
-lease_expires_at=clock_timestamp()+($4::bigint * interval '1 millisecond'),
-runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), clock_timestamp()+($4::bigint * interval '1 millisecond')),
-updated_at=clock_timestamp()
-WHERE id=$1 AND owner_id=$5 AND execution_epoch=$6 AND status='running' AND lease_owner=$2 AND lease_version=$3 AND lease_expires_at > clock_timestamp()
-RETURNING id, owner_id`, taskID, worker, version, leaseMillis, ownerID, gate.epoch).Scan(&id, &row.OwnerID)
+usage_active_seconds=$6, active_time_accounted_until=$7,
+lease_expires_at=$8, runtime_lease_safe_after=GREATEST(COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz), $8),
+updated_at=$9
+WHERE id=$1 AND owner_id=$4 AND execution_epoch=$5 AND status='running' AND lease_owner=$2 AND lease_version=$3 AND lease_expires_at > $9
+RETURNING id, owner_id`, taskID, worker, version, ownerID, gate.epoch, activeUsage, accountedUntil, newLeaseExpiresAt, now).Scan(&id, &row.OwnerID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return taskLeaseConflict()
 		}
@@ -2656,7 +2886,7 @@ WHERE task_id=$1 AND action='pause' AND status='pending'`, taskID); err != nil {
 	}
 	var sequence int64
 	err = tx.QueryRow(ctx, `UPDATE tasks SET status='cancelling', lease_version=lease_version+1,
-lease_owner='', lease_expires_at=NULL, waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
+`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='', lease_expires_at=NULL, waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 RETURNING event_seq`, taskID, ownerID).Scan(&sequence)
 	if err != nil {
 		return fmt.Errorf("fence task for authorization cancellation: %w", err)
@@ -3087,12 +3317,13 @@ WHERE t.id=$1 FOR UPDATE OF c`, progress.TaskID).Scan(&locked)
 			}
 		}
 		var current sqlcgen.Task
+		var activeTimeNow time.Time
 		err = tx.QueryRow(ctx, `SELECT id, owner_id, conversation_id, project_id, initiator_id, host_id, model_id, objective, status, auth_kind, auth_token_id, auth_scopes, auth_client_installation_id,
 budget_active_seconds, budget_tool_calls, budget_model_tokens, usage_active_seconds, usage_tool_calls, usage_model_tokens, lease_owner,
 lease_version, lease_expires_at, event_seq, current_step, result, waiting_reason, created_at, updated_at, finished_at, application_id,
 execution_location, agent_session_id, auth_version, auth_expires_at, workspace_id, input_revision, workspace_checkpoint_revision,
 agent_instance_id,agent_generation,checkpoint_through_seq,checkpoint_digest,
-workspace_owner_id,workspace_project_resource_version
+workspace_owner_id,workspace_project_resource_version,active_time_accounted_until,clock_timestamp()
 FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.ID, &current.OwnerID, &current.ConversationID, &current.ProjectID, &current.InitiatorID, &current.HostID, &current.ModelID, &current.Objective, &current.Status,
 			&current.AuthKind, &current.AuthTokenID, &current.AuthScopes, &current.AuthClientInstallationID, &current.BudgetActiveSeconds, &current.BudgetToolCalls,
@@ -3101,7 +3332,7 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.Result, &current.WaitingReason, &current.CreatedAt, &current.UpdatedAt, &current.FinishedAt, &current.ApplicationID,
 			&current.ExecutionLocation, &current.AgentSessionID, &current.AuthVersion, &current.AuthExpiresAt, &current.WorkspaceID, &current.InputRevision, &current.WorkspaceCheckpointRevision,
 			&current.AgentInstanceID, &current.AgentGeneration, &current.CheckpointThroughSeq, &current.CheckpointDigest,
-			&current.WorkspaceOwnerID, &current.WorkspaceProjectResourceVersion)
+			&current.WorkspaceOwnerID, &current.WorkspaceProjectResourceVersion, &current.ActiveTimeAccountedUntil, &activeTimeNow)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -3215,6 +3446,48 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 			}
 		}
 		currentTask := rowTaskDomain(current)
+		activeSeconds := current.UsageActiveSeconds
+		activeSecondsElapsed := int64(0)
+		activeSecondsSettled := int64(0)
+		var nextActiveTimeAccountedUntil *time.Time
+		if current.Status == string(task.StatusRunning) {
+			if current.ActiveTimeAccountedUntil.Valid {
+				elapsed := activeTimeNow.Sub(current.ActiveTimeAccountedUntil.Time)
+				if elapsed > 0 {
+					activeSecondsElapsed = int64(elapsed / time.Second)
+					activeSecondsSettled = activeSecondsElapsed
+				}
+				closingActiveInterval := progress.Status != task.StatusRunning
+				if closingActiveInterval && elapsed > 0 && elapsed%time.Second != 0 {
+					activeSecondsSettled++
+				}
+				activeSeconds = settleTaskActiveSeconds(activeSeconds, int64(current.BudgetActiveSeconds),
+					current.ActiveTimeAccountedUntil.Time, activeTimeNow, closingActiveInterval)
+				accountedUntil := current.ActiveTimeAccountedUntil.Time.Add(time.Duration(activeSecondsSettled) * time.Second)
+				nextActiveTimeAccountedUntil = &accountedUntil
+			} else {
+				accountedUntil := activeTimeNow
+				nextActiveTimeAccountedUntil = &accountedUntil
+			}
+		}
+		if progress.Usage.ActiveSeconds > activeSeconds {
+			activeSeconds = progress.Usage.ActiveSeconds
+		}
+		if progress.Status != task.StatusRunning {
+			nextActiveTimeAccountedUntil = nil
+		}
+		progress.Usage.ActiveSeconds = activeSeconds
+		currentTask.Usage.ActiveSeconds = activeSeconds
+		if current.Status == string(task.StatusRunning) && current.ActiveTimeAccountedUntil.Valid &&
+			activeSecondsElapsed > int64(current.BudgetActiveSeconds)-current.UsageActiveSeconds {
+			if progress.Status != task.StatusWaitingUser || progress.WaitingReason != "active_time_budget" {
+				return domain.NewError(domain.CodeQuotaExceeded, "task active-time budget exceeded")
+			}
+		}
+		eventPayload, err = taskEventPayloadWithActiveSeconds(eventPayload, activeSeconds)
+		if err != nil {
+			return err
+		}
 		if fence := progress.AgentCompletionFence; fence != nil {
 			if current.ExecutionLocation != "server" || current.AgentSessionID != fence.AgentSessionID ||
 				current.AgentInstanceID != fence.AgentInstanceID || current.AgentGeneration != fence.AgentGeneration ||
@@ -3825,6 +4098,8 @@ WHERE s.task_id=$1 AND s.parent_session_id IS NOT NULL AND st.status IN ('queued
 )
 UPDATE tasks SET status=$4, current_step=$5, result=$6, waiting_reason=$7,
 usage_active_seconds=$8, usage_tool_calls=$9,
+active_time_accounted_until=$17,
+active_time_attempt_started_at=CASE WHEN $4='running' THEN active_time_attempt_started_at ELSE NULL END,
 usage_model_tokens=CASE WHEN execution_location='server' THEN usage_model_tokens ELSE $10 END,
 lease_owner=CASE WHEN $4='running' THEN lease_owner ELSE '' END,
 lease_expires_at=CASE WHEN $4='running' THEN lease_expires_at ELSE NULL END,
@@ -3844,7 +4119,8 @@ RETURNING event_seq`,
 			progress.TaskID, progress.LeaseOwner, progress.LeaseVersion, string(progress.Status), progress.CurrentStep,
 			storedTaskResult, progress.WaitingReason, progress.Usage.ActiveSeconds, progress.Usage.ToolCalls,
 			taskUsageTokens(progress.Usage.ModelTokens), finished, workspaceCompletionHeartbeatRequired,
-			current.HostID.String, completionHostOwner, workspaceRuntimeGeneration, host.RuntimeHeartbeatFreshness.Seconds()).Scan(&sequence)
+			current.HostID.String, completionHostOwner, workspaceRuntimeGeneration, host.RuntimeHeartbeatFreshness.Seconds(),
+			nextActiveTimeAccountedUntil).Scan(&sequence)
 		if errors.Is(err, pgx.ErrNoRows) && workspaceCompletionHeartbeatRequired {
 			return domain.NewError(domain.CodeWorkspaceConflict, "Host Runtime heartbeat expired before Workspace Task completion")
 		}

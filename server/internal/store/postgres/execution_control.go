@@ -478,7 +478,8 @@ WHERE task_id=$1 AND action='pause' AND status='pending'`, item.id); err != nil 
 			return fmt.Errorf("generate global task stop id: %w", err)
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='cancelling', lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='cancelling', lease_version=lease_version+1,
+`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='', lease_expires_at=NULL,
 waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 RETURNING event_seq`, item.id).Scan(&sequence)
 		if err != nil {

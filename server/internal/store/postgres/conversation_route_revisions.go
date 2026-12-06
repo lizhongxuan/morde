@@ -92,7 +92,7 @@ WHERE task_id=$1 AND state='stopping' ORDER BY expected_revision LIMIT 1`, candi
 			return err
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',lease_version=lease_version+1,
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`,
 lease_owner='',lease_expires_at=NULL,waiting_reason='',finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status=$3 AND desired_revision=$4 RETURNING event_seq`,
 			candidate.TaskID, claim.Message.OwnerID, status, desired).Scan(&sequence)

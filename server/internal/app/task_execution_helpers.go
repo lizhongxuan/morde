@@ -178,6 +178,18 @@ func boundedTaskUsage(current task.Task, usage task.Usage) task.Usage {
 	return usage
 }
 
+// RemainingTaskActiveSeconds returns the active-time allowance available to
+// the newly claimed attempt. The Store settles any expired lease reservation
+// into Usage before returning a recovered Task, so a fresh attempt must never
+// receive the original full budget again.
+func RemainingTaskActiveSeconds(current task.Task) int64 {
+	remaining := current.Budget.ActiveSeconds - current.Usage.ActiveSeconds
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 func boundedToolOutput(value string) string {
 	if !utf8.ValidString(value) {
 		return "Tool returned invalid text output."

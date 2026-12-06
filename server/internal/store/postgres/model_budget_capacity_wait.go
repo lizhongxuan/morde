@@ -213,7 +213,7 @@ WHERE owner_id=$1 AND task_id=$2 AND budget_call_id=$3 AND slot_reserved_at IS N
 			return domain.NewError(domain.CodeInvalidState, "model budget capacity Task transition is not permitted")
 		}
 		var eventSequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$7,lease_owner='',lease_expires_at=NULL,
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$7,`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,
 finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 AND status='running' AND current_revision=$4 AND desired_revision=$4
  AND auth_version=$5 AND lease_owner=$6 AND lease_version=$8 AND agent_instance_id=$9 AND agent_generation=$10

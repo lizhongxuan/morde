@@ -414,7 +414,8 @@ ORDER BY version DESC LIMIT 1 FOR UPDATE`, current.ID, currentRevision, blockedS
 			return fmt.Errorf("encode Task gate parked event: %w", err)
 		}
 		var sequence int64
-		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',current_step=$4,waiting_reason=$5,lease_owner='',lease_expires_at=NULL,
+		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',current_step=$4,waiting_reason=$5,
+`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,
 event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='running' AND current_revision=$3 AND desired_revision=$3
   AND lease_owner=$6 AND lease_version=$7 AND lease_expires_at>clock_timestamp()

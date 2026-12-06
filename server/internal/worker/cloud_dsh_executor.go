@@ -1046,6 +1046,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	remainingActiveSeconds := app.RemainingTaskActiveSeconds(value)
+	if remainingActiveSeconds == 0 {
+		return errors.New("dsh task active-time budget is exhausted")
+	}
 	ctx, attemptSpan := e.startTaskAttemptTrace(ctx, value)
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1266,7 +1270,10 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 			retErr = nil
 		}
 	}()
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(value.Budget.ActiveSeconds)*time.Second)
+	// ClaimNextTask settles an expired lease's reserved interval into Usage
+	// before a recovery attempt reaches the executor. This deadline therefore
+	// uses only the remaining budget and cannot reset on lease reclaim.
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(remainingActiveSeconds)*time.Second)
 	defer cancel()
 	runCtx, cancelCause := context.WithCancelCause(runCtx)
 	defer cancelCause(nil)

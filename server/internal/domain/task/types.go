@@ -404,7 +404,12 @@ type Task struct {
 	Budget              Budget
 	Usage               Usage
 	Lease               Lease
-	CurrentStep         string
+	// ActiveTimeAccountedUntil is the internal boundary through which the
+	// current lease's active time has been settled. It is deliberately hidden
+	// from public Task responses; the unaccounted part of the reservation ends
+	// at Lease.ExpiresAt.
+	ActiveTimeAccountedUntil *time.Time `json:"-"`
+	CurrentStep              string
 	// StepCount and CompletedStepCount are read projections for list summaries.
 	// Budget steps are excluded; completed counts include only succeeded steps.
 	StepCount          int64

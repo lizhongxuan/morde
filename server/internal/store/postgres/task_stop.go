@@ -235,7 +235,7 @@ FROM tasks WHERE id=$1`, taskID).Scan(&safeAfter)
 		}
 	}
 	var sequence int64
-	err = tx.QueryRow(ctx, `UPDATE tasks SET status=$3, lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
+	err = tx.QueryRow(ctx, `UPDATE tasks SET status=$3, lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`, lease_owner='', lease_expires_at=NULL,
 waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status=$4 RETURNING event_seq`,
 		taskID, taskOwnerID, string(targetStatus), string(status)).Scan(&sequence)
@@ -782,7 +782,7 @@ FROM tasks WHERE id=$1`, item.id).Scan(&safeAfter); err != nil {
 				return fmt.Errorf("compute stale Workspace task stop safe_after: %w", err)
 			}
 			var sequence int64
-			err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing', lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
+			err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing', lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`, lease_owner='', lease_expires_at=NULL,
 waiting_reason='workspace_input_changed', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
 WHERE id=$1 AND status=$2 RETURNING event_seq`, item.id, item.status).Scan(&sequence)
 			if errors.Is(err, pgx.ErrNoRows) {

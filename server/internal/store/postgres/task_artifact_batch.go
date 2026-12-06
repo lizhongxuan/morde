@@ -279,7 +279,7 @@ WHERE task_id=$1 AND id=$2`, taskID, batchItemID)
 			return fmt.Errorf("reset failed batch item for retry: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE tasks SET status='queued', current_step='', result='', waiting_reason='',
-lease_owner='', lease_version=lease_version+1, lease_expires_at=NULL, finished_at=NULL, updated_at=clock_timestamp()
+`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='', lease_version=lease_version+1, lease_expires_at=NULL, finished_at=NULL, updated_at=clock_timestamp()
 WHERE id=$1`, taskID); err != nil {
 			return fmt.Errorf("queue task for batch retry: %w", err)
 		}

@@ -23,6 +23,7 @@ type TaskLeaseStore interface {
 	ClaimNextTask(context.Context, string, time.Duration) (task.Task, bool, error)
 	ClaimNextTaskWithOwnerLimit(context.Context, string, time.Duration, int) (task.Task, bool, error)
 	RenewTaskLease(context.Context, string, string, int64, time.Duration) (task.Task, error)
+	MarkTaskActiveAttemptStarted(context.Context, task.Task) error
 }
 
 type TaskAgentStallMonitor interface {
@@ -512,6 +513,9 @@ func (w *TaskWorker) validClaim(value task.Task) bool {
 }
 
 func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
+	if err := w.store.MarkTaskActiveAttemptStarted(ctx, claimed); err != nil {
+		return err
+	}
 	if resume := claimed.HarnessWaitResume; resume != nil {
 		// The resumed Task restarts from the checkpoint its wait was
 		// registered against; the executor re-reads the current revision,
@@ -529,8 +533,8 @@ func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
 		executeDone <- w.executeSafely(executeCtx, claimed)
 	}()
 
-	ticker := time.NewTicker(w.renewInterval)
-	defer ticker.Stop()
+	renewTimer := time.NewTimer(taskLeaseRenewDelay(w.renewInterval, claimed.Lease.ExpiresAt, time.Now()))
+	defer renewTimer.Stop()
 	for {
 		if ctx.Err() != nil {
 			cancelExecute(context.Cause(ctx))
@@ -547,7 +551,7 @@ func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
 			cancelExecute(context.Cause(ctx))
 			w.waitForExecution(executeDone, claimed.ID)
 			return ctx.Err()
-		case <-ticker.C:
+		case <-renewTimer.C:
 			renewCtx, cancelRenew := context.WithTimeout(ctx, w.renewInterval)
 			renewed, err := w.renewTaskSafely(
 				renewCtx, claimed.ID, w.workerID, claimed.Lease.Version, w.leaseDuration,
@@ -558,7 +562,8 @@ func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
 			}
 			if err == nil {
 				if monitor, ok := w.store.(TaskAgentStallMonitor); ok {
-					checkCtx, cancelCheck := context.WithTimeout(ctx, w.renewInterval)
+					checkTimeout := taskLeaseRenewDelay(w.renewInterval, renewed.Lease.ExpiresAt, time.Now())
+					checkCtx, cancelCheck := context.WithTimeout(ctx, checkTimeout)
 					checkErr := checkTaskAgentStallSafely(checkCtx, monitor, renewed, taskAgentStallNoticeAfter)
 					if confirmedTaskAgentRootRuntimeUnavailable(checkErr) && ctx.Err() == nil {
 						cancelCheck()
@@ -572,6 +577,9 @@ func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
 					}
 					cancelCheck()
 				}
+			}
+			if err == nil {
+				renewTimer.Reset(taskLeaseRenewDelay(w.renewInterval, renewed.Lease.ExpiresAt, time.Now()))
 			}
 			if err != nil {
 				cause := error(context.Canceled)
@@ -592,6 +600,25 @@ func (w *TaskWorker) runClaimed(ctx context.Context, claimed task.Task) error {
 			}
 		}
 	}
+}
+
+func taskLeaseRenewDelay(maximum time.Duration, expiresAt *time.Time, now time.Time) time.Duration {
+	delay := maximum
+	if expiresAt == nil {
+		return time.Millisecond
+	}
+	remaining := expiresAt.Sub(now)
+	if remaining <= time.Millisecond {
+		return time.Millisecond
+	}
+	third := remaining / 3
+	if third < time.Millisecond {
+		third = time.Millisecond
+	}
+	if third < delay {
+		delay = third
+	}
+	return delay
 }
 
 func confirmedTaskAgentRootRuntimeUnavailable(err error) bool {

@@ -297,7 +297,8 @@ FOR UPDATE OF t,ai`, value.ID, value.OwnerID, value.Lease.Owner, value.Lease.Ver
 
 	var eventSequence int64
 	err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason='dsh_recovery_unresolved',
-lease_owner='',lease_expires_at=NULL,finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
+`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,
+finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
 WHERE id=$1 AND owner_id=$2 AND status='running' AND execution_location='server'
   AND lease_owner=$3 AND lease_version=$4 AND lease_expires_at>clock_timestamp()
   AND current_revision=$5 AND agent_instance_id=$6 AND agent_generation=$7 AND agent_session_id=$8

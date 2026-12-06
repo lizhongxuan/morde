@@ -53,10 +53,11 @@ func taskDomain(row sqlcgen.Task) task.Task {
 			ClientInstallationID: row.AuthClientInstallationID.String, Scopes: row.AuthScopes,
 			Version: row.AuthVersion, ExpiresAt: timePointer(row.AuthExpiresAt),
 		},
-		Budget:      task.Budget{ActiveSeconds: int64(row.BudgetActiveSeconds), ToolCalls: int64(row.BudgetToolCalls), ModelTokens: int64(row.BudgetModelTokens)},
-		Usage:       task.Usage{ActiveSeconds: row.UsageActiveSeconds, ToolCalls: row.UsageToolCalls, ModelTokens: int64Pointer(row.UsageModelTokens)},
-		Lease:       task.Lease{Owner: row.LeaseOwner, Version: row.LeaseVersion, ExpiresAt: timePointer(row.LeaseExpiresAt)},
-		CurrentStep: row.CurrentStep, Result: row.Result, WaitingReason: row.WaitingReason,
+		Budget:                   task.Budget{ActiveSeconds: int64(row.BudgetActiveSeconds), ToolCalls: int64(row.BudgetToolCalls), ModelTokens: int64(row.BudgetModelTokens)},
+		Usage:                    task.Usage{ActiveSeconds: row.UsageActiveSeconds, ToolCalls: row.UsageToolCalls, ModelTokens: int64Pointer(row.UsageModelTokens)},
+		Lease:                    task.Lease{Owner: row.LeaseOwner, Version: row.LeaseVersion, ExpiresAt: timePointer(row.LeaseExpiresAt)},
+		ActiveTimeAccountedUntil: timePointer(row.ActiveTimeAccountedUntil),
+		CurrentStep:              row.CurrentStep, Result: row.Result, WaitingReason: row.WaitingReason,
 		CreatedAt: row.CreatedAt.Time, UpdatedAt: row.UpdatedAt.Time, FinishedAt: timePointer(row.FinishedAt),
 	}
 }
