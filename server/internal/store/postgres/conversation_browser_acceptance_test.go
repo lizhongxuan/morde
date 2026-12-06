@@ -127,7 +127,11 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	modelCommand := app.ModelConnectionCommand{
 		Name: "本地验收模型", BaseURL: "https://example.invalid/v1", ModelName: "morde-browser-fixture", APIKey: "synthetic-test-key",
 	}
-	if os.Getenv("MORDE_BROWSER_CONVERSATION_CHANGES") == "1" {
+	// Activity scenarios submit follow-up messages while an accepted Task is
+	// still active. The route classifier needs to include that Task as a
+	// candidate, so the synthetic model must advertise a context window large
+	// enough for the fixed routing instructions plus the fixture history.
+	if os.Getenv("MORDE_BROWSER_CONVERSATION_CHANGES") == "1" || os.Getenv("MORDE_BROWSER_ACTIVITY") == "1" {
 		window := 32_768
 		modelCommand.ContextWindowOverrideTokens = &window
 		modelCommand.ContextWindowOverridePresent = true
@@ -607,7 +611,8 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 			}
 			return
 		}
-		if activity != nil && strings.HasPrefix(r.URL.Path, "/api/tasks/") && strings.HasSuffix(r.URL.Path, "/events") {
+		if activity != nil && (r.URL.Path == "/api/tasks/events/stream" ||
+			strings.HasPrefix(r.URL.Path, "/api/tasks/") && strings.HasSuffix(r.URL.Path, "/events")) {
 			activity.serveTaskEvents(w, r, router)
 			return
 		}
@@ -4251,28 +4256,69 @@ WHERE id=$1 AND task_id=$2 AND status='pending' AND expires_at>clock_timestamp()
 }
 
 func (a *browserAcceptanceActivity) serveTaskEvents(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/tasks/"), "/events")
-	if !domain.ValidTaskID(taskID) {
-		next.ServeHTTP(w, r)
-		return
-	}
 	client := "browser"
 	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		client = "ios"
 	}
-	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	lastID, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+	requests := make([]browserActivityEventRequest, 0, 1)
+	if r.URL.Path == "/api/tasks/events/stream" {
+		var cursors map[string]int64
+		_ = json.Unmarshal([]byte(r.URL.Query().Get("after")), &cursors)
+		seen := make(map[string]struct{})
+		for _, taskID := range strings.Split(r.URL.Query().Get("ids"), ",") {
+			if !domain.ValidTaskID(taskID) {
+				continue
+			}
+			if _, duplicate := seen[taskID]; duplicate {
+				continue
+			}
+			seen[taskID] = struct{}{}
+			requests = append(requests, browserActivityEventRequest{TaskID: taskID, Client: client, After: cursors[taskID], LastID: lastID})
+		}
+	} else {
+		taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/tasks/"), "/events")
+		if domain.ValidTaskID(taskID) {
+			after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+			requests = append(requests, browserActivityEventRequest{TaskID: taskID, Client: client, After: after, LastID: lastID})
+		}
+	}
+	if len(requests) == 0 {
+		next.ServeHTTP(w, r)
+		return
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	a.mu.Lock()
-	a.nextWatch++
-	watchID := a.nextWatch
-	a.watches[watchID] = browserActivityWatch{taskID: taskID, client: client, cancel: cancel}
-	a.requests = append(a.requests, browserActivityEventRequest{TaskID: taskID, Client: client, After: after, LastID: lastID})
+	watchIDs := make([]uint64, 0, len(requests))
+	for _, request := range requests {
+		trackedTask := false
+		for _, run := range a.runs {
+			if run.current.ID == request.TaskID {
+				trackedTask = true
+				break
+			}
+		}
+		if !trackedTask {
+			continue
+		}
+		a.nextWatch++
+		watchID := a.nextWatch
+		watchIDs = append(watchIDs, watchID)
+		a.watches[watchID] = browserActivityWatch{taskID: request.TaskID, client: client, cancel: cancel}
+		a.requests = append(a.requests, request)
+	}
 	a.mu.Unlock()
+	if len(watchIDs) == 0 {
+		cancel()
+		next.ServeHTTP(w, r)
+		return
+	}
 	defer func() {
 		cancel()
 		a.mu.Lock()
-		delete(a.watches, watchID)
+		for _, watchID := range watchIDs {
+			delete(a.watches, watchID)
+		}
 		a.mu.Unlock()
 	}()
 	next.ServeHTTP(w, r.WithContext(ctx))
