@@ -3055,10 +3055,6 @@ export function Assistant() {
       .catch(() => { if (updates === 0) apply({ connected: false }); });
     return () => { active = false; unsubscribe?.(); };
   }, [client, updateNetworkAvailability]);
-  const canSendConversationMessage = desktopSessionConnected && networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine;
-  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline' || !desktopSessionConnected
-    ? '网络已断开，恢复连接后才能发送消息。'
-    : '正在确认服务连接，确认后即可发送消息。';
   const capabilities = useQuery({ queryKey: ['service-capabilities'], queryFn: portalApi.capabilities });
   const taskActivityIdentity = useRef<{ actorID: string; serviceInstanceID: string } | null>(null);
   useEffect(() => {
@@ -3520,6 +3516,17 @@ export function Assistant() {
   const messageReadError = messages.isError ? messages.error : lastMessageReadFailure?.scope === messageReadScope
     ? lastMessageReadFailure.error : null;
   const conversationContentAccessRevoked = isResourceNoLongerAccessible(messageReadError);
+  const messageReadOffline = messages.fetchStatus === 'paused' || networkAvailability === 'offline' || !desktopSessionConnected;
+  const showMessageReadProblem = !conversationContentAccessRevoked &&
+    (Boolean(messageReadError) && !messages.isFetchNextPageError || messages.isPending && messageReadOffline);
+  const conversationReadBlocksSending = Boolean(conversationID && (conversationContentAccessRevoked || showMessageReadProblem));
+  const canSendConversationMessage = desktopSessionConnected && networkAvailability === 'online' && typeof navigator !== 'undefined' && navigator.onLine
+    && !conversationReadBlocksSending;
+  const sendBlockMessage = !navigator.onLine || networkAvailability === 'offline' || !desktopSessionConnected
+    ? '网络已断开，恢复连接后才能发送消息。'
+    : conversationContentAccessRevoked ? '当前对话暂不可访问，恢复后才能发送。输入内容会保留。'
+      : conversationReadBlocksSending ? '消息暂时无法读取，恢复后才能发送。输入内容会保留。'
+        : '正在确认服务连接，确认后即可发送消息。';
   const conversationMessageItems = conversationContentAccessRevoked ? [] : flattenConversationPages(messages.data);
   const routingRetryCapabilityConfirmed = capabilities.isSuccess && !capabilities.isError && !capabilities.isFetching
     && Boolean(capabilities.data?.service_instance_id)
@@ -5843,9 +5850,6 @@ export function Assistant() {
       ?? (conversationID ? '对话' : selectedLocalDraftKey ? '新旁聊' : mainConversationNeedsSelection ? '选择主会话'
         : mainConversation.isError && !isTransientNetworkError(mainConversation.error) ? '主会话暂不可用' : '主会话');
   const showConversationWelcome = Boolean(conversationID && messages.isSuccess && displayMessages.length === 0 && pendingMessages.length === 0);
-  const messageReadOffline = messages.fetchStatus === 'paused' || networkAvailability === 'offline' || !desktopSessionConnected;
-  const showMessageReadProblem = !conversationContentAccessRevoked &&
-    (Boolean(messageReadError) && !messages.isFetchNextPageError || messages.isPending && messageReadOffline);
   const messageReadNotice = <div className="conversation-read-notice" role="alert" aria-label="消息读取失败">
     <span className="conversation-read-notice-icon"><MordeIcon name="info" /></span>
     <div className="conversation-read-notice-content"><strong>暂时无法读取消息</strong>

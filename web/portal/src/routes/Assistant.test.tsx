@@ -1800,6 +1800,23 @@ describe('Assistant durable tasks', () => {
     await waitFor(() => expect(view.scrollTop).toBe(100));
   });
 
+  it('keeps sending available when only older conversation history fails to load', async () => {
+    const newest = { ...message, task_id: undefined, content: '当前对话可读取' };
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (_id, cursor) => {
+      if (cursor) throw new ApiError({ message: 'older history unavailable', code: 'invalid_state', status: 409 });
+      return { items: [newest], next_cursor: 'older-page' };
+    });
+    const user = userEvent.setup();
+    renderPage();
+    expect(await screen.findByText(newest.content)).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '继续当前对话');
+    await user.click(screen.getByRole('button', { name: '加载更早消息' }));
+    expect(await screen.findByRole('button', { name: '重试加载更早消息' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+  });
+
   it('restores the last reading position when switching back to a conversation', async () => {
     const side = { ...conversation, id: 'c7654321', is_main: false, title: '另一个会话' };
     const mainReply = { ...reply, task_id: undefined };
@@ -5237,6 +5254,8 @@ describe('Assistant durable tasks', () => {
         sha256: 'a'.repeat(64), verified: true, batch_item_id: null, batch_attempt: 1, created_at: timestamp }],
     } satisfies Task;
     mockCommon({ conversations: [conversation], messages: [privateMessage] });
+    vi.spyOn(portalApi, 'myAgentWorkspace').mockResolvedValue({ id: 'w1234567', root_path: '~/workspace', state: 'ready' });
+    vi.spyOn(portalApi, 'agentWorkspaceEntries').mockResolvedValue({ workspace_id: 'w1234567', path: '', entries: [] });
     const readMessages = vi.mocked(portalApi.conversationMessages);
     vi.mocked(portalApi.task).mockResolvedValue(restrictedTask);
     const user = userEvent.setup();
@@ -5258,12 +5277,22 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('link', { name: '下载消息附件 1' })).not.toBeInTheDocument();
     expect(screen.queryByText('受限任务成果')).not.toBeInTheDocument();
     expect(screen.queryByText('private/report.md')).not.toBeInTheDocument();
+    act(() => window.dispatchEvent(new CustomEvent('morde:api-network-recovered')));
+    const composer = await findReadyComposer();
+    await user.type(composer, '恢复访问后发送');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('当前对话暂不可访问，恢复后才能发送。输入内容会保留。')).toBeInTheDocument();
+    fireEvent.submit(composer.closest('form')!);
+    expect(portalApi.acceptConversationMessage).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('恢复访问后发送');
 
     await user.click(screen.getByRole('button', { name: '重试读取对话' }));
     await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
     expect(screen.queryByText('受限会话消息正文')).not.toBeInTheDocument();
     await act(async () => { finishRetry!({ items: [privateMessage], next_cursor: null }); });
     expect(await screen.findByText('受限会话消息正文')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+    expect(composer).toHaveValue('恢复访问后发送');
     await user.click(screen.getByRole('button', { name: '文件' }));
     expect(await screen.findByRole('link', { name: '下载消息附件 1' })).toBeInTheDocument();
   });
@@ -5325,9 +5354,78 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByText('当前状态不允许此操作')).not.toBeInTheDocument();
   });
 
+  it('blocks message submission while conversation reading fails and preserves the draft until recovery', async () => {
+    const cached = { ...message, task_id: undefined, content: '先前已读取的消息' };
+    mockCommon({ conversations: [conversation], messages: [cached] });
+    const readMessages = vi.mocked(portalApi.conversationMessages);
+    const accept = vi.mocked(portalApi.acceptConversationMessage);
+    const user = userEvent.setup();
+    const { client } = renderPage();
+    expect(await screen.findByText(cached.content)).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '读取恢复后再发送');
+
+    let finishRetry: ((page: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void) | undefined;
+    readMessages.mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+    await act(async () => { await client.invalidateQueries({ queryKey: ['conversation-messages', conversation.id], exact: true }); });
+    const notice = await screen.findByRole('alert', { name: '消息读取失败' });
+    expect(screen.getByText(cached.content)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(screen.getByText('消息暂时无法读取，恢复后才能发送。输入内容会保留。')).toBeInTheDocument();
+    await user.keyboard('{Enter}');
+    fireEvent.submit(composer.closest('form')!);
+    expect(accept).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('读取恢复后再发送');
+
+    await user.click(within(notice).getByRole('button', { name: '重试读取消息' }));
+    await waitFor(() => expect(finishRetry).toBeTypeOf('function'));
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    expect(composer).toHaveValue('读取恢复后再发送');
+    await act(async () => { finishRetry!({ items: [cached], next_cursor: null }); });
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+    expect(composer).toHaveValue('读取恢复后再发送');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(accept).toHaveBeenCalledOnce());
+    expect(accept.mock.calls[0]?.[1].content).toBe('读取恢复后再发送');
+  });
+
+  it('blocks sending when the first conversation read fails without cached messages', async () => {
+    mockCommon({ conversations: [conversation] });
+    vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }));
+    const accept = vi.mocked(portalApi.acceptConversationMessage);
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole('alert', { name: '消息读取失败' });
+    const composer = await findReadyComposer();
+    await user.type(composer, '需要保留的输入');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    fireEvent.submit(composer.closest('form')!);
+    expect(accept).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('需要保留的输入');
+  });
+
+  it('only blocks sending in the conversation whose messages failed to load', async () => {
+    const side = { ...conversation, id: 'c7654321', is_main: false, title: '可用的旁聊' };
+    mockCommon({ conversations: [conversation, side] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (id) => {
+      if (id === conversation.id) throw new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 });
+      return { items: [], next_cursor: null };
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole('alert', { name: '消息读取失败' });
+    await user.click(await screen.findByRole('button', { name: /可用的旁聊/ }));
+    await screen.findByRole('heading', { name: '可用的旁聊' });
+    const composer = await findReadyComposer();
+    await user.type(composer, '在旁聊继续');
+    await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled());
+  });
+
   it('does not treat a local message update as a successful server read', async () => {
     mockCommon({ conversations: [conversation] });
     vi.mocked(portalApi.conversationMessages).mockRejectedValueOnce(new ApiError({ message: 'read failed', code: 'invalid_state', status: 409 }));
+    const user = userEvent.setup();
     const { client } = renderPage();
     expect(await screen.findByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
     act(() => client.setQueryData(['conversation-messages', conversation.id], {
@@ -5335,6 +5433,9 @@ describe('Assistant durable tasks', () => {
     }));
     expect(await screen.findByText('本机待确认的消息')).toBeInTheDocument();
     expect(screen.getByRole('alert', { name: '消息读取失败' })).toBeInTheDocument();
+    const composer = await findReadyComposer();
+    await user.type(composer, '不应因为本机更新而发送');
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
   });
 
   it('stops reconnecting when the server does not support the task event stream', async () => {
