@@ -20,13 +20,14 @@ const (
 	cloudDSHTaskActivityCursorAAD      = "morde/cloud-dsh-task-activity-tool-cursor/v1"
 	cloudDSHTaskActivityMaxKeyword     = 160
 	cloudDSHTaskActivityCandidateLimit = 6
+	cloudDSHTaskActivityAgentLimit     = 16
 )
 
 const cloudDSHTaskActivityToolParameters = `{
 	"type":"object",
 	"properties":{
 		"action":{"type":"string","enum":["candidates","activities","content"]},
-		"task_id":{"type":"string","minLength":8,"maxLength":8,"pattern":"^t[a-z0-9]{7}$"},
+		"task_id":{"type":"string","minLength":8,"maxLength":8,"pattern":"^q[a-z0-9]{7}$"},
 		"task_revision":{"type":"integer","minimum":0},
 		"scope":{"type":"string","enum":["agent","unassigned"]},
 		"agent_id":{"type":"string","minLength":1,"maxLength":128},
@@ -63,11 +64,19 @@ type cloudDSHTaskActivityToolRequest struct {
 }
 
 type cloudDSHTaskActivityCandidate struct {
-	TaskID          string `json:"task_id"`
-	Objective       string `json:"objective"`
-	Status          string `json:"status"`
-	CurrentRevision *int64 `json:"current_revision,omitempty"`
-	UpdatedAt       string `json:"updated_at,omitempty"`
+	TaskID          string                             `json:"task_id"`
+	Objective       string                             `json:"objective"`
+	Status          string                             `json:"status"`
+	CurrentRevision *int64                             `json:"current_revision,omitempty"`
+	UpdatedAt       string                             `json:"updated_at,omitempty"`
+	AgentLocators   []cloudDSHTaskActivityAgentLocator `json:"agent_locators,omitempty"`
+}
+
+type cloudDSHTaskActivityAgentLocator struct {
+	AgentID     string `json:"agent_id"`
+	Role        string `json:"role"`
+	DisplayName string `json:"display_name,omitempty"`
+	Status      string `json:"status"`
 }
 
 type cloudDSHTaskActivityToolResponse struct {
@@ -109,7 +118,7 @@ type cloudDSHTaskActivityToolCursor struct {
 
 func cloudDSHTaskActivityToolDefinition() AgentToolDefinition {
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskActivityToolName,
-		Description: "Use only when the user asks for progress details or supporting work records. First use action=candidates when a referenced Task is ambiguous; it returns a bounded same-conversation list and never chooses a prior Task. Use action=activities with an exact task_id to inspect its authorized activity projection (omitting task_id targets the current Task); choose scope=agent with agent_id, or scope=unassigned. Use action=content with a returned record_id to page its authorized detail. Results state gaps and continuation cursors. This tool never exposes private reasoning or raw tool arguments.",
+		Description: "Use only when the user asks for progress details or supporting work records. First use action=candidates when a referenced Task is ambiguous; it returns a bounded same-conversation list and never chooses a prior Task. Each candidate may include bounded internal agent_locators with agent_id, role, display_name, and status; use the exact task_id and agent_id with scope=agent to inspect that Agent's authorized activity. These locators are tool data, not user-facing identifiers. Use scope=unassigned only for activity not assigned to an Agent. Use action=content with a returned record_id to page its authorized detail. Results state gaps and continuation cursors. This tool never exposes private reasoning or raw tool arguments.",
 		Parameters:  json.RawMessage(cloudDSHTaskActivityToolParameters), Strict: true}, RequiredScope: identity.ScopeTaskRead}
 }
 
@@ -342,6 +351,17 @@ func (b *CloudDSHToolBroker) readCloudDSHTaskActivityCandidates(ctx context.Cont
 		seen[value.ID] = struct{}{}
 		candidate := cloudDSHTaskActivityCandidate{TaskID: fresh.Task.ID, Objective: clipTaskActivityText(fresh.Task.Objective, 512),
 			Status: string(fresh.Task.Status), CurrentRevision: cloneTaskRevision(fresh.Task.CurrentRevision)}
+		var agentLocatorsOverflow, agentLocatorsInvalid bool
+		candidate.AgentLocators, agentLocatorsOverflow, agentLocatorsInvalid =
+			cloudDSHTaskActivityAgentLocators(fresh.Agents, fresh.Task.CurrentRevision)
+		if agentLocatorsOverflow {
+			response.Incomplete = true
+			appendTaskActivityGap(&response, "candidate_agent_locator_limit")
+		}
+		if agentLocatorsInvalid {
+			response.Incomplete = true
+			appendTaskActivityGap(&response, "candidate_agent_locator_unavailable")
+		}
 		if !fresh.Task.UpdatedAt.IsZero() {
 			candidate.UpdatedAt = fresh.Task.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
 		}
@@ -374,6 +394,40 @@ func (b *CloudDSHToolBroker) readCloudDSHTaskActivityCandidates(ctx context.Cont
 		return cloudDSHTaskActivityToolResponse{}, err
 	}
 	return response, nil
+}
+
+func cloudDSHTaskActivityAgentLocators(agents []TaskAgentExecution,
+	taskRevision *int64) ([]cloudDSHTaskActivityAgentLocator, bool, bool) {
+	locators := make([]cloudDSHTaskActivityAgentLocator, 0, min(len(agents), cloudDSHTaskActivityAgentLimit))
+	seen := make(map[string]struct{}, min(len(agents), cloudDSHTaskActivityAgentLimit+1))
+	overflow, invalid := false, false
+	for _, agent := range agents {
+		if !adminAgentCheckpointSessionID.MatchString(agent.ID) || (agent.Role != "main" && agent.Role != "subagent") {
+			invalid = true
+			continue
+		}
+		if taskRevision == nil || agent.TaskRevision != *taskRevision {
+			invalid = true
+			continue
+		}
+		if _, exists := seen[agent.ID]; exists {
+			invalid = true
+			continue
+		}
+		seen[agent.ID] = struct{}{}
+		if len(locators) >= cloudDSHTaskActivityAgentLimit {
+			overflow = true
+			break
+		}
+		status := safeTaskActivityState(agent.Status)
+		if status == "unavailable" {
+			invalid = true
+		}
+		locators = append(locators, cloudDSHTaskActivityAgentLocator{
+			AgentID: agent.ID, Role: agent.Role, DisplayName: clipTaskActivityText(agent.DisplayName, 96), Status: status,
+		})
+	}
+	return locators, overflow, invalid
 }
 
 func (b *CloudDSHToolBroker) authorizeCloudDSHTaskActivityTarget(ctx context.Context, principal identity.Principal,
@@ -415,13 +469,23 @@ func (b *CloudDSHToolBroker) readCloudDSHTaskActivityPage(ctx context.Context, p
 		return cloudDSHTaskActivityToolResponse{}, err
 	}
 	if page.TaskID != target.ID || page.Scope != request.Scope ||
-		(request.Scope == "agent" && (page.AgentID == nil || *page.AgentID != request.AgentID)) {
+		(request.Scope == "agent" && (page.AgentID == nil || *page.AgentID != request.AgentID)) ||
+		(request.Scope == "unassigned" && page.AgentID != nil) {
 		return cloudDSHTaskActivityToolResponse{}, domain.NewError(domain.CodeInvalidState, "Task activity projection identity changed")
 	}
 	response.Scope = page.Scope
 	response.Activities = make([]TaskActivityRecord, 0, len(page.Items))
 	for _, record := range page.Items {
-		if record.TaskVersion == nil || *record.TaskVersion != revision {
+		identityValue, identityOK := decodeTaskActivityRecordID(record.ID)
+		if !identityOK || identityValue.TaskID != target.ID ||
+			(request.Scope == "unassigned" && identityValue.AgentID != "") ||
+			(request.Scope == "agent" && identityValue.AgentID != request.AgentID) ||
+			!cloudDSHTaskActivityRecordMatchesIdentity(record, identityValue, target.ID) {
+			response.Incomplete = true
+			appendTaskActivityGap(&response, "activity_record_identity_mismatch")
+			continue
+		}
+		if !cloudDSHTaskActivityRecordRevisionMatches(record, identityValue, revision) {
 			response.Incomplete = true
 			appendTaskActivityGap(&response, "activity_revision_unavailable_or_mismatched")
 			continue
@@ -458,6 +522,22 @@ func (b *CloudDSHToolBroker) readCloudDSHTaskActivityPage(ctx context.Context, p
 		return cloudDSHTaskActivityToolResponse{}, err
 	}
 	return response, nil
+}
+
+func cloudDSHTaskActivityRecordMatchesIdentity(record TaskActivityRecord, identityValue taskActivityRecordIdentity,
+	taskID string) bool {
+	if identityValue.TaskID != taskID || identityValue.Type != record.Type {
+		return false
+	}
+	if identityValue.AgentID == "" {
+		return record.AgentID == nil
+	}
+	return record.AgentID != nil && *record.AgentID == identityValue.AgentID
+}
+
+func cloudDSHTaskActivityRecordRevisionMatches(record TaskActivityRecord, identityValue taskActivityRecordIdentity, revision int64) bool {
+	return record.TaskVersion != nil && *record.TaskVersion == revision &&
+		(identityValue.TaskRevision == nil || *identityValue.TaskRevision == revision)
 }
 
 func (b *CloudDSHToolBroker) readCloudDSHTaskActivityContent(ctx context.Context, principal identity.Principal,
@@ -529,14 +609,16 @@ func (b *CloudDSHToolBroker) verifyCloudDSHTaskActivityRecordRevision(ctx contex
 			return false, false, err
 		}
 		if page.TaskID != target.ID || page.Scope != scope ||
-			(scope == "agent" && (page.AgentID == nil || *page.AgentID != identityValue.AgentID)) {
+			(scope == "agent" && (page.AgentID == nil || *page.AgentID != identityValue.AgentID)) ||
+			(scope == "unassigned" && page.AgentID != nil) {
 			return false, false, domain.NewError(domain.CodeInvalidState, "Task activity revision projection identity changed")
 		}
 		for _, record := range page.Items {
 			if record.ID != recordID {
 				continue
 			}
-			return record.TaskVersion != nil && *record.TaskVersion == revision, true, nil
+			return cloudDSHTaskActivityRecordMatchesIdentity(record, identityValue, target.ID) &&
+				cloudDSHTaskActivityRecordRevisionMatches(record, identityValue, revision), true, nil
 		}
 		if page.NextCursor != nil {
 			request.Cursor, request.AfterCursor = *page.NextCursor, ""

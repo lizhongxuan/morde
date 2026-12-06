@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -86,7 +88,7 @@ func TestCloudDSHReadsPriorTaskActivityOnlyAfterFollowupAsksForDetails(t *testin
 	// the authorized activity record for the exact prior Task.
 	followupExecutor, followupModels, followupCheckpoints, followupTask, followupStore, followupTools, followupReader :=
 		t15FollowupFixture(t, t15FollowupQuestion, previous, &app.TaskActivityPage{Items: []app.TaskActivityRecord{{
-			ID: "activity-login-test", TaskVersion: previous.CurrentRevision, Type: "tool_operation", Title: "Run focused login tests",
+			ID: t15ActivityRecordID(t, previous.ID, *previous.CurrentRevision), TaskVersion: previous.CurrentRevision, Type: "tool_operation", Title: "Run focused login tests",
 			Preview: t15TextPointer(t15PriorActivityText), Status: "completed", ContentState: "available",
 		}}})
 	followupModels.complete = func(_ context.Context, call app.ModelCall) (app.ModelResponse, error) {
@@ -193,6 +195,24 @@ func t15TaskAuthorization() task.Authorization {
 func t15TaskRevision(value int64) *int64 { return &value }
 
 func t15TextPointer(value string) *string { return &value }
+
+func t15ActivityRecordID(t *testing.T, taskID string, revision int64) string {
+	t.Helper()
+	identity := struct {
+		Version      int    `json:"v"`
+		TaskID       string `json:"task_id"`
+		Source       string `json:"source"`
+		Sequence     int64  `json:"sequence"`
+		Index        int    `json:"index"`
+		Type         string `json:"type"`
+		TaskRevision int64  `json:"task_revision"`
+	}{Version: 1, TaskID: taskID, Source: "task_events", Sequence: 1, Type: "tool_operation", TaskRevision: revision}
+	encoded, err := json.Marshal(identity)
+	if err != nil {
+		t.Fatalf("marshal activity identity: %v", err)
+	}
+	return "act1_" + base64.RawURLEncoding.EncodeToString(encoded)
+}
 
 func t15VisibleOutput(t *testing.T, checkpoints *cloudDSHTestCheckpoints, sessionID string) string {
 	t.Helper()
