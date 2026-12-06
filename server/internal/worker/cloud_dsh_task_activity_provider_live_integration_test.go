@@ -54,3 +54,55 @@ func TestCloudDSHDeepSeekChoosesTaskActivityForDetailFollowup(t *testing.T) {
 	t.Logf("live provider activity-tool choice: model=%q usage_known=%t input_tokens=%d", response.ProviderReportedModel,
 		response.Usage.Known, response.Usage.InputTokens)
 }
+
+func TestCloudDSHDeepSeekParentInputTokensBoundedResultVsVerboseProcess(t *testing.T) {
+	apiKey := strings.TrimSpace(os.Getenv("MORDE_TEST_DEEPSEEK_KEY"))
+	if apiKey == "" {
+		t.Skip("MORDE_TEST_DEEPSEEK_KEY is unset; live parent-context token comparison was not run")
+	}
+	client, err := model.NewResponsesClient([]string{"api.deepseek.com"}, os.Getenv("MORDE_TEST_MODEL_PROXY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	endpoint := app.ModelEndpoint{BaseURL: "https://api.deepseek.com", APIKey: apiKey, ModelID: "deepseek-flash"}
+	result := `Task=t1234567 revision=4. Child result: completed. Verified summary: all 3 product prices matched their source rows. Evidence: source row count=3, matched row count=3, unresolved rows=0. This structured result is the only child context required for the parent to deliver the answer.`
+	process := `\nVerbose child process transcript (synthetic baseline only):\n` + strings.Repeat(
+		"step=inspect_source status=completed note=opened the authorized spreadsheet and checked the header; step=read_row status=completed note=read one product price and source citation; step=compare_value status=completed note=normalized currency and compared exact value; step=verify_row status=completed note=confirmed row identity and source reference; ",
+		12)
+	requests := []struct {
+		name string
+		text string
+	}{
+		{name: "bounded_result", text: result},
+		{name: "synthetic_verbose_process", text: result + process},
+	}
+	usage := make(map[string]app.ModelUsage, len(requests))
+	for _, candidate := range requests {
+		request := app.ModelRequest{
+			Endpoint:        endpoint,
+			Instructions:    `You are the main Task Agent. Use the authorized child result to answer the user in Chinese. Do not repeat completed work or invent missing evidence.`,
+			Input:           []app.ModelInput{{Type: "message", Role: "user", Text: candidate.text}},
+			MaxOutputTokens: 32,
+			DisableThinking: true,
+		}
+		response, err := client.Complete(ctx, request)
+		if err != nil {
+			t.Fatalf("live DeepSeek %s request failed: %v", candidate.name, err)
+		}
+		if !response.Usage.Known || response.Usage.InputTokens < 1 {
+			t.Fatalf("live DeepSeek %s usage is unavailable: model=%q known=%t input_tokens=%d",
+				candidate.name, response.ProviderReportedModel, response.Usage.Known, response.Usage.InputTokens)
+		}
+		usage[candidate.name] = response.Usage
+	}
+	compact := usage["bounded_result"].InputTokens
+	verbose := usage["synthetic_verbose_process"].InputTokens
+	if verbose <= compact {
+		t.Fatalf("live provider did not report higher input usage for the verbose process context: bounded=%d verbose=%d",
+			compact, verbose)
+	}
+	t.Logf("live provider context-level token comparison: bounded_result_input_tokens=%d synthetic_verbose_process_input_tokens=%d process_bytes=%d",
+		compact, verbose, len(process))
+}
