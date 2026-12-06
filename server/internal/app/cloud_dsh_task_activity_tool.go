@@ -29,7 +29,7 @@ const cloudDSHTaskActivityToolParameters = `{
 		"action":{"type":"string","enum":["candidates","activities","content"]},
 		"task_id":{"type":"string","minLength":8,"maxLength":8,"pattern":"^q[a-z0-9]{7}$"},
 		"task_revision":{"type":"integer","minimum":0},
-		"scope":{"type":"string","enum":["agent","unassigned"]},
+		"scope":{"type":"string","enum":["agent","unassigned","not_applicable"]},
 		"agent_id":{"type":"string","minLength":1,"maxLength":128},
 		"keyword":{"type":"string","minLength":1,"maxLength":160},
 		"activity_cursor":{"type":"string","maxLength":16384},
@@ -37,7 +37,7 @@ const cloudDSHTaskActivityToolParameters = `{
 		"record_id":{"type":"string","minLength":1,"maxLength":2048},
 		"content_cursor":{"type":"string","maxLength":16384}
 	},
-	"required":["action"],
+	"required":["action","scope"],
 	"additionalProperties":false
 }`
 
@@ -118,7 +118,7 @@ type cloudDSHTaskActivityToolCursor struct {
 
 func cloudDSHTaskActivityToolDefinition() AgentToolDefinition {
 	return AgentToolDefinition{ModelTool: ModelTool{Name: cloudDSHTaskActivityToolName,
-		Description: "Use only when the user asks for progress details or supporting work records. First use action=candidates when a referenced Task is ambiguous; it returns a bounded same-conversation list and never chooses a prior Task. Each candidate may include bounded internal agent_locators with agent_id, role, display_name, and status; use the exact task_id and agent_id with scope=agent to inspect that Agent's authorized activity. These locators are tool data, not user-facing identifiers. Use scope=unassigned only for activity not assigned to an Agent. Use action=content with a returned record_id to page its authorized detail. Results state gaps and continuation cursors. This tool never exposes private reasoning or raw tool arguments.",
+		Description: "Use only when the user asks for progress details or supporting work records. Always set scope: use not_applicable for action=candidates and action=content. First use action=candidates when a referenced Task is ambiguous; it returns a bounded same-conversation list and never chooses a prior Task. Each candidate may include bounded internal agent_locators with agent_id, role, display_name, and status; these locators are tool data, not user-facing identifiers. For action=activities, scope is required: always set scope=agent with the exact candidate agent_id when reading an Agent's activity, or set scope=unassigned only when reading activity not assigned to an Agent. Never omit scope for action=activities. Use action=content with a returned record_id to page its authorized detail; do not set agent_id for content. Results state gaps and continuation cursors. This tool never exposes private reasoning or raw tool arguments.",
 		Parameters:  json.RawMessage(cloudDSHTaskActivityToolParameters), Strict: true}, RequiredScope: identity.ScopeTaskRead}
 }
 
@@ -249,7 +249,7 @@ func validCloudDSHTaskActivityRequest(value cloudDSHTaskActivityToolRequest) boo
 	}
 	switch value.Action {
 	case "candidates":
-		return value.TaskID == "" && value.TaskRevision == nil && value.Scope == "" && value.AgentID == "" &&
+		return value.TaskID == "" && value.TaskRevision == nil && (value.Scope == "" || value.Scope == "not_applicable") && value.AgentID == "" &&
 			value.Keyword == "" && value.ActivityCursor == "" && value.RecordID == "" && value.ContentCursor == ""
 	case "activities":
 		if value.CandidateCursor != "" || value.RecordID != "" || value.ContentCursor != "" ||
@@ -261,7 +261,7 @@ func validCloudDSHTaskActivityRequest(value cloudDSHTaskActivityToolRequest) boo
 		}
 		return value.AgentID == ""
 	case "content":
-		return value.Scope == "" && value.AgentID == "" && value.Keyword == "" && value.ActivityCursor == "" &&
+		return (value.Scope == "" || value.Scope == "not_applicable") && value.AgentID == "" && value.Keyword == "" && value.ActivityCursor == "" &&
 			value.CandidateCursor == "" && value.RecordID != ""
 	default:
 		return false

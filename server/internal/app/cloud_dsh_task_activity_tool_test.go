@@ -221,8 +221,10 @@ func TestCloudDSHTaskActivityCandidateAgentLocatorsHaveExplicitLimit(t *testing.
 
 func TestCloudDSHTaskActivitySchemaMatchesDomainTaskIDs(t *testing.T) {
 	var parameters struct {
+		Required   []string `json:"required"`
 		Properties map[string]struct {
-			Pattern string `json:"pattern"`
+			Pattern string   `json:"pattern"`
+			Enum    []string `json:"enum"`
 		} `json:"properties"`
 	}
 	if err := json.Unmarshal([]byte(cloudDSHTaskActivityToolParameters), &parameters); err != nil {
@@ -235,8 +237,13 @@ func TestCloudDSHTaskActivitySchemaMatchesDomainTaskIDs(t *testing.T) {
 	if !domain.ValidTaskID("q1234567") || !pattern.MatchString("q1234567") ||
 		domain.ValidTaskID("t1234567") || pattern.MatchString("t1234567") ||
 		!validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "activities", TaskID: "q1234567", Scope: "unassigned"}) ||
-		validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "activities", TaskID: "t1234567", Scope: "unassigned"}) {
-		t.Fatalf("Task ID schema %q does not match the domain q-prefix format", parameters.Properties["task_id"].Pattern)
+		validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "activities", TaskID: "q1234567"}) ||
+		validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "activities", TaskID: "t1234567", Scope: "unassigned"}) ||
+		!validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "candidates", Scope: "not_applicable"}) ||
+		!validCloudDSHTaskActivityRequest(cloudDSHTaskActivityToolRequest{Action: "candidates"}) ||
+		!containsString(parameters.Required, "scope") || !containsString(parameters.Properties["scope"].Enum, "not_applicable") {
+		t.Fatalf("Task ID/schema scope does not match the domain tool contract: task_id_pattern=%q required=%v scope_enum=%v",
+			parameters.Properties["task_id"].Pattern, parameters.Required, parameters.Properties["scope"].Enum)
 	}
 }
 
