@@ -5846,13 +5846,15 @@ export function Assistant() {
   const messageReadOffline = messages.fetchStatus === 'paused' || networkAvailability === 'offline' || !desktopSessionConnected;
   const showMessageReadProblem = !conversationContentAccessRevoked &&
     (Boolean(messageReadError) && !messages.isFetchNextPageError || messages.isPending && messageReadOffline);
-  const messageReadNotice = <div className="error-card" role="alert" aria-label="消息读取失败">
-    <div><strong>暂时无法读取消息</strong>
+  const messageReadNotice = <div className="conversation-read-notice" role="alert" aria-label="消息读取失败">
+    <span className="conversation-read-notice-icon"><MordeIcon name="info" /></span>
+    <div className="conversation-read-notice-content"><strong>暂时无法读取消息</strong>
       <p>{messageReadOffline || isTransientNetworkError(messageReadError)
         ? '请检查网络连接，恢复后可以重试。' : '服务暂时无法读取这段对话，请稍后重试。'}</p>
-      {messages.data && <p>当前显示最近一次读取的消息。</p>}</div>
-    <button type="button" className="button button-secondary" disabled={messages.isFetching}
-      onClick={() => void messages.refetch()}>{messages.isFetching ? '正在重试…' : '重试读取消息'}</button>
+      {messages.data && <p>当前显示最近一次读取的消息。</p>}
+      <button type="button" className="button button-secondary conversation-read-notice-retry" disabled={messages.isFetching}
+        onClick={() => void messages.refetch()}><MordeIcon name="refresh" />{messages.isFetching ? '正在重试…' : '重试读取消息'}</button>
+    </div>
   </div>;
   const conversationWelcome = <div className="assistant-welcome"><span className="assistant-mark assistant-logo" aria-hidden="true" />
     {mainConversationNeedsSelection ? <><h2>选择一条旧对话</h2><p>检测到多条旧个人对话。请从左侧旁聊中选择一条设为主会话；其他记录不会被合并或删除。</p></>
