@@ -109,6 +109,9 @@ func TestPostgresTaskActiveTimeAccountingRoundsUpWhenClosingAnAttempt(t *testing
 	if err != nil || !found || claimed.ID != created.Task.ID {
 		t.Fatalf("claim Task = %#v, found=%t, err=%v", claimed, found, err)
 	}
+	if err := store.MarkTaskActiveAttemptStarted(ctx, claimed); err != nil {
+		t.Fatalf("mark Task execution started: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET active_time_accounted_until=clock_timestamp()-interval '250 milliseconds' WHERE id=$1`, claimed.ID); err != nil {
 		t.Fatalf("set partial active-time interval: %v", err)
 	}

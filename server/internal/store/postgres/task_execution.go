@@ -3323,7 +3323,7 @@ budget_active_seconds, budget_tool_calls, budget_model_tokens, usage_active_seco
 lease_version, lease_expires_at, event_seq, current_step, result, waiting_reason, created_at, updated_at, finished_at, application_id,
 execution_location, agent_session_id, auth_version, auth_expires_at, workspace_id, input_revision, workspace_checkpoint_revision,
 agent_instance_id,agent_generation,checkpoint_through_seq,checkpoint_digest,
-workspace_owner_id,workspace_project_resource_version,active_time_accounted_until,clock_timestamp()
+workspace_owner_id,workspace_project_resource_version,active_time_accounted_until,active_time_attempt_started_at,clock_timestamp()
 FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.ID, &current.OwnerID, &current.ConversationID, &current.ProjectID, &current.InitiatorID, &current.HostID, &current.ModelID, &current.Objective, &current.Status,
 			&current.AuthKind, &current.AuthTokenID, &current.AuthScopes, &current.AuthClientInstallationID, &current.BudgetActiveSeconds, &current.BudgetToolCalls,
@@ -3332,7 +3332,8 @@ FROM tasks WHERE id=$1 FOR UPDATE`, progress.TaskID).Scan(
 			&current.Result, &current.WaitingReason, &current.CreatedAt, &current.UpdatedAt, &current.FinishedAt, &current.ApplicationID,
 			&current.ExecutionLocation, &current.AgentSessionID, &current.AuthVersion, &current.AuthExpiresAt, &current.WorkspaceID, &current.InputRevision, &current.WorkspaceCheckpointRevision,
 			&current.AgentInstanceID, &current.AgentGeneration, &current.CheckpointThroughSeq, &current.CheckpointDigest,
-			&current.WorkspaceOwnerID, &current.WorkspaceProjectResourceVersion, &current.ActiveTimeAccountedUntil, &activeTimeNow)
+			&current.WorkspaceOwnerID, &current.WorkspaceProjectResourceVersion, &current.ActiveTimeAccountedUntil,
+			&current.ActiveTimeAttemptStartedAt, &activeTimeNow)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
@@ -3451,7 +3452,7 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 		activeSecondsSettled := int64(0)
 		var nextActiveTimeAccountedUntil *time.Time
 		if current.Status == string(task.StatusRunning) {
-			if current.ActiveTimeAccountedUntil.Valid {
+			if current.ActiveTimeAccountedUntil.Valid && current.ActiveTimeAttemptStartedAt.Valid {
 				elapsed := activeTimeNow.Sub(current.ActiveTimeAccountedUntil.Time)
 				if elapsed > 0 {
 					activeSecondsElapsed = int64(elapsed / time.Second)
@@ -3466,6 +3467,10 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 				accountedUntil := current.ActiveTimeAccountedUntil.Time.Add(time.Duration(activeSecondsSettled) * time.Second)
 				nextActiveTimeAccountedUntil = &accountedUntil
 			} else {
+				// A claim reserves a bounded time slice before the Worker starts
+				// execution. Releasing or progressing that unstarted claim must
+				// not charge active usage; the start marker is the proof that the
+				// executor actually began.
 				accountedUntil := activeTimeNow
 				nextActiveTimeAccountedUntil = &accountedUntil
 			}

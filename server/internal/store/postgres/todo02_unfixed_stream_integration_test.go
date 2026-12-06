@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -16,18 +17,19 @@ func TestTODO02PostgresUnfixedResultProjectionPreservesStream(t *testing.T) {
 		unfixedNotice = "文件已保存，但尚不能确认它们属于本次任务的最终交付版本。"
 	)
 	for _, test := range []struct {
-		name          string
-		storedSummary string
-		mutation      string
-		wantSummary   string
+		name                  string
+		storedSummary         string
+		mutation              string
+		wantSummary           string
+		rejectProtectedResult bool
 	}{
 		{name: "new unfixed result", storedSummary: unfixedNotice, wantSummary: unfixedNotice},
 		{name: "legacy unfixed result", storedSummary: legacySummary, wantSummary: unfixedNotice},
 		{name: "fixed result", storedSummary: legacySummary, mutation: "fixed", wantSummary: legacySummary},
 		{name: "different result step", storedSummary: legacySummary, mutation: "other-step", wantSummary: legacySummary},
-		{name: "older task revision", storedSummary: legacySummary, mutation: "older-revision", wantSummary: legacySummary},
+		{name: "older task revision", storedSummary: legacySummary, mutation: "older-revision", wantSummary: legacySummary, rejectProtectedResult: true},
 		{name: "pending desired revision", storedSummary: legacySummary, mutation: "pending-revision", wantSummary: legacySummary},
-		{name: "different result content", storedSummary: legacySummary, mutation: "changed-result", wantSummary: legacySummary},
+		{name: "different result content", storedSummary: legacySummary, mutation: "changed-result", wantSummary: legacySummary, rejectProtectedResult: true},
 		{name: "different result digest", storedSummary: legacySummary, mutation: "changed-digest", wantSummary: legacySummary},
 		{name: "later fixed result", storedSummary: legacySummary, mutation: "later-fixed", wantSummary: legacySummary},
 	} {
@@ -72,6 +74,20 @@ func TestTODO02PostgresUnfixedResultProjectionPreservesStream(t *testing.T) {
 			if err != nil || event.Type != "task.result" {
 				t.Fatalf("commit unfixed completion: event=%s err=%v", event.Type, err)
 			}
+			baselineEvents, err := store.ListTaskEvents(ctx, f.task.OwnerID, f.task.ID, 0, 100)
+			if err != nil {
+				t.Fatalf("read Task events before projection mutation: %v", err)
+			}
+			var baselineResultEventPayload []byte
+			for _, item := range baselineEvents {
+				if item.Sequence == event.Sequence && item.Type == "task.result" {
+					baselineResultEventPayload = append([]byte(nil), item.Payload...)
+					break
+				}
+			}
+			if len(baselineResultEventPayload) == 0 {
+				t.Fatal("Task result event was not readable before projection mutation")
+			}
 			wantTaskResult, wantResultEvents := result, 1
 			// These database mutations set up historical or superseded rows; they
 			// do not stand in for a verified fixed-candidate publish.
@@ -107,6 +123,34 @@ VALUES ($1,$2,'task.result',$3,$4)`, f.task.ID, event.Sequence+1, later, *before
 			}
 			for attempt := 0; attempt < 2; attempt++ {
 				details, err := store.GetTask(ctx, f.task.ID, f.task.OwnerID)
+				if test.rejectProtectedResult {
+					if domain.CodeOf(err) != domain.CodeInvalidState {
+						t.Fatalf("read tampered Task result = %v, want fail-closed invalid state", err)
+					}
+					eventPage, eventErr := store.GetTaskEventPage(ctx, f.task.OwnerID, f.task.ID, 0, 100)
+					if eventErr != nil {
+						t.Fatalf("read event stream after rejecting tampered Task result: %v", eventErr)
+					}
+					foundResultEvent := false
+					for _, item := range eventPage.Items {
+						if item.Sequence == event.Sequence && item.Type == "task.result" {
+							foundResultEvent = bytes.Equal(item.Payload, baselineResultEventPayload)
+						}
+					}
+					if !foundResultEvent {
+						t.Fatal("Task result event changed or disappeared after rejecting the tampered projection")
+					}
+					var persistedSequence int64
+					var persistedKind, persistedStatus, persistedSummary string
+					if err := store.pool.QueryRow(ctx, `SELECT sequence,kind,status,summary FROM task_steps WHERE task_id=$1 AND id=$2`,
+						f.task.ID, step.ID).Scan(&persistedSequence, &persistedKind, &persistedStatus, &persistedSummary); err != nil ||
+						persistedSequence != sequence || persistedKind != "result" || persistedStatus != string(task.StepSucceeded) ||
+						persistedSummary != test.storedSummary {
+						t.Fatalf("Task step changed or became unreadable after rejecting tampered result: seq=%d kind=%q status=%q summary=%q err=%v",
+							persistedSequence, persistedKind, persistedStatus, persistedSummary, err)
+					}
+					continue
+				}
 				if err != nil || details.Task.Status != task.StatusCompleted || details.Task.CurrentStep != step.ID || details.Task.Result != wantTaskResult {
 					t.Fatalf("read completed Task: %+v err=%v", details.Task, err)
 				}

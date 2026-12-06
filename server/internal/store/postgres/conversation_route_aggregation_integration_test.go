@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -20,9 +21,13 @@ import (
 )
 
 type slowAggregationRouteModel struct {
-	rootID, childID, chatID, independentID string
-	rootStarted, childStarted              chan struct{}
-	rootRelease, childRelease              chan struct{}
+	rootID, childID, chatID, independentID     string
+	rootStarted, childStarted                  chan struct{}
+	rootRelease, childRelease                  chan struct{}
+	childRootCandidate                         app.ConversationRouteRequestCandidate
+	childRootCandidateFound, childJoinEligible bool
+	childRequestCandidateCount                 int
+	childRequestCandidatesIncomplete           bool
 }
 
 type singleAggregationClaimQueue struct {
@@ -126,6 +131,16 @@ func (m *slowAggregationRouteModel) ClassifyConversationRoute(ctx context.Contex
 			case <-m.childRelease:
 			case <-ctx.Done():
 				return app.ConversationRouteDecision{}, ctx.Err()
+			}
+		}
+		m.childRequestCandidateCount = len(value.RequestCandidates)
+		m.childRequestCandidatesIncomplete = value.RequestCandidateSetIncomplete
+		for _, candidate := range value.RequestCandidates {
+			if candidate.MessageID == m.rootID {
+				m.childRootCandidate = candidate
+				m.childRootCandidateFound = true
+				m.childJoinEligible = app.ValidConversationRouteJoinTarget(m.rootID, value.RequestCandidates)
+				break
 			}
 		}
 		return app.ConversationRouteDecision{Action: app.ConversationRouteJoin, TargetMessageID: m.rootID}, nil
@@ -253,17 +268,39 @@ WHERE conversation_id=$1 AND role='assistant' AND content='Hello.'`, f.conversat
 	if outcome := <-childDone; outcome.err != nil || !outcome.found {
 		t.Fatalf("slow supplement classifier: %+v", outcome)
 	}
-	for i := 0; i < 3; i++ {
-		if found, err := w.RunOnce(ctx); err != nil {
+	var objective, rootTaskID string
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := w.RunOnce(ctx); err != nil {
 			t.Fatalf("finalize slow aggregation: %v", err)
-		} else if !found {
+		}
+		err := f.store.pool.QueryRow(ctx, `SELECT t.id,t.objective FROM tasks t
+JOIN conversation_messages m ON m.task_id=t.id WHERE m.id=$1`, root.ID).Scan(&rootTaskID, &objective)
+		if err == nil {
 			break
 		}
-	}
-	var objective, rootTaskID string
-	if err := f.store.pool.QueryRow(ctx, `SELECT t.id,t.objective FROM tasks t
-JOIN conversation_messages m ON m.task_id=t.id WHERE m.id=$1`, root.ID).Scan(&rootTaskID, &objective); err != nil {
-		t.Fatalf("root Task was not created after supplement classification: %v", err)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("read finalized aggregation Task: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			var rootState, rootAggregation, rootFailure string
+			var rootAttempt int64
+			var rootAvailable, rootDeadline time.Time
+			_ = f.store.pool.QueryRow(context.Background(), `SELECT state,aggregation_state,failure_reason,route_attempt,available_after,aggregation_deadline
+FROM conversation_message_routes WHERE message_id=$1`, root.ID).Scan(&rootState, &rootAggregation, &rootFailure, &rootAttempt, &rootAvailable, &rootDeadline)
+			var childState, childAggregation, childDuplicate string
+			_ = f.store.pool.QueryRow(context.Background(), `SELECT state,aggregation_state,COALESCE(duplicate_of_message_id,'')
+FROM conversation_message_routes WHERE message_id=$1`, child.ID).Scan(&childState, &childAggregation, &childDuplicate)
+			t.Fatalf("root Task was not created after supplement classification: %v; root={state:%s aggregation:%s failure:%s attempt:%d available:%s deadline:%s} child={state:%s aggregation:%s duplicate:%s} join_candidate={found:%t status:%s task:%s aggregation_waiting:%t aggregation_closed:%t same_scope:%t same_auth:%t valid:%t} request_candidates={count:%d incomplete:%t}",
+				ctx.Err(), rootState, rootAggregation, rootFailure, rootAttempt, rootAvailable, rootDeadline, childState, childAggregation, childDuplicate,
+				model.childRootCandidateFound, model.childRootCandidate.RoutingStatus, model.childRootCandidate.TaskID,
+				model.childRootCandidate.AggregationWaiting, model.childRootCandidate.AggregationClosed,
+				model.childRootCandidate.SameExecutionScope, model.childRootCandidate.SameAuthorization, model.childJoinEligible,
+				model.childRequestCandidateCount, model.childRequestCandidatesIncomplete)
+		case <-ticker.C:
+		}
 	}
 	if !strings.Contains(objective, root.Content) || !strings.Contains(objective, child.Content) || strings.Contains(objective, late.Content) || strings.Contains(objective, independent.Content) {
 		t.Fatalf("root Task did not preserve its in-window supplement independently: %q", objective)

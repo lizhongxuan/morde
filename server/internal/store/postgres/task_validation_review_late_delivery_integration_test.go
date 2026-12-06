@@ -401,8 +401,8 @@ VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,clock_timestamp(),clock_timestamp()+interv
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO conversation_result_sources
 (batch_message_id,owner_id,actor_id,conversation_id,user_message_id,task_id,task_revision,event_sequence,turn_id,content,
- payload_sha256,authorization_version,source_order,state)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13)`, messageID, ownerID, actorID, conversationID,
+ payload_sha256,authorization_version,source_order,state,content_protected)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,true)`, messageID, ownerID, actorID, conversationID,
 			sourceMessageID, taskID, revision, eventSequence, turnID, result, digest[:], authorizationVersion, state)
 		return err
 	}); err != nil {

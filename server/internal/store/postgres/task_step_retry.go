@@ -558,7 +558,7 @@ func updateTaskForStepRetry(ctx context.Context, tx pgx.Tx, taskID, stepID strin
 		return domain.NewError(domain.CodeConflict, "task is no longer eligible for a safe step retry")
 	}
 	var sequence int64
-	err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued',current_step=$2,waiting_reason='',lease_owner='',
+	err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued',current_step=$2,result='',waiting_reason='',lease_owner='',
 lease_expires_at=NULL,finished_at=NULL,updated_at=clock_timestamp(),event_seq=event_seq+1 WHERE id=$1 AND status=$3
 RETURNING event_seq`, taskID, stepID, string(expectedStatus)).Scan(&sequence)
 	if err != nil {

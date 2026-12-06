@@ -280,7 +280,7 @@ func TestPostgresMCPConnectorRateLimitStepRetryWaitsForExactLedgerEvidence(t *te
 		t.Fatalf("read Task revision: %v", err)
 	}
 	checkpointDigest := hashBytes("mcp-rate-limit-retry-checkpoint")
-	if _, err := pool.Exec(ctx, `UPDATE tasks SET status='failed',finished_at=clock_timestamp(),result='connector rate limit',
+	if _, err := pool.Exec(ctx, `UPDATE tasks SET status='failed',finished_at=clock_timestamp(),result='',
 lease_owner='',lease_expires_at=NULL,current_revision=$2,desired_revision=$2,checkpoint_through_seq=0,checkpoint_digest=$3 WHERE id=$1`,
 		f.task.ID, revision, checkpointDigest); err != nil {
 		t.Fatalf("prepare failed Task checkpoint: %v", err)

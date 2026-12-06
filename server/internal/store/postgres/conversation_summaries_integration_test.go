@@ -752,6 +752,11 @@ func TestConversationRouteSelectsOlderCausallyValidSummaryAndRejectsStaleDispatc
 	modelContext := parentSnapshot.Context
 	modelContext.ModelID, modelContext.SummaryText = "p1234567", document.Text
 	modelContext.History = app.ConversationRouteHistoryWithoutSummarySources(modelContext.History, parentSnapshot.Summary.Sources)
+	modelContext.SummarySourceRefs, modelContext.SummarySourceRefsCount, modelContext.SummarySourceRefsIncomplete, err =
+		app.ProjectConversationRouteSummarySourceReferences(parentSnapshot.Summary.Sources, parentSnapshot.Summary.SourcesSHA256)
+	if err != nil {
+		t.Fatalf("project selected summary source references: %v", err)
+	}
 	fence := app.ConversationRouteModelFence{Claim: parent, Context: modelContext}
 	checkFence := func() error {
 		return f.store.WithTx(ctx, func(tx pgx.Tx) error {

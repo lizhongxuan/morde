@@ -240,6 +240,11 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value := snapshot.Context
 	value.SummaryText = document.Text
 	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, snapshot.Summary.Sources)
+	value.SummarySourceRefs, value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete, err =
+		app.ProjectConversationRouteSummarySourceReferences(snapshot.Summary.Sources, snapshot.Summary.SourcesSHA256)
+	if err != nil {
+		t.Fatalf("project summary source references: %v", err)
+	}
 	request, err := app.ConversationRouteModelRequest(value)
 	if err != nil {
 		t.Fatal(err)
@@ -280,6 +285,11 @@ func TestConversationRouteRetainsPendingOriginalWhenSummaryOmitsIt(t *testing.T)
 	value = newSnapshot.Context
 	value.HistoryIncomplete, value.ModelID, value.SummaryText = true, current.Input.ModelID, document.Text
 	value.History = app.ConversationRouteHistoryWithoutSummarySources(value.History, newSnapshot.Summary.Sources)
+	value.SummarySourceRefs, value.SummarySourceRefsCount, value.SummarySourceRefsIncomplete, err =
+		app.ProjectConversationRouteSummarySourceReferences(newSnapshot.Summary.Sources, newSnapshot.Summary.SourcesSHA256)
+	if err != nil {
+		t.Fatalf("project updated summary source references: %v", err)
+	}
 	value.PendingPredecessor = &metadata
 	if err := checkFence(); err != nil {
 		t.Fatalf("updated summary version did not authorize the unchanged proof: %v", err)

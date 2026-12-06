@@ -881,6 +881,7 @@ func trimConversationRouteCandidates(value *app.ConversationRouteContext) bool {
 	for index := len(value.RequestCandidates) - 1; index >= 0; index-- {
 		candidate := value.RequestCandidates[index]
 		if candidate.MessageID == value.PreviousMessageID ||
+			(candidate.AggregationWaiting && app.ValidConversationRouteJoinTarget(candidate.MessageID, value.RequestCandidates)) ||
 			(conversationRouteRequestSupportsActiveTaskControl(candidate, value) &&
 				!conversationRouteRequestHasNewerActiveTaskControlEvidence(candidate, value)) {
 			continue
