@@ -291,6 +291,7 @@ func (accountRuntimeStopVerifierStub) VerifyAccountAgentRuntimeStop(context.Cont
 }
 
 type accountRuntimeTaskStopperStub struct {
+	mu               sync.Mutex
 	pending          []app.AccountAgentTaskStopAttestation
 	confirmed        []app.AccountAgentTaskStopAttestation
 	acknowledged     []app.AccountAgentTaskStopAttestation
@@ -301,6 +302,8 @@ type accountRuntimeTaskStopperStub struct {
 }
 
 func (s *accountRuntimeTaskStopperStub) ConfirmTaskStopped(_ context.Context, attestation app.AccountAgentTaskStopAttestation) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.confirmErr != nil {
 		return false, s.confirmErr
 	}
@@ -318,11 +321,15 @@ func (s *accountRuntimeTaskStopperStub) ExpiredAccountAgentTaskStopRecoveryIdent
 }
 
 func (s *accountRuntimeTaskStopperStub) ListPendingAccountAgentTaskStopAttestations(context.Context, int) ([]app.AccountAgentTaskStopAttestation, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append([]app.AccountAgentTaskStopAttestation(nil), s.pending...), nil
 }
 
 func (s *accountRuntimeTaskStopperStub) MarkAccountAgentTaskStopAttestationAcknowledged(_ context.Context,
 	attestation app.AccountAgentTaskStopAttestation) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.acknowledged = append(s.acknowledged, attestation)
 	for index, pending := range s.pending {
 		if pending.ProofSHA256 == attestation.ProofSHA256 && pending.TaskFence == attestation.TaskFence {
