@@ -166,8 +166,10 @@ capability_tools=true,capability_vision=false WHERE id=$1`, connection.ID); err 
 	executionErr := executor.ExecuteTask(ctx, claimed)
 	if executionErr != nil && !errors.Is(executionErr, ErrCloudDSHCompletionPending) {
 		diagnostic := f07SafeModelFailureDiagnostic(executionErr)
-		t.Fatalf("live DSH parent did not checkpoint a completed response (dsh_failure_stage=%s dsh_failure_category=%s dsh_failure_reason=%s dsh_failure_tool=%s)",
-			diagnostic.Stage, diagnostic.Category, diagnostic.ReasonCode, diagnostic.ToolName)
+		providerCalls := provider.snapshot()
+		parentCalls := parentModels.snapshot()
+		t.Fatalf("live DSH parent did not checkpoint a completed response (dsh_failure_stage=%s dsh_failure_category=%s dsh_failure_reason=%s dsh_failure_tool=%s parent_calls=%d provider_calls=%+v)",
+			diagnostic.Stage, diagnostic.Category, diagnostic.ReasonCode, diagnostic.ToolName, len(parentCalls), providerCalls)
 	}
 	completed, err := store.GetTask(ctx, claimed.ID, owner.ID)
 	if err != nil || completed.Task.Status != task.StatusCompleted || strings.TrimSpace(completed.Task.Result) == "" {

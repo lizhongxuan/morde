@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -36,6 +37,7 @@ import (
 	domainhost "morde/server/internal/domain/host"
 	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
+	"morde/server/internal/dshguardian"
 	"morde/server/internal/storage"
 	"morde/server/internal/storage/workspacefs"
 	"morde/server/internal/worker"
@@ -109,11 +111,12 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	crossClientAcceptance := os.Getenv("MORDE_BROWSER_CROSS_CLIENT") == "1"
-	model := browserAcceptanceModel{routeRetry: &browserAcceptanceRouteRetryModel{}}
+	taskExperienceReviewModel := &browserAcceptanceTaskExperienceReviewModel{}
+	model := browserAcceptanceModel{routeRetry: &browserAcceptanceRouteRetryModel{}, taskExperienceReview: taskExperienceReviewModel}
 	if crossClientAcceptance {
 		model.routeBarrier = &browserAcceptanceRouteBarrier{expected: 4, ready: make(chan struct{})}
 	}
-	models, err := app.NewModelConnectionService(store, sealer, model, []string{"example.invalid"})
+	models, err := app.NewModelConnectionService(store, sealer, model, []string{"example.invalid", "api.openai.com", "api.deepseek.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +141,9 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	}
 	gateway, err := app.NewModelGatewayService(store, models, model)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.SetModelResponseSealer(sealer); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := gateway.CheckModelCapability(ctx, principal, checked.ID, "browser-model-probe-0001", "all"); err != nil {
@@ -166,6 +172,14 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	if err := tasks.SetTaskAgentActivitySealer(sealer); err != nil {
 		t.Fatal(err)
 	}
+	taskExperienceShadow := app.NewTaskExperienceShadow(tasks, store, true)
+	if err := personalData.SetTaskExperienceSkillSourceVerifier(taskExperienceShadow); err != nil {
+		t.Fatal(err)
+	}
+	taskExperienceCandidates, err := app.NewTaskExperienceSkillCandidateService(tasks, taskExperienceShadow, personalData)
+	if err != nil {
+		t.Fatal(err)
+	}
 	conversations, err := app.NewConversationService(store, credentials)
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +189,20 @@ func TestConversationBrowserAcceptance(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var taskExperienceAcceptance *browserAcceptanceTaskExperienceSource
+	if os.Getenv("MORDE_BROWSER_TASK_EXPERIENCE") == "1" {
+		taskExperienceAcceptance, err = seedBrowserAcceptanceTaskExperience(t, ctx, store, principal, mainConversation.ConversationID,
+			models, gateway, tasks, sealer, taskExperienceReviewModel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("T24 validated source Task ready for PC candidate creation: task=%s conversation=%s claim=%s revision=%d",
+			taskExperienceAcceptance.TaskID, taskExperienceAcceptance.ConversationID,
+			taskExperienceAcceptance.ClaimID, taskExperienceAcceptance.Revision)
+		if os.Getenv("MORDE_BROWSER_TASK_EXPERIENCE_SEED_ONLY") == "1" {
+			return
+		}
 	}
 	if os.Getenv("MORDE_BROWSER_LONG_HISTORY") == "1" {
 		serviceInstanceID, err := store.ServiceInstanceID(ctx)
@@ -372,6 +400,44 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 			<-retryHostHeartbeatDone
 		}
 	})
+	if taskExperienceAcceptance != nil {
+		deadline := time.Now().Add(20 * time.Second)
+		var publishedDetails app.TaskDetails
+		for {
+			details, err := tasks.Get(ctx, principal, taskExperienceAcceptance.TaskID)
+			if err != nil {
+				t.Fatalf("read routed T24 source Task while awaiting formal result publication: %v", err)
+			}
+			if details.ResultMessagePublished && details.Outcome != nil &&
+				details.Outcome.TaskRevision == taskExperienceAcceptance.Revision &&
+				details.Outcome.Kind == app.TaskOutcomeKindFinal {
+				publishedDetails = details
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("routed T24 Task did not publish its formal final outcome: published=%t outcome=%+v",
+					details.ResultMessagePublished, details.Outcome)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		entry, method, captured, err := taskExperienceShadow.CaptureVerified(ctx, principal,
+			app.TaskExperienceScope{AccountID: principal.UserID, ConversationID: taskExperienceAcceptance.ConversationID},
+			taskExperienceAcceptance.TaskID, taskExperienceAcceptance.ClaimID)
+		if err != nil || !captured {
+			var assistant *app.AssistantMessageSnapshot
+			if publishedDetails.AssistantMessage != nil {
+				assistant = publishedDetails.AssistantMessage
+			}
+			t.Fatalf("capture current T24 Task source before PC interaction: captured=%t entry=%+v method_bytes=%d status=%q validation=%q published=%t outcome=%+v assistant=%+v err=%v",
+				captured, entry, len(method), publishedDetails.Task.Status, publishedDetails.Validation.State,
+				publishedDetails.ResultMessagePublished, publishedDetails.Outcome, assistant, err)
+		}
+		t.Logf("T24 published result passed source capture: task=%s claim=%s shadow_version=%d method_bytes=%d",
+			taskExperienceAcceptance.TaskID, taskExperienceAcceptance.ClaimID, entry.Version, len(method))
+		if os.Getenv("MORDE_BROWSER_TASK_EXPERIENCE_CAPTURE_ONLY") == "1" {
+			return
+		}
+	}
 	listenAddress := os.Getenv("MORDE_BROWSER_ACCEPTANCE_LISTEN_ADDR")
 	if listenAddress == "" {
 		listenAddress = "127.0.0.1:0"
@@ -401,8 +467,9 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 		TaskPCDeliveryObservations: tasks,
 		WorkspaceOps:               workspaceOps, Onboarding: onboarding,
 		PersonalData: personalData, PersonalSync: personalSync, PersonalDataQuotaUser: personalQuotaUser,
-		PersonalAttachments: personalAttachments,
-		ModelConnections:    models, ModelGateway: gateway, ExecutionControl: execution,
+		PersonalAttachments:      personalAttachments,
+		TaskExperienceCandidates: taskExperienceCandidates,
+		ModelConnections:         models, ModelGateway: gateway, ExecutionControl: execution,
 		HostSharing: nativeAcceptanceSharing{}, MCPDisabled: true,
 	}
 	if projects != nil {
@@ -791,11 +858,50 @@ const browserAcceptanceClarifyContent = "本地验收：请澄清这条消息"
 const browserAcceptanceAcknowledgedContent = "Morde browser acceptance: long background task"
 const browserAcceptanceStopAllContent = "本地验收：结束我的全部活动工作"
 const browserAcceptanceLongHistorySentinel = "ORCHID-PC-HISTORY-SENTINEL-8472"
+const browserAcceptanceTaskExperienceResult = "阅读来源后，先核对每个事件的原始日期，再按日期顺序整理结论。"
+const browserAcceptanceTaskExperienceSourceText = "示例来源记载：第一项事件发生于 2026-11-04，第二项事件发生于 2026-11-05。"
 
 type browserAcceptanceModel struct {
 	nativeAcceptanceModel
-	routeBarrier *browserAcceptanceRouteBarrier
-	routeRetry   *browserAcceptanceRouteRetryModel
+	routeBarrier         *browserAcceptanceRouteBarrier
+	routeRetry           *browserAcceptanceRouteRetryModel
+	taskExperienceReview *browserAcceptanceTaskExperienceReviewModel
+}
+
+type browserAcceptanceTaskExperienceReviewModel struct {
+	mu            sync.RWMutex
+	evidenceRef   app.TaskValidationEvidenceRefRecord
+	evidenceReady bool
+}
+
+func (model *browserAcceptanceTaskExperienceReviewModel) setEvidence(ref app.TaskValidationEvidenceRefRecord) {
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	model.evidenceRef = ref
+	model.evidenceReady = true
+}
+
+func (model *browserAcceptanceTaskExperienceReviewModel) report() (string, error) {
+	model.mu.RLock()
+	ref, ready := model.evidenceRef, model.evidenceReady
+	model.mu.RUnlock()
+	if !ready || ref.ID == "" || ref.TaskRevision < 0 || ref.Sequence < 1 || ref.CallID == "" {
+		return "", errors.New("T24 synthetic independent review is missing its committed same-revision evidence reference")
+	}
+	findings := make([]app.TaskValidationReviewFinding, 0, 7)
+	for _, id := range []app.TaskHardCheckID{app.TaskHardCheckConclusionFirst, app.TaskHardCheckEvidence,
+		app.TaskHardCheckIndependent, app.TaskHardCheckClarification, app.TaskHardCheckApproval,
+		app.TaskHardCheckCorrection, app.TaskHardCheckReplay} {
+		findings = append(findings, app.TaskValidationReviewFinding{ID: id,
+			Assessment: app.TaskValidationReviewSupports, Rationale: "The cited current-revision Task evidence supports this check.",
+			EvidenceRefs: []app.TaskValidationEvidenceRefRecord{ref}})
+	}
+	encoded, err := json.Marshal(app.TaskValidationReviewReport{Recommendation: app.TaskValidationPass,
+		Summary: "The completed method is supported by its current-revision read evidence.", Findings: findings})
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
 
 type browserAcceptanceRouteRetryModel struct {
@@ -1411,6 +1517,26 @@ func (f *browserAttachmentResumeFixture) observe(r *http.Request, status int) {
 }
 
 func (model browserAcceptanceModel) Complete(ctx context.Context, request app.ModelRequest) (app.ModelResponse, error) {
+	if request.RequiredTool != "" {
+		return (nativeAcceptanceModel{}).Complete(ctx, request)
+	}
+	if model.taskExperienceReview != nil {
+		switch request.Endpoint.ModelID {
+		case "gpt-6-luna":
+			if !strings.HasPrefix(request.Instructions, "Classify the latest request") &&
+				!strings.HasPrefix(request.Instructions, "Review the completed Task results") {
+				return app.ModelResponse{Text: browserAcceptanceTaskExperienceResult, StopReason: "stop",
+					Usage: app.ModelUsage{Known: true, InputTokens: 18, OutputTokens: 14}, ProviderReportedModel: "gpt-6-luna"}, nil
+			}
+		case "deepseek-flash":
+			report, err := model.taskExperienceReview.report()
+			if err != nil {
+				return app.ModelResponse{}, err
+			}
+			return app.ModelResponse{Text: report, StopReason: "stop",
+				Usage: app.ModelUsage{Known: true, InputTokens: 64, OutputTokens: 96}, ProviderReportedModel: "deepseek-flash"}, nil
+		}
+	}
 	if strings.HasPrefix(request.Instructions, "Review the completed Task results") {
 		var input struct {
 			Results []app.ConversationTaskResultSource `json:"completed_task_results"`
@@ -1568,6 +1694,400 @@ func (model browserAcceptanceModel) Complete(ctx context.Context, request app.Mo
 			Usage: app.ModelUsage{Known: true, InputTokens: 12, OutputTokens: 5}}, nil
 	}
 	return (nativeAcceptanceModel{}).Complete(ctx, request)
+}
+
+type browserAcceptanceTaskExperienceSource struct {
+	TaskID         string
+	ConversationID string
+	ClaimID        string
+	StepID         string
+	Revision       int64
+}
+
+func seedBrowserAcceptanceTaskExperience(t *testing.T, ctx context.Context, store *Store, principal identity.Principal,
+	conversationID string, models *app.ModelConnectionService, gateway *app.ModelGatewayService, tasks *app.TaskService,
+	sealer *app.Sealer, reviewModel *browserAcceptanceTaskExperienceReviewModel) (*browserAcceptanceTaskExperienceSource, error) {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		return nil, fmt.Errorf("T24 requires local Node for the real DSH Account Runtime: %w", err)
+	}
+	createCheckedModel := func(name, endpoint, modelID, probeKey string) (string, error) {
+		created, err := models.Create(ctx, principal, app.ModelConnectionCommand{Name: name, BaseURL: endpoint,
+			ModelName: modelID, APIKey: "synthetic-browser-acceptance-key"})
+		if err != nil {
+			return "", fmt.Errorf("create local %s connection: %w", modelID, err)
+		}
+		if _, err := gateway.CheckModelCapability(ctx, principal, created.ID, probeKey, "all"); err != nil {
+			return "", fmt.Errorf("check local %s connection through Model Gateway: %w", modelID, err)
+		}
+		return created.ID, nil
+	}
+	executionModelID, err := createCheckedModel("T24 本地执行模型", "https://api.openai.com/v1", "gpt-6-luna",
+		"browser-t24-exec-probe-0001")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := createCheckedModel("T24 本地独立审核模型", "https://api.deepseek.com", "deepseek-flash",
+		"browser-t24-review-probe-0001"); err != nil {
+		return nil, err
+	}
+	serviceInstanceID, err := store.ServiceInstanceID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read T24 source route service identity: %w", err)
+	}
+	const sourceMessageID = "browser-t24-source-message-0001"
+	_, replayed, err := tasks.AcceptConversationMessage(ctx, principal, conversationID, app.AcceptConversationMessageCommand{
+		ServiceInstanceID: serviceInstanceID, ClientMessageID: sourceMessageID, IdempotencyKey: sourceMessageID,
+		Content: "本地 PC 验收：根据一条公开来源总结可复用的方法。", ModelID: executionModelID,
+		Budget: task.Budget{ActiveSeconds: 120, ToolCalls: 4, ModelTokens: task.MaxModelTokens},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("accept T24 source request through conversation routing: %w", err)
+	}
+	if replayed {
+		return nil, errors.New("T24 source request unexpectedly replayed")
+	}
+	routeWorker, err := worker.NewConversationRouteWorker(worker.ConversationRouteWorkerOptions{
+		Queue: store, Actions: store, Models: gateway, WorkerID: "browser-t24-source-router",
+		LeaseDuration: time.Minute, PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create T24 conversation route worker: %w", err)
+	}
+	var routed conversation.Message
+	for attempt := 0; attempt < 20; attempt++ {
+		if _, err := routeWorker.RunOnce(ctx); err != nil {
+			return nil, fmt.Errorf("route T24 source request through ConversationRouteWorker: %w", err)
+		}
+		var found bool
+		routed, found, err = store.FindConversationMessageByClientID(ctx, principal.UserID, "", conversationID,
+			sourceMessageID, serviceInstanceID)
+		if err != nil {
+			return nil, fmt.Errorf("read routed T24 source request: %w", err)
+		}
+		if found && routed.TaskID != "" {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if routed.TaskID == "" {
+		return nil, errors.New("ConversationRouteWorker did not create the T24 source Task")
+	}
+	claimed, found, err := store.ClaimNextTask(ctx, "browser-t24-source-worker", 2*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("claim T24 source Task: %w", err)
+	}
+	if !found || claimed.ID != routed.TaskID {
+		return nil, fmt.Errorf("claim T24 source Task: found=%t task=%q", found, claimed.ID)
+	}
+	stopKey := sha256.Sum256([]byte("browser-acceptance T24 stop authenticator"))
+	stopAuthenticator, err := app.NewAgentStopAuthenticator("browser-t24-supervisor", stopKey[:])
+	if err != nil {
+		return nil, err
+	}
+	instances, err := app.NewAgentInstanceService(store, stopAuthenticator)
+	if err != nil {
+		return nil, err
+	}
+	nonceDigest := sha256.Sum256([]byte("browser-acceptance T24 supervisor nonce\x00" + claimed.ID))
+	var nonce [32]byte
+	copy(nonce[:], nonceDigest[:])
+	agent, _, err := instances.Start(ctx, app.AgentInstanceStart{Fence: app.AgentInstanceFence{
+		TaskID: claimed.ID, OwnerID: claimed.OwnerID, InitiatorID: claimed.InitiatorID,
+		AgentInstanceID: "browser-t24-agent", AgentSessionID: "browser-t24-session", SupervisorID: "browser-t24-supervisor",
+		LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
+		AuthorizationVersion: claimed.Authorization.Version, EngineVersion: "0.2.2-rc.1", ProfileVersion: "v1",
+	}, SupervisorNonce: nonce[:], LeaseDuration: 30 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("start T24 source Task Agent through AgentInstanceService: %w", err)
+	}
+	current, err := tasks.Get(ctx, principal, claimed.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load current T24 source Task: %w", err)
+	}
+	if current.Task.CurrentRevision == nil {
+		return nil, errors.New("T24 source Task has no current revision")
+	}
+	revision := *current.Task.CurrentRevision
+	fence := app.ModelTaskFence{TaskID: current.Task.ID, OwnerID: current.Task.OwnerID, InitiatorID: current.Task.InitiatorID,
+		TaskRevision: revision, LeaseOwner: current.Task.Lease.Owner, LeaseVersion: current.Task.Lease.Version,
+		AgentInstanceID: agent.Fence.AgentInstanceID, AgentGeneration: agent.Fence.AgentGeneration,
+		AgentSessionID: agent.Fence.AgentSessionID, AgentRootSessionID: agent.Fence.AgentSessionID,
+		AuthorizationVersion: agent.Fence.AuthorizationVersion, EngineVersion: agent.Fence.EngineVersion,
+		ProfileVersion: agent.Fence.ProfileVersion, ThroughSequence: 0}
+	checkpointPayload := []byte("{\"header\":{\"id\":\"browser-t24-session\"},\"from_seq\":0,\"events\":[{\"seq\":0,\"type\":\"message\"}]}")
+	checkpointDigest := sha256.Sum256(checkpointPayload)
+	checkpoints, err := app.NewAgentCheckpointService(store, sealer)
+	if err != nil {
+		return nil, err
+	}
+	checkpointFence := app.AgentCheckpointFence{TaskID: fence.TaskID, OwnerID: fence.OwnerID, InitiatorID: fence.InitiatorID,
+		AgentInstanceID: fence.AgentInstanceID, AgentGeneration: fence.AgentGeneration, AgentSessionID: fence.AgentSessionID,
+		AuthorizationVersion: fence.AuthorizationVersion, LeaseOwner: fence.LeaseOwner, LeaseVersion: fence.LeaseVersion,
+		EngineVersion: fence.EngineVersion, ProfileVersion: fence.ProfileVersion}
+	if _, err := checkpoints.Save(ctx, app.AgentCheckpointCommand{Fence: checkpointFence, From: 0, Through: 0,
+		Digest: checkpointDigest[:], Payload: checkpointPayload}); err != nil {
+		return nil, fmt.Errorf("save T24 source Task DSH checkpoint: %w", err)
+	}
+	callID, err := app.DSHModelCallID(fence.TaskID, fence.AgentSessionID, fence.ThroughSequence)
+	if err != nil {
+		return nil, err
+	}
+	request, err := json.Marshal(map[string]any{"provider": "morde", "model": executionModelID,
+		"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": current.Task.Objective}}}},
+		"tools":    []any{}, "max_tokens": 128})
+	if err != nil {
+		return nil, err
+	}
+	executionResponse, err := gateway.Complete(ctx, app.ModelCall{Source: app.ModelCallTask, Task: &fence,
+		ModelID: executionModelID, CallID: callID, RawRequest: request})
+	if err != nil {
+		return nil, fmt.Errorf("complete T24 source execution through Model Gateway: %w", err)
+	}
+	if executionResponse.Text != browserAcceptanceTaskExperienceResult {
+		return nil, fmt.Errorf("unexpected T24 execution result %q", executionResponse.Text)
+	}
+	stepID, err := domain.NewStepID()
+	if err != nil {
+		return nil, err
+	}
+	const callKey = "browser_t24_web_read_0001"
+	contentDigest := sha256.Sum256([]byte(browserAcceptanceTaskExperienceSourceText))
+	contentEvidence := &app.TaskStepContentEvidence{SHA256: hex.EncodeToString(contentDigest[:]),
+		Preview: browserAcceptanceTaskExperienceSourceText}
+	sourceLocation := app.TaskStepSourceLocation{Kind: "public_web_page", URI: "https://example.com/t24/",
+		State: "requested_uri_only", ContentSHA256: contentEvidence.SHA256}
+	detailDocument := app.TaskStepDetailDocument{Object: "morde_web_read",
+		Input: "Read the synthetic public page for the T24 acceptance.", Result: browserAcceptanceTaskExperienceSourceText,
+		ContentEvidence: contentEvidence, SourceLocations: []app.TaskStepSourceLocation{sourceLocation}}
+	plainDetail, err := json.Marshal(detailDocument)
+	if err != nil {
+		return nil, err
+	}
+	detailAAD := []byte(fmt.Sprintf("{\"owner_id\":%q,\"task_id\":%q,\"step_id\":%q,\"task_revision\":%d}",
+		current.Task.OwnerID, current.Task.ID, stepID, revision))
+	ciphertext, err := sealer.SealWithAAD(plainDetail, detailAAD)
+	if err != nil {
+		return nil, err
+	}
+	detailDigest := sha256.Sum256(plainDetail)
+	requestDigest := sha256.Sum256([]byte("T24 browser acceptance read https://example.com/t24/"))
+	reviewModel.setEvidence(app.TaskValidationEvidenceRefRecord{Kind: app.TaskValidationEvidenceAction, ID: stepID,
+		TaskRevision: revision, Sequence: 1, CallID: callKey})
+	stepPayload, err := json.Marshal(map[string]string{"status": string(task.StatusCompleted), "result": executionResponse.Text})
+	if err != nil {
+		return nil, err
+	}
+	usage := current.Task.Usage
+	usage.ActiveSeconds++
+	usage.ToolCalls++
+	_, err = store.CommitTaskProgress(ctx, app.TaskProgress{TaskID: current.Task.ID,
+		LeaseOwner: current.Task.Lease.Owner, LeaseVersion: current.Task.Lease.Version,
+		Status: task.StatusCompleted, CurrentStep: stepID, Result: executionResponse.Text, Usage: usage,
+		AgentCompletionFence: &app.TaskAgentCompletionFence{AgentSessionID: agent.Fence.AgentSessionID,
+			AgentInstanceID: agent.Fence.AgentInstanceID, AgentGeneration: agent.Fence.AgentGeneration,
+			AuthorizationVersion: agent.Fence.AuthorizationVersion, CheckpointThroughSequence: 0,
+			CheckpointDigest: append([]byte(nil), checkpointDigest[:]...)},
+		ToolCall: &app.TaskToolCallProgress{AgentSessionID: agent.Fence.AgentSessionID,
+			AgentInstanceID: agent.Fence.AgentInstanceID, AgentGeneration: agent.Fence.AgentGeneration,
+			AuthorizationVersion: agent.Fence.AuthorizationVersion, TaskRevision: revision, CallKey: callKey,
+			ToolName: "morde_web_read", RequestDigest: requestDigest[:], Phase: "succeeded", DetailState: "available",
+			DetailCiphertext: ciphertext, DetailSHA256: detailDigest[:], ContentEvidenceSHA256: contentDigest[:],
+			DetailSizeBytes: int32(len(plainDetail))},
+		Steps: []task.Step{{ID: stepID, TaskID: current.Task.ID, Sequence: 1, Kind: "tool", Status: task.StepSucceeded,
+			Title: "Read synthetic public source", Summary: "The source text and requested URI were captured."}},
+		PublishResultMessage: true, ValidationClaims: []app.TaskResultClaim{{ID: "c1", StartByte: 0,
+			EndByte:      int32(len(executionResponse.Text)),
+			EvidenceRefs: []app.TaskValidationEvidenceRef{{Kind: app.TaskValidationEvidenceAction, ID: stepID}}}},
+		Event: task.Event{TaskID: current.Task.ID, Type: "task.result", Payload: stepPayload}})
+	if err != nil {
+		return nil, fmt.Errorf("commit T24 source Task, encrypted tool evidence, and result claim: %w", err)
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		return nil, fmt.Errorf("locate Node for DSH Account Runtime: %w", err)
+	}
+	runtimeScript, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "runtime", "morde-cloud-runtime", "bin-account.mjs"))
+	if err != nil {
+		return nil, err
+	}
+	runtimeControl, err := app.NewAccountAgentRuntimeService(store)
+	if err != nil {
+		return nil, err
+	}
+	runtimeSupervisor := &browserAcceptanceNodeAccountSupervisor{node: node, script: runtimeScript}
+	defer runtimeSupervisor.close()
+	runtimeStopKey := sha256.Sum256([]byte("browser-acceptance T24 runtime stop verifier"))
+	runtimeStopAuthenticator, err := app.NewAgentStopAuthenticator("browser-t24-runtime-supervisor", runtimeStopKey[:])
+	if err != nil {
+		return nil, err
+	}
+	runtimeInstances, err := app.NewAgentInstanceService(store, runtimeStopAuthenticator)
+	if err != nil {
+		return nil, err
+	}
+	runtimeManager, err := worker.NewCloudDSHAccountRuntimeManager(worker.CloudDSHAccountRuntimeManagerOptions{
+		Control: runtimeControl, Supervisor: runtimeSupervisor, Guardian: browserAcceptanceAccountRuntimeGuardian{},
+		StopVerifier: browserAcceptanceAccountRuntimeStopVerifier{}, TaskStopper: runtimeInstances,
+		LeaseOwner: "browser-t24-review-runtime", MaxTasks: 2,
+	})
+	if err != nil {
+		return nil, err
+	}
+	validationWorker, err := worker.NewTaskValidationReviewWorker(worker.TaskValidationReviewWorkerOptions{
+		Queue: store, Snapshots: tasks, AccountRuntime: runtimeManager, Models: gateway,
+		WorkerID: "browser-t24-validation-review", LeaseDuration: 30 * time.Second,
+		PollInterval: time.Millisecond, MaxConcurrent: 1, Logger: zap.NewNop(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	foundReview, err := validationWorker.RunOnce(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("run real TaskValidationReviewWorker against Node DSH Account Runtime (stderr=%s): %w",
+			runtimeSupervisor.stderrSnapshot(), err)
+	}
+	if !foundReview {
+		return nil, errors.New("real TaskValidationReviewWorker did not claim the T24 review")
+	}
+	verified, err := tasks.Get(ctx, principal, current.Task.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read T24 Task after the validation Worker: %w", err)
+	}
+	if verified.Task.Status != task.StatusCompleted || verified.Validation.State != app.TaskValidationPass ||
+		verified.ValidationEvidence == nil || len(verified.ValidationEvidence.Claims) != 1 ||
+		verified.ValidationEvidence.Claims[0].ID != "c1" ||
+		verified.ValidationEvidence.Claims[0].SourceLocationState != app.TaskValidationSourceLocationsMapped ||
+		len(verified.ValidationEvidence.SourceLocations) != 1 || verified.ValidationEvidence.SourceLocations[0].URI != sourceLocation.URI {
+		return nil, fmt.Errorf("T24 source is not a published same-revision PASS with mapped source evidence: status=%q validation=%q evidence=%+v",
+			verified.Task.Status, verified.Validation.State, verified.ValidationEvidence)
+	}
+	return &browserAcceptanceTaskExperienceSource{TaskID: current.Task.ID, ConversationID: conversationID,
+		ClaimID: "c1", StepID: stepID, Revision: revision}, nil
+}
+
+type browserAcceptanceNodeAccountSupervisor struct {
+	node    string
+	script  string
+	mu      sync.Mutex
+	command *exec.Cmd
+	stderr  bytes.Buffer
+}
+
+func (supervisor *browserAcceptanceNodeAccountSupervisor) StartAccountRuntime(_ context.Context, _ app.AccountAgentRuntimeFence,
+	_ []byte, _ time.Time) (worker.CloudDSHAccountRuntimeProcess, error) {
+	command := exec.Command(supervisor.node, supervisor.script)
+	command.Dir = filepath.Dir(supervisor.script)
+	command.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "NODE_ENV=production"}
+	input, err := command.StdinPipe()
+	if err != nil {
+		return worker.CloudDSHAccountRuntimeProcess{}, err
+	}
+	output, err := command.StdoutPipe()
+	if err != nil {
+		_ = input.Close()
+		return worker.CloudDSHAccountRuntimeProcess{}, err
+	}
+	stderr, err := command.StderrPipe()
+	if err != nil {
+		_ = input.Close()
+		_ = output.Close()
+		return worker.CloudDSHAccountRuntimeProcess{}, err
+	}
+	if err := command.Start(); err != nil {
+		_ = input.Close()
+		_ = output.Close()
+		_ = stderr.Close()
+		return worker.CloudDSHAccountRuntimeProcess{}, err
+	}
+	supervisor.mu.Lock()
+	supervisor.command = command
+	supervisor.mu.Unlock()
+	go func() {
+		var captured bytes.Buffer
+		_, _ = io.Copy(&captured, stderr)
+		supervisor.mu.Lock()
+		defer supervisor.mu.Unlock()
+		_, _ = supervisor.stderr.Write(captured.Bytes())
+	}()
+	return worker.CloudDSHAccountRuntimeProcess{ContainerID: strings.Repeat("a", 64), ContainerName: "browser-t24-node-account",
+		Input: input, Output: output}, nil
+}
+
+func (*browserAcceptanceNodeAccountSupervisor) RenewAccountRuntime(context.Context, app.AccountAgentRuntimeFence, string, time.Time) error {
+	return nil
+}
+
+func (supervisor *browserAcceptanceNodeAccountSupervisor) StopAccountRuntime(ctx context.Context, fence app.AccountAgentRuntimeFence,
+	nonceSHA256 string) (app.AccountAgentRuntimeStopAttestation, error) {
+	supervisor.close()
+	return browserAcceptanceRuntimeStopAttestation(fence, nonceSHA256), ctx.Err()
+}
+
+func (*browserAcceptanceNodeAccountSupervisor) RecoverAccountRuntimeStopped(ctx context.Context, fence app.AccountAgentRuntimeFence,
+	nonceSHA256 string) (app.AccountAgentRuntimeStopAttestation, error) {
+	return browserAcceptanceRuntimeStopAttestation(fence, nonceSHA256), ctx.Err()
+}
+
+func browserAcceptanceRuntimeStopAttestation(fence app.AccountAgentRuntimeFence, nonceSHA256 string) app.AccountAgentRuntimeStopAttestation {
+	return app.AccountAgentRuntimeStopAttestation{Fence: fence, ContainerID: strings.Repeat("a", 64),
+		ContainerName: "browser-t24-node-account", NonceSHA256: nonceSHA256, DestroyedAt: time.Now().UTC(),
+		ProofSHA256: strings.Repeat("b", 64), Destroyed: true}
+}
+
+func (supervisor *browserAcceptanceNodeAccountSupervisor) stderrSnapshot() string {
+	supervisor.mu.Lock()
+	defer supervisor.mu.Unlock()
+	value := supervisor.stderr.String()
+	if len(value) > 16*1024 {
+		value = value[len(value)-16*1024:]
+	}
+	return value
+}
+
+func (supervisor *browserAcceptanceNodeAccountSupervisor) close() {
+	supervisor.mu.Lock()
+	command := supervisor.command
+	supervisor.mu.Unlock()
+	if command != nil && command.Process != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+	}
+}
+
+type browserAcceptanceAccountRuntimeStopVerifier struct{}
+
+func (browserAcceptanceAccountRuntimeStopVerifier) VerifyAccountAgentRuntimeStop(context.Context,
+	app.AccountAgentRuntimeStopAttestation) (app.VerifiedAccountAgentRuntimeStop, error) {
+	return app.VerifiedAccountAgentRuntimeStop{}, nil
+}
+
+type browserAcceptanceAccountRuntimeGuardian struct{}
+
+func (browserAcceptanceAccountRuntimeGuardian) ArmTaskProcess(context.Context, dshguardian.TaskProcessGuard) error {
+	return nil
+}
+func (browserAcceptanceAccountRuntimeGuardian) StartedTaskProcess(context.Context, dshguardian.TaskProcessGuard) error {
+	return nil
+}
+func (browserAcceptanceAccountRuntimeGuardian) RenewTaskProcess(context.Context, dshguardian.TaskProcessGuard) error {
+	return nil
+}
+func (browserAcceptanceAccountRuntimeGuardian) StopTaskProcess(context.Context,
+	dshguardian.TaskProcessGuard) (app.AccountAgentTaskStopAttestation, error) {
+	return app.AccountAgentTaskStopAttestation{}, errors.New("unexpected Node task-process Guardian stop")
+}
+func (browserAcceptanceAccountRuntimeGuardian) RecoverTaskProcessStopped(context.Context, app.AccountAgentRuntimeFence,
+	app.AgentInstanceFence, string) (app.AccountAgentTaskStopAttestation, error) {
+	return app.AccountAgentTaskStopAttestation{}, errors.New("unexpected Node task-process Guardian recovery")
+}
+func (browserAcceptanceAccountRuntimeGuardian) AcknowledgeTaskProcessStopped(context.Context, app.AccountAgentRuntimeFence,
+	app.AgentInstanceFence, string, string) error {
+	return nil
+}
+func (browserAcceptanceAccountRuntimeGuardian) AcknowledgeAccountRuntimeStopped(context.Context,
+	app.AccountAgentRuntimeFence, string, string) error {
+	return nil
 }
 
 type browserAcceptanceExecutor struct{ store *Store }

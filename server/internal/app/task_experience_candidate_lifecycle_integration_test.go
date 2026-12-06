@@ -70,14 +70,14 @@ func TestTaskExperienceCandidateLifecyclePostgresIntegration(t *testing.T) {
 	sourceLease := startT24Agent(t, ctx, store, claimedSource, "t24-source-agent", "t24-source-session")
 	seedT24ModelConnection(t, ctx, pool)
 	executionModel, checkpointDigest := seedT24ExecutionModelResponse(t, ctx, store, pool, sourceLease.Fence)
-	sourceStepID, sourceLocationID := finishT24Task(t, ctx, store, pool, taskStepSealer, claimedSource,
+	sourceStepID, _ := finishT24Task(t, ctx, store, pool, taskStepSealer, claimedSource,
 		sourceLease.Fence, checkpointDigest, result)
 	currentSource, err := tasks.Get(ctx, ownerPrincipal, sourceTask.Task.ID)
 	if err != nil || currentSource.Task.FinishedAt == nil || currentSource.AssistantMessage == nil ||
 		currentSource.Validation.State != app.TaskValidationPending {
 		t.Fatalf("read just-published source Task before synthetic review: details=%+v err=%v", currentSource, err)
 	}
-	seedT24PassReview(t, ctx, pool, currentSource, sourceStepID, sourceLocationID, executionModel.CallID, result)
+	seedT24PassReview(t, ctx, pool, currentSource, sourceStepID, executionModel.CallID, result)
 	currentSource, err = tasks.Get(ctx, ownerPrincipal, sourceTask.Task.ID)
 	if err != nil || currentSource.Validation.State != app.TaskValidationPass {
 		t.Fatalf("source Task validation state=%q err=%v; want PASS", currentSource.Validation.State, err)
@@ -506,25 +506,19 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, claimed.ID, claimed.OwnerID, stepID, stepRevi
 }
 
 func seedT24PassReview(t *testing.T, ctx context.Context, pool *pgxpool.Pool, details app.TaskDetails,
-	sourceStepID, sourceLocationID, executionModelCallID, result string) {
+	sourceStepID, executionModelCallID, result string) {
 	t.Helper()
 	if details.Task.CurrentRevision == nil || details.AssistantMessage == nil || details.AssistantMessage.ResultEventSequence == nil {
 		t.Fatal("published source Task is missing its revision or result message identity")
 	}
 	revision, sequence := *details.Task.CurrentRevision, *details.AssistantMessage.ResultEventSequence
 	digest := sha256.Sum256([]byte(result))
-	sourceContentDigest := sha256.Sum256([]byte(t24SourceContent))
 	encoded, err := json.Marshal(app.TaskValidationEvidenceRecord{
 		TaskRevision: revision, EventSequence: sequence, ResultSHA256: hex.EncodeToString(digest[:]),
-		SourceLocations: []app.TaskStepSourceLocation{{
-			ID: sourceLocationID, Kind: "public_web_page", URI: "https://example.com/",
-			State: "requested_uri_only", ContentSHA256: hex.EncodeToString(sourceContentDigest[:]),
-		}},
 		Claims: []app.TaskValidationEvidenceClaimRecord{{
 			ID: "c1", StartByte: int32(len("Synthetic verified method: ")), EndByte: int32(len(result)),
 			EvidenceRefs: []app.TaskValidationEvidenceRefRecord{{Kind: app.TaskValidationEvidenceAction,
 				ID: sourceStepID, TaskRevision: revision, Sequence: 1}},
-			SourceLocationState: app.TaskValidationSourceLocationsMapped, SourceLocationIDs: []string{sourceLocationID},
 		}},
 	})
 	if err != nil {

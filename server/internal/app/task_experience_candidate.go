@@ -180,10 +180,30 @@ func (s *TaskService) readTaskExperienceDetails(ctx context.Context, principal i
 
 func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskConversationMessageStore, principal identity.Principal,
 	scope taskExperienceScope, details TaskDetails) (TaskDetails, error) {
-	value, snapshot := details.Task, details.AssistantMessage
-	if details.ReadRestricted || snapshot == nil || !domain.ValidMessageID(snapshot.Message.ID) ||
-		scope.AccountID != principal.UserID || value.OwnerID != scope.AccountID || value.InitiatorID != scope.AccountID ||
-		value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID {
+	value := details.Task
+	if details.ReadRestricted || scope.AccountID != principal.UserID || value.OwnerID != scope.AccountID ||
+		value.InitiatorID != scope.AccountID || value.ProjectID != scope.ProjectID || value.ConversationID != scope.ConversationID {
+		return TaskDetails{}, nil
+	}
+	snapshot := details.AssistantMessage
+	messageID := ""
+	if outcome := details.Outcome; outcome != nil && details.ResultMessagePublished && outcome.Kind == TaskOutcomeKindFinal &&
+		value.CurrentRevision != nil && value.DesiredRevision != nil && *value.CurrentRevision == *value.DesiredRevision &&
+		outcome.TaskRevision == *value.CurrentRevision && details.ValidationEvidence != nil &&
+		details.ValidationEvidence.TaskRevision == outcome.TaskRevision && details.ValidationEvidence.EventSequence > 0 &&
+		domain.ValidMessageID(outcome.MessageID) {
+		// Routed Task results are published through the formal outcome slot. That
+		// message can differ from the streamed Task snapshot (or the Task may have
+		// no streamed snapshot), so bind the source to the exact published outcome
+		// while keeping claim offsets and the result digest tied to Task.Result.
+		revision, sequence := outcome.TaskRevision, details.ValidationEvidence.EventSequence
+		snapshot = &AssistantMessageSnapshot{Status: AssistantMessageCompleted,
+			TaskRevision: &revision, ResultEventSequence: &sequence}
+		messageID = outcome.MessageID
+	} else if snapshot != nil && domain.ValidMessageID(snapshot.Message.ID) {
+		messageID = snapshot.Message.ID
+	}
+	if snapshot == nil || !domain.ValidMessageID(messageID) {
 		return TaskDetails{}, nil
 	}
 	cursor := ""
@@ -200,7 +220,7 @@ func resolveTaskExperiencePublishedMessage(ctx context.Context, store TaskConver
 			return TaskDetails{}, err
 		}
 		for _, message := range messages.Items {
-			if message.ID == snapshot.Message.ID {
+			if message.ID == messageID {
 				resolved := *snapshot
 				resolved.Message = message
 				details.AssistantMessage = &resolved
@@ -259,9 +279,15 @@ func taskExperienceSource(details TaskDetails, scope taskExperienceScope, claimI
 		return taskExperienceEvidence{}, "", false
 	}
 	msg := snapshot.Message
+	formalOutcomeMessage := details.ResultMessagePublished && details.Outcome != nil &&
+		details.Outcome.Kind == TaskOutcomeKindFinal && details.Outcome.MessageID == msg.ID &&
+		details.Outcome.TaskRevision == evidence.TaskRevision && value.CurrentRevision != nil &&
+		value.DesiredRevision != nil && *value.CurrentRevision == *value.DesiredRevision
 	digest := sha256.Sum256([]byte(value.Result))
-	if msg.Role != conversation.RoleAssistant || msg.OwnerID != scope.AccountID || msg.ActorID != scope.AccountID || msg.TaskID != value.ID ||
-		msg.ConversationID != scope.ConversationID || !domain.ValidMessageID(msg.ID) || msg.Content != value.Result ||
+	if msg.Role != conversation.RoleAssistant || msg.OwnerID != scope.AccountID || msg.ActorID != scope.AccountID ||
+		(msg.TaskID != value.ID && (!formalOutcomeMessage || msg.TaskID != "")) ||
+		msg.ConversationID != scope.ConversationID || !domain.ValidMessageID(msg.ID) ||
+		(msg.Content != value.Result && !formalOutcomeMessage) ||
 		msg.DeliveryStatus != conversation.DeliveryApplied || !taskExperienceOutputMatches(msg, evidence) ||
 		hex.EncodeToString(digest[:]) != evidence.ResultSHA256 {
 		return taskExperienceEvidence{}, "", false

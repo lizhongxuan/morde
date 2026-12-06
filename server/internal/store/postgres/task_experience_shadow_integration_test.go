@@ -144,7 +144,6 @@ func seedTaskExperiencePassReview(t *testing.T, store *Store, details app.TaskDe
 	for _, id := range claimIDs {
 		claims = append(claims, app.TaskValidationEvidenceClaimRecord{
 			ID: id, StartByte: 0, EndByte: int32(len(result)), EvidenceRefs: []app.TaskValidationEvidenceRefRecord{ref},
-			SourceLocationState: app.TaskValidationSourceLocationsMapped, SourceLocationIDs: []string{"synthetic-location"},
 		})
 	}
 	evidence := app.TaskValidationEvidenceRecord{TaskRevision: revision, EventSequence: sequence,

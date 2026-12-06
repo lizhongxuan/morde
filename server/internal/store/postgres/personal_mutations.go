@@ -480,8 +480,7 @@ WHERE t.id=$1 AND t.owner_id=$2 AND t.initiator_id=$2 AND t.conversation_id=$3 A
     SELECT 1 FROM jsonb_array_elements(CASE
       WHEN jsonb_typeof(result_event.payload->'validation_evidence'->'claims')='array'
         THEN result_event.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
-    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
-      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+    WHERE claim->>'claim_id'=$6
       AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
   )
   AND s.task_id=$1 AND s.message_id=$5 AND s.claim_id=$6 AND s.task_revision=$4

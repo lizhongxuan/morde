@@ -14,8 +14,11 @@ import (
 var _ app.TaskExperienceShadowStore = (*Store)(nil)
 
 // SaveTaskExperienceShadow persists a reference only, and independently
-// checks the already-published task revision in the write statement. The
-// catalogue is never wired into production search or context assembly.
+// checks the already-published task revision and its persisted validation
+// claim in the write statement. Source-location mapping is derived by the
+// permission-aware TaskService from same-revision step evidence before this
+// call; it is not written back into the immutable task.result event.
+// The catalogue is never wired into production search or context assembly.
 func (s *Store) SaveTaskExperienceShadow(ctx context.Context, entry app.TaskExperienceRecord) (bool, error) {
 	scope, evidence := entry.Scope, entry.Evidence
 	const stmt = `
@@ -24,12 +27,8 @@ SELECT t.id,m.id,$6,$7,$8,$9,$10
 FROM tasks t
 JOIN conversations c ON c.id=t.conversation_id AND c.owner_id=t.owner_id
   AND c.project_id IS NOT DISTINCT FROM t.project_id AND c.archived_at IS NULL
-JOIN conversation_messages m ON m.id=$5 AND m.task_id=t.id AND m.owner_id=t.owner_id
+JOIN conversation_messages m ON m.id=$5 AND m.owner_id=t.owner_id
   AND m.conversation_id=c.id AND m.actor_id=t.initiator_id AND m.role='assistant' AND m.delivery_status='applied'
-  AND ((m.output_status='completed' AND m.output_task_revision=$7 AND m.output_result_event_sequence=$8)
-    OR (m.output_status IS NULL AND m.output_task_revision IS NULL AND m.output_result_event_sequence IS NULL))
-JOIN task_assistant_message_snapshots snap ON snap.task_id=t.id AND snap.message_id=m.id
-  AND snap.status='completed' AND snap.task_revision=$7 AND snap.result_event_sequence=$8
 JOIN task_events e ON e.task_id=t.id AND e.sequence=$8 AND e.task_revision=$7 AND e.event_type='task.result'
 JOIN task_validation_reviews review ON review.task_id=t.id AND review.owner_id=t.owner_id
   AND review.task_revision=$7 AND review.result_event_sequence=$8 AND review.result_sha256=decode($9,'hex')
@@ -38,14 +37,33 @@ WHERE t.id=$4 AND t.owner_id=$1 AND t.initiator_id=$1 AND t.conversation_id=$3
   AND COALESCE(t.project_id,'')=$2
   AND (t.project_id IS NULL OR EXISTS (SELECT 1 FROM project_members p WHERE p.project_id=t.project_id AND p.user_id=$1))
   AND t.status='completed' AND t.current_revision=$7 AND t.desired_revision=$7
-  AND e.result_content_sha256=sha256(convert_to(m.content,'UTF8'))
+  AND e.result_content_sha256=decode($9,'hex')
   AND encode(e.result_content_sha256,'hex')=$9
+  AND (
+    (
+      m.task_id=t.id
+      AND ((m.output_status='completed' AND m.output_task_revision=$7 AND m.output_result_event_sequence=$8)
+        OR (m.output_status IS NULL AND m.output_task_revision IS NULL AND m.output_result_event_sequence IS NULL))
+      AND EXISTS (SELECT 1 FROM task_assistant_message_snapshots snap
+        WHERE snap.task_id=t.id AND snap.message_id=m.id AND snap.status='completed'
+          AND snap.task_revision=$7 AND snap.result_event_sequence=$8)
+      AND e.result_content_sha256=sha256(convert_to(m.content,'UTF8'))
+    )
+    OR
+    (
+      m.task_id IS NULL
+      AND EXISTS (SELECT 1 FROM task_outcome_publication_slots outcome
+        WHERE outcome.task_id=t.id AND outcome.owner_id=t.owner_id AND outcome.conversation_id=t.conversation_id
+          AND outcome.initiator_id=t.initiator_id AND outcome.task_revision=$7
+          AND outcome.publication_kind='final' AND outcome.message_id=m.id
+          AND outcome.content_sha256=sha256(convert_to(m.content,'UTF8')))
+    )
+  )
   AND EXISTS (
     SELECT 1 FROM jsonb_array_elements(CASE
       WHEN jsonb_typeof(e.payload->'validation_evidence'->'claims')='array'
         THEN e.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
-    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
-      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+    WHERE claim->>'claim_id'=$6
       AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
   )
   AND $10::timestamptz > clock_timestamp() AND $10::timestamptz <= t.finished_at + interval '720 hours'
@@ -72,15 +90,36 @@ JOIN task_validation_reviews review ON review.task_id=t.id AND review.owner_id=t
   AND review.state='reviewed' AND review.validation_state='PASS'
 JOIN task_events e ON e.task_id=t.id AND e.sequence=$8 AND e.task_revision=$7 AND e.event_type='task.result'
   AND e.result_content_sha256=review.result_sha256
+JOIN conversation_messages m ON m.id=s.message_id AND m.owner_id=t.owner_id
+  AND m.conversation_id=t.conversation_id AND m.actor_id=t.initiator_id AND m.role='assistant' AND m.delivery_status='applied'
 WHERE t.owner_id=$1 AND t.initiator_id=$1 AND t.conversation_id=$3 AND COALESCE(t.project_id,'')=$2
   AND (t.project_id IS NULL OR EXISTS (SELECT 1 FROM project_members p WHERE p.project_id=t.project_id AND p.user_id=$1))
   AND t.status='completed' AND t.current_revision=$7 AND t.desired_revision=$7
+  AND (
+    (
+      m.task_id=t.id
+      AND ((m.output_status='completed' AND m.output_task_revision=$7 AND m.output_result_event_sequence=$8)
+        OR (m.output_status IS NULL AND m.output_task_revision IS NULL AND m.output_result_event_sequence IS NULL))
+      AND EXISTS (SELECT 1 FROM task_assistant_message_snapshots snap
+        WHERE snap.task_id=t.id AND snap.message_id=m.id AND snap.status='completed'
+          AND snap.task_revision=$7 AND snap.result_event_sequence=$8)
+      AND e.result_content_sha256=sha256(convert_to(m.content,'UTF8'))
+    )
+    OR
+    (
+      m.task_id IS NULL
+      AND EXISTS (SELECT 1 FROM task_outcome_publication_slots outcome
+        WHERE outcome.task_id=t.id AND outcome.owner_id=t.owner_id AND outcome.conversation_id=t.conversation_id
+          AND outcome.initiator_id=t.initiator_id AND outcome.task_revision=$7
+          AND outcome.publication_kind='final' AND outcome.message_id=m.id
+          AND outcome.content_sha256=sha256(convert_to(m.content,'UTF8')))
+    )
+  )
   AND EXISTS (
     SELECT 1 FROM jsonb_array_elements(CASE
       WHEN jsonb_typeof(e.payload->'validation_evidence'->'claims')='array'
         THEN e.payload->'validation_evidence'->'claims' ELSE '[]'::jsonb END) claim
-    WHERE claim->>'claim_id'=$6 AND claim->>'source_location_state'='mapped'
-      AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'source_location_ids')='array' THEN claim->'source_location_ids' ELSE '[]'::jsonb END)>0
+    WHERE claim->>'claim_id'=$6
       AND jsonb_array_length(CASE WHEN jsonb_typeof(claim->'evidence_refs')='array' THEN claim->'evidence_refs' ELSE '[]'::jsonb END)>0
   )
   AND s.task_id=$4 AND s.message_id=$5 AND s.claim_id=$6 AND s.task_revision=$7 AND s.result_sequence=$8
