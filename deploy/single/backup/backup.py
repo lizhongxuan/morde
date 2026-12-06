@@ -1001,6 +1001,7 @@ def restore_docker_volume(name: str, image: str, archive: Path) -> None:
         raise BackupError("Docker volume archive cannot be inspected") from exc
     if not stat.S_ISREG(info.st_mode):
         raise BackupError("Docker volume archive must be a regular file")
+    validate_archive(archive, allow_absolute_symlinks=True)
     command = (
         "find /volume -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && "
         "exec tar --extract --file /archive.tar --directory /volume --numeric-owner --same-owner "
@@ -1165,7 +1166,7 @@ def create_bundle(bundle: Path, sources: dict[str, Path], image: str) -> None:
                 volume_manifest.append({
                     **volume,
                     "archive": archive,
-                    "size_bytes": validate_archive(archive_path),
+                    "size_bytes": validate_archive(archive_path, allow_absolute_symlinks=True),
                     "sha256": file_sha256(archive_path),
                 })
             fsync_directory(volume_dir)
@@ -1399,7 +1400,7 @@ def require_private_bundle(bundle: Path) -> None:
             raise BackupError(f"destructive operations require root-owned private bundle files: {name}")
 
 
-def validate_archive(path: Path) -> int:
+def validate_archive(path: Path, *, allow_absolute_symlinks: bool = False) -> int:
     try:
         with tarfile.open(path, "r:") as archive:
             seen: set[tuple[str, ...]] = set()
@@ -1419,18 +1420,24 @@ def validate_archive(path: Path) -> int:
                     raise BackupError("backup archive root must be a directory")
                 if member.issym():
                     target = PurePosixPath(member.linkname)
-                    if not member.linkname or target.is_absolute():
+                    if not member.linkname:
                         raise BackupError("backup archive contains an unsafe symlink")
-                    resolved = list(normalized[:-1])
-                    for part in target.parts:
-                        if part in ("", "."):
-                            continue
-                        if part == "..":
-                            if not resolved:
-                                raise BackupError("backup archive contains an escaping symlink")
-                            resolved.pop()
-                        else:
-                            resolved.append(part)
+                    if target.is_absolute():
+                        # Docker volumes are restored in an isolated container; links are data,
+                        # and the archive must never contain entries beneath any link.
+                        if not allow_absolute_symlinks or member.linkname.startswith("//") or len(target.parts) < 2 or ".." in target.parts:
+                            raise BackupError("backup archive contains an unsafe symlink")
+                    else:
+                        resolved = list(normalized[:-1])
+                        for part in target.parts:
+                            if part in ("", "."):
+                                continue
+                            if part == "..":
+                                if not resolved:
+                                    raise BackupError("backup archive contains an escaping symlink")
+                                resolved.pop()
+                            else:
+                                resolved.append(part)
                     symlinks.add(normalized)
                 elif member.isfile():
                     if member.size < 0:
@@ -1515,7 +1522,7 @@ def verify_bundle(bundle: Path) -> dict[str, Any]:
     validate_archive(site_tar)
     for volume in volumes:
         archive = bundle / volume["archive"]
-        if validate_archive(archive) != volume["size_bytes"]:
+        if validate_archive(archive, allow_absolute_symlinks=True) != volume["size_bytes"]:
             raise BackupError(f"Docker volume {volume['name']} size does not match backup metadata")
     with tempfile.TemporaryDirectory(prefix="morde-backup-verify-") as temporary:
         root = Path(temporary)

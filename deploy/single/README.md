@@ -235,4 +235,4 @@ sudo env TMPDIR=/var/backups/morde/.tmp python3 deploy/single/backup/backup.py r
 
 还必须在交互终端准确输入脚本显示的四个目标路径和 Docker 卷名单，才能恢复保留的原始目录及卷。脚本会逐文件比对目录与已校验 rollback 归档，并重新归档卷校验 SHA-256；若不能证明目录或卷状态，会标记 `manual_recovery_required` 并拒绝自动替换。遇到该状态、目标与原始目录都缺失或任何校验错误时，保持服务停止，保留所有路径和 rollback bundle，交由人工检查。
 
-该工具归档 `cloudhost` Compose、Morde-managed Workspace 与已知旧 Workspace/Host named volumes，但不归档 Portal 二进制/迁移文件、配置、数据加密密钥、Cookie 密钥或镜像；不能单独作为跨版本升级包。自定义 Docker volume driver/options 会被拒绝。恢复后应用代码、数据库 schema、密钥和部署配置必须仍兼容。当前仅允许同系统、同时间线的 LSN 恢复，不能跨时间线分支。工具只支持同一 Linux 主机的原路径归档验证、恢复及中断恢复；安全的相对符号链接可以保留，路径逃逸、硬链接和特殊文件会被拒绝。备份内容可能含用户数据，保存在受保护的本地介质上，自行管理介质保管。工具不加密、不上传。目标环境尚未完成真实备份/恢复演练；当前验证仅使用合成数据，不能替代演练。
+该工具归档 `cloudhost` Compose、Morde-managed Workspace 与已知旧 Workspace/Host named volumes，但不归档 Portal 二进制/迁移文件、配置、数据加密密钥、Cookie 密钥或镜像；不能单独作为跨版本升级包。自定义 Docker volume driver/options 会被拒绝。恢复后应用代码、数据库 schema、密钥和部署配置必须仍兼容。当前仅允许同系统、同时间线的 LSN 恢复，不能跨时间线分支。工具只支持同一 Linux 主机的原路径归档验证、恢复及中断恢复。Docker 卷归档可保留绝对符号链接本身，恢复在隔离容器中进行；归档仍禁止链接下的条目、相对路径逃逸、硬链接和特殊文件。其他数据根继续拒绝绝对符号链接。备份内容可能含用户数据，保存在受保护的本地介质上，自行管理介质保管。工具不加密、不上传。目标环境尚未完成真实备份/恢复演练；当前验证仅使用合成数据，不能替代演练。

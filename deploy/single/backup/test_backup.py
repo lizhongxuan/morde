@@ -34,6 +34,7 @@ def create_fixture(
     unsafe_workspace_tar: bool = False,
     format_version: int = 4,
     volume_name: str | None = None,
+    volume_absolute_symlink: str | None = None,
 ) -> Path:
     pg = root / "pg"
     (pg / "global").mkdir(parents=True)
@@ -100,6 +101,11 @@ def create_fixture(
             member = tarfile.TarInfo("file.txt")
             member.size = len(volume_data)
             archive.addfile(member, io.BytesIO(volume_data))
+            if volume_absolute_symlink:
+                link = tarfile.TarInfo(".fnm_shell")
+                link.type = tarfile.SYMTYPE
+                link.linkname = volume_absolute_symlink
+                archive.addfile(link)
         volume_records.append({
             "name": volume_name,
             "driver": "local",
@@ -606,6 +612,14 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("checksum verification failed for docker-volumes/workspace-root.tar", result.stderr)
 
+    def test_bundle_verification_preserves_absolute_volume_symlinks(self) -> None:
+        target = "/opt/fnm/aliases/default"
+        bundle = create_fixture(self.root / "absolute-volume-link", volume_name="workspace-root", volume_absolute_symlink=target)
+        result = self.run_verify(bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(bundle / "docker-volumes" / "workspace-root.tar") as archive:
+            self.assertEqual(archive.getmember(".fnm_shell").linkname, target)
+
     def test_bundle_verification_rejects_unhashable_format_version(self) -> None:
         bundle = create_fixture(self.root / "invalid-version")
         metadata_path = bundle / "metadata.json"
@@ -751,6 +765,42 @@ class OfflineBackupValidationTests(unittest.TestCase):
             archive.addfile(link)
         self.assertEqual(BACKUP.validate_archive(archive_path), 3)
 
+    def test_volume_archive_preserves_absolute_symlinks_without_allowing_them_in_data_roots(self) -> None:
+        archive_path = self.root / "absolute-volume-links.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            for name, target in [(".fnm_shell", "/opt/fnm/aliases/default"),
+                                 ("browser/SingletonSocket", "/tmp/chromium/SingletonSocket")]:
+                link = tarfile.TarInfo(name)
+                link.type = tarfile.SYMTYPE
+                link.linkname = target
+                archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "unsafe symlink"):
+            BACKUP.validate_archive(archive_path)
+        self.assertEqual(BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True), 0)
+
+    def test_volume_archive_rejects_paths_beneath_absolute_symlinks_even_when_out_of_order(self) -> None:
+        archive_path = self.root / "absolute-link-child.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            child = tarfile.TarInfo("link/child")
+            child.size = 1
+            archive.addfile(child, io.BytesIO(b"x"))
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/outside"
+            archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "path beneath a symlink"):
+            BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True)
+
+    def test_volume_archive_rejects_absolute_symlink_with_parent_traversal(self) -> None:
+        archive_path = self.root / "absolute-link-parent.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/../../outside"
+            archive.addfile(link)
+        with self.assertRaisesRegex(BACKUP.BackupError, "unsafe symlink"):
+            BACKUP.validate_archive(archive_path, allow_absolute_symlinks=True)
+
     def test_volume_archive_rejects_escaping_links_and_paths_beneath_links(self) -> None:
         escaping = self.root / "escaping-link.tar"
         with tarfile.open(escaping, "w") as archive:
@@ -783,7 +833,10 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertIn("--acls", args)
 
         archive = self.root / "volume.tar"
-        archive.write_bytes(b"synthetic")
+        with tarfile.open(archive, "w") as target:
+            directory = tarfile.TarInfo(".")
+            directory.type = tarfile.DIRTYPE
+            target.addfile(directory)
         with patch.object(BACKUP, "run") as run:
             BACKUP.restore_docker_volume("workspace-root", IMAGE, archive)
         command = run.call_args.args[0]
@@ -791,6 +844,21 @@ class OfflineBackupValidationTests(unittest.TestCase):
         self.assertIn("type=volume,source=workspace-root,target=/volume", command)
         self.assertIn(f"type=bind,source={archive.resolve()},target=/archive.tar,readonly", command)
         self.assertIn("--read-only", command)
+
+    def test_volume_restore_rejects_archive_entries_beneath_absolute_symlinks_before_running_docker(self) -> None:
+        archive_path = self.root / "unsafe-volume.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            link = tarfile.TarInfo("link")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "/tmp/outside"
+            archive.addfile(link)
+            child = tarfile.TarInfo("link/child")
+            child.size = 1
+            archive.addfile(child, io.BytesIO(b"x"))
+        with patch.object(BACKUP, "run") as run:
+            with self.assertRaisesRegex(BACKUP.BackupError, "path beneath a symlink"):
+                BACKUP.restore_docker_volume("workspace-root", IMAGE, archive_path)
+            run.assert_not_called()
 
     def test_volume_restore_journal_replays_rollback_after_interruption(self) -> None:
         journal = self.root / "journal.json"
