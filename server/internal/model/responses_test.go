@@ -937,13 +937,15 @@ func TestProviderErrorsAreClassifiedAndDoNotExposeCredentialsOrBody(t *testing.T
 		want             app.ModelClientErrorKind
 		wantStage        string
 		wantProviderCode string
+		wantParameter    string
 		wantNoUsage      bool
 	}{
 		{name: "unauthorized", status: 401, body: `{"error":{"message":"test-secret-key user prompt"}}`, want: app.ModelErrorAuthentication},
 		{name: "forbidden", status: 403, body: `{}`, want: app.ModelErrorAccess},
 		{name: "rate limited", status: 429, body: `{"error":{"type":"rate_limit_exceeded"}}`, want: app.ModelErrorRateLimited, wantNoUsage: true},
 		{name: "quota", status: 400, body: `{"error":{"code":"insufficient_quota","message":"test-secret-key"}}`, want: app.ModelErrorQuota},
-		{name: "other client error", status: 400, body: `{"error":{"code":"invalid_request_error","message":"test-secret-key"}}`, want: app.ModelErrorInvalidRequest, wantStage: "provider_status", wantProviderCode: "invalid_request_error"},
+		{name: "other client error", status: 400, body: `{"error":{"code":"invalid_request_error","param":"input[3].type","message":"test-secret-key user prompt"}}`, want: app.ModelErrorInvalidRequest, wantStage: "provider_status", wantProviderCode: "invalid_request_error", wantParameter: "input[3].type"},
+		{name: "untrusted error parameter is discarded", status: 400, body: `{"error":{"code":"invalid_request_error","param":"test-secret-key user prompt"}}`, want: app.ModelErrorInvalidRequest, wantStage: "provider_status", wantProviderCode: "invalid_request_error"},
 		{name: "server", status: 503, body: `{"error":{"message":"test-secret-key"}}`, want: app.ModelErrorUnavailable, wantNoUsage: true},
 		{name: "untrusted response header", status: 401, body: `{}`, want: app.ModelErrorAuthentication},
 	} {
@@ -965,8 +967,10 @@ func TestProviderErrorsAreClassifiedAndDoNotExposeCredentialsOrBody(t *testing.T
 			}
 			if test.wantStage != "" {
 				var clientErr *app.ModelClientError
-				if !errors.As(err, &clientErr) || clientErr.Stage != test.wantStage || clientErr.ProviderCode != test.wantProviderCode {
-					t.Fatalf("safe provider diagnostics = %#v, want stage=%q provider_code=%q", clientErr, test.wantStage, test.wantProviderCode)
+				if !errors.As(err, &clientErr) || clientErr.Stage != test.wantStage || clientErr.ProviderCode != test.wantProviderCode ||
+					clientErr.ProviderParameter != test.wantParameter {
+					t.Fatalf("safe provider diagnostics = %#v, want stage=%q provider_code=%q parameter=%q",
+						clientErr, test.wantStage, test.wantProviderCode, test.wantParameter)
 				}
 			}
 			if strings.Contains(err.Error(), "test-secret-key") || strings.Contains(err.Error(), "private prompt") || strings.Contains(err.Error(), "user prompt") {

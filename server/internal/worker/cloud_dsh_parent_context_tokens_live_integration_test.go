@@ -257,6 +257,7 @@ type f07ProviderCallSummary struct {
 	FailureKind        string
 	FailureStage       string
 	ProviderCode       string
+	ProviderParameter  string
 	UsageKnown         bool
 	InputTokens        int64
 	OutputTokens       int64
@@ -292,7 +293,8 @@ func (client *f07DeepSeekUsageCapture) Complete(ctx context.Context, request app
 	if err != nil {
 		var modelErr *app.ModelClientError
 		if errors.As(err, &modelErr) {
-			summary.FailureKind, summary.FailureStage, summary.ProviderCode = string(modelErr.Kind), modelErr.Stage, modelErr.ProviderCode
+			summary.FailureKind, summary.FailureStage, summary.ProviderCode, summary.ProviderParameter =
+				string(modelErr.Kind), modelErr.Stage, modelErr.ProviderCode, modelErr.ProviderParameter
 		}
 		client.mu.Lock()
 		client.calls = append(client.calls, summary)

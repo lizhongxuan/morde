@@ -3066,9 +3066,7 @@ export function Assistant() {
   const ensureMainErrorToastID = useRef<number | null>(null);
   const conversationView = useRef<HTMLDivElement>(null);
   const olderMessagesAnchor = useRef<{ conversationID: string; height: number; top: number } | null>(null);
-  const conversationScrollPositions = useRef(new Map<string, number>());
   const previousScrollPositionKey = useRef<string | null>(null);
-  const pendingScrollRestoreKey = useRef<string | null>(null);
   const historyLoadsInFlight = useRef(new Set<string>());
   const variantScrollAnchor = useRef<number | null>(null);
   const sendingVariantOperationKeys = useRef(new Set<string>());
@@ -5440,28 +5438,13 @@ export function Assistant() {
       previousScrollPositionKey.current = conversationScrollPositionKey;
       olderMessagesAnchor.current = null;
       variantScrollAnchor.current = null;
-      pendingScrollRestoreKey.current = conversationScrollPositionKey && conversationScrollPositions.current.has(conversationScrollPositionKey)
-        ? conversationScrollPositionKey : null;
-      if (!pendingScrollRestoreKey.current) followConversation.current = true;
-    }
-    const scrollRestoreKey = pendingScrollRestoreKey.current;
-    if (view && scrollRestoreKey && scrollRestoreKey === conversationScrollPositionKey) {
-      if (!messages.data) return;
-      const savedPosition = conversationScrollPositions.current.get(scrollRestoreKey);
-      view.scrollTop = Math.min(savedPosition ?? 0, Math.max(0, view.scrollHeight - view.clientHeight));
-      pendingScrollRestoreKey.current = null;
-      const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
-      followConversation.current = atLatest;
-      conversationScrollPositions.current.set(scrollRestoreKey, view.scrollTop);
-      setShowJumpToLatest(!atLatest);
-      return;
+      followConversation.current = true;
     }
     const anchor = olderMessagesAnchor.current;
     if (view && anchor?.conversationID === conversationID) {
       view.scrollTop = anchor.top + view.scrollHeight - anchor.height;
       olderMessagesAnchor.current = null;
       followConversation.current = false;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(true);
       return;
     }
@@ -5471,17 +5454,27 @@ export function Assistant() {
       variantScrollAnchor.current = null;
       const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
       followConversation.current = atLatest;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(!atLatest);
       return;
     }
     if (view && followConversation.current) {
       view.scrollTop = view.scrollHeight;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
       setShowJumpToLatest(false);
     }
   }, [conversationID, conversationScrollPositionKey, messages.data, displayMessages.length, latestDisplayMessageContent,
     outbox.entries.length, historyPageLoadVersion, variantSelectionSignature, liveClarificationKey]);
+
+  useLayoutEffect(() => {
+    const view = conversationView.current;
+    const list = view?.querySelector('.message-list');
+    if (!view || !list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (followConversation.current) view.scrollTop = view.scrollHeight;
+    });
+    observer.observe(view);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [conversationID, messages.data, displayMessages.length, conversationContentAccessRevoked, showMessageReadProblem]);
 
   useEffect(() => {
     if (conversationID && finishedTaskIDs) {
@@ -5527,9 +5520,8 @@ export function Assistant() {
     const view = conversationView.current;
     if (view && followConversation.current) {
       view.scrollTop = view.scrollHeight;
-      if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
     }
-  }, [conversationScrollPositionKey]);
+  }, []);
   useLayoutEffect(resizeComposer, [resizeComposer, visibleComposerContent]);
   useEffect(() => {
     const textarea = composerTextarea.current;
@@ -6169,7 +6161,6 @@ export function Assistant() {
           const view = event.currentTarget;
           const atLatest = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
           followConversation.current = atLatest;
-          if (conversationScrollPositionKey) conversationScrollPositions.current.set(conversationScrollPositionKey, view.scrollTop);
           setShowJumpToLatest(!atLatest);
           if (view.scrollTop <= 12 && !messages.isFetchNextPageError) void loadOlderMessages();
         }}>

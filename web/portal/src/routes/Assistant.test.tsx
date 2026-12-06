@@ -1817,7 +1817,7 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
   });
 
-  it('restores the last reading position when switching back to a conversation', async () => {
+  it('opens the latest messages when switching conversations, even after reading history', async () => {
     const side = { ...conversation, id: 'c7654321', is_main: false, title: '另一个会话' };
     const mainReply = { ...reply, task_id: undefined };
     const sideUser = { ...message, id: 'm2345678', conversation_id: side.id, task_id: undefined, content: '旁聊内容' };
@@ -1825,9 +1825,10 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation, side], messages: [message, mainReply], mainConversation: {
       status: 'ready', conversation_id: conversation.id, version: 1,
     } });
-    vi.mocked(portalApi.conversationMessages).mockImplementation(async (conversationID) => ({
-      items: conversationID === side.id ? [sideUser, sideReply] : [message, mainReply], next_cursor: null,
-    }));
+    let releaseSideMessages: (result: Awaited<ReturnType<typeof portalApi.conversationMessages>>) => void = () => {};
+    const sideMessages = new Promise<Awaited<ReturnType<typeof portalApi.conversationMessages>>>((resolve) => { releaseSideMessages = resolve; });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (conversationID) => conversationID === side.id
+      ? sideMessages : { items: [message, mainReply], next_cursor: null });
     const user = userEvent.setup();
     renderPage();
     expect(await screen.findByText('你好！')).toBeInTheDocument();
@@ -1839,11 +1840,48 @@ describe('Assistant durable tasks', () => {
 
     await user.click(await screen.findByRole('button', { name: /另一个会话/ }));
     expect(await screen.findByRole('heading', { name: '另一个会话' })).toBeInTheDocument();
+    await act(async () => releaseSideMessages({ items: [sideUser, sideReply], next_cursor: null }));
+    expect(await screen.findByText(sideReply.content)).toBeInTheDocument();
+    await waitFor(() => expect(view.scrollTop).toBe(200));
     view.scrollTop = 30;
     fireEvent.scroll(view);
     await user.click(screen.getByRole('button', { name: /主会话/ }));
     expect(await screen.findByRole('heading', { name: '主会话' })).toBeInTheDocument();
-    await waitFor(() => expect(view.scrollTop).toBe(70));
+    await waitFor(() => expect(view.scrollTop).toBe(200));
+    expect(screen.queryByRole('button', { name: /回到最新消息/ })).not.toBeInTheDocument();
+  });
+
+  it('follows late message layout changes only while the reader is at the latest messages', async () => {
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal('ResizeObserver', class {
+      private readonly observed = new Set<Element>();
+      constructor(private readonly callback: () => void) {}
+      observe(element: Element) { this.observed.add(element); observers.set(element, this.callback); }
+      disconnect() { for (const element of this.observed) observers.delete(element); }
+    });
+    mockCommon({ conversations: [conversation], messages: [message, reply] });
+    renderPage();
+    await screen.findByText(reply.content);
+
+    const view = document.querySelector<HTMLElement>('.conversation-view')!;
+    const list = view.querySelector<HTMLElement>('.message-list')!;
+    let height = 1000;
+    Object.defineProperties(view, {
+      scrollHeight: { configurable: true, get: () => height },
+      clientHeight: { configurable: true, value: 200 },
+    });
+    view.scrollTop = 800;
+    fireEvent.scroll(view);
+    await waitFor(() => expect(observers.has(list)).toBe(true));
+    height = 1200;
+    act(() => observers.get(list)?.());
+    expect(view.scrollTop).toBe(1200);
+
+    view.scrollTop = 300;
+    fireEvent.scroll(view);
+    height = 1500;
+    act(() => observers.get(list)?.());
+    expect(view.scrollTop).toBe(300);
   });
 
   it('keeps the jump-to-latest control outside the scrollable message area', async () => {
