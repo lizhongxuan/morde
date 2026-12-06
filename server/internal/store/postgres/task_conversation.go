@@ -568,7 +568,18 @@ func (s *Store) ListMessages(ctx context.Context, ownerID, conversationID string
 		return app.MessagePage{}, fmt.Errorf("begin conversation message snapshot: %w", err)
 	}
 	defer func() { _ = readTx.Rollback(context.Background()) }()
-	rows, err := readTx.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
+	// Restrict the indexed outcome-slot probes to this materialized message page.
+	rows, err := readTx.Query(ctx, `WITH message_page AS MATERIALIZED (
+ SELECT page_message.*
+ FROM conversation_messages page_message
+ JOIN conversations page_conversation ON page_conversation.id=page_message.conversation_id
+  AND page_conversation.owner_id=page_message.owner_id AND page_conversation.project_id IS NULL AND page_conversation.archived_at IS NULL
+ WHERE page_message.owner_id=$1 AND page_message.conversation_id=$2
+  AND page_message.source_kind NOT IN ('task_result_review','conversation_variant_input')
+  AND ($3::bigint=0 OR page_message.sequence<$3::bigint)
+ ORDER BY page_message.sequence DESC LIMIT $4
+)
+SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
 COALESCE(m.task_id,(SELECT protected.task_id FROM task_assistant_output_records protected
  WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
@@ -579,7 +590,7 @@ CASE WHEN r.duplicate_of_message_id IS NOT NULL THEN original_message.delivery_s
 COALESCE(r.client_message_id,''),COALESCE(r.duplicate_of_message_id,''),
 CASE WHEN r.duplicate_of_message_id IS NOT NULL AND NOT EXISTS (
  SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=original_message.task_id
-) THEN COALESCE(original_message.task_id,'') ELSE '' END,
+) THEN COALESCE(original_message.task_id,'') ELSE COALESCE(formal_outcome.related_task_id,'') END,
 CASE WHEN COALESCE(original_route.state,r.state)='processing' AND COALESCE(original_route.cancel_requested_at,r.cancel_requested_at) IS NOT NULL THEN 'cancel_requested' ELSE COALESCE(original_route.state,r.state,'') END,COALESCE(original_route.failure_reason,r.failure_reason,''),COALESCE(r.request_metadata->>'response_mode',''),
 COALESCE(r.agent_acknowledged,false),
 CASE WHEN m.output_status='streaming' AND NOT EXISTS (
@@ -605,8 +616,7 @@ COALESCE(internal_task.status,''),COALESCE(internal_step.status,''),
 EXISTS (SELECT 1 FROM task_mcp_connector_operations op WHERE op.task_id=internal_task.id
  AND op.status IN ('dispatched','unknown','succeeded','failed')),
 EXISTS (SELECT 1 FROM task_mcp_connector_operations op WHERE op.task_id=internal_task.id AND op.status='unknown')
-FROM conversation_messages m
-JOIN conversations c ON c.id=m.conversation_id AND c.owner_id=m.owner_id AND c.project_id IS NULL AND c.archived_at IS NULL
+FROM message_page m
 LEFT JOIN conversation_message_routes r ON r.message_id=m.id
 LEFT JOIN conversation_message_routes original_route ON original_route.service_instance_id=r.service_instance_id
  AND original_route.owner_id=r.owner_id AND original_route.actor_id=r.actor_id AND original_route.conversation_id=r.conversation_id
@@ -618,6 +628,18 @@ LEFT JOIN tasks internal_task ON internal_task.id=internal_tool.task_id AND inte
  AND internal_task.initiator_id=m.actor_id AND internal_task.conversation_id=m.conversation_id AND internal_task.project_id IS NULL
 LEFT JOIN task_steps internal_step ON internal_step.task_id=internal_task.id AND internal_step.id=internal_task.current_step AND internal_step.kind='tool'
 LEFT JOIN LATERAL (
+ SELECT CASE WHEN COUNT(*)=1 THEN MIN(slot.task_id) ELSE '' END AS related_task_id
+ FROM task_outcome_publication_slots slot
+ JOIN tasks outcome_task ON outcome_task.id=slot.task_id
+ WHERE m.role='assistant' AND m.task_id IS NULL AND m.delivery_status='applied'
+  AND slot.message_id=m.id AND slot.owner_id=m.owner_id AND slot.conversation_id=m.conversation_id AND slot.initiator_id=m.actor_id
+  AND outcome_task.owner_id=m.owner_id AND outcome_task.conversation_id=m.conversation_id
+  AND outcome_task.initiator_id=m.actor_id AND outcome_task.project_id IS NULL
+  AND outcome_task.current_revision=outcome_task.desired_revision
+  AND slot.task_revision=outcome_task.current_revision
+  AND NOT EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=slot.task_id)
+) formal_outcome ON true
+LEFT JOIN LATERAL (
  SELECT COALESCE(input.variant_group_id,input.id) AS group_id,COALESCE(input.variant_version,1) AS variant_version,
   COALESCE(input.variant_action,'original') AS variant_action
  FROM conversation_messages input WHERE input.conversation_id=m.conversation_id AND input.owner_id=m.owner_id
@@ -626,9 +648,7 @@ LEFT JOIN LATERAL (
  ORDER BY CASE WHEN m.task_id IS NOT NULL THEN input.sequence END ASC,
   CASE WHEN m.task_id IS NULL THEN input.sequence END DESC LIMIT 1
 ) variant_input ON true
-WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.source_kind NOT IN ('task_result_review','conversation_variant_input')
-  AND ($3::bigint=0 OR m.sequence<$3::bigint)
-ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, before, limit+1)
+ORDER BY m.sequence DESC`, ownerID, conversationID, before, limit+1)
 	if err != nil {
 		return app.MessagePage{}, fmt.Errorf("list conversation messages: %w", err)
 	}
@@ -723,7 +743,19 @@ func (s *Store) ListProjectConversationMessages(ctx context.Context, actorID, pr
 		return app.MessagePage{}, fmt.Errorf("begin project conversation message snapshot: %w", err)
 	}
 	defer func() { _ = readTx.Rollback(context.Background()) }()
-	rows, err := readTx.Query(ctx, `SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
+	// Restrict the indexed outcome-slot probes to this materialized message page.
+	rows, err := readTx.Query(ctx, `WITH message_page AS MATERIALIZED (
+ SELECT page_message.*
+ FROM conversation_messages page_message
+ JOIN conversations page_conversation ON page_conversation.id=page_message.conversation_id
+  AND page_conversation.owner_id=page_message.owner_id AND page_conversation.project_id=$1 AND page_conversation.archived_at IS NULL
+ JOIN project_members page_member ON page_member.project_id=page_conversation.project_id AND page_member.user_id=$2
+ JOIN users page_user ON page_user.id=page_member.user_id AND page_user.status='approved'
+ WHERE page_message.conversation_id=$3 AND page_message.source_kind NOT IN ('task_result_review','conversation_variant_input')
+  AND ($4::bigint=0 OR page_message.sequence<$4::bigint)
+ ORDER BY page_message.sequence DESC LIMIT $5
+)
+SELECT m.id,m.conversation_id,m.owner_id,m.role,COALESCE(m.message_kind,''),m.content,
 CASE WHEN EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=m.task_id) THEN NULL ELSE m.task_id END,
 COALESCE(m.task_id,(SELECT protected.task_id FROM task_assistant_output_records protected
  WHERE protected.owner_id=m.owner_id AND protected.conversation_id=m.conversation_id
@@ -735,7 +767,7 @@ CASE WHEN r.actor_id=$2 THEN COALESCE(r.client_message_id,'') ELSE '' END,
 CASE WHEN r.actor_id=$2 THEN COALESCE(r.duplicate_of_message_id,'') ELSE '' END,
 CASE WHEN r.actor_id=$2 AND r.duplicate_of_message_id IS NOT NULL AND NOT EXISTS (
  SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=original_message.task_id
-) THEN COALESCE(original_message.task_id,'') ELSE '' END,
+) THEN COALESCE(original_message.task_id,'') ELSE COALESCE(formal_outcome.related_task_id,'') END,
 CASE WHEN COALESCE(original_route.state,r.state)='processing' AND COALESCE(original_route.cancel_requested_at,r.cancel_requested_at) IS NOT NULL THEN 'cancel_requested' ELSE COALESCE(original_route.state,r.state,'') END,COALESCE(original_route.failure_reason,r.failure_reason,''),COALESCE(r.request_metadata->>'response_mode',''),
 CASE WHEN r.actor_id=$2 THEN COALESCE(r.agent_acknowledged,false) ELSE false END,
 CASE WHEN m.output_status='streaming' AND NOT EXISTS (
@@ -761,10 +793,7 @@ COALESCE(internal_task.status,''),COALESCE(internal_step.status,''),
 EXISTS (SELECT 1 FROM task_mcp_connector_operations op WHERE op.task_id=internal_task.id
  AND op.status IN ('dispatched','unknown','succeeded','failed')),
 EXISTS (SELECT 1 FROM task_mcp_connector_operations op WHERE op.task_id=internal_task.id AND op.status='unknown')
-FROM conversation_messages m
-JOIN conversations c ON c.id=m.conversation_id AND c.owner_id=m.owner_id AND c.project_id=$1 AND c.archived_at IS NULL
-JOIN project_members pm ON pm.project_id=c.project_id AND pm.user_id=$2
-JOIN users u ON u.id=pm.user_id AND u.status='approved'
+FROM message_page m
 LEFT JOIN conversation_message_routes r ON r.message_id=m.id
 LEFT JOIN conversation_message_routes original_route ON original_route.service_instance_id=r.service_instance_id
  AND original_route.owner_id=r.owner_id AND original_route.actor_id=r.actor_id AND original_route.conversation_id=r.conversation_id
@@ -773,8 +802,20 @@ LEFT JOIN conversation_messages original_message ON original_message.id=original
 LEFT JOIN conversation_route_internal_tool_calls internal_tool ON internal_tool.message_id=m.id
  AND internal_tool.owner_id=m.owner_id AND m.actor_id=$2 AND m.role='user'
 LEFT JOIN tasks internal_task ON internal_task.id=internal_tool.task_id AND internal_task.owner_id=m.owner_id
- AND internal_task.initiator_id=m.actor_id AND internal_task.conversation_id=m.conversation_id AND internal_task.project_id=c.project_id
+ AND internal_task.initiator_id=m.actor_id AND internal_task.conversation_id=m.conversation_id AND internal_task.project_id=$1
 LEFT JOIN task_steps internal_step ON internal_step.task_id=internal_task.id AND internal_step.id=internal_task.current_step AND internal_step.kind='tool'
+LEFT JOIN LATERAL (
+ SELECT CASE WHEN COUNT(*)=1 THEN MIN(slot.task_id) ELSE '' END AS related_task_id
+ FROM task_outcome_publication_slots slot
+ JOIN tasks outcome_task ON outcome_task.id=slot.task_id
+ WHERE m.role='assistant' AND m.task_id IS NULL AND m.delivery_status='applied'
+  AND slot.message_id=m.id AND slot.owner_id=m.owner_id AND slot.conversation_id=m.conversation_id AND slot.initiator_id=m.actor_id
+  AND outcome_task.owner_id=m.owner_id AND outcome_task.conversation_id=m.conversation_id
+  AND outcome_task.initiator_id=m.actor_id AND outcome_task.project_id=$1
+  AND outcome_task.current_revision=outcome_task.desired_revision
+  AND slot.task_revision=outcome_task.current_revision
+  AND NOT EXISTS (SELECT 1 FROM conversation_route_internal_tool_calls hidden WHERE hidden.task_id=slot.task_id)
+) formal_outcome ON true
 LEFT JOIN LATERAL (
  SELECT COALESCE(input.variant_group_id,input.id) AS group_id,COALESCE(input.variant_version,1) AS variant_version,
   COALESCE(input.variant_action,'original') AS variant_action
@@ -784,9 +825,7 @@ LEFT JOIN LATERAL (
  ORDER BY CASE WHEN m.task_id IS NOT NULL THEN input.sequence END ASC,
   CASE WHEN m.task_id IS NULL THEN input.sequence END DESC LIMIT 1
 ) variant_input ON true
-WHERE m.conversation_id=$3 AND m.source_kind NOT IN ('task_result_review','conversation_variant_input')
-  AND ($4::bigint=0 OR m.sequence<$4::bigint)
-ORDER BY m.sequence DESC LIMIT $5`, projectID, actorID, conversationID, before, limit+1)
+ORDER BY m.sequence DESC`, projectID, actorID, conversationID, before, limit+1)
 	if err != nil {
 		return app.MessagePage{}, fmt.Errorf("list project conversation messages: %w", err)
 	}

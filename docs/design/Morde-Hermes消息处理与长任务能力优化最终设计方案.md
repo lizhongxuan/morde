@@ -1,6 +1,6 @@
 # Morde 消息处理、长任务与自然对话优化设计方案
 
-> 状态：最终设计方案，待实施和验收。本文中的目标流程、接口和验收条件不代表相关能力已经上线或通过验收。
+> 状态：最终设计方案，正在按实施 TODO 分阶段落地和验收；仍有未完成项。本文中的目标流程、接口和验收条件不代表相关能力已经上线或通过验收。
 >
 > 现状基线：2026-12-06 本地 Morde `8e51d38ec`；云端 DSH 直接依赖版本为 `0.2.2-rc.1`。Hermes Agent 的行为依据同日查阅的官方资料；不同入口和配置可能启用不同能力。本机 `project/hermes-agent` 没有独立 Git 元数据，不把它视作官方当前版本的完整副本。
 
@@ -151,11 +151,11 @@ Hermes 主要由 `AIAgent` 执行消息、模型和工具循环；其持续目�
 | --- | --- | --- | --- |
 | 对话理解和上下文连续性 | Morde 已有路由动作、会话摘要、历史检索和 DSH 压缩；长上下文下的纠正、指代和真实模型效果尚无充分对照。Hermes 组装历史、记忆和项目规则，并可在中途接收新输入 | 借鉴按需组装和检索；以主 Agent 的连续对话为核心，保护最新要求和关键上下文，缺失时回查原文 | P0 |
 | 子 Agent 结果回收 | T13 的 `dsh_job_get` 返回绑定当前 Task 修订、父子会话和已提交 checkpoint 的有界结构化结果；T14 已用父 checkpoint 作唯一消费回执，并通过重启/lease-reclaim 回归。真实 DeepSeek DSH 父请求未成功（`invalid_request_error`，无 usage），实施前候选的同 Task token 对照仍未完成 | 默认只返回结果和必要缺口；只有用户追问或核验证据不足时读取对应过程；不把子 Agent 的完整性声明当作业务证明 | P0 |
-| 任务动态 | T11 已在服务端过滤未标记的私有推理，T12 已补充可追溯工作事实；T15 已通过正式结果发布→真实消息路由→TaskWorker/本地 DSH/Broker→指定活动读取的隔离 PostgreSQL 回归。活动事实与模型答复使用合成夹具；真实外部搜索、provider 答复及 T16–T18 的 PC/iOS 链路仍待验收 | 复用现有任务活动事实；没有稳定的 outcome→activity 外键时仅提供 Task 级入口，不猜具体工作项；按需工具读取仍逐页重验授权 | P0 |
+| 任务动态 | T11 已在服务端过滤未标记的私有推理，T12 已补充可追溯工作事实；T15 已通过正式结果发布→真实消息路由→TaskWorker/本地 DSH/Broker→指定活动读取的隔离 PostgreSQL 回归。T17 的单任务合成场景已用实际 `make pc` 验证正式回复入口和 Task 动态点击；活动事实和答复仍为合成数据。真实搜索/provider 质量、PC 全量场景与 iOS 同账号接续仍待验收 | 复用现有任务活动事实；没有稳定的 outcome→activity 外键时仅提供 Task 级入口，不猜具体工作项；按需工具读取仍逐页重验授权 | P0 |
 | 会话并发 | 已有消息队列、路由 Worker、Task Worker 和并发配置；多消息同会话的上下文一致性与延迟仍需实测 | 并发受理和执行，按语义依赖提交；为对话和控制预留容量，保持一个逻辑主 Agent 与正确上下文 | P0 |
 | 持续工作 | Morde 已有检查点、等待和依据缺口继续执行；Hermes 可在显式目标及预算内跨轮继续 | 借鉴持续目标，沿现有 Task、检查点、预算和授权推进；长时间等待不占用活动 Worker | P0 基础、P1 跨阶段 |
 | 中途纠偏 | T22 已通过现有子会话和 Worker 持久化目标子 Agent 消息，并以 checkpoint ACK 确认已应用；未做真实 Worker 进程强杀的完整端到端恢复 | 沿用定向收件、Task 修订、授权和幂等栅栏；未知送达不自动重投 | P1 |
-| 偏好、压缩与方法 | T20 已将当前账号明确保存的表达偏好接入普通路由，回复事务复核版本/关闭/撤权；T21 的 4K–200K 同条件中英长会话校准通过。模型调用期间批量消息注入调度仍待审；Task 经验 shadow 尚未接生产 | 用同一授权事实提供相关偏好；经验复用须可查看、启用和撤回 | P1 |
+| 偏好、压缩与方法 | T20 已将当前账号明确保存的表达偏好接入普通路由，回复事务复核版本/关闭/撤权；T21 的 4K–200K 同条件中英长会话校准通过。模型调用期间批量消息注入调度仍待审；当前 Portal 服务组合已接入 Task 经验候选与 shadow 读取，但实际 PC 生命周期和真实 DSH 使用/效果仍未验收 | 用同一授权事实提供相关偏好；经验复用须可查看、启用和撤回 | P1 |
 | 工具发现 | Morde 可发现用户选定的 MCP 连接器及工具；合成 65/256 项目录的序列化测量显示大目录完整返回会增加模型上下文成本。65 项工具仍可发现和调用，当前并非工具定义数量导致漏选 | T25 正按受权目录增加检索和分页，并以固定完整目录摘要约束翻页；不更改连接器选择或动作权限 | P2 |
 
 当前代码中的路由并发默认值为 16、Task 并发默认值为 4、每用户 Task 并发默认值为 4；默认值不代表实际部署容量。[配置](../../server/internal/config/config.go) · [路由 Worker](../../server/internal/worker/conversation_route_worker.go) · [子 Agent 输出门禁](../../server/internal/worker/cloud_dsh_session_tree.go) · [活动投影](../../server/internal/app/task_activity_records.go) · [任务活动 API](../../server/internal/api/task_activity_records.go) · [PC 工作项](../../web/portal/src/routes/Assistant.tsx) · [iOS 活动接口](../../clients/nanoMuse/android/src/ios/Morde/MordeCredentialExpiry.swift) · [经验 shadow](../../server/internal/app/task_experience_shadow.go)
@@ -274,7 +274,9 @@ flowchart LR
 
 **过程和结果如何关联。**
 
-1. 子 Agent 的执行状态、可展示的工作说明、授权范围内的工具操作及其可展示依据，继续由现有任务事件、步骤、检查点和操作记录产生；任务动态按 Task、修订、Agent 和工作项投影这些事实。处理结果及其证据引用指向相应产物或工作项。已有 `Task.outcome` 能将正式回复精确绑定到 Task、修订和 message，但没有对应某条活动记录的持久引用；因此当前会话入口打开精确 Task 级动态，不按时间、正文或相邻记录猜测工作项。动态记录本身仍可定位到步骤/Agent，并提供经授权的步骤结果。
+1. 子 Agent 的执行状态、可展示的工作说明、授权范围内的工具操作及其可展示依据，继续由现有任务事件、步骤、检查点和操作记录产生；任务动态按 Task、修订、Agent 和工作项投影这些事实。处理结果及其证据引用指向相应产物或工作项。已有 `Task.outcome` 能将正式回复精确绑定到 Task、修订和 message，但没有对应某条活动记录的持久引用；消息读模型仅在唯一 current outcome 身份匹配时投影 Task ID 到现有 `related_task_id`。因此会话入口打开精确 Task 级动态，不按时间、正文或相邻记录猜测工作项。动态记录本身仍可定位到步骤/Agent，并提供经授权的步骤结果。
+
+   **PC 消息到 Task 的绑定规则。** 服务端个人/项目消息读取按 outcome slot 的 `message_id`、owner、conversation、message actor 及 Task 当前稳定修订校验；只有唯一的已发布结果才能填入既有 `related_task_id`。PC 优先使用消息上的 `task_id`/`related_task_id` 并继续读取已授权 Task；旧响应或字段缺失时，才可在当前会话已加载的 Task 中按当前 outcome 唯一回查。若消息带 `sources`，来源还须指向同一 Task 和修订。无匹配或多重匹配时隐藏入口；不得按正文、时间相邻或最近 Task 猜测，也不据此推断具体工作项。PC 合成验收和剩余边界见实施 TODO 的 T16–T17。
 2. 任务事件、步骤和检查点是独立来源，序号不能跨来源直接比较。保持各来源自身顺序和水位；跨来源用可用的保存时间和稳定规则合并，缺失或不能确定的先后关系如实呈现，不将显示顺序当成已证明的因果顺序。重连和重复事件按来源身份去重，分页保留不完整与不可用状态。
 3. 任务动态默认展示有助于理解进度的实际工作，例如开始、已完成的检查、可见产物、等待和失败；心跳不是进展。用户进入工作项后才展开更具体的可展示内容。旧修订的过程可作为历史查看，但不得混成当前修订的结论；状态变更与重新运行有清晰区分。
 4. 同一事实只维护一个权威来源，结果是有界投影和引用，不另建会与任务动态竞争的过程存储。读取、下载或继续分页时均重新核验当前用户、会话、任务、对象范围和授权；失效、过期、截断或不可用时明确标注，不能用缓存绕过撤权。
@@ -299,7 +301,7 @@ flowchart LR
 
 ### 5.7 经验、Skill 与工具发现
 
-Task 经验只在用户授权复用、来源仍可访问、结果和必要验证有依据时形成候选；候选说明适用范围、前提、方法、来源与版本，用户可查看、修改、启用、停用和撤回。一次性账号信息、凭据和本次例外不变成通用规则。检索时按当前用户、项目和授权加载仍有效的候选，方法本身不授予工具权限。优先复用现有个人 Skill 和经验 shadow 的事实校验；shadow 当前未接入生产，需补齐写入、检索和撤权链路。[现有 Skill](../../server/internal/app/cloud_dsh_skills.go) · [经验 shadow](../../server/internal/app/task_experience_shadow.go)
+Task 经验只在用户授权复用、来源仍可访问、结果和必要验证有依据时形成候选；候选说明适用范围、前提、方法、来源与版本，用户可查看、修改、启用、停用和撤回。一次性账号信息、凭据和本次例外不变成通用规则。检索时按当前用户、项目和授权加载仍有效的候选，方法本身不授予工具权限。当前 Portal 服务组合已接入候选生成服务、PersonalData 来源校验及 DSH `nanomuse_skill_read`；隔离服务层生命周期和撤权回归通过。实际 PC 候选生命周期尚未验收：本地 browser acceptance fixture 未注入候选服务，也没有可用的已发布 PASS Task；真实 DSH 是否读取并改善同类任务结果另行验证。[候选服务](../../server/internal/app/task_experience_candidate.go) · [现有 Skill](../../server/internal/app/cloud_dsh_skills.go) · [经验 shadow](../../server/internal/app/task_experience_shadow.go)
 
 DSH 上游 `dsh-skill` 与 `dsh-tool-skill` 的本地参考包声明 `0.2.2-rc.1`、MIT；目前不是 Morde Runtime 直接依赖。采用前需通过 Broker 投影受权目录并验证版本、撤权、检查点与读取记账。[上游 Skill](../../project/deepseek-harness/packages/skill/skill/src/index.ts) · [上游工具](../../project/deepseek-harness/packages/skill/tool-skill/src/index.ts)
 
@@ -358,5 +360,6 @@ PC 功能验收使用 `make pc` 启动实际 `morde-pc` 并操作受影响入口
 
 - 在此前基线 `d383a9e68` 上，本次对照运行的 Morde 上下文压缩与恢复定向测试 23 项通过；历史检索、路由上下文、任务纠偏和子任务结果读取的本地定向 Go 测试通过。这些是本地测试数据，不证明长任务或双端体验整体验收通过。[Runtime 测试](../../runtime/morde-cloud-runtime/test/hermes-compaction-runtime.test.mjs) · [历史检索测试](../../server/internal/app/cloud_dsh_history_tools_test.go) · [路由测试](../../server/internal/worker/conversation_route_worker_test.go)
 - 仓库记录过真实 DeepSeek 模型网关的普通对话、多轮追问和约 18.5k 输入 token 历史测试；不能据此证明超过完整上下文窗口后的记忆、与 Hermes 的自然度对照或复杂任务交付。[既有记录](Morde-Hermes对话与复杂任务优化实施任务todo清单文档.md)
+- 2026-12-07 T17 PC 本地合成验收：使用隔离 PostgreSQL、仅 loopback 的本地 Portal 和 `MORDE_TEST_USER_DATA` 下实际 `make pc`。助手正式消息没有 `task_id`/`related_task_id`，客户端仍显示合成搜索回复和“查看任务动态”；点击后打开同一目标的 Task 动态，读取已完成 Task 与活动分页接口；`TestConversationBrowserAcceptance` 通过。该场景验证 UI/API 关联，不验证真实模型、外部搜索、Hermes 对照，也未覆盖分页续页、断线重连、撤权及完整双端接续。
 - 当前基线在上述测试后增加的提交为备份符号链接修复；本次文档调整未重新运行上述测试。Hermes 同条件对照、真实 PC 长任务、跨端接续、隔夜恢复和两个子 Agent 的真实并行交付仍需按第 8 节验证。
 - 当前工作区未找到项目约定引用的 `docs/Morde 复刻 Muse 最终流程与开发设计.md` 和 `docs/design/Morde-Harness-首批两条交付流程实施TODO.md`。开始修改 Harness 会话、路由、Task、工具、验证或交付流程前，应确认这两份权威文档的位置与维护方式，并按项目约定同步流程和验证记录；本文不声称替代它们。

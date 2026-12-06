@@ -7231,6 +7231,73 @@ describe('Assistant durable tasks', () => {
     ));
   });
 
+  it('opens the exact Task activity when a formal outcome message has no task ID', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
+    expect(await screen.findByRole('region', { name: '任务工作项' })).toBeInTheDocument();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
+  it('opens a published Task activity from the server-projected related task ID', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: task.id };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
+    expect(await screen.findByRole('region', { name: '任务工作项' })).toBeInTheDocument();
+    await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
+      task.id, { scope: 'unassigned' }, {}, expect.anything(),
+    ));
+  });
+
+  it.each([
+    'stale outcome revision', 'pending Task revision', 'different outcome message ID',
+    'foreign owner', 'different conversation', 'conflicting message source',
+  ] as const)('does not infer a Task activity link from a %s', async (mismatch) => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined,
+      ...(mismatch === 'conflicting message source' ? { sources: [{ user_message_id: message.id, task_id: 'q7654322',
+        task_revision: 0, event_sequence: 1, content: '另一任务的结果' }] } : {}) };
+    const finished: Task = { ...task, status: 'completed',
+      owner_id: mismatch === 'foreign owner' ? 'u7654322' : task.owner_id,
+      conversation_id: mismatch === 'different conversation' ? 'c7654322' : conversation.id,
+      current_revision: 0, desired_revision: mismatch === 'pending Task revision' ? 1 : 0,
+      outcome: { version: 1, state: 'published',
+        task_revision: mismatch === 'stale outcome revision' ? 1 : 0, kind: 'final',
+        message_id: mismatch === 'different outcome message ID' ? 'm1234568' : terminalReply.id } };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
+    vi.mocked(portalApi.task).mockResolvedValue(finished);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+  });
+
+  it('does not show a Task activity link when multiple current outcomes claim the same message', async () => {
+    const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
+    const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
+      outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
+    const duplicate: Task = { ...finished, id: 'q7654322', objective: '另一个任务声称同一结果' };
+    mockCommon({ conversations: [conversation], messages: [message, terminalReply], tasks: [finished, duplicate] });
+    vi.mocked(portalApi.task).mockImplementation(async (id) => id === finished.id ? finished : duplicate);
+    renderPage();
+
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+  });
+
   it('shows pending validation without converting a client observation into a pass', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '我记录了你的界面观察。' };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,

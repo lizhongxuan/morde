@@ -929,7 +929,11 @@ function isAppliedTaskReplyMessage(
   // The server also marks persisted stream fragments as applied. They are
   // history, not the terminal delivery, even when the revision matches.
   if (message.output_status === 'streaming' || message.output_status === 'interrupted') return false;
-  const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true;
+  const formalOutcomeBindsMessage = formalOutcome?.version === 1 && formalOutcome.state === 'published' &&
+    (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
+    formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+  const relatedToTask = message.task_id === taskID || message.sources?.some((source) => source.task_id === taskID) === true ||
+    formalOutcomeBindsMessage;
   if (!relatedToTask) return false;
   const sources = message.sources?.filter((source) => source.task_id === taskID) ?? [];
   const directRevision = message.task_id === taskID ? message.output_task_revision : undefined;
@@ -938,9 +942,7 @@ function isAppliedTaskReplyMessage(
   const snapshotIsCurrent = !Number.isSafeInteger(currentRevision) || snapshotRevision === currentRevision;
   const revision = Number.isSafeInteger(currentRevision) ? currentRevision : snapshotRevision;
   if (formalOutcome) {
-    return formalOutcome.version === 1 && formalOutcome.state === 'published' &&
-      (formalOutcome.kind === 'stage' || formalOutcome.kind === 'final') && Number.isSafeInteger(currentRevision) &&
-      formalOutcome.task_revision === currentRevision && formalOutcome.message_id === message.id;
+    return formalOutcomeBindsMessage;
   }
   const resultEventSequence = snapshotIsCurrent ? assistantMessage?.result_event_sequence : undefined;
   if (Number.isSafeInteger(revision)) {
@@ -2124,11 +2126,30 @@ function TaskReplySources({ task, message, afterSequence }: {
   </details>;
 }
 
-function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage, afterSequence: number): boolean {
-  return task.conversation_id === message.conversation_id && task.current_revision === task.desired_revision &&
+function taskReplyHasCurrentOutcome(task: Task, message: AssistantDisplayMessage, afterSequence: number, ownerID?: string): boolean {
+  const revision = task.current_revision;
+  const sources = message.sources ?? [];
+  return Boolean(
+    ownerID && task.owner_id === ownerID && task.conversation_id === message.conversation_id &&
+    Number.isSafeInteger(revision) && (revision ?? -1) >= 0 && revision === task.desired_revision &&
     task.outcome?.version === 1 && task.outcome.state === 'published' &&
-    task.outcome.task_revision === task.current_revision && task.outcome.message_id === message.id &&
-    isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, task.outcome);
+    task.outcome.task_revision === revision && task.outcome.message_id === message.id &&
+    (!sources.length || sources.some((source) => source.task_id === task.id && source.task_revision === revision)) &&
+    isAppliedTaskReplyMessage(message, task.id, afterSequence, task.assistant_message, task.current_revision, task.outcome),
+  );
+}
+
+function uniqueTaskForFormalOutcomeMessage(
+  message: AssistantDisplayMessage,
+  candidates: readonly Task[],
+  ownerID: string | undefined,
+  latestUserMessageSequenceByTaskID: ReadonlyMap<string, number>,
+): Task | undefined {
+  if (message.role !== 'assistant' || !ownerID) return undefined;
+  const matches = candidates.filter((task) => taskReplyHasCurrentOutcome(
+    task, message, latestUserMessageSequenceByTaskID.get(task.id) ?? -1, ownerID,
+  ));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function TaskCandidateWorkspaceReview({ task, actorID }: { task: Task; actorID: string }) {
@@ -6179,7 +6200,13 @@ export function Assistant() {
                     onClick={() => void loadOlderMessages()}>{messages.isFetchingNextPage ? '正在加载更早消息…' : messages.isFetchNextPageError ? '重试加载更早消息' : '加载更早消息'}</button>
                 </div>}
                 {displayMessages.map((message, index) => {
-                  const messageTaskID = message.task_id ?? message.related_task_id ?? '';
+                  const linkedMessageTaskID = message.task_id ?? message.related_task_id ?? '';
+                  const directlyLinkedTask = linkedMessageTaskID ? tasksByID.get(linkedMessageTaskID) : undefined;
+                  const outcomeMatchedTask = !linkedMessageTaskID
+                    ? uniqueTaskForFormalOutcomeMessage(message, tasks, user?.id, latestUserMessageSequenceByTaskID)
+                    : undefined;
+                  const messageTask = directlyLinkedTask ?? outcomeMatchedTask;
+                  const messageTaskID = messageTask?.id ?? linkedMessageTaskID;
                   const messageResponseMode = conversationResponseMode(message);
                   const messageRoutingStatus = message.routing_status as string | undefined;
                   const longReplyIsPending = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'pending';
@@ -6188,12 +6215,10 @@ export function Assistant() {
                   const longReplyIsPartial = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'partial';
                   const longReplyIsCancelled = message.role === 'user' && messageResponseMode === 'long_form' && messageRoutingStatus === 'cancelled';
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
-                  const messageTask = tasksByID.get(messageTaskID);
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
                   const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
-                  const canOpenMessageTaskActivity = Boolean(message.role === 'assistant' && message.task_id &&
-                    messageTask && message.task_id === messageTask.id &&
-                    taskReplyHasCurrentOutcome(messageTask, message, messageTaskSourceSequence));
+                  const canOpenMessageTaskActivity = Boolean(message.role === 'assistant' && messageTask &&
+                    taskReplyHasCurrentOutcome(messageTask, message, messageTaskSourceSequence, user?.id));
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
                     Boolean(user?.id) && messageActorID === user?.id &&

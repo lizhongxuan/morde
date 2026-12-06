@@ -365,3 +365,163 @@ func crossTaskOutcomeMapKeys[V any](values map[string]V) []string {
 	}
 	return keys
 }
+
+func TestPostgresTaskOutcomeMessageProjectsRelatedTaskAndRejectsAmbiguity(t *testing.T) {
+	fixture := newAgentLifecycleFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	identity := crossTaskOutcomeIdentity(t, ctx, fixture.store, fixture.request.Fence.TaskID)
+	messageID, content := publishOutcomeForRelatedTaskProjection(t, fixture)
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE conversation_messages SET task_id=NULL WHERE id=$1`, messageID); err != nil {
+		t.Fatalf("remove direct Task ID from synthetic formal outcome message: %v", err)
+	}
+	page, err := fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatalf("re-read personal conversation with Task outcome message: %v", err)
+	}
+	assertOutcomeRelatedTask(t, page.Items, messageID, "", identity.taskID)
+
+	unpublishedMessageID := mustID(t, domain.NewMessageID)
+	tx, err := fixture.store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin unbound assistant message transaction: %v", err)
+	}
+	if err := insertMessage(ctx, tx, conversation.Message{ID: unpublishedMessageID, OwnerID: identity.ownerID,
+		ActorID: identity.initiatorID, ConversationID: identity.conversationID, Role: conversation.RoleAssistant,
+		Content: "Synthetic assistant message without a published Task outcome.", SourceKind: "conversation",
+		DeliveryStatus: conversation.DeliveryApplied}); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("insert assistant message without an outcome slot: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit unbound assistant message: %v", err)
+	}
+	page, err = fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatalf("re-read personal conversation with unpublished assistant message: %v", err)
+	}
+	assertOutcomeRelatedTask(t, page.Items, unpublishedMessageID, "", "")
+
+	secondSubmission := newTestTaskSubmission(t, identity.ownerID, "", "outcome-related-task-ambiguity", "Ambiguous outcome source Task.")
+	secondSubmission.Task.ConversationID = identity.conversationID
+	secondSubmission.Task.InitiatorID = identity.initiatorID
+	secondSubmission.Message.ConversationID = identity.conversationID
+	secondSubmission.Message.ActorID = identity.initiatorID
+	secondSubmission.Idempotency = testIdempotency(identity.ownerID, "task.submit", "outcome-related-task-ambiguity")
+	secondTask, err := fixture.store.SubmitTask(ctx, secondSubmission)
+	if err != nil {
+		t.Fatalf("submit second Task in the same conversation: %v", err)
+	}
+	secondIdentity := crossTaskOutcomeIdentity(t, ctx, fixture.store, secondTask.Task.ID)
+	if secondIdentity.ownerID != identity.ownerID || secondIdentity.conversationID != identity.conversationID ||
+		secondIdentity.initiatorID != identity.initiatorID || secondIdentity.taskRevision != identity.taskRevision {
+		t.Fatalf("ambiguity fixture does not share the outcome identity scope: first=%+v second=%+v", identity, secondIdentity)
+	}
+	tx, err = fixture.store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin second Task outcome slot transaction: %v", err)
+	}
+	if _, err := claimTaskOutcomePublicationSlotInTx(ctx, tx, secondIdentity.ownerID, secondIdentity.taskID,
+		secondIdentity.taskRevision, taskOutcomePublicationStage, "conversation_result_review", messageID, messageID, content); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("add second Task claim for the same formal outcome message: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit ambiguous Task outcome fixture: %v", err)
+	}
+	page, err = fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatalf("re-read personal conversation with ambiguous outcome slots: %v", err)
+	}
+	assertOutcomeRelatedTask(t, page.Items, messageID, "", "")
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE tasks SET current_revision=current_revision+1,
+desired_revision=desired_revision+1 WHERE id=$1 OR id=$2`, identity.taskID, secondIdentity.taskID); err != nil {
+		t.Fatalf("advance Tasks beyond the published outcome revision: %v", err)
+	}
+	page, err = fixture.store.ListMessages(ctx, identity.ownerID, identity.conversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatalf("re-read personal conversation with stale outcome slots: %v", err)
+	}
+	assertOutcomeRelatedTask(t, page.Items, messageID, "", "")
+}
+
+func TestPostgresProjectTaskOutcomeMessageProjectsRelatedTask(t *testing.T) {
+	fixture := newProjectAttachmentFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	submission := newTestTaskSubmission(t, fixture.owner.UserID, "", "project-outcome-related-task", "Project Task outcome projection.")
+	submission.Task.ProjectID = fixture.projectID
+	submission.Task.ConversationID = fixture.conversationID
+	submission.Task.InitiatorID = fixture.owner.UserID
+	submission.Message.ConversationID = fixture.conversationID
+	submission.Message.ActorID = fixture.owner.UserID
+	submission.Idempotency = testIdempotency(fixture.owner.UserID, "task.submit", "project-outcome-related-task")
+	created, err := fixture.store.SubmitTask(ctx, submission)
+	if err != nil {
+		t.Fatalf("submit project Task: %v", err)
+	}
+	claimed, found, err := fixture.store.ClaimNextTask(ctx, "project-outcome-projection-worker", time.Minute)
+	if err != nil || !found || claimed.ID != created.Task.ID {
+		t.Fatalf("claim project Task: found=%t task=%q err=%v", found, claimed.ID, err)
+	}
+	projectTask := agentLifecycleFixture{store: fixture.store, request: app.AgentInstanceStart{Fence: app.AgentInstanceFence{
+		TaskID: claimed.ID, OwnerID: claimed.OwnerID, InitiatorID: claimed.InitiatorID,
+		LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version,
+	}}}
+	messageID, _ := publishOutcomeForRelatedTaskProjection(t, projectTask)
+	if _, err := fixture.store.pool.Exec(ctx, `UPDATE conversation_messages SET task_id=NULL WHERE id=$1`, messageID); err != nil {
+		t.Fatalf("remove direct Task ID from project formal outcome message: %v", err)
+	}
+	page, err := fixture.store.ListProjectConversationMessages(ctx, fixture.owner.UserID, fixture.projectID,
+		fixture.conversationID, app.PageRequest{Limit: 20})
+	if err != nil {
+		t.Fatalf("re-read project conversation with Task outcome message: %v", err)
+	}
+	assertOutcomeRelatedTask(t, page.Items, messageID, "", created.Task.ID)
+}
+
+func publishOutcomeForRelatedTaskProjection(t *testing.T, fixture agentLifecycleFixture) (string, string) {
+	t.Helper()
+	commitTaskTerminalDeliveryFailure(t, fixture)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	claims, err := fixture.store.ClaimTaskTerminalDeliverySources(ctx, "outcome-related-task-publisher", 30*time.Second, 1)
+	if err != nil || len(claims) != 1 || claims[0].TaskID != fixture.request.Fence.TaskID {
+		t.Fatalf("claim synthetic Task outcome source: claims=%+v err=%v", claims, err)
+	}
+	const content = "Synthetic formal Task outcome for conversation read projection."
+	sealer, err := app.NewSealer(bytes.Repeat([]byte{0x6d}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := app.SealTaskTerminalDeliveryReply(sealer, claims[0], app.TaskTerminalDeliveryReply{
+		Kind: app.TaskTerminalDeliveryReplySystemState, Text: content,
+	})
+	if err != nil {
+		t.Fatalf("seal synthetic Task outcome reply: %v", err)
+	}
+	ready, changed, err := fixture.store.PersistTaskTerminalDeliveryReplyReady(ctx, claims[0], ciphertext)
+	if err != nil || !changed {
+		t.Fatalf("persist synthetic Task outcome reply: changed=%t err=%v", changed, err)
+	}
+	published, messageID, err := fixture.store.PublishTaskTerminalDeliveryReply(ctx, ready, content)
+	if err != nil || !published || !domain.ValidMessageID(messageID) {
+		t.Fatalf("publish synthetic Task outcome reply: published=%t message=%q err=%v", published, messageID, err)
+	}
+	return messageID, content
+}
+
+func assertOutcomeRelatedTask(t *testing.T, items []conversation.Message, messageID, taskID, relatedTaskID string) {
+	t.Helper()
+	for _, message := range items {
+		if message.ID != messageID {
+			continue
+		}
+		if message.Role != conversation.RoleAssistant || message.TaskID != taskID || message.RelatedTaskID != relatedTaskID {
+			t.Fatalf("formal Task outcome message association = role:%q task:%q related:%q; want role:%q task:%q related:%q",
+				message.Role, message.TaskID, message.RelatedTaskID, conversation.RoleAssistant, taskID, relatedTaskID)
+		}
+		return
+	}
+	t.Fatalf("formal Task outcome message %s is missing from the conversation page", messageID)
+}
