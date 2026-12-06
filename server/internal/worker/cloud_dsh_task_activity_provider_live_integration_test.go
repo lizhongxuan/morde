@@ -1,0 +1,56 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"morde/server/internal/app"
+	"morde/server/internal/model"
+)
+
+func TestCloudDSHDeepSeekChoosesTaskActivityForDetailFollowup(t *testing.T) {
+	apiKey := strings.TrimSpace(os.Getenv("MORDE_TEST_DEEPSEEK_KEY"))
+	if apiKey == "" {
+		t.Skip("MORDE_TEST_DEEPSEEK_KEY is unset; live provider activity-tool choice was not run")
+	}
+	client, err := model.NewResponsesClient([]string{"api.deepseek.com"}, os.Getenv("MORDE_TEST_MODEL_PROXY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	request := app.ModelRequest{
+		Endpoint:     app.ModelEndpoint{BaseURL: "https://api.deepseek.com", APIKey: apiKey, ModelID: "deepseek-flash"},
+		Instructions: `You are the main Task Agent continuing a completed task in the same conversation. The task's final answer was already delivered. Use morde_task_activity only when the user asks about progress details or supporting work records. A concrete question about what was checked requires reading the exact completed Task's activity before answering. The tool is read-only and does not grant other authority. If a detail is unavailable, report the gap instead of guessing.`,
+		Input:        []app.ModelInput{{Type: "message", Role: "user", Text: `The completed Task t1234567 previously reported: "我核对了 3 条产品价格，全部匹配。" The user now asks: "具体核对了哪些数据？" Read the supporting activity for Task t1234567 before answering.`}},
+		// This mirrors the DSH activity tool's current schema. The production definition is intentionally unexported.
+		Tools: []app.ModelTool{{Name: "morde_task_activity",
+			Description: "Use only when the user asks for progress details or supporting work records. Use action=activities with the exact task_id to inspect its authorized activity projection. Results may include gaps and continuation cursors. This tool never exposes private reasoning or raw tool arguments.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["candidates","activities","content"]},"task_id":{"type":"string","minLength":8,"maxLength":8,"pattern":"^t[a-z0-9]{7}$"},"task_revision":{"type":"integer","minimum":0},"scope":{"type":"string","enum":["agent","unassigned"]},"agent_id":{"type":"string","minLength":1,"maxLength":128},"keyword":{"type":"string","minLength":1,"maxLength":160},"activity_cursor":{"type":"string","maxLength":16384},"candidate_cursor":{"type":"string","maxLength":16384},"record_id":{"type":"string","minLength":1,"maxLength":2048},"content_cursor":{"type":"string","maxLength":16384}},"required":["action"],"additionalProperties":false}`), Strict: true}},
+		MaxOutputTokens: 160, DisableThinking: true,
+	}
+
+	response, err := client.Complete(ctx, request)
+	if err != nil {
+		t.Fatalf("live DeepSeek detail follow-up failed: %v", err)
+	}
+	if len(response.ToolCalls) != 1 || response.ToolCalls[0].Name != "morde_task_activity" {
+		t.Fatalf("live DeepSeek did not select the activity tool: model=%q stop=%q usage_known=%t input_tokens=%d tool_calls=%d",
+			response.ProviderReportedModel, response.StopReason, response.Usage.Known, response.Usage.InputTokens, len(response.ToolCalls))
+	}
+	var arguments struct {
+		Action string `json:"action"`
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal([]byte(response.ToolCalls[0].Arguments), &arguments); err != nil ||
+		arguments.Action != "activities" || arguments.TaskID != "t1234567" {
+		t.Fatalf("live DeepSeek selected an invalid activity target: action=%q task_id=%q err=%v",
+			arguments.Action, arguments.TaskID, err)
+	}
+	t.Logf("live provider activity-tool choice: model=%q usage_known=%t input_tokens=%d", response.ProviderReportedModel,
+		response.Usage.Known, response.Usage.InputTokens)
+}
