@@ -2,7 +2,7 @@
 
 依据：[Morde-Hermes 消息处理与长任务能力优化最终设计方案](Morde-Hermes消息处理与长任务能力优化最终设计方案.md)。本清单按该方案拆解实施；T00–T06 是此前[精简方案](Morde-Hermes对话与复杂任务能力优化方案-精简版.md)的历史任务，保留原编号、状态和验证记录，不能因历史项完成就把 T07 起的新能力或真实客户端验收标为完成。
 
-本轮续做基线：2026-12-07，`release@0303cc1f6`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
+本轮续做基线：2026-12-07，`release@f1f07ba7a`。工作区原有未跟踪 `plugin/` 目录须保留。下方历史验证只描述当时的候选，不自动证明当前版本；各项只有实现及本项验收都完成才勾选 `[x]`。状态使用未开始、进行中、待验证、完成、阻塞，并写明未完成项所缺的证据或前置条件。
 
 ## 边界与接口
 
@@ -93,6 +93,7 @@
   - 2026-12-07 配对运行重试：隔离 PostgreSQL 已创建；优化候选 live test 首次模型调用在 transport 阶段失败，脱敏诊断为 `usage_known=false`、0 input tokens。仅对已提供凭证调用 provider `GET /v1/models` 的状态探针返回 HTTP 401；未记录、展示或保存凭证。代理已确认使用值与本轮提供值相同并停止重试。测试仅增加不含请求正文/密钥的父请求计数和 provider 摘要诊断；`gofmt -d`、`git diff --check` 通过，未设置凭证/数据库的定向 Go 命令只编译并跳过 live case。没有有效 provider usage，也没有执行旧候选配对，T14 保持进行中；待有效凭证安全配置到 `MORDE_TEST_DEEPSEEK_KEY` 后重试。
   - 2026-12-07 本地数据库分叉夹具：新增 worker 测试专用 `newT14PopulatedDatabaseForks`，仅接受本机且由测试角色拥有的随机 `morde_worker_e2e_<16 hex>` 源库；源库连接数不为零时拒绝克隆，不终止会话。隔离 PostgreSQL 用例证明 clone 保留所覆盖的测试表快照、`service_identity` 与密封 checkpoint 密文，两个分支互不串写，并清理后无残留；本机定向 race 回归同时运行该用例、lease reclaim 及两项回执故障测试，通过（4 项，10.968s）。`gofmt -d`、`git diff --check`、`make lint`（0 issues）通过。全量 `make test race cover` 通过，internal 总 coverage 为 45.4%；因全量命令未配置 `CH_TEST_DATABASE_URL`，其中 PostgreSQL 集成用例跳过，另以本机隔离 PostgreSQL 完成上述定向回归。`make generate` 通过且无生成差异。这些结果只验证测试数据库的安全分支能力，不等于 provider A/B 对照。
   - 2026-12-07 历史基线兼容核查：从 Git 提取旧候选 `0e23274b9` 到临时目录后，旧 `internal/worker` 测试包可离线编译；未运行 provider 或服务器。跨版本同 checkpoint 恢复仍不兼容：旧版只接受不带新 child-result 合同的 pinned `dsh_delegate` 定义，当前 checkpoint 已固定 `6ef6bb695` 加入的定义；旧版与当前版会拒绝对方 checkpoint。重写 header 会破坏 digest/fence 证据；生产兼容分支会引入长期双逻辑，故未添加。数据库分叉夹具不能单独使旧策略可执行；T14 同 Task/provider usage 对照继续待验。
+  - 2026-12-07 旧候选恢复可行性复核：临时原型只让旧 Go 解码器接受当前 checkpoint 的 pinned 定义，未加入旧 `dsh_job_message` dispatch，也未改变旧 `dsh_job_output` 续接合同；它不构成完整 executor 恢复证据。旧 Node 的 `JOB_TOOLS` 不含当前新增的 `dsh_job_message`，若旧模型恢复后选择此工具，旧分支无法按当前语义执行。要进行受限配对，至少需证明分叉 checkpoint 没有待执行的 `dsh_job_message` 调用，并在经验证后只向旧 Node 隐藏该新工具；本轮未验证此前提，也未运行 Postgres-backed executor restore。旧 executor 恢复会使用完整 `Budget.ActiveSeconds`，当前 executor 会扣除已记账用量；只有确认 Task revision 为 0 且无已消耗活动额度时，短续跑的 token 结果才可能可比，不能推广到修订更新或子任务消息路径。旧 Node 动态 `validStart` 检查因合成 frame 无效而未完成。scratch 已清理；上述兼容原型不计 A/B 通过，T14 保持进行中。
 
 - [x] **T15（完成：正式结果发布→ConversationRouteWorker→TaskWorker/本地 DSH→Broker 精确读取链路通过；活动事实为合成夹具，未运行真实搜索或 provider 答复；依赖 T08、T12、T14 已实现的结果回收合同，T14 token 对照不阻塞本项独立验收）按需读取相关任务动态**
   - 修改：复用已在 `server/internal/app/cloud_dsh_tool_broker.go` 注册的 `morde_task_activity` 和 `cloud_dsh_task_activity_tool.go`，不新增 HTTP API 或平行过程存储。先实测普通结果交付后的追问是否进入可调用该工具的现有 DSH Task 路径；若未接通，只补这条入口与必要的模型工具选择，不重写活动读取实现、不另造 Runtime。候选 Task 只带最多 16 个当前修订 main/subagent locator，旧修订、无效 locator 和超限明确标缺口；`task_id` schema 与领域 `q` 前缀一致；工具 schema 显式要求 `scope`，候选和内容读取用 `not_applicable`，活动读取必须指定 `agent` 或 `unassigned`；活动记录校验编码的 Task、Agent、类型和修订身份，且 Agent 与未归属范围隔离。保留同会话候选 Task 消歧、Task/修订/Agent/未归属范围分页、加密游标、逐页授权及来源缺口规则。
@@ -298,3 +299,4 @@
 - 2026-12-07 最新服务器复查（`release@eca56910`）：`git ls-remote origin refs/heads/release` 与本地一致；`bash deploy/single/remote-release.sh status` 仍在认证前被 `120.25.178.93:22` 关闭，因此未再执行 pull，也没有远端 build/deploy、迁移或重启证据。
 - 2026-12-07 服务器再次重试（`release@0303cc1f6`）：`git ls-remote` 确认 `origin/release` 当前与本地一致；`bash deploy/single/remote-release.sh status` 仍收到 `Connection closed by 120.25.178.93 port 22`。Portal `/healthz` TLS 握手为 `SSL_ERROR_SYSCALL`/HTTP 000，7080 返回空响应/HTTP 000；未认证、未执行远端 pull/build/deploy、迁移、备份、替换二进制或重启。T06 保持未完成。
 - 2026-12-07 推送测试夹具后再次请求服务器拉取（`release@e2da510d`）：`git ls-remote` 确认远端已到 `e2da510db21e8940346e7d322aa7e5faa3a75277`；`bash deploy/single/remote-release.sh pull --branch release` 在 SSH 认证前收到 `Connection closed by 120.25.178.93 port 22`。服务器未拉取、构建或部署；备份、迁移和进程状态均未检查或更改。
+- 2026-12-07 本轮收尾：`release@f1f07ba7a` 已包含 T14 本机数据库分叉测试夹具和前次验证记录。检查 `MORDE_TEST_DEEPSEEK_KEY` 当前未配置；先前提供的 provider 值探针返回 HTTP 401，未保存或重试该值。旧候选同 checkpoint executor 恢复/A/B 未验证；有效真实 provider usage、T18 非生产真实账号验收、T19 真实双端长任务及交付、T24 真实 Skill 选择和效果对照仍缺证据，故 T14/T18/T19/T24/T26 保持未完成，依赖 T14 的 T23 不启动。服务端状态和 pull 曾在 `release@e2da510d` 候选上于 SSH 认证前失败；之后唯一新增提交为 TODO 记录，不改变服务端二进制。未进行部署、迁移、备份或重启；T06 保持未完成。
