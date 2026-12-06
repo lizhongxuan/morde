@@ -27,6 +27,7 @@ import (
 	"morde/server/internal/domain/schedule"
 	"morde/server/internal/domain/task"
 	"morde/server/internal/dshguardian"
+	storepostgres "morde/server/internal/store/postgres"
 )
 
 func TestCloudDSHCancellingParentChildLeavesSiblingTaskRunning(t *testing.T) {
@@ -978,85 +979,20 @@ func TestCloudDSHBackgroundResultContinuationAfterLeaseReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stopKey := bytes.Repeat([]byte{0x78}, 32)
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtimeStopVerifier, err := app.NewAccountAgentRuntimeGuardianStopAuthenticator(publicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	supervisorID := "f07-background-output-supervisor"
-	supervisorAuth, err := app.NewAgentStopAuthenticator(supervisorID, stopKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agentGuardianAuth, err := app.NewAgentGuardianStopAuthenticator(supervisorID, publicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskGuardianAuth, err := app.NewAccountAgentTaskGuardianStopAuthenticator(publicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	instances, err := app.NewAgentInstanceServiceWithGuardianStops(store, supervisorAuth, agentGuardianAuth, taskGuardianAuth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoints, err := app.NewAgentCheckpointService(store, sealer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	observedCheckpoints := &f01ObservedCheckpoints{AgentCheckpointService: checkpoints}
-	checkpointCapture := &f07ObservedCheckpoints{f01ObservedCheckpoints: observedCheckpoints, bySession: make(map[string][]f07CheckpointEntry)}
-	children, err := app.NewAgentChildSessionService(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node, dshScript := f01NodeRuntimePaths(t)
-	accountScript := filepath.Join(filepath.Dir(dshScript), "bin-account.mjs")
+	runtimeFixture := newF07BackgroundResultRuntimeFixture(t, store, sealer, supervisorID)
+	observedCheckpoints := runtimeFixture.observedCheckpoints
+	checkpointCapture := runtimeFixture.checkpointCapture
+	children := runtimeFixture.children
 	model := newF07BackgroundResultModel()
 	tools := &f07SyntheticTool{}
-	guardian := &f01SignedNodeTaskGuardian{key: privateKey}
-	accountControl, err := app.NewAccountAgentRuntimeService(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	makeSupervisor := func() *f01RecoveringNodeAccountSupervisor {
-		t.Helper()
-		return &f01RecoveringNodeAccountSupervisor{
-			f01NodeAccountSupervisor: &f01NodeAccountSupervisor{node: node, script: accountScript},
-			recovery:                 &signedRuntimeRecoverySupervisor{accountRuntimeSupervisorStub: &accountRuntimeSupervisorStub{}, key: privateKey},
-		}
-	}
-	makeRuntimeManager := func(supervisor CloudDSHAccountRuntimeSupervisor, leaseOwner string) *CloudDSHAccountRuntimeManager {
-		t.Helper()
-		manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
-			Control: accountControl, Supervisor: supervisor, Guardian: guardian, StopVerifier: runtimeStopVerifier,
-			TaskStopper: instances, LeaseOwner: leaseOwner, MaxTasks: 2,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return manager
-	}
 	makeExecutor := func(manager *CloudDSHAccountRuntimeManager) *CloudDSHExecutor {
-		t.Helper()
-		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
-			ToolCapabilities: cloudDSHTestToolCapability{allowed: true}, SupervisorID: supervisorID,
-			AccountRuntimes: manager, Instances: instances, Checkpoints: checkpointCapture,
-			Models: model, Tools: tools, Children: children, SummarySealer: sealer,
-			Completion: &parentSiblingCancelCompletion{store: store},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return executor
+		return runtimeFixture.newExecutor(t, manager, model, tools, cloudDSHTestToolCapability{allowed: true},
+			&parentSiblingCancelCompletion{store: store})
 	}
 
-	firstSupervisor := makeSupervisor()
-	firstManager := makeRuntimeManager(firstSupervisor, "f07-background-output-runtime-one")
+	firstSupervisor := runtimeFixture.newSupervisor()
+	firstManager := runtimeFixture.newRuntimeManager(t, firstSupervisor, "f07-background-output-runtime-one")
 	defer func() {
 		if command := firstSupervisor.cmd; command != nil && command.Process != nil && command.ProcessState == nil {
 			_ = command.Process.Kill()
@@ -1185,8 +1121,8 @@ WHERE id=$1 AND lease_owner=$2 AND lease_version=$3`, taskID, claimed.Lease.Owne
 		t.Fatalf("claim parent after first lease expiry: task=%#v found=%t err=%v", recovered, found, err)
 	}
 
-	secondSupervisor := makeSupervisor()
-	secondManager := makeRuntimeManager(secondSupervisor, "f07-background-output-runtime-two")
+	secondSupervisor := runtimeFixture.newSupervisor()
+	secondManager := runtimeFixture.newRuntimeManager(t, secondSupervisor, "f07-background-output-runtime-two")
 	defer func() {
 		if command := secondSupervisor.cmd; command != nil && command.Process != nil && command.ProcessState == nil {
 			_ = command.Process.Kill()
@@ -1279,6 +1215,100 @@ const (
 	f07BackgroundStructuredResult = `{"version":1,"outcome":"complete","conclusion":"The child completed from its durable checkpoint.","artifacts":[],"verification_evidence":[],"gaps":[],"truncated":false,"sources_complete":true}`
 	f07BackgroundParentSummary    = "I reviewed the durable background result."
 )
+
+type f07BackgroundResultRuntimeFixture struct {
+	observedCheckpoints *f01ObservedCheckpoints
+	checkpointCapture   *f07ObservedCheckpoints
+	children            *app.AgentChildSessionService
+	newSupervisor       func() *f01RecoveringNodeAccountSupervisor
+	newRuntimeManager   func(*testing.T, CloudDSHAccountRuntimeSupervisor, string) *CloudDSHAccountRuntimeManager
+	newExecutor         func(*testing.T, *CloudDSHAccountRuntimeManager, CloudDSHModels, CloudDSHTools,
+		CloudDSHModelToolCapability, CloudDSHCompleter) *CloudDSHExecutor
+}
+
+// newF07BackgroundResultRuntimeFixture centralizes only the PostgreSQL-backed
+// DSH session/checkpoint/runtime wiring shared by the recovery and live-provider
+// result-continuation tests. Each test still owns its Task and model scenario.
+func newF07BackgroundResultRuntimeFixture(t *testing.T, store *storepostgres.Store, sealer *app.Sealer,
+	supervisorID string) *f07BackgroundResultRuntimeFixture {
+	t.Helper()
+	stopKey := bytes.Repeat([]byte{0x78}, 32)
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeStopVerifier, err := app.NewAccountAgentRuntimeGuardianStopAuthenticator(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisorAuth, err := app.NewAgentStopAuthenticator(supervisorID, stopKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentGuardianAuth, err := app.NewAgentGuardianStopAuthenticator(supervisorID, publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskGuardianAuth, err := app.NewAccountAgentTaskGuardianStopAuthenticator(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, err := app.NewAgentInstanceServiceWithGuardianStops(store, supervisorAuth, agentGuardianAuth, taskGuardianAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoints, err := app.NewAgentCheckpointService(store, sealer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observedCheckpoints := &f01ObservedCheckpoints{AgentCheckpointService: checkpoints}
+	checkpointCapture := &f07ObservedCheckpoints{f01ObservedCheckpoints: observedCheckpoints, bySession: make(map[string][]f07CheckpointEntry)}
+	children, err := app.NewAgentChildSessionService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, dshScript := f01NodeRuntimePaths(t)
+	accountScript := filepath.Join(filepath.Dir(dshScript), "bin-account.mjs")
+	guardian := &f01SignedNodeTaskGuardian{key: privateKey}
+	accountControl, err := app.NewAccountAgentRuntimeService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &f07BackgroundResultRuntimeFixture{observedCheckpoints: observedCheckpoints,
+		checkpointCapture: checkpointCapture, children: children}
+	fixture.newSupervisor = func() *f01RecoveringNodeAccountSupervisor {
+		return &f01RecoveringNodeAccountSupervisor{
+			f01NodeAccountSupervisor: &f01NodeAccountSupervisor{node: node, script: accountScript},
+			recovery:                 &signedRuntimeRecoverySupervisor{accountRuntimeSupervisorStub: &accountRuntimeSupervisorStub{}, key: privateKey},
+		}
+	}
+	fixture.newRuntimeManager = func(t *testing.T, supervisor CloudDSHAccountRuntimeSupervisor,
+		leaseOwner string) *CloudDSHAccountRuntimeManager {
+		t.Helper()
+		manager, err := NewCloudDSHAccountRuntimeManager(CloudDSHAccountRuntimeManagerOptions{
+			Control: accountControl, Supervisor: supervisor, Guardian: guardian, StopVerifier: runtimeStopVerifier,
+			TaskStopper: instances, LeaseOwner: leaseOwner, MaxTasks: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manager
+	}
+	fixture.newExecutor = func(t *testing.T, manager *CloudDSHAccountRuntimeManager, models CloudDSHModels,
+		tools CloudDSHTools, toolCapabilities CloudDSHModelToolCapability, completion CloudDSHCompleter) *CloudDSHExecutor {
+		t.Helper()
+		executor, err := NewCloudDSHExecutor(CloudDSHExecutorOptions{
+			ToolCapabilities: toolCapabilities, SupervisorID: supervisorID, AccountRuntimes: manager,
+			Instances: instances, Checkpoints: checkpointCapture, Models: models, Tools: tools, Children: children,
+			SummarySealer: sealer, Completion: completion,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return executor
+	}
+	return fixture
+}
 
 type f07SyntheticTool struct{ calls atomic.Int32 }
 
