@@ -411,15 +411,23 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
             format: "identifier BEGINSWITH %@", "morde.chat.message.retry-processing."
         )).firstMatch.exists, "A Task-linked unknown result must not expose message-route retry.")
 
-        let openTask = app.buttons["morde.chat.message.taskRecovery.open.\(configuration.taskID)"]
-        XCTAssertTrue(openTask.waitForExistence(timeout: 10))
-        openTask.tap()
+        XCTAssertFalse(app.buttons["morde.chat.message.taskRecovery.open.\(configuration.taskID)"].exists,
+                       "Recovery details are opened from the independent task list, not from a chat message.")
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let taskRow = app.buttons["morde.tasks.row.\(configuration.taskID)"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 15),
+                      "The unresolved Task should remain available in the task list.")
+        taskRow.tap()
         XCTAssertTrue(app.staticTexts["morde.task.originalObjective"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["morde.task.originalObjective"].label.hasPrefix("跨端活动验收"),
-                      "The original message entry must open the same shared Task.")
+                      "The independent task list must open the same shared Task.")
         let openedTaskStatus = app.staticTexts["morde.task.status"]
         XCTAssertTrue(openedTaskStatus.waitForExistence(timeout: 10))
         XCTAssertTrue(openedTaskStatus.label.contains("操作结果待核对"))
+        app.buttons["morde.task.back"].tap()
+        app.buttons["morde.nav.tab.chat"].tap()
+        XCTAssertTrue(recoveryStatus.waitForExistence(timeout: 10),
+                      "Opening task details must not replace the selected conversation.")
 
         let verifyRequest = try await taskActivityFixtureRequest(
             configuration: configuration, fixture: fixture, session: session,
@@ -2642,7 +2650,7 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
         attachScreen(app, named: "C20 task detail with K2 relationships")
     }
 
-    func testPublishedAssistantResultOpensItsTaskActivity() {
+    func testPublishedAssistantResultKeepsTaskDetailsInParallelTaskList() {
         let app = XCUIApplication(bundleIdentifier: "io.morde.app")
         launchLocalChat(app, additionalArguments: [
             "-morde.localTaskK2Fixture", "-morde.localTaskPublishedResultLinkFixture",
@@ -2651,18 +2659,25 @@ final class IOS03SimulatorAcceptanceUITests: XCTestCase {
 
         let result = app.staticTexts["Coordinator reply using the research result."]
         XCTAssertTrue(result.waitForExistence(timeout: 15), "The published assistant reply should appear in its conversation.")
-        let openTask = app.buttons["morde.chat.message.taskResult.open.q0000202"]
-        XCTAssertTrue(openTask.waitForExistence(timeout: 15),
-                      "Only the Task whose current published outcome names this message should expose the direct link.")
+        XCTAssertFalse(app.buttons["morde.chat.message.taskResult.open.q0000202"].exists,
+                       "Assistant result messages should not navigate into Task dynamics.")
         XCTAssertFalse(app.buttons["morde.chat.message.taskResult.open.q0000201"].exists,
-                       "A different Task in the same conversation must not claim this reply.")
+                       "Task dynamics remain independent from message result provenance.")
 
-        openTask.tap()
+        app.buttons["morde.nav.tab.tasks"].tap()
+        let taskRow = app.buttons["morde.tasks.row.q0000202"]
+        XCTAssertTrue(taskRow.waitForExistence(timeout: 15),
+                      "The published result Task should remain accessible from the task list.")
+        taskRow.tap()
         let objective = app.staticTexts["morde.task.objective"]
-        XCTAssertTrue(objective.waitForExistence(timeout: 15), "The reply link should open the Task detail screen.")
+        XCTAssertTrue(objective.waitForExistence(timeout: 15), "The independent task list should open the Task detail screen.")
         XCTAssertEqual(objective.label, "Task B research")
         XCTAssertTrue(app.staticTexts["morde.task.status"].waitForExistence(timeout: 15),
                       "The same authorized Task's live dynamics should load after navigation.")
+        app.buttons["morde.task.back"].tap()
+        app.buttons["morde.nav.tab.chat"].tap()
+        XCTAssertTrue(result.exists,
+                      "Navigating through Tasks must leave the current conversation selected.")
     }
 
     func testMordeChatShowsExternalWaitOutcomeInChinese() {

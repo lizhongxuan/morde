@@ -135,7 +135,7 @@ export const projectApi = {
           path: { id, conversation_id: conversationID },
           query: { ...query, ...(clientMessageID ? { client_message_id: clientMessageID } : {}) },
           header: {
-            'X-Morde-Conversation-Message-Kinds': 'task_start_plan',
+            'X-Morde-Conversation-Message-Kinds': 'task_start_plan,task_progress',
             ...(serviceInstanceID ? { 'X-Morde-Service-Instance-ID': serviceInstanceID } : {}),
             ...(actorID ? { 'X-Morde-Actor-ID': actorID } : {}),
           },

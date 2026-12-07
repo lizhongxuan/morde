@@ -378,7 +378,7 @@ function UserProjects() {
           task.result_message_pending) return [];
       const message = visibleProjectConversationMessages.reduce<ProjectConversationMessage | undefined>((latest, row) => {
         if (row.role !== 'assistant' || row.conversation_id !== selectedProjectConversation.id ||
-            row.message_kind === 'task_start_plan' || row.delivery_status !== 'applied' ||
+            row.message_kind === 'task_start_plan' || row.message_kind === 'task_progress' || row.delivery_status !== 'applied' ||
             row.output_status === 'streaming' || row.output_status === 'interrupted' ||
             (row.task_id === task.id && row.output_task_revision != null && row.output_task_revision !== revision)) return latest;
         const publishedSource = task.result_message_published && row.sources?.some((source) =>
@@ -1313,17 +1313,18 @@ function UserProjects() {
                         const messageStatus = message.duplicate_of_message_id
                           ? `重复请求 · 原消息 ${message.duplicate_of_message_id}${message.related_task_id
                             ? ` · 关联任务${message.related_task_id} · ${taskStatus}` : ''}`
-                          : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
+                            : message.message_kind === 'task_progress' ? '进展'
+                              : message.role === 'user' ? retryAcceptedStatus ?? retryEligibilityStatus ?? (message.delivery_status === 'applied' ? deliveryStatusText('applied') : null)
                             : routingStatusText(message.routing_status) ?? deliveryStatusText(message.delivery_status);
                         const canEditThisMessage = message.role === 'user' && message.actor_id === user?.id && currentMember && currentMember.role !== 'viewer' && !editingThisMessage;
                         const hasVariantControls = Boolean(variantGroup && (
                           (message.role === 'user' && (variantGroup.versions.size > 1 || Boolean(canEditThisMessage))) ||
-                          (message.role === 'assistant' && canOperateVariant && ((message.content.trim() && message.output_status !== 'streaming') || message.output_status === 'interrupted'))
+                          (message.role === 'assistant' && message.message_kind !== 'task_progress' && canOperateVariant && ((message.content.trim() && message.output_status !== 'streaming') || message.output_status === 'interrupted'))
                         ));
                         const sources = message.role === 'assistant' ? message.sources ?? [] : [];
                         const sourceContentMatches = sources.length > 0 && sources.every((source) => source.content.length > 0) &&
                           sources.map((source) => source.content).join('\n\n') === message.content;
-                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}`} aria-label="项目对话消息" tabIndex={-1}>
+                        return <article id={`project-conversation-message-${encodeURIComponent(message.id)}`} className={`project-message project-message-${message.role}${message.message_kind === 'task_progress' ? ' project-message-progress' : ''}`} aria-label={message.message_kind === 'task_progress' ? '项目任务进展' : '项目对话消息'} tabIndex={-1}>
                           <div className="schedule-card-heading">
                             {canRetryProjectMessage && <button type="button"
                                 className="message-retry" aria-label="重新处理这条消息" title="重新处理"
@@ -1384,7 +1385,7 @@ function UserProjects() {
                               </span>)}
                             </div>}
                           </>}
-                          {message.role === 'assistant' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
+                            {message.role === 'assistant' && message.message_kind !== 'task_progress' && message.output_status !== 'streaming' && message.output_status !== 'interrupted' &&
                             <AssistantReplySpeech text={message.content} sessionKey={`project:${project.id}:conversation:${message.conversation_id}`} />}
                           {message.attachment_ids?.length ? <p className="muted">附件 · {message.attachment_ids.length}
                             {message.attachment_ids.map((attachmentID, index) => <span key={attachmentID}> · <a

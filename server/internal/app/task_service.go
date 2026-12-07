@@ -1708,7 +1708,7 @@ func normalizedBudget(value task.Budget) (task.Budget, error) {
 	if value == (task.Budget{}) {
 		value = task.Budget{ActiveSeconds: task.MaxActiveSeconds, ToolCalls: task.MaxToolCalls, ModelTokens: task.DefaultModelTokens}
 	}
-	if err := value.Validate(); err != nil {
+	if err := value.ValidateInitial(); err != nil {
 		return task.Budget{}, domain.InvalidArgument("budget", err.Error())
 	}
 	return value, nil

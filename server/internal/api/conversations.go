@@ -128,9 +128,13 @@ type acceptedConversationMessageResponse struct {
 const conversationMessageKindsHeader = "X-Morde-Conversation-Message-Kinds"
 
 func supportsTaskStartPlanMessages(c *gin.Context) bool {
+	return supportsConversationMessageKind(c, conversation.MessageKindTaskStartPlan)
+}
+
+func supportsConversationMessageKind(c *gin.Context, kind conversation.MessageKind) bool {
 	for _, header := range c.Request.Header.Values(conversationMessageKindsHeader) {
 		for _, value := range strings.Split(header, ",") {
-			if strings.TrimSpace(value) == string(conversation.MessageKindTaskStartPlan) {
+			if strings.TrimSpace(value) == string(kind) {
 				return true
 			}
 		}
@@ -138,13 +142,29 @@ func supportsTaskStartPlanMessages(c *gin.Context) bool {
 	return false
 }
 
-func visibleConversationMessagesForClient(items []conversation.Message, supportsPlan bool) []conversation.Message {
-	if supportsPlan {
-		return items
+func supportedConversationMessageKinds(c *gin.Context) []conversation.MessageKind {
+	known := []conversation.MessageKind{conversation.MessageKindTaskStartPlan, conversation.MessageKindTaskProgress}
+	supported := make([]conversation.MessageKind, 0, len(known))
+	for _, kind := range known {
+		if supportsConversationMessageKind(c, kind) {
+			supported = append(supported, kind)
+		}
+	}
+	return supported
+}
+
+func visibleConversationMessagesForClient(items []conversation.Message, supportedKinds ...conversation.MessageKind) []conversation.Message {
+	supported := make(map[conversation.MessageKind]struct{}, len(supportedKinds))
+	for _, kind := range supportedKinds {
+		supported[kind] = struct{}{}
 	}
 	visible := make([]conversation.Message, 0, len(items))
 	for _, item := range items {
-		if item.MessageKind != conversation.MessageKindTaskStartPlan {
+		if item.MessageKind == "" {
+			visible = append(visible, item)
+			continue
+		}
+		if _, ok := supported[item.MessageKind]; ok {
 			visible = append(visible, item)
 		}
 	}
@@ -490,7 +510,8 @@ func (h *api) listConversationMessages(service ConversationService) gin.HandlerF
 			writeError(c, err)
 			return
 		}
-		items := visibleConversationMessagesForClient(result.Items, supportsTaskStartPlanMessages(c))
+		items := visibleConversationMessagesForClient(result.Items,
+			supportedConversationMessageKinds(c)...)
 		response := messagePageResponse{Items: make([]messageResponse, 0, len(items)), NextCursor: cursorPointer(result.NextCursor)}
 		for _, item := range items {
 			view, err := toMessageResponse(item)
@@ -737,7 +758,8 @@ func toScopedMessageResponse(value conversation.Message, projectScope bool) (mes
 		(value.RelatedTaskID != "" && (!domain.ValidTaskID(value.RelatedTaskID) ||
 			(value.DuplicateOfMessageID == "" && !formalOutcomeAssociation))) ||
 		(value.Role != conversation.RoleUser && value.Role != conversation.RoleAssistant) ||
-		(value.MessageKind != "" && (value.MessageKind != conversation.MessageKindTaskStartPlan || value.Role != conversation.RoleAssistant || value.TaskID == "")) ||
+		(value.MessageKind != "" && ((value.MessageKind != conversation.MessageKindTaskStartPlan && value.MessageKind != conversation.MessageKindTaskProgress) ||
+			value.Role != conversation.RoleAssistant || value.TaskID == "")) ||
 		value.Sequence < 1 || value.CreatedAt.IsZero() ||
 		!deliveryStatus.Valid() || (value.RoutingStatus != "" && !value.RoutingStatus.Valid()) ||
 		(value.AgentAcknowledged && value.Role != conversation.RoleUser) ||

@@ -17,6 +17,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
@@ -279,6 +280,7 @@ func validateCloudDSHModelBudgetPrepareRequest(frame cloudDSHFrame, modelID stri
 		frame.Turn == nil || *frame.Turn < 0 || *frame.Turn > 1<<53-1 ||
 		frame.Step == nil || *frame.Step < 0 || *frame.Step > 1<<53-1 ||
 		!cloudDSHID.MatchString(frame.ID) || !cloudDSHID.MatchString(frame.CallID) || !cloudDSHID.MatchString(frame.DSHCallID) ||
+		(frame.BudgetDecisionTriggerID != "" && !cloudDSHID.MatchString(frame.BudgetDecisionTriggerID)) ||
 		!uniqueCloudDSHJSON(frame.Config) || !uniqueCloudDSHJSON(frame.ToolHistory) {
 		return "", errors.New("dsh model budget request identity is invalid")
 	}
@@ -325,6 +327,66 @@ func validateCloudDSHModelBudgetPrepareRequest(frame cloudDSHFrame, modelID stri
 		return "", errors.New("dsh model budget request digest is invalid")
 	}
 	return digest, nil
+}
+
+func (e *CloudDSHExecutor) createCloudDSHTaskBudgetDecisionTrigger(ctx context.Context, value task.Task,
+	fence app.AgentInstanceFence, rootState *cloudDSHSessionState, budgetVersion int64) (string, error) {
+	if e == nil || e.options.TaskBudgetDecisions == nil || rootState == nil || budgetVersion < 1 ||
+		rootState.identity.SessionID != fence.AgentSessionID || rootState.through < 0 ||
+		rootState.through > 1<<53-1 || len(rootState.checkpointDigest) != sha256.Size {
+		return "", nil
+	}
+	rootFence := checkpointFenceForSession(fence, rootState.identity.SessionID)
+	request := app.TaskBudgetDecisionPendingRequest{Fence: rootFence,
+		TaskRevision: cloudDSHTaskRevision(value), ExpectedBudgetVersion: budgetVersion}
+	pending, err := e.options.TaskBudgetDecisions.PendingTriggers(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	if len(pending) > 0 {
+		return pending[0].TriggerID, nil
+	}
+
+	material := fmt.Sprintf("morde-task-budget-decision-trigger-v1\n%s\n%d\n%d\n%s", value.ID, budgetVersion,
+		rootState.through, hex.EncodeToString(rootState.checkpointDigest))
+	digest := sha256.Sum256([]byte(material))
+	identity := hex.EncodeToString(digest[:])
+	command := app.TaskBudgetDecisionTriggerCommand{Fence: rootFence, TaskRevision: cloudDSHTaskRevision(value),
+		ExpectedBudgetVersion: budgetVersion, CheckpointThroughSequence: rootState.through,
+		CheckpointDigest: append([]byte(nil), rootState.checkpointDigest...),
+		Cause: app.TaskBudgetDecisionCauseNextRequestAdmission, AdmissionDimension: app.TaskBudgetDecisionAdmissionModelTokens,
+		TriggerID: "budget_decision_" + identity, IdempotencyKey: "budget-decision-" + identity}
+	created, err := e.options.TaskBudgetDecisions.CreateTrigger(ctx, command)
+	if err == nil {
+		return created.TriggerID, nil
+	}
+	// Another root/child admission may have committed the same version's
+	// pending trigger after our read. Re-read under the same fence and converge
+	// on its durable ID rather than creating a second decision event.
+	pending, readErr := e.options.TaskBudgetDecisions.PendingTriggers(ctx, request)
+	if readErr == nil && len(pending) == 1 {
+		return pending[0].TriggerID, nil
+	}
+	return "", err
+}
+
+func cloudDSHModelBudgetDecisionVersion(planErr error) int64 {
+	var modelErr *domain.Error
+	if !errors.As(planErr, &modelErr) || modelErr == nil ||
+		modelErr.Details["reason"] != app.TaskModelBudgetDecisionRequiredReason {
+		return 0
+	}
+	switch value := modelErr.Details["budget_version"].(type) {
+	case int64:
+		return value
+	case int:
+		return int64(value)
+	case float64:
+		if value >= 1 && value <= float64(1<<53-1) && value == float64(int64(value)) {
+			return int64(value)
+		}
+	}
+	return 0
 }
 
 type cloudDSHPendingModelCall struct {
@@ -1989,6 +2051,25 @@ func (e *CloudDSHExecutor) admitToolCall(ctx context.Context, value task.Task, c
 	return e.options.Tools.AdmitToolCall(ctx, value, call, recovering)
 }
 
+func (e *CloudDSHExecutor) recordToolCallUsage(ctx context.Context, value task.Task, call app.ModelToolCall,
+	state app.AgentToolCallUsageState, evidence app.AgentToolCallUsageEvidence) error {
+	if e.options.Tools == nil {
+		return errors.New("dsh tool-call usage recorder is unavailable")
+	}
+	recorder, ok := e.options.Tools.(app.CloudDSHToolCallUsageRecorder)
+	if !ok {
+		// Lightweight Worker fixtures and legacy test executors do not have a
+		// durable Store. Production CloudDSHToolBroker implements this recorder.
+		return nil
+	}
+	// Accounting facts must survive the cancellation that they describe. Keep
+	// request values/trace context, but bound the detached write so shutdown
+	// cannot leave a proven zero-dispatch call reserved forever.
+	usageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return recorder.RecordAgentToolCallUsage(usageCtx, value, call, state, evidence)
+}
+
 func cloudDSHTaskInputPendingMessages(err error) ([]app.AgentConversationMessage, bool) {
 	var pending *app.TaskInputPendingError
 	if !errors.As(err, &pending) || pending == nil {
@@ -2697,7 +2778,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil {
 				return errors.New("dsh background job authorization is unavailable")
 			}
-			childCanDelegate := canDelegate && len(definitions) > 0 && 1 < e.maxSubagentDepth()
+			childCanDelegate := canDelegate && len(definitions) > 0 && 1 < e.maxSubagentDepth() &&
+				!(value.ConversationContext != nil && value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel)
 			definitions, err = cloudDSHChildDelegationTools(definitions, childCanDelegate)
 			if err != nil {
 				return err
@@ -3233,6 +3315,9 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			toolCtx, span := e.startToolCallTrace(ctx, value, state, toolName, callID, eventSequence)
 			defer cloudDSHEndSpanOnPanic(span)
 			result, executeErr := execute(toolCtx)
+			if failureCode := app.MCPConnectorToolFailureCode(toolName, result.Output); failureCode != "" {
+				span.SetAttributes(attribute.String("morde.failure_code", failureCode))
+			}
 			status := string(result.Status)
 			if status == "" {
 				status = "failed"
@@ -3449,7 +3534,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if cloudDSHWebResearchProfileActive(value) {
 				// This value comes from the persisted, server-owned Task context;
 				// never infer a profile from the tool definitions sent to DSH.
-				start["agent_tool_profile"] = string(task.AgentToolProfileWebResearch)
+				profile := task.AgentToolProfileWebResearch
+				if value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel && canDelegate {
+					profile = task.AgentToolProfileWebResearchParallel
+				}
+				start["agent_tool_profile"] = string(profile)
 			}
 			if traceparent := cloudDSHTraceparent(trace.ContextWithSpan(ctx, rootState.traceSpan)); traceparent != "" {
 				start["version"] = 2
@@ -4002,6 +4091,11 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if err != nil {
 				return err
 			}
+			decisionPurpose, _ := cloudDSHModelBudgetPreparePurpose(frame.Config)
+			if frame.BudgetDecisionTriggerID != "" && (state.identity.SessionID != rootIdentity.SessionID ||
+				decisionPurpose != "" || value.ModelRecovery != nil) {
+				return errors.New("dsh decision reserve may only be used by the current root text call")
+			}
 			if cloudDSHRequestHasUnavailableAttachments(frame.Request, state.definitions) {
 				return cloudDSHModelResultError{category: "attachment_reader_unavailable"}
 			}
@@ -4041,10 +4135,33 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			plannerRequest := CloudDSHModelBudgetPlanRequest{Fence: budgetFence, ThroughSeq: plannerThrough,
 				TaskRevision: cloudDSHTaskRevision(value), SessionID: state.identity.SessionID, ModelID: value.ModelID,
 				Turn: *frame.Turn, Step: *frame.Step, CallID: frame.CallID, DSHCallID: frame.DSHCallID,
+				DecisionTriggerID: frame.BudgetDecisionTriggerID,
 				RecoveryCallID: recoveryLedgerCallID, RecoveryDSHCallID: recoveryDSHCallID, RequestDigest: digest,
 				Request: append(json.RawMessage(nil), frame.Request...), Config: append(json.RawMessage(nil), frame.Config...),
 				ToolHistory: append(json.RawMessage(nil), frame.ToolHistory...)}
 			result, planErr := e.options.ModelBudgetPlanner.PrepareModelBudget(ctx, plannerRequest)
+			if planErr != nil {
+				cloudDSHRecordModelBudgetDenial(state.traceSpan, planErr)
+			}
+			decisionTriggerID := ""
+			denialReason := cloudDSHModelBudgetPlanDenialReason(planErr)
+			if planErr != nil && denialReason == app.TaskModelBudgetDecisionRequiredReason &&
+				state.identity.SessionID == rootIdentity.SessionID {
+				if budgetVersion := cloudDSHModelBudgetDecisionVersion(planErr); budgetVersion > 0 {
+					decisionTriggerID, _ = e.createCloudDSHTaskBudgetDecisionTrigger(ctx, value, fence, rootState, budgetVersion)
+				}
+				if decisionTriggerID == "" {
+					// No durable, current root trigger means the reserved share is not
+					// available to this request. Fail closed with the normal quota
+					// denial; never let the runtime invent a decision entitlement.
+					denialReason = ""
+				}
+			} else if denialReason == app.TaskModelBudgetDecisionRequiredReason {
+				// A child cannot spend or transport root decision authority. Its
+				// ordinary task allocation denial propagates to the root, which will
+				// receive a trigger on its own next model admission.
+				denialReason = app.TaskModelBudgetStageMinimumReason
+			}
 			writeBudgetResponse := func(ok bool) error {
 				response := map[string]any{"type": "model_budget_plan", "id": frame.ID, "task_id": state.identity.TaskID,
 					"owner_id": state.identity.OwnerID, "agent_id": state.identity.AgentID,
@@ -4054,13 +4171,20 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 				if ok {
 					response["budget_plan_id"] = result.PlanID
 					response["max_tokens"] = result.MaxTokens
-				} else if reason := cloudDSHModelBudgetPlanDenialReason(planErr); reason != "" {
-					response["denial_reason"] = reason
+					if frame.BudgetDecisionTriggerID != "" {
+						response["budget_decision_trigger_id"] = frame.BudgetDecisionTriggerID
+					}
+				} else if decisionTriggerID != "" {
+					response["denial_reason"] = app.TaskModelBudgetDecisionRequiredReason
+					response["budget_decision_trigger_id"] = decisionTriggerID
+				} else if denialReason != "" {
+					response["denial_reason"] = denialReason
 				}
 				return writeCloudDSHFrame(ctx, input, response)
 			}
-			if planErr != nil || !cloudDSHID.MatchString(result.PlanID) || result.MaxTokens <= 0 || result.MaxTokens > cloudDSHModelBudgetProtocolMaxTokens {
-				state.modelBudgetPressure = cloudDSHModelBudgetPlanDenialReason(planErr)
+			if planErr != nil || !cloudDSHID.MatchString(result.PlanID) || result.MaxTokens <= 0 || result.MaxTokens > cloudDSHModelBudgetProtocolMaxTokens ||
+				result.DecisionTriggerID != frame.BudgetDecisionTriggerID {
+				state.modelBudgetPressure = denialReason
 				denialErr := cloudDSHModelBudgetPlanDenialError(planErr, writeBudgetResponse(false))
 				if denialErr != nil {
 					return denialErr
@@ -4661,9 +4785,17 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			}
 			cancelRequested, err := e.cloudDSHJobCancelRequested(ctx, fence, state)
 			if err != nil {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+					app.AgentToolUsageEvidenceWorkerGuard); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", usageErr)
+				}
 				return errors.New("dsh background job authorization changed")
 			}
 			if cancelRequested {
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+					app.AgentToolUsageEvidenceWorkerCancelled); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+				}
 				if retryCall {
 					return context.Canceled
 				}
@@ -4675,15 +4807,27 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if retryCall {
 				consumer, ok := e.options.Checkpoints.(app.TaskStepRetryIntentConsumer)
 				if !ok || !app.MatchesTaskStepRetryCall(*value.StepRetry, call) {
+					if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+						app.AgentToolUsageEvidenceWorkerGuard); usageErr != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", usageErr)
+					}
 					return errors.New("dsh step retry call does not match its persistent intent")
 				}
 				if err := consumer.ConsumeTaskStepRetryIntent(ctx, *value.StepRetry, fence); err != nil {
+					if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+						app.AgentToolUsageEvidenceWorkerGuard); usageErr != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", usageErr)
+					}
 					return errors.New("dsh step retry intent could not be consumed")
 				}
 			}
 			if protectsMemory {
 				versions, err := cloudDSHMemoryWritesWithReceipts(states, false, recoveredPersonalWrites)
 				if err != nil || memoryValidator.ValidatePersonalMemoryProof(ctx, value, memoryProof, versions) != nil {
+					if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+						app.AgentToolUsageEvidenceWorkerGuard); usageErr != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", usageErr)
+					}
 					return errCloudDSHPersonalMemoryChanged
 				}
 			}
@@ -4691,17 +4835,37 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if !recoveredPersonalResult && webResearchPolicyDenial == "" && !retryCall {
 				repeatedWorkspaceRange, err = e.cloudDSHWorkspaceRangeRepeat(ctx, value, state, frame.CallID, call, recoveryCall)
 				if err != nil {
+					if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+						app.AgentToolUsageEvidenceWorkerGuard); usageErr != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", usageErr)
+					}
 					return cloudDSHToolExecutionFailureFor(frame, "workspace_range_repeat_reconciliation", err)
 				}
 				if repeatedWorkspaceRange {
 					result = app.AgentToolResult{Status: app.AgentToolFailed, Output: app.WorkspaceRangeRepeatDenial}
 				}
 			}
+			if webResearchPolicyDenial != "" || repeatedWorkspaceRange {
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+					app.AgentToolUsageEvidenceWorkerGuard); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+				}
+			}
+			workerGuardNotDispatched := webResearchPolicyDenial != "" || repeatedWorkspaceRange ||
+				!recoveredPersonalResult && frame.Name == cloudDSHResultEvidenceToolName
 			if !recoveredPersonalResult && webResearchPolicyDenial == "" && !repeatedWorkspaceRange {
 				if frame.Name == cloudDSHResultEvidenceToolName {
+					if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+						app.AgentToolUsageEvidenceWorkerGuard); err != nil {
+						return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+					}
 					result = app.AgentToolResult{Status: app.AgentToolSucceeded, Output: "Evidence map received as an untrusted claim. It is retained only if references resolve and the final answer exactly matches the text in the assistant message that submitted it."}
 				} else if cloudDSHJobTool(frame.Name) {
 					if !childrenAllowed || (state.identity.SessionID != rootIdentity.SessionID && !state.canDelegate) || e.options.Children == nil {
+						if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+							app.AgentToolUsageEvidenceWorkerGuard); err != nil {
+							return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+						}
 						return errors.New("dsh job tool is unavailable to this session")
 					}
 					if recoveryCall {
@@ -4711,6 +4875,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					}
 					if result.Status == "" {
 						if frame.Name == cloudDSHJobMessageToolName {
+							if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageDispatched,
+								app.AgentToolUsageEvidenceWorkerDispatch); err != nil {
+								return cloudDSHToolExecutionFailureFor(frame, "tool_usage_dispatch_failed", err)
+							}
 							toolCtx, toolSpan := e.startToolCallTrace(ctx, value, state, frame.Name, frame.CallID, state.through)
 							var immediate app.AgentToolResult
 							var waiting bool
@@ -4729,6 +4897,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 							result = immediate
 							cloudDSHEndSpan(toolSpan, string(immediate.Status), nil)
 						} else if frame.Name == cloudDSHJobCancelToolName {
+							if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageDispatched,
+								app.AgentToolUsageEvidenceWorkerDispatch); err != nil {
+								return cloudDSHToolExecutionFailureFor(frame, "tool_usage_dispatch_failed", err)
+							}
 							toolCtx, toolSpan := e.startToolCallTrace(ctx, value, state, frame.Name, frame.CallID, state.through)
 							var immediate app.AgentToolResult
 							var pending bool
@@ -4763,6 +4935,10 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 							result = immediate
 							cloudDSHEndSpan(toolSpan, string(immediate.Status), nil)
 						} else {
+							if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageDispatched,
+								app.AgentToolUsageEvidenceWorkerDispatch); err != nil {
+								return cloudDSHToolExecutionFailureFor(frame, "tool_usage_dispatch_failed", err)
+							}
 							toolCtx, toolSpan := e.startToolCallTrace(ctx, value, state, frame.Name, frame.CallID, state.through)
 							func() {
 								defer cloudDSHEndSpanOnPanic(toolSpan)
@@ -4789,25 +4965,49 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						result = app.AgentToolResult{Status: app.AgentToolSucceeded, Output: output}
 					} else {
 						if _, ok := e.options.Tools.(CloudDSHRecoveryTools); !ok {
+							if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+								app.AgentToolUsageEvidenceWorkerGuard); err != nil {
+								return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+							}
 							return errors.New("dsh recovery broker is unavailable")
 						}
 						result, err = executeToolAndRecordActivity(state, request, frame.Name, frame.CallID, state.through, func(toolCtx context.Context) (app.AgentToolResult, error) {
+							if usageErr := e.recordToolCallUsage(toolCtx, value, call, app.AgentToolCallUsageDispatched,
+								app.AgentToolUsageEvidenceWorkerDispatch); usageErr != nil {
+								return app.AgentToolResult{}, usageErr
+							}
 							return e.options.Tools.Reconcile(toolCtx, value, call, state.history.recoveryOutput(frame.CallID))
 						})
 					}
 				} else {
 					result, err = executeToolAndRecordActivity(state, request, frame.Name, frame.CallID, state.through, func(toolCtx context.Context) (app.AgentToolResult, error) {
+						if usageErr := e.recordToolCallUsage(toolCtx, value, call, app.AgentToolCallUsageDispatched,
+							app.AgentToolUsageEvidenceWorkerDispatch); usageErr != nil {
+							return app.AgentToolResult{}, usageErr
+						}
 						return e.options.Tools.Execute(toolCtx, value, call)
 					})
 				}
 			}
 			if err != nil {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceBrokerError); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", usageErr)
+				}
 				return cloudDSHToolExecutionFailureFor(frame, "tool_executor_error", err)
 			}
 			if result.TerminalForAttempt && result.Status != app.AgentToolFailed {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceOutcomeUnknown); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", usageErr)
+				}
 				return cloudDSHToolExecutionFailureFor(frame, "terminal_status_invalid", nil)
 			}
 			if result.Status == app.AgentToolSuperseded {
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+					app.AgentToolUsageEvidenceBrokerSuperseded); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+				}
 				if err := supersedeToolCall(ctx, result.SupersedingMessages, state.identity.SessionID, frame.CallID); err != nil {
 					return err
 				}
@@ -4815,6 +5015,16 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					return err
 				}
 				continue
+			}
+			brokerWaitResult := result.Status == app.AgentToolNeedsUser
+			if brokerWaitResult {
+				// The Broker explicitly reports a pending approval/user answer and
+				// confirms that the requested external operation has not run. Release
+				// this reservation so resume can re-admit the same call identity.
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageNotDispatched,
+					app.AgentToolUsageEvidenceBrokerNotDispatched); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_release_failed", err)
+				}
 			}
 			deferredGateResult := result.Status == app.AgentToolNeedsUser && result.DeferredGate != nil
 			var deferredGateMarker cloudDSHDeferredGateMarker
@@ -4842,10 +5052,42 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					}
 					return ErrCloudDSHWaitingForUser
 				}
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceOutcomeUnknown); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", err)
+				}
 				return cloudDSHToolExecutionFailureFor(frame, "operation_outcome_unknown", nil)
 			}
 			terminalChildFailure := ""
-			if !recoveredPersonalResult && !deferredGateResult {
+			if result.Status != app.AgentToolSucceeded && result.Status != app.AgentToolFailed &&
+				(result.Status != app.AgentToolDeferred || !deferredGateResult) {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceOutcomeUnknown); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", usageErr)
+				}
+				return cloudDSHToolExecutionFailureFor(frame, "result_status_unsupported", nil)
+			}
+			if !validCloudDSHToolImageResult(frame.Name, result) {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceOutcomeUnknown); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", usageErr)
+				}
+				return cloudDSHToolExecutionFailureFor(frame, "result_image_invalid", nil)
+			}
+			if !utf8.ValidString(result.Output) || len(result.Output) > cloudDSHMaxText {
+				if usageErr := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageUnknown,
+					app.AgentToolUsageEvidenceOutcomeUnknown); usageErr != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_unknown_failed", usageErr)
+				}
+				return cloudDSHToolExecutionFailureFor(frame, "result_output_invalid", nil)
+			}
+			if !brokerWaitResult && !workerGuardNotDispatched {
+				if err := e.recordToolCallUsage(ctx, value, call, app.AgentToolCallUsageSettled,
+					app.AgentToolUsageEvidenceWorkerResult); err != nil {
+					return cloudDSHToolExecutionFailureFor(frame, "tool_usage_settle_failed", err)
+				}
+			}
+			if !recoveredPersonalResult && !deferredGateResult && !workerGuardNotDispatched {
 				resultAdmission, err := e.admitToolCall(ctx, value, call, true)
 				if err != nil {
 					return cloudDSHToolExecutionFailureFor(frame, "result_admission_error", err)
@@ -4863,16 +5105,6 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 					return cloudDSHToolExecutionFailureFor(frame, "result_admission_unsupported", nil)
 				}
 			}
-			if result.Status != app.AgentToolSucceeded && result.Status != app.AgentToolFailed &&
-				(result.Status != app.AgentToolDeferred || !deferredGateResult) {
-				return cloudDSHToolExecutionFailureFor(frame, "result_status_unsupported", nil)
-			}
-			if !validCloudDSHToolImageResult(frame.Name, result) {
-				return cloudDSHToolExecutionFailureFor(frame, "result_image_invalid", nil)
-			}
-			if !utf8.ValidString(result.Output) || len(result.Output) > cloudDSHMaxText {
-				return cloudDSHToolExecutionFailureFor(frame, "result_output_invalid", nil)
-			}
 			if result.Status == app.AgentToolFailed && !result.TerminalForAttempt {
 				if repeatedWorkspaceRange {
 					e.cloudDSHDiagnosticLogger(ctx, value, state).Info("DSH skipped a verified repeat Workspace read",
@@ -4885,7 +5117,8 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						zap.String("failure_reason", "attempt_or_duplicate_limit"),
 					)
 				} else {
-					e.cloudDSHDiagnosticLogger(ctx, value, state).Warn("DSH tool returned a definitive failure",
+					failureCode := app.MCPConnectorToolFailureCode(frame.Name, result.Output)
+					fields := []zap.Field{
 						zap.String("operation", "tool_call"),
 						zap.String("failure_stage", "tool_execution"),
 						zap.String("failure_reason", "tool_returned_failed"),
@@ -4893,7 +5126,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 						zap.String("tool_call_id", safeCloudDSHDiagnosticCallID(frame.CallID)),
 						zap.String("tool_status", string(result.Status)),
 						zap.String("tool_dispatch_status", "result_received"),
-					)
+					}
+					if failureCode != "" {
+						fields = append(fields, zap.String("failure_code", failureCode))
+					}
+					e.cloudDSHDiagnosticLogger(ctx, value, state).Warn("DSH tool returned a definitive failure",
+						fields...)
 				}
 			}
 			if result.TerminalForAttempt {
@@ -4978,6 +5216,13 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 		frame.cloudDSHIdentity != parent.identity || frame.Through == nil || *frame.Through != parent.through || !cloudDSHID.MatchString(frame.CallID) {
 		return false, errors.New("dsh child Agent request identity is invalid")
 	}
+	maxChildren := 0
+	if value.ConversationContext != nil && value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel {
+		if parent.identity.SessionID != fence.AgentSessionID {
+			return false, errors.New("parallel web research allows delegation only from the root Agent")
+		}
+		maxChildren = cloudDSHWebResearchParallelMaxChildren
+	}
 	// E12 subagent depth limit: a new child may only be spawned while the
 	// delegation depth stays within MaxSubagentDepth (default 2). A deeper
 	// spawn is rejected with an
@@ -5058,7 +5303,8 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 		child, replayed, err := e.options.Children.Create(ctx, app.AgentChildSessionCommand{Fence: fence, ParentSessionID: parent.identity.SessionID,
 			SpawnKey: frame.CallID, Arguments: businessCanonical, PlanStepID: planStepID, PlanRevision: planRevision,
 			Title: strings.TrimSpace(arguments.Title), AllowedTools: allowedTools,
-			Background: arguments.RunInBackground, RootCheckpointThroughSequence: rootCheckpointThrough})
+			Background: arguments.RunInBackground, RootCheckpointThroughSequence: rootCheckpointThrough,
+			MaxChildren: maxChildren})
 		childReplayed = replayed
 		return child, err
 	})
@@ -5160,7 +5406,8 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	identity := parent.identity
 	identity.SessionID = child.SessionID
 	childDepth := parentDepth + 1
-	childCanDelegate := childDepth < e.maxSubagentDepth() && len(definitions) > 0
+	childCanDelegate := childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
+		!(value.ConversationContext != nil && value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearchParallel)
 	childDefinitions, err := cloudDSHChildDelegationTools(definitions, childCanDelegate)
 	if err != nil {
 		return false, err

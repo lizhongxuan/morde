@@ -171,6 +171,9 @@ FROM tasks WHERE id=$1 AND owner_id=$2`, taskID, taskOwnerID).
 					return err
 				}
 			case task.ActionResume:
+				if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+					return err
+				}
 				var sequence int64
 				err := tx.QueryRow(ctx, `UPDATE tasks SET status='queued', lease_version=lease_version+1, lease_owner='', lease_expires_at=NULL,
 waiting_reason='', finished_at=NULL, event_seq=event_seq+1, updated_at=clock_timestamp()
@@ -233,6 +236,9 @@ FROM tasks WHERE id=$1`, taskID).Scan(&safeAfter)
 		if err := cancelPendingTaskRequest(ctx, tx, taskID); err != nil {
 			return err
 		}
+	}
+	if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+		return err
 	}
 	var sequence int64
 	err = tx.QueryRow(ctx, `UPDATE tasks SET status=$3, lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`, lease_owner='', lease_expires_at=NULL,
@@ -780,6 +786,9 @@ COALESCE(runtime_lease_safe_after, '-infinity'::timestamptz),
 COALESCE(lease_expires_at, '-infinity'::timestamptz), clock_timestamp())
 FROM tasks WHERE id=$1`, item.id).Scan(&safeAfter); err != nil {
 				return fmt.Errorf("compute stale Workspace task stop safe_after: %w", err)
+			}
+			if err := closeTaskActiveTimeIntervalInTx(ctx, tx, item.id, nil); err != nil {
+				return err
 			}
 			var sequence int64
 			err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing', lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`, lease_owner='', lease_expires_at=NULL,

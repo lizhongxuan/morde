@@ -292,7 +292,7 @@ func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T
 	}
 }
 
-func TestAgentChildSessionServiceCarriesPlanSelectionIntoChildIdentity(t *testing.T) {
+func TestAgentChildSessionServiceCarriesPlanSelectionAndChildLimit(t *testing.T) {
 	store := &agentChildSessionStoreStub{}
 	service, err := NewAgentChildSessionService(store)
 	if err != nil {
@@ -304,11 +304,13 @@ func TestAgentChildSessionServiceCarriesPlanSelectionIntoChildIdentity(t *testin
 			AuthorizationVersion: 1, EngineVersion: "engine", ProfileVersion: "profile"},
 		ParentSessionID: "session_root", SpawnKey: "call_plan_1", PlanStepID: "collect_sources", PlanRevision: 3,
 		Arguments: []byte(`{"objective":"Collect sources"}`), Title: "Collect sources", AllowedTools: []string{"file_read"},
+		MaxChildren: 3,
 	}
 	if _, _, err := service.Create(context.Background(), command); err != nil {
 		t.Fatal(err)
 	}
-	if store.request.PlanStepID != command.PlanStepID || store.request.PlanRevision != command.PlanRevision {
+	if store.request.PlanStepID != command.PlanStepID || store.request.PlanRevision != command.PlanRevision ||
+		store.request.MaxChildren != command.MaxChildren {
 		t.Fatalf("plan selector was not carried to Store: %+v", store.request)
 	}
 	argumentsHash := sha256.Sum256(command.Arguments)
@@ -331,6 +333,11 @@ func TestAgentChildSessionServiceCarriesPlanSelectionIntoChildIdentity(t *testin
 		if _, _, err := service.Create(context.Background(), command); err == nil || store.calls != 2 {
 			t.Fatalf("invalid plan selection reached Store: selection=%+v calls=%d err=%v", invalid, store.calls, err)
 		}
+	}
+	command.PlanStepID, command.PlanRevision = "collect_sources", 3
+	command.MaxChildren = AgentChildSessionMaxPerParentLimit + 1
+	if _, _, err := service.Create(context.Background(), command); err == nil || store.calls != 2 {
+		t.Fatalf("out-of-range sibling cap reached Store: calls=%d err=%v", store.calls, err)
 	}
 }
 

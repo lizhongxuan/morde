@@ -191,6 +191,10 @@ func terminalDeliveryFactsForModelTest(modelID string, claim TaskTerminalDeliver
 func TestPostgresTerminalDeliveryModelProjectSettlementAndReplyRecovery(t *testing.T) {
 	f := newTerminalDeliveryModelIntegrationFixture(t)
 	ctx := context.Background()
+	if _, err := f.store.pool.Exec(ctx, `UPDATE task_budget_scopes SET contract_version=1,
+policy_version='morde.auto_renew.v1' WHERE task_id=$1`, f.fence.TaskID); err != nil {
+		t.Fatalf("enable new-contract Task token accounting for terminal delivery: %v", err)
+	}
 	for index := 0; index < 3; index++ {
 		callID := fmt.Sprintf("terminal-reserve-background-%03d", index+1)
 		digest := sha256.Sum256([]byte(callID))
@@ -237,6 +241,14 @@ WHERE project_id=$1 AND source='terminal_delivery' AND call_id=$2`, f.projectID,
 		Scan(&projectState, &projectActor, &projectTask); err != nil || projectState != "settled" || projectActor != f.fence.InitiatorID || projectTask != f.fence.TaskID {
 		t.Fatalf("terminal project usage ledger = state %q actor %q task %q err %v", projectState, projectActor, projectTask, err)
 	}
+	var taskUsage int64
+	if err := f.store.pool.QueryRow(ctx, `SELECT usage_model_tokens FROM tasks WHERE id=$1`, f.fence.TaskID).Scan(&taskUsage); err != nil || taskUsage != 36 {
+		t.Fatalf("new-contract Task token total omitted terminal delivery usage: got %d want 36 err=%v", taskUsage, err)
+	}
+	details, err := f.store.GetTask(ctx, f.fence.TaskID, f.fence.InitiatorID)
+	if err != nil || details.Billing == nil || details.Billing.ModelCalls != 1 {
+		t.Fatalf("Task billing omitted terminal delivery model call: billing=%+v err=%v", details.Billing, err)
+	}
 	readyRows, err := f.store.ListTaskTerminalDeliveryReplyReady(ctx, 1)
 	if err != nil || len(readyRows) != 1 || readyRows[0].DeliveryID != f.claim.ID {
 		t.Fatalf("terminal reply-ready row: rows=%+v err=%v", readyRows, err)
@@ -260,6 +272,37 @@ WHERE project_id=$1 AND source='terminal_delivery' AND call_id=$2`, f.projectID,
 	}
 	if _, found, err := gateway.RecoverTaskTerminalDeliveryDSHModelResponse(ctx, readyFence, changedRequest); found || domain.CodeOf(err) != domain.CodeConflict {
 		t.Fatalf("recover accepted a different DSH request: found=%t err=%v", found, err)
+	}
+}
+
+func TestPostgresLegacyTaskBudgetExcludesTerminalDeliveryTokensAndBilling(t *testing.T) {
+	f := newTerminalDeliveryModelIntegrationFixture(t)
+	ctx := context.Background()
+	client := &terminalDeliveryModelClientIntegration{response: app.ModelResponse{Text: "The task failed before returning a usable answer.",
+		StopReason: "stop", ProviderReportedModel: "test-model", Usage: app.ModelUsage{Known: true, InputTokens: 24, OutputTokens: 12}}}
+	gateway, err := app.NewModelGatewayService(f.store, terminalDeliveryModelResolverIntegration{version: f.modelVersion}, client,
+		f.projectBudgets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.SetModelResponseSealer(f.sealer); err != nil {
+		t.Fatal(err)
+	}
+	modelID, err := gateway.ResolveTaskTerminalDeliveryModel(ctx, f.fence)
+	if err != nil {
+		t.Fatalf("resolve legacy Task terminal model: %v", err)
+	}
+	if _, disposition, err := gateway.CompleteTaskTerminalDeliveryDSHModel(ctx, f.fence, modelID, f.rawRequest); err != nil ||
+		disposition != app.TaskTerminalDeliveryModelReplyReady {
+		t.Fatalf("complete legacy Task terminal delivery: disposition=%q err=%v", disposition, err)
+	}
+	var taskUsage int64
+	if err := f.store.pool.QueryRow(ctx, `SELECT usage_model_tokens FROM tasks WHERE id=$1`, f.fence.TaskID).Scan(&taskUsage); err != nil || taskUsage != 0 {
+		t.Fatalf("legacy Task execution usage included terminal delivery tokens: got %d err=%v", taskUsage, err)
+	}
+	details, err := f.store.GetTask(ctx, f.fence.TaskID, f.fence.InitiatorID)
+	if err != nil || details.Billing == nil || details.Billing.ModelCalls != 0 {
+		t.Fatalf("legacy Task billing included terminal delivery call: billing=%+v err=%v", details.Billing, err)
 	}
 }
 

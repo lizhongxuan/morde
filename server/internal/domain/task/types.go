@@ -297,26 +297,42 @@ type Budget struct {
 }
 
 const (
-	MaxActiveSeconds       = 1800
-	MaxToolCalls           = 100
-	DefaultModelTokens     = 50000
-	MaxModelTokens         = 1<<31 - 1
-	MaxScheduleModelTokens = 50000
+	// MaxActiveSeconds and MaxToolCalls are the existing per-request defaults and
+	// initial-budget limits. They remain the contract for creating legacy fixed
+	// budget Tasks and schedule definitions.
+	MaxActiveSeconds = 1800
+	MaxToolCalls     = 100
+	// MaxCumulativeActiveSeconds and MaxCumulativeToolCalls bound an internally
+	// revised Task allocation. They are storage/runtime safety ceilings, not
+	// defaults or user-authorized hard limits; renewal policy and explicit limits
+	// remain separate.
+	MaxCumulativeActiveSeconds    = 365 * 24 * 60 * 60
+	MaxCumulativeToolCalls        = 1_000_000
+	MaxSingleAttemptActiveSeconds = MaxActiveSeconds
+	DefaultModelTokens            = 50000
+	MaxModelTokens                = 1<<31 - 1
+	MaxScheduleModelTokens        = 50000
 )
 
 func (b Budget) Validate() error {
-	return b.validate(MaxModelTokens)
+	return b.validate(MaxModelTokens, MaxCumulativeActiveSeconds, MaxCumulativeToolCalls)
+}
+
+// ValidateInitial enforces the current create-request contract. Later budget
+// revisions may use Validate after an authorized server-side CAS.
+func (b Budget) ValidateInitial() error {
+	return b.validate(MaxModelTokens, MaxActiveSeconds, MaxToolCalls)
 }
 
 func (b Budget) ValidateSchedule() error {
-	return b.validate(MaxScheduleModelTokens)
+	return b.validate(MaxScheduleModelTokens, MaxActiveSeconds, MaxToolCalls)
 }
 
-func (b Budget) validate(maxModelTokens int64) error {
-	if b.ActiveSeconds < 1 || b.ActiveSeconds > MaxActiveSeconds {
+func (b Budget) validate(maxModelTokens, maxActiveSeconds, maxToolCalls int64) error {
+	if b.ActiveSeconds < 1 || b.ActiveSeconds > maxActiveSeconds {
 		return errors.New("active seconds budget is out of range")
 	}
-	if b.ToolCalls < 1 || b.ToolCalls > MaxToolCalls {
+	if b.ToolCalls < 1 || b.ToolCalls > maxToolCalls {
 		return errors.New("tool calls budget is out of range")
 	}
 	if b.ModelTokens < 1 || b.ModelTokens > maxModelTokens {
@@ -456,10 +472,17 @@ type ConversationContext struct {
 // authority beyond the Task's current Broker authorization.
 type AgentToolProfile string
 
-const AgentToolProfileWebResearch AgentToolProfile = "web_research"
+const (
+	AgentToolProfileWebResearch         AgentToolProfile = "web_research"
+	AgentToolProfileWebResearchParallel AgentToolProfile = "web_research_parallel"
+)
+
+func (profile AgentToolProfile) IsWebResearch() bool {
+	return profile == AgentToolProfileWebResearch || profile == AgentToolProfileWebResearchParallel
+}
 
 func (profile AgentToolProfile) Valid() bool {
-	return profile == "" || profile == AgentToolProfileWebResearch
+	return profile == "" || profile.IsWebResearch()
 }
 
 // ConversationMessageSource is the immutable page-hash manifest for a Task's

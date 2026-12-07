@@ -92,6 +92,9 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		}
 		pending = mergeAgentToolSupersedingMessages(pending, applied)
 		if hasStoredSupersession {
+			if err := markTaskAgentToolCallNotDispatched(ctx, tx, call, app.AgentToolUsageEvidenceAdmissionRejected); err != nil {
+				return err
+			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallSuperseded,
 				PendingMessages: mergeAgentToolSupersedingMessages(storedMessages, pending)}
 			return nil
@@ -118,6 +121,9 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 				rootThroughSequence, allowRecoveryRebind, allowGateAdvance); err != nil {
 				return err
 			}
+			if err := reserveTaskAgentToolCallUsage(ctx, tx, call, operationKey); err != nil {
+				return err
+			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
 			return nil
 		}
@@ -129,6 +135,9 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 		if dispatchedOrTerminal {
 			if err := persistTaskAgentToolCallAdmission(ctx, tx, value, operationKey, rootSessionID,
 				rootThroughSequence, recovering, false); err != nil {
+				return err
+			}
+			if err := reserveTaskAgentToolCallUsage(ctx, tx, call, operationKey); err != nil {
 				return err
 			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}
@@ -144,6 +153,9 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 				rootThroughSequence, false, false); err != nil {
 				return err
 			}
+			if err := markTaskAgentToolCallNotDispatched(ctx, tx, call, app.AgentToolUsageEvidenceAdmissionRejected); err != nil {
+				return err
+			}
 			admission = app.AgentToolCallAdmission{Status: app.AgentToolCallBaselineUnverifiable,
 				Reason: "This delegated Agent session predates checkpoint fencing and cannot safely continue after newer user input."}
 			return nil
@@ -155,6 +167,9 @@ func (s *Store) AdmitAgentToolCall(ctx context.Context, call app.ModelToolCall, 
 			if err := failPreparedAgentToolOperations(ctx, tx, value.TaskID, value.OwnerID, operationKey); err != nil {
 				return err
 			}
+		}
+		if err := markTaskAgentToolCallNotDispatched(ctx, tx, call, app.AgentToolUsageEvidenceAdmissionRejected); err != nil {
+			return err
 		}
 		admission = app.AgentToolCallAdmission{Status: app.AgentToolCallSuperseded, PendingMessages: pending}
 		return nil

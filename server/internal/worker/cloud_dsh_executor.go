@@ -70,7 +70,7 @@ func cloudDSHModelBudgetPlanDenialError(planErr, denialWriteErr error) error {
 		return denialWriteErr
 	}
 	if reason := cloudDSHModelBudgetPlanDenialReason(planErr); reason == "context_window_below_stage_minimum" ||
-		reason == app.TaskModelBudgetStageMinimumReason {
+		reason == app.TaskModelBudgetStageMinimumReason || reason == app.TaskModelBudgetDecisionRequiredReason {
 		// The runtime can reduce its DSH context and prepare a fresh request. Keep
 		// the session loop alive so it can consume the typed denial frame. This
 		// covers both provider context pressure and task-token reservation pressure.
@@ -83,7 +83,8 @@ func cloudDSHModelBudgetPlanDenialReason(planErr error) string {
 	var modelErr *domain.Error
 	if errors.As(planErr, &modelErr) && modelErr != nil && modelErr.Code == domain.CodeQuotaExceeded {
 		if reason, ok := modelErr.Details["reason"].(string); ok &&
-			(reason == "context_window_below_stage_minimum" || reason == app.TaskModelBudgetStageMinimumReason) {
+			(reason == "context_window_below_stage_minimum" || reason == app.TaskModelBudgetStageMinimumReason ||
+				reason == app.TaskModelBudgetDecisionRequiredReason) {
 			return reason
 		}
 	}
@@ -518,6 +519,7 @@ type CloudDSHModelBudgetPlanRequest struct {
 	Step              int64
 	CallID            string
 	DSHCallID         string
+	DecisionTriggerID string
 	RecoveryCallID    string
 	RecoveryDSHCallID string
 	RequestDigest     string
@@ -529,8 +531,9 @@ type CloudDSHModelBudgetPlanRequest struct {
 // CloudDSHModelBudgetPlan is an opaque, one-call plan returned to the DSH
 // runtime. It does not represent an account or Task budget reservation.
 type CloudDSHModelBudgetPlan struct {
-	PlanID    string
-	MaxTokens int
+	PlanID            string
+	MaxTokens         int
+	DecisionTriggerID string
 }
 
 // CloudDSHModelBudgetPlanner enables the P0 opt-in worker/runtime probe when
@@ -587,13 +590,14 @@ func (adapter *cloudDSHModelBudgetPlannerAdapter) PrepareModelBudget(ctx context
 			fence.RecoveryCallID, fence.RecoveryDSHCallID = request.RecoveryCallID, request.RecoveryDSHCallID
 			return fence
 		}(), DSHCallID: request.DSHCallID, ModelID: request.ModelID, Purpose: purpose, ThroughSequence: request.ThroughSeq,
-		Turn: request.Turn, Step: request.Step, BudgetCallID: request.CallID,
+		Turn: request.Turn, Step: request.Step, BudgetCallID: request.CallID, DecisionTriggerID: request.DecisionTriggerID,
 		RequestDigest: request.RequestDigest, ProviderRequest: append(json.RawMessage(nil), request.Request...),
 	})
 	if err != nil {
 		return CloudDSHModelBudgetPlan{}, err
 	}
-	return CloudDSHModelBudgetPlan{PlanID: plan.PlanID, MaxTokens: plan.MaxTokens}, nil
+	return CloudDSHModelBudgetPlan{PlanID: plan.PlanID, MaxTokens: plan.MaxTokens,
+		DecisionTriggerID: plan.DecisionTriggerID}, nil
 }
 
 func (adapter *cloudDSHModelBudgetPlannerAdapter) SupportsTaskModelBudgetAdmission(ctx context.Context, value task.Task) (bool, error) {
@@ -775,6 +779,7 @@ type CloudDSHExecutorOptions struct {
 	Checkpoints          CloudDSHCheckpoints
 	Models               CloudDSHModels
 	ModelBudgetPlanner   CloudDSHModelBudgetPlanner
+	TaskBudgetDecisions  *app.TaskBudgetDecisionService
 	ToolCapabilities     CloudDSHModelToolCapability
 	ProjectContexts      CloudDSHProjectContexts
 	StreamCapability     CloudDSHTextStreamingCapability
@@ -1046,7 +1051,7 @@ func (e *CloudDSHExecutor) ExecuteTask(ctx context.Context, value task.Task) (re
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	remainingActiveSeconds := app.RemainingTaskActiveSeconds(value)
+	remainingActiveSeconds := app.TaskAttemptActiveSeconds(value)
 	if remainingActiveSeconds == 0 {
 		return errors.New("dsh task active-time budget is exhausted")
 	}
@@ -1460,6 +1465,7 @@ type cloudDSHFrame struct {
 	ToolHistory              json.RawMessage `json:"tool_history,omitempty"`
 	CallID                   string          `json:"call_id,omitempty"`
 	DSHCallID                string          `json:"dsh_call_id,omitempty"`
+	BudgetDecisionTriggerID  string          `json:"budget_decision_trigger_id,omitempty"`
 	BudgetCallID             string          `json:"budget_call_id,omitempty"`
 	Turn                     *int64          `json:"turn,omitempty"`
 	Step                     *int64          `json:"step,omitempty"`
@@ -1579,7 +1585,7 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		"checkpoint":               {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq", "through_seq", "payload", "sha256"},
 		"checkpoint_read":          {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq"},
 		"model":                    {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "request", "sha256"},
-		"model_budget_prepare":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
+		"model_budget_prepare":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "budget_decision_trigger_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
 		"tool_call":                {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
 		"child_create":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
 		"child_settle":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},

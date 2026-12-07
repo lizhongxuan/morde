@@ -675,8 +675,8 @@ actual_micros=$6,settled_at=clock_timestamp() WHERE project_id=$1 AND source=$2 
 				responseRejected = domain.NewError(domain.CodeConflict, "terminal delivery model response source is no longer current")
 			}
 		}
-		if settlement.Source == app.ModelCallTask && taskID.Valid {
-			return refreshTaskModelUsageInTx(ctx, tx, taskID.String, actorID)
+		if taskID.Valid && isTaskAttributedModelCallSource(settlement.Source) {
+			return refreshTaskModelUsageForCallInTx(ctx, tx, taskID.String, actorID, settlement.Source)
 		}
 		return nil
 	})
@@ -770,13 +770,41 @@ func projectTaskString(value pgtype.Text) string {
 }
 
 func refreshTaskModelUsageInTx(ctx context.Context, tx pgx.Tx, taskID, actorID string) error {
-	if _, err := tx.Exec(ctx, `UPDATE tasks SET usage_model_tokens=CASE WHEN EXISTS (
- SELECT 1 FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state='unknown') THEN NULL ELSE COALESCE((
- SELECT SUM(input_tokens::numeric+output_tokens::numeric)::bigint FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state='settled'),0) END,
- updated_at=clock_timestamp() WHERE id=$1 AND initiator_id=$2`, taskID, actorID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE tasks task SET usage_model_tokens=CASE WHEN EXISTS (
+ SELECT 1 FROM model_call_ledger ledger WHERE ledger.task_id=task.id AND ledger.owner_id=$2 AND ledger.state='unknown'
+   AND ((scope.contract_version=1 AND ledger.source IN ('task','review','terminal_delivery')) OR
+        (scope.contract_version=0 AND ledger.source='task'))) THEN NULL ELSE COALESCE((
+ SELECT SUM(ledger.input_tokens::numeric+ledger.output_tokens::numeric)::bigint FROM model_call_ledger ledger
+ WHERE ledger.task_id=task.id AND ledger.owner_id=$2 AND ledger.state='settled'
+   AND ((scope.contract_version=1 AND ledger.source IN ('task','review','terminal_delivery')) OR
+        (scope.contract_version=0 AND ledger.source='task'))),0) END,
+ updated_at=clock_timestamp() FROM (SELECT COALESCE(scope.contract_version,0) AS contract_version
+ FROM tasks t LEFT JOIN task_budget_scopes scope ON scope.task_id=t.id AND scope.owner_id=t.owner_id
+ WHERE t.id=$1 AND t.initiator_id=$2) scope WHERE task.id=$1 AND task.initiator_id=$2`, taskID, actorID); err != nil {
 		return fmt.Errorf("refresh task project model usage: %w", err)
 	}
 	return nil
+}
+
+// refreshTaskModelUsageForCallInTx keeps legacy Task usage scoped to execution
+// calls. The versioned contract includes all reliably Task-attributed model
+// calls, such as review and terminal delivery.
+func refreshTaskModelUsageForCallInTx(ctx context.Context, tx pgx.Tx, taskID, actorID string, source app.ModelCallSource) error {
+	if !isTaskAttributedModelCallSource(source) {
+		return nil
+	}
+	if source != app.ModelCallTask {
+		var contractVersion int16
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(scope.contract_version,0)::smallint FROM tasks task
+LEFT JOIN task_budget_scopes scope ON scope.task_id=task.id AND scope.owner_id=task.owner_id
+WHERE task.id=$1 AND task.initiator_id=$2`, taskID, actorID).Scan(&contractVersion); err != nil {
+			return fmt.Errorf("read Task model usage contract: %w", err)
+		}
+		if contractVersion != 1 {
+			return nil
+		}
+	}
+	return refreshTaskModelUsageInTx(ctx, tx, taskID, actorID)
 }
 
 func markProjectModelCallUnknown(ctx context.Context, tx pgx.Tx, projectID, actorID, source, callID, taskID string) error {
@@ -788,8 +816,8 @@ WHERE owner_id=$1 AND source=$2 AND call_id=$3`, actorID, source, callID); err !
 WHERE project_id=$1 AND source=$2 AND call_id=$3`, projectID, source, callID); err != nil {
 		return fmt.Errorf("hold unknown project model call: %w", err)
 	}
-	if taskID != "" && source == string(app.ModelCallTask) {
-		return refreshTaskModelUsageInTx(ctx, tx, taskID, actorID)
+	if taskID != "" && isTaskAttributedModelCallSource(app.ModelCallSource(source)) {
+		return refreshTaskModelUsageForCallInTx(ctx, tx, taskID, actorID, app.ModelCallSource(source))
 	}
 	return nil
 }

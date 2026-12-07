@@ -9628,8 +9628,8 @@ components:
       name: X-Morde-Conversation-Message-Kinds
       in: header
       required: false
-      description: Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients.
-      schema: { type: string, example: task_start_plan }
+      description: Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result.
+      schema: { type: string, example: task_start_plan,task_progress }
     PageLimit:
       name: limit
       in: query
@@ -12163,7 +12163,7 @@ components:
           pattern: '^y[a-z0-9]{7}$'
           description: Required only for disable with current_run_action cancel; identifies the specific current run to cancel.
     ScheduleRunStatus: { type: string, enum: [queued, running, waiting_user, pausing, paused, stopping, completed, failed, cancelled, skipped, missed] }
-    ScheduleRunSkipReason: { type: string, enum: [dst_gap, overlap, authorization_ended, personal_rule_revoked] }
+    ScheduleRunSkipReason: { type: string, enum: [dst_gap, overlap, authorization_ended, personal_rule_revoked, budget_protection], description: The occurrence was blocked by the schedule's cross-run budget protection. }
     SchedulePersonalRuleValidationStatus: { type: string, enum: [not_bound, validated, revoked] }
     SchedulePersonalRuleSelection:
       type: object
@@ -13281,7 +13281,7 @@ components:
         conversation_id: { $ref: '#/components/schemas/ConversationId' }
         sequence: { type: integer, format: int64, minimum: 1, description: Monotonic sequence within the conversation; clients sort messages in ascending order for display. }
         role: { type: string, enum: [user, assistant] }
-        message_kind: { type: string, enum: [task_start_plan], description: Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. The plan is not a final result or evidence of execution. }
+        message_kind: { type: string, enum: [task_start_plan, task_progress], description: Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. task_start_plan is an intent, not evidence of execution; task_progress is a cited interim update, not a final result. }
         content: { type: string }
         task_id: { $ref: '#/components/schemas/TaskId' }
         duplicate_of_message_id: { $ref: '#/components/schemas/MessageId', description: Authorized original user message for a repeated request; the current message remains a separate timeline entry. }
@@ -13537,8 +13537,8 @@ components:
       type: object
       required: [active_seconds, tool_calls, model_tokens]
       properties:
-        active_seconds: { type: integer, minimum: 1 }
-        tool_calls: { type: integer, minimum: 1 }
+        active_seconds: { type: integer, minimum: 1, maximum: 31536000, description: Current Task allocation. The initial request remains capped at 1800 seconds; an authorized server-side renewal may raise this allocation up to one year, subject to applicable hard limits and account/project policy. }
+        tool_calls: { type: integer, minimum: 1, maximum: 1000000, description: Current Task allocation. The initial request remains capped at 100 calls; an authorized server-side renewal may raise this allocation, subject to applicable hard limits and account/project policy. }
         model_tokens: { type: integer, format: int64, minimum: 1, maximum: 2147483647 }
     TaskUsage:
       type: object
@@ -13952,6 +13952,7 @@ components:
         role: { type: string, enum: [main, subagent] }
         status: { type: string, enum: [running, idle, unknown], description: Runtime observation only; unknown means the observation cannot be trusted as current. }
         observed_at: { type: [string, 'null'], format: date-time }
+        activity_progressed_at: { type: string, format: date-time, description: Last trusted state/activity transition for the current lease and Task revision. Heartbeats do not advance this timestamp; it does not prove business work completed. }
         activity_phase: { type: string, enum: [model, tool, subagent, checkpoint], description: Current Activity phase, omitted when the observation is not current or trusted. }
         activity_state: { type: string, enum: [started, waiting, completed, failed, cancelled], description: Current Activity state paired with activity_phase; never an approval status. }
     TaskStepDetail:

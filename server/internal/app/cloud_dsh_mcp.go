@@ -891,7 +891,7 @@ func (b *CloudDSHToolBroker) executeMCPSourceWithApproval(ctx context.Context, d
 		return b.pauseMCPUnknown(ctx, current, step, usage, key, unknownSummary)
 	}
 	if source.connectorID == BuiltinSearchMCPConnectorID && remoteResult.IsError {
-		remoteResult = cloudDSHBuiltinSearchSafeErrorResult()
+		remoteResult = cloudDSHBuiltinSearchSafeErrorResult(cloudDSHBuiltinSearchErrorCategoryFromToolResult(remoteResult))
 	}
 	if source.githubRepository != "" && remoteResult.IsError {
 		// Provider error text is not source evidence and may contain sensitive
@@ -1257,6 +1257,10 @@ func safeCloudDSHMCPToolFailure(result MCPConnectorToolResult, allowTerminal boo
 	for _, category := range []string{
 		cloudDSHBuiltinSearchErrorUpstream, cloudDSHBuiltinSearchErrorTimeout,
 		cloudDSHBuiltinSearchErrorCanceled, cloudDSHBuiltinSearchErrorTransport,
+		cloudDSHBuiltinSearchErrorPolicy, cloudDSHBuiltinSearchErrorTLS,
+		cloudDSHBuiltinSearchErrorInvalidURL, cloudDSHBuiltinSearchErrorContent,
+		cloudDSHBuiltinSearchErrorConversion, cloudDSHBuiltinSearchErrorHTTP,
+		cloudDSHBuiltinSearchErrorDegraded,
 	} {
 		if len(result.Text) == 1 && result.Text[0] == "error_category: "+category {
 			safe.Text = []string{result.Text[0]}
@@ -1265,6 +1269,23 @@ func safeCloudDSHMCPToolFailure(result MCPConnectorToolResult, allowTerminal boo
 	}
 	safe.Text = []string{"error_category: connector_tool_error"}
 	return safe
+}
+
+// MCPConnectorToolFailureCode returns only bounded, server-defined categories
+// from a sanitized failed web tool result. It never exposes upstream text.
+func MCPConnectorToolFailureCode(toolName, output string) string {
+	if toolName != cloudDSHWebSearchToolName && toolName != cloudDSHWebReadToolName {
+		return ""
+	}
+	var result cloudDSHMCPOutput
+	if json.Unmarshal([]byte(output), &result) != nil || !result.IsError || len(result.Text) != 1 {
+		return ""
+	}
+	category := strings.TrimPrefix(result.Text[0], "error_category: ")
+	if !validCloudDSHBuiltinSearchErrorCategory(category) || result.Text[0] != "error_category: "+category {
+		return ""
+	}
+	return "web_" + category
 }
 
 func safeCloudDSHMCPStoredFailure(value cloudDSHMCPOutput) cloudDSHMCPOutput {
@@ -1458,7 +1479,7 @@ func (b *CloudDSHToolBroker) FailTerminalToolAttempt(ctx context.Context, claime
 	if err != nil {
 		return err
 	}
-	usage := boundedTaskUsage(current, cloneTaskUsage(current.Usage))
+	usage := taskUsageForCommit(current.Usage)
 	_, err = b.store.CommitTaskProgress(ctx, TaskProgress{
 		TaskID: current.ID, LeaseOwner: current.Lease.Owner, LeaseVersion: current.Lease.Version,
 		Status: task.StatusFailed, CurrentStep: failedStep.ID, Result: "The selected connector rate limited this attempt.",

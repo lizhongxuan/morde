@@ -371,7 +371,8 @@ function coordinatorStartContentDigest(frame) {
 
 function validAccountStart(frame, runtime) {
   const start = { ...frame, type: 'start' }
-  const validAgentToolProfile = !Object.hasOwn(frame, 'agent_tool_profile') || frame.agent_tool_profile === 'web_research'
+  const validAgentToolProfile = !Object.hasOwn(frame, 'agent_tool_profile') ||
+    ['web_research', 'web_research_parallel'].includes(frame.agent_tool_profile)
   const validFrame = validStart(start)
   return frame.type === 'task_start' && Object.keys(frame).every(key => ACCOUNT_START_KEYS.includes(key)) && validAgentToolProfile && validFrame &&
     Number.isSafeInteger(frame.runtime_sequence) && frame.runtime_sequence > 0 &&

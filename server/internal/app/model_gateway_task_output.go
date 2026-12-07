@@ -22,6 +22,9 @@ func (s *ModelGatewayService) fitTaskModelOutput(ctx context.Context, request Mo
 	if err != nil {
 		return ModelRequest{}, err
 	}
+	staticLimit := limit
+	limitingDimensions := make([]string, 0, 3)
+	capacityDetails := make(map[string]int64, 3)
 	if reader, ok := s.store.(ModelTaskOutputCapacityReader); ok {
 		var rate *project.RateSnapshot
 		if reservation.ProjectID != "" && !reservation.PersonalModel {
@@ -42,9 +45,22 @@ func (s *ModelGatewayService) fitTaskModelOutput(ctx context.Context, request Mo
 		}
 		// Unknown dimensions still go through the existing hard reservation.
 		// A nil preview is neither a budget grant nor a reason to invent a cap.
-		for _, available := range []*int64{preview.TaskOutputLimit, preview.AccountOutputLimit, preview.ProjectOutputLimit} {
-			if available != nil {
-				limit = min(limit, *available)
+		for _, dimension := range []struct {
+			name      string
+			available *int64
+		}{{"task", preview.TaskOutputLimit}, {"account", preview.AccountOutputLimit}, {"project", preview.ProjectOutputLimit}} {
+			if dimension.available == nil || *dimension.available < 0 {
+				continue
+			}
+			capacityDetails[dimension.name+"_output_capacity_tokens"] = *dimension.available
+			limit = min(limit, *dimension.available)
+		}
+		for _, dimension := range []struct {
+			name      string
+			available *int64
+		}{{"task", preview.TaskOutputLimit}, {"account", preview.AccountOutputLimit}, {"project", preview.ProjectOutputLimit}} {
+			if dimension.available != nil && *dimension.available == limit && *dimension.available <= staticLimit {
+				limitingDimensions = append(limitingDimensions, dimension.name)
 			}
 		}
 	}
@@ -54,6 +70,13 @@ func (s *ModelGatewayService) fitTaskModelOutput(ctx context.Context, request Mo
 		err.Details["request_input_reserved_tokens"] = input
 		err.Details["available_output_tokens"] = limit
 		err.Details["minimum_output_tokens"] = minimum
+		if len(limitingDimensions) == 0 {
+			limitingDimensions = append(limitingDimensions, "model_or_context")
+		}
+		err.Details["limiting_dimensions"] = limitingDimensions
+		for name, tokens := range capacityDetails {
+			err.Details[name] = tokens
+		}
 		return ModelRequest{}, err
 	}
 	request.MaxOutputTokens = int(limit)
@@ -71,10 +94,11 @@ func taskModelStaticOutputLimit(request ModelRequest, endpoint ModelGatewayEndpo
 	input = modelRequestInputTokenReservation(request)
 	minimum = int64(1)
 	if verifiedOutput > 0 && len(request.Tools) != 0 {
-		// OpenClaw uses one eighth of the model limit (16..2048)
-		// as the minimum worth sending on a context-constrained tool step.
-		// This is a floor, never the normal output cap.
-		minimum = min(limit, max(16, min(2048, int64(verifiedOutput)/8)))
+		// Keep a small floor so a tool-enabled turn can still emit a concise
+		// answer when account/project capacity is nearly exhausted. The normal
+		// cap remains unchanged; hard quota reservation still decides whether
+		// the provider call can be dispatched.
+		minimum = min(limit, max(16, min(512, int64(verifiedOutput)/32)))
 	}
 	if request.ReasoningEffort == "max" && isFirstPartyGPT6Luna(endpoint.Endpoint) {
 		minimum = max(minimum, maxGPT6LunaReasoningTokens)
@@ -89,12 +113,21 @@ func taskModelStaticOutputLimit(request ModelRequest, endpoint ModelGatewayEndpo
 		if limit < minimum {
 			err := domain.NewError(domain.CodeQuotaExceeded, "model context has insufficient output capacity for this request")
 			err.Details["reason"] = "context_window_below_stage_minimum"
+			err.Details["available_output_tokens"] = limit
+			err.Details["minimum_output_tokens"] = minimum
+			err.Details["request_input_reserved_tokens"] = input
+			err.Details["context_window_tokens"] = window
+			err.Details["context_input_estimate_tokens"] = estimateGenerationContextInput(request)
+			err.Details["context_safety_margin_tokens"] = headroom
 			return 0, 0, 0, err
 		}
 	}
 	if limit < minimum {
 		rejection := domain.NewError(domain.CodeQuotaExceeded, "configured model output cannot support the minimum for this request")
 		rejection.Details["reason"] = TaskModelBudgetStageMinimumReason
+		rejection.Details["available_output_tokens"] = limit
+		rejection.Details["minimum_output_tokens"] = minimum
+		rejection.Details["request_input_reserved_tokens"] = input
 		return 0, 0, 0, rejection
 	}
 	return limit, minimum, input, nil

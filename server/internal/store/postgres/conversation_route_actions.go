@@ -2192,7 +2192,7 @@ func createConversationRouteTask(ctx context.Context, tx pgx.Tx, claim app.Conve
 	if !app.ValidConversationRouteDependencyIDs(dependencyTaskIDs, candidates) {
 		return domain.NewError(domain.CodeConflict, "task dependency selection is no longer current")
 	}
-	if !domain.ValidModelConnectionID(modelID) || claim.Input.Budget.Validate() != nil {
+	if !domain.ValidModelConnectionID(modelID) || claim.Input.Budget.ValidateInitial() != nil {
 		return domain.InvalidArgument("route_model", "conversation route model or budget is invalid")
 	}
 	if claim.Input.ModelID != "" && claim.Input.ModelID != modelID {

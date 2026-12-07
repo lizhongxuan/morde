@@ -25,6 +25,8 @@ const MODEL_BUDGET_PRESSURE_REASONS = new Set([
   'context_window_below_stage_minimum',
   'model_budget_below_stage_minimum',
 ])
+const MODEL_BUDGET_DECISION_REQUIRED_REASON = 'task_budget_decision_required'
+const MODEL_BUDGET_DECISION_TRIGGER_ID = /^[A-Za-z0-9_-]{1,128}$/
 const MAX_DELEGATE_TITLE_BYTES = 256
 const MAX_DELEGATE_OBJECTIVE_BYTES = 32 * 1024
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/
@@ -131,9 +133,20 @@ function validModelBudgetPlanFrame(frame, pending) {
       frame.dsh_call_id !== pending.dshCallID ||
       frame.request_digest !== pending.requestDigest ||
       !MODEL_BUDGET_IDENTITY_FIELDS.every(key => frame[key] === pending.identity[key])) return false
-  if (!frame.ok) return exactKeys(frame, baseKeys) ||
-    exactKeys(frame, [...baseKeys, 'denial_reason']) && MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)
-  if (!exactKeys(frame, successKeys)) return false
+  if (!frame.ok) {
+    if (frame.denial_reason === MODEL_BUDGET_DECISION_REQUIRED_REASON) {
+      return pending.budgetDecisionTriggerID === undefined &&
+        pending.identity.session_id === pending.rootSessionID &&
+        exactKeys(frame, [...baseKeys, 'denial_reason', 'budget_decision_trigger_id']) &&
+        typeof frame.budget_decision_trigger_id === 'string' && MODEL_BUDGET_DECISION_TRIGGER_ID.test(frame.budget_decision_trigger_id)
+    }
+    return exactKeys(frame, baseKeys) ||
+      exactKeys(frame, [...baseKeys, 'denial_reason']) && MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)
+  }
+  if (pending.budgetDecisionTriggerID === undefined) {
+    if (!exactKeys(frame, successKeys)) return false
+  } else if (!exactKeys(frame, [...successKeys, 'budget_decision_trigger_id']) ||
+      frame.budget_decision_trigger_id !== pending.budgetDecisionTriggerID) return false
   return typeof frame.budget_plan_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(frame.budget_plan_id) &&
     Number.isSafeInteger(frame.max_tokens) && frame.max_tokens > 0
 }
@@ -468,6 +481,13 @@ export class WorkerIPC {
       clearTimeout(pending.timer)
       if (pending.abandoned) return
       if (!frame.ok) {
+        if (frame.denial_reason === MODEL_BUDGET_DECISION_REQUIRED_REASON) {
+          const error = new Error('Task budget decision is required before the model request can continue')
+          error.code = 'TASK_BUDGET_DECISION_REQUIRED'
+          error.triggerID = frame.budget_decision_trigger_id
+          pending.reject(error)
+          return
+        }
         const error = new Error('model budget admission was denied')
         if (MODEL_BUDGET_PRESSURE_REASONS.has(frame.denial_reason)) error.code = MODEL_BUDGET_CONTEXT_PRESSURE_CODE
         pending.reject(error)
@@ -482,6 +502,8 @@ export class WorkerIPC {
         request_digest: frame.request_digest,
         budget_plan_id: frame.budget_plan_id,
         max_tokens: frame.max_tokens,
+        ...(pending.budgetDecisionTriggerID === undefined
+          ? {} : { budgetDecisionTriggerID: pending.budgetDecisionTriggerID }),
       })
       return
     }
@@ -1142,7 +1164,10 @@ export class WorkerIPC {
         typeof payload.config.provider !== 'string' || !payload.config.provider || typeof payload.config.model !== 'string' || !payload.config.model ||
         !payload.signal || typeof payload.signal.throwIfAborted !== 'function' ||
         typeof payload.signal.addEventListener !== 'function' || typeof payload.signal.removeEventListener !== 'function' ||
-        !Array.isArray(payload.messages) || payload.tools !== undefined && !Array.isArray(payload.tools)) {
+        !Array.isArray(payload.messages) || payload.tools !== undefined && !Array.isArray(payload.tools) ||
+        payload.budgetDecisionTriggerID !== undefined &&
+          (typeof payload.budgetDecisionTriggerID !== 'string' || !MODEL_BUDGET_DECISION_TRIGGER_ID.test(payload.budgetDecisionTriggerID) ||
+            identity.session_id !== this.startFrame?.session_id)) {
       throw new Error('model budget request is invalid')
     }
     payload.signal?.throwIfAborted()
@@ -1162,6 +1187,8 @@ export class WorkerIPC {
       callID,
       dshCallID,
       requestDigest,
+      budgetDecisionTriggerID: payload.budgetDecisionTriggerID,
+      rootSessionID: this.startFrame.session_id,
       abandoned: false,
       ...deferred(),
     }
@@ -1191,6 +1218,8 @@ export class WorkerIPC {
           dsh_call_id: dshCallID,
           turn: payload.turn, step: payload.step, request_digest: requestDigest, request,
           config, tool_history: payload.toolHistory ?? { tools: request.tools, updates: [] },
+          ...(payload.budgetDecisionTriggerID === undefined
+            ? {} : { budget_decision_trigger_id: payload.budgetDecisionTriggerID }),
         })
       }
       return await result

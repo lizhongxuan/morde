@@ -60,6 +60,13 @@ func createS03RunningAgentTask(t *testing.T, fixture routeActionsTestFixture, cl
 
 func createS03RunningAgentTaskForRequest(t *testing.T, fixture routeActionsTestFixture, clientID string, hostBound bool,
 	content, proposal string, connectorIDs ...string) s03AgentTaskFixture {
+	return createS03RunningAgentTaskForRequestWithAgentIdentity(t, fixture, clientID, hostBound, content, proposal,
+		"s03-agent-instance", "s03-agent-session", "s03-agent-supervisor", 0x39, connectorIDs...)
+}
+
+func createS03RunningAgentTaskForRequestWithAgentIdentity(t *testing.T, fixture routeActionsTestFixture, clientID string,
+	hostBound bool, content, proposal, agentInstanceID, agentSessionID, supervisorID string, nonceByte byte,
+	connectorIDs ...string) s03AgentTaskFixture {
 	t.Helper()
 	ctx := context.Background()
 	var target host.Host
@@ -91,7 +98,7 @@ func createS03RunningAgentTaskForRequest(t *testing.T, fixture routeActionsTestF
 	}
 	key := make([]byte, 32)
 	key[0] = 0x53
-	authenticator, err := app.NewAgentStopAuthenticator("s03-agent-supervisor", key)
+	authenticator, err := app.NewAgentStopAuthenticator(supervisorID, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +107,10 @@ func createS03RunningAgentTaskForRequest(t *testing.T, fixture routeActionsTestF
 		t.Fatal(err)
 	}
 	nonce := make([]byte, 32)
-	nonce[0] = 0x39
+	nonce[0] = nonceByte
 	lease, replayed, err := instances.Start(ctx, app.AgentInstanceStart{Fence: app.AgentInstanceFence{
 		TaskID: claimed.ID, OwnerID: claimed.OwnerID, InitiatorID: claimed.InitiatorID,
-		AgentInstanceID: "s03-agent-instance", AgentSessionID: "s03-agent-session", SupervisorID: "s03-agent-supervisor",
+		AgentInstanceID: agentInstanceID, AgentSessionID: agentSessionID, SupervisorID: supervisorID,
 		LeaseOwner: claimed.Lease.Owner, LeaseVersion: claimed.Lease.Version, AuthorizationVersion: claimed.Authorization.Version,
 		EngineVersion: "0.2.0-rc.2", ProfileVersion: "v1",
 	}, SupervisorNonce: nonce, LeaseDuration: app.MaxAgentLease})

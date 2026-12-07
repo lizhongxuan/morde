@@ -10,8 +10,9 @@ import (
 var errCloudDSHWebResearchToolUnavailable = errors.New("required web research tool is unavailable")
 
 const (
-	cloudDSHWebResearchSearchToolName = "morde_web_search"
-	cloudDSHWebResearchReadToolName   = "morde_web_read"
+	cloudDSHWebResearchSearchToolName      = "morde_web_search"
+	cloudDSHWebResearchReadToolName        = "morde_web_read"
+	cloudDSHWebResearchParallelMaxChildren = 3
 )
 
 // The start frame carries a model capability/Task budget ceiling, not the
@@ -42,7 +43,7 @@ func cloudDSHTaskProfileToolDefinitions(value task.Task, definitions []app.Agent
 	if !initialCloudDSHTaskRevision(value) || context.AgentToolProfile == "" {
 		return unchanged, true, nil
 	}
-	if context.AgentToolProfile != task.AgentToolProfileWebResearch {
+	if !context.AgentToolProfile.IsWebResearch() {
 		return unchanged, true, nil
 	}
 
@@ -65,7 +66,7 @@ func cloudDSHTaskProfileToolDefinitions(value task.Task, definitions []app.Agent
 	if !hasSearch || !hasRead {
 		return nil, false, errCloudDSHWebResearchToolUnavailable
 	}
-	return filtered, false, nil
+	return filtered, context.AgentToolProfile == task.AgentToolProfileWebResearchParallel, nil
 }
 
 // cloudDSHTaskProfileToolDefinitionsForBinding projects the definitions of
@@ -94,5 +95,5 @@ func initialCloudDSHTaskRevision(value task.Task) bool {
 func cloudDSHTaskProfileSkipsInitialPersonalContext(value task.Task) bool {
 	return value.ConversationContext != nil && initialCloudDSHTaskRevision(value) &&
 		value.ConversationContext.Scope == "personal" &&
-		value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearch
+		value.ConversationContext.AgentToolProfile.IsWebResearch()
 }

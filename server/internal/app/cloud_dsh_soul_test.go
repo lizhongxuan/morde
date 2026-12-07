@@ -51,3 +51,18 @@ func TestMordeSoulExplainsLongMessageReferences(t *testing.T) {
 		t.Fatalf("Morde SOUL does not explain bounded message references: %q", base)
 	}
 }
+
+func TestMordeSoulAdaptsMuseWarmthAndRespectWithoutPretendingToBeHuman(t *testing.T) {
+	base := strings.TrimSpace(mordeSoulFile)
+	for _, phrase := range []string{
+		"Be warm, curious, and respectful",
+		"Match the user's pace and playfulness",
+		"treat ambiguity as a chance to understand",
+		"Use plain words without flattening the substance",
+		"never pretend to have human feelings or experiences",
+	} {
+		if !strings.Contains(base, phrase) {
+			t.Fatalf("Morde SOUL does not preserve the applicable Muse principle %q", phrase)
+		}
+	}
+}

@@ -380,8 +380,10 @@ final class MordeTaskEventIsolationTests: XCTestCase {
     }
 
     func testAgentActivityGroupsPreferStableNamesDeduplicateToolsAndKeepUnknownsUnassigned() throws {
-        let agentJSON = #"[{"id":"main-session","parent_id":null,"step_id":null,"display_name":"MAIN","task_revision":2,"role":"main","status":"running","observed_at":null},{"id":"sub-session","parent_id":"main-session","step_id":"s1234567","display_name":"SUBAGENT 03","task_revision":2,"role":"subagent","status":"idle","observed_at":null}]"#
+        let agentJSON = #"[{"id":"main-session","parent_id":null,"step_id":null,"display_name":"MAIN","task_revision":2,"role":"main","status":"running","observed_at":null,"activity_progressed_at":"2026-12-07T03:04:05Z"},{"id":"sub-session","parent_id":"main-session","step_id":"s1234567","display_name":"SUBAGENT 03","task_revision":2,"role":"subagent","status":"idle","observed_at":null}]"#
         let agents = try JSONDecoder().decode([MordeTaskAgentExecution].self, from: Data(agentJSON.utf8))
+        XCTAssertEqual(agents[0].activity_progressed_at, "2026-12-07T03:04:05Z")
+        XCTAssertNil(agents[1].activity_progressed_at, "Older servers may omit the optional field.")
         let steps = [MordeTaskAgentActivityStep(id: "s1234567", sequence: 1, agentID: "sub-session", kind: "tool")]
         let activities = [
             activity(id: "tool-record", agentID: "sub-session", sequence: 3, index: 0,

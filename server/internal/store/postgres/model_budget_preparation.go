@@ -36,6 +36,13 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 		if existing, found, err := loadExistingModelBudgetPreparation(ctx, tx, preparation); err != nil {
 			return err
 		} else if found {
+			requestDigest, err := app.ModelBudgetFinalRequestDigest(preparation.ProviderRequestDigest, existing.MaxOutputTokens)
+			if err != nil {
+				return err
+			}
+			if err := revalidateTaskModelBudgetDecisionReplayInTx(ctx, tx, preparation, requestDigest); err != nil {
+				return err
+			}
 			if err := clearModelBudgetCapacityCallDeadlineAfterPrepare(ctx, tx, preparation); err != nil {
 				return err
 			}
@@ -51,15 +58,16 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 		if err := verifyTaskModelRecoveryPreparationForReservation(ctx, tx, call); err != nil {
 			return err
 		}
-		safeTokens, projectID, err := adaptiveModelBudgetSafeTokensInTx(ctx, tx, preparation)
+		capacity, err := adaptiveModelBudgetSafeTokensInTx(ctx, tx, preparation)
 		if err != nil {
 			return err
 		}
-		sendTokens := min(preparation.GoalTokens, safeTokens)
+		sendTokens := min(preparation.GoalTokens, capacity.safeTokens)
 		if sendTokens < preparation.MinimumTokens {
-			budgetErr := domain.NewError(domain.CodeQuotaExceeded, "model budget is below the selected stage minimum")
-			budgetErr.Details["reason"] = app.TaskModelBudgetStageMinimumReason
-			return budgetErr
+			if taskModelBudgetDecisionRequired(preparation, capacity) {
+				return modelBudgetDecisionRequiredRefusal(preparation, capacity)
+			}
+			return modelBudgetStageMinimumRefusal(preparation, capacity.safeTokens, capacity.dimensions)
 		}
 		requestDigest, err := app.ModelBudgetFinalRequestDigest(preparation.ProviderRequestDigest, sendTokens)
 		if err != nil {
@@ -79,7 +87,7 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 			call.DSHCallID = call.CallID
 		}
 		var projectReservation *app.ProjectModelReservation
-		if projectID != "" && !call.PersonalModel {
+		if capacity.projectID != "" && !call.PersonalModel {
 			if preparation.ProjectRate == nil {
 				return domain.NewError(domain.CodeInvalidState, "project model rate snapshot is unavailable")
 			}
@@ -88,13 +96,13 @@ func (s *Store) PrepareTaskModelBudget(ctx context.Context, preparation app.Mode
 			if err != nil || reservedMicros < 1 {
 				return domain.NewError(domain.CodeInvalidState, "project model rate snapshot is unavailable")
 			}
-			projectDigest, err := app.ProjectModelCallRequestDigest(projectID, call.OwnerID, call.Task.TaskID,
+			projectDigest, err := app.ProjectModelCallRequestDigest(capacity.projectID, call.OwnerID, call.Task.TaskID,
 				call.Source, call.CallID, call.ModelID, usage, call.RequestDigest)
 			if err != nil {
 				return err
 			}
 			projectReservation = &app.ProjectModelReservation{
-				ProjectID: projectID, ActorID: call.OwnerID, TaskID: call.Task.TaskID, Source: call.Source,
+				ProjectID: capacity.projectID, ActorID: call.OwnerID, TaskID: call.Task.TaskID, Source: call.Source,
 				CallID: call.CallID, ModelID: call.ModelID, Usage: usage, ReservedTokens: call.ReservedTokens,
 				Rate: *preparation.ProjectRate, ReservedMicros: reservedMicros, RequestDigest: projectDigest, AccountCall: call,
 			}
@@ -118,10 +126,16 @@ VALUES ($1,'task',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$1
 			preparation.BudgetCallID, call.DSHCallID, call.RequestDigest, call.ModelID, provider, call.ProviderModel, call.ProviderEndpoint,
 			call.ConnectionVersion, preparation.CapabilityVersion, preparation.Stage, preparation.StrategyVersion,
 			preparation.ModelMaxOutputTokens, preparation.ContextWindowTokens, preparation.InputContextUpperBound,
-			preparation.ContextSafetyMargin, preparation.GoalTokens, preparation.MinimumTokens, safeTokens, sendTokens,
+			preparation.ContextSafetyMargin, preparation.GoalTokens, preparation.MinimumTokens, capacity.safeTokens, sendTokens,
 			preparation.InputTokenReservation, modelBudgetPreparationTTL.Seconds())
 		if err != nil {
 			return fmt.Errorf("persist adaptive model budget preparation: %w", err)
+		}
+		if preparation.DecisionTriggerID != "" {
+			if err := bindTaskBudgetDecisionModelCallInTx(ctx, tx, *call.Task, capacity.budgetVersion,
+				preparation.DecisionTriggerID, call.CallID, preparation.BudgetCallID, requestDigest); err != nil {
+				return err
+			}
 		}
 		if err := clearModelBudgetCapacityCallDeadlineAfterPrepare(ctx, tx, preparation); err != nil {
 			return err
@@ -133,6 +147,145 @@ VALUES ($1,'task',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$1
 		return app.ModelBudgetReservationResult{}, err
 	}
 	return result, nil
+}
+
+type adaptiveModelBudgetCapacity struct {
+	safeTokens                 int64
+	projectID                  string
+	dimensions                 map[string]int64
+	contractVersion            int16
+	budgetVersion              int64
+	decisionReservationPresent bool
+	decisionReserveRemaining   int64
+}
+
+func revalidateTaskModelBudgetDecisionReplayInTx(ctx context.Context, tx pgx.Tx,
+	preparation app.ModelBudgetReservationPreparation, requestDigest []byte) error {
+	call := preparation.Reservation
+	if preparation.DecisionTriggerID == "" {
+		var bound bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM task_budget_decision_triggers
+WHERE task_id=$1 AND owner_id=$2 AND initiator_id=$3 AND decision_call_id=$4)`,
+			call.Task.TaskID, call.Task.OwnerID, call.Task.InitiatorID, call.CallID).Scan(&bound); err != nil {
+			return fmt.Errorf("check Task decision model-call replay binding: %w", err)
+		}
+		if bound {
+			return domain.NewError(domain.CodeIdempotencyConflict, "model call replay omitted its Task decision trigger")
+		}
+		return nil
+	}
+	budgetVersion, err := lockCurrentTaskModelBudgetVersionInTx(ctx, tx, call.Task)
+	if err != nil {
+		return err
+	}
+	return bindTaskBudgetDecisionModelCallInTx(ctx, tx, *call.Task, budgetVersion,
+		preparation.DecisionTriggerID, call.CallID, preparation.BudgetCallID, requestDigest)
+}
+
+func lockCurrentTaskModelBudgetVersionInTx(ctx context.Context, tx pgx.Tx, fence *app.ModelTaskFence) (int64, error) {
+	if fence == nil {
+		return 0, domain.NewError(domain.CodeInvalidState, "Task model budget scope is unavailable")
+	}
+	var taskID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 FOR UPDATE`,
+		fence.TaskID, fence.OwnerID, fence.InitiatorID).Scan(&taskID); err != nil {
+		return 0, domain.NewError(domain.CodeInvalidState, "Task model budget scope is unavailable")
+	}
+	var budgetVersion int64
+	err := tx.QueryRow(ctx, `SELECT budget_version FROM task_budget_scopes
+WHERE task_id=$1 AND owner_id=$2 FOR UPDATE`, fence.TaskID, fence.OwnerID).Scan(&budgetVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, domain.NewError(domain.CodeConflict, "Task decision trigger is not available for a legacy budget scope")
+	}
+	if err != nil {
+		return 0, fmt.Errorf("lock Task budget version for replay: %w", err)
+	}
+	return budgetVersion, nil
+}
+
+func taskBudgetDecisionModelTokensUsedInTx(ctx context.Context, tx pgx.Tx, taskID, ownerID string,
+	budgetVersion int64) (int64, error) {
+	var usedText string
+	var unknown bool
+	var missingLedger int64
+	err := tx.QueryRow(ctx, `SELECT
+COALESCE(SUM(CASE WHEN ledger.state='settled' THEN ledger.input_tokens::numeric+ledger.output_tokens::numeric
+ WHEN ledger.state='rejected' THEN 0::numeric ELSE ledger.reserved_tokens::numeric END),0)::text,
+COALESCE(bool_or(ledger.state='unknown'),false),count(*) FILTER (WHERE ledger.call_id IS NULL)
+FROM task_budget_decision_triggers decision
+LEFT JOIN model_call_ledger ledger ON ledger.owner_id=decision.initiator_id
+ AND ledger.source='task' AND ledger.call_id=decision.decision_call_id AND ledger.task_id=decision.task_id
+WHERE decision.task_id=$1 AND decision.owner_id=$2 AND decision.budget_version=$3 AND decision.state='consumed'`,
+		taskID, ownerID, budgetVersion).Scan(&usedText, &unknown, &missingLedger)
+	if err != nil {
+		return 0, fmt.Errorf("aggregate Task decision model reservations: %w", err)
+	}
+	if unknown || missingLedger != 0 {
+		return 0, domain.NewError(domain.CodeInvalidState, "Task decision model usage is unknown and requires reconciliation")
+	}
+	used, err := parseNonNegativeBudgetInt64(usedText)
+	if err != nil {
+		return 0, err
+	}
+	return used, nil
+}
+
+func taskModelBudgetDecisionRequired(preparation app.ModelBudgetReservationPreparation,
+	capacity adaptiveModelBudgetCapacity) bool {
+	if preparation.DecisionTriggerID != "" || capacity.contractVersion != app.TaskBudgetDecisionTaskContractVersion ||
+		capacity.budgetVersion < 1 || !capacity.decisionReservationPresent || capacity.safeTokens >= preparation.MinimumTokens {
+		return false
+	}
+	if capacity.decisionReserveRemaining < preparation.InputTokenReservation+preparation.MinimumTokens {
+		return false
+	}
+	taskCapacity, ok := capacity.dimensions["task"]
+	if !ok || taskCapacity >= preparation.MinimumTokens {
+		return false
+	}
+	for dimension, available := range capacity.dimensions {
+		if dimension != "task" && available < preparation.MinimumTokens {
+			return false
+		}
+	}
+	return true
+}
+
+func modelBudgetDecisionRequiredRefusal(preparation app.ModelBudgetReservationPreparation,
+	capacity adaptiveModelBudgetCapacity) *domain.Error {
+	budgetErr := modelBudgetStageMinimumRefusal(preparation, capacity.safeTokens, capacity.dimensions)
+	budgetErr.Details["reason"] = app.TaskModelBudgetDecisionRequiredReason
+	budgetErr.Details["budget_version"] = capacity.budgetVersion
+	budgetErr.Details["decision_reserve_remaining_tokens"] = capacity.decisionReserveRemaining
+	return budgetErr
+}
+
+func modelBudgetStageMinimumRefusal(preparation app.ModelBudgetReservationPreparation, available int64,
+	capacities map[string]int64) *domain.Error {
+	budgetErr := domain.NewError(domain.CodeQuotaExceeded, "model budget is below the selected stage minimum")
+	budgetErr.Details["reason"] = app.TaskModelBudgetStageMinimumReason
+	budgetErr.Details["request_input_reserved_tokens"] = preparation.InputTokenReservation
+	budgetErr.Details["available_output_tokens"] = available
+	budgetErr.Details["minimum_output_tokens"] = preparation.MinimumTokens
+	budgetErr.Details["context_window_tokens"] = preparation.ContextWindowTokens
+	budgetErr.Details["context_input_estimate_tokens"] = preparation.InputContextUpperBound
+	budgetErr.Details["context_safety_margin_tokens"] = preparation.ContextSafetyMargin
+	limitingDimensions := make([]string, 0, len(capacities))
+	for _, dimension := range []string{"task", "work_item", "decision_reserve", "account", "project", "model_or_context"} {
+		if capacity, ok := capacities[dimension]; ok {
+			if dimension != "model_or_context" {
+				budgetErr.Details[dimension+"_output_capacity_tokens"] = capacity
+			}
+			if capacity == available {
+				limitingDimensions = append(limitingDimensions, dimension)
+			}
+		}
+	}
+	if len(limitingDimensions) == 0 {
+		limitingDimensions = append(limitingDimensions, "model_or_context")
+	}
+	budgetErr.Details["limiting_dimensions"] = limitingDimensions
+	return budgetErr
 }
 
 func validModelBudgetPreparation(value app.ModelBudgetReservationPreparation) bool {
@@ -155,6 +308,8 @@ func validModelBudgetPreparation(value app.ModelBudgetReservationPreparation) bo
 		value.ContextSafetyMargin >= 0 && value.ProtocolMaxOutputTokens > 0 &&
 		value.StaticSafeTokens <= min(value.ModelMaxOutputTokens, value.ProtocolMaxOutputTokens,
 			max(int64(0), value.ContextWindowTokens-value.InputContextUpperBound-value.ContextSafetyMargin)) &&
+		(value.DecisionTriggerID == "" || (call.Task.AgentSessionID == call.Task.AgentRootSessionID &&
+			value.Stage != "summary" && app.ValidModelBudgetProtocolID(value.DecisionTriggerID))) &&
 		((call.ProjectID != "" && !call.PersonalModel) == (value.ProjectRate != nil)) &&
 		(value.ProjectRate == nil || value.ProjectRate.Validate() == nil && value.ProjectRate.ModelID == call.ModelID && value.ProjectRate.Model == call.ProviderModel)
 }
@@ -164,19 +319,20 @@ func validModelBudgetPreparationID(value string) bool {
 }
 
 func adaptiveModelBudgetSafeTokensInTx(ctx context.Context, tx pgx.Tx,
-	preparation app.ModelBudgetReservationPreparation) (int64, string, error) {
+	preparation app.ModelBudgetReservationPreparation) (adaptiveModelBudgetCapacity, error) {
 	call := preparation.Reservation
-	limitTokens := preparation.StaticSafeTokens
-	if limitTokens <= 0 || preparation.InputTokenReservation < 0 || preparation.InputTokenReservation > math.MaxInt64-limitTokens {
-		return 0, "", domain.NewError(domain.CodeInvalidState, "adaptive model token calculation is invalid")
+	if preparation.StaticSafeTokens <= 0 || preparation.InputTokenReservation < 0 ||
+		preparation.InputTokenReservation > math.MaxInt64-preparation.StaticSafeTokens {
+		return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "adaptive model token calculation is invalid")
 	}
+	capacity := adaptiveModelBudgetCapacity{dimensions: map[string]int64{"model_or_context": preparation.StaticSafeTokens}}
 	var accountLimit int64
 	var maxConcurrent int32
 	if !call.PersonalModel {
 		var err error
 		accountLimit, maxConcurrent, err = lockPlatformModelBudget(ctx, tx, call.OwnerID)
 		if err != nil {
-			return 0, "", err
+			return adaptiveModelBudgetCapacity{}, err
 		}
 		var used int64
 		var running int32
@@ -186,91 +342,151 @@ func adaptiveModelBudgetSafeTokensInTx(ctx context.Context, tx pgx.Tx,
  count(*) FILTER (WHERE state IN ('prepared','dispatched')),COALESCE(bool_or(state='unknown'),false)
 FROM model_call_ledger WHERE owner_id=$1 AND NOT personal_model`, call.OwnerID).
 			Scan(&used, &running, &unknown); err != nil {
-			return 0, "", fmt.Errorf("read adaptive account model budget: %w", err)
+			return adaptiveModelBudgetCapacity{}, fmt.Errorf("read adaptive account model budget: %w", err)
 		}
 		if unknown {
-			return 0, "", domain.NewError(domain.CodeInvalidState, "model usage is unknown and requires reconciliation")
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "model usage is unknown and requires reconciliation")
 		}
 		claims, err := modelBudgetCapacitySlotClaimsInTx(ctx, tx, call.OwnerID, call.Task.TaskID, preparation.BudgetCallID)
 		if err != nil {
-			return 0, "", err
+			return adaptiveModelBudgetCapacity{}, err
 		}
 		if int64(running)+claims >= int64(maxConcurrent) {
 			limited := domain.NewError(domain.CodeRateLimited, "model concurrency limit reached")
 			limited.Details["reason"] = "model_concurrency_limit"
 			limited.Details["stage"] = "reservation"
-			return 0, "", limited
+			return adaptiveModelBudgetCapacity{}, limited
 		}
 		accountRemaining := int64(0)
 		if used <= accountLimit && preparation.InputTokenReservation <= accountLimit-used {
 			accountRemaining = accountLimit - used - preparation.InputTokenReservation
 		}
-		limitTokens = min(limitTokens, accountRemaining)
+		capacity.dimensions["account"] = accountRemaining
 	}
 	projectBudgetRequired := call.ProjectID != "" && !call.PersonalModel
 	if projectBudgetRequired {
 		if preparation.ProjectRate == nil || preparation.ProjectRate.Validate() != nil ||
 			preparation.ProjectRate.ModelID != call.ModelID || preparation.ProjectRate.Model != call.ProviderModel {
-			return 0, "", domain.NewError(domain.CodeInvalidState, "project model rate snapshot is unavailable")
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "project model rate snapshot is unavailable")
 		}
 		// Match the existing project-ledger lock order: account -> project/membership
 		// -> Task -> project budget. This prevents budget-row/Task-row lock cycles
 		// with ordinary project model reservations.
 		if _, _, err := lockProjectForActorInTx(ctx, tx, call.OwnerID, call.ProjectID, project.RoleMember, false); err != nil {
-			return 0, "", err
+			return adaptiveModelBudgetCapacity{}, err
 		}
 	}
 	var taskUsed pgtype.Int8
 	var taskLimit int64
 	var taskProjectID string
-	if err := tx.QueryRow(ctx, `SELECT usage_model_tokens,budget_model_tokens,COALESCE(project_id,'')
-FROM tasks WHERE id=$1 AND owner_id=$2 AND initiator_id=$3 FOR UPDATE`, call.Task.TaskID, call.Task.OwnerID,
+	if err := tx.QueryRow(ctx, `SELECT task.usage_model_tokens,task.budget_model_tokens,COALESCE(task.project_id,'')
+FROM tasks task
+WHERE task.id=$1 AND task.owner_id=$2 AND task.initiator_id=$3 FOR UPDATE OF task`, call.Task.TaskID, call.Task.OwnerID,
 		call.Task.InitiatorID).Scan(&taskUsed, &taskLimit, &taskProjectID); err != nil {
-		return 0, "", domain.NewError(domain.CodeInvalidState, "task model usage is unavailable")
+		return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "task model usage is unavailable")
 	}
 	if !taskUsed.Valid || taskUsed.Int64 < 0 || taskLimit <= 0 || taskProjectID != call.ProjectID {
-		return 0, "", domain.NewError(domain.CodeInvalidState, "task model usage or project scope is unavailable")
+		return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "task model usage or project scope is unavailable")
 	}
+	var taskContractVersion int16
+	var taskBudgetVersion int64
+	err := tx.QueryRow(ctx, `SELECT contract_version,budget_version FROM task_budget_scopes
+WHERE task_id=$1 AND owner_id=$2 FOR UPDATE`, call.Task.TaskID, call.Task.OwnerID).
+		Scan(&taskContractVersion, &taskBudgetVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		taskContractVersion, taskBudgetVersion = 0, 0
+	} else if err != nil {
+		return adaptiveModelBudgetCapacity{}, fmt.Errorf("lock Task model budget scope: %w", err)
+	}
+	capacity.contractVersion = taskContractVersion
+	capacity.budgetVersion = taskBudgetVersion
 	var pending int64
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(reserved_tokens),0) FROM model_call_ledger
-WHERE task_id=$1 AND source='task' AND state IN ('prepared','dispatched')`, call.Task.TaskID).Scan(&pending); err != nil {
-		return 0, "", fmt.Errorf("read adaptive Task model reservations: %w", err)
+WHERE task_id=$1 AND state IN ('prepared','dispatched')
+AND (($2=1 AND source IN ('task','review','terminal_delivery')) OR ($2=0 AND source='task'))`,
+		call.Task.TaskID, taskContractVersion).Scan(&pending); err != nil {
+		return adaptiveModelBudgetCapacity{}, fmt.Errorf("read adaptive Task model reservations: %w", err)
 	}
 	taskRemaining := int64(0)
 	if taskUsed.Int64 <= taskLimit && pending <= taskLimit-taskUsed.Int64 && preparation.InputTokenReservation <= taskLimit-taskUsed.Int64-pending {
 		taskRemaining = taskLimit - taskUsed.Int64 - pending - preparation.InputTokenReservation
 	}
-	limitTokens = min(limitTokens, taskRemaining)
+	workItemTokenLimit, err := capTaskModelOutputToWorkItemBudgets(ctx, tx, call.OwnerID, call.Task.TaskID,
+		preparation.InputTokenReservation, preparation.StaticSafeTokens)
+	if err != nil {
+		return adaptiveModelBudgetCapacity{}, err
+	}
+	capacity.dimensions["task"] = taskRemaining
+	if workItemTokenLimit < preparation.StaticSafeTokens {
+		capacity.dimensions["work_item"] = workItemTokenLimit
+	}
+	if taskContractVersion == app.TaskBudgetDecisionTaskContractVersion {
+		reservation, found, err := readTaskBudgetDecisionReservationInTx(ctx, tx, call.Task.TaskID,
+			call.Task.OwnerID, taskBudgetVersion)
+		if err != nil {
+			return adaptiveModelBudgetCapacity{}, err
+		}
+		if found {
+			if reservation.taskRevision != call.Task.TaskRevision {
+				return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "Task decision reservation is bound to a stale Task revision")
+			}
+			capacity.decisionReservationPresent = true
+			usedByDecisions, err := taskBudgetDecisionModelTokensUsedInTx(ctx, tx,
+				call.Task.TaskID, call.Task.OwnerID, taskBudgetVersion)
+			if err != nil {
+				return adaptiveModelBudgetCapacity{}, err
+			}
+			capacity.decisionReserveRemaining = max(int64(0), reservation.resources.ModelTokens-usedByDecisions)
+		}
+	}
+	if preparation.DecisionTriggerID != "" {
+		if taskContractVersion != app.TaskBudgetDecisionTaskContractVersion || taskBudgetVersion < 1 ||
+			!capacity.decisionReservationPresent {
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeConflict, "Task decision reserve is unavailable for the current budget version")
+		}
+		capacity.dimensions["task"] = min(taskRemaining,
+			max(int64(0), capacity.decisionReserveRemaining-preparation.InputTokenReservation))
+		capacity.dimensions["decision_reserve"] = max(int64(0), capacity.decisionReserveRemaining-preparation.InputTokenReservation)
+	} else if capacity.decisionReservationPresent {
+		capacity.dimensions["task"] = max(int64(0), taskRemaining-capacity.decisionReserveRemaining)
+	}
 	if projectBudgetRequired {
 		var budget project.Budget
 		if err := tx.QueryRow(ctx, `SELECT currency,limit_micros,version FROM project_budgets
 WHERE project_id=$1 ORDER BY version DESC LIMIT 1 FOR UPDATE`, call.ProjectID).
 			Scan(&budget.Currency, &budget.LimitMicros, &budget.Version); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return 0, "", domain.NewError(domain.CodeQuotaExceeded, "project model budget is not configured")
+				return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeQuotaExceeded, "project model budget is not configured")
 			}
-			return 0, "", fmt.Errorf("lock adaptive project budget: %w", err)
+			return adaptiveModelBudgetCapacity{}, fmt.Errorf("lock adaptive project budget: %w", err)
 		}
 		if budget.Validate() != nil || budget.Currency != preparation.ProjectRate.Currency {
-			return 0, "", domain.NewError(domain.CodeInvalidState, "project model rate currency does not match the budget")
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "project model rate currency does not match the budget")
 		}
 		totals, err := loadProjectBudgetTotalsInTx(ctx, tx, call.ProjectID)
 		if err != nil {
-			return 0, "", err
+			return adaptiveModelBudgetCapacity{}, err
 		}
 		if totals.HasUnknown {
-			return 0, "", domain.NewError(domain.CodeInvalidState, "project model usage is unknown and requires reconciliation")
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInvalidState, "project model usage is unknown and requires reconciliation")
 		}
 		if totals.LedgerCount > 0 && totals.LedgerCurrency != budget.Currency {
-			return 0, "", domain.NewError(domain.CodeInternal, "project budget currency does not match its ledger")
+			return adaptiveModelBudgetCapacity{}, domain.NewError(domain.CodeInternal, "project budget currency does not match its ledger")
 		}
 		remainingMicros := int64(0)
 		if totals.SpentMicros <= budget.LimitMicros && totals.ReservedMicros <= budget.LimitMicros-totals.SpentMicros {
 			remainingMicros = budget.LimitMicros - totals.SpentMicros - totals.ReservedMicros
 		}
-		limitTokens = maxAffordableProjectOutputTokens(*preparation.ProjectRate, preparation.InputTokenReservation, limitTokens, remainingMicros)
+		capacity.dimensions["project"] = maxAffordableProjectOutputTokens(*preparation.ProjectRate,
+			preparation.InputTokenReservation, preparation.StaticSafeTokens, remainingMicros)
 	}
-	return limitTokens, taskProjectID, nil
+	limitTokens := preparation.StaticSafeTokens
+	for _, available := range capacity.dimensions {
+		limitTokens = min(limitTokens, available)
+	}
+	capacity.safeTokens = limitTokens
+	capacity.projectID = taskProjectID
+	return capacity, nil
 }
 
 func maxAffordableProjectOutputTokens(rate project.RateSnapshot, inputTokens, upperTokens, remainingMicros int64) int64 {

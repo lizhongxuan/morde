@@ -75,6 +75,36 @@ func TestCloudDSHTaskProfileToolDefinitionsFiltersWebResearchTools(t *testing.T)
 	}
 }
 
+func TestCloudDSHTaskProfileToolDefinitionsAllowsBoundedParallelNewsResearch(t *testing.T) {
+	definitions := []app.AgentToolDefinition{
+		profileTestTool("file_read"),
+		profileTestTool(cloudDSHWebResearchSearchToolName),
+		profileTestTool("ask_user_question"),
+		profileTestTool(cloudDSHWebResearchReadToolName),
+		profileTestTool("dsh_delegate"),
+		profileTestTool("dsh_job_list"),
+	}
+	value := task.Task{ConversationContext: &task.ConversationContext{
+		AgentToolProfile: task.AgentToolProfileWebResearchParallel,
+	}}
+
+	got, allowChildren, err := cloudDSHTaskProfileToolDefinitions(value, definitions)
+	if err != nil {
+		t.Fatalf("apply parallel web research profile: %v", err)
+	}
+	if !allowChildren {
+		t.Fatal("parallel web research profile must expose the existing DSH child-agent path")
+	}
+	wantNames := []string{
+		cloudDSHWebResearchSearchToolName,
+		"ask_user_question",
+		cloudDSHWebResearchReadToolName,
+	}
+	if gotNames := profileToolNames(got); !reflect.DeepEqual(gotNames, wantNames) {
+		t.Fatalf("filtered base tools = %v, want %v", gotNames, wantNames)
+	}
+}
+
 func TestCloudDSHTaskProfileToolDefinitionsRequiresBothAuthorizedWebTools(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -194,6 +224,14 @@ func TestCloudDSHTaskProfileSkipsPersonalContextOnlyForInitialWebResearch(t *tes
 			value: task.Task{ConversationContext: &task.ConversationContext{
 				Scope:            "personal",
 				AgentToolProfile: task.AgentToolProfileWebResearch,
+			}},
+			want: true,
+		},
+		{
+			name: "initial parallel web research",
+			value: task.Task{ConversationContext: &task.ConversationContext{
+				Scope:            "personal",
+				AgentToolProfile: task.AgentToolProfileWebResearchParallel,
 			}},
 			want: true,
 		},

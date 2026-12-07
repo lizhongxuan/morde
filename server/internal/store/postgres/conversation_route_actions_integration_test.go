@@ -195,7 +195,7 @@ func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) 
 	snapshot.Context.ModelID = claim.Input.ModelID
 	rawDecision := `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"今天科技新闻","category":"news","time_range":"day"}}`
 	decision := app.ParseConversationRouteDecisionForContext(rawDecision, snapshot.Context)
-	if decision.Action != app.ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch {
+	if decision.Action != app.ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearchParallel {
 		t.Fatalf("search route decision = %+v", decision)
 	}
 	if err := f.store.ApplyConversationRoute(ctx, claim, snapshot, decision); err != nil {
@@ -203,7 +203,7 @@ func TestConversationRoutePersistsValidatedWebResearchToolProfile(t *testing.T) 
 	}
 	claimed, found, err := f.store.ClaimNextTask(ctx, "web-research-profile-worker", time.Minute)
 	if err != nil || !found || claimed.ConversationContext == nil ||
-		claimed.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearch {
+		claimed.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel {
 		t.Fatalf("claimed search Task profile = %+v found=%t err=%v", claimed.ConversationContext, found, err)
 	}
 	if claimed.Authorization.Kind != f.authorization.Kind || claimed.Authorization.TokenID != f.authorization.TokenID ||

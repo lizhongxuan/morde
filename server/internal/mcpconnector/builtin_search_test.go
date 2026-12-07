@@ -12,7 +12,44 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
+
+func TestBuiltinSearchStageEventsContainOnlyBoundedTimingMetadata(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx, span := provider.Tracer("mcpconnector-test").Start(context.Background(), "web_read")
+	addBuiltinSearchStageEvent(ctx, "morde_web_read", "upstream_call", "failed", time.Now().Add(-1500*time.Millisecond))
+	span.End()
+	if err := provider.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ended := recorder.Ended()
+	if len(ended) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(ended))
+	}
+	events := ended[0].Events()
+	if len(events) != 1 || events[0].Name != "builtin_web_tool_stage" {
+		t.Fatalf("web stage events = %#v", events)
+	}
+	attributes := map[string]attribute.Value{}
+	for _, item := range events[0].Attributes {
+		attributes[string(item.Key)] = item.Value
+	}
+	if attributes["morde.phase"].AsString() != "upstream_call" ||
+		attributes["morde.tool_name"].AsString() != "morde_web_read" ||
+		attributes["morde.status"].AsString() != "failed" || attributes["morde.web.duration_ms"].AsInt64() < 1000 {
+		t.Fatalf("unexpected bounded stage attributes: %#v", events[0].Attributes)
+	}
+	for _, item := range events[0].Attributes {
+		if item.Key == attribute.Key("url.full") || item.Key == attribute.Key("morde.query") {
+			t.Fatalf("sensitive web request data was added to stage event: %#v", events[0].Attributes)
+		}
+	}
+}
 
 func TestBuiltinSearchRejectsUnsafeConfigurationAndArguments(t *testing.T) {
 	for _, endpoint := range []string{"http://localhost:8189", "http://192.168.1.1:8189", "https://127.0.0.1:8189", "http://127.0.0.1:8189/path", "http://user@127.0.0.1:8189", "http://127.0.0.1:0"} {
@@ -124,11 +161,15 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 	if result, err := legacy.CallTool(context.Background(), "searxng_web_search", json.RawMessage(`{"query":"synthetic"}`)); err != nil || result.IsError {
 		t.Fatalf("old reader patch prevented search: result=%#v err=%v", result, err)
 	}
-	validReaderPatch := dateOnlyPatch +
+	readerPatchWithoutContentFailure := dateOnlyPatch +
 		"import { extractArticleHTML } from \"../../../patches/article-content.mjs\"; // MORDE_ARTICLE_CONTENT_V1\n" +
 		"extractArticleHTML(read.text)\n" +
 		"import { decodePageText } from \"../../../patches/page-encoding.mjs\"; // MORDE_PAGE_ENCODING_V1\n" +
 		"decodePageText(result.bytes, response.headers.get(\"content-type\"))\n"
+	validReaderPatch := readerPatchWithoutContentFailure +
+		"if (converted.kind === \"message\") { // MORDE_URL_READ_CONTENT_FAILURE_V1\n" +
+		"throw createContentError(\"Website content is not readable text.\", attempt.url);\n}\n" +
+		"throw createContentError(\"Website returned no readable text after conversion.\", attempt.url);\n"
 	if err := os.WriteFile(readerPath, []byte(validReaderPatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -169,6 +210,20 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 		t.Fatalf("missing encoding helper was accepted: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "patches", "page-encoding.mjs"), []byte("export function decodePageText() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readerPath, []byte(readerPatchWithoutContentFailure), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldContentSemantics, err := NewBuiltinSearchClient(node, script, "http://127.0.0.1:8189", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oldContentSemantics.CallTool(context.Background(), "web_url_read", json.RawMessage(`{"url":"https://example.org"}`));
+		err == nil || !strings.Contains(err.Error(), "unreadable-page patch") {
+		t.Fatalf("old success-on-empty reader semantics were allowed: %v", err)
+	}
+	if err := os.WriteFile(readerPath, []byte(validReaderPatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MORDE_SEARCH_PRIVATE_TEST", "private")

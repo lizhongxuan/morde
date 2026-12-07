@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
@@ -87,6 +88,17 @@ func reserveModelCallInTxWithState(ctx context.Context, tx pgx.Tx, request app.M
 		var err error
 		limit, maxConcurrent, err = lockPlatformModelBudget(ctx, tx, request.OwnerID)
 		if err != nil {
+			return err
+		}
+	}
+	if projectReservation != nil {
+		if request.PersonalModel || !project.ValidID(request.ProjectID) || projectReservation.ProjectID != request.ProjectID {
+			return domain.NewError(domain.CodeInvalidState, "project model budget reservation is required")
+		}
+		// Keep the account -> project/membership -> Task -> work-item budget order
+		// shared with adaptive Task budget preparation. Locking the project after
+		// the Task or work-item row could deadlock against a budget preparation.
+		if _, _, err := lockProjectForActorInTx(ctx, tx, request.OwnerID, request.ProjectID, project.RoleMember, false); err != nil {
 			return err
 		}
 	}
@@ -226,30 +238,72 @@ WHERE project_id=$1 AND source='terminal_delivery' AND call_id=$2 FOR UPDATE`,
 			return domain.NewError(domain.CodeQuotaExceeded, "model token budget exceeded")
 		}
 	}
-	var taskID any
+	budgetTaskID := ""
 	if request.Task != nil {
-		var taskUsed, taskLimit int64
-		if err := tx.QueryRow(ctx, `SELECT usage_model_tokens,budget_model_tokens FROM tasks WHERE id=$1`, request.Task.TaskID).Scan(&taskUsed, &taskLimit); err != nil {
+		budgetTaskID = request.Task.TaskID
+	} else if request.Review != nil {
+		budgetTaskID = request.Review.Claim.TaskID
+	} else if request.TerminalDelivery != nil {
+		budgetTaskID = request.TerminalDelivery.TaskID
+	}
+	if budgetTaskID != "" {
+		var taskUsed, taskLimit pgtype.Int8
+		var contractVersion int16
+		if err := tx.QueryRow(ctx, `SELECT t.usage_model_tokens,t.budget_model_tokens,COALESCE(scope.contract_version,0)::smallint
+FROM tasks t LEFT JOIN task_budget_scopes scope ON scope.task_id=t.id AND scope.owner_id=t.owner_id WHERE t.id=$1`,
+			budgetTaskID).Scan(&taskUsed, &taskLimit, &contractVersion); err != nil || !taskLimit.Valid || taskLimit.Int64 < 1 {
 			return domain.NewError(domain.CodeInvalidState, "task model usage is unavailable")
 		}
-		var pending int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(reserved_tokens),0) FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state IN ('prepared','dispatched')`, request.Task.TaskID).Scan(&pending); err != nil {
-			return fmt.Errorf("read task model reservations: %w", err)
+		if contractVersion == 1 {
+			if !taskUsed.Valid {
+				return domain.NewError(domain.CodeInvalidState, "task model usage is unknown and requires reconciliation")
+			}
+			var pending int64
+			var unknown bool
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(reserved_tokens) FILTER (WHERE state IN ('prepared','dispatched')),0),
+COALESCE(bool_or(state='unknown'),false) FROM model_call_ledger WHERE task_id=$1
+AND source IN ('task','review','terminal_delivery')`, budgetTaskID).Scan(&pending, &unknown); err != nil {
+				return fmt.Errorf("read Task work-chain model reservations: %w", err)
+			}
+			if unknown {
+				return domain.NewError(domain.CodeInvalidState, "task model usage is unknown and requires reconciliation")
+			}
+			if taskUsed.Int64 > taskLimit.Int64 || pending > taskLimit.Int64-taskUsed.Int64 ||
+				request.ReservedTokens > taskLimit.Int64-taskUsed.Int64-pending {
+				budgetErr := domain.NewError(domain.CodeQuotaExceeded, "task model token allocation is exhausted")
+				budgetErr.Details["reason"] = "task_model_budget_exhausted"
+				budgetErr.Details["task_budget_tokens"] = taskLimit.Int64
+				budgetErr.Details["task_usage_tokens"] = taskUsed.Int64
+				budgetErr.Details["task_pending_reserved_tokens"] = pending
+				budgetErr.Details["request_total_reserved_tokens"] = request.ReservedTokens
+				return budgetErr
+			}
+		} else if request.Task != nil {
+			if !taskUsed.Valid {
+				return domain.NewError(domain.CodeInvalidState, "task model usage is unavailable")
+			}
+			var pending int64
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(reserved_tokens),0) FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state IN ('prepared','dispatched')`, budgetTaskID).Scan(&pending); err != nil {
+				return fmt.Errorf("read task model reservations: %w", err)
+			}
+			if taskUsed.Int64 > taskLimit.Int64 || pending > taskLimit.Int64-taskUsed.Int64 ||
+				request.ReservedTokens > taskLimit.Int64-taskUsed.Int64-pending {
+				budgetErr := domain.NewError(domain.CodeQuotaExceeded, "task model token budget exceeded")
+				budgetErr.Details["reason"] = "task_model_budget_exhausted"
+				budgetErr.Details["task_budget_tokens"] = taskLimit.Int64
+				budgetErr.Details["task_usage_tokens"] = taskUsed.Int64
+				budgetErr.Details["task_pending_reserved_tokens"] = pending
+				budgetErr.Details["request_total_reserved_tokens"] = request.ReservedTokens
+				return budgetErr
+			}
 		}
-		if taskUsed > taskLimit || pending > taskLimit-taskUsed || request.ReservedTokens > taskLimit-taskUsed-pending {
-			budgetErr := domain.NewError(domain.CodeQuotaExceeded, "task model token budget exceeded")
-			budgetErr.Details["reason"] = "task_model_budget_exhausted"
-			budgetErr.Details["task_budget_tokens"] = taskLimit
-			budgetErr.Details["task_usage_tokens"] = taskUsed
-			budgetErr.Details["task_pending_reserved_tokens"] = pending
-			budgetErr.Details["request_total_reserved_tokens"] = request.ReservedTokens
-			return budgetErr
+		if err := lockAndCheckTaskWorkItemModelBudgets(ctx, tx, request.OwnerID, budgetTaskID, request.ReservedTokens); err != nil {
+			return err
 		}
-		taskID = request.Task.TaskID
-	} else if request.Review != nil {
-		taskID = request.Review.Claim.TaskID
-	} else if request.TerminalDelivery != nil {
-		taskID = request.TerminalDelivery.TaskID
+	}
+	var taskID any
+	if budgetTaskID != "" {
+		taskID = budgetTaskID
 	}
 	if projectReservation != nil {
 		if err := reserveProjectBudgetLedgerInTx(ctx, tx, *projectReservation); err != nil {
@@ -1348,18 +1402,8 @@ terminal_delivery_claim_generation,terminal_delivery_dispatch_started FROM model
 						responseRejected = domain.NewError(domain.CodeConflict, "terminal delivery model response source is no longer current")
 					}
 				}
-				if taskID != nil && settlement.Source == app.ModelCallTask {
-					var unknown bool
-					if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state='unknown')`, *taskID).Scan(&unknown); err != nil {
-						return fmt.Errorf("check unknown task model usage: %w", err)
-					}
-					if unknown {
-						_, err = tx.Exec(ctx, `UPDATE tasks SET usage_model_tokens=NULL,updated_at=clock_timestamp() WHERE id=$1 AND initiator_id=$2`, *taskID, settlement.OwnerID)
-					} else {
-						_, err = tx.Exec(ctx, `UPDATE tasks SET usage_model_tokens=COALESCE((SELECT SUM(input_tokens::numeric+output_tokens::numeric)
- FROM model_call_ledger WHERE task_id=$1 AND source='task' AND state='settled'),0),updated_at=clock_timestamp() WHERE id=$1 AND initiator_id=$2`, *taskID, settlement.OwnerID)
-					}
-					if err != nil {
+				if taskID != nil && isTaskAttributedModelCallSource(settlement.Source) {
+					if err := refreshTaskModelUsageForCallInTx(ctx, tx, *taskID, settlement.OwnerID, settlement.Source); err != nil {
 						return fmt.Errorf("rebuild late task model usage: %w", err)
 					}
 				}
@@ -1420,14 +1464,8 @@ terminal_delivery_claim_generation,terminal_delivery_dispatch_started FROM model
 				responseRejected = domain.NewError(domain.CodeConflict, "terminal delivery model response source is no longer current")
 			}
 		}
-		if taskID != nil && settlement.Source == app.ModelCallTask {
-			if settlement.Unknown {
-				_, err = tx.Exec(ctx, `UPDATE tasks SET usage_model_tokens=NULL,updated_at=now() WHERE id=$1 AND initiator_id=$2`, *taskID, settlement.OwnerID)
-			} else {
-				_, err = tx.Exec(ctx, `UPDATE tasks SET usage_model_tokens=usage_model_tokens+$3,updated_at=now() WHERE id=$1 AND initiator_id=$2`,
-					*taskID, settlement.OwnerID, settlement.Usage.InputTokens+settlement.Usage.OutputTokens)
-			}
-			if err != nil {
+		if taskID != nil && isTaskAttributedModelCallSource(settlement.Source) {
+			if err := refreshTaskModelUsageForCallInTx(ctx, tx, *taskID, settlement.OwnerID, settlement.Source); err != nil {
 				return fmt.Errorf("settle task model usage: %w", err)
 			}
 		}

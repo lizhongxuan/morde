@@ -413,6 +413,9 @@ ORDER BY version DESC LIMIT 1 FOR UPDATE`, current.ID, currentRevision, blockedS
 		if err != nil {
 			return fmt.Errorf("encode Task gate parked event: %w", err)
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, current.ID, nil); err != nil {
+			return err
+		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',current_step=$4,waiting_reason=$5,
 `+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,

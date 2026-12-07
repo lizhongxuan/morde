@@ -21,6 +21,10 @@ import (
 // Depth counts delegation hops from the root, which has depth zero.
 const DefaultMaxSubagentDepth = 2
 
+// AgentChildSessionMaxPerParentLimit bounds caller-selected sibling limits. A
+// zero MaxChildren retains the task-wide default enforced by the store.
+const AgentChildSessionMaxPerParentLimit = 16
+
 // Agent child summaries follow OpenClaw's 16,000 UTF-16 code-unit persisted
 // summary default. The byte ceiling is a transport/storage guard, not a token
 // budget; the complete child result is persisted separately.
@@ -66,6 +70,7 @@ type AgentChildSessionCreate struct {
 	Summary                       string
 	AllowedTools                  []string
 	Background                    bool
+	MaxChildren                   int
 }
 
 type AgentChildSessionStore interface {
@@ -178,6 +183,7 @@ type AgentChildSessionCommand struct {
 	Summary                       string
 	AllowedTools                  []string
 	Background                    bool
+	MaxChildren                   int
 }
 
 type AgentChildSessionCancelCommand struct {
@@ -401,7 +407,8 @@ func (s *AgentChildSessionService) Create(ctx context.Context, command AgentChil
 		command.RootCheckpointThroughSequence < -1 ||
 		len(command.Arguments) == 0 || len(command.Arguments) > 64*1024 || !argumentsValid ||
 		invalidCheckpointLabel(strings.TrimSpace(command.Title), 120) || !ValidAgentChildSummary(command.Summary) ||
-		!validAgentChildToolNames(command.AllowedTools) {
+		!validAgentChildToolNames(command.AllowedTools) || command.MaxChildren < 0 ||
+		command.MaxChildren > AgentChildSessionMaxPerParentLimit {
 		return AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session fields are invalid")
 	}
 	allowedTools := append([]string{}, command.AllowedTools...)
@@ -429,7 +436,7 @@ func (s *AgentChildSessionService) Create(ctx context.Context, command AgentChil
 		StepID: stepID, SessionID: "child_" + stepID,
 		RootCheckpointThroughSequence: command.RootCheckpointThroughSequence,
 		Title:                         strings.TrimSpace(command.Title), Summary: strings.TrimSpace(command.Summary), AllowedTools: allowedTools,
-		Background: command.Background,
+		Background: command.Background, MaxChildren: command.MaxChildren,
 	})
 }
 

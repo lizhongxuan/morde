@@ -1716,6 +1716,9 @@ INSERT INTO tasks (
 	if err != nil {
 		return fmt.Errorf("insert task: %w", err)
 	}
+	if err := insertTaskBudgetScope(ctx, tx, value); err != nil {
+		return err
+	}
 	if value.ProjectID != "" && value.WorkspaceID != "" {
 		if err := pinProjectTaskWorkspaceGrant(ctx, tx, value.ID, value.ProjectID, value.InitiatorID,
 			value.WorkspaceOwnerID, value.WorkspaceID); err != nil {

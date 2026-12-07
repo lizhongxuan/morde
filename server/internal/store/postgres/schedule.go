@@ -25,13 +25,47 @@ import (
 const scheduleColumns = `id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
 budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes, auth_client_installation_id,
 misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy, origin_conversation_id`
+personal_rule_binding, observation_config_hash, baseline_fingerprint, created_at, updated_at, execution_policy, origin_conversation_id,
+budget_policy_version, budget_protection_calibration_version, budget_protection_window_seconds,
+budget_protection_max_active_seconds, budget_protection_max_tool_calls, budget_protection_max_model_tokens`
 
 func storedScheduleExecutionPolicy(value schedule.ExecutionPolicy) schedule.ExecutionPolicy {
 	if value == "" {
 		return schedule.ExecutionPolicyStandard
 	}
 	return value
+}
+
+func storedScheduleBudgetPolicy(value schedule.BudgetPolicyVersion) schedule.BudgetPolicyVersion {
+	if value == "" {
+		return schedule.BudgetPolicyLegacyFixed
+	}
+	return value
+}
+
+func scheduleBudgetProtectionValues(value schedule.Schedule) []any {
+	policy := storedScheduleBudgetPolicy(value.BudgetPolicyVersion)
+	if value.BudgetProtection == nil {
+		return []any{string(policy), nil, nil, nil, nil, nil}
+	}
+	protection := value.BudgetProtection
+	return []any{string(policy), protection.CalibrationVersion, protection.WindowSeconds,
+		protection.MaxActiveSeconds, protection.MaxToolCalls, protection.MaxModelTokens}
+}
+
+func setScheduledTaskBudgetContract(ctx context.Context, tx pgx.Tx, taskID, ownerID string, policy schedule.BudgetPolicyVersion) error {
+	if policy != schedule.BudgetPolicyAutoRenew {
+		return domain.InvalidArgument("task_budget_scope", "scheduled Task budget policy is invalid")
+	}
+	tag, err := tx.Exec(ctx, `UPDATE task_budget_scopes SET contract_version=1,policy_version=$3
+WHERE task_id=$1 AND owner_id=$2 AND contract_version=0 AND policy_version='legacy.fixed.v0'`, taskID, ownerID, string(policy))
+	if err != nil {
+		return fmt.Errorf("set scheduled Task budget contract: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "scheduled Task budget contract changed")
+	}
+	return nil
 }
 
 type scheduleRowScanner interface {
@@ -41,6 +75,9 @@ type scheduleRowScanner interface {
 func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, record app.IdempotencyRecord) (schedule.Schedule, bool, error) {
 	if value.FileDeliveryIntent == "" {
 		value.FileDeliveryIntent = task.FileDeliveryNone
+	}
+	if value.BudgetPolicyVersion == "" {
+		value.BudgetPolicyVersion = schedule.BudgetPolicyLegacyFixed
 	}
 	if record.OwnerID != value.OwnerID || record.ResourceID != value.ID || !schedule.ValidID(value.ID) || !domain.ValidUserID(value.OwnerID) {
 		return schedule.Schedule{}, false, domain.InvalidArgument("schedule", "schedule owner or idempotency fields are invalid")
@@ -112,19 +149,24 @@ func (s *Store) CreateSchedule(ctx context.Context, value schedule.Schedule, rec
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO schedules (
-id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
-budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes,
-auth_client_installation_id, misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
-personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy, origin_conversation_id
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)`,
+		insertArgs := []any{
 			value.ID, value.OwnerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID, value.Title, value.Objective,
 			string(value.FileDeliveryIntent), timing,
 			value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens, value.Authorization.Kind,
 			value.Authorization.TokenID, nonNilStrings(value.Authorization.Scopes), nullableText(value.Authorization.ClientInstallationID), string(value.MisfirePolicy),
 			notificationEventStrings(value.NotificationEvents), value.NextOccurrenceKey,
 			nullableTimestamp(value.NextRunAt), nullableTimestamp(value.NextCheckAt), observation,
-			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy), value.OriginConversationID)
+			personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(value.ExecutionPolicy), value.OriginConversationID,
+		}
+		insertArgs = append(insertArgs, scheduleBudgetProtectionValues(value)...)
+		_, err = tx.Exec(ctx, `INSERT INTO schedules (
+id, owner_id, version, status, execution_epoch, host_id, model_id, title, objective, file_delivery_intent, timing,
+budget_active_seconds, budget_tool_calls, budget_model_tokens, auth_kind, auth_token_id, auth_scopes,
+auth_client_installation_id, misfire_policy, notification_events, next_occurrence_key, next_run_at, next_check_at, observation_spec,
+personal_rule_binding, observation_config_hash, baseline_fingerprint, execution_policy, origin_conversation_id,
+budget_policy_version,budget_protection_calibration_version,budget_protection_window_seconds,
+ budget_protection_max_active_seconds,budget_protection_max_tool_calls,budget_protection_max_model_tokens
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35)`, insertArgs...)
 		if err != nil {
 			return fmt.Errorf("create schedule: %w", err)
 		}
@@ -647,6 +689,18 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 				return fmt.Errorf("check overlapping schedule run: %w", err)
 			}
 		}
+		if occurrence.Status == schedule.RunQueued && value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+			if err := checkScheduleBudgetReservationInTx(ctx, tx, value.ID, "", value.Budget, time.Now().UTC()); err != nil {
+				switch {
+				case errors.Is(err, errScheduleBudgetUsageUnknown), errors.Is(err, errScheduleBudgetProtectionExceeded):
+					reason := schedule.SkipBudgetProtection
+					occurrence.Status, occurrence.SkipReason, occurrence.CoalescedCount = schedule.RunSkipped, &reason, 0
+					taskID = ""
+				default:
+					return err
+				}
+			}
+		}
 		if occurrence.Status == schedule.RunQueued {
 			if value.HostID != "" {
 				if err := lockAIHost(ctx, tx, value.HostID, value.OwnerID); err != nil {
@@ -734,19 +788,35 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1 FOR UPDATE OF t`, value.ID).Scan(&p
 				personalRuleValidationStatus = schedule.PersonalRuleRevoked
 			}
 		}
+		protectionSnapshot := scheduleBudgetProtectionValues(value)
 		_, err = tx.Exec(ctx, `INSERT INTO schedule_runs (
 id,schedule_id,owner_id,schedule_version,occurrence_key,scheduled_at,coalesced_count,status,skip_reason,task_id,notification_events,
 observation_spec,personal_rule_binding,personal_rule_validation_status,personal_rule_validated_at,personal_rule_revoked_at,
-observation_config_hash,observation_outcome,observation_fingerprint,finished_at
+observation_config_hash,observation_outcome,observation_fingerprint,finished_at,
+budget_policy_version,budget_protection_calibration_version,budget_protection_window_seconds,
+budget_protection_max_active_seconds,budget_protection_max_tool_calls,budget_protection_max_model_tokens
 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
   CASE WHEN $14='validated' THEN clock_timestamp() ELSE NULL END,
   CASE WHEN $14='revoked' THEN clock_timestamp() ELSE NULL END,
-  $15,'unknown','',CASE WHEN $8 IN ('skipped','missed') THEN clock_timestamp() ELSE NULL END)`, runID, value.ID, value.OwnerID, value.Version,
+  $15,'unknown','',CASE WHEN $8 IN ('skipped','missed') THEN clock_timestamp() ELSE NULL END,
+  $16,$17,$18,$19,$20,$21)`, runID, value.ID, value.OwnerID, value.Version,
 			occurrence.Key, scheduledAt, occurrence.CoalescedCount, string(occurrence.Status), skipReason,
 			taskIDValue, notificationEventStrings(commit.NotificationEvents), observation, personalRuleBinding,
-			string(personalRuleValidationStatus), value.ObservationConfigHash)
+			string(personalRuleValidationStatus), value.ObservationConfigHash,
+			protectionSnapshot[0], protectionSnapshot[1], protectionSnapshot[2],
+			protectionSnapshot[3], protectionSnapshot[4], protectionSnapshot[5])
 		if err != nil {
 			return fmt.Errorf("record schedule occurrence: %w", err)
+		}
+		if taskID != "" {
+			if err := attachTaskBudgetScheduleScope(ctx, tx, taskID, value.OwnerID, value.ID, runID, value.Version); err != nil {
+				return err
+			}
+			if value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+				if err := setScheduledTaskBudgetContract(ctx, tx, taskID, value.OwnerID, value.BudgetPolicyVersion); err != nil {
+					return err
+				}
+			}
 		}
 		var completedDefinitionVersion int64
 		if personalRuleRevoked {
@@ -894,7 +964,10 @@ ORDER BY r.created_at DESC,r.id DESC LIMIT 1`, id, ownerID))
 func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	var value schedule.Schedule
 	var status, authKind, misfirePolicy, executionPolicy string
+	var budgetPolicyVersion string
 	var authClientInstallationID pgtype.Text
+	var budgetProtectionCalibrationVersion pgtype.Text
+	var budgetProtectionWindowSeconds, budgetProtectionMaxActiveSeconds, budgetProtectionMaxToolCalls, budgetProtectionMaxModelTokens pgtype.Int8
 	var timingJSON, observationJSON, personalRuleBindingJSON []byte
 	var authScopes, notificationEvents []string
 	var nextRunAt, nextCheckAt, createdAt, updatedAt pgtype.Timestamptz
@@ -902,7 +975,9 @@ func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	err := row.Scan(&value.ID, &value.OwnerID, &value.Version, &status, &value.ExecutionEpoch, &hostID, &value.ModelID,
 		&value.Title, &value.Objective, &value.FileDeliveryIntent, &timingJSON, &value.Budget.ActiveSeconds, &value.Budget.ToolCalls, &value.Budget.ModelTokens,
 		&authKind, &value.Authorization.TokenID, &authScopes, &authClientInstallationID, &misfirePolicy, &notificationEvents, &value.NextOccurrenceKey,
-		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy, &value.OriginConversationID)
+		&nextRunAt, &nextCheckAt, &observationJSON, &personalRuleBindingJSON, &value.ObservationConfigHash, &value.BaselineFingerprint, &createdAt, &updatedAt, &executionPolicy, &value.OriginConversationID,
+		&budgetPolicyVersion, &budgetProtectionCalibrationVersion, &budgetProtectionWindowSeconds,
+		&budgetProtectionMaxActiveSeconds, &budgetProtectionMaxToolCalls, &budgetProtectionMaxModelTokens)
 	if err != nil {
 		return schedule.Schedule{}, err
 	}
@@ -927,6 +1002,22 @@ func scanSchedule(row scheduleRowScanner) (schedule.Schedule, error) {
 	value.HostID = hostID.String
 	value.MisfirePolicy = schedule.MisfirePolicy(misfirePolicy)
 	value.ExecutionPolicy = schedule.ExecutionPolicy(executionPolicy)
+	value.BudgetPolicyVersion = schedule.BudgetPolicyVersion(budgetPolicyVersion)
+	if value.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew {
+		if !budgetProtectionCalibrationVersion.Valid || !budgetProtectionWindowSeconds.Valid || !budgetProtectionMaxActiveSeconds.Valid ||
+			!budgetProtectionMaxToolCalls.Valid || !budgetProtectionMaxModelTokens.Valid {
+			return schedule.Schedule{}, fmt.Errorf("schedule budget protection snapshot is incomplete")
+		}
+		value.BudgetProtection = &schedule.BudgetProtection{
+			CalibrationVersion: budgetProtectionCalibrationVersion.String,
+			WindowSeconds:      budgetProtectionWindowSeconds.Int64,
+			MaxActiveSeconds:   budgetProtectionMaxActiveSeconds.Int64,
+			MaxToolCalls:       budgetProtectionMaxToolCalls.Int64,
+			MaxModelTokens:     budgetProtectionMaxModelTokens.Int64,
+		}
+	} else if value.BudgetPolicyVersion != schedule.BudgetPolicyLegacyFixed {
+		return schedule.Schedule{}, fmt.Errorf("schedule budget policy version is invalid")
+	}
 	value.Authorization.Kind = authKind
 	value.Authorization.Scopes = append([]string(nil), authScopes...)
 	value.Authorization.ClientInstallationID = authClientInstallationID.String
@@ -974,6 +1065,9 @@ func scanRunWithTask(row scheduleRowScanner) (schedule.Run, error) {
 	}
 	if skipReason.Valid {
 		reason := schedule.SkipReason(skipReason.String)
+		if !reason.Valid() {
+			return schedule.Run{}, fmt.Errorf("schedule run skip reason is invalid")
+		}
 		value.SkipReason = &reason
 	}
 	if taskID.Valid {
@@ -1014,15 +1108,19 @@ func updateScheduleRow(ctx context.Context, tx pgx.Tx, ownerID string, value sch
 	if err != nil {
 		return err
 	}
-	command, err := tx.Exec(ctx, `UPDATE schedules SET version=$3,status=$4,execution_epoch=$5,host_id=$6,model_id=$7,title=$8,objective=$9,file_delivery_intent=$10,timing=$11,
-budget_active_seconds=$12,budget_tool_calls=$13,budget_model_tokens=$14,auth_kind=$15,auth_token_id=$16,auth_scopes=$17,
-auth_client_installation_id=$18,misfire_policy=$19,notification_events=$20,next_occurrence_key=$21,next_run_at=$22,next_check_at=$23,observation_spec=$24,
-personal_rule_binding=$25,observation_config_hash=$26,baseline_fingerprint=$27,execution_policy=$28,updated_at=clock_timestamp()
-		WHERE id=$1 AND owner_id=$2`, value.ID, ownerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID,
+	updateArgs := []any{value.ID, ownerID, value.Version, string(value.Status), value.ExecutionEpoch, nullableText(value.HostID), value.ModelID,
 		value.Title, value.Objective, string(value.FileDeliveryIntent), timing, value.Budget.ActiveSeconds, value.Budget.ToolCalls, value.Budget.ModelTokens,
 		value.Authorization.Kind, value.Authorization.TokenID, nonNilStrings(value.Authorization.Scopes), nullableText(value.Authorization.ClientInstallationID), string(value.MisfirePolicy),
 		notificationEventStrings(value.NotificationEvents), value.NextOccurrenceKey, nullableTimestamp(value.NextRunAt), nullableTimestamp(value.NextCheckAt),
-		observation, personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(storedScheduleExecutionPolicy(value.ExecutionPolicy)))
+		observation, personalRuleBinding, value.ObservationConfigHash, value.BaselineFingerprint, string(storedScheduleExecutionPolicy(value.ExecutionPolicy))}
+	updateArgs = append(updateArgs, scheduleBudgetProtectionValues(value)...)
+	command, err := tx.Exec(ctx, `UPDATE schedules SET version=$3,status=$4,execution_epoch=$5,host_id=$6,model_id=$7,title=$8,objective=$9,file_delivery_intent=$10,timing=$11,
+budget_active_seconds=$12,budget_tool_calls=$13,budget_model_tokens=$14,auth_kind=$15,auth_token_id=$16,auth_scopes=$17,
+auth_client_installation_id=$18,misfire_policy=$19,notification_events=$20,next_occurrence_key=$21,next_run_at=$22,next_check_at=$23,observation_spec=$24,
+personal_rule_binding=$25,observation_config_hash=$26,baseline_fingerprint=$27,execution_policy=$28,
+budget_policy_version=$29,budget_protection_calibration_version=$30,budget_protection_window_seconds=$31,
+budget_protection_max_active_seconds=$32,budget_protection_max_tool_calls=$33,budget_protection_max_model_tokens=$34,updated_at=clock_timestamp()
+		WHERE id=$1 AND owner_id=$2`, updateArgs...)
 	if err != nil {
 		return fmt.Errorf("update schedule: %w", err)
 	}
@@ -1096,6 +1194,282 @@ func validateScheduleNotificationEvents(values []schedule.NotificationEvent) err
 		seen[value] = struct{}{}
 	}
 	return nil
+}
+
+var (
+	errScheduleBudgetProtectionUnavailable = errors.New("schedule budget protection is unavailable")
+	errScheduleBudgetUsageUnknown          = errors.New("schedule budget usage is unknown")
+	errScheduleBudgetProtectionExceeded    = errors.New("schedule budget protection is exhausted")
+)
+
+type scheduleBudgetRunSnapshot struct {
+	policyVersion schedule.BudgetPolicyVersion
+	protection    *schedule.BudgetProtection
+}
+
+func checkScheduleBudgetReservationInTx(ctx context.Context, tx pgx.Tx, scheduleID, taskID string, proposedBudget task.Budget, now time.Time) error {
+	if ctx == nil || tx == nil || !schedule.ValidID(scheduleID) || now.IsZero() {
+		return domain.InvalidArgument("schedule_budget", "schedule budget protection identity is invalid")
+	}
+	if taskID != "" && !domain.ValidTaskID(taskID) {
+		return domain.InvalidArgument("schedule_budget", "scheduled Task identity is invalid")
+	}
+	if err := proposedBudget.Validate(); err != nil {
+		return domain.InvalidArgument("budget", err.Error())
+	}
+
+	// Caller holds the schedule row lock. Every schedule reservation/revision
+	// locks schedule first, then scheduled Tasks in stable ID order. No project
+	// or work-item row is acquired here; AR05 continues that lock order afterward.
+	var ownerID, status, policyVersion string
+	var protectionCalibration pgtype.Text
+	var protectionWindow, protectionActive, protectionTools, protectionTokens pgtype.Int8
+	err := tx.QueryRow(ctx, `SELECT owner_id,status,budget_policy_version,
+budget_protection_calibration_version,budget_protection_window_seconds,budget_protection_max_active_seconds,
+budget_protection_max_tool_calls,budget_protection_max_model_tokens
+FROM schedules WHERE id=$1`, scheduleID).Scan(&ownerID, &status, &policyVersion, &protectionCalibration,
+		&protectionWindow, &protectionActive, &protectionTools, &protectionTokens)
+	if err != nil {
+		return fmt.Errorf("read schedule budget protection: %w", err)
+	}
+	if policyVersion != string(schedule.BudgetPolicyAutoRenew) || !protectionCalibration.Valid || !protectionWindow.Valid ||
+		!protectionActive.Valid || !protectionTools.Valid || !protectionTokens.Valid {
+		return errScheduleBudgetProtectionUnavailable
+	}
+	protection := schedule.BudgetProtection{CalibrationVersion: protectionCalibration.String,
+		WindowSeconds: protectionWindow.Int64, MaxActiveSeconds: protectionActive.Int64,
+		MaxToolCalls: protectionTools.Int64, MaxModelTokens: protectionTokens.Int64}
+	if err := protection.Validate(task.Budget{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: 1}); err != nil {
+		return fmt.Errorf("%w: stored schedule protection is invalid", errScheduleBudgetProtectionUnavailable)
+	}
+	if taskID == "" && status != string(schedule.StatusEnabled) {
+		return fmt.Errorf("%w: schedule is not enabled for a new occurrence", errScheduleBudgetProtectionUnavailable)
+	}
+	if taskID != "" && status != string(schedule.StatusEnabled) && status != string(schedule.StatusDisabled) &&
+		status != string(schedule.StatusCompleted) {
+		return fmt.Errorf("%w: scheduled Task cannot continue under this schedule state", errScheduleBudgetProtectionUnavailable)
+	}
+
+	windowStart := now.UTC().Add(-time.Duration(protection.WindowSeconds) * time.Second)
+	lockedTasks := make(map[string]task.Status)
+	lockedSnapshots := make(map[string]scheduleBudgetRunSnapshot)
+	rows, err := tx.Query(ctx, `SELECT r.schedule_version,scope.schedule_version,t.id,t.status,r.budget_policy_version,r.budget_protection_calibration_version,
+r.budget_protection_window_seconds,r.budget_protection_max_active_seconds,r.budget_protection_max_tool_calls,r.budget_protection_max_model_tokens
+FROM task_budget_scopes scope
+JOIN tasks t ON t.id=scope.task_id AND t.owner_id=scope.owner_id
+JOIN schedule_runs r ON r.id=scope.schedule_run_id AND r.schedule_id=scope.schedule_id AND r.owner_id=scope.owner_id
+WHERE scope.schedule_id=$1
+ORDER BY t.id FOR UPDATE OF t`, scheduleID)
+	if err != nil {
+		return fmt.Errorf("lock Tasks in schedule budget scope: %w", err)
+	}
+	for rows.Next() {
+		var id, taskStatus, runPolicy string
+		var runVersion, scopeVersion int64
+		var calibration pgtype.Text
+		var window, active, tools, tokens pgtype.Int8
+		if err := rows.Scan(&runVersion, &scopeVersion, &id, &taskStatus, &runPolicy, &calibration, &window, &active, &tools, &tokens); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan schedule budget scope lock: %w", err)
+		}
+		if runVersion != scopeVersion {
+			rows.Close()
+			return fmt.Errorf("%w: scheduled Task version snapshot is inconsistent", errScheduleBudgetProtectionUnavailable)
+		}
+		lockedTasks[id] = task.Status(taskStatus)
+		if runPolicy == string(schedule.BudgetPolicyAutoRenew) && calibration.Valid && window.Valid && active.Valid && tools.Valid && tokens.Valid {
+			lockedSnapshots[id] = scheduleBudgetRunSnapshot{policyVersion: schedule.BudgetPolicyVersion(runPolicy),
+				protection: &schedule.BudgetProtection{CalibrationVersion: calibration.String, WindowSeconds: window.Int64,
+					MaxActiveSeconds: active.Int64, MaxToolCalls: tools.Int64, MaxModelTokens: tokens.Int64}}
+		} else {
+			lockedSnapshots[id] = scheduleBudgetRunSnapshot{policyVersion: schedule.BudgetPolicyVersion(runPolicy)}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate schedule budget scope locks: %w", err)
+	}
+	rows.Close()
+	if taskID != "" {
+		targetStatus, exists := lockedTasks[taskID]
+		if !exists {
+			return domain.NewError(domain.CodeNotFound, "scheduled Task budget scope not found")
+		}
+		if targetStatus != task.StatusRunning && targetStatus != task.StatusWaitingUser && targetStatus != task.StatusPaused {
+			return fmt.Errorf("%w: scheduled Task is no longer active", errScheduleBudgetProtectionUnavailable)
+		}
+		if !sameScheduleBudgetProtection(lockedSnapshots[taskID], protection) {
+			return fmt.Errorf("%w: scheduled Task policy snapshot changed", errScheduleBudgetProtectionUnavailable)
+		}
+	}
+
+	// Aggregate source ledgers by the immutable schedule scope. Unknown calls
+	// block until reconciled; prepared/dispatched calls and the unspent part of
+	// every active Task allocation remain reserved. Projection deltas are treated
+	// as in-window when they changed in the window because historical projections
+	// have no reliable per-event timestamp.
+	rows, err = tx.Query(ctx, `SELECT t.id,t.status,t.budget_active_seconds,t.budget_tool_calls,t.budget_model_tokens,
+t.usage_active_seconds,t.usage_tool_calls,t.usage_model_tokens,t.updated_at,
+COALESCE(model.settled_all,0)::bigint,COALESCE(model.settled_window,0)::bigint,
+COALESCE(model.pending,0)::bigint,COALESCE(model.has_unknown,false),
+COALESCE(tool.settled_all,0)::bigint,COALESCE(tool.settled_window,0)::bigint,
+COALESCE(tool.pending,0)::bigint,COALESCE(tool.has_unknown,false),
+COALESCE(active.interval_count,0)::bigint,COALESCE(active.lifetime_seconds,0)::bigint,COALESCE(active.window_seconds,0)::bigint
+FROM task_budget_scopes scope
+JOIN tasks t ON t.id=scope.task_id AND t.owner_id=scope.owner_id
+LEFT JOIN LATERAL (
+  SELECT COALESCE(SUM(input_tokens+output_tokens) FILTER (WHERE state='settled'),0) AS settled_all,
+         COALESCE(SUM(input_tokens+output_tokens) FILTER (WHERE state='settled' AND settled_at >= $3),0) AS settled_window,
+         COALESCE(SUM(reserved_tokens) FILTER (WHERE state IN ('prepared','dispatched')),0) AS pending,
+         COALESCE(bool_or(state='unknown'),false) AS has_unknown
+  FROM model_call_ledger WHERE task_id=t.id
+) model ON true
+LEFT JOIN LATERAL (
+  SELECT count(*) FILTER (WHERE state='settled') AS settled_all,
+         count(*) FILTER (WHERE state='settled' AND settled_at >= $3) AS settled_window,
+         count(*) FILTER (WHERE state IN ('reserved','dispatched')) AS pending,
+         COALESCE(bool_or(state='unknown'),false) AS has_unknown
+  FROM task_agent_tool_call_usage WHERE task_id=t.id
+) tool ON true
+LEFT JOIN LATERAL (
+  SELECT count(*) AS interval_count,
+         COALESCE(CEIL(SUM(GREATEST(0,EXTRACT(EPOCH FROM (LEAST(COALESCE(ended_at,$2),$2)-started_at))))),0)::bigint AS lifetime_seconds,
+         COALESCE(CEIL(SUM(GREATEST(0,EXTRACT(EPOCH FROM (LEAST(COALESCE(ended_at,$2),$2)-GREATEST(started_at,$3)))))
+           FILTER (WHERE started_at < $2 AND COALESCE(ended_at,$2) > $3)),0)::bigint AS window_seconds
+  FROM task_active_time_intervals WHERE task_id=t.id AND started_at < $2
+) active ON true
+WHERE scope.schedule_id=$1 ORDER BY t.id`, scheduleID, now.UTC(), windowStart)
+	if err != nil {
+		return fmt.Errorf("aggregate schedule budget ledgers: %w", err)
+	}
+	var activeWindow, toolWindow, tokenWindow, activePending, toolPending, tokenPending int64
+	targetFound := taskID == ""
+	for rows.Next() {
+		var id, taskStatus string
+		var allocatedActive, allocatedTools, allocatedTokens int64
+		var usedActive, usedTools int64
+		var usedTokens pgtype.Int8
+		var updatedAt time.Time
+		var modelSettledAll, modelSettledWindow, modelPending int64
+		var modelUnknown bool
+		var toolSettledAll, toolSettledWindow, toolInFlight int64
+		var toolUnknown bool
+		var intervalCount, intervalLifetime, intervalWindow int64
+		if err := rows.Scan(&id, &taskStatus, &allocatedActive, &allocatedTools, &allocatedTokens,
+			&usedActive, &usedTools, &usedTokens, &updatedAt, &modelSettledAll, &modelSettledWindow,
+			&modelPending, &modelUnknown, &toolSettledAll, &toolSettledWindow, &toolInFlight, &toolUnknown,
+			&intervalCount, &intervalLifetime, &intervalWindow); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan schedule budget ledger aggregate: %w", err)
+		}
+		if modelUnknown || toolUnknown {
+			rows.Close()
+			return errScheduleBudgetUsageUnknown
+		}
+		// The legacy Task projection is nullable while reconciliation is pending.
+		// A missing value is not equivalent to zero: it may represent model usage
+		// that has not been materialized in model_call_ledger yet, so protected
+		// schedules must fail closed until the projection is reconciled.
+		if !usedTokens.Valid {
+			rows.Close()
+			return errScheduleBudgetUsageUnknown
+		}
+		if id == taskID {
+			targetFound = true
+		}
+		projectedTokens := usedTokens.Int64
+		lifetimeTokens := maxInt64(modelSettledAll, projectedTokens)
+		windowTokens := modelSettledWindow
+		if projectedTokens > modelSettledAll && updatedAt.After(windowStart) {
+			windowTokens = addSaturating(windowTokens, projectedTokens-modelSettledAll)
+		}
+		lifetimeTools := maxInt64(toolSettledAll, usedTools)
+		windowTools := toolSettledWindow
+		if usedTools > toolSettledAll && updatedAt.After(windowStart) {
+			windowTools = addSaturating(windowTools, usedTools-toolSettledAll)
+		}
+		lifetimeActive := maxInt64(usedActive, intervalLifetime)
+		windowActive := intervalWindow
+		if usedActive > intervalLifetime && updatedAt.After(windowStart) {
+			windowActive = addSaturating(windowActive, usedActive-intervalLifetime)
+		} else if intervalCount == 0 && usedActive > 0 && updatedAt.After(windowStart) {
+			windowActive = usedActive
+		}
+		activeWindow = addSaturating(activeWindow, windowActive)
+		toolWindow = addSaturating(toolWindow, addSaturating(windowTools, toolInFlight))
+		tokenWindow = addSaturating(tokenWindow, addSaturating(windowTokens, modelPending))
+		if isScheduleBudgetTaskActive(taskStatus) {
+			budgetActive, budgetTools, budgetTokens := allocatedActive, allocatedTools, allocatedTokens
+			if id == taskID {
+				budgetActive, budgetTools, budgetTokens = proposedBudget.ActiveSeconds, proposedBudget.ToolCalls, proposedBudget.ModelTokens
+			}
+			activePending = addSaturating(activePending, remainingBudget(budgetActive, lifetimeActive, 0))
+			toolPending = addSaturating(toolPending, remainingBudget(budgetTools, lifetimeTools, toolInFlight))
+			tokenPending = addSaturating(tokenPending, remainingBudget(budgetTokens, lifetimeTokens, modelPending))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate schedule budget ledger aggregate: %w", err)
+	}
+	rows.Close()
+	if !targetFound {
+		return domain.NewError(domain.CodeNotFound, "scheduled Task budget scope not found")
+	}
+	if taskID == "" {
+		activePending = addSaturating(activePending, proposedBudget.ActiveSeconds)
+		toolPending = addSaturating(toolPending, proposedBudget.ToolCalls)
+		tokenPending = addSaturating(tokenPending, proposedBudget.ModelTokens)
+	}
+	if addSaturating(activeWindow, activePending) > protection.MaxActiveSeconds ||
+		addSaturating(toolWindow, toolPending) > protection.MaxToolCalls ||
+		addSaturating(tokenWindow, tokenPending) > protection.MaxModelTokens {
+		return errScheduleBudgetProtectionExceeded
+	}
+	return nil
+}
+
+func sameScheduleBudgetProtection(snapshot scheduleBudgetRunSnapshot, current schedule.BudgetProtection) bool {
+	if snapshot.policyVersion != schedule.BudgetPolicyAutoRenew || snapshot.protection == nil {
+		return false
+	}
+	return snapshot.protection.CalibrationVersion == current.CalibrationVersion && snapshot.protection.WindowSeconds == current.WindowSeconds &&
+		snapshot.protection.MaxActiveSeconds == current.MaxActiveSeconds && snapshot.protection.MaxToolCalls == current.MaxToolCalls &&
+		snapshot.protection.MaxModelTokens == current.MaxModelTokens
+}
+
+func remainingBudget(allocation, actual, inFlight int64) int64 {
+	remaining := allocation - actual - inFlight
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func addSaturating(left, right int64) int64 {
+	if right > 0 && left > math.MaxInt64-right {
+		return math.MaxInt64
+	}
+	if right < 0 && left < math.MinInt64-right {
+		return math.MinInt64
+	}
+	return left + right
+}
+
+func maxInt64(left, right int64) int64 {
+	if left > right {
+		return left
+	}
+	return right
+}
+
+func isScheduleBudgetTaskActive(status string) bool {
+	switch task.Status(status) {
+	case task.StatusQueued, task.StatusRunning, task.StatusWaitingUser, task.StatusPausing, task.StatusPaused, task.StatusCancelling:
+		return true
+	default:
+		return false
+	}
 }
 
 func notificationEventStrings(values []schedule.NotificationEvent) []string {

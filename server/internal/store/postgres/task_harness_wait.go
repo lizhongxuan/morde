@@ -382,6 +382,9 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 AND state='waiting'`, task
 				return err
 			}
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+			return err
+		}
 		var operationKeys []string
 		rows, err := tx.Query(ctx, `SELECT operation_key FROM task_operations WHERE task_id=$1 AND status='unknown' AND lease_version=$2 ORDER BY operation_key`, taskID, newVersion)
 		if err != nil {

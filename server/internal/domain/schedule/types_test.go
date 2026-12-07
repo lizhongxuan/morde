@@ -8,6 +8,28 @@ import (
 	"morde/server/internal/domain/task"
 )
 
+func TestBudgetProtectionRequiresVersionedCalibratedLimits(t *testing.T) {
+	initial := task.Budget{ActiveSeconds: 60, ToolCalls: 10, ModelTokens: 1000}
+	valid := BudgetProtection{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600,
+		MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 1000}
+	if err := valid.Validate(initial); err != nil {
+		t.Fatalf("valid schedule protection: %v", err)
+	}
+	for _, invalid := range []BudgetProtection{
+		{},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 0, MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 1000},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600, MaxActiveSeconds: 59, MaxToolCalls: 10, MaxModelTokens: 1000},
+		{CalibrationVersion: "calibration-2026-01", WindowSeconds: 3600, MaxActiveSeconds: 60, MaxToolCalls: 10, MaxModelTokens: 999},
+	} {
+		if err := invalid.Validate(initial); err == nil {
+			t.Fatalf("invalid schedule protection %#v was accepted", invalid)
+		}
+	}
+	if !SkipBudgetProtection.Valid() || SkipReason("overlap").Valid() == false || SkipReason("unexpected").Valid() {
+		t.Fatal("schedule run skip reason validation is incomplete")
+	}
+}
+
 func TestTimingValidationRequiresIANAZoneAndExplicitOnceOffset(t *testing.T) {
 	base := Timing{Kind: TimingOnce, RunAt: "2026-11-01T01:30:00-04:00", TimeZone: "America/New_York"}
 	if err := base.Validate(); err != nil {

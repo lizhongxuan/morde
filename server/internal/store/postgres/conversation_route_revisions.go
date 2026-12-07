@@ -91,6 +91,9 @@ WHERE task_id=$1 AND state='stopping' ORDER BY expected_revision LIMIT 1`, candi
 		if err != nil {
 			return err
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, candidate.TaskID, nil); err != nil {
+			return err
+		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',lease_version=lease_version+1,`+taskSettleActiveTimeAndClearAssignment+`,
 lease_owner='',lease_expires_at=NULL,waiting_reason='',finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()
@@ -416,6 +419,9 @@ WHERE id=$1 AND (task_id IS NULL OR task_id=$2) AND owner_id=$3 AND actor_id=$4 
 			if err := syncConversationDuplicateMessages(ctx, tx, revision.claim.Message.ID); err != nil {
 				return err
 			}
+		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, taskID, nil); err != nil {
+			return err
 		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='queued',current_revision=desired_revision,lease_version=lease_version+1,file_delivery_intent=$5,

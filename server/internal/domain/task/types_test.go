@@ -11,19 +11,41 @@ func TestBudgetValidate(t *testing.T) {
 	if err := (Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: DefaultModelTokens}).Validate(); err != nil {
 		t.Fatal(err)
 	}
+	if err := (Budget{ActiveSeconds: MaxCumulativeActiveSeconds, ToolCalls: MaxCumulativeToolCalls, ModelTokens: MaxModelTokens}).Validate(); err != nil {
+		t.Fatalf("valid renewed Task allocation rejected: %v", err)
+	}
 	for _, modelTokens := range []int64{50001, MaxModelTokens} {
 		if err := (Budget{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: modelTokens}).Validate(); err != nil {
 			t.Errorf("valid Task model token budget %d rejected: %v", modelTokens, err)
 		}
 	}
 	for _, budget := range []Budget{
-		{ActiveSeconds: 1801, ToolCalls: 100, ModelTokens: DefaultModelTokens},
-		{ActiveSeconds: 1, ToolCalls: 101, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: MaxCumulativeActiveSeconds + 1, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: MaxCumulativeToolCalls + 1, ModelTokens: DefaultModelTokens},
 		{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: MaxModelTokens + 1},
 		{ActiveSeconds: 0, ToolCalls: 1, ModelTokens: 1},
 	} {
 		if err := budget.Validate(); err == nil {
 			t.Errorf("budget %#v accepted", budget)
+		}
+	}
+}
+
+func TestInitialTaskBudgetRetainsLegacyCaps(t *testing.T) {
+	for _, budget := range []Budget{
+		{ActiveSeconds: 1800, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: 1, ModelTokens: MaxModelTokens},
+	} {
+		if err := budget.ValidateInitial(); err != nil {
+			t.Errorf("valid initial Task budget rejected: %v", err)
+		}
+	}
+	for _, budget := range []Budget{
+		{ActiveSeconds: 1801, ToolCalls: 100, ModelTokens: DefaultModelTokens},
+		{ActiveSeconds: 1, ToolCalls: 101, ModelTokens: DefaultModelTokens},
+	} {
+		if err := budget.ValidateInitial(); err == nil {
+			t.Errorf("legacy initial Task budget %#v accepted above its cap", budget)
 		}
 	}
 }

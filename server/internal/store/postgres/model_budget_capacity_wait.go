@@ -212,6 +212,9 @@ WHERE owner_id=$1 AND task_id=$2 AND budget_call_id=$3 AND slot_reserved_at IS N
 		if !task.CanTransition(task.StatusRunning, task.StatusWaitingUser) {
 			return domain.NewError(domain.CodeInvalidState, "model budget capacity Task transition is not permitted")
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, fence.TaskID, nil); err != nil {
+			return err
+		}
 		var eventSequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason=$7,`+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,
 finished_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()

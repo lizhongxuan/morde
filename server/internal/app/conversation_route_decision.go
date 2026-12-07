@@ -410,7 +410,7 @@ func parseConversationRouteTaskTitle(raw json.RawMessage) string {
 
 const conversationRouteAcceptancePlanInstructions = `"task_title" (≤80) for new/promoted tool work: action + target in the user's language. Optional "acceptance_plan" (≤200) is a natural first step only; it grants no authority or outcome. Ignore "task_start_plan" history as evidence.`
 
-const conversationRouteAgentToolProfileInstructions = `For action "new", set "agent_tool_profile":"web_research" when the complete Task needs public web search/page reading and synthesis, and can be finished with only those read-only web tools. Do not select it for project/local files, a desktop, personal history, private data, any write/change, delegation, or another non-web tool. It narrows the first DSH turn to web search/read and user clarification; it grants no authority. If unsure, omit it. For a direct eligible public lookup, action "tool" with morde_web_search/read remains a valid marker; the server validates and promotes it to the same restricted DSH Task.`
+const conversationRouteAgentToolProfileInstructions = `For action "new", use "web_research" for one focused public lookup and "web_research_parallel" for a news roundup or another request that needs independent public sources. The server upgrades a self-contained, time-sensitive news lookup to the parallel profile even if this field is omitted. Both profiles allow only public search/read and clarification; the parallel profile adds DSH delegation/job controls, and children inherit only those public web tools. Omit both profiles for private data, files, desktop, writes, or other tools. Direct public lookup with action "tool" is server-promoted to a restricted DSH Task.`
 
 const conversationRouteToolFieldInstructions = `For eligible public lookup, use action "tool" with a fixed tool_name and object tool_arguments; the server validates it and routes it to a restricted DSH Task. Omit tool fields otherwise; never reply with raw results.`
 
@@ -433,8 +433,8 @@ const conversationRoutePendingStopInstructions = `A pre-creation stop may target
 
 const conversationRouteJSONModeExample = `Return JSON only and include boolean "acknowledge". Examples: reply {"action":"reply","acknowledge":false,"reply":"你好"}; task {"action":"new","acknowledge":true,"file_delivery_intent":"none","acceptance_plan":"先检查再交付"}`
 const conversationRouteLookupExample = `; public news search {"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"...","category":"news","time_range":"day"}}. Use only relevant fields; tool_arguments is an object, not quoted JSON. A complete search request is not a clarification.`
-const conversationRouteWebResearchJSONModeExample = `For a complete Task requiring only public search/read and synthesis, use {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}; omit that profile whenever any non-web tool is needed.`
-const conversationRouteIndependentWebJSONModeExample = `; independent public-web-only task {"action":"new","acknowledge":true,"agent_tool_profile":"web_research"}. Omit profile for history, private data, files, desktop, writes or delegation.`
+const conversationRouteWebResearchJSONModeExample = `Use "web_research" for one focused lookup; news roundups with a date range use "web_research_parallel" so independent sources can be checked concurrently. A complete public lookup may use {"action":"new","agent_tool_profile":"web_research"}; omit profiles for non-web work.`
+const conversationRouteIndependentWebJSONModeExample = `; for an independent public lookup, use {"action":"new","agent_tool_profile":"web_research"}; news roundups with a date range use "web_research_parallel".`
 
 const conversationRouteDirectToolJSONModeExample = `Use morde_web_read for known public URLs or named public repos; keep the requested ref. Omit question and reply for tool decisions.`
 
@@ -1461,10 +1461,15 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 			answer.Question == "" && answer.Reply == "" && ValidConversationRouteDependencyIDs(answer.DependencyTaskIDs, candidates) &&
 			(!answer.ExplicitNew || len(answer.AggregateMessageIDs) == 0) &&
 			ValidConversationRouteAggregateIDs(answer.AggregateMessageIDs, aggregationCandidates) {
+			profile := answer.AgentToolProfile
+			if webResearchTaskEligible && answer.Acknowledge && len(answer.DependencyTaskIDs) == 0 &&
+				len(answer.AggregateMessageIDs) == 0 && conversationRouteRequestsNewsLookup(content) {
+				profile = task.AgentToolProfileWebResearchParallel
+			}
 			return ConversationRouteDecision{Action: ConversationRouteNew, Acknowledge: answer.Acknowledge,
 				TaskTitle: taskTitle, AcceptancePlan: acceptancePlan, FileDeliveryIntent: fileDeliveryIntent, ExplicitNew: answer.ExplicitNew,
 				DependencyTaskIDs: answer.DependencyTaskIDs, AggregateMessageIDs: answer.AggregateMessageIDs,
-				AgentToolProfile: answer.AgentToolProfile, ModelOutput: text}
+				AgentToolProfile: profile, ModelOutput: text}
 		}
 	case ConversationRouteJoin:
 		if answer.TaskID == "" && answer.TargetMessageID != "" && !answer.ExplicitNew && answer.Question == "" && answer.Reply == "" &&
@@ -1487,8 +1492,12 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 					return ConversationRouteDecision{Action: ConversationRouteClarify, ModelOutput: text,
 						Question: "请说明要查询的目标，以及需要结合的任务或资料。"}
 				}
+				profile := task.AgentToolProfileWebResearch
+				if conversationRouteDirectToolIsNews(answer.ToolName, answer.ToolArguments) {
+					profile = task.AgentToolProfileWebResearchParallel
+				}
 				return ConversationRouteDecision{Action: ConversationRouteNew, Acknowledge: true,
-					TaskTitle: taskTitle, AcceptancePlan: acceptancePlan, AgentToolProfile: task.AgentToolProfileWebResearch, ModelOutput: text}
+					TaskTitle: taskTitle, AcceptancePlan: acceptancePlan, AgentToolProfile: profile, ModelOutput: text}
 			}
 			if ValidConversationRouteDirectToolCall(answer.ToolName, answer.ToolArguments) {
 				return ConversationRouteDecision{Action: ConversationRouteTool, ToolName: answer.ToolName,
@@ -1555,6 +1564,45 @@ func parseConversationRouteDecision(text, content string, candidates []Conversat
 		return invalidConversationRouteDecision(text, "unsupported_action")
 	}
 	return invalidConversationRouteDecision(text, "action_fields_invalid")
+}
+
+func conversationRouteDirectToolIsNews(name string, arguments json.RawMessage) bool {
+	if name != cloudDSHWebSearchToolName {
+		return false
+	}
+	var request struct {
+		Category string `json:"category"`
+	}
+	return json.Unmarshal(arguments, &request) == nil && request.Category == "news"
+}
+
+// conversationRouteRequestsNewsLookup recognizes self-contained news roundups
+// that should receive the parallel, web-only DSH profile even when the route
+// model returns action="new" without naming a profile. It intentionally
+// excludes news-writing requests and requires an explicit lookup, recency, or
+// roundup cue so that unrelated uses of the word "news" are not promoted.
+func conversationRouteRequestsNewsLookup(content string) bool {
+	value := strings.ToLower(strings.TrimSpace(content))
+	if value == "" || strings.Contains(value, "新闻稿") || strings.Contains(value, "press release") {
+		return false
+	}
+	newsTopic := false
+	for _, token := range []string{"新闻", "资讯", "时事", "头条", "news", "headlines", "current events"} {
+		if strings.Contains(value, token) {
+			newsTopic = true
+			break
+		}
+	}
+	if !newsTopic {
+		return false
+	}
+	for _, token := range []string{"看看", "查看", "查找", "查询", "搜索", "搜集", "找一下", "了解", "整理", "总结", "有什么", "有哪些",
+		"昨天", "昨日", "今天", "今日", "最近", "最新", "本周", "过去", "近期", "发生了什么", "look up", "search", "find", "latest", "recent", "today", "yesterday", "roundup", "briefing"} {
+		if strings.Contains(value, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func validConversationRouteAction(action ConversationRouteAction) bool {

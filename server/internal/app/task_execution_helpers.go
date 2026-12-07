@@ -164,18 +164,11 @@ func cloneTaskUsage(value task.Usage) task.Usage {
 	return value
 }
 
-func boundedTaskUsage(current task.Task, usage task.Usage) task.Usage {
-	if usage.ActiveSeconds > current.Budget.ActiveSeconds {
-		usage.ActiveSeconds = current.Budget.ActiveSeconds
-	}
-	if usage.ToolCalls > current.Budget.ToolCalls {
-		usage.ToolCalls = current.Budget.ToolCalls
-	}
-	if usage.ModelTokens != nil && *usage.ModelTokens > current.Budget.ModelTokens {
-		capped := current.Budget.ModelTokens
-		usage.ModelTokens = &capped
-	}
-	return usage
+func taskUsageForCommit(usage task.Usage) task.Usage {
+	// Allocations govern admission. Once work ran, this projection must preserve
+	// the measured facts even if a provider or a concurrent boundary caused an
+	// overrun; the underlying model/tool ledgers remain the accounting source.
+	return cloneTaskUsage(usage)
 }
 
 // RemainingTaskActiveSeconds returns the active-time allowance available to
@@ -186,6 +179,16 @@ func RemainingTaskActiveSeconds(current task.Task) int64 {
 	remaining := current.Budget.ActiveSeconds - current.Usage.ActiveSeconds
 	if remaining < 0 {
 		return 0
+	}
+	return remaining
+}
+
+// TaskAttemptActiveSeconds keeps one DSH attempt bounded even when the
+// cumulative Task allocation has been renewed beyond the original 30 minutes.
+func TaskAttemptActiveSeconds(current task.Task) int64 {
+	remaining := RemainingTaskActiveSeconds(current)
+	if remaining > task.MaxSingleAttemptActiveSeconds {
+		return task.MaxSingleAttemptActiveSeconds
 	}
 	return remaining
 }

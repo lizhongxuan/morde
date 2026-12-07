@@ -61,12 +61,20 @@ func TestConversationRouteObservabilityCorrelatesRetryAndAppliedDirectReply(t *t
 	if len(spans) != 2 {
 		t.Fatalf("expected 2 correlated route attempts, got %d", len(spans))
 	}
-	for i, event := range []string{"route_model_retry", "route_applied"} {
+	expectedEvents := [][]string{
+		{"route_context_loading_started", "route_snapshot_loaded", "route_model_resolved", "route_context_ready", "route_classification_started", "route_classification_completed", "route_model_retry"},
+		{"route_context_loading_started", "route_snapshot_loaded", "route_model_resolved", "route_context_ready", "route_classification_started", "route_classification_completed", "route_applied"},
+	}
+	for i, events := range expectedEvents {
 		span := spans[i]
 		if span.Name != "morde.conversation.route" || span.SpanContext.TraceID().String() != traceID ||
-			span.Parent.SpanID().String() != spanID || len(span.Events) != 3 ||
-			span.Events[0].Name != "route_snapshot_loaded" || span.Events[1].Name != "route_context_ready" || span.Events[2].Name != event {
+			span.Parent.SpanID().String() != spanID || len(span.Events) != len(events) {
 			t.Fatalf("attempt %d not correctly correlated: %+v", i, span)
+		}
+		for eventIndex, event := range events {
+			if span.Events[eventIndex].Name != event {
+				t.Fatalf("attempt %d event %d = %q, want %q", i, eventIndex, span.Events[eventIndex].Name, event)
+			}
 		}
 		for _, traceEvent := range span.Events {
 			for _, field := range traceEvent.Attributes {

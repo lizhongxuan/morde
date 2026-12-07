@@ -8,6 +8,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/task"
 )
 
 func TestCloudDSHChildDelegateExceedsDepthLimit(t *testing.T) {
@@ -61,6 +62,40 @@ func TestCloudDSHChildDelegateExceedsDepthLimit(t *testing.T) {
 	if child == nil || child.parentSessionID != identity.SessionID || child.canDelegate ||
 		len(child.definitions) != 1 || child.definitions[0].Name != "file_read" {
 		t.Fatalf("grandchild inherited unexpected capabilities: %+v", child)
+	}
+}
+
+func TestCloudDSHParallelWebResearchDelegationIsRootOnlyAndLimited(t *testing.T) {
+	const arguments = `{"title":"Read source","objective":"Read an independent public news source","tool_names":["file_read"],"run_in_background":true}`
+	fence, root, frame, value := cloudDSHChildCreateFixture(t, arguments, false)
+	value.ConversationContext = &task.ConversationContext{AgentToolProfile: task.AgentToolProfileWebResearchParallel}
+	children := &cloudDSHTestChildSessions{}
+	executor := &CloudDSHExecutor{options: CloudDSHExecutorOptions{
+		Tools: &cloudDSHTestTools{admissionStatus: app.AgentToolCallAdmitted}, Children: children,
+	}}
+	states := map[string]*cloudDSHSessionState{root.identity.SessionID: root}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		[]app.AgentToolDefinition{cloudDSHReadTool()}, &cloudDSHFrameBuffer{}, nil, nil); err != nil || superseded {
+		t.Fatalf("root news delegation = superseded %t, err %v", superseded, err)
+	}
+	if children.createCommand.MaxChildren != cloudDSHWebResearchParallelMaxChildren {
+		t.Fatalf("parallel news sibling cap = %d, want %d", children.createCommand.MaxChildren, cloudDSHWebResearchParallelMaxChildren)
+	}
+
+	childIdentity := root.identity
+	childIdentity.SessionID = "child_parent"
+	child := newCloudDSHSessionState(fence, childIdentity, root.identity.SessionID, "root_spawn",
+		[]app.AgentToolDefinition{cloudDSHReadTool()}, true, false, root.through, root.checkpointDigest)
+	child.history.calls[frame.CallID] = root.history.calls[frame.CallID]
+	frame.cloudDSHIdentity = childIdentity
+	states = map[string]*cloudDSHSessionState{childIdentity.SessionID: child}
+	if superseded, err := executor.createCloudDSHChildSession(context.Background(), value, fence, frame, states,
+		child.definitions, &cloudDSHFrameBuffer{}, nil, nil); err == nil || superseded ||
+		!strings.Contains(err.Error(), "only from the root") {
+		t.Fatalf("nested parallel-news delegation = superseded %t, err %v", superseded, err)
+	}
+	if children.creates != 1 {
+		t.Fatalf("nested news delegation created another child: %d", children.creates)
 	}
 }
 

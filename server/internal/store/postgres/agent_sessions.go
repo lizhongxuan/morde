@@ -27,7 +27,8 @@ func (s *Store) CreateAgentChildSession(ctx context.Context, request app.AgentCh
 		request.SpawnKey == "" || len(request.RequestHash) != 32 || request.Title == "" ||
 		(request.PlanStepID == "") != (request.PlanRevision == 0) ||
 		(request.PlanStepID != "" && (request.PlanRevision < 1 || !validTaskPlanStepID(request.PlanStepID))) ||
-		!validStoredAgentToolNames(request.AllowedTools) {
+		!validStoredAgentToolNames(request.AllowedTools) || request.MaxChildren < 0 ||
+		request.MaxChildren > app.AgentChildSessionMaxPerParentLimit {
 		return app.AgentChildSession{}, false, domain.InvalidArgument("child_session", "child session fields are invalid")
 	}
 	toolNames := append([]string{}, request.AllowedTools...)
@@ -209,6 +210,16 @@ WHERE s.task_id=$1 AND s.owner_id=$2 AND s.parent_session_id=$3 AND s.spawn_key=
 		}
 		if childCount >= maxAgentChildSessionsPerTask {
 			return domain.NewError(domain.CodeQuotaExceeded, "Task child Agent limit exceeded")
+		}
+		if request.MaxChildren > 0 {
+			var siblingCount int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM task_agent_sessions WHERE task_id=$1 AND owner_id=$2 AND parent_session_id=$3`,
+				fence.TaskID, fence.OwnerID, request.ParentSessionID).Scan(&siblingCount); err != nil {
+				return fmt.Errorf("count sibling child Agent Sessions: %w", err)
+			}
+			if siblingCount >= request.MaxChildren {
+				return domain.NewError(domain.CodeQuotaExceeded, "parent Agent child limit exceeded")
+			}
 		}
 		var lastSequence int64
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(sequence),0) FROM task_steps WHERE task_id=$1`, fence.TaskID).Scan(&lastSequence); err != nil {

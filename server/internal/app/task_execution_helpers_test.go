@@ -26,3 +26,28 @@ func TestRemainingTaskActiveSecondsUsesPersistedUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskAttemptActiveSecondsRetainsSingleAttemptCap(t *testing.T) {
+	value := task.Task{Budget: task.Budget{ActiveSeconds: task.MaxCumulativeActiveSeconds}, Usage: task.Usage{ActiveSeconds: 100}}
+	if got := TaskAttemptActiveSeconds(value); got != task.MaxSingleAttemptActiveSeconds {
+		t.Fatalf("attempt allowance = %d, want %d", got, task.MaxSingleAttemptActiveSeconds)
+	}
+	value.Usage.ActiveSeconds = task.MaxCumulativeActiveSeconds - 12
+	if got := TaskAttemptActiveSeconds(value); got != 12 {
+		t.Fatalf("attempt allowance near cumulative limit = %d, want 12", got)
+	}
+}
+
+func TestTaskUsageForCommitPreservesMeasuredOverage(t *testing.T) {
+	modelTokens := int64(25)
+	usage := task.Usage{ActiveSeconds: 120, ToolCalls: 8, ModelTokens: &modelTokens}
+	committed := taskUsageForCommit(usage)
+	if committed.ActiveSeconds != usage.ActiveSeconds || committed.ToolCalls != usage.ToolCalls ||
+		committed.ModelTokens == nil || *committed.ModelTokens != modelTokens {
+		t.Fatalf("committed usage = %+v; want measured values preserved", committed)
+	}
+	*committed.ModelTokens++
+	if *usage.ModelTokens != modelTokens {
+		t.Fatal("committed usage shares the caller's model-token pointer")
+	}
+}

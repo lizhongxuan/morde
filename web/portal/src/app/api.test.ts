@@ -1068,7 +1068,7 @@ describe('typed Portal API client', () => {
     expect(requests[4]?.headers.get('Idempotency-Key')).toBe('task-submit-key-001');
     expect(requests[5]?.headers.get('Idempotency-Key')).toBe('task-message-key-001');
     expect(requests[3]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
-    expect(requests[3]?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
+    expect(requests[3]?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan,task_progress');
     expect(requests[5]?.headers.get('X-Morde-Service-Instance-ID')).toBe(serviceID);
     expect(requests[3]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
     expect(requests[5]?.headers.get('X-Morde-Actor-ID')).toBe('u1234567');
@@ -1079,7 +1079,7 @@ describe('typed Portal API client', () => {
     expect(requests.every((request) => request.credentials === 'include')).toBe(true);
   });
 
-  it('opts in to task-start plan messages for project conversation history', async () => {
+  it('opts in to task-start plan and progress messages for project conversation history', async () => {
     let request: Request | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       request = new Request(input, init);
@@ -1088,7 +1088,7 @@ describe('typed Portal API client', () => {
 
     await projectApi.projectConversationMessages('j1234567', 'c2345678');
 
-    expect(request?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan');
+    expect(request?.headers.get('X-Morde-Conversation-Message-Kinds')).toBe('task_start_plan,task_progress');
   });
 
   it('loads every page of active tasks for a conversation', async () => {

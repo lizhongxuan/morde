@@ -611,6 +611,7 @@ func TestScheduleCreateAppliesDefaultsAndUsesIdempotencyRecord(t *testing.T) {
 	}
 	if !schedule.ValidID(created.ID) || created.OwnerID != principal.UserID || created.Status != schedule.StatusEnabled ||
 		created.Version != 1 || created.MisfirePolicy != schedule.MisfireSkip ||
+		created.BudgetPolicyVersion != schedule.BudgetPolicyLegacyFixed || created.BudgetProtection != nil ||
 		created.FileDeliveryIntent != task.FileDeliveryNone ||
 		!reflect.DeepEqual(created.NotificationEvents, []schedule.NotificationEvent{schedule.NotifyCompleted, schedule.NotifyFailed, schedule.NotifyWaitingUser}) ||
 		created.NextOccurrenceKey == "" || created.NextCheckAt == nil || created.ExecutionEpoch < 1 {
@@ -637,6 +638,18 @@ func TestScheduleCreateAppliesDefaultsAndUsesIdempotencyRecord(t *testing.T) {
 	changed.Objective = "different request"
 	if _, err := service.Create(context.Background(), principal, changed, "schedule-create-001"); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("Create() reused key with changed request error = %v", err)
+	}
+}
+
+func TestScheduleCreateRejectsUncalibratedBudgetProtection(t *testing.T) {
+	store := newScheduleServiceStoreFake()
+	service := newTestScheduleService(t, store, &scheduleServiceAuthorizerFake{}, &scheduleServiceModelCatalogFake{configured: true})
+	command := validScheduleCommand()
+	command.BudgetPolicyVersion = schedule.BudgetPolicyAutoRenew
+	command.BudgetProtection = &schedule.BudgetProtection{CalibrationVersion: "candidate", WindowSeconds: 3600,
+		MaxActiveSeconds: 1800, MaxToolCalls: 100, MaxModelTokens: 50000}
+	if _, err := service.Create(context.Background(), scheduleServicePrincipal(), command, "schedule-create-uncalibrated"); domain.CodeOf(err) != domain.CodeInvalidState || store.createCalls != 0 {
+		t.Fatalf("uncalibrated schedule budget protection error=%v create calls=%d; want rejection before persistence", err, store.createCalls)
 	}
 }
 

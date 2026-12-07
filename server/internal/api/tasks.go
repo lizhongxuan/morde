@@ -671,16 +671,17 @@ type taskStepResponse struct {
 }
 
 type taskAgentResponse struct {
-	ID            string     `json:"id"`
-	DisplayName   string     `json:"display_name"`
-	ParentID      *string    `json:"parent_id"`
-	StepID        *string    `json:"step_id"`
-	TaskRevision  int64      `json:"task_revision"`
-	Role          string     `json:"role"`
-	Status        string     `json:"status"`
-	ObservedAt    *time.Time `json:"observed_at"`
-	ActivityPhase *string    `json:"activity_phase,omitempty"`
-	ActivityState *string    `json:"activity_state,omitempty"`
+	ID                   string     `json:"id"`
+	DisplayName          string     `json:"display_name"`
+	ParentID             *string    `json:"parent_id"`
+	StepID               *string    `json:"step_id"`
+	TaskRevision         int64      `json:"task_revision"`
+	Role                 string     `json:"role"`
+	Status               string     `json:"status"`
+	ObservedAt           *time.Time `json:"observed_at"`
+	ActivityProgressedAt *time.Time `json:"activity_progressed_at,omitempty"`
+	ActivityPhase        *string    `json:"activity_phase,omitempty"`
+	ActivityState        *string    `json:"activity_state,omitempty"`
 }
 
 type taskBatchItemResponse struct {
@@ -2343,13 +2344,15 @@ func toTaskResponse(value app.TaskDetails) (taskResponse, error) {
 			(agent.StepID != "" && !domain.ValidStepID(agent.StepID)) || agent.TaskRevision < 0 ||
 			(agent.Role != "main" && agent.Role != "subagent") ||
 			(agent.Status != "running" && agent.Status != "idle" && agent.Status != "unknown") ||
-			(agent.ObservedAt != nil && agent.ObservedAt.IsZero()) || (agent.Role == "main" && (agent.ParentID != "" || agent.StepID != "")) ||
+			(agent.ObservedAt != nil && agent.ObservedAt.IsZero()) ||
+			(agent.ActivityProgressedAt != nil && agent.ActivityProgressedAt.IsZero()) ||
+			(agent.Role == "main" && (agent.ParentID != "" || agent.StepID != "")) ||
 			(agent.Role == "subagent" && (agent.ParentID == "" || agent.StepID == "")) {
 			return taskResponse{}, domain.NewError(domain.CodeInternal, "internal error")
 		}
 		response.Agents = append(response.Agents, taskAgentResponse{ID: agent.ID, DisplayName: agent.DisplayName, ParentID: optionalTaskText(agent.ParentID),
 			StepID: optionalTaskText(agent.StepID), TaskRevision: agent.TaskRevision, Role: agent.Role, Status: agent.Status, ObservedAt: agent.ObservedAt,
-			ActivityPhase: activityPhase, ActivityState: activityState})
+			ActivityProgressedAt: agent.ActivityProgressedAt, ActivityPhase: activityPhase, ActivityState: activityState})
 	}
 	for _, item := range value.BatchItems {
 		if !domain.ValidBatchItemID(item.ID) || item.TaskID != value.Task.ID || !validBatchStatusResponse(item.Status) || item.Attempt < 1 {
@@ -2465,7 +2468,7 @@ func requestBudget(c *gin.Context, request *taskBudgetRequest) (task.Budget, boo
 		return task.Budget{}, true
 	}
 	budget := task.Budget{ActiveSeconds: request.ActiveSeconds, ToolCalls: request.ToolCalls, ModelTokens: request.ModelTokens}
-	if err := budget.Validate(); err != nil {
+	if err := budget.ValidateInitial(); err != nil {
 		writeError(c, domain.InvalidArgument("budget", err.Error()))
 		return task.Budget{}, false
 	}

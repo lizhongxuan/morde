@@ -193,8 +193,8 @@ WHERE owner_id=$1 AND source=$2 AND call_id=$3 AND state='dispatched'`, call.own
 				}
 				return fmt.Errorf("mark stale model call unknown: ledger changed")
 			}
-			if call.taskID != "" && call.source == string(app.ModelCallTask) {
-				if err := refreshTaskModelUsageInTx(ctx, tx, call.taskID, call.ownerID); err != nil {
+			if call.taskID != "" && isTaskAttributedModelCallSource(app.ModelCallSource(call.source)) {
+				if err := refreshTaskModelUsageForCallInTx(ctx, tx, call.taskID, call.ownerID, app.ModelCallSource(call.source)); err != nil {
 					return fmt.Errorf("invalidate stale task model usage: %w", err)
 				}
 			}

@@ -201,6 +201,9 @@ FOR UPDATE`, value.ID, value.OwnerID, value.InitiatorID, value.ProjectID, value.
 		if err != nil {
 			return fmt.Errorf("generate project recovery stop request: %w", err)
 		}
+		if err := closeTaskActiveTimeIntervalInTx(ctx, tx, value.ID, nil); err != nil {
+			return err
+		}
 		var sequence int64
 		err = tx.QueryRow(ctx, `UPDATE tasks SET status='pausing',waiting_reason='project_recovery_unavailable',
 `+taskSettleActiveTimeAndClearAssignment+`,lease_version=lease_version+1,lease_owner='',lease_expires_at=NULL,event_seq=event_seq+1,updated_at=clock_timestamp()

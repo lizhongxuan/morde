@@ -171,6 +171,11 @@ WHERE task_id=$1 AND session_id=$2`, lease.Fence.TaskID, lease.Fence.AgentSessio
 		t.Fatalf("persisted model activity = (%q,%q,%q,%d,%v,heartbeat=%t)", phase, state, activityID, revision, progressAt, heartbeatPresent)
 	}
 	firstProgressAt := progressAt
+	details, err := f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || len(details.Agents) == 0 || details.Agents[0].ActivityProgressedAt == nil ||
+		!details.Agents[0].ActivityProgressedAt.Equal(firstProgressAt) {
+		t.Fatalf("current trusted progress time was not projected: agents=%+v err=%v", details.Agents, err)
+	}
 	time.Sleep(time.Millisecond)
 	if accepted, err := record(app.TaskAgentActivityObservation{Kind: app.TaskAgentActivityKindHeartbeat,
 		Phase: "model", ActivityID: "model-1", ObservationSequence: 3}); err != nil || !accepted {
@@ -180,6 +185,11 @@ WHERE task_id=$1 AND session_id=$2`, lease.Fence.TaskID, lease.Fence.AgentSessio
 	if progressAt != firstProgressAt || !heartbeatPresent || !observedAt.After(firstProgressAt) {
 		t.Fatalf("heartbeat advanced progress or failed to refresh liveness: progress=%v heartbeat_present=%t observed=%v; first=%v",
 			progressAt, heartbeatPresent, observedAt, firstProgressAt)
+	}
+	details, err = f.store.GetTask(ctx, lease.Fence.TaskID, lease.Fence.OwnerID)
+	if err != nil || len(details.Agents) == 0 || details.Agents[0].ActivityProgressedAt == nil ||
+		!details.Agents[0].ActivityProgressedAt.Equal(firstProgressAt) {
+		t.Fatalf("heartbeat changed projected progress time: agents=%+v err=%v", details.Agents, err)
 	}
 	if accepted, err := record(app.TaskAgentActivityObservation{Kind: app.TaskAgentActivityKindActivity,
 		Phase: "model", State: "completed", ActivityID: "model-1", ObservationSequence: 4}); err != nil || !accepted {

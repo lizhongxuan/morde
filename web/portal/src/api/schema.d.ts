@@ -8875,7 +8875,7 @@ export interface components {
         /** @enum {string} */
         ScheduleRunStatus: "queued" | "running" | "waiting_user" | "pausing" | "paused" | "stopping" | "completed" | "failed" | "cancelled" | "skipped" | "missed";
         /** @enum {string} */
-        ScheduleRunSkipReason: "dst_gap" | "overlap" | "authorization_ended" | "personal_rule_revoked";
+        ScheduleRunSkipReason: "dst_gap" | "overlap" | "authorization_ended" | "personal_rule_revoked" | "budget_protection";
         /** @enum {string} */
         SchedulePersonalRuleValidationStatus: "not_bound" | "validated" | "revoked";
         SchedulePersonalRuleSelection: {
@@ -9807,15 +9807,15 @@ export interface components {
             /** @enum {string} */
             role: "user" | "assistant";
             /**
-             * @description Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. The plan is not a final result or evidence of execution.
+             * @description Present only when the caller opts in with X-Morde-Conversation-Message-Kinds. task_start_plan is an intent
              * @enum {string}
              */
-            message_kind?: "task_start_plan";
+            message_kind?: "task_start_plan" | "task_progress";
             content: string;
             task_id?: components["schemas"]["TaskId"];
             /** @description Authorized original user message for a repeated request; the current message remains a separate timeline entry. */
             duplicate_of_message_id?: components["schemas"]["MessageId"];
-            /** @description Task associated through the original request */
+            /** @description Task associated with a repeated user request or a uniquely published assistant outcome */
             related_task_id?: components["schemas"]["TaskId"];
             client_message_id?: string;
             /**
@@ -10550,6 +10550,11 @@ export interface components {
             status: "running" | "idle" | "unknown";
             /** Format: date-time */
             observed_at: string | null;
+            /**
+             * Format: date-time
+             * @description Last trusted state/activity transition for the current lease and Task revision. Heartbeats do not advance this timestamp; it does not prove business work completed.
+             */
+            activity_progressed_at?: string;
             /**
              * @description Current Activity phase
              * @enum {string}
@@ -12564,7 +12569,7 @@ export interface components {
         MessageActor: components["schemas"]["UserId"];
         /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
         OptionalMessageActor: components["schemas"]["UserId"];
-        /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+        /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
         ConversationMessageKinds: string;
         PageLimit: number;
         /** @description Opaque cursor from the previous page. */
@@ -17382,7 +17387,7 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
-                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
                 "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {
@@ -19003,7 +19008,7 @@ export interface operations {
                 "X-Morde-Service-Instance-ID"?: components["parameters"]["OptionalServiceInstanceID"];
                 /** @description Required for outbox reconciliation, scoped creation, and outbox personal-data writes; must match the authenticated account and be paired with the service instance header. */
                 "X-Morde-Actor-ID"?: components["parameters"]["OptionalMessageActor"];
-                /** @description Opt in to structured conversation message kinds. Without task_start_plan, task start plan messages are omitted from message pages for compatibility with older clients. */
+                /** @description Comma-separated opt-in list of structured conversation message kinds. Message pages omit each unsupported kind for compatibility with older clients. task_progress is an interim, source-backed update and never a final Task result. */
                 "X-Morde-Conversation-Message-Kinds"?: components["parameters"]["ConversationMessageKinds"];
             };
             path: {

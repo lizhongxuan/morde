@@ -62,6 +62,25 @@ func TestCloudDSHWebResearchToolDenialKeepsDuplicateAndRecoveryProtection(t *tes
 			t.Fatalf("confirmed failure should permit a retry: %s", denial)
 		}
 	})
+	t.Run("bounds identical failed retries and repeated guard denials", func(t *testing.T) {
+		history := newCloudDSHCheckpointHistory("session_1")
+		history.calls["failed"] = webResearchReadCheckpoint(1, `{"url":"https://example.test/article"}`)
+		history.calls["failed"].resultSeen, history.calls["failed"].status = true, app.AgentToolFailed
+		history.calls["retry"] = webResearchReadCheckpoint(2, `{"url":"https://example.test/article"}`)
+		history.calls["retry"].resultSeen, history.calls["retry"].status = true, app.AgentToolFailed
+		history.calls["repeat"] = webResearchReadCheckpoint(3, `{"url":"https://example.test/article"}`)
+		if denial := cloudDSHWebResearchToolDenial(history, "repeat", cloudDSHWebResearchReadToolName,
+			[]byte(`{"url":"https://example.test/article"}`), false); denial == "" {
+			t.Fatal("a second retry after two confirmed failures must be denied")
+		}
+		history.calls["repeat"].resultSeen, history.calls["repeat"].resultGuardDenied = true, true
+		history.calls["repeat"].resultText = "Error: web_research guard: duplicate read"
+		history.calls["again"] = webResearchReadCheckpoint(4, `{"url":"https://example.test/article"}`)
+		if denial := cloudDSHWebResearchToolDenial(history, "again", cloudDSHWebResearchReadToolName,
+			[]byte(`{"url":"https://example.test/article"}`), false); denial == "" {
+			t.Fatal("a prior guard denial must not be retried indefinitely")
+		}
+	})
 	t.Run("fails closed on malformed history and matches recovery identity", func(t *testing.T) {
 		history := newCloudDSHCheckpointHistory("session_1")
 		history.calls["bad_history"] = &cloudDSHToolCall{name: cloudDSHWebResearchSearchToolName,

@@ -211,6 +211,7 @@
 .project-message { display: grid; gap: 8px; max-width: min(92%, 780px); padding: 11px 14px; border: 1px solid var(--line); border-radius: var(--radius-md, 16px); background: var(--surface); overflow-wrap: anywhere; }
 .project-message-user { width: fit-content; margin-left: auto; border-bottom-right-radius: 6px; background: var(--project-tint); }
 .project-message-assistant { margin-right: auto; border-bottom-left-radius: 6px; }
+.project-message-progress { background: var(--brand-soft); }
 .project-message .schedule-card-heading { gap: 7px; margin: 0; }
 .project-message .schedule-card-heading h4, .project-message .schedule-card-heading p { margin: 0; font-size: 12px; }
 .project-message .schedule-card-heading p, .projects-page .project-message .muted { color: var(--project-muted); }

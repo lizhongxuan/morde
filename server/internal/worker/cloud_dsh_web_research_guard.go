@@ -14,10 +14,11 @@ import (
 )
 
 const cloudDSHWebResearchBudgetFeedback = "This request is invalid, already settled, or still unresolved. Do not repeat it; use recorded evidence or pursue a different authorized source when it can resolve a material gap."
+const cloudDSHWebResearchMaxFailedRetries = 1
 
 func cloudDSHWebResearchProfileActive(value task.Task) bool {
 	return value.ConversationContext != nil && initialCloudDSHTaskRevision(value) &&
-		value.ConversationContext.AgentToolProfile == task.AgentToolProfileWebResearch
+		value.ConversationContext.AgentToolProfile.IsWebResearch()
 }
 
 func cloudDSHWebResearchPriorBlocksDuplicate(call *cloudDSHToolCall) bool {
@@ -60,16 +61,29 @@ func cloudDSHWebResearchToolDenial(history *cloudDSHCheckpointHistory, currentCa
 		return cloudDSHWebResearchBudgetFeedback
 	}
 
+	failedAttempts := 0
 	for callID, call := range history.calls {
-		if callID == currentCallID || call == nil || !call.callSeen || call.callSeq >= currentCall.callSeq || call.resultGuardDenied {
+		if callID == currentCallID || call == nil || !call.callSeen || call.callSeq >= currentCall.callSeq {
 			continue
 		}
 		if call.name != cloudDSHWebResearchSearchToolName && call.name != cloudDSHWebResearchReadToolName {
 			continue
 		}
 		prior, _, valid := cloudDSHWebResearchCallSignature(call.name, call.arguments)
-		if !valid || call.name == toolName && prior == currentSignature && cloudDSHWebResearchPriorBlocksDuplicate(call) {
+		if !valid {
 			return cloudDSHWebResearchBudgetFeedback
+		}
+		if call.name != toolName || prior != currentSignature {
+			continue
+		}
+		if call.resultGuardDenied || cloudDSHWebResearchPriorBlocksDuplicate(call) {
+			return cloudDSHWebResearchBudgetFeedback
+		}
+		if call.resultSeen && call.status == app.AgentToolFailed {
+			failedAttempts++
+			if failedAttempts > cloudDSHWebResearchMaxFailedRetries {
+				return cloudDSHWebResearchBudgetFeedback
+			}
 		}
 	}
 	return ""

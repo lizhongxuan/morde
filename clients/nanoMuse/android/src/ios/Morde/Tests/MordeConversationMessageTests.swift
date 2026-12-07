@@ -204,6 +204,47 @@ final class MordeConversationMessageTests: XCTestCase {
                 ]), Set(["m7654321"]))
     }
 
+    func testTaskProgressDecodesAsInterimUpdateWithoutFinalReceipts() throws {
+        let progressJSON = #"{"id":"m1234567","conversation_id":"c1234567","sequence":8,"task_id":"q1234567","actor_id":"u1234567","role":"assistant","content":"我先把几条新闻来源核对一下。","message_kind":"task_progress","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":17,"sources":[{"user_message_id":"m1234566","task_id":"q1234567","task_revision":2,"event_sequence":17,"content":"临时检索片段"}]}"#
+        let projectJSON = #"{"id":"m1234568","conversation_id":"c1234567","sequence":9,"task_id":"q1234567","actor_id":"u1234567","role":"assistant","content":"我已经找到候选来源，继续核对。","message_kind":"task_progress","delivery_status":"applied","output_status":"completed","output_task_revision":2,"output_result_event_sequence":18,"sources":[{"user_message_id":"m1234566","task_id":"q1234567","task_revision":2,"event_sequence":18,"content":"临时核对片段"}],"created_at":"2026-12-07T10:00:00Z","owner_id":"u1234567"}"#
+        let progress = try JSONDecoder().decode(MordeClientMessage.self, from: Data(progressJSON.utf8))
+        let project = try JSONDecoder().decode(MordeProjectConversationMessage.self, from: Data(projectJSON.utf8))
+        let projected = project.clientMessage
+        let userMessage = MordeClientMessage(id: "m1234566", role: "user", content: "帮我看看新闻")
+
+        for message in [progress, projected] {
+            XCTAssertTrue(message.isTaskProgress)
+            XCTAssertTrue(message.isTaskInterimUpdate)
+            XCTAssertFalse(message.isTerminalAssistantAnswer)
+            XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldIncludeSnapshot(
+                resultMessagePending: false, resultMessagePublished: false,
+                status: message.displayStatus, messageKind: message.message_kind))
+            XCTAssertTrue(MordeTaskSnapshotMessageMerge.shouldShowTaskResult(
+                resultMessagePending: false, resultMessagePublished: true, messageKind: message.message_kind))
+            XCTAssertTrue(MordeConversationMessageSourcePresentation.lines(for: message,
+                userMessages: [userMessage]).isEmpty, "Progress updates do not display source receipts")
+            XCTAssertNil(MordeConversationFinalReceipt.candidate(
+                message: message, confirmed: nil, conversationID: "c1234567", taskID: "q1234567",
+                currentRevision: 2, desiredRevision: 2, pending: false, published: true, terminal: true))
+            XCTAssertTrue(MordeConversationFinalReceipt.reconnectCandidates(message: message,
+                conversationID: "c1234567", actorID: "u1234567", knownTaskIDs: []).isEmpty)
+        }
+
+        XCTAssertEqual(projected.message_kind, "task_progress")
+        XCTAssertEqual(projected.content, "我已经找到候选来源，继续核对。")
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.sourceCoversSnapshot(
+            progress.sources![0], snapshot: progress, taskID: "q1234567"))
+        XCTAssertFalse(MordeTaskSnapshotMessageMerge.shouldDiscardPublishedSynthetic(progress,
+            taskID: "q1234567", currentRevision: 2, published: true))
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.deduplicatingPublished([progress]).map(\.id), [progress.id])
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([], snapshot: progress,
+            taskID: "q1234567", conversationID: "c1234567"), [])
+        let final = MordeClientMessage(id: "m1234569", conversation_id: "c1234567", task_id: "q1234567",
+            role: "assistant", content: "最终结果", status: "completed")
+        XCTAssertEqual(MordeTaskSnapshotMessageMerge.merge([progress], snapshot: final,
+            taskID: "q1234567", conversationID: "c1234567").map(\.id), [progress.id, final.id])
+    }
+
     func testMessageReceiptMustMatchOriginalIdentityAndContent() {
         let receipt = MordeClientMessage(id: "m1234567", conversation_id: "c1234567", role: "user",
             content: "继续处理", client_message_id: "client-message-1")

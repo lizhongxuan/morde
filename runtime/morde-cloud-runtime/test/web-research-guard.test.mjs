@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { recoveryToolCalls, repeatedPublicSearchGuardReason, validStart, webResearchToolGuardReason, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
+import { recoveryToolCalls, repeatedPublicSearchGuardReason, validStart, webResearchToolGuardReason,
+  WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, WEB_RESEARCH_PROFILE_PROMPT } from '../src/engine.mjs'
 
 test('public research starts from a known source and only searches for discovery', () => {
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Read a known public source directly first/u)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /commit-pinned file link/u)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /Search when discovery is needed/u)
   assert.match(WEB_RESEARCH_PROFILE_PROMPT, /requested number of distinct items/u)
+})
+
+test('parallel research delegates only bounded independent source checks', () => {
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /at least two independent DSH child Agents in parallel/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /run_in_background: true/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /Do not start more than three children/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /use the existing job controls to collect and review both actual results/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /exact requested date range/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /already authorized for this Task/u)
+  assert.match(WEB_RESEARCH_PARALLEL_PROFILE_PROMPT, /one source or one narrow item/u)
 })
 
 const searchTool = {
@@ -128,6 +139,31 @@ test('web_research start accepts only revision zero and the narrow tool set', ()
   assert.equal(validStart({ ...profileStart, tools: [searchTool, readTool, {
     name: 'shell', description: 'Run commands.', parameters: { type: 'object', properties: {}, additionalProperties: false },
   }] }), false)
+})
+
+test('web_research_parallel requires web tools and the complete DSH delegation controls', () => {
+  const jobTools = [
+    { name: 'dsh_job_list', description: 'List jobs.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } },
+    { name: 'dsh_job_get', description: 'Get one job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
+    { name: 'dsh_job_output', description: 'Read job output.', parameters: { type: 'object', properties: {
+      job_id: { type: 'string' }, after_seq: { type: 'integer', minimum: -1 }, after_offset: { type: 'integer', minimum: 0 },
+    }, required: ['job_id', 'after_seq'], additionalProperties: false } },
+    { name: 'dsh_job_cancel', description: 'Cancel one job.', parameters: { type: 'object', properties: { job_id: { type: 'string' } }, required: ['job_id'], additionalProperties: false } },
+    { name: 'dsh_job_message', description: 'Message one job.', parameters: { type: 'object', properties: {
+      job_id: { type: 'string' }, message: { type: 'string', minLength: 1, maxLength: 32 * 1024 },
+    }, required: ['job_id', 'message'], additionalProperties: false } },
+  ]
+  const delegate = { name: 'dsh_delegate', description: 'Delegate a bounded source check.', parameters: {
+    type: 'object', properties: {
+      title: { type: 'string' }, objective: { type: 'string' }, run_in_background: { type: 'boolean' },
+      tool_names: { type: 'array', items: { type: 'string', enum: [searchTool.name, readTool.name] }, uniqueItems: true },
+    }, required: ['title', 'objective', 'tool_names'], additionalProperties: false,
+  } }
+  const tools = [searchTool, readTool, resultEvidenceTool, askUserQuestionTool, delegate, ...jobTools]
+  const profileStart = { ...taskStart, agent_tool_profile: 'web_research_parallel', tools }
+  assert.equal(validStart(profileStart), true)
+  assert.equal(validStart({ ...profileStart, tools: tools.filter(tool => tool.name !== 'dsh_job_cancel') }), false)
+  assert.equal(validStart({ ...profileStart, tools: [...tools, { name: 'shell', description: 'Run a command.', parameters: { type: 'object', properties: {}, additionalProperties: false } }] }), false)
 })
 
 test('the persisted call/result history blocks successful duplicates but allows follow-up queries', () => {

@@ -17,6 +17,7 @@ type MessageKind string
 
 const (
 	MessageKindTaskStartPlan MessageKind = "task_start_plan"
+	MessageKindTaskProgress  MessageKind = "task_progress"
 )
 
 type DeliveryStatus string

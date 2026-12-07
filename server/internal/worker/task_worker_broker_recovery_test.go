@@ -97,6 +97,19 @@ func (s *t55BrokerTaskStore) AdmitAgentToolCall(_ context.Context, call app.Mode
 	return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
 }
 
+func (s *t55BrokerTaskStore) RecordAgentToolCallUsage(ctx context.Context, call app.ModelToolCall,
+	_ app.AgentToolCallUsageState, _ app.AgentToolCallUsageEvidence) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if call.TaskFence == nil || call.TaskFence.TaskID != s.details.Task.ID || call.TaskFence.OwnerID != s.details.Task.OwnerID {
+		return domain.NewError(domain.CodeInvalidState, "tool usage fence mismatch")
+	}
+	return nil
+}
+
 func (s *t55BrokerTaskStore) syncClaimedFence(claimed task.Task) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -179,6 +179,67 @@ type AgentToolCallAdmissionStore interface {
 	AdmitAgentToolCall(context.Context, ModelToolCall, bool) (AgentToolCallAdmission, error)
 }
 
+// AgentToolCallUsageState is the durable accounting state for one admitted
+// DSH tool call. Unknown and dispatched calls continue to reserve Task and
+// work-item capacity until a broker receipt reconciles them.
+type AgentToolCallUsageState string
+
+const (
+	AgentToolCallUsageReserved      AgentToolCallUsageState = "reserved"
+	AgentToolCallUsageDispatched    AgentToolCallUsageState = "dispatched"
+	AgentToolCallUsageSettled       AgentToolCallUsageState = "settled"
+	AgentToolCallUsageNotDispatched AgentToolCallUsageState = "not_dispatched"
+	AgentToolCallUsageUnknown       AgentToolCallUsageState = "unknown"
+)
+
+// AgentToolCallUsageEvidence is a bounded, non-sensitive explanation for a
+// state transition. It deliberately excludes call arguments and tool output.
+type AgentToolCallUsageEvidence string
+
+const (
+	AgentToolUsageEvidenceAdmitted            AgentToolCallUsageEvidence = "admitted"
+	AgentToolUsageEvidenceWorkerDispatch      AgentToolCallUsageEvidence = "worker_dispatch"
+	AgentToolUsageEvidenceWorkerResult        AgentToolCallUsageEvidence = "worker_result"
+	AgentToolUsageEvidenceWorkerGuard         AgentToolCallUsageEvidence = "worker_guard"
+	AgentToolUsageEvidenceWorkerCancelled     AgentToolCallUsageEvidence = "worker_cancelled"
+	AgentToolUsageEvidenceBrokerSuperseded    AgentToolCallUsageEvidence = "broker_superseded"
+	AgentToolUsageEvidenceBrokerNotDispatched AgentToolCallUsageEvidence = "broker_not_dispatched"
+	AgentToolUsageEvidenceBrokerError         AgentToolCallUsageEvidence = "broker_error"
+	AgentToolUsageEvidenceOutcomeUnknown      AgentToolCallUsageEvidence = "outcome_unknown"
+	AgentToolUsageEvidenceAdmissionRejected   AgentToolCallUsageEvidence = "admission_rejected"
+)
+
+// AgentToolCallUsageStore is implemented by the durable Store. The Worker
+// crosses the dispatch boundary explicitly and never infers it from recovery.
+type AgentToolCallUsageStore interface {
+	RecordAgentToolCallUsage(context.Context, ModelToolCall, AgentToolCallUsageState, AgentToolCallUsageEvidence) error
+}
+
+// CloudDSHToolCallUsageRecorder exposes the durable accounting boundary to the
+// Worker without changing individual Broker contracts.
+type CloudDSHToolCallUsageRecorder interface {
+	RecordAgentToolCallUsage(context.Context, task.Task, ModelToolCall, AgentToolCallUsageState, AgentToolCallUsageEvidence) error
+}
+
+// TaskWorkItemToolCallUsage is the full Task usage attributed to one explicit
+// project work-item binding. In-flight and unknown calls are broken out so a
+// budget service can reserve capacity without double-counting Task projections.
+type TaskWorkItemToolCallUsage struct {
+	ProjectID  string
+	WorkItemID string
+	Total      int64
+	Settled    int64
+	Reserved   int64
+	Dispatched int64
+	Unknown    int64
+}
+
+// TaskWorkItemToolCallUsageReader is the Store query used by a later budget
+// service to aggregate the entire usage of every bound Task per work item.
+type TaskWorkItemToolCallUsageReader interface {
+	GetTaskWorkItemToolCallUsage(context.Context, string, string, string) (TaskWorkItemToolCallUsage, error)
+}
+
 // ErrTaskInputPending identifies a final dispatch gate that committed a
 // terminal zero-dispatch marker because a steer was accepted first.
 var ErrTaskInputPending = errors.New("task input superseded the tool call")
@@ -218,6 +279,24 @@ func (b *CloudDSHToolBroker) AdmitToolCall(ctx context.Context, claimed task.Tas
 		return AgentToolCallAdmission{}, domain.NewError(domain.CodeInvalidState, "task tool-call admission storage is unavailable")
 	}
 	return b.admissionStore.AdmitAgentToolCall(ctx, call, recovering)
+}
+
+// RecordAgentToolCallUsage records the Worker-confirmed dispatch or outcome
+// state against the same idempotent call identity used by admission.
+func (b *CloudDSHToolBroker) RecordAgentToolCallUsage(ctx context.Context, claimed task.Task, call ModelToolCall,
+	state AgentToolCallUsageState, evidence AgentToolCallUsageEvidence) error {
+	if ctx == nil || call.TaskFence == nil || call.TaskFence.TaskID != claimed.ID ||
+		call.TaskFence.OwnerID != claimed.OwnerID || call.TaskFence.InitiatorID != claimed.InitiatorID {
+		return domain.InvalidArgument("tool_call_usage", "dsh tool-call usage identity is invalid")
+	}
+	if b == nil || b.admissionStore == nil {
+		return domain.NewError(domain.CodeInvalidState, "task tool-call usage storage is unavailable")
+	}
+	store, ok := b.admissionStore.(AgentToolCallUsageStore)
+	if !ok {
+		return domain.NewError(domain.CodeUnsupported, "task tool-call usage storage is unavailable")
+	}
+	return store.RecordAgentToolCallUsage(ctx, call, state, evidence)
 }
 
 func (b *CloudDSHToolBroker) SetTaskStepDetailSealer(sealer *Sealer) error {
@@ -571,9 +650,18 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 	if goalFollowupReadOnly {
 		definitions = filterGoalFollowupReadOnlyTools(definitions)
 	}
-	if claimed.ExecutionLocation == "server" && len(definitions)+len(selectedMCP)+2 <= maxCloudDSHToolDefinitions {
-		if definition, ok := b.taskActivityToolDefinition(ctx, claimed); ok {
-			definitions = append(definitions, definition)
+	if claimed.ExecutionLocation == "server" {
+		available := maxCloudDSHToolDefinitions - len(definitions) - len(selectedMCP) - 2
+		if available > 0 {
+			if definition, ok := b.taskActivityToolDefinition(ctx, claimed); ok {
+				definitions = append(definitions, definition)
+				available--
+			}
+		}
+		if available > 0 {
+			if definition, ok := b.taskProgressMessageToolDefinition(ctx, claimed); ok {
+				definitions = append(definitions, definition)
+			}
 		}
 	}
 	definitions, err = b.appendSelectedMCPDefinitionsWithinLimit(ctx, claimed, definitions, selectedMCP)
@@ -1610,7 +1698,7 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 	if len(result) > agentUserVisibleResultBytes || !validUTF8(result) {
 		step.Status = task.StepFailed
 		step.Summary = "The cloud task returned invalid text output."
-		usage = boundedTaskUsage(current, usage)
+		usage = taskUsageForCommit(usage)
 		payload, err := agentStepEvent(step, usage, map[string]any{"error": "invalid_model_output"})
 		if err != nil {
 			return err
@@ -1628,7 +1716,7 @@ func (b *CloudDSHToolBroker) completeWithRecordCapture(ctx context.Context, curr
 			step.Summary = TaskUnfixedWorkspaceCandidateSummary
 		}
 	}
-	usage = boundedTaskUsage(current, usage)
+	usage = taskUsageForCommit(usage)
 	payload, err := agentStepEvent(step, usage, detail)
 	if err != nil {
 		return err
@@ -2007,6 +2095,9 @@ func (b *CloudDSHToolBroker) execute(ctx context.Context, claimed task.Task, cal
 	}
 	if call.Name == agentAskUserQuestionToolName {
 		return AgentToolResult{}, domain.NewError(domain.CodeForbidden, "upstream clarification tools are not available through Morde tasks")
+	}
+	if call.Name == cloudDSHReportProgressToolName {
+		return b.executeReportProgress(ctx, claimed, call, recovering, checkpointOutput)
 	}
 	if call.Name == CloudDSHTaskWaitToolName {
 		if err := b.enforceDesignReviewOnlyPlan(ctx, claimed, call, cloudDSHPlanStepArguments{}); err != nil {

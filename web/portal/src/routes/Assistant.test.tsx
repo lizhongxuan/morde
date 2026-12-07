@@ -84,7 +84,9 @@ function installTaskEventStreamFetch() {
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     const rawURL = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const parsedURL = new URL(rawURL, window.location.origin);
-    if (!/^\/api\/tasks\/[^/]+\/events$/.test(parsedURL.pathname)) return fallbackFetch(input, init);
+    if (parsedURL.pathname !== '/api/tasks/events/stream' && !/^\/api\/tasks\/[^/]+\/events$/.test(parsedURL.pathname)) {
+      return fallbackFetch(input, init);
+    }
     const request = new Request(parsedURL, init);
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     const stream: TaskEventStreamMock = {
@@ -104,6 +106,15 @@ function installTaskEventStreamFetch() {
       cancel() { stream.closed = true; },
     }), { headers: { 'Content-Type': 'text/event-stream', 'X-Trace-Id': 'e'.repeat(32) } }));
   });
+}
+function taskEventStreamURL(stream: TaskEventStreamMock): URL {
+  return new URL(stream.url, window.location.origin);
+}
+function taskEventStreamIDs(stream: TaskEventStreamMock): string[] {
+  return (taskEventStreamURL(stream).searchParams.get('ids') ?? '').split(',').filter(Boolean);
+}
+function taskEventStreamAfter(stream: TaskEventStreamMock): Record<string, number> {
+  return JSON.parse(taskEventStreamURL(stream).searchParams.get('after') ?? '{}') as Record<string, number>;
 }
 const otherModel = { ...model, id: 'p7654321', name: '备用模型' };
 const targetHost: Awaited<ReturnType<typeof portalApi.hosts>>['items'][number] = {
@@ -435,13 +446,18 @@ describe('Assistant durable tasks', () => {
     const running = { ...message, task_id: undefined, routing_status: 'routed' as const,
       tool_activity: { tool: 'web_search', status: 'running' } } as const;
     const completed = { ...running, tool_activity: { tool: 'web_search', status: 'succeeded' } } as const;
-    mockCommon({ conversations: [conversation], messages: [running] });
-    vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [running], next_cursor: null })
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [running], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
+    const readMessages = vi.mocked(portalApi.conversationMessages).mockResolvedValueOnce({ items: [running], next_cursor: null })
       .mockResolvedValue({ items: [completed], next_cursor: null });
     renderPage();
 
     const article = await screen.findByRole('article', { name: '你的消息' });
-    await waitFor(() => expect(portalApi.conversationMessages).toHaveBeenCalledTimes(2), { timeout: 3_000 });
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await waitFor(() => expect(readMessages).toHaveBeenCalledTimes(2));
     expect(within(article).queryByRole('status')).not.toBeInTheDocument();
     expect(article.closest('.chat-message-body')).not.toHaveTextContent(/网页搜索/u);
   });
@@ -4311,7 +4327,10 @@ describe('Assistant durable tasks', () => {
   it('replaces route thinking with the saved failure after a status refresh, without replaying an unknown call', async () => {
     const failed = failedConversationMessage({ content: '搜索今天的新闻' });
     const processing = { ...failed, routing_status: 'processing' as const, routing_failure_reason: undefined };
-    mockCommon({ conversations: [conversation], messages: [processing] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [processing], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     const messageList = vi.mocked(portalApi.conversationMessages);
     messageList.mockReset().mockResolvedValueOnce({ items: [processing], next_cursor: null })
       .mockResolvedValue({ items: [failed], next_cursor: null });
@@ -4324,6 +4343,8 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByRole('status', { name: 'Morde 正在思考' })).toBeInTheDocument();
     const originalArticle = await screen.findByRole('article', { name: '你的消息' });
     expect(originalArticle).toHaveAttribute('id', `conversation-message-${encodeURIComponent(failed.id)}`);
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     await waitFor(() => expect(messageList).toHaveBeenCalledTimes(2), { timeout: 5_000 });
 
     const failureRow = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
@@ -4602,7 +4623,10 @@ describe('Assistant durable tasks', () => {
 
   it('refreshes a stale retry check after an attempt fails again', async () => {
     const failed = failedConversationMessage();
-    mockCommon({ conversations: [conversation], messages: [failed] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [failed], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     const eligibility = vi.mocked(portalApi.conversationMessageRetryEligibility);
     eligibility.mockResolvedValueOnce({ retry_eligible: false, retry_reason: 'route_not_failed' })
       .mockResolvedValue({ retry_eligible: true, retry_reason: 'retry_available' });
@@ -4611,6 +4635,8 @@ describe('Assistant durable tasks', () => {
 
     const row = await screen.findByRole('group', { name: 'Morde 的消息处理状态' });
     expect(await within(row).findByText(/服务端确认这条消息当前不再处于失败状态/)).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(await within(row).findByRole('button', { name: '重新处理这条消息' }, { timeout: 6000 })).toBeEnabled();
     expect(eligibility).toHaveBeenCalledTimes(2);
     expect(retry).not.toHaveBeenCalled();
@@ -4618,8 +4644,15 @@ describe('Assistant durable tasks', () => {
 
   it('refreshes the message when the retry check sees a newer routed state', async () => {
     const failed = failedConversationMessage();
-    mockCommon({ conversations: [conversation], messages: [failed] });
+    const standard = clientContract.capabilities.cloud_execution;
+    mockCommon({ conversations: [conversation], messages: [failed], capabilities: {
+      ...standard, supported_features: [...standard.supported_features, 'conversation_auto_routing_v1', 'conversation_change_stream_v1'],
+    } });
     vi.mocked(portalApi.conversationMessages)
+      .mockResolvedValueOnce({ items: [failed], next_cursor: null })
+      // The retry-eligibility response can arrive before the change stream is
+      // established. Keep one stale snapshot so the test can verify the stream
+      // refresh, then return the newer routed state.
       .mockResolvedValueOnce({ items: [failed], next_cursor: null })
       .mockResolvedValue({ items: [{ ...failed, routing_status: 'routed', routing_failure_reason: undefined }], next_cursor: null });
     vi.mocked(portalApi.conversationMessageRetryEligibility)
@@ -4627,8 +4660,10 @@ describe('Assistant durable tasks', () => {
     const retry = vi.spyOn(portalApi, 'retryConversationMessageProcessing');
     renderPage();
 
-    expect(await screen.findByRole('group', { name: 'Morde 的消息处理状态' })).toBeInTheDocument();
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    await act(async () => { taskEventStreams[0]!.send('conversation.changed', {}); await new Promise((resolve) => setTimeout(resolve, 0)); });
     await waitFor(() => expect(screen.queryByRole('group', { name: 'Morde 的消息处理状态' })).not.toBeInTheDocument(), { timeout: 6000 });
+    expect(portalApi.conversationMessages).toHaveBeenCalledTimes(3);
     expect(retry).not.toHaveBeenCalled();
   });
 
@@ -5767,7 +5802,8 @@ describe('Assistant durable tasks', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=3`);
+    expect(taskEventStreamIDs(taskEventStreams[1]!)).toEqual([task.id]);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 3 });
     expect([...activity.querySelectorAll<HTMLElement>('[data-task-step-id]')].map(row => row.dataset.taskStepId))
       .toEqual(['s0000001', 's0000002', 's0000003']);
   });
@@ -7214,50 +7250,53 @@ describe('Assistant durable tasks', () => {
     expect(within(candidate).getByRole('status')).toHaveTextContent('候选已保存，尚未启用。');
   });
 
-  it('opens the exact Task activity from its current formal reply', async () => {
+  it('keeps the Task view independent from a current formal reply', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '通过回归。' };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
       outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
     mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
     vi.mocked(portalApi.task).mockResolvedValue(finished);
-    const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
-    const activity = await screen.findByRole('region', { name: '任务工作项' });
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    const activity = await findTaskActivity(task.id);
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
     expect(activity.closest('#assistant-task-panel .task-panel-detail')).not.toBeNull();
     await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
       task.id, { scope: 'unassigned' }, {}, expect.anything(),
     ));
   });
 
-  it('opens the exact Task activity when a formal outcome message has no task ID', async () => {
+  it('keeps a formal outcome without a Task ID in the current conversation', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
       outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
     mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
     vi.mocked(portalApi.task).mockResolvedValue(finished);
-    const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
-    expect(await screen.findByRole('region', { name: '任务工作项' })).toBeInTheDocument();
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    expect(await findTaskActivity(task.id)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
     await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
       task.id, { scope: 'unassigned' }, {}, expect.anything(),
     ));
   });
 
-  it('opens a published Task activity from the server-projected related task ID', async () => {
+  it('keeps a reply with a related Task ID in the current conversation', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: task.id };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
       outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
     mockCommon({ conversations: [conversation], messages: [message, terminalReply] });
     vi.mocked(portalApi.task).mockResolvedValue(finished);
-    const user = userEvent.setup();
     renderPage();
 
-    await user.click(await screen.findByRole('button', { name: '查看任务动态' }));
-    expect(await screen.findByRole('region', { name: '任务工作项' })).toBeInTheDocument();
+    expect(await screen.findByText(terminalReply.content)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
+    expect(await findTaskActivity(task.id)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: conversation.title })).toBeInTheDocument();
     await waitFor(() => expect(portalApi.taskActivityPage).toHaveBeenCalledWith(
       task.id, { scope: 'unassigned' }, {}, expect.anything(),
     ));
@@ -7266,7 +7305,7 @@ describe('Assistant durable tasks', () => {
   it.each([
     'stale outcome revision', 'pending Task revision', 'different outcome message ID',
     'foreign owner', 'different conversation', 'conflicting message source',
-  ] as const)('does not infer a Task activity link from a %s', async (mismatch) => {
+  ] as const)('keeps the conversation reply free of a Task link for a %s', async (mismatch) => {
     const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined,
       ...(mismatch === 'conflicting message source' ? { sources: [{ user_message_id: message.id, task_id: 'q7654322',
         task_revision: 0, event_sequence: 1, content: '另一任务的结果' }] } : {}) };
@@ -7285,7 +7324,7 @@ describe('Assistant durable tasks', () => {
     expect(screen.queryByRole('button', { name: '查看任务动态' })).not.toBeInTheDocument();
   });
 
-  it('does not show a Task activity link when multiple current outcomes claim the same message', async () => {
+  it('does not add a Task link when multiple outcomes claim the same message', async () => {
     const terminalReply: ConversationMessage = { ...reply, content: '通过回归。', task_id: undefined, related_task_id: undefined };
     const finished: Task = { ...task, status: 'completed', current_revision: 0, desired_revision: 0,
       outcome: { version: 1, state: 'published', task_revision: 0, kind: 'final', message_id: terminalReply.id } };
@@ -7677,18 +7716,20 @@ describe('Assistant durable tasks', () => {
     expect(readTask).toHaveBeenCalledWith(historicalTask.id);
   });
 
-  it('prioritizes the open task when more than four event streams are active', async () => {
-    const items = Array.from({ length: 5 }, (_, index) => ({ ...task, id: `q${String(index + 1).padStart(7, '0')}`,
+  it('prioritizes the open task in the shared event stream when more than eight tasks are active', async () => {
+    const items = Array.from({ length: 9 }, (_, index) => ({ ...task, id: `q${String(index + 1).padStart(7, '0')}`,
       objective: `任务 ${index + 1}`, status: 'running' as const, result: null, finished_at: null }));
     mockCommon({ conversations: [conversation], messages: [] });
     vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items, next_cursor: null, pending_count: 0 });
     vi.mocked(portalApi.task).mockImplementation(async (id) => items.find((item) => item.id === id)!);
     renderPage();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(4));
-    const missing = items.find((item) => !taskEventStreams.some((source) => source.url.includes(item.id)))!;
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    const initialIDs = taskEventStreamIDs(taskEventStreams[0]!);
+    expect(initialIDs).toHaveLength(8);
+    const missing = items.find((item) => !initialIDs.includes(item.id))!;
     await findTaskActivity(missing.id);
-    await waitFor(() => expect(taskEventStreams.some((source) => source.url.includes(missing.id) && !source.closed)).toBe(true));
-    expect(taskEventStreams.filter((source) => !source.closed)).toHaveLength(4);
+    await waitFor(() => expect(taskEventStreams.some((source) => taskEventStreamIDs(source).includes(missing.id) && !source.closed)).toBe(true));
+    expect(taskEventStreams.filter((source) => !source.closed)).toHaveLength(1);
   });
 
   it('keeps event cursors and invalidation isolated by task', async () => {
@@ -7700,17 +7741,14 @@ describe('Assistant durable tasks', () => {
     vi.mocked(portalApi.conversationTasks).mockResolvedValue({ items: allTasks, next_cursor: null, pending_count: 0 });
     vi.spyOn(portalApi, 'task').mockImplementation(async (id) => allTasks.find((item) => item.id === id)!);
     const { client } = renderPage();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(4));
-    expect(taskEventStreams.map((source) => source.url)).toEqual(expect.arrayContaining([
-      `/api/tasks/${first.id}/events?after=3`, `/api/tasks/${second.id}/events?after=7`,
-    ]));
-    expect(taskEventStreams.map((source) => source.url)).not.toEqual(expect.arrayContaining(
-      allTasks.slice(4).map((item) => `/api/tasks/${item.id}/events?after=3`),
-    ));
+    await waitFor(() => expect(taskEventStreams).toHaveLength(1));
+    expect(taskEventStreamIDs(taskEventStreams[0]!)).toEqual(allTasks.map((item) => item.id));
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual(Object.fromEntries(allTasks.map((item) => [item.id, item.event_sequence])));
     const invalidate = vi.spyOn(client, 'invalidateQueries');
-    const source = taskEventStreams.find((item) => item.url.includes(second.id))!;
-    await act(async () => { source.send('task.step', { task_id: first.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(invalidate).not.toHaveBeenCalled();
+    const source = taskEventStreams[0]!;
+    await act(async () => { source.send('task.step', { task_id: first.id, sequence: 4 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
+      { queryKey: ['task', first.id], exact: true }, { cancelRefetch: false }));
     await act(async () => {
       source.send('task.step', { task_id: second.id, sequence: 8 });
       source.send('task.step', { task_id: second.id, sequence: 9 });
@@ -7718,13 +7756,14 @@ describe('Assistant durable tasks', () => {
     });
     await waitFor(() => expect(invalidate).toHaveBeenCalledWith(
       { queryKey: ['task', second.id], exact: true }, { cancelRefetch: false }));
-    expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'task')).toHaveLength(1);
+    expect(invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === 'task')
+      .map(([filters]) => filters?.queryKey?.[1])).toEqual(expect.arrayContaining([first.id, second.id]));
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
     const calls = invalidate.mock.calls.length;
     await act(async () => { source.send('task.step', { task_id: second.id, sequence: 8 }); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(invalidate).toHaveBeenCalledTimes(calls);
     await act(async () => { source.send('task.step', { task_id: second.id, sequence: 11, payload: { phase: 'started' } }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['conversation-messages', conversation.id] }));
   });
 
   it('keeps the current Task revision when a late older-revision event arrives', async () => {
@@ -7765,7 +7804,7 @@ describe('Assistant durable tasks', () => {
     expect(taskEventStreams).toHaveLength(1);
     read.mockResolvedValue({ ...running, event_sequence: 4 });
     await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 3000 });
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=4`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 4 });
   });
 
   it('backs off an event stream reconnect when the task snapshot remains available', async () => {
@@ -7781,8 +7820,8 @@ describe('Assistant durable tasks', () => {
     expect(taskEventStreams[0]!.closed).toBe(true);
     expect(taskEventStreams).toHaveLength(1);
 
-    await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 3000 });
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=${running.event_sequence}`);
+    await waitFor(() => expect(taskEventStreams).toHaveLength(2), { timeout: 5000 });
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: running.event_sequence });
   });
 
   it('keeps two task workchains isolated in their own panels', async () => {
@@ -7860,7 +7899,7 @@ describe('Assistant durable tasks', () => {
     expect(await screen.findByText('当前回复')).toBeInTheDocument();
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
     expect(taskEventStreams[0]!.closed).toBe(true);
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=11`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 11 });
   });
 
   it('explains an empty task while it is waiting to start without claiming work was done', async () => {
@@ -9459,6 +9498,28 @@ describe('Assistant durable tasks', () => {
     expect(screen.getByRole('article', { name: 'Morde 的回复' })).toHaveTextContent('我先拆解一下任务步骤。');
   });
 
+  it('shows task progress as a separate update without treating it as the task result', async () => {
+    const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
+    const progress: ConversationMessage = { ...reply, id: 'm7654341', sequence: 2,
+      content: '我已经找到几篇相关报道，正在核对发布时间。', task_id: task.id,
+      delivery_status: 'applied', message_kind: 'task_progress' };
+    const attentionTask = {
+      ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'dsh_recovery_unresolved',
+      finished_at: null, event_sequence: 9, result_message_published: true,
+      assistant_message: { ...reply, id: 'm7654342', task_id: task.id, task_revision: 1,
+        result_event_sequence: 9, status: 'completed' as const },
+      attention: { kind: 'result_unverified', reason: 'outcome_unknown', action: null, event_sequence: 9 },
+    } as unknown as Task;
+    mockCommon({ conversations: [conversation], messages: [source, progress], tasks: [attentionTask] });
+    vi.spyOn(portalApi, 'task').mockResolvedValue(attentionTask);
+    renderPage();
+
+    const article = await screen.findByRole('article', { name: 'Morde 的任务进展' });
+    expect(article).toHaveTextContent('进展');
+    expect(article).toHaveTextContent(progress.content);
+    expect(screen.getByRole('status', { name: '任务状态：未能确认结果' })).toBeInTheDocument();
+  });
+
   it('keeps refreshing past the old retry horizon until a terminal reply arrives', async () => {
     const source = { ...message, actor_id: authUser.id, task_id: task.id } as ConversationMessage;
     const plan = { ...reply, id: 'm7654339', sequence: 2, content: '先整理执行计划。', task_id: task.id,
@@ -9508,7 +9569,7 @@ describe('Assistant durable tasks', () => {
       current_revision: 0, desired_revision: 0, current_revision_started: true, event_sequence: 7 }));
 
     expect(await screen.findByText(plan.content)).toBeInTheDocument();
-    expect(taskEventStreams[0]?.url).toContain('after=7');
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual({ [task.id]: 7 });
     expect(screen.getByRole('img', { name: '已接下后台任务' })).toHaveTextContent('👌🏻');
     expect(history).toHaveBeenCalledTimes(2);
   });
@@ -9651,19 +9712,20 @@ describe('Assistant durable tasks', () => {
     await findTaskActivity(task.id);
 
     await waitFor(() => expect(taskEventStreams).toHaveLength(1));
-    expect(taskEventStreams[0]!.url).toBe(`/api/tasks/${task.id}/events?after=${task.event_sequence}`);
+    expect(taskEventStreamAfter(taskEventStreams[0]!)).toEqual({ [task.id]: task.event_sequence });
     expect(taskEventStreams[0]!.request.headers.get('x-request-id')).toBeTruthy();
     expect(taskEventStreams[0]!.request.headers.get('traceparent')).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
     expect(screen.getAllByText('正在处理这项工作。').length).toBeGreaterThan(0);
+    const readsBeforeGap = getTask.mock.calls.length;
     await act(async () => { taskEventStreams[0]!.send('task.step', {
       task_id: task.id, sequence: 3, type: 'task.step', created_at: timestamp, payload: { secret: 'must stay private' },
     }); await new Promise((resolve) => setTimeout(resolve, 0)); });
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThan(readsBeforeGap));
     await waitFor(() => expect(taskEventStreams).toHaveLength(2));
-    expect(taskEventStreams[1]!.url).toBe(`/api/tasks/${task.id}/events?after=3`);
+    expect(taskEventStreamAfter(taskEventStreams[1]!)).toEqual({ [task.id]: 3 });
     await act(async () => { taskEventStreams[1]!.finish(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(screen.getByText('连接中断，正在重连…')).toBeInTheDocument();
-    await waitFor(() => expect(taskEventStreams).toHaveLength(3), { timeout: 3000 });
+    await waitFor(() => expect(taskEventStreams).toHaveLength(3), { timeout: 5000 });
     expect(screen.queryByText('连接中断，正在重连…')).not.toBeInTheDocument();
     expect(screen.queryByText('任务步骤已更新')).not.toBeInTheDocument();
     expect(screen.queryByText('must stay private')).not.toBeInTheDocument();
@@ -9853,7 +9915,9 @@ describe('Assistant durable tasks', () => {
     mockCommon({ conversations: [conversation], messages: [message] });
     const approval = { id: 'k1234567', version: 4, kind: 'approval' as const, status: 'pending' as const, title: '写入文件', object: '工作区文件', content: '创建报告.md', impact: '会新增一个文件', disclosures: unknownApprovalDisclosures, expires_at: null };
     const freshTask = { ...task, status: 'queued' as const, result: null, waiting_reason: null, pending_request: null, finished_at: null };
-    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce({ ...task, status: 'waiting_user', result: null, waiting_reason: 'approval', pending_request: approval, finished_at: null }).mockResolvedValueOnce(freshTask);
+    const pendingTask = { ...task, status: 'waiting_user' as const, result: null, waiting_reason: 'approval', pending_request: approval, finished_at: null };
+    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(pendingTask).mockResolvedValueOnce(pendingTask)
+      .mockResolvedValueOnce(freshTask).mockResolvedValue(freshTask);
     vi.spyOn(portalApi, 'respondToTaskApproval').mockRejectedValue(new ApiError({
       message: 'pending request version is stale', code: 'conflict', status: 409,
     }));
@@ -9863,7 +9927,7 @@ describe('Assistant durable tasks', () => {
     const card = await screen.findByRole('region', { name: '需要批准的操作' });
     await submitTaskApprovalMcpAppDecision(within(card).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
     expect(await screen.findByRole('alert')).toHaveTextContent('任务状态已变化，已刷新最新状态');
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole('region', { name: '需要批准的操作' })).not.toBeInTheDocument();
   });
 
@@ -9903,7 +9967,7 @@ describe('Assistant durable tasks', () => {
       expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();
       expect(client.getQueryData(['task', task.id])).toBeUndefined();
     });
-    expect(getTask).toHaveBeenCalledTimes(2);
+    expect(getTask).toHaveBeenCalledTimes(3);
   });
 
   it('answers a clarification from the conversation card without opening task dynamics', async () => {
@@ -10329,7 +10393,8 @@ describe('Assistant durable tasks', () => {
       pending_request: approval, finished_at: null };
     const stoppingTask = { ...waitingTask, status: 'cancelling' as const, waiting_reason: null,
       current_step: 'Stopping after approval permission changed', pending_request: null };
-    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(waitingTask).mockResolvedValue(stoppingTask);
+    const getTask = vi.spyOn(portalApi, 'task').mockResolvedValueOnce(waitingTask).mockResolvedValueOnce(waitingTask)
+      .mockResolvedValue(stoppingTask);
     const respond = vi.spyOn(portalApi, 'respondToTaskApproval').mockRejectedValue(new ApiError({
       message: 'approval access changed', code: status === 404 ? 'not_found' : 'forbidden', status,
     }));
@@ -10340,7 +10405,7 @@ describe('Assistant durable tasks', () => {
     const approvalCard = await screen.findByRole('region', { name: '需要批准的操作' });
     await submitTaskApprovalMcpAppDecision(within(approvalCard).getByTitle('MCP App 操作审批') as HTMLIFrameElement, 'approve');
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getTask).toHaveBeenCalledTimes(3));
     expect(await screen.findByText('正在停止')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '允许本次操作' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '拒绝' })).not.toBeInTheDocument();

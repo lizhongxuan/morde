@@ -916,6 +916,10 @@ function isTaskStartPlanMessage(message: { role: string; message_kind?: string }
   return message.message_kind === 'task_start_plan';
 }
 
+function isTaskProgressMessage(message: { role: string; message_kind?: string }): boolean {
+  return message.role === 'assistant' && message.message_kind === 'task_progress';
+}
+
 function isAppliedTaskReplyMessage(
   message: TaskReplyCandidate,
   taskID: string,
@@ -925,7 +929,7 @@ function isAppliedTaskReplyMessage(
   formalOutcome?: Task['outcome'],
 ): boolean {
   if (message.role !== 'assistant' || message.delivery_status !== 'applied' || isTaskStartPlanMessage(message) ||
-      message.sequence <= afterSequence) return false;
+      isTaskProgressMessage(message) || message.sequence <= afterSequence) return false;
   // The server also marks persisted stream fragments as applied. They are
   // history, not the terminal delivery, even when the revision matches.
   if (message.output_status === 'streaming' || message.output_status === 'interrupted') return false;
@@ -2810,6 +2814,10 @@ function TaskEventStream({ tasks, onState, conversationID, conversationChangesEn
         if (!disposed && !resyncing) for (const id of ids) onState(id, 'connected');
         await consumeServerSentEvents(response, (event) => {
           if (event.event === 'conversation.changed' && watchedConversationID) {
+            void client.invalidateQueries({
+              queryKey: ['conversation-message-retry-eligibility'],
+              predicate: (query) => query.queryKey[1] === watchedConversationID,
+            });
             queueConversationMessageRefresh(watchedConversationID, 150, true);
             return;
           }
@@ -3843,10 +3851,11 @@ export function Assistant() {
   const startFeedbackActor = user?.id;
   const startFeedbackScope = capabilities.data?.service_instance_id && startFeedbackActor && conversationID
     ? JSON.stringify([capabilities.data.service_instance_id, startFeedbackActor, conversationID]) : '';
-  const visiblePlans = new Set(conversationMessageItems.filter(isTaskStartPlanMessage).map((message) => message.task_id));
+  const visibleStartFeedback = new Set(conversationMessageItems.filter((message) =>
+    isTaskStartPlanMessage(message) || isTaskProgressMessage(message)).map((message) => message.task_id));
   const startedWithoutVisibleFeedback = startFeedbackScope ? conversationMessageItems.flatMap((message) => {
     if (message.role !== 'user' || conversationMessageActorID(message) !== startFeedbackActor || message.routing_status !== 'routed' ||
-        message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visiblePlans.has(message.task_id)) return [];
+        message.duplicate_of_message_id || !message.task_id || message.agent_acknowledged || visibleStartFeedback.has(message.task_id)) return [];
     const started = allTasksByID.get(message.task_id);
     return started?.conversation_id === conversationID && started.initiator_id === startFeedbackActor &&
       (started.status === 'running' || started.status === 'waiting_user') && started.current_revision_started === true &&
@@ -6232,8 +6241,6 @@ export function Assistant() {
                   const cancellingThisLongReply = cancelLongReply.isPending && cancelLongReply.variables?.messageID === message.id;
                   const messageTaskAttentionSource = messageTask ?? taskPanelItemsByID.get(messageTaskID) ?? null;
                   const messageTaskSourceSequence = messageTaskID ? latestUserMessageSequenceByTaskID.get(messageTaskID) ?? -1 : -1;
-                  const canOpenMessageTaskActivity = Boolean(message.role === 'assistant' && messageTask &&
-                    taskReplyHasCurrentOutcome(messageTask, message, messageTaskSourceSequence, user?.id));
                   const messageActorID = conversationMessageActorID(message);
                   const acknowledgedByServer = message.role === 'user' && message.agent_acknowledged === true &&
                     Boolean(user?.id) && messageActorID === user?.id &&
@@ -6265,7 +6272,7 @@ export function Assistant() {
                     messageTask && messageTask.conversation_id === conversationID && messageTask.initiator_id === user.id &&
                     messageTask.current_revision === 0 && messageTask.desired_revision === 0 && messageTask.current_revision_started === false &&
                     !messageTask.waiting_reason && !messageTaskQuery?.isError && !messageTaskQuery?.isRefetchError &&
-                    !message.agent_acknowledged && !visiblePlans.has(message.task_id) && !taskHasTerminalReply && !taskAttention);
+                    !message.agent_acknowledged && !visibleStartFeedback.has(message.task_id) && !taskHasTerminalReply && !taskAttention);
                   const taskStartupText = waitingForTaskStart ? messageTask?.status === 'queued' ? '已收到，等待后台任务启动'
                     : messageTask?.status === 'running' ? '已收到，正在尝试启动后台任务' : null : null;
                   const visibleRoutingStatus = message.role === 'user' && messageResponseMode !== 'long_form'
@@ -6293,25 +6300,18 @@ export function Assistant() {
                     <div className={`chat-message-row chat-message-row-${message.role}`}>
                     {message.role === 'assistant' && <span className="assistant-logo assistant-logo-message" aria-hidden="true" />}
                     <div className="chat-message-body">
-                    <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}`}
-                      aria-label={message.role === 'assistant' ? 'Morde 的回复' : '你的消息'} tabIndex={0}>
-                      {message.role === 'assistant' ? <ChatMarkdown content={message.content} />
+                    <article id={`conversation-message-${encodeURIComponent(message.id)}`} className={`chat-message chat-message-${message.role}${isTaskProgressMessage(message) ? ' chat-message-progress' : ''}`}
+                      aria-label={message.role === 'assistant' ? isTaskProgressMessage(message) ? 'Morde 的任务进展' : 'Morde 的回复' : '你的消息'} tabIndex={0}>
+                      {message.role === 'assistant' ? <>
+                        {isTaskProgressMessage(message) && <span className="chat-message-kind-label">进展</span>}
+                        <ChatMarkdown content={message.content} />
+                      </>
                         : <><UserMessageContent content={message.content} attachmentIDs={message.attachment_ids ?? []} />
                           {acknowledgedByServer && <span className="chat-message-agent-acknowledged" role="img" aria-label="已接下后台任务" title="已接下后台任务">👌🏻</span>}
                         </>}
                     </article>
-                    {message.role === 'assistant' && messageTask && <TaskReplySources task={messageTask} message={message}
+                    {message.role === 'assistant' && !isTaskProgressMessage(message) && messageTask && <TaskReplySources task={messageTask} message={message}
                       afterSequence={messageTaskSourceSequence} />}
-                    {canOpenMessageTaskActivity && messageTask && <button type="button"
-                      className="button button-small button-secondary task-reply-activity-link"
-                      aria-label="查看任务动态" onClick={() => {
-                        void client.invalidateQueries({ queryKey: ['task', messageTask.id], exact: true });
-                        setTaskDetailActivityRecord(null);
-                        setTaskDetailStepID(null);
-                        setTaskPanelTab('tasks');
-                        setTaskPanelOpen(true);
-                        setTaskDetailTaskID(messageTask.id);
-                      }}>查看任务动态</button>}
                     {visibleRoutingStatus && <p className="chat-message-status" role="status" aria-live="polite">{visibleRoutingStatus}</p>}
                     {message.role === 'assistant' && message.task_id && message.delivery_status === 'applied'
                       && message.output_status === 'completed' && typeof message.output_task_revision === 'number'

@@ -527,8 +527,8 @@ WHERE owner_id=$1 AND source='task' AND call_id=$2 AND reconciliation_status='op
 				return err
 			}
 		}
-		if taskID != "" && command.Source == app.ModelCallTask {
-			if err := refreshTaskModelUsageInTx(ctx, tx, taskID, command.OwnerID); err != nil {
+		if taskID != "" && isTaskAttributedModelCallSource(command.Source) {
+			if err := refreshTaskModelUsageForCallInTx(ctx, tx, taskID, command.OwnerID, command.Source); err != nil {
 				return err
 			}
 		}

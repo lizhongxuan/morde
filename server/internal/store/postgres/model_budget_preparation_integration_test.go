@@ -77,8 +77,16 @@ func TestPostgresTaskModelBudgetPreparationRejectsStageMinimumBeforeReservation(
 	plan, err := fixture.store.PrepareTaskModelBudget(ctx, preparation)
 	var refusal *domain.Error
 	if !errors.As(err, &refusal) || refusal.Code != domain.CodeQuotaExceeded ||
-		refusal.Details["reason"] != app.TaskModelBudgetStageMinimumReason || plan.PlanID != "" {
+		refusal.Details["reason"] != app.TaskModelBudgetStageMinimumReason || plan.PlanID != "" ||
+		refusal.Details["request_input_reserved_tokens"] != preparation.InputTokenReservation ||
+		refusal.Details["available_output_tokens"] != preparation.MinimumTokens-1 ||
+		refusal.Details["minimum_output_tokens"] != preparation.MinimumTokens {
 		t.Fatalf("expected typed pre-dispatch budget refusal without a plan; got plan=%+v error=%v", plan, err)
+	}
+	dimensions, ok := refusal.Details["limiting_dimensions"].([]string)
+	if !ok || len(dimensions) != 1 || dimensions[0] != "task" ||
+		refusal.Details["task_output_capacity_tokens"] != preparation.MinimumTokens-1 {
+		t.Fatalf("budget refusal did not identify the Task capacity as the limiter: dimensions=%v details=%v", dimensions, refusal.Details)
 	}
 	var calls, plans int64
 	if err := fixture.store.pool.QueryRow(ctx, `SELECT

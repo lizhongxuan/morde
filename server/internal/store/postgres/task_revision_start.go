@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -81,7 +82,7 @@ func (s *Store) insertTaskStartPlanMessageInTx(ctx context.Context, tx pgx.Tx, t
 		return nil
 	}
 	var plan, conversationID, ownerID, actorID, clientMessageID string
-	err := tx.QueryRow(ctx, `SELECT call.decision->>'AcceptancePlan',source.conversation_id,source.owner_id,
+	err := tx.QueryRow(ctx, `SELECT COALESCE(call.decision->>'AcceptancePlan',''),source.conversation_id,source.owner_id,
 source.actor_id,route.client_message_id
 FROM conversation_route_model_calls call
 JOIN conversation_message_routes route ON route.message_id=call.message_id AND route.actor_id=call.actor_id
@@ -90,8 +91,7 @@ JOIN conversation_messages source ON source.id=route.message_id AND source.owner
 JOIN tasks t ON t.id=$1 AND t.owner_id=source.owner_id AND t.conversation_id=source.conversation_id
  AND t.initiator_id=source.actor_id AND source.task_id=t.id
 WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='normal' AND call.attempt=route.route_attempt
- AND call.state='settled' AND call.decision->>'Action'='new' AND route.state='routed'
- AND COALESCE(call.decision->>'AcceptancePlan','')<>''`, taskID, sourceMessageID).
+ AND call.state='settled' AND call.decision->>'Action'='new' AND route.state='routed'`, taskID, sourceMessageID).
 		Scan(&plan, &conversationID, &ownerID, &actorID, &clientMessageID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -99,9 +99,7 @@ WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='norma
 	if err != nil {
 		return fmt.Errorf("read accepted Task start plan: %w", err)
 	}
-	if !app.ValidConversationRouteAcceptancePlan(plan) {
-		return nil
-	}
+	plan = taskStartAcknowledgementContent(plan)
 	messageID, err := domain.NewMessageID()
 	if err != nil {
 		return fmt.Errorf("create Task start plan message identity: %w", err)
@@ -125,6 +123,15 @@ WHERE call.message_id=$2 AND call.actor_id=source.actor_id AND call.phase='norma
 		return fmt.Errorf("record Task start plan message change: %w", err)
 	}
 	return nil
+}
+
+const taskStartAcknowledgementFallback = "已开始处理你的请求。"
+
+func taskStartAcknowledgementContent(plan string) string {
+	if app.ValidConversationRouteAcceptancePlan(plan) {
+		return strings.TrimSpace(plan)
+	}
+	return taskStartAcknowledgementFallback
 }
 
 func taskAcknowledgementMessageInTx(ctx context.Context, tx pgx.Tx, taskID string) (string, error) {

@@ -60,6 +60,9 @@ func TestPostgresConversationConcurrentTasksAndRevisionReceipts(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatalf("active task count = %d, want 3", len(seen))
 	}
+	for _, submitted := range []task.Task{first.Task, results[0].Task, results[1].Task} {
+		requireTaskBudgetScope(t, store, submitted.ID, submitted.Budget, "", "", 0)
+	}
 	targets := []string{first.Task.ID, results[0].Task.ID}
 	instanceID, err := store.ServiceInstanceID(ctx)
 	if err != nil {

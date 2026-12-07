@@ -1414,6 +1414,19 @@ func (s *cloudDSHTaskPlanWorkerTestStore) AdmitAgentToolCall(ctx context.Context
 	return app.AgentToolCallAdmission{Status: app.AgentToolCallAdmitted}, nil
 }
 
+func (s *cloudDSHTaskPlanWorkerTestStore) RecordAgentToolCallUsage(ctx context.Context, call app.ModelToolCall,
+	_ app.AgentToolCallUsageState, _ app.AgentToolCallUsageEvidence) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if call.TaskFence == nil || call.TaskFence.TaskID != s.details.Task.ID || call.TaskFence.OwnerID != s.details.Task.OwnerID {
+		return errors.New("Task tool usage fence does not match")
+	}
+	return nil
+}
+
 func (s *cloudDSHTaskPlanWorkerTestStore) CommitTaskProgress(ctx context.Context, progress app.TaskProgress) (task.Event, error) {
 	if err := ctx.Err(); err != nil {
 		return task.Event{}, err

@@ -658,6 +658,36 @@ describe('Projects API integration', () => {
     expect(await screen.findByText(/任务 · 执行已结束 · 已完成 2 \/ 4 步/)).toBeInTheDocument();
   });
 
+  it('shows a project task progress update without treating it as a final delivery', async () => {
+    const source: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mprogress-src', sequence: 1,
+      role: 'user', content: '整理昨天的新闻', task_id: 'qprogress1' };
+    const progress: ProjectConversationMessage = { ...projectHistoryMessage, id: 'mprogress1', sequence: 2,
+      role: 'assistant', content: '我找到几篇相关报道，正在核对发布时间。', task_id: 'qprogress1',
+      delivery_status: 'applied', output_status: 'completed', message_kind: 'task_progress' };
+    const progressTask = { ...task, id: 'qprogress1', owner_id: owner.user_id, initiator_id: owner.user_id,
+      conversation_id: projectConversation.id, current_revision: 1, desired_revision: 1, status: 'completed',
+      result_message_published: true, assistant_message: { id: progress.id, task_revision: 1, status: 'completed' } };
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValueOnce([source, progress]);
+    vi.mocked(portalApi.task).mockResolvedValueOnce(progressTask as unknown as Awaited<ReturnType<typeof portalApi.task>>);
+    vi.mocked(portalApi.capabilities).mockResolvedValueOnce({ ...readyCapabilities,
+      supported_features: [...readyCapabilities.supported_features, 'conversation_delivery_receipts_v1'] });
+    Object.defineProperty(window, 'morde', { configurable: true, value: {} });
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input));
+      return new Response(null, { status: 204 });
+    }));
+    renderProjects();
+    await openProject();
+
+    const message = await screen.findByRole('article', { name: '项目任务进展' });
+    expect(within(message).getByText('进展')).toBeInTheDocument();
+    expect(within(message).getByText(progress.content)).toBeInTheDocument();
+    expect(within(message).queryByRole('button', { name: '朗读回复' })).not.toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(requests.filter((url) => url.includes('/pc-delivery-observations'))).toHaveLength(0);
+  });
+
   it('renders combined project replies by source and links each segment to its member message', async () => {
     const origin: ProjectConversationMessage = { ...projectHistoryMessage, id: 'morigin01', sequence: 4,
       role: 'user', task_id: undefined, content: '检查第一项交付' };

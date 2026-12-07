@@ -374,6 +374,9 @@ VALUES ($1,$2,$3,$4) ON CONFLICT (project_id,work_item_id,task_id) DO NOTHING`,
 				item.ProjectID, item.ID, taskID, actorID); err != nil {
 				return fmt.Errorf("link Task to project work item: %w", err)
 			}
+			if err := bindTaskBudgetWorkItem(ctx, tx, item.ProjectID, item.ID, taskID); err != nil {
+				return err
+			}
 		}
 		var notificationKind notification.Kind
 		switch {

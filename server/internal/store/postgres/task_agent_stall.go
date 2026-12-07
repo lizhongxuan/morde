@@ -295,6 +295,9 @@ FOR UPDATE OF t,ai`, value.ID, value.OwnerID, value.Lease.Owner, value.Lease.Ver
 		return false, fmt.Errorf("lock Task Agent identity for root Runtime recovery wait: %w", err)
 	}
 
+	if err := closeTaskActiveTimeIntervalInTx(ctx, tx, value.ID, nil); err != nil {
+		return false, err
+	}
 	var eventSequence int64
 	err = tx.QueryRow(ctx, `UPDATE tasks SET status='waiting_user',waiting_reason='dsh_recovery_unresolved',
 `+taskSettleActiveTimeAndClearAssignment+`,lease_owner='',lease_expires_at=NULL,

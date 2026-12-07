@@ -25,23 +25,25 @@ const TaskModelBudgetPurposeCompaction = "compaction"
 // prepare boundary. Prompt content is used transiently and is never persisted
 // in the reservation record.
 type TaskModelBudgetPrepareRequest struct {
-	Fence           ModelTaskFence
-	DSHCallID       string
-	ModelID         string
-	Purpose         string
-	ThroughSequence int64
-	Turn            int64
-	Step            int64
-	BudgetCallID    string
-	RequestDigest   string
-	ProviderRequest json.RawMessage
+	Fence              ModelTaskFence
+	DSHCallID          string
+	ModelID            string
+	Purpose            string
+	ThroughSequence    int64
+	Turn               int64
+	Step               int64
+	BudgetCallID       string
+	DecisionTriggerID  string
+	RequestDigest      string
+	ProviderRequest    json.RawMessage
 }
 
 // TaskModelBudgetPlan is a single-use plan which already owns an account,
 // Task and (when applicable) project reservation.
 type TaskModelBudgetPlan struct {
-	PlanID    string
-	MaxTokens int
+	PlanID             string
+	MaxTokens          int
+	DecisionTriggerID  string
 }
 
 // ModelBudgetReservationPreparation contains only bounded plan metadata and
@@ -52,6 +54,7 @@ type ModelBudgetReservationPreparation struct {
 	Reservation             ModelCallReservation
 	PlanID                  string
 	BudgetCallID            string
+	DecisionTriggerID       string
 	ProviderRequestDigest   string
 	Turn                    int64
 	Step                    int64
@@ -78,6 +81,10 @@ type ModelBudgetReservationResult struct {
 // TaskModelBudgetStageMinimumReason records that the internal budget
 // reservation did not have enough headroom before any provider dispatch.
 const TaskModelBudgetStageMinimumReason = "model_budget_below_stage_minimum"
+
+// TaskModelBudgetDecisionRequiredReason records that ordinary Task headroom
+// is exhausted while a separately earmarked root-decision reserve remains.
+const TaskModelBudgetDecisionRequiredReason = "task_budget_decision_required"
 
 type ModelBudgetPreparationStore interface {
 	PrepareTaskModelBudget(context.Context, ModelBudgetReservationPreparation) (ModelBudgetReservationResult, error)
@@ -215,6 +222,10 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	if fence == nil || !validModelBudgetTaskFence(*fence) {
 		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "model budget Task fence is invalid")
 	}
+	if input.DecisionTriggerID != "" && (fence.AgentSessionID != fence.AgentRootSessionID ||
+		input.Purpose != "" || !agentCheckpointIDPattern.MatchString(input.DecisionTriggerID)) {
+		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "Task decision reserve is available only to a root text decision call")
+	}
 	var rawFields map[string]json.RawMessage
 	if err := json.Unmarshal(input.ProviderRequest, &rawFields); err != nil || rawFields == nil {
 		return TaskModelBudgetPlan{}, domain.InvalidArgument("model_budget", "model budget provider request is invalid")
@@ -333,6 +344,7 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	}
 	result, err := store.PrepareTaskModelBudget(ctx, ModelBudgetReservationPreparation{
 		Reservation: reservation, PlanID: planID, BudgetCallID: input.BudgetCallID,
+		DecisionTriggerID: input.DecisionTriggerID,
 		ProviderRequestDigest: input.RequestDigest, Turn: input.Turn, Step: input.Step, Stage: string(stage), StrategyVersion: snapshot.version,
 		CapabilityVersion: capabilityVersion, GoalTokens: stagePolicy.GoalTokens, MinimumTokens: minimum,
 		StaticSafeTokens: shadowPlan.SafeTokens, ModelMaxOutputTokens: int64(*endpoint.MaxOutputTokens),
@@ -346,7 +358,8 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	if !ValidModelBudgetProtocolID(result.PlanID) || result.MaxOutputTokens < minimum || result.MaxOutputTokens > shadowPlan.SafeTokens || result.MaxOutputTokens > MaxModelOutputTokens {
 		return TaskModelBudgetPlan{}, domain.NewError(domain.CodeInternal, "adaptive model budget store returned an invalid plan")
 	}
-	return TaskModelBudgetPlan{PlanID: result.PlanID, MaxTokens: int(result.MaxOutputTokens)}, nil
+	return TaskModelBudgetPlan{PlanID: result.PlanID, MaxTokens: int(result.MaxOutputTokens),
+		DecisionTriggerID: input.DecisionTriggerID}, nil
 }
 
 func containsModelBudgetLimit(limits []string, target string) bool {

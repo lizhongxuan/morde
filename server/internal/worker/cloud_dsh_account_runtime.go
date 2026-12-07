@@ -17,6 +17,7 @@ import (
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/execution"
+	"morde/server/internal/domain/task"
 	"morde/server/internal/dshguardian"
 )
 
@@ -1343,7 +1344,8 @@ func validCloudDSHAccountTaskStartFrame(frame map[string]any) bool {
 	}
 	if profile, ok := frame["agent_tool_profile"]; ok {
 		profileValue, isString := profile.(string)
-		if !isString || profileValue != "web_research" {
+		if !isString || (profileValue != string(task.AgentToolProfileWebResearch) &&
+			profileValue != string(task.AgentToolProfileWebResearchParallel)) {
 			return false
 		}
 	}

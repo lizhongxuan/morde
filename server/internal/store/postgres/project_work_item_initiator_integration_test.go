@@ -106,6 +106,7 @@ func TestProjectWorkItemStoreEnforcesTaskInitiatorAndCheckpoint(t *testing.T) {
 	if _, err := store.UpdateProjectWorkItem(ctx, member.ID, memberLink, 1, memberMutation); domain.CodeOf(err) != domain.CodeForbidden {
 		t.Fatalf("active member linking owner's Task = %v, want forbidden", err)
 	}
+	requireNoTaskBudgetWorkItemBinding(t, store, createdTask.Task.ID, projectValue.ID, item.ID)
 	unchanged, err := store.GetProjectWorkItem(ctx, owner.ID, projectValue.ID, item.ID)
 	if err != nil || unchanged.Version != 1 || len(unchanged.TaskIDs) != 0 {
 		t.Fatalf("work item after rejected link = %#v err=%v; want version 1 with no Task links", unchanged, err)
@@ -118,10 +119,25 @@ func TestProjectWorkItemStoreEnforcesTaskInitiatorAndCheckpoint(t *testing.T) {
 		Operation: "update_work_item", WorkItemID: item.ID, IdempotencyKey: "work-init-owner-link-01",
 		RequestDigest: hashBytes("owner links own Task"),
 	}
+	if _, err := store.pool.Exec(ctx, `UPDATE task_budget_scopes SET contract_version=1,policy_version='morde.auto_renew.v1' WHERE task_id=$1`, createdTask.Task.ID); err != nil {
+		t.Fatalf("mark Task with automatic-budget contract: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET status='running',lease_owner='budget-link-test',lease_expires_at=clock_timestamp()+interval '1 minute'
+WHERE id=$1`, createdTask.Task.ID); err != nil {
+		t.Fatalf("simulate Task dispatch before work item binding: %v", err)
+	}
+	if _, err := store.UpdateProjectWorkItem(ctx, owner.ID, ownerLink, 1, ownerMutation); domain.CodeOf(err) != domain.CodeConflict {
+		t.Fatalf("binding running automatic-budget Task = %v, want conflict", err)
+	}
+	requireNoTaskBudgetWorkItemBinding(t, store, createdTask.Task.ID, projectValue.ID, item.ID)
+	if _, err := store.pool.Exec(ctx, `UPDATE tasks SET status='queued',lease_owner='',lease_expires_at=NULL WHERE id=$1`, createdTask.Task.ID); err != nil {
+		t.Fatalf("restore undispatched Task fixture: %v", err)
+	}
 	linked, err := store.UpdateProjectWorkItem(ctx, owner.ID, ownerLink, 1, ownerMutation)
 	if err != nil || linked.Version != 2 || len(linked.TaskIDs) != 1 || linked.TaskIDs[0] != createdTask.Task.ID {
 		t.Fatalf("owner linking own Task = %#v err=%v", linked, err)
 	}
+	requireTaskBudgetWorkItemBinding(t, store, createdTask.Task.ID, projectValue.ID, item.ID)
 
 	delivered := linked
 	delivered.State = project.WorkItemDelivered

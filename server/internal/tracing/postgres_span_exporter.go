@@ -568,11 +568,17 @@ func allowedAttribute(key string, allow attributeAllowList) bool {
 		}
 	case eventAttributeList:
 		switch key {
-		case "exception.type", "exception.escaped", "morde.failure_code", "morde.status", "morde.phase",
+		case "exception.type", "exception.escaped", "morde.failure_code", "morde.status", "morde.phase", "morde.tool_name",
+			"morde.web.duration_ms",
 			"morde.budget.route_fingerprint", "morde.budget.strategy_version", "morde.budget.stage", "morde.budget.outcome",
 			"morde.budget.block_reason", "morde.budget.limiting_dimensions", "morde.budget.goal_tokens", "morde.budget.minimum_tokens",
 			"morde.budget.safe_tokens", "morde.budget.send_tokens", "morde.budget.current_output_cap", "morde.budget.usage_known",
-			"morde.budget.actual_output_tokens", "morde.budget.stop_reason", "morde.budget.failure_class":
+			"morde.budget.actual_output_tokens", "morde.budget.stop_reason", "morde.budget.failure_class",
+			"morde.budget.request_input_reserved_tokens", "morde.budget.available_output_tokens",
+			"morde.budget.minimum_output_tokens", "morde.budget.task_output_capacity_tokens",
+			"morde.budget.account_output_capacity_tokens", "morde.budget.project_output_capacity_tokens",
+			"morde.budget.context_window_tokens", "morde.budget.context_input_estimate_tokens",
+			"morde.budget.context_safety_margin_tokens":
 			return true
 		}
 	case linkAttributeList:

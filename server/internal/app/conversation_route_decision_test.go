@@ -202,6 +202,7 @@ func TestConversationRouteNewsPromptUsesValidatedResearchProfileMarker(t *testin
 		`category="news"`,
 		`time_range`,
 		`server validates it and routes it to a restricted DSH Task`,
+		`web_research_parallel`,
 	} {
 		if !strings.Contains(request.Instructions, required) {
 			t.Fatalf("news route instructions omitted %q: %s", required, request.Instructions)
@@ -214,8 +215,43 @@ func TestConversationRouteNewsPromptUsesValidatedResearchProfileMarker(t *testin
 	output := `{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"today technology news","category":"news","time_range":"day"}}`
 	decision := ParseConversationRouteDecisionForContext(output, value)
 	if decision.InvalidOutput || decision.Action != ConversationRouteNew || !decision.Acknowledge ||
-		decision.AgentToolProfile != task.AgentToolProfileWebResearch || !ValidConversationRouteAgentToolProfile(decision, value) {
+		decision.AgentToolProfile != task.AgentToolProfileWebResearchParallel || !ValidConversationRouteAgentToolProfile(decision, value) {
 		t.Fatalf("validated news marker did not create a profile-bound DSH Task: %+v", decision)
+	}
+	focused := ParseConversationRouteDecisionForContext(`{"action":"tool","tool_name":"morde_web_search","tool_arguments":{"query":"official project documentation"}}`, value)
+	if focused.AgentToolProfile != task.AgentToolProfileWebResearch {
+		t.Fatalf("focused public lookup should keep the sequential profile: %+v", focused)
+	}
+}
+
+func TestConversationRouteNewNewsTaskGetsParallelResearchProfile(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		profile  string
+		eligible bool
+		want     task.AgentToolProfile
+	}{
+		{name: "natural Chinese news roundup", content: "帮我看看昨天有什么新闻", eligible: true, want: task.AgentToolProfileWebResearchParallel},
+		{name: "upgrades an underspecified sequential profile", content: "搜索今天的 AI 新闻", profile: `,"agent_tool_profile":"web_research"`, eligible: true, want: task.AgentToolProfileWebResearchParallel},
+		{name: "does not turn a press release into web research", content: "帮我写一篇新闻稿", eligible: true},
+		{name: "ineligible attachment request", content: "帮我看看昨天有什么新闻", eligible: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			context := ConversationRouteContext{ActorID: "u1234567", Content: test.content}
+			if !test.eligible {
+				context.CurrentMessageHasAttachments = true
+			}
+			output := `{"action":"new","acknowledge":true` + test.profile + `}`
+			got := ParseConversationRouteDecisionForContext(output, context)
+			if got.InvalidOutput || got.Action != ConversationRouteNew || got.AgentToolProfile != test.want {
+				t.Fatalf("news profile = %+v; want %q", got, test.want)
+			}
+			if got.AgentToolProfile != "" && !ValidConversationRouteAgentToolProfile(got, context) {
+				t.Fatalf("server-selected profile did not validate against the same route: %+v", got)
+			}
+		})
 	}
 }
 
@@ -225,7 +261,7 @@ func TestConversationRouteIndependentLookupAfterFailedMessage(t *testing.T) {
 		CandidateSetIncomplete: true, RequestCandidateSetIncomplete: true}
 	output := `{"action":"tool","acknowledge":false,"tool_name":"morde_web_search","tool_arguments":{"query":"AI news","category":"news","time_range":"week"}}`
 	decision := ParseConversationRouteDecisionForContext(output, value)
-	if decision.Action != ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearch ||
+	if decision.Action != ConversationRouteNew || decision.AgentToolProfile != task.AgentToolProfileWebResearchParallel ||
 		!ValidConversationRouteAgentToolProfile(decision, value) || decision.ToolName != "" || decision.ToolArguments != "" ||
 		ConversationRouteDirectToolContextEligible(value) {
 		t.Fatalf("self-contained lookup did not become restricted Task work: %+v", decision)

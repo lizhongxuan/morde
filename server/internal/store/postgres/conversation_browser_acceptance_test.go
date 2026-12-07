@@ -697,7 +697,15 @@ FROM conversation_messages WHERE conversation_id=$1`, mainConversation.Conversat
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
-		_ = server.Shutdown(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			// Browser acceptance clients keep SSE streams open. Do not let one
+			// idle stream hang the whole test suite during cleanup.
+			if closeErr := server.Close(); closeErr != nil {
+				t.Errorf("force-close browser fixture after shutdown timeout: %v (shutdown: %v)", closeErr, err)
+			}
+		}
 		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
 			t.Errorf("stop browser fixture: %v", err)
 		}

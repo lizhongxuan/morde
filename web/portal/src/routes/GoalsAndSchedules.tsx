@@ -87,7 +87,8 @@ function runStatusLabel(status: ScheduleRun['status']) {
 }
 
 function skipReasonLabel(reason: NonNullable<ScheduleRun['skip_reason']>) {
-  return ({ dst_gap: '夏令时跳过', overlap: '与上次运行重叠', authorization_ended: '授权已结束', personal_rule_revoked: '个人规则或来源已撤销' })[reason];
+  return ({ dst_gap: '夏令时跳过', overlap: '与上次运行重叠', authorization_ended: '授权已结束',
+    personal_rule_revoked: '个人规则或来源已撤销', budget_protection: '已达到本周期预算保护上限' })[reason];
 }
 
 function isActiveRun(run: ScheduleRun | null) {

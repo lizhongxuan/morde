@@ -79,6 +79,13 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 	if err := validateIdempotencyKey(idempotencyKey); err != nil {
 		return schedule.Schedule{}, err
 	}
+	if command.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew || command.BudgetProtection != nil {
+		return schedule.Schedule{}, domain.NewError(domain.CodeInvalidState, "schedule budget protection is unavailable until its calibration is approved")
+	}
+	budgetPolicyVersion := command.BudgetPolicyVersion
+	if budgetPolicyVersion == "" {
+		budgetPolicyVersion = schedule.BudgetPolicyLegacyFixed
+	}
 	command.Objective = stringsTrim(command.Objective)
 	if command.FileDeliveryIntent == "" {
 		command.FileDeliveryIntent = task.FileDeliveryNone
@@ -129,6 +136,7 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		Timing:             command.Timing, Budget: command.Budget, Authorization: scheduleAuthorization(principal),
 		MisfirePolicy: command.MisfirePolicy, NotificationEvents: command.NotificationEvents,
 		Observation: command.Observation, ExecutionPolicy: command.executionPolicy, NextOccurrenceKey: first.Key, NextRunAt: first.ScheduledAt,
+		BudgetPolicyVersion: budgetPolicyVersion, BudgetProtection: command.BudgetProtection,
 		NextCheckAt: &first.CheckAt, OriginConversationID: command.OriginConversationID,
 	}
 	if command.PersonalRule != nil {
@@ -179,6 +187,9 @@ func (s *ScheduleService) Update(ctx context.Context, principal identity.Princip
 	}
 	if err := validateIdempotencyKey(idempotencyKey); err != nil {
 		return schedule.Schedule{}, err
+	}
+	if command.BudgetPolicyVersion != nil || command.BudgetProtectionSet || command.BudgetProtection != nil {
+		return schedule.Schedule{}, domain.NewError(domain.CodeInvalidState, "schedule budget protection is unavailable until its calibration is approved")
 	}
 	current, err := s.store.GetSchedule(ctx, principal.UserID, id)
 	if err != nil {

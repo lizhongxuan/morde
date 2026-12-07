@@ -127,6 +127,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	}
 	routeCtx, cancel := context.WithDeadline(ctx, claim.LeaseExpiresAt.Add(-time.Second))
 	defer cancel()
+	conversationRouteStage(routeCtx, "route_context_loading_started")
 	snapshot, err := w.options.Actions.LoadConversationRouteSnapshot(routeCtx, claim)
 	if err != nil {
 		return true, w.failRoute(ctx, claim, "routing_context_unavailable", err)
@@ -172,6 +173,7 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 		}
 		return true, w.failRoute(ctx, claim, "model_unavailable", err)
 	}
+	conversationRouteStage(routeCtx, "route_model_resolved")
 	contextWindow, capacityKnown := 4096, false
 	if resolver, ok := w.options.Models.(interface {
 		ResolveConversationRouteContextWindow(context.Context, app.ConversationRouteClaim, string) (int, bool, error)
@@ -311,7 +313,9 @@ func (w *ConversationRouteWorker) RunOnce(ctx context.Context) (_ bool, runErr e
 	if classifyContext.Content != "" || len(classifyContext.Candidates) != 0 || classifyContext.ReferenceTaskID != "" ||
 		classifyContext.PreviousUnresolved || classifyContext.SummaryVersion > 0 || classifyContext.ResultReview != nil {
 		classificationStarted := time.Now()
+		conversationRouteStage(routeCtx, "route_classification_started")
 		decision, err = w.options.Models.ClassifyConversationRoute(routeCtx, claim, classifyContext)
+		conversationRouteStage(routeCtx, "route_classification_completed")
 		if w.metrics != nil {
 			w.metrics.classificationTime.Observe(time.Since(classificationStarted).Seconds())
 		}

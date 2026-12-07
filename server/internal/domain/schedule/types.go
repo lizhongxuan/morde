@@ -211,7 +211,45 @@ const (
 	SkipOverlap             SkipReason = "overlap"
 	SkipAuthorizationEnded  SkipReason = "authorization_ended"
 	SkipPersonalRuleRevoked SkipReason = "personal_rule_revoked"
+	SkipBudgetProtection    SkipReason = "budget_protection"
 )
+
+func (r SkipReason) Valid() bool {
+	switch r {
+	case SkipDSTGap, SkipOverlap, SkipAuthorizationEnded, SkipPersonalRuleRevoked, SkipBudgetProtection:
+		return true
+	default:
+		return false
+	}
+}
+
+type BudgetPolicyVersion string
+
+const (
+	BudgetPolicyLegacyFixed BudgetPolicyVersion = "legacy.fixed.v0"
+	BudgetPolicyAutoRenew   BudgetPolicyVersion = "morde.auto_renew.v1"
+)
+
+// BudgetProtection is an internal, versioned schedule snapshot. Public
+// schedule APIs do not accept this policy until AR13 calibrates its limits.
+type BudgetProtection struct {
+	CalibrationVersion string `json:"-"`
+	WindowSeconds      int64  `json:"-"`
+	MaxActiveSeconds   int64  `json:"-"`
+	MaxToolCalls       int64  `json:"-"`
+	MaxModelTokens     int64  `json:"-"`
+}
+
+func (p *BudgetProtection) Validate(initial task.Budget) error {
+	if p == nil || strings.TrimSpace(p.CalibrationVersion) == "" || len(p.CalibrationVersion) > 128 ||
+		p.WindowSeconds < 1 || p.WindowSeconds > 31_536_000 ||
+		p.MaxActiveSeconds < initial.ActiveSeconds || p.MaxActiveSeconds > 31_536_000 ||
+		p.MaxToolCalls < initial.ToolCalls || p.MaxToolCalls > 1_000_000 ||
+		p.MaxModelTokens < initial.ModelTokens || p.MaxModelTokens > 2_147_483_647 {
+		return errors.New("schedule budget protection is invalid")
+	}
+	return nil
+}
 
 type Action string
 
@@ -275,15 +313,19 @@ type Schedule struct {
 	OriginConversationID string `json:"-"`
 	// ExecutionPolicy is an internal control-plane policy and is omitted from
 	// public JSON responses. Blank values from legacy callers mean standard.
-	ExecutionPolicy   ExecutionPolicy `json:"-"`
-	NextOccurrenceKey string
-	NextRunAt         *time.Time
-	NextCheckAt       *time.Time
-	LastRun           *Run
-	CurrentRun        *Run
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	ExecutionEpoch    int64
+	ExecutionPolicy ExecutionPolicy `json:"-"`
+	// Budget policy fields are server-only. Empty policy values are normalized
+	// to the historical fixed-budget contract by the store.
+	BudgetPolicyVersion BudgetPolicyVersion `json:"-"`
+	BudgetProtection    *BudgetProtection   `json:"-"`
+	NextOccurrenceKey   string
+	NextRunAt           *time.Time
+	NextCheckAt         *time.Time
+	LastRun             *Run
+	CurrentRun          *Run
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	ExecutionEpoch      int64
 }
 
 type Run struct {
@@ -446,6 +488,16 @@ func Validate(s Schedule) error {
 	}
 	if err := s.Budget.ValidateSchedule(); err != nil {
 		return err
+	}
+	if s.BudgetPolicyVersion != "" && s.BudgetPolicyVersion != BudgetPolicyLegacyFixed && s.BudgetPolicyVersion != BudgetPolicyAutoRenew {
+		return errors.New("schedule budget policy version is invalid")
+	}
+	if s.BudgetPolicyVersion == BudgetPolicyAutoRenew {
+		if err := s.BudgetProtection.Validate(s.Budget); err != nil {
+			return err
+		}
+	} else if s.BudgetProtection != nil {
+		return errors.New("legacy schedule cannot have budget protection")
 	}
 	if s.PersonalRule != nil {
 		if !validRuleBindingID(s.PersonalRule.CandidateID) || s.PersonalRule.CandidateRevision < 1 ||

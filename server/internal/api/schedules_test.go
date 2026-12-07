@@ -370,7 +370,11 @@ func TestScheduleActionForwardsExpectedVersionAndIdempotencyKey(t *testing.T) {
 }
 
 func TestScheduleRunsPaginationAndNonNullArrays(t *testing.T) {
-	service := &scheduleRoutesServiceStub{runsResult: app.ScheduleRunPage{NextCursor: ""}}
+	budgetSkipReason := schedule.SkipBudgetProtection
+	service := &scheduleRoutesServiceStub{runsResult: app.ScheduleRunPage{NextCursor: "", Items: []schedule.Run{{
+		ID: "y1234567", ScheduleID: "j1234567", ScheduleVersion: 1, OccurrenceKey: "2026-12-07T12:00",
+		Status: schedule.RunSkipped, SkipReason: &budgetSkipReason,
+	}}}}
 	principal := identity.Principal{UserID: "u1234567", Kind: identity.KindClient, TokenID: "t1234567"}
 	response := httptest.NewRecorder()
 	scheduleRoutesRouter(&principal, service).ServeHTTP(response,
@@ -385,6 +389,9 @@ func TestScheduleRunsPaginationAndNonNullArrays(t *testing.T) {
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &runPage); err != nil || runPage.Items == nil || string(runPage.NextCursor) != `""` {
 		t.Fatalf("run arrays/cursor are not normalized: %+v err=%v body=%s", runPage, err, response.Body)
+	}
+	if !strings.Contains(response.Body.String(), `"skip_reason":"budget_protection"`) {
+		t.Fatalf("budget protection skip reason was not serialized: %s", response.Body)
 	}
 
 	emptyService := &scheduleRoutesServiceStub{listResult: app.SchedulePage{Items: nil}, runsResult: app.ScheduleRunPage{Items: nil}}
@@ -411,6 +418,7 @@ func TestScheduleRejectsInvalidBodiesHeadersAndQueriesBeforeCallingService(t *te
 		{name: "duplicate status", method: http.MethodGet, path: "/api/schedules?status=enabled&status=disabled"},
 		{name: "empty status", method: http.MethodGet, path: "/api/schedules?status="},
 		{name: "unknown create field", method: http.MethodPost, path: "/api/schedules", body: `{"unexpected":true}`, contentType: "application/json"},
+		{name: "unapproved budget policy", method: http.MethodPost, path: "/api/schedules", body: `{"budget_policy_version":"morde.auto_renew.v1"}`, contentType: "application/json"},
 		{name: "unknown nested timing field", method: http.MethodPost, path: "/api/schedules", body: `{"timing":{"kind":"daily","time_zone":"UTC","unexpected":true}}`, contentType: "application/json"},
 		{name: "wrong content type", method: http.MethodPost, path: "/api/schedules", body: `{}`, contentType: "text/plain"},
 		{name: "missing create key", method: http.MethodPost, path: "/api/schedules", body: `{}`, contentType: "application/json"},

@@ -14564,7 +14564,7 @@ private struct MordeIndependentSendTarget {
     }
 
     private var conversationMessageKindCapabilityHeaders: [String: String] {
-        ["X-Morde-Conversation-Message-Kinds": "task_start_plan"]
+        ["X-Morde-Conversation-Message-Kinds": "task_start_plan,task_progress"]
     }
 
     private func conversationMessagesPath(id: String, cursor: String? = nil) -> String? {
@@ -20447,7 +20447,6 @@ private struct MordeRoot: View {
                             MIFMordeMessageBubble(message: message,
                                 sourceMessages: client.displayedConversationMessages.filter { $0.role == "user" },
                                 recoveryTask: recoveryTask,
-                                publishedResultTask: client.publishedOutcomeTask(for: message),
                                 pending: pending,
                                 waitingForEarlier: pending.flatMap {
                                     MordeOutboxScheduling.waitingForEarlierMessage($0, in: client.pendingMessages)
@@ -22599,7 +22598,6 @@ private struct MIFMordeMessageBubble: View {
     let message: MordeClientMessage
     let sourceMessages: [MordeClientMessage]
     let recoveryTask: MordeTask?
-    let publishedResultTask: MordeTask?
     let pending: MordeOutboxMessage?
     let waitingForEarlier: String?
     let serviceNeedsUpdate: Bool
@@ -22617,7 +22615,7 @@ private struct MIFMordeMessageBubble: View {
     private var userMessageFill: Color { MordeConversationBubblePalette.userMessage }
     private var sourceLines: [MordeConversationMessageSourceLine] {
         guard !isUser else { return [] }
-        return MordeConversationMessageSourcePresentation.lines(message.sources, userMessages: sourceMessages)
+        return MordeConversationMessageSourcePresentation.lines(for: message, userMessages: sourceMessages)
     }
     private var sourceContentMatchesMessage: Bool {
         !sourceLines.isEmpty && sourceLines.map(\.source.content).joined(separator: "\n\n") == message.content
@@ -22768,28 +22766,11 @@ private struct MIFMordeMessageBubble: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .accessibilityIdentifier("morde.chat.message.taskRecovery.lastWork.\(task.id)")
                             }
-                            NavigationLink {
-                                MIFTaskDetailView(taskID: task.id)
-                            } label: {
-                                Label(AppLocalized("Open task details and activity"), systemImage: "point.3.connected.trianglepath.dotted")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .accessibilityIdentifier("morde.chat.message.taskRecovery.open.\(task.id)")
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("morde.chat.message.taskRecovery.\(task.id)")
-                    }
-                    if let task = publishedResultTask {
-                        NavigationLink {
-                            MIFTaskDetailView(taskID: task.id)
-                        } label: {
-                            Label(AppLocalized("Open task details and activity"),
-                                  systemImage: "point.3.connected.trianglepath.dotted")
-                                .font(.caption.weight(.medium))
-                        }
-                        .accessibilityIdentifier("morde.chat.message.taskResult.open.\(task.id)")
                     }
                     if message.displayStatus == "streaming" {
                         Text("正在生成…")
@@ -24069,12 +24050,10 @@ private struct MordeProjectsRoom: View {
             MordeProjectAttachmentContract.isValidAttachmentID($0) && seen.insert($0).inserted
         }
         let sourceMessages = client.displayedProjectConversationMessages.filter { $0.role == "user" }.map(\.clientMessage)
-        let sourceLines = MordeConversationMessageSourcePresentation.lines(message.sources, userMessages: sourceMessages)
+        let sourceLines = MordeConversationMessageSourcePresentation.lines(
+            for: message.clientMessage, userMessages: sourceMessages)
         let sourceContentMatchesMessage = !sourceLines.isEmpty &&
             sourceLines.map(\.source.content).joined(separator: "\n\n") == message.content
-        let publishedResultTask = client.selectedProjectID.flatMap {
-            client.publishedOutcomeTask(for: message.clientMessage, projectID: $0)
-        }
         let canRetryProcessing = isUser && message.actor_id == client.user?.id &&
             MordeRoutingPresentation.canRetryProcessing(taskID: message.task_id,
                 relatedTaskID: message.related_task_id,
@@ -24124,16 +24103,6 @@ private struct MordeProjectsRoom: View {
                 Text("正在生成…").font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
             } else if message.role == "assistant", message.output_status == "interrupted" {
                 Text("回复已中断").font(.footnote).foregroundStyle(NanoMuseTones.warning)
-            }
-            if let task = publishedResultTask {
-                NavigationLink {
-                    MIFTaskDetailView(taskID: task.id)
-                } label: {
-                    Label(AppLocalized("Open task details and activity"),
-                          systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.caption.weight(.medium))
-                }
-                .accessibilityIdentifier("morde.projectConversation.message.taskResult.open.\(task.id)")
             }
             if isUser, message.task_id == nil, message.related_task_id == nil,
                message.duplicate_of_message_id == nil, message.routing_status == "failed" {

@@ -202,17 +202,18 @@ type TaskCostSummary struct {
 }
 
 type TaskAgentExecution struct {
-	ID            string
-	ParentID      string
-	StepID        string
-	SpawnKey      string
-	DisplayName   string
-	TaskRevision  int64
-	Role          string
-	Status        string
-	ObservedAt    *time.Time
-	ActivityPhase string
-	ActivityState string
+	ID                   string
+	ParentID             string
+	StepID               string
+	SpawnKey             string
+	DisplayName          string
+	TaskRevision         int64
+	Role                 string
+	Status               string
+	ObservedAt           *time.Time
+	ActivityProgressedAt *time.Time
+	ActivityPhase        string
+	ActivityState        string
 }
 
 const (
@@ -776,6 +777,39 @@ type TaskReader interface {
 // the same existing transaction.
 type TaskProgressStore interface {
 	CommitTaskProgress(context.Context, TaskProgress) (task.Event, error)
+}
+
+// TaskProgressMessageFactReference is the verified identity of a committed,
+// user-readable Task activity fact. The Store revalidates every field against
+// its source event and step before it persists a chat message.
+type TaskProgressMessageFactReference struct {
+	RecordID       string
+	TaskID         string
+	AgentSessionID string
+	EventSequence  int64
+	StepID         string
+	CallID         string
+	TaskRevision   int64
+}
+
+// TaskProgressMessageCommit binds one user-facing stage update to the exact
+// root DSH tool call and to its cited activity facts.
+type TaskProgressMessageCommit struct {
+	Fence    ModelTaskFence
+	CallID   string
+	Summary  string
+	FactRefs []TaskProgressMessageFactReference
+}
+
+type TaskProgressMessageResult struct {
+	MessageID string
+	Replayed  bool
+}
+
+// TaskProgressMessageStore persists the protected assistant message, source
+// and call receipts, and task.message event atomically.
+type TaskProgressMessageStore interface {
+	CommitTaskProgressMessage(context.Context, TaskProgressMessageCommit) (TaskProgressMessageResult, error)
 }
 
 // TaskOperationStore is the durable ledger used to dispatch and reconcile work.
