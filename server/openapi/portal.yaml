@@ -4159,6 +4159,42 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         default: { $ref: '#/components/responses/Error' }
+  /api/projects/{id}/conversations/{conversation_id}/forks:
+    parameters:
+      - { $ref: '#/components/parameters/ProjectId' }
+      - { $ref: '#/components/parameters/ProjectConversationId' }
+    post:
+      tags: [Projects]
+      operationId: createProjectConversationFork
+      summary: Create an independent project conversation from a visible message version
+      description: Requires current project member access. Copies stable text history through the exact anchor version into a new conversation; attachments and active Task relationships, approvals, waits, routes and external operations are not copied. The source boundary remains stored with the fork.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/OptionalServiceInstanceID' }
+        - { $ref: '#/components/parameters/OptionalMessageActor' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateConversationForkRequest' }
+      responses:
+        '201':
+          description: Project conversation fork created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectConversationForkResponse' }
+        '200':
+          description: Exact idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectConversationForkResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
   /api/projects/{id}/conversations/{conversation_id}:
     parameters:
       - { $ref: '#/components/parameters/ProjectId' }
@@ -5329,6 +5365,357 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '501': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
+  /hooks/{trigger_id}:
+    post:
+      tags: [Portal]
+      operationId: receiveEventTriggerWebhook
+      summary: Accept a signed external event into the durable delivery queue
+      description: Public webhook endpoint. It requires HTTPS at a trusted edge, a stable delivery ID, and an HMAC over the exact raw JSON body. The top-level event_type is read from that signed body. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
+      security: []
+      parameters:
+        - name: trigger_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^e[a-z0-9]{7}$' }
+        - name: X-Morde-Webhook-Timestamp
+          in: header
+          required: true
+          schema: { type: string, pattern: '^[0-9]{1,19}$' }
+        - name: X-Morde-Webhook-Delivery-ID
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' }
+        - name: X-Morde-Webhook-Signature
+          in: header
+          required: true
+          schema: { type: string, pattern: '^sha256=[a-f0-9]{64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventTriggerWebhookBody' }
+      responses:
+        '202':
+          description: Delivery receipt and durable queue status; processing may continue asynchronously
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTriggerDeliveryReceipt' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        '415': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/event-triggers:
+    get:
+      tags: [Portal]
+      operationId: listEventTriggers
+      summary: List the current user's event trigger configurations
+      description: Returns configuration metadata only; secrets and delivery payloads are never returned from this route.
+      security: [{ portalSession: [] }]
+      responses:
+        '200':
+          description: Owner-scoped event trigger configurations
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTriggerList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Portal]
+      operationId: createEventTrigger
+      summary: Create an event trigger and display its secret once
+      description: The generated secret is returned only in this response. Exact retries do not reveal it again; inspect the trigger and rotate the secret if the original response was lost.
+      security: [{ portalSession: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateEventTriggerRequest' }
+      responses:
+        '201':
+          description: Event trigger created with one-time secret
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTriggerMutationResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/event-triggers/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^e[a-z0-9]{7}$' }
+    get:
+      tags: [Portal]
+      operationId: getEventTrigger
+      summary: Get an event trigger configuration
+      security: [{ portalSession: [] }]
+      responses:
+        '200':
+          description: Event trigger metadata without secret material
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTrigger' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [Portal]
+      operationId: updateEventTrigger
+      summary: Update event trigger configuration using optimistic concurrency
+      description: The request replaces the editable configuration. expected_revision must match the current revision. Updating configuration invalidates an earlier revision for future delivery processing.
+      security: [{ portalSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateEventTriggerRequest' }
+      responses:
+        '200':
+          description: Updated event trigger
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTrigger' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Portal]
+      operationId: deleteEventTrigger
+      summary: Revoke and delete an event trigger
+      security: [{ portalSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventTriggerRevisionRequest' }
+      responses:
+        '204': { description: Trigger revoked and deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/event-triggers/{id}/actions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^e[a-z0-9]{7}$' }
+    post:
+      tags: [Portal]
+      operationId: applyEventTriggerAction
+      summary: Enable, disable, or rotate an event trigger secret
+      description: Rotation returns the new secret once and permanently invalidates the former secret. Every action requires the current expected revision.
+      security: [{ portalSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EventTriggerActionRequest' }
+      responses:
+        '200':
+          description: Updated metadata; secret is included only for rotate_secret
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/EventTrigger'
+                  - $ref: '#/components/schemas/EventTriggerMutationResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/event-triggers/{id}/deliveries:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^e[a-z0-9]{7}$' }
+      - name: limit
+        in: query
+        required: false
+        schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    get:
+      tags: [Portal]
+      operationId: listEventTriggerDeliveries
+      summary: List recent owner-scoped delivery receipt metadata
+      description: Returns status and bounded operational metadata only. Webhook bodies, signatures, secrets and payload hashes are not exposed.
+      security: [{ portalSession: [] }]
+      responses:
+        '200':
+          description: Recent delivery receipt summaries for this trigger
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventTriggerDeliveryList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/monitors:
+    get:
+      tags: [Portal]
+      operationId: listMonitors
+      summary: List the current user's condition monitors
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [enabled, paused, satisfied, expired, stopped] }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/PageCursor' }
+      responses:
+        '200':
+          description: Owner-scoped monitor page with bounded latest evidence
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MonitorPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Portal]
+      operationId: createMonitor
+      summary: Create a durable condition monitor
+      description: Creates one enabled monitor bound to the current account and a visible conversation. The condition and action are validated against current target access; repeated checks never call a model. Repeating mode must be explicitly selected.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMonitorRequest' }
+      responses:
+        '201':
+          description: Monitor created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Monitor' }
+        '200':
+          description: Exact idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Monitor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/RequestTooLarge' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/monitors/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^n[a-z0-9]{7}$' }
+    get:
+      tags: [Portal]
+      operationId: getMonitor
+      summary: Get one owner-scoped condition monitor
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: Monitor configuration and latest bounded observation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Monitor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/monitors/{id}/actions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^n[a-z0-9]{7}$' }
+    post:
+      tags: [Portal]
+      operationId: controlMonitor
+      summary: Pause, resume, or stop a condition monitor
+      description: expected_version prevents stale control. Resume rechecks current target authorization before the monitor becomes due again.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MonitorControlRequest' }
+      responses:
+        '200':
+          description: Updated monitor state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Monitor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/monitors/{id}/observations:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^n[a-z0-9]{7}$' }
+    get:
+      tags: [Portal]
+      operationId: getMonitorObservations
+      summary: Get recent bounded condition observations
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Recent bounded observations without raw page, file, or process output
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MonitorObservationList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        default: { $ref: '#/components/responses/Error' }
   /api/conversations:
     get:
       tags: [Tasks]
@@ -5377,6 +5764,44 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Conversation' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/conversations/{id}/forks:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/ConversationId' }
+    post:
+      tags: [Tasks]
+      operationId: createConversationFork
+      summary: Create an independent personal conversation from a visible message version
+      description: Copies stable text history through the exact anchor version into a new conversation. Attachments and active Task relationships, approvals, waits, routes and external operations are not copied. The source boundary remains stored with the fork and exact retries are idempotent.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/OptionalServiceInstanceID' }
+        - { $ref: '#/components/parameters/OptionalMessageActor' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateConversationForkRequest' }
+      responses:
+        '201':
+          description: Personal conversation fork created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConversationForkResponse' }
+        '200':
+          description: Exact idempotent replay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConversationForkResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         default: { $ref: '#/components/responses/Error' }
   /api/conversations/{id}:
     parameters:
@@ -12734,6 +13159,292 @@ components:
         title: { type: string, maxLength: 120 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    ConversationForkSource:
+      type: object
+      required: [conversation_id, message_id, variant_group_id, variant_version, sequence]
+      properties:
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        message_id: { $ref: '#/components/schemas/MessageId' }
+        variant_group_id: { $ref: '#/components/schemas/MessageId' }
+        variant_version: { type: integer, format: int64, minimum: 1 }
+        sequence: { type: integer, format: int64, minimum: 1 }
+    ConversationForkResponse:
+      type: object
+      required: [conversation, source, copied_message_count, context_truncated, replayed]
+      properties:
+        conversation: { $ref: '#/components/schemas/Conversation' }
+        source: { $ref: '#/components/schemas/ConversationForkSource' }
+        copied_message_count: { type: integer, minimum: 1, maximum: 256 }
+        context_truncated: { type: boolean, description: True when history limits or excluded in-flight content shortened the copied context. }
+        replayed: { type: boolean }
+    EventTrigger:
+      type: object
+      required: [id, name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids, enabled, revision, secret_version, has_secret, created_at, updated_at]
+      properties:
+        id: { type: string, pattern: '^e[a-z0-9]{7}$' }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
+        action: { type: string, enum: [create_task, wake_wait, post_only] }
+        action_event_type: { type: string, maxLength: 64, description: Required when action is wake_wait. }
+        instruction: { type: string, minLength: 1, maxLength: 8000 }
+        allowed_tools: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        resource_ids: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        enabled: { type: boolean }
+        revision: { type: integer, format: int64, minimum: 1 }
+        secret_version: { type: integer, format: int64, minimum: 0 }
+        has_secret: { type: boolean }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      additionalProperties: false
+    EventTriggerWebhookBody:
+      type: object
+      required: [event_type]
+      properties:
+        event_type: { type: string, minLength: 1, maxLength: 96, description: Top-level value is included in the exact raw body covered by the HMAC signature. }
+      additionalProperties: true
+    EventTriggerDeliveryReceipt:
+      type: object
+      required: [receipt_id, status, duplicate, received_at]
+      properties:
+        receipt_id: { type: string, minLength: 1, maxLength: 64 }
+        status: { type: string, enum: [pending, ignored, pending_review, processing, dispatched, failed, unknown] }
+        duplicate: { type: boolean }
+        received_at: { type: string, format: date-time }
+      additionalProperties: false
+    EventTriggerDeliverySummary:
+      type: object
+      required: [receipt_id, event_type, status, attempts, received_at, updated_at]
+      properties:
+        receipt_id: { type: string, pattern: '^o[a-z0-9]{7}$' }
+        event_type: { type: string, maxLength: 96 }
+        status: { type: string, enum: [pending, ignored, pending_review, processing, dispatched, failed, unknown] }
+        attempts: { type: integer, minimum: 0 }
+        error_code: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$' }
+        received_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        dispatched_at: { type: string, format: date-time }
+      additionalProperties: false
+    EventTriggerDeliveryList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/EventTriggerDeliverySummary' } }
+      additionalProperties: false
+    EventTriggerList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/EventTrigger' } }
+      additionalProperties: false
+    EventTriggerMutationResponse:
+      type: object
+      required: [trigger]
+      properties:
+        trigger: { $ref: '#/components/schemas/EventTrigger' }
+        secret: { type: string, minLength: 40, maxLength: 64, description: One-time base64url secret, present only in successful create or rotate_secret responses. }
+      additionalProperties: false
+    CreateEventTriggerRequest:
+      type: object
+      required: [name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
+        action: { type: string, enum: [create_task, wake_wait, post_only] }
+        action_event_type: { type: string, maxLength: 64 }
+        instruction: { type: string, minLength: 1, maxLength: 8000 }
+        allowed_tools: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        resource_ids: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        expires_at: { type: string, format: date-time }
+      additionalProperties: false
+    UpdateEventTriggerRequest:
+      type: object
+      required: [expected_revision, name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775806 }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
+        action: { type: string, enum: [create_task, wake_wait, post_only] }
+        action_event_type: { type: string, maxLength: 64 }
+        instruction: { type: string, minLength: 1, maxLength: 8000 }
+        allowed_tools: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        resource_ids: { type: array, maxItems: 64, uniqueItems: true, items: { type: string, maxLength: 128 } }
+        expires_at: { type: string, format: date-time }
+      additionalProperties: false
+    EventTriggerRevisionRequest:
+      type: object
+      required: [expected_revision]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775806 }
+      additionalProperties: false
+    EventTriggerActionRequest:
+      type: object
+      required: [action, expected_revision]
+      properties:
+        action: { type: string, enum: [enable, disable, rotate_secret] }
+        expected_revision: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775806 }
+      additionalProperties: false
+    MonitorTarget:
+      type: object
+      required: [kind, id]
+      properties:
+        kind: { type: string, enum: [host, workspace, device, vm] }
+        id: { type: string, minLength: 1, maxLength: 128 }
+      additionalProperties: false
+    MonitorFileCondition:
+      type: object
+      required: [root, path, predicate]
+      properties:
+        root: { $ref: '#/components/schemas/MonitorTarget' }
+        path: { type: string, minLength: 1, maxLength: 1024, description: Normalized relative path within the authorized root. }
+        predicate: { type: string, enum: [appears, disappears, changes] }
+        baseline:
+          type: object
+          required: [exists]
+          properties:
+            exists: { type: boolean, const: true }
+            sha256_hex: { type: string, pattern: '^[a-f0-9]{64}$' }
+          additionalProperties: false
+      additionalProperties: false
+    MonitorProcessCondition:
+      type: object
+      required: [target, pid, start_identity, predicate]
+      properties:
+        target: { $ref: '#/components/schemas/MonitorTarget' }
+        pid: { type: integer, format: int64, minimum: 1 }
+        start_identity: { type: string, minLength: 1, maxLength: 128, description: Stable process start identity used to detect PID reuse. }
+        predicate: { type: string, enum: [runs, exits] }
+      additionalProperties: false
+    MonitorWebCondition:
+      type: object
+      required: [url, text, predicate]
+      properties:
+        url: { type: string, format: uri, maxLength: 2048 }
+        text: { type: string, minLength: 1, maxLength: 2048 }
+        predicate: { type: string, enum: [contains, not_contains] }
+      additionalProperties: false
+    MonitorTaskCondition:
+      type: object
+      required: [task_id, task_revision, subject]
+      properties:
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 1 }
+        subject: { type: string, enum: [task, agent] }
+        agent_session_id: { type: string, maxLength: 128 }
+        expected_task_state: { $ref: '#/components/schemas/TaskStatus' }
+        expected_agent_state: { type: string, enum: [queued, running, waiting_user, succeeded, failed, cancelled] }
+      additionalProperties: false
+    MonitorCondition:
+      oneOf:
+        - type: object
+          required: [kind, file]
+          properties:
+            kind: { type: string, const: file }
+            file: { $ref: '#/components/schemas/MonitorFileCondition' }
+          additionalProperties: false
+        - type: object
+          required: [kind, process]
+          properties:
+            kind: { type: string, const: process }
+            process: { $ref: '#/components/schemas/MonitorProcessCondition' }
+          additionalProperties: false
+        - type: object
+          required: [kind, web]
+          properties:
+            kind: { type: string, const: web }
+            web: { $ref: '#/components/schemas/MonitorWebCondition' }
+          additionalProperties: false
+        - type: object
+          required: [kind, task]
+          properties:
+            kind: { type: string, const: task }
+            task: { $ref: '#/components/schemas/MonitorTaskCondition' }
+          additionalProperties: false
+    MonitorPolicy:
+      type: object
+      required: [mode, expires_at]
+      properties:
+        mode: { type: string, enum: [once, repeat] }
+        check_interval_seconds: { type: integer, format: int64, minimum: 0, maximum: 86400 }
+        expires_at: { type: string, format: date-time }
+      additionalProperties: false
+    MonitorAction:
+      type: object
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [notify, resume_wait, create_task] }
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_sequence: { type: integer, format: int64, minimum: 0 }
+        event_type: { type: string, maxLength: 64 }
+        objective: { type: string, maxLength: 16384 }
+      additionalProperties: false
+    CreateMonitorRequest:
+      type: object
+      required: [conversation_id, condition, policy, action]
+      properties:
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        condition: { $ref: '#/components/schemas/MonitorCondition' }
+        policy: { $ref: '#/components/schemas/MonitorPolicy' }
+        action: { $ref: '#/components/schemas/MonitorAction' }
+      additionalProperties: false
+    MonitorObservation:
+      type: object
+      required: [outcome, evidence, checked_at]
+      properties:
+        outcome: { type: string, enum: [unknown, unsatisfied, satisfied, uncheckable] }
+        reason: { type: string, maxLength: 64 }
+        evidence:
+          type: object
+          properties:
+            state_code: { type: string, maxLength: 64 }
+            target_revision: { type: integer, format: int64, minimum: 0 }
+            elapsed_millis: { type: integer, format: int64, minimum: 0, maximum: 120000 }
+            response_truncated: { type: boolean }
+          additionalProperties: false
+        checked_at: { type: string, format: date-time }
+      additionalProperties: false
+    Monitor:
+      type: object
+      required: [id, conversation_id, status, condition, policy, action, version, generation, created_at, updated_at]
+      properties:
+        id: { type: string, pattern: '^n[a-z0-9]{7}$' }
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        status: { type: string, enum: [enabled, paused, satisfied, expired, stopped] }
+        condition: { $ref: '#/components/schemas/MonitorCondition' }
+        policy: { $ref: '#/components/schemas/MonitorPolicy' }
+        action: { $ref: '#/components/schemas/MonitorAction' }
+        version: { type: integer, format: int64, minimum: 1 }
+        generation: { type: integer, format: int64, minimum: 1 }
+        next_check_at: { type: string, format: date-time }
+        last_observation: { $ref: '#/components/schemas/MonitorObservation' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+      additionalProperties: false
+    MonitorPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Monitor' } }
+        next_cursor: { type: [string, 'null'] }
+      additionalProperties: false
+    MonitorObservationList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/MonitorObservation' } }
+      additionalProperties: false
+    MonitorControlRequest:
+      type: object
+      required: [action, expected_version]
+      properties:
+        action: { type: string, enum: [pause, resume, stop] }
+        expected_version: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775806 }
+      additionalProperties: false
     MainConversation:
       type: object
       required: [status, conversation_id, version]
@@ -12772,6 +13483,15 @@ components:
         model_id: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    ProjectConversationForkResponse:
+      type: object
+      required: [conversation, source, copied_message_count, context_truncated, replayed]
+      properties:
+        conversation: { $ref: '#/components/schemas/ProjectConversation' }
+        source: { $ref: '#/components/schemas/ConversationForkSource' }
+        copied_message_count: { type: integer, minimum: 1, maximum: 256 }
+        context_truncated: { type: boolean }
+        replayed: { type: boolean }
     ProjectConversationPage:
       type: object
       required: [items, next_cursor]
@@ -13344,6 +14064,15 @@ components:
       properties:
         host_id: { $ref: '#/components/schemas/HostId' }
         title: { type: string, maxLength: 120 }
+    CreateConversationForkRequest:
+      type: object
+      additionalProperties: false
+      required: [anchor_message_id, anchor_variant_group_id, anchor_variant_version]
+      properties:
+        anchor_message_id: { $ref: '#/components/schemas/MessageId' }
+        anchor_variant_group_id: { $ref: '#/components/schemas/MessageId' }
+        anchor_variant_version: { type: integer, format: int64, minimum: 1 }
+        title: { type: string, maxLength: 120, description: Defaults to “会话分支”. }
     AcceptConversationMessageRequest:
       type: object
       additionalProperties: false

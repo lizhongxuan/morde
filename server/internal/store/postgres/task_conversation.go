@@ -701,6 +701,9 @@ ORDER BY m.sequence DESC`, ownerID, conversationID, before, limit+1)
 		if err := s.openTaskAssistantMessage(ctx, readTx, &items[index], outputTaskIDs[index], outputRevisions[index]); err != nil {
 			return app.MessagePage{}, err
 		}
+		if err := s.openConversationForkMessage(ctx, readTx, &items[index]); err != nil {
+			return app.MessagePage{}, err
+		}
 	}
 	if err := readTx.Commit(ctx); err != nil {
 		return app.MessagePage{}, fmt.Errorf("commit conversation message snapshot: %w", err)
@@ -876,6 +879,9 @@ ORDER BY m.sequence DESC`, projectID, actorID, conversationID, before, limit+1)
 	rows.Close()
 	for index := range items {
 		if err := s.openTaskAssistantMessage(ctx, readTx, &items[index], outputTaskIDs[index], outputRevisions[index]); err != nil {
+			return app.MessagePage{}, err
+		}
+		if err := s.openConversationForkMessage(ctx, readTx, &items[index]); err != nil {
 			return app.MessagePage{}, err
 		}
 	}

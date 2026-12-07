@@ -1755,22 +1755,29 @@ func (s *Store) RecordTaskWaitEvent(ctx context.Context, event task.TaskWaitEven
 	}
 	var accepted bool
 	err := s.WithTx(ctx, func(tx pgx.Tx) error {
-		var ownerID, status, waitingReason string
-		var currentRevision, desiredRevision int64
-		err := tx.QueryRow(ctx, `SELECT owner_id,status,waiting_reason,current_revision,desired_revision
-FROM tasks WHERE id=$1 FOR UPDATE`, event.TaskID).Scan(&ownerID, &status, &waitingReason, &currentRevision, &desiredRevision)
+		var ownerID, status, waitingReason, conversationID string
+		var currentRevision, desiredRevision, taskAuthorizationVersion int64
+		err := tx.QueryRow(ctx, `SELECT owner_id,status,waiting_reason,current_revision,desired_revision,auth_version,conversation_id
+FROM tasks WHERE id=$1 FOR UPDATE`, event.TaskID).Scan(&ownerID, &status, &waitingReason, &currentRevision, &desiredRevision,
+			&taskAuthorizationVersion, &conversationID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return missingTaskError()
 		}
 		if err != nil {
 			return fmt.Errorf("read Task before recording wait event: %w", err)
 		}
-		var priorRevision, priorSequence int64
-		var priorType string
-		err = tx.QueryRow(ctx, `SELECT task_revision,wait_seq,event_type FROM task_external_wait_events
-WHERE task_id=$1 AND event_id=$2`, event.TaskID, event.EventID).Scan(&priorRevision, &priorSequence, &priorType)
+		var priorRevision, priorSequence, priorTaskAuthorizationVersion, priorSourceAuthorizationVersion int64
+		var priorOwnerID, priorType, priorSourceKind, priorSourceID string
+		err = tx.QueryRow(ctx, `SELECT owner_id,task_revision,task_authorization_version,wait_seq,event_type,
+source_kind,source_id,source_authorization_version FROM task_external_wait_events
+WHERE task_id=$1 AND event_id=$2`, event.TaskID, event.EventID).Scan(&priorOwnerID, &priorRevision,
+			&priorTaskAuthorizationVersion, &priorSequence, &priorType, &priorSourceKind, &priorSourceID,
+			&priorSourceAuthorizationVersion)
 		if err == nil {
-			if priorRevision != event.TaskRevision || priorSequence != event.WaitSequence || priorType != event.EventType {
+			if priorOwnerID != event.OwnerID || priorRevision != event.TaskRevision ||
+				priorTaskAuthorizationVersion != event.TaskAuthorizationVersion || priorSequence != event.WaitSequence ||
+				priorType != event.EventType || priorSourceKind != string(event.SourceKind) || priorSourceID != event.SourceID ||
+				priorSourceAuthorizationVersion != event.SourceAuthorizationVersion {
 				return domain.NewError(domain.CodeIdempotencyConflict, "Task wait event ID was reused with different conditions")
 			}
 			accepted = true
@@ -1779,24 +1786,46 @@ WHERE task_id=$1 AND event_id=$2`, event.TaskID, event.EventID).Scan(&priorRevis
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read prior Task wait event: %w", err)
 		}
-		if currentRevision != event.TaskRevision || desiredRevision != event.TaskRevision {
+		if ownerID != event.OwnerID || taskAuthorizationVersion != event.TaskAuthorizationVersion ||
+			currentRevision != event.TaskRevision || desiredRevision != event.TaskRevision {
 			return nil
+		}
+		if event.SourceKind == task.TaskWaitEventSourceWebhook {
+			authorized, err := authorizeWebhookTaskWaitEventTx(ctx, tx, event, conversationID)
+			if err != nil {
+				return err
+			}
+			if !authorized {
+				return nil
+			}
+		}
+		var sourceAuthorizationVersion int64
+		err = tx.QueryRow(ctx, `SELECT authorization_version FROM task_wait_event_sources
+WHERE owner_id=$1 AND source_kind=$2 AND source_id=$3 AND enabled FOR SHARE`,
+			event.OwnerID, string(event.SourceKind), event.SourceID).Scan(&sourceAuthorizationVersion)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && sourceAuthorizationVersion != event.SourceAuthorizationVersion) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Task wait event source authorization: %w", err)
 		}
 		var state task.WaitState
 		var allowedEventTypes []string
 		var expiresAt time.Time
 		var leaseOwner string
-		var leaseVersion int64
-		err = tx.QueryRow(ctx, `SELECT state,wake_event_types,expires_at,lease_owner,lease_version
+		var leaseVersion, waitAuthorizationVersion int64
+		err = tx.QueryRow(ctx, `SELECT state,wake_event_types,expires_at,lease_owner,lease_version,authorization_version
 FROM task_external_waits WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 FOR UPDATE`,
-			event.TaskID, event.TaskRevision, event.WaitSequence).Scan(&state, &allowedEventTypes, &expiresAt, &leaseOwner, &leaseVersion)
+			event.TaskID, event.TaskRevision, event.WaitSequence).Scan(&state, &allowedEventTypes, &expiresAt, &leaseOwner,
+			&leaseVersion, &waitAuthorizationVersion)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("read Task wait before recording event: %w", err)
 		}
-		if (state != task.WaitStatePrepared && state != task.WaitStateActive && state != task.WaitStateReady) ||
+		if waitAuthorizationVersion != event.TaskAuthorizationVersion ||
+			(state != task.WaitStatePrepared && state != task.WaitStateActive && state != task.WaitStateReady) ||
 			!expiresAt.After(time.Now()) || !containsString(allowedEventTypes, event.EventType) {
 			return nil
 		}
@@ -1807,8 +1836,12 @@ FROM task_external_waits WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3 F
 		} else if status != string(task.StatusQueued) || waitingReason != task.WaitingReasonExternalConditions {
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO task_external_wait_events (task_id,task_revision,wait_seq,event_id,event_type)
-VALUES ($1,$2,$3,$4,$5)`, event.TaskID, event.TaskRevision, event.WaitSequence, event.EventID, event.EventType); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO task_external_wait_events (
+task_id,owner_id,task_revision,task_authorization_version,wait_seq,event_id,event_type,
+source_kind,source_id,source_authorization_version)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, event.TaskID, event.OwnerID, event.TaskRevision,
+			event.TaskAuthorizationVersion, event.WaitSequence, event.EventID, event.EventType,
+			string(event.SourceKind), event.SourceID, event.SourceAuthorizationVersion); err != nil {
 			return fmt.Errorf("persist Task wait event: %w", err)
 		}
 		if state == task.WaitStateActive {

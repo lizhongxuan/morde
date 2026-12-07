@@ -238,13 +238,27 @@ func TestTaskWaitConsumptionValidatesStableIdentityAndFence(t *testing.T) {
 }
 
 func TestTaskWaitEventValidate(t *testing.T) {
-	valid := TaskWaitEvent{TaskID: "q1234567", TaskRevision: 0, WaitSequence: 2, EventID: "o1234567", EventType: "resource_ready"}
+	valid := TaskWaitEvent{TaskID: "q1234567", OwnerID: "u1234567", TaskRevision: 0, TaskAuthorizationVersion: 1,
+		WaitSequence: 2, EventID: "o1234567", EventType: "resource_ready", SourceKind: TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1}
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	valid.EventType = "ResourceReady"
-	if err := valid.Validate(); err == nil {
-		t.Fatal("non-canonical event type was accepted")
+	for name, mutate := range map[string]func(*TaskWaitEvent){
+		"owner":               func(value *TaskWaitEvent) { value.OwnerID = "" },
+		"task auth version":   func(value *TaskWaitEvent) { value.TaskAuthorizationVersion = 0 },
+		"source kind":         func(value *TaskWaitEvent) { value.SourceKind = "untrusted" },
+		"source id":           func(value *TaskWaitEvent) { value.SourceID = "../other" },
+		"source auth version": func(value *TaskWaitEvent) { value.SourceAuthorizationVersion = 0 },
+		"event type":          func(value *TaskWaitEvent) { value.EventType = "ResourceReady" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := valid
+			mutate(&invalid)
+			if err := invalid.Validate(); err == nil {
+				t.Fatal("invalid Task wait event was accepted")
+			}
+		})
 	}
 }
 

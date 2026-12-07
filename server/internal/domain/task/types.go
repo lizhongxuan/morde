@@ -198,16 +198,41 @@ func (consumption TaskWaitConsumption) Validate() error {
 }
 
 type TaskWaitEvent struct {
-	TaskID       string
-	TaskRevision int64
-	WaitSequence int64
-	EventID      string
-	EventType    string
+	TaskID                     string
+	OwnerID                    string
+	TaskRevision               int64
+	TaskAuthorizationVersion   int64
+	WaitSequence               int64
+	EventID                    string
+	EventType                  string
+	SourceKind                 TaskWaitEventSourceKind
+	SourceID                   string
+	SourceAuthorizationVersion int64
+}
+
+type TaskWaitEventSourceKind string
+
+const (
+	TaskWaitEventSourceWebhook  TaskWaitEventSourceKind = "webhook"
+	TaskWaitEventSourceApp      TaskWaitEventSourceKind = "app"
+	TaskWaitEventSourceMonitor  TaskWaitEventSourceKind = "monitor"
+	TaskWaitEventSourceSchedule TaskWaitEventSourceKind = "schedule"
+)
+
+func (kind TaskWaitEventSourceKind) Valid() bool {
+	switch kind {
+	case TaskWaitEventSourceWebhook, TaskWaitEventSourceApp, TaskWaitEventSourceMonitor, TaskWaitEventSourceSchedule:
+		return true
+	default:
+		return false
+	}
 }
 
 func (event TaskWaitEvent) Validate() error {
-	if !domain.ValidTaskID(event.TaskID) || event.TaskRevision < 0 || event.WaitSequence < 1 ||
-		!domain.ValidOperationID(event.EventID) || !taskWaitEventTypePattern.MatchString(event.EventType) {
+	if !domain.ValidTaskID(event.TaskID) || !domain.ValidUserID(event.OwnerID) || event.TaskRevision < 0 ||
+		event.TaskAuthorizationVersion < 1 || event.WaitSequence < 1 || !domain.ValidOperationID(event.EventID) ||
+		!taskWaitEventTypePattern.MatchString(event.EventType) || !event.SourceKind.Valid() ||
+		!taskWaitIdentifierPattern.MatchString(event.SourceID) || event.SourceAuthorizationVersion < 1 {
 		return errors.New("task wait event is invalid")
 	}
 	return nil

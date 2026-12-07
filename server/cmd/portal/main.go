@@ -737,9 +737,37 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize schedule service: %w", err)
 	}
+	eventTriggers, err := app.NewEventTriggerService(store, sealer)
+	if err != nil {
+		return fmt.Errorf("initialize event trigger service: %w", err)
+	}
+	eventTriggerDeliveries, err := app.NewEventTriggerDeliveryService(store, sealer, app.DefaultEventTriggerDeliveryPolicy())
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery service: %w", err)
+	}
+	taskWaitEventIngress, err := app.NewTaskWaitEventIngress(eventTriggers, store)
+	if err != nil {
+		return fmt.Errorf("initialize Task wait event ingress: %w", err)
+	}
+	eventTriggerDeliveryDispatcher, err := app.NewEventTriggerDeliveryDispatcher(store, taskWaitEventIngress)
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery dispatcher: %w", err)
+	}
 	conversations, err := app.NewConversationService(store, credentials)
 	if err != nil {
 		return fmt.Errorf("initialize conversation service: %w", err)
+	}
+	monitorAuthorization, err := app.NewMonitorAuthorizationService(conversations, store, hosts, workspaces)
+	if err != nil {
+		return fmt.Errorf("initialize monitor authorization: %w", err)
+	}
+	monitors, err := app.NewMonitorService(store, monitorAuthorization, app.MonitorOptions{})
+	if err != nil {
+		return fmt.Errorf("initialize monitor service: %w", err)
+	}
+	taskMonitorProbe, err := app.NewTaskMonitorProbe(store)
+	if err != nil {
+		return fmt.Errorf("initialize Task monitor probe: %w", err)
 	}
 	executionAdapters := cloudDSHAdaptersForRuntime(cfg.CloudDSH.Enabled, tasks, schedules, schedules)
 	projectConversations, err := app.NewProjectConversationService(store, projects, projectConversationTaskAppender{tasks: executionAdapters.tasks})
@@ -853,6 +881,20 @@ func serve(ctx context.Context, configPath string) error {
 	workerSuffix, err := domain.NewOperationID()
 	if err != nil {
 		return fmt.Errorf("generate task worker identity: %w", err)
+	}
+	monitorWorker, err := worker.NewMonitorWorker(worker.MonitorWorkerOptions{
+		Service: monitors, TaskProbe: taskMonitorProbe, WorkerID: workerSuffix + "-monitor",
+		PollInterval: time.Second, BatchSize: 50, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor worker: %w", err)
+	}
+	eventTriggerDeliveryWorker, err := worker.NewEventTriggerDeliveryWorker(worker.EventTriggerDeliveryWorkerOptions{
+		Service: eventTriggerDeliveries, Dispatcher: eventTriggerDeliveryDispatcher,
+		WorkerID: workerSuffix + "-webhook", PollInterval: time.Second, BatchSize: 50, Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize event trigger delivery worker: %w", err)
 	}
 	recordWorker, err := worker.NewRecordCaptureWorker(worker.RecordCaptureWorkerOptions{
 		Capture: recordCapture, Access: recordAccess, WorkerID: workerSuffix + "-record",
@@ -1001,6 +1043,7 @@ func serve(ctx context.Context, configPath string) error {
 		Schedules:                executionAdapters.schedules,
 		PersonalDataQuota:        personalDataQuotaService, PersonalDataQuotaUser: personalDataQuotaUserService,
 		PersonalAttachments: personalAttachmentService, PersonalHistoryImport: personalHistoryImportService,
+		EventTriggers: eventTriggers, EventTriggerDeliveries: eventTriggerDeliveries, Monitors: monitors,
 		Onboarding: onboardingService, Admin: admin, AdminConsole: adminConsole, AdminQualityActivity: adminQualityActivity, AdminControls: adminControls,
 		AdminOperations:              adminOperations,
 		ConversationDeliveryReceipts: store,
@@ -1110,7 +1153,7 @@ func serve(ctx context.Context, configPath string) error {
 			<-done
 		}()
 	}
-	return runServers(ctx, logger, cfg.HTTP.ShutdownTimeout, background, taskStopWorker, notificationWorker, taskWorker, routeWorker,
+	return runServers(ctx, logger, cfg.HTTP.ShutdownTimeout, background, taskStopWorker, notificationWorker, monitorWorker, eventTriggerDeliveryWorker, taskWorker, routeWorker,
 		taskValidationReviewWorker, taskTerminalDeliveryWorker, resultWorker, recordWorker, scheduleWorker, goalAgentTriggerWorker, runtime,
 		gatewayHandler, apiServer, gatewayServer, metricsServer)
 }
@@ -2127,7 +2170,7 @@ func registerHistogram(reg prometheus.Registerer, opts prometheus.HistogramOpts,
 	return collector, nil
 }
 
-func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Duration, background *worker.Worker, taskStopWorker *worker.TaskStopWorker, notificationWorker *worker.NotificationWorker, taskWorker *worker.TaskWorker, routeWorker *worker.ConversationRouteWorker, taskValidationReviewWorker *worker.TaskValidationReviewWorker, taskTerminalDeliveryWorker *worker.TaskTerminalDeliveryWorker, resultWorker *worker.ConversationResultReviewWorker, recordWorker *worker.RecordCaptureWorker, scheduleWorker *worker.ScheduleWorker, goalAgentTriggerWorker *worker.GoalAgentTriggerWorker, runtime *app.Runtime, gatewayHandler http.Handler, servers ...*http.Server) error {
+func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Duration, background *worker.Worker, taskStopWorker *worker.TaskStopWorker, notificationWorker *worker.NotificationWorker, monitorWorker *worker.MonitorWorker, eventTriggerDeliveryWorker *worker.EventTriggerDeliveryWorker, taskWorker *worker.TaskWorker, routeWorker *worker.ConversationRouteWorker, taskValidationReviewWorker *worker.TaskValidationReviewWorker, taskTerminalDeliveryWorker *worker.TaskTerminalDeliveryWorker, resultWorker *worker.ConversationResultReviewWorker, recordWorker *worker.RecordCaptureWorker, scheduleWorker *worker.ScheduleWorker, goalAgentTriggerWorker *worker.GoalAgentTriggerWorker, runtime *app.Runtime, gatewayHandler http.Handler, servers ...*http.Server) error {
 	listeners := make([]net.Listener, 0, len(servers))
 	for _, server := range servers {
 		listener, err := net.Listen("tcp", server.Addr)
@@ -2152,6 +2195,13 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	go func() { taskStopWorkerDone <- taskStopWorker.Run(workerCtx) }()
 	notificationWorkerDone := make(chan error, 1)
 	go func() { notificationWorkerDone <- notificationWorker.Run(workerCtx) }()
+	monitorWorkerDone := make(chan error, 1)
+	go func() { monitorWorkerDone <- monitorWorker.Run(workerCtx) }()
+	var eventTriggerDeliveryWorkerDone chan error
+	if eventTriggerDeliveryWorker != nil {
+		eventTriggerDeliveryWorkerDone = make(chan error, 1)
+		go func() { eventTriggerDeliveryWorkerDone <- eventTriggerDeliveryWorker.Run(workerCtx) }()
+	}
 	recordWorkerDone := make(chan error, 1)
 	go func() { recordWorkerDone <- recordWorker.Run(workerCtx) }()
 	resultWorkerDone := make(chan error, 1)
@@ -2215,6 +2265,8 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	taskValidationReviewWorkerExited := false
 	taskTerminalDeliveryWorkerExited := false
 	resultWorkerExited := false
+	monitorWorkerExited := false
+	eventTriggerDeliveryWorkerExited := false
 	select {
 	case <-ctx.Done():
 	case runErr = <-serverErrors:
@@ -2264,6 +2316,20 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 			runErr = errors.New("goal agent trigger worker stopped unexpectedly")
 		} else {
 			runErr = fmt.Errorf("goal agent trigger worker stopped unexpectedly: %w", err)
+		}
+	case err := <-monitorWorkerDone:
+		monitorWorkerExited = true
+		if err == nil {
+			runErr = errors.New("monitor worker stopped unexpectedly")
+		} else {
+			runErr = fmt.Errorf("monitor worker stopped unexpectedly: %w", err)
+		}
+	case err := <-eventTriggerDeliveryWorkerDone:
+		eventTriggerDeliveryWorkerExited = true
+		if err == nil {
+			runErr = errors.New("event trigger delivery worker stopped unexpectedly")
+		} else {
+			runErr = fmt.Errorf("event trigger delivery worker stopped unexpectedly: %w", err)
 		}
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -2356,6 +2422,16 @@ func runServers(ctx context.Context, logger *zap.Logger, shutdownTimeout time.Du
 	}
 	if err := <-notificationWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
 		runErr = fmt.Errorf("stop notification worker: %w", err)
+	}
+	if !monitorWorkerExited {
+		if err := <-monitorWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
+			runErr = fmt.Errorf("stop monitor worker: %w", err)
+		}
+	}
+	if eventTriggerDeliveryWorkerDone != nil && !eventTriggerDeliveryWorkerExited {
+		if err := <-eventTriggerDeliveryWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
+			runErr = fmt.Errorf("stop event trigger delivery worker: %w", err)
+		}
 	}
 	if err := <-recordWorkerDone; err != nil && !errors.Is(err, context.Canceled) && runErr == nil {
 		runErr = fmt.Errorf("stop record worker: %w", err)

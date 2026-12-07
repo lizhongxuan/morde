@@ -257,6 +257,10 @@ func (h *api) registerConversations(group *gin.RouterGroup, conversations Conver
 			group.POST("/conversations/:id/messages/:message_id/variants", h.createConversationMessageVariant(variants))
 			group.POST("/projects/:id/conversations/:conversation_id/messages/:message_id/variants", h.createConversationMessageVariant(variants))
 		}
+		if forks, ok := tasks.(conversationForkService); ok {
+			group.POST("/conversations/:id/forks", h.createConversationFork(forks, false))
+			group.POST("/projects/:id/conversations/:conversation_id/forks", h.createConversationFork(forks, true))
+		}
 		group.GET("/conversations/:id/tasks", h.listConversationActiveTasks(tasks))
 		registerConversationMessageUploads(group, tasks)
 	}

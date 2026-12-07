@@ -100,6 +100,9 @@ type Deps struct {
 	PersonalDataQuota            AdminPersonalDataQuotaService
 	PersonalAttachments          *app.PersonalAttachmentService
 	PersonalHistoryImport        *app.PersonalHistoryImportService
+	EventTriggers                *app.EventTriggerService
+	EventTriggerDeliveries       *app.EventTriggerDeliveryService
+	Monitors                     *app.MonitorService
 	Onboarding                   OnboardingManager
 	Admin                        AdminService
 	AdminConsole                 AdminConsoleService
@@ -197,6 +200,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	engine.GET("/api/mcp/oauth/callback", h.mcpConnectorOAuthCallback)
 	engine.GET("/__ch/cert-authorize", h.authorizeTLS)
 	h.registerHostReplicaRoutes(engine)
+	if deps.EventTriggerDeliveries != nil {
+		RegisterEventTriggerIngressRoute(engine, deps.EventTriggerDeliveries)
+	}
 	if deps.TaskFileFetch != nil {
 		h.registerTaskFileFetchTransferRoutes(engine, deps.TaskFileFetch)
 	}
@@ -271,6 +277,9 @@ func New(deps Deps, options Options) (*gin.Engine, error) {
 	RegisterPersonalAttachmentRoutes(personalDataGroup, deps.PersonalAttachments)
 	RegisterPersonalOfficePreviewRoute(personalDataGroup)
 	RegisterPersonalHistoryImportRoutes(personalDataGroup, deps.PersonalHistoryImport)
+	RegisterEventTriggerRoutes(group, deps.EventTriggers)
+	RegisterEventTriggerDeliveryRoutes(group, deps.EventTriggerDeliveries)
+	RegisterMonitorRoutes(group, deps.Monitors)
 	h.registerNotifications(group, deps.Notifications)
 	h.registerIOSPush(group, deps.IOSPush)
 	h.registerModelConnections(group)

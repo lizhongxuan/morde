@@ -272,8 +272,45 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	if _, found, err := f.store.ClaimNextTask(f.ctx, "too-early-worker", 25*time.Second); err != nil || found {
 		t.Fatalf("unwoken wait was claimable: found=%t err=%v", found, err)
 	}
-	wrong := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
-		EventID: "o0000001", EventType: "other_event"}
+	deniedID, err := domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutSourceGrant := task.TaskWaitEvent{TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision,
+		TaskAuthorizationVersion: wait.AuthorizationVersion, WaitSequence: wait.WaitSequence,
+		EventID: deniedID, EventType: "workspace_changed", SourceKind: task.TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, withoutSourceGrant); err != nil || accepted {
+		t.Fatalf("event without source authorization was accepted: accepted=%t err=%v", accepted, err)
+	}
+	withoutGrantRequest := app.TaskWaitEventIngressRequest{
+		TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
+		EventID: deniedID, EventType: "workspace_changed", SourceKind: task.TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1,
+	}
+	if _, err := f.store.AuthorizeTaskWaitEvent(f.ctx, withoutGrantRequest); domain.CodeOf(err) != domain.CodeForbidden {
+		t.Fatalf("source without grant was authorized: %v", err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `INSERT INTO task_wait_event_sources
+(owner_id,source_kind,source_id,authorization_version,enabled) VALUES ($1,'webhook','e1234567',1,true)`, wait.OwnerID); err != nil {
+		t.Fatalf("authorize Task wait event source: %v", err)
+	}
+	var targetConversationID string
+	if err := f.store.pool.QueryRow(f.ctx, `SELECT conversation_id FROM tasks WHERE id=$1 AND owner_id=$2`,
+		wait.TaskID, wait.OwnerID).Scan(&targetConversationID); err != nil {
+		t.Fatalf("read webhook wait target conversation: %v", err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `INSERT INTO event_triggers
+(id,owner_id,idempotency_key,name,target_conversation_id,event_types,action,action_event_type,instruction,
+ enabled,revision,secret_cipher,secret_version)
+VALUES ('e1234567',$1,'o1234567','wait source',$2,ARRAY['push'],'wake_wait','workspace_changed','wake only the configured wait',
+ true,1,$3,1)`, wait.OwnerID, targetConversationID, make([]byte, 60)); err != nil {
+		t.Fatalf("create webhook Task wait authorization fixture: %v", err)
+	}
+	wrong := task.TaskWaitEvent{TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision,
+		TaskAuthorizationVersion: wait.AuthorizationVersion, WaitSequence: wait.WaitSequence,
+		EventID: "o0000001", EventType: "other_event", SourceKind: task.TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1}
 	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, wrong); err != nil || accepted {
 		t.Fatalf("unlisted event type was accepted: accepted=%t err=%v", accepted, err)
 	}
@@ -281,8 +318,20 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	event := task.TaskWaitEvent{TaskID: wait.TaskID, TaskRevision: wait.TaskRevision, WaitSequence: wait.WaitSequence,
-		EventID: eventID, EventType: "workspace_changed"}
+	event := task.TaskWaitEvent{TaskID: wait.TaskID, OwnerID: wait.OwnerID, TaskRevision: wait.TaskRevision,
+		TaskAuthorizationVersion: wait.AuthorizationVersion, WaitSequence: wait.WaitSequence,
+		EventID: eventID, EventType: "workspace_changed", SourceKind: task.TaskWaitEventSourceWebhook,
+		SourceID: "e1234567", SourceAuthorizationVersion: 1}
+	request := app.TaskWaitEventIngressRequest{
+		TaskID: event.TaskID, OwnerID: event.OwnerID, TaskRevision: event.TaskRevision, WaitSequence: event.WaitSequence,
+		EventID: event.EventID, EventType: event.EventType, SourceKind: event.SourceKind, SourceID: event.SourceID,
+		SourceAuthorizationVersion: event.SourceAuthorizationVersion,
+	}
+	currentAuthorizationVersion, err := f.store.AuthorizeTaskWaitEvent(f.ctx, request)
+	if err != nil || currentAuthorizationVersion != wait.AuthorizationVersion {
+		t.Fatalf("authorize current Task wait event: authorization=%d want=%d err=%v",
+			currentAuthorizationVersion, wait.AuthorizationVersion, err)
+	}
 	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, event); err != nil || !accepted {
 		t.Fatalf("record wake event: accepted=%t err=%v", accepted, err)
 	}
@@ -293,6 +342,55 @@ func TestPostgresTaskWaitEventAndDueClaimWakeExactlyOneTaskLease(t *testing.T) {
 	changedEvent.EventType = "other_event"
 	if _, err := f.store.RecordTaskWaitEvent(f.ctx, changedEvent); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
 		t.Fatalf("changed event reused its identity: %v", err)
+	}
+	changedSource := event
+	changedSource.SourceAuthorizationVersion++
+	if _, err := f.store.RecordTaskWaitEvent(f.ctx, changedSource); domain.CodeOf(err) != domain.CodeIdempotencyConflict {
+		t.Fatalf("changed source authorization reused its identity: %v", err)
+	}
+	staleAuthorization := event
+	staleAuthorization.TaskAuthorizationVersion++
+	staleAuthorization.EventID, err = domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, staleAuthorization); err != nil || accepted {
+		t.Fatalf("stale Task authorization woke the wait: accepted=%t err=%v", accepted, err)
+	}
+	wrongOwner := event
+	wrongOwner.OwnerID = "u7654321"
+	wrongOwner.EventID, err = domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, wrongOwner); err != nil || accepted {
+		t.Fatalf("wrong Task owner woke the wait: accepted=%t err=%v", accepted, err)
+	}
+	expiredEvent := event
+	expiredEvent.EventID, err = domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE event_triggers SET expires_at=clock_timestamp()-interval '1 second' WHERE id='e1234567'`); err != nil {
+		t.Fatalf("expire webhook wait source: %v", err)
+	}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, expiredEvent); err != nil || accepted {
+		t.Fatalf("expired webhook source woke the wait: accepted=%t err=%v", accepted, err)
+	}
+	rotatedEvent := event
+	rotatedEvent.EventID, err = domain.NewOperationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE event_triggers SET expires_at=NULL,revision=2 WHERE id='e1234567'`); err != nil {
+		t.Fatalf("rotate webhook wait source revision: %v", err)
+	}
+	if _, err := f.store.pool.Exec(f.ctx, `UPDATE task_wait_event_sources SET authorization_version=2 WHERE owner_id=$1
+AND source_kind='webhook' AND source_id='e1234567'`, wait.OwnerID); err != nil {
+		t.Fatalf("rotate Task wait source authorization revision: %v", err)
+	}
+	if accepted, err := f.store.RecordTaskWaitEvent(f.ctx, rotatedEvent); err != nil || accepted {
+		t.Fatalf("stale webhook source revision woke the wait: accepted=%t err=%v", accepted, err)
 	}
 
 	var workers sync.WaitGroup

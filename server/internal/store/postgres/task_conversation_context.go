@@ -550,7 +550,7 @@ func taskConversationContextWithoutSummarySources(messages []task.ConversationCo
 }
 
 func readTaskConversationContextMessages(ctx context.Context, tx pgx.Tx, ownerID, conversationID string, through int64, messageIDs []string, completedOnly bool, sealer ...*app.Sealer) ([]task.ConversationContextMessage, error) {
-	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,COALESCE(m.message_kind,''),m.content,COALESCE(m.task_id,''),
+	rows, err := tx.Query(ctx, `SELECT m.id,m.sequence,m.role,COALESCE(m.message_kind,''),m.content,COALESCE(m.task_id,''),m.source_kind,
 COALESCE(m.output_task_revision,protected.task_revision,
  (SELECT result.task_revision FROM task_events result WHERE result.task_id=m.task_id
    AND result.sequence=m.output_result_event_sequence AND result.event_type='task.result'),
@@ -564,7 +564,10 @@ COALESCE((SELECT jsonb_agg(jsonb_build_object('task_id',source.task_id,'task_rev
     ON batch.message_id=source.batch_message_id AND batch.state='published'
    AND batch.published_message_id=m.id AND batch.service_instance_id=(SELECT instance_id FROM service_identity WHERE singleton=true)
   WHERE source.batch_message_id=m.id AND source.state='published'), '[]'),
-protected.state,protected.turn_id,protected.output_ciphertext,protected.output_sha256,protected.projection_sha256,protected.task_revision
+protected.state,protected.turn_id,protected.output_ciphertext,protected.output_sha256,protected.projection_sha256,protected.task_revision,
+COALESCE(fork_output.source_message_id,''),COALESCE(fork_output.source_sequence,0),
+COALESCE(fork_output.source_variant_group_id,''),COALESCE(fork_output.source_variant_version,0),
+COALESCE(fork_output.output_ciphertext,decode('','hex')),COALESCE(fork_output.output_sha256,decode('','hex'))
 FROM conversation_messages m
 LEFT JOIN LATERAL (
   SELECT record.state,record.turn_id,record.output_ciphertext,record.output_sha256,record.projection_sha256,record.task_revision
@@ -574,6 +577,8 @@ LEFT JOIN LATERAL (
     AND (m.output_task_revision IS NULL OR record.task_revision=m.output_task_revision)
   ORDER BY record.task_revision DESC LIMIT 1
 ) protected ON true
+LEFT JOIN conversation_fork_message_contents fork_output
+ ON fork_output.branch_message_id=m.id AND fork_output.branch_owner_id=m.owner_id AND fork_output.branch_conversation_id=m.conversation_id
 WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
   AND m.source_kind<>'task_result_review'
   AND ($5::text[] IS NULL OR m.id=ANY($5::text[]))
@@ -589,7 +594,8 @@ WHERE m.owner_id=$1 AND m.conversation_id=$2 AND m.sequence <= $3
   AND (
     m.role='user'
     OR (m.role='assistant' AND ((m.output_status IS NULL AND (
-      (m.task_id IS NULL AND m.source_kind IN ('history_import','legacy_instant'))
+      m.source_kind='conversation_fork_context'
+      OR (m.task_id IS NULL AND m.source_kind IN ('history_import','legacy_instant'))
       OR (m.task_id IS NULL AND EXISTS (
         SELECT 1 FROM conversation_result_batches b
         JOIN conversation_result_sources source ON source.batch_message_id=b.message_id
@@ -630,14 +636,28 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConver
 		projectionDigest []byte
 		revision         pgtype.Int8
 	}
+	type protectedForkOutput struct {
+		sourceMessageID      string
+		sourceSequence       int64
+		sourceVariantGroupID string
+		sourceVariantVersion int64
+		ciphertext           []byte
+		digest               []byte
+	}
 	protectedOutputs := make([]protectedAssistantOutput, 0)
+	forkOutputs := make([]protectedForkOutput, 0)
+	sourceKinds := make([]string, 0)
 	for rows.Next() {
 		var message task.ConversationContextMessage
 		var taskResultsJSON string
+		var sourceKind string
 		var protected protectedAssistantOutput
+		var forkOutput protectedForkOutput
 		if err := rows.Scan(&message.ID, &message.Sequence, &message.Role, &message.MessageKind, &message.Content, &message.TaskID,
-			&message.TaskRevision, &message.EventSequence, &taskResultsJSON, &protected.state, &protected.turnID,
-			&protected.ciphertext, &protected.digest, &protected.projectionDigest, &protected.revision); err != nil {
+			&sourceKind, &message.TaskRevision, &message.EventSequence, &taskResultsJSON, &protected.state, &protected.turnID,
+			&protected.ciphertext, &protected.digest, &protected.projectionDigest, &protected.revision,
+			&forkOutput.sourceMessageID, &forkOutput.sourceSequence, &forkOutput.sourceVariantGroupID,
+			&forkOutput.sourceVariantVersion, &forkOutput.ciphertext, &forkOutput.digest); err != nil {
 			return nil, fmt.Errorf("scan authorized conversation history: %w", err)
 		}
 		if err := json.Unmarshal([]byte(taskResultsJSON), &message.TaskResults); err != nil {
@@ -649,47 +669,66 @@ ORDER BY m.sequence DESC LIMIT $4`, ownerID, conversationID, through, taskConver
 		}
 		messages = append(messages, message)
 		protectedOutputs = append(protectedOutputs, protected)
+		forkOutputs = append(forkOutputs, forkOutput)
+		sourceKinds = append(sourceKinds, sourceKind)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate authorized conversation history: %w", err)
 	}
 	rows.Close()
-	if len(sealer) != 0 && sealer[0] != nil {
-		for index := range messages {
-			message := &messages[index]
-			if message.Role != string(conversation.RoleAssistant) || message.TaskID == "" {
-				continue
+	for index := range messages {
+		message := &messages[index]
+		if message.Role != string(conversation.RoleAssistant) {
+			continue
+		}
+		if sourceKinds[index] == conversationForkSourceKind {
+			if len(sealer) == 0 || sealer[0] == nil {
+				return nil, taskContextSnapshotError("protected conversation fork history is unavailable")
 			}
-			protected := protectedOutputs[index]
-			if !protected.state.Valid || !protected.turnID.Valid || !protected.revision.Valid {
-				return nil, taskContextSnapshotError("protected assistant conversation history is unavailable")
+			forkOutput := forkOutputs[index]
+			opened, err := openConversationForkOutput(sealer[0], ownerID, conversationID, message.ID, conversationForkOutput{
+				SourceMessageID: forkOutput.sourceMessageID, SourceSequence: forkOutput.sourceSequence,
+				SourceVariantGroupID: forkOutput.sourceVariantGroupID, SourceVariantVersion: forkOutput.sourceVariantVersion,
+				Ciphertext: forkOutput.ciphertext, SHA256: forkOutput.digest,
+			})
+			if err != nil {
+				return nil, taskContextSnapshotError("protected conversation fork history could not be authenticated")
 			}
-			if protected.revision.Int64 != message.TaskRevision {
-				return nil, taskContextSnapshotError("protected assistant conversation history identity changed")
+			message.Content = opened
+			continue
+		}
+		if len(sealer) == 0 || sealer[0] == nil || message.TaskID == "" {
+			continue
+		}
+		protected := protectedOutputs[index]
+		if !protected.state.Valid || !protected.turnID.Valid || !protected.revision.Valid {
+			return nil, taskContextSnapshotError("protected assistant conversation history is unavailable")
+		}
+		if protected.revision.Int64 != message.TaskRevision {
+			return nil, taskContextSnapshotError("protected assistant conversation history identity changed")
+		}
+		identity := app.TaskAssistantOutputIdentity{Kind: "assistant_message", OwnerID: ownerID,
+			TaskID: message.TaskID, ConversationID: conversationID, MessageID: message.ID,
+			TurnID: protected.turnID.String, TaskRevision: message.TaskRevision}
+		switch protected.state.String {
+		case taskAssistantOutputStateSealed:
+			opened, err := app.OpenTaskAssistantOutput(sealer[0], identity, app.TaskAssistantOutputRecord{
+				Projection: message.Content, Ciphertext: protected.ciphertext, SHA256: protected.digest,
+				ProjectionSHA256: protected.projectionDigest,
+			})
+			if err != nil {
+				return nil, taskContextSnapshotError("protected assistant conversation history could not be authenticated")
 			}
-			identity := app.TaskAssistantOutputIdentity{Kind: "assistant_message", OwnerID: ownerID,
-				TaskID: message.TaskID, ConversationID: conversationID, MessageID: message.ID,
-				TurnID: protected.turnID.String, TaskRevision: message.TaskRevision}
-			switch protected.state.String {
-			case taskAssistantOutputStateSealed:
-				opened, err := app.OpenTaskAssistantOutput(sealer[0], identity, app.TaskAssistantOutputRecord{
-					Projection: message.Content, Ciphertext: protected.ciphertext, SHA256: protected.digest,
-					ProjectionSHA256: protected.projectionDigest,
-				})
-				if err != nil {
-					return nil, taskContextSnapshotError("protected assistant conversation history could not be authenticated")
-				}
-				message.Content = opened
-			case "expired_v1":
-				projectionHash := sha256.Sum256([]byte(message.Content))
-				if !bytes.Equal(projectionHash[:], protected.projectionDigest) ||
-					app.VerifyTaskAssistantOutputExpiryProof(sealer[0], identity, protected.ciphertext,
-						protected.digest, protected.projectionDigest) != nil {
-					return nil, taskContextSnapshotError("expired assistant conversation projection could not be authenticated")
-				}
-			default:
-				return nil, taskContextSnapshotError("protected assistant conversation history state is invalid")
+			message.Content = opened
+		case "expired_v1":
+			projectionHash := sha256.Sum256([]byte(message.Content))
+			if !bytes.Equal(projectionHash[:], protected.projectionDigest) ||
+				app.VerifyTaskAssistantOutputExpiryProof(sealer[0], identity, protected.ciphertext,
+					protected.digest, protected.projectionDigest) != nil {
+				return nil, taskContextSnapshotError("expired assistant conversation projection could not be authenticated")
 			}
+		default:
+			return nil, taskContextSnapshotError("protected assistant conversation history state is invalid")
 		}
 	}
 	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
