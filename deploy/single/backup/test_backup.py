@@ -361,6 +361,69 @@ class OfflineBackupValidationTests(unittest.TestCase):
         mounts_stopped.assert_called_once_with(sources)
         volumes_stopped.assert_called_once_with()
 
+    def test_named_postgres_backup_gate_verifies_stopped_state_image_and_data_mount(self) -> None:
+        image_id = "sha256:" + "a" * 64
+        valid = {
+            "Name": "/cloudhost-postgres",
+            "State": {"Status": "exited", "ExitCode": 0},
+            "Image": image_id,
+            "Config": {"Env": ["PGDATA=/var/lib/postgresql/data"]},
+            "Mounts": [{
+                "Type": "bind",
+                "Source": str(self.root / "pg"),
+                "Destination": "/var/lib/postgresql/data",
+                "RW": True,
+            }],
+        }
+        with patch.object(BACKUP, "run", side_effect=[json.dumps([valid]), image_id, "systemd\n"]):
+            BACKUP.require_named_postgres_stopped("cloudhost-postgres", self.root / "pg", IMAGE)
+
+        cases = (
+            ({**valid, "State": {"Status": "running", "ExitCode": 0}}, "not cleanly stopped"),
+            ({**valid, "State": {"Status": "exited", "ExitCode": 1}}, "not cleanly stopped"),
+            ({**valid, "Image": "sha256:" + "b" * 64}, "image does not match"),
+            ({**valid, "Mounts": [{
+                "Type": "bind",
+                "Source": str(self.root / "unrelated"),
+                "Destination": "/var/lib/postgresql/data",
+                "RW": True,
+            }]}, "does not mount the configured data directory"),
+        )
+        for container, message in cases:
+            side_effect = [json.dumps([container])]
+            if "not cleanly stopped" not in message:
+                side_effect.append(image_id)
+            with self.subTest(message=message), patch.object(BACKUP, "run", side_effect=side_effect):
+                with self.assertRaisesRegex(BACKUP.BackupError, message):
+                    BACKUP.require_named_postgres_stopped("cloudhost-postgres", self.root / "pg", IMAGE)
+
+    def test_service_stop_gate_accepts_an_explicit_legacy_postgres_container(self) -> None:
+        sources = {
+            "postgres_data_dir": (self.root / "pg").resolve(),
+            "workspace_root": (self.root / "workspaces").resolve(),
+            "workspace_current_root": (self.root / "workspace-current").resolve(),
+            "site_storage_root": (self.root / "sites").resolve(),
+        }
+        with (
+            patch.object(BACKUP, "require_portal_stopped") as portal_stopped,
+            patch.object(BACKUP, "require_postgres_stopped") as compose_postgres_stopped,
+            patch.object(BACKUP, "require_named_postgres_stopped") as named_postgres_stopped,
+            patch.object(BACKUP, "require_no_running_container_mounts") as mounts_stopped,
+            patch.object(BACKUP, "docker_volume_snapshot") as volumes_stopped,
+            patch.object(BACKUP, "compose_postgres_image", return_value=IMAGE),
+        ):
+            self.assertEqual(
+                BACKUP.check_services_stopped(
+                    Path("env"), Path("compose"), sources, postgres_container_name="cloudhost-postgres"
+                ),
+                IMAGE,
+            )
+        portal_stopped.assert_called_once_with()
+        compose_postgres_stopped.assert_not_called()
+        named_postgres_stopped.assert_called_once_with("cloudhost-postgres", sources["postgres_data_dir"], IMAGE)
+        mounts_stopped.assert_called_once_with(sources)
+        volumes_stopped.assert_called_once_with()
+
     def test_deployment_volume_inventory_archives_compose_managed_volumes(self) -> None:
         name = "cloudhost_caddy_data"
         labels = {"com.docker.compose.project": "cloudhost", "com.docker.compose.volume": "caddy_data"}

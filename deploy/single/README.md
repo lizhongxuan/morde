@@ -182,6 +182,8 @@ sudo env TMPDIR=/var/backups/morde/.tmp python3 deploy/single/backup/backup.py c
   --destination "/var/backups/morde/morde-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
+若 PostgreSQL 由旧安装方式独立创建、没有 Compose 服务标签，可额外传入 `--postgres-container cloudhost-postgres`。脚本会核对该容器已以退出码 0 停止、其镜像内容 ID 与 Compose 中固定的 PostgreSQL 镜像一致，且其可写 `PGDATA` bind mount 精确指向备份目标；不满足时拒绝备份。
+
 v4 bundle 只写到本机指定目录，不覆盖已存在的 bundle；目录权限为 `0700`，bundle 文件为 `0600`。metadata 记录四个源路径、PostgreSQL 镜像 digest、系统 ID、时间线、checkpoint/redo LSN、WAL 段大小、数据统计，以及所有 `morde.managed_by=portal`、`cloudhost` Compose 和已知未标记 Workspace/Host 旧卷的身份、归档路径、大小及 SHA-256。采集前后会比对 Docker 全部卷名和待归档卷身份；卷变化、未知 Morde 卷身份、非本地驱动、自定义卷选项或仍被容器引用时拒绝并删除未完成 bundle。其他 Compose 项目的卷不会纳入备份。v3 仅能离线校验，不能用于新建 `restore`；其已中断的目录恢复仍可用 `recover` 回滚。当前脚本不支持 v1/v2，若仍需它们，请在升级前保留旧脚本与归档。备份目标需容纳四份完整归档、所有目标 named volume 归档及 rollback bundle；`verify` 会在 `TMPDIR`（通常为 `/tmp`）解包四个目录归档并校验卷归档，也需预留相应空间。`verify` 不连接或修改在线服务，且需要本机已缓存 metadata 中记录的精确 PostgreSQL 镜像。
 
 ```sh

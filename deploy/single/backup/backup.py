@@ -324,6 +324,58 @@ def require_postgres_stopped(env_file: Path, compose_file: Path) -> None:
         raise BackupError("a PostgreSQL process is still running; stop it manually before backup or restore")
 
 
+def require_named_postgres_stopped(container_name: str, postgres_data_dir: Path, image: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container_name):
+        raise BackupError("PostgreSQL container name is invalid")
+    try:
+        inspected = json.loads(run([DOCKER_BIN, "inspect", container_name]))
+    except json.JSONDecodeError as exc:
+        raise BackupError("could not inspect the named PostgreSQL container") from exc
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+        raise BackupError("Docker returned invalid PostgreSQL container metadata")
+    container = inspected[0]
+    if container.get("Name") != f"/{container_name}":
+        raise BackupError("named PostgreSQL container identity does not match")
+    state = container.get("State")
+    if not isinstance(state, dict) or state.get("Status") != "exited" or state.get("ExitCode") != 0:
+        raise BackupError("PostgreSQL container is not cleanly stopped; stop it manually before backup")
+
+    image_id = run([DOCKER_BIN, "image", "inspect", "--format", "{{.Id}}", image]).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) or container.get("Image") != image_id:
+        raise BackupError("named PostgreSQL container image does not match the verified Compose image")
+
+    config = container.get("Config")
+    env = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(env, list):
+        raise BackupError("named PostgreSQL container environment cannot be verified")
+    pgdata = next((entry.split("=", 1)[1] for entry in env if isinstance(entry, str) and entry.startswith("PGDATA=")), None)
+    if not isinstance(pgdata, str) or not pgdata.startswith("/"):
+        raise BackupError("named PostgreSQL container data path cannot be verified")
+    try:
+        target = postgres_data_dir.resolve(strict=True)
+        mounts = container.get("Mounts")
+        if not isinstance(mounts, list):
+            raise BackupError("named PostgreSQL container mounts cannot be verified")
+        matching = [
+            mount
+            for mount in mounts
+            if isinstance(mount, dict)
+            and mount.get("Type") == "bind"
+            and mount.get("Destination") == pgdata
+            and mount.get("RW") is True
+            and isinstance(mount.get("Source"), str)
+            and Path(mount["Source"]).resolve(strict=True) == target
+        ]
+    except OSError as exc:
+        raise BackupError("named PostgreSQL container data directory cannot be verified") from exc
+    if len(matching) != 1:
+        raise BackupError("named PostgreSQL container does not mount the configured data directory")
+
+    processes = run(["ps", "-eo", "args="])
+    if re.search(r"(?:^|\s)(?:\S*/)?postgres(?:\s|$)", processes, re.MULTILINE):
+        raise BackupError("a PostgreSQL process is still running; stop it manually before backup")
+
+
 def require_portal_stopped() -> None:
     processes = run(["ps", "-eo", "args="])
     if re.search(r"(?:^|\s)(?:\S*/)?portal\s+serve(?:\s|$)", processes, re.MULTILINE):
@@ -510,13 +562,19 @@ def check_services_stopped(
     sources: dict[str, Path],
     *,
     check_deployment_volumes: bool = True,
+    postgres_container_name: str | None = None,
 ) -> str:
     require_portal_stopped()
-    require_postgres_stopped(env_file, compose_file)
+    if postgres_container_name:
+        image = compose_postgres_image(env_file, compose_file)
+        require_named_postgres_stopped(postgres_container_name, sources["postgres_data_dir"], image)
+    else:
+        require_postgres_stopped(env_file, compose_file)
+        image = compose_postgres_image(env_file, compose_file)
     require_no_running_container_mounts(sources)
     if check_deployment_volumes:
         docker_volume_snapshot()
-    return compose_postgres_image(env_file, compose_file)
+    return image
 
 
 def require_image_available(image: str) -> None:
@@ -1631,7 +1689,12 @@ def get_args_paths(args: argparse.Namespace, *, allow_missing: bool = False) -> 
 def backup_command(args: argparse.Namespace) -> None:
     require_root()
     env_file, compose_file, sources = get_args_paths(args)
-    image = check_services_stopped(env_file, compose_file, sources)
+    image = check_services_stopped(
+        env_file,
+        compose_file,
+        sources,
+        postgres_container_name=args.postgres_container,
+    )
     bundle = bundle_path(args.destination)
     ensure_bundle_outside_sources(bundle, sources)
     create_bundle(bundle, sources, image)
@@ -2055,6 +2118,10 @@ def make_parser() -> argparse.ArgumentParser:
     create = commands.add_parser("create", help="create a local offline backup")
     add_target_args(create)
     create.add_argument("--destination", required=True, help="new absolute bundle directory; it must not already exist")
+    create.add_argument(
+        "--postgres-container",
+        help="explicit stopped PostgreSQL container name when the installation is not Compose-managed",
+    )
     verify = commands.add_parser("verify", help="verify bundle checksums and stored data")
     verify.add_argument("--bundle", required=True)
     restore = commands.add_parser("restore", help="restore a base backup by replaying a trusted later backup's continuous WAL")
