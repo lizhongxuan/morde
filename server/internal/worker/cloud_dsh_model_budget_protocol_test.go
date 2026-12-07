@@ -204,6 +204,16 @@ func TestCloudDSHModelBudgetFramesRequireCompleteIdentity(t *testing.T) {
 	if frame, err := decodeCloudDSHFrame([]byte(prepare)); err != nil || frame.Type != "model_budget_prepare" || frame.CallID != "budget_call_1" || frame.DSHCallID != "mdl_dsh_call_1" {
 		t.Fatalf("complete prepare frame rejected: frame=%+v err=%v", frame, err)
 	}
+	withTrigger := strings.Replace(prepare, `,"turn":1`, `,"budget_decision_trigger_id":"trigger_1","turn":1`, 1)
+	if frame, err := decodeCloudDSHFrame([]byte(withTrigger)); err != nil || frame.BudgetDecisionTriggerID != "trigger_1" {
+		t.Fatalf("prepare frame with decision trigger rejected: frame=%+v err=%v", frame, err)
+	}
+	for _, value := range []string{`null`, `""`, `"invalid trigger"`} {
+		invalid := strings.Replace(withTrigger, `"trigger_1"`, value, 1)
+		if _, err := decodeCloudDSHFrame([]byte(invalid)); err == nil {
+			t.Fatalf("prepare frame with invalid decision trigger %s was accepted", value)
+		}
+	}
 	missingFence := strings.Replace(prepare, `,"owner_id":"owner_1"`, "", 1)
 	if _, err := decodeCloudDSHFrame([]byte(missingFence)); err == nil {
 		t.Fatal("prepare frame without the owner fence was accepted")

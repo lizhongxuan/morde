@@ -1702,6 +1702,18 @@ type ProjectWorkItem struct {
 	Category            string             `json:"category"`
 }
 
+type ProjectWorkItemModelBudget struct {
+	ProjectID            string             `json:"project_id"`
+	WorkItemID           string             `json:"work_item_id"`
+	PolicyVersion        string             `json:"policy_version"`
+	InitialModelTokens   int64              `json:"initial_model_tokens"`
+	AllocatedModelTokens int64              `json:"allocated_model_tokens"`
+	HardLimitModelTokens pgtype.Int8        `json:"hard_limit_model_tokens"`
+	Version              int64              `json:"version"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ProjectWorkItemTask struct {
 	ProjectID  string             `json:"project_id"`
 	WorkItemID string             `json:"work_item_id"`
@@ -1844,37 +1856,43 @@ type RetiredInstantChatExchange struct {
 }
 
 type Schedule struct {
-	ID                       string             `json:"id"`
-	OwnerID                  string             `json:"owner_id"`
-	Version                  int64              `json:"version"`
-	Status                   string             `json:"status"`
-	ExecutionEpoch           int64              `json:"execution_epoch"`
-	HostID                   pgtype.Text        `json:"host_id"`
-	ModelID                  string             `json:"model_id"`
-	Objective                string             `json:"objective"`
-	Timing                   []byte             `json:"timing"`
-	BudgetActiveSeconds      int32              `json:"budget_active_seconds"`
-	BudgetToolCalls          int32              `json:"budget_tool_calls"`
-	BudgetModelTokens        int32              `json:"budget_model_tokens"`
-	AuthKind                 string             `json:"auth_kind"`
-	AuthTokenID              string             `json:"auth_token_id"`
-	AuthScopes               []string           `json:"auth_scopes"`
-	MisfirePolicy            string             `json:"misfire_policy"`
-	NotificationEvents       []string           `json:"notification_events"`
-	NextOccurrenceKey        string             `json:"next_occurrence_key"`
-	NextRunAt                pgtype.Timestamptz `json:"next_run_at"`
-	NextCheckAt              pgtype.Timestamptz `json:"next_check_at"`
-	CreatedAt                pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
-	ObservationSpec          []byte             `json:"observation_spec"`
-	ObservationConfigHash    string             `json:"observation_config_hash"`
-	BaselineFingerprint      string             `json:"baseline_fingerprint"`
-	AuthClientInstallationID pgtype.Text        `json:"auth_client_installation_id"`
-	Title                    string             `json:"title"`
-	ExecutionPolicy          string             `json:"execution_policy"`
-	FileDeliveryIntent       string             `json:"file_delivery_intent"`
-	PersonalRuleBinding      []byte             `json:"personal_rule_binding"`
-	OriginConversationID     string             `json:"origin_conversation_id"`
+	ID                                 string             `json:"id"`
+	OwnerID                            string             `json:"owner_id"`
+	Version                            int64              `json:"version"`
+	Status                             string             `json:"status"`
+	ExecutionEpoch                     int64              `json:"execution_epoch"`
+	HostID                             pgtype.Text        `json:"host_id"`
+	ModelID                            string             `json:"model_id"`
+	Objective                          string             `json:"objective"`
+	Timing                             []byte             `json:"timing"`
+	BudgetActiveSeconds                int32              `json:"budget_active_seconds"`
+	BudgetToolCalls                    int32              `json:"budget_tool_calls"`
+	BudgetModelTokens                  int32              `json:"budget_model_tokens"`
+	AuthKind                           string             `json:"auth_kind"`
+	AuthTokenID                        string             `json:"auth_token_id"`
+	AuthScopes                         []string           `json:"auth_scopes"`
+	MisfirePolicy                      string             `json:"misfire_policy"`
+	NotificationEvents                 []string           `json:"notification_events"`
+	NextOccurrenceKey                  string             `json:"next_occurrence_key"`
+	NextRunAt                          pgtype.Timestamptz `json:"next_run_at"`
+	NextCheckAt                        pgtype.Timestamptz `json:"next_check_at"`
+	CreatedAt                          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                          pgtype.Timestamptz `json:"updated_at"`
+	ObservationSpec                    []byte             `json:"observation_spec"`
+	ObservationConfigHash              string             `json:"observation_config_hash"`
+	BaselineFingerprint                string             `json:"baseline_fingerprint"`
+	AuthClientInstallationID           pgtype.Text        `json:"auth_client_installation_id"`
+	Title                              string             `json:"title"`
+	ExecutionPolicy                    string             `json:"execution_policy"`
+	FileDeliveryIntent                 string             `json:"file_delivery_intent"`
+	PersonalRuleBinding                []byte             `json:"personal_rule_binding"`
+	OriginConversationID               string             `json:"origin_conversation_id"`
+	BudgetPolicyVersion                string             `json:"budget_policy_version"`
+	BudgetProtectionCalibrationVersion pgtype.Text        `json:"budget_protection_calibration_version"`
+	BudgetProtectionWindowSeconds      pgtype.Int8        `json:"budget_protection_window_seconds"`
+	BudgetProtectionMaxActiveSeconds   pgtype.Int8        `json:"budget_protection_max_active_seconds"`
+	BudgetProtectionMaxToolCalls       pgtype.Int8        `json:"budget_protection_max_tool_calls"`
+	BudgetProtectionMaxModelTokens     pgtype.Int8        `json:"budget_protection_max_model_tokens"`
 }
 
 type ScheduleOriginDeliveryReceipt struct {
@@ -1884,30 +1902,36 @@ type ScheduleOriginDeliveryReceipt struct {
 }
 
 type ScheduleRun struct {
-	ID                           string             `json:"id"`
-	ScheduleID                   string             `json:"schedule_id"`
-	OwnerID                      string             `json:"owner_id"`
-	ScheduleVersion              int64              `json:"schedule_version"`
-	OccurrenceKey                string             `json:"occurrence_key"`
-	ScheduledAt                  pgtype.Timestamptz `json:"scheduled_at"`
-	CoalescedCount               int64              `json:"coalesced_count"`
-	Status                       string             `json:"status"`
-	SkipReason                   pgtype.Text        `json:"skip_reason"`
-	TaskID                       pgtype.Text        `json:"task_id"`
-	NotificationEvents           []string           `json:"notification_events"`
-	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
-	FinishedAt                   pgtype.Timestamptz `json:"finished_at"`
-	ObservationSpec              []byte             `json:"observation_spec"`
-	ObservationConfigHash        string             `json:"observation_config_hash"`
-	ObservationOutcome           string             `json:"observation_outcome"`
-	ObservationFingerprint       string             `json:"observation_fingerprint"`
-	PersonalRuleBinding          []byte             `json:"personal_rule_binding"`
-	PersonalRuleValidationStatus string             `json:"personal_rule_validation_status"`
-	PersonalRuleValidatedAt      pgtype.Timestamptz `json:"personal_rule_validated_at"`
-	PersonalRuleRevokedAt        pgtype.Timestamptz `json:"personal_rule_revoked_at"`
-	ObservationIsoDate           string             `json:"observation_iso_date"`
-	ObservationPreviousIsoDate   string             `json:"observation_previous_iso_date"`
+	ID                                 string             `json:"id"`
+	ScheduleID                         string             `json:"schedule_id"`
+	OwnerID                            string             `json:"owner_id"`
+	ScheduleVersion                    int64              `json:"schedule_version"`
+	OccurrenceKey                      string             `json:"occurrence_key"`
+	ScheduledAt                        pgtype.Timestamptz `json:"scheduled_at"`
+	CoalescedCount                     int64              `json:"coalesced_count"`
+	Status                             string             `json:"status"`
+	SkipReason                         pgtype.Text        `json:"skip_reason"`
+	TaskID                             pgtype.Text        `json:"task_id"`
+	NotificationEvents                 []string           `json:"notification_events"`
+	CreatedAt                          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                          pgtype.Timestamptz `json:"updated_at"`
+	FinishedAt                         pgtype.Timestamptz `json:"finished_at"`
+	ObservationSpec                    []byte             `json:"observation_spec"`
+	ObservationConfigHash              string             `json:"observation_config_hash"`
+	ObservationOutcome                 string             `json:"observation_outcome"`
+	ObservationFingerprint             string             `json:"observation_fingerprint"`
+	PersonalRuleBinding                []byte             `json:"personal_rule_binding"`
+	PersonalRuleValidationStatus       string             `json:"personal_rule_validation_status"`
+	PersonalRuleValidatedAt            pgtype.Timestamptz `json:"personal_rule_validated_at"`
+	PersonalRuleRevokedAt              pgtype.Timestamptz `json:"personal_rule_revoked_at"`
+	ObservationIsoDate                 string             `json:"observation_iso_date"`
+	ObservationPreviousIsoDate         string             `json:"observation_previous_iso_date"`
+	BudgetPolicyVersion                string             `json:"budget_policy_version"`
+	BudgetProtectionCalibrationVersion pgtype.Text        `json:"budget_protection_calibration_version"`
+	BudgetProtectionWindowSeconds      pgtype.Int8        `json:"budget_protection_window_seconds"`
+	BudgetProtectionMaxActiveSeconds   pgtype.Int8        `json:"budget_protection_max_active_seconds"`
+	BudgetProtectionMaxToolCalls       pgtype.Int8        `json:"budget_protection_max_tool_calls"`
+	BudgetProtectionMaxModelTokens     pgtype.Int8        `json:"budget_protection_max_model_tokens"`
 }
 
 type ServiceIdentity struct {
@@ -2001,6 +2025,17 @@ type Task struct {
 	DisplayTitle                    string             `json:"display_title"`
 	ActiveTimeAccountedUntil        pgtype.Timestamptz `json:"active_time_accounted_until"`
 	ActiveTimeAttemptStartedAt      pgtype.Timestamptz `json:"active_time_attempt_started_at"`
+}
+
+type TaskActiveTimeInterval struct {
+	TaskID       string             `json:"task_id"`
+	OwnerID      string             `json:"owner_id"`
+	LeaseVersion int64              `json:"lease_version"`
+	AttemptID    string             `json:"attempt_id"`
+	StartedAt    pgtype.Timestamptz `json:"started_at"`
+	EndedAt      pgtype.Timestamptz `json:"ended_at"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
 type TaskAgentCheckpoint struct {
@@ -2205,6 +2240,35 @@ type TaskAgentToolCallAdmission struct {
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
+type TaskAgentToolCallUsage struct {
+	TaskID                string             `json:"task_id"`
+	OwnerID               string             `json:"owner_id"`
+	InitiatorID           string             `json:"initiator_id"`
+	OperationKey          string             `json:"operation_key"`
+	RequestDigest         []byte             `json:"request_digest"`
+	TaskRevision          int64              `json:"task_revision"`
+	AgentSessionID        string             `json:"agent_session_id"`
+	WorkChainID           string             `json:"work_chain_id"`
+	State                 string             `json:"state"`
+	WorkItemScopeCaptured bool               `json:"work_item_scope_captured"`
+	Evidence              string             `json:"evidence"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	DispatchedAt          pgtype.Timestamptz `json:"dispatched_at"`
+	SettledAt             pgtype.Timestamptz `json:"settled_at"`
+	NotDispatchedAt       pgtype.Timestamptz `json:"not_dispatched_at"`
+	UnknownAt             pgtype.Timestamptz `json:"unknown_at"`
+}
+
+type TaskAgentToolCallUsageWorkItem struct {
+	TaskID       string             `json:"task_id"`
+	OwnerID      string             `json:"owner_id"`
+	OperationKey string             `json:"operation_key"`
+	ProjectID    string             `json:"project_id"`
+	WorkItemID   string             `json:"work_item_id"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
 type TaskAgentToolSupersession struct {
 	TaskID       string             `json:"task_id"`
 	OwnerID      string             `json:"owner_id"`
@@ -2273,6 +2337,176 @@ type TaskBatchItem struct {
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	Attempt            int32              `json:"attempt"`
 	FileDeliveryIntent string             `json:"file_delivery_intent"`
+}
+
+type TaskBudgetDecisionReservation struct {
+	TaskID                string             `json:"task_id"`
+	OwnerID               string             `json:"owner_id"`
+	WorkChainID           string             `json:"work_chain_id"`
+	TaskRevision          int64              `json:"task_revision"`
+	ContractVersion       int16              `json:"contract_version"`
+	PolicyVersion         string             `json:"policy_version"`
+	BudgetVersion         int64              `json:"budget_version"`
+	ReservedActiveSeconds int64              `json:"reserved_active_seconds"`
+	ReservedToolCalls     int64              `json:"reserved_tool_calls"`
+	ReservedModelTokens   int64              `json:"reserved_model_tokens"`
+	IdempotencyKey        string             `json:"idempotency_key"`
+	RequestDigest         []byte             `json:"request_digest"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TaskBudgetDecisionTrigger struct {
+	TaskID                    string             `json:"task_id"`
+	OwnerID                   string             `json:"owner_id"`
+	InitiatorID               string             `json:"initiator_id"`
+	WorkChainID               string             `json:"work_chain_id"`
+	TaskRevision              int64              `json:"task_revision"`
+	BudgetVersion             int64              `json:"budget_version"`
+	TriggerSequence           int64              `json:"trigger_sequence"`
+	TriggerID                 string             `json:"trigger_id"`
+	IdempotencyKey            string             `json:"idempotency_key"`
+	RequestDigest             []byte             `json:"request_digest"`
+	AgentInstanceID           string             `json:"agent_instance_id"`
+	AgentGeneration           int64              `json:"agent_generation"`
+	AgentSessionID            string             `json:"agent_session_id"`
+	AgentRootSessionID        string             `json:"agent_root_session_id"`
+	AuthorizationVersion      int64              `json:"authorization_version"`
+	LeaseOwner                string             `json:"lease_owner"`
+	LeaseVersion              int64              `json:"lease_version"`
+	EngineVersion             string             `json:"engine_version"`
+	ProfileVersion            string             `json:"profile_version"`
+	CheckpointThroughSequence int64              `json:"checkpoint_through_sequence"`
+	CheckpointDigest          []byte             `json:"checkpoint_digest"`
+	Cause                     string             `json:"cause"`
+	AdmissionDimension        pgtype.Text        `json:"admission_dimension"`
+	State                     string             `json:"state"`
+	DecisionCallID            pgtype.Text        `json:"decision_call_id"`
+	DecisionBudgetCallID      pgtype.Text        `json:"decision_budget_call_id"`
+	DecisionRequestDigest     []byte             `json:"decision_request_digest"`
+	DecisionConsumedAt        pgtype.Timestamptz `json:"decision_consumed_at"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
+}
+
+type TaskBudgetRevision struct {
+	TaskID                         string             `json:"task_id"`
+	OwnerID                        string             `json:"owner_id"`
+	WorkChainID                    string             `json:"work_chain_id"`
+	BudgetVersionBefore            int64              `json:"budget_version_before"`
+	BudgetVersionAfter             int64              `json:"budget_version_after"`
+	TaskRevision                   int64              `json:"task_revision"`
+	InitiatorID                    string             `json:"initiator_id"`
+	LeaseOwner                     string             `json:"lease_owner"`
+	LeaseVersion                   int64              `json:"lease_version"`
+	AuthorizationVersion           int64              `json:"authorization_version"`
+	AgentInstanceID                string             `json:"agent_instance_id"`
+	AgentGeneration                int64              `json:"agent_generation"`
+	AgentSessionID                 string             `json:"agent_session_id"`
+	CheckpointThroughSequence      int64              `json:"checkpoint_through_sequence"`
+	CheckpointDigest               []byte             `json:"checkpoint_digest"`
+	TriggerID                      string             `json:"trigger_id"`
+	IdempotencyKey                 string             `json:"idempotency_key"`
+	RequestDigest                  []byte             `json:"request_digest"`
+	PolicyVersion                  string             `json:"policy_version"`
+	Decision                       string             `json:"decision"`
+	ReasonCode                     string             `json:"reason_code"`
+	EvidenceDigest                 []byte             `json:"evidence_digest"`
+	NextStepMinActiveSeconds       int64              `json:"next_step_min_active_seconds"`
+	NextStepMinToolCalls           int64              `json:"next_step_min_tool_calls"`
+	NextStepMinModelTokens         int64              `json:"next_step_min_model_tokens"`
+	UsedActiveSeconds              int64              `json:"used_active_seconds"`
+	UsedToolCalls                  int64              `json:"used_tool_calls"`
+	UsedModelTokens                int64              `json:"used_model_tokens"`
+	ReservedActiveSeconds          int64              `json:"reserved_active_seconds"`
+	ReservedToolCalls              int64              `json:"reserved_tool_calls"`
+	ReservedModelTokens            int64              `json:"reserved_model_tokens"`
+	RecentActiveSeconds            int64              `json:"recent_active_seconds"`
+	RecentToolCalls                int64              `json:"recent_tool_calls"`
+	RecentModelTokens              int64              `json:"recent_model_tokens"`
+	PolicySafetyMarginBasisPoints  int32              `json:"policy_safety_margin_basis_points"`
+	PolicyMaxIncreaseActiveSeconds int64              `json:"policy_max_increase_active_seconds"`
+	PolicyMaxIncreaseToolCalls     int64              `json:"policy_max_increase_tool_calls"`
+	PolicyMaxIncreaseModelTokens   int64              `json:"policy_max_increase_model_tokens"`
+	PolicyExplorationActiveSeconds pgtype.Int8        `json:"policy_exploration_active_seconds"`
+	PolicyExplorationToolCalls     pgtype.Int8        `json:"policy_exploration_tool_calls"`
+	PolicyExplorationModelTokens   pgtype.Int8        `json:"policy_exploration_model_tokens"`
+	AllocatedActiveSecondsBefore   int64              `json:"allocated_active_seconds_before"`
+	AllocatedToolCallsBefore       int64              `json:"allocated_tool_calls_before"`
+	AllocatedModelTokensBefore     int64              `json:"allocated_model_tokens_before"`
+	HardLimitActiveSeconds         pgtype.Int8        `json:"hard_limit_active_seconds"`
+	HardLimitToolCalls             pgtype.Int8        `json:"hard_limit_tool_calls"`
+	HardLimitModelTokens           pgtype.Int8        `json:"hard_limit_model_tokens"`
+	IncreaseActiveSeconds          int64              `json:"increase_active_seconds"`
+	IncreaseToolCalls              int64              `json:"increase_tool_calls"`
+	IncreaseModelTokens            int64              `json:"increase_model_tokens"`
+	AllocatedActiveSecondsAfter    int64              `json:"allocated_active_seconds_after"`
+	AllocatedToolCallsAfter        int64              `json:"allocated_tool_calls_after"`
+	AllocatedModelTokensAfter      int64              `json:"allocated_model_tokens_after"`
+	PlatformAccountAvailableTokens pgtype.Int8        `json:"platform_account_available_tokens"`
+	CreatedAt                      pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskBudgetRevisionEvidence struct {
+	TaskID             string `json:"task_id"`
+	BudgetVersionAfter int64  `json:"budget_version_after"`
+	ReferenceKind      string `json:"reference_kind"`
+	ReferenceID        string `json:"reference_id"`
+	ReferenceSha256    []byte `json:"reference_sha256"`
+}
+
+type TaskBudgetRevisionProject struct {
+	TaskID               string      `json:"task_id"`
+	BudgetVersionAfter   int64       `json:"budget_version_after"`
+	ProjectID            string      `json:"project_id"`
+	ProjectBudgetVersion pgtype.Int8 `json:"project_budget_version"`
+	Currency             pgtype.Text `json:"currency"`
+	AvailableMicros      pgtype.Int8 `json:"available_micros"`
+}
+
+type TaskBudgetRevisionWorkItem struct {
+	TaskID                      string      `json:"task_id"`
+	BudgetVersionAfter          int64       `json:"budget_version_after"`
+	ProjectID                   string      `json:"project_id"`
+	WorkItemID                  string      `json:"work_item_id"`
+	WorkItemBudgetVersionBefore int64       `json:"work_item_budget_version_before"`
+	WorkItemBudgetVersionAfter  int64       `json:"work_item_budget_version_after"`
+	WorkItemUsedTokens          int64       `json:"work_item_used_tokens"`
+	WorkItemReservedTokens      int64       `json:"work_item_reserved_tokens"`
+	AllocatedModelTokensBefore  int64       `json:"allocated_model_tokens_before"`
+	IncreaseModelTokens         int64       `json:"increase_model_tokens"`
+	AllocatedModelTokensAfter   int64       `json:"allocated_model_tokens_after"`
+	HardLimitModelTokens        pgtype.Int8 `json:"hard_limit_model_tokens"`
+}
+
+type TaskBudgetScope struct {
+	TaskID                     string             `json:"task_id"`
+	OwnerID                    string             `json:"owner_id"`
+	WorkChainID                string             `json:"work_chain_id"`
+	ContractVersion            int16              `json:"contract_version"`
+	PolicyVersion              string             `json:"policy_version"`
+	InitialBudgetActiveSeconds int32              `json:"initial_budget_active_seconds"`
+	InitialBudgetToolCalls     int32              `json:"initial_budget_tool_calls"`
+	InitialBudgetModelTokens   int64              `json:"initial_budget_model_tokens"`
+	ScheduleID                 pgtype.Text        `json:"schedule_id"`
+	ScheduleRunID              pgtype.Text        `json:"schedule_run_id"`
+	ScheduleVersion            pgtype.Int8        `json:"schedule_version"`
+	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
+	BudgetVersion              int64              `json:"budget_version"`
+	HardLimitActiveSeconds     pgtype.Int8        `json:"hard_limit_active_seconds"`
+	HardLimitToolCalls         pgtype.Int8        `json:"hard_limit_tool_calls"`
+	HardLimitModelTokens       pgtype.Int8        `json:"hard_limit_model_tokens"`
+}
+
+type TaskBudgetWorkItemBinding struct {
+	TaskID                string             `json:"task_id"`
+	OwnerID               string             `json:"owner_id"`
+	ProjectID             string             `json:"project_id"`
+	WorkItemID            string             `json:"work_item_id"`
+	BoundAt               pgtype.Timestamptz `json:"bound_at"`
+	BaselineActiveSeconds int64              `json:"baseline_active_seconds"`
+	BaselineToolCalls     int64              `json:"baseline_tool_calls"`
+	BaselineModelTokens   pgtype.Int8        `json:"baseline_model_tokens"`
 }
 
 type TaskCandidateObservation struct {
@@ -2895,6 +3129,28 @@ type TaskPlanStepExecutionBinding struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	ResultDigest         []byte             `json:"result_digest"`
 	TaskStepID           string             `json:"task_step_id"`
+}
+
+type TaskProgressMessageReceipt struct {
+	TaskID          string             `json:"task_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	RootSessionID   string             `json:"root_session_id"`
+	ToolCallID      string             `json:"tool_call_id"`
+	SourceSetSha256 []byte             `json:"source_set_sha256"`
+	SummarySha256   []byte             `json:"summary_sha256"`
+	MessageID       string             `json:"message_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+}
+
+type TaskProgressMessageSourceSet struct {
+	TaskID          string             `json:"task_id"`
+	OwnerID         string             `json:"owner_id"`
+	TaskRevision    int64              `json:"task_revision"`
+	SourceSetSha256 []byte             `json:"source_set_sha256"`
+	SummarySha256   []byte             `json:"summary_sha256"`
+	FactRefs        []string           `json:"fact_refs"`
+	MessageID       string             `json:"message_id"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
 
 type TaskRequirementManifestAttestation struct {

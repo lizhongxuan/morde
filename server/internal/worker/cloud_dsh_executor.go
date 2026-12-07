@@ -1555,11 +1555,12 @@ func readCloudDSHFrames(ctx context.Context, source io.Reader, out chan<- cloudD
 // the required keys for a frame type. The task runtime reports a failure
 // reason on "failed" frames; older runtimes omit it.
 var cloudDSHFrameOptionalFields = map[string][]string{
-	"failed":       {"reason"},
-	"settled":      {"harness_binding_digest"},
-	"tool_call":    {"current_task_turn_message_id"},
-	"model":        {"budget_plan_id", "budget_call_id", "request_digest"},
-	"child_settle": {"summary_truncated"},
+	"failed":               {"reason"},
+	"settled":              {"harness_binding_digest"},
+	"tool_call":            {"current_task_turn_message_id"},
+	"model":                {"budget_plan_id", "budget_call_id", "request_digest"},
+	"model_budget_prepare": {"budget_decision_trigger_id"},
+	"child_settle":         {"summary_truncated"},
 }
 
 func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
@@ -1585,7 +1586,7 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		"checkpoint":               {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq", "through_seq", "payload", "sha256"},
 		"checkpoint_read":          {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "from_seq"},
 		"model":                    {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "request", "sha256"},
-		"model_budget_prepare":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "budget_decision_trigger_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
+		"model_budget_prepare":     {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "dsh_call_id", "turn", "step", "request_digest", "request", "config", "tool_history"},
 		"tool_call":                {"type", "id", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "name", "arguments"},
 		"child_create":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "arguments"},
 		"child_settle":             {"type", "task_id", "owner_id", "agent_id", "generation", "authorization_version", "session_id", "through_seq", "call_id", "status", "sha256", "summary"},
@@ -1639,6 +1640,12 @@ func decodeCloudDSHFrame(raw []byte) (cloudDSHFrame, error) {
 		if _, exists := keys["current_task_turn_message_id"]; exists &&
 			(!validCloudDSHJSONStringField(keys, "current_task_turn_message_id") || !domain.ValidMessageID(frame.CurrentTaskTurnMessageID)) {
 			return cloudDSHFrame{}, errors.New("invalid dsh current Task turn message identity")
+		}
+	}
+	if frame.Type == "model_budget_prepare" {
+		if _, exists := keys["budget_decision_trigger_id"]; exists &&
+			(!validCloudDSHJSONStringField(keys, "budget_decision_trigger_id") || !cloudDSHID.MatchString(frame.BudgetDecisionTriggerID)) {
+			return cloudDSHFrame{}, errors.New("invalid dsh budget decision trigger identity")
 		}
 	}
 	if frame.Type == "tool_gate_resolution_ack" {

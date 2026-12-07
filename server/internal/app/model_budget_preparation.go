@@ -25,25 +25,25 @@ const TaskModelBudgetPurposeCompaction = "compaction"
 // prepare boundary. Prompt content is used transiently and is never persisted
 // in the reservation record.
 type TaskModelBudgetPrepareRequest struct {
-	Fence              ModelTaskFence
-	DSHCallID          string
-	ModelID            string
-	Purpose            string
-	ThroughSequence    int64
-	Turn               int64
-	Step               int64
-	BudgetCallID       string
-	DecisionTriggerID  string
-	RequestDigest      string
-	ProviderRequest    json.RawMessage
+	Fence             ModelTaskFence
+	DSHCallID         string
+	ModelID           string
+	Purpose           string
+	ThroughSequence   int64
+	Turn              int64
+	Step              int64
+	BudgetCallID      string
+	DecisionTriggerID string
+	RequestDigest     string
+	ProviderRequest   json.RawMessage
 }
 
 // TaskModelBudgetPlan is a single-use plan which already owns an account,
 // Task and (when applicable) project reservation.
 type TaskModelBudgetPlan struct {
-	PlanID             string
-	MaxTokens          int
-	DecisionTriggerID  string
+	PlanID            string
+	MaxTokens         int
+	DecisionTriggerID string
 }
 
 // ModelBudgetReservationPreparation contains only bounded plan metadata and
@@ -344,7 +344,7 @@ func (s *ModelGatewayService) PrepareTaskModelBudget(ctx context.Context, input 
 	}
 	result, err := store.PrepareTaskModelBudget(ctx, ModelBudgetReservationPreparation{
 		Reservation: reservation, PlanID: planID, BudgetCallID: input.BudgetCallID,
-		DecisionTriggerID: input.DecisionTriggerID,
+		DecisionTriggerID:     input.DecisionTriggerID,
 		ProviderRequestDigest: input.RequestDigest, Turn: input.Turn, Step: input.Step, Stage: string(stage), StrategyVersion: snapshot.version,
 		CapabilityVersion: capabilityVersion, GoalTokens: stagePolicy.GoalTokens, MinimumTokens: minimum,
 		StaticSafeTokens: shadowPlan.SafeTokens, ModelMaxOutputTokens: int64(*endpoint.MaxOutputTokens),

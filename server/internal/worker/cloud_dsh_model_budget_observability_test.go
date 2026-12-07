@@ -47,7 +47,7 @@ func TestCloudDSHModelBudgetDenialAttributesAreBoundedAndSafe(t *testing.T) {
 func attributeStrings(values []attribute.KeyValue) []string {
 	result := make([]string, 0, len(values))
 	for _, value := range values {
-		result = append(result, value.Value.Emit())
+		result = append(result, value.Value.String())
 	}
 	return result
 }

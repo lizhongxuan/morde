@@ -318,7 +318,7 @@ func TestTaskBudgetDecisionPropagatesStoreFailuresAndRequiresDependencies(t *tes
 	if _, err := service.CreateTrigger(context.Background(), validTaskBudgetDecisionTriggerCommand()); !errors.Is(err, storeFailure) {
 		t.Fatalf("Store error not preserved: %v", err)
 	}
-	if _, err := service.CreateTrigger(nil, validTaskBudgetDecisionTriggerCommand()); domain.CodeOf(err) != domain.CodeInvalidArgument {
+	if _, err := service.CreateTrigger(nil, validTaskBudgetDecisionTriggerCommand()); domain.CodeOf(err) != domain.CodeInvalidArgument { //nolint:staticcheck // Verify that the boundary rejects a nil context.
 		t.Fatalf("nil context error = %v", err)
 	}
 }
