@@ -757,6 +757,13 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize conversation service: %w", err)
 	}
+	var builtinSearch *builtinSearchToolClient
+	if cfg.CloudDSH.BuiltinSearch.Enabled {
+		builtinSearch, err = newBuiltinSearchToolClient(cfg.CloudDSH.BuiltinSearch)
+		if err != nil {
+			return fmt.Errorf("configure built-in search: %w", err)
+		}
+	}
 	monitorAuthorization, err := app.NewMonitorAuthorizationService(conversations, store, hosts, workspaces)
 	if err != nil {
 		return fmt.Errorf("initialize monitor authorization: %w", err)
@@ -766,7 +773,7 @@ func serve(ctx context.Context, configPath string) error {
 		return fmt.Errorf("initialize monitor service: %w", err)
 	}
 	monitorResourceProbe, err := app.NewMonitorResourceProbe(app.MonitorResourceProbeOptions{
-		Hosts: hosts, Workspaces: workspaces, CurrentDirectory: workspaceCurrent,
+		Hosts: hosts, Workspaces: workspaces, CurrentDirectory: workspaceCurrent, WebReader: builtinSearch,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize monitor resource probe: %w", err)
@@ -957,7 +964,7 @@ func serve(ctx context.Context, configPath string) error {
 		cloudDSHWorkers, workerErr := newCloudDSHTaskWorker(cfg.CloudDSH, store, tasks, credentials, runtimeControl, workspaceSync, resolveAgentWorkspacePath,
 			modelGateway, sealer, mcpConnectors, recordCapture, personalDataService, personalSyncService,
 			personalAttachmentService, skillImportService, goalService, schedules, monitors, projects,
-			hubService, workerSuffix, serviceInstanceID, dataKey, tracerProvider, taskModelRecoveryAutoEnabled,
+			hubService, builtinSearch, workerSuffix, serviceInstanceID, dataKey, tracerProvider, taskModelRecoveryAutoEnabled,
 			cfg.Models.OutputBudgetAdmissionEnabled, logger, registry)
 		if workerErr != nil {
 			return fmt.Errorf("initialize cloud dsh task worker: %w", workerErr)
@@ -1414,7 +1421,7 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *ap
 	sealer *app.Sealer, mcpConnectors *app.MCPConnectorService, recordCapture *app.RecordCaptureService,
 	personalData *app.PersonalMutationService, personalSync *app.PersonalSyncService,
 	personalFiles *app.PersonalAttachmentService, skillImportService *app.SkillImportService, goals *app.GoalService, schedules *app.ScheduleService, monitors *app.MonitorService, projects *app.ProjectService, hubService *app.HubService,
-	workerID, serviceInstanceID string, historyCursorKey []byte, tracerProvider *sdktrace.TracerProvider,
+	builtinSearch *builtinSearchToolClient, workerID, serviceInstanceID string, historyCursorKey []byte, tracerProvider *sdktrace.TracerProvider,
 	taskModelRecoveryAutoEnabled bool, modelBudgetAdmissionEnabled bool, logger *zap.Logger,
 	metrics prometheus.Registerer) (*cloudDSHTaskWorkerBundle, error) {
 	supervisorKey, err := readProtectedKey(cfg.SupervisorKeyFile)
@@ -1490,11 +1497,7 @@ func newCloudDSHTaskWorker(cfg config.CloudDSH, store *postgres.Store, tasks *ap
 		return nil, err
 	}
 	if cfg.BuiltinSearch.Enabled {
-		search, err := newBuiltinSearchToolClient(cfg.BuiltinSearch)
-		if err != nil {
-			return nil, fmt.Errorf("configure built-in search: %w", err)
-		}
-		if err := tools.SetBuiltinSearch(search); err != nil {
+		if err := tools.SetBuiltinSearch(builtinSearch); err != nil {
 			return nil, err
 		}
 	}

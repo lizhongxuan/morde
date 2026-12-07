@@ -129,7 +129,7 @@ flowchart TD
 - [ ] **OM08（进行中：探测条件领域类型；依赖 OM07）实现云端及 Workspace 的确定性条件探测**
   - 修改：server/internal/app 的受权资源访问和相应 Host 适配器，新增文件、进程、网页和 Task/子 Agent 状态探测；观察结果回传 OM07，不调用模型。本机/VM 的同类探测由 OM16 接入，不阻塞本任务。
   - 行为：文件出现/消失/变化限定授权根、规范化路径并防符号链接越界；变化先取得基线，根不可访问不算消失。进程绑定目标及 PID 与启动时间等可验证身份，不能确认唯一性时不触发。网页遵循出站/SSRF、重定向和体积限制；失败、截断或需要 JS 不视为文本不存在。Task 状态绑定用户及修订，空闲不等于完成。
-  - 进度：已新增无需模型的 Task/子 Agent 状态探测，按 owner 与 Task revision 读取，idle 不作为完成证据，并接入监控 Worker。Workspace 文件出现、消失和变化也已接入：changes/disappears 的初始基线由服务端安全读取并计算；只保存有界状态码，不保存正文。Host 文件、进程、网页及设备/VM 探测仍不可检查，Worker 会明确记录原因，不误报满足。
+  - 进度：已新增无需模型的 Task/子 Agent 状态探测，按 owner 与 Task revision 读取，idle 不作为完成证据，并接入监控 Worker。Workspace 文件出现、消失和变化也已接入：changes/disappears 的初始基线由服务端安全读取并计算；只保存有界状态码，不保存正文。公网网页条件现复用固定的内置 HTTPS 读取器，限制为最多 12 页、每页 1200 个 UTF-16 字符和 20 秒；拒绝凭据 URL、私网目的地址及私网重定向，页面正文不进入观察记录。读取器未配置、失败或读取截断时明确返回不可检查。Host 文件、进程及本机/VM 探测仍不可检查；真实公网网页读取和完整监控命中动作尚未端到端验收。
   - 验收：分别实际探测测试文件、真实测试进程、受控本地网页和测试 Task；覆盖首次无基线、PID 复用、根失联、网页截断/跳转、无权限、取消和目标失联。确认不调用模型，本机/VM 的实际探测由 OM16 单独验收。
 
 - [ ] **OM09（进行中：通知与精确等待动作后端已接入；依赖 OM03、OM07、OM08）将监控结果安全连接到后续动作**
@@ -197,14 +197,16 @@ flowchart TD
 
 ### PC 与 iOS 交付
 
-- [ ] **OM19（未开始，依赖 OM04–OM05、OM07–OM10）在 PC 接入事件、监控和跟进**
+- [ ] **OM19（进行中，依赖 OM04–OM05、OM07–OM10）在 PC 接入事件、监控和跟进**
   - 修改：web/portal/src/routes/Assistant.tsx、GoalsAndSchedules.tsx、相关 API 客户端及 clients/desktop/harness/desktop 的必要桥接；界面按项目 UI 规范实现并进入 morde-pc。
   - 行为：可选择原会话、配置事件来源与唯一动作、复制一次性展示的密钥、查看/暂停/轮换及投递状态；可创建并停止条件监控，解释目标、到期、最近检查及不可检查原因；可设置一次跟进并区分到点检查与持续监控。面向用户显示可理解的状态、结果和下一步。
+  - 进度：Portal 页面、API 封装和导航已接入：事件配置支持创建、编辑、启停、密钥轮换及投递状态，监控支持文件、Task/Agent、网页和进程条件及暂停/继续/停止。当前页面只提供后端已支持的事件 `wake_wait` 和监控 `notify`/`resume_wait`；进程会明确显示暂不可检查。事件 API 未保存来源协议，页面只说明 Morde 签名与 GitHub `repository_dispatch` 的实际入口，不显示为已绑定来源。`create_task`、应用事件 provider 和专用重复跟进入口仍未接通；尚未完成实际 morde-pc 验收。
   - 验收：使用 make pc 和隔离账号在实际客户端完成创建、受控测试事件触发、监控满足、到时跟进、停用和重连；核对服务端回执与原会话结果一致。OM06 的实际应用来源未接通时不得显示已可用。
 
-- [ ] **OM20（未开始，依赖 OM12–OM14）在 PC 接入分支、技能与密钥**
+- [ ] **OM20（进行中，依赖 OM12–OM14）在 PC 接入分支、技能与密钥**
   - 修改：web/portal/src/routes/Assistant.tsx、PersonalSkills.tsx、PersonalData.tsx 及相关组件/API，clients/desktop/harness/desktop 的系统文件选择和必要授权桥接。
   - 行为：从消息选择历史版本创建/返回分支；选择技能文件和必要资源、预览确认、导入及共享/撤回；管理通用密钥的名称、用途、状态、轮换和撤销，保存后不回显。
+  - 进度：个人与项目会话都已增加从所选消息版本创建分支的入口，带来源校验、幂等重试及复制范围说明。账号设置已接入技能文件上传/预览/确认导入（默认停用）及密钥创建、轮换、撤销和一次性显示。现有 Skill API 没有项目/成员共享合同，因此共享/撤回未实现；尚未完成实际 morde-pc 验收。
   - 验收：在实际 morde-pc 完成分支探索、指定文件的技能导入和授权共享/撤回、密钥创建/轮换/删除；刷新和重连后状态一致，未授权用户和资源不可见。
 
 - [ ] **OM21（未开始，依赖 OM16–OM17；Host 恢复依赖 OM18）在 PC 接入设备控制与版本恢复**
@@ -258,12 +260,14 @@ flowchart TD
 - 2026-12-08：Ruby YAML parser 解析 `server/openapi/portal.yaml` 通过；`git diff --check` 通过。尚未验证真实 Webhook 发送方、真实模型、PC/iOS 客户端或远端部署。
 - 2026-12-08：OM02 定向验证通过：`go test ./internal/app -run '^TestAgentChildSession' -count=1`；咨询模式和 DSH 子任务恢复/拒绝用例通过，包含 `TestCloudDSHChildResultRecoverySurvivesCommitAndNotificationFaults` 及其 `-race` 复跑。依赖编排、共享写冲突隔离和真实模型并行验收仍未覆盖。
 - 2026-12-08：OM08 定向验证通过：`go test ./internal/app -run '^TestMonitorResourceProbe|^TestNewMonitorResourceProbe' -count=1`、`go vet ./internal/app`、Monitor Worker 定向测试及 `-race`、`go build ./internal/worker`。用例使用注入的 Workspace reader；未在本机 macOS 对 Linux `openat2` 实现做端到端验证。
+- 2026-12-08：公网网页探测定向验证通过：`cd server && go test ./internal/domain/monitor -count=1`、`go test ./internal/app -run '^(TestMonitorResourceProbe|TestNewMonitorResourceProbe|TestMonitorAuthorization)' -count=1`、`go test ./cmd/portal -run '^$'`。用例覆盖跨页包含、完整读取后确认不包含、截断返回不可检查、无效 URL 不调用 reader、观察不保存正文和会话 owner 授权；未实连公网 URL，也未验证部署环境中的内置 reader 配置、真实 SSRF/重定向行为及监控动作。
 - 2026-12-08：OM13/OM14/OM15 后端切片新增定向验证：技能 domain、app（含 `-race`）及 Store 包编译通过；Vault domain/app 及 Store 包编译通过；`go test ./internal/app -run 'TestCloudDSHHub' -count=1` 通过。SkillImport/Vault Postgres 集成测试在子任务首次验证时因未设置 `CH_TEST_DATABASE_URL` 而跳过。Portal 新增技能和 Vault API 测试、`go test ./cmd/portal -run '^$'`、OpenAPI YAML 解析及 `git diff --check` 通过。随后在本机隔离 PostgreSQL 16 中重新执行 00331–00335 关联的 10 个集成用例（结果发布已读回执、监控动作、SkillImport 生命周期和 Vault 生命周期/目标校验）全部通过；首次实跑发现 00335 Goose 函数缺少语句块边界，已修正并从迁移初始化后复跑。两个未修改的 Hub 测试在 SkillImport 子任务首次全量 app 测试中出现等待 call frame 超时，Hub 定向复跑通过；全量测试仍需复验。
 - 2026-12-08：新增个人技能 DSH 读取定向测试通过：当前用户 active 列表、owner 隔离、固定版本/摘要、超 64 KiB 拒绝且不截断、空资源文件边界、原技能候选兼容；`go test ./cmd/portal -run '^$'` 在 Broker 注入后通过。Vault 内部读取单测通过；本机隔离 PostgreSQL 16 中 `TestPostgresPersonalVaultUseRechecksTargetRevokedAfterApplicationPrecheck`、`TestPostgresVaultTargetSharedLockBlocksConcurrentRevocationUntilTransactionEnds` 与 Vault lifecycle 测试通过，覆盖撤权与读取串行化及授权线性化语义。
 - 2026-12-08：`cd server && make lint` 通过（golangci-lint 0 issues）；曾报告的 SkillImport 命名检查已修正。`cd server && make generate` 在加入 00334/00335 后通过。最终 `cd server && make test race cover` 通过：全仓普通测试、全仓 race 测试及覆盖率测试均通过，内部覆盖率总计 45.1%。macOS 链接器对对象文件目标为 27.0、当前目标 26.5 的提示为非致命环境警告。全量集成套件的历史失败仍以此前日志记录为准，本轮用当前迁移初始化后的 00331–00335 定向 PostgreSQL 用例覆盖相关数据路径。
 - 2026-12-08：OM10 的 `go test ./internal/domain/schedule`、`go test -race ./internal/app -run 'TestScheduleFollowup'`、`go test -race ./internal/api -run 'TestScheduleCreateFollowup'`、`go test ./internal/store/postgres -run '^$'`、相关 `go vet` 和 `git diff --check` 通过。隔离 PostgreSQL 16 上 `TestPostgresScheduleFollowupOccurrenceCreatesOneStableReceiptAndWakesExactWait` 与 `TestPostgresMonitorCreateReplayOwnerIsolationAndMicrosecondExpiry` 通过。覆盖一次性跟进、精确等待、授权撤销、重复到期和不创建 Task 的回执；未覆盖已结束 Task 后创建新 Task 的分支（该分支尚未实现）。
 - 2026-12-08：最新整合后的 `cd server && make lint` 通过（0 issues），`make test` 和 `make race` 全量通过；OpenAPI YAML 解析、相关 Go 文件 `gofmt` 检查及 `git diff --check` 通过。编译期间有 macOS 27.0 对 26.5 的非致命链接器版本提示。`make test`/`make race` 不替代 PostgreSQL 集成测试；全量 `make it` 仍按前述记录为失败/待查。
 - 2026-12-08：加入 OM05 GitHub `repository_dispatch`、OM09 监控通知/精确等待动作 outbox、OM11 DSH 监控/跟进工具及 OM01 结果已读回执后，`cd server && make lint` 通过（0 issues），`make test race cover` 通过，内部语句覆盖率 45.1%，`make generate` 通过；`server/openapi/portal.yaml` YAML 解析与 `git diff --check` 通过。隔离 PostgreSQL 16、应用全部迁移至 00333 后，7 个 GitHub delivery、monitor action 和 Task 结果回执集成用例通过。链接器仍提示 macOS 27.0 对 26.5 的非致命目标版本差异；完整 `make it` 的历史失败/待查状态未被本次定向用例替代。
+- 2026-12-08：Portal 最新整合验证通过：`cd web/portal && npm run test -- --reporter=dot`（83 个文件、1389 项）、`npm run typecheck -- --pretty false`、`npm run lint`；`MORDE_TEST_USER_DATA=/tmp/morde-om19-om20-pc-profile make pc` 构建并启动了实际 `morde-pc`。在实际客户端打开外部事件、条件监控、账户设置/扩展能力页面，确认入口及表单渲染；事件列表和监控列表向指定测试 Portal 请求时返回 404，说明该服务端尚未提供本次候选 API。未提交创建、导入、密钥或其他写操作；OM19/OM20 的服务端联调和真实功能验收仍待候选版本部署后完成。
 - 服务端变更按 server/AGENTS.md 执行 make lint、make test race cover、make generate；涉及 PostgreSQL 或迁移时使用隔离 CH_TEST_DATABASE_URL 执行 make it。新增内部包按项目覆盖率要求检查。
 - 修改 DSH Runtime、PC 或页面代码时，分别运行相关目录现有测试；涉及普通用户 PC 流程，再以 make pc 操作实际客户端，iOS 使用原生客户端分别验收。
 - 事件、并发和恢复用有界的隔离数据、故障注入及实际调用；真实模型、真实第三方应用、VM 与电脑操作各自记录是否验证，不以模拟结果代替。代码推送与测试服务器操作仅按用户对 `release` 分支及指定主机的明确授权执行；凭据不写入代码、日志、提交或命令输出。

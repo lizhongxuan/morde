@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, consumeServerSentEvents, requestFetch, unwrapApiResponse } from '../api/client';
+import type { components } from '../api/schema';
 import { enterHostInNewTab, portalApi } from './api';
 import type { TaskCandidateObservation } from './api';
 import { projectApi } from './project-api';
@@ -100,6 +101,52 @@ describe('typed Portal API client', () => {
     expect(await requests[1]!.json()).toEqual(body);
     await expect(portalApi.recordTaskCandidateObservation('q7654321', body)).rejects.toThrow('任务身份与请求路径不一致');
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the generated event trigger and monitor routes with version and idempotency fields', async () => {
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), window.location.origin), init));
+      return Response.json({});
+    }));
+    const eventBody: components['schemas']['CreateEventTriggerRequest'] = {
+      name: '部署完成', target_conversation_id: 'c1234567', event_types: ['repository_dispatch'], action: 'wake_wait',
+      action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [],
+    };
+    const monitorBody: components['schemas']['CreateMonitorRequest'] = {
+      conversation_id: 'c1234567',
+      condition: { kind: 'task', task: { task_id: 'q1234567', task_revision: 1, subject: 'task', expected_task_state: 'completed' } },
+      policy: { mode: 'once', expires_at: '2027-01-01T00:00:00Z' },
+      action: { kind: 'notify', conversation_id: 'c1234567' },
+    };
+
+    await portalApi.eventTriggers();
+    await portalApi.createEventTrigger(eventBody, 'event-create-0001');
+    await portalApi.updateEventTrigger('e1234567', { ...eventBody, expected_revision: 3 });
+    await portalApi.eventTriggerAction('e1234567', { action: 'rotate_secret', expected_revision: 4 });
+    await portalApi.eventTriggerDeliveries('e1234567', 25);
+    await portalApi.monitors({ status: 'enabled' });
+    await portalApi.createMonitor(monitorBody, 'monitor-create-01');
+    await portalApi.monitorAction('n1234567', { action: 'pause', expected_version: 2 }, 'monitor-action-01');
+    await portalApi.monitorObservations('n1234567', 25);
+
+    expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+      ['GET', '/api/event-triggers'], ['POST', '/api/event-triggers'], ['PATCH', '/api/event-triggers/e1234567'],
+      ['POST', '/api/event-triggers/e1234567/actions'], ['GET', '/api/event-triggers/e1234567/deliveries'],
+      ['GET', '/api/monitors'], ['POST', '/api/monitors'], ['POST', '/api/monitors/n1234567/actions'],
+      ['GET', '/api/monitors/n1234567/observations'],
+    ]);
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe('event-create-0001');
+    expect(await requests[1]?.json()).toEqual(eventBody);
+    expect(await requests[2]?.json()).toMatchObject({ expected_revision: 3, action: 'wake_wait' });
+    expect(new URL(requests[4]!.url).searchParams.get('limit')).toBe('25');
+    expect(new URL(requests[5]!.url).searchParams.get('status')).toBe('enabled');
+    expect(new URL(requests[5]!.url).searchParams.get('limit')).toBe('100');
+    expect(requests[6]?.headers.get('Idempotency-Key')).toBe('monitor-create-01');
+    expect(await requests[6]?.json()).toEqual(monitorBody);
+    expect(requests[7]?.headers.get('Idempotency-Key')).toBe('monitor-action-01');
+    expect(await requests[7]?.json()).toEqual({ action: 'pause', expected_version: 2 });
+    expect(new URL(requests[8]!.url).searchParams.get('limit')).toBe('25');
   });
 
   it('reads streamed task events while tracing and cancelling the request', async () => {

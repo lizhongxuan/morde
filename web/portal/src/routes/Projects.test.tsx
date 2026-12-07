@@ -221,6 +221,95 @@ describe('Projects API integration', () => {
     expect(screen.queryByRole('status', { name: 'Morde 正在思考' })).not.toBeInTheDocument();
   });
 
+  it('creates a project branch from the selected visible message version and reuses the idempotency key after an uncertain response', async () => {
+    const source = { ...projectHistoryMessage, id: 'mbranch1', sequence: 1, content: '项目提示 v1', variant_version: 1,
+      variant_group_id: 'mbranch1', variant_action: 'original' } as ProjectConversationMessage;
+    const selected = { ...source, id: 'mbranch2', sequence: 2, content: '项目提示 v2', variant_version: 2,
+      variant_action: 'edit_resend' } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([source, selected]);
+    const branch: ProjectConversation = { ...projectConversation, id: 'cbranch01', title: '共享执行计划（分支）' };
+    const availableConversations = [projectConversation];
+    vi.mocked(projectApi.projectConversations).mockImplementation(async () => [...availableConversations]);
+    const requests: { url: URL; method: string; headers: Headers; body: string }[] = [];
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === 'string' ? init.body : '';
+      requests.push({ url, method: init?.method ?? 'GET', headers, body });
+      attempts += 1;
+      if (attempts === 1) return Response.json({ error: { code: 'internal', message: '暂时无法确认' } }, { status: 503 });
+      availableConversations.unshift(branch);
+      return Response.json({
+        conversation: branch,
+        source: { conversation_id: projectConversation.id, message_id: selected.id, variant_group_id: source.id, variant_version: 2, sequence: selected.sequence },
+        copied_message_count: 2, context_truncated: false, replayed: false,
+      }, { status: 201 });
+    }));
+
+    const user = userEvent.setup();
+    renderProjects();
+    await openProject();
+
+    expect(await screen.findByText('项目提示 v2')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: '从此处创建分支' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('附件、审批、等待和正在运行的任务不会复制');
+    expect(dialog).toHaveTextContent('原共享对话及其任务保持不变');
+    await user.click(within(dialog).getByRole('button', { name: '创建分支' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('服务端尚未确认创建结果');
+    await user.click(within(dialog).getByRole('button', { name: '核对并重试' }));
+
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0]?.url.pathname).toBe(`/api/projects/${project.id}/conversations/${projectConversation.id}/forks`);
+    expect(requests[0]?.method).toBe('POST');
+    expect(JSON.parse(requests[0]!.body)).toEqual({
+      anchor_message_id: selected.id,
+      anchor_variant_group_id: source.id,
+      anchor_variant_version: 2,
+    });
+    expect(requests[0]?.headers.get('X-Morde-Service-Instance-ID')).toBe(readyCapabilities.service_instance_id);
+    expect(requests[0]?.headers.get('X-Morde-Actor-ID')).toBe(owner.user_id);
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe(requests[0]?.headers.get('Idempotency-Key'));
+    await waitFor(() => expect(screen.getByLabelText('选择共享对话')).toHaveValue(branch.id));
+    expect(await screen.findByText(/已创建项目分支。原共享对话保持不变/)).toBeInTheDocument();
+  });
+
+  it('explains a stale project branch source after a server conflict', async () => {
+    const source = { ...projectHistoryMessage, id: 'mbranch3', variant_group_id: undefined } as ProjectConversationMessage;
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([source]);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: { code: 'conflict', message: '所选消息版本已变化' } }, { status: 409 })));
+    const user = userEvent.setup();
+    renderProjects();
+    await openProject();
+
+    await user.click(await screen.findByRole('button', { name: '从此处创建分支' }));
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: '创建分支' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('共享对话权限或所选消息版本已变化');
+    expect(screen.getByLabelText('选择共享对话')).toHaveValue(projectConversation.id);
+  });
+
+  it('offers project branches only on stable messages with a resolvable selected version', async () => {
+    const prompt = { ...projectHistoryMessage, id: 'mbranch4', content: '稳定项目任务提示', task_id: 'qhistory1' };
+    const progress = { ...projectHistoryMessage, id: 'mbranch5', sequence: 2, role: 'assistant' as const,
+      content: '项目任务进展', task_id: 'qhistory1', message_kind: 'task_progress' as const, output_status: 'streaming' as const };
+    const interrupted = { ...projectHistoryMessage, id: 'mbranch6', sequence: 3, role: 'assistant' as const,
+      content: '中断的项目回复', task_id: 'qhistory1', output_status: 'interrupted' as const };
+    const ungrouped = { ...projectHistoryMessage, id: 'mbranch7', sequence: 4, role: 'assistant' as const,
+      content: '未关联版本组的项目回复', task_id: undefined };
+    vi.mocked(projectApi.projectConversationMessages).mockResolvedValue([prompt, progress, interrupted, ungrouped]);
+    renderProjects();
+    await openProject();
+
+    const stableCard = screen.getByText(prompt.content).closest('article');
+    expect(within(stableCard!).getByRole('button', { name: '从此处创建分支' })).toBeInTheDocument();
+    for (const content of [progress.content, interrupted.content, ungrouped.content]) {
+      const card = screen.getByText(content).closest('article');
+      expect(within(card!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    }
+  });
+
   it('edits a project message as a new branch using the group high-water version and keeps the composer draft', async () => {
     const source = { ...projectHistoryMessage, id: 'mproject-root', sequence: 1, content: '原项目提示' } as ProjectConversationMessage;
     const existingVariant = { ...source, id: 'mproject-v2', sequence: 2, content: '项目提示 v2', variant_group_id: source.id,

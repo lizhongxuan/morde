@@ -108,7 +108,10 @@ func (service *MonitorAuthorizationService) AuthorizeMonitor(ctx context.Context
 			return 0, err
 		}
 	case monitor.ConditionWeb:
-		return 0, monitorTargetUnsupported("web monitor targets are not supported")
+		// The public HTTPS URL is not an owner resource. Its authorization is
+		// the owner-bound conversation plus the monitor's immutable URL; the
+		// fixed reader enforces public-network and redirect policy at probe time.
+		version = monitorResourceAuthorizationVersion
 	default:
 		return 0, domain.InvalidArgument("condition.kind", "monitor condition kind is invalid")
 	}

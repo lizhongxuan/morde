@@ -25,6 +25,40 @@
 .account-settings-card-body > .account-settings-info-block { border-top: 1px solid var(--line); }
 .account-settings-page .account-settings-info-block h3 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 600; }
 .account-settings-info-block > div > p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.account-settings-extensions-body { padding-bottom: 4px; }
+.account-settings-inline-note { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.account-settings-file-picker { width: fit-content; max-width: 100%; display: grid; gap: 7px; color: var(--ink); font-size: 12px; font-weight: 600; }
+.account-settings-file-picker input { width: min(100%, 410px); color: var(--muted); font: inherit; font-weight: 400; }
+.account-settings-skill-preview { padding: 14px; display: grid; gap: 10px; border: 1px solid #bfdbfe; border-radius: 12px; background: #f4f8ff; }
+.account-settings-page .account-settings-skill-preview h4, .account-settings-page .account-settings-vault-rotate h4 { margin: 0; color: var(--ink); font-size: 13px; }
+.account-settings-skill-preview p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.account-settings-skill-preview code, .account-settings-extension-list code, .account-settings-one-time-secret code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
+.account-settings-skill-preview ul, .account-settings-extension-list { margin: 0; padding: 0; list-style: none; }
+.account-settings-skill-preview li { padding: 8px 0; display: grid; grid-template-columns: minmax(120px, 1fr) auto minmax(180px, 1fr); align-items: center; gap: 12px; border-top: 1px solid #dbeafe; color: var(--ink); font-size: 12px; }
+.account-settings-skill-preview li code { color: var(--muted); }
+.account-settings-extension-list { border-top: 1px solid var(--line); }
+.account-settings-extension-list > li { padding: 13px 0; display: flex; align-items: center; justify-content: space-between; gap: 14px; border-bottom: 1px solid var(--line); }
+.account-settings-extension-list strong { color: var(--ink); font-size: 13px; }
+.account-settings-extension-list p { margin: 4px 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.account-settings-extension-list code, .account-settings-extension-list span { color: var(--muted); font-size: 11px; }
+.account-settings-vault-form { padding: 14px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 12px; border: 1px solid var(--line); border-radius: 12px; background: #fbfdff; }
+.account-settings-vault-form > label { min-width: 0; display: grid; gap: 6px; color: var(--ink); font-size: 12px; font-weight: 600; }
+.account-settings-vault-form input, .account-settings-vault-form select { width: 100%; min-width: 0; min-height: 36px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font: inherit; font-weight: 400; }
+.account-settings-vault-form input:focus-visible, .account-settings-vault-form select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.account-settings-vault-form input:disabled, .account-settings-vault-form select:disabled { opacity: .6; }
+.account-settings-vault-value { grid-column: 1 / -1; }
+.account-settings-vault-form > .button { justify-self: start; }
+.account-settings-vault-rotate { margin-top: 2px; }
+.account-settings-vault-rotate h4 { grid-column: 1 / -1; }
+.account-settings-vault-rotate > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.account-settings-one-time-secret { padding: 12px; display: grid; justify-items: start; gap: 9px; border: 1px solid #bbf7d0; border-radius: 10px; background: #f0fdf4; }
+.account-settings-one-time-secret p { margin: 0; color: #166534; font-size: 12px; font-weight: 600; }
+.account-settings-one-time-secret code { max-width: 100%; padding: 8px 10px; border-radius: 7px; color: var(--ink); background: var(--surface); user-select: all; }
+.account-settings-row-actions { flex: none; display: flex; gap: 8px; }
+.account-settings-revoke-confirm { padding: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border: 1px solid #fed7aa; border-radius: 10px; background: #fff7ed; }
+.account-settings-revoke-confirm p { flex: 1 0 100%; margin: 0; color: #9a3412; font-size: 12px; line-height: 1.5; }
+.account-settings-page .account-settings-revoke-confirm .button-danger { min-height: 32px; padding: 7px 11px; border: 1px solid #dc2626; border-radius: 7px; color: #fff; background: #dc2626; font-size: 12px; }
+.account-settings-page .account-settings-vault-form .button, .account-settings-page .account-settings-skill-preview .button { min-height: 34px; padding: 7px 11px; border-radius: 8px; font-size: 12px; }
 .account-settings-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
 .account-settings-toggle-row > div { min-width: 0; }
 .account-settings-toggle-row p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
@@ -39,4 +73,14 @@
 .account-settings-page .account-settings-info-block > .error-inline { margin: 0; }
 @media (max-width: 900px) { .account-settings-page { margin-top: 28px; } }
 @media (max-width: 600px) { .account-settings-action-row { align-items: flex-start; flex-direction: column; gap: 10px; } }
+@media (max-width: 700px) {
+  .account-settings-vault-form { grid-template-columns: 1fr; }
+  .account-settings-vault-value { grid-column: auto; }
+  .account-settings-skill-preview li { grid-template-columns: minmax(0, 1fr) auto; }
+  .account-settings-skill-preview li code { grid-column: 1 / -1; }
+}
+@media (max-width: 480px) {
+  .account-settings-extension-list > li { align-items: flex-start; flex-direction: column; }
+  .account-settings-row-actions { flex-wrap: wrap; }
+}
 @media (prefers-color-scheme: dark) { .account-settings-avatar { color: var(--pc-blue-text); background: var(--pc-blue-bg); } }

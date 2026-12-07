@@ -90,8 +90,10 @@ func TestWebConditionValidatesURLAndObservedText(t *testing.T) {
 	}
 	for _, invalid := range []WebCondition{
 		{URL: "file:///etc/passwd", Text: "ready", Predicate: WebContains},
+		{URL: "http://example.test/status", Text: "ready", Predicate: WebContains},
 		{URL: "https://user:secret@example.test", Text: "ready", Predicate: WebContains},
 		{URL: "https://example.test/#fragment", Text: "ready", Predicate: WebContains},
+		{URL: "https://example.test/status?access_token=secret", Text: "ready", Predicate: WebContains},
 		{URL: "https://example.test", Predicate: WebContains},
 		{URL: "https://example.test", Text: "ready", Predicate: "not_equal"},
 	} {

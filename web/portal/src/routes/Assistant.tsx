@@ -172,6 +172,19 @@ function nativeWorkbenchBridge(): NativeWorkbenchBridge | undefined {
 type AssistantDisplayMessage = Omit<ConversationMessage, 'delivery_status'> & { delivery_status?: ConversationDeliveryStatus } & {
   snapshotStatus?: 'streaming' | 'completed' | 'interrupted';
 } & Pick<VersionableMessage, 'variant_group_id' | 'variant_version' | 'variant_action'>;
+type ConversationForkTarget = {
+  conversationID: string;
+  projectID?: string;
+  messageID: string;
+  variantGroupID: string;
+  variantVersion: number;
+  actorID: string;
+  serviceInstanceID: string;
+};
+type ConversationForkReceipt = {
+  conversationID: string;
+  contextTruncated: boolean;
+};
 type RoutingFailureMessage = Pick<ConversationMessage,
   'id' | 'role' | 'routing_status' | 'routing_failure_reason' | 'task_id' | 'related_task_id' | 'duplicate_of_message_id'> & {
   actor_id?: unknown;
@@ -185,6 +198,91 @@ function conversationTitleFromMessages(messages: readonly Pick<ConversationMessa
 
 function isPlaceholderConversationTitle(title?: string): boolean {
   return !title?.trim() || ['新对话', '新旁聊', '对话'].includes(title.trim());
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function throwConversationForkError(response: Response): Promise<never> {
+  let payload: unknown;
+  try { payload = await response.json(); } catch { payload = undefined; }
+  const outer = isPlainRecord(payload) && isPlainRecord(payload.error) ? payload.error : {};
+  const retryAfter = Number(response.headers.get('Retry-After'));
+  throw new ApiError({
+    message: typeof outer.message === 'string' ? outer.message : '创建会话分支失败，请核对当前消息后重试。',
+    code: typeof outer.code === 'string' ? outer.code : 'internal',
+    status: response.status,
+    retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+    details: isPlainRecord(outer.details) ? outer.details : {},
+  });
+}
+
+async function requestConversationFork(input: {
+  target: ConversationForkTarget;
+  actorID: string;
+  serviceInstanceID: string;
+  idempotencyKey: string;
+}): Promise<ConversationForkReceipt> {
+  const { target } = input;
+  const prefix = target.projectID
+    ? `/api/projects/${encodeURIComponent(target.projectID)}/conversations/${encodeURIComponent(target.conversationID)}/forks`
+    : `/api/conversations/${encodeURIComponent(target.conversationID)}/forks`;
+  const response = await requestFetch(prefix, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': input.idempotencyKey,
+      'X-Morde-Service-Instance-ID': input.serviceInstanceID,
+      'X-Morde-Actor-ID': input.actorID,
+    },
+    body: JSON.stringify({
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    } satisfies components['schemas']['CreateConversationForkRequest']),
+  });
+  if (!response.ok) return throwConversationForkError(response);
+  let value: unknown;
+  try { value = await response.json(); } catch { throw new Error('会话分支响应格式无效。'); }
+  if (!isPlainRecord(value) || !isPlainRecord(value.conversation) || typeof value.conversation.id !== 'string' ||
+    !value.conversation.id || !isPlainRecord(value.source) || value.source.conversation_id !== target.conversationID ||
+    value.source.message_id !== target.messageID || value.source.variant_group_id !== target.variantGroupID ||
+    value.source.variant_version !== target.variantVersion || typeof value.context_truncated !== 'boolean') {
+    throw new Error('会话分支响应与所选消息版本不一致。');
+  }
+  return { conversationID: value.conversation.id, contextTruncated: value.context_truncated };
+}
+
+function conversationForkStorageKey(input: {
+  actorID: string;
+  serviceInstanceID: string;
+  target: ConversationForkTarget;
+}): string {
+  return `morde.assistant.conversation-fork.v1:${encodeURIComponent(JSON.stringify([
+    input.actorID, input.serviceInstanceID, input.target.projectID ?? '', input.target.conversationID,
+    input.target.messageID, input.target.variantGroupID, input.target.variantVersion,
+  ]))}`;
+}
+
+function conversationForkActionScope(target: ConversationForkTarget): string {
+  return `conversation-fork:${target.projectID ?? 'personal'}:${target.conversationID}:${target.messageID}:${target.variantGroupID}:${target.variantVersion}`;
+}
+
+function readConversationForkIdempotencyKey(storageKey: string): string | null {
+  try {
+    const value = window.localStorage.getItem(storageKey);
+    return value && /^[A-Za-z0-9._~-]{8,128}$/.test(value) ? value : null;
+  } catch { return null; }
+}
+
+function writeConversationForkIdempotencyKey(storageKey: string, value: string): void {
+  try { window.localStorage.setItem(storageKey, value); } catch { /* the operation remains retryable during this page session */ }
+}
+
+function removeConversationForkIdempotencyKey(storageKey: string): void {
+  try { window.localStorage.removeItem(storageKey); } catch { /* no persistent retry record was available */ }
 }
 
 function clarificationDraftKey(taskID: string, clarificationID: string, version: number): string {
@@ -2963,6 +3061,10 @@ export function Assistant() {
   const workRowOrigin = useRef<{ id: string; top: number } | null>(null);
   const [visibleTaskPanelCount, setVisibleTaskPanelCount] = useState(5);
   const [pendingTaskActions, setPendingTaskActions] = useState<Map<string, { fingerprint: string; key: string }>>(() => new Map());
+  const [conversationForkConfirmation, setConversationForkConfirmation] = useState<ConversationForkTarget | null>(null);
+  const [conversationForkError, setConversationForkError] = useState<string | null>(null);
+  const [conversationForkInFlightScope, setConversationForkInFlightScope] = useState<string | null>(null);
+  const conversationForksInFlight = useRef(new Set<string>());
   const [modelRecoveryRetryingTaskIDs, setModelRecoveryRetryingTaskIDs] = useState<ReadonlySet<string>>(() => new Set());
   const modelRecoveryRetriesInFlight = useRef(new Set<string>());
   const [clarificationAnswers, setClarificationAnswers] = useState<Record<string, string>>({});
@@ -4311,6 +4413,8 @@ export function Assistant() {
     capabilities.data?.supported_features.includes('conversation_delivery_receipts_v1'));
   const appliedDeliveryMessageIDs = new Set(displayMessages
     .filter((message) => !message.snapshotStatus || message.snapshotStatus === 'completed').map((message) => message.id));
+  const localFinalDeliveryKey = localFinalDeliveries.map((item) =>
+    `${item.conversationID}:${item.taskID}:${item.revision}:${item.messageID}`).join('|');
   useNativePCFinalDelivery(remoteReceiptReady ? localDeliveryScope : '', localFinalDeliveries
     .filter((item) => appliedDeliveryMessageIDs.has(item.messageID)));
   useEffect(() => {
@@ -4321,7 +4425,9 @@ export function Assistant() {
     observeVisibleConversation();
     document.addEventListener('visibilitychange', observeVisibleConversation);
     return () => document.removeEventListener('visibilitychange', observeVisibleConversation);
-  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveries, displayMessages]);
+    // The key is a stable projection of every field consumed above; query snapshots may recreate the array without changing any receipt.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localDeliveryScope, localDeliveryObserver, localFinalDeliveryKey, displayMessages]);
 
   const messageVariantOperationGroups = [...variantTimeline.groups.values()].flatMap((group) => {
     const groupMessages = [...group.versions.values()].flatMap((version) => version.messages);
@@ -5260,6 +5366,74 @@ export function Assistant() {
     }
   };
 
+  const openConversationForkConfirmation = (target: ConversationForkTarget) => {
+    setConversationForkError(null);
+    setConversationForkConfirmation(target);
+  };
+
+  const submitConversationFork = async () => {
+    const target = conversationForkConfirmation;
+    if (!target) return;
+    const scope = conversationForkActionScope(target);
+    if (conversationForksInFlight.current.has(scope)) return;
+    if (user?.id !== target.actorID || capabilities.data?.service_instance_id !== target.serviceInstanceID) {
+      setConversationForkError('账号或服务身份已变化。请关闭此窗口，并从当前会话重新选择消息版本。');
+      return;
+    }
+    const storageKey = conversationForkStorageKey({ actorID: target.actorID, serviceInstanceID: target.serviceInstanceID, target });
+    const fingerprint = JSON.stringify({
+      project_id: target.projectID ?? null,
+      conversation_id: target.conversationID,
+      anchor_message_id: target.messageID,
+      anchor_variant_group_id: target.variantGroupID,
+      anchor_variant_version: target.variantVersion,
+    });
+    const idempotencyKey = readConversationForkIdempotencyKey(storageKey) ?? taskActionKey(scope, fingerprint);
+    writeConversationForkIdempotencyKey(storageKey, idempotencyKey);
+    conversationForksInFlight.current.add(scope);
+    setConversationForkInFlightScope(scope);
+    setConversationForkError(null);
+    try {
+      const result = await requestConversationFork({
+        target,
+        actorID: target.actorID,
+        serviceInstanceID: target.serviceInstanceID,
+        idempotencyKey,
+      });
+      removeConversationForkIdempotencyKey(storageKey);
+      clearTaskActionKey(scope, idempotencyKey);
+      void client.invalidateQueries({ queryKey: ['conversations'] });
+      void client.invalidateQueries({ queryKey: ['conversation-messages', target.conversationID] });
+      setConversationForkConfirmation(null);
+      setConversationForkError(null);
+      notify(result.contextTruncated
+        ? '已创建分支。较早的部分历史超出服务端保留范围；附件和未完成工作未复制。'
+        : '已创建分支。原会话保持不变；附件、审批、等待和正在执行的任务未复制。', 'success');
+      void selectConversationID(result.conversationID);
+    } catch (error) {
+      const details = errorDetails(error);
+      if (error instanceof ApiError && error.status === 409) {
+        removeConversationForkIdempotencyKey(storageKey);
+        clearTaskActionKey(scope, idempotencyKey);
+        void client.invalidateQueries({ queryKey: ['conversation-messages', target.conversationID] });
+        setConversationForkError('原会话权限或所选消息版本已变化。请关闭此窗口、刷新消息后重新选择。');
+      } else {
+        const uncertain = !(error instanceof ApiError) || error.status >= 500 || [408, 425, 429].includes(error.status);
+        if (uncertain) {
+          setConversationForkError('服务端尚未确认创建结果。再次点击“核对并重试”会复用同一请求编号。');
+          notify('会话分支创建结果待确认；再次重试会复用同一请求编号。', 'error');
+        } else {
+          removeConversationForkIdempotencyKey(storageKey);
+          clearTaskActionKey(scope, idempotencyKey);
+          setConversationForkError(details.message);
+        }
+      }
+    } finally {
+      conversationForksInFlight.current.delete(scope);
+      setConversationForkInFlightScope((current) => current === scope ? null : current);
+    }
+  };
+
   const showMoreSideConversations = async () => {
     const targetCount = Math.min(Math.max(sideConversations.length, localComposerDrafts.length), visibleSideConversationCount) + 5;
     let result = conversations;
@@ -6088,6 +6262,14 @@ export function Assistant() {
   const computerViewportConnectionError = Boolean(computerEmbedFailed || computerSession &&
     computerSession.activeTarget === 'browser' && ['disconnected', 'failed'].includes(computerSession.remoteDesktop));
   const computerWorkbenchReady = Boolean(computerSession?.status === 'ready');
+  const forkDialogScope = conversationForkConfirmation ? conversationForkActionScope(conversationForkConfirmation) : null;
+  const forkDialogStorageKey = conversationForkConfirmation ? conversationForkStorageKey({
+    actorID: conversationForkConfirmation.actorID,
+    serviceInstanceID: conversationForkConfirmation.serviceInstanceID,
+    target: conversationForkConfirmation,
+  }) : null;
+  const forkDialogIsRetry = Boolean((forkDialogScope && pendingTaskActions.has(forkDialogScope)) ||
+    (forkDialogStorageKey && readConversationForkIdempotencyKey(forkDialogStorageKey)));
 
   return <section className="assistant-page">
     <div ref={assistantLayoutRef} style={{ '--pc-context-sidebar-width': `${contextSidebarWidth}px`,
@@ -6292,6 +6474,32 @@ export function Assistant() {
                     && retryConversationMessageProcessing.variables?.messageID === message.id;
                   const routingFailureNextStepText = routingFailureNextStep(message, routingRetryActorMatches,
                     routingRetryCapabilityState, retryEligibilityQuery);
+                  const forkGroupID = variantTimeline.groupByMessageID.get(message.id);
+                  const forkGroup = forkGroupID ? variantTimeline.groups.get(forkGroupID) : undefined;
+                  const requestedForkVersion = forkGroupID
+                    ? selectedMessageVariantVersions[forkGroupID] ?? forkGroup?.latestVersion : undefined;
+                  const forkVersion = forkGroup?.versions.get(requestedForkVersion ?? -1) ?? forkGroup?.versions.get(1) ??
+                    (forkGroup ? [...forkGroup.versions.values()].sort((left, right) => left.version - right.version)[0] : undefined);
+                  const forkableMessage = Boolean(conversationID && user?.id && capabilities.data?.service_instance_id &&
+                    message.conversation_id === conversationID && message.delivery_status === 'applied' &&
+                    !isTaskProgressMessage(message) && message.snapshotStatus !== 'streaming' && message.snapshotStatus !== 'interrupted' &&
+                    message.output_status !== 'streaming' && message.output_status !== 'interrupted' && forkGroupID &&
+                    /^m[a-z0-9]{7}$/u.test(forkGroupID) && Number.isSafeInteger(forkVersion?.version) && (forkVersion?.version ?? 0) > 0);
+                  const forkTarget: ConversationForkTarget | null = forkableMessage && conversationID && user?.id &&
+                    capabilities.data?.service_instance_id && forkGroupID && forkVersion ? {
+                      conversationID,
+                      messageID: message.id,
+                      variantGroupID: forkGroupID,
+                      variantVersion: forkVersion.version,
+                      actorID: user.id,
+                      serviceInstanceID: capabilities.data.service_instance_id,
+                    } : null;
+                  const forkScope = forkTarget ? conversationForkActionScope(forkTarget) : null;
+                  const forkStorageKey = forkTarget ? conversationForkStorageKey({
+                    actorID: forkTarget.actorID, serviceInstanceID: forkTarget.serviceInstanceID, target: forkTarget,
+                  }) : null;
+                  const hasPendingForkRequest = Boolean(forkScope && (
+                    pendingTaskActions.has(forkScope) || (forkStorageKey && readConversationForkIdempotencyKey(forkStorageKey))));
                   const previous = displayMessages[index - 1];
                   const messageDate = formatDate(message.created_at).split(' ')[0];
                   const showDate = !previous || formatDate(previous.created_at).split(' ')[0] !== messageDate;
@@ -6336,6 +6544,10 @@ export function Assistant() {
                         aria-label={message.role === 'assistant' ? '复制 Morde 回复' : '复制你的消息'}
                         title={message.role === 'assistant' ? '复制回复' : '复制消息'}
                         onClick={() => void copyConversationMessage(message.content, message.role)}><MordeIcon name="copy" /></button>
+                      {forkTarget && <button type="button" className="chat-message-copy" aria-label="从此处创建分支"
+                        title={hasPendingForkRequest ? '上次创建结果待核对；将复用原请求编号。' : `基于消息版本 ${forkTarget.variantVersion} 创建分支；附件和未完成工作不会复制。`}
+                        aria-haspopup="dialog" disabled={Boolean(conversationForkInFlightScope)}
+                        onClick={() => openConversationForkConfirmation(forkTarget)}><MordeIcon name="link" /></button>}
                     </div>
                     {showTaskAttention && taskAttention && <section className={`chat-message-task-attention task-attention-${taskAttention.kind}`}
                       role="status" aria-label={`任务状态：${taskAttention.label}`}>
@@ -6748,5 +6960,17 @@ export function Assistant() {
           setUnknownRetryConfirmation(null);
           retryConversationMessageProcessing.mutate({ messageID: confirmation.messageID, confirmedWarning: confirmation.warning });
         }} />}
+    {conversationForkConfirmation && forkDialogScope && <ConfirmDialog title="从所选消息版本创建分支"
+      description="新分支会复制截至所选消息版本的稳定文字历史。附件、审批、等待和正在执行的任务不会复制；原会话及其任务保持不变。"
+      confirmLabel={forkDialogIsRetry ? '核对并重试' : '创建分支'}
+      busy={conversationForkInFlightScope === forkDialogScope}
+      onClose={() => {
+        if (conversationForkInFlightScope === forkDialogScope) return;
+        setConversationForkConfirmation(null);
+        setConversationForkError(null);
+      }}
+      onConfirm={() => void submitConversationFork()}>
+      {conversationForkError && <p role="alert">{conversationForkError}</p>}
+    </ConfirmDialog>}
   </section>;
 }

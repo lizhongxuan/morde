@@ -86,4 +86,31 @@ func (client *builtinSearchToolClient) CallTool(ctx context.Context, endpoint st
 		StructuredContent: result.StructuredContent, Text: result.Text}, nil
 }
 
+// ReadPage reuses the configured public URL reader for deterministic monitor
+// probes. The fixed reader owns URL/redirect network policy; caller endpoints
+// and credentials are never accepted.
+func (client *builtinSearchToolClient) ReadPage(ctx context.Context, url string, startChar, maxChars int) (string, error) {
+	if client == nil || startChar < 0 || startChar > cloudDSHMaxWebReadOffset || maxChars < 1 || maxChars > cloudDSHMaxWebReadChars {
+		return "", errors.New("monitor web read request is invalid")
+	}
+	arguments, err := json.Marshal(map[string]any{"url": url, "startChar": startChar, "maxLength": maxChars})
+	if err != nil {
+		return "", errors.New("monitor web read request is invalid")
+	}
+	result, err := client.CallTool(ctx, "", nil, "web_url_read", arguments)
+	if err != nil {
+		return "", err
+	}
+	if result.IsError || result.UnsupportedContent || len(result.Text) != 1 {
+		return "", errors.New("public web reader returned no text page")
+	}
+	return result.Text[0], nil
+}
+
 var _ app.MCPConnectorToolClient = (*builtinSearchToolClient)(nil)
+var _ app.MonitorWebPageReader = (*builtinSearchToolClient)(nil)
+
+const (
+	cloudDSHMaxWebReadOffset = 100000
+	cloudDSHMaxWebReadChars  = 1200
+)

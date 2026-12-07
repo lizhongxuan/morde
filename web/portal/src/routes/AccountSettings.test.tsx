@@ -3,6 +3,8 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router';
+import type { components } from '../api/schema';
+import { api } from '../api/client';
 import { portalApi } from '../app/api';
 import { ToastNoticeCenter, ToastProvider } from '../app/toast';
 import { AccountSettings } from './AccountSettings';
@@ -39,9 +41,10 @@ describe('AccountSettings', () => {
     expect(screen.getByText('普通用户')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '修改密码' })).toHaveAttribute('href', '/settings/password');
     expect(screen.getByRole('link', { name: '管理客户端' })).toHaveAttribute('href', '/clients');
-    expect(screen.getAllByRole('tab')).toHaveLength(2);
+    expect(screen.getAllByRole('tab')).toHaveLength(3);
     expect(screen.getByRole('tab', { name: '账号' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: '个人数据' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '扩展能力' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: '隐私与同意' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: '记录状态' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: '已保存记录' })).not.toBeInTheDocument();
@@ -77,5 +80,131 @@ describe('AccountSettings', () => {
     await waitFor(() => expect(setDesktopNotificationsEnabled).toHaveBeenCalledWith(true));
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
     expect(localStorage.length).toBe(0);
+  });
+
+  it('uploads, previews and explicitly confirms a private skill import while keeping it disabled', async () => {
+    let currentSkills: components['schemas']['PersonalSkill'][] = [];
+    const skill: components['schemas']['PersonalSkill'] = {
+      skill_id: 'si_1234567', version: 1, digest: 'a'.repeat(64), name: '示例技能', description: '整理项目变更',
+      enabled: false, revision: 1, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', replay: false,
+    };
+    const preview: components['schemas']['SkillImportPreview'] = {
+      preview_id: 'o1234567', manifest_sha256: 'b'.repeat(64), state: 'pending', file_count: 2, total_bytes: 42,
+      expires_at: '2099-12-08T00:00:00Z', replay: false,
+      files: [
+        { path: 'SKILL.md', size_bytes: 22, sha256: 'c'.repeat(64) },
+        { path: 'src/index.ts', size_bytes: 20, sha256: 'd'.repeat(64) },
+      ],
+    };
+    vi.spyOn(api, 'GET').mockImplementation(((path: string) => Promise.resolve({
+      data: path === '/api/skills' ? currentSkills : [], response: new Response(null, { status: 200 }),
+    })) as never);
+    const postCalls: Array<{ path: string; options?: unknown }> = [];
+    vi.spyOn(api, 'POST').mockImplementation(((path: string, options?: unknown) => {
+      postCalls.push({ path, options });
+      if (path === '/api/skill-imports/preview') return Promise.resolve({ data: preview, response: new Response(null, { status: 200 }) });
+      if (path === '/api/skill-imports') {
+        currentSkills = [skill];
+        return Promise.resolve({ data: skill, response: new Response(null, { status: 200 }) });
+      }
+      return Promise.reject(new Error(`Unexpected POST ${path}`));
+    }) as never);
+    vi.spyOn(portalApi, 'hosts').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'workspaces').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'clients').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'replacePersonalObject').mockResolvedValue({ result_revision: 1 } as never);
+    vi.spyOn(portalApi, 'createPersonalAttachmentUpload').mockImplementation(async (_body, key) => ({
+      upload_id: `pu_${(key ?? 'upload-key').replaceAll('-', '').slice(0, 32).padEnd(32, '0')}`, state: 'active', chunk_count: 1, received_sequences: [], replay: false,
+    } as never));
+    vi.spyOn(portalApi, 'putPersonalAttachmentChunk').mockResolvedValue({} as never);
+    vi.spyOn(portalApi, 'commitPersonalAttachment').mockImplementation(async (uploadID) => ({
+      attachment_id: `pa_${uploadID.slice(3, 35).padEnd(32, '0')}`, object_type: 'library_item', object_id: 'library-test',
+      result_revision: 2, account_change_sequence: 1, replay: false,
+    } as never));
+    renderSettings();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: '扩展能力' }));
+    const skillFile = new File(['name: 示例技能\ndescription: 整理项目变更'], 'SKILL.md', { type: 'text/markdown' });
+    const sourceFile = new File(['export {};'], 'index.ts', { type: 'text/plain' });
+    Object.defineProperty(skillFile, 'webkitRelativePath', { value: 'example-skill/SKILL.md' });
+    Object.defineProperty(sourceFile, 'webkitRelativePath', { value: 'example-skill/src/index.ts' });
+    await user.upload(screen.getByLabelText('选择技能文件夹或文件'), [skillFile, sourceFile]);
+    expect(await screen.findByText(/已选 2 个文件/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '上传文件并生成预览' }));
+    expect(await screen.findByRole('heading', { name: '导入预览' })).toBeInTheDocument();
+    expect(screen.getByText('SKILL.md')).toBeInTheDocument();
+    expect(screen.getByText('src/index.ts')).toBeInTheDocument();
+    const previewCall = postCalls.find((call) => call.path === '/api/skill-imports/preview');
+    expect(previewCall?.options).toMatchObject({ body: { files: [
+      { path: 'SKILL.md', attachment_id: expect.stringMatching(/^pa_/u) },
+      { path: 'src/index.ts', attachment_id: expect.stringMatching(/^pa_/u) },
+    ] } });
+
+    await user.click(screen.getByRole('button', { name: '确认导入并保持停用' }));
+    expect(await screen.findByText('示例技能')).toBeInTheDocument();
+    expect(screen.getByText(/已停用/)).toBeInTheDocument();
+    expect(postCalls.some((call) => call.path === '/api/skill-imports')).toBe(true);
+  });
+
+  it('shows vault metadata only, clears the form, and reveals submitted values only once', async () => {
+    let secrets: components['schemas']['VaultSecretMetadata'][] = [];
+    const secretValue = 'only-once-test-secret';
+    const initialSecret: components['schemas']['VaultSecretMetadata'] = {
+      id: 'v1234567', name: '部署令牌', scope: { target_kind: 'host', target_id: 'h1234567', capability: 'host.command', purpose: 'api_key' },
+      version: 1, status: 'active', created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', revoked_at: null,
+    };
+    vi.spyOn(api, 'GET').mockImplementation(((path: string) => Promise.resolve({
+      data: path === '/api/skills' ? [] : secrets, response: new Response(null, { status: 200 }),
+    })) as never);
+    const submittedVaultOptions: unknown[] = [];
+    const post = vi.spyOn(api, 'POST').mockImplementation(((path: string, options?: unknown) => {
+      if (path !== '/api/vault/secrets') return Promise.reject(new Error(`Unexpected POST ${path}`));
+      submittedVaultOptions.push(options);
+      secrets = [initialSecret];
+      return Promise.resolve({ data: { secret: initialSecret, replayed: false }, response: new Response(null, { status: 200 }) });
+    }) as never);
+    vi.spyOn(api, 'PUT').mockImplementation((() => {
+      const rotated = { ...initialSecret, version: 2, updated_at: '2026-12-08T00:01:00Z' };
+      secrets = [rotated];
+      return Promise.resolve({ data: { secret: rotated, replayed: false }, response: new Response(null, { status: 200 }) });
+    }) as never);
+    vi.spyOn(api, 'DELETE').mockImplementation((() => {
+      const revoked = { ...(secrets[0] ?? initialSecret), status: 'revoked' as const, revoked_at: '2026-12-08T00:02:00Z' };
+      secrets = [revoked];
+      return Promise.resolve({ data: { secret: revoked, replayed: false }, response: new Response(null, { status: 200 }) });
+    }) as never);
+    vi.spyOn(portalApi, 'hosts').mockResolvedValue({ items: [{ id: 'h1234567', name: '我的电脑' }] as never });
+    vi.spyOn(portalApi, 'workspaces').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'clients').mockResolvedValue({ items: [] });
+    renderSettings();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: '扩展能力' }));
+    await user.type(await screen.findByLabelText('密钥名称'), '部署令牌');
+    await user.selectOptions(screen.getByRole('combobox', { name: '授权目标' }), 'host:h1234567');
+    await user.selectOptions(screen.getByRole('combobox', { name: '能力范围' }), 'host.command');
+    await user.type(screen.getByLabelText('密钥值'), secretValue);
+    await user.click(screen.getByRole('button', { name: '加密保存密钥' }));
+    expect(await screen.findByRole('status', { name: '一次性密钥值' })).toHaveTextContent(secretValue);
+    expect(post).toHaveBeenCalledWith('/api/vault/secrets', expect.objectContaining({
+      params: { header: { 'Idempotency-Key': expect.any(String) } },
+      body: expect.objectContaining({ name: '部署令牌', scope: expect.objectContaining({ target_id: 'h1234567', capability: 'host.command' }), value: secretValue }),
+    }));
+    expect(submittedVaultOptions[0]).toMatchObject({ body: expect.objectContaining({ value: secretValue }) });
+    await user.click(screen.getByRole('button', { name: '我已保存，隐藏此值' }));
+    await waitFor(() => expect(screen.queryByText(secretValue)).not.toBeInTheDocument());
+    expect(screen.getByText('部署令牌')).toBeInTheDocument();
+    expect(screen.getByText(/云端电脑 h1234567 · 执行电脑命令 · 有效 · 版本 1/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '轮换' }));
+    await user.type(screen.getByLabelText('新密钥值'), 'rotated-once-secret');
+    await user.click(screen.getByRole('button', { name: '确认轮换' }));
+    expect(await screen.findByRole('status', { name: '一次性密钥值' })).toHaveTextContent('rotated-once-secret');
+    await user.click(screen.getByRole('button', { name: '我已保存，隐藏此值' }));
+    await user.click(await screen.findByRole('button', { name: '撤销' }));
+    await user.click(screen.getByRole('button', { name: '确认撤销' }));
+    await waitFor(() => expect(screen.getByText(/已撤销 · 版本 2/)).toBeInTheDocument());
+    expect(screen.queryByText(secretValue)).not.toBeInTheDocument();
+    expect(screen.queryByText('rotated-once-secret')).not.toBeInTheDocument();
   });
 });

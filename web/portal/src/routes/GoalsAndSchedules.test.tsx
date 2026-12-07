@@ -634,4 +634,144 @@ describe('GoalsAndSchedules', () => {
     expect(await screen.findByText(/任务 task-2/)).toBeInTheDocument();
     expect(runs).toHaveBeenNthCalledWith(2, schedule.id, { cursor: 'runs-next' });
   });
+
+  it('creates a supported wake-wait event trigger and lets the user dismiss its one-time secret', async () => {
+    const user = userEvent.setup();
+    const conversation: components['schemas']['Conversation'] = {
+      id: 'c1234567', scope: 'personal', is_main: true, title: '部署对话', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    const createdTrigger: components['schemas']['EventTrigger'] = {
+      id: 'e1234567', name: '部署完成', target_conversation_id: conversation.id, event_types: ['release.published'], action: 'wake_wait',
+      action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: true,
+      revision: 1, secret_version: 1, has_secret: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'eventTriggers').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'conversations').mockResolvedValue({ items: [conversation], next_cursor: null });
+    const create = vi.spyOn(portalApi, 'createEventTrigger').mockResolvedValue({ trigger: createdTrigger, secret: 'one-time-secret-value' });
+    renderPage('/goals?view=events');
+
+    await user.click(await screen.findByRole('button', { name: '＋ 新建事件入口' }));
+    await user.type(screen.getByLabelText('入口名称'), '部署完成');
+    await user.clear(screen.getByLabelText(/事件类型筛选/));
+    await user.type(screen.getByLabelText(/事件类型筛选/), 'release.published');
+    expect(screen.getByLabelText(/唯一动作/)).toBeDisabled();
+    expect(screen.getByLabelText(/唯一动作/)).toHaveValue('wake_wait');
+    await user.click(screen.getByRole('button', { name: '创建入口' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledWith({
+      name: '部署完成', target_conversation_id: conversation.id, event_types: ['release.published'], action_event_type: 'external_confirmation',
+      action: 'wake_wait', instruction: '匹配事件后，仅继续由签名载荷指定的现有等待。', allowed_tools: [], resource_ids: [],
+    }));
+    expect(await screen.findByText('one-time-secret-value')).toBeInTheDocument();
+    expect(screen.getByText(`${window.location.origin}/hooks/e1234567`)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '我已保存，关闭' }));
+    expect(screen.queryByText('one-time-secret-value')).not.toBeInTheDocument();
+  });
+
+  it('shows only event delivery metadata and reveals a rotated secret once', async () => {
+    const user = userEvent.setup();
+    const trigger: components['schemas']['EventTrigger'] = {
+      id: 'e1234567', name: '部署完成', target_conversation_id: 'c1234567', event_types: ['repository_dispatch'], action: 'wake_wait',
+      action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: true,
+      revision: 4, secret_version: 2, has_secret: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'eventTriggers').mockResolvedValue({ items: [trigger] });
+    vi.spyOn(portalApi, 'eventTriggerDeliveries').mockResolvedValue({ items: [{
+      receipt_id: 'o1234567', event_type: 'repository_dispatch', status: 'dispatched', attempts: 1,
+      received_at: '2026-12-01T00:01:00Z', updated_at: '2026-12-01T00:01:02Z', dispatched_at: '2026-12-01T00:01:02Z',
+    }] });
+    const action = vi.spyOn(portalApi, 'eventTriggerAction').mockResolvedValue({ trigger: { ...trigger, secret_version: 3 }, secret: 'rotated-one-time-secret' });
+    renderPage('/goals?view=events');
+
+    expect(await screen.findByRole('heading', { name: '部署完成' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '投递状态' }));
+    expect(await screen.findByText(/repository_dispatch · 已发送到等待/)).toBeInTheDocument();
+    expect(screen.queryByText(/原始正文|raw_body|payload contents/iu)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '轮换密钥' }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith(trigger.id, { action: 'rotate_secret', expected_revision: 4 }));
+    expect(await screen.findByText('rotated-one-time-secret')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '我已保存，关闭' }));
+    expect(screen.queryByText('rotated-one-time-secret')).not.toBeInTheDocument();
+  });
+
+  it('creates an HTTPS web monitor with bounded-read guidance and shows uncheckable process reasons', async () => {
+    const user = userEvent.setup();
+    const conversation: components['schemas']['Conversation'] = {
+      id: 'c1234567', scope: 'personal', is_main: true, title: '工作对话', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    const processMonitor: components['schemas']['Monitor'] = {
+      id: 'n1234567', conversation_id: conversation.id, status: 'enabled',
+      condition: { kind: 'process', process: { target: { kind: 'host', id: scheduleHost.id }, pid: 123, start_identity: 'boot-1', predicate: 'exits' } },
+      policy: { mode: 'repeat', check_interval_seconds: 60, expires_at: '2026-12-10T00:00:00Z' },
+      action: { kind: 'notify', conversation_id: conversation.id }, version: 3, generation: 1,
+      last_observation: { outcome: 'uncheckable', reason: 'process_probe_unavailable', evidence: {}, checked_at: '2026-12-08T00:00:00Z' },
+      created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'monitors').mockResolvedValue({ items: [processMonitor], next_cursor: null });
+    vi.spyOn(portalApi, 'conversations').mockResolvedValue({ items: [conversation], next_cursor: null });
+    vi.spyOn(portalApi, 'workspaces').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'hosts').mockResolvedValue({ items: [scheduleHost] });
+    const observations = vi.spyOn(portalApi, 'monitorObservations').mockResolvedValue({ items: [
+      { outcome: 'uncheckable', reason: 'process_probe_unavailable', evidence: {}, checked_at: '2026-12-08T00:00:00Z' },
+    ] });
+    const create = vi.spyOn(portalApi, 'createMonitor').mockResolvedValue({
+      ...processMonitor, id: 'n7654321', condition: { kind: 'web', web: { url: 'https://status.example.test', text: 'ready', predicate: 'contains' } },
+    });
+    renderPage('/goals?view=monitors');
+
+    expect(await screen.findByText(/暂时无法检查 ·/)).toBeInTheDocument();
+    expect(screen.getAllByText(/进程检查能力尚未接入/).length).toBeGreaterThan(0);
+    await user.click(screen.getByRole('button', { name: '检查记录' }));
+    expect(await screen.findAllByText(/进程检查能力尚未接入/)).toHaveLength(2);
+    expect(observations).toHaveBeenCalledWith(processMonitor.id);
+    expect(screen.queryByText('process_probe_unavailable')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '收起检查记录' }));
+    await user.click(screen.getByRole('button', { name: '＋ 新建条件监控' }));
+    const conditionSelect = await screen.findByLabelText('观察条件');
+    await user.selectOptions(conditionSelect, 'process');
+    expect(screen.getByText(/保存后检查会显示“不可检查”/)).toBeInTheDocument();
+    await user.selectOptions(conditionSelect, 'web');
+    expect(screen.getByText(/最多扫描 12 个页面、每页 1200 个字符/)).toBeInTheDocument();
+    await user.clear(screen.getByLabelText('公开网页 HTTPS 地址'));
+    await user.type(screen.getByLabelText('公开网页 HTTPS 地址'), 'http://status.example.test/health');
+    await user.type(screen.getByLabelText('匹配文本'), 'ready');
+    await user.click(screen.getByRole('button', { name: '创建监控' }));
+    expect(await screen.findByText('网页条件只接受不含账号信息或片段的 HTTPS 地址。')).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    await user.clear(screen.getByLabelText('公开网页 HTTPS 地址'));
+    await user.type(screen.getByLabelText('公开网页 HTTPS 地址'), 'https://status.example.test/health');
+    await user.click(screen.getByRole('button', { name: '创建监控' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      conversation_id: conversation.id,
+      condition: { kind: 'web', web: { url: 'https://status.example.test/health', text: 'ready', predicate: 'contains' } },
+      policy: expect.objectContaining({ mode: 'once' }),
+      action: { kind: 'notify', conversation_id: conversation.id },
+    })));
+  });
+
+  it('uses the current monitor version when pausing, resuming, and stopping', async () => {
+    const user = userEvent.setup();
+    let currentMonitor: components['schemas']['Monitor'] = {
+      id: 'n1234567', conversation_id: 'c1234567', status: 'enabled',
+      condition: { kind: 'task', task: { task_id: 'q1234567', task_revision: 2, subject: 'task', expected_task_state: 'completed' } },
+      policy: { mode: 'once', expires_at: '2026-12-10T00:00:00Z' },
+      action: { kind: 'notify', conversation_id: 'c1234567' }, version: 2, generation: 1,
+      created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'monitors').mockImplementation(async () => ({ items: [currentMonitor], next_cursor: null }));
+    const control = vi.spyOn(portalApi, 'monitorAction').mockImplementation(async (_id, request) => {
+      currentMonitor = { ...currentMonitor, status: request.action === 'pause' ? 'paused' : request.action === 'resume' ? 'enabled' : 'stopped', version: currentMonitor.version + 1 };
+      return currentMonitor;
+    });
+    renderPage('/goals?view=monitors');
+
+    await user.click(await screen.findByRole('button', { name: '暂停' }));
+    await waitFor(() => expect(control).toHaveBeenNthCalledWith(1, 'n1234567', { action: 'pause', expected_version: 2 }));
+    await user.click(await screen.findByRole('button', { name: '继续' }));
+    await waitFor(() => expect(control).toHaveBeenNthCalledWith(2, 'n1234567', { action: 'resume', expected_version: 3 }));
+    await user.click(await screen.findByRole('button', { name: '停止' }));
+    await waitFor(() => expect(control).toHaveBeenNthCalledWith(3, 'n1234567', { action: 'stop', expected_version: 4 }));
+    expect(await screen.findByText('已停止')).toBeInTheDocument();
+  });
 });

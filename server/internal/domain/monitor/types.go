@@ -291,9 +291,9 @@ func (condition WebCondition) Validate() error {
 		return errors.New("web monitor URL is invalid")
 	}
 	parsed, err := url.Parse(condition.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" ||
-		parsed.User != nil || parsed.Fragment != "" || parsed.Opaque != "" {
-		return errors.New("web monitor URL must be HTTP or HTTPS without credentials or a fragment")
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" ||
+		parsed.User != nil || parsed.Fragment != "" || parsed.Opaque != "" || webURLHasCredentialQuery(parsed) {
+		return errors.New("web monitor URL must be a public HTTPS URL without credentials or a fragment")
 	}
 	if condition.Text == "" || len(condition.Text) > 2048 || !utf8.ValidString(condition.Text) ||
 		strings.ContainsRune(condition.Text, '\x00') {
@@ -303,6 +303,22 @@ func (condition WebCondition) Validate() error {
 		return errors.New("web monitor predicate is invalid")
 	}
 	return nil
+}
+
+func webURLHasCredentialQuery(parsed *url.URL) bool {
+	if parsed == nil {
+		return true
+	}
+	for key := range parsed.Query() {
+		normalized := strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(key))
+		if normalized == "apikey" || normalized == "token" || normalized == "password" || normalized == "passwd" ||
+			normalized == "secret" || normalized == "authorization" || normalized == "signature" || normalized == "sig" ||
+			strings.Contains(normalized, "credential") || strings.HasSuffix(normalized, "token") ||
+			strings.HasSuffix(normalized, "signature") {
+			return true
+		}
+	}
+	return false
 }
 
 type TaskSubject string

@@ -13641,7 +13641,7 @@ components:
       type: object
       required: [url, text, predicate]
       properties:
-        url: { type: string, format: uri, maxLength: 2048 }
+        url: { type: string, format: uri, maxLength: 2048, description: Public HTTPS URL without credentials. The server reads a bounded text window through its fixed public web reader; private destinations and private redirects are rejected. }
         text: { type: string, minLength: 1, maxLength: 2048 }
         predicate: { type: string, enum: [contains, not_contains] }
       additionalProperties: false
@@ -16935,7 +16935,7 @@ components:
       additionalProperties: false
       properties:
         path: { type: string, minLength: 1, maxLength: 240, description: Relative path in the imported skill package. Absolute paths and traversal are rejected. }
-        attachment_id: { type: string, pattern: '^a[a-z0-9]{7}$' }
+        attachment_id: { type: string, pattern: '^pa_[a-f0-9]{32}$' }
     SkillImportPreview:
       type: object
       required: [preview_id, manifest_sha256, files, file_count, total_bytes, expires_at, state, replay]

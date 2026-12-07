@@ -331,29 +331,35 @@ func TestMonitorAuthorizationExplicitlyRejectsUnsupportedTargetKinds(t *testing.
 	tests := []struct {
 		name string
 		root monitor.ResourceTarget
-		web  bool
 	}{
 		{name: "device", root: monitor.ResourceTarget{Kind: monitor.ResourceDevice, ID: "i1234567"}},
 		{name: "vm", root: monitor.ResourceTarget{Kind: monitor.ResourceVM, ID: "vm-01"}},
-		{name: "web", web: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newMonitorAuthorizationFixture(t)
 			value := monitorAuthorizationBase()
-			if test.web {
-				value.Condition = monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
-					URL: "https://example.com", Text: "ready", Predicate: monitor.WebContains,
-				}}
-			} else {
-				value.Condition = monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
-					Root: test.root, Path: "state.json", Predicate: monitor.FileAppears,
-				}}
-			}
+			value.Condition = monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+				Root: test.root, Path: "state.json", Predicate: monitor.FileAppears,
+			}}
 			if _, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); domain.CodeOf(err) != domain.CodeUnsupported {
 				t.Fatalf("unsupported target error = %v, want unsupported", err)
 			}
 		})
+	}
+}
+
+func TestMonitorAuthorizationAllowsOwnerBoundPublicWebCondition(t *testing.T) {
+	fixture := newMonitorAuthorizationFixture(t)
+	value := monitorAuthorizationBase()
+	value.Condition = monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
+		URL: "https://example.com/status", Text: "ready", Predicate: monitor.WebContains,
+	}}
+	if version, err := fixture.service.AuthorizeMonitor(context.Background(), "u1234567", value); err != nil || version != monitorResourceAuthorizationVersion {
+		t.Fatalf("public web authorization = (%d, %v), want stable version %d", version, err, monitorResourceAuthorizationVersion)
+	}
+	if fixture.conversation.calls != 1 || fixture.conversation.id != value.ConversationID {
+		t.Fatalf("web monitor conversation authorization = %d calls for %q", fixture.conversation.calls, fixture.conversation.id)
 	}
 }
 

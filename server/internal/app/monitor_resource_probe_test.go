@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/host"
@@ -99,6 +101,29 @@ type monitorResourceProbeFixture struct {
 	hosts      *monitorResourceHostReaderStub
 	current    *monitorResourceCurrentDirectoryStub
 	root       string
+}
+
+type monitorWebPageReaderStub struct {
+	content string
+	err     error
+	urls    []string
+	offsets []int
+	limits  []int
+}
+
+func (stub *monitorWebPageReaderStub) ReadPage(_ context.Context, url string, startChar, maxChars int) (string, error) {
+	stub.urls = append(stub.urls, url)
+	stub.offsets = append(stub.offsets, startChar)
+	stub.limits = append(stub.limits, maxChars)
+	if stub.err != nil {
+		return "", stub.err
+	}
+	chars := utf16.Encode([]rune(stub.content))
+	if startChar >= len(chars) {
+		return "", nil
+	}
+	end := min(startChar+maxChars, len(chars))
+	return string(utf16.Decode(chars[startChar:end])), nil
 }
 
 func newMonitorResourceProbeFixture(t *testing.T) monitorResourceProbeFixture {
@@ -480,7 +505,7 @@ func TestMonitorResourceProbeRequiresCurrentOwnerReadabilityAndLeavesUnsupported
 		}
 	})
 
-	t.Run("web remains uncheckable without network access", func(t *testing.T) {
+	t.Run("web remains uncheckable without fixed reader", func(t *testing.T) {
 		fixture := newMonitorResourceProbeFixture(t)
 		condition := monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
 			URL: "https://example.invalid", Text: "ready", Predicate: monitor.WebContains,
@@ -489,6 +514,67 @@ func TestMonitorResourceProbeRequiresCurrentOwnerReadabilityAndLeavesUnsupported
 		if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "web_probe_unavailable" ||
 			fixture.hosts.calls != 0 || fixture.workspaces.calls != 0 || fixture.current.rootCalls != 0 {
 			t.Fatalf("web probe made an unsupported read or request: %#v", observation)
+		}
+	})
+}
+
+func TestMonitorResourceProbeUsesBoundedPublicWebReaderWithoutRetainingContent(t *testing.T) {
+	const sensitivePageText = "deployment marker: morde-monitor-private-page-9c1"
+	t.Run("contains across pages", func(t *testing.T) {
+		fixture := newMonitorResourceProbeFixture(t)
+		reader := &monitorWebPageReaderStub{content: strings.Repeat("x", monitorWebReadPageChars+30) + sensitivePageText}
+		fixture.probe.webReader = reader
+		condition := monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
+			URL: "https://example.com/status", Text: sensitivePageText, Predicate: monitor.WebContains,
+		}}
+		observation := monitorResourceCheck(t, fixture, condition)
+		if observation.Outcome != monitor.OutcomeSatisfied || observation.Reason != "web_text_found" || observation.Evidence.StateCode != "present" || len(reader.offsets) < 2 {
+			t.Fatalf("web contains observation = %#v; offsets=%v", observation, reader.offsets)
+		}
+		if reader.offsets[0] != 0 || reader.offsets[1] != monitorWebReadPageChars || reader.limits[0] != monitorWebReadPageChars ||
+			reader.urls[0] != condition.Web.URL || fixture.hosts.calls != 0 || fixture.workspaces.calls != 0 {
+			t.Fatalf("web reader request scope = urls %v offsets %v limits %v", reader.urls, reader.offsets, reader.limits)
+		}
+		encoded, err := json.Marshal(observation)
+		if err != nil || strings.Contains(string(encoded), sensitivePageText) {
+			t.Fatalf("web observation retained page text: %s err=%v", encoded, err)
+		}
+	})
+
+	t.Run("not contains requires a complete read", func(t *testing.T) {
+		fixture := newMonitorResourceProbeFixture(t)
+		fixture.probe.webReader = &monitorWebPageReaderStub{content: "healthy"}
+		condition := monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
+			URL: "https://example.com/status", Text: "failure", Predicate: monitor.WebNotContains,
+		}}
+		observation := monitorResourceCheck(t, fixture, condition)
+		if observation.Outcome != monitor.OutcomeSatisfied || observation.Reason != "web_text_absent" {
+			t.Fatalf("web not-contains observation = %#v", observation)
+		}
+	})
+
+	t.Run("long page is not reported absent", func(t *testing.T) {
+		fixture := newMonitorResourceProbeFixture(t)
+		fixture.probe.webReader = &monitorWebPageReaderStub{content: strings.Repeat("x", monitorWebReadPageChars*monitorWebReadMaxPages+1)}
+		condition := monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
+			URL: "https://example.com/status", Text: "failure", Predicate: monitor.WebNotContains,
+		}}
+		observation := monitorResourceCheck(t, fixture, condition)
+		if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "web_content_truncated" {
+			t.Fatalf("truncated web page observation = %#v", observation)
+		}
+	})
+
+	t.Run("invalid public URL is rejected before the reader", func(t *testing.T) {
+		fixture := newMonitorResourceProbeFixture(t)
+		reader := &monitorWebPageReaderStub{content: "ready"}
+		fixture.probe.webReader = reader
+		condition := monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
+			URL: "http://example.com/status", Text: "ready", Predicate: monitor.WebContains,
+		}}
+		observation, err := fixture.probe.checkWeb(context.Background(), *condition.Web, time.Now().UTC().Add(time.Minute), time.Now().UTC())
+		if err != nil || observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "web_url_rejected" || len(reader.offsets) != 0 {
+			t.Fatalf("invalid URL probe = %#v; offsets=%v", observation, reader.offsets)
 		}
 	})
 }

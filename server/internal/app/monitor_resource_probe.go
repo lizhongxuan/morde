@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"strings"
 	"time"
+	"unicode/utf16"
 
 	"morde/server/internal/domain"
 	"morde/server/internal/domain/host"
@@ -21,6 +24,9 @@ import (
 const (
 	defaultMonitorResourceFileBytes int64 = 1 << 20
 	maxMonitorResourceFileBytes     int64 = 4 << 20
+	monitorWebReadPageChars               = cloudDSHBuiltinWebReadMaxChars
+	monitorWebReadMaxPages                = 12
+	monitorWebReadTimeout                 = 20 * time.Second
 )
 
 // MonitorResourceHostReader and MonitorResourceWorkspaceReader are owner-bound
@@ -41,10 +47,19 @@ type MonitorResourceWorkspaceDirectory interface {
 	OpenRegularFile(string, string, string) (*os.File, os.FileInfo, error)
 }
 
+// MonitorWebPageReader must use the fixed public-web reader configured by the
+// server. Implementations must reject private/internal destinations and
+// redirects, bound each response to maxChars, and never follow model-supplied
+// resource links.
+type MonitorWebPageReader interface {
+	ReadPage(context.Context, string, int, int) (string, error)
+}
+
 type MonitorResourceProbeOptions struct {
 	Hosts            MonitorResourceHostReader
 	Workspaces       MonitorResourceWorkspaceReader
 	CurrentDirectory MonitorResourceWorkspaceDirectory
+	WebReader        MonitorWebPageReader
 	MaxFileBytes     int64
 }
 
@@ -54,6 +69,7 @@ type MonitorResourceProbe struct {
 	hosts        MonitorResourceHostReader
 	workspaces   MonitorResourceWorkspaceReader
 	current      MonitorResourceWorkspaceDirectory
+	webReader    MonitorWebPageReader
 	maxFileBytes int64
 }
 
@@ -69,7 +85,7 @@ func NewMonitorResourceProbe(options MonitorResourceProbeOptions) (*MonitorResou
 	}
 	return &MonitorResourceProbe{
 		hosts: options.Hosts, workspaces: options.Workspaces, current: options.CurrentDirectory,
-		maxFileBytes: options.MaxFileBytes,
+		webReader: options.WebReader, maxFileBytes: options.MaxFileBytes,
 	}, nil
 }
 
@@ -197,12 +213,75 @@ func (probe *MonitorResourceProbe) CheckWithBaseline(ctx context.Context, ownerI
 	case monitor.ConditionProcess:
 		return probe.checkProcess(ctx, ownerID, *condition.Process, checkedAt, started)
 	case monitor.ConditionWeb:
-		// No existing SSRF-safe egress adapter is available in this slice.
-		// Keep web predicates uncheckable instead of using an unrestricted client.
-		return monitorResourceObservation(monitor.OutcomeUncheckable, "web_probe_unavailable", "", checkedAt, started), nil
+		return probe.checkWeb(ctx, *condition.Web, checkedAt, started)
 	default:
 		return monitorResourceObservation(monitor.OutcomeUncheckable, "condition_unsupported", "", checkedAt, started), nil
 	}
+}
+
+func (probe *MonitorResourceProbe) checkWeb(ctx context.Context, condition monitor.WebCondition,
+	checkedAt, started time.Time) (monitor.Observation, error) {
+	if probe.webReader == nil {
+		return monitorResourceObservation(monitor.OutcomeUncheckable, "web_probe_unavailable", "", checkedAt, started), nil
+	}
+	// Validate the URL through the same policy boundary used by the built-in
+	// public web reader (HTTPS only; credential-bearing URLs are rejected).
+	urlArguments, err := json.Marshal(map[string]string{"url": condition.URL})
+	if err != nil {
+		return monitorResourceObservation(monitor.OutcomeUncheckable, "web_url_rejected", "", checkedAt, started), nil
+	}
+	arguments, _, err := builtinSearchArguments(cloudDSHWebReadToolName, string(urlArguments))
+	if err != nil || len(arguments) == 0 {
+		return monitorResourceObservation(monitor.OutcomeUncheckable, "web_url_rejected", "", checkedAt, started), nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, monitorWebReadTimeout)
+	defer cancel()
+
+	content := make([]byte, 0, monitorWebReadPageChars*monitorWebReadMaxPages)
+	offset := 0
+	complete := false
+	for pageIndex := 0; pageIndex < monitorWebReadMaxPages; pageIndex++ {
+		if err := readCtx.Err(); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return monitor.Observation{}, ctxErr
+			}
+			return monitorResourceObservation(monitor.OutcomeUncheckable, "web_read_timeout", "", checkedAt, started), nil
+		}
+		page, readErr := probe.webReader.ReadPage(readCtx, condition.URL, offset, monitorWebReadPageChars)
+		if readErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return monitor.Observation{}, ctxErr
+			}
+			if errors.Is(readErr, context.DeadlineExceeded) {
+				return monitorResourceObservation(monitor.OutcomeUncheckable, "web_read_timeout", "", checkedAt, started), nil
+			}
+			return monitorResourceObservation(monitor.OutcomeUncheckable, "web_read_failed", "", checkedAt, started), nil
+		}
+		pageLength := len(utf16.Encode([]rune(page)))
+		if pageLength > monitorWebReadPageChars {
+			return monitorResourceObservation(monitor.OutcomeUncheckable, "web_read_invalid", "", checkedAt, started), nil
+		}
+		content = append(content, page...)
+		found := strings.Contains(string(content), condition.Text)
+		if found {
+			if condition.Predicate == monitor.WebContains {
+				return monitorResourceObservation(monitor.OutcomeSatisfied, "web_text_found", "present", checkedAt, started), nil
+			}
+			return monitorResourceObservation(monitor.OutcomeUnsatisfied, "web_text_found", "present", checkedAt, started), nil
+		}
+		if pageLength < monitorWebReadPageChars {
+			complete = true
+			break
+		}
+		offset += pageLength
+	}
+	if !complete {
+		return monitorResourceObservation(monitor.OutcomeUncheckable, "web_content_truncated", "", checkedAt, started), nil
+	}
+	if condition.Predicate == monitor.WebNotContains {
+		return monitorResourceObservation(monitor.OutcomeSatisfied, "web_text_absent", "absent", checkedAt, started), nil
+	}
+	return monitorResourceObservation(monitor.OutcomeUnsatisfied, "web_text_absent", "absent", checkedAt, started), nil
 }
 
 func (probe *MonitorResourceProbe) checkFile(ctx context.Context, ownerID string, condition monitor.FileCondition,

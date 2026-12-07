@@ -6,12 +6,15 @@ import { ToastNoticeCenter, useToast } from '../app/toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MordeIcon, type MordeIconName } from './MordeIcon';
 
-const primaryLinks: { to: string; label: string; icon: MordeIconName; end?: boolean; view?: 'goals' | 'schedules'; userOnly?: boolean }[] = [
+type GoalsAndSchedulesView = 'goals' | 'schedules' | 'events' | 'monitors';
+const primaryLinks: { to: string; label: string; icon: MordeIconName; end?: boolean; view?: GoalsAndSchedulesView; userOnly?: boolean }[] = [
   { to: '/assistant', label: '对话', icon: 'chat' },
   { to: '/projects', label: '项目', icon: 'folder', userOnly: true },
   { to: '/reviews', label: '审核', icon: 'shield' },
   { to: '/goals?view=goals', label: '目标', icon: 'target', view: 'goals' },
   { to: '/goals?view=schedules', label: '定时计划', icon: 'refresh', view: 'schedules' },
+  { to: '/goals?view=events', label: '外部事件', icon: 'bell', view: 'events' },
+  { to: '/goals?view=monitors', label: '条件监控', icon: 'search', view: 'monitors' },
 ];
 
 const settingLinks: { to: string; label: string; icon: MordeIconName }[] = [
@@ -265,7 +268,9 @@ export function PortalLayout() {
         {primaryLinks.map(({ to, label, icon, end, view, userOnly }) => {
           if (userOnly && user?.role !== 'user') return null;
           if (view) {
-            const activeView = new URLSearchParams(location.search).get('view') === 'schedules' ? 'schedules' : 'goals';
+            const requestedView = new URLSearchParams(location.search).get('view');
+            const activeView: GoalsAndSchedulesView = requestedView === 'schedules' || requestedView === 'events' || requestedView === 'monitors'
+              ? requestedView : 'goals';
             const active = location.pathname === '/goals' && activeView === view;
             return <Link className={`morde-nav-link${active ? ' active' : ''}`} to={to} key={to}
               aria-label={label} aria-current={active ? 'page' : undefined} title={label}>

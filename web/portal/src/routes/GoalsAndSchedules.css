@@ -1,0 +1,33 @@
+.om-capability-page { display: grid; gap: 16px; max-width: 1120px; margin: 0 auto; }
+.om-capability-page > .connection-section { margin: 0; }
+.om-capability-page .notice { max-width: 920px; }
+.om-event-cards, .om-monitor-cards { display: grid; gap: 12px; }
+.om-form-card { width: min(820px, 100%); margin: 16px 0; }
+.om-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.om-form-grid > label { min-width: 0; display: grid; align-content: start; gap: 6px; }
+.om-form-wide { grid-column: 1 / -1; }
+.om-filter-help, .om-field-help { color: var(--muted-strong); font-size: .86rem; line-height: 1.5; }
+.om-protocol-info { display: grid; gap: 6px; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--side); line-height: 1.5; }
+.om-protocol-info p { margin: 0; }
+.om-event-meta, .om-monitor-meta { margin: 10px 0; display: grid; gap: 5px; overflow-wrap: anywhere; }
+.om-delivery-list, .om-observation-list { display: grid; gap: 8px; margin-top: 12px; padding: 12px; border-radius: var(--radius-sm); background: var(--side); }
+.om-delivery-row, .om-observation-row { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(160px, 1fr) minmax(130px, auto); align-items: start; gap: 8px 14px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.om-delivery-row:last-child, .om-observation-row:last-child { padding-bottom: 0; border-bottom: 0; }
+.om-secret-reveal { padding: 16px; border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--brand-soft); }
+.om-secret-reveal h3 { margin: 0 0 8px; }
+.om-secret-value { display: block; max-width: 100%; margin: 8px 0; padding: 10px; overflow-wrap: anywhere; white-space: pre-wrap; border-radius: var(--radius-sm); color: var(--brand-deep); background: var(--surface); }
+.om-secret-endpoint { display: block; overflow-wrap: anywhere; }
+.om-secret-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.om-form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.om-control-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.om-status { width: fit-content; }
+.om-inline-error { margin-top: 12px; }
+.om-create-button { white-space: nowrap; }
+.om-choice-row { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.om-choice-row label { display: flex; align-items: center; gap: 7px; }
+
+@media (max-width: 720px) {
+  .om-form-grid { grid-template-columns: 1fr; }
+  .om-form-wide { grid-column: auto; }
+  .om-delivery-row, .om-observation-row { grid-template-columns: 1fr; }
+}

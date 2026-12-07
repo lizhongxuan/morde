@@ -556,6 +556,92 @@ describe('Assistant durable tasks', () => {
     await waitFor(() => expect(readContents()).toEqual(['二版提示', '二版回复', '后续提示']));
   });
 
+  it('creates a branch from the exact visible message version and retries an uncertain result with the same key', async () => {
+    const originalUser = { ...message, id: 'mroot001', sequence: 1, content: '原始提示' } as ConversationMessage;
+    const originalReply = { ...reply, id: 'mreply01', sequence: 2, content: '原回复', sources: [
+      { user_message_id: originalUser.id, task_id: task.id, task_revision: 1, event_sequence: 1, content: '原回复' },
+    ] } as ConversationMessage;
+    const editedUser = { ...originalUser, id: 'medit001', sequence: 3, content: '选中的第二版', variant_group_id: originalUser.id,
+      variant_version: 2, variant_action: 'edit_resend' } as ConversationMessage;
+    const editedReply = { ...originalReply, id: 'mreply02', sequence: 4, content: '第二版回复', variant_group_id: originalUser.id,
+      variant_version: 2, variant_action: 'edit_resend' } as ConversationMessage;
+    const branchConversation = { ...conversation, id: 'cbranch1', is_main: false, title: '会话分支' };
+    const branchMessage = { ...message, id: 'mbranch1', conversation_id: branchConversation.id, sequence: 1,
+      content: '分支中的历史消息', task_id: undefined } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [originalUser, originalReply, editedUser, editedReply] });
+    vi.mocked(portalApi.conversationMessages).mockImplementation(async (id) => ({
+      items: id === branchConversation.id ? [branchMessage] : [originalUser, originalReply, editedUser, editedReply], next_cursor: null,
+    }));
+    const requests: Array<{ path: string; key: string | null; actorID: string | null; serviceID: string | null; body: unknown }> = [];
+    let attempts = 0;
+    server.use(http.post('*/api/conversations/:id/forks', async ({ request, params }) => {
+      requests.push({ path: `/api/conversations/${String(params.id)}/forks`, key: request.headers.get('Idempotency-Key'),
+        actorID: request.headers.get('X-Morde-Actor-ID'), serviceID: request.headers.get('X-Morde-Service-Instance-ID'),
+        body: await request.json() });
+      attempts += 1;
+      if (attempts === 1) return HttpResponse.json({ error: { code: 'internal', message: 'temporary failure', details: {} } }, { status: 500 });
+      return HttpResponse.json({ conversation: branchConversation,
+        source: { conversation_id: conversation.id, message_id: editedUser.id, variant_group_id: originalUser.id, variant_version: 2, sequence: 3 },
+        copied_message_count: 3, context_truncated: false, replayed: false }, { status: 201 });
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const selectedMessage = await screen.findByRole('article', { name: '你的消息' });
+    await waitFor(() => expect(selectedMessage).toHaveTextContent('选中的第二版'));
+    const selectedBody = selectedMessage.parentElement!;
+    await user.click(within(selectedBody).getByRole('button', { name: '从此处创建分支' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('稳定文字历史');
+    expect(screen.getByRole('dialog')).toHaveTextContent('附件、审批、等待和正在执行的任务不会复制');
+    await user.click(screen.getByRole('button', { name: '创建分支' }));
+    expect(await screen.findByText('服务端尚未确认创建结果。再次点击“核对并重试”会复用同一请求编号。')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '核对并重试' }));
+
+    expect(await screen.findByText('分支中的历史消息')).toBeInTheDocument();
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toEqual(expect.objectContaining({
+      path: `/api/conversations/${conversation.id}/forks`, actorID: authUser.id,
+      serviceID: clientContract.capabilities.cloud_execution.service_instance_id,
+      body: { anchor_message_id: editedUser.id, anchor_variant_group_id: originalUser.id, anchor_variant_version: 2 },
+    }));
+    expect(requests[1]?.key).toBe(requests[0]?.key);
+    expect(requests[0]?.key).toMatch(/^[A-Za-z0-9._~-]{8,128}$/u);
+    expect(vi.mocked(portalApi.conversationMessages).mock.calls.some(([id]) => id === branchConversation.id)).toBe(true);
+  });
+
+  it('does not offer a branch action for progress, streaming, interrupted, or unapplied messages', async () => {
+    const progress = { ...reply, id: 'mprogress', sequence: 2, content: '进展消息', message_kind: 'task_progress' } as ConversationMessage;
+    const streaming = { ...reply, id: 'mstream01', sequence: 3, content: '生成中', output_status: 'streaming' } as ConversationMessage;
+    const interrupted = { ...reply, id: 'minterrupt', sequence: 4, content: '中断内容', output_status: 'interrupted' } as ConversationMessage;
+    const unapplied = { ...message, id: 'munapply', sequence: 5, delivery_status: 'pending', task_id: undefined } as ConversationMessage;
+    mockCommon({ conversations: [conversation], messages: [message, progress, streaming, interrupted, unapplied] });
+    renderPage();
+
+    const rows = await screen.findAllByRole('article');
+    expect(rows.length).toBeGreaterThanOrEqual(5);
+    const branchActions = screen.getAllByRole('button', { name: '从此处创建分支' });
+    expect(branchActions).toHaveLength(1);
+    expect(within(document.querySelector('#conversation-message-mprogress')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-mstream01')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-minterrupt')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('#conversation-message-munapply')!.parentElement!).queryByRole('button', { name: '从此处创建分支' })).not.toBeInTheDocument();
+  });
+
+  it('shows a conflict when the source version is no longer current', async () => {
+    mockCommon({ conversations: [conversation], messages: [message] });
+    server.use(http.post('*/api/conversations/:id/forks', () => HttpResponse.json({
+      error: { code: 'conflict', message: 'source version changed', details: {} },
+    }, { status: 409 })));
+    const user = userEvent.setup();
+    renderPage();
+
+    const source = await screen.findByRole('article', { name: '你的消息' });
+    await user.click(within(source.parentElement!).getByRole('button', { name: '从此处创建分支' }));
+    await user.click(screen.getByRole('button', { name: '创建分支' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('原会话权限或所选消息版本已变化');
+  });
+
   it('keeps message bubbles free of edit and interrupted-continuation controls', async () => {
     const source = { ...message, id: 'mroot003', sequence: 1, content: '源消息' } as ConversationMessage;
     const sourceRow = { user_message_id: source.id, task_id: task.id, task_revision: 1, event_sequence: 1, content: '结果' };

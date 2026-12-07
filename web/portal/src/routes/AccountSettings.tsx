@@ -1,7 +1,10 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
-import { errorDetails, portalApi } from '../app/api';
+import type { FormEvent } from 'react';
+import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
+import { api, unwrapApiResponse } from '../api/client';
+import type { components } from '../api/schema';
 import { isTransientNetworkError } from '../api/errors';
 import { useAuth } from '../app/auth';
 import { formatBytes } from '../app/format';
@@ -35,19 +38,21 @@ function DesktopNotificationSettings() {
   useEffect(() => {
     let current = true;
     if (!loadPreference || !savePreference) {
-      setLoading(false);
       return () => { current = false; };
     }
-    setLoading(true);
-    setError(null);
-    void loadPreference().then((value) => {
-      const state = value && typeof value === 'object' ? value as { enabled?: unknown } : null;
-      if (!state || typeof state.enabled !== 'boolean') throw new Error('Invalid desktop notification setting');
-      if (current) setEnabled(state.enabled);
-    }).catch(() => {
-      if (current) setError('无法读取本机桌面提醒设置。');
-    }).finally(() => {
-      if (current) setLoading(false);
+    queueMicrotask(() => {
+      if (!current) return;
+      setLoading(true);
+      setError(null);
+      void loadPreference().then((value) => {
+        const state = value && typeof value === 'object' ? value as { enabled?: unknown } : null;
+        if (!state || typeof state.enabled !== 'boolean') throw new Error('Invalid desktop notification setting');
+        if (current) setEnabled(state.enabled);
+      }).catch(() => {
+        if (current) setError('无法读取本机桌面提醒设置。');
+      }).finally(() => {
+        if (current) setLoading(false);
+      });
     });
     return () => { current = false; };
   }, [loadPreference, savePreference]);
@@ -147,6 +152,445 @@ function PersonalSyncSettings() {
   </section>;
 }
 
+type PersonalSkill = components['schemas']['PersonalSkill'];
+type SkillPreview = components['schemas']['SkillImportPreview'];
+type VaultSecret = components['schemas']['VaultSecretMetadata'];
+type VaultTargetKind = components['schemas']['VaultSecretScope']['target_kind'];
+type VaultCapability = components['schemas']['VaultSecretScope']['capability'];
+type VaultPurpose = components['schemas']['VaultSecretScope']['purpose'];
+type SkillFileDraft = {
+  file: File;
+  path: string;
+  objectID: string;
+  objectKey: string;
+  uploadKey: string;
+  commitKey: string;
+  attachmentID?: string;
+};
+type SkillPreviewState = { data: SkillPreview; confirmKey: string };
+
+const skillFileLimit = 32;
+const skillTotalBytesLimit = 2 * 1024 * 1024;
+const skillFileBytesLimit = 512 * 1024;
+const attachmentChunkBytes = 4 * 1024 * 1024;
+const vaultPurposes: Array<{ value: VaultPurpose; label: string }> = [
+  { value: 'api_key', label: 'API 密钥' }, { value: 'access_token', label: '访问令牌' },
+  { value: 'refresh_token', label: '刷新令牌' }, { value: 'password', label: '密码' },
+  { value: 'ssh_private_key', label: 'SSH 私钥' }, { value: 'signing_secret', label: '签名密钥' },
+  { value: 'service_identity', label: '服务身份' },
+];
+const vaultCapabilities: Record<VaultTargetKind, VaultCapability[]> = {
+  host: ['computer.observe', 'computer.operate', 'host.command'],
+  device: ['computer.observe', 'computer.operate'],
+  workspace: ['workspace.read', 'workspace.write', 'workspace.sync', 'workspace.restore'],
+};
+const capabilityLabels: Record<VaultCapability, string> = {
+  'computer.observe': '观察电脑', 'computer.operate': '操作电脑', 'host.command': '执行电脑命令',
+  'workspace.read': '读取工作区', 'workspace.write': '写入工作区',
+  'workspace.sync': '同步工作区', 'workspace.restore': '恢复工作区',
+};
+const targetKindLabels: Record<VaultTargetKind, string> = { host: '云端电脑', device: '本机设备', workspace: '工作区' };
+
+function randomLibraryObjectID(): string {
+  const suffix = globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? `${Date.now()}${Math.random().toString(36).slice(2)}`;
+  return `skill-import-${suffix}`;
+}
+
+function pathsForSkillFiles(files: File[]): Array<{ file: File; path: string }> {
+  const sourcePaths = files.map((file) => (file.webkitRelativePath || file.name).replaceAll('\\', '/'));
+  const firstSegments = sourcePaths.map((path) => path.split('/')[0]);
+  const stripFolder = sourcePaths.every((path) => path.includes('/')) && firstSegments.every((segment) => segment === firstSegments[0]);
+  const paths = files.map((file, index) => {
+    const raw = sourcePaths[index] ?? '';
+    const relative = stripFolder ? raw.slice(raw.indexOf('/') + 1) : raw;
+    const path = relative.replace(/^\/+|\/+$/gu, '');
+    const parts = path.split('/');
+    if (!path || path.length > 240 || parts.some((part) => !part || part === '.' || part === '..')) {
+      throw new Error('文件路径无效；请重新选择技能文件夹。');
+    }
+    return { file, path };
+  }).sort((left, right) => left.path.localeCompare(right.path));
+  if (new Set(paths.map((item) => item.path)).size !== paths.length) throw new Error('所选文件包含重复路径，请重新整理后选择。');
+  if (!paths.some((item) => item.path === 'SKILL.md')) throw new Error('所选内容必须包含根目录的 SKILL.md 文件。');
+  if (paths.length > skillFileLimit) throw new Error(`一次最多导入 ${skillFileLimit} 个文件。`);
+  if (paths.some(({ file }) => file.size < 1 || file.size > skillFileBytesLimit)) throw new Error('每个技能文件需为 1 B 至 512 KiB。');
+  if (paths.reduce((total, item) => total + item.file.size, 0) > skillTotalBytesLimit) throw new Error('技能文件总大小不能超过 2 MiB。');
+  return paths;
+}
+
+function mediaTypeForSkillFile(file: File): string {
+  return file.type && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/iu.test(file.type)
+    ? file.type.toLowerCase() : 'application/octet-stream';
+}
+
+async function skillFileSha256(value: ArrayBuffer | Uint8Array): Promise<string> {
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  const stableBytes = new Uint8Array(bytes.byteLength);
+  stableBytes.set(bytes);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', stableBytes.buffer);
+  return [...new Uint8Array(digest)].map((part) => part.toString(16).padStart(2, '0')).join('');
+}
+
+async function uploadSkillFile(item: SkillFileDraft): Promise<string> {
+  const bytes = await item.file.arrayBuffer();
+  const digest = await skillFileSha256(bytes);
+  const mediaType = mediaTypeForSkillFile(item.file);
+  const object = await portalApi.replacePersonalObject('library_item', item.objectID, 0, {
+    name: item.file.name.slice(0, 255), kind: 'artifact', mime: mediaType, size_bytes: item.file.size,
+  }, item.objectKey);
+  const upload = await portalApi.createPersonalAttachmentUpload({
+    object_id: item.objectID, base_revision: object.result_revision, size_bytes: item.file.size, sha256: digest, media_type: mediaType,
+  }, item.uploadKey);
+  const expectedChunks = Math.ceil(bytes.byteLength / attachmentChunkBytes);
+  if (!['active', 'committed'].includes(upload.state) || upload.chunk_count !== expectedChunks || !Array.isArray(upload.received_sequences) ||
+    upload.received_sequences.some((sequence) => !Number.isSafeInteger(sequence) || sequence < 0 || sequence >= upload.chunk_count) ||
+    new Set(upload.received_sequences).size !== upload.received_sequences.length) {
+    throw new Error('附件上传进度无效，请重试。');
+  }
+  if (upload.state !== 'committed') {
+    const received = new Set(upload.received_sequences);
+    for (let offset = 0, sequence = 0; offset < bytes.byteLength; offset += attachmentChunkBytes, sequence += 1) {
+      if (received.has(sequence)) continue;
+      const chunk = bytes.slice(offset, Math.min(offset + attachmentChunkBytes, bytes.byteLength));
+      await portalApi.putPersonalAttachmentChunk(upload.upload_id, sequence, chunk, await skillFileSha256(chunk));
+    }
+  }
+  const receipt = await portalApi.commitPersonalAttachment(upload.upload_id, item.commitKey);
+  return receipt.attachment_id;
+}
+
+function PersonalExtensionsSettings() {
+  const queryClient = useQueryClient();
+  const skills = useQuery({ queryKey: ['personal-skills'], queryFn: async () => unwrapApiResponse(await api.GET('/api/skills')) });
+  const vault = useQuery({ queryKey: ['personal-vault-secrets'], queryFn: async () => unwrapApiResponse(await api.GET('/api/vault/secrets')) });
+  const hosts = useQuery({ queryKey: ['personal-vault-host-targets'], queryFn: portalApi.hosts });
+  const workspaces = useQuery({ queryKey: ['personal-vault-workspace-targets'], queryFn: portalApi.workspaces });
+  const clients = useQuery({ queryKey: ['personal-vault-device-targets'], queryFn: portalApi.clients });
+  const [selectedFiles, setSelectedFiles] = useState<SkillFileDraft[]>([]);
+  const [preview, setPreview] = useState<SkillPreviewState | null>(null);
+  const [previewExpired, setPreviewExpired] = useState(false);
+  const [previewRequestKey, setPreviewRequestKey] = useState(() => newIdempotencyKey());
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillError, setSkillError] = useState<string | null>(null);
+  const [skillNotice, setSkillNotice] = useState<string | null>(null);
+  const [vaultName, setVaultName] = useState('');
+  const [vaultValue, setVaultValue] = useState('');
+  const [vaultPurpose, setVaultPurpose] = useState<VaultPurpose>('api_key');
+  const [vaultTargetKey, setVaultTargetKey] = useState('');
+  const [vaultCapability, setVaultCapability] = useState<VaultCapability>('computer.observe');
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultNotice, setVaultNotice] = useState<string | null>(null);
+  const [vaultOneTimeValue, setVaultOneTimeValue] = useState<{ value: string; label: string } | null>(null);
+  const [selectedRotateSecret, setSelectedRotateSecret] = useState<VaultSecret | null>(null);
+  const [rotateValue, setRotateValue] = useState('');
+  const [pendingRevoke, setPendingRevoke] = useState<{ secret: VaultSecret; key: string } | null>(null);
+  const [createVaultKey, setCreateVaultKey] = useState(() => newIdempotencyKey());
+  const [rotateVaultKey, setRotateVaultKey] = useState(() => newIdempotencyKey());
+
+  useEffect(() => {
+    if (!vaultOneTimeValue) return;
+    const timeout = window.setTimeout(() => setVaultOneTimeValue(null), 60_000);
+    return () => window.clearTimeout(timeout);
+  }, [vaultOneTimeValue]);
+
+  useEffect(() => {
+    if (!preview || preview.data.state !== 'pending') return;
+    const expiresAt = Date.parse(preview.data.expires_at);
+    const maxTimerDelay = 2_147_483_647;
+    let timeout = 0;
+    const checkExpiry = () => {
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) setPreviewExpired(true);
+      else timeout = window.setTimeout(checkExpiry, Math.min(remaining, maxTimerDelay));
+    };
+    timeout = window.setTimeout(checkExpiry, Math.min(Math.max(0, expiresAt - Date.now()), maxTimerDelay));
+    return () => window.clearTimeout(timeout);
+  }, [preview]);
+
+  const targetOptions = [
+    ...(hosts.data?.items ?? []).map((host) => ({ kind: 'host' as const, id: host.id, label: host.name, capabilities: vaultCapabilities.host })),
+    ...(clients.data?.items ?? []).filter((client) => !client.revoked).map((client) => ({
+      kind: 'device' as const, id: client.id, label: `${client.display_name}（${client.platform}）`, capabilities: vaultCapabilities.device,
+    })),
+    ...(workspaces.data?.items ?? []).filter((workspace) => workspace.state === 'ready').map((workspace) => ({
+      kind: 'workspace' as const, id: workspace.id, label: workspace.name,
+      capabilities: workspace.is_read_only ? ['workspace.read'] as VaultCapability[] : vaultCapabilities.workspace,
+    })),
+  ];
+  const selectedTarget = targetOptions.find((target) => `${target.kind}:${target.id}` === vaultTargetKey);
+  const sourceQueries = [hosts, clients, workspaces];
+  const targetListPending = sourceQueries.some((query) => query.isPending);
+  const targetListFailures = sourceQueries.filter((query) => query.isError);
+  const vaultFormBlocked = targetListPending || targetListFailures.length > 0 || targetOptions.length === 0;
+
+  const chooseSkillFiles = (list: FileList | null) => {
+    setSkillError(null);
+    setSkillNotice(null);
+    setPreview(null);
+    setPreviewExpired(false);
+    setPreviewRequestKey(newIdempotencyKey());
+    try {
+      const normalized = pathsForSkillFiles(Array.from(list ?? []));
+      setSelectedFiles(normalized.map(({ file, path }) => ({
+        file, path, objectID: randomLibraryObjectID(), objectKey: newIdempotencyKey(),
+        uploadKey: newIdempotencyKey(), commitKey: newIdempotencyKey(),
+      })));
+    } catch (error) {
+      setSelectedFiles([]);
+      setSkillError(error instanceof Error ? error.message : '无法读取所选技能文件。');
+    }
+  };
+
+  const makeSkillPreview = async (refresh = false) => {
+    if (skillBusy || selectedFiles.length === 0) return;
+    setSkillBusy(true);
+    setSkillError(null);
+    setSkillNotice(null);
+    try {
+      let files = selectedFiles;
+      for (let index = 0; index < files.length; index += 1) {
+        const currentFile = files[index];
+        if (!currentFile || currentFile.attachmentID) continue;
+        const attachmentID = await uploadSkillFile(currentFile);
+        files = files.map((item, itemIndex) => itemIndex === index ? { ...item, attachmentID } : item);
+        setSelectedFiles(files);
+      }
+      const requestKey = refresh ? newIdempotencyKey() : previewRequestKey;
+      if (refresh) setPreviewRequestKey(requestKey);
+      const result = unwrapApiResponse(await api.POST('/api/skill-imports/preview', {
+        params: { header: { 'Idempotency-Key': requestKey } },
+        body: { files: files.map((item) => ({ path: item.path, attachment_id: item.attachmentID! })) },
+      }));
+      setPreview({ data: result, confirmKey: newIdempotencyKey() });
+      setPreviewExpired(result.state === 'expired' || Date.parse(result.expires_at) <= Date.now());
+      setSkillNotice('文件已完成上传，请核对下面的路径、大小和摘要后再导入。');
+    } catch (error) {
+      setSkillError(errorDetails(error).message);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const confirmSkillImport = async () => {
+    if (!preview || skillBusy || preview.data.state !== 'pending' || Date.parse(preview.data.expires_at) <= Date.now()) return;
+    setSkillBusy(true);
+    setSkillError(null);
+    setSkillNotice(null);
+    try {
+      const imported = unwrapApiResponse(await api.POST('/api/skill-imports', {
+        params: { header: { 'Idempotency-Key': preview.confirmKey } },
+        body: { preview_id: preview.data.preview_id, manifest_sha256: preview.data.manifest_sha256 },
+      }));
+      await queryClient.invalidateQueries({ queryKey: ['personal-skills'] });
+      setPreview(null);
+      setPreviewExpired(false);
+      setSelectedFiles([]);
+      setPreviewRequestKey(newIdempotencyKey());
+      setSkillNotice(`“${imported.name}”已导入并保持停用。你可以在下方核对技能信息并手动启用。`);
+    } catch (error) {
+      setSkillError(errorDetails(error).message);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const toggleSkill = async (skill: PersonalSkill) => {
+    if (skillBusy) return;
+    setSkillBusy(true);
+    setSkillError(null);
+    setSkillNotice(null);
+    try {
+      unwrapApiResponse(await api.POST('/api/skills/{id}/actions', {
+        params: { path: { id: skill.skill_id } },
+        body: { action: skill.enabled ? 'disable' : 'enable', expected_revision: skill.revision },
+      }));
+      await queryClient.invalidateQueries({ queryKey: ['personal-skills'] });
+    } catch (error) {
+      setSkillError(errorDetails(error).message);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const resetCreateVaultKey = () => setCreateVaultKey(newIdempotencyKey());
+  const resetRotateVaultKey = () => setRotateVaultKey(newIdempotencyKey());
+
+  const createVaultSecret = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (vaultBusy || !vaultName.trim() || !vaultValue || !selectedTarget || !selectedTarget.capabilities.includes(vaultCapability)) return;
+    const value = vaultValue;
+    setVaultBusy(true);
+    setVaultError(null);
+    setVaultNotice(null);
+    setVaultOneTimeValue(null);
+    try {
+      const result = unwrapApiResponse(await api.POST('/api/vault/secrets', {
+        params: { header: { 'Idempotency-Key': createVaultKey } },
+        body: { name: vaultName.trim(), scope: {
+          target_kind: selectedTarget.kind, target_id: selectedTarget.id, capability: vaultCapability, purpose: vaultPurpose,
+        }, value },
+      }));
+      setVaultOneTimeValue({ value, label: `“${result.secret.name}”本次提交的值` });
+      setVaultValue('');
+      setVaultName('');
+      resetCreateVaultKey();
+      await queryClient.invalidateQueries({ queryKey: ['personal-vault-secrets'] });
+      setVaultNotice('密钥已加密保存。服务端只返回元数据；本次填写值在此临时显示，关闭后无法再次读取。');
+    } catch (error) {
+      setVaultError(errorDetails(error).message);
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const rotateVaultSecret = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (vaultBusy || !selectedRotateSecret || !rotateValue) return;
+    const value = rotateValue;
+    setVaultBusy(true);
+    setVaultError(null);
+    setVaultNotice(null);
+    setVaultOneTimeValue(null);
+    try {
+      const result = unwrapApiResponse(await api.PUT('/api/vault/secrets/{id}', {
+        params: { path: { id: selectedRotateSecret.id }, header: { 'Idempotency-Key': rotateVaultKey } },
+        body: { expected_version: selectedRotateSecret.version, value },
+      }));
+      setVaultOneTimeValue({ value, label: `“${result.secret.name}”轮换时提交的值` });
+      setRotateValue('');
+      setSelectedRotateSecret(null);
+      resetRotateVaultKey();
+      await queryClient.invalidateQueries({ queryKey: ['personal-vault-secrets'] });
+      setVaultNotice('密钥已轮换，旧版本已失效。新值仅在此临时显示，关闭后无法再次读取。');
+    } catch (error) {
+      setVaultError(errorDetails(error).message);
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const revokeVaultSecret = async () => {
+    if (vaultBusy || !pendingRevoke) return;
+    setVaultBusy(true);
+    setVaultError(null);
+    setVaultNotice(null);
+    try {
+      unwrapApiResponse(await api.DELETE('/api/vault/secrets/{id}', {
+        params: { path: { id: pendingRevoke.secret.id }, header: { 'Idempotency-Key': pendingRevoke.key } },
+        body: { expected_version: pendingRevoke.secret.version },
+      }));
+      setPendingRevoke(null);
+      await queryClient.invalidateQueries({ queryKey: ['personal-vault-secrets'] });
+      setVaultNotice('密钥已撤销，不能再由受授权目标读取。');
+    } catch (error) {
+      setVaultError(errorDetails(error).message);
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  return <section className="account-settings-card" aria-labelledby="extensions-title">
+    <header className="account-settings-card-heading">
+      <h2 id="extensions-title">个人技能与密钥</h2>
+      <p>导入仅当前账号可用的技能，并管理按目标授权的加密密钥。</p>
+    </header>
+    <div className="account-settings-card-body account-settings-extensions-body">
+      <section className="account-settings-info-block" aria-labelledby="personal-skills-title">
+        <div>
+          <h3 id="personal-skills-title">导入技能</h3>
+          <p>选择含根目录 SKILL.md 的文件夹。文件会先保存到个人资源库，再生成可核对的导入清单；当前仅本人可用，不支持项目或成员共享。</p>
+        </div>
+        <label className="account-settings-file-picker">
+          <span>选择技能文件夹或文件</span>
+          <input type="file" multiple aria-label="选择技能文件夹或文件" onChange={(event) => {
+            chooseSkillFiles(event.currentTarget.files);
+            event.currentTarget.value = '';
+          }} ref={(element) => {
+            if (element && !element.hasAttribute('webkitdirectory')) element.setAttribute('webkitdirectory', '');
+          }} />
+        </label>
+        {selectedFiles.length > 0 && <p className="account-settings-inline-note">已选 {selectedFiles.length} 个文件，共 {formatBytes(selectedFiles.reduce((total, item) => total + item.file.size, 0))}。单文件上限 512 KiB，总量上限 2 MiB。</p>}
+        {skillError && <p className="notice notice-warning" role="alert">{skillError}</p>}
+        {skillNotice && <p className="notice notice-info" role="status">{skillNotice}</p>}
+        {preview && <div className="account-settings-skill-preview" aria-labelledby="skill-preview-title">
+          <h4 id="skill-preview-title">导入预览</h4>
+          <p>文件 {preview.data.file_count} 个 · 合计 {formatBytes(preview.data.total_bytes)} · 清单摘要 <code>{preview.data.manifest_sha256}</code></p>
+          <ul>
+            {preview.data.files.map((file) => <li key={file.path}><span>{file.path}</span><span>{formatBytes(file.size_bytes)}</span><code>{file.sha256}</code></li>)}
+          </ul>
+          <p>预览有效期至 <time dateTime={preview.data.expires_at}>{new Date(preview.data.expires_at).toLocaleString()}</time>。服务端会校验预览摘要后才导入。</p>
+          {preview.data.state === 'expired' || previewExpired
+            ? <button type="button" className="button button-secondary" disabled={skillBusy} onClick={() => void makeSkillPreview(true)}>重新生成预览</button>
+            : <button type="button" className="button button-primary" disabled={skillBusy || preview.data.state !== 'pending'} onClick={() => void confirmSkillImport()}>{skillBusy ? '正在导入…' : '确认导入并保持停用'}</button>}
+        </div>}
+        {!preview && <button type="button" className="button button-primary" disabled={skillBusy || selectedFiles.length === 0} onClick={() => void makeSkillPreview()}>{skillBusy ? '正在上传并生成预览…' : '上传文件并生成预览'}</button>}
+        {skills.isPending ? <p role="status" className="notice notice-info">正在读取已导入技能…</p>
+          : skills.isError ? <div className="notice notice-warning" role="alert">{errorDetails(skills.error).message}<button type="button" className="button button-secondary" onClick={() => void skills.refetch()}>重试</button></div>
+            : (skills.data ?? []).length === 0 ? <p className="account-settings-inline-note">还没有导入技能。</p>
+              : <ul className="account-settings-extension-list">{skills.data?.map((skill) => <li key={skill.skill_id}>
+                <div><strong>{skill.name}</strong><p>{skill.description || '暂无说明'} · 版本 {skill.version} · {skill.enabled ? '已启用' : '已停用'}</p><code>SHA-256 {skill.digest}</code></div>
+                <button type="button" className="button button-secondary" disabled={skillBusy} onClick={() => void toggleSkill(skill)}>{skill.enabled ? '停用' : '启用'}</button>
+              </li>)}</ul>}
+      </section>
+
+      <section className="account-settings-info-block" aria-labelledby="personal-vault-title">
+        <div>
+          <h3 id="personal-vault-title">密钥库</h3>
+          <p>密钥按账号和目标范围加密保存。当前管理接口不返回密钥值，且尚未接入 Agent 或第三方服务的自动注入。</p>
+        </div>
+        {targetListFailures.length > 0 && <p className="notice notice-warning" role="alert">无法读取部分授权目标；为避免选择不完整，此时不能创建密钥。<button type="button" className="button button-secondary" onClick={() => void Promise.all(sourceQueries.map((query) => query.refetch()))}>重试目标列表</button></p>}
+        {vaultError && <p className="notice notice-warning" role="alert">{vaultError}</p>}
+        {vaultNotice && <p className="notice notice-info" role="status">{vaultNotice}</p>}
+        {vaultOneTimeValue && <div className="account-settings-one-time-secret" role="status" aria-label="一次性密钥值">
+          <p>{vaultOneTimeValue.label}（60 秒后自动隐藏）：</p><code>{vaultOneTimeValue.value}</code>
+          <button type="button" className="button button-secondary" onClick={() => setVaultOneTimeValue(null)}>我已保存，隐藏此值</button>
+        </div>}
+        <form className="account-settings-vault-form" onSubmit={(event) => void createVaultSecret(event)}>
+          <label>密钥名称<input value={vaultName} maxLength={80} disabled={vaultFormBlocked} onChange={(event) => { setVaultName(event.target.value); resetCreateVaultKey(); }} required /></label>
+          <label>授权目标<select aria-label="授权目标" value={vaultTargetKey} disabled={vaultFormBlocked} onChange={(event) => {
+            const next = targetOptions.find((target) => `${target.kind}:${target.id}` === event.target.value);
+            setVaultTargetKey(event.target.value);
+            setVaultCapability(next?.capabilities[0] ?? 'computer.observe');
+            resetCreateVaultKey();
+          }} required>
+            <option value="">{targetListPending ? '正在读取授权目标…' : targetOptions.length ? '选择一个授权目标' : '没有可用的授权目标'}</option>
+            {targetOptions.map((target) => <option key={`${target.kind}:${target.id}`} value={`${target.kind}:${target.id}`}>{targetKindLabels[target.kind]}：{target.label}（{target.id}）</option>)}
+          </select></label>
+          <label>能力范围<select aria-label="能力范围" value={vaultCapability} disabled={!selectedTarget || vaultFormBlocked} onChange={(event) => { setVaultCapability(event.target.value as VaultCapability); resetCreateVaultKey(); }} required>
+            {selectedTarget?.capabilities.map((capability) => <option key={capability} value={capability}>{capabilityLabels[capability]}</option>)}
+          </select></label>
+          <label>密钥用途<select value={vaultPurpose} disabled={vaultFormBlocked} onChange={(event) => { setVaultPurpose(event.target.value as VaultPurpose); resetCreateVaultKey(); }}>
+            {vaultPurposes.map((purpose) => <option key={purpose.value} value={purpose.value}>{purpose.label}</option>)}
+          </select></label>
+          <label className="account-settings-vault-value">密钥值<input type="password" autoComplete="new-password" value={vaultValue} maxLength={32768} disabled={vaultFormBlocked} onChange={(event) => { setVaultValue(event.target.value); resetCreateVaultKey(); }} required /></label>
+          <button type="submit" className="button button-primary" disabled={vaultBusy || vaultFormBlocked || !selectedTarget || !vaultName.trim() || !vaultValue || !selectedTarget.capabilities.includes(vaultCapability)}>{vaultBusy ? '正在保存…' : '加密保存密钥'}</button>
+        </form>
+        {selectedRotateSecret && <form className="account-settings-vault-form account-settings-vault-rotate" onSubmit={(event) => void rotateVaultSecret(event)}>
+          <h4>轮换“{selectedRotateSecret.name}”</h4>
+          <label>新密钥值<input type="password" autoComplete="new-password" value={rotateValue} maxLength={32768} onChange={(event) => { setRotateValue(event.target.value); resetRotateVaultKey(); }} required /></label>
+          <div><button type="submit" className="button button-primary" disabled={vaultBusy || !rotateValue}>确认轮换</button><button type="button" className="button button-secondary" onClick={() => { setSelectedRotateSecret(null); setRotateValue(''); resetRotateVaultKey(); }}>取消</button></div>
+        </form>}
+        {pendingRevoke && <div className="account-settings-revoke-confirm" role="alertdialog" aria-label="确认撤销密钥">
+          <p>撤销“{pendingRevoke.secret.name}”后，授权目标将不能再读取该密钥。</p>
+          <button type="button" className="button button-danger" disabled={vaultBusy} onClick={() => void revokeVaultSecret()}>{vaultBusy ? '正在撤销…' : '确认撤销'}</button>
+          <button type="button" className="button button-secondary" disabled={vaultBusy} onClick={() => setPendingRevoke(null)}>取消</button>
+        </div>}
+        {vault.isPending ? <p role="status" className="notice notice-info">正在读取密钥元数据…</p>
+          : vault.isError ? <div className="notice notice-warning" role="alert">{errorDetails(vault.error).message}<button type="button" className="button button-secondary" onClick={() => void vault.refetch()}>重试</button></div>
+            : (vault.data ?? []).length === 0 ? <p className="account-settings-inline-note">还没有保存密钥。</p>
+              : <ul className="account-settings-extension-list">{vault.data?.map((secret) => <li key={secret.id}>
+                <div><strong>{secret.name}</strong><p>{targetKindLabels[secret.scope.target_kind]} {secret.scope.target_id} · {capabilityLabels[secret.scope.capability]} · {secret.status === 'active' ? '有效' : '已撤销'} · 版本 {secret.version}</p><span>{vaultPurposes.find((purpose) => purpose.value === secret.scope.purpose)?.label ?? secret.scope.purpose}</span></div>
+                {secret.status === 'active' && <div className="account-settings-row-actions">
+                  <button type="button" className="button button-secondary" disabled={vaultBusy} onClick={() => { setSelectedRotateSecret(secret); setRotateValue(''); resetRotateVaultKey(); }}>轮换</button>
+                  <button type="button" className="button button-secondary" disabled={vaultBusy} onClick={() => setPendingRevoke({ secret, key: newIdempotencyKey() })}>撤销</button>
+                </div>}
+              </li>)}</ul>}
+      </section>
+    </div>
+  </section>;
+}
+
 const roleLabels: Record<string, string> = {
   user: '普通用户', admin: '管理员', super_admin: '超级管理员',
 };
@@ -154,6 +598,7 @@ const roleLabels: Record<string, string> = {
 const accountSections = [
   { id: 'account', title: '账号' },
   { id: 'personal-data', title: '个人数据' },
+  { id: 'extensions', title: '扩展能力' },
 ] as const;
 type AccountSectionID = typeof accountSections[number]['id'];
 
@@ -201,6 +646,9 @@ export function AccountSettings() {
     </section>
     <section className="account-settings-panel" role="tabpanel" id="account-settings-panel-personal-data" aria-labelledby="account-settings-tab-personal-data" hidden={activeSection !== 'personal-data'}>
       {loadedSections.has('personal-data') && <PersonalSyncSettings />}
+    </section>
+    <section className="account-settings-panel" role="tabpanel" id="account-settings-panel-extensions" aria-labelledby="account-settings-tab-extensions" hidden={activeSection !== 'extensions'}>
+      {loadedSections.has('extensions') && <PersonalExtensionsSettings />}
     </section>
   </section>;
 }

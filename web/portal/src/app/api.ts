@@ -794,6 +794,25 @@ export const portalApi = {
   scheduleRuns: async (id: string, query: NonNullable<operations['listScheduleRuns']['parameters']['query']> = {}) => unwrapApiResponse(await api.GET('/api/schedules/{id}/runs', {
     params: { path: { id }, query: { limit: 100, ...query } },
   })),
+  eventTriggers: async () => unwrapApiResponse(await api.GET('/api/event-triggers')),
+  createEventTrigger: async (body: components['schemas']['CreateEventTriggerRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/event-triggers', { params: { header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  updateEventTrigger: async (id: string, body: components['schemas']['UpdateEventTriggerRequest']) =>
+    unwrapApiResponse(await api.PATCH('/api/event-triggers/{id}', { params: { path: { id } }, body })),
+  eventTriggerAction: async (id: string, body: components['schemas']['EventTriggerActionRequest']) =>
+    unwrapApiResponse(await api.POST('/api/event-triggers/{id}/actions', { params: { path: { id } }, body })),
+  eventTriggerDeliveries: async (id: string, limit = 50) => unwrapApiResponse(await api.GET('/api/event-triggers/{id}/deliveries', {
+    params: { path: { id }, query: { limit } },
+  })),
+  monitors: async (query: NonNullable<operations['listMonitors']['parameters']['query']> = {}) =>
+    unwrapApiResponse(await api.GET('/api/monitors', { params: { query: { limit: 100, ...query } } })),
+  createMonitor: async (body: components['schemas']['CreateMonitorRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/monitors', { params: { header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  monitorAction: async (id: string, body: components['schemas']['MonitorControlRequest'], idempotencyKey = newIdempotencyKey()) =>
+    unwrapApiResponse(await api.POST('/api/monitors/{id}/actions', { params: { path: { id }, header: { 'Idempotency-Key': idempotencyKey } }, body })),
+  monitorObservations: async (id: string, limit = 50) => unwrapApiResponse(await api.GET('/api/monitors/{id}/observations', {
+    params: { path: { id }, query: { limit } },
+  })),
   modelConnections: async () => unwrapApiResponse(await api.GET('/api/model-connections')),
   createModelConnection: async (body: components['schemas']['CreateModelConnectionRequest']) => unwrapApiResponse(await api.POST('/api/model-connections', { body })),
   updateModelConnection: async (id: string, body: operations['updateModelConnection']['requestBody']['content']['application/json']) => unwrapApiResponse(await api.PUT('/api/model-connections/{id}', { params: { path: { id } }, body })),

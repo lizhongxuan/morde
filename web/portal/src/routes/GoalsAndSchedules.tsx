@@ -8,6 +8,7 @@ import { errorDetails, portalApi } from '../app/api';
 import { useNetworkReadNotice } from '../app/use-network-read-notice';
 import { ScreenPagination } from '../components/ScreenPagination';
 import { FloatingError, FloatingNotice } from '../components/FloatingError';
+import './GoalsAndSchedules.css';
 
 type GoalBody = components['schemas']['GoalBody'];
 type GoalStep = components['schemas']['GoalStep'];
@@ -18,6 +19,15 @@ type ScheduleRun = components['schemas']['ScheduleRun'];
 type ScheduleCreateRequest = components['schemas']['ScheduleCreateRequest'];
 type ScheduleUpdateRequest = components['schemas']['ScheduleUpdateRequest'];
 type ScheduleFields = Omit<ScheduleCreateRequest, 'observation' | 'host_id'> & { host_id?: string | null };
+type EventTrigger = components['schemas']['EventTrigger'];
+type Monitor = components['schemas']['Monitor'];
+type MonitorCondition = components['schemas']['MonitorCondition'];
+type MonitorAction = components['schemas']['MonitorAction'];
+type MonitorActionKind = Exclude<MonitorAction['kind'], 'create_task'>;
+type MonitorTaskCondition = components['schemas']['MonitorTaskCondition'];
+type MonitorAgentState = NonNullable<MonitorTaskCondition['expected_agent_state']>;
+type Conversation = Awaited<ReturnType<typeof portalApi.conversations>>['items'][number];
+type Workspace = Awaited<ReturnType<typeof portalApi.workspaces>>['items'][number];
 type ScheduleStatusChange = { id: string; expectedVersion: number } & (
   | { action: 'enable' | 'disable'; currentRunAction?: undefined; expectedRunID?: undefined }
   | { action: 'disable'; currentRunAction: 'continue'; expectedRunID?: undefined }
@@ -83,7 +93,7 @@ function scheduleStatusLabel(status: Schedule['status']) {
 }
 
 function runStatusLabel(status: ScheduleRun['status']) {
-  return ({ queued: '排队中', running: '运行中', waiting_user: '等待你确认', pausing: '正在暂停', paused: '已暂停', stopping: '正在停止', completed: '已完成', failed: '失败', cancelled: '已取消', skipped: '已跳过', missed: '错过' })[status];
+  return ({ queued: '排队中', running: '运行中', waiting_user: '等待你确认', pausing: '正在暂停', paused: '已暂停', stopping: '正在停止', completed: '已完成', failed: '失败', cancelled: '已取消', skipped: '已跳过', missed: '错过', followup_pending: '等待一次后续跟进', followup_dispatched: '已启动一次后续跟进', followup_paused: '一次后续跟进已暂停', followup_unknown: '一次后续跟进状态未知' })[status];
 }
 
 function skipReasonLabel(reason: NonNullable<ScheduleRun['skip_reason']>) {
@@ -124,7 +134,9 @@ export function GoalsAndSchedules() {
   const client = useQueryClient();
   const location = useLocation();
   const search = new URLSearchParams(location.search);
-  const activeView = search.get('view') === 'schedules' ? 'schedules' : 'goals';
+  const selectedView = search.get('view');
+  const activeView: 'goals' | 'schedules' | 'events' | 'monitors' = selectedView === 'schedules' || selectedView === 'events' || selectedView === 'monitors'
+    ? selectedView : 'goals';
   const scheduleLinkID = activeView === 'schedules' ? search.get('schedule') : null;
   const focusedScheduleID = scheduleLinkID && /^j[a-z0-9]{7}$/.test(scheduleLinkID) ? scheduleLinkID : null;
   const [goalFormOpen, setGoalFormOpen] = useState(false);
@@ -143,10 +155,11 @@ export function GoalsAndSchedules() {
     queryFn: ({ pageParam }) => portalApi.goals(pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor || undefined,
+    enabled: activeView === 'goals',
   });
   const schedules = useInfiniteQuery({
     queryKey: ['schedules'],
-    enabled: scheduleLinkID === null,
+    enabled: activeView === 'schedules' && scheduleLinkID === null,
     queryFn: ({ pageParam }) => portalApi.schedules(pageParam ? { cursor: pageParam } : {}),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor || undefined,
@@ -158,18 +171,18 @@ export function GoalsAndSchedules() {
     getNextPageParam: (page) => page.next_cursor || undefined,
     enabled: activeView === 'schedules',
   });
-  const hosts = useQuery({ queryKey: ['hosts'], queryFn: portalApi.hosts });
+  const hosts = useQuery({ queryKey: ['hosts'], queryFn: portalApi.hosts, enabled: activeView === 'schedules' });
   const preferences = useQuery({ queryKey: ['user-preferences'], queryFn: portalApi.preferences, retry: false, enabled: activeView === 'schedules' });
-  const models = useQuery({ queryKey: ['available-models'], queryFn: loadAvailableModels });
+  const models = useQuery({ queryKey: ['available-models'], queryFn: loadAvailableModels, enabled: activeView === 'schedules' });
   const goalDetail = useQuery({
     queryKey: ['goals', 'detail', expandedGoalID],
     queryFn: () => portalApi.getGoal(expandedGoalID!),
-    enabled: Boolean(expandedGoalID),
+    enabled: activeView === 'goals' && Boolean(expandedGoalID),
   });
   const scheduleDetail = useQuery({
     queryKey: ['schedules', 'detail', focusedScheduleID],
     queryFn: () => portalApi.getSchedule(focusedScheduleID!),
-    enabled: Boolean(focusedScheduleID),
+    enabled: activeView === 'schedules' && Boolean(focusedScheduleID),
     retry: false,
     staleTime: 0,
     refetchOnMount: 'always',
@@ -183,7 +196,7 @@ export function GoalsAndSchedules() {
     queryFn: ({ pageParam }) => portalApi.scheduleRuns(expandedScheduleID!, pageParam ? { cursor: pageParam } : {}),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor || undefined,
-    enabled: Boolean(expandedScheduleID && (!focusedScheduleID || focusedSchedule)),
+    enabled: activeView === 'schedules' && Boolean(expandedScheduleID && (!focusedScheduleID || focusedSchedule)),
   });
   const readFailures = [
     { failed: goals.isError, error: goals.error, retry: () => goals.isFetchNextPageError ? goals.fetchNextPage() : goals.refetch() },
@@ -310,6 +323,9 @@ export function GoalsAndSchedules() {
       : scheduleVersionChanged(scheduleAction.error) ? '计划已有更新，本次操作未执行。请查看当前版本后再操作。' : null
     : null;
   const goalWriteError = goalCreate.error ?? goalUpdate.error ?? goalDelete.error ?? goalStatus.error;
+
+  if (activeView === 'events') return <EventTriggersPanel />;
+  if (activeView === 'monitors') return <MonitorsPanel />;
 
   return <section className="goals-grid">
     <section className="connection-section" aria-labelledby="goals-title" hidden={activeView !== 'goals'}>
@@ -479,6 +495,547 @@ export function GoalsAndSchedules() {
       {scheduleLinkID === null && schedules.hasNextPage && <button type="button" className="button button-secondary schedule-load-more" disabled={schedules.isFetchingNextPage} onClick={() => void schedules.fetchNextPage()}>{schedules.isFetchingNextPage ? '正在加载…' : '加载更多计划'}</button>}
     </section>
   </section>;
+}
+
+const webhookActionEventTypes = ['external_confirmation', 'resource_changed', 'workspace_changed', 'device_online', 'connector_state_changed'] as const;
+const eventTriggerInstruction = '匹配事件后，仅继续由签名载荷指定的现有等待。';
+
+type EventTriggerEditorFields = Pick<components['schemas']['CreateEventTriggerRequest'], 'name' | 'target_conversation_id' | 'event_types'> & {
+  action_event_type: string;
+};
+
+function EventTriggersPanel() {
+  const client = useQueryClient();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editingID, setEditingID] = useState<string | null>(null);
+  const [deliveryTriggerID, setDeliveryTriggerID] = useState<string | null>(null);
+  const [oneTimeSecret, setOneTimeSecret] = useState<{ triggerID: string; value: string } | null>(null);
+  const [secretMessage, setSecretMessage] = useState('');
+  const [copyMessage, setCopyMessage] = useState('');
+  const triggers = useQuery({ queryKey: ['event-triggers'], queryFn: portalApi.eventTriggers, retry: false });
+  const deliveries = useQuery({
+    queryKey: ['event-triggers', deliveryTriggerID, 'deliveries'],
+    queryFn: () => portalApi.eventTriggerDeliveries(deliveryTriggerID!),
+    enabled: Boolean(deliveryTriggerID), retry: false,
+  });
+  const showEditor = createOpen || Boolean(editingID);
+  const conversations = useInfiniteQuery({
+    queryKey: ['event-trigger-conversations'],
+    queryFn: ({ pageParam }) => portalApi.conversations(pageParam, 100),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor || undefined,
+    enabled: showEditor,
+  });
+  const conversationItems = conversations.data?.pages.flatMap((page) => page.items) ?? [];
+  const create = useMutation({
+    mutationFn: (fields: EventTriggerEditorFields) => portalApi.createEventTrigger({
+      ...fields, action: 'wake_wait', instruction: eventTriggerInstruction, allowed_tools: [], resource_ids: [],
+    }),
+    gcTime: 0,
+    onSuccess: async (result) => {
+      setCreateOpen(false);
+      setSecretMessage(result.secret ? '' : '服务端没有返回本次密钥；请轮换密钥后再保存。');
+      if (result.secret) setOneTimeSecret({ triggerID: result.trigger.id, value: result.secret });
+      await client.invalidateQueries({ queryKey: ['event-triggers'] });
+    },
+  });
+  const update = useMutation({
+    mutationFn: ({ trigger, fields }: { trigger: EventTrigger; fields: EventTriggerEditorFields }) => portalApi.updateEventTrigger(trigger.id, {
+      ...fields, expected_revision: trigger.revision, action: 'wake_wait', instruction: trigger.instruction,
+      allowed_tools: [], resource_ids: [], ...(trigger.expires_at ? { expires_at: trigger.expires_at } : {}),
+    }),
+    onSuccess: async () => {
+      setEditingID(null);
+      await client.invalidateQueries({ queryKey: ['event-triggers'] });
+    },
+  });
+  const action = useMutation({
+    mutationFn: ({ trigger, value }: { trigger: EventTrigger; value: components['schemas']['EventTriggerActionRequest']['action'] }) =>
+      portalApi.eventTriggerAction(trigger.id, { action: value, expected_revision: trigger.revision }),
+    gcTime: 0,
+    onSuccess: async (result, variables) => {
+      if (variables.value === 'rotate_secret') {
+        setOneTimeSecret(null);
+        setCopyMessage('');
+        if ('trigger' in result && result.secret) {
+          setSecretMessage('');
+          setOneTimeSecret({ triggerID: result.trigger.id, value: result.secret });
+        } else setSecretMessage('服务端没有返回新密钥；当前密钥可能已失效，请重试轮换。');
+      }
+      await client.invalidateQueries({ queryKey: ['event-triggers'] });
+    },
+  });
+  const triggerItems = triggers.data?.items ?? [];
+  const activeEdit = triggerItems.find((trigger) => trigger.id === editingID) ?? null;
+
+  return <section className="om-capability-page" aria-labelledby="event-triggers-title">
+    <section className="connection-section">
+      <div className="connection-section-heading">
+        <div><h2 id="event-triggers-title">外部事件</h2><p>接收经过签名验证的事件，并继续它指定的现有等待。</p></div>
+        <button type="button" className="button button-primary om-create-button" onClick={() => { setCreateOpen((open) => !open); setEditingID(null); }}>{createOpen ? '收起' : '＋ 新建事件入口'}</button>
+      </div>
+      <div className="om-protocol-info" role="note">
+        <p><strong>可用入站方式：</strong>Morde 通用签名 JSON；GitHub <code>repository_dispatch</code>（需配置完整签名头）。服务端当前不保存来源协议绑定。</p>
+        <p><strong>事件筛选：</strong>通用方式按正文的 <code>event_type</code> 匹配；GitHub 方式的筛选值应包含 <code>repository_dispatch</code>。</p>
+        <p><strong>通用方式字段：</strong>请求需有 <code>event_type</code>、<code>task_id</code>、<code>task_revision</code>、<code>wait_sequence</code>，并提供 <code>X-Morde-Webhook-Timestamp</code>、<code>X-Morde-Webhook-Delivery-ID</code>、<code>X-Morde-Webhook-Signature</code>。</p>
+        <p><strong>GitHub 方式字段：</strong><code>X-GitHub-Event</code> 必须是 <code>repository_dispatch</code>；<code>client_payload</code> 需包含任务 ID、修订版本和等待序号，并提供 <code>X-GitHub-Delivery</code> 与 <code>X-Hub-Signature-256</code>。</p>
+        <p>此入口只支持恢复签名载荷指定的现有等待。新建任务和只发消息暂未接通；HTTP 202 只表示事件已接收，不代表等待已恢复或任务已完成。</p>
+      </div>
+      {secretMessage && <FloatingError inline className="om-inline-error" role="alert">{secretMessage}</FloatingError>}
+      {oneTimeSecret && <div className="om-secret-reveal" role="status" aria-label="一次性 Webhook 密钥">
+        <h3>请立即保存这把密钥</h3>
+        <p>密钥只在创建或轮换成功后显示一次。关闭后不能再次查看，只能重新轮换。</p>
+        <span>接收地址</span><code className="om-secret-endpoint">{window.location.origin}/hooks/{oneTimeSecret.triggerID}</code>
+        <span>签名密钥</span><code className="om-secret-value">{oneTimeSecret.value}</code>
+        <div className="om-secret-actions">
+          <button type="button" className="button button-secondary" onClick={() => void copyToClipboard(oneTimeSecret.value).then((ok) => setCopyMessage(ok ? '密钥已复制。' : '复制失败，请手动保存后关闭。'))}>复制密钥</button>
+          <button type="button" className="button button-secondary" onClick={() => void copyToClipboard(`${window.location.origin}/hooks/${oneTimeSecret.triggerID}`).then((ok) => setCopyMessage(ok ? '接收地址已复制。' : '复制失败，请手动复制接收地址。'))}>复制接收地址</button>
+          <button type="button" className="button button-primary" onClick={() => { setOneTimeSecret(null); setCopyMessage(''); }}>我已保存，关闭</button>
+        </div>
+        {copyMessage && <p role="status">{copyMessage}</p>}
+      </div>}
+      {createOpen && <EventTriggerEditor
+        conversations={conversationItems}
+        conversationsLoading={conversations.isPending}
+        conversationsHasMore={conversations.hasNextPage}
+        conversationsLoadingMore={conversations.isFetchingNextPage}
+        onLoadMoreConversations={() => void conversations.fetchNextPage()}
+        busy={create.isPending}
+        onCancel={() => { setCreateOpen(false); create.reset(); }}
+        onSubmit={(fields) => { setOneTimeSecret(null); setSecretMessage(''); create.mutate(fields); }}
+      />}
+      {create.error && <FloatingError inline className="om-inline-error" role="alert">无法创建事件入口：{errorDetails(create.error).message}</FloatingError>}
+      {update.error && <FloatingError inline className="om-inline-error" role="alert">无法保存事件入口：{errorDetails(update.error).message}</FloatingError>}
+      {action.error && <FloatingError inline className="om-inline-error" role="alert">无法更新事件入口：{errorDetails(action.error).message}</FloatingError>}
+      {triggers.isPending ? <div className="loading-card" role="status">正在读取事件入口…</div>
+        : triggers.isError && !triggers.data ? <FloatingError inline className="error-card" role="alert">无法读取事件入口：{errorDetails(triggers.error).message}<button type="button" className="button button-secondary" onClick={() => void triggers.refetch()}>重试</button></FloatingError>
+          : <div className="om-event-cards">{triggerItems.length === 0 ? <div className="empty-card"><p>还没有外部事件入口。</p></div>
+            : triggerItems.map((trigger) => <article className="schedule-card" key={trigger.id}>
+              <div className="schedule-card-heading"><div><h3>{trigger.name}</h3><span className={`status om-status ${trigger.enabled ? 'status-running' : ''}`}>{trigger.enabled ? '已启用' : '已停用'}</span></div><span className="muted">配置版本 {trigger.revision} · 密钥版本 {trigger.secret_version}</span></div>
+              <div className="om-event-meta"><span>事件类型：{trigger.event_types.join('、')}</span><span>动作：继续匹配的现有等待 · 对话已绑定</span><span>密钥：{trigger.has_secret ? '可用' : '不可用'}</span></div>
+              {activeEdit?.id === trigger.id && <EventTriggerEditor
+                key={`${trigger.id}:${trigger.revision}`}
+                initial={trigger}
+                conversations={conversationItems}
+                conversationsLoading={conversations.isPending}
+                conversationsHasMore={conversations.hasNextPage}
+                conversationsLoadingMore={conversations.isFetchingNextPage}
+                onLoadMoreConversations={() => void conversations.fetchNextPage()}
+                busy={update.isPending}
+                onCancel={() => { setEditingID(null); update.reset(); }}
+                onSubmit={(fields) => update.mutate({ trigger, fields })}
+              />}
+              <div className="schedule-actions om-control-row">
+                <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => { setEditingID((current) => current === trigger.id ? null : trigger.id); setCreateOpen(false); }}>{editingID === trigger.id ? '收起编辑' : '编辑配置'}</button>
+                <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => action.mutate({ trigger, value: trigger.enabled ? 'disable' : 'enable' })}>{trigger.enabled ? '停用' : '启用'}</button>
+                <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => action.mutate({ trigger, value: 'rotate_secret' })}>轮换密钥</button>
+                <button type="button" className="button button-secondary" onClick={() => setDeliveryTriggerID((current) => current === trigger.id ? null : trigger.id)}>{deliveryTriggerID === trigger.id ? '收起投递状态' : '投递状态'}</button>
+              </div>
+              {deliveryTriggerID === trigger.id && <div className="om-delivery-list" aria-label={`${trigger.name}投递状态`}>
+                <button type="button" className="button button-small button-secondary" disabled={deliveries.isFetching} onClick={() => void deliveries.refetch()}>{deliveries.isFetching ? '正在刷新…' : '刷新投递状态'}</button>
+                {deliveries.isPending && <p role="status">正在读取投递状态…</p>}
+                {deliveries.isError && <FloatingError inline role="alert">无法读取投递状态：{errorDetails(deliveries.error).message}<button type="button" className="button button-secondary" onClick={() => void deliveries.refetch()}>重试</button></FloatingError>}
+                {deliveries.data?.items.length === 0 && <p>还没有投递记录。</p>}
+                {deliveries.data?.items.map((delivery) => <div className="om-delivery-row" key={delivery.receipt_id}>
+                  <span>{delivery.event_type} · {eventDeliveryStatusLabel(delivery.status)}</span>
+                  <span>收到：{formatDate(delivery.received_at)} · 尝试 {delivery.attempts} 次</span>
+                  <span>{delivery.error_code ? eventDeliveryErrorLabel(delivery.error_code) : delivery.dispatched_at ? `完成：${formatDate(delivery.dispatched_at)}` : `更新：${formatDate(delivery.updated_at)}`}</span>
+                </div>)}
+                <p className="om-field-help">这里只展示事件类型、状态和时间；原始事件正文不会显示。</p>
+              </div>}
+            </article>)}</div>}
+      {triggers.isError && triggers.data && <FloatingError inline className="error-inline" role="alert">事件入口刷新失败，仍显示最近一次确认的数据。{errorDetails(triggers.error).message}<button type="button" className="button button-secondary" onClick={() => void triggers.refetch()}>重试</button></FloatingError>}
+    </section>
+  </section>;
+}
+
+function EventTriggerEditor({ initial, conversations, conversationsLoading, conversationsHasMore, conversationsLoadingMore, onLoadMoreConversations, busy, onCancel, onSubmit }: {
+  initial?: EventTrigger;
+  conversations: Conversation[];
+  conversationsLoading: boolean;
+  conversationsHasMore: boolean;
+  conversationsLoadingMore: boolean;
+  onLoadMoreConversations: () => void;
+  busy: boolean;
+  onCancel: () => void;
+  onSubmit: (fields: EventTriggerEditorFields) => void;
+}) {
+  const [name, setName] = useState(initial?.name ?? '');
+  const [conversationID, setConversationID] = useState(initial?.target_conversation_id ?? '');
+  const [eventTypesText, setEventTypesText] = useState(initial?.event_types.join('\n') ?? '');
+  const [actionEventType, setActionEventType] = useState(initial?.action_event_type ?? 'external_confirmation');
+  const [formError, setFormError] = useState('');
+  const selectedConversationID = conversationID || conversations[0]?.id || '';
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const eventTypes = [...new Set(eventTypesText.split(/[\n,]/u).map((value) => value.trim()).filter(Boolean))];
+    if (eventTypes.length < 1 || eventTypes.length > 32 || eventTypes.some((value) => value.length > 96)) {
+      setFormError('请填写 1 到 32 个事件类型，每个不超过 96 个字符。');
+      return;
+    }
+    if (!selectedConversationID) {
+      setFormError('请先创建一个对话，再绑定事件入口。');
+      return;
+    }
+    setFormError('');
+    onSubmit({ name: name.trim(), target_conversation_id: selectedConversationID, event_types: eventTypes, action_event_type: actionEventType });
+  };
+  return <form className="form-card form-stack om-form-card" onSubmit={submit}>
+    <h3>{initial ? '编辑事件入口' : '新建外部事件入口'}</h3>
+    <div className="om-form-grid">
+      <label>入口名称<input value={name} maxLength={80} required onChange={(event) => setName(event.target.value)} placeholder="例如：部署完成通知" /></label>
+      <label>接收后关联的对话<select value={selectedConversationID} required onChange={(event) => setConversationID(event.target.value)}>
+        <option value="">请选择对话</option>{conversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title || '新对话'}</option>)}
+      </select>{conversationsLoading && <span className="om-field-help">正在读取对话…</span>}</label>
+      <label className="om-form-wide">事件类型筛选<textarea value={eventTypesText} maxLength={3072} rows={3} required onChange={(event) => setEventTypesText(event.target.value)} placeholder={'每行一个，例如：\nrepository_dispatch\nrelease.published'} /><span className="om-filter-help">通用方式按 <code>event_type</code> 匹配；GitHub <code>repository_dispatch</code> 请填写此名称。最多 32 种类型。</span></label>
+      <label>匹配后发出的等待事件<select value={actionEventType} onChange={(event) => setActionEventType(event.target.value)}>{webhookActionEventTypes.map((value) => <option key={value} value={value}>{webhookWaitEventLabel(value)}</option>)}</select></label>
+      <label>唯一动作<select value="wake_wait" disabled><option value="wake_wait">继续已有等待</option></select><span className="om-field-help">服务端目前只接通此动作；不会新建任务或只发送消息。</span></label>
+      <p className="om-protocol-info om-form-wide">事件载荷必须由提供方按页面说明签名，并包含现有等待任务所需的标识。密钥仅在创建或轮换后显示一次。</p>
+    </div>
+    {formError && <FloatingError inline role="alert">{formError}</FloatingError>}
+    <div className="om-form-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onCancel}>取消</button><button type="submit" className="button button-primary" disabled={busy || conversationsLoading || conversations.length === 0}>{busy ? '保存中…' : initial ? '保存配置' : '创建入口'}</button></div>
+    {conversationsHasMore && <button type="button" className="button button-secondary" disabled={conversationsLoadingMore} onClick={onLoadMoreConversations}>{conversationsLoadingMore ? '正在加载…' : '加载更多对话'}</button>}
+    {!conversationsLoading && conversations.length === 0 && <FloatingNotice className="notice-warning">当前没有可用对话，请先在对话页创建一个对话。</FloatingNotice>}
+  </form>;
+}
+
+function eventDeliveryStatusLabel(status: components['schemas']['EventTriggerDeliverySummary']['status']) {
+  return ({ pending: '等待处理', ignored: '已忽略', pending_review: '等待复核', processing: '处理中', dispatched: '已发送到等待', failed: '处理失败', unknown: '状态未知' })[status];
+}
+
+function eventDeliveryErrorLabel(code: string) {
+  const labels: Record<string, string> = {
+    action_not_supported: '当前事件动作暂不支持', event_type_mismatch: '事件类型与筛选不一致', github_event_unsupported: 'GitHub 目前只支持 repository_dispatch',
+    payload_invalid: '签名载荷缺少等待任务信息', trigger_changed: '入口已变更或停用，事件未继续', wait_event_invalid: '等待事件无效', wait_not_current: '目标等待已结束或已变化',
+  };
+  return labels[code] ?? '处理未成功，请检查事件入口和目标等待';
+}
+
+function webhookWaitEventLabel(value: string) {
+  return ({ external_confirmation: '外部确认', resource_changed: '资源变化', workspace_changed: '工作区变化', device_online: '设备上线', connector_state_changed: '连接状态变化' })[value] ?? value;
+}
+
+async function copyToClipboard(value: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function MonitorsPanel() {
+  const client = useQueryClient();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [observationsMonitorID, setObservationsMonitorID] = useState<string | null>(null);
+  const monitors = useInfiniteQuery({
+    queryKey: ['monitors'],
+    queryFn: ({ pageParam }) => portalApi.monitors(pageParam ? { cursor: pageParam, limit: 100 } : { limit: 100 }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor || undefined,
+  });
+  const conversations = useInfiniteQuery({
+    queryKey: ['monitor-conversations'],
+    queryFn: ({ pageParam }) => portalApi.conversations(pageParam, 100),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.next_cursor || undefined,
+    enabled: createOpen,
+  });
+  const workspaces = useQuery({ queryKey: ['monitor-workspaces'], queryFn: portalApi.workspaces, enabled: createOpen, retry: false });
+  const hosts = useQuery({ queryKey: ['monitor-hosts'], queryFn: portalApi.hosts, enabled: createOpen, retry: false });
+  const observations = useQuery({
+    queryKey: ['monitors', observationsMonitorID, 'observations'],
+    queryFn: () => portalApi.monitorObservations(observationsMonitorID!),
+    enabled: Boolean(observationsMonitorID), retry: false,
+  });
+  const create = useMutation({
+    mutationFn: (body: components['schemas']['CreateMonitorRequest']) => portalApi.createMonitor(body),
+    onSuccess: async () => {
+      setCreateOpen(false);
+      await client.invalidateQueries({ queryKey: ['monitors'] });
+    },
+  });
+  const control = useMutation({
+    mutationFn: ({ monitor, value }: { monitor: Monitor; value: components['schemas']['MonitorControlRequest']['action'] }) =>
+      portalApi.monitorAction(monitor.id, { action: value, expected_version: monitor.version }),
+    onSuccess: async () => { await client.invalidateQueries({ queryKey: ['monitors'] }); },
+  });
+  const conversationItems = conversations.data?.pages.flatMap((page) => page.items) ?? [];
+  const workspaceItems = workspaces.data?.items ?? [];
+  const hostItems = hosts.data?.items ?? [];
+  const monitorItems = monitors.data?.pages.flatMap((page) => page.items) ?? [];
+
+  return <section className="om-capability-page" aria-labelledby="monitors-title">
+    <section className="connection-section">
+      <div className="connection-section-heading">
+        <div><h2 id="monitors-title">条件监控</h2><p>按条件观察文件或任务状态，达到条件后执行一次指定动作。</p></div>
+        <div className="inline-actions">
+          <button type="button" className="button button-secondary" disabled={monitors.isFetching} onClick={() => void monitors.refetch()}>{monitors.isFetching ? '正在刷新…' : '刷新状态'}</button>
+          <button type="button" className="button button-primary om-create-button" onClick={() => setCreateOpen((open) => !open)}>{createOpen ? '收起' : '＋ 新建条件监控'}</button>
+        </div>
+      </div>
+      <div className="notice notice-info">条件监控会按所选条件检查。定时计划和对话里的 <code>check_back</code> 是按时间触发的后续跟进；<code>check_back</code> 不会在等待期间持续检查条件。</div>
+      {createOpen && <MonitorEditor
+        conversations={conversationItems}
+        conversationsLoading={conversations.isPending}
+        conversationsHasMore={conversations.hasNextPage}
+        conversationsLoadingMore={conversations.isFetchingNextPage}
+        onLoadMoreConversations={() => void conversations.fetchNextPage()}
+        workspaces={workspaceItems}
+        workspacesLoading={workspaces.isPending}
+        hosts={hostItems}
+        hostsLoading={hosts.isPending}
+        busy={create.isPending}
+        onCancel={() => { setCreateOpen(false); create.reset(); }}
+        onSubmit={(body) => create.mutate(body)}
+      />}
+      {create.error && <FloatingError inline className="om-inline-error" role="alert">无法创建监控：{errorDetails(create.error).message}</FloatingError>}
+      {control.error && <FloatingError inline className="om-inline-error" role="alert">无法更新监控：{errorDetails(control.error).message}</FloatingError>}
+      {monitors.isPending && !monitors.data ? <div className="loading-card" role="status">正在读取监控…</div>
+        : monitors.isError && !monitors.data ? <FloatingError inline className="error-card" role="alert">无法读取监控：{errorDetails(monitors.error).message}<button type="button" className="button button-secondary" onClick={() => void monitors.refetch()}>重试</button></FloatingError>
+          : <div className="om-monitor-cards">{monitorItems.length === 0 ? <div className="empty-card"><p>还没有条件监控。</p></div>
+            : monitorItems.map((monitor) => <article className="schedule-card" key={monitor.id}>
+              <div className="schedule-card-heading"><div><h3>{monitorConditionSummary(monitor.condition)}</h3><span className={`status om-status ${monitor.status === 'enabled' ? 'status-running' : monitor.status === 'satisfied' ? 'status-ready' : ''}`}>{monitorStatusLabel(monitor.status)}</span></div><span className="muted">版本 {monitor.version}</span></div>
+              <div className="om-monitor-meta"><span>{monitorPolicyLabel(monitor.policy)} · 到期：{formatDate(monitor.policy.expires_at)}</span><span>满足后：{monitorActionLabel(monitor.action)} · 对话已关联</span><span>下次检查：{monitor.next_check_at ? formatDate(monitor.next_check_at) : '暂无排定检查'}</span></div>
+              {monitor.last_observation && <p className={`notice ${monitor.last_observation.outcome === 'uncheckable' ? 'notice-warning' : monitor.last_observation.outcome === 'satisfied' ? 'notice-success' : 'notice-info'}`}>
+                最近检查：{monitorOutcomeLabel(monitor.last_observation.outcome)} · {formatDate(monitor.last_observation.checked_at)}
+                {monitor.last_observation.reason ? ` · ${monitorReasonLabel(monitor.last_observation.reason)}` : ''}
+                {monitor.last_observation.evidence.state_code ? ` · ${monitorStateLabel(monitor.last_observation.evidence.state_code)}` : ''}
+                {monitor.last_observation.evidence.response_truncated ? ' · 检查结果已截断' : ''}
+              </p>}
+              <div className="schedule-actions om-control-row">
+                {monitor.status === 'enabled' && <button type="button" className="button button-secondary" disabled={control.isPending} onClick={() => control.mutate({ monitor, value: 'pause' })}>暂停</button>}
+                {monitor.status === 'paused' && <button type="button" className="button button-secondary" disabled={control.isPending} onClick={() => control.mutate({ monitor, value: 'resume' })}>继续</button>}
+                {['enabled', 'paused'].includes(monitor.status) && <button type="button" className="button button-danger-quiet" disabled={control.isPending} onClick={() => control.mutate({ monitor, value: 'stop' })}>停止</button>}
+                <button type="button" className="button button-secondary" onClick={() => setObservationsMonitorID((current) => current === monitor.id ? null : monitor.id)}>{observationsMonitorID === monitor.id ? '收起检查记录' : '检查记录'}</button>
+              </div>
+              {observationsMonitorID === monitor.id && <div className="om-observation-list" aria-label="监控检查记录">
+                <button type="button" className="button button-small button-secondary" disabled={observations.isFetching} onClick={() => void observations.refetch()}>{observations.isFetching ? '正在刷新…' : '刷新检查记录'}</button>
+                {observations.isPending && <p role="status">正在读取检查记录…</p>}
+                {observations.isError && <FloatingError inline role="alert">无法读取检查记录：{errorDetails(observations.error).message}<button type="button" className="button button-secondary" onClick={() => void observations.refetch()}>重试</button></FloatingError>}
+                {observations.data?.items.length === 0 && <p>还没有检查记录。</p>}
+                {observations.data?.items.map((item, index) => <div className="om-observation-row" key={`${item.checked_at}:${index}`}>
+                  <span>{monitorOutcomeLabel(item.outcome)}{item.reason ? ` · ${monitorReasonLabel(item.reason)}` : ''}</span>
+                  <span>{item.evidence.state_code ? monitorStateLabel(item.evidence.state_code) : '没有更多核实信息'}</span>
+                  <span>{formatDate(item.checked_at)}</span>
+                </div>)}
+                <p className="om-field-help">检查记录只保存有限状态与核实信息，不含文件内容、网页正文或进程输出。</p>
+              </div>}
+            </article>)}</div>}
+      {monitors.isError && monitors.data && <FloatingError inline className="error-inline" role="alert">监控刷新失败，仍显示最近一次确认的数据。{errorDetails(monitors.error).message}<button type="button" className="button button-secondary" onClick={() => void monitors.refetch()}>重试</button></FloatingError>}
+      {monitors.hasNextPage && <button type="button" className="button button-secondary schedule-load-more" disabled={monitors.isFetchingNextPage} onClick={() => void monitors.fetchNextPage()}>{monitors.isFetchingNextPage ? '正在加载…' : '加载更多监控'}</button>}
+    </section>
+  </section>;
+}
+
+function MonitorEditor({ conversations, conversationsLoading, conversationsHasMore, conversationsLoadingMore, onLoadMoreConversations,
+  workspaces, workspacesLoading, hosts, hostsLoading, busy, onCancel, onSubmit }: {
+  conversations: Conversation[];
+  conversationsLoading: boolean;
+  conversationsHasMore: boolean;
+  conversationsLoadingMore: boolean;
+  onLoadMoreConversations: () => void;
+  workspaces: Workspace[];
+  workspacesLoading: boolean;
+  hosts: Host[];
+  hostsLoading: boolean;
+  busy: boolean;
+  onCancel: () => void;
+  onSubmit: (body: components['schemas']['CreateMonitorRequest']) => void;
+}) {
+  const [conversationID, setConversationID] = useState('');
+  const [conditionKind, setConditionKind] = useState<MonitorCondition['kind']>('file');
+  const [workspaceID, setWorkspaceID] = useState('');
+  const [filePath, setFilePath] = useState('');
+  const [filePredicate, setFilePredicate] = useState<components['schemas']['MonitorFileCondition']['predicate']>('appears');
+  const [processHostID, setProcessHostID] = useState('');
+  const [processPID, setProcessPID] = useState('');
+  const [processStartIdentity, setProcessStartIdentity] = useState('');
+  const [processPredicate, setProcessPredicate] = useState<components['schemas']['MonitorProcessCondition']['predicate']>('exits');
+  const [webURL, setWebURL] = useState('https://');
+  const [webText, setWebText] = useState('');
+  const [webPredicate, setWebPredicate] = useState<components['schemas']['MonitorWebCondition']['predicate']>('contains');
+  const [taskID, setTaskID] = useState('');
+  const [taskRevision, setTaskRevision] = useState('1');
+  const [taskSubject, setTaskSubject] = useState<MonitorTaskCondition['subject']>('task');
+  const [taskState, setTaskState] = useState<components['schemas']['TaskStatus']>('completed');
+  const [agentSessionID, setAgentSessionID] = useState('');
+  const [agentState, setAgentState] = useState<MonitorAgentState>('succeeded');
+  const [policyMode, setPolicyMode] = useState<components['schemas']['MonitorPolicy']['mode']>('once');
+  const [checkInterval, setCheckInterval] = useState(60);
+  const [expiresAt, setExpiresAt] = useState(defaultMonitorExpiry());
+  const [actionKind, setActionKind] = useState<MonitorActionKind>('notify');
+  const [actionTaskID, setActionTaskID] = useState('');
+  const [actionTaskRevision, setActionTaskRevision] = useState('1');
+  const [actionWaitSequence, setActionWaitSequence] = useState('1');
+  const [actionEventType, setActionEventType] = useState('external_confirmation');
+  const [formError, setFormError] = useState('');
+  const selectedConversationID = conversationID || conversations[0]?.id || '';
+  const workspaceSelection = workspaceID || workspaces.find((workspace) => workspace.state === 'ready')?.id || '';
+  const processHostSelection = processHostID || hosts.find((host) => host.state === 'running')?.id || '';
+  const unsupportedReason = conditionKind === 'web'
+    ? null
+    : conditionKind === 'process'
+      ? '当前服务尚未接入进程身份读取能力；保存后检查会显示“不可检查”，不会判断进程是否存在。'
+      : null;
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedConversationID) { setFormError('请先创建一个对话，再创建条件监控。'); return; }
+    const expiry = new Date(expiresAt);
+    if (!Number.isFinite(expiry.getTime())) { setFormError('请选择有效的到期时间。'); return; }
+    let condition: MonitorCondition;
+    if (conditionKind === 'file') {
+      if (!workspaceSelection) { setFormError('当前没有可用工作区，无法创建文件监控。'); return; }
+      condition = { kind: 'file', file: { root: { kind: 'workspace', id: workspaceSelection }, path: filePath.trim(), predicate: filePredicate } };
+    } else if (conditionKind === 'process') {
+      if (!processHostSelection) { setFormError('当前没有运行中的云端电脑，无法设置进程目标。'); return; }
+      condition = { kind: 'process', process: { target: { kind: 'host', id: processHostSelection }, pid: Number(processPID), start_identity: processStartIdentity.trim(), predicate: processPredicate } };
+    } else if (conditionKind === 'web') {
+      let targetURL: URL;
+      try { targetURL = new URL(webURL.trim()); }
+      catch { setFormError('请输入有效的 HTTPS 网页地址。'); return; }
+      if (targetURL.protocol !== 'https:' || !targetURL.hostname || targetURL.username || targetURL.password || targetURL.hash) {
+        setFormError('网页条件只接受不含账号信息或片段的 HTTPS 地址。');
+        return;
+      }
+      condition = { kind: 'web', web: { url: webURL.trim(), text: webText.trim(), predicate: webPredicate } };
+    } else {
+      const revision = Number(taskRevision);
+      condition = { kind: 'task', task: {
+        task_id: taskID.trim(), task_revision: revision, subject: taskSubject,
+        ...(taskSubject === 'task' ? { expected_task_state: taskState } : { agent_session_id: agentSessionID.trim(), expected_agent_state: agentState }),
+      } };
+    }
+    let action: MonitorAction;
+    if (actionKind === 'notify') action = { kind: 'notify', conversation_id: selectedConversationID };
+    else action = { kind: 'resume_wait', task_id: actionTaskID.trim(), task_revision: Number(actionTaskRevision), wait_sequence: Number(actionWaitSequence), event_type: actionEventType };
+    const policy: components['schemas']['MonitorPolicy'] = policyMode === 'once'
+      ? { mode: 'once', expires_at: expiry.toISOString() }
+      : { mode: 'repeat', check_interval_seconds: Number(checkInterval), expires_at: expiry.toISOString() };
+    setFormError('');
+    onSubmit({ conversation_id: selectedConversationID, condition, policy, action });
+  };
+  return <form className="form-card form-stack om-form-card" onSubmit={submit}>
+    <h3>新建条件监控</h3>
+    <div className="om-form-grid">
+      <label>关联对话<select value={selectedConversationID} required onChange={(event) => setConversationID(event.target.value)}><option value="">请选择对话</option>{conversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title || '新对话'}</option>)}</select>{conversationsLoading && <span className="om-field-help">正在读取对话…</span>}</label>
+      <label>观察条件<select value={conditionKind} onChange={(event) => setConditionKind(event.target.value as MonitorCondition['kind'])}><option value="file">工作区文件</option><option value="task">任务或 Agent 状态</option><option value="web">网页文本</option><option value="process">进程状态</option></select></label>
+      {conditionKind === 'file' && <>
+        <label>工作区<select value={workspaceSelection} required onChange={(event) => setWorkspaceID(event.target.value)}><option value="">请选择可用工作区</option>{workspaces.filter((workspace) => workspace.state === 'ready').map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}</select>{workspacesLoading && <span className="om-field-help">正在读取工作区…</span>}</label>
+        <label>相对文件路径<input value={filePath} maxLength={1024} required onChange={(event) => setFilePath(event.target.value)} placeholder="reports/status.txt" /></label>
+        <label>条件<select value={filePredicate} onChange={(event) => setFilePredicate(event.target.value as typeof filePredicate)}><option value="appears">文件出现</option><option value="disappears">文件消失</option><option value="changes">文件内容发生变化</option></select><span className="om-field-help">消失和变化会在创建时由服务端读取并保存基线；不会把文件内容写入检查记录。</span></label>
+      </>}
+      {conditionKind === 'process' && <>
+        <label>云端电脑<select value={processHostSelection} required onChange={(event) => setProcessHostID(event.target.value)}><option value="">请选择运行中的电脑</option>{hosts.filter((host) => host.state === 'running').map((host) => <option key={host.id} value={host.id}>{host.name || '云端电脑'}</option>)}</select>{hostsLoading && <span className="om-field-help">正在读取云端电脑…</span>}</label>
+        <label>进程 PID<input type="number" min={1} required value={processPID} onChange={(event) => setProcessPID(event.target.value)} /></label>
+        <label>进程启动身份<input value={processStartIdentity} maxLength={128} required onChange={(event) => setProcessStartIdentity(event.target.value)} /></label>
+        <label>条件<select value={processPredicate} onChange={(event) => setProcessPredicate(event.target.value as typeof processPredicate)}><option value="runs">进程运行中</option><option value="exits">进程已退出</option></select></label>
+        {unsupportedReason && <div className="notice notice-warning om-form-wide">{unsupportedReason}</div>}
+      </>}
+      {conditionKind === 'web' && <>
+        <label className="om-form-wide">公开网页 HTTPS 地址<input type="url" value={webURL} maxLength={2048} required onChange={(event) => setWebURL(event.target.value)} /></label>
+        <label>匹配文本<input value={webText} maxLength={2048} required onChange={(event) => setWebText(event.target.value)} /></label>
+        <label>条件<select value={webPredicate} onChange={(event) => setWebPredicate(event.target.value as typeof webPredicate)}><option value="contains">包含文本</option><option value="not_contains">不包含文本</option></select></label>
+        <div className="notice notice-info om-form-wide">支持可访问的公开 HTTPS 网页，最多扫描 12 个页面、每页 1200 个字符。超过范围或读取失败时会显示“暂时无法检查”；检查记录不包含网页正文。</div>
+      </>}
+      {conditionKind === 'task' && <>
+        <label>任务 ID<input value={taskID} minLength={8} maxLength={8} required onChange={(event) => setTaskID(event.target.value)} placeholder="q1234567" /></label>
+        <label>任务修订版本<input type="number" min={1} required value={taskRevision} onChange={(event) => setTaskRevision(event.target.value)} /></label>
+        <label>观察对象<select value={taskSubject} onChange={(event) => setTaskSubject(event.target.value as typeof taskSubject)}><option value="task">任务状态</option><option value="agent">Agent 状态</option></select></label>
+        {taskSubject === 'task' ? <label>目标状态<select value={taskState} onChange={(event) => setTaskState(event.target.value as typeof taskState)}>{monitorTaskStates.map((value) => <option key={value} value={value}>{taskStateLabel(value)}</option>)}</select></label>
+          : <><label>Agent 会话标识<input value={agentSessionID} maxLength={128} required onChange={(event) => setAgentSessionID(event.target.value)} /></label><label>Agent 目标状态<select value={agentState} onChange={(event) => setAgentState(event.target.value as typeof agentState)}>{monitorAgentStates.map((value) => <option key={value} value={value}>{agentStateLabel(value)}</option>)}</select></label></>}
+      </>}
+      <fieldset className="fieldset om-form-wide"><legend>检查频率与有效期</legend>
+        <div className="om-choice-row"><label><input type="radio" name="monitor-mode" checked={policyMode === 'once'} onChange={() => setPolicyMode('once')} />检查一次</label><label><input type="radio" name="monitor-mode" checked={policyMode === 'repeat'} onChange={() => setPolicyMode('repeat')} />重复检查</label></div>
+        {policyMode === 'repeat' && <label>检查间隔（秒）<input type="number" min={10} max={86400} required value={checkInterval} onChange={(event) => setCheckInterval(Number(event.target.value))} /></label>}
+        <label>到期时间<input type="datetime-local" required value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} /><span className="om-field-help">监控最长有效期为 90 天。</span></label>
+      </fieldset>
+      <label className="om-form-wide">满足条件后<select value={actionKind} onChange={(event) => setActionKind(event.target.value as typeof actionKind)}><option value="notify">通知关联对话</option><option value="resume_wait">继续已有等待</option></select></label>
+      {actionKind === 'resume_wait' && <>
+        <label>等待任务 ID<input value={actionTaskID} minLength={8} maxLength={8} required onChange={(event) => setActionTaskID(event.target.value)} placeholder="q1234567" /></label>
+        <label>等待任务修订版本<input type="number" min={0} required value={actionTaskRevision} onChange={(event) => setActionTaskRevision(event.target.value)} /></label>
+        <label>等待序号<input type="number" min={1} required value={actionWaitSequence} onChange={(event) => setActionWaitSequence(event.target.value)} /></label>
+        <label>等待事件<select value={actionEventType} onChange={(event) => setActionEventType(event.target.value)}>{webhookActionEventTypes.map((value) => <option key={value} value={value}>{webhookWaitEventLabel(value)}</option>)}</select></label>
+        <p className="om-field-help om-form-wide">只会继续填写了相同任务、修订版本和等待序号的现有等待。</p>
+      </>}
+    </div>
+    {formError && <FloatingError inline role="alert">{formError}</FloatingError>}
+    <div className="om-form-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onCancel}>取消</button><button type="submit" className="button button-primary" disabled={busy || conversationsLoading || (conditionKind === 'file' && workspacesLoading) || (conditionKind === 'process' && hostsLoading) || conversations.length === 0}>{busy ? '创建中…' : '创建监控'}</button></div>
+    {conversationsHasMore && <button type="button" className="button button-secondary" disabled={conversationsLoadingMore} onClick={onLoadMoreConversations}>{conversationsLoadingMore ? '正在加载…' : '加载更多对话'}</button>}
+    {conversations.length === 0 && !conversationsLoading && <FloatingNotice className="notice-warning">当前没有可用对话，请先在对话页创建一个对话。</FloatingNotice>}
+  </form>;
+}
+
+const monitorTaskStates: components['schemas']['TaskStatus'][] = ['queued', 'running', 'waiting_user', 'pausing', 'paused', 'cancelling', 'completed', 'failed', 'cancelled'];
+const monitorAgentStates: MonitorAgentState[] = ['queued', 'running', 'waiting_user', 'succeeded', 'failed', 'cancelled'];
+
+function monitorStatusLabel(status: Monitor['status']) {
+  return ({ enabled: '监控中', paused: '已暂停', satisfied: '条件已满足', expired: '已到期', stopped: '已停止' })[status];
+}
+
+function monitorOutcomeLabel(outcome: components['schemas']['MonitorObservation']['outcome']) {
+  return ({ unknown: '状态未知', unsatisfied: '条件尚未满足', satisfied: '已确认条件满足', uncheckable: '暂时无法检查' })[outcome];
+}
+
+function monitorReasonLabel(reason: string) {
+  const labels: Record<string, string> = {
+    web_probe_unavailable: '公网网页读取器未配置或暂不可用；系统没有读取网页。',
+    process_probe_unavailable: '进程检查能力尚未接入；系统没有检查进程。',
+    host_file_root_unavailable: '当前没有可用的电脑文件读取能力。',
+    target_unavailable: '目标当前不可用或已失去授权。',
+    authorization_unavailable: '读取目标所需的授权暂不可用。',
+    root_unavailable: '工作区暂时无法访问。',
+    file_unavailable: '文件暂时无法访问。',
+    file_absent: '目标文件目前不存在。',
+    file_too_large: '目标文件超过检查大小限制。',
+    file_changed_during_read: '文件在检查期间发生变化，请稍后重试。',
+    baseline_missing: '未能建立文件基线。',
+    baseline_unconfirmed: '文件基线尚未确认。',
+    baseline_mismatch: '文件基线已变化，尚不能确认目标条件。',
+    resource_probe_unavailable: '当前目标检查能力暂不可用。',
+    expired: '监控已到期。',
+    condition_unsupported: '当前条件暂不支持检查。',
+    predicate_unsupported: '当前检查方式暂不支持。',
+  };
+  return labels[reason] ?? '系统暂时无法核实目标，请检查目标状态和授权。';
+}
+
+function monitorStateLabel(stateCode: string) {
+  return ({ present: '文件存在', absent: '文件不存在', changed: '文件已变化', baseline_present: '基线文件仍存在' })[stateCode] ?? '已记录有限状态';
+}
+
+function monitorConditionSummary(condition: MonitorCondition) {
+  if (condition.kind === 'file') return `工作区文件 · ${condition.file.path} · ${filePredicateLabel(condition.file.predicate)}`;
+  if (condition.kind === 'process') return `进程状态 · ${condition.process.predicate === 'runs' ? '运行中' : '已退出'}`;
+  if (condition.kind === 'web') return `网页文本 · ${condition.web.predicate === 'contains' ? '包含指定文本' : '不包含指定文本'}`;
+  return condition.task.subject === 'task' ? `任务状态 · ${taskStateLabel(condition.task.expected_task_state ?? 'completed')}` : `Agent 状态 · ${agentStateLabel(condition.task.expected_agent_state ?? 'running')}`;
+}
+
+function monitorPolicyLabel(policy: Monitor['policy']) {
+  return policy.mode === 'once' ? '单次检查' : `每 ${policy.check_interval_seconds ?? 0} 秒重复检查`;
+}
+
+function monitorActionLabel(action: MonitorAction) {
+  if (action.kind === 'notify') return '通知关联对话';
+  if (action.kind === 'resume_wait') return '继续已有等待';
+  return '当前版本不支持此动作';
+}
+
+function filePredicateLabel(predicate: components['schemas']['MonitorFileCondition']['predicate']) {
+  return ({ appears: '文件出现', disappears: '文件消失', changes: '内容变化' })[predicate];
+}
+
+function taskStateLabel(value: components['schemas']['TaskStatus']) {
+  return ({ queued: '排队中', running: '运行中', waiting_user: '等待你输入', pausing: '正在暂停', paused: '已暂停', cancelling: '正在停止', completed: '已完成', failed: '失败', cancelled: '已取消' })[value];
+}
+
+function agentStateLabel(value: MonitorAgentState) {
+  return ({ queued: '排队中', running: '运行中', waiting_user: '等待输入', succeeded: '已完成', failed: '失败', cancelled: '已取消' })[value];
+}
+
+function defaultMonitorExpiry() {
+  const date = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}T${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 function GoalEditorForm({ initial, busy, onCancel, onSubmit }: { initial?: GoalBody; busy: boolean; onCancel: () => void; onSubmit: (body: GoalBody) => void }) {

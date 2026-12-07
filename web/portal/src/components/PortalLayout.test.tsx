@@ -142,6 +142,18 @@ describe('PortalLayout', () => {
     expect(screen.queryByRole('button', { name: /侧边栏/ })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['/goals?view=events', '外部事件', '/goals?view=events'],
+    ['/goals?view=monitors', '条件监控', '/goals?view=monitors'],
+  ])('selects the %s work page in the primary navigation', (path, label, href) => {
+    renderPortalLayout(path);
+    const workNavigation = screen.getByRole('navigation', { name: '工作导航' });
+    const link = within(workNavigation).getByRole('link', { name: label });
+    expect(link).toHaveAttribute('href', href);
+    expect(link).toHaveAttribute('aria-current', 'page');
+    expect(link).toHaveClass('active');
+  });
+
   it('keeps settings and logout inside the account menu and confirms before signing out', () => {
     const { container } = renderPortalLayout('/assistant');
     const accountMenu = container.querySelector('details.morde-account-menu') as HTMLDetailsElement;
