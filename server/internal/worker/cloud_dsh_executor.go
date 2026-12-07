@@ -30,6 +30,7 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/task"
 )
 
@@ -875,9 +876,19 @@ func openCloudDSHTaskSummary(value task.Task, contextValue *task.ConversationCon
 }
 
 func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, true)
+}
+
+// cloudDSHLegacyDelegateTool reconstructs the pre-consult schema so sessions
+// whose DSH checkpoints pin that definition can still be restored safely.
+func cloudDSHLegacyDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefinition {
+	return cloudDSHDelegateToolDefinition(available, false)
+}
+
+func cloudDSHDelegateToolDefinition(available []app.AgentToolDefinition, includeConsultDescription bool) app.AgentToolDefinition {
 	toolNames := make([]string, 0, len(available))
 	for _, tool := range available {
-		if tool.Name != cloudDSHDelegateToolName && tool.Name != "ask_user" && !tool.WaitCapable &&
+		if tool.Name != cloudDSHDelegateToolName && tool.Name != cloudDSHConsultModeMarker && tool.Name != "ask_user" && !tool.WaitCapable &&
 			tool.Name != app.CloudDSHPlanVerificationToolName {
 			toolNames = append(toolNames, tool.Name)
 		}
@@ -895,7 +906,11 @@ func cloudDSHDelegateTool(available []app.AgentToolDefinition) app.AgentToolDefi
 		"required":             []string{"title", "objective", "tool_names"},
 		"additionalProperties": false,
 	})
-	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHDelegateToolName, Description: "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools.",
+	description := "Delegate a bounded task to a resumable child Agent with a selected subset of the current Task tools."
+	if includeConsultDescription {
+		description += " For a read-only consultation, prefix title with the exact marker [consult] followed by a space (for example, [consult] Review API design). The server checks the selected tools against a read-only allowlist and makes the consult Agent a leaf without delegation or job controls. Titles without that marker retain normal work behavior."
+	}
+	return app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHDelegateToolName, Description: description,
 		Parameters: parameters}}
 }
 
@@ -981,6 +996,7 @@ func cloudDSHJobTool(name string) bool {
 }
 
 type cloudDSHDelegateArguments struct {
+	Mode            string   `json:"-"`
 	Title           string   `json:"title"`
 	Objective       string   `json:"objective"`
 	ToolNames       []string `json:"tool_names"`
@@ -997,9 +1013,14 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 		arguments.ToolNames == nil || len(arguments.ToolNames) > 64 {
 		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent request is invalid")
 	}
+	mode, title, validTitle := cloudDSHDelegateTitleMode(arguments.Title)
+	if !validTitle {
+		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent title mode is invalid")
+	}
+	arguments.Mode, arguments.Title = mode, title
 	selected := make(map[string]struct{}, len(arguments.ToolNames))
 	for _, name := range arguments.ToolNames {
-		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || cloudDSHJobTool(name) ||
+		if !cloudDSHID.MatchString(name) || name == cloudDSHDelegateToolName || name == cloudDSHConsultModeMarker || cloudDSHJobTool(name) ||
 			name == cloudDSHResultEvidenceToolName || name == "ask_user" || name == app.CloudDSHPlanVerificationToolName {
 			return cloudDSHDelegateArguments{}, nil, errors.New("child Agent tool selection is invalid")
 		}
@@ -1018,8 +1039,45 @@ func validateCloudDSHDelegateArguments(raw []byte, parentDefinitions []app.Agent
 	if len(selected) != 0 {
 		return cloudDSHDelegateArguments{}, nil, errors.New("child Agent requested a tool outside the parent authorization")
 	}
+	if arguments.Mode == "consult" {
+		for _, definition := range definitions {
+			if !cloudDSHConsultToolAllowed(definition) {
+				return cloudDSHDelegateArguments{}, nil, errors.New("consult child Agent requested a tool outside the read-only allowlist")
+			}
+		}
+	}
 	sort.Slice(definitions, func(i, j int) bool { return definitions[i].Name < definitions[j].Name })
 	return arguments, definitions, nil
+}
+
+func cloudDSHDelegateTitleMode(title string) (string, string, bool) {
+	title = strings.TrimSpace(title)
+	if strings.HasPrefix(title, "[consult]") {
+		if !strings.HasPrefix(title, "[consult] ") {
+			return "", "", false
+		}
+		title = strings.TrimSpace(strings.TrimPrefix(title, "[consult] "))
+		if title == "" {
+			return "", "", false
+		}
+		return "consult", title, true
+	}
+	return "work", title, title != ""
+}
+
+func cloudDSHConsultToolAllowed(definition app.AgentToolDefinition) bool {
+	if definition.WaitCapable || definition.MCPConnectorID != "" || definition.MCPRemoteToolName != "" {
+		return false
+	}
+	switch definition.Name {
+	case "morde_web_search", "morde_web_read":
+		return definition.RequiredScope == identity.ScopeTaskSubmit
+	case "morde_read_task_attachment", "morde_workspace_list", "morde_workspace_read",
+		"morde_workspace_search", "morde_workspace_read_range", "morde_impact_map", "morde_task_activity":
+		return definition.RequiredScope == identity.ScopeTaskRead
+	default:
+		return false
+	}
 }
 
 // ExecuteTask leaves completion pending unless the stop receipt and the

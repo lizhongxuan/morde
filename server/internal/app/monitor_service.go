@@ -38,12 +38,20 @@ type CreateMonitorCommand struct {
 }
 
 type MonitorStore interface {
+	FindMonitorCreateReplay(context.Context, IdempotencyRecord) (monitor.Record, bool, error)
 	CreateMonitor(context.Context, monitor.Record, IdempotencyRecord) (monitor.Record, bool, error)
 	GetMonitor(context.Context, string, string) (monitor.Record, error)
 	ListMonitors(context.Context, string, monitor.Status, PageRequest) (MonitorPage, error)
 	ControlMonitor(context.Context, string, string, monitor.ControlAction, int64, IdempotencyRecord) (monitor.Record, error)
 	ClaimDueMonitors(context.Context, int32, string, time.Duration) ([]monitor.Record, error)
 	CommitMonitorObservation(context.Context, string, string, monitor.Lease, monitor.Observation, time.Duration) (monitor.Record, bool, error)
+}
+
+// MonitorFileBaselineProvider captures the current server-observed state of a
+// file before a monitor is persisted. Client supplied hashes are never treated
+// as evidence of the initial state.
+type MonitorFileBaselineProvider interface {
+	CaptureFileBaseline(context.Context, string, monitor.FileCondition) (monitor.FileBaseline, error)
 }
 
 type MonitorOptions struct {
@@ -54,9 +62,10 @@ type MonitorOptions struct {
 }
 
 type MonitorService struct {
-	store      MonitorStore
-	authorizer MonitorAuthorizationValidator
-	options    MonitorOptions
+	store            MonitorStore
+	authorizer       MonitorAuthorizationValidator
+	baselineProvider MonitorFileBaselineProvider
+	options          MonitorOptions
 }
 
 func NewMonitorService(store MonitorStore, authorizer MonitorAuthorizationValidator, options MonitorOptions) (*MonitorService, error) {
@@ -81,6 +90,14 @@ func NewMonitorService(store MonitorStore, authorizer MonitorAuthorizationValida
 		return nil, domain.InvalidArgument("monitor_options", "monitor service limits are invalid")
 	}
 	return &MonitorService{store: store, authorizer: authorizer, options: options}, nil
+}
+
+func (service *MonitorService) SetFileBaselineProvider(provider MonitorFileBaselineProvider) error {
+	if service == nil || provider == nil {
+		return domain.NewError(domain.CodeInvalidArgument, "monitor file baseline provider is required")
+	}
+	service.baselineProvider = provider
+	return nil
 }
 
 func (service *MonitorService) Create(ctx context.Context, ownerID string, command CreateMonitorCommand, idempotencyKey string) (monitor.Record, bool, error) {
@@ -108,11 +125,28 @@ func (service *MonitorService) Create(ctx context.Context, ownerID string, comma
 	if err := command.Policy.Validate(); err != nil {
 		return monitor.Record{}, false, domain.InvalidArgument("policy", err.Error())
 	}
-	if err := command.Condition.Validate(); err != nil {
-		return monitor.Record{}, false, domain.InvalidArgument("condition", err.Error())
+	requestCondition, authorizationCondition, needsFileBaseline, err := monitorCreateCondition(command.Condition)
+	if err != nil {
+		return monitor.Record{}, false, err
 	}
 	if err := command.Action.Validate(); err != nil {
 		return monitor.Record{}, false, domain.InvalidArgument("action", err.Error())
+	}
+	requestHash, err := hashIdempotencyRequest(struct {
+		ConversationID string
+		Condition      monitor.Condition
+		Policy         monitor.Policy
+		Action         monitor.Action
+	}{command.ConversationID, requestCondition, command.Policy, command.Action})
+	if err != nil {
+		return monitor.Record{}, false, err
+	}
+	idempotency := IdempotencyRecord{OwnerID: ownerID, Operation: "monitor.create", Key: idempotencyKey,
+		RequestHash: requestHash}
+	if existing, found, err := service.store.FindMonitorCreateReplay(ctx, idempotency); err != nil {
+		return monitor.Record{}, false, err
+	} else if found {
+		return existing, true, nil
 	}
 	id, err := monitor.NewID()
 	if err != nil {
@@ -121,7 +155,7 @@ func (service *MonitorService) Create(ctx context.Context, ownerID string, comma
 	value := monitor.Record{
 		Monitor: monitor.Monitor{
 			OwnerID: ownerID, ConversationID: command.ConversationID, Status: monitor.StatusEnabled,
-			Condition: command.Condition, Policy: command.Policy, Action: command.Action,
+			Condition: authorizationCondition, Policy: command.Policy, Action: command.Action,
 			Version: 1,
 		},
 		ID: id, Generation: 1, CreatedAt: now, UpdatedAt: now,
@@ -133,28 +167,66 @@ func (service *MonitorService) Create(ctx context.Context, ownerID string, comma
 	if version < 1 {
 		return monitor.Record{}, false, domain.NewError(domain.CodeConflict, "monitor authorization is no longer current")
 	}
+	if needsFileBaseline {
+		if service.baselineProvider == nil || requestCondition.File == nil {
+			return monitor.Record{}, false, domain.NewError(domain.CodeUnsupported, "server-observed Workspace file baselines are unavailable")
+		}
+		baseline, err := service.baselineProvider.CaptureFileBaseline(ctx, ownerID, *requestCondition.File)
+		if err != nil {
+			return monitor.Record{}, false, err
+		}
+		if !baseline.Exists || !baseline.ServerObserved || baseline.Validate() != nil {
+			return monitor.Record{}, false, domain.NewError(domain.CodeInvalidState, "server could not capture a stable existing file baseline")
+		}
+		file := *value.Condition.File
+		file.Baseline = &baseline
+		value.Condition.File = &file
+		confirmedVersion, err := service.authorizer.AuthorizeMonitor(ctx, ownerID, value.Monitor)
+		if err != nil {
+			return monitor.Record{}, false, err
+		}
+		if confirmedVersion != version {
+			return monitor.Record{}, false, domain.NewError(domain.CodeForbidden, "monitor target authorization changed during baseline capture")
+		}
+	}
 	value.AuthorizationVersion = version
 	next := now
 	value.NextCheckAt = &next
 	if err := value.Validate(); err != nil {
 		return monitor.Record{}, false, domain.InvalidArgument("monitor", err.Error())
 	}
-	requestHash, err := hashIdempotencyRequest(struct {
-		ConversationID string
-		Condition      monitor.Condition
-		Policy         monitor.Policy
-		Action         monitor.Action
-	}{command.ConversationID, command.Condition, command.Policy, command.Action})
-	if err != nil {
-		return monitor.Record{}, false, err
-	}
-	idem := IdempotencyRecord{OwnerID: ownerID, Operation: "monitor.create", Key: idempotencyKey,
-		RequestHash: requestHash, ResourceID: id}
-	created, replayed, err := service.store.CreateMonitor(ctx, value, idem)
+	idempotency.ResourceID = id
+	created, replayed, err := service.store.CreateMonitor(ctx, value, idempotency)
 	if err != nil {
 		return monitor.Record{}, false, err
 	}
 	return created, replayed, nil
+}
+
+func monitorCreateCondition(condition monitor.Condition) (request, authorization monitor.Condition, needsFileBaseline bool, err error) {
+	request = condition
+	if condition.Kind == monitor.ConditionFile && condition.File != nil {
+		file := *condition.File
+		if file.Baseline != nil {
+			return monitor.Condition{}, monitor.Condition{}, false,
+				domain.InvalidArgument("condition.file.baseline", "file baselines are captured by the server and cannot be supplied by the caller")
+		}
+		if file.Predicate == monitor.FileChanges || file.Predicate == monitor.FileDisappears {
+			authorizationFile := file
+			// AuthorizeMonitor validates the persisted condition shape. This
+			// placeholder is used only for target authorization and is replaced
+			// by a server-captured digest before persistence.
+			authorizationFile.Baseline = &monitor.FileBaseline{Exists: true,
+				SHA256Hex: "0000000000000000000000000000000000000000000000000000000000000000"}
+			authorization.File = &authorizationFile
+			authorization.Kind = condition.Kind
+			return request, authorization, true, nil
+		}
+	}
+	if err := condition.Validate(); err != nil {
+		return monitor.Condition{}, monitor.Condition{}, false, domain.InvalidArgument("condition", err.Error())
+	}
+	return request, condition, false, nil
 }
 
 func (service *MonitorService) Get(ctx context.Context, ownerID, id string) (monitor.Record, error) {

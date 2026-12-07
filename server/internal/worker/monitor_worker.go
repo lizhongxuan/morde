@@ -23,23 +23,25 @@ const (
 )
 
 type MonitorWorkerOptions struct {
-	Service      *app.MonitorService
-	TaskProbe    *app.TaskMonitorProbe
-	WorkerID     string
-	PollInterval time.Duration
-	BatchSize    int32
-	Logger       *zap.Logger
+	Service       *app.MonitorService
+	TaskProbe     *app.TaskMonitorProbe
+	ResourceProbe *app.MonitorResourceProbe
+	WorkerID      string
+	PollInterval  time.Duration
+	BatchSize     int32
+	Logger        *zap.Logger
 }
 
 // MonitorWorker polls durable monitor records and commits bounded status
 // observations. It deliberately does not execute Monitor.Action side effects.
 type MonitorWorker struct {
-	service      *app.MonitorService
-	taskProbe    *app.TaskMonitorProbe
-	workerID     string
-	pollInterval time.Duration
-	batchSize    int32
-	logger       *zap.Logger
+	service       *app.MonitorService
+	taskProbe     *app.TaskMonitorProbe
+	resourceProbe *app.MonitorResourceProbe
+	workerID      string
+	pollInterval  time.Duration
+	batchSize     int32
+	logger        *zap.Logger
 
 	runMu   sync.Mutex
 	started bool
@@ -58,7 +60,7 @@ func NewMonitorWorker(options MonitorWorkerOptions) (*MonitorWorker, error) {
 		logger = zap.NewNop()
 	}
 	return &MonitorWorker{
-		service: options.Service, taskProbe: options.TaskProbe, workerID: workerID,
+		service: options.Service, taskProbe: options.TaskProbe, resourceProbe: options.ResourceProbe, workerID: workerID,
 		pollInterval: options.PollInterval, batchSize: options.BatchSize, logger: logger,
 	}, nil
 }
@@ -156,18 +158,50 @@ func (worker *MonitorWorker) processClaim(ctx context.Context, claim monitor.Rec
 		return worker.commit(ctx, claim, observation)
 	}
 
-	if claim.Condition.Kind != monitor.ConditionTask {
-		observation.Reason = "condition_unsupported"
+	if claim.Condition.Kind == monitor.ConditionTask {
+		result, err := worker.taskProbe.Check(ctx, claim.OwnerID, *claim.Condition.Task,
+			claim.Policy.ExpiresAt, checkedAt)
+		if err != nil {
+			return fmt.Errorf("check monitor Task condition: %w", err)
+		}
+		observation = monitorTaskProbeObservation(result, checkedAt)
 		return worker.commit(ctx, claim, observation)
 	}
-
-	result, err := worker.taskProbe.Check(ctx, claim.OwnerID, *claim.Condition.Task,
-		claim.Policy.ExpiresAt, checkedAt)
-	if err != nil {
-		return fmt.Errorf("check monitor Task condition: %w", err)
+	if worker.resourceProbe == nil {
+		observation.Reason = "resource_probe_unavailable"
+		return worker.commit(ctx, claim, observation)
 	}
-	observation = monitorTaskProbeObservation(result, checkedAt)
+	baselineConfirmed := monitorWorkerBaselineConfirmed(claim)
+	resourceObservation, err := worker.resourceProbe.CheckWithBaseline(ctx, claim.OwnerID, claim.Condition,
+		claim.Policy.ExpiresAt, checkedAt, baselineConfirmed)
+	if err != nil {
+		return fmt.Errorf("check monitor resource condition: %w", err)
+	}
+	observation = resourceObservation
+	if baselineConfirmed && claim.Condition.Kind == monitor.ConditionFile &&
+		observation.Outcome == monitor.OutcomeUncheckable {
+		// Keep the server-observed baseline through transient read failures. An
+		// authorization change at commit replaces the whole observation.
+		observation.Evidence.StateCode = "baseline_present"
+	}
 	return worker.commit(ctx, claim, observation)
+}
+
+func monitorWorkerBaselineConfirmed(claim monitor.Record) bool {
+	if claim.Condition.Kind != monitor.ConditionFile || claim.Condition.File == nil {
+		return false
+	}
+	if claim.Condition.File.Baseline != nil && claim.Condition.File.Baseline.Exists &&
+		claim.Condition.File.Baseline.ServerObserved {
+		return true
+	}
+	if claim.LastObservation == nil {
+		return false
+	}
+	if claim.LastObservation.Evidence.StateCode == "baseline_present" || claim.LastObservation.Evidence.StateCode == "changed" {
+		return true
+	}
+	return claim.LastObservation.Outcome == monitor.OutcomeSatisfied && claim.LastObservation.Reason == "file_disappeared"
 }
 
 func (worker *MonitorWorker) commit(ctx context.Context, claim monitor.Record, observation monitor.Observation) error {

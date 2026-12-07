@@ -12550,6 +12550,9 @@ components:
         personal_rule:
           oneOf: [{ $ref: '#/components/schemas/SchedulePersonalRuleSelection' }, { type: 'null' }]
           description: Optional explicit opt-in to one active personal rule revision. The server resolves and stores the exact source memory revision.
+        followup:
+          oneOf: [{ $ref: '#/components/schemas/ScheduleFollowupSpec' }, { type: 'null' }]
+          description: Optional one-time reminder bound to an exact existing Task wait. At the due time the server only wakes that still-current wait; if it is no longer eligible, the receipt is paused. This does not create a replacement Task.
     ScheduleUpdateRequest:
       type: object
       additionalProperties: false
@@ -12587,8 +12590,47 @@ components:
           type: string
           pattern: '^y[a-z0-9]{7}$'
           description: Required only for disable with current_run_action cancel; identifies the specific current run to cancel.
-    ScheduleRunStatus: { type: string, enum: [queued, running, waiting_user, pausing, paused, stopping, completed, failed, cancelled, skipped, missed] }
+    ScheduleRunStatus: { type: string, enum: [queued, running, waiting_user, pausing, paused, stopping, completed, failed, cancelled, skipped, missed, followup_pending, followup_dispatched, followup_paused, followup_unknown] }
     ScheduleRunSkipReason: { type: string, enum: [dst_gap, overlap, authorization_ended, personal_rule_revoked, budget_protection], description: The occurrence was blocked by the schedule's cross-run budget protection. }
+    ScheduleFollowupReceiptStatus: { type: string, enum: [pending, dispatched, paused, unknown] }
+    ScheduleFollowupEventType: { type: string, enum: [connector_state_changed, device_online, external_confirmation, resource_changed, workspace_changed] }
+    ScheduleFollowupSpec:
+      type: object
+      additionalProperties: false
+      required: [conversation_id, task_id, task_revision, wait_sequence, event_type]
+      properties:
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_sequence: { type: integer, format: int64, minimum: 1 }
+        event_type: { $ref: '#/components/schemas/ScheduleFollowupEventType' }
+    ScheduleFollowupReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, occurrence_key, status, attempt, failure_code, next_attempt_at, created_at, updated_at, dispatched_at]
+      properties:
+        id: { $ref: '#/components/schemas/OperationId' }
+        occurrence_key: { type: string, minLength: 1, maxLength: 200 }
+        status: { $ref: '#/components/schemas/ScheduleFollowupReceiptStatus' }
+        attempt: { type: integer, format: int32, minimum: 0 }
+        failure_code: { type: string, maxLength: 64 }
+        next_attempt_at: { type: [string, 'null'], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        dispatched_at: { type: [string, 'null'], format: date-time }
+    ScheduleFollowup:
+      type: object
+      additionalProperties: false
+      required: [conversation_id, task_id, task_revision, wait_sequence, event_type, enabled]
+      properties:
+        conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        task_id: { $ref: '#/components/schemas/TaskId' }
+        task_revision: { type: integer, format: int64, minimum: 0 }
+        wait_sequence: { type: integer, format: int64, minimum: 1 }
+        event_type: { $ref: '#/components/schemas/ScheduleFollowupEventType' }
+        enabled: { type: boolean }
+        last_receipt:
+          oneOf: [{ $ref: '#/components/schemas/ScheduleFollowupReceipt' }, { type: 'null' }]
     SchedulePersonalRuleValidationStatus: { type: string, enum: [not_bound, validated, revoked] }
     SchedulePersonalRuleSelection:
       type: object
@@ -12632,6 +12674,11 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         finished_at: { type: [string, 'null'], format: date-time }
+        followup_receipt_id: { $ref: '#/components/schemas/OperationId' }
+        followup_status: { $ref: '#/components/schemas/ScheduleFollowupReceiptStatus' }
+        followup_failure_code: { type: string, maxLength: 64 }
+        followup_attempt: { type: integer, format: int32, minimum: 0 }
+        followup_next_attempt_at: { type: [string, 'null'], format: date-time }
     Schedule:
       type: object
       additionalProperties: false
@@ -12661,6 +12708,7 @@ components:
           items: { $ref: '#/components/schemas/ScheduleNotificationEvent' }
         observation: { oneOf: [{ $ref: '#/components/schemas/ScheduleObservation' }, { type: 'null' }] }
         personal_rule: { oneOf: [{ $ref: '#/components/schemas/SchedulePersonalRuleBinding' }, { type: 'null' }] }
+        followup: { oneOf: [{ $ref: '#/components/schemas/ScheduleFollowup' }, { type: 'null' }] }
         next_run_at: { type: [string, 'null'], format: date-time }
         last_run: { oneOf: [{ $ref: '#/components/schemas/ScheduleRun' }, { type: 'null' }] }
         current_run: { oneOf: [{ $ref: '#/components/schemas/ScheduleRun' }, { type: 'null' }] }
@@ -13303,6 +13351,8 @@ components:
         predicate: { type: string, enum: [appears, disappears, changes] }
         baseline:
           type: object
+          readOnly: true
+          description: Server-observed baseline returned with a saved monitor. Omit this field when creating a monitor.
           required: [exists]
           properties:
             exists: { type: boolean, const: true }

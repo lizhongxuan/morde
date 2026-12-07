@@ -74,3 +74,31 @@ func TestCloudDSHDelegatePlanSelectorsRejectPartialOrInvalidSelection(t *testing
 		t.Fatalf("legacy no-plan delegation changed: step=%q revision=%d business=%s err=%v", stepID, planRevision, business, err)
 	}
 }
+
+func TestCloudDSHCheckpointDelegateCandidatesRetainLegacySchema(t *testing.T) {
+	base := []app.AgentToolDefinition{cloudDSHReadTool()}
+	legacy := cloudDSHLegacyDelegateTool(base)
+	legacyWithPlan := cloudDSHDelegateDefinitionWithPlanSelectors(legacy)
+	current := cloudDSHDelegateToolWithPlanSelectors(base)
+	candidates := cloudDSHCheckpointDelegateToolCandidates(base, []app.AgentToolDefinition{legacyWithPlan})
+	if len(candidates) != 4 {
+		t.Fatalf("delegate checkpoint candidates = %d, want current and legacy schemas with and without plan selectors", len(candidates))
+	}
+	for _, definition := range []app.AgentToolDefinition{legacy, legacyWithPlan, cloudDSHDelegateTool(base), current} {
+		payload, err := json.Marshal(cloudDSHToolPayload([]app.AgentToolDefinition{definition})[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		matched := false
+		for _, candidate := range candidates {
+			ok, err := cloudDSHCheckpointMatchesToolDefinition(payload, candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matched = matched || ok
+		}
+		if !matched {
+			t.Fatalf("checkpoint candidate set rejected a supported delegate schema: %s", payload)
+		}
+	}
+}

@@ -847,13 +847,16 @@ func cloudDSHDelegateToolWithPlanSelectors(available []app.AgentToolDefinition) 
 
 func cloudDSHCheckpointDelegateToolCandidates(available, current []app.AgentToolDefinition) []app.AgentToolDefinition {
 	definition := cloudDSHDelegateTool(available)
+	legacy := cloudDSHLegacyDelegateTool(available)
 	for _, candidate := range current {
 		if candidate.Name == cloudDSHDelegateToolName && strings.Contains(candidate.Description, cloudDSHChildResultContract) {
 			definition.Description += " " + cloudDSHChildResultContract
+			legacy.Description += " " + cloudDSHChildResultContract
 			break
 		}
 	}
-	return []app.AgentToolDefinition{definition, cloudDSHDelegateDefinitionWithPlanSelectors(definition)}
+	return []app.AgentToolDefinition{definition, cloudDSHDelegateDefinitionWithPlanSelectors(definition),
+		legacy, cloudDSHDelegateDefinitionWithPlanSelectors(legacy)}
 }
 
 func cloudDSHDelegateDefinitionWithPlanSelectors(definition app.AgentToolDefinition) app.AgentToolDefinition {
@@ -1710,6 +1713,7 @@ func cloudDSHBackgroundResultContinuations(history *cloudDSHCheckpointHistory, c
 		for _, definition := range definitions {
 			allowedTools = append(allowedTools, definition.Name)
 		}
+		allowedTools = cloudDSHStoredChildAllowedTools(allowedTools, arguments.Mode == "consult")
 		if !sameWorkerToolNames(child.AllowedTools, allowedTools) || !validCloudDSHBackgroundHandle(delegation.resultText, child.SessionID) {
 			return nil, false, errors.New("background child authorization or handle changed")
 		}
@@ -1809,6 +1813,7 @@ func (e *CloudDSHExecutor) cloudDSHRecoverSettledPersonalChildren(ctx context.Co
 		for _, definition := range definitions {
 			allowedTools = append(allowedTools, definition.Name)
 		}
+		allowedTools = cloudDSHStoredChildAllowedTools(allowedTools, arguments.Mode == "consult")
 		if !sameWorkerToolNames(child.AllowedTools, allowedTools) {
 			return nil, nil, errors.New("personal child tool authorization changed")
 		}
@@ -2774,17 +2779,12 @@ func (e *CloudDSHExecutor) runCloudDSH(ctx context.Context, value task.Task, fen
 			if child.CheckpointThrough < 0 || len(child.CheckpointDigest) != sha256.Size {
 				return errors.New("dsh background job cannot be safely resumed")
 			}
-			definitions, err := cloudDSHChildToolDefinitions(baseDefinitions, child.AllowedTools)
+			childCanDelegate := canDelegate && 1 < e.maxSubagentDepth() &&
+				(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
+			definitions, childCanDelegate, err := cloudDSHRestoreChildSessionTools(baseDefinitions, child.AllowedTools, childCanDelegate)
 			if err != nil {
 				return errors.New("dsh background job authorization is unavailable")
 			}
-			childCanDelegate := canDelegate && len(definitions) > 0 && 1 < e.maxSubagentDepth() &&
-				(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
-			definitions, err = cloudDSHChildDelegationTools(definitions, childCanDelegate)
-			if err != nil {
-				return err
-			}
-			definitions = cloudDSHAddPlanSelectorsToDelegate(definitions)
 			identity := rootIdentity
 			identity.SessionID = child.SessionID
 			state := newCloudDSHSessionState(fence, identity, rootIdentity.SessionID, child.SpawnKey, definitions,
@@ -5282,6 +5282,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	for _, definition := range definitions {
 		allowedTools = append(allowedTools, definition.Name)
 	}
+	storedAllowedTools := cloudDSHStoredChildAllowedTools(allowedTools, arguments.Mode == "consult")
 	rootCheckpointThrough := rootCheckpointThroughSequence(parent, fence.AgentSessionID)
 	if recoveryCall {
 		childrenValue, err := runAgentRequest(parent, request, func() (any, error) {
@@ -5302,7 +5303,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	childValue, err := runAgentRequest(parent, request, func() (any, error) {
 		child, replayed, err := e.options.Children.Create(ctx, app.AgentChildSessionCommand{Fence: fence, ParentSessionID: parent.identity.SessionID,
 			SpawnKey: frame.CallID, Arguments: businessCanonical, PlanStepID: planStepID, PlanRevision: planRevision,
-			Title: strings.TrimSpace(arguments.Title), AllowedTools: allowedTools,
+			Title: strings.TrimSpace(arguments.Title), AllowedTools: storedAllowedTools,
 			Background: arguments.RunInBackground, RootCheckpointThroughSequence: rootCheckpointThrough,
 			MaxChildren: maxChildren})
 		childReplayed = replayed
@@ -5323,7 +5324,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	}
 	if err != nil || !ok || child.TaskID != value.ID || child.ParentSessionID != parent.identity.SessionID || child.SessionID == "" ||
 		child.SpawnKey != frame.CallID || child.Background != arguments.RunInBackground ||
-		!sameWorkerToolNames(child.AllowedTools, allowedTools) {
+		!sameWorkerToolNames(child.AllowedTools, storedAllowedTools) {
 		return false, errors.New("dsh child Agent could not be durably created")
 	}
 	if childReplayed && parent.resume && child.CancelRequested && child.Step.Status == task.StepRunning {
@@ -5406,7 +5407,7 @@ func (e *CloudDSHExecutor) createCloudDSHChildSession(ctx context.Context, value
 	identity := parent.identity
 	identity.SessionID = child.SessionID
 	childDepth := parentDepth + 1
-	childCanDelegate := childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
+	childCanDelegate := arguments.Mode != "consult" && childDepth < e.maxSubagentDepth() && len(definitions) > 0 &&
 		(value.ConversationContext == nil || value.ConversationContext.AgentToolProfile != task.AgentToolProfileWebResearchParallel)
 	childDefinitions, err := cloudDSHChildDelegationTools(definitions, childCanDelegate)
 	if err != nil {

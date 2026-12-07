@@ -26,6 +26,16 @@ func TestPostgresMonitorCreateReplayOwnerIsolationAndMicrosecondExpiry(t *testin
 	if err != nil || replayed {
 		t.Fatalf("create monitor = %#v, replayed=%t err=%v", created, replayed, err)
 	}
+	replayBeforeCapture, found, err := store.FindMonitorCreateReplay(ctx, idempotency)
+	if err != nil || !found || replayBeforeCapture.ID != created.ID {
+		t.Fatalf("find monitor create replay = %#v found=%t err=%v", replayBeforeCapture, found, err)
+	}
+	changedRequest := idempotency
+	changedDigest := sha256.Sum256([]byte("different monitor request"))
+	changedRequest.RequestHash = changedDigest[:]
+	if _, found, err := store.FindMonitorCreateReplay(ctx, changedRequest); domain.CodeOf(err) != domain.CodeIdempotencyConflict || found {
+		t.Fatalf("find conflicting monitor request = found=%t err=%v", found, err)
+	}
 	wantExpiry := value.Policy.ExpiresAt.UTC().Truncate(time.Microsecond)
 	if !created.Policy.ExpiresAt.Equal(wantExpiry) || !created.CreatedAt.Equal(value.CreatedAt.UTC().Truncate(time.Microsecond)) ||
 		!created.UpdatedAt.Equal(created.CreatedAt) || created.LeaseVersion != 0 {

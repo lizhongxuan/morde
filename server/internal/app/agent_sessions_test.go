@@ -246,7 +246,7 @@ func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T
 			AgentSessionID: "session_root", SupervisorID: "supervisor_1", LeaseOwner: "worker_1", LeaseVersion: 1,
 			AuthorizationVersion: 1, EngineVersion: "engine", ProfileVersion: "profile"},
 		ParentSessionID: "session_root", SpawnKey: "call_1", Arguments: []byte(`{"instruction":"read"}`),
-		Title: " Read file ", Summary: "safe child task", AllowedTools: []string{"file_read", "workspace_search"}, Background: true,
+		Title: " Read file ", Summary: "safe child task", AllowedTools: []string{"file_read", "workspace_search", "morde_consult_readonly_v1"}, Background: true,
 	}
 	created, replayed, err := service.Create(context.Background(), command)
 	if err != nil || replayed || store.calls != 1 {
@@ -255,7 +255,8 @@ func TestAgentChildSessionServiceHashesArgumentsAndRejectsNonObject(t *testing.T
 	digest := sha256.Sum256(command.Arguments)
 	if !bytes.Equal(store.request.RequestHash, digest[:]) || store.request.SessionID != "child_"+store.request.StepID ||
 		store.request.Title != "Read file" || store.request.Summary != command.Summary || !store.request.Background ||
-		len(store.request.AllowedTools) != 2 || store.request.AllowedTools[0] != "file_read" || store.request.AllowedTools[1] != "workspace_search" {
+		len(store.request.AllowedTools) != 3 || store.request.AllowedTools[0] != "file_read" ||
+		store.request.AllowedTools[1] != "morde_consult_readonly_v1" || store.request.AllowedTools[2] != "workspace_search" {
 		t.Fatalf("stored child request = %#v", store.request)
 	}
 	child, err := service.Get(context.Background(), command.Fence, command.Fence.AgentSessionID, "child_1")

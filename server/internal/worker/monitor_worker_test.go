@@ -2,7 +2,11 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,8 +14,11 @@ import (
 
 	"morde/server/internal/app"
 	"morde/server/internal/domain"
+	"morde/server/internal/domain/host"
+	"morde/server/internal/domain/identity"
 	"morde/server/internal/domain/monitor"
 	"morde/server/internal/domain/task"
+	"morde/server/internal/domain/workspace"
 )
 
 type monitorWorkerStoreStub struct {
@@ -27,6 +34,10 @@ type monitorWorkerStoreStub struct {
 
 func (store *monitorWorkerStoreStub) CreateMonitor(_ context.Context, value monitor.Record, _ app.IdempotencyRecord) (monitor.Record, bool, error) {
 	return value, false, nil
+}
+
+func (*monitorWorkerStoreStub) FindMonitorCreateReplay(context.Context, app.IdempotencyRecord) (monitor.Record, bool, error) {
+	return monitor.Record{}, false, nil
 }
 
 func (store *monitorWorkerStoreStub) GetMonitor(_ context.Context, ownerID, id string) (monitor.Record, error) {
@@ -112,6 +123,54 @@ type monitorWorkerTaskReaderStub struct {
 	read    func(context.Context)
 }
 
+type monitorWorkerWorkspaceReaderStub struct {
+	value workspace.Workspace
+	err   error
+}
+
+func (stub *monitorWorkerWorkspaceReaderStub) GetWorkspace(context.Context, identity.Principal, string) (workspace.Workspace, error) {
+	return stub.value, stub.err
+}
+
+type monitorWorkerHostReaderStub struct {
+	value host.Host
+	err   error
+}
+
+func (stub *monitorWorkerHostReaderStub) Get(context.Context, identity.Principal, string) (host.Host, error) {
+	return stub.value, stub.err
+}
+
+type monitorWorkerCurrentDirectoryStub struct {
+	root    string
+	rootErr error
+	openErr error
+	read    func(context.Context)
+}
+
+func (stub *monitorWorkerCurrentDirectoryStub) ReadDirectory(_, _, _ string) ([]workspace.DirectoryEntry, error) {
+	if stub.read != nil {
+		stub.read(context.Background())
+	}
+	return nil, stub.rootErr
+}
+
+func (stub *monitorWorkerCurrentDirectoryStub) OpenRegularFile(_, _, relativePath string) (*os.File, os.FileInfo, error) {
+	if stub.openErr != nil {
+		return nil, nil, stub.openErr
+	}
+	file, err := os.Open(filepath.Join(stub.root, filepath.FromSlash(relativePath)))
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
+}
+
 type TaskDetailsForMonitorWorker struct {
 	Task  task.Task
 	Steps []task.Step
@@ -135,12 +194,14 @@ func (stub *monitorWorkerTaskReaderStub) GetTask(ctx context.Context, _, _ strin
 }
 
 type monitorWorkerFixture struct {
-	worker  *MonitorWorker
-	service *app.MonitorService
-	store   *monitorWorkerStoreStub
-	author  *monitorWorkerAuthorizationStub
-	reader  *monitorWorkerTaskReaderStub
-	record  monitor.Record
+	worker        *MonitorWorker
+	service       *app.MonitorService
+	store         *monitorWorkerStoreStub
+	author        *monitorWorkerAuthorizationStub
+	reader        *monitorWorkerTaskReaderStub
+	resourceProbe *app.MonitorResourceProbe
+	current       *monitorWorkerCurrentDirectoryStub
+	record        monitor.Record
 }
 
 func newMonitorWorkerFixture(t *testing.T, condition monitor.Condition) monitorWorkerFixture {
@@ -179,14 +240,26 @@ func newMonitorWorkerFixture(t *testing.T, condition monitor.Condition) monitorW
 	if err != nil {
 		t.Fatalf("NewTaskMonitorProbe() error = %v", err)
 	}
+	current := &monitorWorkerCurrentDirectoryStub{root: t.TempDir()}
+	resourceProbe, err := app.NewMonitorResourceProbe(app.MonitorResourceProbeOptions{
+		Hosts: &monitorWorkerHostReaderStub{value: host.Host{ID: "h1234567", OwnerID: record.OwnerID, State: host.StateRunning}},
+		Workspaces: &monitorWorkerWorkspaceReaderStub{value: workspace.Workspace{ID: "w1234567", OwnerID: record.OwnerID,
+			State: workspace.StateReady}},
+		CurrentDirectory: current,
+	})
+	if err != nil {
+		t.Fatalf("NewMonitorResourceProbe() error = %v", err)
+	}
 	worker, err := NewMonitorWorker(MonitorWorkerOptions{
-		Service: service, TaskProbe: probe, WorkerID: "monitor-worker", PollInterval: time.Second, BatchSize: 4,
+		Service: service, TaskProbe: probe, ResourceProbe: resourceProbe,
+		WorkerID: "monitor-worker", PollInterval: time.Second, BatchSize: 4,
 		Logger: zap.NewNop(),
 	})
 	if err != nil {
 		t.Fatalf("NewMonitorWorker() error = %v", err)
 	}
-	return monitorWorkerFixture{worker: worker, service: service, store: store, author: author, reader: reader, record: record}
+	return monitorWorkerFixture{worker: worker, service: service, store: store, author: author, reader: reader,
+		resourceProbe: resourceProbe, current: current, record: record}
 }
 
 func monitorWorkerTaskCondition() monitor.Condition {
@@ -241,24 +314,30 @@ func TestMonitorWorkerCommitsDeterministicTaskAndAgentObservations(t *testing.T)
 	})
 }
 
-func TestMonitorWorkerCommitsUnsupportedProbeAsUncheckable(t *testing.T) {
+func TestMonitorWorkerProbesWorkspaceFilesAndLeavesUnsupportedResourcesUncheckable(t *testing.T) {
 	tests := []struct {
 		name      string
 		condition monitor.Condition
+		outcome   monitor.ProbeOutcome
+		reason    string
 	}{
-		{name: "file", condition: monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		{name: "workspace file absent", condition: monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
 			Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
 			Path: "reports/status.json", Predicate: monitor.FileAppears,
-		}}},
+		}}, outcome: monitor.OutcomeUnsatisfied, reason: "file_absent"},
+		{name: "Host file root unsupported", condition: monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+			Root: monitor.ResourceTarget{Kind: monitor.ResourceHost, ID: "h1234567"},
+			Path: "reports/status.json", Predicate: monitor.FileAppears,
+		}}, outcome: monitor.OutcomeUncheckable, reason: "host_file_root_unavailable"},
 		{name: "process", condition: monitor.Condition{Kind: monitor.ConditionProcess, Process: &monitor.ProcessCondition{
 			Target:        monitor.ResourceTarget{Kind: monitor.ResourceHost, ID: "h1234567"},
 			PID:           123,
 			StartIdentity: "start-token-1",
 			Predicate:     monitor.ProcessRuns,
-		}}},
+		}}, outcome: monitor.OutcomeUncheckable, reason: "process_probe_unavailable"},
 		{name: "web", condition: monitor.Condition{Kind: monitor.ConditionWeb, Web: &monitor.WebCondition{
 			URL: "https://example.com", Text: "ready", Predicate: monitor.WebContains,
-		}}},
+		}}, outcome: monitor.OutcomeUncheckable, reason: "web_probe_unavailable"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -268,8 +347,8 @@ func TestMonitorWorkerCommitsUnsupportedProbeAsUncheckable(t *testing.T) {
 				t.Fatalf("RunOnce() = (%v, %v), Task reads=%d commits=%d", worked, err, fixture.reader.calls, len(fixture.store.committed))
 			}
 			observation := fixture.store.committed[0]
-			if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "condition_unsupported" {
-				t.Fatalf("unsupported probe observation = %#v", observation)
+			if observation.Outcome != test.outcome || observation.Reason != test.reason {
+				t.Fatalf("resource probe observation = %#v, want %s/%s", observation, test.outcome, test.reason)
 			}
 		})
 	}
@@ -285,6 +364,119 @@ func TestMonitorWorkerTurnsStaleAuthorizationIntoUncheckable(t *testing.T) {
 	observation := fixture.store.committed[0]
 	if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "authorization_changed" {
 		t.Fatalf("stale authorization observation = %#v", observation)
+	}
+}
+
+func TestMonitorWorkerResourceProbeIsFencedByAuthorizationAtCommit(t *testing.T) {
+	condition := monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
+		Path: "missing.txt", Predicate: monitor.FileAppears,
+	}}
+	fixture := newMonitorWorkerFixture(t, condition)
+	fixture.author.versions = []int64{1, 2}
+	worked, err := fixture.worker.RunOnce(context.Background())
+	if err != nil || !worked || fixture.current == nil || len(fixture.store.committed) != 1 {
+		t.Fatalf("RunOnce() = (%v, %v), commits=%d", worked, err, len(fixture.store.committed))
+	}
+	observation := fixture.store.committed[0]
+	if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "authorization_changed" {
+		t.Fatalf("revoked authorization observation = %#v", observation)
+	}
+}
+
+func TestMonitorWorkerRequiresServerObservedBaselineBeforeFileDisappearMatch(t *testing.T) {
+	condition := monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
+		Path: "baseline.txt", Predicate: monitor.FileDisappears,
+		Baseline: monitorWorkerFileBaseline("original contents"),
+	}}
+
+	t.Run("initially missing path stays uncheckable", func(t *testing.T) {
+		fixture := newMonitorWorkerFixture(t, condition)
+		worked, err := fixture.worker.RunOnce(context.Background())
+		if err != nil || !worked || len(fixture.store.committed) != 1 {
+			t.Fatalf("RunOnce() = (%v, %v), commits=%d", worked, err, len(fixture.store.committed))
+		}
+		observation := fixture.store.committed[0]
+		if observation.Outcome != monitor.OutcomeUncheckable || observation.Reason != "baseline_unconfirmed" {
+			t.Fatalf("initially missing file observation = %#v", observation)
+		}
+	})
+
+	t.Run("new server-observed baseline permits immediate disappearance", func(t *testing.T) {
+		serverBaseline := monitorWorkerFileBaseline("original contents")
+		serverBaseline.ServerObserved = true
+		serverCondition := condition
+		fileCondition := *condition.File
+		fileCondition.Baseline = serverBaseline
+		serverCondition.File = &fileCondition
+		fixture := newMonitorWorkerFixture(t, serverCondition)
+		worked, err := fixture.worker.RunOnce(context.Background())
+		if err != nil || !worked || len(fixture.store.committed) != 1 ||
+			fixture.store.committed[0].Outcome != monitor.OutcomeSatisfied || fixture.store.committed[0].Reason != "file_disappeared" {
+			t.Fatalf("server-captured baseline disappearance = (%v, %v), observations=%#v", worked, err, fixture.store.committed)
+		}
+	})
+
+	t.Run("observed then removed", func(t *testing.T) {
+		fixture := newMonitorWorkerFixture(t, condition)
+		path := filepath.Join(fixture.current.root, "baseline.txt")
+		if err := os.WriteFile(path, []byte("original contents"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		worked, err := fixture.worker.RunOnce(context.Background())
+		if err != nil || !worked || len(fixture.store.committed) != 1 ||
+			fixture.store.committed[0].Outcome != monitor.OutcomeUnsatisfied || fixture.store.committed[0].Reason != "file_present" {
+			t.Fatalf("baseline establishment = (%v, %v), observations=%#v", worked, err, fixture.store.committed)
+		}
+		baselineObservation := fixture.store.committed[0]
+		claim := fixture.record
+		claim.LastObservation = &baselineObservation
+		fixture.store.claims = []monitor.Record{claim}
+		current := fixture.store.current[claim.ID]
+		current.LastObservation = &baselineObservation
+		fixture.store.current[claim.ID] = current
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		fixture.store.committed = nil
+		worked, err = fixture.worker.RunOnce(context.Background())
+		if err != nil || !worked || len(fixture.store.committed) != 1 ||
+			fixture.store.committed[0].Outcome != monitor.OutcomeSatisfied || fixture.store.committed[0].Reason != "file_disappeared" {
+			t.Fatalf("confirmed disappearance = (%v, %v), observations=%#v", worked, err, fixture.store.committed)
+		}
+	})
+
+	t.Run("changed before first observation", func(t *testing.T) {
+		fixture := newMonitorWorkerFixture(t, condition)
+		if err := os.WriteFile(filepath.Join(fixture.current.root, "baseline.txt"), []byte("changed before first probe"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		worked, err := fixture.worker.RunOnce(context.Background())
+		if err != nil || !worked || len(fixture.store.committed) != 1 ||
+			fixture.store.committed[0].Outcome != monitor.OutcomeUncheckable || fixture.store.committed[0].Reason != "baseline_mismatch" {
+			t.Fatalf("pre-probe file change = (%v, %v), observations=%#v", worked, err, fixture.store.committed)
+		}
+	})
+}
+
+func monitorWorkerFileBaseline(content string) *monitor.FileBaseline {
+	digest := sha256.Sum256([]byte(content))
+	return &monitor.FileBaseline{Exists: true, SHA256Hex: hex.EncodeToString(digest[:])}
+}
+
+func TestMonitorWorkerStopsResourceProbeOnCancellation(t *testing.T) {
+	condition := monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
+		Path: "missing.txt", Predicate: monitor.FileAppears,
+	}}
+	fixture := newMonitorWorkerFixture(t, condition)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fixture.current.read = func(context.Context) { cancel() }
+	worked, err := fixture.worker.RunOnce(ctx)
+	if !worked || !errors.Is(err, context.Canceled) || fixture.store.commitCalls != 0 {
+		t.Fatalf("canceled resource probe = (%v, %v), commits=%d", worked, err, fixture.store.commitCalls)
 	}
 }
 
@@ -365,7 +557,8 @@ func TestNewMonitorWorkerRejectsUnboundedOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := MonitorWorkerOptions{Service: fixture.service, TaskProbe: probe, WorkerID: "worker", PollInterval: time.Second,
+	base := MonitorWorkerOptions{Service: fixture.service, TaskProbe: probe, ResourceProbe: fixture.resourceProbe,
+		WorkerID: "worker", PollInterval: time.Second,
 		BatchSize: 1, Logger: zap.NewNop()}
 	for name, mutate := range map[string]func(*MonitorWorkerOptions){
 		"batch too large": func(value *MonitorWorkerOptions) { value.BatchSize = maxMonitorWorkerBatchSize + 1 },

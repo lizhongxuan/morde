@@ -47,6 +47,38 @@ func TestTimingValidationRequiresIANAZoneAndExplicitOnceOffset(t *testing.T) {
 	}
 }
 
+func TestFollowupSpecBindsExactExistingWait(t *testing.T) {
+	valid := FollowupSpec{ConversationID: "c1234567", TaskID: "q1234567", TaskRevision: 0,
+		WaitSequence: 1, EventType: "workspace_changed"}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid follow-up target: %v", err)
+	}
+	for name, mutate := range map[string]func(*FollowupSpec){
+		"conversation":  func(value *FollowupSpec) { value.ConversationID = "not-a-conversation" },
+		"task":          func(value *FollowupSpec) { value.TaskID = "not-a-task" },
+		"revision":      func(value *FollowupSpec) { value.TaskRevision = -1 },
+		"wait sequence": func(value *FollowupSpec) { value.WaitSequence = 0 },
+		"event type":    func(value *FollowupSpec) { value.EventType = "unknown_event" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := valid
+			mutate(&candidate)
+			if err := candidate.Validate(); err == nil {
+				t.Fatalf("invalid follow-up target %#v was accepted", candidate)
+			}
+		})
+	}
+}
+
+func TestFollowupRunStatusesMatchReceiptLifecycle(t *testing.T) {
+	if !RunFollowupPending.Valid() || !RunFollowupPending.Active() ||
+		!RunFollowupDispatched.Valid() || RunFollowupDispatched.Active() ||
+		!RunFollowupPaused.Valid() || RunFollowupPaused.Active() ||
+		!RunFollowupUnknown.Valid() || RunFollowupUnknown.Active() {
+		t.Fatal("Schedule follow-up Run statuses do not match their active lifecycle")
+	}
+}
+
 func TestEveryNHoursTimingValidationAndElapsedCadence(t *testing.T) {
 	for _, hours := range []int{1, 168} {
 		if err := (Timing{Kind: TimingEveryNHours, IntervalHours: hours, TimeZone: "America/New_York"}).Validate(); err != nil {

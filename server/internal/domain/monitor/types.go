@@ -194,8 +194,9 @@ const (
 )
 
 type FileBaseline struct {
-	Exists    bool
-	SHA256Hex string
+	Exists         bool
+	SHA256Hex      string
+	ServerObserved bool `json:"server_observed,omitempty"`
 }
 
 var sha256HexPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -205,7 +206,7 @@ func (baseline FileBaseline) Validate() error {
 		if !sha256HexPattern.MatchString(baseline.SHA256Hex) {
 			return errors.New("existing file baseline requires a lowercase SHA-256 digest")
 		}
-	} else if baseline.SHA256Hex != "" {
+	} else if baseline.SHA256Hex != "" || baseline.ServerObserved {
 		return errors.New("missing file baseline cannot have a digest")
 	}
 	return nil

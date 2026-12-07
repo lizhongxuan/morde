@@ -2167,6 +2167,26 @@ func TestCloudDSHExecutorUsesTextOnlyModelWithoutRegisteringTools(t *testing.T) 
 	}
 }
 
+func TestCloudDSHRuntimeAcceptsConsultCapableDelegateStartFrame(t *testing.T) {
+	executor, _, _, _, models, value := cloudDSHFixture(t)
+	tools := &cloudDSHTestTools{definitions: []app.AgentToolDefinition{cloudDSHReadTool()}}
+	children := &cloudDSHTestChildSessions{}
+	executor.options.Tools, executor.options.Children = tools, children
+	models.response = app.ModelResponse{Text: "runtime accepted the authorized tools", StopReason: "stop",
+		Usage: app.ModelUsage{Known: true, InputTokens: 3, OutputTokens: 1}}
+
+	if err := executor.ExecuteTask(context.Background(), value); !errors.Is(err, ErrCloudDSHCompletionPending) {
+		t.Fatalf("Task with consult-capable delegate schema = %v", err)
+	}
+	if len(models.calls) != 1 || !cloudDSHModelRequestIncludesTool(t, models.calls[0].RawRequest, cloudDSHDelegateToolName) {
+		t.Fatalf("DSH Runtime did not accept the delegate start schema: model_calls=%d", len(models.calls))
+	}
+	definition := cloudDSHDelegateTool(tools.definitions)
+	if bytes.Contains(definition.Parameters, []byte(`"mode"`)) || !strings.Contains(definition.Description, "[consult]") {
+		t.Fatalf("delegate schema must keep the DSH wire contract and explain consult mode: %+v", definition)
+	}
+}
+
 func TestCloudDSHGoalFollowupTaskRunsWithoutTools(t *testing.T) {
 	executor, _, _, _, models, value := cloudDSHFixture(t)
 	goalScopes := identity.GoalFollowupScheduleTaskExecutionScopes()
@@ -5869,7 +5889,8 @@ func TestCloudDSHCheckpointToolSelectionMatchesPersistedDefinitions(t *testing.T
 }
 
 func TestCloudDSHDelegateToolsAreRestrictedToParentDefinitions(t *testing.T) {
-	parentTools := []app.AgentToolDefinition{cloudDSHReadTool(), cloudDSHWriteTool()}
+	reservedMarkerTool := app.AgentToolDefinition{ModelTool: app.ModelTool{Name: cloudDSHConsultModeMarker}}
+	parentTools := []app.AgentToolDefinition{cloudDSHReadTool(), cloudDSHWriteTool(), reservedMarkerTool}
 	arguments, definitions, err := validateCloudDSHDelegateArguments([]byte(`{"title":"Inspect","objective":"Read the project","tool_names":["file_read"]}`), parentTools)
 	if err != nil || arguments.Title != "Inspect" || arguments.Objective != "Read the project" || len(definitions) != 1 || definitions[0].Name != "file_read" {
 		t.Fatalf("valid child tool subset = %#v tools=%#v err=%v", arguments, definitions, err)
@@ -5879,10 +5900,69 @@ func TestCloudDSHDelegateToolsAreRestrictedToParentDefinitions(t *testing.T) {
 		`{"title":"Inspect","objective":"Read","tool_names":["shell"]}`,
 		`{"title":"Inspect","objective":"Read","tool_names":["ask_user"]}`,
 		`{"title":"Inspect","objective":"Read","tool_names":["dsh_delegate"]}`,
+		`{"title":"Inspect","objective":"Read","tool_names":["morde_consult_readonly_v1"]}`,
 		`{"title":"Inspect","objective":"Read","tool_names":[],"extra":true}`,
+		`{"title":"Inspect","objective":"Read","mode":"audit","tool_names":["file_read"]}`,
 	} {
 		if _, _, err := validateCloudDSHDelegateArguments([]byte(raw), parentTools); err == nil {
 			t.Fatalf("unauthorized child tool selection accepted: %s", raw)
+		}
+	}
+	workArguments, _, err := validateCloudDSHDelegateArguments(
+		[]byte(`{"title":"Write","objective":"Make a change","tool_names":["file_write"]}`), parentTools)
+	if err != nil || workArguments.Mode != "work" {
+		t.Fatalf("work mode no longer permits an explicitly authorized write tool: %+v, %v", workArguments, err)
+	}
+	legacyArguments, _, err := validateCloudDSHDelegateArguments(
+		[]byte(`{"title":"Read","objective":"Inspect","tool_names":["file_read"]}`), parentTools)
+	if err != nil || legacyArguments.Mode != "work" {
+		t.Fatalf("legacy delegation did not default to work: %+v, %v", legacyArguments, err)
+	}
+	consultDefinitions := []app.AgentToolDefinition{
+		{ModelTool: app.ModelTool{Name: "morde_workspace_read"}, RequiredScope: identity.ScopeTaskRead},
+		{ModelTool: app.ModelTool{Name: "morde_web_read"}, RequiredScope: identity.ScopeTaskSubmit},
+		cloudDSHWriteTool(),
+	}
+	consultArguments, selected, err := validateCloudDSHDelegateArguments(
+		[]byte(`{"title":"[consult] Consult","objective":"Read sources and report","tool_names":["morde_web_read","morde_workspace_read"]}`), consultDefinitions)
+	if err != nil || consultArguments.Mode != "consult" || consultArguments.Title != "Consult" || len(selected) != 2 ||
+		selected[0].Name != "morde_web_read" || selected[1].Name != "morde_workspace_read" {
+		t.Fatalf("read-only consult subset was rejected: args=%+v tools=%+v err=%v", consultArguments, selected, err)
+	}
+	if _, _, err := validateCloudDSHDelegateArguments(
+		[]byte(`{"title":"[consult] Consult","objective":"Change the source","tool_names":["file_write"]}`), parentTools); err == nil {
+		t.Fatal("consult mode accepted a write tool")
+	}
+	for _, raw := range []string{
+		`{"title":"[consult]","objective":"Read sources","tool_names":["file_read"]}`,
+		`{"title":"[consult]Consult","objective":"Read sources","tool_names":["file_read"]}`,
+		`{"title":"Consult","objective":"Read sources","mode":"consult","tool_names":["file_read"]}`,
+	} {
+		if _, _, err := validateCloudDSHDelegateArguments([]byte(raw), parentTools); err == nil {
+			t.Fatalf("invalid consult marker or unsupported delegate field accepted: %s", raw)
+		}
+	}
+	for _, definition := range []app.AgentToolDefinition{
+		{ModelTool: app.ModelTool{Name: "file_read"}},
+		{ModelTool: app.ModelTool{Name: "file_search"}},
+		{ModelTool: app.ModelTool{Name: "morde_workspace_read"}},
+		{ModelTool: app.ModelTool{Name: "morde_workspace_read"}, RequiredScope: identity.ScopeTaskRead, MCPConnectorID: "k1234567", MCPRemoteToolName: "read"},
+		{ModelTool: app.ModelTool{Name: "morde_workspace_read"}, RequiredScope: identity.ScopeTaskRead, WaitCapable: true},
+		{ModelTool: app.ModelTool{Name: "morde_workspace_read"}, RequiredScope: identity.ScopeTaskSubmit},
+	} {
+		if cloudDSHConsultToolAllowed(definition) {
+			t.Fatalf("consult read-only boundary accepted unsafe definition: %+v", definition)
+		}
+	}
+	for _, name := range []string{"morde_read_task_attachment", "morde_workspace_list", "morde_workspace_search",
+		"morde_workspace_read_range", "morde_impact_map", "morde_task_activity"} {
+		if !cloudDSHConsultToolAllowed(app.AgentToolDefinition{ModelTool: app.ModelTool{Name: name}, RequiredScope: identity.ScopeTaskRead}) {
+			t.Fatalf("current read-only Morde tool was excluded from consult: %s", name)
+		}
+	}
+	for _, name := range []string{"morde_web_search", "morde_web_read"} {
+		if !cloudDSHConsultToolAllowed(app.AgentToolDefinition{ModelTool: app.ModelTool{Name: name}, RequiredScope: identity.ScopeTaskSubmit}) {
+			t.Fatalf("current read-only web tool was excluded from consult: %s", name)
 		}
 	}
 	delegateTool := cloudDSHDelegateTool(parentTools)
@@ -5891,13 +5971,15 @@ func TestCloudDSHDelegateToolsAreRestrictedToParentDefinitions(t *testing.T) {
 	}
 	var schema struct {
 		Properties map[string]struct {
+			Enum  []string `json:"enum"`
 			Items struct {
 				Enum []string `json:"enum"`
 			} `json:"items"`
 		} `json:"properties"`
 	}
 	if err := json.Unmarshal(delegateTool.Parameters, &schema); err != nil ||
-		!sameWorkerToolNames(schema.Properties["tool_names"].Items.Enum, []string{"file_read", "file_write"}) {
+		!sameWorkerToolNames(schema.Properties["tool_names"].Items.Enum, []string{"file_read", "file_write"}) ||
+		len(schema.Properties["mode"].Enum) != 0 || !strings.Contains(delegateTool.Description, "[consult]") {
 		t.Fatalf("delegate tool schema does not constrain selections: %s; %v", delegateTool.Parameters, err)
 	}
 	if cloudDSHNamespacedToolCallID("q1234567", "child_1", "call_1") ==

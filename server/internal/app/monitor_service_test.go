@@ -26,6 +26,9 @@ func (stub *monitorAuthorizationStub) AuthorizeMonitor(_ context.Context, ownerI
 }
 
 type monitorStoreStub struct {
+	replay               monitor.Record
+	replayFound          bool
+	replayErr            error
 	created              monitor.Record
 	createReplayed       bool
 	createErr            error
@@ -57,6 +60,26 @@ type monitorStoreStub struct {
 	requestedObservation monitor.Observation
 	requestedLimit       int32
 	requestedWorker      string
+}
+
+func (stub *monitorStoreStub) FindMonitorCreateReplay(_ context.Context, _ IdempotencyRecord) (monitor.Record, bool, error) {
+	return stub.replay, stub.replayFound, stub.replayErr
+}
+
+type monitorFileBaselineProviderStub struct {
+	baseline  monitor.FileBaseline
+	err       error
+	calls     int
+	ownerID   string
+	condition monitor.FileCondition
+}
+
+func (stub *monitorFileBaselineProviderStub) CaptureFileBaseline(_ context.Context, ownerID string,
+	condition monitor.FileCondition) (monitor.FileBaseline, error) {
+	stub.calls++
+	stub.ownerID = ownerID
+	stub.condition = condition
+	return stub.baseline, stub.err
 }
 
 func (stub *monitorStoreStub) CreateMonitor(_ context.Context, value monitor.Record, _ IdempotencyRecord) (monitor.Record, bool, error) {
@@ -123,6 +146,55 @@ func TestMonitorServiceCreateDefaultsToOnceAndNormalizesTimes(t *testing.T) {
 	if !created.Policy.ExpiresAt.Equal(wantExpiry) || !created.CreatedAt.Equal(now.UTC().Truncate(time.Microsecond)) ||
 		!created.NextCheckAt.Equal(now.UTC().Truncate(time.Microsecond)) {
 		t.Fatalf("created times were not normalized: %#v", created)
+	}
+}
+
+func TestMonitorServiceCapturesFileBaselineAndReplaysBeforeRecapture(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := &monitorStoreStub{}
+	authorizer := &monitorAuthorizationStub{version: 3}
+	provider := &monitorFileBaselineProviderStub{baseline: monitor.FileBaseline{Exists: true, ServerObserved: true,
+		SHA256Hex: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"}}
+	service := newTestMonitorService(t, store, authorizer, now)
+	if err := service.SetFileBaselineProvider(provider); err != nil {
+		t.Fatal(err)
+	}
+	command := validCreateMonitorCommand(now.Add(time.Hour))
+	command.Condition = monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
+		Path: "reports/status.txt", Predicate: monitor.FileChanges,
+	}}
+	created, replayed, err := service.Create(context.Background(), "u1234567", command, "monitor-file-change-01")
+	if err != nil || replayed || provider.calls != 1 || created.Condition.File == nil || created.Condition.File.Baseline == nil ||
+		created.Condition.File.Baseline.SHA256Hex != provider.baseline.SHA256Hex || provider.ownerID != "u1234567" ||
+		provider.condition.Baseline != nil || authorizer.calls != 2 || authorizer.value.Condition.File.Baseline == nil ||
+		authorizer.value.Condition.File.Baseline.SHA256Hex != provider.baseline.SHA256Hex {
+		t.Fatalf("Create() = %#v replay=%t provider=%#v auth=%#v err=%v", created, replayed, provider, authorizer.value, err)
+	}
+
+	store.replay, store.replayFound = created, true
+	replayedRecord, replayed, err := service.Create(context.Background(), "u1234567", command, "monitor-file-change-01")
+	if err != nil || !replayed || replayedRecord.ID != created.ID || provider.calls != 1 {
+		t.Fatalf("Create() replay = %#v replay=%t provider calls=%d err=%v", replayedRecord, replayed, provider.calls, err)
+	}
+}
+
+func TestMonitorServiceRejectsCallerSuppliedFileBaseline(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := &monitorStoreStub{}
+	service := newTestMonitorService(t, store, &monitorAuthorizationStub{version: 1}, now)
+	command := validCreateMonitorCommand(now.Add(time.Hour))
+	command.Condition = monitor.Condition{Kind: monitor.ConditionFile, File: &monitor.FileCondition{
+		Root: monitor.ResourceTarget{Kind: monitor.ResourceWorkspace, ID: "w1234567"},
+		Path: "reports/status.txt", Predicate: monitor.FileChanges,
+		Baseline: &monitor.FileBaseline{Exists: true,
+			SHA256Hex: "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"},
+	}}
+	if _, _, err := service.Create(context.Background(), "u1234567", command, "monitor-file-change-02"); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("caller supplied file baseline was accepted: %v", err)
+	}
+	if store.createCalls != 0 {
+		t.Fatalf("monitor was persisted with a caller supplied baseline: create calls=%d", store.createCalls)
 	}
 }
 

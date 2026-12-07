@@ -121,6 +121,41 @@ func TestMonitorRoutesRequireCurrentScopeAndRejectInvalidBodies(t *testing.T) {
 	}
 }
 
+func TestMonitorRoutesRequireServerCapturedFileBaseline(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("/api", func(c *gin.Context) {
+		c.Set(principalKey, identity.Principal{UserID: "u1234567", Role: identity.RoleUser, Kind: identity.KindSession,
+			Scopes: []identity.Scope{identity.ScopeTaskSubmit}})
+		c.Next()
+	})
+	fake := &monitorAPIFake{record: monitorRecordFixture(time.Now().UTC())}
+	RegisterMonitorRoutes(group, fake)
+
+	callerBaseline := `{"conversation_id":"c1234567","condition":{"kind":"file","file":{"root":{"kind":"workspace","id":"w1234567"},"path":"reports/status.txt","predicate":"changes","baseline":{"exists":true,"sha256_hex":"abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"}}},"policy":{"mode":"once","expires_at":"2026-12-08T12:00:00Z"},"action":{"kind":"notify","conversation_id":"c1234567"}}`
+	request := httptest.NewRequest(http.MethodPost, "/api/monitors", strings.NewReader(callerBaseline))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "monitor-caller-baseline-001")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("caller supplied baseline returned %d %s", response.Code, response.Body.String())
+	}
+	if fake.createCommand.Condition.File != nil {
+		t.Fatalf("caller-supplied baseline reached the monitor service: %#v", fake.createCommand)
+	}
+
+	serverCapture := `{"conversation_id":"c1234567","condition":{"kind":"file","file":{"root":{"kind":"workspace","id":"w1234567"},"path":"reports/status.txt","predicate":"changes"}},"policy":{"mode":"once","expires_at":"2026-12-08T12:00:00Z"},"action":{"kind":"notify","conversation_id":"c1234567"}}`
+	request = httptest.NewRequest(http.MethodPost, "/api/monitors", strings.NewReader(serverCapture))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Idempotency-Key", "monitor-server-baseline-001")
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || fake.createCommand.Condition.File == nil || fake.createCommand.Condition.File.Baseline != nil {
+		t.Fatalf("baseline capture request returned %d %s command=%#v", response.Code, response.Body.String(), fake.createCommand)
+	}
+}
+
 func monitorRecordFixture(now time.Time) monitor.Record {
 	next := now
 	return monitor.Record{Monitor: monitor.Monitor{OwnerID: "u1234567", ConversationID: "c1234567", Status: monitor.StatusEnabled,

@@ -340,11 +340,11 @@ func monitorConditionFromRequest(request monitorConditionRequest) (monitor.Condi
 		if request.File == nil {
 			return monitor.Condition{}, domain.InvalidArgument("condition.file", "file condition is required")
 		}
+		if request.File.Baseline != nil {
+			return monitor.Condition{}, domain.InvalidArgument("condition.file.baseline", "file baselines are captured by the server")
+		}
 		value := &monitor.FileCondition{Root: monitor.ResourceTarget{Kind: monitor.ResourceKind(request.File.Root.Kind), ID: request.File.Root.ID},
 			Path: request.File.Path, Predicate: monitor.FilePredicate(request.File.Predicate)}
-		if request.File.Baseline != nil {
-			value.Baseline = &monitor.FileBaseline{Exists: request.File.Baseline.Exists, SHA256Hex: request.File.Baseline.SHA256Hex}
-		}
 		condition.File = value
 	case monitor.ConditionProcess:
 		if request.Process == nil {
@@ -367,10 +367,24 @@ func monitorConditionFromRequest(request monitorConditionRequest) (monitor.Condi
 	default:
 		return monitor.Condition{}, domain.InvalidArgument("condition.kind", "monitor condition kind is invalid")
 	}
-	if err := condition.Validate(); err != nil {
+	if err := validateMonitorConditionCreateRequest(condition); err != nil {
 		return monitor.Condition{}, domain.InvalidArgument("condition", "monitor condition is invalid")
 	}
 	return condition, nil
+}
+
+func validateMonitorConditionCreateRequest(condition monitor.Condition) error {
+	if condition.Kind == monitor.ConditionFile && condition.File != nil &&
+		(condition.File.Predicate == monitor.FileDisappears || condition.File.Predicate == monitor.FileChanges) {
+		file := *condition.File
+		// The actual baseline is captured by the app service after authorization.
+		// A structurally valid placeholder lets this layer reject malformed roots
+		// and paths without accepting any caller supplied evidence.
+		file.Baseline = &monitor.FileBaseline{Exists: true,
+			SHA256Hex: "0000000000000000000000000000000000000000000000000000000000000000"}
+		condition.File = &file
+	}
+	return condition.Validate()
 }
 
 func monitorConditionToRequest(value monitor.Condition) monitorConditionRequest {

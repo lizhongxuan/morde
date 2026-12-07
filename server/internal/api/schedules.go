@@ -51,6 +51,11 @@ type scheduleCreateRequest struct {
 	NotificationEvents []schedule.NotificationEvent    `json:"notification_events"`
 	Observation        *schedule.ObservationSpec       `json:"observation"`
 	PersonalRule       *schedule.PersonalRuleSelection `json:"personal_rule"`
+	Followup           *schedule.FollowupSpec          `json:"followup"`
+}
+
+type scheduleFollowupCreator interface {
+	CreateFollowup(context.Context, identity.Principal, app.CreateScheduleCommand, schedule.FollowupSpec, string) (schedule.Schedule, error)
 }
 
 type scheduleUpdateRequest struct {
@@ -89,6 +94,11 @@ type scheduleRunResponse struct {
 	ScheduledAt                  *time.Time                            `json:"scheduled_at"`
 	CoalescedCount               int64                                 `json:"coalesced_count"`
 	Status                       schedule.RunStatus                    `json:"status"`
+	FollowupReceiptID            string                                `json:"followup_receipt_id,omitempty"`
+	FollowupStatus               schedule.FollowupReceiptStatus        `json:"followup_status,omitempty"`
+	FollowupFailureCode          string                                `json:"followup_failure_code,omitempty"`
+	FollowupAttempt              int                                   `json:"followup_attempt,omitempty"`
+	FollowupNextAttemptAt        *time.Time                            `json:"followup_next_attempt_at,omitempty"`
 	SkipReason                   *schedule.SkipReason                  `json:"skip_reason"`
 	TaskID                       *string                               `json:"task_id"`
 	NotificationEvents           []schedule.NotificationEvent          `json:"notification_events"`
@@ -101,6 +111,28 @@ type scheduleRunResponse struct {
 	CreatedAt                    time.Time                             `json:"created_at"`
 	UpdatedAt                    time.Time                             `json:"updated_at"`
 	FinishedAt                   *time.Time                            `json:"finished_at"`
+}
+
+type scheduleFollowupReceiptResponse struct {
+	ID            string                         `json:"id"`
+	OccurrenceKey string                         `json:"occurrence_key"`
+	Status        schedule.FollowupReceiptStatus `json:"status"`
+	Attempt       int                            `json:"attempt"`
+	FailureCode   string                         `json:"failure_code,omitempty"`
+	NextAttemptAt *time.Time                     `json:"next_attempt_at,omitempty"`
+	CreatedAt     time.Time                      `json:"created_at"`
+	UpdatedAt     time.Time                      `json:"updated_at"`
+	DispatchedAt  *time.Time                     `json:"dispatched_at,omitempty"`
+}
+
+type scheduleFollowupResponse struct {
+	ConversationID string                           `json:"conversation_id"`
+	TaskID         string                           `json:"task_id"`
+	TaskRevision   int64                            `json:"task_revision"`
+	WaitSequence   int64                            `json:"wait_sequence"`
+	EventType      string                           `json:"event_type"`
+	Enabled        bool                             `json:"enabled"`
+	LastReceipt    *scheduleFollowupReceiptResponse `json:"last_receipt,omitempty"`
 }
 
 // Keep this response explicit: the domain Schedule also contains owner and
@@ -120,6 +152,7 @@ type scheduleResponse struct {
 	NotificationEvents []schedule.NotificationEvent  `json:"notification_events"`
 	Observation        *schedule.ObservationSpec     `json:"observation"`
 	PersonalRule       *schedule.PersonalRuleBinding `json:"personal_rule"`
+	Followup           *scheduleFollowupResponse     `json:"followup,omitempty"`
 	NextRunAt          *time.Time                    `json:"next_run_at"`
 	LastRun            *scheduleRunResponse          `json:"last_run"`
 	CurrentRun         *scheduleRunResponse          `json:"current_run"`
@@ -223,7 +256,17 @@ func (h *api) registerSchedules(group *gin.RouterGroup, service ScheduleService)
 				ModelTokens:   request.Budget.ModelTokens,
 			}
 		}
-		value, err := service.Create(c.Request.Context(), principal, command, key)
+		var value schedule.Schedule
+		if request.Followup != nil {
+			creator, ok := service.(scheduleFollowupCreator)
+			if !ok {
+				writeError(c, domain.NewError(domain.CodeUnsupported, "schedule follow-up is unavailable"))
+				return
+			}
+			value, err = creator.CreateFollowup(c.Request.Context(), principal, command, *request.Followup, key)
+		} else {
+			value, err = service.Create(c.Request.Context(), principal, command, key)
+		}
 		if err != nil {
 			writeError(c, err)
 			return
@@ -508,6 +551,18 @@ func toScheduleResponse(value schedule.Schedule) scheduleResponse {
 		currentRun := toScheduleRunResponse(*value.CurrentRun)
 		result.CurrentRun = &currentRun
 	}
+	if value.Followup != nil {
+		followup := &scheduleFollowupResponse{ConversationID: value.Followup.ConversationID, TaskID: value.Followup.TaskID,
+			TaskRevision: value.Followup.TaskRevision, WaitSequence: value.Followup.WaitSequence,
+			EventType: value.Followup.EventType, Enabled: value.Followup.Enabled}
+		if receipt := value.Followup.LastReceipt; receipt != nil {
+			followup.LastReceipt = &scheduleFollowupReceiptResponse{ID: receipt.ID, OccurrenceKey: receipt.OccurrenceKey,
+				Status: receipt.Status, Attempt: receipt.Attempt, FailureCode: receipt.FailureCode,
+				NextAttemptAt: receipt.NextAttemptAt, CreatedAt: receipt.CreatedAt, UpdatedAt: receipt.UpdatedAt,
+				DispatchedAt: receipt.DispatchedAt}
+		}
+		result.Followup = followup
+	}
 	return result
 }
 
@@ -567,7 +622,10 @@ func toScheduleRunResponse(value schedule.Run) scheduleRunResponse {
 		ID: value.ID, ScheduleID: value.ScheduleID, ScheduleVersion: value.ScheduleVersion,
 		OccurrenceKey: value.OccurrenceKey, ScheduledAt: value.ScheduledAt, CoalescedCount: value.CoalescedCount,
 		Status: value.Status, SkipReason: value.SkipReason, TaskID: value.TaskID,
-		NotificationEvents: events, Observation: value.Observation, PersonalRule: value.PersonalRule,
+		FollowupReceiptID: value.FollowupReceiptID, FollowupStatus: value.FollowupStatus,
+		FollowupFailureCode: value.FollowupFailureCode, FollowupAttempt: value.FollowupAttempt,
+		FollowupNextAttemptAt: value.FollowupNextAttemptAt,
+		NotificationEvents:    events, Observation: value.Observation, PersonalRule: value.PersonalRule,
 		PersonalRuleValidationStatus: value.PersonalRuleValidationStatus,
 		PersonalRuleValidatedAt:      value.PersonalRuleValidatedAt, PersonalRuleRevokedAt: value.PersonalRuleRevokedAt,
 		ObservationOutcome: value.ObservationOutcome,

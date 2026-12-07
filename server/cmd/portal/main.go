@@ -765,6 +765,15 @@ func serve(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize monitor service: %w", err)
 	}
+	monitorResourceProbe, err := app.NewMonitorResourceProbe(app.MonitorResourceProbeOptions{
+		Hosts: hosts, Workspaces: workspaces, CurrentDirectory: workspaceCurrent,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize monitor resource probe: %w", err)
+	}
+	if err := monitors.SetFileBaselineProvider(monitorResourceProbe); err != nil {
+		return fmt.Errorf("configure monitor file baseline capture: %w", err)
+	}
 	taskMonitorProbe, err := app.NewTaskMonitorProbe(store)
 	if err != nil {
 		return fmt.Errorf("initialize Task monitor probe: %w", err)
@@ -883,7 +892,7 @@ func serve(ctx context.Context, configPath string) error {
 		return fmt.Errorf("generate task worker identity: %w", err)
 	}
 	monitorWorker, err := worker.NewMonitorWorker(worker.MonitorWorkerOptions{
-		Service: monitors, TaskProbe: taskMonitorProbe, WorkerID: workerSuffix + "-monitor",
+		Service: monitors, TaskProbe: taskMonitorProbe, ResourceProbe: monitorResourceProbe, WorkerID: workerSuffix + "-monitor",
 		PollInterval: time.Second, BatchSize: 50, Logger: logger,
 	})
 	if err != nil {

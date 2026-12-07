@@ -20,15 +20,32 @@ const (
 	maxDueScheduleLimit     int32 = 100
 )
 
+// ScheduleFollowupReceiptStore extends the existing Schedule occurrence store
+// with a leased outbox. Receipts are created by CommitScheduleOccurrence and
+// drained by the same Schedule worker poll.
+type ScheduleFollowupReceiptStore interface {
+	ClaimDueScheduleFollowupReceipts(context.Context, string, time.Time, int32) ([]schedule.FollowupReceipt, error)
+	CompleteScheduleFollowupReceipt(context.Context, string, string, ScheduleFollowupReceiptResult) error
+}
+
+type ScheduleFollowupReceiptResult struct {
+	Status        schedule.FollowupReceiptStatus
+	FailureCode   string
+	NextAttemptAt *time.Time
+}
+
+const scheduleFollowupMaxAttempts = 5
+
 type ScheduleAuthorizationValidator interface {
 	ValidateScheduleAuthorization(context.Context, string, task.Authorization) error
 }
 
 type ScheduleService struct {
-	store      ScheduleStore
-	authorizer TaskAuthorizer
-	validator  ScheduleAuthorizationValidator
-	models     ConfiguredModelCatalog
+	store           ScheduleStore
+	authorizer      TaskAuthorizer
+	validator       ScheduleAuthorizationValidator
+	models          ConfiguredModelCatalog
+	followupIngress *TaskWaitEventIngress
 }
 
 func NewScheduleService(store ScheduleStore, authorizer TaskAuthorizer, models ConfiguredModelCatalog) (*ScheduleService, error) {
@@ -36,7 +53,13 @@ func NewScheduleService(store ScheduleStore, authorizer TaskAuthorizer, models C
 	if store == nil || authorizer == nil || !ok || models == nil {
 		return nil, errors.New("schedule service dependencies are required")
 	}
-	return &ScheduleService{store: store, authorizer: authorizer, validator: validator, models: models}, nil
+	service := &ScheduleService{store: store, authorizer: authorizer, validator: validator, models: models}
+	if ingressAuthorizer, ok := store.(TaskWaitEventIngressAuthorizer); ok {
+		if ingressStore, ok := store.(TaskWaitEventIngressStore); ok {
+			service.followupIngress, _ = NewTaskWaitEventIngress(ingressAuthorizer, ingressStore)
+		}
+	}
+	return service, nil
 }
 
 func (s *ScheduleService) List(ctx context.Context, principal identity.Principal, status schedule.Status, page PageRequest) (SchedulePage, error) {
@@ -73,6 +96,18 @@ func (s *ScheduleService) Get(ctx context.Context, principal identity.Principal,
 }
 
 func (s *ScheduleService) Create(ctx context.Context, principal identity.Principal, command CreateScheduleCommand, idempotencyKey string) (schedule.Schedule, error) {
+	return s.create(ctx, principal, command, nil, idempotencyKey)
+}
+
+// CreateFollowup creates a one-time Schedule that may only wake the exact
+// existing Task wait selected by the caller.
+func (s *ScheduleService) CreateFollowup(ctx context.Context, principal identity.Principal, command CreateScheduleCommand,
+	followup schedule.FollowupSpec, idempotencyKey string) (schedule.Schedule, error) {
+	return s.create(ctx, principal, command, &followup, idempotencyKey)
+}
+
+func (s *ScheduleService) create(ctx context.Context, principal identity.Principal, command CreateScheduleCommand,
+	followup *schedule.FollowupSpec, idempotencyKey string) (schedule.Schedule, error) {
 	if err := validateSchedulePrincipal(principal, identity.ScopeScheduleManage); err != nil {
 		return schedule.Schedule{}, err
 	}
@@ -81,6 +116,14 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 	}
 	if command.BudgetPolicyVersion == schedule.BudgetPolicyAutoRenew || command.BudgetProtection != nil {
 		return schedule.Schedule{}, domain.NewError(domain.CodeInvalidState, "schedule budget protection is unavailable until its calibration is approved")
+	}
+	if followup != nil {
+		if err := followup.Validate(); err != nil {
+			return schedule.Schedule{}, domain.InvalidArgument("followup", err.Error())
+		}
+		if command.Timing.Kind != schedule.TimingOnce || command.Observation != nil || command.PersonalRule != nil || command.OriginConversationID != "" {
+			return schedule.Schedule{}, domain.InvalidArgument("followup", "follow-up schedules must be one-time and cannot configure observations, personal rules, or result delivery")
+		}
 	}
 	budgetPolicyVersion := command.BudgetPolicyVersion
 	if budgetPolicyVersion == "" {
@@ -139,6 +182,9 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		BudgetPolicyVersion: budgetPolicyVersion, BudgetProtection: command.BudgetProtection,
 		NextCheckAt: &first.CheckAt, OriginConversationID: command.OriginConversationID,
 	}
+	if followup != nil {
+		value.Followup = &schedule.Followup{FollowupSpec: *followup}
+	}
 	if command.PersonalRule != nil {
 		value.PersonalRule = &schedule.PersonalRuleBinding{
 			CandidateID: command.PersonalRule.CandidateID, CandidateRevision: command.PersonalRule.CandidateRevision,
@@ -163,9 +209,10 @@ func (s *ScheduleService) Create(ctx context.Context, principal identity.Princip
 		NotificationEvents   []schedule.NotificationEvent
 		PersonalRule         *schedule.PersonalRuleSelection
 		ExecutionPolicy      schedule.ExecutionPolicy
-		OriginConversationID string `json:",omitempty"`
+		OriginConversationID string                 `json:",omitempty"`
+		Followup             *schedule.FollowupSpec `json:"followup,omitempty"`
 	}{command.HostID, command.ModelID, value.Title, command.Objective, command.FileDeliveryIntent, command.Timing, command.Budget,
-		command.Observation, command.MisfirePolicy, command.NotificationEvents, command.PersonalRule, command.executionPolicy, command.OriginConversationID})
+		command.Observation, command.MisfirePolicy, command.NotificationEvents, command.PersonalRule, command.executionPolicy, command.OriginConversationID, followup})
 	if err != nil {
 		return schedule.Schedule{}, err
 	}
@@ -427,7 +474,77 @@ func (s *ScheduleService) ProcessDue(ctx context.Context, now time.Time, limit i
 			return processed, fmt.Errorf("deliver authorized schedule results: %w", err)
 		}
 	}
+	followups, err := s.dispatchDueFollowups(ctx, now.UTC(), limit)
+	if err != nil {
+		return processed, fmt.Errorf("dispatch scheduled Task follow-ups: %w", err)
+	}
+	processed += followups
 	return processed, nil
+}
+
+func (s *ScheduleService) dispatchDueFollowups(ctx context.Context, now time.Time, limit int32) (int, error) {
+	store, ok := s.store.(ScheduleFollowupReceiptStore)
+	if !ok {
+		return 0, nil
+	}
+	leaseOwner, err := domain.NewOperationID()
+	if err != nil {
+		return 0, fmt.Errorf("generate Schedule follow-up claim token: %w", err)
+	}
+	receipts, err := store.ClaimDueScheduleFollowupReceipts(ctx, leaseOwner, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	processed := 0
+	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return processed, err
+		}
+		result := schedule.FollowupReceiptStatus(schedule.FollowupReceiptPending)
+		completion := ScheduleFollowupReceiptResult{Status: result}
+		switch {
+		case !receipt.ConfigurationCurrent:
+			completion.Status = schedule.FollowupReceiptPaused
+			completion.FailureCode = "authorization_changed"
+		case s.followupIngress == nil:
+			completion = scheduleFollowupRetryResult(receipt, now, domain.NewError(domain.CodeUnsupported, "schedule Task wait ingress is unavailable"))
+		default:
+			accepted, recordErr := s.followupIngress.Record(ctx, TaskWaitEventIngressRequest{
+				TaskID: receipt.TaskID, OwnerID: receipt.OwnerID, TaskRevision: receipt.TaskRevision,
+				WaitSequence: receipt.WaitSequence, EventID: receipt.ID, EventType: receipt.EventType,
+				SourceKind: task.TaskWaitEventSourceSchedule, SourceID: receipt.ScheduleID,
+				SourceAuthorizationVersion: receipt.SourceAuthorizationVersion,
+			})
+			if recordErr != nil {
+				completion = scheduleFollowupRetryResult(receipt, now, recordErr)
+			} else if accepted {
+				completion.Status = schedule.FollowupReceiptDispatched
+			} else {
+				completion.Status = schedule.FollowupReceiptPaused
+				completion.FailureCode = "wait_not_current"
+			}
+		}
+		if err := store.CompleteScheduleFollowupReceipt(ctx, receipt.ID, leaseOwner, completion); err != nil {
+			return processed, fmt.Errorf("complete scheduled Task follow-up receipt: %w", err)
+		}
+		processed++
+	}
+	return processed, nil
+}
+
+func scheduleFollowupRetryResult(receipt schedule.FollowupReceipt, now time.Time, err error) ScheduleFollowupReceiptResult {
+	code := domain.CodeOf(err)
+	switch code {
+	case domain.CodeInvalidArgument, domain.CodeUnauthenticated, domain.CodeForbidden, domain.CodeNotFound,
+		domain.CodeInvalidState, domain.CodeConflict, domain.CodeIdempotencyConflict:
+		return ScheduleFollowupReceiptResult{Status: schedule.FollowupReceiptPaused, FailureCode: "wait_not_current"}
+	}
+	if receipt.Attempt >= scheduleFollowupMaxAttempts {
+		return ScheduleFollowupReceiptResult{Status: schedule.FollowupReceiptUnknown, FailureCode: "dispatch_outcome_unknown"}
+	}
+	backoff := time.Minute * time.Duration(1<<min(receipt.Attempt-1, 5))
+	next := now.Add(backoff)
+	return ScheduleFollowupReceiptResult{Status: schedule.FollowupReceiptPending, FailureCode: "temporarily_unavailable", NextAttemptAt: &next}
 }
 
 func planDueSchedule(value schedule.Schedule, now time.Time, coalescedCount int64, latestDueKey string) (schedule.Occurrence, *schedule.Occurrence, error) {

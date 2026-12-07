@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,40 @@ type monitorRowScanner interface {
 
 type monitorQueryer interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// FindMonitorCreateReplay lets the app return an already-created monitor
+// before it needs to recapture a volatile file baseline. The request hash is
+// computed without server-generated baseline data.
+func (s *Store) FindMonitorCreateReplay(ctx context.Context, idempotency app.IdempotencyRecord) (monitor.Record, bool, error) {
+	if err := validateIdempotency(idempotency); err != nil {
+		return monitor.Record{}, false, err
+	}
+	if idempotency.Operation != "monitor.create" || len(idempotency.RequestHash) != sha256.Size {
+		return monitor.Record{}, false, domain.InvalidArgument("monitor_idempotency", "monitor idempotency request is invalid")
+	}
+	var requestHash []byte
+	var resourceID string
+	err := s.pool.QueryRow(ctx, `SELECT request_hash,resource_id FROM idempotency_keys
+WHERE owner_id=$1 AND operation=$2 AND key=$3`, idempotency.OwnerID, idempotency.Operation, idempotency.Key).
+		Scan(&requestHash, &resourceID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return monitor.Record{}, false, nil
+	}
+	if err != nil {
+		return monitor.Record{}, false, fmt.Errorf("find monitor create idempotency receipt: %w", err)
+	}
+	if !bytes.Equal(requestHash, idempotency.RequestHash) {
+		return monitor.Record{}, false, domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used for a different monitor request")
+	}
+	if !monitor.ValidID(resourceID) {
+		return monitor.Record{}, false, domain.NewError(domain.CodeInvalidState, "stored monitor create receipt is invalid")
+	}
+	value, err := loadMonitor(ctx, s.pool, idempotency.OwnerID, resourceID, false)
+	if err != nil {
+		return monitor.Record{}, false, err
+	}
+	return value, true, nil
 }
 
 func (s *Store) CreateMonitor(ctx context.Context, value monitor.Record, idempotency app.IdempotencyRecord) (monitor.Record, bool, error) {

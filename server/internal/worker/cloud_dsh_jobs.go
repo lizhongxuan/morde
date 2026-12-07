@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -20,6 +21,7 @@ import (
 
 const cloudDSHJobOutputMaxBytes = 32 << 10
 const cloudDSHChildResultMaxBytes = 24 << 10
+const cloudDSHConsultModeMarker = "morde_consult_readonly_v1"
 
 const cloudDSHChildResultContract = `For each delegated child, ask it to finish with one compact JSON object: {"version":1,"outcome":"complete|partial|failed|cancelled|unknown","conclusion":"...","artifacts":[{"id":"a...","label":"..."}],"verification_evidence":[{"id":"...","label":"..."}],"gaps":[],"truncated":false,"sources_complete":true}. Keep long content out of the result; cite artifact/evidence IDs only. Use partial plus explicit gaps when any required source or check is missing. The sources_complete field is the child's coverage claim, not proof that a reference exists or the conclusion is correct; the parent must verify references and business claims before relying on them. The server adds the authorized Task, revision, child, parent, Step, and checkpoint identity. Do not include progress or reasoning in this final object.`
 
@@ -88,6 +90,58 @@ func cloudDSHChildToolDefinitions(parent []app.AgentToolDefinition, names []stri
 		definitions = append(definitions, definition)
 	}
 	return definitions, nil
+}
+
+// cloudDSHStoredChildAllowedTools keeps consult mode durable without changing
+// the child-session Store contract. The marker is private metadata in the
+// persisted allowlist and must be removed before rebuilding child tools.
+func cloudDSHStoredChildAllowedTools(names []string, consult bool) []string {
+	stored := append([]string(nil), names...)
+	if consult {
+		stored = append(stored, cloudDSHConsultModeMarker)
+	}
+	sort.Strings(stored)
+	return stored
+}
+
+func cloudDSHChildToolSelectionFromStored(names []string) ([]string, bool, error) {
+	if !validCloudDSHStoredToolNames(names) {
+		return nil, false, errors.New("stored child tool names are invalid")
+	}
+	selected := make([]string, 0, len(names))
+	consult := false
+	for _, name := range names {
+		if name == cloudDSHConsultModeMarker {
+			consult = true
+			continue
+		}
+		selected = append(selected, name)
+	}
+	return selected, consult, nil
+}
+
+func cloudDSHRestoreChildSessionTools(parent []app.AgentToolDefinition, storedNames []string, canDelegate bool) ([]app.AgentToolDefinition, bool, error) {
+	toolNames, consult, err := cloudDSHChildToolSelectionFromStored(storedNames)
+	if err != nil {
+		return nil, false, err
+	}
+	definitions, err := cloudDSHChildToolDefinitions(parent, toolNames)
+	if err != nil {
+		return nil, false, err
+	}
+	if consult {
+		for _, definition := range definitions {
+			if !cloudDSHConsultToolAllowed(definition) {
+				return nil, false, errors.New("stored consult child exceeds the read-only allowlist")
+			}
+		}
+	}
+	canDelegate = !consult && canDelegate && len(definitions) > 0
+	definitions, err = cloudDSHChildDelegationTools(definitions, canDelegate)
+	if err != nil {
+		return nil, false, err
+	}
+	return cloudDSHAddPlanSelectorsToDelegate(definitions), canDelegate, nil
 }
 
 func cloudDSHChildDelegationTools(definitions []app.AgentToolDefinition, canDelegate bool) ([]app.AgentToolDefinition, error) {
