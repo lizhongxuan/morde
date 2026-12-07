@@ -46,6 +46,103 @@ func TestEventTriggerCreateStoresOnlyCipherAndNeverReplaysSecret(t *testing.T) {
 	}
 }
 
+func TestEventTriggerCreateRequiresAnExplicitProtocol(t *testing.T) {
+	command := validCreateEventTriggerCommand()
+	command.Protocol = ""
+	store := newFakeEventTriggerStore()
+	service, _ := newTestEventTriggerService(t, store)
+	if _, err := service.Create(context.Background(), eventTriggerPrincipal(), command); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("create without protocol = %v, want invalid argument", err)
+	}
+}
+
+func TestEventTriggerGitHubRequiresRepositoryDispatchOnly(t *testing.T) {
+	store := newFakeEventTriggerStore()
+	service, _ := newTestEventTriggerService(t, store)
+	command := validCreateEventTriggerCommand()
+	command.Protocol = eventtrigger.EventTriggerProtocolGitHub
+	command.EventTypes = []string{"push"}
+	if _, err := service.Create(context.Background(), eventTriggerPrincipal(), command); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("GitHub create with unsupported event = %v, want invalid argument", err)
+	}
+	if len(store.records) != 0 {
+		t.Fatal("invalid GitHub event config was persisted")
+	}
+
+	command.EventTypes = []string{"repository_dispatch"}
+	created, err := service.Create(context.Background(), eventTriggerPrincipal(), command)
+	if err != nil || created.Trigger.Protocol != eventtrigger.EventTriggerProtocolGitHub {
+		t.Fatalf("valid GitHub trigger create = %#v, %v", created, err)
+	}
+	update := validUpdateEventTriggerCommand(created.Trigger.Revision, eventtrigger.EventTriggerProtocolGitHub)
+	update.EventTypes = []string{"push", "repository_dispatch"}
+	if _, err := service.Update(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, update); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("GitHub update with multiple events = %v, want invalid argument", err)
+	}
+}
+
+func TestEventTriggerProtocolIsImmutableAfterSecretIssuance(t *testing.T) {
+	store := newFakeEventTriggerStore()
+	service, _ := newTestEventTriggerService(t, store)
+	created, err := service.Create(context.Background(), eventTriggerPrincipal(), validCreateEventTriggerCommand())
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := validUpdateEventTriggerCommand(created.Trigger.Revision, eventtrigger.EventTriggerProtocolGitHub)
+	command.EventTypes = []string{"repository_dispatch"}
+	if _, err := service.Update(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, command); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("protocol change after issuing a secret = %v, want invalid argument", err)
+	}
+	command.Protocol = eventtrigger.EventTriggerProtocolGeneric
+	updated, err := service.Update(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, command)
+	if err != nil || updated.Protocol != eventtrigger.EventTriggerProtocolGeneric {
+		t.Fatalf("same protocol update = %#v, %v", updated, err)
+	}
+}
+
+func TestLegacyEventTriggerMustBindProtocolAndRotateBeforeEnable(t *testing.T) {
+	store := newFakeEventTriggerStore()
+	service, _ := newTestEventTriggerService(t, store)
+	created, err := service.Create(context.Background(), eventTriggerPrincipal(), validCreateEventTriggerCommand())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := store.records[created.Trigger.ID]
+	legacy.Config.Protocol = eventtrigger.EventTriggerProtocolUnconfigured
+	legacy.Config.Enabled = false
+	legacy.Config.HasSecret = false
+	legacy.Config.SecretVersion = 0
+	legacy.Config.Revision = 4
+	legacy.SecretCipher = nil
+	store.records[created.Trigger.ID] = legacy
+
+	view, err := service.Get(context.Background(), eventTriggerPrincipal(), created.Trigger.ID)
+	if err != nil || view.Protocol != eventtrigger.EventTriggerProtocolUnconfigured || view.HasSecret {
+		t.Fatalf("migrated trigger view = %#v, %v", view, err)
+	}
+	if _, err := service.SetEnabled(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, true, EventTriggerRevisionCommand{ExpectedRevision: 4}); domain.CodeOf(err) != domain.CodeInvalidState {
+		t.Fatalf("unconfigured legacy trigger enabled = %v", err)
+	}
+	if _, err := service.RotateSecret(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, EventTriggerRevisionCommand{ExpectedRevision: 4}); domain.CodeOf(err) != domain.CodeInvalidState {
+		t.Fatalf("legacy trigger rotated before binding = %v", err)
+	}
+	update := validUpdateEventTriggerCommand(4, eventtrigger.EventTriggerProtocolGitHub)
+	update.EventTypes = []string{"repository_dispatch"}
+	updated, err := service.Update(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, update)
+	if err != nil || updated.Protocol != eventtrigger.EventTriggerProtocolGitHub || updated.HasSecret || updated.Enabled || updated.Revision != 5 {
+		t.Fatalf("legacy trigger protocol binding = %#v, %v", updated, err)
+	}
+	rotated, err := service.RotateSecret(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, EventTriggerRevisionCommand{ExpectedRevision: 5})
+	if err != nil || rotated.Secret == "" || rotated.Trigger.Protocol != eventtrigger.EventTriggerProtocolGitHub ||
+		rotated.Trigger.SecretVersion != 1 || rotated.Trigger.Revision != 6 || rotated.Trigger.Enabled {
+		t.Fatalf("legacy trigger secret rotation = %#v, %v", rotated, err)
+	}
+	enabled, err := service.SetEnabled(context.Background(), eventTriggerPrincipal(), created.Trigger.ID, true, EventTriggerRevisionCommand{ExpectedRevision: 6})
+	if err != nil || !enabled.Enabled || enabled.Revision != 7 {
+		t.Fatalf("bound legacy trigger enable = %#v, %v", enabled, err)
+	}
+}
+
 func TestEventTriggerEnableVerifyRotateAndRevoke(t *testing.T) {
 	ctx := context.Background()
 	store := newFakeEventTriggerStore()
@@ -181,6 +278,16 @@ func fmtUnix(value time.Time) string { return strconv.FormatInt(value.Unix(), 10
 func validCreateEventTriggerCommand() CreateEventTriggerCommand {
 	return CreateEventTriggerCommand{
 		IdempotencyKey: "o1234567", Name: "Build signal", TargetConversationID: "c1234567",
+		Protocol:   eventtrigger.EventTriggerProtocolGeneric,
+		EventTypes: []string{"build.completed"}, Action: eventtrigger.ActionCreateTask,
+		Instruction: "Review this build result", AllowedTools: []string{"morde_web_search"},
+		ResourceIDs: []string{"workspace:project-a"},
+	}
+}
+
+func validUpdateEventTriggerCommand(revision int64, protocol eventtrigger.EventTriggerProtocol) UpdateEventTriggerCommand {
+	return UpdateEventTriggerCommand{
+		ExpectedRevision: revision, Name: "Build signal", TargetConversationID: "c1234567", Protocol: protocol,
 		EventTypes: []string{"build.completed"}, Action: eventtrigger.ActionCreateTask,
 		Instruction: "Review this build result", AllowedTools: []string{"morde_web_search"},
 		ResourceIDs: []string{"workspace:project-a"},

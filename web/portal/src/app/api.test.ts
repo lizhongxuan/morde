@@ -110,7 +110,7 @@ describe('typed Portal API client', () => {
       return Response.json({});
     }));
     const eventBody: components['schemas']['CreateEventTriggerRequest'] = {
-      name: '部署完成', target_conversation_id: 'c1234567', event_types: ['repository_dispatch'], action: 'wake_wait',
+      name: '部署完成', target_conversation_id: 'c1234567', protocol: 'github', event_types: ['repository_dispatch'], action: 'wake_wait',
       action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [],
     };
     const monitorBody: components['schemas']['CreateMonitorRequest'] = {
@@ -1288,5 +1288,40 @@ describe('typed Portal API client', () => {
     expect([request!.method, new URL(request!.url).pathname, new URL(request!.url).search]).toEqual(['POST', '/api/mcp/connectors/k1234567/oauth/authorize', '']);
     expect(await request!.json()).toEqual({ expected_revision: 4, client_id: 'local-client', client_secret: 'local-client-secret' });
     expect(request!.credentials).toBe('include');
+  });
+
+  it('reads, creates and revision-fences imported skill shares with idempotency keys', async () => {
+    const share: components['schemas']['PersonalSkillShare'] = {
+      share_id: 'ss_1234567', skill_id: 'si_1234567', version: 4, digest: 'a'.repeat(64),
+      name: '发布检查', description: '核对发布步骤', project_id: 'j1234567', member_id: 'u1234567',
+      state: 'active', available: true, revision: 3, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z',
+      revoked_at: null, replay: false,
+    };
+    const requests: Request[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init)
+        : new Request(new URL(String(input), window.location.origin), init);
+      requests.push(request);
+      if (request.method === 'GET') return Response.json([share], { headers: { 'Cache-Control': 'no-store' } });
+      if (request.method === 'POST') return Response.json(share);
+      return Response.json({ ...share, state: 'revoked', available: false, revision: 4, revoked_at: '2026-12-08T00:01:00Z' });
+    }));
+
+    const body: components['schemas']['PersonalSkillShareCreateRequest'] = {
+      version: 4, expected_skill_revision: 8, project_id: 'j1234567', member_id: 'u1234567',
+    };
+    await expect(portalApi.personalSkillShares('si_1234567')).resolves.toEqual([share]);
+    await expect(portalApi.sharePersonalSkill('si_1234567', body, 'share-key-0001')).resolves.toEqual(share);
+    await expect(portalApi.revokePersonalSkillShare('si_1234567', 'ss_1234567', 3))
+      .resolves.toMatchObject({ state: 'revoked', revision: 4 });
+
+    expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+      ['GET', '/api/skills/si_1234567/shares'], ['POST', '/api/skills/si_1234567/shares'],
+      ['DELETE', '/api/skills/si_1234567/shares/ss_1234567'],
+    ]);
+    expect(requests[0]?.cache).toBe('no-store');
+    expect(requests[1]?.headers.get('Idempotency-Key')).toBe('share-key-0001');
+    expect(await requests[1]?.json()).toEqual(body);
+    expect(await requests[2]?.json()).toEqual({ expected_revision: 3 });
   });
 });

@@ -16,11 +16,28 @@ type ID string
 
 type Action string
 
+type EventTriggerProtocol string
+
 const (
 	ActionCreateTask Action = "create_task"
 	ActionWakeWait   Action = "wake_wait"
 	ActionPostOnly   Action = "post_only"
 )
+
+const (
+	EventTriggerProtocolUnconfigured EventTriggerProtocol = "unconfigured"
+	EventTriggerProtocolGeneric      EventTriggerProtocol = "generic"
+	EventTriggerProtocolGitHub       EventTriggerProtocol = "github"
+)
+
+func (protocol EventTriggerProtocol) Valid() bool {
+	switch protocol {
+	case EventTriggerProtocolGeneric, EventTriggerProtocolGitHub:
+		return true
+	default:
+		return false
+	}
+}
 
 var eventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_.:-]{0,95}$`)
 var taskEventTypePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
@@ -53,6 +70,7 @@ type Trigger struct {
 	OwnerID              string
 	Name                 string
 	TargetConversationID string
+	Protocol             EventTriggerProtocol
 	EventTypes           []string
 	Action               Action
 	ActionEventType      string
@@ -73,8 +91,11 @@ func (value Trigger) Normalize() (Trigger, error) {
 	value.Name = strings.TrimSpace(value.Name)
 	value.Instruction = strings.TrimSpace(value.Instruction)
 	deleted := value.DeletedAt != nil
+	protocolValid := value.Protocol.Valid() || value.Protocol == EventTriggerProtocolUnconfigured &&
+		!value.Enabled && !value.HasSecret && value.SecretVersion == 0
 	if !ValidID(string(value.ID)) || !domain.ValidUserID(value.OwnerID) || len(value.Name) == 0 || len(value.Name) > 80 ||
 		strings.IndexFunc(value.Name, unicode.IsControl) >= 0 || !domain.ValidConversationID(value.TargetConversationID) || value.Revision < 1 ||
+		!protocolValid ||
 		(deleted && (value.Enabled || value.SecretVersion != 0 || value.HasSecret)) ||
 		(!deleted && value.HasSecret && value.SecretVersion < 1) || (!value.HasSecret && (value.Enabled || value.SecretVersion != 0)) ||
 		(value.Action != ActionCreateTask && value.Action != ActionWakeWait && value.Action != ActionPostOnly) {
@@ -86,6 +107,10 @@ func (value Trigger) Normalize() (Trigger, error) {
 	var err error
 	if value.EventTypes, err = normalizeStringSet(value.EventTypes, eventTypePattern, 96); err != nil {
 		return Trigger{}, errors.New("event trigger event types are invalid")
+	}
+	if value.Protocol == EventTriggerProtocolGitHub &&
+		(len(value.EventTypes) != 1 || value.EventTypes[0] != "repository_dispatch") {
+		return Trigger{}, errors.New("GitHub event triggers support repository_dispatch only")
 	}
 	if value.Action == ActionWakeWait {
 		if !taskEventTypePattern.MatchString(value.ActionEventType) {

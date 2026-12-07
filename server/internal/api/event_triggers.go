@@ -28,6 +28,7 @@ type eventTriggerRoutesService interface {
 type eventTriggerConfigRequest struct {
 	Name                 string     `json:"name"`
 	TargetConversationID string     `json:"target_conversation_id"`
+	Protocol             string     `json:"protocol"`
 	EventTypes           []string   `json:"event_types"`
 	Action               string     `json:"action"`
 	ActionEventType      string     `json:"action_event_type,omitempty"`
@@ -51,6 +52,7 @@ type eventTriggerConfigResponse struct {
 	ID                   string     `json:"id"`
 	Name                 string     `json:"name"`
 	TargetConversationID string     `json:"target_conversation_id"`
+	Protocol             string     `json:"protocol"`
 	EventTypes           []string   `json:"event_types"`
 	Action               string     `json:"action"`
 	ActionEventType      string     `json:"action_event_type,omitempty"`
@@ -115,6 +117,7 @@ func RegisterEventTriggerRoutes(group *gin.RouterGroup, service eventTriggerRout
 		}
 		result, err := service.Create(c.Request.Context(), principal, app.CreateEventTriggerCommand{
 			IdempotencyKey: key, Name: request.Name, TargetConversationID: request.TargetConversationID,
+			Protocol:   eventtrigger.EventTriggerProtocol(request.Protocol),
 			EventTypes: request.EventTypes, Action: eventtrigger.Action(request.Action), ActionEventType: request.ActionEventType,
 			Instruction: request.Instruction, AllowedTools: request.AllowedTools, ResourceIDs: request.ResourceIDs,
 			ExpiresAt: request.ExpiresAt,
@@ -165,6 +168,7 @@ func RegisterEventTriggerRoutes(group *gin.RouterGroup, service eventTriggerRout
 		config := request.eventTriggerConfigRequest
 		item, err := service.Update(c.Request.Context(), principal, c.Param("id"), app.UpdateEventTriggerCommand{
 			ExpectedRevision: *request.ExpectedRevision, Name: config.Name, TargetConversationID: config.TargetConversationID,
+			Protocol:   eventtrigger.EventTriggerProtocol(config.Protocol),
 			EventTypes: config.EventTypes, Action: eventtrigger.Action(config.Action), ActionEventType: config.ActionEventType,
 			Instruction: config.Instruction, AllowedTools: config.AllowedTools, ResourceIDs: config.ResourceIDs,
 			ExpiresAt: config.ExpiresAt,
@@ -261,6 +265,7 @@ func decodeEventTriggerJSON(c *gin.Context, target any) bool {
 func eventTriggerViewResponse(value app.EventTriggerView) eventTriggerConfigResponse {
 	return eventTriggerConfigResponse{
 		ID: value.ID, Name: value.Name, TargetConversationID: value.TargetConversationID,
+		Protocol:   string(value.Protocol),
 		EventTypes: append([]string{}, value.EventTypes...), Action: string(value.Action), ActionEventType: value.ActionEventType,
 		Instruction: value.Instruction, AllowedTools: append([]string{}, value.AllowedTools...),
 		ResourceIDs: append([]string{}, value.ResourceIDs...), Enabled: value.Enabled, Revision: value.Revision,

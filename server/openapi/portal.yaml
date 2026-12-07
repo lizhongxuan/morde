@@ -5370,7 +5370,7 @@ paths:
       tags: [Portal]
       operationId: receiveEventTriggerWebhook
       summary: Accept a signed external event into the durable delivery queue
-      description: Public webhook endpoint. It requires HTTPS at a trusted edge and exactly one complete signature header group. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
+      description: Public webhook endpoint. It requires HTTPS at a trusted edge and exactly the complete signature header group selected in the trigger's immutable protocol binding. A request signed with the other protocol is rejected even if its signature is valid. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
       security: []
       parameters:
         - name: trigger_id
@@ -5698,6 +5698,93 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PersonalSkill' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skills/{id}/shares:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^si_[a-z0-9]{7}$' }
+    get:
+      tags: [Portal]
+      operationId: listPersonalSkillShares
+      summary: List grants for the current user's imported skill
+      description: Returns owner-scoped grant metadata only. A grant is bound to one immutable skill version and a project-wide or member-specific audience. Revoked and membership-stale grants remain visible to the owner; available is false when the grant cannot currently authorize reads.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      responses:
+        '200':
+          description: Owner-scoped skill grant metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PersonalSkillShare' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Portal]
+      operationId: sharePersonalSkillWithProject
+      summary: Grant a project or member access to one fixed skill version
+      description: The authenticated skill owner must still be an eligible project member; a member-specific target must also be a current project member. Omitting member_id grants current project members access. The grant pins the requested enabled version and digest; it does not share newer versions automatically. Repeating the same idempotency key and body returns the original grant.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PersonalSkillShareCreateRequest' }
+      responses:
+        '200':
+          description: Created grant metadata; no package contents are returned
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalSkillShare' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/skills/{id}/shares/{share_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^si_[a-z0-9]{7}$' }
+      - name: share_id
+        in: path
+        required: true
+        schema: { type: string, pattern: '^ss_[a-z0-9]{7}$' }
+    delete:
+      tags: [Portal]
+      operationId: revokePersonalSkillShare
+      summary: Revoke one owner-managed skill grant
+      description: Revocation is owner-scoped and revision-fenced. A concurrent Task commit rechecks the active grant and project membership in its database transaction; either the Task commit locks the still-active grant first or revocation wins and the read is rejected.
+      security: [{ portalSession: [] }, { clientCredential: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PersonalSkillShareRevokeRequest' }
+      responses:
+        '200':
+          description: Revoked grant metadata
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalSkillShare' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -13477,11 +13564,12 @@ components:
         replayed: { type: boolean }
     EventTrigger:
       type: object
-      required: [id, name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids, enabled, revision, secret_version, has_secret, created_at, updated_at]
+      required: [id, name, target_conversation_id, protocol, event_types, action, instruction, allowed_tools, resource_ids, enabled, revision, secret_version, has_secret, created_at, updated_at]
       properties:
         id: { type: string, pattern: '^e[a-z0-9]{7}$' }
         name: { type: string, minLength: 1, maxLength: 80 }
         target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        protocol: { type: string, enum: [unconfigured, generic, github], description: Existing triggers migrated from an unbound protocol are disabled with their prior secret revoked. Select generic or github, update the trigger, then rotate its secret before enabling it. }
         event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
         action: { type: string, enum: [create_task, wake_wait, post_only] }
         action_event_type: { type: string, maxLength: 64, description: Required when action is wake_wait. }
@@ -13564,10 +13652,11 @@ components:
       additionalProperties: false
     CreateEventTriggerRequest:
       type: object
-      required: [name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids]
+      required: [name, target_conversation_id, protocol, event_types, action, instruction, allowed_tools, resource_ids]
       properties:
         name: { type: string, minLength: 1, maxLength: 80 }
         target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        protocol: { type: string, enum: [generic, github], description: Immutable signing protocol for this trigger. }
         event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
         action: { type: string, enum: [create_task, wake_wait, post_only] }
         action_event_type: { type: string, maxLength: 64 }
@@ -13578,11 +13667,12 @@ components:
       additionalProperties: false
     UpdateEventTriggerRequest:
       type: object
-      required: [expected_revision, name, target_conversation_id, event_types, action, instruction, allowed_tools, resource_ids]
+      required: [expected_revision, name, target_conversation_id, protocol, event_types, action, instruction, allowed_tools, resource_ids]
       properties:
         expected_revision: { type: integer, format: int64, minimum: 1, maximum: 9223372036854775806 }
         name: { type: string, minLength: 1, maxLength: 80 }
         target_conversation_id: { $ref: '#/components/schemas/ConversationId' }
+        protocol: { type: string, enum: [generic, github], description: A previously unconfigured migrated trigger must select its protocol here before rotating its revoked secret. Protocol changes are rejected after a secret is issued. }
         event_types: { type: array, minItems: 1, maxItems: 32, uniqueItems: true, items: { type: string, maxLength: 96 } }
         action: { type: string, enum: [create_task, wake_wait, post_only] }
         action_event_type: { type: string, maxLength: 64 }
@@ -16988,6 +17078,41 @@ components:
       properties:
         action: { type: string, enum: [enable, disable] }
         expected_revision: { type: integer, format: int64, minimum: 1 }
+    PersonalSkillShareCreateRequest:
+      type: object
+      required: [version, expected_skill_revision, project_id]
+      additionalProperties: false
+      properties:
+        version: { type: integer, format: int64, minimum: 1, description: Exact immutable imported skill version to share. }
+        expected_skill_revision: { type: integer, format: int64, minimum: 1, description: Current owner skill revision used to reject a stale share request. }
+        project_id: { type: string, pattern: '^j[a-z0-9]{7}$' }
+        member_id: { type: string, pattern: '^u[a-z0-9]{7}$', description: Omit to grant current project members; otherwise the target must be a current member. }
+    PersonalSkillShareRevokeRequest:
+      type: object
+      required: [expected_revision]
+      additionalProperties: false
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1 }
+    PersonalSkillShare:
+      type: object
+      required: [share_id, skill_id, version, digest, name, description, project_id, member_id, state, available, revision, created_at, updated_at, revoked_at, replay]
+      additionalProperties: false
+      properties:
+        share_id: { type: string, pattern: '^ss_[a-z0-9]{7}$' }
+        skill_id: { type: string, pattern: '^si_[a-z0-9]{7}$' }
+        version: { type: integer, format: int64, minimum: 1 }
+        digest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        description: { type: string, maxLength: 240 }
+        project_id: { type: string, pattern: '^j[a-z0-9]{7}$' }
+        member_id: { type: string, description: Empty string means grant to current project members. }
+        state: { type: string, enum: [active, revoked] }
+        available: { type: boolean, description: False when revoked, the owner Skill is disabled, or the owner or targeted member no longer has the membership generation that authorized the grant. }
+        revision: { type: integer, format: int64, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+        replay: { type: boolean }
     VaultSecretScope:
       type: object
       required: [target_kind, target_id, capability, purpose]

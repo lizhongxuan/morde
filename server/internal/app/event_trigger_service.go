@@ -39,6 +39,7 @@ type EventTriggerView struct {
 	ID                   string
 	Name                 string
 	TargetConversationID string
+	Protocol             eventtrigger.EventTriggerProtocol
 	EventTypes           []string
 	Action               eventtrigger.Action
 	ActionEventType      string
@@ -58,6 +59,7 @@ type CreateEventTriggerCommand struct {
 	IdempotencyKey       string
 	Name                 string
 	TargetConversationID string
+	Protocol             eventtrigger.EventTriggerProtocol
 	EventTypes           []string
 	Action               eventtrigger.Action
 	ActionEventType      string
@@ -71,6 +73,7 @@ type UpdateEventTriggerCommand struct {
 	ExpectedRevision     int64
 	Name                 string
 	TargetConversationID string
+	Protocol             eventtrigger.EventTriggerProtocol
 	EventTypes           []string
 	Action               eventtrigger.Action
 	ActionEventType      string
@@ -149,6 +152,7 @@ func (s *EventTriggerService) Create(ctx context.Context, principal identity.Pri
 	defer clear(secret)
 	config, err := (eventtrigger.Trigger{
 		ID: id, OwnerID: principal.UserID, Name: command.Name, TargetConversationID: command.TargetConversationID,
+		Protocol:   command.Protocol,
 		EventTypes: command.EventTypes, Action: command.Action, ActionEventType: command.ActionEventType,
 		Instruction: command.Instruction, AllowedTools: command.AllowedTools, ResourceIDs: command.ResourceIDs,
 		Revision: 1, SecretVersion: 1, HasSecret: true, ExpiresAt: command.ExpiresAt,
@@ -194,8 +198,13 @@ func (s *EventTriggerService) Update(ctx context.Context, principal identity.Pri
 	if current.Config.Revision == math.MaxInt64 {
 		return EventTriggerView{}, domain.NewError(domain.CodeConflict, "event trigger revision is exhausted")
 	}
+	if !command.Protocol.Valid() || current.Config.Protocol.Valid() && command.Protocol != current.Config.Protocol ||
+		current.Config.Protocol == eventtrigger.EventTriggerProtocolUnconfigured && current.Config.HasSecret {
+		return EventTriggerView{}, domain.InvalidArgument("protocol", "event trigger protocol cannot change after secret issuance")
+	}
 	config := current.Config
 	config.Name, config.TargetConversationID = command.Name, command.TargetConversationID
+	config.Protocol = command.Protocol
 	config.EventTypes, config.Action, config.ActionEventType = command.EventTypes, command.Action, command.ActionEventType
 	config.Instruction, config.AllowedTools, config.ResourceIDs = command.Instruction, command.AllowedTools, command.ResourceIDs
 	config.ExpiresAt = command.ExpiresAt
@@ -231,7 +240,7 @@ func (s *EventTriggerService) SetEnabled(ctx context.Context, principal identity
 	if current.Config.Revision == math.MaxInt64 {
 		return EventTriggerView{}, domain.NewError(domain.CodeConflict, "event trigger revision is exhausted")
 	}
-	if enabled && (!current.Config.HasSecret || current.Config.ExpiresAt != nil && !current.Config.ExpiresAt.After(s.now())) {
+	if enabled && (!current.Config.Protocol.Valid() || !current.Config.HasSecret || current.Config.ExpiresAt != nil && !current.Config.ExpiresAt.After(s.now())) {
 		return EventTriggerView{}, domain.NewError(domain.CodeInvalidState, "event trigger has no usable secret or has expired")
 	}
 	updated, err := s.store.SetEventTriggerEnabled(ctx, principal.UserID, id, enabled, command.ExpectedRevision)
@@ -257,6 +266,9 @@ func (s *EventTriggerService) RotateSecret(ctx context.Context, principal identi
 	}
 	if current.Config.Revision != command.ExpectedRevision {
 		return CreateEventTriggerResult{}, domain.NewError(domain.CodeConflict, "event trigger changed during secret rotation")
+	}
+	if !current.Config.Protocol.Valid() {
+		return CreateEventTriggerResult{}, domain.NewError(domain.CodeInvalidState, "event trigger protocol must be configured before rotating its secret")
 	}
 	if current.Config.Revision == math.MaxInt64 || current.Config.SecretVersion == math.MaxInt64 {
 		return CreateEventTriggerResult{}, domain.NewError(domain.CodeConflict, "event trigger secret version is exhausted")
@@ -309,7 +321,7 @@ func (s *EventTriggerService) VerifyWebhook(ctx context.Context, id string, inpu
 		}
 		return err
 	}
-	if !record.Config.Enabled || record.Config.DeletedAt != nil || !record.Config.HasSecret ||
+	if !record.Config.Enabled || record.Config.DeletedAt != nil || record.Config.Protocol != eventtrigger.EventTriggerProtocolGeneric || !record.Config.HasSecret ||
 		record.Config.ExpiresAt != nil && !record.Config.ExpiresAt.After(s.now()) {
 		return domain.NewError(domain.CodeUnauthenticated, "webhook authentication failed")
 	}
@@ -356,6 +368,7 @@ func eventTriggerSecretAAD(ownerID, id string, version int64) []byte {
 func eventTriggerView(value eventtrigger.Trigger) EventTriggerView {
 	return EventTriggerView{
 		ID: string(value.ID), Name: value.Name, TargetConversationID: value.TargetConversationID,
+		Protocol:   value.Protocol,
 		EventTypes: append([]string{}, value.EventTypes...), Action: value.Action, ActionEventType: value.ActionEventType,
 		Instruction: value.Instruction, AllowedTools: append([]string{}, value.AllowedTools...),
 		ResourceIDs: append([]string{}, value.ResourceIDs...), Enabled: value.Enabled, Revision: value.Revision,

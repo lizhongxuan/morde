@@ -3,6 +3,8 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import type { FormEvent } from 'react';
 import { errorDetails, newIdempotencyKey, portalApi } from '../app/api';
+import { projectApi } from '../app/project-api';
+import type { Project } from '../app/project-api';
 import { api, unwrapApiResponse } from '../api/client';
 import type { components } from '../api/schema';
 import { isTransientNetworkError } from '../api/errors';
@@ -153,6 +155,7 @@ function PersonalSyncSettings() {
 }
 
 type PersonalSkill = components['schemas']['PersonalSkill'];
+type PersonalSkillShare = components['schemas']['PersonalSkillShare'];
 type SkillPreview = components['schemas']['SkillImportPreview'];
 type VaultSecret = components['schemas']['VaultSecretMetadata'];
 type VaultTargetKind = components['schemas']['VaultSecretScope']['target_kind'];
@@ -259,9 +262,139 @@ async function uploadSkillFile(item: SkillFileDraft): Promise<string> {
   return receipt.attachment_id;
 }
 
+function PersonalSkillSharing({ skill, projects, projectsPending, projectsError, onRetryProjects }: {
+  skill: PersonalSkill;
+  projects: Project[];
+  projectsPending: boolean;
+  projectsError: boolean;
+  onRetryProjects: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const shares = useQuery({ queryKey: ['personal-skill-shares', skill.skill_id],
+    queryFn: () => portalApi.personalSkillShares(skill.skill_id), retry: false });
+  const [projectID, setProjectID] = useState('');
+  const [memberID, setMemberID] = useState('');
+  const [shareKeyState, setShareKeyState] = useState(() => ({ version: skill.version, revision: skill.revision, key: newIdempotencyKey() }));
+  const [pendingRevoke, setPendingRevoke] = useState<PersonalSkillShare | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const members = useQuery({ queryKey: ['personal-skill-share-members', projectID],
+    queryFn: () => projectApi.members(projectID), enabled: Boolean(projectID), retry: false });
+
+  const currentShareKey = () => {
+    if (shareKeyState.version === skill.version && shareKeyState.revision === skill.revision) return shareKeyState.key;
+    const next = { version: skill.version, revision: skill.revision, key: newIdempotencyKey() };
+    setShareKeyState(next);
+    return next.key;
+  };
+  const resetShareKey = () => setShareKeyState({ version: skill.version, revision: skill.revision, key: newIdempotencyKey() });
+
+  const reportFailure = async (failure: unknown, isRevocation = false) => {
+    const detail = errorDetails(failure);
+    setError(detail.code === 'conflict'
+      ? `${detail.message} 技能或共享状态已变化，已刷新最新状态，请核对后重试。`
+      : detail.message);
+    if (detail.code === 'conflict') {
+      if (isRevocation) setPendingRevoke(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['personal-skills'] }),
+        queryClient.invalidateQueries({ queryKey: ['personal-skill-shares', skill.skill_id] }),
+      ]);
+    }
+  };
+
+  const createShare = async () => {
+    if (busy || !skill.enabled || !projectID || projectsPending || projectsError || shares.isPending || shares.isError) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const idempotencyKey = currentShareKey();
+      await portalApi.sharePersonalSkill(skill.skill_id, {
+        version: skill.version,
+        expected_skill_revision: skill.revision,
+        project_id: projectID,
+        ...(memberID ? { member_id: memberID } : {}),
+      }, idempotencyKey);
+      resetShareKey();
+      setNotice('已共享此固定版本。项目成员仍需通过服务端当前权限检查才能读取。');
+      await shares.refetch();
+    } catch (failure) {
+      await reportFailure(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revokeShare = async () => {
+    if (busy || !pendingRevoke) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await portalApi.revokePersonalSkillShare(skill.skill_id, pendingRevoke.share_id, pendingRevoke.revision);
+      setPendingRevoke(null);
+      setNotice('共享已撤回。');
+      await shares.refetch();
+    } catch (failure) {
+      await reportFailure(failure, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <section className="account-settings-skill-sharing" aria-label={`技能共享：${skill.name}`}>
+    <div>
+      <h4>项目共享</h4>
+      <p>共享固定版本；不会授予额外工具或电脑权限，读取时仍由服务端检查项目成员资格和现有权限。</p>
+    </div>
+    {error && <p className="notice notice-warning" role="alert">{error}</p>}
+    {notice && <p className="notice notice-info" role="status">{notice}</p>}
+    {shares.isPending ? <p className="notice notice-info" role="status">正在读取共享状态…</p>
+      : shares.isError ? <p className="notice notice-warning" role="alert">{errorDetails(shares.error).message}<button type="button" className="button button-secondary" onClick={() => void shares.refetch()}>重试</button></p>
+        : (shares.data ?? []).length === 0 ? <p className="account-settings-inline-note">尚未共享此技能。</p>
+          : <ul className="account-settings-skill-share-list">{shares.data?.map((share) => {
+            const projectName = projects.find((project) => project.id === share.project_id)?.name;
+            return <li key={share.share_id}>
+              <div><strong>{projectName ?? share.project_id}</strong><p>{share.member_id ? `仅成员 ${share.member_id}` : '当前项目成员'} · 固定版本 {share.version} · {share.state === 'revoked' ? '已撤回' : share.available ? '有效' : '授权当前不可用'}</p>
+                {share.state === 'revoked' && share.revoked_at && <span>撤回于 {new Date(share.revoked_at).toLocaleString()}</span>}
+              </div>
+              {share.state === 'active' && <button type="button" className="button button-secondary" disabled={busy}
+                onClick={() => { setError(null); setPendingRevoke(share); }}>撤回</button>}
+              {pendingRevoke?.share_id === share.share_id && <div className="account-settings-revoke-confirm">
+                <p>撤回后，该授权不能再用于读取此技能版本。</p>
+                <button type="button" className="button button-secondary" disabled={busy} onClick={() => setPendingRevoke(null)}>取消</button>
+                <button type="button" className="button button-danger" disabled={busy} onClick={() => void revokeShare()}>{busy ? '正在撤回…' : '确认撤回'}</button>
+              </div>}
+            </li>;
+          })}</ul>}
+    {skill.enabled ? <div className="account-settings-skill-share-form">
+      <label>共享到项目<select aria-label={`共享技能“${skill.name}”到项目`} value={projectID} disabled={projectsPending || projectsError || projects.length === 0 || busy}
+        onChange={(event) => { setProjectID(event.target.value); setMemberID(''); resetShareKey(); setError(null); }}>
+        <option value="">{projectsPending ? '正在读取项目…' : projectsError ? '项目读取失败' : projects.length ? '选择一个项目' : '没有可共享的项目'}</option>
+        {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select></label>
+      <label>成员范围<select aria-label={`技能“${skill.name}”的成员范围`} value={memberID} disabled={!projectID || members.isPending || members.isError || busy}
+        onChange={(event) => { setMemberID(event.target.value); resetShareKey(); setError(null); }}>
+        <option value="">项目内当前成员</option>
+        {(members.data ?? []).filter((member) => member.role === 'owner' || member.role === 'member')
+          .map((member) => <option key={member.user_id} value={member.user_id}>{member.user_id}（{member.role}）</option>)}
+      </select></label>
+      {projectID && members.isPending && <p role="status" className="account-settings-inline-note">正在读取当前项目成员…</p>}
+      {projectID && members.isError && <p role="alert" className="notice notice-warning">无法读取当前成员；仍可选择共享给项目内所有当前成员。<button type="button" className="button button-secondary" onClick={() => void members.refetch()}>重试</button></p>}
+      {projectsError && <p role="alert" className="notice notice-warning">无法读取可访问项目，暂不能创建共享。<button type="button" className="button button-secondary" onClick={onRetryProjects}>重试</button></p>}
+      <button type="button" className="button button-secondary" disabled={busy || !projectID || projectsPending || projectsError || shares.isPending || shares.isError}
+        onClick={() => void createShare()}>{busy ? '正在共享…' : `共享版本 ${skill.version}`}</button>
+    </div> : <p className="account-settings-inline-note">技能已停用。启用后可创建共享；现有共享仍可在上方查看或撤回。</p>}
+  </section>;
+}
+
 function PersonalExtensionsSettings() {
   const queryClient = useQueryClient();
   const skills = useQuery({ queryKey: ['personal-skills'], queryFn: async () => unwrapApiResponse(await api.GET('/api/skills')) });
+  const shareProjects = useQuery({ queryKey: ['personal-skill-share-projects'], queryFn: projectApi.projects,
+    enabled: (skills.data ?? []).some((skill) => skill.enabled), retry: false });
   const vault = useQuery({ queryKey: ['personal-vault-secrets'], queryFn: async () => unwrapApiResponse(await api.GET('/api/vault/secrets')) });
   const hosts = useQuery({ queryKey: ['personal-vault-host-targets'], queryFn: portalApi.hosts });
   const workspaces = useQuery({ queryKey: ['personal-vault-workspace-targets'], queryFn: portalApi.workspaces });
@@ -499,7 +632,7 @@ function PersonalExtensionsSettings() {
       <section className="account-settings-info-block" aria-labelledby="personal-skills-title">
         <div>
           <h3 id="personal-skills-title">导入技能</h3>
-          <p>选择含根目录 SKILL.md 的文件夹。文件会先保存到个人资源库，再生成可核对的导入清单；当前仅本人可用，不支持项目或成员共享。</p>
+          <p>选择含根目录 SKILL.md 的文件夹。导入后保持停用；启用的已导入技能可共享固定版本到项目。共享不会增加工具或电脑权限，技能正文不会在共享状态中回显。</p>
         </div>
         <label className="account-settings-file-picker">
           <span>选择技能文件夹或文件</span>
@@ -528,10 +661,14 @@ function PersonalExtensionsSettings() {
         {skills.isPending ? <p role="status" className="notice notice-info">正在读取已导入技能…</p>
           : skills.isError ? <div className="notice notice-warning" role="alert">{errorDetails(skills.error).message}<button type="button" className="button button-secondary" onClick={() => void skills.refetch()}>重试</button></div>
             : (skills.data ?? []).length === 0 ? <p className="account-settings-inline-note">还没有导入技能。</p>
-              : <ul className="account-settings-extension-list">{skills.data?.map((skill) => <li key={skill.skill_id}>
-                <div><strong>{skill.name}</strong><p>{skill.description || '暂无说明'} · 版本 {skill.version} · {skill.enabled ? '已启用' : '已停用'}</p><code>SHA-256 {skill.digest}</code></div>
-                <button type="button" className="button button-secondary" disabled={skillBusy} onClick={() => void toggleSkill(skill)}>{skill.enabled ? '停用' : '启用'}</button>
-              </li>)}</ul>}
+              : <div className="account-settings-imported-skills">
+                <ul className="account-settings-extension-list">{skills.data?.map((skill) => <li key={skill.skill_id}>
+                  <div><strong>{skill.name}</strong><p>{skill.description || '暂无说明'} · 版本 {skill.version} · {skill.enabled ? '已启用' : '已停用'}</p><code>SHA-256 {skill.digest}</code></div>
+                  <button type="button" className="button button-secondary" disabled={skillBusy} onClick={() => void toggleSkill(skill)}>{skill.enabled ? '停用' : '启用'}</button>
+                </li>)}</ul>
+                {skills.data?.map((skill) => <PersonalSkillSharing key={skill.skill_id} skill={skill} projects={shareProjects.data ?? []}
+                  projectsPending={shareProjects.isPending} projectsError={shareProjects.isError} onRetryProjects={() => void shareProjects.refetch()} />)}
+              </div>}
       </section>
 
       <section className="account-settings-info-block" aria-labelledby="personal-vault-title">

@@ -72,6 +72,9 @@ func RegisterSkillImportRoutes(group *gin.RouterGroup, service skillImportRoutes
 	if group == nil || service == nil {
 		return
 	}
+	if shareService, ok := service.(skillShareRoutesService); ok {
+		RegisterSkillShareRoutes(group, shareService)
+	}
 	group.POST("/skill-imports/preview", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		principal, ok := principalFrom(c)

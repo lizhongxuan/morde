@@ -641,7 +641,7 @@ describe('GoalsAndSchedules', () => {
       id: 'c1234567', scope: 'personal', is_main: true, title: '部署对话', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
     };
     const createdTrigger: components['schemas']['EventTrigger'] = {
-      id: 'e1234567', name: '部署完成', target_conversation_id: conversation.id, event_types: ['release.published'], action: 'wake_wait',
+      id: 'e1234567', name: '部署完成', target_conversation_id: conversation.id, protocol: 'generic', event_types: ['release.published'], action: 'wake_wait',
       action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: true,
       revision: 1, secret_version: 1, has_secret: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
     };
@@ -659,7 +659,7 @@ describe('GoalsAndSchedules', () => {
     await user.click(screen.getByRole('button', { name: '创建入口' }));
 
     await waitFor(() => expect(create).toHaveBeenCalledWith({
-      name: '部署完成', target_conversation_id: conversation.id, event_types: ['release.published'], action_event_type: 'external_confirmation',
+      name: '部署完成', target_conversation_id: conversation.id, protocol: 'generic', event_types: ['release.published'], action_event_type: 'external_confirmation',
       action: 'wake_wait', instruction: '匹配事件后，仅继续由签名载荷指定的现有等待。', allowed_tools: [], resource_ids: [],
     }));
     expect(await screen.findByText('one-time-secret-value')).toBeInTheDocument();
@@ -668,10 +668,62 @@ describe('GoalsAndSchedules', () => {
     expect(screen.queryByText('one-time-secret-value')).not.toBeInTheDocument();
   });
 
+  it('binds GitHub entries to repository_dispatch and does not allow other event types', async () => {
+    const user = userEvent.setup();
+    const conversation: components['schemas']['Conversation'] = {
+      id: 'c1234567', scope: 'personal', is_main: true, title: '部署对话', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'eventTriggers').mockResolvedValue({ items: [] });
+    vi.spyOn(portalApi, 'conversations').mockResolvedValue({ items: [conversation], next_cursor: null });
+    const create = vi.spyOn(portalApi, 'createEventTrigger').mockResolvedValue({
+      trigger: { id: 'e1234567', name: 'GitHub', target_conversation_id: conversation.id, protocol: 'github', event_types: ['repository_dispatch'], action: 'wake_wait',
+        action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: true,
+        revision: 1, secret_version: 1, has_secret: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z' },
+      secret: 'github-one-time-secret',
+    });
+    renderPage('/goals?view=events');
+
+    await user.click(await screen.findByRole('button', { name: '＋ 新建事件入口' }));
+    await user.type(screen.getByLabelText('入口名称'), 'GitHub');
+    await user.selectOptions(screen.getByLabelText(/来源协议/), 'github');
+    expect(screen.getByLabelText(/事件类型筛选/)).toHaveValue('repository_dispatch');
+    expect(screen.getByLabelText(/事件类型筛选/)).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '创建入口' }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      protocol: 'github', event_types: ['repository_dispatch'], target_conversation_id: conversation.id,
+    })));
+  });
+
+  it('requires migrated unconfigured entries to bind a protocol before rotating or enabling', async () => {
+    const user = userEvent.setup();
+    const trigger: components['schemas']['EventTrigger'] = {
+      id: 'e1234567', name: '旧入口', target_conversation_id: 'c1234567', protocol: 'unconfigured', event_types: ['release.published'], action: 'wake_wait',
+      action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: false,
+      revision: 2, secret_version: 0, has_secret: false, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    };
+    vi.spyOn(portalApi, 'eventTriggers').mockResolvedValue({ items: [trigger] });
+    vi.spyOn(portalApi, 'conversations').mockResolvedValue({ items: [{
+      id: 'c1234567', scope: 'personal', is_main: true, title: '部署对话', created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    }], next_cursor: null });
+    const update = vi.spyOn(portalApi, 'updateEventTrigger').mockResolvedValue({ ...trigger, protocol: 'generic', revision: 3 });
+    renderPage('/goals?view=events');
+
+    expect(await screen.findByText(/未配置（需重新绑定）/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '启用' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '轮换密钥' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '编辑配置' }));
+    expect(await screen.findByText('保存所选协议后，需重新轮换密钥才能启用。')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText(/来源协议/), 'generic');
+    await user.click(screen.getByRole('button', { name: '保存配置' }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(trigger.id, expect.objectContaining({
+      protocol: 'generic', expected_revision: trigger.revision,
+    })));
+  });
+
   it('shows only event delivery metadata and reveals a rotated secret once', async () => {
     const user = userEvent.setup();
     const trigger: components['schemas']['EventTrigger'] = {
-      id: 'e1234567', name: '部署完成', target_conversation_id: 'c1234567', event_types: ['repository_dispatch'], action: 'wake_wait',
+      id: 'e1234567', name: '部署完成', target_conversation_id: 'c1234567', protocol: 'github', event_types: ['repository_dispatch'], action: 'wake_wait',
       action_event_type: 'external_confirmation', instruction: '继续已有等待', allowed_tools: [], resource_ids: [], enabled: true,
       revision: 4, secret_version: 2, has_secret: true, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
     };

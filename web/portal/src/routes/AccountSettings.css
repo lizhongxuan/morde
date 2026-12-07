@@ -41,6 +41,22 @@
 .account-settings-extension-list strong { color: var(--ink); font-size: 13px; }
 .account-settings-extension-list p { margin: 4px 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
 .account-settings-extension-list code, .account-settings-extension-list span { color: var(--muted); font-size: 11px; }
+.account-settings-imported-skills { display: grid; gap: 12px; }
+.account-settings-skill-sharing { min-width: 0; padding: 13px; display: grid; gap: 9px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.account-settings-page .account-settings-skill-sharing h4 { margin: 0; color: var(--ink); font-size: 12px; font-weight: 650; }
+.account-settings-skill-sharing > div > p { margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.account-settings-skill-sharing .notice { margin: 0; }
+.account-settings-skill-share-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.account-settings-skill-share-list > li { padding: 9px 0; display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); }
+.account-settings-skill-share-list > li > div:first-child { min-width: 0; }
+.account-settings-skill-share-list strong { color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
+.account-settings-skill-share-list p, .account-settings-skill-share-list span { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.account-settings-skill-share-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 9px; }
+.account-settings-skill-share-form > label { min-width: 0; display: grid; gap: 6px; color: var(--ink); font-size: 11px; font-weight: 600; }
+.account-settings-skill-share-form select { width: 100%; min-width: 0; min-height: 34px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font: inherit; font-weight: 400; }
+.account-settings-skill-share-form select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.account-settings-skill-share-form > .button { justify-self: start; }
+.account-settings-page .account-settings-skill-sharing .button { min-height: 32px; padding: 7px 10px; border-radius: 7px; font-size: 11px; }
 .account-settings-vault-form { padding: 14px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 12px; border: 1px solid var(--line); border-radius: 12px; background: #fbfdff; }
 .account-settings-vault-form > label { min-width: 0; display: grid; gap: 6px; color: var(--ink); font-size: 12px; font-weight: 600; }
 .account-settings-vault-form input, .account-settings-vault-form select { width: 100%; min-width: 0; min-height: 36px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); font: inherit; font-weight: 400; }
@@ -78,6 +94,7 @@
   .account-settings-vault-value { grid-column: auto; }
   .account-settings-skill-preview li { grid-template-columns: minmax(0, 1fr) auto; }
   .account-settings-skill-preview li code { grid-column: 1 / -1; }
+  .account-settings-skill-share-form { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
   .account-settings-extension-list > li { align-items: flex-start; flex-direction: column; }

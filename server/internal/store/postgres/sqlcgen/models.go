@@ -740,6 +740,7 @@ type EventTrigger struct {
 	DeletedAt            pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	WebhookProtocol      string             `json:"webhook_protocol"`
 }
 
 type EventTriggerDeliveryIdentity struct {
@@ -1719,6 +1720,26 @@ type PersonalSkillImportPreview struct {
 	SkillVersion      pgtype.Int8        `json:"skill_version"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PersonalSkillShare struct {
+	ServiceInstanceID          pgtype.UUID        `json:"service_instance_id"`
+	OwnerID                    string             `json:"owner_id"`
+	ShareID                    string             `json:"share_id"`
+	SkillID                    string             `json:"skill_id"`
+	SkillVersion               int64              `json:"skill_version"`
+	ManifestSha256             []byte             `json:"manifest_sha256"`
+	ProjectID                  string             `json:"project_id"`
+	OwnerProjectMemberJoinedAt pgtype.Timestamptz `json:"owner_project_member_joined_at"`
+	TargetMemberID             pgtype.Text        `json:"target_member_id"`
+	TargetMemberJoinedAt       pgtype.Timestamptz `json:"target_member_joined_at"`
+	State                      string             `json:"state"`
+	Revision                   int64              `json:"revision"`
+	IdempotencyKey             string             `json:"idempotency_key"`
+	RequestDigest              []byte             `json:"request_digest"`
+	CreatedAt                  pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                  pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt                  pgtype.Timestamptz `json:"revoked_at"`
 }
 
 type PersonalSkillVersion struct {

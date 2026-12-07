@@ -612,8 +612,8 @@ func TestCloudTaskSurvivesClientDisconnectAndPublishesItsPrivateWorkspaceView(t 
 		case executionErr = <-executionErrors:
 		default:
 		}
-		t.Fatalf("sensitive Host action did not wait for approval: wait_error=%v execution_error=%v task_status=%s waiting_reason=%s host=%s workspace=%s input_revision=%v checkpoint_revision=%v model_calls=%d binding_state=%s binding_version=%d desired_revision=%d applied_revision=%d sync_state=%s task_error=%v binding_error=%v initial_tool_definitions=%s",
-			err, executionErr, current.Task.Status, current.Task.WaitingReason, current.Task.HostID, current.Task.WorkspaceID,
+		t.Fatalf("sensitive Host action did not wait for approval: wait_error=%v execution_error=%v dsh_frames=%s task_status=%s waiting_reason=%s host=%s workspace=%s input_revision=%v checkpoint_revision=%v model_calls=%d binding_state=%s binding_version=%d desired_revision=%d applied_revision=%d sync_state=%s task_error=%v binding_error=%v initial_tool_definitions=%s",
+			err, executionErr, f01AccountRuntimeFrameSummary([]byte(supervisor.output())), current.Task.Status, current.Task.WaitingReason, current.Task.HostID, current.Task.WorkspaceID,
 			current.Task.InputRevision, current.Task.WorkspaceCheckpointRevision, model.callCount(), binding.State, binding.BindingVersion,
 			binding.DesiredRevision, binding.AppliedRevision, binding.SyncState, taskErr, bindingErr, observedTools.initialSummary())
 	}
@@ -1053,6 +1053,15 @@ func (s *f01WorkspaceSyncCompletionGateTaskStore) AdmitAgentToolCall(ctx context
 	return store.AdmitAgentToolCall(ctx, call, recovering)
 }
 
+func (s *f01WorkspaceSyncCompletionGateTaskStore) RecordAgentToolCallUsage(ctx context.Context, call app.ModelToolCall,
+	state app.AgentToolCallUsageState, evidence app.AgentToolCallUsageEvidence) error {
+	store, ok := s.TaskStore.(app.AgentToolCallUsageStore)
+	if !ok {
+		return errors.New("Task tool-call usage storage is unavailable")
+	}
+	return store.RecordAgentToolCallUsage(ctx, call, state, evidence)
+}
+
 func (s *f01WorkspaceSyncCompletionGateTaskStore) LoadDeferredTaskTarget(ctx context.Context,
 	value task.Task) (app.DeferredTaskTarget, bool, error) {
 	store, ok := s.TaskStore.(app.DeferredTaskTargetStore)
@@ -1241,6 +1250,15 @@ func (e f01RecordingExecutor) ExecuteTask(ctx context.Context, value task.Task) 
 		var unavailable cloudDSHCheckpointToolDefinitionUnavailable
 		if errors.As(err, &unavailable) {
 			diagnostic += fmt.Sprintf("; resume_tool=%s resume_tool_source=%s", unavailable.toolName, unavailable.source)
+		}
+		var toolFailure cloudDSHToolExecutionFailure
+		if errors.As(err, &toolFailure) {
+			failure := toolFailure.ToolExecutionDiagnostic()
+			diagnostic += fmt.Sprintf("; dsh_tool_failure=stage:%s reason:%s tool:%s dispatch:%s error_type:%s",
+				failure.Stage, failure.ReasonCode, failure.ToolName, failure.Dispatch, failure.ErrorType)
+			if cause := errors.Unwrap(err); cause != nil {
+				diagnostic += fmt.Sprintf(" cause_code:%s", domain.CodeOf(cause))
+			}
 		}
 		err = fmt.Errorf("%w; checkpoint=%s; %s", err, e.checkpoints.failureForTask(value.ID),
 			diagnostic)

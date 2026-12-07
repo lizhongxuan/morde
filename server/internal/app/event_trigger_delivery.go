@@ -132,7 +132,7 @@ func (s *EventTriggerDeliveryService) Accept(ctx context.Context, triggerID stri
 	if s == nil || s.store == nil || s.sealer == nil {
 		return EventTriggerDeliveryReceipt{}, domain.NewError(domain.CodeUnsupported, "event trigger delivery is unavailable")
 	}
-	protocol := command.Protocol.Normalize()
+	protocol := command.Protocol
 	if !protocol.Valid() || !eventtrigger.ValidID(triggerID) || !eventtrigger.ValidExternalDeliveryID(command.DeliveryID) || !eventtrigger.ValidEventType(command.EventType) {
 		return EventTriggerDeliveryReceipt{}, domain.InvalidArgument("delivery", "webhook delivery identity or event type is invalid")
 	}
@@ -148,8 +148,11 @@ func (s *EventTriggerDeliveryService) Accept(ctx context.Context, triggerID stri
 		return EventTriggerDeliveryReceipt{}, err
 	}
 	config := trigger.Config
-	if config.DeletedAt != nil || !config.Enabled || !config.HasSecret ||
+	if config.DeletedAt != nil || !config.Enabled || !config.Protocol.Valid() || !config.HasSecret ||
 		config.ExpiresAt != nil && !config.ExpiresAt.After(now) {
+		return EventTriggerDeliveryReceipt{}, domain.NewError(domain.CodeUnauthenticated, "webhook authentication failed")
+	}
+	if string(config.Protocol) != string(protocol) {
 		return EventTriggerDeliveryReceipt{}, domain.NewError(domain.CodeUnauthenticated, "webhook authentication failed")
 	}
 	secret, err := s.sealer.OpenWithAAD(trigger.SecretCipher, eventTriggerSecretAAD(config.OwnerID, triggerID, config.SecretVersion))

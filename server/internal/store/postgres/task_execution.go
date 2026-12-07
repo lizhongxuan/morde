@@ -3569,6 +3569,9 @@ WHERE task_id=$1 AND task_revision=$2 AND wait_seq=$3`, progress.TaskID, current
 				return domain.NewError(domain.CodeConflict, "harness wait record is stale for this revision")
 			}
 		}
+		if progress.TaskMediaApproval != nil && progress.Usage.ToolCalls > int64(current.BudgetToolCalls) {
+			return toolCallUsageBudgetExceeded(progress.Usage.ToolCalls, int64(current.BudgetToolCalls))
+		}
 		currentTask := rowTaskDomain(current)
 		activeSeconds := current.UsageActiveSeconds
 		activeSecondsSettled := int64(0)

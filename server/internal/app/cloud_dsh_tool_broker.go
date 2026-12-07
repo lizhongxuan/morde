@@ -607,6 +607,7 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 		if b.authorizeSkillTask(ctx, details.Task) == nil {
 			hostAvailable := domain.ValidHostID(claimed.HostID) || routed && !target.Unavailable && domain.ValidHostID(target.HostID)
 			var importedSkills []SkillImportView
+			var sharedSkills []SharedSkillAccessView
 			if b.personalSkillImports != nil && cloudDSHPersonalContextEligible(details.Task) {
 				principal, ok := cloudDSHPersonalPrincipal(details.Task)
 				if ok {
@@ -619,7 +620,17 @@ func (b *CloudDSHToolBroker) Definitions(ctx context.Context, claimed task.Task)
 					}
 				}
 			}
-			definitions = append(definitions, cloudDSHSkillReadDefinitionWithPersonal(hostAvailable, importedSkills))
+			if b.personalSkillImports != nil && details.Task.ProjectID != "" && details.Task.ConversationContext != nil &&
+				details.Task.ConversationContext.Scope == "project" {
+				sharedSkills, err = b.personalSkillImports.ListSharedForTask(ctx, details.Task)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(importedSkills)+len(sharedSkills) > maxCloudDSHPersonalSkillsInDefinition {
+				return nil, domain.NewError(domain.CodeResultTooLarge, "too many active Skills for the dsh tool definition")
+			}
+			definitions = append(definitions, cloudDSHSkillReadDefinitionWithAccess(hostAvailable, importedSkills, sharedSkills))
 		}
 		if b.personalData != nil && cloudDSHPersonalContextEligible(details.Task) {
 			definitions = append(definitions, cloudDSHPersonalUpdateDefinition())

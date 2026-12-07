@@ -232,7 +232,12 @@ FROM task_agent_tool_call_usage WHERE task_id=$1 AND owner_id=$2 AND operation_k
 			value.TaskID, value.OwnerID, operationKey).Scan(&status, &storedDigest, &storedRevision, &storedSession); err != nil {
 			return fmt.Errorf("read Task tool-call usage state: %w", err)
 		}
-		if !bytesEqualToolUsageDigest(storedDigest, digest[:]) || storedRevision != value.TaskRevision || storedSession != value.AgentSessionID {
+		digestMatches := bytesEqualToolUsageDigest(storedDigest, digest[:])
+		revisionMatches := storedRevision == value.TaskRevision
+		recoveredSettledResult := next == app.AgentToolCallUsageSettled && status == string(app.AgentToolCallUsageSettled) &&
+			storedRevision < value.TaskRevision && digestMatches && storedSession == value.AgentSessionID &&
+			cloudDSHPersonalWriteToolForUsage(call.Name)
+		if !digestMatches || (!revisionMatches && !recoveredSettledResult) || storedSession != value.AgentSessionID {
 			return domain.NewError(domain.CodeIdempotencyConflict, "tool-call usage key was reused for a different request")
 		}
 		admissionErr := tx.QueryRow(ctx, `SELECT agent_instance_id,agent_generation,root_session_id,call_session_id,
@@ -243,6 +248,23 @@ WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.Owne
 			admissionSession = ""
 		} else if admissionErr != nil {
 			return fmt.Errorf("read Task tool-call admission fence for usage: %w", admissionErr)
+		}
+		sameRootCall := admissionRoot == rootSessionID && admissionSession == value.AgentSessionID &&
+			value.AgentSessionID == rootSessionID
+		sameRevisionCheckpoint := admissionThrough == value.ThroughSequence && admissionRootThrough == value.ThroughSequence
+		recoverySameRevision := storedRevision == value.TaskRevision && sameRevisionCheckpoint &&
+			(status == string(app.AgentToolCallUsageDispatched) || status == string(app.AgentToolCallUsageUnknown) ||
+				status == string(app.AgentToolCallUsageSettled))
+		recoveryRevisedCheckpoint := status == string(app.AgentToolCallUsageSettled) && storedRevision < value.TaskRevision &&
+			admissionThrough <= value.ThroughSequence && admissionRootThrough <= value.ThroughSequence
+		if admissionSession != "" && sameRootCall && admissionGeneration < value.AgentGeneration && next == app.AgentToolCallUsageSettled &&
+			(recoverySameRevision || recoveryRevisedCheckpoint) {
+			if err := rebindTaskToolAdmissionForRecoverySettlement(ctx, tx, value, operationKey, rootSessionID,
+				admissionInstance, admissionGeneration, admissionThrough, admissionRootThrough); err != nil {
+				return err
+			}
+			admissionInstance, admissionGeneration = value.AgentInstanceID, value.AgentGeneration
+			admissionThrough, admissionRootThrough = value.ThroughSequence, value.ThroughSequence
 		}
 		if admissionSession != "" && (admissionRoot != rootSessionID || admissionSession != value.AgentSessionID ||
 			admissionInstance != value.AgentInstanceID || admissionGeneration != value.AgentGeneration ||
@@ -276,6 +298,50 @@ WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, value.TaskID, value.Owne
 		_ = updated
 		return nil
 	})
+}
+
+func rebindTaskToolAdmissionForRecoverySettlement(ctx context.Context, tx pgx.Tx, value app.ModelTaskFence,
+	operationKey, rootSessionID, previousInstanceID string, previousGeneration, previousThrough, previousRootThrough int64) error {
+	fence := app.AgentInstanceFence{TaskID: value.TaskID, OwnerID: value.OwnerID, InitiatorID: value.InitiatorID,
+		AgentInstanceID: value.AgentInstanceID, AgentGeneration: value.AgentGeneration, AgentSessionID: rootSessionID,
+		LeaseOwner: value.LeaseOwner, LeaseVersion: value.LeaseVersion, AuthorizationVersion: value.AuthorizationVersion,
+		EngineVersion: value.EngineVersion, ProfileVersion: value.ProfileVersion}
+	current, err := lockAuthorizedAgentTask(ctx, tx, fence)
+	if err != nil {
+		return err
+	}
+	if current.InstanceID != value.AgentInstanceID || current.Generation != value.AgentGeneration || current.SessionID != rootSessionID ||
+		current.InitiatorID != value.InitiatorID || current.EngineVersion != value.EngineVersion || current.ProfileVersion != value.ProfileVersion {
+		return domain.NewError(domain.CodeUnauthenticated, "recovery settlement Agent fence changed")
+	}
+	if current.CheckpointThrough < value.ThroughSequence {
+		return domain.NewError(domain.CodeUnauthenticated, "recovery settlement checkpoint is ahead of the active Task")
+	}
+	if err := lockActiveAgentLease(ctx, tx, fence); err != nil {
+		return err
+	}
+	updated, err := tx.Exec(ctx, `UPDATE task_agent_tool_call_admissions SET agent_instance_id=$4,agent_generation=$5,
+through_sequence=$6,root_through_sequence=$7,updated_at=clock_timestamp()
+WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3 AND agent_instance_id=$8 AND agent_generation=$9
+  AND root_session_id=$10 AND call_session_id=$10 AND through_sequence=$11 AND root_through_sequence=$12`,
+		value.TaskID, value.OwnerID, operationKey, value.AgentInstanceID, value.AgentGeneration, value.ThroughSequence,
+		value.ThroughSequence, previousInstanceID, previousGeneration, rootSessionID, previousThrough, previousRootThrough)
+	if err != nil {
+		return fmt.Errorf("rebind Task tool admission for recovered result: %w", err)
+	}
+	if updated.RowsAffected() != 1 {
+		return domain.NewError(domain.CodeConflict, "Task tool admission changed before recovered result settlement")
+	}
+	return nil
+}
+
+func cloudDSHPersonalWriteToolForUsage(name string) bool {
+	switch name {
+	case "morde_personal_object_update", "morde_goal_create", "morde_goal_update", "morde_goal_delete":
+		return true
+	default:
+		return false
+	}
 }
 
 func transitionTaskAgentToolCallUsage(ctx context.Context, tx pgx.Tx, taskID, ownerID, operationKey,

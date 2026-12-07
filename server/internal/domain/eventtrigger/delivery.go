@@ -11,7 +11,6 @@ import (
 type DeliveryStatus string
 
 // WebhookProtocol identifies the signing and payload contract used at intake.
-// Empty values from pre-protocol callers are treated as the generic Morde contract.
 type WebhookProtocol string
 
 const (
@@ -19,15 +18,8 @@ const (
 	WebhookProtocolGitHub  WebhookProtocol = "github"
 )
 
-func (protocol WebhookProtocol) Normalize() WebhookProtocol {
-	if protocol == "" {
-		return WebhookProtocolGeneric
-	}
-	return protocol
-}
-
 func (protocol WebhookProtocol) Valid() bool {
-	switch protocol.Normalize() {
+	switch protocol {
 	case WebhookProtocolGeneric, WebhookProtocolGitHub:
 		return true
 	default:

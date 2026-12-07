@@ -83,7 +83,8 @@ func TestEventTriggerDeliveryFilteredEventAndInvalidSignature(t *testing.T) {
 func TestEventTriggerDeliveryGitHubUsesDisplayedSecretAndStoresProtocol(t *testing.T) {
 	now := time.Date(2026, 12, 7, 8, 9, 10, 0, time.UTC)
 	store, _, service, rawSecret := newFakeEventTriggerDeliveryService(t, now)
-	store.trigger.Config.EventTypes = []string{"build.completed", "repository_dispatch"}
+	store.trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
+	store.trigger.Config.EventTypes = []string{"repository_dispatch"}
 	body := []byte(`{"action":"wake-task","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
 	deliveryID := "72d3162e-cc78-11e3-81ab-4c9367dc0958"
 	textSecret := base64.RawURLEncoding.EncodeToString(rawSecret)
@@ -115,6 +116,80 @@ func TestEventTriggerDeliveryGitHubUsesDisplayedSecretAndStoresProtocol(t *testi
 	wrongKey.Signature = wrongKeySignature
 	if _, err := service.Accept(context.Background(), string(store.trigger.Config.ID), wrongKey); !hasSignatureErrorCode(err, EventTriggerWebhookSignatureMismatch) {
 		t.Fatalf("raw secret bytes accepted instead of displayed GitHub key: %v", err)
+	}
+}
+
+func TestEventTriggerDeliveryGitHubFiltersUsingProviderEventHeaderValue(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 9, 10, 0, time.UTC)
+	store, _, service, rawSecret := newFakeEventTriggerDeliveryService(t, now)
+	store.trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
+	store.trigger.Config.EventTypes = []string{"repository_dispatch"}
+	body := []byte(`{"event_type":"repository_dispatch","action":"opened"}`)
+	githubSecret := []byte(base64.RawURLEncoding.EncodeToString(rawSecret))
+	signature, err := SignGitHubWebhookPayload(githubSecret, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := service.Accept(context.Background(), string(store.trigger.Config.ID), ReceiveEventTriggerDeliveryCommand{
+		Protocol: eventtrigger.WebhookProtocolGitHub, EventType: "issues", DeliveryID: "72d3162e-cc78-11e3-81ab-4c9367dc0960",
+		Signature: signature, Body: body, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := store.records["72d3162e-cc78-11e3-81ab-4c9367dc0960"]
+	if receipt.Status != eventtrigger.DeliveryIgnored || stored.Delivery.EventType != "issues" || len(stored.PayloadCipher) != 0 {
+		t.Fatalf("GitHub header event filter = %#v, stored event=%q ciphertext=%d", receipt, stored.Delivery.EventType, len(stored.PayloadCipher))
+	}
+}
+
+func TestEventTriggerDeliveryRejectsUnboundOrMismatchedProtocolBeforeReceipt(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 9, 10, 0, time.UTC)
+	store, _, service, secret := newFakeEventTriggerDeliveryService(t, now)
+	body := []byte(`{"type":"build.completed"}`)
+
+	genericCommand := signedDeliveryCommand(t, secret, now, "protocol-mismatch-generic", "build.completed", body)
+	githubSignature, err := SignGitHubWebhookPayload([]byte(base64.RawURLEncoding.EncodeToString(secret)), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	githubCommand := ReceiveEventTriggerDeliveryCommand{
+		Protocol: eventtrigger.WebhookProtocolGitHub, EventType: "repository_dispatch", DeliveryID: "protocol-mismatch-github",
+		Signature: githubSignature, Body: body, Now: now,
+	}
+
+	for _, test := range []struct {
+		name    string
+		command ReceiveEventTriggerDeliveryCommand
+	}{
+		{name: "github signed request to generic trigger", command: githubCommand},
+		{name: "generic signed request to github trigger", command: genericCommand},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.command.Protocol == eventtrigger.WebhookProtocolGitHub {
+				store.trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGeneric
+			} else {
+				store.trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
+				store.trigger.Config.EventTypes = []string{"repository_dispatch"}
+			}
+			acceptedBefore := store.accepts
+			if _, err := service.Accept(context.Background(), string(store.trigger.Config.ID), test.command); domain.CodeOf(err) != domain.CodeUnauthenticated {
+				t.Fatalf("mismatched protocol error = %v, want unauthenticated", err)
+			}
+			if store.accepts != acceptedBefore {
+				t.Fatal("mismatched protocol reached the receipt store")
+			}
+		})
+	}
+
+	missingProtocol := genericCommand
+	missingProtocol.Protocol = ""
+	acceptedBefore := store.accepts
+	if _, err := service.Accept(context.Background(), string(store.trigger.Config.ID), missingProtocol); domain.CodeOf(err) != domain.CodeInvalidArgument {
+		t.Fatalf("missing request protocol = %v, want invalid argument", err)
+	}
+	if store.accepts != acceptedBefore {
+		t.Fatal("missing request protocol reached the receipt store")
 	}
 }
 
@@ -162,6 +237,7 @@ func newFakeEventTriggerDeliveryService(t *testing.T, now time.Time) (*fakeEvent
 	secret := bytes.Repeat([]byte{0x5a}, EventTriggerWebhookMinSecretBytes)
 	config := eventtrigger.Trigger{
 		ID: "e1234567", OwnerID: "u1234567", Name: "Build events", TargetConversationID: "c1234567",
+		Protocol:   eventtrigger.EventTriggerProtocolGeneric,
 		EventTypes: []string{"build.completed"}, Action: eventtrigger.ActionCreateTask, Instruction: "Review the build",
 		Enabled: true, Revision: 3, SecretVersion: 2, HasSecret: true,
 	}
@@ -191,7 +267,7 @@ func signedDeliveryCommand(t *testing.T, secret []byte, now time.Time, deliveryI
 		t.Fatal(err)
 	}
 	return ReceiveEventTriggerDeliveryCommand{
-		EventType: eventType, Timestamp: timestamp, DeliveryID: deliveryID, Signature: signature,
+		Protocol: eventtrigger.WebhookProtocolGeneric, EventType: eventType, Timestamp: timestamp, DeliveryID: deliveryID, Signature: signature,
 		Body: append([]byte(nil), body...), Now: now,
 	}
 }

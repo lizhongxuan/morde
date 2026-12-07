@@ -719,6 +719,18 @@ export const portalApi = {
     }));
   },
   personalDataQuota: async () => unwrapApiResponse(await api.GET('/api/personal-data/quota')),
+  personalSkillShares: async (skillID: string) => unwrapApiResponse(await api.GET('/api/skills/{id}/shares', {
+    params: { path: { id: skillID } }, cache: 'no-store',
+  })),
+  sharePersonalSkill: async (skillID: string, body: components['schemas']['PersonalSkillShareCreateRequest'], idempotencyKey: string) =>
+    unwrapApiResponse(await api.POST('/api/skills/{id}/shares', {
+      params: { path: { id: skillID }, header: { 'Idempotency-Key': idempotencyKey } }, body,
+    })),
+  revokePersonalSkillShare: async (skillID: string, shareID: string, expectedRevision: number) =>
+    unwrapApiResponse(await api.DELETE('/api/skills/{id}/shares/{share_id}', {
+      params: { path: { id: skillID, share_id: shareID } },
+      body: { expected_revision: expectedRevision },
+    })),
   createPersonalAttachmentUpload: async (
     body: components['schemas']['PersonalAttachmentUploadRequest'], idempotencyKey = newIdempotencyKey(), serviceInstanceID?: string, actorID?: string,
   ) => unwrapApiResponse(await api.POST('/api/personal-data/uploads', {

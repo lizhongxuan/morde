@@ -3720,7 +3720,7 @@ export interface paths {
         put?: never;
         /**
          * Accept a signed external event into the durable delivery queue
-         * @description Public webhook endpoint. It requires HTTPS at a trusted edge and exactly one complete signature header group. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
+         * @description Public webhook endpoint. It requires HTTPS at a trusted edge and exactly the complete signature header group selected in the trigger's immutable protocol binding. A request signed with the other protocol is rejected even if its signature is valid. The generic Morde group signs a timestamp, delivery ID, and exact raw JSON body; its top-level event_type is read from the signed body. The GitHub group verifies X-Hub-Signature-256 over the exact raw JSON body and reads the provider event from X-GitHub-Event and the stable identity from X-GitHub-Delivery. For GitHub repository_dispatch wake_wait, client_payload must contain task_id, task_revision, and wait_sequence for an existing Task wait; the configured action_event_type remains the internal wait event. Use the one-time base64url secret exactly as displayed as GitHub's UTF-8 secret. GitHub application/x-www-form-urlencoded bodies are not accepted. A 202 confirms durable receipt only; it does not confirm Task or message completion. No Portal session or forwarded client identity is trusted.
          */
         post: operations["receiveEventTriggerWebhook"];
         delete?: never;
@@ -3897,6 +3897,55 @@ export interface paths {
         /** Enable or disable an imported skill using its expected revision */
         post: operations["setPersonalSkillEnabled"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}/shares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List grants for the current user's imported skill
+         * @description Returns owner-scoped grant metadata only. A grant is bound to one immutable skill version and a project-wide or member-specific audience. Revoked and membership-stale grants remain visible to the owner; available is false when the grant cannot currently authorize reads.
+         */
+        get: operations["listPersonalSkillShares"];
+        put?: never;
+        /**
+         * Grant a project or member access to one fixed skill version
+         * @description The authenticated skill owner must still be an eligible project member; a member-specific target must also be a current project member. Omitting member_id grants current project members access. The grant pins the requested enabled version and digest; it does not share newer versions automatically. Repeating the same idempotency key and body returns the original grant.
+         */
+        post: operations["sharePersonalSkillWithProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}/shares/{share_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke one owner-managed skill grant
+         * @description Revocation is owner-scoped and revision-fenced. A concurrent Task commit rechecks the active grant and project membership in its database transaction; either the Task commit locks the still-active grant first or revocation wins and the read is rejected.
+         */
+        delete: operations["revokePersonalSkillShare"];
         options?: never;
         head?: never;
         patch?: never;
@@ -9819,6 +9868,11 @@ export interface components {
             id: string;
             name: string;
             target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description Existing triggers migrated from an unbound protocol are disabled with their prior secret revoked. Select generic or github
+             * @enum {string}
+             */
+            protocol: "unconfigured" | "generic" | "github";
             event_types: string[];
             /** @enum {string} */
             action: "create_task" | "wake_wait" | "post_only";
@@ -9899,6 +9953,11 @@ export interface components {
         CreateEventTriggerRequest: {
             name: string;
             target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description Immutable signing protocol for this trigger.
+             * @enum {string}
+             */
+            protocol: "generic" | "github";
             event_types: string[];
             /** @enum {string} */
             action: "create_task" | "wake_wait" | "post_only";
@@ -9914,6 +9973,11 @@ export interface components {
             expected_revision: number;
             name: string;
             target_conversation_id: components["schemas"]["ConversationId"];
+            /**
+             * @description A previously unconfigured migrated trigger must select its protocol here before rotating its revoked secret. Protocol changes are rejected after a secret is issued.
+             * @enum {string}
+             */
+            protocol: "generic" | "github";
             event_types: string[];
             /** @enum {string} */
             action: "create_task" | "wake_wait" | "post_only";
@@ -13222,6 +13286,50 @@ export interface components {
             action: "enable" | "disable";
             /** Format: int64 */
             expected_revision: number;
+        };
+        PersonalSkillShareCreateRequest: {
+            /**
+             * Format: int64
+             * @description Exact immutable imported skill version to share.
+             */
+            version: number;
+            /**
+             * Format: int64
+             * @description Current owner skill revision used to reject a stale share request.
+             */
+            expected_skill_revision: number;
+            project_id: string;
+            /** @description Omit to grant current project members; otherwise the target must be a current member. */
+            member_id?: string;
+        };
+        PersonalSkillShareRevokeRequest: {
+            /** Format: int64 */
+            expected_revision: number;
+        };
+        PersonalSkillShare: {
+            share_id: string;
+            skill_id: string;
+            /** Format: int64 */
+            version: number;
+            digest: string;
+            name: string;
+            description: string;
+            project_id: string;
+            /** @description Empty string means grant to current project members. */
+            member_id: string;
+            /** @enum {string} */
+            state: "active" | "revoked";
+            /** @description False when revoked */
+            available: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: date-time */
+            revoked_at: string | null;
+            replay: boolean;
         };
         VaultSecretScope: {
             /** @enum {string} */
@@ -20084,6 +20192,102 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PersonalSkill"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listPersonalSkillShares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped skill grant metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    sharePersonalSkillWithProject: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Reuse only for an exact retry of the same operation and normalized request. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalSkillShareCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created grant metadata; no package contents are returned */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    revokePersonalSkillShare: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonalSkillShareRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked grant metadata */
+            200: {
+                headers: {
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonalSkillShare"];
                 };
             };
             400: components["responses"]["BadRequest"];

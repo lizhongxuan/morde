@@ -46,6 +46,15 @@ func (s *artifactCommitFailOnceStore) AdmitAgentToolCall(ctx context.Context, ca
 	return store.AdmitAgentToolCall(ctx, call, recovering)
 }
 
+func (s *artifactCommitFailOnceStore) RecordAgentToolCallUsage(ctx context.Context, call app.ModelToolCall,
+	state app.AgentToolCallUsageState, evidence app.AgentToolCallUsageEvidence) error {
+	store, ok := s.TaskStore.(app.AgentToolCallUsageStore)
+	if !ok {
+		return errors.New("test tool-call usage store is unavailable")
+	}
+	return store.RecordAgentToolCallUsage(ctx, call, state, evidence)
+}
+
 func (s *artifactCommitFailOnceStore) CommitTaskProgress(ctx context.Context, progress app.TaskProgress) (task.Event, error) {
 	if progress.Status == task.StatusCompleted && len(progress.Artifacts) > 0 && s.fired.CompareAndSwap(false, true) {
 		return task.Event{}, errInjectedCloudArtifactCommit

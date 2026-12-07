@@ -145,7 +145,7 @@ ALTER TABLE notifications DROP CONSTRAINT notifications_source_kind_check;
 ALTER TABLE notifications ADD CONSTRAINT notifications_source_kind_check
   CHECK (source_kind IS NULL OR source_kind IN ('goal', 'project_work_item'));
 ALTER TABLE notifications DROP CONSTRAINT notifications_kind_summary_check;
-ALTER TABLE notifications ADD CONSTRAINT notifications_check2 CHECK (
+ALTER TABLE notifications ADD CONSTRAINT notifications_kind_summary_check CHECK (
   (kind = 'completed' AND summary = '任务已完成') OR
   (kind = 'failed' AND summary = '任务执行失败') OR
   (kind = 'approval_required' AND summary = '任务等待审批') OR

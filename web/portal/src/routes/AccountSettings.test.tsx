@@ -4,8 +4,9 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router';
 import type { components } from '../api/schema';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
 import { portalApi } from '../app/api';
+import { projectApi } from '../app/project-api';
 import { ToastNoticeCenter, ToastProvider } from '../app/toast';
 import { AccountSettings } from './AccountSettings';
 
@@ -143,8 +144,101 @@ describe('AccountSettings', () => {
 
     await user.click(screen.getByRole('button', { name: '确认导入并保持停用' }));
     expect(await screen.findByText('示例技能')).toBeInTheDocument();
-    expect(screen.getByText(/已停用/)).toBeInTheDocument();
+    expect(screen.getByText(/版本 1 · 已停用/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '共享版本 1' })).not.toBeInTheDocument();
     expect(postCalls.some((call) => call.path === '/api/skill-imports')).toBe(true);
+  });
+
+  it('shares an enabled imported skill at its fixed version and revokes the selected project member grant', async () => {
+    const skill: components['schemas']['PersonalSkill'] = {
+      skill_id: 'si_1234567', version: 4, digest: 'a'.repeat(64), name: '发布检查', description: '核对发布步骤',
+      enabled: true, revision: 8, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', replay: false,
+    };
+    const activeShare: components['schemas']['PersonalSkillShare'] = {
+      share_id: 'ss_1234567', skill_id: skill.skill_id, version: 4, digest: 'a'.repeat(64), name: skill.name,
+      description: skill.description, project_id: 'j1234567', member_id: 'u1234567', state: 'active', available: true, revision: 3,
+      created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', revoked_at: null, replay: false,
+    };
+    const revokedShare = { ...activeShare, state: 'revoked' as const, available: false, revision: 4, revoked_at: '2026-12-08T00:01:00Z' };
+    let currentShares: components['schemas']['PersonalSkillShare'][] = [];
+    vi.spyOn(api, 'GET').mockImplementation(((path: string) => Promise.resolve({
+      data: path === '/api/skills' ? [skill] : [], response: new Response(null, { status: 200 }),
+    })) as never);
+    vi.spyOn(projectApi, 'projects').mockResolvedValue([{ id: 'j1234567', owner_id: 'u7654321', name: '星云项目', description: '', version: 1 }]);
+    vi.spyOn(projectApi, 'members').mockResolvedValue([{ project_id: 'j1234567', user_id: 'u1234567', role: 'member', version: 2 }]);
+    vi.spyOn(portalApi, 'personalSkillShares').mockImplementation(async () => currentShares);
+    const createShare = vi.spyOn(portalApi, 'sharePersonalSkill').mockImplementation(async (skillID, body) => {
+      const created = { ...activeShare, skill_id: skillID, version: body.version, project_id: body.project_id, member_id: body.member_id ?? '' };
+      currentShares = [created];
+      return created;
+    });
+    const revokeShare = vi.spyOn(portalApi, 'revokePersonalSkillShare').mockImplementation(async () => {
+      currentShares = [revokedShare];
+      return revokedShare;
+    });
+    renderSettings();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: '扩展能力' }));
+    const projectSelect = await screen.findByRole('combobox', { name: '共享技能“发布检查”到项目' });
+    await user.selectOptions(projectSelect, 'j1234567');
+    const memberSelect = await screen.findByRole('combobox', { name: '技能“发布检查”的成员范围' });
+    await user.selectOptions(memberSelect, 'u1234567');
+    await user.click(screen.getByRole('button', { name: '共享版本 4' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent('已共享此固定版本');
+    expect(createShare).toHaveBeenCalledWith(skill.skill_id, {
+      version: 4, expected_skill_revision: 8, project_id: 'j1234567', member_id: 'u1234567',
+    }, expect.any(String));
+    expect(screen.getByText(/仅成员 u1234567 · 固定版本 4 · 有效/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '撤回' }));
+    await user.click(screen.getByRole('button', { name: '确认撤回' }));
+
+    expect(revokeShare).toHaveBeenCalledWith(skill.skill_id, activeShare.share_id, activeShare.revision);
+    expect(await screen.findByText(/仅成员 u1234567 · 固定版本 4 · 已撤回/)).toBeInTheDocument();
+  });
+
+  it('explains a stale skill share conflict and refreshes the current share state', async () => {
+    const skill: components['schemas']['PersonalSkill'] = {
+      skill_id: 'si_1234567', version: 2, digest: 'a'.repeat(64), name: '版本核对', description: '',
+      enabled: true, revision: 5, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', replay: false,
+    };
+    vi.spyOn(api, 'GET').mockImplementation(((path: string) => Promise.resolve({
+      data: path === '/api/skills' ? [skill] : [], response: new Response(null, { status: 200 }),
+    })) as never);
+    vi.spyOn(projectApi, 'projects').mockResolvedValue([{ id: 'j1234567', owner_id: 'u7654321', name: '星云项目', description: '', version: 1 }]);
+    vi.spyOn(projectApi, 'members').mockResolvedValue([]);
+    const readShares = vi.spyOn(portalApi, 'personalSkillShares').mockResolvedValue([]);
+    vi.spyOn(portalApi, 'sharePersonalSkill').mockRejectedValue(new ApiError({
+      message: '共享冲突', code: 'conflict', status: 409,
+    }));
+    renderSettings();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: '扩展能力' }));
+    await user.selectOptions(await screen.findByRole('combobox', { name: '共享技能“版本核对”到项目' }), 'j1234567');
+    await user.click(screen.getByRole('button', { name: '共享版本 2' }));
+
+    expect(await screen.findByText(/技能或共享状态已变化，已刷新最新状态/)).toBeInTheDocument();
+    await waitFor(() => expect(readShares).toHaveBeenCalledTimes(2));
+  });
+
+  it('marks an active grant unavailable when its membership fence no longer authorizes reads', async () => {
+    const skill: components['schemas']['PersonalSkill'] = {
+      skill_id: 'si_1234567', version: 2, digest: 'a'.repeat(64), name: '共享检查', description: '',
+      enabled: true, revision: 5, created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', replay: false,
+    };
+    const unavailable: components['schemas']['PersonalSkillShare'] = {
+      share_id: 'ss_1234567', skill_id: skill.skill_id, version: 1, digest: 'b'.repeat(64), name: skill.name,
+      description: '', project_id: 'j1234567', member_id: 'u1234567', state: 'active', available: false, revision: 2,
+      created_at: '2026-12-08T00:00:00Z', updated_at: '2026-12-08T00:00:00Z', revoked_at: null, replay: false,
+    };
+    vi.spyOn(api, 'GET').mockImplementation(((path: string) => Promise.resolve({
+      data: path === '/api/skills' ? [skill] : [], response: new Response(null, { status: 200 }),
+    })) as never);
+    vi.spyOn(portalApi, 'personalSkillShares').mockResolvedValue([unavailable]);
+    renderSettings();
+    await userEvent.setup().click(screen.getByRole('tab', { name: '扩展能力' }));
+    expect(await screen.findByText(/固定版本 1 · 授权当前不可用/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '撤回' })).toBeInTheDocument();
   });
 
   it('shows vault metadata only, clears the form, and reveals submitted values only once', async () => {

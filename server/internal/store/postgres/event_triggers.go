@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const eventTriggerColumns = `id,owner_id,name,target_conversation_id,event_types,action,action_event_type,
+const eventTriggerColumns = `id,owner_id,name,target_conversation_id,webhook_protocol,event_types,action,action_event_type,
 instruction,allowed_tools,resource_ids,enabled,revision,secret_version,(secret_cipher IS NOT NULL),
 expires_at,deleted_at,created_at,updated_at`
 
@@ -34,11 +34,11 @@ func scanEventTriggerWithSecret(row eventTriggerScanner) (app.EventTriggerRecord
 
 func scanEventTriggerRow(row eventTriggerScanner, withSecret bool) (app.EventTriggerRecord, error) {
 	var config eventtrigger.Trigger
-	var id, action string
+	var id, protocol, action string
 	var expiresAt, deletedAt pgtype.Timestamptz
 	var record app.EventTriggerRecord
 	args := []any{
-		&id, &config.OwnerID, &config.Name, &config.TargetConversationID, &config.EventTypes, &action,
+		&id, &config.OwnerID, &config.Name, &config.TargetConversationID, &protocol, &config.EventTypes, &action,
 		&config.ActionEventType, &config.Instruction, &config.AllowedTools, &config.ResourceIDs, &config.Enabled,
 		&config.Revision, &config.SecretVersion, &config.HasSecret, &expiresAt, &deletedAt, &config.CreatedAt, &config.UpdatedAt,
 	}
@@ -49,6 +49,7 @@ func scanEventTriggerRow(row eventTriggerScanner, withSecret bool) (app.EventTri
 		return app.EventTriggerRecord{}, err
 	}
 	config.ID = eventtrigger.ID(id)
+	config.Protocol = eventtrigger.EventTriggerProtocol(protocol)
 	config.Action = eventtrigger.Action(action)
 	if expiresAt.Valid {
 		value := expiresAt.Time.UTC()
@@ -69,18 +70,18 @@ func scanEventTriggerRow(row eventTriggerScanner, withSecret bool) (app.EventTri
 func (s *Store) CreateEventTrigger(ctx context.Context, value app.EventTriggerRecord) (app.EventTriggerRecord, bool, error) {
 	config, err := value.Config.Normalize()
 	if err != nil || !domain.ValidOperationID(value.IdempotencyKey) || len(value.SecretCipher) < 60 || len(value.SecretCipher) > 4124 ||
-		config.Revision != 1 || config.SecretVersion != 1 || !config.HasSecret || config.Enabled || config.DeletedAt != nil {
+		!config.Protocol.Valid() || config.Revision != 1 || config.SecretVersion != 1 || !config.HasSecret || config.Enabled || config.DeletedAt != nil {
 		return app.EventTriggerRecord{}, false, domain.InvalidArgument("event_trigger", "event trigger fields are invalid")
 	}
 	var created app.EventTriggerRecord
 	inserted := false
 	err = s.WithTx(ctx, func(tx pgx.Tx) error {
-		query := `INSERT INTO event_triggers (id,owner_id,idempotency_key,name,target_conversation_id,event_types,
+		query := `INSERT INTO event_triggers (id,owner_id,idempotency_key,name,target_conversation_id,webhook_protocol,event_types,
  action,action_event_type,instruction,allowed_tools,resource_ids,revision,secret_cipher,secret_version,expires_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,1,$13)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13,1,$14)
 ON CONFLICT (owner_id,idempotency_key) DO NOTHING RETURNING ` + eventTriggerColumns
 		record, scanErr := scanEventTrigger(tx.QueryRow(ctx, query,
-			config.ID, config.OwnerID, value.IdempotencyKey, config.Name, config.TargetConversationID, config.EventTypes,
+			config.ID, config.OwnerID, value.IdempotencyKey, config.Name, config.TargetConversationID, config.Protocol, config.EventTypes,
 			config.Action, config.ActionEventType, config.Instruction, config.AllowedTools, config.ResourceIDs,
 			value.SecretCipher, config.ExpiresAt,
 		))
@@ -179,13 +180,18 @@ func (s *Store) UpdateEventTrigger(ctx context.Context, ownerID string, value ev
 		if locked.Config.Revision != expectedRevision {
 			return domain.NewError(domain.CodeConflict, "event trigger changed during update")
 		}
+		protocolTransitionAllowed := locked.Config.Protocol.Valid() && config.Protocol == locked.Config.Protocol ||
+			locked.Config.Protocol == eventtrigger.EventTriggerProtocolUnconfigured && !locked.Config.HasSecret && !locked.Config.Enabled && config.Protocol.Valid()
+		if !protocolTransitionAllowed {
+			return domain.InvalidArgument("protocol", "event trigger protocol cannot change after secret issuance")
+		}
 		if config.Enabled != locked.Config.Enabled || config.SecretVersion != locked.Config.SecretVersion || config.HasSecret != locked.Config.HasSecret {
 			return domain.InvalidArgument("event_trigger", "event trigger update cannot change activation or secret")
 		}
-		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET name=$4,target_conversation_id=$5,event_types=$6,
- action=$7,action_event_type=$8,instruction=$9,allowed_tools=$10,resource_ids=$11,expires_at=$12,
- revision=$13,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
-			ownerID, config.ID, expectedRevision, config.Name, config.TargetConversationID, config.EventTypes, config.Action,
+		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET name=$4,target_conversation_id=$5,webhook_protocol=$6,event_types=$7,
+ action=$8,action_event_type=$9,instruction=$10,allowed_tools=$11,resource_ids=$12,expires_at=$13,
+ revision=$14,updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING `+eventTriggerColumns,
+			ownerID, config.ID, expectedRevision, config.Name, config.TargetConversationID, config.Protocol, config.EventTypes, config.Action,
 			config.ActionEventType, config.Instruction, config.AllowedTools, config.ResourceIDs, config.ExpiresAt, config.Revision))
 		if err != nil {
 			return classifyEventTriggerUpdateError(ctx, tx, ownerID, string(config.ID), err)
@@ -213,7 +219,7 @@ func (s *Store) SetEventTriggerEnabled(ctx context.Context, ownerID, id string, 
 		if locked.Config.Revision != expectedRevision {
 			return domain.NewError(domain.CodeConflict, "event trigger changed during update")
 		}
-		if enabled && (!locked.Config.HasSecret || locked.Config.ExpiresAt != nil && !locked.Config.ExpiresAt.After(time.Now())) {
+		if enabled && (!locked.Config.Protocol.Valid() || !locked.Config.HasSecret || locked.Config.ExpiresAt != nil && !locked.Config.ExpiresAt.After(time.Now())) {
 			return domain.NewError(domain.CodeInvalidState, "event trigger has no usable secret or has expired")
 		}
 		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET enabled=$4,revision=revision+1,updated_at=clock_timestamp()
@@ -243,7 +249,7 @@ func (s *Store) RotateEventTriggerSecret(ctx context.Context, ownerID, id string
 		if err != nil {
 			return err
 		}
-		if locked.Config.Revision != expectedRevision || locked.Config.SecretVersion+1 != secretVersion {
+		if locked.Config.Revision != expectedRevision || locked.Config.SecretVersion+1 != secretVersion || !locked.Config.Protocol.Valid() {
 			return domain.NewError(domain.CodeConflict, "event trigger changed during secret rotation")
 		}
 		row, err := scanEventTrigger(tx.QueryRow(ctx, `UPDATE event_triggers SET secret_cipher=$4,secret_version=$5,

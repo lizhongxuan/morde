@@ -171,7 +171,7 @@ VALUES ($1,$2,$3,$4,$5,$6::timestamptz,$6::timestamptz+($7::double precision * i
  attempts,lease_owner,lease_version,available_at,error_code,received_at,created_at,updated_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,'',0,$11,'',$11,$11,$11)`,
 			delivery.ReceiptID, delivery.TriggerID, delivery.OwnerID, delivery.TriggerRevision, delivery.SecretVersion,
-			delivery.EventType, status, delivery.Protocol.Normalize(), payloadCipher, payloadExpiry, now); err != nil {
+			delivery.EventType, status, delivery.Protocol, payloadCipher, payloadExpiry, now); err != nil {
 			return fmt.Errorf("create webhook delivery outbox record: %w", err)
 		}
 		row, err := findEventTriggerDelivery(ctx, tx, delivery.TriggerID, delivery.ExternalDeliveryID)
@@ -191,6 +191,7 @@ type currentDeliveryTrigger struct {
 	ownerID       string
 	revision      int64
 	secretVersion int64
+	protocol      eventtrigger.EventTriggerProtocol
 	enabled       bool
 	expiresAt     pgtype.Timestamptz
 	deletedAt     pgtype.Timestamptz
@@ -200,9 +201,9 @@ type currentDeliveryTrigger struct {
 
 func lockCurrentDeliveryTrigger(ctx context.Context, tx pgx.Tx, delivery eventtrigger.Delivery) (currentDeliveryTrigger, error) {
 	var trigger currentDeliveryTrigger
-	err := tx.QueryRow(ctx, `SELECT owner_id,revision,secret_version,enabled,expires_at,deleted_at,event_types,clock_timestamp()
+	err := tx.QueryRow(ctx, `SELECT owner_id,revision,secret_version,webhook_protocol,enabled,expires_at,deleted_at,event_types,clock_timestamp()
 FROM event_triggers WHERE id=$1 FOR UPDATE`, delivery.TriggerID).Scan(
-		&trigger.ownerID, &trigger.revision, &trigger.secretVersion, &trigger.enabled,
+		&trigger.ownerID, &trigger.revision, &trigger.secretVersion, &trigger.protocol, &trigger.enabled,
 		&trigger.expiresAt, &trigger.deletedAt, &trigger.eventTypes, &trigger.now,
 	)
 	if err != nil {
@@ -211,7 +212,8 @@ FROM event_triggers WHERE id=$1 FOR UPDATE`, delivery.TriggerID).Scan(
 		}
 		return currentDeliveryTrigger{}, fmt.Errorf("lock webhook trigger for receipt: %w", err)
 	}
-	if trigger.ownerID != delivery.OwnerID || trigger.revision != delivery.TriggerRevision || trigger.secretVersion != delivery.SecretVersion {
+	if trigger.ownerID != delivery.OwnerID || trigger.revision != delivery.TriggerRevision || trigger.secretVersion != delivery.SecretVersion ||
+		string(trigger.protocol) != string(delivery.Protocol) {
 		return currentDeliveryTrigger{}, domain.NewError(domain.CodeConflict, "webhook trigger configuration changed before receipt")
 	}
 	if !trigger.enabled || trigger.deletedAt.Valid || trigger.expiresAt.Valid && !trigger.expiresAt.Time.After(trigger.now) {

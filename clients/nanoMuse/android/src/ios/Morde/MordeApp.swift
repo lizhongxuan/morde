@@ -7022,7 +7022,7 @@ struct MordeScheduleDTO: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var version: Int64
     var status: String
-    var host_id: String
+    var host_id: String?
     var model_id: String
     var objective: String
     var timing: MordeScheduleTimingDTO
@@ -7030,6 +7030,7 @@ struct MordeScheduleDTO: Codable, Equatable, Identifiable, Sendable {
     var misfire_policy: String
     var notification_events: [String]
     var observation: MordeScheduleObservationDTO? = nil
+    var followup: MordeScheduleFollowup? = nil
     var next_run_at: String? = nil
     var last_run: MordeScheduleRunDTO? = nil
     var current_run: MordeScheduleRunDTO? = nil
@@ -7047,8 +7048,314 @@ struct MordeScheduleRunListPage: Codable, Equatable, Sendable {
     var next_cursor: String
 }
 
+struct MordeScheduleFollowupSpec: Codable, Equatable, Sendable {
+    var conversation_id: String
+    var task_id: String
+    var task_revision: Int64
+    var wait_sequence: Int64
+    var event_type: String
+}
+
+struct MordeScheduleFollowupReceipt: Codable, Equatable, Sendable {
+    var id: String
+    var occurrence_key: String
+    var status: String
+    var attempt: Int
+    var failure_code: String
+    var next_attempt_at: String?
+    var created_at: String
+    var updated_at: String
+    var dispatched_at: String?
+}
+
+struct MordeScheduleFollowup: Codable, Equatable, Sendable {
+    var conversation_id: String
+    var task_id: String
+    var task_revision: Int64
+    var wait_sequence: Int64
+    var event_type: String
+    var enabled: Bool
+    var last_receipt: MordeScheduleFollowupReceipt?
+}
+
+private struct MordeEventTrigger: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let target_conversation_id: String
+    let protocol_binding: String?
+    let event_types: [String]
+    let action: String
+    let action_event_type: String?
+    let instruction: String
+    let allowed_tools: [String]
+    let resource_ids: [String]
+    let enabled: Bool
+    let revision: Int64
+    let secret_version: Int64
+    let has_secret: Bool
+    let expires_at: String?
+    let created_at: String
+    let updated_at: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, target_conversation_id, event_types, action, action_event_type, instruction
+        case allowed_tools, resource_ids, enabled, revision, secret_version, has_secret, expires_at
+        case created_at, updated_at
+        case protocol_binding = "protocol"
+    }
+
+    var isUsableProtocol: Bool {
+        switch protocol_binding {
+        case "generic": true
+        case "github": event_types == ["repository_dispatch"]
+        default: false
+        }
+    }
+    var isSupportedAction: Bool {
+        action == "wake_wait" &&
+            ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"]
+                .contains(action_event_type ?? "")
+    }
+    var isUsable: Bool { isUsableProtocol && isSupportedAction }
+    var protocolTitle: String {
+        switch protocol_binding {
+        case "generic": "Morde 通用签名"
+        case "github": "GitHub repository_dispatch"
+        default: "来源未绑定 · 不可用"
+        }
+    }
+
+    var availabilityTitle: String {
+        guard protocol_binding == "generic" || protocol_binding == "github" else { return "来源未绑定 · 不可用" }
+        if protocol_binding == "github" && event_types != ["repository_dispatch"] {
+            return "GitHub 仅支持 repository_dispatch · 不可用"
+        }
+        guard isUsableProtocol else { return "来源未绑定 · 不可用" }
+        guard isSupportedAction else { return "动作未接通 · 不可用" }
+        return protocolTitle
+    }
+}
+
+private struct MordeEventTriggerPage: Decodable {
+    let items: [MordeEventTrigger]
+}
+
+private struct MordeEventTriggerMutation: Decodable {
+    let trigger: MordeEventTrigger
+    let secret: String?
+}
+
+private struct MordeEventTriggerActionResult: Decodable {
+    let trigger: MordeEventTrigger
+    let secret: String?
+
+    private enum CodingKeys: String, CodingKey { case trigger, secret }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let wrapped = try container.decodeIfPresent(MordeEventTrigger.self, forKey: .trigger) {
+            trigger = wrapped
+            secret = try container.decodeIfPresent(String.self, forKey: .secret)
+        } else {
+            trigger = try MordeEventTrigger(from: decoder)
+            secret = nil
+        }
+    }
+}
+
+private struct MordeEventTriggerDelivery: Decodable, Identifiable {
+    let receipt_id: String
+    let event_type: String
+    let status: String
+    let attempts: Int
+    let error_code: String?
+    let received_at: String
+    let updated_at: String
+    let dispatched_at: String?
+    var id: String { receipt_id }
+}
+
+private struct MordeEventTriggerDeliveryPage: Decodable {
+    let items: [MordeEventTriggerDelivery]
+}
+
+private struct MordeEventTriggerCreateRequest: Encodable {
+    let name: String
+    let target_conversation_id: String
+    let protocol_binding: String
+    let event_types: [String]
+    let action: String
+    let action_event_type: String
+    let instruction: String
+    let allowed_tools: [String]
+    let resource_ids: [String]
+    let expires_at: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case name, target_conversation_id, event_types, action, action_event_type, instruction
+        case allowed_tools, resource_ids, expires_at
+        case protocol_binding = "protocol"
+    }
+}
+
+private struct MordeEventTriggerActionRequest: Encodable {
+    let action: String
+    let expected_revision: Int64
+}
+
+private struct MordeMonitorTarget: Codable, Equatable {
+    let kind: String
+    let id: String
+}
+
+private struct MordeMonitorFile: Codable, Equatable {
+    let root: MordeMonitorTarget
+    let path: String
+    let predicate: String
+    let baseline: MordeMonitorFileBaseline?
+}
+
+private struct MordeMonitorFileBaseline: Codable, Equatable {
+    let exists: Bool
+    let sha256_hex: String?
+}
+
+private struct MordeMonitorWeb: Codable, Equatable {
+    let url: String
+    let text: String
+    let predicate: String
+}
+
+private struct MordeMonitorTaskCondition: Codable, Equatable {
+    let task_id: String
+    let task_revision: Int64
+    let subject: String
+    let agent_session_id: String?
+    let expected_task_state: String?
+    let expected_agent_state: String?
+}
+
+private struct MordeMonitorProcess: Codable, Equatable {
+    let target: MordeMonitorTarget
+    let pid: Int64
+    let start_identity: String
+    let predicate: String
+}
+
+private enum MordeMonitorCondition: Codable, Equatable {
+    case file(MordeMonitorFile)
+    case web(MordeMonitorWeb)
+    case task(MordeMonitorTaskCondition)
+    case process(MordeMonitorProcess)
+
+    private enum CodingKeys: String, CodingKey { case kind, file, web, task, process }
+    private enum Kind: String, Codable { case file, web, task, process }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        switch try container.decode(Kind.self, forKey: .kind) {
+        case .file: self = .file(try container.decode(MordeMonitorFile.self, forKey: .file))
+        case .web: self = .web(try container.decode(MordeMonitorWeb.self, forKey: .web))
+        case .task: self = .task(try container.decode(MordeMonitorTaskCondition.self, forKey: .task))
+        case .process: self = .process(try container.decode(MordeMonitorProcess.self, forKey: .process))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .file(let value):
+            try container.encode(Kind.file, forKey: .kind); try container.encode(value, forKey: .file)
+        case .web(let value):
+            try container.encode(Kind.web, forKey: .kind); try container.encode(value, forKey: .web)
+        case .task(let value):
+            try container.encode(Kind.task, forKey: .kind); try container.encode(value, forKey: .task)
+        case .process(let value):
+            try container.encode(Kind.process, forKey: .kind); try container.encode(value, forKey: .process)
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .file(let value): "工作区文件 · \(value.path) · \(value.predicate)"
+        case .web(let value): "公开网页 · \(value.url) · \(value.predicate)"
+        case .task(let value): "Task · \(value.expected_task_state ?? value.expected_agent_state ?? "状态")"
+        case .process: "进程条件"
+        }
+    }
+}
+
+private struct MordeMonitorPolicy: Codable, Equatable {
+    let mode: String
+    let check_interval_seconds: Int
+    let expires_at: String
+}
+
+private struct MordeMonitorAction: Codable, Equatable {
+    let kind: String
+    let conversation_id: String?
+    let task_id: String?
+    let task_revision: Int64?
+    let wait_sequence: Int64?
+    let event_type: String?
+    let objective: String?
+}
+
+private struct MordeMonitorCreateRequest: Encodable {
+    let conversation_id: String
+    let condition: MordeMonitorCondition
+    let policy: MordeMonitorPolicy
+    let action: MordeMonitorAction
+}
+
+private struct MordeMonitorObservation: Decodable, Equatable {
+    struct Evidence: Decodable, Equatable {
+        let state_code: String?
+        let target_revision: Int64?
+        let elapsed_millis: Int64?
+        let response_truncated: Bool?
+    }
+    let outcome: String
+    let reason: String?
+    let evidence: Evidence?
+    let checked_at: String
+}
+
+private struct MordeMonitor: Decodable, Identifiable, Equatable {
+    let id: String
+    let conversation_id: String
+    let status: String
+    let condition: MordeMonitorCondition
+    let policy: MordeMonitorPolicy
+    let action: MordeMonitorAction
+    let version: Int64
+    let generation: Int64
+    let next_check_at: String?
+    let last_observation: MordeMonitorObservation?
+    let created_at: String
+    let updated_at: String
+}
+
+private struct MordeMonitorPage: Decodable {
+    let items: [MordeMonitor]
+    let next_cursor: String?
+}
+
+private struct MordeMonitorControlRequest: Encodable {
+    let action: String
+    let expected_version: Int64
+}
+
+private struct MordeMonitorObservationPage: Decodable {
+    let items: [MordeMonitorObservation]
+}
+
+private struct MordeMonitorCreateResponse: Decodable {
+    let monitor: MordeMonitor
+}
+
 struct MordeScheduleCreateRequest: Codable, Equatable, Sendable {
-    var host_id: String
+    var host_id: String? = nil
     var model_id: String
     var objective: String
     var timing: MordeScheduleTimingDTO
@@ -7056,6 +7363,7 @@ struct MordeScheduleCreateRequest: Codable, Equatable, Sendable {
     var misfire_policy: String
     var notification_events: [String]
     var observation: MordeScheduleObservationDTO? = nil
+    var followup: MordeScheduleFollowupSpec? = nil
 }
 
 struct MordeScheduleUpdateRequest: Codable, Equatable, Sendable {
@@ -8073,7 +8381,7 @@ private struct MordeIndependentSendTarget {
     }
 
     private func validSchedule(_ value: MordeScheduleDTO) -> Bool {
-        validScheduleID(value.id) && value.version > 0 && !value.host_id.isEmpty &&
+        validScheduleID(value.id) && value.version > 0 && (value.host_id.map { !$0.isEmpty } ?? true) &&
             !value.model_id.isEmpty && !value.objective.isEmpty
     }
 
@@ -8167,6 +8475,203 @@ private struct MordeIndependentSendTarget {
             throw URLError(.cannotParseResponse)
         }
         return page
+    }
+
+    private func validAutomationConversationID(_ id: String) -> Bool {
+        MordeProjectPolicy.hasValidConversationID(id)
+    }
+
+    private func validEventTrigger(_ value: MordeEventTrigger) -> Bool {
+        let protocolValid = value.protocol_binding.map { ["unconfigured", "generic", "github"].contains($0) } ?? true
+        let unconfiguredIsInactive = value.protocol_binding != "unconfigured" ||
+            (!value.enabled && !value.has_secret && value.secret_version == 0)
+        return value.id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+            !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            value.name.utf8.count <= 80 && validAutomationConversationID(value.target_conversation_id) &&
+            protocolValid && unconfiguredIsInactive &&
+            (1...32).contains(value.event_types.count) && Set(value.event_types).count == value.event_types.count &&
+            value.event_types.allSatisfy({
+                $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+            }) &&
+            ["create_task", "wake_wait", "post_only"].contains(value.action) && value.revision > 0 &&
+            value.secret_version >= 0 && value.instruction.utf8.count <= 8_000 &&
+            value.allowed_tools.count <= 64 && value.resource_ids.count <= 64
+    }
+
+    func eventTriggers() async throws -> [MordeEventTrigger] {
+        guard signedIn, let scope = currentDataScope else { throw URLError(.userAuthenticationRequired) }
+        let page: MordeEventTriggerPage = try await call("/api/event-triggers")
+        guard scope == currentDataScope, page.items.allSatisfy(validEventTrigger),
+              Set(page.items.map(\.id)).count == page.items.count else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func createEventTrigger(_ value: MordeEventTriggerCreateRequest,
+                            idempotencyKey: String) async throws -> MordeEventTriggerMutation {
+        guard signedIn, let scope = currentDataScope,
+              validAutomationConversationID(value.target_conversation_id),
+              ["generic", "github"].contains(value.protocol_binding), value.action == "wake_wait",
+              !value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.name.utf8.count <= 80, (1...32).contains(value.event_types.count),
+              value.protocol_binding != "github" || value.event_types == ["repository_dispatch"],
+              value.event_types.allSatisfy({
+                  $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+              }),
+              Set(value.event_types).count == value.event_types.count,
+              Set(["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"])
+                .contains(value.action_event_type),
+              !value.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value.instruction.utf8.count <= 8_000,
+              scheduleIdempotencyKeyIsValid(idempotencyKey) else { throw URLError(.badURL) }
+        let created: MordeEventTriggerMutation = try await call("/api/event-triggers", method: "POST",
+            body: jsonDictionary(value), key: idempotencyKey)
+        guard scope == currentDataScope, validEventTrigger(created.trigger),
+              created.trigger.target_conversation_id == value.target_conversation_id,
+              created.trigger.action == "wake_wait", created.secret?.count ?? 0 >= 40 else {
+            throw URLError(.cannotParseResponse)
+        }
+        return created
+    }
+
+    func eventTriggerAction(id: String, action: String,
+                            expectedRevision: Int64) async throws -> MordeEventTriggerActionResult {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              ["enable", "disable", "rotate_secret"].contains(action), expectedRevision > 0 else {
+            throw URLError(.badURL)
+        }
+        let result: MordeEventTriggerActionResult = try await call("/api/event-triggers/\(id)/actions",
+            method: "POST", body: jsonDictionary(MordeEventTriggerActionRequest(
+                action: action, expected_revision: expectedRevision)))
+        guard scope == currentDataScope, validEventTrigger(result.trigger), result.trigger.id == id,
+              action != "rotate_secret" || (result.secret?.count ?? 0) >= 40 else {
+            throw URLError(.cannotParseResponse)
+        }
+        return result
+    }
+
+    func eventTriggerDeliveries(id: String, limit: Int = 50) async throws -> [MordeEventTriggerDelivery] {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^e[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              (1...100).contains(limit) else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/event-triggers/\(id)/deliveries"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeEventTriggerDeliveryPage = try await call(path)
+        guard scope == currentDataScope, page.items.allSatisfy({
+            $0.receipt_id.range(of: #"^o[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                ["pending", "ignored", "pending_review", "processing", "dispatched", "failed", "unknown"].contains($0.status)
+        }) else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func monitors(limit: Int = 100, cursor: String? = nil) async throws -> MordeMonitorPage {
+        guard signedIn, let scope = currentDataScope, (1...100).contains(limit),
+              cursor.map({ $0.count <= 2048 }) ?? true else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/monitors"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        if let cursor, !cursor.isEmpty { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeMonitorPage = try await call(path)
+        guard scope == currentDataScope, page.next_cursor.map({ $0.count <= 2048 }) ?? true,
+              page.items.allSatisfy({ $0.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil &&
+                  validAutomationConversationID($0.conversation_id) && $0.version > 0 && $0.generation > 0 }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return page
+    }
+
+    func createMonitor(_ value: MordeMonitorCreateRequest,
+                       idempotencyKey: String) async throws -> MordeMonitor {
+        let actionIsValid: Bool
+        switch value.action.kind {
+        case "notify":
+            actionIsValid = value.action.conversation_id == value.conversation_id && value.action.task_id == nil &&
+                value.action.task_revision == nil && value.action.wait_sequence == nil &&
+                value.action.event_type == nil && value.action.objective == nil
+        case "resume_wait":
+            let allowedEventTypes: Set<String> = [
+                "connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed",
+            ]
+            actionIsValid = value.action.conversation_id == nil &&
+                value.action.task_id.map(MordeTaskResponsePolicy.hasValidTaskID) == true &&
+                (value.action.task_revision ?? -1) >= 0 && (value.action.wait_sequence ?? 0) > 0 &&
+                value.action.event_type.map(allowedEventTypes.contains) == true && value.action.objective == nil &&
+                value.policy.mode == "once"
+        default:
+            actionIsValid = false
+        }
+        if case .task(let condition) = value.condition, value.action.kind == "resume_wait" {
+            guard condition.task_id == value.action.task_id, condition.task_revision == value.action.task_revision else {
+                throw URLError(.badURL)
+            }
+        }
+        guard signedIn, let scope = currentDataScope,
+              validAutomationConversationID(value.conversation_id), actionIsValid,
+              scheduleIdempotencyKeyIsValid(idempotencyKey),
+              let expiresAt = Self.parseISO8601(value.policy.expires_at), expiresAt > Date(),
+              ["once", "repeat"].contains(value.policy.mode),
+              (value.policy.mode == "once" && value.policy.check_interval_seconds == 0) ||
+                (value.policy.mode == "repeat" && (10...86_400).contains(value.policy.check_interval_seconds)) else {
+            throw URLError(.badURL)
+        }
+        let created: MordeMonitor = try await call("/api/monitors", method: "POST",
+            body: jsonDictionary(value), key: idempotencyKey)
+        guard scope == currentDataScope,
+              created.id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              created.conversation_id == value.conversation_id, created.version > 0,
+              created.condition == value.condition, created.policy == value.policy,
+              created.action == value.action else {
+            throw URLError(.cannotParseResponse)
+        }
+        return created
+    }
+
+    func controlMonitor(id: String, action: String, expectedVersion: Int64,
+                        idempotencyKey: String) async throws -> MordeMonitor {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              ["pause", "resume", "stop"].contains(action), expectedVersion > 0,
+              scheduleIdempotencyKeyIsValid(idempotencyKey) else { throw URLError(.badURL) }
+        let updated: MordeMonitor = try await call("/api/monitors/\(id)/actions", method: "POST",
+            body: jsonDictionary(MordeMonitorControlRequest(action: action, expected_version: expectedVersion)),
+            key: idempotencyKey)
+        guard scope == currentDataScope, updated.id == id, updated.version >= expectedVersion else {
+            throw URLError(.cannotParseResponse)
+        }
+        return updated
+    }
+
+    func monitorObservations(id: String, limit: Int = 50) async throws -> [MordeMonitorObservation] {
+        guard signedIn, let scope = currentDataScope,
+              id.range(of: #"^n[a-z0-9]{7}$"#, options: .regularExpression) != nil,
+              (1...100).contains(limit) else { throw URLError(.badURL) }
+        var components = URLComponents()
+        components.path = "/api/monitors/\(id)/observations"
+        components.queryItems = [URLQueryItem(name: "limit", value: String(limit))]
+        guard let path = components.string else { throw URLError(.badURL) }
+        let page: MordeMonitorObservationPage = try await call(path)
+        guard scope == currentDataScope, page.items.count <= limit else { throw URLError(.cannotParseResponse) }
+        return page.items
+    }
+
+    func createScheduleFollowup(_ value: MordeScheduleCreateRequest,
+                                idempotencyKey: String) async throws -> MordeScheduleDTO {
+        guard let spec = value.followup,
+              MordeTaskResponsePolicy.hasValidTaskID(spec.task_id),
+              validAutomationConversationID(spec.conversation_id), spec.task_revision >= 0,
+              spec.wait_sequence > 0,
+              ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"].contains(spec.event_type) else {
+            throw URLError(.badURL)
+        }
+        let created = try await createSchedule(value, idempotencyKey: idempotencyKey)
+        guard let returned = created.followup, returned.enabled,
+              returned.conversation_id == spec.conversation_id, returned.task_id == spec.task_id,
+              returned.task_revision == spec.task_revision, returned.wait_sequence == spec.wait_sequence,
+              returned.event_type == spec.event_type else { throw URLError(.cannotParseResponse) }
+        return created
     }
 
     func taskPage(status: String? = nil, cursor: String? = nil) async throws -> MordePage<MordeTask> {
@@ -21609,13 +22114,14 @@ private struct MordeUnconfirmedMessageCard: View {
 }
 
 private enum MordeDesignSettingsDestination: String, CaseIterable, Identifiable {
-    case account, personalMemory, connectors, devices, credentials, permissions, approvalRules, notifications, appearance, about
+    case account, personalMemory, automation, connectors, devices, credentials, permissions, approvalRules, notifications, appearance, about
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .account: AppLocalized("账号")
         case .personalMemory: AppLocalized("记忆与规则")
+        case .automation: "事件、监控与跟进"
         case .connectors: AppLocalized("连接器")
         case .devices: AppLocalized("设备")
         case .credentials: AppLocalized("安全凭证")
@@ -21655,6 +22161,7 @@ private struct MordeDesignSettingsRoot: View {
                     sectionTitle("账号与连接", top: 8)
                     settingRow(.account, value: client.user?.name)
                     if client.signedIn { settingRow(.personalMemory) }
+                    if client.signedIn { settingRow(.automation) }
                     settingRow(.connectors)
                     settingRow(.devices)
                     settingRow(.credentials)
@@ -22380,6 +22887,8 @@ private struct MordeDesignSettingsDetail: View {
             MordeAccountSettingsView()
         case .personalMemory:
             MordePersonalMemoryManagementView()
+        case .automation:
+            MIFAutomationRoom()
         case .devices:
             MordeClientInstallationsSettingsView()
         case .credentials:
@@ -22398,6 +22907,1294 @@ private struct MordeDesignSettingsDetail: View {
                 .foregroundStyle(NanoMuseTones.secondaryText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityIdentifier("morde.settings.unavailable.\(destination.rawValue)")
+        }
+    }
+}
+
+private enum MIFAutomationTab: String, CaseIterable, Identifiable {
+    case events, monitors, followups
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .events: "外部事件"
+        case .monitors: "条件监控"
+        case .followups: "一次跟进"
+        }
+    }
+}
+
+private struct MIFFollowupCandidate: Identifiable {
+    let task: MordeTask
+    let waitExpiresAt: Date
+    let wakeEventTypes: [String]
+    var id: String { task.id }
+    var title: String { task.displayTitle }
+}
+
+private struct MIFAutomationRoom: View {
+    @ObservedObject private var client = MordeClient.shared
+    @ObservedObject private var authorization = MordeShellAuthorization.shared
+    @State private var tab: MIFAutomationTab = .events
+    @State private var eventTriggers: [MordeEventTrigger] = []
+    @State private var monitors: [MordeMonitor] = []
+    @State private var schedules: [MordeScheduleDTO] = []
+    @State private var personalTaskTitles: [String: String] = [:]
+    @State private var monitorTasks: [MordeTask] = []
+    @State private var followupCandidates: [MIFFollowupCandidate] = []
+    @State private var loadedDeliveries: [String: [MordeEventTriggerDelivery]] = [:]
+    @State private var loadedObservations: [String: [MordeMonitorObservation]] = [:]
+    @State private var showingEventForm = false
+    @State private var showingMonitorForm = false
+    @State private var eventSecret: String?
+    @State private var eventSecretProtocol: String?
+    @State private var isLoading = false
+    @State private var isWorking = false
+    @State private var isLoadingWaits = false
+    @State private var errorMessage: String?
+    @State private var noticeMessage: String?
+    @State private var confirmsScheduleGrant = false
+
+    private var personalConversations: [MordeConversation] {
+        client.conversations.filter { MordeProjectPolicy.hasValidConversationID($0.id) }
+    }
+    private var personalConversationIDs: Set<String> { Set(personalConversations.map(\.id)) }
+
+    private var secureWebhookBaseAvailable: Bool {
+        guard let components = URLComponents(string: client.server) else { return false }
+        return components.scheme == "https" && components.host != nil &&
+            components.user == nil && components.password == nil
+    }
+
+    private func webhookURL(for trigger: MordeEventTrigger) -> String? {
+        guard trigger.isUsable, var components = URLComponents(string: client.server),
+              components.scheme == "https", components.host != nil,
+              components.user == nil, components.password == nil else { return nil }
+        components.path = "/hooks/\(trigger.id)"
+        components.query = nil
+        components.fragment = nil
+        return components.url?.absoluteString
+    }
+
+    private func copyWebhookURL(_ value: String) {
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: value]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+        noticeMessage = "事件接收地址已复制到本机剪贴板，剪贴板将在 60 秒后过期。"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("自动化", selection: $tab) {
+                ForEach(MIFAutomationTab.allCases) { item in Text(item.title).tag(item) }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .accessibilityIdentifier("morde.automation.tabs")
+
+            if !client.signedIn {
+                emptyState("登录 Morde 后可管理事件入口、条件监控和一次性跟进。")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let eventSecret, let eventSecretProtocol {
+                            oneTimeSecretCard(eventSecret, sourceProtocol: eventSecretProtocol)
+                        }
+                        if let noticeMessage {
+                            Label(noticeMessage, systemImage: "checkmark.circle.fill")
+                                .font(.footnote).foregroundStyle(NanoMuseTones.action)
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(NanoMuseTones.action.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        if let errorMessage {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote).foregroundStyle(NanoMuseTones.dangerInk)
+                                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(NanoMuseTones.warningFill, in: RoundedRectangle(cornerRadius: 14))
+                        }
+                        switch tab {
+                        case .events: eventsContent
+                        case .monitors: monitorsContent
+                        case .followups: followupsContent
+                        }
+                    }
+                    .padding(18)
+                }
+                .refreshable { await refresh() }
+            }
+        }
+        .background(NanoMuseTones.canvas)
+        .tint(NanoMuseTones.action)
+        .task(id: "\(client.server)|\(client.user?.id ?? "")") {
+            resetOwnerBoundState()
+            await refresh()
+        }
+        .sheet(isPresented: $showingEventForm) {
+            MIFEventTriggerForm(conversations: personalConversations) { request in
+                try await client.createEventTrigger(request, idempotencyKey: UUID().uuidString.lowercased())
+            } onSaved: { result in
+                eventSecret = result.secret
+                eventSecretProtocol = result.trigger.protocol_binding
+                noticeMessage = "事件入口已创建；密钥只在当前页面显示一次。"
+                Task { await refreshEvents() }
+            }
+        }
+        .sheet(isPresented: $showingMonitorForm) {
+            MIFMonitorForm(conversations: personalConversations, workspaces: client.workspaces,
+                           tasks: monitorTasks) { request in
+                try await client.createMonitor(request, idempotencyKey: UUID().uuidString.lowercased())
+            } onSaved: { created in
+                noticeMessage = created.action.kind == "resume_wait"
+                    ? "条件监控已创建。命中时只会尝试唤醒指定个人 Task 的原等待。"
+                    : "条件监控已创建。达到条件后会通知所选原对话。"
+                Task { await refreshMonitors() }
+            }
+        }
+        .confirmationDialog("启用云端计划权限？", isPresented: $confirmsScheduleGrant,
+                            titleVisibility: .visible) {
+            Button("启用一次性跟进权限") {
+                Task { await changeScheduleAuthorization(enable: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("启用后，Morde 可在授权有效期内按你设定的时间检查一次原 Task 的等待状态。它只会唤醒仍然有效的等待；任务已变化或等待过期时会暂停，不创建替代任务。")
+        }
+        .onDisappear { eventSecret = nil; eventSecretProtocol = nil }
+    }
+
+    private var eventsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("来源协议必须明确选择为 Morde 通用签名或 GitHub repository_dispatch。当前只支持继续载荷指定的现有等待；创建任务和只发消息未接通。接收事件不代表原 Task 已完成。")
+            Button { showingEventForm = true } label: {
+                Label("新建事件入口", systemImage: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(personalConversations.isEmpty || isWorking || !secureWebhookBaseAvailable)
+            if !secureWebhookBaseAvailable {
+                Text("事件接收要求配置为 HTTPS 的服务地址。")
+                    .font(.caption).foregroundStyle(NanoMuseTones.warning)
+            }
+
+            if isLoading && eventTriggers.isEmpty { ProgressView("正在读取事件入口…") }
+            else if eventTriggers.isEmpty { emptyState("还没有事件入口。创建后，按页面说明配置发送方签名。") }
+            ForEach(eventTriggers) { trigger in eventTriggerCard(trigger) }
+        }
+        .accessibilityIdentifier("morde.automation.events")
+    }
+
+    private var monitorsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("条件由服务端定期检查，不调用模型。命中后可通知原对话，或只唤醒指定个人 Task 当前有效的等待；不提供创建新 Task。文件仅检查已授权 Workspace，网页仅接受公开 HTTPS；暂不提供进程条件。")
+            Button {
+                showingMonitorForm = true
+                Task { await loadMonitorTasks() }
+            } label: {
+                Label("新建条件监控", systemImage: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(personalConversations.isEmpty || isWorking)
+
+            if isLoading && monitors.isEmpty { ProgressView("正在读取条件监控…") }
+            else if monitors.isEmpty { emptyState("还没有条件监控。") }
+            ForEach(monitors) { monitor in monitorCard(monitor) }
+        }
+        .accessibilityIdentifier("morde.automation.monitors")
+    }
+
+    private var followupsContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            infoCard("一次跟进是在指定时间检查一次仍然有效的 Task 等待，不是持续监控。到期时只会唤醒相同 Task 修订和等待序号；等待过期或任务变化时会保留暂停状态，不创建替代 Task。")
+            if authorization.scheduleAuthorizationState.enabled {
+                HStack {
+                    Label("一次性跟进权限已启用", systemImage: "checkmark.shield.fill")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("撤销") { Task { await changeScheduleAuthorization(enable: false) } }
+                        .font(.subheadline)
+                        .disabled(isWorking)
+                }
+                if let expiry = authorization.scheduleAuthorizationState.expiresAt {
+                    Text("权限有效至 \(Self.formatDate(expiry))")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Button {
+                    Task { await loadFollowupCandidates() }
+                } label: {
+                    if isLoadingWaits { ProgressView().frame(maxWidth: .infinity, minHeight: 44) }
+                    else { Label("查找可跟进的等待", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, minHeight: 44) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isLoadingWaits || isWorking)
+                if !followupCandidates.isEmpty {
+                    MIFOneTimeFollowupForm(candidates: followupCandidates,
+                                           defaultModelID: client.defaultModelID) { request in
+                        try await client.createScheduleFollowup(request,
+                            idempotencyKey: UUID().uuidString.lowercased())
+                    } onSaved: { _ in
+                        noticeMessage = "一次性跟进已保存；可以在下方查看状态或停用。"
+                        Task { await refreshSchedules() }
+                    }
+                } else if !isLoadingWaits {
+                    Text("刷新后会查找当前账号中仍等待外部条件的个人 Task。项目 Task 和已失效等待不会列出。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                if isLoading && schedules.isEmpty { ProgressView("正在读取跟进状态…") }
+                ForEach(schedules.filter { $0.followup != nil }) { schedule in scheduleCard(schedule) }
+            } else {
+                Button("启用一次性跟进权限") { confirmsScheduleGrant = true }
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isWorking)
+                Text("启用权限后才能创建、查询和停用云端跟进。权限会在服务端返回的有效期结束后自动失效。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+        .accessibilityIdentifier("morde.automation.followups")
+    }
+
+    private func eventTriggerCard(_ trigger: MordeEventTrigger) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(trigger.name).font(.headline).foregroundStyle(NanoMuseTones.ink)
+                    Text(trigger.isUsable
+                         ? (trigger.enabled ? "已启用 · 继续现有等待" : "已停用")
+                         : trigger.availabilityTitle)
+                        .font(.caption).foregroundStyle(trigger.isUsable && trigger.enabled
+                            ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+                }
+                Spacer()
+            }
+            Text(trigger.availabilityTitle).font(.footnote.weight(.medium)).foregroundStyle(NanoMuseTones.secondaryText)
+            Text("事件筛选：\(trigger.event_types.joined(separator: "、"))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if trigger.isUsable {
+                if let webhookURL = webhookURL(for: trigger) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("接收地址").font(.caption.weight(.semibold))
+                        Text(webhookURL).font(.caption.monospaced()).textSelection(.enabled)
+                        Button("复制接收地址") { copyWebhookURL(webhookURL) }
+                            .font(.caption)
+                    }
+                }
+                if trigger.protocol_binding == "github" {
+                    Text("GitHub 发送 repository_dispatch 时，client_payload 要带上 Task 编号、修订号和等待序号；GitHub 自动提供签名和投递编号。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                } else {
+                    Text("通用请求正文需包含 event_type、task_id、task_revision 和 wait_sequence。使用 X-Morde-Webhook-Timestamp、X-Morde-Webhook-Delivery-ID、X-Morde-Webhook-Signature；签名是 HMAC-SHA256(base64url 解码后的密钥字节, `morde-webhook-v1\\n时间戳\\n投递编号\\nSHA256 十六进制(原始正文)`)，时间戳允许前后 5 分钟。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Text("已保存密钥版本 \(trigger.secret_version) · \(trigger.has_secret ? "有密钥" : "无密钥")")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                HStack {
+                    Button(trigger.enabled ? "停用" : "启用") {
+                        Task { await changeTrigger(trigger, action: trigger.enabled ? "disable" : "enable") }
+                    }
+                    .disabled(!trigger.enabled && !trigger.has_secret)
+                    Button("轮换密钥") { Task { await changeTrigger(trigger, action: "rotate_secret") } }
+                    Button("投递记录") { Task { await loadDeliveries(trigger.id) } }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isWorking)
+            } else {
+                Text("此入口的来源协议或动作未接通，不能接收事件、启用或轮换密钥。请新建一个已选择协议并使用现有等待动作的入口。")
+                    .font(.caption).foregroundStyle(NanoMuseTones.warning)
+            }
+            if let deliveries = loadedDeliveries[trigger.id] {
+                if deliveries.isEmpty { Text("暂无投递记录。") .font(.caption).foregroundStyle(NanoMuseTones.secondaryText) }
+                ForEach(deliveries.prefix(5)) { delivery in
+                    HStack {
+                        Text(Self.deliveryStatus(delivery.status)).font(.caption.weight(.medium))
+                        Text(delivery.event_type).font(.caption).lineLimit(1)
+                        Spacer()
+                        Text(Self.formatDate(delivery.received_at)).font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                }
+                Text("投递列表不包含事件载荷或签名。HTTP 接收回执不代表等待已恢复。")
+                    .font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.event.\(trigger.id)")
+    }
+
+    private func monitorCard(_ monitor: MordeMonitor) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(monitor.condition.summary).font(.headline).foregroundStyle(NanoMuseTones.ink).lineLimit(3)
+                Spacer()
+                Text(Self.monitorStatus(monitor.status)).font(.caption.weight(.semibold))
+                    .foregroundStyle(monitor.status == "enabled" ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+            }
+            Text("检查模式：\(monitor.policy.mode == "repeat" ? "重复" : "首次满足后结束") · 下次检查：\(Self.formatDate(monitor.next_check_at))")
+                .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            Text("满足后：\(monitorActionSummary(monitor.action))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let observation = monitor.last_observation {
+                Text("最近检查：\(Self.observationStatus(observation.outcome)) · \(Self.formatDate(observation.checked_at))")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                if observation.outcome == "uncheckable" {
+                    Text("服务端无法确认条件是否满足，不会把不可检查当作命中。")
+                        .font(.caption).foregroundStyle(NanoMuseTones.warning)
+                }
+            } else {
+                Text("尚无检查记录。有效期至 \(Self.formatDate(monitor.policy.expires_at))")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            HStack {
+                if monitor.status == "enabled" {
+                    Button("暂停") { Task { await controlMonitor(monitor, action: "pause") } }
+                    Button("停止", role: .destructive) { Task { await controlMonitor(monitor, action: "stop") } }
+                } else if monitor.status == "paused" {
+                    Button("继续") { Task { await controlMonitor(monitor, action: "resume") } }
+                    Button("停止", role: .destructive) { Task { await controlMonitor(monitor, action: "stop") } }
+                }
+                Button("检查记录") { Task { await loadObservations(monitor.id) } }
+            }
+            .buttonStyle(.bordered)
+            .disabled(isWorking)
+            if let observations = loadedObservations[monitor.id] {
+                ForEach(observations.prefix(5), id: \.checked_at) { item in
+                    HStack {
+                        Text(Self.observationStatus(item.outcome)).font(.caption.weight(.medium))
+                        if item.outcome == "uncheckable" { Text("无法确认").font(.caption2) }
+                        Spacer()
+                        Text(Self.formatDate(item.checked_at)).font(.caption2).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.monitor.\(monitor.id)")
+    }
+
+    private func scheduleCard(_ schedule: MordeScheduleDTO) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("跟进：\(schedule.followup.flatMap { personalTaskTitles[$0.task_id] } ?? "个人 Task")")
+                .font(.headline).foregroundStyle(NanoMuseTones.ink)
+            Text(Self.scheduleStatus(schedule.status)).font(.caption.weight(.semibold))
+                .foregroundStyle(schedule.status == "enabled" ? NanoMuseTones.action : NanoMuseTones.secondaryText)
+            Text("计划时间：\(Self.formatDate(schedule.timing.run_at))")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let receipt = schedule.followup?.last_receipt {
+                Text("最近回执：\(Self.followupStatus(receipt.status)) · 尝试 \(receipt.attempt) 次")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+            if schedule.status == "enabled" {
+                Button("停用此跟进", role: .destructive) {
+                    Task { await stopSchedule(schedule) }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isWorking)
+            }
+        }
+        .padding(14)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .accessibilityIdentifier("morde.automation.followup.\(schedule.id)")
+    }
+
+    private func oneTimeSecretCard(_ value: String, sourceProtocol protocolBinding: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("一次性密钥", systemImage: "key.fill").font(.headline)
+            Text(protocolBinding == "github"
+                 ? "现在复制并保存到 GitHub 的 UTF-8 webhook secret。离开此页面后将不再显示。"
+                 : "将此 Base64URL 字符串解码为密钥字节，再保存到发送方的安全配置。离开此页面后将不再显示。")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            Text(value).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Button("复制密钥") {
+                    UIPasteboard.general.setItems([[UTType.plainText.identifier: value]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+                    noticeMessage = "密钥已复制到本机剪贴板，剪贴板将在 60 秒后过期。"
+                }
+                Button("隐藏", role: .destructive) { eventSecret = nil; eventSecretProtocol = nil }
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(14)
+        .background(NanoMuseTones.warningFill, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityIdentifier("morde.automation.secret.once")
+    }
+
+    private func infoCard(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func emptyState(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            .frame(maxWidth: .infinity, minHeight: 100).multilineTextAlignment(.center)
+    }
+
+    private func refresh() async {
+        guard client.signedIn else { return }
+        isLoading = true
+        errorMessage = nil
+        await client.retryConversations()
+        await client.refreshWorkspaces()
+        await refreshEvents()
+        await refreshMonitors()
+        if authorization.scheduleAuthorizationState.enabled { await refreshSchedules() }
+        isLoading = false
+    }
+
+    private func resetOwnerBoundState() {
+        eventTriggers = []
+        monitors = []
+        schedules = []
+        personalTaskTitles = [:]
+        monitorTasks = []
+        followupCandidates = []
+        loadedDeliveries = [:]
+        loadedObservations = [:]
+        eventSecret = nil
+        eventSecretProtocol = nil
+        errorMessage = nil
+        noticeMessage = nil
+        isLoading = false
+        isWorking = false
+        isLoadingWaits = false
+        showingEventForm = false
+        showingMonitorForm = false
+    }
+
+    private func refreshEvents() async {
+        do {
+            let allowedConversationIDs = personalConversationIDs
+            eventTriggers = try await client.eventTriggers().filter {
+                allowedConversationIDs.contains($0.target_conversation_id)
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "事件入口") }
+    }
+
+    private func refreshMonitors() async {
+        do {
+            let allowedConversationIDs = personalConversationIDs
+            let items = try await client.monitors().items
+            let taskReferences = items.flatMap { monitor in
+                referencedTaskIDs(for: monitor).map { (monitor.id, monitor.conversation_id, $0) }
+            }
+            let personalTaskIDs: Set<String>
+            if taskReferences.isEmpty {
+                personalTaskIDs = []
+            } else {
+                let personalSummaries = try await personalTaskSummaries()
+                let personalIDs = Set(personalSummaries.map(\.id))
+                personalTaskIDs = Set(taskReferences.compactMap { reference -> String? in
+                    let conversationID = reference.1
+                    let taskID = reference.2
+                    guard personalIDs.contains(taskID),
+                          let summary = personalSummaries.first(where: { $0.id == taskID }),
+                          summary.conversation_id == conversationID else { return nil }
+                    return taskID
+                })
+            }
+            monitors = items.filter { monitor in
+                guard allowedConversationIDs.contains(monitor.conversation_id) else { return false }
+                return referencedTaskIDs(for: monitor).allSatisfy { personalTaskIDs.contains($0) }
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "条件监控") }
+    }
+
+    private func referencedTaskIDs(for monitor: MordeMonitor) -> [String] {
+        var ids: [String] = []
+        if case .task(let condition) = monitor.condition { ids.append(condition.task_id) }
+        if monitor.action.kind == "resume_wait", let taskID = monitor.action.task_id { ids.append(taskID) }
+        return Array(Set(ids))
+    }
+
+    private func refreshSchedules() async {
+        guard authorization.scheduleAuthorizationState.enabled else { schedules = []; return }
+        do {
+            let items = try await client.schedules(status: nil, limit: 100, cursor: nil).items
+            let followups = items.compactMap(\.followup)
+            if followups.isEmpty {
+                schedules = items
+                return
+            }
+            let allowedConversationIDs = personalConversationIDs
+            let personalTaskIDs = Set(try await personalTaskSummaries().map(\.id))
+            schedules = items.filter { schedule in
+                guard let followup = schedule.followup else { return true }
+                return allowedConversationIDs.contains(followup.conversation_id) &&
+                    personalTaskIDs.contains(followup.task_id)
+            }
+        }
+        catch { errorMessage = Self.readableError(error, subject: "一次性跟进") }
+    }
+
+    private func changeTrigger(_ trigger: MordeEventTrigger, action: String) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            let result = try await client.eventTriggerAction(id: trigger.id, action: action,
+                expectedRevision: trigger.revision)
+            if action == "rotate_secret", let secret = result.secret {
+                eventSecret = secret
+                eventSecretProtocol = result.trigger.protocol_binding
+                noticeMessage = "密钥已轮换；旧密钥已经失效。新密钥只在当前页面显示一次。"
+            }
+            await refreshEvents()
+        } catch { errorMessage = Self.readableError(error, subject: "事件入口") }
+    }
+
+    private func loadDeliveries(_ id: String) async {
+        do { loadedDeliveries[id] = try await client.eventTriggerDeliveries(id: id) }
+        catch { errorMessage = Self.readableError(error, subject: "投递记录") }
+    }
+
+    private func controlMonitor(_ monitor: MordeMonitor, action: String) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            _ = try await client.controlMonitor(id: monitor.id, action: action,
+                expectedVersion: monitor.version, idempotencyKey: UUID().uuidString.lowercased())
+            await refreshMonitors()
+        } catch { errorMessage = Self.readableError(error, subject: "条件监控") }
+    }
+
+    private func loadObservations(_ id: String) async {
+        do { loadedObservations[id] = try await client.monitorObservations(id: id) }
+        catch { errorMessage = Self.readableError(error, subject: "检查记录") }
+    }
+
+    private func loadMonitorTasks() async {
+        guard monitorTasks.isEmpty else { return }
+        do { monitorTasks = try await personalActiveTasks(limit: 30) }
+        catch { errorMessage = Self.readableError(error, subject: "Task 列表") }
+    }
+
+    private func loadFollowupCandidates() async {
+        guard authorization.scheduleAuthorizationState.enabled else { return }
+        isLoadingWaits = true
+        errorMessage = nil
+        defer { isLoadingWaits = false }
+        do {
+            let candidates = try await personalActiveTasks(status: "queued", limit: 40)
+            followupCandidates = candidates.compactMap { task in
+                guard let wait = task.external_wait,
+                      let revision = task.current_revision, task.desired_revision == revision,
+                      wait.task_revision == revision, let sequence = wait.wait_sequence, sequence > 0,
+                      ["active", "ready"].contains(wait.state ?? ""),
+                      let rawExpiry = wait.expires_at, let expiry = Self.parseDate(rawExpiry), expiry > Date(),
+                      let events = wait.wake_event_types,
+                      events.contains(where: Self.allowedFollowupEventTypes.contains) else { return nil }
+                return MIFFollowupCandidate(task: task, waitExpiresAt: expiry,
+                    wakeEventTypes: events.filter(Self.allowedFollowupEventTypes.contains))
+            }
+        } catch { errorMessage = Self.readableError(error, subject: "可跟进的等待") }
+    }
+
+    private func personalActiveTasks(status: String? = nil, limit: Int) async throws -> [MordeTask] {
+        guard let accountID = client.user?.id else { throw URLError(.userAuthenticationRequired) }
+        let page = try await client.taskPage(status: status)
+        var values: [MordeTask] = []
+        for summary in page.items.prefix(limit) where summary.initiator_id == accountID {
+            let task = try await client.task(id: summary.id)
+            guard task.initiator_id == accountID,
+                  let target = MordeTaskConversationTarget.resolve(task.conversation_target,
+                      taskConversationID: task.conversation_id),
+                  case .personal = target,
+                  (task.current_revision ?? 0) > 0,
+                  task.current_revision == task.desired_revision else { continue }
+            values.append(task)
+        }
+        return values
+    }
+
+    private func personalTaskSummaries() async throws -> [MordeTask] {
+        guard let ownerID = client.user?.id else { throw URLError(.userAuthenticationRequired) }
+        var summaries: [MordeTask] = []
+        var cursor: String?
+        var seenCursors: Set<String> = []
+        for _ in 0..<10 {
+            let page = try await client.taskPage(cursor: cursor)
+            summaries.append(contentsOf: page.items.filter { summary in
+                guard summary.initiator_id == ownerID,
+                      let target = MordeTaskConversationTarget.resolve(summary.conversation_target,
+                          taskConversationID: summary.conversation_id),
+                      case .personal = target else { return false }
+                return true
+            })
+            guard let next = page.next_cursor else {
+                personalTaskTitles = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.displayTitle) })
+                return summaries
+            }
+            guard seenCursors.insert(next).inserted else { throw URLError(.cannotParseResponse) }
+            cursor = next
+        }
+        throw URLError(.cannotParseResponse)
+    }
+
+    private func changeScheduleAuthorization(enable: Bool) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            if enable { _ = try await authorization.enableCloudSchedules() }
+            else { _ = try await authorization.disableCloudSchedules() }
+            if enable { await refreshSchedules() }
+            else { schedules = []; followupCandidates = [] }
+        } catch { errorMessage = Self.readableError(error, subject: "一次性跟进权限") }
+    }
+
+    private func stopSchedule(_ schedule: MordeScheduleDTO) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            _ = try await client.scheduleAction(id: schedule.id,
+                request: MordeScheduleActionRequest(action: "disable", expected_version: schedule.version),
+                idempotencyKey: UUID().uuidString.lowercased())
+            await refreshSchedules()
+        } catch { errorMessage = Self.readableError(error, subject: "一次性跟进") }
+    }
+
+    private func dateString(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    fileprivate static let allowedFollowupEventTypes: Set<String> = [
+        "connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed",
+    ]
+
+    fileprivate static func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    }
+
+    private static func formatDate(_ raw: String?) -> String {
+        guard let date = parseDate(raw) else { return "未提供" }
+        return formatDate(date)
+    }
+
+    private static func formatDate(_ date: Date) -> String {
+        DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+    }
+
+    private static func deliveryStatus(_ status: String) -> String {
+        switch status {
+        case "pending": "等待处理"
+        case "ignored": "已忽略"
+        case "pending_review": "待核对"
+        case "processing": "处理中"
+        case "dispatched": "已提交"
+        case "failed": "失败"
+        case "unknown": "结果待核实"
+        default: "状态未知"
+        }
+    }
+
+    private static func monitorStatus(_ status: String) -> String {
+        switch status {
+        case "enabled": "监控中"
+        case "paused": "已暂停"
+        case "satisfied": "已满足"
+        case "expired": "已到期"
+        case "stopped": "已停止"
+        default: "状态待核实"
+        }
+    }
+
+    private static func observationStatus(_ status: String) -> String {
+        switch status {
+        case "satisfied": "已满足"
+        case "unsatisfied": "尚未满足"
+        case "uncheckable": "暂时无法检查"
+        case "unknown": "状态未知"
+        default: "等待检查"
+        }
+    }
+
+    private func monitorActionSummary(_ action: MordeMonitorAction) -> String {
+        switch action.kind {
+        case "notify": "通知所选原对话"
+        case "resume_wait": "唤醒 \(action.task_id.flatMap { personalTaskTitles[$0] } ?? "指定个人 Task") 的现有等待"
+        default: "此动作暂不支持在 iOS 管理"
+        }
+    }
+
+    private static func scheduleStatus(_ status: String) -> String {
+        switch status {
+        case "enabled": "已启用"
+        case "disabled": "已停用"
+        case "completed": "已完成"
+        default: "状态待核实"
+        }
+    }
+
+    private static func followupStatus(_ status: String) -> String {
+        switch status {
+        case "pending": "待触发"
+        case "dispatched": "已唤醒原等待"
+        case "paused": "已暂停，需查看原因"
+        case "unknown": "结果待核实"
+        default: "状态待核实"
+        }
+    }
+
+    fileprivate static func readableError(_ error: Error, subject: String) -> String {
+        let value = error as NSError
+        if value.domain == "Morde", [401, 403, 404, 409].contains(value.code) { return value.localizedDescription }
+        return "\(subject)暂时不可用，请刷新后重试。"
+    }
+}
+
+private struct MIFEventTriggerForm: View {
+    @Environment(\.dismiss) private var dismiss
+    let conversations: [MordeConversation]
+    let onCreate: (MordeEventTriggerCreateRequest) async throws -> MordeEventTriggerMutation
+    let onSaved: (MordeEventTriggerMutation) -> Void
+    @State private var name = ""
+    @State private var conversationID = ""
+    @State private var protocolBinding = ""
+    @State private var eventTypes = "repository_dispatch"
+    @State private var actionEventType = "external_confirmation"
+    @State private var instruction = "继续原任务当前等待，并核对外部事件是否满足条件。"
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var normalizedEventTypes: [String] {
+        if protocolBinding == "github" { return ["repository_dispatch"] }
+        return eventTypes.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var canSave: Bool {
+        !isSaving && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            name.utf8.count <= 80 && instruction.utf8.count <= 8_000 &&
+            ["generic", "github"].contains(protocolBinding) &&
+            conversations.contains(where: { $0.id == conversationID }) &&
+            (1...32).contains(normalizedEventTypes.count) && Set(normalizedEventTypes).count == normalizedEventTypes.count &&
+            normalizedEventTypes.allSatisfy({
+                $0.range(of: #"^[a-z][a-z0-9_.:-]{0,95}$"#, options: .regularExpression) != nil
+            }) &&
+            ["connector_state_changed", "device_online", "external_confirmation", "resource_changed", "workspace_changed"]
+                .contains(actionEventType) &&
+            !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("事件入口") {
+                    TextField("入口名称", text: $name).accessibilityIdentifier("morde.automation.event.name")
+                    Picker("来源协议", selection: $protocolBinding) {
+                        Text("选择来源协议").tag("")
+                        Text("Morde 通用签名").tag("generic")
+                        Text("GitHub repository_dispatch").tag("github")
+                    }
+                    Picker("原对话", selection: $conversationID) {
+                        Text("选择对话").tag("")
+                        ForEach(conversations) { item in Text(item.title).tag(item.id) }
+                    }
+                    if protocolBinding == "github" {
+                        LabeledContent("事件筛选", value: "repository_dispatch")
+                    } else {
+                        TextField("每行一个事件筛选值", text: $eventTypes, axis: .vertical)
+                            .lineLimit(2...5)
+                            .accessibilityIdentifier("morde.automation.event.types")
+                    }
+                    Picker("继续等待类型", selection: $actionEventType) {
+                        Text("外部确认").tag("external_confirmation")
+                        Text("连接状态变化").tag("connector_state_changed")
+                        Text("设备上线").tag("device_online")
+                        Text("资源变化").tag("resource_changed")
+                        Text("工作区变化").tag("workspace_changed")
+                    }
+                    Text(protocolBinding == "github"
+                         ? "只接收 GitHub repository_dispatch。client_payload 必须包含正在等待的 Task 编号、修订号和等待序号；密钥需配置为 GitHub 的 UTF-8 secret。"
+                         : protocolBinding == "generic"
+                            ? "通用请求须在签名正文中提供 event_type，并用一次性密钥按接入说明签名。动作固定为继续载荷明确指定的现有等待。"
+                            : "创建时必须选择具体来源协议。动作仅支持继续载荷明确指定的现有等待。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Section("继续等待时的说明") {
+                    TextField("向原任务传递的指示", text: $instruction, axis: .vertical)
+                        .lineLimit(3...6)
+                }
+                if let errorMessage { Section { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) } }
+            }
+            .navigationTitle("新建事件入口")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "正在创建…" : "创建") { Task { await save() } }
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                if conversationID.isEmpty {
+                    conversationID = MordeClient.shared.currentConversation.flatMap { id in
+                        conversations.contains(where: { $0.id == id }) ? id : nil
+                    } ?? conversations.first?.id ?? ""
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let request = MordeEventTriggerCreateRequest(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            target_conversation_id: conversationID, protocol_binding: protocolBinding, event_types: normalizedEventTypes,
+            action: "wake_wait", action_event_type: actionEventType, instruction: instruction,
+            allowed_tools: [], resource_ids: [], expires_at: nil)
+        do {
+            let created = try await onCreate(request)
+            onSaved(created)
+            dismiss()
+        } catch {
+            errorMessage = MIFAutomationRoom.readableError(error, subject: "事件入口")
+        }
+    }
+}
+
+private struct MIFMonitorForm: View {
+    private enum Kind: String, CaseIterable, Identifiable {
+        case workspaceFile = "workspace_file", web, task
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .workspaceFile: "工作区文件"
+            case .web: "公开网页"
+            case .task: "Task 状态"
+            }
+        }
+    }
+
+    private enum ActionKind: String, CaseIterable, Identifiable {
+        case notify, resumeWait = "resume_wait"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .notify: "通知原对话"
+            case .resumeWait: "继续指定的现有等待"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let conversations: [MordeConversation]
+    let workspaces: [MordeWorkspace]
+    let tasks: [MordeTask]
+    let onCreate: (MordeMonitorCreateRequest) async throws -> MordeMonitor
+    let onSaved: (MordeMonitor) -> Void
+    @State private var kind: Kind = .web
+    @State private var conversationID = ""
+    @State private var workspaceID = ""
+    @State private var taskID = ""
+    @State private var resumeTaskID = ""
+    @State private var resumeEventType = "external_confirmation"
+    @State private var path = ""
+    @State private var url = "https://"
+    @State private var containsText = ""
+    @State private var filePredicate = "appears"
+    @State private var webPredicate = "contains"
+    @State private var taskState = "completed"
+    @State private var actionKind: ActionKind = .notify
+    @State private var repeats = false
+    @State private var intervalSeconds = 300
+    @State private var expiresAt = Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date().addingTimeInterval(7 * 86_400)
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var selectedTask: MordeTask? { tasks.first(where: { $0.id == taskID }) }
+    private var resumeWaitTasks: [MordeTask] {
+        tasks.filter { task in
+            guard task.status == "queued", task.waiting_reason == "external_conditions",
+                  let revision = task.current_revision, revision > 0, task.desired_revision == revision,
+                  let wait = task.external_wait, wait.task_revision == revision,
+                  let sequence = wait.wait_sequence, sequence > 0,
+                  ["active", "ready"].contains(wait.state ?? ""),
+                  let expiry = MIFAutomationRoom.parseDate(wait.expires_at), expiry > Date().addingTimeInterval(120),
+                  let eventTypes = wait.wake_event_types else { return false }
+            return eventTypes.contains(where: MIFAutomationRoom.allowedFollowupEventTypes.contains)
+        }
+    }
+    private var selectedResumeTask: MordeTask? { resumeWaitTasks.first(where: { $0.id == resumeTaskID }) }
+    private var selectedResumeWaitExpiry: Date? {
+        MIFAutomationRoom.parseDate(selectedResumeTask?.external_wait?.expires_at)
+    }
+    private var maxExpirationDate: Date {
+        let ninetyDays = Date().addingTimeInterval(90 * 86_400)
+        guard actionKind == .resumeWait, let waitExpiry = selectedResumeWaitExpiry else { return ninetyDays }
+        return min(ninetyDays, waitExpiry.addingTimeInterval(-60))
+    }
+    private var allowedResumeEventTypes: [String] {
+        (selectedResumeTask?.external_wait?.wake_event_types ?? [])
+            .filter(MIFAutomationRoom.allowedFollowupEventTypes.contains)
+    }
+    private var availableConversations: [MordeConversation] {
+        guard actionKind == .resumeWait, let selectedResumeTask else { return conversations }
+        return conversations.filter { $0.id == selectedResumeTask.conversation_id }
+    }
+
+    private var canSave: Bool {
+        guard !isSaving, conversations.contains(where: { $0.id == conversationID }), expiresAt > Date() else { return false }
+        if actionKind == .resumeWait {
+            guard kind != .task, let resumeTask = selectedResumeTask, resumeTask.conversation_id == conversationID,
+                  let revision = resumeTask.current_revision, resumeTask.desired_revision == revision,
+                  resumeTask.external_wait?.task_revision == revision,
+                  let sequence = resumeTask.external_wait?.wait_sequence, sequence > 0,
+                  let waitExpiry = selectedResumeWaitExpiry, expiresAt < waitExpiry,
+                  allowedResumeEventTypes.contains(resumeEventType) else { return false }
+        }
+        switch kind {
+        case .workspaceFile:
+            return workspaces.contains(where: { $0.id == workspaceID }) &&
+                !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .web:
+            guard let components = URLComponents(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+            return components.scheme == "https" && components.host != nil &&
+                components.user == nil && components.password == nil && components.fragment == nil &&
+                !containsText.isEmpty && containsText.utf8.count <= 2048
+        case .task:
+            return selectedTask?.current_revision.map { $0 > 0 } == true
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("范围") {
+                    Picker("原对话", selection: $conversationID) {
+                        Text("选择对话").tag("")
+                        ForEach(availableConversations) { item in Text(item.title).tag(item.id) }
+                    }
+                    if actionKind == .resumeWait {
+                        Picker("继续中的 Task", selection: $resumeTaskID) {
+                            Text("选择等待中的 Task").tag("")
+                            ForEach(resumeWaitTasks) { task in Text(task.displayTitle).tag(task.id) }
+                        }
+                        .accessibilityIdentifier("morde.automation.monitor.resume_task")
+                        Picker("继续等待类型", selection: $resumeEventType) {
+                            Text("选择事件").tag("")
+                            ForEach(allowedResumeEventTypes, id: \.self) { Text(Self.eventLabel($0)).tag($0) }
+                        }
+                        Text("只会唤醒该个人 Task 当前有效的等待；任务修订或等待序号变化时，服务端会拒绝唤醒。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    Picker("观察条件", selection: $kind) {
+                        ForEach(Kind.allCases) { item in Text(item.title).tag(item) }
+                    }
+                    Picker("满足后的动作", selection: $actionKind) {
+                        ForEach(ActionKind.allCases) { item in Text(item.title).tag(item) }
+                    }
+                }
+                conditionSection
+                Section("检查频率与有效期") {
+                    if actionKind == .notify {
+                        Toggle("重复检查", isOn: $repeats)
+                        if repeats {
+                            Stepper("每 \(intervalSeconds) 秒检查一次", value: $intervalSeconds,
+                                    in: 10...86_400, step: 10)
+                        }
+                    } else {
+                        Text("继续等待只在首次满足时触发，避免重复唤醒同一等待。")
+                            .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                    }
+                    DatePicker("到期时间", selection: $expiresAt, in: Date().addingTimeInterval(60)...max(
+                        Date().addingTimeInterval(61), maxExpirationDate),
+                               displayedComponents: [.date, .hourAndMinute])
+                    Text(actionKind == .resumeWait
+                         ? "到期时间须早于原等待到期。条件无法检查时不会视为满足。"
+                         : "最多保留 90 天。条件无法检查时不会视为满足。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                Section("满足后") {
+                    Label(actionKind == .notify ? "通知所选原对话" : "唤醒指定 Task 的现有等待",
+                          systemImage: actionKind == .notify ? "bell.badge" : "arrowshape.turn.up.right")
+                    Text("不创建新 Task。条件无法检查时不会视为满足。")
+                        .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+                }
+                if let errorMessage { Section { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) } }
+            }
+            .navigationTitle("新建条件监控")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "正在创建…" : "创建") { Task { await save() } }
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                if conversationID.isEmpty {
+                    conversationID = MordeClient.shared.currentConversation.flatMap { id in
+                        conversations.contains(where: { $0.id == id }) ? id : nil
+                    } ?? conversations.first?.id ?? ""
+                }
+                if workspaceID.isEmpty { workspaceID = workspaces.first?.id ?? "" }
+                if taskID.isEmpty { taskID = tasks.first?.id ?? "" }
+                if resumeTaskID.isEmpty { resumeTaskID = resumeWaitTasks.first?.id ?? "" }
+                syncResumeWaitSelection()
+            }
+            .onChange(of: actionKind) { _ in
+                if actionKind == .resumeWait { repeats = false }
+                syncResumeWaitSelection()
+            }
+            .onChange(of: resumeTaskID) { _ in syncResumeWaitSelection() }
+            .onChange(of: kind) { _ in
+                if kind == .task && actionKind == .resumeWait { actionKind = .notify }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var conditionSection: some View {
+        switch kind {
+        case .workspaceFile:
+            Section("Workspace 文件") {
+                Picker("Workspace", selection: $workspaceID) {
+                    Text("选择 Workspace").tag("")
+                    ForEach(workspaces) { Text($0.name).tag($0.id) }
+                }
+                TextField("相对文件路径", text: $path)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Picker("条件", selection: $filePredicate) {
+                    Text("文件出现").tag("appears")
+                    Text("文件消失").tag("disappears")
+                    Text("文件变化").tag("changes")
+                }
+                Text("消失和变化条件由服务端读取并保存创建时的基线；文件内容不会写入检查记录。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        case .web:
+            Section("公开网页") {
+                TextField("HTTPS 网页地址", text: $url).keyboardType(.URL)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField("检查文本", text: $containsText)
+                Picker("条件", selection: $webPredicate) {
+                    Text("包含文本").tag("contains")
+                    Text("不包含文本").tag("not_contains")
+                }
+                Text("服务端只读取有界网页文本；私网地址、凭据 URL、读取失败或截断都不会触发“不包含”。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        case .task:
+            Section("个人 Task") {
+                Picker("Task", selection: $taskID) {
+                    Text("选择 Task").tag("")
+                    ForEach(tasks) { task in Text(task.displayTitle).tag(task.id) }
+                }
+                Picker("预期状态", selection: $taskState) {
+                    ForEach(["queued", "running", "waiting_user", "completed", "failed", "cancelled"], id: \.self) { value in
+                        Text(Self.taskStateLabel(value)).tag(value)
+                    }
+                }
+                Text("状态绑定所选 Task 当前修订。项目 Task 不会显示在这里。")
+                    .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            }
+        }
+    }
+
+    private func save() async {
+        guard canSave else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let condition: MordeMonitorCondition
+        switch kind {
+        case .workspaceFile:
+            condition = .file(MordeMonitorFile(root: MordeMonitorTarget(kind: "workspace", id: workspaceID),
+                path: path.trimmingCharacters(in: .whitespacesAndNewlines), predicate: filePredicate, baseline: nil))
+        case .web:
+            condition = .web(MordeMonitorWeb(url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                text: containsText, predicate: webPredicate))
+        case .task:
+            guard let task = selectedTask, let revision = task.current_revision else { return }
+            condition = .task(MordeMonitorTaskCondition(task_id: task.id, task_revision: revision,
+                subject: "task", agent_session_id: nil, expected_task_state: taskState, expected_agent_state: nil))
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let action: MordeMonitorAction
+        if actionKind == .notify {
+            action = MordeMonitorAction(kind: "notify", conversation_id: conversationID,
+                task_id: nil, task_revision: nil, wait_sequence: nil, event_type: nil, objective: nil)
+        } else {
+            guard let task = selectedResumeTask, let revision = task.current_revision,
+                  let sequence = task.external_wait?.wait_sequence else { return }
+            action = MordeMonitorAction(kind: "resume_wait", conversation_id: nil,
+                task_id: task.id, task_revision: revision, wait_sequence: sequence,
+                event_type: resumeEventType, objective: nil)
+        }
+        let request = MordeMonitorCreateRequest(conversation_id: conversationID, condition: condition,
+            policy: MordeMonitorPolicy(mode: repeats ? "repeat" : "once",
+                check_interval_seconds: repeats ? intervalSeconds : 0, expires_at: formatter.string(from: expiresAt)),
+            action: action)
+        do {
+            let created = try await onCreate(request)
+            onSaved(created)
+            dismiss()
+        } catch { errorMessage = MIFAutomationRoom.readableError(error, subject: "条件监控") }
+    }
+
+    private static func taskStateLabel(_ value: String) -> String {
+        switch value {
+        case "queued": "排队中"
+        case "running": "执行中"
+        case "waiting_user": "等待用户"
+        case "completed": "已完成"
+        case "failed": "失败"
+        case "cancelled": "已取消"
+        default: value
+        }
+    }
+
+    private func syncResumeWaitSelection() {
+        guard actionKind == .resumeWait, let task = selectedResumeTask else { return }
+        conversationID = task.conversation_id
+        if !allowedResumeEventTypes.contains(resumeEventType) {
+            resumeEventType = allowedResumeEventTypes.first ?? ""
+        }
+        let minimum = Date().addingTimeInterval(60)
+        expiresAt = min(max(expiresAt, minimum), max(minimum.addingTimeInterval(1), maxExpirationDate))
+    }
+
+    private static func eventLabel(_ value: String) -> String {
+        switch value {
+        case "connector_state_changed": "连接状态变化"
+        case "device_online": "设备重新在线"
+        case "external_confirmation": "外部确认"
+        case "resource_changed": "资源发生变化"
+        case "workspace_changed": "工作区发生变化"
+        default: "可用等待事件"
+        }
+    }
+}
+
+private struct MIFOneTimeFollowupForm: View {
+    let candidates: [MIFFollowupCandidate]
+    let defaultModelID: String?
+    let onCreate: (MordeScheduleCreateRequest) async throws -> MordeScheduleDTO
+    let onSaved: (MordeScheduleDTO) -> Void
+    @State private var selectedTaskID = ""
+    @State private var selectedEventType = ""
+    @State private var runAt = Date().addingTimeInterval(3_600)
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    private var selected: MIFFollowupCandidate? { candidates.first(where: { $0.id == selectedTaskID }) }
+    private var allowedEventTypes: [String] {
+        guard let selected else { return [] }
+        return selected.wakeEventTypes.filter(MIFAutomationRoom.allowedFollowupEventTypes.contains)
+    }
+
+    private var canSave: Bool {
+        guard !isSaving, let selected, defaultModelID?.isEmpty == false,
+              selected.task.current_revision == selected.task.desired_revision,
+              let revision = selected.task.current_revision,
+              selected.task.external_wait?.task_revision == revision,
+              let sequence = selected.task.external_wait?.wait_sequence, sequence > 0,
+              selected.task.status == "queued", selected.task.waiting_reason == "external_conditions",
+              runAt > Date(), runAt < selected.waitExpiresAt,
+              allowedEventTypes.contains(selectedEventType) else { return false }
+        return true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("设置一次性跟进").font(.headline)
+            Picker("等待中的 Task", selection: $selectedTaskID) {
+                Text("选择 Task").tag("")
+                ForEach(candidates) { candidate in Text(candidate.title).tag(candidate.id) }
+            }
+            .accessibilityIdentifier("morde.automation.followup.task")
+            if let selected {
+                Text("等待到期：\(DateFormatter.localizedString(from: selected.waitExpiresAt, dateStyle: .short, timeStyle: .short))")
+                    .font(.caption).foregroundStyle(NanoMuseTones.secondaryText)
+                Picker("等待事件", selection: $selectedEventType) {
+                    Text("选择事件").tag("")
+                    ForEach(allowedEventTypes, id: \.self) { Text(Self.eventLabel($0)).tag($0) }
+                }
+                DatePicker("跟进时间", selection: $runAt,
+                    in: Date().addingTimeInterval(60)...max(Date().addingTimeInterval(61), selected.waitExpiresAt.addingTimeInterval(-1)),
+                    displayedComponents: [.date, .hourAndMinute])
+            }
+            Text("到时只恢复该 Task 的当前等待；失效等待将暂停并显示回执，不会改为新任务。")
+                .font(.footnote).foregroundStyle(NanoMuseTones.secondaryText)
+            if let errorMessage { Text(errorMessage).font(.footnote).foregroundStyle(NanoMuseTones.dangerInk) }
+            Button(isSaving ? "正在保存…" : "保存一次性跟进") { Task { await save() } }
+                .buttonStyle(.borderedProminent).disabled(!canSave)
+                .accessibilityIdentifier("morde.automation.followup.create")
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(NanoMuseTones.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(NanoMuseTones.hairline))
+        .onAppear {
+            if selectedTaskID.isEmpty { selectedTaskID = candidates.first?.id ?? "" }
+            syncEventType()
+            clampDate()
+        }
+        .onChange(of: selectedTaskID) { _ in syncEventType(); clampDate() }
+        .onChange(of: selectedEventType) { _ in clampDate() }
+    }
+
+    private func syncEventType() {
+        if !allowedEventTypes.contains(selectedEventType) { selectedEventType = allowedEventTypes.first ?? "" }
+    }
+
+    private func clampDate() {
+        guard let selected else { return }
+        if runAt <= Date() { runAt = Date().addingTimeInterval(3_600) }
+        if runAt >= selected.waitExpiresAt { runAt = selected.waitExpiresAt.addingTimeInterval(-60) }
+    }
+
+    private func save() async {
+        guard canSave, let selected, let revision = selected.task.current_revision,
+              let sequence = selected.task.external_wait?.wait_sequence,
+              let modelID = defaultModelID else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let spec = MordeScheduleFollowupSpec(conversation_id: selected.task.conversation_id,
+            task_id: selected.task.id, task_revision: revision, wait_sequence: sequence,
+            event_type: selectedEventType)
+        let request = MordeScheduleCreateRequest(host_id: selected.task.host_id, model_id: modelID,
+            objective: "按指定时间检查原任务的等待状态。", timing: MordeScheduleTimingDTO(kind: "once",
+                run_at: formatter.string(from: runAt), starts_on: nil, local_time: nil,
+                time_zone: TimeZone.current.identifier, weekdays: nil),
+            budget: MordeScheduleBudgetDTO(active_seconds: 1, tool_calls: 1, model_tokens: 1),
+            misfire_policy: "skip", notification_events: [], observation: nil, followup: spec)
+        do { onSaved(try await onCreate(request)) }
+        catch { errorMessage = MIFAutomationRoom.readableError(error, subject: "一次性跟进") }
+    }
+
+    private static func eventLabel(_ value: String) -> String {
+        switch value {
+        case "connector_state_changed": "连接状态变化"
+        case "device_online": "设备重新在线"
+        case "external_confirmation": "外部确认"
+        case "resource_changed": "资源发生变化"
+        case "workspace_changed": "工作区发生变化"
+        default: "可用等待事件"
         }
     }
 }

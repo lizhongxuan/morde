@@ -658,6 +658,13 @@ type CloudDSHSkillReadCommit struct {
 	SkillVersion          string
 	PersonalSkillRevision int64
 	BundleVersion         string
+	SkillSource           string
+	SkillOwnerID          string
+	SkillImportVersion    int64
+	SkillDigest           string
+	SkillShareID          string
+	ProjectID             string
+	InitiatorID           string
 	SourceRef             string
 	ContentSHA256         string
 	OutputSHA256          string

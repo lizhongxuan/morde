@@ -81,7 +81,7 @@ func (dispatcher *EventTriggerDeliveryDispatcher) Dispatch(ctx context.Context, 
 	now := dispatcher.now().UTC()
 	if trigger.ID != delivery.TriggerID || trigger.OwnerID != delivery.OwnerID ||
 		trigger.Revision != delivery.TriggerRevision || trigger.SecretVersion != delivery.SecretVersion ||
-		!trigger.Enabled || !trigger.HasSecret || trigger.DeletedAt != nil ||
+		string(trigger.Protocol) != string(delivery.Protocol) || !trigger.Enabled || !trigger.HasSecret || trigger.DeletedAt != nil ||
 		trigger.ExpiresAt != nil && !trigger.ExpiresAt.After(now) {
 		return deliveryDispatchFailure("trigger_changed", domain.NewError(domain.CodeConflict, "webhook trigger configuration changed after receipt"))
 	}
@@ -92,7 +92,7 @@ func (dispatcher *EventTriggerDeliveryDispatcher) Dispatch(ctx context.Context, 
 		return deliveryDispatchFailure("action_not_supported", domain.NewError(domain.CodeUnsupported, "webhook trigger action is not supported by this dispatcher"))
 	}
 	var parsed eventTriggerWaitTarget
-	switch delivery.Protocol.Normalize() {
+	switch delivery.Protocol {
 	case eventtrigger.WebhookProtocolGeneric:
 		parsed, err = parseEventTriggerWaitTarget(payload)
 		if err != nil {

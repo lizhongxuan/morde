@@ -500,7 +500,7 @@ export function GoalsAndSchedules() {
 const webhookActionEventTypes = ['external_confirmation', 'resource_changed', 'workspace_changed', 'device_online', 'connector_state_changed'] as const;
 const eventTriggerInstruction = '匹配事件后，仅继续由签名载荷指定的现有等待。';
 
-type EventTriggerEditorFields = Pick<components['schemas']['CreateEventTriggerRequest'], 'name' | 'target_conversation_id' | 'event_types'> & {
+type EventTriggerEditorFields = Pick<components['schemas']['CreateEventTriggerRequest'], 'name' | 'target_conversation_id' | 'event_types' | 'protocol'> & {
   action_event_type: string;
 };
 
@@ -575,8 +575,9 @@ function EventTriggersPanel() {
         <button type="button" className="button button-primary om-create-button" onClick={() => { setCreateOpen((open) => !open); setEditingID(null); }}>{createOpen ? '收起' : '＋ 新建事件入口'}</button>
       </div>
       <div className="om-protocol-info" role="note">
-        <p><strong>可用入站方式：</strong>Morde 通用签名 JSON；GitHub <code>repository_dispatch</code>（需配置完整签名头）。服务端当前不保存来源协议绑定。</p>
-        <p><strong>事件筛选：</strong>通用方式按正文的 <code>event_type</code> 匹配；GitHub 方式的筛选值应包含 <code>repository_dispatch</code>。</p>
+        <p><strong>来源协议：</strong>创建时选择 Morde 通用签名 JSON 或 GitHub <code>repository_dispatch</code>。协议会绑定到入口；密钥签发后不能更改。</p>
+        <p><strong>迁移旧入口：</strong>旧入口已停用且旧密钥已撤销。请先编辑并选择协议、保存配置，再轮换密钥后启用。</p>
+        <p><strong>事件筛选：</strong>通用方式按正文的 <code>event_type</code> 匹配；GitHub 方式固定为 <code>repository_dispatch</code>。</p>
         <p><strong>通用方式字段：</strong>请求需有 <code>event_type</code>、<code>task_id</code>、<code>task_revision</code>、<code>wait_sequence</code>，并提供 <code>X-Morde-Webhook-Timestamp</code>、<code>X-Morde-Webhook-Delivery-ID</code>、<code>X-Morde-Webhook-Signature</code>。</p>
         <p><strong>GitHub 方式字段：</strong><code>X-GitHub-Event</code> 必须是 <code>repository_dispatch</code>；<code>client_payload</code> 需包含任务 ID、修订版本和等待序号，并提供 <code>X-GitHub-Delivery</code> 与 <code>X-Hub-Signature-256</code>。</p>
         <p>此入口只支持恢复签名载荷指定的现有等待。新建任务和只发消息暂未接通；HTTP 202 只表示事件已接收，不代表等待已恢复或任务已完成。</p>
@@ -612,7 +613,7 @@ function EventTriggersPanel() {
           : <div className="om-event-cards">{triggerItems.length === 0 ? <div className="empty-card"><p>还没有外部事件入口。</p></div>
             : triggerItems.map((trigger) => <article className="schedule-card" key={trigger.id}>
               <div className="schedule-card-heading"><div><h3>{trigger.name}</h3><span className={`status om-status ${trigger.enabled ? 'status-running' : ''}`}>{trigger.enabled ? '已启用' : '已停用'}</span></div><span className="muted">配置版本 {trigger.revision} · 密钥版本 {trigger.secret_version}</span></div>
-              <div className="om-event-meta"><span>事件类型：{trigger.event_types.join('、')}</span><span>动作：继续匹配的现有等待 · 对话已绑定</span><span>密钥：{trigger.has_secret ? '可用' : '不可用'}</span></div>
+              <div className="om-event-meta"><span>来源协议：{eventTriggerProtocolLabel(trigger.protocol)}</span><span>事件类型：{trigger.event_types.join('、')}</span><span>动作：继续匹配的现有等待 · 对话已绑定</span><span>密钥：{trigger.has_secret ? '可用' : '不可用'}</span></div>
               {activeEdit?.id === trigger.id && <EventTriggerEditor
                 key={`${trigger.id}:${trigger.revision}`}
                 initial={trigger}
@@ -627,8 +628,8 @@ function EventTriggersPanel() {
               />}
               <div className="schedule-actions om-control-row">
                 <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => { setEditingID((current) => current === trigger.id ? null : trigger.id); setCreateOpen(false); }}>{editingID === trigger.id ? '收起编辑' : '编辑配置'}</button>
-                <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => action.mutate({ trigger, value: trigger.enabled ? 'disable' : 'enable' })}>{trigger.enabled ? '停用' : '启用'}</button>
-                <button type="button" className="button button-secondary" disabled={action.isPending} onClick={() => action.mutate({ trigger, value: 'rotate_secret' })}>轮换密钥</button>
+                <button type="button" className="button button-secondary" disabled={action.isPending || trigger.protocol === 'unconfigured'} onClick={() => action.mutate({ trigger, value: trigger.enabled ? 'disable' : 'enable' })}>{trigger.enabled ? '停用' : '启用'}</button>
+                <button type="button" className="button button-secondary" disabled={action.isPending || trigger.protocol === 'unconfigured'} onClick={() => action.mutate({ trigger, value: 'rotate_secret' })}>轮换密钥</button>
                 <button type="button" className="button button-secondary" onClick={() => setDeliveryTriggerID((current) => current === trigger.id ? null : trigger.id)}>{deliveryTriggerID === trigger.id ? '收起投递状态' : '投递状态'}</button>
               </div>
               {deliveryTriggerID === trigger.id && <div className="om-delivery-list" aria-label={`${trigger.name}投递状态`}>
@@ -661,16 +662,25 @@ function EventTriggerEditor({ initial, conversations, conversationsLoading, conv
   onSubmit: (fields: EventTriggerEditorFields) => void;
 }) {
   const [name, setName] = useState(initial?.name ?? '');
+  const [protocol, setProtocol] = useState<'generic' | 'github' | ''>(initial?.protocol === 'unconfigured' ? '' : initial?.protocol ?? 'generic');
   const [conversationID, setConversationID] = useState(initial?.target_conversation_id ?? '');
-  const [eventTypesText, setEventTypesText] = useState(initial?.event_types.join('\n') ?? '');
+  const [eventTypesText, setEventTypesText] = useState(initial?.protocol === 'github' ? 'repository_dispatch' : initial?.event_types.join('\n') ?? '');
   const [actionEventType, setActionEventType] = useState(initial?.action_event_type ?? 'external_confirmation');
   const [formError, setFormError] = useState('');
   const selectedConversationID = conversationID || conversations[0]?.id || '';
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const eventTypes = [...new Set(eventTypesText.split(/[\n,]/u).map((value) => value.trim()).filter(Boolean))];
+    if (!protocol) {
+      setFormError('请选择来源协议。');
+      return;
+    }
     if (eventTypes.length < 1 || eventTypes.length > 32 || eventTypes.some((value) => value.length > 96)) {
       setFormError('请填写 1 到 32 个事件类型，每个不超过 96 个字符。');
+      return;
+    }
+    if (protocol === 'github' && (eventTypes.length !== 1 || eventTypes[0] !== 'repository_dispatch')) {
+      setFormError('GitHub 入口只能接收 repository_dispatch。');
       return;
     }
     if (!selectedConversationID) {
@@ -678,19 +688,22 @@ function EventTriggerEditor({ initial, conversations, conversationsLoading, conv
       return;
     }
     setFormError('');
-    onSubmit({ name: name.trim(), target_conversation_id: selectedConversationID, event_types: eventTypes, action_event_type: actionEventType });
+    onSubmit({ name: name.trim(), target_conversation_id: selectedConversationID, protocol, event_types: eventTypes, action_event_type: actionEventType });
   };
   return <form className="form-card form-stack om-form-card" onSubmit={submit}>
     <h3>{initial ? '编辑事件入口' : '新建外部事件入口'}</h3>
     <div className="om-form-grid">
       <label>入口名称<input value={name} maxLength={80} required onChange={(event) => setName(event.target.value)} placeholder="例如：部署完成通知" /></label>
+      <label>来源协议<select value={protocol} required disabled={Boolean(initial && initial.protocol !== 'unconfigured')} onChange={(event) => { const next = event.target.value as typeof protocol; setProtocol(next); if (next === 'github') setEventTypesText('repository_dispatch'); }}>
+        <option value="">请选择协议</option><option value="generic">Morde 通用签名 JSON</option><option value="github">GitHub repository_dispatch</option>
+      </select><span className="om-field-help">{initial?.protocol === 'unconfigured' ? '保存所选协议后，需重新轮换密钥才能启用。' : initial ? '该入口的来源协议已绑定，不能在这里更改。' : '保存并签发密钥后不能更改来源协议；要更改时请停用入口并新建入口。'}</span></label>
       <label>接收后关联的对话<select value={selectedConversationID} required onChange={(event) => setConversationID(event.target.value)}>
         <option value="">请选择对话</option>{conversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title || '新对话'}</option>)}
       </select>{conversationsLoading && <span className="om-field-help">正在读取对话…</span>}</label>
-      <label className="om-form-wide">事件类型筛选<textarea value={eventTypesText} maxLength={3072} rows={3} required onChange={(event) => setEventTypesText(event.target.value)} placeholder={'每行一个，例如：\nrepository_dispatch\nrelease.published'} /><span className="om-filter-help">通用方式按 <code>event_type</code> 匹配；GitHub <code>repository_dispatch</code> 请填写此名称。最多 32 种类型。</span></label>
+      <label className="om-form-wide">事件类型筛选<textarea value={eventTypesText} maxLength={3072} rows={3} required disabled={protocol === 'github'} onChange={(event) => setEventTypesText(event.target.value)} placeholder={'每行一个，例如：\nrelease.published\nbuild.completed'} /><span className="om-filter-help">{protocol === 'github' ? <>GitHub 入口固定为 <code>repository_dispatch</code>。</> : <>通用方式按正文的 <code>event_type</code> 匹配。最多 32 种类型。</>}</span></label>
       <label>匹配后发出的等待事件<select value={actionEventType} onChange={(event) => setActionEventType(event.target.value)}>{webhookActionEventTypes.map((value) => <option key={value} value={value}>{webhookWaitEventLabel(value)}</option>)}</select></label>
       <label>唯一动作<select value="wake_wait" disabled><option value="wake_wait">继续已有等待</option></select><span className="om-field-help">服务端目前只接通此动作；不会新建任务或只发送消息。</span></label>
-      <p className="om-protocol-info om-form-wide">事件载荷必须由提供方按页面说明签名，并包含现有等待任务所需的标识。密钥仅在创建或轮换后显示一次。</p>
+      <p className="om-protocol-info om-form-wide">事件载荷必须使用所选协议签名，并包含现有等待任务所需的标识。密钥仅在创建或轮换后显示一次。</p>
     </div>
     {formError && <FloatingError inline role="alert">{formError}</FloatingError>}
     <div className="om-form-actions"><button type="button" className="button button-secondary" disabled={busy} onClick={onCancel}>取消</button><button type="submit" className="button button-primary" disabled={busy || conversationsLoading || conversations.length === 0}>{busy ? '保存中…' : initial ? '保存配置' : '创建入口'}</button></div>
@@ -701,6 +714,10 @@ function EventTriggerEditor({ initial, conversations, conversationsLoading, conv
 
 function eventDeliveryStatusLabel(status: components['schemas']['EventTriggerDeliverySummary']['status']) {
   return ({ pending: '等待处理', ignored: '已忽略', pending_review: '等待复核', processing: '处理中', dispatched: '已发送到等待', failed: '处理失败', unknown: '状态未知' })[status];
+}
+
+function eventTriggerProtocolLabel(protocol: EventTrigger['protocol']) {
+  return ({ generic: 'Morde 通用签名 JSON', github: 'GitHub repository_dispatch', unconfigured: '未配置（需重新绑定）' })[protocol];
 }
 
 function eventDeliveryErrorLabel(code: string) {

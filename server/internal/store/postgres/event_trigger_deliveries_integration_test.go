@@ -40,6 +40,7 @@ func TestEventTriggerDeliveryPersistenceConcurrencyAndLeaseCAS(t *testing.T) {
 	}
 	created, err := triggerService.Create(ctx, principal, app.CreateEventTriggerCommand{
 		IdempotencyKey: "o3234567", Name: "Delivery integration", TargetConversationID: conversationValue.ID,
+		Protocol:   eventtrigger.EventTriggerProtocolGeneric,
 		EventTypes: []string{"build.completed"}, Action: eventtrigger.ActionCreateTask,
 		Instruction: "Review the build event",
 	})
@@ -206,6 +207,7 @@ WHERE d.receipt_id=$1`, reviewReceipt.ReceiptID).Scan(&cipherNull, &retainedHash
 	}
 	stale := eventtrigger.Delivery{
 		ReceiptID: staleReceiptID, OwnerID: owner.ID, TriggerID: eventtrigger.ID(created.Trigger.ID),
+		Protocol:           eventtrigger.WebhookProtocolGeneric,
 		ExternalDeliveryID: "stale-config-version", PayloadSHA256: expectedHash[:],
 		TriggerRevision: enabled.Revision, SecretVersion: enabled.SecretVersion, EventType: "build.completed",
 		Status: eventtrigger.DeliveryPending, AvailableAt: time.Now().UTC(),
@@ -253,6 +255,7 @@ func TestPostgresGitHubRepositoryDispatchStoresProtocolAndKeepsFingerprintReview
 	}
 	created, err := triggerService.Create(ctx, principal, app.CreateEventTriggerCommand{
 		IdempotencyKey: "o4234567", Name: "GitHub repository dispatch", TargetConversationID: conversationValue.ID,
+		Protocol:   eventtrigger.EventTriggerProtocolGitHub,
 		EventTypes: []string{"repository_dispatch"}, Action: eventtrigger.ActionWakeWait, ActionEventType: "external_event",
 		Instruction: "Continue the matching Task wait",
 	})
@@ -333,6 +336,7 @@ func signEventDeliveryForTest(t *testing.T, secret []byte, now time.Time, delive
 		t.Fatal(err)
 	}
 	return app.ReceiveEventTriggerDeliveryCommand{
+		Protocol:  eventtrigger.WebhookProtocolGeneric,
 		EventType: eventType, Timestamp: timestamp, DeliveryID: deliveryID, Signature: signature,
 		Body: append([]byte(nil), body...), Now: now,
 	}

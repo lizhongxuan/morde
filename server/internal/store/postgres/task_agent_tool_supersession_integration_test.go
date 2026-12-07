@@ -211,18 +211,17 @@ WHERE task_id=$1 AND owner_id=$2 AND operation_key=$3`, fixture.task.ID, fixture
 	t.Run("admission before applied steer is stopped at final dispatch", func(t *testing.T) {
 		fixture := createS03RunningAgentTask(t, newRouteActionsTestFixture(t), "s03-applied-before-dispatch", false)
 		callID := "call_s03_applied_before_dispatch"
-		call := fixture.call(callID, "morde_hub_files_target_v1", `{"action":"files"}`)
-		admission, err := fixture.route.store.AdmitAgentToolCall(context.Background(), call, false)
-		if err != nil || admission.Status != app.AgentToolCallAdmitted {
-			t.Fatalf("pre-steer admission = %+v err=%v", admission, err)
-		}
 		targetID := mustID(t, domain.NewClientInstallationID)
 		if _, err := fixture.route.store.pool.Exec(context.Background(), `INSERT INTO client_installations
 (id,owner_id,display_name,platform,expires_at) VALUES ($1,$2,'S03 dispatch target','desktop',clock_timestamp()+interval '1 day')`,
 			targetID, fixture.task.OwnerID); err != nil {
 			t.Fatal(err)
 		}
-		call = fixture.call(callID, "morde_hub_files_"+targetID+"_v1", `{"action":"files"}`)
+		call := fixture.call(callID, "morde_hub_files_"+targetID+"_v1", `{"action":"files"}`)
+		admission, err := fixture.route.store.AdmitAgentToolCall(context.Background(), call, false)
+		if err != nil || admission.Status != app.AgentToolCallAdmitted {
+			t.Fatalf("pre-steer admission = %+v err=%v", admission, err)
+		}
 		operation := app.TaskHubOperation{OwnerID: fixture.task.OwnerID, TaskID: fixture.task.ID, Key: app.AgentOperationKey(callID),
 			ToolName: call.Name, TargetInstallationID: targetID, Action: hub.ActionFiles,
 			TaskAuthorizationVersion: fixture.task.Authorization.Version, TargetGrantVersion: 1, LeaseVersion: fixture.task.Lease.Version,

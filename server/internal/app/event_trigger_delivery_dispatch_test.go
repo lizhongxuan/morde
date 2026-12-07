@@ -43,6 +43,7 @@ func TestEventTriggerDeliveryDispatcherRecordsExactWaitWithStableReceipt(t *test
 func TestGitHubRepositoryDispatchUsesStrictClientPayloadAndConfiguredWaitEvent(t *testing.T) {
 	payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
 	trigger := dispatchTriggerRecord()
+	trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
 	trigger.Config.EventTypes = []string{"repository_dispatch"}
 	triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
 	authorizer := &deliveryDispatchAuthorizerStub{taskAuthorizationVersion: 9}
@@ -64,18 +65,19 @@ func TestGitHubRepositoryDispatchUsesStrictClientPayloadAndConfiguredWaitEvent(t
 }
 
 func TestGitHubDeliveryFailsClosedOutsideRepositoryDispatchOrWithAmbiguousClientPayload(t *testing.T) {
-	t.Run("unsupported event", func(t *testing.T) {
+	t.Run("event not subscribed", func(t *testing.T) {
 		payload := []byte(`{"action":"opened","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
 		trigger := dispatchTriggerRecord()
-		trigger.Config.EventTypes = []string{"issues"}
+		trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
+		trigger.Config.EventTypes = []string{"repository_dispatch"}
 		triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
 		waitStore := &deliveryDispatchWaitStoreStub{}
 		dispatcher := newTestEventTriggerDeliveryDispatcher(t, triggers, &deliveryDispatchAuthorizerStub{}, waitStore)
 		record := dispatchableEventTriggerDelivery(payload)
 		record.Delivery.Protocol = eventtrigger.WebhookProtocolGitHub
 		record.Delivery.EventType = "issues"
-		if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "github_event_unsupported" {
-			t.Fatalf("non-repository_dispatch error = %v, code %q", err, dispatchErrorCode(err))
+		if err := dispatcher.Dispatch(context.Background(), record, payload); dispatchErrorCode(err) != "trigger_changed" {
+			t.Fatalf("unsubscribed GitHub event error = %v, code %q", err, dispatchErrorCode(err))
 		}
 		if len(waitStore.events) != 0 {
 			t.Fatal("unsupported GitHub event reached Task wait ingress")
@@ -85,6 +87,7 @@ func TestGitHubDeliveryFailsClosedOutsideRepositoryDispatchOrWithAmbiguousClient
 	t.Run("missing exact wait field", func(t *testing.T) {
 		payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4}}`)
 		trigger := dispatchTriggerRecord()
+		trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
 		trigger.Config.EventTypes = []string{"repository_dispatch"}
 		triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
 		waitStore := &deliveryDispatchWaitStoreStub{}
@@ -104,6 +107,7 @@ func TestGitHubDeliveryFailsClosedOutsideRepositoryDispatchOrWithAmbiguousClient
 		t.Run("unsupported action "+string(action), func(t *testing.T) {
 			payload := []byte(`{"action":"finish-build","client_payload":{"task_id":"q1234567","task_revision":4,"wait_sequence":2}}`)
 			trigger := dispatchTriggerRecord()
+			trigger.Config.Protocol = eventtrigger.EventTriggerProtocolGitHub
 			trigger.Config.EventTypes = []string{"repository_dispatch"}
 			trigger.Config.Action = action
 			triggers := &deliveryDispatchTriggerReaderStub{record: trigger}
@@ -138,6 +142,10 @@ func TestEventTriggerDeliveryDispatcherFailsStaleConfigurationAndUnsupportedActi
 	}{
 		{name: "changed revision", mutate: func(trigger *eventtrigger.Trigger) { trigger.Revision++ }, code: "trigger_changed"},
 		{name: "rotated secret", mutate: func(trigger *eventtrigger.Trigger) { trigger.SecretVersion++ }, code: "trigger_changed"},
+		{name: "changed protocol", mutate: func(trigger *eventtrigger.Trigger) {
+			trigger.Protocol = eventtrigger.EventTriggerProtocolGitHub
+			trigger.EventTypes = []string{"repository_dispatch"}
+		}, code: "trigger_changed"},
 		{name: "disabled", mutate: func(trigger *eventtrigger.Trigger) { trigger.Enabled = false }, code: "trigger_changed"},
 		{name: "no active secret", mutate: func(trigger *eventtrigger.Trigger) { trigger.HasSecret = false }, code: "trigger_changed"},
 		{name: "unsupported create task", mutate: func(trigger *eventtrigger.Trigger) { trigger.Action = eventtrigger.ActionCreateTask }, code: "action_not_supported"},
@@ -258,6 +266,7 @@ func newTestEventTriggerDeliveryDispatcher(t *testing.T, triggers EventTriggerDe
 func dispatchTriggerRecord() EventTriggerRecord {
 	return EventTriggerRecord{Config: eventtrigger.Trigger{
 		ID: "e1234567", OwnerID: "u1234567", Name: "Build trigger", TargetConversationID: "c1234567",
+		Protocol:   eventtrigger.EventTriggerProtocolGeneric,
 		EventTypes: []string{"build.completed"}, Action: eventtrigger.ActionWakeWait, ActionEventType: "external_event",
 		Instruction: "Continue the waiting Task", Enabled: true, Revision: 3, SecretVersion: 2, HasSecret: true,
 	}}
@@ -269,6 +278,7 @@ func dispatchableEventTriggerDelivery(payload []byte) EventTriggerDeliveryRecord
 	payloadExpiresAt := time.Now().UTC().Add(24 * time.Hour)
 	return EventTriggerDeliveryRecord{Delivery: eventtrigger.Delivery{
 		ReceiptID: "o1234567", OwnerID: "u1234567", TriggerID: "e1234567", ExternalDeliveryID: "delivery-1",
+		Protocol:      eventtrigger.WebhookProtocolGeneric,
 		PayloadSHA256: digest[:], TriggerRevision: 3, SecretVersion: 2, EventType: "build.completed",
 		Status: eventtrigger.DeliveryProcessing, Attempts: 1, LeaseOwner: "worker-a", LeaseVersion: 1,
 		LeaseUntil: &leaseUntil, AvailableAt: time.Now().UTC(), PayloadExpiresAt: &payloadExpiresAt,

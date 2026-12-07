@@ -682,7 +682,7 @@ func clientCredentialRoute(method, path string) bool {
 			"/api/tasks/:id/workspace-view-deletions", "/api/hub", "/api/personal-data/:type/:id", "/api/personal-data/:type/:id/history", "/api/personal-data/quota",
 			"/api/personal-data/attachments/:attachment_id",
 			"/api/goals", "/api/goals/:id",
-			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs", "/api/skills", "/api/vault/secrets",
+			"/api/schedules", "/api/schedules/:id", "/api/schedules/:id/runs", "/api/skills", "/api/skills/:id/shares", "/api/vault/secrets",
 			"/api/sync/snapshot", "/api/sync/changes",
 			"/api/notifications", "/api/notifications/:id", "/api/available-models", "/api/model-connections", "/api/model-connections/:id":
 			return true
@@ -692,7 +692,7 @@ func clientCredentialRoute(method, path string) bool {
 		case "/api/auth/client-web-session", "/api/auth/client-logout", "/api/auth/client-schedule-grant":
 			return true
 		case "/api/conversations", "/api/conversations/:id/messages", "/api/tasks", "/api/tasks/:id/actions", "/api/vault/secrets",
-			"/api/skill-imports/preview", "/api/skill-imports", "/api/skills/:id/actions",
+			"/api/skill-imports/preview", "/api/skill-imports", "/api/skills/:id/actions", "/api/skills/:id/shares",
 			"/api/tasks/:id/skill-candidates", "/api/tasks/:id/steps/:step_id/retries",
 			"/api/conversations/:id/message-uploads/:client_message_id/commit",
 			"/api/conversations/:id/messages/:message_id/retry-processing", "/api/conversations/:id/messages/:message_id/variants",
@@ -742,7 +742,7 @@ func clientCredentialRoute(method, path string) bool {
 		return path == "/api/devices/:id" || path == "/api/goals/:id"
 	case http.MethodDelete:
 		return path == "/api/notifications/push/ios" || path == "/api/clients/:id" || path == "/api/devices/:id" || path == "/api/personal-data/:type/:id" ||
-			path == "/api/vault/secrets/:id" ||
+			path == "/api/vault/secrets/:id" || path == "/api/skills/:id/shares/:share_id" ||
 			path == "/api/goals/:id" || path == "/api/auth/client-schedule-grant" ||
 			path == "/api/codex/connections/:profile_key" ||
 			path == "/api/personal-data/uploads/:upload_id" || path == "/api/model-connections/:id"

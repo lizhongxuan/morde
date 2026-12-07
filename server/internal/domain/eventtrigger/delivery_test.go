@@ -22,10 +22,10 @@ func TestDeliveryStatusAndExternalDeliveryID(t *testing.T) {
 	}
 }
 
-func TestWebhookProtocolDefaultsToGenericAndRejectsUnknownValues(t *testing.T) {
-	if (WebhookProtocol("")).Normalize() != WebhookProtocolGeneric || !WebhookProtocol("").Valid() ||
+func TestWebhookProtocolRequiresExplicitValue(t *testing.T) {
+	if WebhookProtocol("").Valid() || !WebhookProtocolGeneric.Valid() ||
 		!WebhookProtocolGitHub.Valid() || WebhookProtocol("custom").Valid() {
-		t.Fatal("webhook protocol normalization or validation is incorrect")
+		t.Fatal("webhook protocol validation accepted a missing or unknown value")
 	}
 }
 
@@ -97,6 +97,7 @@ func TestDeliveryValidateStatusAndLeaseContracts(t *testing.T) {
 func validDelivery() Delivery {
 	return Delivery{
 		ReceiptID: "o1234567", OwnerID: "u1234567", TriggerID: "e1234567", ExternalDeliveryID: "delivery-123",
+		Protocol:      WebhookProtocolGeneric,
 		PayloadSHA256: bytes.Repeat([]byte{0x42}, 32), TriggerRevision: 2, SecretVersion: 1,
 		EventType: "build.completed", Status: DeliveryPending, AvailableAt: time.Now().UTC(),
 	}
